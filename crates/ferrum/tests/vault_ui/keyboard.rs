@@ -1,21 +1,21 @@
 //! Every action of the Connections section from the keyboard, the accessible
 //! names and the target sizes in the dump.
 
-use crate::connections_env::*;
+use crate::vault_env::*;
 use serde_json::{Value, json};
 
 /// Waits until the last frame painted connection rows.
-const PAINTED: &str = "wait-for 15000 /connections/tree/painted > 0\n";
+const PAINTED: &str = "wait-for 15000 /vault/tree/painted > 0\n";
 
 /// The keyboard in the side bar (the Agent Customizations view).
 const FOCUS: &str = "cmd workbench.action.focusSideBar\n";
 
-/// Waits for the run a `connections.test` started to end (and a frame after it).
-const ENDED: &str = "wait-for 60000 /connections/tests/running == false\nsettle\nwait 200\n";
+/// Waits for the run a `vault.test` started to end (and a frame after it).
+const ENDED: &str = "wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n";
 
 /// The script lines that select the row `key` (the view takes it at its next paint).
 fn select(key: &str) -> String {
-    format!("{}wait 100\n", cmd("connections.test.select", json!({"key": key})))
+    format!("{}wait 100\n", cmd("vault.test.select", json!({"key": key})))
 }
 
 /// The catalogs template with one project: stage and tst with both keys, prod with only its
@@ -33,7 +33,7 @@ fn seed_one_project(e: &Env, origin: &str) {
 }
 
 fn tree(e: &Env, name: &str) -> Value {
-    state(e, name)["connections"]["tree"].clone()
+    state(e, name)["vault"]["tree"].clone()
 }
 
 /// The row `key` of the tree in the dump `name`.
@@ -104,7 +104,7 @@ fn enter_tests_an_environment_and_toggles_a_project() {
     let r = row(&e, "b.json", "i:catalogs/catalog/stage");
     assert_eq!(r["state"], "failed", "enter tested the environment: {r}");
     assert!(r["text"].as_str().unwrap().contains("could not connect"), "{r}");
-    assert_eq!(state(&e, "b.json")["connections"]["tests"]["total"], 1);
+    assert_eq!(state(&e, "b.json")["vault"]["tests"]["total"], 1);
     assert_eq!(row(&e, "c.json", "p:catalogs/catalog")["expanded"], false, "enter again collapses the project");
 }
 
@@ -129,7 +129,7 @@ fn space_toggles_the_folder_switch() {
     let st = state(&e, "a.json");
     assert_eq!(st["modal"], Value::Null);
     assert_eq!(st["notifications"], json!(["This folder is in Restricted Mode."]));
-    assert!(!conn_dir(&e).join("folders.json").exists(), "nothing is written");
+    assert!(!vault_dir(&e).join("folders.json").exists(), "nothing is written");
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn shift_f10_opens_the_context_menu_and_delete_asks() {
     assert_eq!(c["contextMenu"], Value::Null);
     assert_eq!(c["modal"]["message"], "Delete catalogs?");
     assert_eq!(c["modal"]["default"], "Cancel");
-    assert_eq!(c["connections"]["counts"]["templates"], 1, "nothing is deleted before the answer");
+    assert_eq!(c["vault"]["counts"]["templates"], 1, "nothing is deleted before the answer");
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn ctrl_c_copies_an_environments_reference() {
     seed_one_project(&e, "http://127.0.0.1:9");
     let s = format!(
         "{SHOWN}{PAINTED}{}{FOCUS}{}key ctrl+c\ncmd workbench.action.files.newUntitledFile\ncmd editor.action.clipboardPasteAction\nsettle\n{}",
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
         select("i:catalogs/catalog/stage"),
         dump(&e, "a.json")
     );
@@ -224,8 +224,8 @@ fn every_action_has_a_label_and_a_22_px_target_in_compact_density() {
     settings(&e, json!({"ferrum.density": "compact"}));
     seed_one_project(&e, "http://127.0.0.1:9");
     let s = format!(
-        "{SHOWN}{PAINTED}{}{}{}{}{}{}{}move-to /connections/tree/list/0/rect\n{}",
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        "{SHOWN}{PAINTED}{}{}{}{}{}{}{}move-to /vault/tree/list/0/rect\n{}",
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
         select("t:catalogs"),
         dump(&e, "t.json"),
         select("p:catalogs/catalog"),
@@ -281,24 +281,24 @@ fn keys_in_the_form_or_the_filter_never_reach_the_selected_row() {
     let e = env();
     seed_one_project(&e, "http://127.0.0.1:9");
     let s = format!(
-        "{SHOWN}{PAINTED}{FOCUS}{}{}click-at /connections/form/rows/0/rect\ntype x\nkey f2\nkey left\nkey home\nwait 100\n{}key shift+tab\nkey delete\nkey f2\nkey left\nkey end\nkey contextmenu\nwait 100\n{}{}key /\nkey delete\nkey f2\nkey left\nkey end\nwait 100\n{}",
+        "{SHOWN}{PAINTED}{FOCUS}{}{}click-at /vault/form/rows/0/rect\ntype x\nkey f2\nkey left\nkey home\nwait 100\n{}key shift+tab\nkey delete\nkey f2\nkey left\nkey end\nkey contextmenu\nwait 100\n{}{}key /\nkey delete\nkey f2\nkey left\nkey end\nwait 100\n{}",
         select("t:catalogs"),
-        cmd("connections.addTemplate", Value::Null),
+        cmd("vault.addTemplate", Value::Null),
         dump(&e, "a.json"),
         dump(&e, "b.json"),
-        "key escape\nkey escape\nwait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\nwait-for 5000 /connections/form == null\n",
+        "key escape\nkey escape\nwait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\nwait-for 5000 /vault/form == null\n",
         dump(&e, "c.json")
     );
     let (code, out) = run(&e, &s);
     // the dumps first: a leaked key breaks the rest of the script
     let a = state(&e, "a.json");
-    assert!(!a["connections"]["form"].is_null(), "the form is open");
-    assert_eq!(a["connections"]["form"]["rows"][0]["value"], "x", "the text row took the typing");
+    assert!(!a["vault"]["form"].is_null(), "the form is open");
+    assert_eq!(a["vault"]["form"]["rows"][0]["value"], "x", "the text row took the typing");
     for (f, st) in [("a", &a), ("b", &state(&e, "b.json")), ("c", &state(&e, "c.json"))] {
         assert_eq!(st["quickInput"], Value::Null, "{f}: no rename prompt");
         assert_eq!(st["contextMenu"], Value::Null, "{f}: no row menu");
-        assert_eq!(st["connections"]["tree"]["selected"], "t:catalogs", "{f}: the selection stays");
-        let t = st["connections"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").cloned().unwrap();
+        assert_eq!(st["vault"]["tree"]["selected"], "t:catalogs", "{f}: the selection stays");
+        let t = st["vault"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").cloned().unwrap();
         assert_eq!(t["expanded"], true, "{f}: the template stays open");
     }
     assert_eq!(state(&e, "b.json")["modal"], Value::Null, "Delete on the form's button asks nothing");

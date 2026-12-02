@@ -22,11 +22,11 @@ use std::process::Command;
 pub const PASS: &str = "correct horse battery staple";
 
 /// Starts the service and waits for its first snapshot.
-pub const REFRESH: &str = "cmd connections.refresh\nwait-for 15000 /connections/loaded == true\n";
+pub const REFRESH: &str = "cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n";
 
 /// Shows the Agent Customizations view (which starts the service) and waits for its first
 /// snapshot.
-pub const SHOWN: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /connections/loaded == true\n";
+pub const SHOWN: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /vault/loaded == true\n";
 
 const CATALOGS_CSV: &str = include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv");
 
@@ -145,7 +145,7 @@ pub fn cmd(id: &str, args: Value) -> String {
 }
 
 /// The user-scope Connections directory.
-pub fn conn_dir(e: &Env) -> PathBuf {
+pub fn vault_dir(e: &Env) -> PathBuf {
     e.cfg.join("connections")
 }
 
@@ -272,15 +272,15 @@ pub fn seed_states(e: &Env, keys: &[CatalogKey], origin: &str) -> String {
 /// The script lines that show [`seed_states`]'s tree: the vault open, both projects
 /// expanded, stage and tst tested (✓, ✕), stage selected with its details. Ends painted.
 pub fn show_states(other: &str) -> String {
-    let ended = "wait-for 60000 /connections/tests/running == false\nsettle\nwait 200\n";
+    let ended = "wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n";
     format!(
-        "{SHOWN}{}wait-for 15000 /connections/tree/painted > 0\n{}{}{}{ended}{}{ended}{}wait 200\nsettle\n",
+        "{SHOWN}{}wait-for 15000 /vault/tree/painted > 0\n{}{}{}{ended}{}{ended}{}wait 200\nsettle\n",
         unlock(),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.toggle", json!({"key": format!("p:catalogs/{other}")})),
-        cmd("connections.test", json!({"key": "i:catalogs/catalog/stage"})),
-        cmd("connections.test", json!({"key": "i:catalogs/catalog/tst"})),
-        cmd("connections.test.select", json!({"key": "i:catalogs/catalog/stage"})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.toggle", json!({"key": format!("p:catalogs/{other}")})),
+        cmd("vault.test", json!({"key": "i:catalogs/catalog/stage"})),
+        cmd("vault.test", json!({"key": "i:catalogs/catalog/tst"})),
+        cmd("vault.test.select", json!({"key": "i:catalogs/catalog/stage"})),
     )
 }
 
@@ -290,7 +290,7 @@ pub fn unlock() -> String {
     if cfg!(windows) {
         String::new()
     } else {
-        format!("cmd connections.unlock\nwait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\nwait-for 15000 /connections/vault/state == \"open\"\n")
+        format!("cmd vault.unlock\nwait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\nwait-for 15000 /vault/file/state == \"open\"\n")
     }
 }
 
@@ -303,14 +303,14 @@ pub fn vault_ids(e: &Env) -> Vec<String> {
 
 /// `connections.json` as JSON.
 pub fn connections_json(e: &Env) -> Value {
-    let t = std::fs::read_to_string(conn_dir(e).join("connections.json")).expect("connections.json");
+    let t = std::fs::read_to_string(vault_dir(e).join("connections.json")).expect("connections.json");
     serde_json::from_str(&t).expect("connections.json is JSON")
 }
 
 /// Rewrite `connections.json` (after [`seed`]: keys the model does not know land in the
 /// `extra` maps).
 pub fn write_connections_json(e: &Env, v: &Value) {
-    std::fs::write(conn_dir(e).join("connections.json"), serde_json::to_vec_pretty(v).unwrap()).expect("connections.json");
+    std::fs::write(vault_dir(e).join("connections.json"), serde_json::to_vec_pretty(v).unwrap()).expect("connections.json");
 }
 
 /// The script lines that answer the vault prompt an action opened (nothing on Windows:

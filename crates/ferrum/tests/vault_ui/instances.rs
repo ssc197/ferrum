@@ -3,13 +3,13 @@
 //! Keys. Every typed value holds `zq7canary`; [`no_file_holds_a_value`] checks that no dump,
 //! no file the run left and not the app's output holds it.
 
-use crate::connections_env::*;
+use crate::vault_env::*;
 use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const KEY: &str = "i:catalogs/catalog/stage";
-const PAINTED: &str = "wait-for 15000 /connections/tree/painted > 0\n";
+const PAINTED: &str = "wait-for 15000 /vault/tree/painted > 0\n";
 /// The pairs the fake server wants (the values hold the leak marker).
 const CSV: &str = "project,env,public_key,secret_key\nCatalog,stage,pk-zq7canary-stage-0001,sk-zq7canary-stage-0001\nCatalog,tst,pk-zq7canary-tst-0001,sk-zq7canary-tst-0001\n";
 const PK: &str = "pk-zq7canary-stage-0001";
@@ -19,8 +19,8 @@ const TST_SK: &str = "sk-zq7canary-tst-0001";
 const WRONG: &str = "sk-zq7canary-wrong-0001";
 /// What no file may hold.
 const MARK: &str = "zq7canary";
-/// Waits for the run a `connections.test` started to end.
-const ENDED: &str = "wait-for 60000 /connections/tests/running == false\nsettle\nwait 200\n";
+/// Waits for the run a `vault.test` started to end.
+const ENDED: &str = "wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n";
 
 /// The fake server and an environment with the catalogs template (no instance yet unless
 /// `keys`); the vault exists (a passphrase vault outside Windows).
@@ -45,7 +45,7 @@ fn pick(typed: &str) -> String {
 fn add_to_stage() -> String {
     format!(
         "{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext Catalog\nkey enter\n{}",
-        cmd("connections.addInstance", json!({"key": "t:catalogs"})),
+        cmd("vault.addInstance", json!({"key": "t:catalogs"})),
         pick("New project"),
         pick("stage")
     )
@@ -58,13 +58,13 @@ fn keys(secret: &str) -> String {
 
 /// The row `key` of the tree in the dump `name`.
 fn row(e: &Env, name: &str, key: &str) -> Value {
-    state(e, name)["connections"]["tree"]["list"].as_array().into_iter().flatten().find(|r| r["key"] == key).cloned().unwrap_or(Value::Null)
+    state(e, name)["vault"]["tree"]["list"].as_array().into_iter().flatten().find(|r| r["key"] == key).cloned().unwrap_or(Value::Null)
 }
 
 /// The detail lines under the selected row `key` in the dump `name`.
 fn details(e: &Env, name: &str, key: &str) -> Vec<String> {
     let st = state(e, name);
-    let list = st["connections"]["tree"]["list"].as_array().cloned().unwrap_or_default();
+    let list = st["vault"]["tree"]["list"].as_array().cloned().unwrap_or_default();
     let Some(at) = list.iter().position(|r| r["key"] == key) else { return Vec::new() };
     list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
 }
@@ -112,7 +112,7 @@ fn no_file_holds_a_value(e: &Env, out: &str) -> usize {
 fn an_instance_is_added_through_quick_input() {
     let (e, server) = setup(&[]);
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}text {PK}\n{}key enter\n{}text {SK}\n{}key enter\n{}{}wait-for 15000 /connections/counts/instances == 1\n{}{}settle\nwait 200\n{}",
+        "{SHOWN}{}{PAINTED}{}{}text {PK}\n{}key enter\n{}text {SK}\n{}key enter\n{}{}wait-for 15000 /vault/counts/instances == 1\n{}{}settle\nwait 200\n{}",
         unlock(),
         add_to_stage(),
         asks("public_key", "catalogs/catalog/stage"),
@@ -121,8 +121,8 @@ fn an_instance_is_added_through_quick_input() {
         dump(&e, "typed2.json"),
         dump(&e, "final.json"),
         pick("Save and Test"),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", json!({"key": KEY})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.select", json!({"key": KEY})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -186,7 +186,7 @@ fn a_failed_test_offers_save_anyway_edit_cancel_and_cancel_saves_nothing() {
     assert_eq!(server.requests().len(), 2, "two tests");
     let a = state(&e, "a.json");
     assert_eq!(a["modal"], Value::Null);
-    assert_eq!(a["connections"]["counts"]["instances"], 0, "nothing was saved");
+    assert_eq!(a["vault"]["counts"]["instances"], 0, "nothing was saved");
     assert_eq!(connections_json(&e)["instances"], json!([]));
     no_file_holds_a_value(&e, &out);
 }
@@ -200,13 +200,13 @@ fn keys_rest(secret: &str) -> String {
 fn save_anyway_saves_and_the_row_shows_the_failure() {
     let (e, _server) = setup(&[]);
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}{}wait-for 15000 /modal/message == \"The test failed: 401\"\n{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey left\nkey enter\nwait-for 15000 /connections/counts/instances == 1\n{}settle\nwait 200\n{}",
+        "{SHOWN}{}{PAINTED}{}{}{}wait-for 15000 /modal/message == \"The test failed: 401\"\n{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey left\nkey enter\nwait-for 15000 /vault/counts/instances == 1\n{}settle\nwait 200\n{}",
         unlock(),
         add_to_stage(),
         keys(WRONG),
         pick("Save and Test"),
         dump(&e, "modal.json"),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -225,19 +225,19 @@ fn replace_keys_keeps_the_old_ones_as_previous_and_restore_swaps_back() {
     let (e, server) = setup(&[("catalogs/catalog/stage", &[("public_key", PK), ("secret_key", SK)])]);
     let note = "Restored the previous keys of 1 instance.";
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}{}{}{}{}{ENDED}{}{}{}wait-for 5000 /agent/customize/progress/notes/connections.note:i:catalogs~1catalog~1stage/text == \"{note}\"\n{}{ENDED}{}",
+        "{SHOWN}{}{PAINTED}{}{}{}{}{}{}{ENDED}{}{}{}wait-for 5000 /agent/customize/progress/notes/vault.note:i:catalogs~1catalog~1stage/text == \"{note}\"\n{}{ENDED}{}",
         unlock(),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", json!({"key": KEY})),
-        cmd("connections.replaceKeys", json!({"key": KEY})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.select", json!({"key": KEY})),
+        cmd("vault.replaceKeys", json!({"key": KEY})),
         keys(WRONG),
         dump(&e, "replaced.json"),
-        cmd("connections.test", json!({"key": KEY})),
+        cmd("vault.test", json!({"key": KEY})),
         dump(&e, "a.json"),
         // another row selected: the note selects the row it is about
-        cmd("connections.test.select", json!({"key": "p:catalogs/catalog"})) + "settle\n",
-        cmd("connections.restorePrevious", json!({"key": KEY})),
-        cmd("connections.test", json!({"key": KEY})),
+        cmd("vault.test.select", json!({"key": "p:catalogs/catalog"})) + "settle\n",
+        cmd("vault.restorePrevious", json!({"key": KEY})),
+        cmd("vault.test", json!({"key": KEY})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -263,8 +263,8 @@ fn replace_keys_of_a_project_does_its_environments_one_after_another_and_forget_
     let s = format!(
         "{SHOWN}{}{PAINTED}{}{}{}{}{}{}{}text {TST_PK}\nkey enter\n{}text {TST_SK}\nkey enter\n{}{}{}{ENDED}{}{}{}settle\nwait 500\n{}",
         unlock(),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.replaceKeys", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.replaceKeys", json!({"key": "p:catalogs/catalog"})),
         dump(&e, "envs.json"),
         pick("stage"),
         keys(SK),
@@ -274,11 +274,11 @@ fn replace_keys_of_a_project_does_its_environments_one_after_another_and_forget_
         // the pick again: Done ends
         dump(&e, "again.json"),
         pick("Done"),
-        cmd("connections.test", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test", json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json"),
-        cmd("connections.forgetPrevious", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.forgetPrevious", json!({"key": "p:catalogs/catalog"})),
         // the note selects the project's row; then the environment's
-        "wait-for 5000 /agent/customize/progress/notes/connections.note:p:catalogs~1catalog/text == \"Forgot the previous keys.\"\n".to_string() + &cmd("connections.test.select", json!({"key": KEY})),
+        "wait-for 5000 /agent/customize/progress/notes/vault.note:p:catalogs~1catalog/text == \"Forgot the previous keys.\"\n".to_string() + &cmd("vault.test.select", json!({"key": KEY})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -295,7 +295,7 @@ fn replace_keys_of_a_project_does_its_environments_one_after_another_and_forget_
     assert!(d.iter().any(|l| l.starts_with("secret_key: set")), "{d:?}");
     assert!(!d.iter().any(|l| l == "Previous keys are kept"), "forgotten: {d:?}");
     let notes = state(&e, "b.json")["agent"]["customize"]["progress"]["notes"].clone();
-    assert_eq!(notes["connections.note:p:catalogs/catalog"]["text"], "Forgot the previous keys.", "{notes}");
+    assert_eq!(notes["vault.note:p:catalogs/catalog"]["text"], "Forgot the previous keys.", "{notes}");
     no_file_holds_a_value(&e, &out);
 }
 
@@ -309,12 +309,12 @@ fn edit_changes_a_variable_and_keeps_the_keys() {
     let s = format!(
         "{SHOWN}{}{PAINTED}{}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext eu-west\nkey enter\n{}{}{}{ENDED}{}",
         unlock(),
-        cmd("connections.edit", json!({"key": KEY})),
+        cmd("vault.edit", json!({"key": KEY})),
         dump(&e, "pick.json"),
         pick("region"),
         pick("Done"),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test", json!({"key": KEY})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test", json!({"key": KEY})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -337,15 +337,15 @@ fn a_pasted_key_with_a_newline_is_accepted() {
     let (e, server) = setup(&[]);
     // the key copied from a document with its line break; the document emptied after
     let s = format!(
-        "{SHOWN}{}{PAINTED}cmd workbench.action.files.newUntitledFile\ntype {SK}\nkey enter\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}{}text {PK}\nkey enter\n{}key ctrl+v\n{}key enter\n{}wait-for 15000 /connections/counts/instances == 1\n{}{}settle\nwait 200\n{}",
+        "{SHOWN}{}{PAINTED}cmd workbench.action.files.newUntitledFile\ntype {SK}\nkey enter\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}{}text {PK}\nkey enter\n{}key ctrl+v\n{}key enter\n{}wait-for 15000 /vault/counts/instances == 1\n{}{}settle\nwait 200\n{}",
         unlock(),
         add_to_stage(),
         asks("public_key", "catalogs/catalog/stage"),
         asks("secret_key", "catalogs/catalog/stage"),
         dump(&e, "pasted.json"),
         pick("Save and Test"),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", json!({"key": KEY})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.select", json!({"key": KEY})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -374,14 +374,14 @@ fn replace_keys_of_an_environment_without_an_instance_asks_what_add_asks() {
     seed(&e, &[plain_user_template(&server.origin())], &[("catalogs/catalog/stage", &[("secret_key", SK)])]);
     let tst = "catalogs/catalog/tst";
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}text {TST_SK}\nkey enter\nwait-for 5000 /quickInput/mode == \"prompt\"\n{}text {TST_PK}\nkey enter\n{}wait-for 15000 /connections/counts/instances == 2\n{}{}settle\nwait 200\n{}",
+        "{SHOWN}{}{PAINTED}{}{}text {TST_SK}\nkey enter\nwait-for 5000 /quickInput/mode == \"prompt\"\n{}text {TST_PK}\nkey enter\n{}wait-for 15000 /vault/counts/instances == 2\n{}{}settle\nwait 200\n{}",
         unlock(),
-        cmd("connections.replaceKeys", json!({"key": "i:catalogs/catalog/tst"})),
+        cmd("vault.replaceKeys", json!({"key": "i:catalogs/catalog/tst"})),
         asks("secret_key", tst),
         dump(&e, "plain.json"),
         pick("Save and Test"),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", json!({"key": "i:catalogs/catalog/tst"})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.select", json!({"key": "i:catalogs/catalog/tst"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -404,8 +404,8 @@ fn a_new_base_url_clears_the_last_test() {
     let s = format!(
         "{SHOWN}{}{PAINTED}{}{ENDED}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext {url}\nkey enter\n{}wait 500\n{}",
         unlock(),
-        cmd("connections.test", json!({"key": KEY})),
-        cmd("connections.edit", json!({"key": KEY})),
+        cmd("vault.test", json!({"key": KEY})),
+        cmd("vault.edit", json!({"key": KEY})),
         pick("Base URL"),
         pick("Done"),
         dump(&e, "a.json")

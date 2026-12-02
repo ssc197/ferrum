@@ -5,7 +5,7 @@
 //! visible rows.
 //!
 //! The selection has one owner, the view: [`prepare`] mirrors it into `Tree.selected` at each
-//! paint, and a command that selects a row (`connections.test.select`) leaves a
+//! paint, and a command that selects a row (`vault.test.select`) leaves a
 //! `Tree.select_request` the view takes before that.
 
 use super::tree::{CKind, CRow, CState, Extra, PaintedRow, TreeInput};
@@ -47,30 +47,30 @@ impl CAct {
     /// The command the action runs with `{"key": <row key>}` (More opens the menu instead).
     pub fn command(self) -> &'static str {
         match self {
-            CAct::AddInstance => "connections.addInstance",
-            CAct::ImportKeys => "connections.importKeys",
-            CAct::Test => "connections.test",
-            CAct::ReplaceKeys => "connections.replaceKeys",
-            CAct::ShowLog => "connections.showLog",
+            CAct::AddInstance => "vault.addInstance",
+            CAct::ImportKeys => "vault.importKeys",
+            CAct::Test => "vault.test",
+            CAct::ReplaceKeys => "vault.replaceKeys",
+            CAct::ShowLog => "vault.showLog",
             CAct::More => "",
         }
     }
 }
 
 /// The header's "..." (a menu, not a command run).
-pub const SECTION_MENU: &str = "connections.sectionMenu";
+pub const SECTION_MENU: &str = "vault.sectionMenu";
 
 /// The header's actions on hover, left to right.
-const HEADER_ACTS: [(Icon, &str); 3] = [(Icon::Add, "connections.addTemplate"), (Icon::Refresh, "connections.refresh"), (Icon::Ellipsis, SECTION_MENU)];
+const HEADER_ACTS: [(Icon, &str); 3] = [(Icon::Add, "vault.addTemplate"), (Icon::Refresh, "vault.refresh"), (Icon::Ellipsis, SECTION_MENU)];
 
 /// The header's "..." menu.
 pub fn section_menu() -> Vec<MenuEntry> {
     vec![
-        MenuEntry::item("Add Template...", "connections.addTemplate"),
+        MenuEntry::item("Add Template...", "vault.addTemplate"),
         MenuEntry::Separator,
-        MenuEntry::item("Clear Log", "connections.clearLog"),
+        MenuEntry::item("Clear Log", "vault.clearLog"),
         MenuEntry::Separator,
-        MenuEntry::item("Refresh", "connections.refresh"),
+        MenuEntry::item("Refresh", "vault.refresh"),
     ]
 }
 
@@ -253,16 +253,16 @@ fn environment_details(snap: &Snapshot, r: &Reference, now: u64) -> Vec<String> 
 pub fn row_actions(kind: CKind) -> &'static [(CAct, &'static str, &'static str)] {
     match kind {
         CKind::Template => &[
-            (CAct::AddInstance, "connections.addInstance", "Add Instance..."),
-            (CAct::ImportKeys, "connections.importKeys", "Import Keys..."),
-            (CAct::Test, "connections.test", "Test All"),
+            (CAct::AddInstance, "vault.addInstance", "Add Instance..."),
+            (CAct::ImportKeys, "vault.importKeys", "Import Keys..."),
+            (CAct::Test, "vault.test", "Test All"),
             (CAct::More, "", "More Actions..."),
         ],
-        CKind::Project => &[(CAct::Test, "connections.test", "Test"), (CAct::ReplaceKeys, "connections.replaceKeys", "Replace Keys..."), (CAct::More, "", "More Actions...")],
+        CKind::Project => &[(CAct::Test, "vault.test", "Test"), (CAct::ReplaceKeys, "vault.replaceKeys", "Replace Keys..."), (CAct::More, "", "More Actions...")],
         CKind::Environment => &[
-            (CAct::Test, "connections.test", "Test"),
-            (CAct::ReplaceKeys, "connections.replaceKeys", "Replace Keys..."),
-            (CAct::ShowLog, "connections.showLog", "Show Log"),
+            (CAct::Test, "vault.test", "Test"),
+            (CAct::ReplaceKeys, "vault.replaceKeys", "Replace Keys..."),
+            (CAct::ShowLog, "vault.showLog", "Show Log"),
             (CAct::More, "", "More Actions..."),
         ],
         _ => &[],
@@ -274,8 +274,8 @@ fn tooltip_of(kind: Option<CKind>, h: &CHit) -> Option<&'static str> {
     match h {
         CHit::Act(_, a) => row_actions(kind?).iter().find(|(x, _, _)| x == a).map(|(_, _, t)| *t),
         CHit::HeaderAct(cmd) => Some(match *cmd {
-            "connections.addTemplate" => "Add Connection Template...",
-            "connections.refresh" => "Refresh",
+            "vault.addTemplate" => "Add Connection Template...",
+            "vault.refresh" => "Refresh",
             _ => "More Actions...",
         }),
         _ => None,
@@ -313,39 +313,39 @@ pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &
     }
     let mut v = Vec::new();
     if template {
-        v.push(("Add Instance...", "connections.addInstance"));
-        v.push(("Import Keys...", "connections.importKeys"));
+        v.push(("Add Instance...", "vault.addInstance"));
+        v.push(("Import Keys...", "vault.importKeys"));
         v.push(("", ""));
     }
-    v.push(("Edit...", "connections.edit"));
+    v.push(("Edit...", "vault.edit"));
     if template || project {
-        v.push(("Rename...", "connections.rename"));
+        v.push(("Rename...", "vault.rename"));
     }
     if template {
-        v.push(("Duplicate Template...", "connections.duplicateTemplate"));
+        v.push(("Duplicate Template...", "vault.duplicateTemplate"));
         v.push(("", ""));
-        v.push((if on { "Turn Off for This Folder" } else { "Turn On for This Folder..." }, "connections.turnOnForFolder"));
+        v.push((if on { "Turn Off for This Folder" } else { "Turn On for This Folder..." }, "vault.turnOnForFolder"));
     }
     v.push(("", ""));
-    v.push(("Replace Keys...", "connections.replaceKeys"));
+    v.push(("Replace Keys...", "vault.replaceKeys"));
     if previous {
-        v.push(("Restore Previous Keys", "connections.restorePrevious"));
-        v.push(("Forget Previous Keys", "connections.forgetPrevious"));
+        v.push(("Restore Previous Keys", "vault.restorePrevious"));
+        v.push(("Forget Previous Keys", "vault.forgetPrevious"));
     }
-    v.push(("Remove Keys", "connections.removeKeys"));
-    v.push(("Delete", "connections.delete"));
+    v.push(("Remove Keys", "vault.removeKeys"));
+    v.push(("Delete", "vault.delete"));
     v.push(("", ""));
     if env {
-        v.push(("Copy Reference", "connections.copyReference"));
+        v.push(("Copy Reference", "vault.copyReference"));
     }
     if template || env {
-        v.push(("Show Log", "connections.showLog"));
-        v.push(("Clear Log", "connections.clearLog"));
+        v.push(("Show Log", "vault.showLog"));
+        v.push(("Clear Log", "vault.clearLog"));
     }
     if template {
-        v.push(("Open API Notes", "connections.openNotes"));
+        v.push(("Open API Notes", "vault.openNotes"));
     }
-    v.push(("Test", "connections.test"));
+    v.push(("Test", "vault.test"));
     v
 }
 
@@ -653,7 +653,7 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
         }
         // a disabled switch does nothing; its reason is its tooltip and the template's details
         CHit::Switch(k) if super::actions::switch_state(wb) == super::actions::SwitchState::Enabled => {
-            wb.run_command(cx, "connections.turnOnForFolder", &json!({"key": k}));
+            wb.run_command(cx, "vault.turnOnForFolder", &json!({"key": k}));
         }
         CHit::Switch(k) => *selected = Some(k.clone()),
         CHit::Link(cmd, args) => {
@@ -703,25 +703,25 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
         }
         Key::Enter if plain => {
             if kind == CKind::Environment {
-                wb.run_command(cx, "connections.test", &args);
+                wb.run_command(cx, "vault.test", &args);
             } else {
                 toggle(wb, &k);
             }
         }
         // the template's folder switch (a disabled one: the command gives the reason)
         Key::Space if plain && kind == CKind::Template => {
-            wb.run_command(cx, "connections.turnOnForFolder", &args);
+            wb.run_command(cx, "vault.turnOnForFolder", &args);
         }
         Key::F(2) if plain && kind != CKind::Environment => {
-            wb.run_command(cx, "connections.rename", &args);
+            wb.run_command(cx, "vault.rename", &args);
         }
         Key::Delete if plain => {
-            wb.run_command(cx, "connections.delete", &args);
+            wb.run_command(cx, "vault.delete", &args);
         }
         Key::F(10) if mods == Modifiers::SHIFT => open_menu_at_row(wb, i, &k),
         Key::ContextMenu if plain => open_menu_at_row(wb, i, &k),
         Key::Char('c') if kind == CKind::Environment && mods.ctrl && !mods.alt && !mods.shift && !mods.meta => {
-            wb.run_command(cx, "connections.copyReference", &args);
+            wb.run_command(cx, "vault.copyReference", &args);
         }
         _ => return false,
     }
@@ -765,7 +765,7 @@ pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     let key = |a: &Value| a.get("key").and_then(Value::as_str).map(str::to_string);
     wb.commands.register(
-        Cmd::new("connections.test.select", "Test Select Connection", move |wb, _cx, a| {
+        Cmd::new("vault.test.select", "Test Select Connection", move |wb, _cx, a| {
             if let Some(k) = key(a) {
                 super::st(wb).tree.select_request = Some(k);
             }
@@ -773,7 +773,7 @@ pub fn register(wb: &mut Workbench) {
         .test_only(),
     );
     wb.commands.register(
-        Cmd::new("connections.test.toggle", "Test Toggle Connection", move |wb, _cx, a| {
+        Cmd::new("vault.test.toggle", "Test Toggle Connection", move |wb, _cx, a| {
             if let Some(k) = key(a) {
                 super::st(wb).tree.toggle(&k);
             }
@@ -782,7 +782,7 @@ pub fn register(wb: &mut Workbench) {
     );
 }
 
-/// This part's dump-state: nothing (the rows are dumped with the tree, `/connections/tree`).
+/// This part's dump-state: nothing (the rows are dumped with the tree, `/vault/tree`).
 pub fn dump(_wb: &Workbench) -> Value {
     Value::Null
 }
@@ -820,7 +820,7 @@ mod tests {
         for kind in [CKind::Template, CKind::Project, CKind::Environment] {
             let menu = menu_items(kind, true, false);
             for (_, c) in menu.iter().filter(|(l, _)| !l.is_empty()) {
-                assert!(c.starts_with("connections."), "{c}");
+                assert!(c.starts_with("vault."), "{c}");
             }
             let acts = row_actions(kind);
             // nothing needs the mouse: every inline action is in the menu too

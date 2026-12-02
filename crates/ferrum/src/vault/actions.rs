@@ -57,7 +57,7 @@ impl SwitchState {
         }
     }
 
-    /// The word of `/connections/folder/switch`.
+    /// The word of `/vault/folder/switch`.
     fn word(self) -> &'static str {
         match self {
             SwitchState::Enabled => "enabled",
@@ -68,7 +68,7 @@ impl SwitchState {
     }
 }
 
-/// `/connections/folder`: the folder's key, the templates turned on for it, and the switch's
+/// `/vault/folder`: the folder's key, the templates turned on for it, and the switch's
 /// state (`enabled`, `guest`, `noFolder`, `restricted`).
 pub fn dump_folder(wb: &Workbench) -> Value {
     let key = super::folder_key(wb);
@@ -350,7 +350,7 @@ fn set_folder(wb: &mut Workbench, template: String, on: Option<bool>, confirmed:
     wb.show_modal(m);
 }
 
-/// `connections.turnOnForFolder`: a template from `template` or the row `key` (else the
+/// `vault.turnOnForFolder`: a template from `template` or the row `key` (else the
 /// selected row, else a pick of the templates).
 fn turn_on_for_folder(wb: &mut Workbench, a: &Value) {
     let state = switch_state(wb);
@@ -387,16 +387,16 @@ fn turn_on_for_folder(wb: &mut Workbench, a: &Value) {
 /// Register this part's commands (row actions: hidden from the palette, they act on a row).
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    wb.commands.register(Cmd::new("connections.delete", "Delete Connection...", |wb, cx, a| {
+    wb.commands.register(Cmd::new("vault.delete", "Delete Connection...", |wb, cx, a| {
         ask_and_remove(wb, cx, a, "Delete", delete_plan, "has nothing to delete.");
     }).hidden());
-    wb.commands.register(Cmd::new("connections.removeKeys", "Remove Connection Keys...", |wb, cx, a| {
+    wb.commands.register(Cmd::new("vault.removeKeys", "Remove Connection Keys...", |wb, cx, a| {
         ask_and_remove(wb, cx, a, "Remove Keys", remove_keys_plan, "has no keys.");
     }).hidden());
-    wb.commands.register(Cmd::new("connections.rename", "Rename Connection...", |wb, _cx, a| rename(wb, a)).hidden());
-    wb.commands.register(Cmd::new("connections.duplicateTemplate", "Duplicate Connection Template...", |wb, _cx, a| duplicate(wb, a)).hidden());
-    wb.commands.register(Cmd::new("connections.turnOnForFolder", "Turn On for This Folder...", |wb, _cx, a| turn_on_for_folder(wb, a)).category("Connections"));
-    wb.commands.register(Cmd::new("connections.copyReference", "Copy Connection Reference", copy_reference).hidden());
+    wb.commands.register(Cmd::new("vault.rename", "Rename Connection...", |wb, _cx, a| rename(wb, a)).hidden());
+    wb.commands.register(Cmd::new("vault.duplicateTemplate", "Duplicate Connection Template...", |wb, _cx, a| duplicate(wb, a)).hidden());
+    wb.commands.register(Cmd::new("vault.turnOnForFolder", "Turn On for This Folder...", |wb, _cx, a| turn_on_for_folder(wb, a)).category("Vault"));
+    wb.commands.register(Cmd::new("vault.copyReference", "Copy Connection Reference", copy_reference).hidden());
 }
 
 /// This part's dump-state: nothing yet.

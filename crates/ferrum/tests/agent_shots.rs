@@ -7,8 +7,8 @@ mod agent_env;
 use agent_env::*;
 use serde_json::json;
 
-#[path = "connections_env/mod.rs"]
-mod connections_env;
+#[path = "vault_env/mod.rs"]
+mod vault_env;
 
 fn out_dir() -> std::path::PathBuf {
     let d = std::path::PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-agent-shots".into()));
@@ -215,7 +215,7 @@ fn auto_mode_screenshots() {
 const CANARY: &str = "zq7canary";
 
 /// `ferrum --size 1400x860 --script` on the Connections test environment `e`, rendered.
-fn connections_run(e: &connections_env::Env, script: &str) {
+fn vault_run(e: &vault_env::Env, script: &str) {
     let script_path = e.root.join("shots.txt");
     std::fs::write(&script_path, script).unwrap();
     let home = e.root.join("home");
@@ -242,13 +242,13 @@ fn connections_run(e: &connections_env::Env, script: &str) {
 }
 
 /// The script lines that paint, take the screenshot `name` and write what the frame painted
-/// (checked by [`connections_painted_clean`]).
-fn connections_shot(e: &connections_env::Env, dir: &std::path::Path, name: &str) -> String {
+/// (checked by [`vault_painted_clean`]).
+fn vault_shot(e: &vault_env::Env, dir: &std::path::Path, name: &str) -> String {
     format!("settle\nshot {}\ndump-painted {}\n", dir.join(format!("{name}.png")).display(), e.root.join(format!("painted-{name}.json")).display())
 }
 
 /// Every painted dump of `e` is there and holds no secret (not even a part of one).
-fn connections_painted_clean(e: &connections_env::Env, secrets: &[&str]) {
+fn vault_painted_clean(e: &vault_env::Env, secrets: &[&str]) {
     let mut n = 0;
     for f in std::fs::read_dir(&e.root).unwrap().flatten() {
         if !f.file_name().to_string_lossy().starts_with("painted-") {
@@ -270,10 +270,10 @@ fn connections_painted_clean(e: &connections_env::Env, secrets: &[&str]) {
 /// tab and the no-keyring banner, in Ferrum Forge.
 #[test]
 #[ignore]
-fn connections_screenshots() {
+fn vault_screenshots() {
     use ferrum_vault::fake_http::{FakeServer, Script};
     use ferrum_vault::log::{CallLog, LogEntry};
-    use connections_env as ce;
+    use vault_env as ce;
     let dir = out_dir();
     let csv_keys = include_str!("../../ferrum-vault/tests/fixtures/catalogs-keys.csv");
     let forge = json!({"workbench.colorTheme": "Ferrum Forge"});
@@ -286,44 +286,44 @@ fn connections_screenshots() {
         ce::settings(&e, json!({"workbench.colorTheme": theme}));
         let other = ce::seed_states(&e, &keys, &server.origin());
         let stage = keys.iter().find(|k| k.project == "catalog" && k.env == "stage").unwrap().clone();
-        connections_run(&e, &format!("{}{}{}", ce::show_states(&other), connections_shot(&e, &dir, &format!("1-tree-{slug}")), ce::dump(&e, "theme.json")));
+        vault_run(&e, &format!("{}{}{}", ce::show_states(&other), vault_shot(&e, &dir, &format!("1-tree-{slug}")), ce::dump(&e, "theme.json")));
         // an alias of another theme ("Default Dark Modern" loads Ferrum Forge) must not pass
         assert_eq!(ce::state(&e, "theme.json")["theme"], theme, "the theme the run used");
-        connections_painted_clean(&e, &[&stage.secret_key, &stage.public_key]);
+        vault_painted_clean(&e, &[&stage.secret_key, &stage.public_key]);
     }
 
     // 2: the template form, with an error on its base URL
     let e = ce::env();
     ce::settings(&e, forge.clone());
-    let set = |f: &str, v: serde_json::Value| ce::cmd("connections.form.set", json!({"field": f, "value": v}));
+    let set = |f: &str, v: serde_json::Value| ce::cmd("vault.form.set", json!({"field": f, "value": v}));
     let s = format!(
         "{}{}{}{}{}{}{}{}{}{}",
         ce::SHOWN,
-        ce::cmd("connections.addTemplate", serde_json::Value::Null),
+        ce::cmd("vault.addTemplate", serde_json::Value::Null),
         set("name", json!("orders")),
         set("description", json!("Order service")),
         set("base_url", json!("http://orders.example/{project}/{env}")),
         set("env.add", json!("stage")),
         set("env.add", json!("prod")),
         set("env.1.protected", json!(true)),
-        ce::cmd("connections.form.save", serde_json::Value::Null),
+        ce::cmd("vault.form.save", serde_json::Value::Null),
         "wait 300\n",
     );
-    connections_run(&e, &format!("{s}{}", connections_shot(&e, &dir, "2-template-form")));
-    connections_painted_clean(&e, &[]);
+    vault_run(&e, &format!("{s}{}", vault_shot(&e, &dir, "2-template-form")));
+    vault_painted_clean(&e, &[]);
 
     // 3: the secret prompt: what is typed shows as bullets
     let e = ce::env();
     ce::settings(&e, forge.clone());
     ce::seed(&e, &[ce::catalogs_template("http://127.0.0.1:9")], &[]);
     let s = format!(
-        "{}{}cmd connections.test.secretPrompt {{}}\nwait-for 5000 /quickInput/mode == \"secret\"\ntext sk-{CANARY}-0123456789\n{}key escape\nwait 200\n",
+        "{}{}cmd vault.test.secretPrompt {{}}\nwait-for 5000 /quickInput/mode == \"secret\"\ntext sk-{CANARY}-0123456789\n{}key escape\nwait 200\n",
         ce::SHOWN,
         ce::unlock(),
-        connections_shot(&e, &dir, "3-secret-prompt")
+        vault_shot(&e, &dir, "3-secret-prompt")
     );
-    connections_run(&e, &s);
-    connections_painted_clean(&e, &[]);
+    vault_run(&e, &s);
+    vault_painted_clean(&e, &[]);
 
     // 4: the import preview (150 rows, every secret cell masked)
     let e = ce::env();
@@ -342,14 +342,14 @@ fn connections_screenshots() {
         "{}{}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nadvance 600\n{}",
         ce::SHOWN,
         ce::unlock(),
-        ce::cmd("connections.importKeys", json!({"key": "t:catalogs"})),
+        ce::cmd("vault.importKeys", json!({"key": "t:catalogs"})),
         pick("Choose File"),
         file.display(),
         pick("Continue"),
-        connections_shot(&e, &dir, "4-import-preview")
+        vault_shot(&e, &dir, "4-import-preview")
     );
-    connections_run(&e, &s);
-    connections_painted_clean(&e, &[]);
+    vault_run(&e, &s);
+    vault_painted_clean(&e, &[]);
 
     // 5: a bulk test in progress (the progress row; 5 requests a second keeps it running)
     let (script, _) = Script::catalogs(csv_keys);
@@ -361,21 +361,21 @@ fn connections_screenshots() {
     v["templates"][0]["limits"]["per_second"] = json!(5);
     ce::write_connections_json(&e, &v);
     let s = format!(
-        "{}{}wait-for 15000 /connections/tree/painted > 0\n{}wait-for 30000 /connections/tests/done > 0\n{}{}wait-for 30000 /connections/tests/running == false\n",
+        "{}{}wait-for 15000 /vault/tree/painted > 0\n{}wait-for 30000 /vault/tests/done > 0\n{}{}wait-for 30000 /vault/tests/running == false\n",
         ce::SHOWN,
         ce::unlock(),
-        ce::cmd("connections.test", json!({})),
-        connections_shot(&e, &dir, "5-bulk-test"),
-        ce::cmd("connections.cancelTests", json!({})),
+        ce::cmd("vault.test", json!({})),
+        vault_shot(&e, &dir, "5-bulk-test"),
+        ce::cmd("vault.cancelTests", json!({})),
     );
-    connections_run(&e, &s);
-    connections_painted_clean(&e, &[&keys[0].secret_key, &keys[0].public_key]);
+    vault_run(&e, &s);
+    vault_painted_clean(&e, &[&keys[0].secret_key, &keys[0].public_key]);
 
     // 6: the call log tab
     let e = ce::env();
     ce::settings(&e, forge.clone());
     ce::seed(&e, &[ce::catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
-    let log = CallLog::new(ce::conn_dir(&e).join("log"));
+    let log = CallLog::new(ce::vault_dir(&e).join("log"));
     for n in 0..14u64 {
         let (status, outcome) = if n % 5 == 3 { (Some(401), "failed") } else { (Some(200), "ok") };
         let entry = LogEntry {
@@ -393,15 +393,15 @@ fn connections_screenshots() {
         };
         log.append("catalogs", &entry).unwrap();
     }
-    let s = format!("{}{}wait-for 5000 /active/virtual == true\nadvance 300\n{}", ce::SHOWN, ce::cmd("connections.showLog", json!({"key": "t:catalogs"})), connections_shot(&e, &dir, "6-log-tab"));
-    connections_run(&e, &s);
-    connections_painted_clean(&e, &["pk-0123456789", "sk-0123456789"]);
+    let s = format!("{}{}wait-for 5000 /active/virtual == true\nadvance 300\n{}", ce::SHOWN, ce::cmd("vault.showLog", json!({"key": "t:catalogs"})), vault_shot(&e, &dir, "6-log-tab"));
+    vault_run(&e, &s);
+    vault_painted_clean(&e, &["pk-0123456789", "sk-0123456789"]);
 
     // 7: no system keyring (and no vault yet): the banner offers a passphrase
     let e = ce::env();
     ce::settings(&e, forge);
     ce::seed_many(&e, 1, 3);
-    let s = format!("{}wait-for 15000 /connections/tree/painted > 0\n{}", ce::SHOWN, connections_shot(&e, &dir, "7-no-keyring"));
-    connections_run(&e, &s);
-    connections_painted_clean(&e, &[]);
+    let s = format!("{}wait-for 15000 /vault/tree/painted > 0\n{}", ce::SHOWN, vault_shot(&e, &dir, "7-no-keyring"));
+    vault_run(&e, &s);
+    vault_painted_clean(&e, &[]);
 }

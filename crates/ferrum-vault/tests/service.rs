@@ -439,7 +439,7 @@ fn the_service_is_silent_when_idle() {
     let (s, rx) = Service::start(config(&d.path().join("config"), Arc::new(MemoryKeyStore::new())), waker);
     let mut last = None;
     wait(&rx, s.send(Command::Load), &mut last).unwrap();
-    assert_eq!(*names.lock().unwrap(), [Some("connections-service".to_string())]);
+    assert_eq!(*names.lock().unwrap(), [Some("vault-service".to_string())]);
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no event while idle");
     assert_eq!(names.lock().unwrap().len(), 1, "no waker call while idle");
     // The thread ends with the handle.

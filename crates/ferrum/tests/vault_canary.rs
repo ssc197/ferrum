@@ -5,10 +5,10 @@
 //! The word is `zq7canary`, not `canary`: the test environment reads the real user's
 //! agent inventory, which holds the plain word.
 
-#[path = "connections_env/mod.rs"]
-mod connections_env;
+#[path = "vault_env/mod.rs"]
+mod vault_env;
 
-use connections_env::*;
+use vault_env::*;
 use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -125,11 +125,11 @@ fn asks(field: &str) -> String {
 }
 
 fn asking(what: &str) -> String {
-    format!("wait-for 5000 /connections/unlock/asking == \"{what}\"\nwait-for 5000 /quickInput/mode == \"secret\"\n")
+    format!("wait-for 5000 /vault/unlock/asking == \"{what}\"\nwait-for 5000 /quickInput/mode == \"secret\"\n")
 }
 
 fn set(field: &str, value: Value) -> String {
-    cmd("connections.form.set", json!({"field": field, "value": value}))
+    cmd("vault.form.set", json!({"field": field, "value": value}))
 }
 
 /// 150 rows (50 projects, three environments); every secret cell holds the word.
@@ -185,14 +185,14 @@ fn no_secret_appears_in_the_ui_the_dumps_the_logs_or_any_file_but_the_vault() {
     // 1. set the passphrase (outside Windows)
     st.step(&e, REFRESH);
     if !cfg!(windows) {
-        st.step(&e, &format!("{}wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n", cmd("connections.setPassphrase", Value::Null)));
+        st.step(&e, &format!("{}wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n", cmd("vault.setPassphrase", Value::Null)));
         st.prompt(&e, &format!("{}text {PASSPHRASE}\n", asking("set")));
         st.add("key enter\n");
         st.prompt(&e, &format!("{}text {PASSPHRASE}\n", asking("repeat")));
-        st.step(&e, "key enter\nwait-for 15000 /connections/vault/state == \"open\"\n");
+        st.step(&e, "key enter\nwait-for 15000 /vault/file/state == \"open\"\n");
     }
     // 2. add the template through the form (100 requests a second: Test All is quick)
-    st.step(&e, &cmd("connections.addTemplate", Value::Null));
+    st.step(&e, &cmd("vault.addTemplate", Value::Null));
     let origin = server.origin();
     for (f, v) in [
         ("name", json!("catalogs")),
@@ -211,46 +211,46 @@ fn no_secret_appears_in_the_ui_the_dumps_the_logs_or_any_file_but_the_vault() {
         st.add(&set(f, v));
     }
     st.step(&e, "");
-    st.step(&e, &format!("{}wait-for 15000 /connections/counts/templates == 1\nwait-for 15000 /connections/form == null\nwait 300\n", cmd("connections.form.save", Value::Null)));
-    st.step(&e, &format!("{}{}", cmd("connections.test.toggle", json!({"key": "t:catalogs"})), "wait-for 15000 /connections/tree/painted > 0\n"));
+    st.step(&e, &format!("{}wait-for 15000 /vault/counts/templates == 1\nwait-for 15000 /vault/form == null\nwait 300\n", cmd("vault.form.save", Value::Null)));
+    st.step(&e, &format!("{}{}", cmd("vault.test.toggle", json!({"key": "t:catalogs"})), "wait-for 15000 /vault/tree/painted > 0\n"));
     // 3. add an instance with typed keys
-    st.step(&e, &format!("{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext catalog\nkey enter\n{}", cmd("connections.addInstance", json!({"key": "t:catalogs"})), pick("New project"), pick("stage")));
+    st.step(&e, &format!("{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext catalog\nkey enter\n{}", cmd("vault.addInstance", json!({"key": "t:catalogs"})), pick("New project"), pick("stage")));
     st.prompt(&e, &format!("{}text {TYPED_PK}\n", asks("public_key")));
     st.add("key enter\n");
     st.prompt(&e, &format!("{}text {TYPED_SK}\n", asks("secret_key")));
     st.add("key enter\n");
     st.step(&e, &pick("Save and Test"));
-    st.step(&e, "wait-for 15000 /connections/counts/instances == 1\nwait-for 60000 /connections/tests/running == false\nsettle\n");
+    st.step(&e, "wait-for 15000 /vault/counts/instances == 1\nwait-for 60000 /vault/tests/running == false\nsettle\n");
     // 4. replace its keys: the user name typed, the secret key pasted from a document
-    st.step(&e, &format!("cmd workbench.action.files.newUntitledFile\ntype {PASTE_SK}\nkey enter\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}", cmd("connections.replaceKeys", json!({"key": KEY}))));
+    st.step(&e, &format!("cmd workbench.action.files.newUntitledFile\ntype {PASTE_SK}\nkey enter\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}", cmd("vault.replaceKeys", json!({"key": KEY}))));
     st.prompt(&e, &format!("{}text {PASTE_PK}\n", asks("public_key")));
     st.add("key enter\n");
     st.prompt(&e, &format!("{}key ctrl+v\n", asks("secret_key")));
     st.add("key enter\n");
     st.step(&e, "wait 500\nsettle\n");
     // 5. import the 150-row file, test first
-    st.step(&e, &format!("{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\n", cmd("connections.importKeys", json!({"key": "t:catalogs"})), pick("Choose File"), input.display()));
+    st.step(&e, &format!("{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\n", cmd("vault.importKeys", json!({"key": "t:catalogs"})), pick("Choose File"), input.display()));
     st.step(&e, &format!("wait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\n", pick("Continue")));
     st.step(&e, "wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n");
-    st.step(&e, "wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /connections/tests/running == true\n");
-    st.step(&e, "wait-for 60000 /connections/import/last != null\nsettle\n");
+    st.step(&e, "wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /vault/tests/running == true\n");
+    st.step(&e, "wait-for 60000 /vault/import/last != null\nsettle\n");
     // 6. Test All
-    st.step(&e, &format!("{}wait-for 5000 /connections/tests/total == 151\n", cmd("connections.test", json!({}))));
-    st.step(&e, "wait-for 60000 /connections/tests/running == false\nsettle\nwait 200\n");
+    st.step(&e, &format!("{}wait-for 5000 /vault/tests/total == 151\n", cmd("vault.test", json!({}))));
+    st.step(&e, "wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n");
     // 7. select a row (its details), Show Log
-    st.step(&e, &format!("{}{}settle\n", cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})), cmd("connections.test.select", json!({"key": KEY}))));
-    st.step(&e, &format!("{}wait-for 5000 /active/title == \"Connections log: catalogs/catalog\"\n", cmd("connections.showLog", json!({"key": "p:catalogs/catalog"}))));
+    st.step(&e, &format!("{}{}settle\n", cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})), cmd("vault.test.select", json!({"key": KEY}))));
+    st.step(&e, &format!("{}wait-for 5000 /active/title == \"Connections log: catalogs/catalog\"\n", cmd("vault.showLog", json!({"key": "p:catalogs/catalog"}))));
     // 8. lock; unlock with a wrong passphrase, then the right one (outside Windows)
     if !cfg!(windows) {
-        st.step(&e, &format!("{}wait-for 15000 /connections/vault/state == \"locked\"\n", cmd("connections.lockVault", Value::Null)));
-        st.step(&e, &format!("{}wait-for 5000 /quickInput/mode == \"secret\"\n", cmd("connections.unlock", Value::Null)));
+        st.step(&e, &format!("{}wait-for 15000 /vault/file/state == \"locked\"\n", cmd("vault.lock", Value::Null)));
+        st.step(&e, &format!("{}wait-for 5000 /quickInput/mode == \"secret\"\n", cmd("vault.unlock", Value::Null)));
         st.prompt(&e, &format!("text {WRONG}\n"));
         st.prompt(&e, &format!("key enter\nwait-for 15000 /quickInput/message == \"{NOT_OPEN}\"\n"));
         st.prompt(&e, &format!("text {PASSPHRASE}\n"));
-        st.step(&e, "key enter\nwait-for 15000 /connections/vault/state == \"open\"\n");
+        st.step(&e, "key enter\nwait-for 15000 /vault/file/state == \"open\"\n");
     }
     // 9. export the templates
-    st.step(&e, &format!("cmd notifications.clearAll\n{}wait-for 15000 /notifications/0 != null\n", cmd("connections.exportTemplates", json!({"path": exported.display().to_string()}))));
+    st.step(&e, &format!("cmd notifications.clearAll\n{}wait-for 15000 /notifications/0 != null\n", cmd("vault.exportTemplates", json!({"path": exported.display().to_string()}))));
     st.add(&format!("shot {}\n", e.root.join("final.png").display()));
 
     let (code, out) = run_rendered_with_env(&e, &st.script, &[("FERRUM_LOG", "debug")]);
@@ -267,7 +267,7 @@ fn no_secret_appears_in_the_ui_the_dumps_the_logs_or_any_file_but_the_vault() {
     assert!(sent.iter().any(|s| s.contains(PASTE_SK)), "the pasted key was sent");
     assert!(sent.iter().any(|s| s.contains("-import-")), "an imported key was sent");
     assert!(sent.len() >= 300, "the typed test, the import's 150 and Test All's 151 ran: {}", sent.len());
-    let last = state(&e, &format!("s{}.json", st.n))["connections"].clone();
+    let last = state(&e, &format!("s{}.json", st.n))["vault"].clone();
     assert_eq!(last["counts"]["instances"], 151, "{last}");
     assert_eq!(last["import"]["last"]["imported"], 150, "{last}");
     // the debug log was really produced
@@ -284,7 +284,7 @@ fn no_secret_appears_in_the_ui_the_dumps_the_logs_or_any_file_but_the_vault() {
 
     // 3. every file the run left (the state directory, the config directory, the folder, the
     //    exported file) but the vault; the script and the input file hold the canaries by design
-    let vault = conn_dir(&e).join("vault.bin");
+    let vault = vault_dir(&e).join("vault.bin");
     let (script, input_dir) = (e.root.join("script.txt"), e.root.join("input"));
     for f in walk(&e.root) {
         if f == vault || f == script || f.starts_with(&input_dir) || f.extension().is_some_and(|x| x == "png") {
@@ -303,7 +303,7 @@ fn no_secret_appears_in_the_ui_the_dumps_the_logs_or_any_file_but_the_vault() {
     let ex = std::fs::read(&exported).expect("the export");
     assert!(String::from_utf8_lossy(&ex).contains("contains_no_keys"));
     assert_no_canary("the export", &ex);
-    let logs = walk(&conn_dir(&e).join("log"));
+    let logs = walk(&vault_dir(&e).join("log"));
     assert!(!logs.is_empty(), "the call log was written");
     for l in logs {
         assert_no_canary("the call log", &std::fs::read(l).unwrap());

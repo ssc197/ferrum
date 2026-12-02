@@ -1,12 +1,12 @@
 //! Test runs: one connection, a project, a template or all of them, its progress and Cancel;
-//! dumped as `/connections/tests`.
+//! dumped as `/vault/tests`.
 //!
 //! One run at a time. While it runs the view's thin progress bar shows (through
 //! [`progress::any`], which asks [`running`]; the only timer is the view's `TIMER_SPIN`) and
 //! the first row of the section says "Testing 37 of 156" with Cancel. Rows change as the
 //! service's snapshots arrive. At the end the progress row goes and a note stays under the
 //! header for [`progress::NOTE_FOR`]. [`start_run`] is the entry every bulk test goes through
-//! (`connections.test`, and the import's "Test new keys first").
+//! (`vault.test`, and the import's "Test new keys first").
 
 use super::tree::{CKind, CRow, CState};
 use super::{Pending, fail, send, st};
@@ -26,7 +26,7 @@ pub const IN_PROGRESS: &str = "A test run is in progress.";
 /// Nothing to test in what was asked for.
 const NOTHING: &str = "There are no connections to test.";
 /// The key of the note under the header in the view's notes.
-const NOTE_KEY: &str = "connections.tests";
+const NOTE_KEY: &str = "vault.tests";
 
 /// A run: its command's id and where it is.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,7 +58,7 @@ pub struct Scope {
 
 /// What starts a run, and the command it sends.
 pub enum Origin {
-    /// `connections.test`: `Command::Test` of the scope.
+    /// `vault.test`: `Command::Test` of the scope.
     View,
     /// The import's "Test new keys first": `Command::ImportApply { import, test_first: true }`
     /// (the scope's references are the rows it tests); `then` gets the command's result after
@@ -179,7 +179,7 @@ fn scope_of(snap: &Snapshot, key: Option<&str>) -> Result<Scope, String> {
     Ok(Scope { refs, what })
 }
 
-/// `connections.test {"key"?}`: through the vault, then a run of what the key names (no
+/// `vault.test {"key"?}`: through the vault, then a run of what the key names (no
 /// key: every instance).
 fn test(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     if running(wb) {
@@ -198,7 +198,7 @@ fn test(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     });
 }
 
-/// `connections.cancelTests`: stop the run in progress (its queued tests change nothing).
+/// `vault.cancelTests`: stop the run in progress (its queued tests change nothing).
 fn cancel(wb: &mut Workbench) {
     let Some(run) = st(wb).tests.current.as_ref().map(|r| r.run) else { return };
     send(wb, Command::CancelTests { run }, |wb, _cx, r| {
@@ -211,11 +211,11 @@ fn cancel(wb: &mut Workbench) {
 /// Register this part's commands: Test (palette: every instance) and Cancel.
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    wb.commands.register(Cmd::new("connections.test", "Test Connections", test).category("Connections"));
-    wb.commands.register(Cmd::new("connections.cancelTests", "Cancel Connection Tests", |wb, _cx, _| cancel(wb)).category("Connections"));
+    wb.commands.register(Cmd::new("vault.test", "Test Connections", test).category("Vault"));
+    wb.commands.register(Cmd::new("vault.cancelTests", "Cancel Connection Tests", |wb, _cx, _| cancel(wb)).category("Vault"));
 }
 
-/// `/connections/tests`: the run in progress, else the last one's numbers (`running: false`).
+/// `/vault/tests`: the run in progress, else the last one's numbers (`running: false`).
 pub fn dump(wb: &Workbench) -> Value {
     let t = &wb.agent.custom.vault.tests;
     let running = t.current.is_some();
@@ -233,7 +233,7 @@ fn row(label: String, text: &str, command: Option<(&'static str, Value)>) -> CRo
 /// the last run's note while it lasts.
 pub fn progress_row(wb: &Workbench) -> Option<CRow> {
     if let Some(r) = &wb.agent.custom.vault.tests.current {
-        return Some(row(format!("Testing {} of {}", r.done, r.total), "Cancel", Some(("connections.cancelTests", json!({})))));
+        return Some(row(format!("Testing {} of {}", r.done, r.total), "Cancel", Some(("vault.cancelTests", json!({})))));
     }
     let (text, _, until) = wb.agent.custom.progress.notes.get(NOTE_KEY)?;
     until.is_none_or(|u| u > Instant::now()).then(|| row(text.clone(), "", None))

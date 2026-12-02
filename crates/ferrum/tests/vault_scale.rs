@@ -1,15 +1,15 @@
 //! The Connections section at scale (9 990 instances, close to the 10 000 limit):
 //! it loads collapsed, paints only the rows on screen, keeps typing in the filter under the
 //! frame budget, never rebuilds its rows on a repaint without a change, and costs nothing
-//! while idle. The real `ferrum` in scripted mode; helpers in `connections_env`.
+//! while idle. The real `ferrum` in scripted mode; helpers in `vault_env`.
 //!
 //! The view also lists the user's own agent inventory (skills, subagents...): counts here
-//! read `/connections/tree` only.
+//! read `/vault/tree` only.
 
-#[path = "connections_env/mod.rs"]
-mod connections_env;
+#[path = "vault_env/mod.rs"]
+mod vault_env;
 
-use connections_env::*;
+use vault_env::*;
 use serde_json::{Value, json};
 
 /// 5 templates × 666 projects × 3 environments.
@@ -19,7 +19,7 @@ const INSTANCES: usize = 9_990;
 const WINDOW: &str = "resize 1400 860\n";
 
 /// Shows the view and waits (5 s at most) for the snapshot and a frame that painted it.
-const SHOWN_5S: &str = "cmd workbench.view.agentCustomizations\nwait-for 5000 /connections/loaded == true\nwait-for 5000 /connections/tree/painted > 0\n";
+const SHOWN_5S: &str = "cmd workbench.view.agentCustomizations\nwait-for 5000 /vault/loaded == true\nwait-for 5000 /vault/tree/painted > 0\n";
 
 /// The typing measurement runs alone: the other tests of this file each run a `ferrum` with
 /// 9 990 instances, and would measure themselves into its UI thread's CPU time (shared
@@ -33,7 +33,7 @@ fn seeded() -> Env {
 }
 
 fn tree(e: &Env, name: &str) -> Value {
-    state(e, name)["connections"]["tree"].clone()
+    state(e, name)["vault"]["tree"].clone()
 }
 
 /// The Agent Customizations view's own dump.
@@ -65,8 +65,8 @@ fn ten_thousand_instances_load_and_show_collapsed() {
     assert_eq!(code, 0, "{out}");
     println!("ten_thousand_instances_load_and_show_collapsed: run {:.0} ms (start, load, show)", t0.elapsed().as_secs_f64() * 1000.0);
     let st = state(&e, "a.json");
-    assert_eq!(st["connections"]["counts"]["instances"], INSTANCES);
-    let t = &st["connections"]["tree"];
+    assert_eq!(st["vault"]["counts"]["instances"], INSTANCES);
+    let t = &st["vault"]["tree"];
     println!("  rows {} painted {} builds {}", t["rows"], t["painted"], t["builds"]);
     assert!(n(&t["rows"]) <= 8, "the header and the 5 templates (and the vault banner), all collapsed: {}", t["list"]);
     let templates: Vec<&Value> = t["list"].as_array().unwrap().iter().filter(|r| r["kind"] == "Template").collect();
@@ -79,7 +79,7 @@ fn ten_thousand_instances_load_and_show_collapsed() {
 fn an_expanded_template_paints_only_what_is_visible() {
     let _shared = ALONE.read().unwrap_or_else(|e| e.into_inner());
     let e = seeded();
-    let s = format!("{WINDOW}{SHOWN_5S}{}settle\n{}", cmd("connections.test.toggle", json!({"key": "t:t0"})), dump(&e, "a.json"));
+    let s = format!("{WINDOW}{SHOWN_5S}{}settle\n{}", cmd("vault.test.toggle", json!({"key": "t:t0"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
@@ -108,8 +108,8 @@ fn typing_in_the_filter_stays_under_the_frame_budget() {
     for l in out.lines().filter(|l| l.starts_with("bench-type")) {
         println!("  {l}");
     }
-    let tb = &b["connections"]["tree"];
-    let builds = n(&tb["builds"]) - n(&a["connections"]["tree"]["builds"]);
+    let tb = &b["vault"]["tree"];
+    let builds = n(&tb["builds"]) - n(&a["vault"]["tree"]["builds"]);
     println!("  builds during the 26 keys: {builds}; rows {} shown {}", tb["rows"], tb["shown"]);
     assert_eq!(bench["keys"], 26, "{bench}");
     assert_eq!(n(&tb["shown"]), INSTANCES as u64, "the typed text matches every instance: {tb}");
@@ -128,7 +128,7 @@ fn typing_in_the_filter_stays_under_the_frame_budget() {
 /// The script up to a painted, settled view of t0 expanded (the rows under the pointer
 /// below are connection rows).
 fn expanded_t0() -> String {
-    format!("{WINDOW}{SHOWN_5S}{}settle\n", cmd("connections.test.toggle", json!({"key": "t:t0"})))
+    format!("{WINDOW}{SHOWN_5S}{}settle\n", cmd("vault.test.toggle", json!({"key": "t:t0"})))
 }
 
 #[test]
@@ -158,11 +158,11 @@ fn a_repaint_without_a_change_does_not_rebuild_the_tree() {
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
     println!(
         "a_repaint_without_a_change_does_not_rebuild_the_tree: builds {} -> {}, redraws {} -> {}",
-        a["connections"]["tree"]["builds"], b["connections"]["tree"]["builds"], a["redraws"], b["redraws"]
+        a["vault"]["tree"]["builds"], b["vault"]["tree"]["builds"], a["redraws"], b["redraws"]
     );
     assert!(n(&b["redraws"]) > n(&a["redraws"]), "the hover repainted the view");
     // the tree rebuilds once when the clock minute changes (its "x min ago" texts)
-    let (ba, bb) = (n(&a["connections"]["tree"]["builds"]), n(&b["connections"]["tree"]["builds"]));
+    let (ba, bb) = (n(&a["vault"]["tree"]["builds"]), n(&b["vault"]["tree"]["builds"]));
     assert!(bb == ba || (ticked && bb == ba + 1), "a hover repaints; it does not rebuild the rows: {ba} -> {bb} (minute changed: {ticked})");
 }
 
@@ -175,11 +175,11 @@ fn the_open_view_with_ten_thousand_instances_is_idle() {
     assert_eq!(code, 0, "{out}");
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
     println!("the_open_view_with_ten_thousand_instances_is_idle: wakes {} -> {}, redraws {} -> {}", a["wakes"], b["wakes"], a["redraws"], b["redraws"]);
-    assert_eq!(a["connections"]["loaded"], true);
+    assert_eq!(a["vault"]["loaded"], true);
     assert_eq!(a["wakes"], b["wakes"], "the open view woke the UI");
     assert_eq!(a["redraws"], b["redraws"]);
     assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
-    assert_eq!(a["connections"]["events"], b["connections"]["events"]);
+    assert_eq!(a["vault"]["events"], b["vault"]["events"]);
 }
 
 #[test]

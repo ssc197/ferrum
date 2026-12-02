@@ -1,6 +1,6 @@
 //! The Connections section of the Agent Customizations view: the UI
 //! on top of `ferrum-vault`. Nothing here runs, reads or creates anything until the
-//! section is first used (a `connections.*` command; showing the section will start it too
+//! section is first used (a `vault.*` command; showing the section will start it too
 //! once the view exists, later work): then [`ensure_started`] starts the service thread and
 //! sends `Load`.
 //!
@@ -12,9 +12,9 @@
 //! * The handle lives in [`VaultUi`] for the window's life: its `Drop` joins the thread, which
 //!   happens only when the window (the workbench) goes away.
 //! * Every other file of this module owns its own state struct and hooks, so later work
-//!   never edits this file: `tree` (the rows; dump `/connections/tree`), `view` (painting),
+//!   never edits this file: `tree` (the rows; dump `/vault/tree`), `view` (painting),
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
-//!   template form's model; dump `/connections/form`), `form_view` (its painting),
+//!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
 //!   `log` (the call log).
 
@@ -58,7 +58,7 @@ pub struct VaultUi {
     pub error: Option<String>,
     /// Events received from the service (tests, diagnostics: an idle service sends none).
     pub events: u64,
-    /// `connections.test.secretPrompt`: the length of the accepted value (tests).
+    /// `vault.test.secretPrompt`: the length of the accepted value (tests).
     pub test_secret_len: Option<usize>,
     pub tree: tree::Tree,
     pub form: Option<forms::TemplateForm>,
@@ -176,19 +176,19 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 pub fn install(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     wb.commands.register(
-        Cmd::new("connections.refresh", "Refresh Connections", |wb, _cx, _| {
+        Cmd::new("vault.refresh", "Refresh Connections", |wb, _cx, _| {
             if ui(wb).svc.is_some() {
                 load(wb);
             } else {
                 ensure_started(wb);
             }
         })
-        .category("Connections"),
+        .category("Vault"),
     );
     // scripted tests: the Quick Input's secret step; the accepted length lands in
-    // `test_secret_len` (`/connections/testSecretLen`)
+    // `test_secret_len` (`/vault/testSecretLen`)
     wb.commands.register(
-        Cmd::new("connections.test.secretPrompt", "Test Secret Prompt", |wb, _cx, _| {
+        Cmd::new("vault.test.secretPrompt", "Test Secret Prompt", |wb, _cx, _| {
             crate::quick_input::open_secret_prompt(wb, "Type a test secret", Some(ferrum_vault::secret::check_secret_value), |wb, _cx, v| {
                 st(wb).test_secret_len = Some(v.len());
             });
@@ -250,9 +250,9 @@ pub fn fail(wb: &mut Workbench, f: &Failure) {
     }
 }
 
-/// `/connections/vault`. Before the first snapshot (not started, or `Load` not answered yet)
+/// `/vault/file`. Before the first snapshot (not started, or `Load` not answered yet)
 /// every key is null, `state` included.
-fn vault_json(snap: Option<&Snapshot>) -> Value {
+fn file_json(snap: Option<&Snapshot>) -> Value {
     let Some(s) = snap else { return json!({"state": Value::Null, "kind": Value::Null, "setup": Value::Null, "reason": Value::Null}) };
     let kind = |k: Option<KeyKind>| match k {
         Some(KeyKind::KeyStore) => json!("keystore"),
@@ -281,7 +281,7 @@ fn counts_json(snap: Option<&Snapshot>) -> Value {
     json!({"templates": c.templates.len(), "instances": c.instances.len(), "noKeys": no_keys, "failed": failed})
 }
 
-/// The section's part of dump-state (`/connections`). Names, counts and states only: no
+/// The section's part of dump-state (`/vault`). Names, counts and states only: no
 /// key of it ever holds a value, a passphrase or a part of one.
 pub fn dump(wb: &Workbench) -> Value {
     let c = ui(wb);
@@ -291,7 +291,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "loaded": c.loaded,
         "rev": snap.map(|s| s.rev),
         "events": c.events,
-        "vault": vault_json(snap),
+        "file": file_json(snap),
         "counts": counts_json(snap),
         "folder": actions::dump_folder(wb),
         "error": c.error,

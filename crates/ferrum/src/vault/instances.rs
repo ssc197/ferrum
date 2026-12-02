@@ -34,7 +34,7 @@ const DONE: &str = "Done";
 /// The detail of the dialog after a failed Save and Test.
 pub const NOTHING_SAVED: &str = "Nothing was saved yet.";
 /// The key of a row's note in the view's notes: this prefix and the row key.
-const NOTE_PREFIX: &str = "connections.note:";
+const NOTE_PREFIX: &str = "vault.note:";
 
 /// What a flow does once it has the keys.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,7 +121,7 @@ fn has_keys(snap: &Snapshot, r: &Reference) -> bool {
 
 // --- Add Instance ---------------------------------------------------------------------------
 
-/// `connections.addInstance {"key"?, "template"?, "project"?, "environment"?}`: the vault
+/// `vault.addInstance {"key"?, "template"?, "project"?, "environment"?}`: the vault
 /// first, then each step not answered by an argument.
 fn add(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     let arg = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
@@ -549,7 +549,7 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
 
 // --- Replace Keys, previous keys ------------------------------------------------------------
 
-/// `connections.replaceKeys {"key"}`: an environment's keys; a project's environments one
+/// `vault.replaceKeys {"key"}`: an environment's keys; a project's environments one
 /// after another; a template's through an import.
 fn replace_keys(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     let Some(key) = key_arg(wb, a) else { return };
@@ -612,7 +612,7 @@ fn instances(n: usize) -> String {
     if n == 1 { "1 instance".into() } else { format!("{n} instances") }
 }
 
-/// `connections.restorePrevious` (`restore`) and `connections.forgetPrevious`: through the
+/// `vault.restorePrevious` (`restore`) and `vault.forgetPrevious`: through the
 /// vault; the note under the row says how it went.
 fn previous(wb: &mut Workbench, cx: &mut Cx, a: &Value, restore: bool) {
     let Some(key) = key_arg(wb, a) else { return };
@@ -648,10 +648,10 @@ pub fn note(wb: &Workbench, key: &str) -> Option<String> {
 /// Register this part's commands: Add Instance (palette), and the row actions.
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    wb.commands.register(Cmd::new("connections.addInstance", "Add Connection Instance...", add).category("Connections"));
-    wb.commands.register(Cmd::new("connections.replaceKeys", "Replace Connection Keys...", replace_keys).hidden());
-    wb.commands.register(Cmd::new("connections.restorePrevious", "Restore Previous Connection Keys", |wb, cx, a| previous(wb, cx, a, true)).hidden());
-    wb.commands.register(Cmd::new("connections.forgetPrevious", "Forget Previous Connection Keys", |wb, cx, a| previous(wb, cx, a, false)).hidden());
+    wb.commands.register(Cmd::new("vault.addInstance", "Add Connection Instance...", add).category("Vault"));
+    wb.commands.register(Cmd::new("vault.replaceKeys", "Replace Connection Keys...", replace_keys).hidden());
+    wb.commands.register(Cmd::new("vault.restorePrevious", "Restore Previous Connection Keys", |wb, cx, a| previous(wb, cx, a, true)).hidden());
+    wb.commands.register(Cmd::new("vault.forgetPrevious", "Forget Previous Connection Keys", |wb, cx, a| previous(wb, cx, a, false)).hidden());
 }
 
 /// This part's dump-state: nothing (a flow's state is its Quick Input's, and holds values).

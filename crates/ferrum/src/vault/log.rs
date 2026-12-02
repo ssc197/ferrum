@@ -1,5 +1,5 @@
 //! The call log: the selected environment row's last lines, Show Log (a read-only virtual
-//! tab), Clear Log; dumped as `/connections/log`.
+//! tab), Clear Log; dumped as `/vault/log`.
 //!
 //! Every read goes through the service thread (`Command::ReadLog`); nothing here touches a
 //! file, runs a timer or tails: a tab shows the log as it was when Show Log last ran. The
@@ -100,7 +100,7 @@ impl Scope {
     }
 }
 
-const DOC_PREFIX: &str = "connections-log:";
+const DOC_PREFIX: &str = "vault-log:";
 
 fn show(wb: &mut Workbench, scope: Scope) {
     let path = scope.path();
@@ -197,7 +197,7 @@ fn clear(wb: &mut Workbench, template: String) {
     });
 }
 
-/// Is the document key `connections-log:<path>` one of template `t`'s?
+/// Is the document key `vault-log:<path>` one of template `t`'s?
 fn of_template(doc_key: &str, t: &str) -> bool {
     doc_key.strip_prefix(DOC_PREFIX).is_some_and(|p| p.split('/').next() == Some(t))
 }
@@ -205,8 +205,8 @@ fn of_template(doc_key: &str, t: &str) -> bool {
 /// Register this part's commands.
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    wb.commands.register(Cmd::new("connections.showLog", "Show Log", |wb, _cx, a| show_log(wb, a)).category("Connections"));
-    wb.commands.register(Cmd::new("connections.clearLog", "Clear Log", |wb, _cx, a| clear_log(wb, a)).category("Connections"));
+    wb.commands.register(Cmd::new("vault.showLog", "Show Log", |wb, _cx, a| show_log(wb, a)).category("Vault"));
+    wb.commands.register(Cmd::new("vault.clearLog", "Clear Log", |wb, _cx, a| clear_log(wb, a)).category("Vault"));
 }
 
 /// This part's dump-state: the open log tabs and the tail under the selected row.

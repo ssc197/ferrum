@@ -1,7 +1,8 @@
 //! The template form's model;
-//! dumped as `/connections/form`. `form_view` paints it.
+//! dumped as `/vault/form`. `form_view` paints it.
 //!
 //! * The form edits a draft [`Template`]; [`TemplateForm::rows`] lists its fields in a
+//!   fixed order, each with a field id that `vault.form.set` takes.
 //! * The `auth.*` rows hold the NAMES of the auth fields (`token`, `secret_key`), never a
 //!   value: no secret ever enters the form or its dump.
 //! * [`TemplateForm::validate`] is `Template::validate` plus the form's own rules, and names
@@ -667,7 +668,7 @@ impl TemplateForm {
         }
     }
 
-    /// `/connections/form`: the rows, the refusal shown, whether More is open, the name
+    /// `/vault/form`: the rows, the refusal shown, whether More is open, the name
     /// being edited (null: a new template), whether Save is in flight. Field names only:
     /// never a value.
     pub fn dump(&self) -> Value {
@@ -799,7 +800,7 @@ fn edit_template(wb: &mut Workbench, cx: &mut Cx, name: &str, focus: Option<&str
     open(wb, cx, f);
 }
 
-/// `connections.form.set {"field", "value", "confirmed"?}`. Turning on plain HTTP asks
+/// `vault.form.set {"field", "value", "confirmed"?}`. Turning on plain HTTP asks
 /// first (unless confirmed); the draft changes only on Allow.
 fn form_set(wb: &mut Workbench, a: &Value) {
     let Some(field) = a.get("field").and_then(Value::as_str).map(str::to_string) else { return };
@@ -835,7 +836,7 @@ fn set_field(wb: &mut Workbench, field: &str, value: &Value) {
     }
 }
 
-/// `connections.form.save`: validate, then send `SaveTemplate`. Success closes the form and
+/// `vault.form.save`: validate, then send `SaveTemplate`. Success closes the form and
 /// selects the template's row; a refusal stays on the form.
 fn save(wb: &mut Workbench) {
     let c = st(wb);
@@ -881,25 +882,25 @@ fn save(wb: &mut Workbench) {
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     wb.commands.register(
-        Cmd::new("connections.addTemplate", "Add Connection Template...", |wb, cx, _| {
+        Cmd::new("vault.addTemplate", "Add Connection Template...", |wb, cx, _| {
             super::ensure_started(wb);
             open(wb, cx, TemplateForm::new());
         })
-        .category("Connections"),
+        .category("Vault"),
     );
-    wb.commands.register(Cmd::new("connections.edit", "Edit Connection...", |wb, cx, a| edit(wb, cx, a, None)).hidden());
-    wb.commands.register(Cmd::new("connections.openNotes", "Open API Notes", |wb, cx, a| edit(wb, cx, a, Some("notes"))).hidden());
-    wb.commands.register(Cmd::new("connections.form.set", "Set Connection Template Field", |wb, _cx, a| form_set(wb, a)).hidden());
-    wb.commands.register(Cmd::new("connections.form.save", "Save Connection Template", |wb, _cx, _| save(wb)).hidden());
+    wb.commands.register(Cmd::new("vault.edit", "Edit Connection...", |wb, cx, a| edit(wb, cx, a, None)).hidden());
+    wb.commands.register(Cmd::new("vault.openNotes", "Open API Notes", |wb, cx, a| edit(wb, cx, a, Some("notes"))).hidden());
+    wb.commands.register(Cmd::new("vault.form.set", "Set Connection Template Field", |wb, _cx, a| form_set(wb, a)).hidden());
+    wb.commands.register(Cmd::new("vault.form.save", "Save Connection Template", |wb, _cx, _| save(wb)).hidden());
     wb.commands.register(
-        Cmd::new("connections.form.cancel", "Cancel Connection Template", |wb, _cx, _| {
+        Cmd::new("vault.form.cancel", "Cancel Connection Template", |wb, _cx, _| {
             st(wb).form = None;
         })
         .hidden(),
     );
 }
 
-/// `/connections/form`: the open form's dump, else null.
+/// `/vault/form`: the open form's dump, else null.
 /// The painted rects and the focus come from `form_view` (the last frame).
 pub fn dump(wb: &Workbench) -> Value {
     let Some(f) = wb.agent.custom.vault.form.as_ref() else { return Value::Null };

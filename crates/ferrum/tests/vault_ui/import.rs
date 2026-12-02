@@ -2,7 +2,7 @@
 //! the format and column mapping, and the masked preview. Every secret cell holds
 //! `zq7canary`; no dump, no painted text and no file the run left may hold it.
 
-use crate::connections_env::*;
+use crate::vault_env::*;
 use ferrum_vault::fake_http::{FakeServer, Script};
 use ferrum_vault::model::Template;
 use serde_json::{Value, json};
@@ -61,7 +61,7 @@ fn from_file(p: &Path) -> String {
     format!(
         "{SHOWN}{}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\n",
         unlock(),
-        cmd("connections.importKeys", json!({"key": "t:catalogs"})),
+        cmd("vault.importKeys", json!({"key": "t:catalogs"})),
         pick("Choose File"),
         p.display()
     )
@@ -132,7 +132,7 @@ fn the_150_row_file_previews_with_counts_and_masked_cells() {
     assert_eq!(d[0]["text"], "catalog00 / stage", "{}", d[0]);
     assert_eq!(d[0]["tag"], "New");
     assert_eq!(d[1]["text"], format!("public_key \u{2022}\u{2022}\u{2022} ({}) \u{b7} secret_key \u{2022}\u{2022}\u{2022} ({})", "pk-zq7canary-00-stage-0001".len(), "sk-zq7canary-00-stage-secret-0001".len()));
-    assert_eq!(a["connections"]["import"], json!({"stage": "preview", "template": "catalogs", "format": "csv", "summary": {"total": 150, "new": 150, "replace": 0, "unchanged": 0, "errors": 0}, "rows": 150, "discarded": 0, "last": null}));
+    assert_eq!(a["vault"]["import"], json!({"stage": "preview", "template": "catalogs", "format": "csv", "summary": {"total": 150, "new": 150, "replace": 0, "unchanged": 0, "errors": 0}, "rows": 150, "discarded": 0, "last": null}));
 }
 
 #[test]
@@ -166,16 +166,16 @@ fn the_file_is_not_opened_or_remembered() {
 fn cancel_discards_and_changes_nothing() {
     let e = setup();
     let p = fixture(&e, "keys.csv", &csv());
-    let vault = conn_dir(&e).join("vault.bin");
+    let vault = vault_dir(&e).join("vault.bin");
     let before = std::fs::read(&vault).unwrap();
     let s = format!("{}{}{ESCAPE}{}", from_file(&p), continue_to_preview(), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(a["modal"], Value::Null);
-    assert_eq!(a["connections"]["counts"]["instances"], 0);
-    assert_eq!(a["connections"]["import"]["stage"], "source", "{}", a["connections"]["import"]);
-    assert_eq!(a["connections"]["import"]["rows"], 0, "the preview is gone");
+    assert_eq!(a["vault"]["counts"]["instances"], 0);
+    assert_eq!(a["vault"]["import"]["stage"], "source", "{}", a["vault"]["import"]);
+    assert_eq!(a["vault"]["import"]["rows"], 0, "the preview is gone");
     assert_eq!(std::fs::read(&vault).unwrap(), before, "vault.bin is unchanged");
     assert_eq!(connections_json(&e)["instances"], json!([]));
 }
@@ -234,7 +234,7 @@ fn an_env_file_asks_for_the_pattern_with_a_proposal() {
     assert_eq!(q["message"], "Name pattern", "{q}");
     assert_eq!(q["text"], "CATALOGS_{PROJECT}_{ENV}_{FIELD}", "{q}");
     assert_eq!(bullets(&e, "a.json")[0], "4 key sets: 4 new, 0 replace, 0 unchanged, 0 errors");
-    assert_eq!(state(&e, "a.json")["connections"]["import"]["format"], "env");
+    assert_eq!(state(&e, "a.json")["vault"]["import"]["format"], "env");
     assert!(!std::fs::read_to_string(e.root.join("a.json")).unwrap().contains(MARK));
 }
 
@@ -245,7 +245,7 @@ fn paste_from_clipboard_is_a_source() {
     let s = format!(
         "{SHOWN}{}cmd workbench.action.files.newUntitledFile\ntext {text}\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}{}{}",
         unlock(),
-        cmd("connections.importKeys", json!({"key": "t:catalogs", "source": "clipboard"})),
+        cmd("vault.importKeys", json!({"key": "t:catalogs", "source": "clipboard"})),
         continue_to_preview(),
         dump(&e, "a.json")
     );
@@ -254,7 +254,7 @@ fn paste_from_clipboard_is_a_source() {
     let a = state(&e, "a.json");
     assert_eq!(a["modal"]["message"], "Import 150 key sets into catalogs?", "{}", a["modal"]);
     assert_eq!(bullets(&e, "a.json")[0], "150 key sets: 150 new, 0 replace, 0 unchanged, 0 errors");
-    assert_eq!(a["connections"]["import"]["rows"], 150);
+    assert_eq!(a["vault"]["import"]["rows"], 150);
     // The preview (and the rest of the dump) holds no pasted value
     assert!(!a["modal"].to_string().contains(MARK), "the preview holds a secret cell");
     assert!(!a_dump_holds(&e, "a.json", MARK), "the dump holds a secret cell");
@@ -368,8 +368,8 @@ fn a_file_that_cannot_be_read_is_named_by_no_path() {
     let s = format!(
         "{SHOWN}{}{}wait-for 15000 /notifications != []\n{}wait-for 15000 /notifications/1 != null\nsettle\n{}",
         unlock(),
-        cmd("connections.importKeys", json!({"key": "t:catalogs", "path": dir.display().to_string()})),
-        cmd("connections.importKeys", json!({"key": "t:catalogs", "path": missing.display().to_string()})),
+        cmd("vault.importKeys", json!({"key": "t:catalogs", "path": dir.display().to_string()})),
+        cmd("vault.importKeys", json!({"key": "t:catalogs", "path": missing.display().to_string()})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -378,7 +378,7 @@ fn a_file_that_cannot_be_read_is_named_by_no_path() {
     assert!(!out.contains("zq7folder") && !out.contains("zq7missing"), "the app's output holds the path: {out}");
     let a = state(&e, "a.json");
     assert_eq!(a["notifications"], json!(["That is a folder, not a file.", "The file does not exist."]));
-    assert_eq!(a["connections"]["error"], "The file does not exist.");
+    assert_eq!(a["vault"]["error"], "The file does not exist.");
 }
 
 /// Ruling: JSON gets the automatic mapping step like CSV.
@@ -394,7 +394,7 @@ fn a_json_key_that_does_not_match_is_mapped_by_a_pick() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(bullets(&e, "a.json")[0], "3 key sets: 3 new, 0 replace, 0 unchanged, 0 errors");
-    assert_eq!(state(&e, "a.json")["connections"]["import"]["format"], "json");
+    assert_eq!(state(&e, "a.json")["vault"]["import"]["format"], "json");
     assert!(!a_dump_holds(&e, "a.json", MARK));
 }
 
@@ -435,8 +435,8 @@ fn a_key_shaped_project_is_an_error_row() {
 
 /// Choose Import on the preview (after its input guard; Import is left of Cancel).
 const IMPORT: &str = "wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\n";
-/// The import's answer is here (`/connections/import/last`), and a frame after it.
-const IMPORTED: &str = "wait-for 60000 /connections/import/last != null\nsettle\n";
+/// The import's answer is here (`/vault/import/last`), and a frame after it.
+const IMPORTED: &str = "wait-for 60000 /vault/import/last != null\nsettle\n";
 
 /// `ferrum --no-render --script` on the workspace, as [`run`], with the trash of the
 /// freedesktop spec (`XDG_DATA_HOME`) inside the test's folder: Move File to Trash never
@@ -447,7 +447,7 @@ fn run_own_trash(e: &Env, script: &str) -> (i32, String) {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws);
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn").env("XDG_DATA_HOME", e.root.join("xdg"));
-    let out = crate::connections_env::common::output(&mut cmd);
+    let out = crate::vault_env::common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
@@ -493,10 +493,10 @@ fn import_writes_the_vault_once_and_tells_the_user_to_delete_the_file() {
     assert!(!a_dump_holds(&e, "a.json", MARK), "the dump holds a secret cell");
     assert!(!out.contains(MARK), "the app's output holds a secret cell");
     let a = state(&e, "a.json");
-    assert_eq!(a["connections"]["counts"]["instances"], 150, "{}", a["connections"]["import"]);
-    assert_eq!(a["connections"]["counts"]["noKeys"], 0);
-    assert_eq!(a["connections"]["import"]["last"], json!({"imported": 150, "failedTests": 0, "vaultWrites": 1, "path": p.display().to_string()}));
-    assert_eq!(a["connections"]["import"]["stage"], "source");
+    assert_eq!(a["vault"]["counts"]["instances"], 150, "{}", a["vault"]["import"]);
+    assert_eq!(a["vault"]["counts"]["noKeys"], 0);
+    assert_eq!(a["vault"]["import"]["last"], json!({"imported": 150, "failedTests": 0, "vaultWrites": 1, "path": p.display().to_string()}));
+    assert_eq!(a["vault"]["import"]["stage"], "source");
     assert_eq!(a["modal"], Value::Null);
     assert_eq!(notifications(&e, "a.json"), [imported_text(150, &p)]);
     assert!(p.exists(), "nothing deletes the file without the click");
@@ -535,9 +535,9 @@ fn the_trash_command_refuses_any_other_path() {
     let p = fixture(&e, "keys.csv", &csv());
     let keep = e.ws.join("keep.txt");
     std::fs::write(&keep, "keep").unwrap();
-    let other = cmd("connections.moveFileToTrash", json!({"path": keep.display().to_string()}));
+    let other = cmd("vault.moveFileToTrash", json!({"path": keep.display().to_string()}));
     // before any import, and after one
-    let s = format!("{SHOWN}{other}wait 1000\n{}{}{IMPORT}{IMPORTED}{other}wait 1000\n{}{}wait 1000\n{}", from_file(&p), continue_to_preview(), dump(&e, "a.json"), cmd("connections.moveFileToTrash", json!({})), dump(&e, "b.json"));
+    let s = format!("{SHOWN}{other}wait 1000\n{}{}{IMPORT}{IMPORTED}{other}wait 1000\n{}{}wait 1000\n{}", from_file(&p), continue_to_preview(), dump(&e, "a.json"), cmd("vault.moveFileToTrash", json!({})), dump(&e, "b.json"));
     let (code, out) = run_own_trash(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert!(keep.exists(), "another path is never moved");
@@ -566,14 +566,14 @@ fn a_clipboard_import_has_no_file_to_delete() {
         "{SHOWN}{}cmd workbench.action.files.newUntitledFile\ntext {}\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}{}{IMPORT}{IMPORTED}{}",
         unlock(),
         csv().replace('\n', "\\n"),
-        cmd("connections.importKeys", json!({"key": "t:catalogs", "source": "clipboard"})),
+        cmd("vault.importKeys", json!({"key": "t:catalogs", "source": "clipboard"})),
         continue_to_preview(),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(notifications(&e, "a.json"), ["Imported 150 key sets into catalogs."]);
-    assert_eq!(state(&e, "a.json")["connections"]["import"]["last"]["path"], Value::Null);
+    assert_eq!(state(&e, "a.json")["vault"]["import"]["last"]["path"], Value::Null);
 }
 
 #[test]
@@ -584,7 +584,7 @@ fn test_first_imports_147_of_150() {
     // three rows carry a secret key the server does not know
     let p = fixture(&e, "keys.csv", &csv_changing(|p, env| env == "tst" && p % 20 == 5));
     let s = format!(
-        "{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{}{IMPORT}wait-for 15000 /connections/tests/running == true\n{}{IMPORTED}{}",
+        "{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{}{IMPORT}wait-for 15000 /vault/tests/running == true\n{}{IMPORTED}{}",
         from_file(&p),
         continue_to_preview(),
         dump(&e, "checked.json"),
@@ -595,17 +595,17 @@ fn test_first_imports_147_of_150() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "checked.json")["modal"]["check"]["on"], true);
     let running = state(&e, "running.json");
-    let first = &running["connections"]["tree"]["list"][1];
+    let first = &running["vault"]["tree"]["list"][1];
     assert_eq!(first["kind"], "Progress", "{first}");
     assert!(first["label"].as_str().unwrap().starts_with("Testing ") && first["label"].as_str().unwrap().ends_with(" of 150"), "{first}");
     assert_eq!(first["text"], "Cancel");
     let a = state(&e, "a.json");
     let want = format!("{} 3 key sets failed the test and were not imported.", imported_text(147, &p));
     assert_eq!(notifications(&e, "a.json"), [want]);
-    assert_eq!(a["connections"]["counts"]["instances"], 147);
-    assert_eq!(a["connections"]["import"]["last"]["imported"], 147);
-    assert_eq!(a["connections"]["import"]["last"]["failedTests"], 3);
-    assert_eq!(a["connections"]["import"]["last"]["vaultWrites"], 1);
+    assert_eq!(a["vault"]["counts"]["instances"], 147);
+    assert_eq!(a["vault"]["import"]["last"]["imported"], 147);
+    assert_eq!(a["vault"]["import"]["last"]["failedTests"], 3);
+    assert_eq!(a["vault"]["import"]["last"]["vaultWrites"], 1);
     assert_eq!(server.requests().len(), 150);
     assert!(!out.contains(MARK));
 }
@@ -618,24 +618,24 @@ fn cancel_during_test_first_imports_nothing() {
     // 2 tests a second: the run is still going when Cancel comes
     t.limits.per_second = 2;
     let e = setup_with(t);
-    let vault_before = std::fs::read(conn_dir(&e).join("vault.bin")).unwrap();
+    let vault_before = std::fs::read(vault_dir(&e).join("vault.bin")).unwrap();
     let p = fixture(&e, "keys.csv", &csv());
     let s = format!(
-        "{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{IMPORT}wait-for 15000 /connections/tests/running == true\n{}wait-for 15000 /connections/tests/running == false\nsettle\nwait 500\n{}",
+        "{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{IMPORT}wait-for 15000 /vault/tests/running == true\n{}wait-for 15000 /vault/tests/running == false\nsettle\nwait 500\n{}",
         from_file(&p),
         continue_to_preview(),
-        cmd("connections.cancelTests", json!({})),
+        cmd("vault.cancelTests", json!({})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    assert_eq!(a["connections"]["counts"]["instances"], 0);
-    assert_eq!(a["connections"]["tests"]["cancelled"], true);
-    assert_eq!(a["connections"]["import"]["stage"], "source");
-    assert_eq!(a["connections"]["import"]["last"], Value::Null);
+    assert_eq!(a["vault"]["counts"]["instances"], 0);
+    assert_eq!(a["vault"]["tests"]["cancelled"], true);
+    assert_eq!(a["vault"]["import"]["stage"], "source");
+    assert_eq!(a["vault"]["import"]["last"], Value::Null);
     assert!(notifications(&e, "a.json").iter().all(|n| !n.starts_with("Imported")), "{:?}", notifications(&e, "a.json"));
-    assert_eq!(std::fs::read(conn_dir(&e).join("vault.bin")).unwrap(), vault_before, "nothing was written");
+    assert_eq!(std::fs::read(vault_dir(&e).join("vault.bin")).unwrap(), vault_before, "nothing was written");
 }
 
 #[test]
@@ -646,15 +646,15 @@ fn rotation_replaces_and_restore_previous_brings_the_old_keys_back() {
     seed_from(&e, &server.origin(), &csv());
     // nine key sets rotated: catalog00..02, every environment
     let p = fixture(&e, "rotated.csv", &csv_changing(|p, _| p < 3));
-    let test = cmd("connections.test", json!({"key": "i:catalogs/catalog00/stage"}));
-    let ended = "wait-for 60000 /connections/tests/running == false\nsettle\n";
+    let test = cmd("vault.test", json!({"key": "i:catalogs/catalog00/stage"}));
+    let ended = "wait-for 60000 /vault/tests/running == false\nsettle\n";
     let s = format!(
-        "{}{}{}{IMPORT}{IMPORTED}{test}wait-for 15000 /connections/tests/running == true\n{ended}{}{}{test}wait-for 15000 /connections/tests/running == true\n{ended}{}",
+        "{}{}{}{IMPORT}{IMPORTED}{test}wait-for 15000 /vault/tests/running == true\n{ended}{}{}{test}wait-for 15000 /vault/tests/running == true\n{ended}{}",
         from_file(&p),
         continue_to_preview(),
         dump(&e, "preview.json"),
         dump(&e, "a.json"),
-        cmd("connections.restorePrevious", json!({"key": "t:catalogs"})),
+        cmd("vault.restorePrevious", json!({"key": "t:catalogs"})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -665,11 +665,11 @@ fn rotation_replaces_and_restore_previous_brings_the_old_keys_back() {
     assert_eq!(d[0]["tag"], "Replaces keys");
     assert_eq!(state(&e, "preview.json")["modal"]["message"], "Import 9 key sets into catalogs?");
     let a = state(&e, "a.json");
-    assert_eq!(a["connections"]["import"]["last"]["imported"], 9);
-    assert_eq!(a["connections"]["import"]["last"]["vaultWrites"], 1);
-    assert_eq!(a["connections"]["tests"]["failed"], 1, "the server knows the old key: 401");
+    assert_eq!(a["vault"]["import"]["last"]["imported"], 9);
+    assert_eq!(a["vault"]["import"]["last"]["vaultWrites"], 1);
+    assert_eq!(a["vault"]["tests"]["failed"], 1, "the server knows the old key: 401");
     let b = state(&e, "b.json");
-    assert_eq!(b["connections"]["tests"], json!({"running": false, "done": 1, "total": 1, "failed": 0, "cancelled": false}), "the old keys are back");
+    assert_eq!(b["vault"]["tests"], json!({"running": false, "done": 1, "total": 1, "failed": 0, "cancelled": false}), "the old keys are back");
     assert!(!out.contains(MARK));
 }
 
@@ -682,9 +682,9 @@ fn export_writes_names_and_no_key() {
         "{SHOWN}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\n{}key escape\n{}wait-for 15000 /notifications/0 != null\n{}",
         // the vault is open: its values are at hand, and still none may reach the file
         unlock(),
-        cmd("connections.exportTemplates", json!({})),
+        cmd("vault.exportTemplates", json!({})),
         dump(&e, "prompt.json"),
-        cmd("connections.exportTemplates", json!({"path": out_file.display().to_string()})),
+        cmd("vault.exportTemplates", json!({"path": out_file.display().to_string()})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -705,11 +705,11 @@ fn export_writes_names_and_no_key() {
 fn export_into_the_connections_directory_is_refused() {
     let e = env();
     seed_from(&e, "http://127.0.0.1:9", &csv());
-    let log_dir = conn_dir(&e).join("log");
+    let log_dir = vault_dir(&e).join("log");
     std::fs::create_dir_all(&log_dir).unwrap();
     let log = log_dir.join("catalogs.log");
     std::fs::write(&log, "a call log\n").unwrap();
-    let s = format!("{SHOWN}{}wait-for 15000 /notifications/0 != null\n{}", cmd("connections.exportTemplates", json!({"path": log.display().to_string()})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}wait-for 15000 /notifications/0 != null\n{}", cmd("vault.exportTemplates", json!({"path": log.display().to_string()})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "a call log\n", "the call log was overwritten");
@@ -722,9 +722,9 @@ fn forget_all_keys_asks_and_then_every_row_has_no_keys() {
     let e = env();
     seed_from(&e, "http://127.0.0.1:9", &csv());
     let s = format!(
-        "{SHOWN}{}{}{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /connections/counts/noKeys == 150\n{}",
+        "{SHOWN}{}{}{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /vault/counts/noKeys == 150\n{}",
         unlock(),
-        cmd("connections.forgetAllKeys", json!({})),
+        cmd("vault.forgetAllKeys", json!({})),
         MODAL,
         dump(&e, "ask.json"),
         dump(&e, "a.json")
@@ -737,8 +737,8 @@ fn forget_all_keys_asks_and_then_every_row_has_no_keys() {
     assert_eq!(m["buttons"], json!(["Forget All Keys", "Cancel"]));
     assert_eq!(m["default"], "Cancel");
     assert_eq!(m["irreversible"], json!(["Forget All Keys"]));
-    assert_eq!(state(&e, "ask.json")["connections"]["counts"]["noKeys"], 0, "nothing is removed before the answer");
-    let c = &state(&e, "a.json")["connections"]["counts"];
+    assert_eq!(state(&e, "ask.json")["vault"]["counts"]["noKeys"], 0, "nothing is removed before the answer");
+    let c = &state(&e, "a.json")["vault"]["counts"];
     assert_eq!((c["templates"].as_u64(), c["instances"].as_u64(), c["noKeys"].as_u64()), (Some(1), Some(150), Some(150)));
     assert_eq!(vault_ids(&e), Vec::<String>::new(), "the keys left the vault");
 }
@@ -752,19 +752,19 @@ fn a_cancelled_unlock_on_import_ends_the_import() {
     let e = setup();
     let p = fixture(&e, "keys.csv", &csv());
     let s = format!(
-        "{}{}{}wait-for 15000 /connections/vault/state == \"locked\"\n{IMPORT}wait-for 5000 /quickInput/mode == \"secret\"\nkey escape\nwait 500\n{}",
+        "{}{}{}wait-for 15000 /vault/file/state == \"locked\"\n{IMPORT}wait-for 5000 /quickInput/mode == \"secret\"\nkey escape\nwait 500\n{}",
         from_file(&p),
         continue_to_preview(),
-        cmd("connections.lockVault", json!({})),
+        cmd("vault.lock", json!({})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    assert_eq!(a["connections"]["import"]["stage"], "source", "{}", a["connections"]["import"]);
-    assert_eq!(a["connections"]["import"]["discarded"], 1, "ImportDiscard once");
-    assert_eq!(a["connections"]["import"]["last"], Value::Null);
-    assert_eq!(a["connections"]["counts"]["instances"], 0);
+    assert_eq!(a["vault"]["import"]["stage"], "source", "{}", a["vault"]["import"]);
+    assert_eq!(a["vault"]["import"]["discarded"], 1, "ImportDiscard once");
+    assert_eq!(a["vault"]["import"]["last"], Value::Null);
+    assert_eq!(a["vault"]["counts"]["instances"], 0);
     assert_eq!(a["quickInput"], Value::Null);
 }
 
@@ -775,22 +775,22 @@ fn a_wrong_passphrase_then_escape_ends_the_import() {
     let e = setup();
     let p = fixture(&e, "keys.csv", &csv());
     let s = format!(
-        "{}{}{}wait-for 15000 /connections/vault/state == \"locked\"\n{IMPORT}wait-for 5000 /quickInput/mode == \"secret\"\ntext not the passphrase at all\nkey enter\n\
+        "{}{}{}wait-for 15000 /vault/file/state == \"locked\"\n{IMPORT}wait-for 5000 /quickInput/mode == \"secret\"\ntext not the passphrase at all\nkey enter\n\
          wait-for 15000 /quickInput/message == \"That passphrase does not open the vault. Try again.\"\n{}key escape\nwait 500\n{}",
         from_file(&p),
         continue_to_preview(),
-        cmd("connections.lockVault", json!({})),
+        cmd("vault.lock", json!({})),
         dump(&e, "retry.json"),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(state(&e, "retry.json")["connections"]["import"]["stage"], "applying", "waiting for the vault");
+    assert_eq!(state(&e, "retry.json")["vault"]["import"]["stage"], "applying", "waiting for the vault");
     let a = state(&e, "a.json");
-    assert_eq!(a["connections"]["import"]["stage"], "source", "{}", a["connections"]["import"]);
-    assert_eq!(a["connections"]["import"]["discarded"], 1, "ImportDiscard once");
-    assert_eq!(a["connections"]["import"]["last"], Value::Null);
-    assert_eq!(a["connections"]["counts"]["instances"], 0);
+    assert_eq!(a["vault"]["import"]["stage"], "source", "{}", a["vault"]["import"]);
+    assert_eq!(a["vault"]["import"]["discarded"], 1, "ImportDiscard once");
+    assert_eq!(a["vault"]["import"]["last"], Value::Null);
+    assert_eq!(a["vault"]["counts"]["instances"], 0);
     assert_eq!(a["notifications"], json!(["The vault is locked."]));
 }
 
@@ -800,23 +800,23 @@ fn a_wrong_passphrase_then_escape_ends_the_import() {
 #[test]
 fn without_a_keyring_the_passphrase_is_set_and_the_import_applies() {
     let e = setup();
-    std::fs::remove_file(conn_dir(&e).join("vault.bin")).unwrap();
+    std::fs::remove_file(vault_dir(&e).join("vault.bin")).unwrap();
     let p = fixture(&e, "keys.csv", &csv());
     let s = format!(
         "{SHOWN}{}wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n\
-         wait-for 5000 /connections/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /connections/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\n\
+         wait-for 5000 /vault/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /vault/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\n\
          {}{IMPORT}{IMPORTED}{}",
-        cmd("connections.importKeys", json!({"key": "t:catalogs", "path": p.display().to_string()})),
+        cmd("vault.importKeys", json!({"key": "t:catalogs", "path": p.display().to_string()})),
         continue_to_preview(),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    assert_eq!(a["connections"]["vault"]["state"], "open");
-    assert_eq!(a["connections"]["counts"]["instances"], 150);
-    assert_eq!(a["connections"]["import"]["last"]["vaultWrites"], 1);
-    assert_eq!(a["connections"]["import"]["discarded"], 0);
+    assert_eq!(a["vault"]["file"]["state"], "open");
+    assert_eq!(a["vault"]["counts"]["instances"], 150);
+    assert_eq!(a["vault"]["import"]["last"]["vaultWrites"], 1);
+    assert_eq!(a["vault"]["import"]["discarded"], 0);
 }
 
 /// Test first while another test run goes: the import is not applied, and says so.
@@ -833,24 +833,24 @@ fn test_first_during_a_test_run_is_refused() {
     let pairs: Vec<[(&str, &str); 2]> = keys.iter().map(|k| [("public_key", k.public_key.as_str()), ("secret_key", k.secret_key.as_str())]).collect();
     let entries: Vec<(&str, &[(&str, &str)])> = refs.iter().zip(&pairs).map(|(r, p)| (r.as_str(), &p[..])).collect();
     seed(&e, &[t], &entries);
-    let vault_before = std::fs::read(conn_dir(&e).join("vault.bin")).unwrap();
+    let vault_before = std::fs::read(vault_dir(&e).join("vault.bin")).unwrap();
     let p = fixture(&e, "rotated.csv", &csv_changing(|p, _| p < 3));
     let s = format!(
-        "{SHOWN}{}{}wait-for 15000 /connections/tests/running == true\n{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{IMPORT}wait 500\n{}{}wait-for 15000 /connections/tests/running == false\n",
+        "{SHOWN}{}{}wait-for 15000 /vault/tests/running == true\n{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{IMPORT}wait 500\n{}{}wait-for 15000 /vault/tests/running == false\n",
         unlock(),
-        cmd("connections.test", json!({})),
+        cmd("vault.test", json!({})),
         // the flow without its view and unlock steps (both done above)
         &from_file(&p)[SHOWN.len() + unlock().len()..],
         continue_to_preview(),
         dump(&e, "a.json"),
-        cmd("connections.cancelTests", json!({}))
+        cmd("vault.cancelTests", json!({}))
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     let n = notifications(&e, "a.json");
     assert!(n.contains(&"A test run is in progress; the import was not applied. Import the file again when it ends.".to_string()), "{n:?}");
-    assert_eq!(a["connections"]["import"]["stage"], "source");
-    assert_eq!(a["connections"]["import"]["last"], Value::Null);
-    assert_eq!(std::fs::read(conn_dir(&e).join("vault.bin")).unwrap(), vault_before, "nothing was written");
+    assert_eq!(a["vault"]["import"]["stage"], "source");
+    assert_eq!(a["vault"]["import"]["last"], Value::Null);
+    assert_eq!(std::fs::read(vault_dir(&e).join("vault.bin")).unwrap(), vault_before, "nothing was written");
 }

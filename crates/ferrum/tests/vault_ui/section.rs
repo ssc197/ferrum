@@ -1,4 +1,4 @@
-use crate::connections_env::*;
+use crate::vault_env::*;
 
 #[test]
 fn dump_state_has_connections_and_nothing_starts_at_startup() {
@@ -6,8 +6,8 @@ fn dump_state_has_connections_and_nothing_starts_at_startup() {
     let (code, out) = run(&e, &format!("wait 300\n{}", dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
-    assert_eq!(st["connections"]["started"], false);
-    assert!(!conn_dir(&e).exists(), "nothing is created before first use");
+    assert_eq!(st["vault"]["started"], false);
+    assert!(!vault_dir(&e).exists(), "nothing is created before first use");
 }
 
 #[test]
@@ -18,7 +18,7 @@ fn refresh_loads_a_snapshot_without_opening_the_vault() {
     assert_eq!(code, 0, "{out}");
     let text = std::fs::read_to_string(e.root.join("a.json")).unwrap();
     assert!(!text.contains("canary"));
-    let c = &state(&e, "a.json")["connections"];
+    let c = &state(&e, "a.json")["vault"];
     assert_eq!(c["started"], true);
     assert_eq!(c["loaded"], true);
     assert_eq!(c["counts"]["templates"], 1);
@@ -32,7 +32,7 @@ fn refresh_loads_a_snapshot_without_opening_the_vault() {
     assert_eq!(c["folder"]["on"], serde_json::json!([]));
     assert_eq!(c["error"], serde_json::Value::Null);
     for k in ["rev", "events", "tree", "form", "tests", "import", "log", "unlock", "testSecretLen"] {
-        assert!(c.get(k).is_some(), "/connections/{k} is present: {c}");
+        assert!(c.get(k).is_some(), "/vault/{k} is present: {c}");
     }
     assert!(c["events"].as_u64().unwrap() >= 2, "a snapshot and the Load's Finished: {c}");
 }
@@ -45,16 +45,16 @@ fn the_started_service_costs_zero_wakes_while_idle() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
-    assert_eq!(a["connections"]["started"], true);
+    assert_eq!(a["vault"]["started"], true);
     assert_eq!(a["wakes"], b["wakes"], "the idle service woke the UI");
     assert_eq!(a["redraws"], b["redraws"]);
     assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
-    assert_eq!(a["connections"]["events"], b["connections"]["events"]);
+    assert_eq!(a["vault"]["events"], b["vault"]["events"]);
 }
 
-/// The section's dump (`/connections/tree`) of the dump file `name`.
+/// The section's dump (`/vault/tree`) of the dump file `name`.
 fn tree(e: &Env, name: &str) -> serde_json::Value {
-    state(e, name)["connections"]["tree"].clone()
+    state(e, name)["vault"]["tree"].clone()
 }
 
 /// The catalogs template with one project: stage and tst with both keys, prod with only its
@@ -72,7 +72,7 @@ fn seed_one_project(e: &Env) {
 }
 
 /// Waits until the last frame painted connection rows (the view's scan may still run).
-const PAINTED: &str = "wait-for 15000 /connections/tree/painted > 0\n";
+const PAINTED: &str = "wait-for 15000 /vault/tree/painted > 0\n";
 
 #[test]
 fn the_section_lists_templates_projects_and_environments() {
@@ -80,7 +80,7 @@ fn the_section_lists_templates_projects_and_environments() {
     // an open vault: no banner rows above the tree (the vault tests cover those)
     let unlocked = unlock();
     seed_one_project(&e);
-    let s = format!("{SHOWN}{unlocked}{PAINTED}{}{}", cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{unlocked}{PAINTED}{}{}", cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
@@ -122,8 +122,8 @@ fn showing_the_view_starts_the_service() {
     let (code, out) = run(&e, &format!("{SHOWN}{}", dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
-    assert_eq!(st["connections"]["started"], true);
-    assert!(st["connections"]["tree"]["rows"].as_u64().unwrap() >= 2, "{}", st["connections"]["tree"]);
+    assert_eq!(st["vault"]["started"], true);
+    assert!(st["vault"]["tree"]["rows"].as_u64().unwrap() >= 2, "{}", st["vault"]["tree"]);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn a_click_on_the_twistie_collapses_and_expands() {
     let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}click-at /connections/tree/list/1/twistie\n{}click-at /connections/tree/list/1/twistie\n{}",
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/1/twistie\n{}click-at /vault/tree/list/1/twistie\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json"),
         dump(&e, "c.json")
@@ -154,8 +154,8 @@ fn a_click_selects_a_row() {
     let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}click-at /connections/tree/list/3/rect\n{}",
-        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/3/rect\n{}",
+        cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -170,7 +170,7 @@ fn a_click_selects_a_row() {
 fn a_test_select_survives_the_next_paint() {
     let e = env();
     seed_one_project(&e);
-    let s = format!("{SHOWN}{PAINTED}{}wait 100\n{}", cmd("connections.test.select", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{PAINTED}{}wait 100\n{}", cmd("vault.test.select", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(tree(&e, "a.json")["selected"], "t:catalogs");
@@ -180,7 +180,7 @@ fn a_test_select_survives_the_next_paint() {
 fn a_click_on_the_header_collapses_the_section() {
     let e = env();
     seed_one_project(&e);
-    let s = format!("{SHOWN}{PAINTED}click-at /connections/tree/list/0/rect\n{}", dump(&e, "a.json"));
+    let s = format!("{SHOWN}{PAINTED}click-at /vault/tree/list/0/rect\n{}", dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
@@ -275,19 +275,19 @@ fn hovering_the_header_shows_its_actions_and_refresh_reloads() {
     let e = env();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{PAINTED}settle\nmove-to /connections/tree/list/0/rect\n{}click-at /connections/tree/list/0/actions/1/rect\nsettle\n{}",
+        "{SHOWN}{PAINTED}settle\nmove-to /vault/tree/list/0/rect\n{}click-at /vault/tree/list/0/actions/1/rect\nsettle\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    let ids: Vec<&str> = a["connections"]["tree"]["list"][0]["actions"].as_array().expect("the header was painted").iter().map(|x| x["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["connections.addTemplate", "connections.refresh", "connections.sectionMenu"], "the hovered header shows Add, Refresh and More");
+    let ids: Vec<&str> = a["vault"]["tree"]["list"][0]["actions"].as_array().expect("the header was painted").iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "the hovered header shows Add, Refresh and More");
     let b = state(&e, "b.json");
-    let (ea, eb) = (a["connections"]["events"].as_u64().unwrap(), b["connections"]["events"].as_u64().unwrap());
+    let (ea, eb) = (a["vault"]["events"].as_u64().unwrap(), b["vault"]["events"].as_u64().unwrap());
     assert!(eb >= ea + 2, "Refresh sent Load: a snapshot and its Finished ({ea} -> {eb})");
-    assert_eq!(b["connections"]["loaded"], true);
+    assert_eq!(b["vault"]["loaded"], true);
 }
 
 /// A real Enter on a selected row reaches the view (the keymap's `list.select` does not
@@ -301,29 +301,29 @@ fn enter_on_a_connection_row_warns_nothing() {
     seed_one_project(&e);
     let s = format!(
         "{SHOWN}{unlocked}{PAINTED}cmd notifications.clearAll
-{}click-at /connections/tree/list/3/rect
+{}click-at /vault/tree/list/3/rect
 key enter
-wait-for 60000 /connections/tests/running == false
+wait-for 60000 /vault/tests/running == false
 settle
 wait 100
-{}{}wait-for 5000 /connections/tree/selected == \"t:catalogs\"
+{}{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"
 key enter
 wait 100
 {}",
-        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json"),
         // the template row's middle holds its inline actions in this narrow side bar
-        cmd("connections.test.select", serde_json::json!({"key": "t:catalogs"})),
+        cmd("vault.test.select", serde_json::json!({"key": "t:catalogs"})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
     assert_eq!(a["focus"], "sidebar");
-    assert_eq!(a["connections"]["tree"]["selected"], "i:catalogs/catalog/stage");
-    assert_eq!(a["connections"]["tests"]["total"], 1, "enter tested the environment: {}", a["connections"]["tests"]);
-    assert_eq!(b["connections"]["tree"]["selected"], "t:catalogs");
-    let t = b["connections"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").cloned().expect("the template row");
+    assert_eq!(a["vault"]["tree"]["selected"], "i:catalogs/catalog/stage");
+    assert_eq!(a["vault"]["tests"]["total"], 1, "enter tested the environment: {}", a["vault"]["tests"]);
+    assert_eq!(b["vault"]["tree"]["selected"], "t:catalogs");
+    let t = b["vault"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").cloned().expect("the template row");
     assert_eq!(t["expanded"], false, "enter collapsed the template: {t}");
     for st in [&a, &b] {
         assert_eq!(st["notifications"], serde_json::json!([]), "no warning: {}", st["notifications"]);
@@ -346,9 +346,9 @@ fn the_selected_environment_shows_what_is_set_and_never_a_value() {
     j["instances"][0]["x_note"] = serde_json::json!("sk-zq7canary-extra");
     write_connections_json(&e, &j);
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}{}wait-for 5000 /connections/tree/selected == \"i:catalogs/catalog/stage\"\nsettle\ndump-painted {}\n{}",
-        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
+        "{SHOWN}{unlocked}{PAINTED}{}{}wait-for 5000 /vault/tree/selected == \"i:catalogs/catalog/stage\"\nsettle\ndump-painted {}\n{}",
+        cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.select", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
         e.root.join("p.json").display(),
         dump(&e, "a.json")
     );
@@ -372,7 +372,7 @@ fn the_selected_environment_shows_what_is_set_and_never_a_value() {
     let list = tree(&e, "a.json")["list"].as_array().unwrap().clone();
     let row = list.iter().find(|r| r["key"] == "i:catalogs/catalog/stage").unwrap();
     let ids: Vec<&str> = row["actions"].as_array().expect("painted").iter().map(|a| a["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["connections.test", "connections.replaceKeys", "connections.showLog", "more"]);
+    assert_eq!(ids, ["vault.test", "vault.replaceKeys", "vault.showLog", "more"]);
     for f in ["a.json", "p.json"] {
         let text = std::fs::read_to_string(e.root.join(f)).unwrap();
         // the substring every seeded value (and the unknown key) shares
@@ -386,7 +386,7 @@ fn the_selected_environment_shows_what_is_set_and_never_a_value() {
 fn delete_asks_and_names_what_is_deleted() {
     let e = env();
     seed_catalogs(&e, "http://127.0.0.1:9");
-    let s = format!("{REFRESH}{}{}", cmd("connections.delete", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json"));
+    let s = format!("{REFRESH}{}{}", cmd("vault.delete", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
@@ -396,7 +396,7 @@ fn delete_asks_and_names_what_is_deleted() {
     assert_eq!(m["buttons"], serde_json::json!(["Delete", "Cancel"]));
     assert_eq!(m["default"], "Cancel");
     assert_eq!(m["irreversible"], serde_json::json!(["Delete"]));
-    assert_eq!(st["connections"]["counts"]["templates"], 1, "nothing is deleted before the answer");
+    assert_eq!(st["vault"]["counts"]["templates"], 1, "nothing is deleted before the answer");
 }
 
 #[test]
@@ -405,13 +405,13 @@ fn a_confirmed_delete_removes_the_template_and_its_keys() {
     let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{REFRESH}{unlocked}{}wait-for 15000 /connections/counts/templates == 0\n{}",
-        cmd("connections.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        "{REFRESH}{unlocked}{}wait-for 15000 /vault/counts/templates == 0\n{}",
+        cmd("vault.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let c = &state(&e, "a.json")["connections"];
+    let c = &state(&e, "a.json")["vault"];
     assert_eq!(c["counts"]["instances"], 0);
     let j = connections_json(&e);
     assert!(j["instances"].as_array().is_none_or(|a| a.is_empty()), "{j}");
@@ -423,14 +423,14 @@ fn remove_keys_keeps_the_instance_and_shows_no_keys() {
     let e = env();
     seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
     // asked first
-    let (code, out) = run(&e, &format!("{REFRESH}{}{}", cmd("connections.removeKeys", serde_json::json!({"key": "i:catalogs/catalog/stage"})), dump(&e, "a.json")));
+    let (code, out) = run(&e, &format!("{REFRESH}{}{}", cmd("vault.removeKeys", serde_json::json!({"key": "i:catalogs/catalog/stage"})), dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
     // confirmed, on a locked vault: the vault prompt comes, then the keys go
     let s = format!(
-        "{SHOWN}{}{}wait-for 15000 /connections/counts/noKeys == 1\n{}{}",
-        cmd("connections.removeKeys", serde_json::json!({"key": "i:catalogs/catalog/stage", "confirmed": true})),
+        "{SHOWN}{}{}wait-for 15000 /vault/counts/noKeys == 1\n{}{}",
+        cmd("vault.removeKeys", serde_json::json!({"key": "i:catalogs/catalog/stage", "confirmed": true})),
         answer_unlock(),
-        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -439,8 +439,8 @@ fn remove_keys_keeps_the_instance_and_shows_no_keys() {
     assert_eq!(a["modal"]["message"], "Remove the keys of catalogs/catalog/stage?");
     assert_eq!(a["modal"]["default"], "Cancel");
     let b = state(&e, "b.json");
-    assert_eq!(b["connections"]["counts"]["instances"], 1, "the instance stays");
-    let list = b["connections"]["tree"]["list"].as_array().unwrap();
+    assert_eq!(b["vault"]["counts"]["instances"], 1, "the instance stays");
+    let list = b["vault"]["tree"]["list"].as_array().unwrap();
     let row = list.iter().find(|r| r["key"] == "i:catalogs/catalog/stage").expect("the environment row");
     assert_eq!((row["text"].as_str(), row["state"].as_str()), (Some("no keys"), Some("nokeys")));
     let j = connections_json(&e);
@@ -455,7 +455,7 @@ fn copy_reference_copies_the_name() {
     seed_one_project(&e);
     let s = format!(
         "{REFRESH}{}cmd workbench.action.files.newUntitledFile\ncmd editor.action.clipboardPasteAction\nsettle\n{}",
-        cmd("connections.copyReference", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
+        cmd("vault.copyReference", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -471,7 +471,7 @@ fn rename_refuses_a_reserved_name() {
     seed_one_project(&e);
     let s = format!(
         "{REFRESH}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext ferrum\nkey enter\nwait 300\n{}",
-        cmd("connections.rename", serde_json::json!({"key": "t:catalogs"})),
+        cmd("vault.rename", serde_json::json!({"key": "t:catalogs"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -488,8 +488,8 @@ fn the_context_menu_of_each_kind() {
     seed_one_project(&e);
     // bottom up: a right click selects its row, and the details shift the rows below it
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}settle\nrclick-at /connections/tree/list/3/rect\n{}key escape\nsettle\nrclick-at /connections/tree/list/2/rect\n{}key escape\nsettle\nrclick-at /connections/tree/list/1/rect\n{}",
-        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        "{SHOWN}{unlocked}{PAINTED}{}settle\nrclick-at /vault/tree/list/3/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/2/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/1/rect\n{}",
+        cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "e.json"),
         dump(&e, "p.json"),
         dump(&e, "t.json")
@@ -527,10 +527,10 @@ fn rename_waits_for_the_vault_and_moves_the_template() {
     let e = env();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext towns\nkey enter\n{}wait-for 15000 /connections/tree/list/1/key == \"t:towns\"\n{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 15000 /connections/counts/templates == 2\n{}",
-        cmd("connections.rename", serde_json::json!({"key": "t:catalogs"})),
+        "{SHOWN}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext towns\nkey enter\n{}wait-for 15000 /vault/tree/list/1/key == \"t:towns\"\n{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 15000 /vault/counts/templates == 2\n{}",
+        cmd("vault.rename", serde_json::json!({"key": "t:catalogs"})),
         answer_unlock(),
-        cmd("connections.duplicateTemplate", serde_json::json!({"key": "t:towns"})),
+        cmd("vault.duplicateTemplate", serde_json::json!({"key": "t:towns"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -548,18 +548,18 @@ fn remove_keys_of_a_template_is_one_service_command() {
     let unlocked = unlock();
     seed_catalogs(&e, "http://127.0.0.1:9");
     let s = format!(
-        "{REFRESH}{unlocked}cmd notifications.clearAll\nsettle\n{}{}wait-for 30000 /connections/counts/noKeys == 150\nsettle\n{}",
+        "{REFRESH}{unlocked}cmd notifications.clearAll\nsettle\n{}{}wait-for 30000 /vault/counts/noKeys == 150\nsettle\n{}",
         dump(&e, "a.json"),
-        cmd("connections.removeKeys", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        cmd("vault.removeKeys", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
-    let events = b["connections"]["events"].as_u64().unwrap() - a["connections"]["events"].as_u64().unwrap();
+    let events = b["vault"]["events"].as_u64().unwrap() - a["vault"]["events"].as_u64().unwrap();
     assert!(events <= 2, "one snapshot and one Finished, not one per instance: {events} events");
     assert!(b["notifications"].as_array().unwrap().len() <= 1, "{}", b["notifications"]);
-    assert_eq!(b["connections"]["counts"]["instances"], 150, "the instances stay");
+    assert_eq!(b["vault"]["counts"]["instances"], 150, "the instances stay");
     assert_eq!(vault_ids(&e), Vec::<String>::new(), "the keys left the vault");
 }
 
@@ -567,21 +567,21 @@ fn remove_keys_of_a_template_is_one_service_command() {
 fn delete_names_keys_only_when_there_are_some() {
     let e = env();
     seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[]), ("catalogs/catalog/tst", &[])]);
-    let (code, out) = run(&e, &format!("{REFRESH}{}{}", cmd("connections.delete", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json")));
+    let (code, out) = run(&e, &format!("{REFRESH}{}{}", cmd("vault.delete", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "a.json")["modal"]["detail"], "The template, its 2 instances are deleted. This cannot be undone.");
 }
 
-/// `/connections/folder` of the dump file `name`.
+/// `/vault/folder` of the dump file `name`.
 fn folder(e: &Env, name: &str) -> serde_json::Value {
-    state(e, name)["connections"]["folder"].clone()
+    state(e, name)["vault"]["folder"].clone()
 }
 
 /// The script lines that answer the first-turn-on dialog with "Turn On".
 const TURN_ON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
 
 fn folders_json(e: &Env) -> serde_json::Value {
-    let t = std::fs::read_to_string(conn_dir(e).join("folders.json")).expect("folders.json");
+    let t = std::fs::read_to_string(vault_dir(e).join("folders.json")).expect("folders.json");
     serde_json::from_str(&t).expect("folders.json is JSON")
 }
 
@@ -596,7 +596,7 @@ fn seed_three(e: &Env) {
 fn the_first_turn_on_asks_with_the_folders_name_and_the_instance_count() {
     let e = env();
     seed_three(&e);
-    let s = format!("{REFRESH}{}{}", cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})), dump(&e, "a.json"));
+    let s = format!("{REFRESH}{}{}", cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
@@ -617,13 +617,13 @@ fn cancel_writes_nothing() {
     seed_three(&e);
     let s = format!(
         "{REFRESH}{}wait-for 5000 /modal != null\nadvance 500\nkey enter\nwait 300\n{}",
-        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "a.json")["modal"], serde_json::Value::Null);
-    assert!(!conn_dir(&e).join("folders.json").exists(), "Cancel writes nothing");
+    assert!(!vault_dir(&e).join("folders.json").exists(), "Cancel writes nothing");
     assert_eq!(folder(&e, "a.json")["on"], serde_json::json!([]));
 }
 
@@ -632,9 +632,9 @@ fn turn_on_is_stored_per_folder_and_the_row_says_so() {
     let e = env();
     seed_three(&e);
     let s = format!(
-        "{SHOWN}{}{}{TURN_ON}wait-for 15000 /connections/folder/on == [\"catalogs\"]\n{PAINTED}wait 300\n{}",
+        "{SHOWN}{}{}{TURN_ON}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{PAINTED}wait 300\n{}",
         unlock(),
-        cmd("connections.turnOnForFolder", serde_json::json!({"key": "t:catalogs"})),
+        cmd("vault.turnOnForFolder", serde_json::json!({"key": "t:catalogs"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -655,9 +655,9 @@ fn a_second_template_in_the_same_folder_does_not_ask() {
     other.name = "second".into();
     seed(&e, &[catalogs_template("http://127.0.0.1:9"), other], &[("catalogs/a/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-zq7canary-0123456789")])]);
     let s = format!(
-        "{REFRESH}{}{TURN_ON}wait-for 15000 /connections/folder/on == [\"catalogs\"]\n{}wait-for 15000 /connections/folder/on == [\"catalogs\",\"second\"]\n{}",
-        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
-        cmd("connections.turnOnForFolder", serde_json::json!({"template": "second"})),
+        "{REFRESH}{}{TURN_ON}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}wait-for 15000 /vault/folder/on == [\"catalogs\",\"second\"]\n{}",
+        cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        cmd("vault.turnOnForFolder", serde_json::json!({"template": "second"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -665,8 +665,8 @@ fn a_second_template_in_the_same_folder_does_not_ask() {
     assert_eq!(state(&e, "a.json")["modal"], serde_json::Value::Null, "the second turn-on asks nothing");
     // and a turn-off never asks
     let s = format!(
-        "{REFRESH}{}wait-for 15000 /connections/folder/on == [\"second\"]\n{}",
-        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs", "on": false})),
+        "{REFRESH}{}wait-for 15000 /vault/folder/on == [\"second\"]\n{}",
+        cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs", "on": false})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -680,17 +680,17 @@ fn without_a_folder_the_switch_is_off_with_the_reason_and_the_rest_works() {
     let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{REFRESH}{}{}wait 300\n{unlocked}cmd connections.rename {{\"key\":\"t:catalogs\"}}\nwait-for 5000 /quickInput/mode == \"prompt\"\n",
-        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        "{REFRESH}{}{}wait 300\n{unlocked}cmd vault.rename {{\"key\":\"t:catalogs\"}}\nwait-for 5000 /quickInput/mode == \"prompt\"\n",
+        cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
         dump(&e, "a.json"),
     );
     let (code, out) = run_no_folder(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
-    assert_eq!(st["connections"]["folder"]["switch"], "noFolder");
+    assert_eq!(st["vault"]["folder"]["switch"], "noFolder");
     assert!(st["notifications"].as_array().unwrap().iter().any(|n| n == "Open a folder to turn connections on for it."), "{}", st["notifications"]);
     assert_eq!(st["modal"], serde_json::Value::Null);
-    assert!(!conn_dir(&e).join("folders.json").exists());
+    assert!(!vault_dir(&e).join("folders.json").exists());
 }
 
 #[test]
@@ -699,23 +699,23 @@ fn restricted_mode_disables_only_the_switch() {
     let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}wait 300\n{}{}wait 300\n{}{}wait-for 15000 /connections/counts/templates == 0\n{}",
-        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        "{SHOWN}{unlocked}{PAINTED}{}wait 300\n{}{}wait 300\n{}{}wait-for 15000 /vault/counts/templates == 0\n{}",
+        cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
         dump(&e, "a.json"),
-        cmd("connections.test.select", serde_json::json!({"key": "t:catalogs"})),
+        cmd("vault.test.select", serde_json::json!({"key": "t:catalogs"})),
         dump(&e, "c.json"),
-        cmd("connections.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        cmd("vault.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    assert_eq!(a["connections"]["folder"]["switch"], "restricted");
+    assert_eq!(a["vault"]["folder"]["switch"], "restricted");
     assert!(a["notifications"].as_array().unwrap().iter().any(|n| n == "This folder is in Restricted Mode."), "{}", a["notifications"]);
     assert_eq!(a["modal"], serde_json::Value::Null);
-    assert!(!conn_dir(&e).join("folders.json").exists());
+    assert!(!vault_dir(&e).join("folders.json").exists());
     assert!(details(&e, "c.json").iter().any(|d| d == "This folder is in Restricted Mode."), "{:?}", details(&e, "c.json"));
-    assert_eq!(state(&e, "b.json")["connections"]["counts"]["templates"], 0, "delete still works");
+    assert_eq!(state(&e, "b.json")["vault"]["counts"]["templates"], 0, "delete still works");
 }
 
 // ---- the Forge audit: the rules for the accent colour and the sizes, the state colours ----
@@ -749,20 +749,20 @@ fn painted_in_sidebar(e: &Env, name: &str) -> (serde_json::Value, Vec<serde_json
     let side = rect_of(&st["rects"]["sidebar"]);
     let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join(format!("p-{name}"))).unwrap()).unwrap();
     // the Connections part: from the section header's row (or the form's first row) down
-    let rects: Vec<[f64; 4]> = st["connections"]["tree"]["list"]
+    let rects: Vec<[f64; 4]> = st["vault"]["tree"]["list"]
         .as_array()
         .into_iter()
         .flatten()
-        .chain(st["connections"]["form"]["rows"].as_array().into_iter().flatten())
+        .chain(st["vault"]["form"]["rows"].as_array().into_iter().flatten())
         .filter(|r| r["rect"].is_array())
         .map(|r| rect_of(&r["rect"]))
-        .chain(["save", "cancel"].iter().filter(|k| st["connections"]["form"][**k].is_array()).map(|k| rect_of(&st["connections"]["form"][*k])))
+        .chain(["save", "cancel"].iter().filter(|k| st["vault"]["form"][**k].is_array()).map(|k| rect_of(&st["vault"]["form"][*k])))
         .collect();
     assert!(!rects.is_empty(), "a painted row in {name}");
     let top = rects.iter().map(|r| r[1]).fold(f64::MAX, f64::min);
     // the form ends at its Save and Cancel buttons (its last rows scroll under them)
-    let bottom = match st["connections"]["form"]["save"].as_array() {
-        Some(_) => rect_of(&st["connections"]["form"]["save"])[1] + rect_of(&st["connections"]["form"]["save"])[3],
+    let bottom = match st["vault"]["form"]["save"].as_array() {
+        Some(_) => rect_of(&st["vault"]["form"]["save"])[1] + rect_of(&st["vault"]["form"]["save"])[3],
         None => rects.iter().map(|r| r[1] + r[3]).fold(0.0, f64::max),
     };
     let mine: Vec<serde_json::Value> = all
@@ -804,11 +804,11 @@ fn the_section_follows_forge() {
     settings(&e2, json!({"workbench.colorTheme": "Ferrum Forge"}));
     let s2 = format!(
         "{REFRESH}{SHOWN}{}{}{}{}{}wait 300\n{}",
-        cmd("connections.addTemplate", serde_json::Value::Null),
-        cmd("connections.form.set", json!({"field": "name", "value": "orders"})),
-        cmd("connections.form.set", json!({"field": "base_url", "value": "http://example.com"})),
-        cmd("connections.form.set", json!({"field": "env.add", "value": "stage"})),
-        cmd("connections.form.save", serde_json::Value::Null),
+        cmd("vault.addTemplate", serde_json::Value::Null),
+        cmd("vault.form.set", json!({"field": "name", "value": "orders"})),
+        cmd("vault.form.set", json!({"field": "base_url", "value": "http://example.com"})),
+        cmd("vault.form.set", json!({"field": "env.add", "value": "stage"})),
+        cmd("vault.form.save", serde_json::Value::Null),
         paint_line(&e2, "form.json"),
     );
     let (code, out) = run_isolated(&e2, &s2);
@@ -840,7 +840,7 @@ fn the_section_follows_forge() {
             // the state marks, each on its own row and in the theme's colour. The ! is text: the
             // painted dump reports every text as white (the colour is a span style it does not
             // read), so only its row is checked.
-            let list = st["connections"]["tree"]["list"].as_array().unwrap();
+            let list = st["vault"]["tree"]["list"].as_array().unwrap();
             let in_row = |rr: &[f64; 4], y: f64| y >= rr[1] && y < rr[1] + rr[3];
             let (mut marked, mut label_x) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
             let painted: Vec<&serde_json::Value> = list.iter().filter(|r| r["rect"].is_array()).collect();
@@ -922,7 +922,7 @@ fn the_palette_has_exactly_the_connections_commands() {
 
 /// The painted text items whose origin lies in the row `key` of the dump `st`.
 fn row_texts(st: &serde_json::Value, items: &[serde_json::Value], key: &str) -> Vec<String> {
-    let r = st["connections"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == key).unwrap_or_else(|| panic!("row {key}"));
+    let r = st["vault"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == key).unwrap_or_else(|| panic!("row {key}"));
     let rr = rect_of(&r["rect"]);
     items.iter().filter(|i| i["kind"] == "text" && i["x"].as_f64().unwrap() < rr[0] + rr[2] && i["y"].as_f64().unwrap() >= rr[1] && i["y"].as_f64().unwrap() < rr[1] + rr[3]).map(|i| i["text"].as_str().unwrap().to_string()).collect()
 }
@@ -932,10 +932,10 @@ fn a_hint_that_does_not_fit_beside_the_action_buttons_is_not_drawn_cut() {
     let e = env();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}wait-for 5000 /connections/tree/selected == \"i:catalogs/catalog/stage\"\nsettle\ndump-painted {}\n{}",
+        "{SHOWN}{}{PAINTED}{}{}wait-for 5000 /vault/tree/selected == \"i:catalogs/catalog/stage\"\nsettle\ndump-painted {}\n{}",
         unlock(),
-        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
+        cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.select", serde_json::json!({"key": "i:catalogs/catalog/stage"})),
         e.root.join("p.json").display(),
         dump(&e, "a.json")
     );
@@ -960,10 +960,10 @@ fn the_no_keyring_banner_wraps_instead_of_being_cut() {
     if cfg!(windows) {
         return; // the OS key store: no banner
     }
-    let banner = st["connections"]["unlock"]["banner"].as_array().unwrap();
+    let banner = st["vault"]["unlock"]["banner"].as_array().unwrap();
     assert_eq!(banner[0], "No system keyring was found. Protect the vault with a passphrase", "the dump keeps the sentence whole");
     let items: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
-    let list = st["connections"]["tree"]["list"].as_array().unwrap();
+    let list = st["vault"]["tree"]["list"].as_array().unwrap();
     let rows: Vec<&serde_json::Value> = list.iter().filter(|r| r["kind"] == "Banner").collect();
     assert!(rows.len() >= 2, "the sentence takes more than one row: {rows:?}");
     let joined: Vec<String> = rows.iter().map(|r| r["label"].as_str().unwrap().to_string()).collect();

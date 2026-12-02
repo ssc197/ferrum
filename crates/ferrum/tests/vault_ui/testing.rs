@@ -1,4 +1,4 @@
-use crate::connections_env::*;
+use crate::vault_env::*;
 use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -6,24 +6,24 @@ use std::time::{Duration, Instant};
 const KEY: &str = "i:catalogs/catalog/stage";
 
 /// Waits until the last frame painted connection rows.
-const PAINTED: &str = "wait-for 15000 /connections/tree/painted > 0\n";
+const PAINTED: &str = "wait-for 15000 /vault/tree/painted > 0\n";
 
 /// Expands the catalogs template (50 projects start collapsed) and its `catalog` project.
 fn expand() -> String {
-    format!("{}{}", cmd("connections.test.toggle", json!({"key": "t:catalogs"})), cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})))
+    format!("{}{}", cmd("vault.test.toggle", json!({"key": "t:catalogs"})), cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})))
 }
 
-/// Waits for the run a `connections.test` started to end (and a frame after it).
-const ENDED: &str = "wait-for 60000 /connections/tests/running == false\nsettle\nwait 200\n";
+/// Waits for the run a `vault.test` started to end (and a frame after it).
+const ENDED: &str = "wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n";
 
 /// The row `key` of the tree in the dump `name`.
 fn row(e: &Env, name: &str, key: &str) -> Value {
     let st = state(e, name);
-    st["connections"]["tree"]["list"].as_array().into_iter().flatten().find(|r| r["key"] == key).cloned().unwrap_or(Value::Null)
+    st["vault"]["tree"]["list"].as_array().into_iter().flatten().find(|r| r["key"] == key).cloned().unwrap_or(Value::Null)
 }
 
 fn tests(e: &Env, name: &str) -> Value {
-    state(e, name)["connections"]["tests"].clone()
+    state(e, name)["vault"]["tests"].clone()
 }
 
 /// The catalogs fixture against a fake server that wants each pair; the vault opened.
@@ -38,7 +38,7 @@ fn catalogs() -> (Env, FakeServer) {
 #[test]
 fn testing_one_instance_marks_its_row() {
     let (e, server) = catalogs();
-    let s = format!("{SHOWN}{}{PAINTED}{}{}{ENDED}{}", unlock(), expand(), cmd("connections.test", json!({"key": KEY})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}{PAINTED}{}{}{ENDED}{}", unlock(), expand(), cmd("vault.test", json!({"key": KEY})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let r = row(&e, "a.json", KEY);
@@ -57,7 +57,7 @@ fn a_wrong_key_shows_401_on_the_row() {
     // catalog/stage carries catalog/tst's pair
     let other = keys.iter().find(|k| k.project == "catalog" && k.env == "tst").unwrap();
     seed(&e, &[catalogs_template(&server.origin())], &[("catalogs/catalog/stage", &[("public_key", &other.public_key), ("secret_key", &other.secret_key)])]);
-    let s = format!("{SHOWN}{}{PAINTED}{}{}{ENDED}{}", unlock(), cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})), cmd("connections.test", json!({"key": KEY})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}{PAINTED}{}{}{ENDED}{}", unlock(), cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})), cmd("vault.test", json!({"key": KEY})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let r = row(&e, "a.json", KEY);
@@ -72,7 +72,7 @@ fn a_dead_server_shows_could_not_connect() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let e = env();
     seed(&e, &[catalogs_template(&format!("http://127.0.0.1:{port}"))], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
-    let s = format!("{SHOWN}{}{PAINTED}{}{}{ENDED}{}", unlock(), cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})), cmd("connections.test", json!({"key": KEY})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}{PAINTED}{}{}{ENDED}{}", unlock(), cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})), cmd("vault.test", json!({"key": KEY})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let r = row(&e, "a.json", KEY);
@@ -85,10 +85,10 @@ fn test_all_shows_progress_and_finishes() {
     let (e, server) = catalogs();
     // the note under the header goes after `NOTE_FOR` (4 s); then nothing may wake
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}wait-for 5000 /connections/tests/total == 150\n\
-         wait-for 60000 /connections/tests/running == false\nsettle\n{}wait 4500\nsettle\nblur\nwait 300\n{}wait 3000\n{}",
+        "{SHOWN}{}{PAINTED}{}wait-for 5000 /vault/tests/total == 150\n\
+         wait-for 60000 /vault/tests/running == false\nsettle\n{}wait 4500\nsettle\nblur\nwait 300\n{}wait 3000\n{}",
         unlock(),
-        cmd("connections.test", json!({})),
+        cmd("vault.test", json!({})),
         dump(&e, "ended.json"),
         dump(&e, "a.json"),
         dump(&e, "b.json")
@@ -99,13 +99,13 @@ fn test_all_shows_progress_and_finishes() {
     assert_eq!(t, json!({"running": false, "done": 150, "total": 150, "failed": 0, "cancelled": false}));
     assert_eq!(server.requests().len(), 150);
     let ended = state(&e, "ended.json");
-    let first = &ended["connections"]["tree"]["list"][1];
+    let first = &ended["vault"]["tree"]["list"][1];
     assert_eq!(first["kind"], "Progress", "the note under the header: {first}");
     assert_eq!(first["label"], "Tested 150: 150 passed, 0 failed");
     assert!(first["text"] == "" || first["text"].is_null(), "no Cancel on the note: {first}");
     // the note went, the timer stopped, and nothing woke for 3 s
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
-    assert_eq!(a["connections"]["tree"]["list"][1]["kind"], "Template", "the note went");
+    assert_eq!(a["vault"]["tree"]["list"][1]["kind"], "Template", "the note went");
     assert_eq!(a["wakes"], b["wakes"], "woke after the run");
     assert_eq!(a["redraws"], b["redraws"]);
     assert_eq!(a["timers"], b["timers"], "a timer after the run: {}", b["timers"]);
@@ -116,10 +116,10 @@ fn test_all_shows_progress_and_finishes() {
 fn a_second_run_while_one_runs_starts_nothing() {
     let (e, server) = catalogs();
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}wait 100\n{}wait-for 60000 /connections/tests/running == false\n{}",
+        "{SHOWN}{}{PAINTED}{}{}wait 100\n{}wait-for 60000 /vault/tests/running == false\n{}",
         unlock(),
-        cmd("connections.test", json!({})),
-        cmd("connections.test", json!({"key": KEY})),
+        cmd("vault.test", json!({})),
+        cmd("vault.test", json!({"key": KEY})),
         dump(&e, "a.json"),
         dump(&e, "b.json")
     );
@@ -137,12 +137,12 @@ fn a_template_without_a_test_request_says_so() {
     let mut t = catalogs_template("http://127.0.0.1:9");
     t.test = None;
     seed(&e, &[t], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
-    let s = format!("{SHOWN}{}{PAINTED}{}wait 300\n{}", unlock(), cmd("connections.test", json!({"key": "t:catalogs"})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}{PAINTED}{}wait 300\n{}", unlock(), cmd("vault.test", json!({"key": "t:catalogs"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(a["notifications"], json!(["catalogs has no test request. Add one in Edit..."]));
-    assert_eq!(a["connections"]["tests"]["running"], false);
+    assert_eq!(a["vault"]["tests"]["running"], false);
 }
 
 #[test]
@@ -156,11 +156,11 @@ fn cancel_stops_under_the_rate_limit() {
     v["templates"][0]["limits"]["per_second"] = json!(5);
     write_connections_json(&e, &v);
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}wait-for 30000 /connections/tests/done > 0\n{}{}wait-for 30000 /connections/tests/running == false\nsettle\n{}",
+        "{SHOWN}{}{PAINTED}{}wait-for 30000 /vault/tests/done > 0\n{}{}wait-for 30000 /vault/tests/running == false\nsettle\n{}",
         unlock(),
-        cmd("connections.test", json!({})),
+        cmd("vault.test", json!({})),
         dump(&e, "running.json"),
-        cmd("connections.cancelTests", json!({})),
+        cmd("vault.cancelTests", json!({})),
         dump(&e, "a.json")
     );
     // the requests' arrival, sampled while the app runs
@@ -181,8 +181,8 @@ fn cancel_stops_under_the_rate_limit() {
     assert_eq!(code, 0, "{out}");
     // while it ran: the progress row first under the header, with Cancel; the thin bar's timer
     let r = state(&e, "running.json");
-    assert_eq!(r["connections"]["tests"]["running"], true);
-    let p = &r["connections"]["tree"]["list"][1];
+    assert_eq!(r["vault"]["tests"]["running"], true);
+    let p = &r["vault"]["tree"]["list"][1];
     assert_eq!(p["kind"], "Progress", "{p}");
     assert!(p["label"].as_str().unwrap().starts_with("Testing ") && p["label"].as_str().unwrap().ends_with(" of 150"), "{p}");
     assert_eq!(p["text"], "Cancel");
@@ -194,7 +194,7 @@ fn cancel_stops_under_the_rate_limit() {
     assert!(t["done"].as_u64().unwrap() < 150, "{t}");
     let sent = server.requests().len();
     assert!(sent < 150, "{sent}");
-    let note = &state(&e, "a.json")["connections"]["tree"]["list"][1];
+    let note = &state(&e, "a.json")["vault"]["tree"]["list"][1];
     assert_eq!(note["label"], format!("Cancelled after {} of 150.", t["done"]), "{note}");
     // GCRA at 5 a second, no burst: requests go >= 200 ms apart, so a window of 1 s holds at
     // most 5 (a sixth would be 1 s after the first: outside a half-open window). The samples
@@ -217,23 +217,23 @@ fn the_tests_are_in_the_log_as_test() {
     seed(&e, &[catalogs_template(&server.origin())], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-zq7canary-0123456789")])]);
     // selected before the run: its tail is empty until the run's end asks again
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}settle\n{}{ENDED}wait-for 5000 /connections/log/tail/lines == 1\nsettle\n{}",
+        "{SHOWN}{}{PAINTED}{}{}settle\n{}{ENDED}wait-for 5000 /vault/log/tail/lines == 1\nsettle\n{}",
         unlock(),
-        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", json!({"key": KEY})),
-        cmd("connections.test", json!({"key": KEY})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.select", json!({"key": KEY})),
+        cmd("vault.test", json!({"key": KEY})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(server.requests().len(), 1);
-    let log = std::fs::read_to_string(conn_dir(&e).join("log").join("catalogs.jsonl")).expect("the call log");
+    let log = std::fs::read_to_string(vault_dir(&e).join("log").join("catalogs.jsonl")).expect("the call log");
     assert!(log.lines().count() >= 1);
     for l in log.lines() {
         assert!(l.contains("\"who\":\"test\""), "{l}");
     }
     let st = state(&e, "a.json");
-    let list = st["connections"]["tree"]["list"].as_array().unwrap();
+    let list = st["vault"]["tree"]["list"].as_array().unwrap();
     let at = list.iter().position(|r| r["key"] == KEY).expect("the tested row");
     let details: Vec<&Value> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").collect();
     let last = details.last().expect("detail rows");
@@ -251,7 +251,7 @@ fn a_locked_vault_tests_nothing() {
         "{SHOWN}{PAINTED}{}{}{}wait-for 5000 /quickInput/mode == \"secret\"\nkey escape\nwait 500\n{}",
         expand(),
         dump(&e, "before.json"),
-        cmd("connections.test", json!({})),
+        cmd("vault.test", json!({})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -259,7 +259,7 @@ fn a_locked_vault_tests_nothing() {
     let a = state(&e, "a.json");
     assert_eq!(a["notifications"], json!(["The vault is locked."]));
     assert!(server.requests().is_empty());
-    assert_eq!(a["connections"]["tests"]["running"], false);
-    let rows = |st: &Value| st["connections"]["tree"]["list"].as_array().unwrap().iter().map(|r| (r["key"].clone(), r["state"].clone(), r["text"].clone())).collect::<Vec<_>>();
+    assert_eq!(a["vault"]["tests"]["running"], false);
+    let rows = |st: &Value| st["vault"]["tree"]["list"].as_array().unwrap().iter().map(|r| (r["key"].clone(), r["state"].clone(), r["text"].clone())).collect::<Vec<_>>();
     assert_eq!(rows(&state(&e, "before.json")), rows(&a), "every row unchanged");
 }

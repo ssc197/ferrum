@@ -697,7 +697,7 @@ impl Engine {
         };
         if spawn {
             let me = self.clone();
-            let started = std::thread::Builder::new().name("connections-worker".into()).spawn(move || me.work());
+            let started = std::thread::Builder::new().name("vault-worker".into()).spawn(move || me.work());
             if started.is_err() {
                 // No thread: run what is queued here rather than lose it.
                 let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());

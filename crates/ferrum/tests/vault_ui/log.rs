@@ -1,4 +1,4 @@
-use crate::connections_env::*;
+use crate::vault_env::*;
 use ferrum_vault::log::{CallLog, LogEntry};
 use serde_json::json;
 
@@ -21,7 +21,7 @@ fn entry(n: u64, connection: &str, path: &str) -> LogEntry {
 fn seeded(entries: &[(&str, &str)]) -> Env {
     let e = env();
     seed(&e, &[catalogs_template("http://127.0.0.1:9"), billing()], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-zq7canary-0123456789")])]);
-    let log = CallLog::new(conn_dir(&e).join("log"));
+    let log = CallLog::new(vault_dir(&e).join("log"));
     for (i, (c, p)) in entries.iter().enumerate() {
         let t = c.split('/').next().unwrap();
         log.append(t, &entry(i as u64, c, p)).unwrap();
@@ -41,7 +41,7 @@ fn billing() -> ferrum_vault::model::Template {
 #[test]
 fn show_log_opens_a_read_only_virtual_tab_with_one_line_per_call() {
     let e = seeded(&[("catalogs/catalog/stage", "/echo"), ("catalogs/other/stage", "/echo"), ("catalogs/catalog/tst", "/echo")]);
-    let s = format!("{REFRESH}{}wait-for 5000 /active/title == \"Connections log: catalogs/catalog\"\n{}", cmd("connections.showLog", json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
+    let s = format!("{REFRESH}{}wait-for 5000 /active/title == \"Connections log: catalogs/catalog\"\n{}", cmd("vault.showLog", json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
@@ -53,13 +53,13 @@ fn show_log_opens_a_read_only_virtual_tab_with_one_line_per_call() {
     for w in ["GET", "/echo", "200", "test"] {
         assert!(text.contains(w), "{text}");
     }
-    assert_eq!(st["connections"]["log"]["tabs"], json!(["Connections log: catalogs/catalog"]));
+    assert_eq!(st["vault"]["log"]["tabs"], json!(["Connections log: catalogs/catalog"]));
 }
 
 #[test]
 fn the_tab_is_not_a_file_in_the_folder() {
     let e = seeded(&[("catalogs/catalog/stage", "/echo")]);
-    let s = format!("{REFRESH}{}wait-for 5000 /active/virtual == true\n{}", cmd("connections.showLog", json!({"key": "t:catalogs"})), dump(&e, "a.json"));
+    let s = format!("{REFRESH}{}wait-for 5000 /active/virtual == true\n{}", cmd("vault.showLog", json!({"key": "t:catalogs"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "a.json")["active"]["path"], serde_json::Value::Null);
@@ -72,10 +72,10 @@ fn the_selected_environment_gets_its_last_5_lines() {
     let rows: Vec<(&str, &str)> = paths.iter().map(|p| ("catalogs/catalog/stage", p.as_str())).collect();
     let e = seeded(&rows);
     let key = "i:catalogs/catalog/stage";
-    let s = format!("{SHOWN}{}wait-for 5000 /connections/log/tail/lines == 5\n{}", cmd("connections.test.select", json!({"key": key})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}wait-for 5000 /vault/log/tail/lines == 5\n{}", cmd("vault.test.select", json!({"key": key})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(state(&e, "a.json")["connections"]["log"]["tail"], json!({"key": key, "lines": 5}));
+    assert_eq!(state(&e, "a.json")["vault"]["log"]["tail"], json!({"key": key, "lines": 5}));
 }
 
 #[test]
@@ -83,8 +83,8 @@ fn clear_log_asks_and_empties_the_tab() {
     let e = seeded(&[("catalogs/catalog/stage", "/echo"), ("catalogs/catalog/tst", "/echo"), ("billing/x", "/echo")]);
     let s = format!(
         "{REFRESH}{}wait-for 5000 /active/lineCount == 2\n{}wait-for 5000 /modal != null\n{}advance 500\nkey tab\nkey enter\nwait-for 5000 /active/lineCount == 1\n{}",
-        cmd("connections.showLog", json!({"key": "t:catalogs"})),
-        cmd("connections.clearLog", json!({"template": "catalogs"})),
+        cmd("vault.showLog", json!({"key": "t:catalogs"})),
+        cmd("vault.clearLog", json!({"template": "catalogs"})),
         dump(&e, "a.json"),
         dump(&e, "b.json")
     );
@@ -96,7 +96,7 @@ fn clear_log_asks_and_empties_the_tab() {
     let b = state(&e, "b.json");
     assert_eq!(b["active"]["text"], "");
     assert_eq!(b["modal"], serde_json::Value::Null);
-    assert!(CallLog::new(conn_dir(&e).join("log")).read("catalogs").unwrap().is_empty());
+    assert!(CallLog::new(vault_dir(&e).join("log")).read("catalogs").unwrap().is_empty());
 }
 
 #[test]
@@ -105,10 +105,10 @@ fn the_log_holds_no_secret() {
     let e = seeded(&[("catalogs/catalog/stage", "/echo?k=[masked:catalogs/catalog/stage#secret_key]")]);
     let key = "i:catalogs/catalog/stage";
     let s = format!(
-        "{SHOWN}{}{}wait-for 5000 /connections/log/tail/lines == 1\n{}wait-for 5000 /active/virtual == true\n{}",
-        cmd("connections.test.select", json!({"key": key})),
+        "{SHOWN}{}{}wait-for 5000 /vault/log/tail/lines == 1\n{}wait-for 5000 /active/virtual == true\n{}",
+        cmd("vault.test.select", json!({"key": key})),
         "",
-        cmd("connections.showLog", json!({"key": key})),
+        cmd("vault.showLog", json!({"key": key})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -144,12 +144,12 @@ fn a_late_reply_for_the_old_selection_does_not_replace_the_new_tail() {
     let e = seeded(&[("catalogs/catalog/stage", "/a"), ("catalogs/catalog/tst", "/b"), ("catalogs/catalog/tst", "/c")]);
     let (a, b) = ("i:catalogs/catalog/stage", "i:catalogs/catalog/tst");
     let s = format!(
-        "{SHOWN}{}{}wait-for 5000 /connections/log/tail/key == \"{b}\"\nwait 300\n{}",
-        cmd("connections.test.select", json!({"key": a})),
-        cmd("connections.test.select", json!({"key": b})),
+        "{SHOWN}{}{}wait-for 5000 /vault/log/tail/key == \"{b}\"\nwait 300\n{}",
+        cmd("vault.test.select", json!({"key": a})),
+        cmd("vault.test.select", json!({"key": b})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(state(&e, "a.json")["connections"]["log"]["tail"], json!({"key": b, "lines": 2}));
+    assert_eq!(state(&e, "a.json")["vault"]["log"]["tail"], json!({"key": b, "lines": 2}));
 }

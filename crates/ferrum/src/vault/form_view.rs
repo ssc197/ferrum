@@ -6,7 +6,7 @@
 //!   before it is painted. Text wraps by a character estimate, as the view's detail lines do.
 //! * Only the focused row has a live control (one `TextInput`, one `TextArea`); the other
 //!   rows are painted from the model's values. Every change of a text row goes through
-//!   `connections.form.set` (so the plain-HTTP question and the refusals apply); the `.add`
+//!   `vault.form.set` (so the plain-HTTP question and the refusals apply); the `.add`
 //!   rows set on Enter.
 //! * No timer: the caret is the `TextInput` / `TextArea` one, as everywhere in the view.
 //! * Auth rows are field NAMES; no secret is ever in the form.
@@ -670,7 +670,7 @@ fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, 
 // ------------------------------------------------------------------ actions
 
 fn set(wb: &mut Workbench, cx: &mut Cx, field: &str, value: Value) {
-    wb.run_command(cx, "connections.form.set", &json!({"field": field, "value": value}));
+    wb.run_command(cx, "vault.form.set", &json!({"field": field, "value": value}));
 }
 
 /// The form's error is on `field` (a refusal of the last set).
@@ -696,7 +696,7 @@ fn act(wb: &mut Workbench, cx: &mut Cx, r: &FormRow) {
 }
 
 fn save(wb: &mut Workbench, cx: &mut Cx) {
-    wb.run_command(cx, "connections.form.save", &json!({}));
+    wb.run_command(cx, "vault.form.save", &json!({}));
 }
 
 /// Cancel: the form closes (asking first when it changed).
@@ -882,7 +882,7 @@ pub fn tooltip(wb: &Workbench, h: &FHit) -> Option<String> {
     (r.kind == FieldKind::Button).then_some(r.label)
 }
 
-/// Add the last paint's rects and the focus to the form's dump (`/connections/form`):
+/// Add the last paint's rects and the focus to the form's dump (`/vault/form`):
 /// each row's `rect`, `save`, `cancel`, `focus`.
 pub fn decorate(wb: &Workbench, out: &mut Value) {
     let v = &wb.agent.custom.vault.form_view;
@@ -907,7 +907,7 @@ pub fn decorate(wb: &Workbench, out: &mut Value) {
 /// Register this part's commands (none).
 pub fn register(_wb: &mut Workbench) {}
 
-/// This part's dump-state: nothing of its own (its rects are in `/connections/form`).
+/// This part's dump-state: nothing of its own (its rects are in `/vault/form`).
 pub fn dump(_wb: &Workbench) -> Value {
     Value::Null
 }

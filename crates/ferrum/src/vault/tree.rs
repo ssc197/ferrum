@@ -1,5 +1,5 @@
 //! The Connections section's rows (templates, projects, environments) and the selection;
-//! dumped as `/connections/tree`. Rows are built from the service's snapshot and cached:
+//! dumped as `/vault/tree`. Rows are built from the service's snapshot and cached:
 //! nothing is rebuilt unless an input changed. No row holds a secret value.
 
 use crate::workbench::Workbench;
@@ -115,7 +115,7 @@ pub struct PaintedRow {
 pub struct Tree {
     /// The selected row's key: a mirror of the view's selection (set at each paint).
     pub selected: Option<String>,
-    /// A selection asked for by a command (`connections.test.select`); the view takes it at
+    /// A selection asked for by a command (`vault.test.select`); the view takes it at
     /// its next paint, so the mirror above never overwrites it.
     pub select_request: Option<String>,
     /// The rows the last frame painted.
@@ -465,7 +465,7 @@ pub fn register(_wb: &mut Workbench) {}
 /// The rows of the dump: the first [`LISTED`] and every row the last frame painted.
 const LISTED: usize = 400;
 
-/// This part's dump-state (`/connections/tree`): the counts, the selection and the rows
+/// This part's dump-state (`/vault/tree`): the counts, the selection and the rows
 /// (names, states and counts; never a secret), each painted one with its rect, twistie and
 /// actions.
 pub fn dump(wb: &Workbench) -> Value {

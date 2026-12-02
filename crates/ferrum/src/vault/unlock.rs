@@ -1,5 +1,5 @@
 //! The vault prompts (set, unlock, change the passphrase, start a new vault) and their
-//! state; dumped as `/connections/unlock`.
+//! state; dumped as `/vault/unlock`.
 //!
 //! * [`with_vault`] is the one way an action that needs an open vault waits for it: at once
 //!   when the vault is open (or kept by the system keyring, which the service opens or
@@ -99,9 +99,9 @@ impl Asking {
 pub struct UnlockUi {
     /// The secret step this file opened (read only while a secret prompt is open).
     pub asking: Option<Asking>,
-    /// `connections.test.needVault`: how many times [`with_vault`] ran its action.
+    /// `vault.test.needOpen`: how many times [`with_vault`] ran its action.
     pub test_ok: u64,
-    /// `connections.test.needVault`: how many times it was aborted instead.
+    /// `vault.test.needOpen`: how many times it was aborted instead.
     pub test_aborted: u64,
 }
 
@@ -110,7 +110,7 @@ pub const SET_LINK: &str = "Set Passphrase...";
 pub const LOCKED: &str = "The vault is locked.";
 pub const UNLOCK_LINK: &str = "Unlock...";
 pub const OPEN_FOLDER_LINK: &str = "Open Folder";
-pub const START_NEW_LINK: &str = "Start a New Vault...";
+pub const START_OVER_LINK: &str = "Start a New Vault...";
 const SET_QUESTION: &str = "Protect the vault with a passphrase?";
 const NEW_PROMPT: &str = "New vault passphrase (at least 12 characters)";
 const REPEAT_PROMPT: &str = "Type the passphrase again";
@@ -123,8 +123,8 @@ const KEYRING_VAULT: &str = "The vault's key is in the system keyring; it has no
 const NOT_SET: &str = "The vault has no passphrase yet.";
 const SET_ALREADY: &str = "The vault is set up already.";
 pub const GUEST: &str = "Connections are only available to the host.";
-const START_NEW_OPEN: &str = "The vault is open; lock it first or change its passphrase.";
-const START_NEW_NONE: &str = "There is no vault to replace.";
+const START_OVER_OPEN: &str = "The vault is open; lock it first or change its passphrase.";
+const START_OVER_NONE: &str = "There is no vault to replace.";
 /// Characters a new passphrase needs at least.
 const MIN_CHARS: usize = 12;
 
@@ -155,19 +155,19 @@ pub fn register(wb: &mut Workbench) {
         }
     };
     let cmds: [(&str, &str, Action); 6] = [
-        ("connections.setPassphrase", "Set Vault Passphrase...", |wb, cx| after_load(wb, cx, set_passphrase)),
-        ("connections.unlock", "Unlock Vault...", |wb, cx| after_load(wb, cx, |wb, cx| need(wb, cx, None))),
-        ("connections.lockVault", "Lock Vault", |wb, _| lock(wb)),
-        ("connections.changePassphrase", "Change Vault Passphrase...", |wb, cx| after_load(wb, cx, change_passphrase)),
-        ("connections.startNewVault", "Start a New Vault...", |wb, cx| after_load(wb, cx, start_new_vault)),
-        ("connections.openVaultFolder", "Open Vault Folder", |wb, _| open_vault_folder(wb)),
+        ("vault.setPassphrase", "Set Vault Passphrase...", |wb, cx| after_load(wb, cx, set_passphrase)),
+        ("vault.unlock", "Unlock Vault...", |wb, cx| after_load(wb, cx, |wb, cx| need(wb, cx, None))),
+        ("vault.lock", "Lock Vault", |wb, _| lock(wb)),
+        ("vault.changePassphrase", "Change Vault Passphrase...", |wb, cx| after_load(wb, cx, change_passphrase)),
+        ("vault.startOver", "Start a New Vault...", |wb, cx| after_load(wb, cx, start_over)),
+        ("vault.openFolder", "Open Vault Folder", |wb, _| open_folder(wb)),
     ];
     for (id, title, f) in cmds {
-        wb.commands.register(Cmd::new(id, title, host_only(f)).category("Connections"));
+        wb.commands.register(Cmd::new(id, title, host_only(f)).category("Vault"));
     }
     // scripted tests: an action that needs the vault; counts the times it ran
     wb.commands.register(
-        Cmd::new("connections.test.needVault", "Test Need Vault", |wb, cx, _| {
+        Cmd::new("vault.test.needOpen", "Test Need Vault", |wb, cx, _| {
             with_vault_or(wb, cx, |wb, _| st(wb).unlock.test_ok += 1, |wb| st(wb).unlock.test_aborted += 1);
         })
         .test_only(),
@@ -403,10 +403,10 @@ fn ask_change(wb: &mut Workbench, message: &str) {
 /// Start a New Vault...: for a vault that does not open, or a locked one whose passphrase
 /// is lost. An open vault is refused (lock it, or change its passphrase); with no vault
 /// there is nothing to replace.
-fn start_new_vault(wb: &mut Workbench, _cx: &mut Cx) {
+fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
     match vault(wb) {
-        Some((VaultState::Open, _)) => return wb.notify(Level::Info, START_NEW_OPEN),
-        Some((VaultState::None { .. }, _)) => return wb.notify(Level::Info, START_NEW_NONE),
+        Some((VaultState::Open, _)) => return wb.notify(Level::Info, START_OVER_OPEN),
+        Some((VaultState::None { .. }, _)) => return wb.notify(Level::Info, START_OVER_NONE),
         Some(_) => {}
         None => return,
     }
@@ -428,8 +428,8 @@ fn start_new_vault(wb: &mut Workbench, _cx: &mut Cx) {
     wb.show_modal(m);
 }
 
-fn open_vault_folder(wb: &mut Workbench) {
-    let dir = ferrum_workspace::settings::config_dir().join("connections");
+fn open_folder(wb: &mut Workbench) {
+    let dir = ferrum_workspace::settings::config_dir().join(ferrum_vault::store::DIR_NAME);
     if let Err(e) = ferrum_platform::open::open_folder(&dir) {
         wb.notify(Level::Error, &format!("Could not open file manager: {e}"));
     }
@@ -477,19 +477,19 @@ fn banner_whole(wb: &Workbench) -> Vec<CRow> {
     }
     match vault(wb) {
         Some((VaultState::None { setup: Setup::Passphrase { .. } }, _)) => {
-            vec![banner_row(NO_KEYRING_BANNER.into()), link(SET_LINK, "connections.setPassphrase")]
+            vec![banner_row(NO_KEYRING_BANNER.into()), link(SET_LINK, "vault.setPassphrase")]
         }
-        Some((VaultState::Locked, Some(KeyKind::Passphrase))) => vec![banner_row(LOCKED.into()), link(UNLOCK_LINK, "connections.unlock")],
+        Some((VaultState::Locked, Some(KeyKind::Passphrase))) => vec![banner_row(LOCKED.into()), link(UNLOCK_LINK, "vault.unlock")],
         Some((VaultState::Failed(why), _)) => vec![
             banner_row(failed_text(&why)),
-            link(OPEN_FOLDER_LINK, "connections.openVaultFolder"),
-            link(START_NEW_LINK, "connections.startNewVault"),
+            link(OPEN_FOLDER_LINK, "vault.openFolder"),
+            link(START_OVER_LINK, "vault.startOver"),
         ],
         _ => Vec::new(),
     }
 }
 
-/// `/connections/unlock`: the secret step that is open, the banner's labels, the test
+/// `/vault/unlock`: the secret step that is open, the banner's labels, the test
 /// counter. Never a passphrase, nor its length.
 pub fn dump(wb: &Workbench) -> Value {
     let secret_open = wb.quick.as_ref().is_some_and(|q| matches!(q.mode, QuickMode::Secret { .. }));

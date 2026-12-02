@@ -378,7 +378,7 @@ impl Service {
         let (etx, erx) = mpsc::channel();
         let me = tx.clone();
         let thread = std::thread::Builder::new()
-            .name("connections-service".into())
+            .name("vault-service".into())
             .spawn(move || {
                 let mut st = State::new(cfg, etx, waker, me);
                 while let Ok(m) = rx.recv() {
@@ -390,7 +390,7 @@ impl Service {
                 }
                 st.shutdown();
             })
-            .expect("spawn the connections service thread");
+            .expect("spawn the vault service thread");
         (Service { tx, thread: Some(thread), next: AtomicU64::new(1) }, erx)
     }
 
