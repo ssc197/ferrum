@@ -75,6 +75,8 @@ pub struct WtState {
     /// A light scan was asked for or answered since the last full one: expanding the section
     /// runs a full scan.
     pub stale: bool,
+    /// The ids of the actions sent and not answered yet: a late answer of one is shown.
+    actions_sent: std::collections::HashSet<u64>,
 }
 
 /// The window has a folder with a live git service (not Agent Mode's dormant one).
@@ -372,6 +374,8 @@ fn start(st: &mut WtState, id: u64, is_scan: bool, json: String, sent_for: Optio
     st.last_request = Some(json);
     if is_scan {
         st.scans += 1;
+    } else {
+        st.actions_sent.insert(id);
     }
 }
 
@@ -379,18 +383,18 @@ fn start(st: &mut WtState, id: u64, is_scan: bool, json: String, sent_for: Optio
 /// `stamp_ms`); an action's message is shown and a full scan follows it. Then the next queued
 /// action starts, else the queued scan.
 pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Response) {
-    let accepted = accept(&mut shared.borrow_mut().wt, id);
+    let (accepted, was_action) = {
+        let st = &mut shared.borrow_mut().wt;
+        let was_action = st.actions_sent.remove(&id);
+        (accept(st, id), was_action)
+    };
     let Some(was_scan) = accepted else {
         // Not the request in flight: of an earlier folder or connection. It must not clear
         // `busy` nor start the next request; an action it reports is still shown.
         log::warn!("worktrees: answer {id} ignored (in flight: {:?})", shared.borrow().wt.busy);
-        match &resp {
-            ops::Response::Done { message, .. } => {
-                log::warn!("worktrees: late answer {id}: {message}");
-                wb.notify(Level::Info, message);
-            }
-            ops::Response::Failed { message } => log::warn!("worktrees: late answer {id}: {message}"),
-            ops::Response::Scanned(_) => {}
+        if let Some((level, message)) = late_toast(&resp, was_action) {
+            log::warn!("worktrees: late answer {id}: {message}");
+            wb.notify(level, &message);
         }
         return;
     };
@@ -445,6 +449,17 @@ pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Resp
         request(wb, shared, req);
     } else {
         pump(wb, shared);
+    }
+}
+
+/// What the user is told of an answer that came too late to count (of an earlier folder or
+/// connection): an action's outcome is always shown, as a warning when it failed or anything
+/// in it failed; a late scan (`was_action` false) is dropped silently.
+fn late_toast(resp: &ops::Response, was_action: bool) -> Option<(Level, String)> {
+    match resp {
+        ops::Response::Done { message, failed, .. } => Some((if failed.is_empty() { Level::Info } else { Level::Warning }, message.clone())),
+        ops::Response::Failed { message } if was_action => Some((Level::Warning, message.clone())),
+        ops::Response::Failed { .. } | ops::Response::Scanned(_) => None,
     }
 }
 
@@ -935,6 +950,22 @@ mod tests {
 
     fn light(sizes: SizeWhat) -> Request {
         Request::Scan { protect: vec![PathBuf::from("/w")], sizes, light: true }
+    }
+
+    #[test]
+    fn a_late_answer_is_shown_with_its_level() {
+        let done = |failed: Vec<(PathBuf, String)>| ops::Response::Done { message: "m".into(), removed: Vec::new(), failed, freed: 0 };
+        assert_eq!(late_toast(&done(Vec::new()), true), Some((Level::Info, "m".to_string())));
+        assert_eq!(late_toast(&done(vec![(PathBuf::from("/a"), "r".into())]), true), Some((Level::Warning, "m".to_string())));
+        assert_eq!(late_toast(&ops::Response::Failed { message: "no".into() }, true), Some((Level::Warning, "no".to_string())));
+        assert_eq!(late_toast(&ops::Response::Failed { message: "scan".into() }, false), None, "a late scan's failure");
+        let scanned = ops::Response::Scanned(ops::ScanResult { rows: Vec::new(), sizes: Default::default(), light: false, judged: 0 });
+        assert_eq!(late_toast(&scanned, false), None);
+        // The ids of sent actions are remembered until answered, early or late.
+        let mut st = WtState::default();
+        start(&mut st, 4, false, String::new(), None, None);
+        start(&mut st, 5, true, String::new(), None, None);
+        assert!(st.actions_sent.contains(&4) && !st.actions_sent.contains(&5));
     }
 
     #[test]
