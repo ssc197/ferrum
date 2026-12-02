@@ -501,3 +501,23 @@ fn the_context_menu_of_each_kind() {
         serde_json::json!(["Edit...", "Rename...", "Duplicate Template...", "Replace Keys...", "Remove Keys", "Delete", "Show Log", "Clear Log", "Open API Notes", "Test"])
     );
 }
+
+#[test]
+fn rename_waits_for_the_vault_and_moves_the_template() {
+    let e = env();
+    seed_one_project(&e);
+    let s = format!(
+        "{SHOWN}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext towns\nkey enter\n{}wait-for 15000 /connections/tree/list/1/key == \"t:towns\"\n{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 15000 /connections/counts/templates == 2\n{}",
+        cmd("connections.rename", serde_json::json!({"key": "t:catalogs"})),
+        answer_unlock(),
+        cmd("connections.duplicateTemplate", serde_json::json!({"key": "t:towns"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let names: Vec<String> = connections_json(&e)["templates"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["towns", "towns-copy"]);
+    let mut ids = vault_ids(&e);
+    ids.sort();
+    assert!(ids.len() == 5 && ids.iter().all(|i| i.starts_with("conn:towns/catalog/")), "the keys moved with it: {ids:?}");
+}

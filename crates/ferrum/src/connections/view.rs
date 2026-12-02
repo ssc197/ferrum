@@ -65,7 +65,13 @@ const HEADER_ACTS: [(Icon, &str); 3] = [(Icon::Add, "connections.addTemplate"), 
 
 /// The header's "..." menu.
 pub fn section_menu() -> Vec<MenuEntry> {
-    vec![MenuEntry::item("Add Template...", "connections.addTemplate"), MenuEntry::Separator, MenuEntry::item("Refresh", "connections.refresh")]
+    vec![
+        MenuEntry::item("Add Template...", "connections.addTemplate"),
+        MenuEntry::Separator,
+        MenuEntry::item("Clear Log", "connections.clearLog"),
+        MenuEntry::Separator,
+        MenuEntry::item("Refresh", "connections.refresh"),
+    ]
 }
 
 /// A key of a selectable row (template, project, environment).
@@ -645,4 +651,39 @@ pub fn register(wb: &mut Workbench) {
 /// This part's dump-state: nothing (the rows are dumped with the tree, `/connections/tree`).
 pub fn dump(_wb: &Workbench) -> Value {
     Value::Null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(kind: CKind, previous: bool) -> Vec<&'static str> {
+        menu_items(kind, previous).into_iter().filter(|(_, c)| !c.is_empty()).map(|(l, _)| l).collect()
+    }
+
+    #[test]
+    fn previous_keys_add_restore_and_forget() {
+        for kind in [CKind::Template, CKind::Project, CKind::Environment] {
+            let (without, with) = (labels(kind, false), labels(kind, true));
+            assert!(!without.contains(&"Restore Previous Keys") && !without.contains(&"Forget Previous Keys"));
+            let at = with.iter().position(|l| *l == "Replace Keys...").unwrap();
+            assert_eq!(with[at + 1..at + 3], ["Restore Previous Keys", "Forget Previous Keys"], "{kind:?}");
+        }
+        assert!(labels(CKind::Detail, true).is_empty());
+    }
+
+    #[test]
+    fn every_menu_entry_and_action_names_a_connections_command() {
+        for kind in [CKind::Template, CKind::Project, CKind::Environment] {
+            for (_, c) in menu_items(kind, true).into_iter().filter(|(l, _)| !l.is_empty()) {
+                assert!(c.starts_with("connections."), "{c}");
+            }
+            let acts = row_actions(kind);
+            assert_eq!(acts.last().map(|a| a.0), Some(CAct::More), "More is last");
+            for (a, c, tip) in acts {
+                assert_eq!(a.command(), *c);
+                assert!(!tip.is_empty());
+            }
+        }
+    }
 }

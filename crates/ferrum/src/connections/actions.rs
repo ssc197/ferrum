@@ -45,6 +45,9 @@ pub fn refs_of(snap: &Snapshot, key: &str) -> Vec<Reference> {
     }
 }
 
+/// The question, its detail and what goes (Delete, Remove Keys); none: nothing to remove.
+type Plan = Option<(String, String, Removal)>;
+
 /// What a confirmed Delete or Remove Keys sends.
 enum Removal {
     Template(String),
@@ -73,7 +76,7 @@ fn instances_and_keys(n: usize) -> String {
 }
 
 /// The question, its detail and what goes, for Delete on `key`.
-fn delete_plan(snap: &Snapshot, key: &str) -> Option<(String, String, Removal)> {
+fn delete_plan(snap: &Snapshot, key: &str) -> Plan {
     let refs = refs_of(snap, key);
     let name = name_of(key);
     if let Some(t) = key.strip_prefix("t:") {
@@ -99,7 +102,7 @@ fn delete_plan(snap: &Snapshot, key: &str) -> Option<(String, String, Removal)> 
 
 /// The question, its detail and what goes, for Remove Keys on `key`: only the instances
 /// that have a key.
-fn remove_keys_plan(snap: &Snapshot, key: &str) -> Option<(String, String, Removal)> {
+fn remove_keys_plan(snap: &Snapshot, key: &str) -> Plan {
     let refs: Vec<Reference> = refs_of(snap, key).into_iter().filter(|r| has_keys(snap, r)).collect();
     if refs.is_empty() {
         return None;
@@ -154,7 +157,7 @@ fn remove(wb: &mut Workbench, cx: &mut Cx, what: Removal) {
 }
 
 /// Delete or Remove Keys: ask (unless confirmed), then [`remove`].
-fn ask_and_remove(wb: &mut Workbench, cx: &mut Cx, a: &Value, button: &'static str, plan: fn(&Snapshot, &str) -> Option<(String, String, Removal)>, nothing: &str) {
+fn ask_and_remove(wb: &mut Workbench, cx: &mut Cx, a: &Value, button: &'static str, plan: fn(&Snapshot, &str) -> Plan, nothing: &str) {
     let Some(key) = key_arg(wb, a) else { return };
     let Some(snap) = st(wb).snap.clone() else {
         super::ensure_started(wb);
@@ -250,7 +253,7 @@ fn copy_reference(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     wb.commands.register(Cmd::new("connections.delete", "Delete Connection...", |wb, cx, a| {
-        ask_and_remove(wb, cx, a, "Delete", delete_plan, "is not there any more.");
+        ask_and_remove(wb, cx, a, "Delete", delete_plan, "has nothing to delete.");
     }).hidden());
     wb.commands.register(Cmd::new("connections.removeKeys", "Remove Connection Keys...", |wb, cx, a| {
         ask_and_remove(wb, cx, a, "Remove Keys", remove_keys_plan, "has no keys.");
