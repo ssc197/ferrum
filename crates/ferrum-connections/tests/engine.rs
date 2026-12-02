@@ -3,7 +3,7 @@
 //! `secret_in_request`, encodings, size and time limits, faults, the gate, the log, the pool.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

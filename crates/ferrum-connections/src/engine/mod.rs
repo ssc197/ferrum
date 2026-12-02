@@ -519,7 +519,7 @@ impl Engine {
                 Ok(r) => (Some(r.status), "ok".to_string(), Some(r.bytes), r.masked),
                 Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
             };
-            let reached = matches!(&result, Ok(_)) || result.as_ref().is_err_and(|e| e.status.is_some());
+            let reached = result.is_ok() || result.as_ref().is_err_and(|e| e.status.is_some());
             let entry = LogEntry {
                 at: crate::log::now_utc(),
                 connection: target.reference.clone(),
@@ -862,7 +862,7 @@ fn group_thousands(n: u64) -> String {
     let s = n.to_string();
     let mut o = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             o.push(' ');
         }
         o.push(c);

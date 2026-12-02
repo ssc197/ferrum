@@ -97,7 +97,7 @@ fn run_parallel(l: Arc<Limits>, keys: Vec<(&'static str, RateSpec)>, threads: us
 fn at_once_per_key() {
     let l = Arc::new(Limits::new(8));
     let (per_key, _) = run_parallel(l, vec![("a", RateSpec { per_second: 1000, concurrent: 2 })], 8);
-    assert!(per_key <= 2 && per_key >= 1, "{per_key}");
+    assert!((1..=2).contains(&per_key), "{per_key}");
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn at_once_over_all_keys() {
     let l = Arc::new(Limits::new(3));
     let spec = RateSpec { per_second: 1000, concurrent: 8 };
     let (_, total) = run_parallel(l, vec![("a", spec), ("b", spec), ("c", spec)], 12);
-    assert!(total <= 3 && total >= 1, "{total}");
+    assert!((1..=3).contains(&total), "{total}");
 }
 
 #[test]
