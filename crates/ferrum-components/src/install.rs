@@ -184,8 +184,9 @@ mod tests {
     struct Endless(u64);
     impl Read for Endless {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.0 += buf.len() as u64;
-            Ok(buf.len())
+            let n = buf.len().min(1000usize.saturating_sub(self.0 as usize));
+            self.0 += n as u64;
+            Ok(n)
         }
     }
 
@@ -202,7 +203,7 @@ mod tests {
         assert_eq!(seen, 11);
         assert!(total > 10, "overflow is visible to the caller");
         // The reader was asked for a buffer, but the cap bounds what it may deliver.
-        let mut src = io::repeat(7);
+        let mut src = io::repeat(7).take(1_000_000);
         assert_eq!(copy_capped(&mut src, 100_000, |_| Ok(())).unwrap(), 100_001);
     }
 }

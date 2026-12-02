@@ -214,3 +214,41 @@ fn unwritable_store_parent_fails_the_whole_call() {
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(r, Err(InstallError::Io(_))), "{r:?}");
 }
+
+#[test]
+fn store_root_that_is_a_file_fails_the_whole_call() {
+    let (m, a, b) = manifest();
+    let src = tempfile::tempdir().unwrap();
+    let st = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("ferrum-server-x86_64"), &a).unwrap();
+    fs::write(src.path().join("symbols.ttf"), &b).unwrap();
+    let root = st.path().join("components");
+    fs::write(&root, b"i am a file").unwrap();
+    let store = Store::new(root.clone());
+    let r = install_from_path(src.path(), &m, V, &store);
+    assert!(matches!(r, Err(InstallError::Io(_))), "{r:?}");
+    let single = src.path().join("ferrum-server-x86_64");
+    let r = install_from_path(&single, &m, V, &store);
+    assert!(matches!(r, Err(InstallError::Io(_))), "{r:?}");
+    assert_eq!(fs::read(&root).unwrap(), b"i am a file");
+}
+
+#[test]
+fn single_file_matching_two_entries_reports_both() {
+    let data = b"shared bytes";
+    let m = vec![entry("one", "a.bin", data), entry("two", "b.bin", data)];
+    let src = tempfile::tempdir().unwrap();
+    let st = tempfile::tempdir().unwrap();
+    let f = src.path().join("x.bin");
+    fs::write(&f, data).unwrap();
+    let root = st.path().join("components");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("two"), b"occupied").unwrap();
+    let store = Store::new(root.clone());
+    let out = install_from_path(&f, &m, V, &store).unwrap();
+    assert_eq!(out.installed, vec!["one".to_string()]);
+    assert_eq!(out.failed.len(), 1);
+    assert_eq!(out.failed[0].0, "x.bin");
+    assert!(matches!(out.failed[0].1, InstallError::Io(_)), "{:?}", out.failed);
+    assert!(partial_empty(&root));
+}
