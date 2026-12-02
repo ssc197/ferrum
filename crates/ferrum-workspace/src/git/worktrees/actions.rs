@@ -7,6 +7,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::disk_usage::{self, Budget, Limits};
 
 use super::{Badge, Context, ListEntry, Row};
@@ -17,7 +19,8 @@ use super::{Badge, Context, ListEntry, Row};
 /// was Not checked ("cancelled", a git error) has the same digest as the Safe row it may be
 /// now, and must not be removed as Safe on that confirmation. Build it with
 /// [`Expect::from_row`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Expect {
     pub path: PathBuf,
     pub head: Option<String>,
@@ -42,7 +45,8 @@ impl Expect {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Removed {
     pub path: PathBuf,
     pub name: String,
