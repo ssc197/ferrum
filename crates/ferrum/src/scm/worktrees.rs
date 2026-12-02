@@ -50,6 +50,8 @@ pub struct WtState {
     pub unsupported: bool,
     pub expanded: bool,
     pub message: Option<String>,
+    /// Calls of `worktrees_view::row_texts` (dump-state: a collapsed section builds none).
+    pub texts_built: u64,
     /// The request in flight is a scan.
     running_scan: bool,
     next_id: u64,
@@ -435,6 +437,30 @@ pub fn register_commands(wb: &mut Workbench, shared: &Shared) {
     );
 }
 
+/// A full scan for a click on the section's Refresh button or its first expansion: what
+/// Refresh Worktrees does.
+pub fn scan_now(wb: &mut Workbench, shared: &Shared) {
+    if !ready(wb, shared) {
+        return;
+    }
+    let req = full_scan(wb, shared);
+    request(wb, shared, req);
+}
+
+/// The one line the expanded section shows while it has no rows: a server that cannot manage
+/// worktrees, the error of the scan, or the scan in progress.
+pub fn note_text(st: &WtState) -> Option<String> {
+    if st.unsupported {
+        Some(super::worktrees_view::UNSUPPORTED.to_string())
+    } else if let Some(e) = &st.error {
+        Some(e.clone())
+    } else if st.busy.is_some() {
+        Some("Scanning worktrees…".to_string())
+    } else {
+        None
+    }
+}
+
 /// The window can ask for worktrees: a live git service on a folder that may be a repository
 /// (else a message, and nothing is sent).
 fn ready(wb: &mut Workbench, shared: &Shared) -> bool {
@@ -498,6 +524,7 @@ pub fn dump(sh: &ScmShared) -> Value {
         "unsupported": st.unsupported,
         "expanded": st.expanded,
         "message": st.message,
+        "textsBuilt": st.texts_built,
     })
 }
 

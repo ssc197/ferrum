@@ -18,6 +18,7 @@ pub mod jobs;
 pub mod sync;
 pub mod view;
 pub mod worktrees;
+pub mod worktrees_view;
 
 use crate::commands::Command;
 use crate::docs::bus::{DocEvent, DocSubscriber};

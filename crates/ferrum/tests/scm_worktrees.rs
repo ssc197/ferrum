@@ -184,3 +184,60 @@ fn actions_queue_behind_a_scan_and_are_not_dropped() {
     assert_eq!(wt(&st)["queuedScan"], false);
     assert_eq!(wt(&st)["rows"].as_array().unwrap().len(), 3);
 }
+
+/// Every painted text of one paint (`dump-painted`) and the side bar's rectangle.
+fn painted(e: &Env, folder: &Path, script: &str) -> (Vec<Value>, [f64; 4], Value) {
+    let out = e.root.join("painted.json");
+    let _ = std::fs::remove_file(&out);
+    let script = format!("{script}\ndump-painted {}\n", out.display());
+    let (code, err, st) = run(e, folder, &script);
+    assert_eq!(code, 0, "{err}");
+    let items: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&out).expect("painted written")).unwrap();
+    let r: Vec<f64> = st["layout"]["sidebar"].as_array().expect("layout/sidebar").iter().map(|v| v.as_f64().unwrap()).collect();
+    (items, [r[0], r[1], r[2], r[3]], st)
+}
+
+fn inside(r: &Value, s: [f64; 4]) -> bool {
+    let a: Vec<f64> = r.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    a[0] >= s[0] && a[1] >= s[1] && a[0] + a[2] <= s[0] + s[2] + 0.5 && a[1] + a[3] <= s[1] + s[3] + 0.5
+}
+
+#[test]
+fn the_section_paints_rows_and_marks() {
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    fx.with_target(&merged);
+    fx.unmerged("u");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let script = format!("cmd git.worktrees.show\n{WAIT_DONE}settle\n");
+    let (items, side, st) = painted(&e, &e.fx.main, &script);
+    let texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect();
+    let all = texts.join("\n");
+    for want in ["Worktrees", "Safe to delete", "Has work", "(code ", "target "] {
+        assert!(all.contains(want), "no {want:?} in {all}");
+    }
+    let header = texts.iter().find(|t| t.starts_with("Worktrees")).unwrap();
+    assert!(header.contains(" · "), "{header}");
+    // No Ember or Rust fill in the side bar's list (the Commit button above it is a
+    // text button and keeps its Rust fill).
+    let top = items.iter().find(|i| i["kind"] == "text" && i["text"].as_str().is_some_and(|t| t.starts_with("Worktrees"))).unwrap()["y"].as_f64().unwrap();
+    for i in items.iter().filter(|i| i["kind"] == "rect" && inside(&i["rect"], side) && i["rect"][1].as_f64().unwrap() >= top - 1.0) {
+        let fill = i["fill"].as_str().unwrap().to_uppercase();
+        assert!(!fill.starts_with("#C8551F") && !fill.starts_with("#B7410E") && !fill.starts_with("#A3380B"), "{i}");
+    }
+    assert_eq!(wt(&st)["error"], Value::Null);
+}
+
+#[test]
+fn a_collapsed_section_builds_no_texts() {
+    let fx = worktrees_fixture::repo();
+    fx.merged("m");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let (items, _, st) = painted(&e, &e.fx.main, "wait 300\nsettle\n");
+    assert_eq!(wt(&st)["textsBuilt"], 0, "{}", wt(&st));
+    assert_eq!(wt(&st)["expanded"], false);
+    let texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect();
+    assert!(!texts.iter().any(|t| t.contains("Safe to delete")));
+}
