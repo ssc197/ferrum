@@ -13,13 +13,16 @@
 //!   (Windows: attach to the parent console), [`dialog`] (system file / folder dialogs on
 //!   their own thread: Windows common item dialog, XDG portal / zenity / kdialog, the
 //!   Windows picker under WSL; pure path / output logic tested everywhere), [`net`] (interface
-//!   addresses: `getifaddrs` / `GetAdaptersAddresses`; their classification is pure). On Unix they keep the exact behaviour the
+//!   addresses: `getifaddrs` / `GetAdaptersAddresses`; their classification is pure), `keystore`
+//!   (feature `keystore`: the one OS credential-store item of Connections). On Unix they keep the exact behaviour the
 //!   crates had before this layer existed.
 
 pub mod cli;
 pub mod dialog;
 pub mod fsid;
 pub mod fsx;
+#[cfg(feature = "keystore")]
+pub mod keystore;
 pub mod net;
 pub mod open;
 pub mod paths;
