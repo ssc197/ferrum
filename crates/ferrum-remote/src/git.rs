@@ -322,7 +322,9 @@ impl RemoteGit {
     /// Run a worktree request (`ferrum_workspace::git::worktrees::ops::Request` as JSON) on
     /// the server, with the channel's folder protected (needs the `git-worktrees`
     /// capability). Requests run one at a time, in order. Result:
-    /// [`RemoteGitEvent::WorktreesDone`] with `id`.
+    /// [`RemoteGitEvent::WorktreesDone`] with `id`. A request refused at once (`Busy`: 16 are
+    /// already waiting; the worker could not start) is answered immediately, possibly ahead of
+    /// earlier requests' answers: match answers by `id`.
     pub fn worktrees(&self, id: u64, json: String) {
         self.chan.send(msg::GitWorktrees { id, json });
     }
