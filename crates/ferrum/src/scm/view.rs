@@ -335,12 +335,13 @@ impl ScmView {
     }
 
     /// The Worktrees header was clicked (or Enter / an arrow key): expand or collapse. The
-    /// first expansion with nothing listed scans, like Show Worktrees.
+    /// first expansion with nothing listed scans, like Show Worktrees, and so does an
+    /// expansion after a light scan (its rows are not judged).
     fn set_wt_expanded(&mut self, wb: &mut Workbench, on: bool) {
         let scan = {
             let mut sh = self.s.borrow_mut();
             sh.wt.expanded = on;
-            on && sh.wt.rows.is_empty() && sh.wt.busy.is_none() && sh.wt.scans == 0
+            on && ((sh.wt.rows.is_empty() && sh.wt.busy.is_none() && sh.wt.scans == 0) || sh.wt.stale)
         };
         if scan {
             worktrees::scan_now(wb, &self.s);

@@ -20,11 +20,6 @@ use super::actions::{self, Expect, Removed};
 use super::{Context, Creator, Row};
 use crate::disk_usage::{self, Budget, Limits, Sizes};
 
-/// Which rows a scan measures.
-///
-/// `Changed`: agent rows whose fresh `stamp_ms` differs from `known[path]`, or whose path is not
-/// in `known` (the incremental turn-end sizing; the comparison happens where the fresh stamps
-/// are).
 /// Sorted, without duplicates (compared with `paths::eq`).
 fn union_paths(it: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = it.collect();
@@ -33,6 +28,11 @@ fn union_paths(it: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     v
 }
 
+/// Which rows a scan measures.
+///
+/// `Changed`: agent rows whose fresh `stamp_ms` differs from `known[path]`, or whose path is not
+/// in `known` (the incremental turn-end sizing; the comparison happens where the fresh stamps
+/// are).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum SizeWhat {
@@ -74,7 +74,14 @@ impl SizeWhat {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
-    Scan { protect: Vec<PathBuf>, sizes: SizeWhat },
+    /// `light`: list and size only, judge no row ([`super::scan_light`]): the repository-open
+    /// and turn-end scans of a collapsed section.
+    Scan {
+        protect: Vec<PathBuf>,
+        sizes: SizeWhat,
+        #[serde(default)]
+        light: bool,
+    },
     CleanSafe { protect: Vec<PathBuf>, want: Vec<Expect> },
     DeleteCaches { protect: Vec<PathBuf>, want: Expect },
     Delete { protect: Vec<PathBuf>, want: Expect },
@@ -108,6 +115,12 @@ impl Request {
 pub struct ScanResult {
     pub rows: Vec<Row>,
     pub sizes: BTreeMap<PathBuf, Sizes>,
+    /// The rows are of a light scan: not judged.
+    #[serde(default)]
+    pub light: bool,
+    /// How many rows were classified (commits, changes, holders): 0 for a light scan.
+    #[serde(default)]
+    pub judged: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +180,7 @@ pub fn handle(env: &Env, req: Request, cancel: &AtomicBool) -> Response {
     };
     let mut budget = Budget::new(env.limits);
     match req {
-        Request::Scan { protect, sizes } => scan(env, &cx(protect), sizes, &mut budget, cancel),
+        Request::Scan { protect, sizes, light } => scan(env, &cx(protect), sizes, light, &mut budget, cancel),
         Request::CleanSafe { protect, want } => {
             let results = actions::clean_safe(&env.repo, &cx(protect), &want, &mut budget, cancel);
             let mut removed = Vec::new();
@@ -268,11 +281,13 @@ fn chosen(row: &Row, what: &SizeWhat) -> bool {
     }
 }
 
-fn scan(env: &Env, cx: &Context, what: SizeWhat, budget: &mut Budget, cancel: &AtomicBool) -> Response {
-    let mut rows = match super::scan(&env.repo, cx, cancel) {
+fn scan(env: &Env, cx: &Context, what: SizeWhat, light: bool, budget: &mut Budget, cancel: &AtomicBool) -> Response {
+    let listed = if light { super::scan_light(&env.repo, cx) } else { super::scan(&env.repo, cx, cancel) };
+    let mut rows = match listed {
         Ok(r) => r,
         Err(e) => return failed(e),
     };
+    let judged = if light { 0 } else { rows.len() };
     let mut sizes = BTreeMap::new();
     let all: Vec<PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
     for row in rows.iter_mut() {
@@ -297,5 +312,5 @@ fn scan(env: &Env, cx: &Context, what: SizeWhat, budget: &mut Budget, cancel: &A
         }
         sizes.insert(row.path.clone(), s);
     }
-    Response::Scanned(ScanResult { rows, sizes })
+    Response::Scanned(ScanResult { rows, sizes, light, judged })
 }

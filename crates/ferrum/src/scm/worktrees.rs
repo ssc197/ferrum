@@ -70,6 +70,11 @@ pub struct WtState {
     pub turn_end_pending: bool,
     /// The paths the last scan answer measured (dump-state).
     pub last_sized: Vec<PathBuf>,
+    /// How many rows the last scan answer judged (dump-state; 0 for a light scan).
+    pub last_judged: Option<usize>,
+    /// A light scan was asked for or answered since the last full one: expanding the section
+    /// runs a full scan.
+    pub stale: bool,
 }
 
 /// The window has a folder with a live git service (not Agent Mode's dormant one).
@@ -103,7 +108,35 @@ pub fn protect_list(wb: &Workbench, shared: &Shared) -> Vec<PathBuf> {
 
 /// A scan of every row with every size (Show, Refresh, the end of an action).
 fn full_scan(wb: &Workbench, shared: &Shared) -> ops::Request {
-    ops::Request::Scan { protect: protect_list(wb, shared), sizes: ops::SizeWhat::All }
+    ops::Request::Scan { protect: protect_list(wb, shared), sizes: ops::SizeWhat::All, light: false }
+}
+
+/// The scans that start without a click (repository open, agent turn end) are light while
+/// the section is collapsed: list and size, judge nothing (energy).
+fn background_scan(wb: &Workbench, shared: &Shared, sizes: ops::SizeWhat) -> ops::Request {
+    let light = !shared.borrow().wt.expanded;
+    ops::Request::Scan { protect: protect_list(wb, shared), sizes, light }
+}
+
+/// The rows after a light scan: each listed row keeps its judgement from the last full scan
+/// (matched by path, with the fresh stamp and activity); a row no full scan judged yet is the
+/// light one (Not checked). Rows no longer listed go.
+fn merge_light(old: &[Row], fresh: Vec<Row>) -> Vec<Row> {
+    fresh
+        .into_iter()
+        .map(|lr| {
+            let judged = old.iter().find(|o| ferrum_platform::paths::eq(&o.path, &lr.path) && o.note.as_deref() != Some(worktrees::NOTE_NOT_JUDGED));
+            match judged {
+                Some(o) => {
+                    let mut k = o.clone();
+                    k.stamp_ms = lr.stamp_ms;
+                    k.last_activity_ms = k.last_activity_ms.max(lr.last_activity_ms);
+                    k
+                }
+                None => lr,
+            }
+        })
+        .collect()
 }
 
 /// Run `req` now when nothing runs; otherwise queue it: scans merge into the one
@@ -120,6 +153,9 @@ pub fn request(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
 }
 
 fn enqueue(st: &mut WtState, req: ops::Request) {
+    if matches!(req, ops::Request::Scan { light: true, .. }) {
+        st.stale = true;
+    }
     if req.is_scan() {
         st.queued_scan = Some(match st.queued_scan.take() {
             Some(old) => merge_scans(old, req),
@@ -223,7 +259,9 @@ fn accept(st: &mut WtState, id: u64) -> Option<bool> {
 /// One scan doing the work of both: the newer protect list, the union of the sizes.
 fn merge_scans(old: ops::Request, new: ops::Request) -> ops::Request {
     match (old, new) {
-        (ops::Request::Scan { sizes: a, .. }, ops::Request::Scan { protect, sizes: b }) => ops::Request::Scan { protect, sizes: a.merge(b) },
+        (ops::Request::Scan { sizes: a, light: la, .. }, ops::Request::Scan { protect, sizes: b, light: lb }) => {
+            ops::Request::Scan { protect, sizes: a.merge(b), light: la && lb }
+        }
         (_, new) => new,
     }
 }
@@ -373,7 +411,9 @@ pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Resp
                     }
                 }
                 st.sizes.retain(|p, _| r.rows.iter().any(|row| ferrum_platform::paths::eq(&row.path, p)));
-                st.rows = r.rows;
+                st.last_judged = Some(r.judged);
+                st.stale = r.light;
+                st.rows = if r.light { merge_light(&st.rows, r.rows) } else { r.rows };
             }
             ops::Response::Done { message, failed, .. } => {
                 let level = if failed.is_empty() { Level::Info } else { Level::Warning };
@@ -786,7 +826,7 @@ pub fn on_repo_open(wb: &mut Workbench, shared: &Shared) {
     if !available(wb) || reminder_gb(wb) == 0.0 {
         return;
     }
-    let req = ops::Request::Scan { protect: protect_list(wb, shared), sizes: ops::SizeWhat::Agent };
+    let req = background_scan(wb, shared, ops::SizeWhat::Agent);
     request(wb, shared, req);
 }
 
@@ -805,7 +845,7 @@ pub fn on_agent_turn_end(wb: &mut Workbench) {
     let known = shared.borrow().wt.sizes.iter().map(|(p, (stamp, _))| (p.clone(), *stamp)).collect();
     let sizes = ops::SizeWhat::Changed { known, also: Vec::new() };
     shared.borrow_mut().wt.turn_end_pending = true;
-    let req = ops::Request::Scan { protect: protect_list(wb, &shared), sizes };
+    let req = background_scan(wb, &shared, sizes);
     request(wb, &shared, req);
 }
 
@@ -878,6 +918,7 @@ pub fn dump(sh: &ScmShared) -> Value {
         "textsBuilt": st.texts_built,
         "reminder": { "total": st.reminder_total, "turnEndPending": st.turn_end_pending },
         "lastSized": st.last_sized.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "lastJudged": st.last_judged,
     })
 }
 
@@ -887,7 +928,47 @@ mod tests {
     use ops::{Request, SizeWhat};
 
     fn scan(sizes: SizeWhat) -> Request {
-        Request::Scan { protect: vec![PathBuf::from("/w")], sizes }
+        Request::Scan { protect: vec![PathBuf::from("/w")], sizes, light: false }
+    }
+
+    fn light(sizes: SizeWhat) -> Request {
+        Request::Scan { protect: vec![PathBuf::from("/w")], sizes, light: true }
+    }
+
+    #[test]
+    fn a_light_scan_merges_light_only_with_light() {
+        let mut st = WtState { busy: Some(1), running_scan: true, ..Default::default() };
+        enqueue(&mut st, light(SizeWhat::Agent));
+        enqueue(&mut st, light(SizeWhat::None));
+        assert!(matches!(&st.queued_scan, Some(Request::Scan { light: true, .. })));
+        enqueue(&mut st, scan(SizeWhat::None));
+        assert!(matches!(&st.queued_scan, Some(Request::Scan { light: false, sizes: SizeWhat::Agent, .. })), "a full scan wins: {:?}", st.queued_scan);
+        enqueue(&mut st, light(SizeWhat::None));
+        assert!(matches!(&st.queued_scan, Some(Request::Scan { light: false, .. })));
+    }
+
+    #[test]
+    fn a_light_answer_keeps_the_judged_rows() {
+        let mk = |p: &str, badge: worktrees::Badge, note: Option<&str>, stamp: u64| Row {
+            badge,
+            note: note.map(str::to_string),
+            stamp_ms: Some(stamp),
+            last_activity_ms: Some(stamp),
+            ..test_row(p)
+        };
+        let old = vec![mk("/a", worktrees::Badge::Safe, None, 1), mk("/b", worktrees::Badge::NotChecked, Some(worktrees::NOTE_NOT_JUDGED), 1), mk("/gone", worktrees::Badge::HasWork, None, 1)];
+        let fresh = vec![
+            mk("/a", worktrees::Badge::NotChecked, Some(worktrees::NOTE_NOT_JUDGED), 5),
+            mk("/b", worktrees::Badge::NotChecked, Some(worktrees::NOTE_NOT_JUDGED), 6),
+            mk("/new", worktrees::Badge::NotChecked, Some(worktrees::NOTE_NOT_JUDGED), 7),
+        ];
+        let rows = merge_light(&old, fresh);
+        let got: Vec<(&str, worktrees::Badge, Option<u64>)> = rows.iter().map(|r| (r.name.as_str(), r.badge, r.stamp_ms)).collect();
+        assert_eq!(
+            got,
+            vec![("/a", worktrees::Badge::Safe, Some(5)), ("/b", worktrees::Badge::NotChecked, Some(6)), ("/new", worktrees::Badge::NotChecked, Some(7))]
+        );
+        assert_eq!(rows[0].last_activity_ms, Some(5));
     }
 
     #[test]
@@ -934,15 +1015,24 @@ mod tests {
     #[test]
     fn agent_total_counts_agent_rows_only() {
         let mut st = WtState::default();
-        let row = |p: &str, main: bool, creator: Creator| Row {
+        let row = |p: &str, main: bool, creator: Creator| Row { main, protected: main, creator, ..test_row(p) };
+        st.rows = vec![row("/m", true, Creator::Main), row("/a", false, Creator::ClaudeCode), row("/c", false, Creator::Codex), row("/u", false, Creator::User)];
+        for (p, n) in [("/m", 1000u64), ("/a", 20), ("/c", 300), ("/u", 4000)] {
+            st.sizes.insert(PathBuf::from(p), (None, Sizes { code: n, ..Default::default() }));
+        }
+        assert_eq!(agent_total(&st), 320);
+    }
+
+    fn test_row(p: &str) -> Row {
+        Row {
             path: PathBuf::from(p),
             name: p.into(),
             head: None,
             branch: None,
-            main,
-            protected: main,
+            main: false,
+            protected: false,
             contains_worktree: false,
-            creator,
+            creator: Creator::ClaudeCode,
             badge: worktrees::Badge::Safe,
             lock: None,
             holders: Vec::new(),
@@ -956,12 +1046,7 @@ mod tests {
             last_activity_ms: None,
             note: None,
             git_dir: None,
-        };
-        st.rows = vec![row("/m", true, Creator::Main), row("/a", false, Creator::ClaudeCode), row("/c", false, Creator::Codex), row("/u", false, Creator::User)];
-        for (p, n) in [("/m", 1000u64), ("/a", 20), ("/c", 300), ("/u", 4000)] {
-            st.sizes.insert(PathBuf::from(p), (None, Sizes { code: n, ..Default::default() }));
         }
-        assert_eq!(agent_total(&st), 320);
     }
 
     fn unlock() -> Request {

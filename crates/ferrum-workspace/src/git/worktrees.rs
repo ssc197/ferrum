@@ -352,6 +352,8 @@ pub const NOTE_SUBMODULES: &str = "submodules not checked in Restricted Mode";
 pub const NOTE_SUBMODULES_UNCHECKED: &str = "submodules not checked";
 pub const NOTE_PARTIAL_CLONE: &str = "partial clone not checked";
 pub const NOTE_NO_HEAD: &str = "no HEAD commit to compare";
+/// A row of a light scan ([`scan_light`]) that no full scan has judged yet.
+pub const NOTE_NOT_JUDGED: &str = "not checked yet";
 /// The start of a Missing row's note when its commits could not be compared (Prune refuses).
 pub const NOTE_PRUNE_UNCHECKED: &str = "its commits could not be checked";
 
@@ -1228,18 +1230,7 @@ fn classify_with(
         };
         (Badge::Missing, note)
     } else if let Some(l) = &lock {
-        let note = if missing {
-            NOTE_FOLDER_MISSING.to_string()
-        } else if not_a_worktree {
-            NOTE_NOT_A_WORKTREE.to_string()
-        } else if l.stale() {
-            NOTE_STALE_LOCK.to_string()
-        } else if l.reason.is_empty() {
-            "locked".to_string()
-        } else {
-            format!("locked: {}", l.reason)
-        };
-        (Badge::InUse, Some(note))
+        (Badge::InUse, Some(lock_note(l, missing, not_a_worktree)))
     } else if !holders.is_empty() {
         (Badge::InUse, None)
     } else if let Some(e) = git_error {
@@ -1291,6 +1282,78 @@ fn classify_with(
         git_dir,
         path,
     }
+}
+
+/// The note of a locked row (In use).
+fn lock_note(l: &Lock, missing: bool, not_a_worktree: bool) -> String {
+    if missing {
+        NOTE_FOLDER_MISSING.to_string()
+    } else if not_a_worktree {
+        NOTE_NOT_A_WORKTREE.to_string()
+    } else if l.stale() {
+        NOTE_STALE_LOCK.to_string()
+    } else if l.reason.is_empty() {
+        "locked".to_string()
+    } else {
+        format!("locked: {}", l.reason)
+    }
+}
+
+/// A row from the listing and a few `stat`s only: identity, protection,
+/// creator, lock, stamp; Missing or In use when the listing says so, else Not checked
+/// ([`NOTE_NOT_JUDGED`]). Runs no git and reads no `/proc` beyond the lock's own pid.
+fn classify_light(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Context) -> Row {
+    let path = entry.path.clone();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+    let lock = entry.locked.as_ref().map(|reason| {
+        let pid = lock_pid(reason);
+        Lock { reason: reason.clone(), pid, alive: pid.and_then(ferrum_platform::process::pid_alive) }
+    });
+    let gone = folder_gone(&path);
+    let present = matches!(gone, Ok(false));
+    let missing = matches!(gone, Ok(true)) || (entry.prunable.is_some() && !present);
+    let git_dir = if present { git_dir_of(&path) } else { None };
+    let stamp_ms =
+        git_dir.as_ref().and_then(|g| [g.join("index"), g.join("logs").join("HEAD")].iter().filter_map(|p| mtime_ms(p)).max());
+    let not_a_worktree = present && !entry.bare && !git_dir.as_ref().is_some_and(|g| g.is_dir());
+    let (badge, note) = if (missing || not_a_worktree) && lock.is_none() {
+        (Badge::Missing, not_a_worktree.then(|| NOTE_NOT_A_WORKTREE.to_string()))
+    } else if let Some(l) = &lock {
+        (Badge::InUse, Some(lock_note(l, missing, not_a_worktree)))
+    } else {
+        (Badge::NotChecked, Some(NOTE_NOT_JUDGED.to_string()))
+    };
+    Row {
+        name,
+        head: entry.head.clone(),
+        branch: entry.branch.clone(),
+        main: is_main,
+        protected: is_protected(&path, is_main || entry.bare, &cx.protect),
+        contains_worktree: all.iter().any(|o| strictly_inside(&o.path, &path)),
+        creator: infer_creator(&path, entry.branch.as_deref(), is_main, cx.codex_home.as_deref()),
+        badge,
+        lock,
+        holders: Vec::new(),
+        bases: Vec::new(),
+        lost: Vec::new(),
+        changes: Vec::new(),
+        changes_more: 0,
+        ignored_other: Vec::new(),
+        ignored_other_count: 0,
+        stamp_ms,
+        last_activity_ms: stamp_ms,
+        note,
+        git_dir,
+        path,
+    }
+}
+
+/// Blocking: list the worktrees of `repo` and build each row without judging it
+/// ([`classify_light`]): one `git worktree list`, no other git process. A failed listing is
+/// an error.
+pub fn scan_light(repo: &Path, cx: &Context) -> Result<Vec<Row>, String> {
+    let all = list(repo)?;
+    Ok(all.iter().enumerate().map(|(i, e)| classify_light(e, i == 0, &all, cx)).collect())
 }
 
 /// Blocking: list the worktrees of `repo` (any of its worktrees) and classify each; the first

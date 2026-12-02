@@ -4,7 +4,7 @@ mod worktrees_fixture;
 use ferrum_workspace::disk_usage::{Limits, human_bytes};
 use ferrum_workspace::git::worktrees::actions::Expect;
 use ferrum_workspace::git::worktrees::ops::*;
-use ferrum_workspace::git::worktrees::{Badge, Row};
+use ferrum_workspace::git::worktrees::{Badge, NOTE_NOT_JUDGED, Row};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,7 @@ fn run(fx: &Fixture, own: Option<&Path>, req: Request, cancel: &AtomicBool) -> R
 }
 
 fn scanned(fx: &Fixture, sizes: SizeWhat) -> ScanResult {
-    match run(fx, None, Request::Scan { protect: vec![], sizes }, &AtomicBool::new(false)) {
+    match run(fx, None, Request::Scan { protect: vec![], sizes, light: false }, &AtomicBool::new(false)) {
         Response::Scanned(s) => s,
         other => panic!("{other:?}"),
     }
@@ -44,8 +44,8 @@ fn requests_and_responses_round_trip_as_json() {
     let s = scanned(&fx, SizeWhat::All);
     let want = expect_of(row(&s, &wt));
     let reqs = vec![
-        Request::Scan { protect: vec![p("/a")], sizes: SizeWhat::Changed { known: BTreeMap::from([(p("/a"), Some(3)), (p("/b"), None)]), also: vec![p("/c")] } },
-        Request::Scan { protect: vec![], sizes: SizeWhat::Only { paths: vec![p("/x")] } },
+        Request::Scan { protect: vec![p("/a")], sizes: SizeWhat::Changed { known: BTreeMap::from([(p("/a"), Some(3)), (p("/b"), None)]), also: vec![p("/c")] }, light: false },
+        Request::Scan { protect: vec![], sizes: SizeWhat::Only { paths: vec![p("/x")] }, light: true },
         Request::CleanSafe { protect: vec![p("/a")], want: vec![want.clone()] },
         Request::DeleteCaches { protect: vec![], want: want.clone() },
         Request::Delete { protect: vec![], want },
@@ -155,7 +155,7 @@ fn a_cancelled_scan_lists_rows_without_sizes() {
     fx.add_outside("u", "feature");
     let cancel = AtomicBool::new(false);
     cancel.store(true, Ordering::Relaxed);
-    match run(&fx, None, Request::Scan { protect: vec![], sizes: SizeWhat::All }, &cancel) {
+    match run(&fx, None, Request::Scan { protect: vec![], sizes: SizeWhat::All, light: false }, &cancel) {
         Response::Scanned(s) => {
             assert_eq!(s.rows.len(), 3);
             assert!(s.sizes.is_empty());
@@ -252,4 +252,39 @@ fn also_paths_are_measured_whatever_the_creator() {
     let mut want = vec![m, u];
     want.sort();
     assert_eq!(got, want);
+}
+
+/// A light scan lists and sizes, and judges no row.
+#[test]
+fn a_light_scan_judges_nothing_and_still_sizes_agent_rows() {
+    let fx = repo();
+    let dirty = fx.dirty("d");
+    let unmerged = fx.unmerged("u");
+    let gone = fx.merged("g");
+    std::fs::remove_dir_all(&gone).unwrap();
+    let s = match run(&fx, None, Request::Scan { protect: vec![], sizes: SizeWhat::Agent, light: true }, &AtomicBool::new(false)) {
+        Response::Scanned(s) => s,
+        other => panic!("{other:?}"),
+    };
+    assert!(s.light);
+    assert_eq!(s.judged, 0);
+    assert_eq!(s.rows.len(), 4);
+    for p in [&dirty, &unmerged] {
+        let r = row(&s, p);
+        assert_eq!((r.badge, r.note.as_deref()), (Badge::NotChecked, Some(NOTE_NOT_JUDGED)), "{r:?}");
+        assert!(r.lost.is_empty() && r.changes.is_empty() && r.bases.is_empty() && r.holders.is_empty(), "{r:?}");
+        assert!(r.stamp_ms.is_some(), "{r:?}");
+        assert!(s.sizes.contains_key(p.as_path()), "agent rows are sized: {:?}", s.sizes.keys());
+    }
+    assert_eq!(row(&s, &gone).badge, Badge::Missing);
+    // A full scan judges every row.
+    let full = scanned(&fx, SizeWhat::None);
+    assert!(!full.light);
+    assert_eq!(full.judged, 4);
+    assert_eq!(row(&full, &dirty).badge, Badge::HasWork);
+    // A request without `light` is a full scan.
+    assert_eq!(
+        Request::from_json(r#"{"op":"scan","protect":[],"sizes":{"kind":"none"}}"#).unwrap(),
+        Request::Scan { protect: vec![], sizes: SizeWhat::None, light: false }
+    );
 }

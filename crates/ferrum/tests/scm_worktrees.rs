@@ -825,6 +825,49 @@ fn a_turn_end_resizes_only_changed_worktrees() {
     let sized: Vec<&str> = w["lastSized"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(sized.len(), 1, "only the worktree that changed is measured: {sized:?}");
     assert!(ferrum_platform::paths::eq(Path::new(sized[0]), &ferrum_platform::paths::canonicalize(&one).unwrap()), "{sized:?}");
+    // The section is collapsed, so the turn end's scan is light: it judges
+    // no row (no cherry, rev-list, status or process sweep) and the rows say so.
+    assert!(w["lastRequest"].as_str().unwrap().contains("\"light\":true"), "{}", w["lastRequest"]);
+    assert_eq!(w["lastJudged"], 0, "{w}");
+    assert_eq!(row(&st, &one)["badge"], "notChecked", "{}", row(&st, &one));
+    assert_eq!(row(&st, &one)["note"], "not checked yet");
+}
+
+/// The repository-open scan of a collapsed section is light; Show then runs
+/// the full scan and judges every row; a later light scan keeps those judgements.
+#[test]
+fn a_collapsed_section_scans_light_and_show_judges() {
+    let (e, merged) = reminder_env(0.001);
+    let a = e.root.join("light.json");
+    let script = format!(
+        "wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}dump-state {}\ncmd git.worktrees.show\nwait-state 30000 /scm/worktrees/scans 2\n{WAIT_DONE}",
+        a.display()
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    let light: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    assert!(wt(&light)["lastRequest"].as_str().unwrap().contains("\"light\":true"), "{}", wt(&light)["lastRequest"]);
+    assert_eq!(wt(&light)["lastJudged"], 0, "{}", wt(&light));
+    assert_eq!(row(&light, &merged)["badge"], "notChecked");
+    assert!(row(&light, &merged)["code"].as_u64().is_some(), "the agent row is sized: {}", row(&light, &merged));
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"light\":false"), "{}", wt(&st)["lastRequest"]);
+    assert_eq!(wt(&st)["lastJudged"], 2, "{}", wt(&st));
+    assert_eq!(row(&st, &merged)["badge"], "safe", "{}", row(&st, &merged));
+}
+
+#[test]
+fn expanding_after_a_light_scan_judges_the_rows() {
+    let (e, merged) = reminder_env(0.001);
+    let open = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}cmd workbench.view.scm\nsettle\n");
+    let (_, _, st) = painted(&e, &e.fx.main, &open);
+    assert_eq!(wt(&st)["expanded"], false, "{}", wt(&st));
+    let (_, h) = list_rows(&st).into_iter().find(|(k, _)| k == "WtHeader").expect("a Worktrees header");
+    let script = format!("{open}click {} {}\nwait-state 30000 /scm/worktrees/scans 2\n{WAIT_DONE}", h[0] + 40.0, h[1] + h[3] / 2.0);
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(wt(&st)["expanded"], true);
+    assert_eq!(wt(&st)["lastJudged"], 2, "{}", wt(&st));
+    assert_eq!(row(&st, &merged)["badge"], "safe");
 }
 
 // ------------------------------------------------------------------------------ measurement

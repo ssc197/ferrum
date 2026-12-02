@@ -174,7 +174,7 @@ fn git_worktrees_scan_and_clean_through_the_server() {
     let (e, _x) = env_with(&extra);
     // The channel's folder is main: the merged worktree lies inside it and is not protected.
     let mut g = RemoteGit::new(&e.conn, RemotePath::from_native(&fx.main), e.waker.clone(), false);
-    let scan = Request::Scan { protect: vec![], sizes: SizeWhat::All }.to_json();
+    let scan = Request::Scan { protect: vec![], sizes: SizeWhat::All, light: false }.to_json();
     let s = match worktree_answer(&e, &mut g, 1, &scan) {
         Response::Scanned(s) => s,
         other => panic!("{other:?}"),
@@ -213,7 +213,7 @@ fn git_worktrees_scan_and_clean_through_the_server() {
     assert!(matches!(got[1].1, Response::Done { .. }), "{:?}", got[1].1);
     // A channel opened on a linked worktree protects that folder itself.
     let mut gu = RemoteGit::new(&e.conn, RemotePath::from_native(&user), e.waker.clone(), false);
-    let su = match worktree_answer(&e, &mut gu, 7, &Request::Scan { protect: vec![], sizes: SizeWhat::None }.to_json()) {
+    let su = match worktree_answer(&e, &mut gu, 7, &Request::Scan { protect: vec![], sizes: SizeWhat::None, light: false }.to_json()) {
         Response::Scanned(s) => s,
         other => panic!("{other:?}"),
     };
