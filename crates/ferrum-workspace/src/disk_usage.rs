@@ -1,8 +1,13 @@
-//! Bounded disk usage of worktrees and symlink-safe deletion of their build caches.
+//! Bounded disk usage of worktrees and deletion of their build caches that refuses links.
 //!
 //! Sizing never follows a symlink, never leaves the file system of the folder it measures
 //! (Unix `st_dev`), counts a hard-linked file once per [`Budget`], and stops at the budget's
 //! entry and time limits, marking the result partial. Blocking: run on a worker.
+//!
+//! Deletion ([`delete_dir_inside`]) checks every path component for links before deleting,
+//! but is not race-free: between its last check and `std::fs::remove_dir_all`, a parent folder
+//! of a nested `rel` (`web` in `web/node_modules`) swapped for a symlink would be followed.
+//! Closing that window needs `openat` / `unlinkat` relative to an opened root.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
@@ -185,6 +190,13 @@ fn walk(root: &Path, caches: &[String], skip: &[PathBuf], budget: &mut Budget, c
         return Walk { sizes, other_device };
     }
 
+    if Instant::now() >= budget.deadline {
+        budget.timed_out = true;
+    }
+    if cancel.load(Ordering::Relaxed) || budget.timed_out || budget.entries_left == 0 {
+        sizes.partial = true;
+        return Walk { sizes, other_device };
+    }
     let mut seen_entries: u64 = 0;
     // (absolute dir, its path relative to root, the cache it belongs to)
     let mut stack: Vec<(PathBuf, PathBuf, Option<usize>)> = vec![(root.to_path_buf(), PathBuf::new(), None)];
@@ -305,7 +317,11 @@ fn real_dirs(root: &Path, parts: &[&str], rel: &str) -> Result<Metadata, String>
 
 /// Delete `root/rel`: `rel` relative without `..`, its last component `is_cache_name`; every component from
 /// root down lstat-ed as a real directory, the last one lstat-ed again right before `std::fs::remove_dir_all`.
-/// Returns the bytes measured before deleting (against `budget`).
+/// Returns the bytes measured before deleting (against `budget`): a lower bound, since a file
+/// hard-linked from a place already measured with the same budget is not counted again.
+///
+/// Not race-free: a parent component swapped for a symlink after the last check and before
+/// `remove_dir_all` would be followed (see the module docs; `openat` / `unlinkat` would close it).
 ///
 /// The name check alone does not make a folder a cache: `build`, `out`, `dist` and `coverage`
 /// are caches only when git ignores them. Callers must pass only rels returned by a fresh

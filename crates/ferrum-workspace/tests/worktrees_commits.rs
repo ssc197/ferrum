@@ -424,6 +424,22 @@ fn an_untracked_build_folder_is_work_unless_ignored() {
 }
 
 #[test]
+fn a_build_folder_of_ignored_files_is_not_a_cache() {
+    // `! build/` is reported when every file in it is ignored, though no pattern matches the
+    // folder itself: its files go with the worktree, so they are listed (and in the digest).
+    let fx = repo();
+    write(&fx.main.join(".gitignore"), "target/\n*.env\n*.log\n");
+    fx.git(&fx.main, &["commit", "-q", "-am", "ignore env and log"]);
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.merged("b");
+    write(&wt.join("build/.env"), "SECRET=1\n");
+    let r = scan_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::Safe, "{r:?}");
+    assert_eq!(r.ignored_other, vec!["build/".to_string()]);
+    assert_eq!(r.ignored_other_count, 1);
+}
+
+#[test]
 fn an_unreadable_reflog_is_not_checked() {
     let fx = repo();
     let wt = fx.merged("r");

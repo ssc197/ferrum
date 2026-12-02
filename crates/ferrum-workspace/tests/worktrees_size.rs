@@ -94,6 +94,30 @@ fn an_ignored_build_dir_is_a_cache() {
 }
 
 #[test]
+fn a_build_dir_of_ignored_files_is_not_a_cache() {
+    // git prints `! build/` here although no pattern matches the folder itself.
+    let fx = repo();
+    let wt = fx.merged("a");
+    write(&wt.join(".gitignore"), "target/\n*.env\n*.log\n");
+    write(&wt.join("build/.env"), "SECRET=1\n");
+    write(&wt.join("web/dist/a.log"), "log\n");
+    fx.commit(&wt, "web/package.json", "{}\n", "web");
+    let c = caches(&fx, &wt);
+    assert!(!c.iter().any(|c| c == "build" || c == "web/dist"), "{c:?}");
+}
+
+#[test]
+fn ignored_build_dirs_are_checked_one_by_one() {
+    let fx = repo();
+    let wt = fx.merged("a");
+    write(&wt.join(".gitignore"), "target/\n*.env\n/out/\n");
+    write(&wt.join("build/.env"), "SECRET=1\n");
+    write(&wt.join("out/x.o"), "obj\n");
+    write(&wt.join("node_modules/a.js"), "x\n");
+    assert_eq!(caches(&fx, &wt), vec!["node_modules".to_string(), "out".to_string()]);
+}
+
+#[test]
 fn an_untracked_unambiguous_cache_is_a_cache() {
     let fx = repo();
     let wt = fx.merged("a");
@@ -240,6 +264,28 @@ fn deleting_a_nested_cache_keeps_its_parent() {
     delete(&wt, "web/node_modules").expect("delete");
     assert!(!wt.join("web/node_modules").exists());
     assert!(wt.join("web/package.json").is_file());
+}
+
+#[test]
+fn an_incomplete_check_refuses_the_delete() {
+    let fx = repo();
+    let wt = fx.merged("a");
+    let t = fx.with_target(&wt);
+    let mut budget = Budget::new(Limits { max_entries: 1, max_time: Duration::from_secs(120) });
+    assert_eq!(
+        delete_dir_inside(&wt, "target", &mut budget),
+        Err("'target' could not be checked completely, left alone".to_string())
+    );
+    assert!(t.join("a").is_file());
+}
+
+#[test]
+fn an_expired_budget_is_partial_from_the_start() {
+    let fx = repo();
+    let mut budget = Budget::new(Limits { max_entries: 4_000_000, max_time: Duration::ZERO });
+    let s = measure(&fx.main, &[], &[], &mut budget, &AtomicBool::new(false));
+    assert!(s.partial);
+    assert_eq!(s.total(), 0, "{s:?}");
 }
 
 #[cfg(unix)]

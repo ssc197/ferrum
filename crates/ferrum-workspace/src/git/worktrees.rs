@@ -2,6 +2,7 @@
 //! lock-reason pids, creator inference and build-cache directory names (pure), and listing
 //! and classifying the worktrees of a repository ([`scan`], blocking: run it on a worker).
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -762,6 +763,19 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
     // `diff.ignoreSubmodules` cannot hide submodule work. Restricted Mode keeps `dirty` (no
     // submodule program runs) and such worktrees are never Safe ([`has_submodules`]).
     let st = super::read_state_submodules(dir, true, trusted, Some(if trusted { "none" } else { "dirty" }))?;
+    // `! build/` also means "every file in build/ is ignored": an ambiguous name is a cache
+    // only when a pattern matches the folder itself.
+    let ambiguous: Vec<String> = st
+        .statuses
+        .iter()
+        .filter(|(abs, s)| {
+            s.kind == super::GitStatusKind::Ignored
+                && last_is_ambiguous(abs)
+                && std::fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir())
+        })
+        .map(|(abs, _)| rel_slash(abs, &st.root))
+        .collect();
+    let ignored_dirs = dirs_ignored_themselves(dir, &ambiguous, trusted)?;
     let mut changes = Vec::new();
     let mut ignored = Vec::new();
     for (abs, s) in &st.statuses {
@@ -771,7 +785,10 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
             super::GitStatusKind::Ignored => {
                 // Caches are sized and deleted on their own; everything else ignored goes
                 // with the worktree, so the confirmations list it.
-                if !(is_dir && last_is_cache(abs)) {
+                let cache = is_dir
+                    && last_is_cache(abs)
+                    && (!last_is_ambiguous(abs) || ignored_dirs.contains(&rel_slash(abs, &st.root)));
+                if !cache {
                     let mut p = rel_slash(abs, &st.root);
                     if is_dir {
                         p.push('/');
@@ -811,7 +828,8 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
 /// entries that end in '/' and whose last component is_cache_name.
 ///
 /// `build`, `out`, `dist` and `coverage` only from a `!` (ignored) entry, never from `?`
-/// Each entry is also lstat-ed: a link or anything but a real
+/// and only when a pattern matches the folder itself
+/// ([`dirs_ignored_themselves`]). Each entry is also lstat-ed: a link or anything but a real
 /// directory is not a cache. Sorted, '/'-separated, relative to `wt`, without the trailing '/'.
 /// `--ignore-submodules=all`: submodules hold no `?` / `!` entries of `wt`, so git need not
 /// look inside them (and runs nothing there). Blocking: runs git.
@@ -828,7 +846,45 @@ pub fn cache_dirs(wt: &Path, trusted: bool) -> Result<Vec<String>, String> {
     .map(|s| super::os(s))
     .collect();
     let out = super::exec(wt, &args, super::Mode::auto(trusted))?;
-    Ok(parse_cache_dirs(&out, wt))
+    let mut dirs = parse_cache_dirs(&out, wt);
+    let ambiguous: Vec<String> =
+        dirs.iter().filter(|d| d.rsplit('/').next().is_some_and(is_ambiguous_cache_name)).cloned().collect();
+    let ignored = dirs_ignored_themselves(wt, &ambiguous, trusted)?;
+    dirs.retain(|d| !ambiguous.contains(d) || ignored.contains(d));
+    Ok(dirs)
+}
+
+/// Those of `rels` (folders, '/'-separated, relative to `dir`) that an ignore pattern matches
+/// as folders themselves. `--ignored=traditional` reports `! build/` also when only every file
+/// inside is ignored (`*.env`), which does not make `build/` a cache; one `git status
+/// --ignored=matching -- <rels>` tells them apart: it shows `! build/` only for a folder that
+/// matches a pattern, else the ignored files inside. (`git check-ignore` rejects
+/// `--literal-pathspecs`, which every git run carries.) No git run for an empty `rels`.
+fn dirs_ignored_themselves(dir: &Path, rels: &[String], trusted: bool) -> Result<HashSet<String>, String> {
+    if rels.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut args: Vec<OsString> = [
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--ignored=matching",
+        "--untracked-files=normal",
+        "--ignore-submodules=all",
+        "--",
+    ]
+    .iter()
+    .map(|s| super::os(s))
+    .collect();
+    args.extend(rels.iter().map(OsString::from));
+    let out = super::exec(dir, &args, super::Mode::auto(trusted))?;
+    Ok(out
+        .split(|&b| b == 0)
+        .filter_map(|rec| rec.strip_prefix(b"! "))
+        .filter_map(|p| std::str::from_utf8(p).ok()?.strip_suffix('/'))
+        .filter(|p| rels.iter().any(|r| r == p))
+        .map(str::to_string)
+        .collect())
 }
 
 /// The cache directories among the records of `git status --porcelain=v2 -z` output.
