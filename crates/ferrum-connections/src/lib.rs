@@ -5,3 +5,4 @@
 
 pub mod engine;
 pub mod fake_http;
+pub mod log;
