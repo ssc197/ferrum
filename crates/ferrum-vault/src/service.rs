@@ -1010,7 +1010,10 @@ impl State {
     /// new one. Waits while tests run (their log is in the directory).
     fn follow_a_move(&mut self) {
         if self.runs.is_empty() && self.dir.as_ref().is_some_and(VaultDir::moved_away) {
-            if !self.followed {
+            let new = self.cfg.config_dir.join(crate::store::DIR_NAME);
+            if std::fs::symlink_metadata(new.join(VAULT_FILE)).is_err() {
+                self.notice(format!("The vault folder in use is now {}, which holds no vault file.", new.display()));
+            } else if !self.followed {
                 self.followed = true;
                 log::warn!("vault: another Ferrum moved the vault directory; reading it from its new place");
             }
@@ -1112,7 +1115,16 @@ impl State {
     fn may_create(&self) -> Result<(), Failure> {
         let Some(d) = &self.dir else { return Ok(()) };
         if d.moved_away() {
-            return Err(fail(FailureCode::Io, "another Ferrum moved the vault folder; nothing was saved. Try again"));
+            let new = self.cfg.config_dir.join(crate::store::DIR_NAME);
+            return Err(fail(FailureCode::Io, format!("another Ferrum moved the vault folder to {}; nothing was saved. Try again", new.display())));
+        }
+        if let Some(beside) = d.new_vault_beside() {
+            return Err(invalid(format!(
+                "A vault file is in {} while this window uses {}: Ferrum does not make a new vault here. Restart Ferrum to use the vault in {}",
+                beside.parent().unwrap_or(&beside).display(),
+                d.root().display(),
+                beside.parent().unwrap_or(&beside).display()
+            )));
         }
         if let Some(beside) = d.legacy_vault_beside() {
             let (old, new) = (beside.parent().unwrap_or(&beside).display().to_string(), d.root().display().to_string());

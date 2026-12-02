@@ -1226,7 +1226,7 @@ mod through_the_service {
         let n = &notices[0];
         assert!(n.contains("opens with the older keyring entry") && n.starts_with(char::is_uppercase), "{n}");
         assert!(n.contains("\"Ferrum Vault\" does not match this vault"), "it names the entry: {n}");
-        assert!(n.contains("only key of a vault folder that was moved aside, or of a vault.bin.damaged-"), "and whose key it may be: {n}");
+        assert!(n.contains("only key of a vault folder that was moved aside, or of a file named vault.bin.damaged-(date)"), "and whose key it may be: {n}");
         assert!(n.contains("Leaving both entries in place is safe"), "{n}");
         assert!(n.contains("Credential Manager on Windows, Keychain Access on macOS") && n.contains("only if no such folder or file is wanted"), "where, and when not: {n}");
         for n in notices {
@@ -1656,10 +1656,95 @@ mod through_the_service {
         std::fs::remove_dir(new.join("log")).unwrap();
         std::fs::remove_dir(&new).unwrap();
         std::fs::rename(&legacy, &new).unwrap();
+        // I-A: an old build then makes an empty `connections/` again. The move is
+        // still followed (`vault/` now holds more than leftovers).
+        private_dir(&legacy);
+        let items = (cur.inner.raw(), old.inner.raw());
         let mut tp = catalogs("http://127.0.0.1:9");
         tp.name = "after".into();
         r.run(Command::SaveTemplate { template: tp, replaces: None }).unwrap();
         assert_eq!(r.snap().dir.as_deref(), Some(&*new), "the move is followed");
+        assert!((cur.inner.raw(), old.inner.raw()) == items, "both items unchanged");
+    }
+
+    /// I-A: a run on `connections/` whose `vault/` existed at the choice, with a
+    /// test in flight (so it does not follow a move); another Ferrum moves the folder, opens
+    /// the vault and deletes the legacy item; an old build makes `connections/` again with
+    /// its templates. A key save in the stale run must not make a vault there: the moved
+    /// vault's key would be replaced under both names.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_run_on_the_old_folder_makes_no_vault_beside_a_moved_one() {
+        let (mut script, keys) = Script::catalogs("project,env,public_key,secret_key\nCatalog,stage,pk-mig-0001,sk-mig-0001\n");
+        script.faults.insert("catalog".into(), Fault { delay_ms: 1500, ..Fault::default() });
+        let server = FakeServer::start(script).unwrap();
+        let k = &keys[0];
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        let p = pair();
+        {
+            let seed = Arc::new(MemoryKeyStore::new());
+            let mut r = Run::with(&cfg, seed.clone());
+            r.run(Command::Load).unwrap();
+            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), replaces: None }).unwrap();
+            r.run(save("catalogs/catalog/stage", &k.public_key, &k.secret_key)).unwrap();
+            drop(r);
+            std::fs::rename(cfg.join(DIR_NAME), cfg.join(LEGACY_DIR_NAME)).unwrap();
+            p.old.store(&seed.raw().unwrap()).unwrap();
+        }
+        let (legacy, new) = (cfg.join(LEGACY_DIR_NAME), cfg.join(DIR_NAME));
+        private_dir(&new);
+        private_dir(&new.join("log"));
+        // Ferrum A: its key step refuses, so it runs on `connections/` beside the leftovers.
+        p.cur.fail_store(true);
+        let mut r = Run::start(&cfg, p.restart());
+        r.run(Command::Load).unwrap();
+        assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
+        let test = r.s.send(Command::Test { refs: vec![Reference::parse("catalogs/catalog/stage").unwrap()] });
+        std::thread::sleep(Duration::from_millis(300));
+        // Ferrum B: moves the folder, opens the vault, deletes the legacy item.
+        p.cur.fail_store(false);
+        let b = VaultDir::open(&cfg, &p.restart()).unwrap();
+        assert_eq!(b.root(), new);
+        drop(VaultFile::open_with_legacy(&new, Unlock::KeyStore(&p.restart()), false).unwrap());
+        assert!(p.old.raw().is_none(), "B deleted the legacy item");
+        // An old build: `connections/` again, with its templates.
+        private_dir(&legacy);
+        std::fs::copy(new.join("connections.json"), legacy.join("connections.json")).unwrap();
+        let items = (p.cur.raw(), p.old.raw());
+        let saved = r.run(save("catalogs/other/stage", "pk-other-0001", "sk-other-0001"));
+        let _ = r.wait(test);
+        let e = saved.expect_err("refused");
+        assert!(!legacy.join(VAULT_FILE).exists(), "no vault made in the old folder");
+        assert!((p.cur.raw(), p.old.raw()) == items, "both items unchanged");
+        assert!(e.message.contains(&new.display().to_string()), "{}", e.message);
+    }
+
+    /// A run follows a move to a folder that holds no vault file: the user is
+    /// told which folder is now in use and that it holds no vault.
+    #[cfg(unix)]
+    #[test]
+    fn following_a_move_to_a_folder_without_a_vault_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        private_dir(&cfg.join(LEGACY_DIR_NAME));
+        let p = pair();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut r = Run::start(&cfg, p.restart());
+        let loaded = r.run(Command::Load);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        loaded.unwrap();
+        VaultDir::open(&cfg, &p.restart()).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), replaces: None }).unwrap();
+        let new = cfg.join(DIR_NAME);
+        assert_eq!(r.snap().dir.as_deref(), Some(&*new));
+        let told = r.snap().notices.iter().any(|n| n.contains(&new.display().to_string()) && n.contains("holds no vault file"));
+        assert!(told, "{:?}", r.snap().notices);
     }
 }
 
@@ -2095,4 +2180,44 @@ fn a_file_named_connections_is_not_a_second_vault_folder() {
         let d = VaultDir::open(t.path(), &plain()).unwrap();
         assert!(!d.notice().is_some_and(|n| n.contains("Two vault folders")), "{:?}", d.notice());
     }
+}
+
+// ---------------------------------------------------------------------------------------
+
+/// I-A: a run on the legacy folder sees a vault file in `vault/` (the mirror of
+/// `legacy_vault_beside`).
+#[cfg(unix)]
+#[test]
+fn a_run_on_the_old_folder_sees_a_vault_file_in_the_new_one() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let cfg = t.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    private_dir(&cfg.join(LEGACY_DIR_NAME));
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let d = VaultDir::open(&cfg, &plain()).unwrap();
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(d.is_legacy() && d.new_vault_beside().is_none());
+    private_dir(&cfg.join(DIR_NAME));
+    std::fs::write(cfg.join(DIR_NAME).join(VAULT_FILE), b"x").unwrap();
+    assert_eq!(d.new_vault_beside(), Some(cfg.join(DIR_NAME).join(VAULT_FILE)));
+}
+
+/// `abandon` puts back only an item that still holds what this creation wrote; one
+/// another process changed in between is left.
+#[test]
+fn abandon_leaves_an_item_changed_since_the_write() {
+    use ferrum_vault::keystore::BothItems;
+    let p = pair();
+    p.cur.store(b"before-new").unwrap();
+    p.old.store(b"before-legacy").unwrap();
+    let both = BothItems::new(&p.ks);
+    both.store(b"this-creation").unwrap();
+    p.cur.store(b"another-process").unwrap();
+    both.abandon();
+    assert!(p.cur_is(b"another-process"), "changed since: left");
+    assert!(p.old_is(b"before-legacy"), "unchanged since: put back");
 }

@@ -241,7 +241,11 @@ fn remove_leftovers_between(dir: &Path, between: impl FnOnce()) -> bool {
         None
     };
     between();
-    // Windows does not remove a file this process holds open: let go first.
+    // On Windows the clearing drops its own handle before removing the file (a file opened
+    // without delete sharing cannot be removed). A Ferrum waiting for the lock could take it
+    // in that moment on the file being removed; a vault it then wrote would be in a folder
+    // that is next moved over, which the refusal to make a vault while the other folder
+    // holds a vault file covers. A Windows check.
     #[cfg(windows)]
     drop(held);
     if std::fs::symlink_metadata(&lock).is_ok() && std::fs::remove_file(&lock).is_err() {
@@ -389,8 +393,10 @@ impl VaultDir {
     /// or an error checking it, is not taken for a move.)
     pub fn moved_away(&self) -> bool {
         // A `vault` that was there at the choice (a refused key step beside leftovers) is a
-        // move only once the legacy folder is gone too.
-        self.legacy && matches!(entry(&self.config.join(DIR_NAME)), Entry::Dir) && (!self.new_existed || matches!(entry(&self.root), Entry::Absent))
+        // move once the legacy folder is gone, or once it holds more than those leftovers
+        // (an old build may have made the legacy folder again after the move).
+        let new = self.config.join(DIR_NAME);
+        self.legacy && matches!(entry(&new), Entry::Dir) && (!self.new_existed || matches!(entry(&self.root), Entry::Absent) || !clearable(&new))
     }
 
     /// This run uses `<config>/vault` and `<config>/connections/vault.bin` exists beside it
@@ -398,6 +404,14 @@ impl VaultDir {
     pub fn legacy_vault_beside(&self) -> Option<PathBuf> {
         let p = self.config.join(LEGACY_DIR_NAME).join(crate::vault_file::VAULT_FILE);
         (!self.legacy && std::fs::symlink_metadata(&p).is_ok()).then_some(p)
+    }
+
+    /// This run uses the legacy directory and `<config>/vault/vault.bin` exists (another
+    /// Ferrum moved the vault there): no new vault is made here then, whatever made this
+    /// run stale (the mirror of [`VaultDir::legacy_vault_beside`]).
+    pub fn new_vault_beside(&self) -> Option<PathBuf> {
+        let p = self.config.join(DIR_NAME).join(crate::vault_file::VAULT_FILE);
+        (self.legacy && std::fs::symlink_metadata(&p).is_ok()).then_some(p)
     }
 
     /// The directory (the vault lives here too: [`crate::vault_file::VaultFile::open`]).

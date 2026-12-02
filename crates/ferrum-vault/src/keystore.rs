@@ -173,7 +173,7 @@ pub(crate) fn drop_legacy_copy(legacy: &dyn KeyStore, value: &[u8]) {
 /// meanwhile. No key material.
 pub fn mismatch_notice() -> String {
     format!(
-        "The vault opens with the older keyring entry \"{LEGACY_SERVICE}\". The entry \"{SERVICE}\" does not match this vault; it may be the only key of a vault folder that was moved aside, or of a vault.bin.damaged- file kept by Start Over. Leaving both entries in place is safe. They are kept in Credential Manager on Windows, Keychain Access on macOS: remove \"{SERVICE}\" only if no such folder or file is wanted, and Ferrum then finishes moving this vault to its new name at the next start."
+        "The vault opens with the older keyring entry \"{LEGACY_SERVICE}\". The entry \"{SERVICE}\" does not match this vault; it may be the only key of a vault folder that was moved aside, or of a file named vault.bin.damaged-(date) kept by Start Over. Leaving both entries in place is safe. They are kept in Credential Manager on Windows, Keychain Access on macOS: remove \"{SERVICE}\" only if no such folder or file is wanted, and Ferrum then finishes moving this vault to its new name at the next start."
     )
 }
 
@@ -189,9 +189,14 @@ pub fn mismatch_notice() -> String {
 /// A put-back that fails is logged with the item's name, never a value.
 pub struct BothItems<'a> {
     ks: &'a dyn KeyStore,
-    /// (the current item, the legacy item) before the last successful `store`.
-    before: Mutex<Option<(Item, Item)>>,
+    /// (the current item, the legacy item) before the last successful `store`, and the
+    /// value that store wrote.
+    before: Mutex<Option<Undo>>,
 }
+
+/// What [`BothItems::abandon`] needs: (the current item, the legacy item) before, and the
+/// value written.
+type Undo = (Item, Item, Zeroizing<Vec<u8>>);
 
 /// What a key store item held: its value, or nothing.
 type Item = Option<Zeroizing<Vec<u8>>>;
@@ -233,7 +238,7 @@ impl KeyStore for BothItems<'_> {
             put_back(legacy, old_before.as_deref().map(|v| &v[..]));
             return Err(e);
         }
-        *self.before.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur_before, old_before));
+        *self.before.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur_before, old_before, Zeroizing::new(value.to_vec())));
         Ok(())
     }
     fn delete(&self) -> Result<bool, KeyStoreError> {
@@ -242,11 +247,17 @@ impl KeyStore for BothItems<'_> {
     fn name(&self) -> String {
         self.ks.name()
     }
+    /// Each item is put back only if it still holds what this store wrote: one another
+    /// process changed since is left as it is (logged with its name).
     fn abandon(&self) {
-        let Some((cur, old)) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-        put_back(self.ks, cur.as_deref().map(|v| &v[..]));
+        let Some((cur, old, wrote)) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let undo = |item: &dyn KeyStore, before: Option<&[u8]>| match item.load() {
+            Ok(Some(now)) if now[..] == wrote[..] => put_back(item, before),
+            _ => log::warn!("vault: the keyring item {} changed since the new vault's key was written; it is left as it is", item.name()),
+        };
+        undo(self.ks, cur.as_deref().map(|v| &v[..]));
         if let Some(legacy) = self.ks.legacy() {
-            put_back(legacy, old.as_deref().map(|v| &v[..]));
+            undo(legacy, old.as_deref().map(|v| &v[..]));
         }
     }
 }

@@ -448,8 +448,18 @@ impl WriteLock {
     }
 }
 
+/// After a failed write of a new vault: when no vault file is there, let the key store put
+/// back what it replaced ([`KeyStore::abandon`]); a file that is there keeps the items.
+fn abandon_if_absent(dir: &Path, ks: &dyn KeyStore) {
+    match std::fs::symlink_metadata(dir.join(VAULT_FILE)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ks.abandon(),
+        _ => log::warn!("vault: a new vault's file write failed but a vault file is there; the keyring items are kept"),
+    }
+}
+
 /// Does `path` (not followed) still name the open file `f`? Unix: device and inode. Elsewhere
-/// a held file cannot be removed, so it always does.
+/// true: on Windows a file held without delete sharing is not removed, and the clearing of
+/// `vault/` drops its own handle before removing the lock file (see `store`).
 pub(crate) fn names_same_file(f: &File, path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -577,7 +587,7 @@ impl VaultFile {
             // The key was stored for a file that does not exist: let the store put back what
             // it replaced, where it can (`keystore::BothItems`).
             if let Some(ks) = stored {
-                ks.abandon();
+                abandon_if_absent(dir, ks);
             }
             return Err(e);
         }
@@ -953,5 +963,43 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         drop(first);
         assert!(waiter.join().unwrap(), "the lock held is the one on the file the path names");
+    }
+}
+
+#[cfg(test)]
+mod abandon_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct Records(AtomicBool);
+
+    impl KeyStore for Records {
+        fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+            Ok(None)
+        }
+        fn store(&self, _: &[u8]) -> Result<(), KeyStoreError> {
+            Ok(())
+        }
+        fn delete(&self) -> Result<bool, KeyStoreError> {
+            Ok(false)
+        }
+        fn abandon(&self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// After a failed write the items are put back only when the vault file
+    /// is absent; a file that is there keeps them.
+    #[test]
+    fn abandon_only_when_the_vault_file_is_absent() {
+        let d = tempfile::tempdir().unwrap();
+        let ks = Records::default();
+        abandon_if_absent(d.path(), &ks);
+        assert!(ks.0.load(Ordering::SeqCst), "absent: put back");
+        let ks = Records::default();
+        std::fs::write(d.path().join(VAULT_FILE), b"x").unwrap();
+        abandon_if_absent(d.path(), &ks);
+        assert!(!ks.0.load(Ordering::SeqCst), "there: kept");
     }
 }
