@@ -123,6 +123,8 @@ pub fn start(req: Request, tx: crossbeam_channel::Sender<Event>, wake: Arc<dyn F
     let shared = Arc::new(Shared { id: req.entry.id.clone(), state: AtomicU8::new(RUNNING), tx, wake });
     let worker = shared.clone();
     std::thread::Builder::new().name("ferrum-download".into()).spawn(move || {
+        // The shipped editor builds with `panic = "abort"`, so there a panic ends the process and
+        // this catch only takes effect in unwind builds (dev, test and the server profile).
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &worker)))
             .unwrap_or_else(|_| Err(FetchError::Network("internal error".into())));
         match result {
