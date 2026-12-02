@@ -72,6 +72,8 @@ struct Fixture {
     last: Option<Arc<Snapshot>>,
     /// Every `TestProgress` seen, in order.
     progress: Vec<(u64, usize, usize, usize)>,
+    /// `Finished` events for other ids that arrived while waiting for one.
+    early: Vec<(u64, Result<Outcome, Failure>)>,
 }
 
 impl Fixture {
@@ -83,7 +85,7 @@ impl Fixture {
         let cfg = d.path().join("config");
         let ks = Arc::new(ks);
         let (s, rx, woke) = start(&cfg, ks.clone());
-        let mut f = Fixture { _d: d, cfg, ks, server, keys, s, rx, woke, last: None, progress: Vec::new() };
+        let mut f = Fixture { _d: d, cfg, ks, server, keys, s, rx, woke, last: None, progress: Vec::new(), early: Vec::new() };
         f.run(Command::Load).unwrap();
         let t = template(&f.server.origin(), 100);
         f.run(Command::SaveTemplate { template: t, replaces: None }).unwrap();
@@ -96,6 +98,9 @@ impl Fixture {
     }
 
     fn wait(&mut self, id: u64) -> Result<Outcome, Failure> {
+        if let Some(i) = self.early.iter().position(|(got, _)| *got == id) {
+            return self.early.remove(i).1;
+        }
         loop {
             match self.rx.recv_timeout(Duration::from_secs(20)).expect("no event within 20 s") {
                 Event::Snapshot(s) => {
@@ -106,7 +111,7 @@ impl Fixture {
                 }
                 Event::TestProgress { run, done, total, failed } => self.progress.push((run, done, total, failed)),
                 Event::Finished { id: got, result } if got == id => return result,
-                Event::Finished { .. } => {}
+                Event::Finished { id: got, result } => self.early.push((got, result)),
             }
         }
     }
@@ -416,4 +421,40 @@ fn no_worker_is_left_after_a_run() {
     }
     assert!(f.rx.recv_timeout(Duration::from_millis(300)).is_err(), "no event after the run");
     assert_eq!(f.woke.load(Ordering::SeqCst), seen);
+}
+
+#[test]
+fn a_stale_result_never_lands_on_new_keys() {
+    let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
+    let slow = f.keys[0].project.clone();
+    f.server.set_script({
+        let (mut sc, _) = Script::catalogs(CSV);
+        sc.faults.insert(slow, Fault { delay_ms: 300, ..Fault::default() });
+        sc
+    });
+    let (a, b) = (f.keys[0].clone(), f.keys[1].clone());
+    f.run(save_as(&a, &a, false)).unwrap();
+    // The run tests the right keys (a pass); meanwhile other keys are saved plainly.
+    let id = f.s.send(Command::Test { refs: vec![reference_of(&a)] });
+    assert!(matches!(f.run(save_as(&a, &b, false)), Ok(Outcome::Done)));
+    tests_outcome(f.wait(id));
+    assert_eq!(f.last_test(&reference_of(&a)), None, "the old keys' pass is not shown for the new ones");
+    // A Save and Test of new keys during a run keeps its own result, not the run's.
+    f.run(save_as(&a, &a, false)).unwrap();
+    let id = f.s.send(Command::Test { refs: vec![reference_of(&a)] });
+    let save = f.s.send(save_as(&a, &b, true));
+    let pending = match f.wait(save) {
+        Ok(Outcome::TestFailed { pending, .. }) => pending,
+        r => panic!("{r:?}"),
+    };
+    tests_outcome(f.wait(id));
+    assert!(matches!(f.run(Command::ResolvePending { pending, save: true }), Ok(Outcome::Done)));
+    let lt = f.last_test(&reference_of(&a)).unwrap();
+    assert_eq!(lt.status, Some(401), "Save Anyway's failing test stays");
+    // The same keys re-saved (same lengths, same day) still count as a change.
+    f.run(save_as(&a, &a, false)).unwrap();
+    let id = f.s.send(Command::Test { refs: vec![reference_of(&a)] });
+    f.run(save_as(&a, &a, false)).unwrap();
+    tests_outcome(f.wait(id));
+    assert_eq!(f.last_test(&reference_of(&a)), None);
 }

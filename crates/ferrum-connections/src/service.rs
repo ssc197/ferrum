@@ -390,7 +390,9 @@ struct Run {
     done: usize,
     failed: usize,
     /// Results not yet saved.
-    results: Vec<(Reference, LastTest)>,
+    results: Vec<(Reference, LastTest, Option<Version>)>,
+    /// Each tested instance's version when its test was submitted.
+    versions: BTreeMap<String, Version>,
     last_progress: Option<Instant>,
     last_save: Instant,
 }
@@ -405,6 +407,9 @@ struct Pending {
     cancel: Arc<AtomicBool>,
     failed: Option<LastTest>,
 }
+
+/// See `State::version`.
+type Version = (u64, BTreeMap<String, FieldInfo>);
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 const SAVE_EVERY: Duration = Duration::from_secs(1);
@@ -464,6 +469,9 @@ struct State {
     pending: Option<Pending>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
     out: Vec<Event>,
+    /// Per reference: the sequence number of its last change through this service.
+    edits: BTreeMap<String, u64>,
+    edit_seq: u64,
 }
 
 impl State {
@@ -491,6 +499,8 @@ impl State {
             runs: BTreeMap::new(),
             pending: None,
             out: Vec::new(),
+            edits: BTreeMap::new(),
+            edit_seq: 0,
         }
     }
 
@@ -593,6 +603,20 @@ impl State {
         Ok(Engine::new(secrets, self.cfg.clock.clone(), config))
     }
 
+    /// An instance's keys as a test sees them: this service's last change of the reference
+    /// (same-length keys saved the same day differ here) and its `fields_set` (another
+    /// window's change).
+    fn version(&self, r: &Reference) -> Version {
+        let fields = self.conns.instance(r).map(|i| i.fields_set.clone()).unwrap_or_default();
+        (self.edits.get(&r.to_string()).copied().unwrap_or(0), fields)
+    }
+
+    /// Note a change of `r`'s keys or existence: results of tests begun before it are stale.
+    fn touch(&mut self, r: &Reference) {
+        self.edit_seq += 1;
+        self.edits.insert(r.to_string(), self.edit_seq);
+    }
+
     fn cancel_runs(&mut self) {
         for r in self.runs.values() {
             r.cancel.store(true, Ordering::SeqCst);
@@ -616,6 +640,7 @@ impl State {
     /// vault fails the whole run once.
     fn start_tests(&mut self, id: u64, refs: Vec<Reference>) -> Result<Option<Outcome>, Failure> {
         let mut jobs = Vec::with_capacity(refs.len());
+        let mut versions = BTreeMap::new();
         for r in &refs {
             let Some(i) = self.conns.instance(r) else {
                 return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
@@ -627,6 +652,7 @@ impl State {
                 return Err(invalid(NO_TEST));
             };
             jobs.push((r.clone(), target_of(t, i), test, !i.fields_set.is_empty()));
+            versions.insert(r.to_string(), self.version(r));
         }
         if jobs.is_empty() {
             return Ok(Some(Outcome::Tests { done: 0, failed: 0, cancelled: false }));
@@ -648,7 +674,7 @@ impl State {
             }
         }
         let n = jobs.len();
-        let run = Run { cancel, total: n, left: n, done: 0, failed: 0, results: Vec::new(), last_progress: None, last_save: Instant::now() };
+        let run = Run { cancel, total: n, left: n, done: 0, failed: 0, results: Vec::new(), versions, last_progress: None, last_save: Instant::now() };
         self.runs.insert(id, run);
         Ok(None)
     }
@@ -673,7 +699,8 @@ impl State {
         if let Some(lt) = result {
             run.done += 1;
             run.failed += usize::from(!lt.ok);
-            run.results.push((reference, lt));
+            let v = run.versions.get(&reference.to_string()).cloned();
+            run.results.push((reference, lt, v));
         }
         let end = run.left == 0;
         let results = if end || now.duration_since(run.last_save) >= SAVE_EVERY {
@@ -697,14 +724,19 @@ impl State {
 
     /// Record test results on the instances that still exist and save `connections.json`.
     /// A result for an instance that was deleted (or whose template was) is dropped.
-    fn apply_results(&mut self, results: Vec<(Reference, LastTest)>) {
+    /// Also dropped: a result for keys that changed while it ran (a save, a removal, a
+    /// delete and re-create of the same reference, or another window's new keys).
+    fn apply_results(&mut self, results: Vec<(Reference, LastTest, Option<Version>)>) {
         if results.is_empty() {
             return;
         }
         self.refresh();
         let mut next = self.conns.clone();
         let mut any = false;
-        for (r, lt) in results {
+        for (r, lt, v) in results {
+            if v.is_none_or(|v| v != self.version(&r)) {
+                continue;
+            }
             if let Some(i) = next.instance_mut(&r) {
                 i.last_test = Some(lt);
                 any = true;
@@ -1199,6 +1231,9 @@ impl State {
         }
         self.writable()?;
         let refs: Vec<Reference> = self.conns.instances_of(name).map(Instance::reference).collect();
+        for r in &refs {
+            self.touch(r);
+        }
         self.prepare_removal(&refs)?;
         let mut next = self.conns.clone();
         next.remove_template(name);
@@ -1208,6 +1243,7 @@ impl State {
 
     fn save_instance(&mut self, mut inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
         let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
+        self.touch(&r);
         let t = self.conns.check_reference(&r).map_err(invalid)?;
         check_secrets(t, &r, &secrets)?;
         self.writable()?;
@@ -1228,6 +1264,7 @@ impl State {
     }
 
     fn remove_keys(&mut self, r: &Reference) -> Result<(), Failure> {
+        self.touch(r);
         let Some(i) = self.conns.instance(r) else {
             return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
         };
@@ -1246,6 +1283,7 @@ impl State {
     }
 
     fn delete_instance(&mut self, r: &Reference) -> Result<(), Failure> {
+        self.touch(r);
         if self.conns.instance(r).is_none() {
             return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
         }
