@@ -14,7 +14,7 @@ pub mod mask;
 pub mod request;
 pub mod url;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,114 +27,38 @@ pub use mask::{MaskItem, Masker};
 pub use request::{AgentRequest, Prepared};
 
 use crate::log::{CallLog, LogEntry};
+use crate::model::Reference;
+use crate::secret::{SecretId, SecretSource, SecretValue};
 
 // ---------------------------------------------------------------------------------------
-// The secrets interface.
+// Secrets: the `SecretSource`, shared with the workers.
 
-/// The vault could not give a value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SecretsError {
-    /// The vault is locked (a passphrase vault not unlocked, the OS store refused).
-    Locked(String),
-}
+/// The vault as the engine holds it: any [`SecretSource`] that workers can share. An
+/// unlocked `Vault` owned by the connections service goes in behind a lock
+/// (`Arc<Mutex<Vault>>`, through the impls below).
+pub type SharedSecrets = Arc<dyn SecretSource + Send + Sync>;
 
-/// What the engine needs from the vault. Ids are the vault's own:
-/// `conn:<reference>#<field>` and `mcp:<name>`.
-///
-/// Implementations hold the decrypted vault on the connections service thread; the engine
-/// calls them from its workers, so they are `Send + Sync`.
-pub trait Secrets: Send + Sync {
-    /// The vault's generation; the masker is rebuilt when it changes.
-    fn generation(&self) -> u64;
-
-    /// One secret value; `Ok(None)` when that field is not set.
-    fn get(&self, id: &str) -> Result<Option<Zeroizing<String>>, SecretsError>;
-
-    /// Every secret value of the vault with its id, the previous values (kept after a
-    /// rotation) included: the masker's input. Every instance and MCP token, not only the
-    /// one being used.
-    fn for_each(&self, f: &mut dyn FnMut(&str, &str)) -> Result<(), SecretsError>;
-
-    /// Every `basic` instance's `user:password` pair, with the label
-    /// `<reference>#<username field>:<password field>`; the masker looks for the pair too
-    /// The model knows which instances use `basic`, so the vault side provides it.
-    fn for_each_basic_pair(&self, f: &mut dyn FnMut(&str, &str, &str)) -> Result<(), SecretsError> {
-        let _ = f;
-        Ok(())
-    }
-}
-
-/// An in-memory [`Secrets`].
-#[derive(Default)]
-pub struct MemorySecrets {
-    inner: Mutex<MemoryInner>,
-}
-
-#[derive(Default)]
-struct MemoryInner {
-    generation: u64,
-    values: BTreeMap<String, Zeroizing<String>>,
-    pairs: Vec<(String, Zeroizing<String>, Zeroizing<String>)>,
-    locked: bool,
-}
-
-impl MemorySecrets {
-    pub fn new() -> MemorySecrets {
-        MemorySecrets::default()
-    }
-    fn with<R>(&self, f: impl FnOnce(&mut MemoryInner) -> R) -> R {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        f(&mut g)
-    }
-    /// Set one value (`conn:<reference>#<field>` or `mcp:<name>`); a new generation.
-    pub fn set(&self, id: &str, value: &str) {
-        self.with(|m| {
-            m.values.insert(id.to_string(), Zeroizing::new(value.to_string()));
-            m.generation += 1;
-        })
-    }
-    /// Declare a `basic` pair for the masker.
-    pub fn set_basic_pair(&self, label: &str, user: &str, pass: &str) {
-        self.with(|m| {
-            m.pairs.push((label.to_string(), Zeroizing::new(user.to_string()), Zeroizing::new(pass.to_string())));
-            m.generation += 1;
-        })
-    }
-    pub fn set_locked(&self, locked: bool) {
-        self.with(|m| m.locked = locked)
-    }
-}
-
-impl Secrets for MemorySecrets {
+impl<T: SecretSource> SecretSource for Mutex<T> {
     fn generation(&self) -> u64 {
-        self.with(|m| m.generation)
+        self.lock().unwrap_or_else(|p| p.into_inner()).generation()
     }
-    fn get(&self, id: &str) -> Result<Option<Zeroizing<String>>, SecretsError> {
-        self.with(|m| {
-            if m.locked {
-                return Err(SecretsError::Locked("the vault is locked".into()));
-            }
-            Ok(m.values.get(id).cloned())
-        })
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.lock().unwrap_or_else(|p| p.into_inner()).secret(id)
     }
-    fn for_each(&self, f: &mut dyn FnMut(&str, &str)) -> Result<(), SecretsError> {
-        self.with(|m| {
-            if m.locked {
-                return Err(SecretsError::Locked("the vault is locked".into()));
-            }
-            for (k, v) in &m.values {
-                f(k, v);
-            }
-            Ok(())
-        })
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        self.lock().unwrap_or_else(|p| p.into_inner()).for_each_secret(f)
     }
-    fn for_each_basic_pair(&self, f: &mut dyn FnMut(&str, &str, &str)) -> Result<(), SecretsError> {
-        self.with(|m| {
-            for (l, u, p) in &m.pairs {
-                f(l, u, p);
-            }
-            Ok(())
-        })
+}
+
+impl<T: SecretSource> SecretSource for std::sync::RwLock<T> {
+    fn generation(&self) -> u64 {
+        self.read().unwrap_or_else(|p| p.into_inner()).generation()
+    }
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.read().unwrap_or_else(|p| p.into_inner()).secret(id)
+    }
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        self.read().unwrap_or_else(|p| p.into_inner()).for_each_secret(f)
     }
 }
 
@@ -433,7 +357,7 @@ struct PoolState {
 
 /// The request engine.
 pub struct Engine {
-    secrets: Arc<dyn Secrets>,
+    secrets: SharedSecrets,
     clock: Arc<dyn Clock>,
     config: EngineConfig,
     limits: limits::Limits,
@@ -444,7 +368,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(secrets: Arc<dyn Secrets>, clock: Arc<dyn Clock>, config: EngineConfig) -> Arc<Engine> {
+    pub fn new(secrets: SharedSecrets, clock: Arc<dyn Clock>, config: EngineConfig) -> Arc<Engine> {
         let workers = config.workers.clamp(1, 8);
         Arc::new(Engine {
             secrets,
@@ -459,30 +383,53 @@ impl Engine {
     }
 
     /// The masker for the vault's current generation, rebuilt when it changed.
-    pub fn masker(&self) -> Result<Arc<Masker>, CallError> {
+    /// Every value of the vault, current and previous (`for_each_secret`), of every instance
+    /// and MCP token, not only the one being used.
+    pub fn masker(&self) -> Arc<Masker> {
         let generation = self.secrets.generation();
         let mut slot = self.masker.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((g, m)) = slot.as_ref()
             && *g == generation
         {
-            return Ok(m.clone());
+            return m.clone();
         }
         let mut items: Vec<MaskItem> = Vec::new();
-        self.secrets
-            .for_each(&mut |id, value| {
-                let label = id.strip_prefix("conn:").unwrap_or(id);
-                items.push(MaskItem::new(label, value.as_bytes()));
-            })
-            .map_err(locked)?;
-        self.secrets
-            .for_each_basic_pair(&mut |label, user, pass| {
-                let pair = Zeroizing::new(format!("{user}:{pass}"));
-                items.push(MaskItem::new(label, pair.as_bytes()));
-            })
-            .map_err(locked)?;
+        self.secrets.for_each_secret(&mut |id, value| {
+            let label = id.mask_label();
+            let label = label.strip_prefix("[masked:").and_then(|l| l.strip_suffix(']')).unwrap_or(id.as_str());
+            items.push(MaskItem::new(label, value.expose().as_bytes()));
+        });
         let m = Arc::new(Masker::new(items));
         *slot = Some((generation, m.clone()));
-        Ok(m)
+        m
+    }
+
+    /// The masks of one call: the vault's, and the call's own `basic` pair `user:password`
+    fn masks(&self, target: &Target) -> Masks {
+        let vault = self.masker();
+        let pair = match &target.auth {
+            Auth::Basic { user, password_field } => {
+                let u = match user {
+                    BasicUser::Secret(f) => self.secret_value(target, f).map(|v| v.expose().to_string()),
+                    BasicUser::Plain(u) => Some(u.clone()),
+                };
+                match (u.map(Zeroizing::new), self.secret_value(target, password_field)) {
+                    (Some(u), Some(p)) => {
+                        let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.expose()));
+                        let label = format!("{}#{}:{}", target.reference, basic_user_label(user), password_field);
+                        Some(Masker::new(vec![MaskItem::new(label, pair.as_bytes())]))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Masks { vault, pair }
+    }
+
+    fn secret_value(&self, target: &Target, field: &str) -> Option<SecretValue> {
+        let r = Reference::parse(&target.reference).ok()?;
+        self.secrets.secret(&SecretId::conn(&r, field))
     }
 
     /// The call log, when the engine has one.
@@ -494,27 +441,20 @@ impl Engine {
     pub fn call(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, gate: &dyn Gate) -> Result<Response, CallError> {
         let started = std::time::Instant::now();
         let mut logged_path = None;
-        let mut result = self.call_inner(target, req, ctx, gate, &mut logged_path, started);
+        let masks = self.masks(target);
+        let mut result = self.call_inner(target, req, ctx, gate, &masks, &mut logged_path, started);
         // Every text that leaves the engine is masked, errors included.
-        let masker = self.masker().ok();
+        let masker = Some(&masks);
         if let Err(e) = &mut result {
-            e.message = match &masker {
-                Some(m) => m.mask_text(&e.message).0,
-                None => "[the message was withheld: the vault is locked]".into(),
-            };
-            if let Some(m) = &masker {
-                for (_, v) in &mut e.headers {
-                    *v = m.mask_text(v).0;
-                }
+            e.message = masks.mask_text(&e.message).0;
+            for (_, v) in &mut e.headers {
+                *v = masks.mask_text(v).0;
             }
         }
         if let Some(log) = &self.log {
             let path = logged_path.unwrap_or_else(|| request::printable(&req.path));
             let path = crate::log::log_path(&path, target.log_query_values);
-            let path = match &masker {
-                Some(m) => m.mask_text(&path).0,
-                None => "[withheld]".into(),
-            };
+            let path = masks.mask_text(&path).0;
             let (status, outcome, bytes, masked) = match &result {
                 Ok(r) => (Some(r.status), "ok".to_string(), Some(r.bytes), r.masked),
                 Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
@@ -546,6 +486,7 @@ impl Engine {
         req: &AgentRequest,
         ctx: &CallContext,
         gate: &dyn Gate,
+        masker: &Masks,
         logged_path: &mut Option<String>,
         started: std::time::Instant,
     ) -> Result<Response, CallError> {
@@ -555,7 +496,6 @@ impl Engine {
         }
         let prepared = request::prepare(target, req, &self.config.version)?;
         *logged_path = Some(prepared.path_and_query.clone());
-        let masker = self.masker()?;
         if masker.is_broken() {
             return Err(CallError::new(Code::VaultLocked, "the secrets could not be prepared for masking"));
         }
@@ -649,17 +589,17 @@ impl Engine {
         if ctx.cancelled() {
             return Err(cancelled());
         }
-        Ok(self.response(&masker, &prepared, raw, started.elapsed().as_millis() as u64))
+        Ok(self.response(masker, &prepared, raw, started.elapsed().as_millis() as u64))
     }
 
     /// The credentials of a target, read from the vault.
     fn credentials(&self, target: &Target) -> Result<Creds, CallError> {
+        let reference = Reference::parse(&target.reference)
+            .map_err(|e| CallError::new(Code::BadRequest, format!("{} is not a connection reference: {e}", target.reference)))?;
         let get = |field: &str| -> Result<Zeroizing<String>, CallError> {
-            let id = format!("conn:{}#{}", target.reference, field);
-            match self.secrets.get(&id) {
-                Ok(Some(v)) => Ok(v),
-                Ok(None) => Err(CallError::new(Code::NoKeys, format!("{} has no value for {field}", target.reference))),
-                Err(e) => Err(locked(e)),
+            match self.secrets.secret(&SecretId::conn(&reference, field)) {
+                Some(v) => Ok(Zeroizing::new(v.expose().to_string())),
+                None => Err(CallError::new(Code::NoKeys, format!("{} has no value for {field}", target.reference))),
             }
         };
         let mut c = Creds { headers: Vec::new(), query: None };
@@ -694,7 +634,7 @@ impl Engine {
 
     /// The agent's view of a response: listed headers, a text body masked and cut, or a
     /// note for a binary one.
-    fn response(&self, masker: &Masker, p: &Prepared, raw: http::RawResponse, elapsed_ms: u64) -> Response {
+    fn response(&self, masker: &Masks, p: &Prepared, raw: http::RawResponse, elapsed_ms: u64) -> Response {
         let mut masked = 0;
         let mut headers = returned_headers(&raw.headers);
         for (_, v) in &mut headers {
@@ -801,9 +741,40 @@ struct Creds {
     query: Option<(String, Zeroizing<String>)>,
 }
 
-fn locked(e: SecretsError) -> CallError {
-    match e {
-        SecretsError::Locked(m) => CallError::new(Code::VaultLocked, m),
+/// The vault's masker and the call's own `basic` pair, applied pair first (so the pair is
+/// replaced whole before its halves would be).
+struct Masks {
+    vault: Arc<Masker>,
+    pair: Option<Masker>,
+}
+
+impl Masks {
+    fn is_broken(&self) -> bool {
+        self.vault.is_broken() || self.pair.as_ref().is_some_and(|p| p.is_broken())
+    }
+    fn mask(&self, data: &[u8]) -> (Vec<u8>, usize) {
+        match &self.pair {
+            Some(p) => {
+                let (a, n) = p.mask(data);
+                let (b, m) = self.vault.mask(&a);
+                (b, n + m)
+            }
+            None => self.vault.mask(data),
+        }
+    }
+    fn mask_text(&self, s: &str) -> (String, usize) {
+        let (b, n) = self.mask(s.as_bytes());
+        (String::from_utf8_lossy(&b).into_owned(), n)
+    }
+    fn find(&self, data: &[u8]) -> Option<&str> {
+        self.pair.as_ref().and_then(|p| p.find(data)).or_else(|| self.vault.find(data))
+    }
+}
+
+fn basic_user_label(u: &BasicUser) -> &str {
+    match u {
+        BasicUser::Secret(f) => f,
+        BasicUser::Plain(_) => "user",
     }
 }
 

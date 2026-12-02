@@ -13,9 +13,10 @@ use ferrum_connections::engine::mask::{MaskItem, Masker};
 use ferrum_connections::engine::request::classify;
 use ferrum_connections::engine::{
     Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Code, Decision, Engine, EngineConfig,
-    FakeClock, Gate, MemorySecrets, Prepared, RateSpec, ReadPolicy, Response, SystemClock, Target, needs_approval,
+    FakeClock, Gate, Prepared, RateSpec, ReadPolicy, Response, SystemClock, Target, needs_approval,
 };
 use ferrum_connections::fake_http::{Fault, FakeServer, Script};
+use ferrum_connections::secret::{MemorySecrets, SecretId, SecretSource, SecretValue};
 use serde_json::json;
 
 const TOKEN: &str = "tok-0123456789abcdef/+=";
@@ -29,21 +30,24 @@ fn fixtures() -> PathBuf {
 
 struct Rig {
     server: FakeServer,
-    secrets: Arc<MemorySecrets>,
+    secrets: Arc<Mutex<MemorySecrets>>,
     engine: Arc<Engine>,
     target: Target,
     _dir: tempfile::TempDir,
     log_dir: PathBuf,
 }
 
-fn secrets() -> Arc<MemorySecrets> {
-    let s = Arc::new(MemorySecrets::new());
-    s.set("conn:svc/app/stage#token", TOKEN);
-    s.set("conn:svc/app/stage#public_key", USER);
-    s.set("conn:svc/app/stage#secret_key", PASS);
-    s.set("conn:svc/app/stage#value", TOKEN);
-    s.set_basic_pair("svc/app/stage#public_key:secret_key", USER, PASS);
-    s.set("conn:other/x/prod#token", OTHER);
+fn set(s: &Mutex<MemorySecrets>, id: &str, value: &str) {
+    s.lock().unwrap().insert(SecretId::parse(id).unwrap(), value);
+}
+
+fn secrets() -> Arc<Mutex<MemorySecrets>> {
+    let s = Arc::new(Mutex::new(MemorySecrets::default()));
+    set(&s, "conn:svc/app/stage#token", TOKEN);
+    set(&s, "conn:svc/app/stage#public_key", USER);
+    set(&s, "conn:svc/app/stage#secret_key", PASS);
+    set(&s, "conn:svc/app/stage#value", TOKEN);
+    set(&s, "conn:other/x/prod#token", OTHER);
     s
 }
 
@@ -177,13 +181,62 @@ fn auth_header_query_none_and_extra_headers() {
 }
 
 #[test]
-fn missing_keys_and_a_locked_vault() {
+fn missing_keys() {
     let mut r = rig(Auth::Bearer { field: "nope".into() });
     assert_eq!(r.get("/x").unwrap_err().code, Code::NoKeys);
+    r.target.reference = "Not A Reference".into();
     r.target.auth = bearer();
-    r.secrets.set_locked(true);
-    assert_eq!(r.get("/x").unwrap_err().code, Code::VaultLocked);
+    assert_eq!(r.get("/x").unwrap_err().code, Code::BadRequest);
     assert!(r.server.requests().is_empty());
+}
+
+/// A source with a previous value, as the vault keeps one after Replace Keys.
+struct WithPrevious(MemorySecrets, SecretId, SecretValue);
+
+impl SecretSource for WithPrevious {
+    fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.0.secret(id)
+    }
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        self.0.for_each_secret(f);
+        f(&self.1, &self.2);
+    }
+}
+
+#[test]
+fn previous_values_are_masked_and_refused_too() {
+    let server = FakeServer::start(Script::default()).unwrap();
+    let mut m = MemorySecrets::default();
+    m.insert(SecretId::parse("conn:svc/app/stage#token").unwrap(), TOKEN);
+    let prev = "previous-token-still-valid-77";
+    let id = SecretId::parse("conn:svc/app/stage#token").unwrap();
+    let src = WithPrevious(m, id, SecretValue::from_str_copy(prev));
+    let engine = Engine::new(Arc::new(src), Arc::new(SystemClock::new()), EngineConfig { os_roots: false, ..EngineConfig::default() });
+    let target = Target::new("svc/app/stage", &format!("{}/api", server.origin()), bearer());
+    let (a, b) = prev.split_at(10);
+    let mut req = AgentRequest::get("/concat");
+    req.query = Some(json!({"a": a, "b": b}).as_object().unwrap().clone());
+    let resp = engine.call(&target, &req, &ctx(), &AllowAll).unwrap();
+    assert_eq!(resp.body.as_deref(), Some("[masked:svc/app/stage#token]"));
+    let mut req = AgentRequest::get("/x");
+    req.query = Some(json!({"k": prev}).as_object().unwrap().clone());
+    assert_eq!(engine.call(&target, &req, &ctx(), &AllowAll).unwrap_err().code, Code::SecretInRequest);
+}
+
+#[test]
+fn a_basic_pair_is_masked_whole() {
+    // The pair `user:password` of the call's own instance, with a plain user name: the
+    // vault holds only the password, the engine adds the pair it sends.
+    let r = rig(Auth::Basic { user: BasicUser::Plain("alice".into()), password_field: "secret_key".into() });
+    let pair = STANDARD.encode(format!("alice:{PASS}"));
+    let (a, b) = pair.split_at(20);
+    let mut req = AgentRequest::get("/concat");
+    req.query = Some(json!({"a": a, "b": b}).as_object().unwrap().clone());
+    let resp = r.call(&req).unwrap();
+    assert_eq!(resp.body.as_deref(), Some("[masked:svc/app/stage#user:secret_key]"));
 }
 
 // ----------------------------------------------------------------------------- the request
@@ -456,7 +509,7 @@ fn a_new_secret_is_masked_after_the_vault_changes() {
     let mut req = AgentRequest::get("/concat");
     req.query = Some(json!({"a": a, "b": b}).as_object().unwrap().clone());
     assert_eq!(r.call(&req).unwrap().body.as_deref(), Some(fresh));
-    r.secrets.set("mcp:github", fresh);
+    set(&r.secrets, "mcp:github", fresh);
     assert_eq!(r.call(&req).unwrap().body.as_deref(), Some("[masked:mcp:github]"));
 }
 
