@@ -62,6 +62,7 @@
 //! filters.
 
 pub mod net;
+pub mod worktrees;
 
 use crate::watcher::{FsEvent, Watcher};
 use crate::Waker;
