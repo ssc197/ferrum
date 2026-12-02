@@ -79,7 +79,11 @@
 /// scratch folder on the remote host, created and recognised by the server with the rules
 /// of `ferrum_agent::scratch`). Without them: `@` lists the files named in the chat and asks
 /// to reconnect; no scratch folder on that host.
-pub const PROTOCOL_VERSION: u16 = 15;
+/// 16 = Source Control Worktrees (additive, behind [`CAP_GIT_WORKTREES`]): `GitWorktrees` /
+/// `GitWorktreesDone` on the git channel carry one JSON request of
+/// `ferrum_workspace::git::worktrees::ops` and its answer. Without it the section says to
+/// reconnect to update the server.
+pub const PROTOCOL_VERSION: u16 = 16;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -116,7 +120,11 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PATH_PROBE,
     CAP_AGENT_PATHS,
     CAP_AGENT_SCRATCH,
+    CAP_GIT_WORKTREES,
 ];
+
+/// The git channel runs worktree requests (`GitWorktrees`, protocol 16).
+pub const CAP_GIT_WORKTREES: &str = "git-worktrees";
 
 /// The agent host channel answers `AgentPaths` (protocol 15).
 pub const CAP_AGENT_PATHS: &str = "agent-paths";
