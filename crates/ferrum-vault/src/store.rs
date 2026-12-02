@@ -95,9 +95,10 @@ pub struct Choice {
 ///   in the same parent (no copy, no merge). It fails (a file held open on Windows,
 ///   permissions): the legacy directory this run, tried again next start. It fails because
 ///   `vault` exists now (another process moved it first): `vault`.
-/// * `vault` a directory with no content but an empty `log/` and a lock file, beside a
-///   legacy directory: those and `vault` are removed (`remove_file`, `remove_dir`), then the
-///   move as above. Anything else in it: nothing removed.
+/// * `vault` a directory with no content but an empty `log/` and a zero-length lock file,
+///   beside a legacy directory: after the key step, and when its lock is not held, those
+///   and `vault` are removed (`remove_file`, `remove_dir`), then the rename. Anything else
+///   in it, or a held lock: nothing removed.
 /// * `connections` an empty directory beside a used `vault`: removed (`remove_dir`), silently.
 /// * Both exist otherwise: `vault`; `connections` is left as it is, with a notice naming
 ///   both, and saying so when the vault file is in the old one.
@@ -122,21 +123,22 @@ pub fn choose_dir(config_dir: &Path, ks: &dyn KeyStore) -> Choice {
             return None;
         }
         let file = old.join(crate::vault_file::VAULT_FILE);
+        let keep = "If you move one of them away, keep the system keyring entries \"Ferrum Vault\" and \"Ferrum Connections\" as they are: each folder's vault may need its own.";
         if std::fs::symlink_metadata(new.join(crate::vault_file::VAULT_FILE)).is_err() && std::fs::symlink_metadata(&file).is_ok() {
             return Some(format!(
-                "Two vault folders exist, and the vault file is in the old one: {}. Ferrum uses {n}, which has no vault file. Move {n} away to use the vault in {o}.",
+                "Two vault folders exist: this build uses {n}, which has no vault file, and an older build of Ferrum uses {o}, whose vault file is {}. {keep}",
                 file.display()
             ));
         }
-        Some(format!("Two vault folders exist: {n} is used and {o} is left as it is. Move one of them away to stop this message."))
+        Some(format!("Two vault folders exist: this build uses {n}, and an older build of Ferrum uses {o}. {keep}"))
     };
+    // A `vault` holding only leftovers is cleared, but only after the key step (below).
+    let mut clear_new = false;
     match entry(&new) {
         Entry::Absent => {}
         Entry::Link => return use_new(Some(format!("The vault folder {n} is a symbolic link, which Ferrum does not use. Nothing was moved."))),
         Entry::Other => return use_new(Some(format!("{n} is not a directory, so the vault cannot be opened. Nothing was moved; move that file away."))),
-        Entry::Dir if matches!(entry(&old), Entry::Dir) && remove_leftovers(&new) => {
-            log::info!("vault: removed the empty {n} to move {o} in its place");
-        }
+        Entry::Dir if matches!(entry(&old), Entry::Dir) && clearable(&new) => clear_new = true,
         _ => return use_new(both()),
     }
     match entry(&old) {
@@ -150,6 +152,12 @@ pub fn choose_dir(config_dir: &Path, ks: &dyn KeyStore) -> Choice {
                     NotMoved::Mismatch => crate::keystore::mismatch_notice(),
                     NotMoved::Because(why) => format!("The vault folder {o} was not moved to {n}: {why}. It is used as it is for now; the move is tried again at the next start."),
                 });
+            }
+            if clear_new {
+                if !remove_leftovers(&new) {
+                    return use_new(both());
+                }
+                log::info!("vault: removed the empty {n} to move {o} in its place");
             }
             match rename_dir(&old, &new) {
                 Ok(()) => {
@@ -171,23 +179,16 @@ fn is_empty_dir(p: &Path) -> bool {
     std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none())
 }
 
-/// `dir` holds nothing but an empty `log/` and a lock file (what a run that never made a
-/// vault leaves): remove those and `dir`. False, with nothing else removed, when anything
-/// else is there or a removal fails.
-fn remove_leftovers(dir: &Path) -> bool {
+/// `dir` holds nothing but an empty `log/` directory and a `vault.lock` that is a regular
+/// file of length 0 (what a run that never made a vault leaves). Checks only.
+pub fn clearable(dir: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else { return false };
-    let mut names = Vec::new();
     for e in rd {
         let Ok(e) = e else { return false };
-        names.push(e.file_name());
-    }
-    let lock = std::ffi::OsStr::new(crate::vault_file::LOCK_FILE);
-    let log = std::ffi::OsStr::new("log");
-    for name in &names {
-        let p = dir.join(name);
-        let ok = if name == lock {
-            matches!(entry(&p), Entry::Other)
-        } else if name == log {
+        let (name, p) = (e.file_name(), e.path());
+        let ok = if name == std::ffi::OsStr::new(crate::vault_file::LOCK_FILE) {
+            std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file() && m.len() == 0)
+        } else if name == std::ffi::OsStr::new("log") {
             matches!(entry(&p), Entry::Dir) && is_empty_dir(&p)
         } else {
             false
@@ -196,14 +197,68 @@ fn remove_leftovers(dir: &Path) -> bool {
             return false;
         }
     }
-    for name in &names {
-        let p = dir.join(name);
-        let r = if name == lock { std::fs::remove_file(&p) } else { std::fs::remove_dir(&p) };
-        if r.is_err() {
-            return false;
+    true
+}
+
+/// Remove a [`clearable`] `dir`: first its lock is taken (another running Ferrum that holds
+/// it: nothing is removed), then the lock file, the empty `log/`, and `dir` itself. When a
+/// removal fails part-way, at most the zero-length lock file and the empty `log/` can have
+/// been removed, and `dir` stays. True: `dir` is gone.
+fn remove_leftovers(dir: &Path) -> bool {
+    remove_leftovers_between(dir, || {})
+}
+
+/// [`remove_leftovers`], running `between` after the checks and before the removals (tests).
+fn remove_leftovers_between(dir: &Path, between: impl FnOnce()) -> bool {
+    if !clearable(dir) {
+        return false;
+    }
+    let lock = dir.join(crate::vault_file::LOCK_FILE);
+    let held = if std::fs::symlink_metadata(&lock).is_ok() {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
+        match o.open(&lock) {
+            Ok(f) if f.try_lock().is_ok() => Some(f),
+            _ => return false,
+        }
+    } else {
+        None
+    };
+    between();
+    // Windows does not remove a file this process holds open: let go first.
+    #[cfg(windows)]
+    drop(held);
+    if std::fs::symlink_metadata(&lock).is_ok() && std::fs::remove_file(&lock).is_err() {
+        return false;
+    }
+    #[cfg(not(windows))]
+    drop(held);
+    let log = dir.join("log");
+    if std::fs::symlink_metadata(&log).is_ok() && std::fs::remove_dir(&log).is_err() {
+        return false;
     }
     std::fs::remove_dir(dir).is_ok()
+}
+
+/// With a new item that differs from the legacy one: move only on a definite answer.
+/// `cur`: what the new item does with the vault files; `old`: the same for the legacy item,
+/// asked only when needed.
+fn decide(cur: KeyCheck, old: impl FnOnce() -> KeyCheck) -> Result<(), NotMoved> {
+    let unreadable = || NotMoved::Because("its vault file could not be read".into());
+    match cur {
+        KeyCheck::Opens => Ok(()),
+        KeyCheck::Unreadable => Err(unreadable()),
+        KeyCheck::DoesNotOpen => match old() {
+            KeyCheck::DoesNotOpen => Ok(()),
+            KeyCheck::Unreadable => Err(unreadable()),
+            KeyCheck::Opens => Err(NotMoved::Mismatch),
+        },
+    }
 }
 
 /// Why [`secure_the_key`] keeps the legacy directory.
@@ -242,15 +297,7 @@ fn secure_the_key(old: &Path, ks: &dyn KeyStore) -> Result<(), NotMoved> {
         Some(cur) if cur[..] == item[..] => Ok(()),
         // Never overwritten here. It moves only on a definite answer: the new item opens
         // the vault, or the file was read and the legacy item does not open it either.
-        Some(cur) => match VaultFile::check_key_item(old, &cur) {
-            KeyCheck::Opens => Ok(()),
-            KeyCheck::Unreadable => Err(unreadable()),
-            KeyCheck::DoesNotOpen => match VaultFile::check_key_item(old, &item) {
-                KeyCheck::DoesNotOpen => Ok(()),
-                KeyCheck::Unreadable => Err(unreadable()),
-                KeyCheck::Opens => Err(NotMoved::Mismatch),
-            },
-        },
+        Some(cur) => decide(VaultFile::check_key_item(old, &cur), || VaultFile::check_key_item(old, &item)),
         None => {
             ks.store(&item).map_err(|e| NotMoved::Because(format!("its key could not be copied to \"{SERVICE}\" ({e})")))?;
             match ks.load() {
@@ -325,10 +372,11 @@ impl VaultDir {
         self.legacy
     }
 
-    /// This run uses the legacy directory and `<config>/vault` exists now: another process
-    /// moved it. The caller opens the directory again.
+    /// This run uses the legacy directory and `<config>/vault` is a directory now: another
+    /// process moved it. The caller opens the directory again. (Anything else at that name,
+    /// or an error checking it, is not taken for a move.)
     pub fn moved_away(&self) -> bool {
-        self.legacy && !matches!(entry(&self.config.join(DIR_NAME)), Entry::Absent)
+        self.legacy && matches!(entry(&self.config.join(DIR_NAME)), Entry::Dir)
     }
 
     /// This run uses `<config>/vault` and `<config>/connections/vault.bin` exists beside it
@@ -426,6 +474,32 @@ mod tests {
         let mut names: Vec<_> = std::fs::read_dir(cd.root()).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, vec![CONNECTIONS_FILE, FOLDERS_FILE]);
+    }
+
+    /// The decision after the new item did not open the vault: the legacy check could not
+    /// read the file (it read fine for the new item a moment before): no answer, no move.
+    #[test]
+    fn an_unreadable_legacy_check_after_a_definite_new_one_keeps_the_folder() {
+        use crate::vault_file::KeyCheck::*;
+        assert!(matches!(decide(Unreadable, || DoesNotOpen), Err(NotMoved::Because(_))));
+        assert!(matches!(decide(DoesNotOpen, || Unreadable), Err(NotMoved::Because(_))));
+        assert!(matches!(decide(DoesNotOpen, || Opens), Err(NotMoved::Mismatch)));
+        assert!(decide(DoesNotOpen, || DoesNotOpen).is_ok());
+        assert!(decide(Opens, || panic!("not asked")).is_ok());
+    }
+
+    /// A file appears in `vault/` between the listing and the removal: the directory is not
+    /// removed; at most the checked zero-length lock file and the empty `log/` are.
+    #[test]
+    fn a_file_appearing_during_the_clearing_stops_it() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("vault");
+        ferrum_platform::private::ensure_private_dir(&dir).unwrap();
+        ferrum_platform::private::ensure_private_dir(&dir.join("log")).unwrap();
+        std::fs::write(dir.join(crate::vault_file::LOCK_FILE), b"").unwrap();
+        let cleared = remove_leftovers_between(&dir, || std::fs::write(dir.join("connections.json"), b"{}").unwrap());
+        assert!(!cleared);
+        assert!(dir.is_dir() && dir.join("connections.json").exists(), "the new file and its folder stay");
     }
 
     #[test]

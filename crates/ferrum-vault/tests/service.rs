@@ -192,7 +192,14 @@ fn first_secret_creates_a_key_store_vault_in_one_write() {
     let mut f = Fixture::new(MemoryKeyStore::new());
     assert!(!f.root().join(VAULT_FILE).exists());
     let rev = f.snap().rev;
+    // The service sends a command's events and only then calls the waker: wait until the
+    // two commands of `Fixture::new` (Load, SaveTemplate) have both woken it.
+    let t = std::time::Instant::now();
+    while f.woke.load(Ordering::SeqCst) < 2 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::yield_now();
+    }
     let woke = f.woke.load(Ordering::SeqCst);
+    assert_eq!(woke, 2, "one wake per command so far");
     // Exactly: one snapshot, then Finished, then one waker call.
     let id = f.s.send(save("catalogs/catalog/stage", &PAIR));
     match f.rx.recv_timeout(Duration::from_secs(10)).unwrap() {

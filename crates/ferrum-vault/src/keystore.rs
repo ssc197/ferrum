@@ -96,15 +96,10 @@ impl KeyStore for MigratingKeyStore {
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
         self.current.store(value)
     }
-    /// The current item, and the legacy one when it holds the same key (the copy of an
-    /// unfinished move); a legacy item with another value is not this key and is left.
+    /// The current item only. The legacy item is deleted by one path alone: the open of a
+    /// vault in `vault/`, after a key opened it there.
     fn delete(&self) -> Result<bool, KeyStoreError> {
-        let value = self.current.load()?;
-        let had = self.current.delete()?;
-        if let Some(v) = value {
-            drop_legacy_copy(&*self.legacy, &v);
-        }
-        Ok(had)
+        self.current.delete()
     }
     fn legacy(&self) -> Option<&dyn KeyStore> {
         Some(&*self.legacy)
@@ -163,8 +158,47 @@ pub(crate) fn drop_legacy_copy(legacy: &dyn KeyStore, value: &[u8]) {
 /// meanwhile. No key material.
 pub fn mismatch_notice() -> String {
     format!(
-        "The vault opens with its key stored under the old name \"{LEGACY_SERVICE}\", and the newer entry \"{SERVICE}\" in the system keyring does not match it. Remove the \"{SERVICE}\" entry (Credential Manager on Windows, Keychain Access on macOS) and Ferrum finishes moving the vault to its new name at the next start; meanwhile the vault opens with the older entry."
+        "The vault opens with the older keyring entry \"{LEGACY_SERVICE}\". The entry \"{SERVICE}\" does not match this vault; it may be the only key of a vault folder that was moved aside or started over. Remove it only if no such folder is wanted: Ferrum then finishes moving this vault to its new name at the next start."
     )
+}
+
+/// The store a new key-store vault is made with while the folder in use is still the one
+/// of before the rename: the key goes under the legacy service too, so
+/// an old build opens that vault. The legacy item is written first and read back; then
+/// the current one. A failure puts back what was there and fails the write, so the vault
+/// is not made (`VaultFile::create` writes no file when the store fails).
+pub struct BothItems<'a>(pub &'a dyn KeyStore);
+
+impl KeyStore for BothItems<'_> {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.0.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        let Some(legacy) = self.0.legacy() else { return self.0.store(value) };
+        let before = legacy.load()?;
+        let put_back = || {
+            let _ = match &before {
+                Some(v) => legacy.store(v),
+                None => legacy.delete().map(|_| ()),
+            };
+        };
+        legacy.store(value)?;
+        match legacy.load() {
+            Ok(Some(back)) if back[..] == value[..] => {}
+            _ => {
+                put_back();
+                return Err(KeyStoreError::Failed(format!("the key could not be stored under \"{LEGACY_SERVICE}\"")));
+            }
+        }
+        if let Err(e) = self.0.store(value) {
+            put_back();
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.0.delete()
+    }
 }
 
 /// An in-memory store for tests: it can be unavailable (no Secret Service) or fail writes.

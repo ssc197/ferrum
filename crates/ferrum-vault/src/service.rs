@@ -573,6 +573,8 @@ struct State {
     import: Option<Import>,
     /// What the user is told once per run: sentences, no key material.
     notices: Vec<String>,
+    /// The load's open to settle the key failed in this run: not tried again.
+    settle_failed: bool,
 }
 
 impl State {
@@ -606,6 +608,7 @@ impl State {
             edit_seq: 0,
             import: None,
             notices: Vec::new(),
+            settle_failed: false,
         }
     }
 
@@ -1053,7 +1056,7 @@ impl State {
     /// The vault stays locked as it was; a failure here changes nothing and is reported by
     /// the vault's first use.
     fn settle_legacy_key(&mut self) {
-        if self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() || self.keep_legacy() {
+        if self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() || self.keep_legacy() || self.settle_failed {
             return;
         }
         let ks = self.cfg.keystore.clone();
@@ -1070,7 +1073,11 @@ impl State {
         let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) else { return };
         match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), false) {
             Ok(v) => self.note_legacy(&v),
-            Err(e) => log::warn!("vault: the vault did not open to settle its key: {e}"),
+            Err(e) => {
+                // A lasting state (no item that opens the vault): one attempt per run.
+                self.settle_failed = true;
+                log::warn!("vault: the vault did not open to settle its key: {e}");
+            }
         }
         self.stamps[2] = stamp(&root.join(VAULT_FILE));
     }
@@ -1101,11 +1108,13 @@ impl State {
             return Err(fail(FailureCode::Io, "another Ferrum moved the vault folder; nothing was saved. Try again"));
         }
         if let Some(beside) = d.legacy_vault_beside() {
-            return Err(invalid(format!(
-                "A vault file is still in {} beside {}: Ferrum does not make a new vault while it is there. Move one of the two folders away",
-                beside.parent().unwrap_or(&beside).display(),
-                d.root().display()
-            )));
+            let (old, new) = (beside.parent().unwrap_or(&beside).display().to_string(), d.root().display().to_string());
+            let way = if crate::store::clearable(d.root()) {
+                format!("Restart Ferrum to finish moving the vault to {new}")
+            } else {
+                "Move one of the two folders away, and keep the system keyring entries \"Ferrum Vault\" and \"Ferrum Connections\" as they are".to_string()
+            };
+            return Err(invalid(format!("A vault file is still in {old} beside {new}: Ferrum does not make a new vault while it is there. {way}")));
         }
         Ok(())
     }
@@ -1212,11 +1221,14 @@ impl State {
         }
         let root = self.dir()?.root().to_path_buf();
         let ks = self.cfg.keystore.clone();
+        let keep = self.keep_legacy();
         match self.kind {
             None if !create => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
             None => match self.may_create().map(|()| self.setup.get_or_insert_with(|| setup(&*ks)))? {
                 Setup::Passphrase { why } => Err(no_keyring(why)),
-                Setup::KeyStore => match VaultFile::create(&root, NewKey::KeyStore(&*ks)) {
+                // In the folder of before the rename, the key goes under both names, so an old
+                // build opens this vault too.
+                Setup::KeyStore => match if keep { VaultFile::create(&root, NewKey::KeyStore(&crate::keystore::BothItems(&*ks))) } else { VaultFile::create(&root, NewKey::KeyStore(&*ks)) } {
                     Ok(v) => {
                         self.put_vault(v);
                         Ok(())
