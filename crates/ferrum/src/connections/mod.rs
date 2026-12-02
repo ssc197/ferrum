@@ -1,7 +1,8 @@
 //! The Connections section of the Agent Customizations view: the UI
 //! on top of `ferrum-connections`. Nothing here runs, reads or creates anything until the
-//! section is first used (a `connections.*` command, or the section shown): then
-//! [`ensure_started`] starts the service thread and sends `Load`.
+//! section is first used (a `connections.*` command; showing the section will start it too
+//! once the view exists, later work): then [`ensure_started`] starts the service thread and
+//! sends `Load`.
 //!
 //! * The service thread owns the files, the vault and the engine; this side only sends
 //!   commands and keeps the last secret-free [`Snapshot`]. Events come back on a channel and
@@ -32,7 +33,7 @@ use crate::notify::Level;
 use crate::workbench::Workbench;
 use ferrum_connections::engine::SystemClock;
 use ferrum_connections::keystore::{OsKeyStore, SERVICE, Setup};
-use ferrum_connections::service::{Command, Event, Failure, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
+use ferrum_connections::service::{Command, Event, Failure, FailureCode, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
 use ferrum_connections::vault::{KdfParams, KeyKind};
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
@@ -69,6 +70,8 @@ pub struct Conn {
     svc: Option<Service>,
     rx: Option<Receiver<Event>>,
     pending: HashMap<u64, Pending>,
+    /// [`STOPPED`] was shown for the service that ended last.
+    stop_shown: bool,
 }
 
 pub fn st(wb: &mut Workbench) -> &mut Conn {
@@ -142,13 +145,14 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             Ok(ev) => ev,
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
-                // the thread ended (it panicked): forget it; the next use starts a new one
-                let c = st(wb);
-                c.rx = None;
-                c.svc = None;
-                c.pending.clear();
-                c.loaded = false;
-                fail(wb, &Failure { code: ferrum_connections::service::FailureCode::Io, message: "The connections service stopped.".into() });
+                // the thread ended (it panicked): forget it (the next use starts a new
+                // one), show it once, and end every command in flight with that failure so
+                // no run, import or prompt stays in progress
+                let waiting = stop(st(wb));
+                fail(wb, &stopped());
+                for then in waiting {
+                    then(wb, cx, Err(stopped()));
+                }
                 any = true;
                 break;
             }
@@ -198,12 +202,46 @@ pub fn folder_key(wb: &Workbench) -> Option<String> {
     crate::agent::customize::root_key(wb)
 }
 
-/// Record a failure and show it (an error toast with the message; messages never hold a value).
-pub fn fail(wb: &mut Workbench, f: &Failure) {
-    st(wb).error = Some(f.message.clone());
-    wb.notify(Level::Error, &f.message);
+/// The failure every command in flight gets when the service thread ends.
+pub const STOPPED: &str = "The connections service stopped.";
+
+fn stopped() -> Failure {
+    Failure { code: FailureCode::Io, message: STOPPED.into() }
 }
 
+/// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
+/// the order they were sent. From now on [`fail`] shows [`STOPPED`] once.
+fn stop(c: &mut Conn) -> Vec<Pending> {
+    c.rx = None;
+    c.svc = None;
+    c.loaded = false;
+    c.stop_shown = false;
+    let mut waiting: Vec<(u64, Pending)> = c.pending.drain().collect();
+    waiting.sort_by_key(|(id, _)| *id);
+    waiting.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Does `f` get a toast? Everything does, except [`STOPPED`] after its first one (each
+/// command in flight fails with it at once).
+fn toast_once(c: &mut Conn, f: &Failure) -> bool {
+    if f.code == FailureCode::Io && f.message == STOPPED {
+        return !std::mem::replace(&mut c.stop_shown, true);
+    }
+    true
+}
+
+/// Record a failure and show it (an error toast with the message; messages never hold a
+/// value). The service stopping is shown once, however many commands were in flight.
+pub fn fail(wb: &mut Workbench, f: &Failure) {
+    let c = st(wb);
+    c.error = Some(f.message.clone());
+    if toast_once(c, f) {
+        wb.notify(Level::Error, &f.message);
+    }
+}
+
+/// `/connections/vault`. Before the first snapshot (not started, or `Load` not answered yet)
+/// every key is null, `state` included.
 fn vault_json(snap: Option<&Snapshot>) -> Value {
     let Some(s) = snap else { return json!({"state": Value::Null, "kind": Value::Null, "setup": Value::Null, "reason": Value::Null}) };
     let kind = |k: Option<KeyKind>| match k {
@@ -262,4 +300,41 @@ pub fn dump(wb: &Workbench) -> Value {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop() -> Pending {
+        Box::new(|_, _, _| {})
+    }
+
+    #[test]
+    fn a_stopped_service_hands_back_every_callback_in_order() {
+        let mut c = Conn { started: true, loaded: true, ..Default::default() };
+        for id in [3, 1, 2] {
+            c.pending.insert(id, noop());
+        }
+        let waiting = stop(&mut c);
+        assert_eq!(waiting.len(), 3, "every command in flight gets its failure");
+        assert!(c.pending.is_empty());
+        assert!(!c.loaded);
+        assert!(c.svc.is_none() && c.rx.is_none());
+    }
+
+    #[test]
+    fn the_stop_is_toasted_once_and_other_failures_always() {
+        let mut c = Conn::default();
+        let _ = stop(&mut c);
+        assert!(toast_once(&mut c, &stopped()));
+        assert!(!toast_once(&mut c, &stopped()), "the callbacks' failures add no toast");
+        assert!(!toast_once(&mut c, &stopped()));
+        let other = Failure { code: FailureCode::Io, message: "connections.json: bad".into() };
+        assert!(toast_once(&mut c, &other));
+        assert!(toast_once(&mut c, &other));
+        // the next service that ends is shown again
+        let _ = stop(&mut c);
+        assert!(toast_once(&mut c, &stopped()));
+    }
 }
