@@ -7,5 +7,7 @@
 //! (the JSON files under `<config>/connections/`), [`import`] (CSV / TSV, JSON and `.env`
 //! parsers with a preview that never shows a value).
 
+pub mod keystore;
 pub mod model;
 pub mod secret;
+pub mod vault;

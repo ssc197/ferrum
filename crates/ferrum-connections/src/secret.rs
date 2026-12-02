@@ -114,6 +114,12 @@ impl SecretId {
         Err(format!("'{s}' is not a vault id"))
     }
 
+    /// An id read back from the vault file as it is: a newer Ferrum may have written a kind
+    /// this one does not know, and it must survive a rewrite.
+    pub(crate) fn from_stored(s: String) -> Self {
+        SecretId(s)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
