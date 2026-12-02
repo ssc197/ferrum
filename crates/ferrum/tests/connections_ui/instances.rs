@@ -89,12 +89,12 @@ fn walk(d: &Path) -> Vec<PathBuf> {
 }
 
 /// Security: no dump of the run, no file it left (config, connections files, state,
-/// logs) and not its output holds a typed value (any part with [`MARK`]); `skip`: the
-/// directories that hold what the user typed into a document. Returns the dumps read.
-fn no_file_holds_a_value(e: &Env, out: &str, skip: &[PathBuf]) -> usize {
+/// logs, session) and not its output holds a typed value (any part with [`MARK`]). Returns
+/// the dumps read.
+fn no_file_holds_a_value(e: &Env, out: &str) -> usize {
     let mut dumps = 0;
     for p in walk(&e.root) {
-        if p == e.root.join("script.txt") || skip.iter().any(|s| p.starts_with(s)) {
+        if p == e.root.join("script.txt") {
             continue;
         }
         let bytes = std::fs::read(&p).unwrap();
@@ -142,7 +142,7 @@ fn an_instance_is_added_through_quick_input() {
     let i = instance(&e, "catalog", "stage");
     assert_eq!(i["label"], "Catalog");
     assert_eq!(i["last_test"]["ok"], true, "Save and Test records the test: {i}");
-    no_file_holds_a_value(&e, &out, &[]);
+    no_file_holds_a_value(&e, &out);
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn a_failed_test_offers_save_anyway_edit_cancel_and_cancel_saves_nothing() {
     assert_eq!(a["modal"], Value::Null);
     assert_eq!(a["connections"]["counts"]["instances"], 0, "nothing was saved");
     assert_eq!(connections_json(&e)["instances"], json!([]));
-    no_file_holds_a_value(&e, &out, &[]);
+    no_file_holds_a_value(&e, &out);
 }
 
 /// The keys after the public key's step is up (for a step [`asks`] already waited for).
@@ -217,7 +217,7 @@ fn save_anyway_saves_and_the_row_shows_the_failure() {
     let i = instance(&e, "catalog", "stage");
     assert_eq!((i["last_test"]["ok"].clone(), i["last_test"]["status"].clone()), (json!(false), json!(401)), "{i}");
     assert_eq!(i["fields_set"]["secret_key"]["len"], WRONG.len());
-    no_file_holds_a_value(&e, &out, &[]);
+    no_file_holds_a_value(&e, &out);
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn replace_keys_keeps_the_old_ones_as_previous_and_restore_swaps_back() {
     let (e, server) = setup(&[("catalogs/catalog/stage", &[("public_key", PK), ("secret_key", SK)])]);
     let note = "Restored the previous keys of 1 instance.";
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}{}{}{}{}{ENDED}{}{}wait-for 5000 /agent/customize/progress/notes/connections.note:i:catalogs~1catalog~1stage/text == \"{note}\"\n{}{ENDED}{}",
+        "{SHOWN}{}{PAINTED}{}{}{}{}{}{}{ENDED}{}{}{}wait-for 5000 /agent/customize/progress/notes/connections.note:i:catalogs~1catalog~1stage/text == \"{note}\"\n{}{ENDED}{}",
         unlock(),
         cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
         cmd("connections.test.select", json!({"key": KEY})),
@@ -234,6 +234,8 @@ fn replace_keys_keeps_the_old_ones_as_previous_and_restore_swaps_back() {
         dump(&e, "replaced.json"),
         cmd("connections.test", json!({"key": KEY})),
         dump(&e, "a.json"),
+        // another row selected: the note selects the row it is about
+        cmd("connections.test.select", json!({"key": "p:catalogs/catalog"})) + "settle\n",
         cmd("connections.restorePrevious", json!({"key": KEY})),
         cmd("connections.test", json!({"key": KEY})),
         dump(&e, "b.json")
@@ -247,9 +249,11 @@ fn replace_keys_keeps_the_old_ones_as_previous_and_restore_swaps_back() {
     let b = row(&e, "b.json", KEY);
     assert_eq!(b["state"], "ok", "the old keys are back: {b}");
     assert!(b["text"].as_str().unwrap().contains("200"), "{b}");
+    let view = state(&e, "b.json")["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.agentCustomizations").map(|v| v["state"].clone()).expect("the view");
+    assert_eq!(view["selected"], KEY, "the note's row is selected");
     assert_eq!(details(&e, "b.json", KEY).first().map(String::as_str), Some(note), "the note under the row");
     assert_eq!(server.requests().len(), 2);
-    no_file_holds_a_value(&e, &out, &[]);
+    no_file_holds_a_value(&e, &out);
 }
 
 #[test]
@@ -273,7 +277,8 @@ fn replace_keys_of_a_project_does_its_environments_one_after_another_and_forget_
         cmd("connections.test", json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json"),
         cmd("connections.forgetPrevious", json!({"key": "p:catalogs/catalog"})),
-        cmd("connections.test.select", json!({"key": KEY})),
+        // the note selects the project's row; then the environment's
+        "wait-for 5000 /agent/customize/progress/notes/connections.note:p:catalogs~1catalog/text == \"Forgot the previous keys.\"\n".to_string() + &cmd("connections.test.select", json!({"key": KEY})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -289,7 +294,9 @@ fn replace_keys_of_a_project_does_its_environments_one_after_another_and_forget_
     let d = details(&e, "b.json", KEY);
     assert!(d.iter().any(|l| l.starts_with("secret_key: set")), "{d:?}");
     assert!(!d.iter().any(|l| l == "Previous keys are kept"), "forgotten: {d:?}");
-    no_file_holds_a_value(&e, &out, &[]);
+    let notes = state(&e, "b.json")["agent"]["customize"]["progress"]["notes"].clone();
+    assert_eq!(notes["connections.note:p:catalogs/catalog"]["text"], "Forgot the previous keys.", "{notes}");
+    no_file_holds_a_value(&e, &out);
 }
 
 #[test]
@@ -322,7 +329,7 @@ fn edit_changes_a_variable_and_keeps_the_keys() {
     let r = row(&e, "a.json", KEY);
     assert_eq!(r["state"], "ok", "{r}");
     assert_eq!(server.requests().len(), 1);
-    no_file_holds_a_value(&e, &out, &[]);
+    no_file_holds_a_value(&e, &out);
 }
 
 #[test]
@@ -349,6 +356,64 @@ fn a_pasted_key_with_a_newline_is_accepted() {
     assert!(r["text"].as_str().unwrap().contains("200"), "{r}");
     assert_eq!(server.requests().len(), 1);
     assert_eq!(instance(&e, "catalog", "stage")["fields_set"]["secret_key"]["len"], SK.len());
-    // the document the user typed the key into is theirs: its journal is not checked
-    no_file_holds_a_value(&e, &out, &[e.root.join("state")]);
+    // every file, the session's and the state's too (the document was emptied)
+    no_file_holds_a_value(&e, &out);
+}
+
+/// The catalogs template with a plain user name (`username_is_secret: false`).
+fn plain_user_template(origin: &str) -> ferrum_connections::model::Template {
+    let mut t = catalogs_template(origin);
+    t.auth = serde_json::from_value(json!({"scheme": "basic", "username": "public_key", "password": "secret_key", "username_is_secret": false})).unwrap();
+    t
+}
+
+#[test]
+fn replace_keys_of_an_environment_without_an_instance_asks_what_add_asks() {
+    let server = FakeServer::start(Script::catalogs(CSV).0).expect("the fake server");
+    let e = env();
+    seed(&e, &[plain_user_template(&server.origin())], &[("catalogs/catalog/stage", &[("secret_key", SK)])]);
+    let tst = "catalogs/catalog/tst";
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}{}text {TST_SK}\nkey enter\nwait-for 5000 /quickInput/mode == \"prompt\"\n{}text {TST_PK}\nkey enter\n{}wait-for 15000 /connections/counts/instances == 2\n{}{}settle\nwait 200\n{}",
+        unlock(),
+        cmd("connections.replaceKeys", json!({"key": "i:catalogs/catalog/tst"})),
+        asks("secret_key", tst),
+        dump(&e, "plain.json"),
+        pick("Save and Test"),
+        cmd("connections.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("connections.test.select", json!({"key": "i:catalogs/catalog/tst"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = state(&e, "plain.json")["quickInput"].clone();
+    assert_eq!((q["mode"].clone(), q["message"].clone()), (json!("prompt"), json!(format!("public_key for {tst}"))), "the plain user name is asked: {q}");
+    let i = instance(&e, "catalog", "tst");
+    assert_eq!(i["plain"]["public_key"], TST_PK, "{i}");
+    assert_eq!(i["fields_set"]["secret_key"]["len"], TST_SK.len());
+    assert_eq!(i["label"], json!(null), "no label was given for catalog");
+    let r = row(&e, "a.json", "i:catalogs/catalog/tst");
+    assert_eq!(r["state"], "ok", "{r}");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn a_new_base_url_clears_the_last_test() {
+    let (e, server) = setup(&[("catalogs/catalog/stage", &[("public_key", PK), ("secret_key", SK)])]);
+    let url = format!("{}/p/catalog/stage", server.origin());
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}{ENDED}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext {url}\nkey enter\n{}wait 500\n{}",
+        unlock(),
+        cmd("connections.test", json!({"key": KEY})),
+        cmd("connections.edit", json!({"key": KEY})),
+        pick("Base URL"),
+        pick("Done"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let i = instance(&e, "catalog", "stage");
+    assert_eq!(i["base_url"], json!(url), "{i}");
+    assert_eq!(i["last_test"], json!(null), "the last test was of the old URL: {i}");
+    assert_eq!(server.requests().len(), 1);
 }

@@ -236,6 +236,11 @@ fn step(wb: &mut Workbench, mut d: Draft) {
             return;
         }
     };
+    // Replace Keys of an environment without an instance yet: it is added (its plain values
+    // and variables are asked too, then Save and Test / Save / Cancel)
+    if d.mode != Mode::Add && snap.connections.instance(&r).is_none() {
+        d.mode = Mode::Add;
+    }
     if !d.loaded {
         if let Some(i) = snap.connections.instance(&r) {
             d.plain = i.plain.clone();
@@ -514,7 +519,12 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
                     {
                         wb.notify(Level::Error, &sentence(&e.0));
                     } else {
-                        inst.base_url = Some(text.to_string()).filter(|s| !s.is_empty());
+                        let url = Some(text.to_string()).filter(|s| !s.is_empty());
+                        if url != inst.base_url {
+                            // the last test was of the other URL
+                            inst.last_test = None;
+                        }
+                        inst.base_url = url;
                     }
                     edit_pick(wb, inst);
                 });
@@ -586,6 +596,18 @@ fn with_previous(snap: &Snapshot, key: &str) -> usize {
     super::actions::refs_of(snap, key).iter().filter(|r| snap.previous.contains(&r.to_string())).count()
 }
 
+/// The note of a Restore or Forget from the service's answer. `Restored(k)`: `k` fields came
+/// back; the instances they belong to are counted in the snapshot that came with the answer
+/// (a restored key's replaced value is its previous now). Forget answers only that it was done.
+fn previous_note(snap: Option<&Snapshot>, key: &str, outcome: &Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Restored(0) => Some("There are no previous keys to restore.".into()),
+        Outcome::Restored(_) => Some(format!("Restored the previous keys of {}.", instances(snap.map_or(0, |s| with_previous(s, key)).max(1)))),
+        Outcome::Done => Some("Forgot the previous keys.".into()),
+        _ => None,
+    }
+}
+
 fn instances(n: usize) -> String {
     if n == 1 { "1 instance".into() } else { format!("{n} instances") }
 }
@@ -596,21 +618,23 @@ fn previous(wb: &mut Workbench, cx: &mut Cx, a: &Value, restore: bool) {
     let Some(key) = key_arg(wb, a) else { return };
     let Some((template, project, environment)) = scope(&key) else { return };
     with_vault(wb, cx, move |wb, _cx| {
-        let Some(snap) = st(wb).snap.clone() else { return };
-        let n = with_previous(&snap, &key);
         let c = if restore { Command::RestorePrevious { template, project, environment } } else { Command::ForgetPrevious { template, project, environment } };
         send(wb, c, move |wb, cx, r| match r {
-            Ok(Outcome::Restored(0)) => set_note(wb, cx, &key, "There are no previous keys to restore."),
-            Ok(Outcome::Restored(_)) => set_note(wb, cx, &key, &format!("Restored the previous keys of {}.", instances(n.max(1)))),
-            Ok(_) if n == 0 => set_note(wb, cx, &key, "There are no previous keys to forget."),
-            Ok(_) => set_note(wb, cx, &key, &format!("Forgot the previous keys of {}.", instances(n))),
+            Ok(o) => {
+                if let Some(text) = previous_note(st(wb).snap.as_deref(), &key, &o) {
+                    set_note(wb, cx, &key, &text);
+                }
+            }
             Err(f) => fail(wb, &f),
         });
     });
 }
 
 /// A note under the row `key` for a few seconds (the view's notes; their end is one wake).
+/// The row is selected, so the note shows whatever started the action (menu, inline
+/// action, palette).
 fn set_note(wb: &mut Workbench, cx: &mut Cx, key: &str, text: &str) {
+    st(wb).tree.select_request = Some(key.to_string());
     progress::note(wb, &format!("{NOTE_PREFIX}{key}"), text);
     progress::kick(wb, cx);
 }
