@@ -14,3 +14,23 @@ fn the_secret_prompt_shows_no_text_in_dump_state() {
     assert_eq!(a["quickInput"]["text"], "");
     assert_eq!(state(&e, "b.json")["connections"]["testSecretLen"], 20, "the callback got the value");
 }
+
+#[test]
+fn a_rejected_secret_keeps_the_prompt_and_escape_closes_it() {
+    let e = env();
+    let s = format!(
+        "cmd connections.test.secretPrompt {{}}\nwait-for 5000 /quickInput/mode == \"secret\"\ntext short\nkey enter\nwait 100\n{}key escape\nwait 100\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["quickInput"]["mode"], "secret", "the prompt stays open");
+    assert_eq!(a["quickInput"]["len"], 5, "the value is kept to be fixed");
+    let msg = a["quickInput"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("too short"), "the reason replaces the message: {msg}");
+    let b = state(&e, "b.json");
+    assert!(b["quickInput"].is_null(), "Escape closes it");
+    assert!(b["connections"]["testSecretLen"].is_null(), "nothing was accepted");
+}

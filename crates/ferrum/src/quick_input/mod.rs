@@ -49,6 +49,8 @@ pub struct QuickHooks {
 }
 pub type PromptCallback = Box<dyn FnOnce(&mut Workbench, &mut Cx, String)>;
 pub type SecretCallback = Box<dyn FnOnce(&mut Workbench, &mut Cx, SecretValue)>;
+/// Validates a secret before the secret step accepts it (`Err` holds the reason shown).
+pub type SecretCheck = fn(&str) -> Result<(), String>;
 
 pub enum QuickMode {
     Commands,
@@ -61,7 +63,7 @@ pub enum QuickMode {
     /// A secret (a passphrase, a key): typed into [`QuickInput::secret`], never into the text
     /// input. Enter runs `check` on it (an error replaces the message and keeps the prompt);
     /// then the prompt closes and `on_accept` gets the value. Closing any other way wipes it.
-    Secret { check: Option<fn(&str) -> Result<(), String>>, on_accept: Option<SecretCallback> },
+    Secret { check: Option<SecretCheck>, on_accept: Option<SecretCallback> },
     /// The built-in file dialog (`dialogs::simple`).
     Path(Box<crate::dialogs::simple::PathDialog>),
 }

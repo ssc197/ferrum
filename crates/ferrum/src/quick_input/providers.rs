@@ -1,6 +1,6 @@
 //! Item providers and accept/cancel behaviour for each quick input mode.
 
-use super::{PickCallback, PromptCallback, QuickInput, QuickItem, QuickMode, SecretCallback};
+use super::{PickCallback, PromptCallback, QuickInput, QuickItem, QuickMode, SecretCallback, SecretCheck};
 use crate::secret_input::SecretInput;
 use ferrum_connections::secret::SecretValue;
 use crate::fuzzy::fuzzy_match;
@@ -100,7 +100,7 @@ pub fn open_prompt(
 pub fn open_secret_prompt(
     wb: &mut Workbench,
     message: &str,
-    check: Option<fn(&str) -> Result<(), String>>,
+    check: Option<SecretCheck>,
     on_accept: impl FnOnce(&mut Workbench, &mut Cx, SecretValue) + 'static,
 ) {
     let cb: SecretCallback = Box::new(on_accept);
