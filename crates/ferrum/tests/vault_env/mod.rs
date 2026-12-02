@@ -1,4 +1,4 @@
-//! Shared by the Connections UI tests: a trusted workspace, an empty user settings file
+//! Shared by the Vault UI tests: a trusted workspace, an empty user settings file
 //! and the scripted-mode runners. Portable: no symlinks, no `/bin/sh`.
 #![allow(dead_code)]
 
@@ -144,7 +144,7 @@ pub fn cmd(id: &str, args: Value) -> String {
     format!("cmd {id} {args}\n")
 }
 
-/// The user-scope Connections directory.
+/// The user-scope vault directory (`<config>/connections/`).
 pub fn vault_dir(e: &Env) -> PathBuf {
     e.cfg.join("connections")
 }

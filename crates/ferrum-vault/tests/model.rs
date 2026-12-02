@@ -1,3 +1,4 @@
+//! Names, references, template validation, instances, folders.
 
 use ferrum_vault::model::*;
 

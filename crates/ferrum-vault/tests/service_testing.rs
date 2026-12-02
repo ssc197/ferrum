@@ -1,3 +1,4 @@
+//! Testing connections inside the service: one test,
 //! a bulk test with progress and cancel, Save and Test (and Save Anyway), a locked vault and
 //! results for rows that vanished. No real network: the catalogs fixture on 127.0.0.1.
 

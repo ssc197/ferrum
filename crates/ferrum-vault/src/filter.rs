@@ -1,4 +1,4 @@
-//! Filter words of the Connections section: free terms plus `env:`, `project:` and
+//! Filter words of the Vault section: free terms plus `env:`, `project:` and
 //! `state:`. Names and references come from [`crate::model`]; no grammar lives here.
 
 use crate::model::{Instance, Template};

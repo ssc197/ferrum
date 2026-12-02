@@ -1,4 +1,4 @@
-//! The template form's model;
+//! The template form's model (add and edit a connection template);
 //! dumped as `/vault/form`. `form_view` paints it.
 //!
 //! * The form edits a draft [`Template`]; [`TemplateForm::rows`] lists its fields in a

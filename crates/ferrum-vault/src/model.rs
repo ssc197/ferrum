@@ -373,6 +373,7 @@ pub struct Template {
 
 /// The light structural check of a base URL done here: scheme, a host, no whitespace or
 /// control characters, placeholders only from `allowed`. The exact rule of
+///  (no user info, query, fragment, dot segments; IDNA; loopback for
 /// `http`) belongs to the request engine (`engine::url`), which checks it at
 /// save and again before every request.
 fn check_base_url_shape(url: &str, allowed: &[&str]) -> Result<(), ModelError> {
@@ -468,6 +469,7 @@ impl Template {
         v
     }
 
+    /// Every rule that does not need the network.
     pub fn validate(&self) -> Result<(), ModelError> {
         check_template_name(&self.name)?;
         if self.description.chars().count() > 200 || self.description.contains(['\n', '\r']) {

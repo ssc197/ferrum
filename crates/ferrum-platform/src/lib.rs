@@ -14,7 +14,7 @@
 //!   their own thread: Windows common item dialog, XDG portal / zenity / kdialog, the
 //!   Windows picker under WSL; pure path / output logic tested everywhere), [`net`] (interface
 //!   addresses: `getifaddrs` / `GetAdaptersAddresses`; their classification is pure), `keystore`
-//!   (feature `keystore`: the one OS credential-store item of Connections). On Unix they keep the exact behaviour the
+//!   (feature `keystore`: the one OS credential-store item of Vault). On Unix they keep the exact behaviour the
 //!   crates had before this layer existed.
 
 pub mod cli;

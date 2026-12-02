@@ -1,4 +1,4 @@
-//! Filter words for the Connections section (`env:`, `project:`, `state:`).
+//! Filter words for the Vault section (`env:`, `project:`, `state:`).
 
 use ferrum_vault::filter::{Filter, StateWord};
 use ferrum_vault::model::{FieldInfo, Instance, LastTest, Reference, Template};

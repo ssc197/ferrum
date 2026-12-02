@@ -1,4 +1,4 @@
-//! Secret values and the interface through which the rest of Connections reads them.
+//! Secret values and the interface through which the rest of Vault reads them.
 //!
 //! This is the one interface between the vault and the request engine and
 //! masker: the engine never sees the vault's file, its key or its JSON, only

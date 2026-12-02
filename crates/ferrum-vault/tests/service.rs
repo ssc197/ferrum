@@ -1,3 +1,4 @@
+//! The vault service thread: load, snapshots,
 //! the vault's lifecycle, templates and instances.
 
 use std::path::{Path, PathBuf};

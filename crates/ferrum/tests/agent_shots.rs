@@ -208,13 +208,13 @@ fn auto_mode_screenshots() {
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
-// ---- Connections: the section, its form, the secret prompt, the
+// ---- Vault: the section, its form, the secret prompt, the
 // import preview, a bulk test, the log tab and the no-keyring banner ----
 
 /// What no screenshot, and no text a screenshot was painted from, may hold.
 const CANARY: &str = "zq7canary";
 
-/// `ferrum --size 1400x860 --script` on the Connections test environment `e`, rendered.
+/// `ferrum --size 1400x860 --script` on the Vault test environment `e`, rendered.
 fn vault_run(e: &vault_env::Env, script: &str) {
     let script_path = e.root.join("shots.txt");
     std::fs::write(&script_path, script).unwrap();
@@ -264,7 +264,7 @@ fn vault_painted_clean(e: &vault_env::Env, secrets: &[&str]) {
     assert!(n > 0, "a painted dump was written");
 }
 
-/// Shots of the Connections UI at 1400 x 860. Nine PNGs in `FERRUM_SHOTS`: the tree in Ferrum
+/// Shots of the Vault UI at 1400 x 860. Nine PNGs in `FERRUM_SHOTS`: the tree in Ferrum
 /// Forge, Ferrum Light and Ferrum Dark, then the template form, the secret prompt (the
 /// typed value as bullets), the import preview, a bulk test (the progress row), the call log
 /// tab and the no-keyring banner, in Ferrum Forge.

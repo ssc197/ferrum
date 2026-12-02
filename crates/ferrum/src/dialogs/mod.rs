@@ -38,8 +38,8 @@ pub enum Purpose {
     OpenFolder,
     OpenFile,
     SaveAs(DocId),
-    /// Connections: Import Keys (one key file; always the local dialog, also in a remote
-    /// window, so keys never go to a remote host; the file goes to the connections service).
+    /// Vault: Import Connection Keys (one key file; always the local dialog, also in a remote
+    /// window, so keys never go to a remote host; the file goes to the vault service).
     ImportKeys,
 }
 
@@ -273,7 +273,7 @@ pub fn open_file(wb: &mut Workbench, cx: &mut Cx) {
     start(wb, cx, Purpose::OpenFile);
 }
 
-/// Connections: the key file of an import (its answer goes to `vault::import::file_chosen`).
+/// Vault: the key file of an import (its answer goes to `vault::import::file_chosen`).
 pub fn import_keys(wb: &mut Workbench, cx: &mut Cx) {
     start(wb, cx, Purpose::ImportKeys);
 }
@@ -457,7 +457,7 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
             }
         }
         Purpose::ImportKeys => {
-            // checked and read once by the connections service (no file IO here; its answers
+            // checked and read once by the vault service (no file IO here; its answers
             // name no path); never opened, never a recent file
             if let Some(p) = paths.into_iter().next() {
                 crate::vault::import::file_chosen(wb, cx, p);

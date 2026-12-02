@@ -26,7 +26,7 @@ dirs = "7"
 ferrum-platform = { path = "../ferrum-platform" }
 ferrum-remote = { path = "../ferrum-remote" }
 ferrum-agent = { path = "../ferrum-agent" }
-# Connections: the vault, the request engine and the log.
+# Vault: the vault file, the request engine and the log.
 ferrum-vault = { path = "../ferrum-vault" }
 zeroize = "1"
 # Collaboration: sessions, the gateway, the guest's transport.

@@ -1,4 +1,4 @@
-//! The Connections section at scale (9 990 instances, close to the 10 000 limit):
+//! The Vault section at scale (9 990 instances, close to the 10 000 limit):
 //! it loads collapsed, paints only the rows on screen, keeps typing in the filter under the
 //! frame budget, never rebuilds its rows on a repaint without a change, and costs nothing
 //! while idle. The real `ferrum` in scripted mode; helpers in `vault_env`.

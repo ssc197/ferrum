@@ -748,7 +748,7 @@ fn painted_in_sidebar(e: &Env, name: &str) -> (serde_json::Value, Vec<serde_json
     let st = state(e, name);
     let side = rect_of(&st["rects"]["sidebar"]);
     let all: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join(format!("p-{name}"))).unwrap()).unwrap();
-    // the Connections part: from the section header's row (or the form's first row) down
+    // the Vault part: from the section header's row (or the form's first row) down
     let rects: Vec<[f64; 4]> = st["vault"]["tree"]["list"]
         .as_array()
         .into_iter()

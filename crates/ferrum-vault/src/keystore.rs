@@ -16,7 +16,7 @@ pub const SERVICE: &str = "Ferrum Connections";
 pub const ACCOUNT: &str = "vault-key-v1";
 
 /// One item in a credential store. Every call may block (a D-Bus call, a Keychain prompt):
-/// call it on the connections service thread.
+/// call it on the vault service thread.
 pub trait KeyStore: Send + Sync {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError>;
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError>;
@@ -119,7 +119,7 @@ impl KeyStore for MemoryKeyStore {
     }
 }
 
-/// How a new vault will be protected.
+/// How a new vault will be protected (fallback order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setup {
     /// The store answers: its item holds the vault key.

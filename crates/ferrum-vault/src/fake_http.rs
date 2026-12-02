@@ -1,3 +1,4 @@
+//! A scriptable HTTP / HTTPS server for tests, on `127.0.0.1`:
 //! one thread per connection, one request per connection (`Connection: close`). It records
 //! every request it got, so tests assert what was and was not sent. Not used by the editor.
 //!

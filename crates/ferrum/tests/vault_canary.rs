@@ -1,4 +1,4 @@
-//! The canary: one scripted run through every place a secret
+//! The canary (Vault): one scripted run through every place a secret
 //! passes, with canaries in each, then proof that none of them appears in painted text,
 //! dump-state, the debug log or any file but the encrypted vault.
 //!

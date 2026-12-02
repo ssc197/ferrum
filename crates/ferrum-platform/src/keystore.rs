@@ -1,5 +1,5 @@
 //! The one item Ferrum keeps in the OS credential store: the key
-//! of the Connections vault. Feature `keystore`.
+//! of the vault file. Feature `keystore`.
 //!
 //! * Windows: Credential Manager, `CredReadW` / `CredWriteW` / `CredDeleteW`, type
 //!   `CRED_TYPE_GENERIC`, persist `CRED_PERSIST_LOCAL_MACHINE`, target name
@@ -198,6 +198,7 @@ mod imp {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    /// The Secret Service gets 5 s to answer.
     const LIMIT: Duration = Duration::from_secs(5);
 
     fn map(e: SsError) -> Error {

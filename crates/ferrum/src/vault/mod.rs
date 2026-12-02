@@ -1,4 +1,4 @@
-//! The Connections section of the Agent Customizations view: the UI
+//! The Vault section of the Agent Customizations view: the UI
 //! on top of `ferrum-vault`. Nothing here runs, reads or creates anything until the
 //! section is first used (a `vault.*` command; showing the section will start it too
 //! once the view exists, later work): then [`ensure_started`] starts the service thread and

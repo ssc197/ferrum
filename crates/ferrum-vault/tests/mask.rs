@@ -1,3 +1,4 @@
+//! Every form of every secret is masked. The expected encodings are
 //! computed here independently of the masker's own `forms`.
 
 use base64::Engine as _;

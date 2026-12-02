@@ -10,13 +10,14 @@ description = "Ferrum platform layer: Windows path rules, program resolution pol
 # tree already uses, so nothing new is compiled).
 
 [features]
+# The one OS credential-store item (`keystore`). Off by default:
 # only `ferrum-vault` turns it on, so `ferrum-server` and the other users of this
 # crate never build a key-store client. Windows Credential Manager and the macOS Keychain.
 keystore = ["dep:security-framework", "windows-sys/Win32_Security_Credentials"]
 # Linux Secret Service through `dbus-secret-service` with libdbus built in. NOT turned on by
 # anything: the vendored libdbus C code is licensed AFL-2.1 OR GPL-2.0-or-later, which the
-# allow-list does not cover
-# Kept so enabling it is one feature away.
+# allow-list does not cover (Linux ships the
+# passphrase vault only). Kept so enabling it is one feature away.
 keystore-secret-service = ["keystore", "dep:dbus-secret-service"]
 
 [dependencies]

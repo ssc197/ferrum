@@ -652,6 +652,7 @@ fn guest_window_is_restricted() {
     assert_eq!(s["remote"]["settings"]["tabSize"], 4, "the folder's workspace settings are not applied");
     assert_eq!(s["remote"]["settings"]["workspaceLayer"], false);
     assert!(s["modal"].is_null(), "no trust prompt");
+    // No Vault actions in a guest window (refused before
     // anything starts)
     // (identical toasts coalesce: one refusal shown for the three commands)
     assert_eq!(s["notifications"], serde_json::json!(["The vault is only available to the host."]), "{}", s["notifications"]);

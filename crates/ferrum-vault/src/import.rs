@@ -29,6 +29,7 @@ use crate::model::{Connections, FieldInfo, Instance, ModelError, Reference, Temp
 use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::vault_file::{Change, VaultFile, VaultFileError};
 
+/// At most 8 MiB.
 pub const MAX_IMPORT: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug)]

@@ -1,4 +1,4 @@
-//! The Connections section's rows (templates, projects, environments) and the selection;
+//! The Vault section's rows (templates, projects, environments) and the selection;
 //! dumped as `/vault/tree`. Rows are built from the service's snapshot and cached:
 //! nothing is rebuilt unless an input changed. No row holds a secret value.
 

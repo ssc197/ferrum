@@ -1,3 +1,4 @@
+//! The import parsers, the masked preview, one
 //! vault write, rotation, and no secret anywhere but `vault.bin`.
 
 use std::path::Path;

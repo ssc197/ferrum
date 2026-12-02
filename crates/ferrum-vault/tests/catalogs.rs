@@ -1,3 +1,4 @@
+//! The `catalogs` fixture through the engine: the 150 key pairs,
 //! one Basic pair per project and environment, every one with "canary" in its secret.
 
 use std::sync::{Arc, Mutex};

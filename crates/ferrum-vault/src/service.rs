@@ -1,9 +1,9 @@
-//! The connections service: one background thread that owns the
+//! The vault service: one background thread that owns the
 //! JSON files, the vault and the request engine. The app sends [`Command`]s and
 //! receives [`Event`]s: secret-free [`Snapshot`]s and one `Finished` per command, each batch
 //! followed by one call of the waker.
 //!
-//! * The thread (`connections-service`) blocks in `recv` while idle: no timer, no polling.
+//! * The thread (`vault-service`) blocks in `recv` while idle: no timer, no polling.
 //! * Before every command it compares the size and modification time of
 //!   `connections.json`, `folders.json` and `vault.bin` with what it loaded and reloads on a
 //!   difference, so another Ferrum window's changes are seen and never written over.

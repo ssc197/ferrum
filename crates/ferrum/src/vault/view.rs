@@ -1,4 +1,4 @@
-//! Painting the Connections section in the Agent Customizations view:
+//! Painting the Vault section in the Agent Customizations view:
 //! the header, the template / project / environment rows with their state marks and
 //! counts, the banner, link and detail rows; the clicks on them. The customize view embeds
 //! the section as `Row::C` / `Hit::C` (like the Routines sections) and paints only the

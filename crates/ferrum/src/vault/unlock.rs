@@ -12,7 +12,7 @@
 //!   input taking its place (another action's prompt, the command palette, ...; see
 //!   `quick_input::show`), runs its cancel hook, which says "The vault is locked." once
 //!   for that action. A second action does not join the first one's prompt: it gets its own.
-//! * A guest (collaboration) window has no Connections actions: the commands refuse, the
+//! * A guest (collaboration) window has no Vault actions: the commands refuse, the
 //!   banner is empty.
 
 use super::tree::{CKind, CRow, CState};
@@ -132,7 +132,7 @@ fn failed_text(why: &str) -> String {
     format!("The vault could not be opened: {why}")
 }
 
-/// A collaboration guest window (no Connections actions there).
+/// A collaboration guest window (no Vault actions there).
 fn guest(wb: &Workbench) -> bool {
     wb.collab.guest.is_some() || wb.host.is_collab()
 }

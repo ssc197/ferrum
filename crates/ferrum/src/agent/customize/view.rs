@@ -77,7 +77,7 @@ enum Hit {
     VarRemove(usize),
     /// A hit of the Routines sections (an index into `CustomView::rhits`).
     R(u16),
-    /// A hit of the Connections section (an index into `CustomView::chits`).
+    /// A hit of the Vault section (an index into `CustomView::chits`).
     C(u16),
     /// A hit of the template form (an index into `CustomView::fhits`).
     F(u16),
@@ -86,14 +86,14 @@ enum Hit {
 #[derive(Clone, Debug)]
 enum Row {
     Header(Section, usize),
-    /// Boxed: a row is moved twice per paint, and the Connections section can add 13 000.
+    /// Boxed: a row is moved twice per paint, and the Vault section can add 13 000.
     Item(Box<Item>, State),
     /// The reason / test result under the selected item.
     Detail(String, Color),
     Empty(&'static str),
     /// A row of the Routines sections (`crate::routines::view`).
     R(crate::routines::view::RRow),
-    /// A row of the Connections section: an index into the tree's cached rows.
+    /// A row of the Vault section: an index into the tree's cached rows.
     C(u32),
 }
 
@@ -122,7 +122,7 @@ pub struct CustomView {
     /// The Routines sections' hits of the last paint, and their collapsed sections.
     rhits: Vec<crate::routines::view::RHit>,
     rcollapsed: Vec<crate::routines::view::RSec>,
-    /// The Connections section's hits of the last paint.
+    /// The Vault section's hits of the last paint.
     chits: Vec<crate::vault::view::CHit>,
     /// The template form's hits of the last paint, its rect, and whether it has the keyboard
     /// (its rows take keys: single-key bindings stay off).
@@ -201,7 +201,7 @@ impl CustomView {
         let live = super::live(wb, Agent::Claude);
         let th = &wb.theme;
         let mut out = Vec::new();
-        // the Connections section sits after MCP Servers
+        // the Vault section sits after MCP Servers
         let connections = |out: &mut Vec<Row>| out.extend((0..wb.agent.custom.vault.tree.cached().len() as u32).map(Row::C));
         for sec in Section::ALL {
             let items: Vec<&(Item, State)> = all.iter().filter(|(i, _)| i.section == sec).collect();
@@ -546,7 +546,7 @@ impl SidebarView for CustomView {
             let text = form_view::tooltip(wb, self.fhits.get(i as usize)?)?;
             return Some(crate::tooltip::Target::new(r, text, crate::tooltip::Place::Below));
         }
-        // the Connections section's inline actions and switch
+        // the Vault section's inline actions and switch
         let (r, i) = self.hits.iter().rev().find_map(|(r, h)| match h {
             Hit::C(i) if r.contains(pos) => Some((*r, *i)),
             _ => None,

@@ -1,4 +1,4 @@
-//! The Connections section end to end: the real `ferrum` in
+//! The Vault section end to end: the real `ferrum` in
 //! scripted headless mode. Shared helpers in `vault_env`.
 
 #[path = "vault_env/mod.rs"]

@@ -75,6 +75,7 @@ pub fn guest_refusal(id: &str) -> Option<&'static str> {
         "workbench.action.editor.changeEOL" | "workbench.action.editor.changeEncoding" | "workbench.action.editor.reopenWithEncoding" => "Only the host can change this.",
         "workbench.action.replaceInFiles" => "Replace in files is only available to the host.",
         _ if id.starts_with("workbench.action.chat.") || id.starts_with("ferrum.agent.") => "Agents run on the host. You can watch what they do.",
+        // A guest window has no Vault actions
         _ if id.starts_with("vault.") => crate::vault::unlock::GUEST,
         _ => return None,
     })

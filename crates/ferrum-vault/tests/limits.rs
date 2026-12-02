@@ -1,3 +1,4 @@
+//! The rate limit (no burst) and the concurrency caps, timed with a fake
 //! clock.
 
 use std::sync::Arc;

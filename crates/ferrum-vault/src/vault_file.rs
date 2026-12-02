@@ -33,7 +33,7 @@
 //!   store's key no longer opens `vault.bin` but opens the pending file, which then replaces
 //!   it.
 //!
-//! All of it blocks (file IO, Argon2 with 64 MiB, a key-store call): the connections service
+//! All of it blocks (file IO, Argon2 with 64 MiB, a key-store call): the vault service
 //! thread only, never the UI thread.
 
 use std::collections::BTreeMap;
@@ -85,6 +85,7 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
+    /// M = 64 MiB, t = 3, p = 1.
     pub const DEFAULT: KdfParams = KdfParams { m_kib: 64 * 1024, t: 3, p: 1 };
 
     /// Accepted range when reading a header (and when creating): m 8*p KiB to 1 GiB, t 1 to

@@ -1,4 +1,4 @@
-//! Every action of the Connections section from the keyboard, the accessible
+//! Every action of the Vault section from the keyboard, the accessible
 //! names and the target sizes in the dump.
 
 use crate::vault_env::*;
