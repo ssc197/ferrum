@@ -576,6 +576,9 @@ fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -
     }
     if !mode.net {
         c.env_remove("GIT_SSH_COMMAND").env_remove("GIT_SSH");
+    } else if let Some(ssh) = net::ssh_command_for(cwd) {
+        // The user set no SSH command of their own: ssh never asks on a terminal.
+        c.env("GIT_SSH_COMMAND", ssh);
     }
     // A partial clone fetches missing objects on demand ("lazy fetch") from any command that
     // reads them (`git cherry`, `git log -p`, ...), through the repository's own
@@ -584,9 +587,6 @@ fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -
     // variable, see `worktrees`).
     if !mode.net && !(mode.trusted && mode.user_op) {
         c.env("GIT_NO_LAZY_FETCH", "1");
-    } else if let Some(ssh) = net::ssh_command_for(cwd) {
-        // The user set no SSH command of their own: ssh never asks on a terminal.
-        c.env("GIT_SSH_COMMAND", ssh);
     }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(c)
@@ -1381,6 +1381,27 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use std::fs;
+
+    /// The variable as the command sets it: None = not mentioned, Some(None) = removed.
+    fn env_of(c: &Command, key: &str) -> Option<Option<String>> {
+        c.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn lazy_fetch_and_ssh_environment_per_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let auto = base_command(dir.path(), &[], Mode::AUTO, &[]).unwrap();
+        assert_eq!(env_of(&auto, "GIT_NO_LAZY_FETCH"), Some(Some("1".into())));
+        assert_eq!(env_of(&auto, "GIT_SSH_COMMAND"), Some(None));
+        let untrusted_op = base_command(dir.path(), &[], Mode::op(false), &[]).unwrap();
+        assert_eq!(env_of(&untrusted_op, "GIT_NO_LAZY_FETCH"), Some(Some("1".into())));
+        assert_eq!(env_of(&untrusted_op, "GIT_SSH_COMMAND"), Some(None));
+        // A trusted user operation may lazily fetch and keeps the user's SSH setup; it never
+        // asks git for an SSH command of its own (that is for network operations).
+        let trusted_op = base_command(dir.path(), &[], Mode::op(true), &[]).unwrap();
+        assert_eq!(env_of(&trusted_op, "GIT_NO_LAZY_FETCH"), None);
+        assert_eq!(env_of(&trusted_op, "GIT_SSH_COMMAND"), Some(None));
+    }
 
     fn git(dir: &Path, args: &[&str]) {
 

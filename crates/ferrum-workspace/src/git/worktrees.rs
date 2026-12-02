@@ -663,8 +663,13 @@ fn mark(lost: &mut Vec<(String, bool)>, found: Vec<String>, merge: bool) {
 
 /// Every oid (old and new columns) of the worktree's own HEAD reflog (`<git_dir>/logs/HEAD`,
 /// deleted with the worktree), deduplicated; the null oid is left out. Read as a file: no git.
-fn reflog_oids(git_dir: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read(git_dir.join("logs").join("HEAD")) else { return Vec::new() };
+/// Only a missing file means "no reflog"; any other read error is an error (never Safe).
+fn reflog_oids(git_dir: &Path) -> Result<Vec<String>, String> {
+    let text = match std::fs::read(git_dir.join("logs").join("HEAD")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{NOTE_REFLOG_UNREADABLE}: {e}")),
+    };
     let mut v: Vec<String> = Vec::new();
     for line in String::from_utf8_lossy(&text).lines() {
         for o in line.split(' ').take(2) {
@@ -673,13 +678,14 @@ fn reflog_oids(git_dir: &Path) -> Vec<String> {
             }
         }
     }
-    v
+    Ok(v)
 }
 
 /// At most this many abandoned reflog tips are compared patch by patch; more is Not checked.
 const REFLOG_TIP_LIMIT: usize = 50;
 /// Oids per `git rev-list` call over reflog tips.
 const REV_CHUNK: usize = 300;
+pub const NOTE_REFLOG_UNREADABLE: &str = "cannot read the worktree's HEAD history";
 pub const NOTE_TOO_MANY_REFLOG: &str = "too many abandoned commits in the worktree's history to check";
 
 /// Commits the worktree's HEAD once pointed at (detached work, amended or reset-away commits)
@@ -693,7 +699,7 @@ fn reflog_lost(
     lost: &mut Vec<(String, bool)>,
     cancel: &AtomicBool,
 ) -> Result<(), Stop> {
-    let tips: Vec<String> = reflog_oids(git_dir).into_iter().filter(|o| o != head).collect();
+    let tips: Vec<String> = reflog_oids(git_dir).map_err(Stop::Failed)?.into_iter().filter(|o| o != head).collect();
     if tips.is_empty() {
         return Ok(());
     }
@@ -1072,7 +1078,7 @@ mod reflog_tests {
         let (z, a, b) = ("0".repeat(40), "a".repeat(40), "b".repeat(40));
         let text = format!("{z} {a} F <f@x> 1 +0000\tclone\n{a} {b} F <f@x> 2 +0000\tcommit\n{b} {a} F <f@x> 3 +0000\treset\n");
         std::fs::write(dir.path().join("logs/HEAD"), text).unwrap();
-        assert_eq!(reflog_oids(dir.path()), vec![a, b]);
-        assert!(reflog_oids(&dir.path().join("none")).is_empty());
+        assert_eq!(reflog_oids(dir.path()), Ok(vec![a, b]));
+        assert_eq!(reflog_oids(&dir.path().join("none")), Ok(Vec::new()));
     }
 }

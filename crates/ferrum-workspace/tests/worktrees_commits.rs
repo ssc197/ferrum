@@ -422,3 +422,16 @@ fn an_untracked_build_folder_is_work_unless_ignored() {
     assert_eq!(r.badge, Badge::Safe, "{r:?}");
     assert!(r.changes.is_empty() && r.ignored_other.is_empty(), "{r:?}");
 }
+
+#[test]
+fn an_unreadable_reflog_is_not_checked() {
+    let fx = repo();
+    let wt = fx.merged("r");
+    let gd = fx.git(&wt, &["rev-parse", "--absolute-git-dir"]).trim().to_string();
+    let log = Path::new(&gd).join("logs/HEAD");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let r = scan_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::NotChecked, "{r:?}");
+    assert!(r.note.as_deref().is_some_and(|n| n.starts_with(NOTE_REFLOG_UNREADABLE)), "{r:?}");
+}
