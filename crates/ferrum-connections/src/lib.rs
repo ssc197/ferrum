@@ -16,6 +16,7 @@
 
 pub mod engine;
 pub mod fake_http;
+pub mod filter;
 pub mod import;
 pub mod keystore;
 pub mod log;
