@@ -237,6 +237,20 @@ impl Fixture {
         (wt, pid)
     }
 
+    /// `<wt>/target/` with three 1 MiB files `a`, `b`, `c`; on Unix also the symlink
+    /// `target/escape -> <outside>` (8 MiB behind it). Returns the `target` path.
+    pub fn with_target(&self, wt: &Path) -> PathBuf {
+        let t = wt.join("target");
+        assert!(ferrum_platform::paths::starts_with(&canon(wt), &self.root()), "fixture: {} is outside", wt.display());
+        std::fs::create_dir_all(&t).unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(t.join(n), vec![b't'; 1 << 20]).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&self.outside, t.join("escape")).unwrap();
+        t
+    }
+
     /// `git worktree lock --reason <reason> <wt>` (no reason when empty).
     pub fn lock(&self, wt: &Path, reason: &str) {
         let ps = wt.to_str().expect("fixture paths are UTF-8");

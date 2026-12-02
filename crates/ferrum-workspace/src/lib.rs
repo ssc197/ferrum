@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+pub mod disk_usage;
 pub mod finder;
 pub mod fsops;
 pub mod git;

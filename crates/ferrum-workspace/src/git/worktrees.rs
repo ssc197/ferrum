@@ -807,6 +807,64 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
     Ok((changes, ignored))
 }
 
+/// `git status --porcelain=v2 -z --ignored=traditional --untracked-files=normal` in `wt`: the `!` / `?`
+/// entries that end in '/' and whose last component is_cache_name.
+///
+/// `build`, `out`, `dist` and `coverage` only from a `!` (ignored) entry, never from `?`
+/// Each entry is also lstat-ed: a link or anything but a real
+/// directory is not a cache. Sorted, '/'-separated, relative to `wt`, without the trailing '/'.
+/// `--ignore-submodules=all`: submodules hold no `?` / `!` entries of `wt`, so git need not
+/// look inside them (and runs nothing there). Blocking: runs git.
+pub fn cache_dirs(wt: &Path, trusted: bool) -> Result<Vec<String>, String> {
+    let args: Vec<OsString> = [
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--ignored=traditional",
+        "--untracked-files=normal",
+        "--ignore-submodules=all",
+    ]
+    .iter()
+    .map(|s| super::os(s))
+    .collect();
+    let out = super::exec(wt, &args, super::Mode::auto(trusted))?;
+    Ok(parse_cache_dirs(&out, wt))
+}
+
+/// The cache directories among the records of `git status --porcelain=v2 -z` output.
+fn parse_cache_dirs(out: &[u8], wt: &Path) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut recs = out.split(|&b| b == 0);
+    while let Some(rec) = recs.next() {
+        // A rename record (`2 ...`) is followed by its original path: skip that field.
+        if rec.starts_with(b"2 ") {
+            recs.next();
+            continue;
+        }
+        let ignored = match rec.get(..2) {
+            Some(b"! ") => true,
+            Some(b"? ") => false,
+            _ => continue,
+        };
+        let Ok(path) = std::str::from_utf8(&rec[2..]) else { continue };
+        let Some(rel) = path.strip_suffix('/') else { continue };
+        let Some(name) = rel.rsplit('/').next() else { continue };
+        if !is_cache_name(name) || (is_ambiguous_cache_name(name) && !ignored) {
+            continue;
+        }
+        if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+            continue;
+        }
+        let abs = rel.split('/').fold(wt.to_path_buf(), |p, c| p.join(c));
+        if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()) {
+            dirs.push(rel.to_string());
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 /// Lost commits (when there is a head and a base), changes and ignored files of a present
 /// worktree whose `.git` resolves to its own git directory.
 fn judge(
