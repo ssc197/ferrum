@@ -117,9 +117,20 @@ pub fn key_of(wb: &Workbench, i: usize) -> Option<String> {
     row(wb, i).filter(|r| matches!(r.kind, CKind::Template | CKind::Project | CKind::Environment)).map(|r| r.key.clone())
 }
 
-/// What the dump keeps of a painted row: its rect and its twistie's.
+/// What the dump keeps of a painted row: its rect, its twistie's and its actions'.
 pub fn painted(i: usize, rr: Rect, hits: &[(Rect, CHit)]) -> PaintedRow {
-    PaintedRow { i, rect: rr, twistie: hits.iter().find(|(_, h)| matches!(h, CHit::Twistie(_))).map(|(r, _)| *r) }
+    // left to right
+    let mut actions: Vec<(&'static str, Rect)> = hits
+        .iter()
+        .filter_map(|(r, h)| match h {
+            CHit::HeaderAct(cmd) => Some((*cmd, *r)),
+            CHit::Act(_, CAct::More) => Some(("more", *r)),
+            CHit::Act(_, a) => Some((a.command(), *r)),
+            _ => None,
+        })
+        .collect();
+    actions.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    PaintedRow { i, rect: rr, twistie: hits.iter().find(|(_, h)| matches!(h, CHit::Twistie(_))).map(|(r, _)| *r), actions }
 }
 
 /// The rows the frame painted (for the dump).
@@ -278,9 +289,8 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
         }
         CHit::Row(k) => {
             *selected = Some(k.clone());
-            let expandable = super::st(wb).tree.cached().iter().any(|r| &r.key == k && r.expanded.is_some());
-            if clicks >= 2 && expandable {
-                super::st(wb).tree.toggle(k);
+            if clicks >= 2 {
+                toggle(wb, k);
             }
         }
         CHit::Twistie(k) => super::st(wb).tree.toggle(k),
@@ -298,6 +308,13 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
         CHit::Link(cmd, args) => {
             wb.run_command(cx, cmd, args);
         }
+    }
+}
+
+/// Expand or collapse the row `key` when it has children (Enter, a double click).
+pub fn toggle(wb: &mut Workbench, key: &str) {
+    if super::st(wb).tree.cached().iter().any(|r| r.key == key && r.expanded.is_some()) {
+        super::st(wb).tree.toggle(key);
     }
 }
 

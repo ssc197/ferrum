@@ -683,3 +683,28 @@ fn claude_routines_compact_until_refreshed_remembered_and_hidden_when_none() {
     assert_eq!(cloud(&state(&e, "f.json"))["claudeVisibility"], "compact");
     assert_eq!(log_lines(&plog), 2);
 }
+
+#[test]
+fn hovering_the_routines_header_shows_its_actions() {
+    let e = setup(json!([]));
+    let a = e.root.join("a.json");
+    let b = e.root.join("b.json");
+    // run 1: where the ROUTINES header is (its row hit)
+    let (code, out) = window(&e, &format!("{VIEW}dump-state {}\n", a.display()), None);
+    assert_eq!(code, 0, "{out}");
+    let header = |p: &std::path::Path| -> Vec<Value> {
+        let st: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let v = st["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.agentCustomizations").expect("the view").clone();
+        v["state"]["routineHits"].as_array().unwrap().clone()
+    };
+    let hits = header(&a);
+    let r = hits.iter().find(|h| h["hit"] == "Header(Routines)").expect("the ROUTINES header is painted")["rect"].clone();
+    assert!(!hits.iter().any(|h| h["hit"].as_str().unwrap().starts_with("HeaderAct")), "no actions without the hover");
+    let (x, y) = (r[0].as_f64().unwrap() + r[2].as_f64().unwrap() * 0.3, r[1].as_f64().unwrap() + r[3].as_f64().unwrap() * 0.5);
+    // run 2: hover it
+    let (code, out) = window(&e, &format!("{VIEW}move {x} {y}\ndump-state {}\n", b.display()), None);
+    assert_eq!(code, 0, "{out}");
+    let mut acts: Vec<String> = header(&b).iter().map(|h| h["hit"].as_str().unwrap().to_string()).filter(|h| h.starts_with("HeaderAct")).collect();
+    acts.sort();
+    assert_eq!(acts, ["HeaderAct(\"routines.new\")", "HeaderAct(\"routines.sectionMenu\")"], "the hovered header shows New and More");
+}

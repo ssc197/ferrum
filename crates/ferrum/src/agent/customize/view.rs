@@ -543,7 +543,12 @@ impl SidebarView for CustomView {
         false
     }
     fn dump_state(&self) -> Value {
-        json!({ "selected": self.selected, "focus": self.focus.map(|f| format!("{f:?}")), "collapsed": self.collapsed.iter().map(|s| s.id()).collect::<Vec<_>>(), "rows": self.rows_len })
+        // the Routines sections' hits of the last paint (header actions show on hover)
+        let rhits: Vec<Value> = self.hits.iter().filter_map(|(r, h)| match h {
+            Hit::R(i) => self.rhits.get(*i as usize).map(|x| json!({"hit": format!("{x:?}"), "rect": [r.x, r.y, r.w, r.h]})),
+            _ => None,
+        }).collect();
+        json!({ "selected": self.selected, "focus": self.focus.map(|f| format!("{f:?}")), "collapsed": self.collapsed.iter().map(|s| s.id()).collect::<Vec<_>>(), "rows": self.rows_len, "routineHits": rhits })
     }
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
@@ -673,6 +678,15 @@ impl SidebarView for CustomView {
                 _ => None,
             })
             .collect();
+        // the hovered hit of the last frame (the lists are refilled below)
+        let rhover = match self.hover {
+            Some(Hit::R(i)) => self.rhits.get(i as usize).cloned(),
+            _ => None,
+        };
+        let chover = match self.hover {
+            Some(Hit::C(i)) => self.chits.get(i as usize).cloned(),
+            _ => None,
+        };
         self.rhits.clear();
         self.chits.clear();
         let mut cpainted = Vec::new();
@@ -735,10 +749,7 @@ impl SidebarView for CustomView {
                     shape_clip(scene, cx, t, m.ui_small, *col, Point::new(rr.x + m.px(42.0), yy), rr.w - m.px(48.0), row_h);
                 }
                 Row::R(x) => {
-                    let hover = match self.hover {
-                        Some(Hit::R(i)) => self.rhits.get(i as usize).cloned(),
-                        _ => None,
-                    };
+                    let hover = rhover.clone();
                     let sel = x.key().is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
                     let collapsed = matches!(x, crate::routines::view::RRow::Header(s, _) if self.rcollapsed.contains(s));
                     for (r, h) in crate::routines::view::paint_row(wb, scene, cx, x, rr, hover.as_ref(), sel, focused && self.focus.is_none(), collapsed) {
@@ -747,10 +758,7 @@ impl SidebarView for CustomView {
                     }
                 }
                 Row::C(c) => {
-                    let hover = match self.hover {
-                        Some(Hit::C(i)) => self.chits.get(i as usize).cloned(),
-                        _ => None,
-                    };
+                    let hover = chover.clone();
                     let c = *c as usize;
                     let sel = crate::connections::view::key_of(wb, c).is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
                     let hits = crate::connections::view::paint_row(wb, scene, cx, c, rr, hover.as_ref(), sel, focused && self.focus.is_none());
@@ -872,6 +880,13 @@ impl SidebarView for CustomView {
         }
         scene.pop_clip();
         crate::connections::view::set_painted(wb, cpainted);
+        // the hover follows its hit into this frame's lists
+        if let Some(h) = rhover {
+            self.hover = self.rhits.iter().position(|x| *x == h).map(|i| Hit::R(i as u16));
+        }
+        if let Some(h) = chover {
+            self.hover = self.chits.iter().position(|x| *x == h).map(|i| Hit::C(i as u16));
+        }
         let track = Rect::new(body.right() - m.px(10.0), body.y, m.px(10.0), body.h);
         let sm = ScrollMetrics { viewport: body.h, content: content_h, offset: self.scroll };
         let style = crate::editor::paint_style(&th);
@@ -967,6 +982,8 @@ impl SidebarView for CustomView {
                         if let Some(k) = self.selected.clone() {
                             if let Some(id) = k.strip_prefix("routine:") {
                                 wb.run_command(cx, "routines.edit", &json!({"id": id}));
+                            } else if crate::connections::view::is_row_key(&k) {
+                                crate::connections::view::toggle(wb, &k);
                             } else if !k.starts_with("cloud:") && !k.starts_with("claudeai:") {
                                 wb.run_command(cx, "agentCustomizations.open", &json!({"key": k}));
                             }

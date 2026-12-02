@@ -261,3 +261,54 @@ fn the_shown_section_costs_zero_wakes_while_idle() {
     assert_eq!(a["redraws"], b["redraws"]);
     assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
 }
+
+#[test]
+fn hovering_the_header_shows_its_actions_and_refresh_reloads() {
+    let e = env();
+    seed_one_project(&e);
+    let s = format!(
+        "{SHOWN}{PAINTED}settle\nmove-to /connections/tree/list/0/rect\n{}click-at /connections/tree/list/0/actions/1/rect\nsettle\n{}",
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let ids: Vec<&str> = a["connections"]["tree"]["list"][0]["actions"].as_array().expect("the header was painted").iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["connections.addTemplate", "connections.refresh", "connections.sectionMenu"], "the hovered header shows Add, Refresh and More");
+    let b = state(&e, "b.json");
+    let (ea, eb) = (a["connections"]["events"].as_u64().unwrap(), b["connections"]["events"].as_u64().unwrap());
+    assert!(eb >= ea + 2, "Refresh sent Load: a snapshot and its Finished ({ea} -> {eb})");
+    assert_eq!(b["connections"]["loaded"], true);
+}
+
+/// A real Enter on a selected row. Today the keymap's `list.select` (listFocus) takes Enter
+/// before the view's key handler, so this pins only "no warning, nothing changes"; the
+/// routes the keys of the view.
+#[test]
+fn enter_on_a_connection_row_warns_nothing() {
+    let e = env();
+    seed_one_project(&e);
+    let s = format!(
+        "{SHOWN}{PAINTED}cmd notifications.clearAll
+{}click-at /connections/tree/list/3/rect
+key enter
+wait 100
+{}click-at /connections/tree/list/1/rect
+key enter
+wait 100
+{}",
+        cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["focus"], "sidebar");
+    assert_eq!(a["connections"]["tree"]["selected"], "i:catalogs/catalog/stage");
+    assert_eq!(b["connections"]["tree"]["selected"], "t:catalogs");
+    for st in [&a, &b] {
+        assert_eq!(st["notifications"], serde_json::json!([]), "no warning: {}", st["notifications"]);
+    }
+}

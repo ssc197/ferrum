@@ -99,12 +99,14 @@ struct BuildKey {
 /// Templates with more projects than this start collapsed.
 const LAZY_PROJECTS: usize = 30;
 
-/// A row the last frame painted: its index, its rect and its twistie's.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A row the last frame painted: its index, its rect, its twistie's and its actions'
+/// (`(command, rect)`, left to right; "more" for a row's More).
+#[derive(Clone, Debug, PartialEq)]
 pub struct PaintedRow {
     pub i: usize,
     pub rect: Rect,
     pub twistie: Option<Rect>,
+    pub actions: Vec<(&'static str, Rect)>,
 }
 
 #[derive(Default)]
@@ -412,7 +414,8 @@ pub fn register(_wb: &mut Workbench) {}
 const LISTED: usize = 400;
 
 /// This part's dump-state (`/connections/tree`): the counts, the selection and the rows
-/// (names, states and counts; never a secret), each painted one with its rect and twistie.
+/// (names, states and counts; never a secret), each painted one with its rect, twistie and
+/// actions.
 pub fn dump(wb: &Workbench) -> Value {
     let t = &wb.agent.custom.connections.tree;
     let rows = t.cached();
@@ -426,7 +429,8 @@ pub fn dump(wb: &Workbench) -> Value {
             let p = painted.get(&i);
             json!({"i": i, "key": r.key, "kind": format!("{:?}", r.kind), "indent": r.indent, "label": r.label, "text": r.text,
                    "state": format!("{:?}", r.state).to_lowercase(), "count": r.count.map(|(a, b)| json!([a, b])),
-                   "expanded": r.expanded, "on": r.on, "rect": p.map(|p| rj(p.rect)), "twistie": p.and_then(|p| p.twistie).map(rj)})
+                   "expanded": r.expanded, "on": r.on, "rect": p.map(|p| rj(p.rect)), "twistie": p.and_then(|p| p.twistie).map(rj),
+                   "actions": p.map(|p| p.actions.iter().map(|(id, r)| json!({"id": id, "rect": rj(*r)})).collect::<Vec<_>>())})
         })
         .collect();
     json!({"rows": rows.len(), "painted": t.painted.len(), "builds": t.builds, "selected": t.selected,
