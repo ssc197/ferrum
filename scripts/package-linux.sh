@@ -68,6 +68,27 @@ Categories=Development;TextEditor;IDE;
 MimeType=text/plain;text/x-rust;text/x-csrc;text/x-python;application/json;inode/directory;
 StartupWMClass=ferrum
 Keywords=editor;code;programming;
+Actions=agent;
+
+[Desktop Action agent]
+Name=Agent Mode
+Exec=ferrum --agent
+EOF
+
+# Agent Mode: a second launcher for the same binary, same icon and
+# window class, so the taskbar groups both kinds of window as Ferrum.
+cat > "$STAGE/ferrum-agent.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Ferrum Agent
+GenericName=AI Coding Agent
+Comment=Ferrum in Agent Mode: a chat-first window for Claude Code and Codex
+Exec=ferrum --agent
+Icon=ferrum
+Terminal=false
+Categories=Development;TextEditor;IDE;
+StartupWMClass=ferrum
+Keywords=agent;chat;claude;codex;ai;
 EOF
 
 # The ferrum:// URL handler (collaboration invite links): a hidden entry
@@ -106,6 +127,7 @@ A native, lightweight code editor.
 Install for your user (no root):   ./install.sh          (into ~/.local; make sure ~/.local/bin is on PATH)
 Uninstall:                         ~/.local/share/ferrum/uninstall.sh   (or ./install.sh --uninstall)
 Run without installing:            ./ferrum [FOLDER-OR-FILE...]
+Agent Mode (chat-first window):    ./ferrum --agent   (the "Ferrum Agent" menu entry after install)
 
 Settings live in ~/.config/ferrum; nothing is removed from there on uninstall.
 Full instructions: INSTALL.md (shipped beside this file).
@@ -115,7 +137,7 @@ EOF
 TARNAME="ferrum-$VERSION-x86_64"
 T="$WORK/$TARNAME"
 mkdir -p "$T"
-cp "$STAGE/ferrum" "$STAGE/ferrum.desktop" "$STAGE/ferrum-url-handler.desktop" "$STAGE/README.txt" "$T/"
+cp "$STAGE/ferrum" "$STAGE/ferrum.desktop" "$STAGE/ferrum-agent.desktop" "$STAGE/ferrum-url-handler.desktop" "$STAGE/README.txt" "$T/"
 cp -r "$ICONS" "$T/icons"
 cp "$REPO/packaging/guides/INSTALL.md" "$T/INSTALL.md"
 # The licences of the fonts compiled into the binary travel with it: OFL-1.1 (Inter,
@@ -134,7 +156,7 @@ ICONS="$PREFIX/share/icons/hicolor"
 SHARE="$PREFIX/share/ferrum"
 
 if [ "${1:-}" = "--uninstall" ]; then
-  rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-url-handler.desktop"
+  rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-agent.desktop" "$APPS/ferrum-url-handler.desktop"
   for d in "$HERE"/icons/*; do
     [ -d "$d" ] && rm -f "$ICONS/$(basename "$d")/apps/ferrum.png" "$ICONS/$(basename "$d")/apps/ferrum.svg"
   done
@@ -156,8 +178,11 @@ for d in "$HERE"/icons/*; do
 done
 # The Exec line names the installed binary by absolute path, so the menu entry works even when
 # ~/.local/bin is not on PATH.
-sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/ferrum.desktop" > "$APPS/ferrum.desktop"
-chmod 644 "$APPS/ferrum.desktop"
+# (every Exec line of an entry: the main one and the "Agent Mode" action)
+for f in ferrum.desktop ferrum-agent.desktop; do
+  sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/$f" > "$APPS/$f"
+  chmod 644 "$APPS/$f"
+done
 # ferrum:// links (collaboration invites) open Ferrum's join prompt.
 sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/ferrum-url-handler.desktop" > "$APPS/ferrum-url-handler.desktop"
 chmod 644 "$APPS/ferrum-url-handler.desktop"
@@ -165,7 +190,7 @@ command -v xdg-mime >/dev/null 2>&1 && xdg-mime default ferrum-url-handler.deskt
 # a small uninstaller that needs no unpacked archive
 cat > "$SHARE/uninstall.sh" <<UN
 #!/bin/sh
-rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-url-handler.desktop"
+rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-agent.desktop" "$APPS/ferrum-url-handler.desktop"
 for s in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do rm -f "$ICONS/\$s/apps/ferrum.png"; done
 rm -f "$ICONS/scalable/apps/ferrum.svg"
 rm -rf "$SHARE"
@@ -202,6 +227,7 @@ mkdir -p "$D/DEBIAN" "$D/usr/lib/ferrum" "$D/usr/bin" "$D/usr/share/applications
 install -m 755 "$STAGE/ferrum" "$D/usr/lib/ferrum/ferrum"
 ln -s ../lib/ferrum/ferrum "$D/usr/bin/ferrum"
 install -m 644 "$STAGE/ferrum.desktop" "$D/usr/share/applications/ferrum.desktop"
+install -m 644 "$STAGE/ferrum-agent.desktop" "$D/usr/share/applications/ferrum-agent.desktop"
 install -m 644 "$STAGE/ferrum-url-handler.desktop" "$D/usr/share/applications/ferrum-url-handler.desktop"
 for s in "$ICONS"/*; do
   mkdir -p "$D/usr/share/icons/hicolor/$(basename "$s")/apps"

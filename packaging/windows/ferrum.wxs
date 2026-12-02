@@ -3,10 +3,12 @@
   Ferrum per-user MSI (WiX Toolset v4/v5 syntax: `wix build`, no UI extension needed).
   * Per-user, no admin: %LOCALAPPDATA%\Programs\Ferrum, Scope="perUser". The UpgradeCode is
     fixed, so a newer MSI upgrades in place (MajorUpgrade) and the old one is removed first.
-  * Start-menu shortcut always. Options (public properties, set on the msiexec command line):
+  * Start-menu shortcuts always: "Ferrum" and "Ferrum Agent" (ferrum.exe with the agent flag:
+    Agent Mode). Options (public properties, set on the msiexec
+    command line):
       ADDTOPATH=0       do not put the install folder on the user's PATH   (default 1)
       CONTEXTMENU=0     no "Open with Ferrum" in Explorer's context menu   (default 1)
-      DESKTOPSHORTCUT=1 also create a desktop shortcut                     (default 0)
+      DESKTOPSHORTCUT=1 also create the two desktop shortcuts              (default 0)
     e.g. msiexec /i Ferrum-0.1.0-x64.msi DESKTOPSHORTCUT=1 CONTEXTMENU=0
   * No services, no auto-start, no telemetry; nothing is written outside HKCU and the
     install folder. User settings (%APPDATA%\Ferrum or similar) are NOT touched by uninstall.
@@ -62,6 +64,7 @@
       </Component>
       <Component Id="StartMenu" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a02" Directory="ProgramMenuFolder">
         <Shortcut Id="FerrumShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
+        <Shortcut Id="FerrumAgentShortcut" Name="Ferrum Agent" Description="Ferrum in Agent Mode" Target="[INSTALLFOLDER]ferrum.exe" Arguments="--agent" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </Feature>
@@ -70,6 +73,7 @@
       <Level Value="0" Condition="DESKTOPSHORTCUT = 0 AND NOT Installed" />
       <Component Id="DesktopShortcutC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a05" Directory="DesktopFolder">
         <Shortcut Id="FerrumDesktopShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
+        <Shortcut Id="FerrumAgentDesktopShortcut" Name="Ferrum Agent" Description="Ferrum in Agent Mode" Target="[INSTALLFOLDER]ferrum.exe" Arguments="--agent" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </Feature>
