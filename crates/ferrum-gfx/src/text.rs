@@ -1540,7 +1540,12 @@ mod tests {
 
     #[cfg(not(feature = "bundled-symbols-font"))]
     fn symbols_faces(t: &TextSystem) -> usize {
-        t.fs.db().faces().filter(|f| f.families.iter().any(|(n, _)| n == crate::fonts::SYMBOLS_FAMILY)).count()
+        // Only the run-time component face: a system-installed copy does not count.
+        t.fs
+            .db()
+            .faces()
+            .filter(|f| crate::fonts::is_bundled(&f.source) && f.families.iter().any(|(n, _)| n == crate::fonts::SYMBOLS_FAMILY))
+            .count()
     }
 
     #[test]
@@ -1609,6 +1614,41 @@ mod tests {
         assert_eq!(b.symbols_source(), "component");
         let f = b.font_for_pua('\u{F07B}', FontId::MONO).expect("symbols");
         assert_eq!(b.resolved_family(f), Some(crate::fonts::SYMBOLS_FAMILY));
+    }
+
+    #[test]
+    #[cfg(not(feature = "bundled-symbols-font"))]
+    fn the_same_font_added_five_times_is_leaked_once() {
+        let mut t = TextSystem::with_font_system(load_font_system_with(false), TextConfig::default());
+        assert!(t.add_symbols_font(symbols_bytes()));
+        let after_first = crate::fonts::component_count();
+        assert_eq!(after_first, 1, "only the real symbols font is ever accepted");
+        for _ in 0..4 {
+            assert!(t.add_symbols_font(symbols_bytes()));
+        }
+        assert_eq!(crate::fonts::component_count(), 1);
+        assert_eq!(symbols_faces(&t), 1);
+        assert_eq!(t.symbols_source(), "component");
+    }
+
+    #[test]
+    #[cfg(not(feature = "bundled-symbols-font"))]
+    fn sfnt_tables_fit_refuses_collections_and_tables_outside_the_file() {
+        let good = symbols_bytes();
+        assert!(sfnt_tables_fit(&good));
+        let mut ttc = good.clone();
+        ttc[..4].copy_from_slice(b"ttcf");
+        assert!(!sfnt_tables_fit(&ttc));
+        // Table 0: offset + length wraps (offset = u32::MAX).
+        let mut wrap = good.clone();
+        wrap[12 + 8..12 + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+        wrap[12 + 12..12 + 16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(!sfnt_tables_fit(&wrap));
+        // Table 0 runs one byte past the end.
+        let mut past = good.clone();
+        past[12 + 8..12 + 12].copy_from_slice(&((good.len() - 4) as u32).to_be_bytes());
+        past[12 + 12..12 + 16].copy_from_slice(&5u32.to_be_bytes());
+        assert!(!sfnt_tables_fit(&past));
     }
 
     #[test]

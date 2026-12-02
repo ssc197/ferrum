@@ -60,18 +60,32 @@ static SYMBOLS_LOADER: OnceLock<SymbolsLoader> = OnceLock::new();
 /// (`Box::leak`, one font per load): a `&'static` buffer's address is never reused by
 /// another allocation, so an address in this set can never name something else, even after
 /// the database that held the face is dropped or the face is replaced.
-static COMPONENT_DATA: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static COMPONENT_DATA: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
 
 pub(crate) fn is_component_data(p: *const u8) -> bool {
-    COMPONENT_DATA.lock().unwrap_or_else(|e| e.into_inner()).contains(&(p as usize))
+    COMPONENT_DATA.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| std::ptr::eq(d.as_ptr(), p))
 }
 
-/// Leaks `data` and records its address; the face source over it.
+/// The face source over `data`, leaked and recorded. Bytes equal to a font already leaked
+/// (length first, then content) reuse that slice, so loading the same font again costs no
+/// memory: the leak is one entry per distinct accepted font.
 #[cfg(not(feature = "bundled-symbols-font"))]
 pub(crate) fn leak_component(data: Vec<u8>) -> fontdb::Source {
-    let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
-    COMPONENT_DATA.lock().unwrap_or_else(|e| e.into_inner()).push(leaked.as_ptr() as usize);
-    fontdb::Source::Binary(Arc::new(leaked))
+    let mut set = COMPONENT_DATA.lock().unwrap_or_else(|e| e.into_inner());
+    let slice = match set.iter().find(|d| d.len() == data.len() && **d == data.as_slice()) {
+        Some(d) => *d,
+        None => {
+            let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
+            set.push(leaked);
+            leaked
+        }
+    };
+    fontdb::Source::Binary(Arc::new(slice))
+}
+
+#[cfg(all(test, not(feature = "bundled-symbols-font")))]
+pub(crate) fn component_count() -> usize {
+    COMPONENT_DATA.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Registers where the symbols font comes from when it is not bundled (feature
@@ -79,7 +93,9 @@ pub(crate) fn leak_component(data: Vec<u8>) -> fontdb::Source {
 /// by each font-system load that allows it: the `ferrum-fonts` thread at startup, and
 /// `TextSystem::new` (headless and offscreen use) on the caller's thread. The UI-thread
 /// fallback of the window never calls it; the font can still arrive through
-/// `TextSystem::add_symbols_font`. A panic in the loader counts as no font. The first call
+/// `TextSystem::add_symbols_font`. A panic in the loader is caught and counts as no font
+/// only in unwind builds (dev, test and the server profile): the shipped editor builds with
+/// `panic = "abort"`, where a loader panic ends the process. The first call
 /// wins, later calls are ignored, and a loader set after the first font load has no effect
 /// on systems already built. With the feature on it is stored and never called.
 pub fn set_symbols_loader(f: Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>) {
@@ -92,7 +108,9 @@ pub(crate) fn load_symbols() -> Option<Vec<u8>> {
     call_loader(SYMBOLS_LOADER.get().map(|b| &**b))
 }
 
-/// Calls `loader`; a panic is one warning and no font.
+/// Calls `loader`. In unwind builds a panic is one warning and no font; the shipped editor
+/// builds with `panic = "abort"`, so there a panic ends the process and this catch does
+/// nothing (as in `ferrum-components/src/fetch.rs`).
 #[cfg(not(feature = "bundled-symbols-font"))]
 pub(crate) fn call_loader(loader: Option<&(dyn Fn() -> Option<Vec<u8>> + Send + Sync)>) -> Option<Vec<u8>> {
     let f = loader?;
