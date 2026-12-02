@@ -307,6 +307,8 @@ pub fn delete_dialog(row: &Row, sizes: Option<&Sizes>) -> Modal {
     // "nothing to lose".
     if row.badge == Badge::NotChecked {
         let why = row.note.as_deref().map(clean).unwrap_or_else(|| "the check did not finish".into());
+        // A note that ends with its own period (a git message) must not end "..".
+        let why = why.trim_end().trim_end_matches('.');
         let line = format!("Not checked: {why}. Commits and changes in it are not listed and will be lost.");
         bullets.push((line.clone(), Tone::Warning));
         details.push(DetailRow::head("Not checked", None));
@@ -726,6 +728,9 @@ mod tests {
         let want = "Not checked: git timed out. Commits and changes in it are not listed and will be lost.";
         assert_eq!(sum.bullets.first().map(|b| (b.0.as_str(), b.1)), Some((want, Tone::Warning)));
         assert_eq!(texts(&m)[..2], ["Not checked".to_string(), want.to_string()]);
+        // A note that ends with its own period (a git message) never gives "..".
+        r.note = Some("git timed out.".into());
+        assert_eq!(texts(&delete_dialog(&r, None))[1], want);
         r.note = None;
         let m = delete_dialog(&r, None);
         assert!(texts(&m).iter().any(|t| t == "Not checked: the check did not finish. Commits and changes in it are not listed and will be lost."), "{:?}", texts(&m));
