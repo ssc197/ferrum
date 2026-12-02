@@ -517,3 +517,68 @@ fn an_old_server_makes_no_scratch_folder_and_says_to_reconnect() {
     assert!(a["agent"].to_string().contains("Reconnect to update it"), "{}", a["agent"]["extras"]);
     assert!(std::fs::read_dir(e.root.join("scratch")).map(|d| d.count() == 0).unwrap_or(true), "nothing made");
 }
+
+// ---------------------------------------------------------------- screenshots
+
+/// The real binary rendering offscreen (`--screenshot`), with both sides' environment.
+fn run_shot(e: &Env, script: &str, args: &[&str], extra: &[(&str, &str)]) -> (i32, String) {
+    let sp = e.root.join("script.txt");
+    std::fs::write(&sp, script).unwrap();
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--size").arg("1440x900").arg("--screenshot").arg(e.root.join("unused.png")).arg("--script").arg(&sp).arg("--agent").args(args);
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_SCRATCH_DIR", e.root.join("scratch"))
+        .env("FERRUM_TEST_SERVER", server_bin())
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", e.root.join("home"))
+        .env("SHELL", "/bin/sh")
+        .env("XDG_DATA_HOME", e.root.join("xdg"))
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let o = common::output(&mut cmd);
+    (o.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+/// `FERRUM_SHOTS=<dir> cargo test -p ferrum --test agent_mode_remote -- --ignored screenshots`
+#[test]
+#[ignore]
+fn screenshots() {
+    let dir = PathBuf::from(std::env::var("FERRUM_SHOTS").unwrap_or_else(|_| "/tmp/ferrum-agent-mode-a6".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shot = |n: &str| format!("shot {}\n", dir.join(format!("{n}.png")).display());
+    // the Projects page: local projects, a WSL one, a pinned one, the keyboard on a row
+    let e = env_claude(true, json!({"turns": []}));
+    let (other, _) = projects_fixture(&e);
+    let pin = json!({"do": "pin", "key": p(&other)});
+    let s = format!("settle\ncmd ferrum.agentMode.projectAction {pin}\ncmd ferrum.agentMode.showProjects\nkey down\nsettle\nwait 200\nsettle\n{}", shot("agent-mode-projects"));
+    let (code, out) = run_shot(&e, &s, &[&p(&e.ws)], &[]);
+    assert_eq!(code, 0, "{out}");
+    // a WSL project's chat after a turn, then the remote @ pick
+    let e = env_claude(true, json!({"turns": [[{"text": "The build script lives in scripts/build.sh; I left it as it was."}]]}));
+    for f in ["src/main.rs", "src/deep/maintain.rs", "scripts/build.sh", "README.md"] {
+        std::fs::create_dir_all(e.ws.join(f).parent().unwrap()).unwrap();
+        std::fs::write(e.ws.join(f), "x\n").unwrap();
+    }
+    let s = format!(
+        "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n{OPEN_CLAUDE}cmd workbench.action.chat.submit {{\"text\": \"Where is the build script?\"}}\n{}settle\nwait 200\nsettle\n{}\
+         cmd workbench.action.chat.attachFile\nwait-for 15000 /agentMode/attach/answered == \"\"\ntype main\nwait-for 15000 /agentMode/attach/answered == \"main\"\nsettle\nwait 200\nsettle\n{}",
+        turn_done(0),
+        shot("agent-mode-remote-chat"),
+        shot("agent-mode-remote-at")
+    );
+    let (code, out) = run_shot(&e, &s, &["--remote", "test+direct:Ubuntu", &p(&e.ws)], &[]);
+    assert_eq!(code, 0, "{out}");
+    // a chat without a project whose agent is only in WSL: its scratch folder there
+    let e = scratch_host_env(false, true, json!({}));
+    let s = format!(
+        "{NEW_NO_PROJECT}cmd workbench.action.chat.open\nwait-for 30000 /agent/availKind/claude-code != \"detecting\"\nsettle\n{SUBMIT}{}settle\nwait 200\nsettle\n{}",
+        turn_done(0),
+        shot("agent-mode-scratch-in-wsl")
+    );
+    let (code, out) = run_shot(&e, &s, &[], &[("FERRUM_TEST_WSL_DISTROS", "Ubuntu")]);
+    assert_eq!(code, 0, "{out}");
+}

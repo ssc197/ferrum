@@ -5,3 +5,5 @@
    `set FERRUM_CONFIG_DIR=<temp cfg>` and
    `ferrum.exe --no-render --script remote-e2e.txt --remote wsl+Ubuntu /tmp/ferrum-win-e2e/proj`.
    It installs the embedded server into `~/.ferrum-server` of that distro.
+   `ferrum.exe --no-render --script remote-agent-mode.txt --agent --remote wsl+<distro> /tmp/ferrum-win-e2e-agent/proj`
+   (dormant services, the host tag, the remote `@` through `AgentPaths`). Not run yet.

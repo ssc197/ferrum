@@ -235,11 +235,12 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, (
                 let bg = if tag.starts_with("WSL") { th.tag_success_bg } else { th.tag_info_bg };
                 scene.fill_rounded(tr, m.px(4.0), bg);
                 scene.draw_text_line(&tg, Point::new(tr.x + m.px(6.0), tr.y), tr.h);
+                x = tr.right() + m.px(8.0);
             }
         }
-        if p.pinned {
-            let pin = Rect::new(r.x + m.px(2.0), r.y + m.px(4.0), m.px(6.0), m.px(6.0));
-            scene.fill_rounded(pin, m.px(3.0), th.icon_subtle);
+        // a pinned project: the chat list's pin mark after the name (and tag)
+        if p.pinned && x + m.px(12.0) <= text_right {
+            super::nav::paint_pin(scene, Rect::new(x, y1 + ((line_h - m.px(12.0)) * 0.5).round(), m.px(12.0), m.px(12.0)), th.icon_subtle);
         }
         // line 2: the parent path, middle-elided
         let chars = ((text_right - r.x - pad) / m.px(6.5)).max(8.0) as usize;

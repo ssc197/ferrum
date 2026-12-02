@@ -771,7 +771,7 @@ fn paint_list(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, 
 }
 
 /// A pin mark: a round head on a short needle.
-fn paint_pin(scene: &mut Scene, r: Rect, c: Color) {
+pub(crate) fn paint_pin(scene: &mut Scene, r: Rect, c: Color) {
     let head = (r.w * 0.55).round();
     scene.fill_rounded(Rect::new(r.x + (r.w - head) * 0.5, r.y, head, head), head * 0.5, c);
     let w = (r.w * 0.14).max(1.0);

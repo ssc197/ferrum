@@ -1,0 +1,24 @@
+# Agent Mode on a WSL project, after fixture-agent.sh: the same
+# fixture, opened with --agent. Not run here (no Windows build); see README.md.
+#   ferrum.exe --no-render --script remote-agent-mode.txt --agent --remote wsl+<distro> /tmp/ferrum-win-e2e-agent/proj
+wait-for 120000 /remote/state == "connected"
+wait-for 120000 /workspace == "/tmp/ferrum-win-e2e-agent/proj"
+assert-state /mode "agent"
+assert-state /agentMode/services/tree "dormant"
+assert-state /agentMode/services/finder "dormant"
+assert-state /agentMode/services/git "dormant"
+assert-state /agentMode/project/host "WSL: Ubuntu"
+wait-for 120000 /modal/message contains "trust the authors"
+advance 500
+key escape
+cmd workbench.trust.set {"trusted": true}
+wait-for 120000 /trust/trusted == true
+cmd workbench.action.chat.open
+wait-for 120000 /agent/availKind/claude-code == "ready"
+cmd workbench.action.chat.attachFile
+wait-for 120000 /agentMode/attach/answered == ""
+type notes
+wait-for 120000 /agentMode/attach/answered == "notes"
+dump-state OUT\agent-mode-at.json
+key escape
+dump-state OUT\agent-mode.json
