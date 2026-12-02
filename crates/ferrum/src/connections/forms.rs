@@ -81,6 +81,10 @@ pub const NO_ENVIRONMENT: &str = "Add at least one environment.";
 pub const HTTP_DETAIL: &str = "Keys are sent unencrypted. Use only on a network you trust.";
 /// The field id of a failure the service gave on Save.
 pub const SAVE_FIELD: &str = "save";
+/// The hint under Variables (comma-separated names, used as `{name}` in base URLs).
+pub const VARS_HINT: &str = "Not secret. Shown in the UI and given to the agent.";
+/// The refusal of notes longer than [`MAX_NOTES`].
+pub const NOTES_LIMIT: &str = "Notes are limited to 32 KiB.";
 
 /// An open template form.
 #[derive(Clone, Debug)]
@@ -267,6 +271,11 @@ impl TemplateForm {
         TemplateForm { draft: t.clone(), base: t.clone(), original: Some(t.name.clone()), ..TemplateForm::new() }
     }
 
+    /// This form among the forms opened in this process.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The draft differs from the template the form opened with.
     pub fn changed(&self) -> bool {
         self.draft != self.base
@@ -349,8 +358,8 @@ impl TemplateForm {
         extra.read_only = t.extra_secret_headers.len() >= MAX_EXTRA_SECRET_HEADERS;
         v.push(extra);
         v.push(row("read_posts", "POST paths that only read", FieldKind::MultiLine, t.read_posts.join("\n"), "One per line, like /api/*/search", 0));
-        v.push(row("vars", "Variables", FieldKind::Text, t.vars.join(", "), "Comma-separated, used as {name} in base URLs", 0));
-        v.push(row("allow_http", "Allow plain HTTP", FieldKind::Switch, b(t.allow_http), "Keys are sent unencrypted", 0));
+        v.push(row("vars", "Variables", FieldKind::Text, t.vars.join(", "), VARS_HINT, 0));
+        v.push(row("allow_http", "Allow plain HTTP", FieldKind::Switch, b(t.allow_http), HTTP_DETAIL, 0));
         v.push(row("allow_encoded_slash", "Allow encoded slashes in paths", FieldKind::Switch, b(t.allow_encoded_slash), "", 0));
         v.push(row("ca_file", "Extra CA certificate file", FieldKind::Text, t.ca_file.clone().unwrap_or_default(), "", 0));
         v.push(row("log_bodies", "Log request and response bodies", FieldKind::Switch, b(t.log_bodies), "", 0));
@@ -448,7 +457,7 @@ impl TemplateForm {
             "notes" => {
                 let s = text(value)?;
                 if s.len() > MAX_NOTES {
-                    return Err("The notes are longer than 32 KiB.".into());
+                    return Err(NOTES_LIMIT.into());
                 }
                 t.notes = s;
             }
@@ -715,6 +724,25 @@ fn open(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
     wb.show_modal(m);
 }
 
+/// Close the open template form, then run `then`. A form with changes asks first
+/// (the same question as [`open`]): `then` runs only on Discard, and only if that same form
+/// is still open and not saving. No form, or no changes: closed (if open) and `then` at once.
+pub fn close_then(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut Workbench, &mut Cx) + 'static) {
+    let Some(old) = st(wb).form.as_ref().filter(|f| f.changed()) else {
+        st(wb).form = None;
+        then(wb, cx);
+        return;
+    };
+    let (message, id) = (discard_question(old), old.id);
+    let m = Modal::new(&message, DISCARD_DETAIL, &["Discard", "Cancel"], 1, move |wb, cx, c| {
+        if c == 0 && st(wb).form.as_ref().is_some_and(|f| f.id == id && !f.saving) {
+            st(wb).form = None;
+            then(wb, cx);
+        }
+    });
+    wb.show_modal(m);
+}
+
 /// Put `form` in place (closing the Add MCP Server form) and show the view.
 fn replace(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
     st(wb).form = Some(form);
@@ -872,8 +900,12 @@ pub fn register(wb: &mut Workbench) {
 }
 
 /// `/connections/form`: the open form's dump, else null.
+/// The painted rects and the focus come from `form_view` (the last frame).
 pub fn dump(wb: &Workbench) -> Value {
-    wb.agent.custom.connections.form.as_ref().map_or(Value::Null, TemplateForm::dump)
+    let Some(f) = wb.agent.custom.connections.form.as_ref() else { return Value::Null };
+    let mut v = f.dump();
+    super::form_view::decorate(wb, &mut v);
+    v
 }
 
 #[cfg(test)]

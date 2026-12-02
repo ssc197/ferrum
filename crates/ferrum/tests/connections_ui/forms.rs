@@ -238,3 +238,236 @@ fn save_before_the_first_snapshot_says_it_is_loading() {
     assert_eq!(f["error"], json!(["save", "Loading connections..."]), "{f}");
     assert_eq!(f["saving"], false);
 }
+
+// ------------------------------------------------------------------ painting and input
+
+/// The form's dump `name` (`/connections/form`).
+fn form(e: &Env, name: &str) -> Value {
+    state(e, name)["connections"]["form"].clone()
+}
+
+/// The ids of the rows a new template's form shows, in order (none is read-only).
+fn new_rows(e: &Env, name: &str) -> Vec<String> {
+    form(e, name)["rows"].as_array().unwrap().iter().filter(|r| r["readOnly"] == false).map(|r| r["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// The `[x, y, w, h]` of a dumped rect.
+fn rect(v: &Value) -> [f64; 4] {
+    let a = v.as_array().unwrap_or_else(|| panic!("not a rect: {v}"));
+    [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap(), a[3].as_f64().unwrap()]
+}
+
+#[test]
+fn a_template_is_added_by_clicking_and_typing() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += &format!("dump-painted {}\n", e.root.join("p.json").display());
+    s += &dump(&e, "a.json");
+    s += "click-at /connections/form/rows/0/rect\ntype orders\nkey tab\ntype Orders API\nkey tab\ntext https://orders.example/api\n";
+    s += &dump(&e, "b.json");
+    // the Add environment row (rows: name, description, base URL, projects, env.add)
+    s += "click-at /connections/form/rows/4/rect\ntype prod\nkey enter\n";
+    s += &dump(&e, "c.json");
+    s += "click-at /connections/form/save\n";
+    s += &format!("wait-for 15000 /connections/counts/templates == 1\n{SAVED}{}", dump(&e, "d.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = form(&e, "a.json");
+    assert!(a["rows"][0]["rect"].is_array(), "rows have their rects: {}", a["rows"][0]);
+    assert!(a["save"].is_array() && a["cancel"].is_array(), "{a}");
+    let painted: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
+    assert!(painted.iter().any(|p| p["text"] == "New connection template"), "the title is painted");
+    let b = form(&e, "b.json");
+    assert_eq!(b["focus"], "base_url", "{b}");
+    assert_eq!(row(&e, "b.json", "name")["value"], "orders");
+    assert_eq!(row(&e, "b.json", "description")["value"], "Orders API");
+    assert_eq!(row(&e, "b.json", "base_url")["value"], "https://orders.example/api");
+    assert_eq!(row(&e, "c.json", "env.0.name")["value"], "prod", "Enter adds the environment");
+    assert_eq!(row(&e, "c.json", "env.add")["value"], "");
+    assert_eq!(form(&e, "c.json")["focus"], "env.add", "the focus stays on Add environment");
+    assert_eq!(state(&e, "d.json")["connections"]["counts"]["templates"], 1);
+    let j = connections_json(&e);
+    let t = &j["templates"][0];
+    assert_eq!((t["name"].as_str(), t["description"].as_str(), t["base_url"].as_str()), (Some("orders"), Some("Orders API"), Some("https://orders.example/api")));
+    assert_eq!(t["environments"][0]["name"], "prod");
+}
+
+#[test]
+fn tab_walks_every_row_then_the_buttons() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/rows/0/rect\n";
+    s += &dump(&e, "start.json");
+    for k in 0..24 {
+        s += "key tab\n";
+        s += &dump(&e, &format!("t{k}.json"));
+    }
+    s += "key shift+tab\n";
+    s += &dump(&e, "back.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let mut stops = new_rows(&e, "start.json");
+    stops.extend(["save".to_string(), "cancel".to_string()]);
+    assert_eq!(form(&e, "start.json")["focus"], "name");
+    for k in 0..24 {
+        assert_eq!(form(&e, &format!("t{k}.json"))["focus"], stops[(k + 1) % stops.len()], "tab {}", k + 1);
+    }
+    assert_eq!(form(&e, "back.json")["focus"], stops[23 % stops.len()], "shift+tab goes back");
+}
+
+#[test]
+fn space_toggles_a_switch_and_a_method_check() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/rows/0/rect\n";
+    s += &dump(&e, "a.json");
+    s += "key tab tab tab\nkey space\n";
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let rows = new_rows(&e, "a.json");
+    let to_delete = rows.iter().position(|r| r == "methods.DELETE").unwrap() - rows.iter().position(|r| r == "has_projects").unwrap();
+    assert_eq!(form(&e, "b.json")["focus"], "has_projects");
+    assert_eq!(row(&e, "b.json", "has_projects")["value"], "false", "Space turned the switch off");
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/rows/0/rect\nkey tab tab tab\n";
+    s += &"key tab\n".repeat(to_delete);
+    s += "key space\n";
+    s += &dump(&e, "c.json");
+    s += "key space\n";
+    s += &dump(&e, "d.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(form(&e, "c.json")["focus"], "methods.DELETE");
+    assert_eq!(row(&e, "c.json", "methods.DELETE")["value"], "true", "Space checked DELETE");
+    assert_eq!(row(&e, "d.json", "methods.DELETE")["value"], "false", "and unchecked it");
+}
+
+#[test]
+fn the_error_is_painted_under_its_field() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/rows/0/rect\ntype Ferrum\nclick-at /connections/form/save\n";
+    s += &dump(&e, "a.json");
+    s += &format!("dump-painted {}\n", e.root.join("p.json").display());
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let f = form(&e, "a.json");
+    assert_eq!(f["error"][0], "name", "{f}");
+    let message = f["error"][1].as_str().unwrap();
+    let name = rect(&row(&e, "a.json", "name")["rect"]);
+    let next = rect(&row(&e, "a.json", "description")["rect"]);
+    let painted: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
+    let lines: Vec<&Value> = painted
+        .iter()
+        .filter(|p| p["kind"] == "text" && p["text"].as_str().is_some_and(|t| !t.is_empty() && message.contains(t.trim())))
+        .filter(|p| p["x"].as_f64().unwrap() >= name[0] - 0.5 && p["y"].as_f64().unwrap() >= name[1] + name[3] - 0.5)
+        .collect();
+    assert!(!lines.is_empty(), "the message {message:?} is painted");
+    let first = lines[0];
+    assert!(message.starts_with(first["text"].as_str().unwrap().trim()), "{first}");
+    let y = first["y"].as_f64().unwrap();
+    assert!(y >= name[1] + name[3] - 0.5 && y < next[1], "under the name row ({name:?}) and above the next ({next:?}): {first}");
+    let joined: String = lines.iter().map(|p| p["text"].as_str().unwrap().trim()).collect::<Vec<_>>().join(" ");
+    assert_eq!(joined, message, "the whole message, wrapped");
+}
+
+#[test]
+fn the_notes_area_takes_many_lines_up_to_32_kib() {
+    let e = env();
+    let lines: Vec<String> = (1..=40).map(|i| format!("line{i}")).collect();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/rows/0/rect\n";
+    s += &dump(&e, "a.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let to_notes = new_rows(&e, "a.json").iter().position(|r| r == "notes").unwrap();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/rows/0/rect\n";
+    s += &"key tab\n".repeat(to_notes);
+    s += &format!("type {}\n", lines.join("\\n"));
+    s += &dump(&e, "b.json");
+    s += &format!("text {}\n", "x".repeat(33 * 1024));
+    s += &dump(&e, "c.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(form(&e, "b.json")["focus"], "notes");
+    assert_eq!(row(&e, "b.json", "notes")["value"], lines.join("\n"), "the draft has the 40 lines");
+    let c = form(&e, "c.json");
+    assert_eq!(c["error"], json!(["notes", "Notes are limited to 32 KiB."]));
+    assert_eq!(row(&e, "c.json", "notes")["value"], lines.join("\n"), "the paste is refused");
+}
+
+#[test]
+fn opening_the_template_form_closes_the_mcp_form() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("workbench.mcp.addConfiguration", json!({"paste": "npx -y some-mcp-server"})));
+    s += &dump(&e, "a.json");
+    s += &cmd("connections.addTemplate", Value::Null);
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert!(a["agent"]["customize"]["form"].is_object(), "the MCP form is open: {}", a["agent"]["customize"]["form"]);
+    let b = state(&e, "b.json");
+    assert_eq!(b["agent"]["customize"]["form"], Value::Null, "the MCP form closed");
+    assert!(b["connections"]["form"].is_object());
+}
+
+#[test]
+fn opening_the_mcp_form_closes_the_template_form() {
+    let e = env();
+    let mcp = cmd("workbench.mcp.addConfiguration", json!({"paste": "npx -y some-mcp-server"}));
+    // unchanged: closed without a question
+    let mut s = format!("{REFRESH}{}{mcp}", cmd("connections.addTemplate", Value::Null));
+    s += &dump(&e, "a.json");
+    // asked first; Cancel keeps it, Discard closes it and opens the MCP form
+    s += &cmd("connections.addTemplate", Value::Null);
+    s += &set("name", json!("orders"));
+    s += &format!("{mcp}wait-for 5000 /modal != null\n{}", dump(&e, "b.json"));
+    s += "advance 500\nkey escape\nwait 200\n";
+    s += &dump(&e, "c.json");
+    s += &format!("{mcp}wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait 200\n{}", dump(&e, "d.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["form"], Value::Null, "the template form closed");
+    assert!(a["agent"]["customize"]["form"].is_object());
+    assert_eq!(a["modal"], Value::Null);
+    let b = state(&e, "b.json");
+    assert_eq!(b["modal"]["message"], "Discard the new template?");
+    assert_eq!(b["modal"]["buttons"], json!(["Discard", "Cancel"]));
+    assert_eq!(b["modal"]["default"], "Cancel");
+    assert_eq!(b["agent"]["customize"]["form"], Value::Null, "nothing opened while asking");
+    let c = state(&e, "c.json");
+    assert_eq!(c["connections"]["form"]["rows"][0]["value"], "orders", "Cancel keeps the draft");
+    assert_eq!(c["agent"]["customize"]["form"], Value::Null);
+    let d = state(&e, "d.json");
+    assert_eq!(d["connections"]["form"], Value::Null, "Discard closed it");
+    assert!(d["agent"]["customize"]["form"].is_object(), "and opened the MCP form");
+}
+
+#[test]
+fn a_second_escape_cancels_the_form_and_asks_when_it_changed() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/rows/1/rect\nkey escape\n";
+    s += &dump(&e, "a.json");
+    s += "key escape\n";
+    s += &dump(&e, "b.json");
+    s += &cmd("connections.addTemplate", Value::Null);
+    s += "click-at /connections/form/rows/1/rect\ntype Orders\nkey escape\nkey escape\nwait-for 5000 /modal != null\n";
+    s += &dump(&e, "c.json");
+    s += "advance 500\nkey left\nkey enter\nwait 200\n";
+    s += &dump(&e, "d.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = form(&e, "a.json");
+    assert_eq!(a["focus"], Value::Null, "the first Escape leaves the field");
+    assert!(a.is_object(), "the form stays open");
+    assert_eq!(form(&e, "b.json"), Value::Null, "the second cancels it (no changes, no question)");
+    let c = state(&e, "c.json");
+    assert_eq!(c["modal"]["message"], "Discard the new template?");
+    assert_eq!(c["connections"]["form"]["rows"][1]["value"], "Orders");
+    assert_eq!(form(&e, "d.json"), Value::Null, "Discard closed it");
+}

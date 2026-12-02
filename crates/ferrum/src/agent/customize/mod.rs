@@ -1435,8 +1435,12 @@ fn start_form(wb: &mut Workbench, cx: &mut Cx, text: &str) {
     match mcp::parse_paste(text) {
         Ok(mut v) if !v.is_empty() => {
             let first = v.remove(0);
-            wb.agent.custom.form = Some(Form::from_draft(first, v));
-            show_view(wb, cx);
+            let f = Form::from_draft(first, v);
+            // one form at a time: the template form closes first (asking if it changed)
+            crate::connections::forms::close_then(wb, cx, move |wb, cx| {
+                wb.agent.custom.form = Some(f);
+                show_view(wb, cx);
+            });
         }
         Ok(_) => {}
         Err(e) => wb.notify(Level::Warning, &format!("Could not read that as an MCP server: {e}")),

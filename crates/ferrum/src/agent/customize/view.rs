@@ -15,6 +15,7 @@ use ferrum_agent::customize::{Agent, Item, Scope, Section, State};
 use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, visible_range};
 use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene};
 use serde_json::{Value, json};
+use crate::connections::form_view::{self, FHit};
 use std::any::Any;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +79,8 @@ enum Hit {
     R(u16),
     /// A hit of the Connections section (an index into `CustomView::chits`).
     C(u16),
+    /// A hit of the template form (an index into `CustomView::fhits`).
+    F(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +123,11 @@ pub struct CustomView {
     rcollapsed: Vec<crate::routines::view::RSec>,
     /// The Connections section's hits of the last paint.
     chits: Vec<crate::connections::view::CHit>,
+    /// The template form's hits of the last paint, its rect, and whether it has the keyboard
+    /// (its rows take keys: single-key bindings stay off).
+    fhits: Vec<FHit>,
+    form_rect: Rect,
+    form_keys: bool,
 }
 
 impl CustomView {
@@ -147,6 +155,9 @@ impl CustomView {
             rhits: Vec::new(),
             rcollapsed: Vec::new(),
             chits: Vec::new(),
+            fhits: Vec::new(),
+            form_rect: Rect::ZERO,
+            form_keys: false,
         }
     }
 
@@ -523,6 +534,14 @@ impl SidebarView for CustomView {
         vec![(Icon::Add, "workbench.mcp.addConfiguration", "Add MCP Server..."), (Icon::Refresh, "agentCustomizations.refresh", "Refresh"), (Icon::Collapse, "agentCustomizations.show", "Show...")]
     }
     fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        // the template form's icon buttons
+        if let Some((r, i)) = self.hits.iter().rev().find_map(|(r, h)| match h {
+            Hit::F(i) if r.contains(pos) => Some((*r, *i)),
+            _ => None,
+        }) {
+            let text = form_view::tooltip(wb, self.fhits.get(i as usize)?)?;
+            return Some(crate::tooltip::Target::new(r, text, crate::tooltip::Place::Below));
+        }
         // the Connections section's inline actions and switch
         let (r, i) = self.hits.iter().rev().find_map(|(r, h)| match h {
             Hit::C(i) if r.contains(pos) => Some((*r, *i)),
@@ -540,7 +559,7 @@ impl SidebarView for CustomView {
     fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
         if focused {
             keys.set("agentCustomizationsFocus", true);
-            if self.focus.is_some() {
+            if self.focus.is_some() || self.form_keys {
                 keys.set("inputFocus", true);
             } else {
                 keys.set("listFocus", true);
@@ -655,7 +674,37 @@ impl SidebarView for CustomView {
         // ---- the Add MCP Server form
         if let Some(f) = wb.agent.custom.form.clone() {
             y = self.paint_form(wb, scene, cx, &f, Rect::new(rect.x, y, rect.w, rect.bottom() - y), restricted);
+        } else if matches!(self.focus, Some(Field::Name | Field::Target | Field::Args | Field::Var)) {
+            // the form closed (the template form replaced it): its fields have no focus
+            self.set_focus(None);
         }
+        // ---- the template form (at most 60 % of the view; it scrolls by itself)
+        let fhover = match self.hover {
+            Some(Hit::F(i)) => self.fhits.get(i as usize).cloned(),
+            _ => None,
+        };
+        self.fhits.clear();
+        self.form_rect = Rect::ZERO;
+        crate::connections::st(wb).form_view.width = rect.w;
+        let fh = form_view::height(wb, (rect.bottom() - y).min(rect.h * 0.6));
+        if fh > 0.0 {
+            if self.focus.is_some() && form_view::has_focus(wb) {
+                form_view::blur(wb);
+            }
+            crate::connections::st(wb).form_view.hover = fhover.clone();
+            let area = Rect::new(rect.x, y, rect.w, fh);
+            self.form_rect = area;
+            for (r, h) in form_view::paint(wb, scene, cx, area, focused && self.focus.is_none()) {
+                self.hits.push((r, Hit::F(self.fhits.len() as u16)));
+                self.fhits.push(h);
+            }
+            y = area.bottom() + m.px(6.0);
+            scene.fill_rect(Rect::new(rect.x, y - m.px(4.0), rect.w, m.px(1.0)), th.input_border);
+        }
+        if let Some(h) = fhover {
+            self.hover = self.fhits.iter().position(|x| *x == h).map(|i| Hit::F(i as u16));
+        }
+        self.form_keys = focused && form_view::has_focus(wb);
         // ---- the list
         let body = Rect::new(rect.x, y, rect.w, (rect.bottom() - y).max(0.0));
         self.list_rect = body;
@@ -903,6 +952,14 @@ impl SidebarView for CustomView {
     }
 
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, rect: Rect) -> bool {
+        // the template form's rows and buttons
+        if self.focus.is_none() && form_view::has_focus(wb) && matches!(ev, Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. }) {
+            let used = form_view::event(wb, ev, cx);
+            self.form_keys = form_view::has_focus(wb);
+            if used {
+                return true;
+            }
+        }
         // text fields
         if let Some(f) = self.focus {
             match ev {
@@ -966,7 +1023,14 @@ impl SidebarView for CustomView {
         match ev {
             // `/` or Ctrl+F: the filter box
             Event::KeyDown { key, mods, .. } if (*key == Key::Char('/') && !mods.has_command_mods()) || (matches!(key, Key::Char('f') | Key::Char('F')) && mods.ctrl && !mods.alt) => {
+                form_view::blur(wb);
                 self.set_focus(Some(Field::Filter));
+                cx.request_redraw();
+                true
+            }
+            // Tab from the list goes into the template form
+            Event::KeyDown { key: Key::Tab, mods, .. } if wb.agent.custom.connections.form.is_some() => {
+                form_view::enter(wb, mods.shift);
                 cx.request_redraw();
                 true
             }
@@ -1020,6 +1084,11 @@ impl SidebarView for CustomView {
                 cx.request_redraw();
                 false
             }
+            Event::Scroll { delta, pos, .. } if self.form_rect.contains(*pos) => {
+                form_view::scroll_by(wb, delta.y);
+                cx.request_redraw();
+                true
+            }
             Event::Scroll { delta, pos, .. } if rect.contains(*pos) => {
                 let max = (self.rows_len as f32 * self.row_h - self.list_rect.h).max(0.0);
                 self.scroll = (self.scroll + delta.y).clamp(0.0, max);
@@ -1064,14 +1133,27 @@ impl SidebarView for CustomView {
                 }
                 match hit {
                     Some(Hit::Field(f)) => {
+                        form_view::blur(wb);
                         self.set_focus(Some(f));
                         let _ = self.input(f).event(ev, cx);
                     }
+                    Some(Hit::F(i)) => {
+                        self.set_focus(None);
+                        // a click in the focused text control places its caret
+                        if !form_view::event(wb, ev, cx)
+                            && let Some(h) = self.fhits.get(i as usize).cloned()
+                        {
+                            form_view::click(wb, cx, &h);
+                        }
+                        self.form_keys = form_view::has_focus(wb);
+                    }
                     Some(h) => {
+                        form_view::blur(wb);
                         self.set_focus(None);
                         self.click(wb, cx, h, *pos, *click_count);
                     }
                     None => {
+                        form_view::blur(wb);
                         self.set_focus(None);
                         return false;
                     }
@@ -1205,7 +1287,7 @@ impl CustomView {
                 let a = if matches!(h, Hit::VarReveal(_)) { json!({"reveal": k}) } else { json!({"removeVar": k}) };
                 wb.run_command(cx, "agentCustomizations.form.set", &a);
             }
-            Hit::Field(_) => {}
+            Hit::Field(_) | Hit::F(_) => {}
             Hit::R(i) => {
                 if let Some(h) = self.rhits.get(i as usize).cloned() {
                     crate::routines::view::click(wb, cx, &h, pos, clicks, &mut self.selected, &mut self.rcollapsed);
