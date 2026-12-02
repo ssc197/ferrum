@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const FILE: &str = "SymbolsNerdFontMono-Regular.ttf";
-const URL_PATH: &str = "/v0.1.0/SymbolsNerdFontMono-Regular.ttf";
-const WARNING: &str = "symbols-font: The download did not match";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const WARNING: &str = "symbols-font: the copy in the";
 
 fn font() -> Vec<u8> {
     std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ferrum-gfx/fonts").join(FILE)).expect("the symbols font file")
@@ -43,7 +43,7 @@ fn env() -> Env {
     h.update(&data);
     let manifest = root.join("components.tsv");
     std::fs::write(&manifest, format!("symbols-font\t{FILE}\t{}\t{}\n", data.len(), to_hex(&h.finish()))).unwrap();
-    let server = FakeRelease::start(vec![(URL_PATH.to_string(), data)]).unwrap();
+    let server = FakeRelease::start(vec![(format!("/v{VERSION}/{FILE}"), data)]).unwrap();
     std::fs::write(cfg.join("settings.json"), format!("{{\"ferrum.components.source\": \"{}\"}}", server.origin())).unwrap();
     Env { _dir: dir, root, cfg, comps, install, manifest, server }
 }
@@ -69,7 +69,7 @@ fn run(e: &Env, script: &str) -> (String, Value) {
 }
 
 fn store_file(e: &Env) -> PathBuf {
-    e.comps.join("symbols-font").join("0.1.0").join(FILE)
+    e.comps.join("symbols-font").join(VERSION).join(FILE)
 }
 
 fn install_file(e: &Env) -> PathBuf {

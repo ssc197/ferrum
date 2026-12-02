@@ -178,6 +178,17 @@ pub fn candidates(id: &str) -> Vec<PathBuf> {
     }
 }
 
+/// The same candidates with where each lies (`"install directory"` or `"store"`), for log lines.
+pub fn located(id: &str) -> Vec<(&'static str, PathBuf)> {
+    let Some(e) = entry(id) else { return Vec::new() };
+    let mut v: Vec<_> = candidates_in(install_dir().as_deref(), None, e).into_iter().map(|p| (INSTALL_DIR, p)).collect();
+    v.extend(candidates_in(None, store().as_ref(), e).into_iter().map(|p| (STORE, p)));
+    v
+}
+
+pub const INSTALL_DIR: &str = "install directory";
+pub const STORE: &str = "store";
+
 fn candidates_in(install: Option<&Path>, store: Option<&Store>, e: &Entry) -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(dir) = install {

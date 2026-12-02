@@ -7,7 +7,7 @@
 //! runs on the fonts thread at startup, and [`spawn_live_read`] reads for the live add after a
 //! download on a short-lived thread that answers on a channel and wakes the UI. Nothing is polled.
 
-use super::{candidates, entry};
+use super::{entry, located};
 use crossbeam_channel::Receiver;
 use ferrum_components::store::{VerifyError, read_verified};
 use std::sync::Arc;
@@ -19,11 +19,11 @@ pub const ID: &str = "symbols-font";
 /// hides a good one in the store.
 pub fn read_first() -> Option<Vec<u8>> {
     let e = entry(ID)?;
-    for path in candidates(ID) {
+    for (place, path) in located(ID) {
         match read_verified(&path, e) {
             Ok(bytes) => return Some(bytes),
             Err(VerifyError::Missing) => {}
-            Err(err) => log::warn!("{ID}: {}", err.message()),
+            Err(err) => log::warn!("{ID}: the copy in the {place}: {}", err.message()),
         }
     }
     None

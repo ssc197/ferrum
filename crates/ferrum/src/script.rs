@@ -1044,8 +1044,8 @@ impl Runner {
             // growth to real elapsed time (a rate bound) without a clock of its own.
             static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             o.insert("nowMs".into(), json!(T0.get_or_init(Instant::now).elapsed().as_millis() as u64));
-            // the software renderer's last frame (`shot`): what it repainted
             o.insert("fonts".into(), json!({ "symbols": self.h.cx().text().symbols_source() }));
+            // the software renderer's last frame (`shot`): what it repainted
             if let Some(st) = self.h.software_stats() {
                 o.insert("render".into(), json!({"tilesTotal": st.tiles_total, "tilesDirty": st.tiles_dirty, "tilesRepainted": st.tiles_repainted, "pixelsRepainted": st.pixels_repainted, "full": st.full_repaint}));
             }
