@@ -57,6 +57,23 @@ const NO_SERVER: &str = "this build does not contain the Linux server (build wit
 const ENV_PLACE: &str = "environment variable";
 const BESIDE_PLACE: &str = "directory of the executable";
 
+/// Why [`choose_logged`] found no server: this build carries none, or a source could not be read.
+#[derive(Debug, PartialEq, Eq)]
+enum Fail {
+    /// A development build with no server beside it and none embedded.
+    NotBuilt,
+    Msg(String),
+}
+
+impl Fail {
+    fn text(self) -> String {
+        match self {
+            Fail::NotBuilt => NO_SERVER.into(),
+            Fail::Msg(m) => m,
+        }
+    }
+}
+
 /// The search, pure over what it is given. `candidates` are `(where it lies, path)`; `log`
 /// receives one line for every verified source that was refused (never a file's contents).
 fn choose_logged(
@@ -65,20 +82,20 @@ fn choose_logged(
     entry: Option<&Entry>,
     embedded: Option<&'static [u8]>,
     log: &mut dyn FnMut(String),
-) -> Result<ServerBin, String> {
+) -> Result<ServerBin, Fail> {
     let Some(e) = entry else {
         // A development build: as before, nothing is checked, the store is never looked at.
         if let Some(p) = env {
-            return std::fs::read(&p).map(|b| ServerBin::Bytes(Cow::Owned(b))).map_err(|er| format!("cannot read the server binary {} (FERRUM_SERVER_BIN): {er}", p.display()));
+            return std::fs::read(&p).map(|b| ServerBin::Bytes(Cow::Owned(b))).map_err(|er| Fail::Msg(format!("cannot read the server binary {} (FERRUM_SERVER_BIN): {er}", p.display())));
         }
         for (_, p) in candidates {
             if p.is_file() {
-                return std::fs::read(p).map(|b| ServerBin::Bytes(Cow::Owned(b))).map_err(|er| format!("cannot read {}: {er}", p.display()));
+                return std::fs::read(p).map(|b| ServerBin::Bytes(Cow::Owned(b))).map_err(|er| Fail::Msg(format!("cannot read {}: {er}", p.display())));
             }
         }
         return match embedded {
             Some(b) if !b.is_empty() => Ok(ServerBin::Bytes(Cow::Borrowed(b))),
-            _ => Err(NO_SERVER.into()),
+            _ => Err(Fail::NotBuilt),
         };
     };
     let named = env.map(|p| (ENV_PLACE, p));
@@ -94,16 +111,14 @@ fn choose_logged(
     Ok(ServerBin::Missing { id: static_id(&e.id), size: e.size, sha256: e.sha256 })
 }
 
-fn choose(env: Option<PathBuf>, candidates: &[(&'static str, PathBuf)], entry: Option<&Entry>, embedded: Option<&'static [u8]>) -> Result<ServerBin, String> {
+fn choose(env: Option<PathBuf>, candidates: &[(&'static str, PathBuf)], entry: Option<&Entry>, embedded: Option<&'static [u8]>) -> Result<ServerBin, Fail> {
     choose_logged(env, candidates, entry, embedded, &mut |m| log::warn!("{m}"))
 }
 
+/// The `'static` spelling of a server entry's id. The manifest parser refuses any id outside
+/// `manifest::IDS`, so an id that is not a server id here is a bug, not a state to carry on from.
 fn static_id(id: &str) -> &'static str {
-    match id {
-        "server-x86_64" => "server-x86_64",
-        "server-aarch64" => "server-aarch64",
-        _ => "server",
-    }
+    ["server-x86_64", "server-aarch64"].into_iter().find(|s| *s == id).unwrap_or_else(|| panic!("{id} is not a server component id"))
 }
 
 fn arch_check(bin: &[u8], want: &str) -> bool {
@@ -149,8 +164,8 @@ pub fn server_for(arch: &str) -> Result<ServerBin, String> {
     let located = if entry.is_some() { components::located(id) } else { Vec::new() };
     let candidates = search_paths(entry.is_some(), components::install_dir().as_deref(), located, exe_dir.as_deref(), file);
     let found = match choose(env, &candidates, entry, embedded) {
-        Err(m) if m == NO_SERVER && want == "aarch64" => return Err(unsupported()),
-        r => r?,
+        Err(Fail::NotBuilt) if want == "aarch64" => return Err(unsupported()),
+        r => r.map_err(Fail::text)?,
     };
     match found {
         ServerBin::Bytes(b) if !arch_check(&b, want) => Err(unsupported()),
@@ -199,13 +214,13 @@ mod tests {
         p
     }
 
-    fn run(env: Option<PathBuf>, c: &[(&'static str, PathBuf)], e: Option<&Entry>, emb: Option<&'static [u8]>) -> (Result<ServerBin, String>, Vec<String>) {
+    fn run(env: Option<PathBuf>, c: &[(&'static str, PathBuf)], e: Option<&Entry>, emb: Option<&'static [u8]>) -> (Result<ServerBin, Fail>, Vec<String>) {
         let mut logs = Vec::new();
         let r = choose_logged(env, c, e, emb, &mut |m| logs.push(m));
         (r, logs)
     }
 
-    fn bytes(b: &[u8]) -> Result<ServerBin, String> {
+    fn bytes(b: &[u8]) -> Result<ServerBin, Fail> {
         Ok(ServerBin::Bytes(Cow::Owned(b.to_vec())))
     }
 
@@ -262,6 +277,17 @@ mod tests {
     }
 
     #[test]
+    fn good_copy_first_logs_nothing_even_with_a_bad_one_after_it() {
+        let d = tempfile::tempdir().unwrap();
+        let good = file(&d, "good", b"the server");
+        let bad = file(&d, "bad", b"evil bytes!");
+        let e = entry_of(b"the server");
+        let (r, logs) = run(None, &[("install directory", good), ("store", bad)], Some(&e), None);
+        assert_eq!(r, bytes(b"the server"));
+        assert!(logs.is_empty(), "the bad copy was never looked at: {logs:?}");
+    }
+
+    #[test]
     fn missing_with_an_entry_is_missing() {
         let d = tempfile::tempdir().unwrap();
         let e = entry_of(b"the server");
@@ -281,13 +307,13 @@ mod tests {
         // a copy in a store is never read by the search without an entry, even if one is given
         let d = tempfile::tempdir().unwrap();
         let copy = file(&d, "c", b"unverified");
-        assert_eq!(run(None, &search_paths(false, None, vec![("store", copy)], None, "f"), None, None).0, Err(NO_SERVER.to_string()));
+        assert_eq!(run(None, &search_paths(false, None, vec![("store", copy)], None, "f"), None, None).0, Err(Fail::NotBuilt));
     }
 
     #[test]
     fn missing_without_an_entry_is_the_old_error() {
         let r = run(None, &[("directory of the executable", PathBuf::from("/nonexistent/ferrum-server"))], None, None).0;
-        assert_eq!(r, Err(NO_SERVER.to_string()));
+        assert_eq!(r, Err(Fail::NotBuilt));
     }
 
     #[test]

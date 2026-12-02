@@ -166,17 +166,10 @@ pub fn install_dir() -> Option<PathBuf> {
     env_path("FERRUM_INSTALL_DIR").or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
 }
 
-/// Where a component file may be, in the order to try: the install directory, then the store.
-/// Both are listed whether or not they exist and no file is touched. There is deliberately no
-/// `locate`: a caller verifies each candidate in turn, takes the first that verifies and logs
-/// every refusal other than `Missing`, so a damaged copy in the install directory never hides a
-/// good one in the store.
-pub fn candidates(id: &str) -> Vec<PathBuf> {
-    match entry(id) {
-        Some(e) => candidates_in(install_dir().as_deref(), store().as_ref(), e),
-        None => Vec::new(),
-    }
-}
+// Where a component file may be, in the order to try: the install directory, then the store
+// (`located`, below). Both are listed whether or not they exist and no file is touched. A caller
+// verifies each candidate in turn, takes the first that verifies and logs every refusal other
+// than `Missing`, so a damaged copy in the install directory never hides a good one in the store.
 
 /// The same candidates with where each lies (`"install directory"` or `"store"`), for log lines.
 pub fn located(id: &str) -> Vec<(&'static str, PathBuf)> {
