@@ -211,6 +211,57 @@ fn remote_at_mentions_come_from_the_server_and_an_old_server_says_to_reconnect()
     }
 }
 
+/// The same remote project through the SSH and container launchers (the fake `ssh` /
+/// `docker` of `remote_fakes` run the server on this machine as the "remote user"): Agent
+/// Mode with dormant services, the agent on the host, the host tag of the project.
+#[test]
+fn ssh_and_container_projects_open_in_agent_mode_the_same_way() {
+    use agent_env::remote_fakes::Launcher;
+    for l in [Launcher::Ssh, Launcher::Container] {
+        let e = env_claude(true, json!({"turns": [[{"parent": true}, {"pwd": true}, {"text": "done there"}]]}));
+        let key = format!("{}:{}", l.key_prefix(), e.ws.display());
+        ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &key, ferrum::trust::identity_full(&e.ws), true, None).unwrap();
+        let script_path = e.root.join("script.txt");
+        let s = format!(
+            "wait-for 30000 /remote/state == \"connected\"\nwait-for 20000 /workspace != null\nsettle\n{OPEN_CLAUDE}{SUBMIT}{}{}",
+            turn_done(0),
+            dump(&e, "a.json")
+        );
+        std::fs::write(&script_path, s).unwrap();
+        let fakes = agent_env::remote_fakes::install(&e.root.join("fakebin"));
+        std::fs::create_dir_all(e.root.join("run")).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--no-render")
+            .arg("--script")
+            .arg(&script_path)
+            .arg("--agent")
+            .arg("--remote")
+            .arg(l.authority())
+            .arg(&e.ws)
+            .env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("FERRUM_LOG", "warn")
+            .env("HOME", e.root.join("home"))
+            .env("SHELL", "/bin/sh")
+            .env("XDG_DATA_HOME", e.root.join("xdg"))
+            .env("PATH", format!("{}:{}:/usr/bin:/bin", fakes.display(), e.root.join("bin").display()))
+            .env("FAKE_REMOTE_HOME", e.root.join("home"))
+            .env("FAKE_REMOTE_LOG", e.root.join("remote.log"))
+            .env("FERRUM_SERVER_BIN", server_bin())
+            .env("XDG_RUNTIME_DIR", e.root.join("run"));
+        let out = common::output(&mut cmd);
+        assert_eq!(out.status.code(), Some(0), "{l:?}: {}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let a = state(&e, "a.json");
+        assert_eq!(a["mode"], "agent", "{l:?}");
+        assert_eq!(a["agentMode"]["project"]["host"], l.label(), "{l:?}: {}", a["agentMode"]["project"]);
+        for k in ["tree", "finder", "git"] {
+            assert_eq!(a["agentMode"]["services"][k], "dormant", "{l:?} {k}");
+        }
+        let tr = transcript(&a);
+        assert!(tr.contains("parent:ferrum-server") && tr.contains("done there"), "{l:?}: {tr}");
+    }
+}
+
 // ---------------------------------------------------------------- the Projects page
 
 fn projects_fixture(e: &Env) -> (PathBuf, PathBuf) {
