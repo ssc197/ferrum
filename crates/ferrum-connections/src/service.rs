@@ -264,6 +264,11 @@ struct State {
     rev: u64,
     /// Something a snapshot shows changed during this command.
     dirty: bool,
+    /// `Load` ran (or was run implicitly): until then `conns` is not the file's content.
+    loaded: bool,
+    /// Tests: make the next writes of `connections.json` fail.
+    #[cfg(test)]
+    fail_json: bool,
 }
 
 impl State {
@@ -283,13 +288,21 @@ impl State {
             failed: None,
             rev: 0,
             dirty: false,
+            loaded: false,
+            #[cfg(test)]
+            fail_json: false,
         }
     }
 
     fn handle(&mut self, id: u64, c: Command) {
         let before = (self.vault_state(), self.kind);
         if !matches!(c, Command::Load) {
-            self.refresh();
+            if self.loaded {
+                self.refresh();
+            } else {
+                // Never act on (or write) the empty model `State::new` starts with.
+                let _ = self.load();
+            }
         }
         let result = self.run(c);
         if self.kind.is_none() && self.setup.is_none() {
@@ -387,6 +400,7 @@ impl State {
 
     fn load(&mut self) -> Result<(), Failure> {
         self.dir()?;
+        self.loaded = true;
         self.dirty = true;
         let c = self.reload_connections();
         let f = self.reload_folders();
@@ -666,12 +680,20 @@ impl State {
         Ok(())
     }
 
-    /// Remove every secret of `refs` (one vault write). Needs the vault when any of them
-    /// has a field set.
-    fn remove_secrets(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+    /// Before a removal: open the vault when any of `refs` has a field set (a locked vault
+    /// refuses the removal before anything is written).
+    fn prepare_removal(&mut self, refs: &[Reference]) -> Result<(), Failure> {
         if refs.iter().any(|r| self.conns.instance(r).is_some_and(|i| !i.fields_set.is_empty())) {
             self.need_vault(false)?;
         }
+        Ok(())
+    }
+
+    /// Remove every secret of `refs` (one vault write) when the vault is open. Removals
+    /// save `connections.json` FIRST and call this after: a failure in between leaves
+    /// secrets no instance shows (still masked), never a field shown as set without its
+    /// value.
+    fn remove_secrets(&mut self, refs: &[Reference]) -> Result<(), Failure> {
         if !self.is_open() {
             return Ok(());
         }
@@ -697,6 +719,10 @@ impl State {
 
     fn save_connections(&mut self, next: Connections) -> Result<(), Failure> {
         self.writable()?;
+        #[cfg(test)]
+        if self.fail_json {
+            return Err(fail(FailureCode::Io, "connections.json: refused by the test"));
+        }
         let dir = self.dir()?.clone();
         dir.save_connections(&next).map_err(|e| match e {
             StoreError::Invalid(e) => invalid(e),
@@ -731,10 +757,11 @@ impl State {
         }
         self.writable()?;
         let refs: Vec<Reference> = self.conns.instances_of(name).map(Instance::reference).collect();
-        self.remove_secrets(&refs)?;
+        self.prepare_removal(&refs)?;
         let mut next = self.conns.clone();
         next.remove_template(name);
-        self.save_connections(next)
+        self.save_connections(next)?;
+        self.remove_secrets(&refs)
     }
 
     fn save_instance(&mut self, mut inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
@@ -774,7 +801,8 @@ impl State {
         };
         let had = !i.fields_set.is_empty();
         self.writable()?;
-        self.remove_secrets(std::slice::from_ref(r))?;
+        let refs = std::slice::from_ref(r);
+        self.prepare_removal(refs)?;
         if had {
             let mut next = self.conns.clone();
             if let Some(i) = next.instance_mut(r) {
@@ -782,7 +810,7 @@ impl State {
             }
             self.save_connections(next)?;
         }
-        Ok(())
+        self.remove_secrets(refs)
     }
 
     fn delete_instance(&mut self, r: &Reference) -> Result<(), Failure> {
@@ -790,9 +818,87 @@ impl State {
             return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
         }
         self.writable()?;
-        self.remove_secrets(std::slice::from_ref(r))?;
+        let refs = std::slice::from_ref(r);
+        self.prepare_removal(refs)?;
         let mut next = self.conns.clone();
         next.remove_instance(r);
-        self.save_connections(next)
+        self.save_connections(next)?;
+        self.remove_secrets(refs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystore::MemoryKeyStore;
+
+    fn state() -> (tempfile::TempDir, State, Receiver<Event>) {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = ServiceConfig {
+            config_dir: d.path().join("config"),
+            keystore: Arc::new(MemoryKeyStore::new()),
+            clock: Arc::new(crate::engine::SystemClock::new()),
+            kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
+            os_roots: false,
+            version: "test".into(),
+        };
+        let (tx, rx) = mpsc::channel();
+        (d, State::new(cfg, tx, Arc::new(|| {})), rx)
+    }
+
+    fn run(st: &mut State, rx: &Receiver<Event>, c: Command) -> Result<Outcome, Failure> {
+        st.handle(7, c);
+        rx.try_iter().find_map(|e| match e {
+            Event::Finished { result, .. } => Some(result),
+            Event::Snapshot(_) => None,
+        })
+        .expect("Finished")
+    }
+
+    fn template(name: &str) -> Template {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "base_url": "https://example.invalid/p/{project}/{env}", "has_projects": true,
+            "environments": [{"name": "stage"}], "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"}
+        }))
+        .unwrap()
+    }
+
+    fn save(st: &mut State, rx: &Receiver<Event>, r: &str) {
+        let secrets = vec![("public_key".to_string(), SecretValue::from_str_copy("pk-public-0001")), ("secret_key".to_string(), SecretValue::from_str_copy("sk-canary-0001"))];
+        let instance = Instance::new(&Reference::parse(r).unwrap());
+        run(st, rx, Command::SaveInstance { instance, secrets, keep_previous: false }).unwrap();
+    }
+
+    /// Every field shown as set has its value in the vault.
+    fn consistent(st: &State) {
+        let g = st.slot.read().unwrap();
+        let v = g.vault.as_ref().expect("open");
+        for i in &st.conns.instances {
+            for f in i.fields_set.keys() {
+                assert!(v.get(&SecretId::conn(&i.reference(), f)).is_some(), "{} #{f} is shown as set without its value", i.reference());
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_json_save_never_leaves_a_field_set_without_its_value() {
+        let (_d, mut st, rx) = state();
+        run(&mut st, &rx, Command::Load).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        save(&mut st, &rx, "catalogs/a/stage");
+        save(&mut st, &rx, "catalogs/b/stage");
+        let a = Reference::parse("catalogs/a/stage").unwrap();
+        st.fail_json = true;
+        for c in [Command::RemoveKeys { reference: a.clone() }, Command::DeleteInstance { reference: a.clone() }, Command::DeleteTemplate { name: "catalogs".into() }] {
+            assert_eq!(run(&mut st, &rx, c).unwrap_err().code, FailureCode::Io);
+            assert_eq!(st.conns.instances.len(), 2);
+            assert_eq!(st.conns.instance(&a).unwrap().fields_set.len(), 2);
+            consistent(&st);
+        }
+        st.fail_json = false;
+        run(&mut st, &rx, Command::RemoveKeys { reference: a.clone() }).unwrap();
+        consistent(&st);
+        run(&mut st, &rx, Command::DeleteTemplate { name: "catalogs".into() }).unwrap();
+        assert!(st.slot.read().unwrap().vault.as_ref().unwrap().is_empty());
     }
 }

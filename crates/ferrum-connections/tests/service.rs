@@ -342,6 +342,29 @@ fn another_windows_changes_are_seen_before_the_next_command() {
 }
 
 #[test]
+fn a_command_before_load_never_writes_over_the_file() {
+    let d = tempfile::tempdir().unwrap();
+    let cfg = d.path().join("config");
+    let other = ConnectionsDir::open(&cfg).unwrap();
+    let mut c = other.load_connections().unwrap();
+    c.add_template(template()).unwrap();
+    c.add_template(named("other")).unwrap();
+    other.save_connections(&c).unwrap();
+    let (s, rx, _) = start(&cfg, Arc::new(MemoryKeyStore::new()));
+    let mut last = None;
+    // The first command is not Load.
+    wait(&rx, s.send(Command::SaveTemplate { template: named("third"), replaces: None }), &mut last).unwrap();
+    let names: Vec<String> = other.load_connections().unwrap().templates.into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["catalogs", "other", "third"]);
+    assert_eq!(last.unwrap().connections.templates.len(), 3);
+    // An instance save before Load keeps the existing template, too.
+    let (s2, rx2, _) = start(&cfg, Arc::new(MemoryKeyStore::new()));
+    let mut last = None;
+    wait(&rx2, s2.send(save("catalogs/catalog/stage", &PAIR)), &mut last).unwrap();
+    assert_eq!(other.load_connections().unwrap().templates.len(), 3);
+}
+
+#[test]
 fn delete_template_removes_its_instances_and_secrets() {
     let mut f = Fixture::new(MemoryKeyStore::unavailable("no keyring"));
     f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
