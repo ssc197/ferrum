@@ -1,8 +1,8 @@
 //! one thread per connection, one request per connection (`Connection: close`). It records
 //! every request it got, so tests assert what was and was not sent. Not used by the editor.
 //!
-//! Endpoints (under an optional `/p/<project>` prefix, which selects the project's fault and
-//! key check):
+//! Endpoints (under an optional `/api` prefix, then an optional `/p/<project>` prefix, which
+//! selects the project's fault and key check):
 //!
 //! | Path | Answer |
 //! |---|---|
@@ -196,6 +196,11 @@ fn serve(tcp: TcpStream, sh: &Shared) {
     let (path, query) = match req.target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (req.target.clone(), String::new()),
+    };
+    // An optional `/api` base prefix, then an optional `/p/<project>`.
+    let path = match path.strip_prefix("/api") {
+        Some(r) if r.starts_with('/') => r.to_string(),
+        _ => path,
     };
     let mut route = path.clone();
     if let Some(rest) = path.strip_prefix("/p/") {

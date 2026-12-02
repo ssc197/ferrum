@@ -460,8 +460,29 @@ impl Engine {
 
     /// The masker for the vault's current generation, rebuilt when it changed.
     pub fn masker(&self) -> Result<Arc<Masker>, CallError> {
-        let _ = &self.masker;
-        todo!()
+        let generation = self.secrets.generation();
+        let mut slot = self.masker.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((g, m)) = slot.as_ref()
+            && *g == generation
+        {
+            return Ok(m.clone());
+        }
+        let mut items: Vec<MaskItem> = Vec::new();
+        self.secrets
+            .for_each(&mut |id, value| {
+                let label = id.strip_prefix("conn:").unwrap_or(id);
+                items.push(MaskItem::new(label, value.as_bytes()));
+            })
+            .map_err(locked)?;
+        self.secrets
+            .for_each_basic_pair(&mut |label, user, pass| {
+                let pair = Zeroizing::new(format!("{user}:{pass}"));
+                items.push(MaskItem::new(label, pair.as_bytes()));
+            })
+            .map_err(locked)?;
+        let m = Arc::new(Masker::new(items));
+        *slot = Some((generation, m.clone()));
+        Ok(m)
     }
 
     /// The call log, when the engine has one.
@@ -471,10 +492,246 @@ impl Engine {
 
     /// Run one call on this thread (a worker's; never the UI thread).
     pub fn call(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, gate: &dyn Gate) -> Result<Response, CallError> {
-        let _ = (target, req, ctx, gate, &self.secrets, &self.clock, &self.limits, &self.client);
-        let _: Option<LogEntry> = None;
-        let _ = Duration::ZERO;
-        todo!()
+        let started = std::time::Instant::now();
+        let mut logged_path = None;
+        let mut result = self.call_inner(target, req, ctx, gate, &mut logged_path, started);
+        // Every text that leaves the engine is masked, errors included.
+        let masker = self.masker().ok();
+        if let Err(e) = &mut result {
+            e.message = match &masker {
+                Some(m) => m.mask_text(&e.message).0,
+                None => "[the message was withheld: the vault is locked]".into(),
+            };
+            if let Some(m) = &masker {
+                for (_, v) in &mut e.headers {
+                    *v = m.mask_text(v).0;
+                }
+            }
+        }
+        if let Some(log) = &self.log {
+            let path = logged_path.unwrap_or_else(|| request::printable(&req.path));
+            let path = crate::log::log_path(&path, target.log_query_values);
+            let path = match &masker {
+                Some(m) => m.mask_text(&path).0,
+                None => "[withheld]".into(),
+            };
+            let (status, outcome, bytes, masked) = match &result {
+                Ok(r) => (Some(r.status), "ok".to_string(), Some(r.bytes), r.masked),
+                Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
+            };
+            let reached = matches!(&result, Ok(_)) || result.as_ref().is_err_and(|e| e.status.is_some());
+            let entry = LogEntry {
+                at: crate::log::now_utc(),
+                connection: target.reference.clone(),
+                method: request::printable(&req.method),
+                path,
+                status,
+                outcome,
+                ms: reached.then(|| started.elapsed().as_millis() as u64),
+                bytes,
+                masked,
+                who: masker.as_ref().map_or(String::new(), |m| m.mask_text(&ctx.who).0),
+                why: masker.as_ref().map_or(String::new(), |m| m.mask_text(&ctx.why).0),
+            };
+            if let Err(e) = log.append(&target.template, &entry) {
+                log::warn!("connections: the call log could not be written: {e}");
+            }
+        }
+        result
+    }
+
+    fn call_inner(
+        &self,
+        target: &Target,
+        req: &AgentRequest,
+        ctx: &CallContext,
+        gate: &dyn Gate,
+        logged_path: &mut Option<String>,
+        started: std::time::Instant,
+    ) -> Result<Response, CallError> {
+        let cancelled = || CallError::new(Code::Cancelled, "the call was cancelled");
+        if ctx.cancelled() {
+            return Err(cancelled());
+        }
+        let prepared = request::prepare(target, req, &self.config.version)?;
+        *logged_path = Some(prepared.path_and_query.clone());
+        let masker = self.masker()?;
+        if masker.is_broken() {
+            return Err(CallError::new(Code::VaultLocked, "the secrets could not be prepared for masking"));
+        }
+        // A request that carries any form of any stored secret is refused.
+        let carried = masker
+            .find(prepared.url.as_bytes())
+            .or_else(|| prepared.headers.iter().find_map(|(k, v)| masker.find(k.as_bytes()).or_else(|| masker.find(v.as_bytes()))))
+            .or_else(|| prepared.body.as_deref().and_then(|b| masker.find(b)));
+        if let Some(label) = carried {
+            return Err(CallError::new(
+                Code::SecretInRequest,
+                format!("the request contains a stored secret ({label}); the agent never needs one"),
+            ));
+        }
+        let creds = self.credentials(target)?;
+        match gate.decide(&prepared) {
+            Decision::Allow => {}
+            Decision::Deny => return Err(CallError::new(Code::Denied, "the request was denied")),
+            Decision::ReadOnly => {
+                return Err(CallError::new(Code::ReadOnlyMode, "the chat is in a mode that changes nothing"));
+            }
+            Decision::Cancelled => return Err(cancelled()),
+        }
+        if ctx.cancelled() {
+            return Err(cancelled());
+        }
+        let max_wait = ctx.single_fetch.then_some(Duration::from_secs(10));
+        let _permit = self
+            .limits
+            .acquire(&target.template, target.limits, max_wait, &*self.clock)
+            .map_err(|_| CallError::new(Code::RateLimited, format!("{} is rate limited; try again later", target.template)))?;
+
+        let mut url = Zeroizing::new(prepared.url.clone());
+        if let Some((param, value)) = &creds.query {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push(sep);
+            // `append_query` puts no `&` before the first pair of an empty string.
+            let mut pair = String::new();
+            url::append_query(&mut pair, param, value);
+            url.push_str(&pair);
+            zeroize::Zeroize::zeroize(&mut pair);
+        }
+        let mut headers = prepared.headers.clone();
+        for (k, v) in &creds.headers {
+            headers.push((k.clone(), v.to_string()));
+        }
+        let wire = http::Wire {
+            method: &prepared.method,
+            url: &url,
+            headers: &headers,
+            body: prepared.body.as_deref(),
+            timeout: Duration::from_secs(target.timeout_secs.clamp(1, 120)),
+            https: url.starts_with("https://"),
+            ca_file: target.ca_file.as_deref(),
+        };
+        let mut retries = 0;
+        let raw = loop {
+            if ctx.cancelled() {
+                break Err(cancelled());
+            }
+            let r = match self.client.send(&wire) {
+                Ok(r) => r,
+                Err(e) => break Err(send_error(e)),
+            };
+            if !(ctx.retry_rate_limited && (r.status == 429 || r.status == 503)) {
+                break Ok(r);
+            }
+            // Plans and bulk tests: wait what the service says, at most 60 s, 3 times.
+            let wait = r.headers.iter().find(|(k, _)| k == "retry-after").and_then(|(_, v)| v.trim().parse::<u64>().ok());
+            match wait {
+                Some(s) if s <= 60 && retries < 3 => {
+                    retries += 1;
+                    self.clock.sleep(Duration::from_secs(s));
+                }
+                Some(_) => {
+                    break Err(CallError {
+                        code: Code::RateLimited,
+                        message: "rate limited by the service".into(),
+                        status: Some(r.status),
+                        headers: returned_headers(&r.headers),
+                    });
+                }
+                None => break Ok(r),
+            }
+        };
+        for (_, v) in &mut headers {
+            zeroize::Zeroize::zeroize(v);
+        }
+        drop(creds);
+        let raw = raw?;
+        if ctx.cancelled() {
+            return Err(cancelled());
+        }
+        Ok(self.response(&masker, &prepared, raw, started.elapsed().as_millis() as u64))
+    }
+
+    /// The credentials of a target, read from the vault.
+    fn credentials(&self, target: &Target) -> Result<Creds, CallError> {
+        let get = |field: &str| -> Result<Zeroizing<String>, CallError> {
+            let id = format!("conn:{}#{}", target.reference, field);
+            match self.secrets.get(&id) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => Err(CallError::new(Code::NoKeys, format!("{} has no value for {field}", target.reference))),
+                Err(e) => Err(locked(e)),
+            }
+        };
+        let mut c = Creds { headers: Vec::new(), query: None };
+        match &target.auth {
+            Auth::None => {}
+            Auth::Bearer { field } => {
+                let v = get(field)?;
+                c.headers.push(("Authorization".into(), Zeroizing::new(format!("Bearer {}", v.as_str()))));
+            }
+            Auth::Basic { user, password_field } => {
+                let u = match user {
+                    BasicUser::Secret(f) => get(f)?,
+                    BasicUser::Plain(u) => Zeroizing::new(u.clone()),
+                };
+                let p = get(password_field)?;
+                let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.as_str()));
+                use base64::Engine as _;
+                let enc = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
+                c.headers.push(("Authorization".into(), Zeroizing::new(format!("Basic {}", enc.as_str()))));
+            }
+            Auth::Header { header, prefix, field } => {
+                let v = get(field)?;
+                c.headers.push((header.clone(), Zeroizing::new(format!("{prefix}{}", v.as_str()))));
+            }
+            Auth::Query { param, field } => c.query = Some((param.clone(), get(field)?)),
+        }
+        for (header, field) in target.extra_secret_headers.iter().take(3) {
+            c.headers.push((header.clone(), get(field)?));
+        }
+        Ok(c)
+    }
+
+    /// The agent's view of a response: listed headers, a text body masked and cut, or a
+    /// note for a binary one.
+    fn response(&self, masker: &Masker, p: &Prepared, raw: http::RawResponse, elapsed_ms: u64) -> Response {
+        let mut masked = 0;
+        let mut headers = returned_headers(&raw.headers);
+        for (_, v) in &mut headers {
+            let (m, n) = masker.mask_text(v);
+            *v = m;
+            masked += n;
+        }
+        let ctype = raw
+            .headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+        let bytes = raw.body.len() as u64;
+        let text = match &ctype {
+            Some(t) => is_text_type(t),
+            None => std::str::from_utf8(&raw.body).is_ok(),
+        };
+        let (body, note, truncated) = if p.method == "HEAD" {
+            (None, None, false)
+        } else if text {
+            let (m, n) = masker.mask(&raw.body);
+            masked += n;
+            let mut s = String::from_utf8_lossy(&m).into_owned();
+            let truncated = s.len() > p.max_response_bytes;
+            if truncated {
+                let mut cut = p.max_response_bytes;
+                while !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                s.truncate(cut);
+            }
+            (Some(s), None, truncated)
+        } else {
+            let t = ctype.unwrap_or_else(|| "unknown type".into());
+            (None, Some(format!("binary response ({t}, {} bytes) not shown", group_thousands(bytes))), false)
+        };
+        Response { status: raw.status, headers, body, note, bytes, truncated, masked, elapsed_ms }
     }
 
     /// Run one call on a worker; `done` gets the result on that worker (it pushes to a
@@ -536,4 +793,79 @@ impl Engine {
     pub fn workers(&self) -> usize {
         self.pool.lock().map(|p| p.workers).unwrap_or(0)
     }
+}
+
+/// The credentials of one call, wiped when dropped.
+struct Creds {
+    headers: Vec<(String, Zeroizing<String>)>,
+    query: Option<(String, Zeroizing<String>)>,
+}
+
+fn locked(e: SecretsError) -> CallError {
+    match e {
+        SecretsError::Locked(m) => CallError::new(Code::VaultLocked, m),
+    }
+}
+
+fn send_error(e: http::SendError) -> CallError {
+    use http::SendError as S;
+    match e {
+        S::Timeout(m) => CallError::new(Code::Timeout, m),
+        S::Connect(m) => CallError::new(Code::ConnectFailed, m),
+        S::Lost(m) => CallError::new(Code::ConnectionLost, m),
+        S::Tls(m) => CallError::new(Code::TlsFailed, m),
+        S::CaFile(m) => CallError::new(Code::TlsFailed, m),
+        S::Other(m) => CallError::new(Code::ConnectionLost, m),
+        S::TooLarge { status, headers } => CallError {
+            code: Code::TooLarge,
+            message: "the response is over 8 MiB".into(),
+            status: Some(status),
+            headers: returned_headers(&headers),
+        },
+        S::Encoding { status, headers, encoding } => CallError {
+            code: Code::UnsupportedEncoding,
+            message: format!("the response is encoded ({}); Ferrum does not decompress", request::printable(&encoding)),
+            status: Some(status),
+            headers: returned_headers(&headers),
+        },
+    }
+}
+
+/// Only these response headers reach the agent.
+fn returned_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-type" | "content-length" | "location" | "etag" | "last-modified" | "link" | "retry-after"
+            | "x-request-id" | "request-id"
+    ) || ["x-ratelimit-", "ratelimit-", "x-total-", "x-page", "x-next-", "x-per-page"].iter().any(|p| name.starts_with(p))
+}
+
+fn returned_headers(h: &[(String, String)]) -> Vec<(String, String)> {
+    h.iter().filter(|(k, _)| returned_header(k)).cloned().collect()
+}
+
+/// The types whose body the agent gets as text.
+fn is_text_type(t: &str) -> bool {
+    let Some((top, sub)) = t.split_once('/') else { return false };
+    top == "text"
+        || (top == "application"
+            && (sub == "json"
+                || sub.ends_with("+json")
+                || sub == "xml"
+                || sub.ends_with("+xml")
+                || sub == "x-ndjson"
+                || sub == "x-www-form-urlencoded"))
+}
+
+/// `48213` -> `48 213`.
+fn group_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut o = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            o.push(' ');
+        }
+        o.push(c);
+    }
+    o
 }
