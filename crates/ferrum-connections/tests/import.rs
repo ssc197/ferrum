@@ -410,10 +410,11 @@ fn a_header_row_of_data_is_recognised_and_never_printed() {
     assert_eq!(missing_columns(&t, &propose_mapping(&t, &["public_key".into(), "secret_key".into()]), true), Vec::<String>::new(), "nested JSON gives them");
 }
 
-/// Security: a secret column mapped by mistake to the project (or a title) is never shown:
-/// the row is an error shown by its line, and no reason repeats a cell.
+/// Security: a row whose project is not a valid name (here a secret cell with `+`, mapped
+/// by mistake) is an error shown by its line, and its reason repeats no cell; nor does the
+/// reason of a title that does not match.
 #[test]
-fn a_secret_mapped_as_a_name_is_never_shown() {
+fn an_invalid_name_or_unmatched_title_is_not_repeated() {
     let c = model();
     let t = loremapi();
     let table = parse_delimited(&src("env,public_key,key\nstage,pk-12345678,sk+zq7canary+0001\ntst,pk-23456789,sk-zq7canary-0002\n"), b',').unwrap();
@@ -459,4 +460,56 @@ fn read_file_refuses_a_folder() {
     let d = tempfile::tempdir().unwrap();
     assert_eq!(Source::read_file(d.path()).unwrap_err().kind(), std::io::ErrorKind::IsADirectory);
     assert_eq!(Source::read_file(&d.path().join("missing.csv")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+/// Security: a name cell that looks like a key, or that is a secret cell of
+/// the same row, is an error row (even when the secret fields are all there and the cell
+/// passes the name grammar); its reason names what it is, never the cell.
+#[test]
+fn a_key_shaped_name_is_an_error_row() {
+    let c = model();
+    let t = loremapi();
+    let uuid = "sk-ex-zq7canary-1b2c3d4e-5f60-7182-93a4-b5c6d7e8f901";
+    assert!(check_project_name(uuid).is_ok(), "it passes the name grammar");
+    let text = format!("ref,env,public_key,secret_key\n{uuid},stage,pk-12345678,sk-12345678\nsamekey9,tst,pk-23456789,samekey9\n");
+    let table = parse_delimited(&src(&text), b',').unwrap();
+    let mut m = propose_mapping(&t, &table.headers);
+    m.columns[0] = Column::Project;
+    let p = preview(&c, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows_from_table(&t, &table, &m)).unwrap();
+    let shown = format!("{:?} {p:?}", p.rows());
+    assert!(!shown.contains("zq7canary") && !shown.contains("samekey9"), "{shown}");
+    for (i, line) in [(0, "line 2"), (1, "line 3")] {
+        assert_eq!(p.rows()[i].display, line);
+        assert_eq!(p.rows()[i].status, Status::Error("the project looks like a key".into()));
+    }
+    assert!(p.importable().is_empty());
+    for k in ["sk-ex-abc", "pk_live_x", "ghp_x", "xoxb-1", "AKIAIOSFODNN7EXAMPLE", "a1b2c3d4e5f6a7b8c9d0e1f2"] {
+        assert!(looks_like_key(k), "{k}");
+    }
+    for k in ["catalog", "big-catalog", "stage", "me@example.com", "catalog-north-east-2026"] {
+        assert!(!looks_like_key(k), "{k}");
+    }
+}
+
+/// A file without a header row keeps its first record, as a row at its line.
+#[test]
+fn a_header_row_of_data_becomes_the_first_row() {
+    let t = loremapi();
+    let table = parse_delimited(&src("catalog,stage,pk-12345678,sk-12345678\ncatalog,tst,pk-23456789,sk-23456789\n"), b',').unwrap();
+    assert_eq!(table.len(), 1);
+    let table = table.header_as_row();
+    assert_eq!(table.len(), 2);
+    assert_eq!((table.line(0), table.cell(0, 1)), (1, Some("stage")));
+    assert!(table.headers.iter().all(String::is_empty) && table.headers.len() == 4);
+    assert!(!headers_are_names(&t, &table.headers));
+}
+
+/// A JSON row is numbered by its item.
+#[test]
+fn a_json_error_row_is_shown_by_its_item() {
+    let c = model();
+    let t = loremapi();
+    let rows = rows_from_json(&t, &src(r#"[{"project": "catalog", "env": "dev", "public_key": "pk-12345678", "secret_key": "sk-12345678"}]"#)).unwrap();
+    let p = preview(&c, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    assert_eq!(p.rows()[0].display, "item 1");
 }

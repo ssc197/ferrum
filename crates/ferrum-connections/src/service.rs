@@ -1515,7 +1515,11 @@ fn parse_source(t: &Template, src: &Source, name: Option<&str>, format: Option<F
     let shown = |headers: &[String]| if import::headers_are_names(t, headers) { headers.to_vec() } else { Vec::new() };
     match format {
         Format::Csv | Format::Tsv => {
-            let table = import::parse_delimited(src, if format == Format::Tsv { b'\t' } else { b',' }).map_err(import_failure)?;
+            let mut table = import::parse_delimited(src, if format == Format::Tsv { b'\t' } else { b',' }).map_err(import_failure)?;
+            // no header row: its first record is a row of data (and is never handed out)
+            if !import::headers_are_names(t, &table.headers) {
+                table = table.header_as_row();
+            }
             if table.is_empty() {
                 return Err(invalid(NO_ROWS));
             }

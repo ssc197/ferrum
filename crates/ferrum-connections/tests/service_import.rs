@@ -702,6 +702,8 @@ fn a_header_row_of_data_is_never_handed_out() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
     let p = f.parse_text("keys.csv", "catalog,stage,pk-zq7canary-0001,sk-zq7canary-0001\ncatalog,tst,pk-zq7canary-0002,sk-zq7canary-0002\n");
     assert_eq!(p.headers, Vec::<String>::new());
+    assert_eq!(p.rows.len(), 2, "the first record is a row of data");
+    assert_eq!(p.rows[0].line, 1);
     assert_eq!(p.mapping.as_ref().map(|m| m.columns.len()), Some(4));
     assert_eq!(p.missing, ["public_key", "secret_key", "project", "env"]);
     assert!(!format!("{p:?}").contains("zq7canary"), "{p:?}");

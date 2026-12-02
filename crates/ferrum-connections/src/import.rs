@@ -187,6 +187,8 @@ fn cell_from(s: &str) -> Cell {
 pub struct Table {
     pub headers: Vec<String>,
     rows: Vec<(usize, Vec<Cell>)>,
+    /// The header record as read (its line and cells), for [`Table::header_as_row`].
+    head: Option<(usize, Vec<Cell>)>,
 }
 
 impl Table {
@@ -201,6 +203,18 @@ impl Table {
     /// The text of a cell (the mapping step may show non-secret columns).
     pub fn cell(&self, row: usize, col: usize) -> Option<&str> {
         self.rows.get(row)?.1.get(col).map(|c| c.as_str())
+    }
+
+    /// Read the header record as the first row of data (a file without a header row: see
+    /// [`headers_are_names`]). The headers become empty, one per column, and are wiped.
+    pub fn header_as_row(mut self) -> Table {
+        if let Some(head) = self.head.take() {
+            self.rows.insert(0, head);
+        }
+        for h in &mut self.headers {
+            zeroize::Zeroize::zeroize(h);
+        }
+        self
     }
 
     /// The line the record starts on (1-based; the header is line 1).
@@ -313,9 +327,9 @@ fn parse_records(text: &str, delim: u8) -> Result<Vec<(usize, Vec<Cell>)>, Impor
 pub fn parse_delimited(src: &Source, delim: u8) -> Result<Table, ImportError> {
     let text = src.text()?;
     let mut records = parse_records(text, delim)?.into_iter();
-    let (_, head) = records.next().ok_or(ImportError::NoHeader)?;
+    let (line, head) = records.next().ok_or(ImportError::NoHeader)?;
     let headers = head.iter().map(|c| c.trim().to_string()).collect();
-    Ok(Table { headers, rows: records.collect() })
+    Ok(Table { headers, rows: records.collect(), head: Some((line, head)) })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -416,6 +430,8 @@ pub struct Row {
     pub vars: BTreeMap<String, String>,
     /// Why the row cannot be imported, found while parsing.
     pub error: Option<String>,
+    /// From a JSON document: `line` is the item number.
+    pub json: bool,
 }
 
 impl Row {
@@ -529,8 +545,8 @@ fn json_member(t: &Template, r: &mut Row, key: &str, col: Column, v: Value) -> O
     None
 }
 
-/// The shape of a JSON document: the member keys of its key sets, each once, in the order
-/// the JSON reader keeps an object's keys (sorted; they are mapped like a header row), and whether project and environment come from its
+/// The shape of a JSON document: the member keys of its key sets, each once, sorted (the
+/// order the JSON reader keeps an object's keys in; they are mapped like a header row), and whether project and environment come from its
 /// structure (`{"<project>": {"<env>": {...}}}`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JsonShape {
@@ -599,7 +615,7 @@ pub fn json_rows(t: &Template, src: &Source, mapping: Option<&Mapping>) -> Resul
     match v {
         Value::Array(items) => {
             for (i, item) in items.into_iter().enumerate() {
-                let mut r = Row { line: i + 1, ..Default::default() };
+                let mut r = Row { line: i + 1, json: true, ..Default::default() };
                 match item {
                     Value::Object(obj) => members(&mut r, obj),
                     _ => r.error = Some("not an object".into()),
@@ -619,19 +635,19 @@ pub fn json_rows(t: &Template, src: &Source, mapping: Option<&Mapping>) -> Resul
                         Value::Object(envs) => {
                             for (e, fields) in envs {
                                 item += 1;
-                                let mut r = Row { line: item, project: Some(a.clone()), env: Some(e), ..Default::default() };
+                                let mut r = Row { line: item, json: true, project: Some(a.clone()), env: Some(e), ..Default::default() };
                                 fields_row(&mut r, fields);
                                 rows.push(r);
                             }
                         }
                         _ => {
                             item += 1;
-                            rows.push(Row { line: item, project: Some(a), error: Some("expected environments".into()), ..Default::default() });
+                            rows.push(Row { line: item, json: true, project: Some(a), error: Some("expected environments".into()), ..Default::default() });
                         }
                     }
                 } else {
                     item += 1;
-                    let mut r = Row { line: item, env: Some(a), ..Default::default() };
+                    let mut r = Row { line: item, json: true, env: Some(a), ..Default::default() };
                     fields_row(&mut r, inner);
                     rows.push(r);
                 }
@@ -1095,6 +1111,32 @@ impl Preview {
     }
 }
 
+/// Key prefixes a name never starts with.
+const KEY_PREFIXES: [&str; 6] = ["sk-", "pk-", "sk_", "pk_", "ghp_", "xox"];
+
+/// Does a cell that should be a name (a project, an environment, a label, a plain field)
+/// look like a key? At least 24 characters with more than 2 digits, or a common key prefix.
+pub fn looks_like_key(s: &str) -> bool {
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    (s.chars().count() >= 24 && s.chars().filter(char::is_ascii_digit).count() > 2) || KEY_PREFIXES.iter().any(|p| lower.starts_with(p)) || s.starts_with("AKIA")
+}
+
+/// A name cell that looks like a key, or that is one of the row's secret cells (a column
+/// mapped by mistake): its reason names what it is, never the cell.
+fn key_in_names(row: &Row) -> Option<String> {
+    let is_key = |v: &str| {
+        let v = v.trim();
+        !v.is_empty() && (looks_like_key(v) || row.secrets.values().any(|s| s.expose().trim() == v))
+    };
+    for (what, v) in [("the project", &row.project), ("the environment", &row.env), ("the label", &row.label)] {
+        if v.as_deref().is_some_and(is_key) {
+            return Some(format!("{what} looks like a key"));
+        }
+    }
+    row.plain.iter().find(|(_, v)| is_key(v)).map(|(f, _)| format!("{f} looks like a key"))
+}
+
 /// Check `rows` against the model and the current secrets (see the module docs).
 pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, rows: Vec<Row>) -> Result<Preview, ImportError> {
     let t = conns.template(template).ok_or_else(|| ImportError::UnknownTemplate(template.into()))?;
@@ -1103,6 +1145,7 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
     let mut pending = Vec::with_capacity(rows.len());
     for row in rows {
         let mut err = row.error.clone();
+        let unit = if row.json { "item" } else { "line" };
         let project = row.project.as_deref().map(normalise_name);
         let env = row.env.as_deref().map(normalise_name);
         let mut fields = Vec::new();
@@ -1123,6 +1166,9 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
         let mut reference = None;
         if err.is_none() {
             err = (|| {
+                if let Some(why) = key_in_names(&row) {
+                    return Err(why);
+                }
                 let e = env.as_deref().ok_or("no environment")?;
                 if t.has_projects {
                     let p = project.as_deref().ok_or("no project")?;
@@ -1150,7 +1196,7 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
                     t.check_instance_base_url(u).map_err(|_| "the base URL is not allowed for this template".to_string())?;
                 }
                 if let Some(first) = seen.get(&r) {
-                    return Err(format!("this key set is listed twice (first on line {first})"));
+                    return Err(format!("this key set is listed twice (first on {unit} {first})"));
                 }
                 reference = Some(r);
                 Ok(())
@@ -1159,7 +1205,7 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
         }
         // An error row is shown by its line: its names may be cells of a column mapped by
         // mistake (a secret as the project), so neither they nor its label are shown.
-        let display = if err.is_some() { format!("line {}", row.line) } else { names };
+        let display = if err.is_some() { format!("{unit} {}", row.line) } else { names };
         let label = if err.is_some() {
             None
         } else {

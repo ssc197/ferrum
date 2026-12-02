@@ -288,8 +288,8 @@ fn an_empty_file_says_why_and_shows_no_preview() {
     assert_eq!(a["quickInput"], Value::Null);
 }
 
-/// Rows without a header row. The service hands out no header (the first
-/// row is data), so neither the mapping picks nor the detected pick nor the preview paints
+/// Security: rows without a header row. The service reads the first record as a row of
+/// data (150 rows, 150 key sets) and hands out no header, so neither the mapping picks nor the detected pick nor the preview paints
 /// or dumps a cell of it.
 #[test]
 fn rows_without_a_header_are_never_shown() {
@@ -320,18 +320,20 @@ fn rows_without_a_header_are_never_shown() {
     }
     assert!(!out.contains(MARK), "the app's output holds a secret cell");
     assert_eq!(state(&e, "map.json")["quickInput"]["message"], "Column 1 is:");
-    assert_eq!(state(&e, "detected.json")["quickInput"]["message"], "CSV, 149 rows, 4 columns without names");
-    assert_eq!(bullets(&e, "a.json")[0], "149 key sets: 149 new, 0 replace, 0 unchanged, 0 errors");
+    assert_eq!(state(&e, "detected.json")["quickInput"]["message"], "CSV, 150 rows, 4 columns without names");
+    assert_eq!(bullets(&e, "a.json")[0], "150 key sets: 150 new, 0 replace, 0 unchanged, 0 errors");
 }
 
-/// Ruling (security): a secret column mapped by mistake to the project is never shown: the
-/// rows are errors shown by their line, and their reasons repeat no cell.
+/// Ruling (security): a project cell that is not a valid name (a secret column with `+`,
+/// mapped by mistake) is never shown: the rows are errors shown by their line, and their
+/// reasons repeat no cell.
 #[test]
-fn a_secret_column_mapped_to_the_project_is_never_shown() {
+fn an_invalid_project_name_is_never_shown() {
     let e = setup();
     let mut text = String::from("env,public_key,key\n");
     for (i, env) in ENVS.iter().enumerate() {
-        text += &format!("{env},pk-{MARK}-{i}-0001,sk+{MARK}+{i}+secret+0001\n");
+        // short and with `+`: not key-shaped, but not a valid project name either
+        text += &format!("{env},pk-{MARK}-{i}-0001,{MARK}+{i}\n");
     }
     let p = fixture(&e, "keys.csv", &text);
     let painted = e.root.join("a-p.json");
@@ -393,4 +395,36 @@ fn a_json_key_that_does_not_match_is_mapped_by_a_pick() {
     assert_eq!(bullets(&e, "a.json")[0], "3 key sets: 3 new, 0 replace, 0 unchanged, 0 errors");
     assert_eq!(state(&e, "a.json")["connections"]["import"]["format"], "json");
     assert!(!a_dump_holds(&e, "a.json", MARK));
+}
+
+/// A key-shaped cell (`sk-ex-<uuid>`, which passes the name grammar)
+/// mapped by mistake to the project, while the secret fields are all there, is an error row
+/// that shows no cell, painted or dumped.
+#[test]
+fn a_key_shaped_project_is_an_error_row() {
+    let e = setup();
+    let mut text = String::from("env,public_key,secret_key,ref\n");
+    for (i, env) in ENVS.iter().enumerate() {
+        text += &format!("{env},pk-{MARK}-{i}-0001,sk-{MARK}-{i}-secret-0001,sk-ex-{MARK}-1b2c3d4e-5f60-7182-93a4-b5c6d7e8f90{i}\n");
+    }
+    let p = fixture(&e, "keys.csv", &text);
+    let painted = e.root.join("a-p.json");
+    let s = format!(
+        "{}wait-for 15000 /quickInput/message == \"Column 'ref' is:\"\n{}wait-for 15000 /quickInput/items/0 == \"Continue\"\n{}{MODAL}settle\n{}dump-painted {}\n",
+        from_file(&p),
+        pick("project"),
+        pick("Continue"),
+        dump(&e, "a.json"),
+        painted.display()
+    );
+    let (code, out) = run_rendered(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(!a_dump_holds(&e, "a.json", MARK), "the dump holds a secret cell");
+    assert!(!a_dump_holds(&e, "a-p.json", MARK), "the painted text holds a secret cell");
+    assert!(!out.contains(MARK));
+    let d = details(&e, "a.json");
+    assert_eq!(d[0]["text"], "line 2");
+    assert_eq!(d[0]["tag"], "Error: the project looks like a key");
+    assert_eq!(bullets(&e, "a.json")[0], "3 key sets: 0 new, 0 replace, 0 unchanged, 3 errors");
+    assert_eq!(state(&e, "a.json")["modal"]["buttons"], json!(["Close"]));
 }
