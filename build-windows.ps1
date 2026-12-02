@@ -177,7 +177,7 @@ if ($Package) {
         $p.WaitForExit()
         if ($p.ExitCode -ne 0) { throw "ferrum.exe exited with $($p.ExitCode) in the manifest check: $(Get-Content -Raw (Join-Path $tmp 'err.log'))" }
         if (-not (Test-Path $dump)) { throw "the manifest check run wrote no state dump" }
-        $lines = @(Get-Content $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } | Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") })
+        $lines = @(Get-Content -LiteralPath $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } | Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") })
         $expected = @($lines | ForEach-Object { ($_ -split "`t")[0].Trim() } | Sort-Object -CaseSensitive)
         $actual = @((Get-Content -Raw $dump | ConvertFrom-Json).components.manifest | Sort-Object -CaseSensitive)
         if ($expected.Count -eq 0 -or (($expected -join ",") -cne ($actual -join ","))) {

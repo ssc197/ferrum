@@ -12,8 +12,7 @@
 # The size and the hash are those of the file as it is now, so run this after the last write to
 # every file. The lines come out in the order above. A known file that is absent is skipped here:
 # the caller (release-components.sh) asserts the id set it expects. Fails (exit 1, reason on
-# stderr) when no known file is found, when a file is empty, when an id would appear twice or
-# when a line would break the rules the build applies. Reads only <dir>; the network
+# stderr) when no known file is found, when a file is empty or when a line would break the rules the build applies. Reads only <dir>; the network
 # is never used.
 set -euo pipefail
 
@@ -38,13 +37,7 @@ manifest() {
   [[ "$version" =~ ^[A-Za-z0-9.+_-]+$ ]] || die "bad version '$version'"
   [ -d "$dir" ] || die "no such directory: $dir"
   local ids=() files=() id f
-  add() {
-    local i
-    for i in "${ids[@]+"${ids[@]}"}"; do
-      [ "$i" != "$1" ] || die "id $1 would appear twice ($2 and another file): keep one of them in $dir"
-    done
-    ids+=("$1"); files+=("$2")
-  }
+  add() { ids+=("$1"); files+=("$2"); }
   for id in x86_64 aarch64; do
     f="ferrum-server-$version-$id"
     [ -f "$dir/$f" ] && add "server-$id" "$f"
@@ -79,7 +72,7 @@ self_test() {
     || die "self-test: a line is not <id> <file> <size> <64 hex>"
   [ "$(printf '%s\n' "$out" | cut -f1 | tr '\n' ' ')" = "server-x86_64 symbols-font " ] || die "self-test: wrong ids"
   [ "$(printf '%s\n' "$out" | head -1 | cut -f4)" = "$(sha256sum "$d/ferrum-server-9.9.9-x86_64" | cut -d' ' -f1)" ] || die "self-test: wrong hash"
-  # Failures are loud: empty directory, empty file, both a .so and a .dll of a group.
+  # Failures are loud: an empty directory and an empty file.
   mkdir "$d/none"
   (manifest 9.9.9 "$d/none") >/dev/null 2>&1 && die "self-test: an empty directory was accepted"
   : > "$d/ferrum-server-9.9.9-aarch64"

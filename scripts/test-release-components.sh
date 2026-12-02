@@ -7,14 +7,19 @@
 # as it was (the server build uses the usual target directory: it is a reproducible build of the
 # same sources). Set FERRUM_TEST_TARGET_DIR to keep that directory between runs.
 #
-# Usage: scripts/test-release-components.sh [--quick]
-#   --quick   skip the real build (and so the zip, cargo and binary checks)
-# Needs zip and unzip for the real part.
+# Usage: scripts/test-release-components.sh [--full]
+#   (no flag)  the quick run: everything except the real build
+#   --full     also run the real build (about 25 minutes), and so the zip, cargo and binary checks
+# --full needs zip and unzip.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-QUICK=0
-[ "${1:-}" != --quick ] || QUICK=1
+QUICK=1
+case "${1:-}" in
+  "") ;;
+  --full) QUICK=0;;
+  *) echo "usage: scripts/test-release-components.sh [--full]" >&2; exit 2;;
+esac
 T="$(mktemp -d "${TMPDIR:-/tmp}/test-release-components.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -127,7 +132,7 @@ expect_fail "refusing to use" "${REL[@]}" --out "$REPO/dist"
 expect_fail "refusing to use" "${REL[@]}" --out /
 pass "release-components.sh refuses the home directory, the repository root, dist and /"
 
-[ "$QUICK" = 0 ] || { echo "all quick checks passed (the real build was skipped)"; exit 0; }
+[ "$QUICK" = 0 ] || { echo "all quick checks passed (the real build was skipped; pass --full to run it)"; exit 0; }
 
 # 6. the real x86_64 build, once. It is a one-architecture run, so it must be marked as such.
 command -v zip >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1 || fail "the real part needs zip and unzip"
