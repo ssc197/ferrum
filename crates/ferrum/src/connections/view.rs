@@ -365,9 +365,14 @@ pub fn row(wb: &Workbench, i: usize) -> Option<&CRow> {
     wb.agent.custom.connections.tree.cached().get(i)
 }
 
+/// Can row `i` be selected (a template, a project or an environment)?
+pub fn selectable(wb: &Workbench, i: usize) -> bool {
+    row(wb, i).is_some_and(|r| key_kind(r.kind))
+}
+
 /// The selection key of row `i` when it is selectable.
 pub fn key_of(wb: &Workbench, i: usize) -> Option<String> {
-    row(wb, i).filter(|r| matches!(r.kind, CKind::Template | CKind::Project | CKind::Environment)).map(|r| r.key.clone())
+    row(wb, i).filter(|r| key_kind(r.kind)).map(|r| r.key.clone())
 }
 
 /// What the dump keeps of a painted row: its rect, its twistie's, its actions' (with their

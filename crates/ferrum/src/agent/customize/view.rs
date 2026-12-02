@@ -86,7 +86,8 @@ enum Hit {
 #[derive(Clone, Debug)]
 enum Row {
     Header(Section, usize),
-    Item(Item, State),
+    /// Boxed: a row is moved twice per paint, and the Connections section can add 13 000.
+    Item(Box<Item>, State),
     /// The reason / test result under the selected item.
     Detail(String, Color),
     Empty(&'static str),
@@ -223,7 +224,7 @@ impl CustomView {
                 }));
             }
             for (it, st) in items {
-                out.push(Row::Item(it.clone(), st.clone()));
+                out.push(Row::Item(Box::new(it.clone()), st.clone()));
                 // what the last action of the row did ("Updated to 1.1", an error)
                 if let Some((t, err, _)) = wb.agent.custom.progress.notes.get(&it.key()) {
                     out.push(Row::Detail(t.clone(), if *err { th.error_fg } else { th.state_info }));
@@ -736,7 +737,7 @@ impl SidebarView for CustomView {
                 Row::Header(s, _) => Some(Hit::Header(*s)),
                 Row::Item(..) => Some(Hit::Row(i)),
                 Row::R(x) if x.key().is_some() => Some(Hit::Row(i)),
-                Row::C(c) if crate::connections::view::key_of(wb, *c as usize).is_some() => Some(Hit::Row(i)),
+                Row::C(c) if crate::connections::view::selectable(wb, *c as usize) => Some(Hit::Row(i)),
                 _ => None,
             })
             .collect();
@@ -1225,7 +1226,7 @@ impl CustomView {
 
     fn row_item(&self, wb: &Workbench, r: usize) -> Option<(Item, State)> {
         match self.build_rows(wb).into_iter().nth(r)? {
-            Row::Item(i, s) => Some((i, s)),
+            Row::Item(i, s) => Some((*i, s)),
             _ => None,
         }
     }

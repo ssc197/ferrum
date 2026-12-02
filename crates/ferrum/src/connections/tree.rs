@@ -4,11 +4,11 @@
 
 use crate::workbench::Workbench;
 use ferrum_connections::filter::Filter;
-use ferrum_connections::model::{Instance, Template};
+use ferrum_connections::model::Instance;
 use ferrum_connections::service::Snapshot;
 use ferrum_gfx::Rect;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CKind {
@@ -201,21 +201,28 @@ impl Tree {
         let snap = input.snap;
         let conns = &snap.connections;
         let filtered = !input.filter.is_empty();
-        let on_for = |t: &str| input.folder.is_some_and(|f| snap.folders.is_on(f, t));
+        let mut spare = Spare(std::mem::take(&mut self.rows));
+        // the folder switch of each template, looked up once (not once per instance)
+        let on: Vec<bool> = conns.templates.iter().map(|t| input.folder.is_some_and(|f| snap.folders.is_on(f, &t.name))).collect();
 
-        // Group the matching instances once: template -> project ("" without projects) -> instances.
-        let mut groups: BTreeMap<&str, BTreeMap<&str, Vec<&Instance>>> = BTreeMap::new();
-        let templates: BTreeMap<&str, &Template> = conns.templates.iter().map(|t| (t.name.as_str(), t)).collect();
+        // Group the instances once, per template (by its index): project ("" without
+        // projects) -> its matching instances. Every project has an entry, matching or not
+        // (the "of 52" and the lazy rule). Hashed, and sorted only where a template is open:
+        // a key typed in the filter regroups up to 10 000 instances.
+        let index: HashMap<&str, usize> = conns.templates.iter().enumerate().map(|(n, t)| (t.name.as_str(), n)).collect();
+        let mut groups: Vec<HashMap<&str, Vec<&Instance>>> = vec![HashMap::new(); conns.templates.len()];
+        // per template: the instances, and those that match
+        let mut counts = vec![(0usize, 0usize); conns.templates.len()];
         let mut shown = 0usize;
-        // The projects of a template, matching or not (the "of 52" and the lazy rule).
-        let mut all_projects: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let matchers: Vec<_> = conns.templates.iter().zip(&on).map(|(t, on)| input.filter.for_template(t, *on)).collect();
         for i in &conns.instances {
-            let Some(t) = templates.get(i.template.as_str()) else { continue };
-            let p = i.project.as_deref().unwrap_or("");
-            all_projects.entry(t.name.as_str()).or_default().insert(p);
-            if !filtered || input.filter.matches(t, i, on_for(&t.name)) {
+            let Some(&n) = index.get(i.template.as_str()) else { continue };
+            let insts = groups[n].entry(i.project.as_deref().unwrap_or("")).or_default();
+            counts[n].0 += 1;
+            if !filtered || matchers[n].matches(i) {
                 shown += 1;
-                groups.entry(t.name.as_str()).or_default().entry(p).or_default().push(i);
+                counts[n].1 += 1;
+                insts.push(i);
             }
         }
         self.shown = shown;
@@ -240,13 +247,13 @@ impl Tree {
         }
 
         let now = input.now_secs;
-        for t in &conns.templates {
+        for (n, t) in conns.templates.iter().enumerate() {
             let tkey = format!("t:{}", t.name);
-            let projects = groups.get(t.name.as_str());
-            if filtered && projects.is_none() && !(!all_projects.contains_key(t.name.as_str()) && input.filter.matches_template(t, on_for(&t.name))) {
+            let ((all, matching), on_for) = (counts[n], on[n]);
+            if filtered && matching == 0 && !(all == 0 && input.filter.matches_template(t, on_for)) {
                 continue;
             }
-            let all_p = all_projects.get(t.name.as_str()).map_or(0, |s| s.len());
+            let all_p = groups[n].len();
             if all_p <= LAZY_PROJECTS {
                 self.default_open.insert(tkey.clone());
             }
@@ -261,28 +268,29 @@ impl Tree {
             }
             parts.push(if t.has_projects { plural(all_p, "project") } else { plural(t.environments.len(), "environment") });
             if input.folder.is_some() {
-                parts.push(format!("{} for this folder", if on_for(&t.name) { "on" } else { "off" }));
+                parts.push(format!("{} for this folder", if on_for { "on" } else { "off" }));
             }
             row.text = parts.join(" · ");
-            row.on = Some(on_for(&t.name));
+            row.on = Some(on_for);
             row.expanded = Some(expanded);
             if filtered && t.has_projects {
-                row.count = Some((projects.map_or(0, |p| p.len()) as u32, all_p as u32));
+                let shown_p = groups[n].values().filter(|v| !v.is_empty()).count();
+                row.count = Some((shown_p as u32, all_p as u32));
             }
             if filtered && !t.has_projects {
-                let n = projects.and_then(|p| p.get("")).map_or(0, |v| v.len());
-                let all = conns.instances.iter().filter(|i| i.template == t.name).count();
-                row.count = Some((n as u32, all as u32));
+                row.count = Some((matching as u32, all as u32));
             }
             out.push(row);
             if expanded {
                 if t.has_projects {
-                    let empty = BTreeMap::new();
-                    for (pname, insts) in projects.unwrap_or(&empty) {
-                        let pkey = format!("p:{}/{}", t.name, pname);
-                        let pexp = filtered || self.is_expanded(&pkey);
-                        let label = insts.iter().find_map(|i| i.label.clone()).unwrap_or_else(|| pname.to_string());
-                        let mut prow = CRow::new(CKind::Project, pkey.clone(), 1, label);
+                    // the projects with a matching instance, by name
+                    let mut projects: Vec<(&str, &Vec<&Instance>)> = groups[n].iter().filter(|(_, v)| !v.is_empty()).map(|(p, v)| (*p, v)).collect();
+                    projects.sort_unstable_by_key(|(p, _)| *p);
+                    out.reserve(projects.len() * (1 + t.environments.len()));
+                    for (pname, insts) in projects {
+                        let label = insts.iter().find_map(|i| i.label.as_deref()).unwrap_or(pname);
+                        let mut prow = spare.row(CKind::Project, &["p:", &t.name, "/", pname], 1, label);
+                        let pexp = filtered || self.is_expanded(&prow.key);
                         let nokeys = insts.iter().filter(|i| lacks(i)).count();
                         let with_keys = insts.len() - nokeys;
                         prow.count = Some(if filtered {
@@ -301,13 +309,14 @@ impl Tree {
                                 if filtered && inst.is_none() {
                                     continue;
                                 }
-                                let ekey = format!("i:{}/{}/{}", t.name, pname, env.name);
-                                out.push(env_row(ekey, 2, env.name.clone(), env.protected, inst, inst.is_some_and(&lacks), now));
+                                let mut r = spare.row(CKind::Environment, &["i:", &t.name, "/", pname, "/", &env.name], 2, &env.name);
+                                env_state(&mut r, env.protected, inst, inst.is_some_and(&lacks), now);
+                                out.push(r);
                             }
                         }
                     }
                 } else {
-                    let insts = projects.and_then(|p| p.get("")).cloned().unwrap_or_default();
+                    let insts = groups[n].get("").cloned().unwrap_or_default();
                     for env in &t.environments {
                         let inst = insts.iter().rev().find(|i| i.environment == env.name).copied();
                         if filtered && inst.is_none() {
@@ -338,6 +347,42 @@ impl Tree {
     }
 }
 
+/// The parts as one string, allocated once (`format!` costs more, per row of 13 000).
+fn join(parts: &[&str]) -> String {
+    let mut s = String::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for p in parts {
+        s.push_str(p);
+    }
+    s
+}
+
+/// The rows of the last build: a build takes their strings (cleared) instead of allocating,
+/// and later freeing, three per row (13 000 rows per key typed in the filter).
+struct Spare(Vec<CRow>);
+
+impl Spare {
+    /// A row with this key (the parts joined), indent and label; nothing else set.
+    fn row(&mut self, kind: CKind, key: &[&str], indent: u8, label: &str) -> CRow {
+        let Some(CRow { key: mut k, label: mut l, mut text, .. }) = self.0.pop() else {
+            return CRow::new(kind, join(key), indent, label.to_string());
+        };
+        k.clear();
+        for p in key {
+            k.push_str(p);
+        }
+        l.clear();
+        l.push_str(label);
+        text.clear();
+        CRow { text, ..CRow::new(kind, k, indent, l) }
+    }
+}
+
+/// `s` = `v`, in its own buffer.
+fn set(s: &mut String, v: &str) {
+    s.clear();
+    s.push_str(v);
+}
+
 fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
@@ -345,6 +390,12 @@ fn plural(n: usize, word: &str) -> String {
 /// One environment row; `inst` is none when the project has no instance for it.
 fn env_row(key: String, indent: u8, name: String, protected: bool, inst: Option<&Instance>, lacks: bool, now: u64) -> CRow {
     let mut r = CRow::new(CKind::Environment, key, indent, name);
+    env_state(&mut r, protected, inst, lacks, now);
+    r
+}
+
+/// An environment row's state and text.
+fn env_state(r: &mut CRow, protected: bool, inst: Option<&Instance>, lacks: bool, now: u64) {
     let last = inst.and_then(|i| i.last_test.as_ref());
     if let Some(l) = last.filter(|l| !l.ok) {
         r.state = CState::Failed;
@@ -355,7 +406,7 @@ fn env_row(key: String, indent: u8, name: String, protected: bool, inst: Option<
         };
     } else if inst.is_none() || lacks {
         r.state = CState::NoKeys;
-        r.text = "no keys".into();
+        set(&mut r.text, "no keys");
     } else if let Some(l) = last {
         r.state = CState::Ok;
         let mut t = format!("tested {}", ago(now, &l.at));
@@ -365,11 +416,10 @@ fn env_row(key: String, indent: u8, name: String, protected: bool, inst: Option<
         r.text = if protected { format!("protected · {t}") } else { t };
     } else if protected {
         r.state = CState::Protected;
-        r.text = "protected · not tested".into();
+        set(&mut r.text, "protected · not tested");
     } else {
-        r.text = "not tested".into();
+        set(&mut r.text, "not tested");
     }
-    r
 }
 
 /// "just now" under 60 s, "5 min ago", "3 h ago", "2 d ago". An unreadable time gives "".
@@ -448,7 +498,7 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_connections::model::{FieldInfo, Folders, LastTest, Reference};
+    use ferrum_connections::model::{FieldInfo, Folders, LastTest, Reference, Template};
     use ferrum_connections::service::VaultState;
     use std::time::Instant;
 
