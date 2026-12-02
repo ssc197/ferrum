@@ -584,6 +584,56 @@ fn a_rename_drops_a_result_in_flight() {
     assert!(on_disk.instances.iter().all(|i| i.last_test.is_none()));
 }
 
+/// Wait until the fake received `n` requests (the test's keys were read and sent).
+fn sent(f: &Fixture, n: usize) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while f.server.requests().len() < n {
+        assert!(std::time::Instant::now() < end, "the request was not sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A -> B -> A while a test of A runs: the instance is back with the same fields, so only
+/// the rename's own invalidation keeps the stale result out.
+#[test]
+fn a_template_rename_round_trip_drops_a_result_in_flight() {
+    let mut f = Fixture::new(MemoryKeyStore::new(), |sc| {
+        sc.faults.insert("catalog".into(), Fault { delay_ms: 400, ..Fault::default() });
+    });
+    let k = f.keys[0].clone();
+    // (The fake answers a wrong key at once, before the delay: use the right ones.)
+    f.run(save_as(&k, &k)).unwrap();
+    let r = reference_of(&k);
+    let fields = f.snap().connections.instance(&r).unwrap().fields_set.clone();
+
+    let run = f.s.send(Command::Test { refs: vec![r.clone()] });
+    sent(&f, 1);
+    f.run(Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() }).unwrap();
+    f.run(Command::RenameTemplate { from: "towns".into(), to: "catalogs".into() }).unwrap();
+    assert_eq!(f.snap().connections.instance(&r).unwrap().fields_set, fields, "the round trip keeps the fields");
+    assert!(matches!(f.wait(run), Ok(Outcome::Tests { done: 1, failed: 0, .. })), "the stale result is a pass");
+    assert!(f.snap().connections.instance(&r).unwrap().last_test.is_none(), "template round trip: a stale result was written");
+
+}
+
+#[test]
+fn a_project_rename_round_trip_drops_a_result_in_flight() {
+    let mut f = Fixture::new(MemoryKeyStore::new(), |sc| {
+        sc.faults.insert("catalog".into(), Fault { delay_ms: 400, ..Fault::default() });
+    });
+    let k = f.keys[0].clone();
+    f.run(save_as(&k, &k)).unwrap();
+    let r = reference_of(&k);
+    let fields = f.snap().connections.instance(&r).unwrap().fields_set.clone();
+    let run = f.s.send(Command::Test { refs: vec![r.clone()] });
+    sent(&f, 1);
+    f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
+    f.run(Command::RenameProject { template: "catalogs".into(), from: "borough".into(), to: "catalog".into() }).unwrap();
+    assert_eq!(f.snap().connections.instance(&r).unwrap().fields_set, fields);
+    assert!(matches!(f.wait(run), Ok(Outcome::Tests { done: 1, failed: 0, .. })), "the stale result is a pass");
+    assert!(f.snap().connections.instance(&r).unwrap().last_test.is_none(), "project round trip: a stale result was written");
+}
+
 #[test]
 fn an_import_or_restore_drops_a_result_in_flight() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |sc| {
