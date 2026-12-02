@@ -215,16 +215,47 @@ fn a_cancelled_scan_still_lists_rows() {
 }
 
 #[test]
-fn a_folder_without_its_git_file_is_not_checked() {
+fn a_folder_without_its_git_file_is_missing() {
     // git would walk up from the folder into the main worktree's repository and report
-    // main's state: never trust it.
+    // main's state: no git runs there, and the row offers Prune only.
     let fx = repo();
     let wt = fx.unmerged("g");
     std::fs::remove_file(wt.join(".git")).unwrap();
+    write(&wt.join("notes.txt"), "work\n");
     let r = scan_row(&fx, &wt);
-    assert_eq!(r.badge, Badge::NotChecked, "{r:?}");
-    assert_eq!(r.note.as_deref(), Some(NOTE_NO_GIT_FILE));
+    assert_eq!(r.badge, Badge::Missing, "{r:?}");
+    assert_eq!(r.note.as_deref(), Some(NOTE_NOT_A_WORKTREE));
     assert!(r.bases.is_empty() && r.lost.is_empty() && r.changes.is_empty());
+    assert!(wt.is_dir());
+}
+
+#[test]
+fn a_really_missing_folder_has_no_note() {
+    let fx = repo();
+    let wt = fx.merged("gone");
+    std::fs::remove_dir_all(&wt).unwrap();
+    let r = scan_row(&fx, &wt);
+    assert_eq!((r.badge, r.note.as_deref()), (Badge::Missing, None));
+}
+
+#[test]
+fn submodules_are_not_checked_in_restricted_mode() {
+    let fx = repo();
+    write(&fx.main.join(".gitmodules"), "[submodule \"lib\"]\n\tpath = lib\n\turl = ../lib.git\n");
+    fx.git(&fx.main, &["add", "--", ".gitmodules"]);
+    fx.git(&fx.main, &["commit", "-q", "-m", "submodules"]);
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.merged("sub");
+    let r = scan_row(&fx, &wt);
+    assert!(r.lost.is_empty() && r.changes.is_empty(), "{r:?}");
+    assert_eq!(r.badge, Badge::NotChecked, "{r:?}");
+    assert_eq!(r.note.as_deref(), Some(NOTE_SUBMODULES));
+    // Trusted: status sees submodule edits, so the row is judged.
+    let rows = scan_with(&fx, &Context { trusted: true, ..cx() });
+    assert_eq!(row(&rows, &wt).badge, Badge::Safe);
+    // Work still wins over the submodule note.
+    write(&wt.join("notes.txt"), "work\n");
+    assert_eq!(scan_row(&fx, &wt).badge, Badge::HasWork);
 }
 
 #[cfg(unix)]

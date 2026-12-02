@@ -333,7 +333,8 @@ pub const NOTE_NO_BASE: &str = "no upstream or main branch to compare with";
 pub const NOTE_STALE_LOCK: &str = "stale lock";
 pub const NOTE_FOLDER_MISSING: &str = "folder missing";
 pub const NOTE_CANCELLED: &str = "cancelled";
-pub const NOTE_NO_GIT_FILE: &str = "the folder has no .git file";
+pub const NOTE_NOT_A_WORKTREE: &str = "not a worktree any more (.git file missing)";
+pub const NOTE_SUBMODULES: &str = "submodules not checked in Restricted Mode";
 
 /// Bound on the `/proc` entries examined per worktree for holders.
 const HOLDER_PID_LIMIT: usize = 4096;
@@ -720,8 +721,8 @@ fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Conte
     });
     let gone = folder_gone(&path);
     let present = matches!(gone, Ok(false));
-    // `prunable` alone is not enough: git also says so when the folder is there but its
-    // `.git` file is gone, and such a folder may hold work (it is Not checked below).
+    // `prunable` alone does not mean the folder is gone: git also says so when the folder is
+    // there but its `.git` file is gone (`not_a_worktree` below).
     let missing = matches!(gone, Ok(true)) || (entry.prunable.is_some() && !present);
 
     // An empty result is "no evidence" only (no /proc, unreadable entries, a folder that
@@ -741,11 +742,10 @@ fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Conte
     let mut git_error: Option<String> = gone.err();
     // Without its own `.git` (file gone, or naming a directory that is gone) git would walk
     // up from the folder into an enclosing repository (the main worktree's) and report that
-    // one's state: no git runs there at all.
+    // one's state: no git runs there at all. Such a row is Missing (Prune only: prune
+    // forgets git's record and never deletes files).
     let usable = present && !entry.bare && git_dir.as_ref().is_some_and(|g| g.is_dir());
-    if present && !entry.bare && !usable {
-        git_error.get_or_insert_with(|| NOTE_NO_GIT_FILE.to_string());
-    }
+    let not_a_worktree = present && !entry.bare && !usable;
     let mut cancelled = false;
     let bases = if !usable || git_error.is_some() {
         Vec::new()
@@ -772,11 +772,17 @@ fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Conte
         }
     }
 
-    let (badge, note) = if missing && lock.is_none() {
-        (Badge::Missing, None)
+    // Restricted Mode runs status with `--ignore-submodules=dirty`: edits inside a
+    // submodule are not seen, so such a worktree is never judged Safe there.
+    let unseen_submodules = !cx.trusted && usable && std::fs::symlink_metadata(path.join(".gitmodules")).is_ok();
+
+    let (badge, note) = if (missing || not_a_worktree) && lock.is_none() {
+        (Badge::Missing, not_a_worktree.then(|| NOTE_NOT_A_WORKTREE.to_string()))
     } else if let Some(l) = &lock {
         let note = if missing {
             NOTE_FOLDER_MISSING.to_string()
+        } else if not_a_worktree {
+            NOTE_NOT_A_WORKTREE.to_string()
         } else if l.stale() {
             NOTE_STALE_LOCK.to_string()
         } else if l.reason.is_empty() {
@@ -796,9 +802,11 @@ fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Conte
     } else if !usable {
         // Unreachable today (no bases without a usable folder); kept so that no path can
         // reach Safe without a judgement.
-        (Badge::NotChecked, Some(NOTE_NO_GIT_FILE.to_string()))
+        (Badge::NotChecked, Some(NOTE_NOT_A_WORKTREE.to_string()))
     } else if !work.lost.is_empty() || !work.changes.is_empty() || work.changes_more > 0 {
         (Badge::HasWork, None)
+    } else if unseen_submodules {
+        (Badge::NotChecked, Some(NOTE_SUBMODULES.to_string()))
     } else {
         (Badge::Safe, None)
     };
