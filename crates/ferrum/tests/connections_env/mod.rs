@@ -55,17 +55,34 @@ pub fn env() -> Env {
     Env { _dir: dir, root, ws, cfg }
 }
 
+/// [`env`] with the workspace recorded as not trusted (Restricted Mode).
+pub fn env_untrusted() -> Env {
+    let e = env();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    e
+}
+
+/// `ferrum --no-render --script` with no folder argument.
+pub fn run_no_folder(e: &Env, script: &str) -> (i32, String) {
+    run_in(e, script, false, false)
+}
+
 fn run_with(e: &Env, script: &str, rendered: bool) -> (i32, String) {
+    run_in(e, script, rendered, true)
+}
+
+fn run_in(e: &Env, script: &str, rendered: bool, folder: bool) -> (i32, String) {
     let script_path = e.root.join("script.txt");
     std::fs::write(&script_path, script).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     if !rendered {
         cmd.arg("--no-render");
     }
-    cmd.arg("--script")
-        .arg(&script_path)
-        .arg(&e.ws)
-        .env("FERRUM_CONFIG_DIR", &e.cfg)
+    cmd.arg("--script").arg(&script_path);
+    if folder {
+        cmd.arg(&e.ws);
+    }
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn");
     if rendered {

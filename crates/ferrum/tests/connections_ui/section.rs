@@ -552,3 +552,149 @@ fn delete_names_keys_only_when_there_are_some() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "a.json")["modal"]["detail"], "The template, its 2 instances are deleted. This cannot be undone.");
 }
+
+/// `/connections/folder` of the dump file `name`.
+fn folder(e: &Env, name: &str) -> serde_json::Value {
+    state(e, name)["connections"]["folder"].clone()
+}
+
+/// The script lines that answer the first-turn-on dialog with "Turn On".
+const TURN_ON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
+
+fn folders_json(e: &Env) -> serde_json::Value {
+    let t = std::fs::read_to_string(conn_dir(e).join("folders.json")).expect("folders.json");
+    serde_json::from_str(&t).expect("folders.json is JSON")
+}
+
+fn seed_three(e: &Env) {
+    let keys: Vec<(String, [(&str, &str); 2])> =
+        ["a", "b", "c"].iter().map(|p| (format!("catalogs/{p}/stage"), [("public_key", "pk-0123456789"), ("secret_key", "sk-zq7canary-0123456789")])).collect();
+    let entries: Vec<(&str, &[(&str, &str)])> = keys.iter().map(|(r, f)| (r.as_str(), &f[..])).collect();
+    seed(e, &[catalogs_template("http://127.0.0.1:9")], &entries);
+}
+
+#[test]
+fn the_first_turn_on_asks_with_the_folders_name_and_the_instance_count() {
+    let e = env();
+    seed_three(&e);
+    let s = format!("{REFRESH}{}{}", cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    let m = &st["modal"];
+    assert_eq!(m["message"], "Let agents in 'ws' use catalogs?");
+    let d = m["detail"].as_str().unwrap();
+    assert!(d.contains("(3 instances)"), "{d}");
+    assert!(d.contains("It never gets the keys."), "{d}");
+    assert_eq!(d, "An agent you run in this folder can then read from this service (3 instances) through Ferrum and ask you to approve changes. It never gets the keys. Turn this on only in folders you trust.");
+    assert_eq!(m["buttons"], serde_json::json!(["Turn On", "Cancel"]));
+    assert_eq!(m["default"], "Cancel");
+    assert!(!std::fs::read_to_string(e.root.join("a.json")).unwrap().contains("zq7canary"));
+}
+
+#[test]
+fn cancel_writes_nothing() {
+    let e = env();
+    seed_three(&e);
+    let s = format!(
+        "{REFRESH}{}wait-for 5000 /modal != null\nadvance 500\nkey enter\nwait 300\n{}",
+        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["modal"], serde_json::Value::Null);
+    assert!(!conn_dir(&e).join("folders.json").exists(), "Cancel writes nothing");
+    assert_eq!(folder(&e, "a.json")["on"], serde_json::json!([]));
+}
+
+#[test]
+fn turn_on_is_stored_per_folder_and_the_row_says_so() {
+    let e = env();
+    seed_three(&e);
+    let s = format!(
+        "{SHOWN}{}{}{TURN_ON}wait-for 15000 /connections/folder/on == [\"catalogs\"]\n{PAINTED}wait 300\n{}",
+        unlock(),
+        cmd("connections.turnOnForFolder", serde_json::json!({"key": "t:catalogs"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(folder(&e, "a.json")["on"], serde_json::json!(["catalogs"]));
+    let list = tree(&e, "a.json")["list"].clone();
+    let row = list.as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").expect("the template row");
+    assert!(row["text"].as_str().unwrap().ends_with("on for this folder"), "{row}");
+    assert_eq!(row["on"], true);
+    let j = folders_json(&e).to_string();
+    assert!(j.contains(e.ws.to_string_lossy().as_ref()) && j.contains("catalogs"), "{j}");
+}
+
+#[test]
+fn a_second_template_in_the_same_folder_does_not_ask() {
+    let e = env();
+    let mut other = catalogs_template("http://127.0.0.1:9");
+    other.name = "second".into();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9"), other], &[("catalogs/a/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-zq7canary-0123456789")])]);
+    let s = format!(
+        "{REFRESH}{}{TURN_ON}wait-for 15000 /connections/folder/on == [\"catalogs\"]\n{}wait-for 15000 /connections/folder/on == [\"catalogs\",\"second\"]\n{}",
+        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        cmd("connections.turnOnForFolder", serde_json::json!({"template": "second"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["modal"], serde_json::Value::Null, "the second turn-on asks nothing");
+    // and a turn-off never asks
+    let s = format!(
+        "{REFRESH}{}wait-for 15000 /connections/folder/on == [\"second\"]\n{}",
+        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs", "on": false})),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "b.json")["modal"], serde_json::Value::Null);
+}
+
+#[test]
+fn without_a_folder_the_switch_is_off_with_the_reason_and_the_rest_works() {
+    let e = env();
+    let unlocked = unlock();
+    seed_one_project(&e);
+    let s = format!(
+        "{REFRESH}{}{}wait 300\n{unlocked}cmd connections.rename {{\"key\":\"t:catalogs\"}}\nwait-for 5000 /quickInput/mode == \"prompt\"\n",
+        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        dump(&e, "a.json"),
+    );
+    let (code, out) = run_no_folder(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    assert_eq!(st["connections"]["folder"]["switch"], "noFolder");
+    assert!(st["notifications"].as_array().unwrap().iter().any(|n| n == "Open a folder to turn connections on for it."), "{}", st["notifications"]);
+    assert_eq!(st["modal"], serde_json::Value::Null);
+    assert!(!conn_dir(&e).join("folders.json").exists());
+}
+
+#[test]
+fn restricted_mode_disables_only_the_switch() {
+    let e = env_untrusted();
+    let unlocked = unlock();
+    seed_one_project(&e);
+    let s = format!(
+        "{SHOWN}{unlocked}{PAINTED}{}wait 300\n{}{}wait 300\n{}{}wait-for 15000 /connections/counts/templates == 0\n{}",
+        cmd("connections.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
+        dump(&e, "a.json"),
+        cmd("connections.test.select", serde_json::json!({"key": "t:catalogs"})),
+        dump(&e, "c.json"),
+        cmd("connections.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["folder"]["switch"], "restricted");
+    assert!(a["notifications"].as_array().unwrap().iter().any(|n| n == "This folder is in Restricted Mode."), "{}", a["notifications"]);
+    assert_eq!(a["modal"], serde_json::Value::Null);
+    assert!(!conn_dir(&e).join("folders.json").exists());
+    assert!(details(&e, "c.json").iter().any(|d| d == "This folder is in Restricted Mode."), "{:?}", details(&e, "c.json"));
+    assert_eq!(state(&e, "b.json")["connections"]["counts"]["templates"], 0, "delete still works");
+}

@@ -12,22 +12,71 @@
 use super::{fail, send, st};
 use crate::modal::Modal;
 use crate::notify::Level;
-use crate::quick_input;
+use crate::quick_input::{self, QuickItem};
 use crate::workbench::Workbench;
 use ferrum_connections::model::{Instance, Reference, check_project_name, check_template_name};
 use ferrum_connections::service::{Command, Failure, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
 use serde_json::Value;
 
+/// Why the folder switch can or cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchState {
+    Enabled,
+    Guest,
+    NoFolder,
+    Restricted,
+}
+
+/// The switch's state: a guest window first, then no folder, then a folder that is not trusted.
+pub fn switch_state_of(has_folder: bool, guest: bool, trusted: bool) -> SwitchState {
+    if guest {
+        SwitchState::Guest
+    } else if !has_folder {
+        SwitchState::NoFolder
+    } else if !trusted {
+        SwitchState::Restricted
+    } else {
+        SwitchState::Enabled
+    }
+}
+
+/// [`switch_state_of`] for this window.
+pub fn switch_state(wb: &Workbench) -> SwitchState {
+    switch_state_of(super::folder_key(wb).is_some(), wb.collab.guest.is_some() || wb.host.is_collab(), wb.agents_trusted())
+}
+
+impl SwitchState {
+    /// The reason a disabled switch gives (tooltip, details, notification); empty when enabled.
+    pub fn reason(self) -> &'static str {
+        match self {
+            SwitchState::Enabled => "",
+            SwitchState::Guest => "Agents run on the host.",
+            SwitchState::NoFolder => "Open a folder to turn connections on for it.",
+            SwitchState::Restricted => "This folder is in Restricted Mode.",
+        }
+    }
+
+    /// The word of `/connections/folder/switch`.
+    fn word(self) -> &'static str {
+        match self {
+            SwitchState::Enabled => "enabled",
+            SwitchState::Guest => "guest",
+            SwitchState::NoFolder => "noFolder",
+            SwitchState::Restricted => "restricted",
+        }
+    }
+}
+
 /// `/connections/folder`: the folder's key, the templates turned on for it, and the switch's
-/// state (always `enabled` until the switch exists).
+/// state (`enabled`, `guest`, `noFolder`, `restricted`).
 pub fn dump_folder(wb: &Workbench) -> Value {
     let key = super::folder_key(wb);
     let on: Vec<String> = match (&key, wb.agent.custom.connections.snap.as_ref()) {
         (Some(k), Some(s)) => s.folders.0.get(k).map(|f| f.on.clone()).unwrap_or_default(),
         _ => Vec::new(),
     };
-    serde_json::json!({"key": key, "on": on, "switch": "enabled"})
+    serde_json::json!({"key": key, "on": on, "switch": switch_state(wb).word()})
 }
 
 /// The instances a row key names: every instance of a template (`t:`), of a project
@@ -262,6 +311,79 @@ fn copy_reference(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     cx.clipboard_set(r.to_string());
 }
 
+/// The template a row key belongs to (`t:`, `p:` and `i:` keys).
+fn template_of(key: &str) -> Option<String> {
+    if !super::view::is_row_key(key) {
+        return None;
+    }
+    let rest = key.get(2..)?;
+    Some(rest.split('/').next().unwrap_or(rest).to_string())
+}
+
+/// Turn the template on or off for this folder (`on`: none toggles). The first turn-on in a
+/// folder with no entry yet asks first, unless `confirmed`.
+fn set_folder(wb: &mut Workbench, template: String, on: Option<bool>, confirmed: bool) {
+    let Some(folder) = super::folder_key(wb) else { return };
+    let Some(snap) = st(wb).snap.clone() else {
+        super::ensure_started(wb);
+        return;
+    };
+    let on = on.unwrap_or_else(|| !snap.folders.is_on(&folder, &template));
+    let first = on && !confirmed && !snap.folders.0.contains_key(&folder);
+    let send_it = move |wb: &mut Workbench, folder: String, template: String| {
+        send(wb, Command::SetFolder { folder, template, on }, shown);
+    };
+    if !first {
+        send_it(wb, folder, template);
+        return;
+    }
+    let n = snap.connections.instances_of(&template).count();
+    let message = format!("Let agents in '{}' use {template}?", crate::agent_mode::nav::folder_name(&folder));
+    let detail = format!(
+        "An agent you run in this folder can then read from this service ({n} instances) through Ferrum and ask you to approve changes. It never gets the keys. Turn this on only in folders you trust."
+    );
+    let m = Modal::new(&message, &detail, &["Turn On", "Cancel"], 1, move |wb, _cx, c| {
+        if c == 0 {
+            send_it(wb, folder, template);
+        }
+    });
+    wb.show_modal(m);
+}
+
+/// `connections.turnOnForFolder`: a template from `template` or the row `key` (else the
+/// selected row, else a pick of the templates).
+fn turn_on_for_folder(wb: &mut Workbench, a: &Value) {
+    let state = switch_state(wb);
+    if state != SwitchState::Enabled {
+        wb.notify(Level::Info, state.reason());
+        return;
+    }
+    let on = a.get("on").and_then(Value::as_bool);
+    let confirmed = confirmed(a);
+    let named = a.get("template").and_then(Value::as_str).map(str::to_string).or_else(|| key_arg(wb, a).and_then(|k| template_of(&k)));
+    if let Some(t) = named {
+        set_folder(wb, t, on, confirmed);
+        return;
+    }
+    let Some(snap) = st(wb).snap.clone() else {
+        super::ensure_started(wb);
+        return;
+    };
+    let folder = super::folder_key(wb).unwrap_or_default();
+    let items: Vec<QuickItem> = snap
+        .connections
+        .templates
+        .iter()
+        .map(|t| QuickItem {
+            label: t.name.clone(),
+            description: if snap.folders.is_on(&folder, &t.name) { "on for this folder" } else { "off for this folder" }.into(),
+            id: t.name.clone(),
+            ..QuickItem::default()
+        })
+        .collect();
+    quick_input::open_pick(wb, "Turn on connections for this folder", items, move |wb, _cx, item| set_folder(wb, item.id.clone(), on, confirmed));
+}
+
 /// Register this part's commands (row actions: hidden from the palette, they act on a row).
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
@@ -273,10 +395,30 @@ pub fn register(wb: &mut Workbench) {
     }).hidden());
     wb.commands.register(Cmd::new("connections.rename", "Rename Connection...", |wb, _cx, a| rename(wb, a)).hidden());
     wb.commands.register(Cmd::new("connections.duplicateTemplate", "Duplicate Connection Template...", |wb, _cx, a| duplicate(wb, a)).hidden());
+    wb.commands.register(Cmd::new("connections.turnOnForFolder", "Turn On for This Folder...", |wb, _cx, a| turn_on_for_folder(wb, a)).category("Connections"));
     wb.commands.register(Cmd::new("connections.copyReference", "Copy Connection Reference", copy_reference).hidden());
 }
 
 /// This part's dump-state: nothing yet.
 pub fn dump(_wb: &Workbench) -> Value {
     Value::Null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_state_table() {
+        assert_eq!(switch_state_of(true, false, true), SwitchState::Enabled);
+        assert_eq!(switch_state_of(true, true, true), SwitchState::Guest);
+        assert_eq!(switch_state_of(false, false, true), SwitchState::NoFolder);
+        assert_eq!(switch_state_of(true, false, false), SwitchState::Restricted);
+        assert_eq!(switch_state_of(false, true, false), SwitchState::Guest, "guest first");
+        assert_eq!(switch_state_of(false, false, false), SwitchState::NoFolder, "no folder before trust");
+        assert_eq!(SwitchState::Enabled.reason(), "");
+        assert_eq!(SwitchState::Guest.reason(), "Agents run on the host.");
+        assert_eq!(SwitchState::NoFolder.reason(), "Open a folder to turn connections on for it.");
+        assert_eq!(SwitchState::Restricted.reason(), "This folder is in Restricted Mode.");
+    }
 }

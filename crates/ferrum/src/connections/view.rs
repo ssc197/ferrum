@@ -111,7 +111,12 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
     let Some(snap) = wb.agent.custom.connections.snap.as_deref() else { return Vec::new() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut out = if let Some(name) = key.strip_prefix("t:") {
-        template_details(snap, name)
+        let mut d = template_details(snap, name);
+        let state = super::actions::switch_state(wb);
+        if state != super::actions::SwitchState::Enabled {
+            d.push(state.reason().to_string());
+        }
+        d
     } else if let Some(rest) = key.strip_prefix("p:") {
         project_details(snap, rest)
     } else if let Some(r) = key.strip_prefix("i:").and_then(|r| Reference::parse(r).ok()) {
@@ -269,6 +274,10 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
         }
         CHit::Switch(k) => {
             let on = wb.agent.custom.connections.tree.cached().iter().find(|r| &r.key == k)?.on?;
+            let state = super::actions::switch_state(wb);
+            if state != super::actions::SwitchState::Enabled {
+                return Some(state.reason().into());
+            }
             Some(if on { "On for this folder" } else { "Off for this folder" }.into())
         }
         CHit::HeaderAct(cmd) => Some(
@@ -531,6 +540,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             }
             mark(scene, cx, wb, Rect::new(x0 + isz, yy + (row_h - isz) * 0.5, isz, isz), r.state);
             let mut right = rr.right() - m.px(8.0);
+            let enabled = super::actions::switch_state(wb) == super::actions::SwitchState::Enabled;
             if hovered || selected {
                 // right to left: More, the template's switch, then the others
                 let (hit_w, icon_w) = (m.px(22.0), m.px(20.0));
@@ -545,7 +555,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
                         && let Some(on) = r.on
                     {
                         let sw = Rect::new(right - m.px(32.0), yy + (row_h - m.px(18.0)) * 0.5, m.px(32.0), m.px(18.0));
-                        view_kit::paint_switch(scene, th, &m, sw, on);
+                        view_kit::paint_switch_enabled(scene, th, &m, sw, on, enabled);
                         hits.push((sw.inset(-m.px(2.0)), CHit::Switch(key.clone())));
                         right = sw.x - m.px(4.0);
                     }
@@ -590,9 +600,11 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
                 wb.run_command(cx, act.command(), &json!({"key": k}));
             }
         }
-        CHit::Switch(k) => {
+        // a disabled switch does nothing; its reason is its tooltip and the template's details
+        CHit::Switch(k) if super::actions::switch_state(wb) == super::actions::SwitchState::Enabled => {
             wb.run_command(cx, "connections.turnOnForFolder", &json!({"key": k}));
         }
+        CHit::Switch(k) => *selected = Some(k.clone()),
         CHit::Link(cmd, args) => {
             wb.run_command(cx, cmd, args);
         }
