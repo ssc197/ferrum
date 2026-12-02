@@ -5,6 +5,7 @@
 pub mod fake_release;
 pub mod fetch;
 pub mod hash;
+pub mod install;
 pub mod manifest;
 pub mod source;
 pub mod store;
