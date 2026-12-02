@@ -603,3 +603,26 @@ fn the_header_offers_clean_up_and_prune() {
     let (_, _, st) = painted(&e, &e.fx.main, &format!("{SHOW}move-to {v}/listRows/{h}/rect\nsettle\n"));
     assert_eq!(wt_hits(&st), vec!["more", "refresh"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn ineligible_rows_are_refused_without_a_dialog_or_a_request() {
+    let mut fx = worktrees_fixture::repo();
+    let unmerged = fx.unmerged("u");
+    let (locked, _) = fx.live_locked("l");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let script = format!(
+        "{SHOW}cmd git.worktrees.delete {}\ncmd git.worktrees.deleteCache {}\nwait 300\nsettle\n",
+        path_arg(&locked),
+        path_arg(&unmerged)
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["modal"], Value::Null);
+    let notes = st["notifications"].to_string();
+    assert!(notes.contains("'l' is in use."), "{notes}");
+    assert!(notes.contains("'u' has no build caches to delete."), "{notes}");
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "no request: {}", wt(&st)["lastRequest"]);
+    assert_eq!(wt(&st)["scans"], 1);
+}

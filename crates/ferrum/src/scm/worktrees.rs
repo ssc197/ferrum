@@ -268,7 +268,7 @@ fn go_dormant(st: &mut WtState) -> Option<Option<String>> {
     Some(note)
 }
 
-const DORMANT_IN_FLIGHT: &str = "This window switched to Agent Mode while a worktree action was sent; it may not have run. Refresh Worktrees to see.";
+const DORMANT_IN_FLIGHT: &str = "This window switched to Agent Mode while a worktree action was sent; it may not have run. Refresh Worktrees to check.";
 
 /// Sends `req` on a route [`take_next`] chose (`Local` or `Remote`).
 fn send(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
@@ -411,7 +411,7 @@ pub fn on_generation(wb: &mut Workbench, shared: &Shared) {
             }
             log::warn!("worktrees: request {id} belongs to an earlier folder or connection");
             if !st.running_scan && sent.0.as_remote().is_some() {
-                note = Some("The connection changed while a worktree action was sent; it may not have run. Refresh Worktrees to see.".into());
+                note = Some("The connection changed while a worktree action was sent; it may not have run. Refresh Worktrees to check.".into());
             }
         }
         let same_folder = now.as_ref().is_some_and(|(root, _)| *root == sent.0);
@@ -483,7 +483,7 @@ fn register_actions(wb: &mut Workbench, shared: &Shared) {
     let sh = shared.clone();
     wb.commands.register(
         Command::new("git.worktrees.deleteCache", "Delete Build Cache", move |wb, cx, args| {
-            if let Some((row, size)) = action_row(wb, &sh, args) {
+            if let Some((row, size)) = action_row(wb, &sh, args, worktrees_view::Act::DeleteCache) {
                 let protect = protect_list(wb, &sh);
                 request(wb, &sh, ops::Request::DeleteCaches { protect, want: Expect::from_row(&row, size) });
             }
@@ -494,7 +494,7 @@ fn register_actions(wb: &mut Workbench, shared: &Shared) {
     let sh = shared.clone();
     wb.commands.register(
         Command::new("git.worktrees.delete", "Delete Worktree…", move |wb, cx, args| {
-            if let Some((row, size)) = action_row(wb, &sh, args) {
+            if let Some((row, size)) = action_row(wb, &sh, args, worktrees_view::Act::Delete) {
                 let sizes = sh.borrow().wt.sizes.get(&row.path).map(|(_, s)| s.clone());
                 let want = Expect::from_row(&row, size);
                 let s2 = sh.clone();
@@ -561,12 +561,17 @@ fn painted_size(st: &WtState, row: &Row) -> Option<u64> {
 }
 
 /// The painted row named by `args.path`, with its painted size, for an action that may delete
-/// something: none (and a message) when the window cannot act, the row is not listed, or it is
-/// protected.
-fn action_row(wb: &mut Workbench, shared: &Shared, args: &Value) -> Option<(Row, Option<u64>)> {
+/// something: none (and a message) when the window cannot act, the row is not listed, or `act`
+/// is not offered for it (protected: its own words; in use, missing, containing a worktree:
+/// the worker's words). Nothing is sent and no dialog is shown then.
+fn action_row(wb: &mut Workbench, shared: &Shared, args: &Value, act: worktrees_view::Act) -> Option<(Row, Option<u64>)> {
     let (row, size) = listed_row(wb, shared, args)?;
-    if row.main || row.protected {
-        wb.notify(Level::Warning, &worktrees_view::protected_text(&row));
+    let why = {
+        let sh = shared.borrow();
+        worktrees_view::refusal(&row, sh.wt.sizes.get(&row.path).map(|(_, s)| s), act)
+    };
+    if let Some(why) = why {
+        wb.notify(Level::Warning, &why);
         return None;
     }
     Some((row, size))
@@ -586,7 +591,7 @@ fn listed_row(wb: &mut Workbench, shared: &Shared, args: &Value) -> Option<(Row,
         sh.wt.rows.iter().find(|r| ferrum_platform::paths::eq(&r.path, &p)).map(|r| (r.clone(), painted_size(&sh.wt, r)))
     };
     if found.is_none() {
-        wb.notify(Level::Info, &format!("'{}' is not listed as a worktree. Refresh Worktrees to see the list again.", p.display()));
+        wb.notify(Level::Info, &format!("'{}' is not listed as a worktree. Refresh Worktrees to check.", p.display()));
     }
     found
 }
@@ -602,8 +607,9 @@ fn clean_safe(wb: &mut Workbench, shared: &Shared) {
         let rows: Vec<&Row> = st.rows.iter().filter(|r| worktrees_view::is_clean_candidate(r)).collect();
         (!rows.is_empty()).then(|| {
             let freed: u64 = rows.iter().filter_map(|r| painted_size(st, r)).sum();
+            let at_least = rows.iter().any(|r| st.sizes.get(&r.path).is_none_or(|(_, s)| s.partial));
             let want: Vec<Expect> = rows.iter().map(|r| Expect::from_row(r, painted_size(st, r))).collect();
-            (worktrees_view::clean_dialog(&rows, freed), want)
+            (worktrees_view::clean_dialog(&rows, freed, at_least), want)
         })
     };
     let Some((m, want)) = found else {

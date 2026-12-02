@@ -193,11 +193,43 @@ pub struct RowActions {
 /// worktree, is not in use and not missing. Delete…: Has work and Not checked rows, the same
 /// exclusions. Unlock: a stale lock, or a lock whose pid is absent or unknown.
 pub fn row_actions(row: &Row, sizes: Option<&Sizes>) -> RowActions {
-    let deletable = !row.main && !row.protected && !row.contains_worktree && !matches!(row.badge, Badge::InUse | Badge::Missing);
     RowActions {
-        delete_cache: deletable && sizes.is_some_and(|s| s.cache_total() > 0),
-        delete: deletable && matches!(row.badge, Badge::HasWork | Badge::NotChecked),
+        delete_cache: refusal(row, sizes, Act::DeleteCache).is_none(),
+        delete: refusal(row, sizes, Act::Delete).is_none(),
         unlock: row.lock.as_ref().is_some_and(|l| l.alive != Some(true)),
+    }
+}
+
+/// The two actions that delete something from one row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    DeleteCache,
+    Delete,
+}
+
+/// Why `act` is not offered for `row` (`sizes`: its measured size), in the worker's words
+/// where it has them; `None` when it is. Checked by the commands before any dialog or request.
+pub fn refusal(row: &Row, sizes: Option<&Sizes>, act: Act) -> Option<String> {
+    let n = clean(&row.name);
+    if row.main || row.protected {
+        return Some(protected_text(row));
+    }
+    if row.contains_worktree {
+        return Some(format!("'{n}' contains another worktree."));
+    }
+    match row.badge {
+        Badge::Missing => return Some(format!("'{n}' is missing; use Prune Stale Entries.")),
+        Badge::InUse => return Some(format!("'{n}' is in use.")),
+        _ => {}
+    }
+    match act {
+        Act::Delete if !matches!(row.badge, Badge::HasWork | Badge::NotChecked) => Some(format!("'{n}' is safe to delete; use Clean Up Safe Worktrees.")),
+        Act::Delete => None,
+        Act::DeleteCache => match sizes {
+            None => Some(format!("The build caches of '{n}' are not measured yet. Refresh Worktrees to check.")),
+            Some(s) if s.cache_total() == 0 => Some(format!("'{n}' has no build caches to delete.")),
+            Some(_) => None,
+        },
     }
 }
 
@@ -232,13 +264,14 @@ fn details_text(rows: &[DetailRow], footer: &str) -> String {
     s.join("\n")
 }
 
-/// Clean Up Safe Worktrees: "Clean up 5 worktrees?", what it frees, one line per row and the
-/// ignored files that go with them. Not irreversible (nothing in it is unique); Cancel is the
+/// Clean Up Safe Worktrees: "Clean up 5 worktrees?", what it frees ("at least" when a row's
+/// size is partial or not measured), one line per row and the ignored files that go with them. Not irreversible (nothing in it is unique); Cancel is the
 /// default. The caller sets the action with [`Modal::with_result`].
-pub fn clean_dialog(rows: &[&Row], freed: u64) -> Modal {
+pub fn clean_dialog(rows: &[&Row], freed: u64, at_least: bool) -> Modal {
     let title = format!("Clean up {}?", plural(rows.len(), "worktree", "worktrees"));
     let body = if freed > 0 {
-        format!("Frees about {}. Their commits are all in the upstream or main.", human_bytes(freed))
+        let lead = if at_least { "at least" } else { "about" };
+        format!("Frees {lead} {}. Their commits are all in the upstream or main.", human_bytes(freed))
     } else {
         "Their commits are all in the upstream or main.".to_string()
     };
@@ -264,6 +297,15 @@ pub fn delete_dialog(row: &Row, sizes: Option<&Sizes>) -> Modal {
     let title = format!("Delete '{name}' and its work?");
     let mut bullets: Vec<(String, Tone)> = Vec::new();
     let mut details: Vec<DetailRow> = Vec::new();
+    // Not checked: the commits and changes were never listed; nothing below can be read as
+    // "nothing to lose".
+    if row.badge == Badge::NotChecked {
+        let why = row.note.as_deref().map(clean).unwrap_or_else(|| "the check did not finish".into());
+        let line = format!("Not checked: {why}. Commits and changes in it are not listed and will be lost.");
+        bullets.push((line.clone(), Tone::Warning));
+        details.push(DetailRow::head("Not checked", None));
+        details.push(DetailRow::line(line, Tone::Warning));
+    }
     if !row.lost.is_empty() {
         bullets.push((format!("{} not in the upstream or main", plural(row.lost.len(), "commit", "commits")), Tone::Warning));
         details.push(DetailRow::head("Commits not in the upstream or main", None));
@@ -552,7 +594,7 @@ mod tests {
         b.ignored_other = vec![".env".into()];
         b.ignored_other_count = 3;
         a.ignored_other = Vec::new();
-        let m = clean_dialog(&[&a, &b], 48_200_000_000);
+        let m = clean_dialog(&[&a, &b], 48_200_000_000, false);
         assert_eq!(m.message, "Clean up 2 worktrees?");
         let sum = m.summary.as_ref().unwrap();
         assert_eq!(sum.footer, "Frees about 48.2 GB. Their commits are all in the upstream or main.");
@@ -560,7 +602,7 @@ mod tests {
         assert_eq!(m.buttons, vec!["Clean Up", "Cancel"]);
         assert_eq!((m.default, m.selected, m.cancel), (1, 1, 1));
         assert!(!m.is_irreversible(0));
-        let m = clean_dialog(&[&a], 0);
+        let m = clean_dialog(&[&a], 0, false);
         assert_eq!(m.message, "Clean up 1 worktree?");
         assert_eq!(m.summary.as_ref().unwrap().footer, "Their commits are all in the upstream or main.");
         assert!(!texts(&m).iter().any(|t| t.starts_with("Ignored")));
@@ -601,6 +643,52 @@ mod tests {
         assert_eq!((m.default, m.selected), (1, 1));
         assert_eq!(m.level, Some(Level::Warning));
         assert!(m.detail.contains("This cannot be undone."));
+    }
+
+    #[test]
+    fn a_not_checked_row_says_its_work_is_not_listed() {
+        let mut r = row();
+        r.name = "x".into();
+        r.branch = Some("claude/x".into());
+        r.badge = Badge::NotChecked;
+        r.note = Some("git timed out".into());
+        let m = delete_dialog(&r, None);
+        let sum = m.summary.as_ref().unwrap();
+        let want = "Not checked: git timed out. Commits and changes in it are not listed and will be lost.";
+        assert_eq!(sum.bullets.first().map(|b| (b.0.as_str(), b.1)), Some((want, Tone::Warning)));
+        assert_eq!(texts(&m)[..2], ["Not checked".to_string(), want.to_string()]);
+        r.note = None;
+        let m = delete_dialog(&r, None);
+        assert!(texts(&m).iter().any(|t| t == "Not checked: the check did not finish. Commits and changes in it are not listed and will be lost."), "{:?}", texts(&m));
+    }
+
+    #[test]
+    fn clean_up_says_at_least_when_a_size_is_not_exact() {
+        let a = row();
+        assert_eq!(clean_dialog(&[&a], 48_200_000_000, true).summary.unwrap().footer, "Frees at least 48.2 GB. Their commits are all in the upstream or main.");
+        assert_eq!(clean_dialog(&[&a], 48_200_000_000, false).summary.unwrap().footer, "Frees about 48.2 GB. Their commits are all in the upstream or main.");
+    }
+
+    #[test]
+    fn an_ineligible_row_is_refused_with_the_workers_words() {
+        let with = sizes(10, 20, false);
+        let none = sizes(10, 0, false);
+        let mut r = row();
+        r.badge = Badge::HasWork;
+        assert_eq!(refusal(&r, Some(&with), Act::Delete), None);
+        assert_eq!(refusal(&r, Some(&with), Act::DeleteCache), None);
+        assert_eq!(refusal(&r, Some(&none), Act::DeleteCache).as_deref(), Some("'a' has no build caches to delete."));
+        assert_eq!(refusal(&r, None, Act::DeleteCache).as_deref(), Some("The build caches of 'a' are not measured yet. Refresh Worktrees to check."));
+        r.badge = Badge::Safe;
+        assert_eq!(refusal(&r, Some(&with), Act::Delete).as_deref(), Some("'a' is safe to delete; use Clean Up Safe Worktrees."));
+        r.badge = Badge::InUse;
+        assert_eq!(refusal(&r, Some(&with), Act::Delete).as_deref(), Some("'a' is in use."));
+        r.badge = Badge::Missing;
+        assert_eq!(refusal(&r, Some(&with), Act::DeleteCache).as_deref(), Some("'a' is missing; use Prune Stale Entries."));
+        r.contains_worktree = true;
+        assert_eq!(refusal(&r, Some(&with), Act::Delete).as_deref(), Some("'a' contains another worktree."));
+        r.protected = true;
+        assert_eq!(refusal(&r, Some(&with), Act::Delete).as_deref(), Some("'a' is the main worktree or this window's folder and is never deleted."));
     }
 
     #[test]

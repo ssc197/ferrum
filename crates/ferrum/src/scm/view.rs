@@ -110,6 +110,22 @@ impl WtAct {
     }
 }
 
+/// The worktree painted at list row `vi` (`painted`: list row and path of each worktree row
+/// in the last paint), looked up again by its path in the current `rows`: its path and the
+/// actions it offers now. A scan replaces the rows wholesale, so a list index alone could name
+/// another worktree by the time a click arrives.
+fn resolve_wt(
+    painted: &[(usize, std::path::PathBuf)],
+    vi: usize,
+    rows: &[ferrum_workspace::git::worktrees::Row],
+    sizes: &std::collections::HashMap<std::path::PathBuf, (Option<u64>, ferrum_workspace::disk_usage::Sizes)>,
+) -> Option<(String, Vec<WtAct>)> {
+    let (_, path) = painted.iter().find(|(v, _)| *v == vi)?;
+    let row = rows.iter().find(|r| ferrum_platform::paths::eq(&r.path, path))?;
+    let a = worktrees_view::row_actions(row, sizes.get(&row.path).map(|(_, z)| z));
+    Some((row.path.display().to_string(), WtAct::of(a)))
+}
+
 /// The worktree row `i` (an index into `WtState.rows`): its path and the actions it offers.
 fn wt_row_actions(s: &Shared, i: usize) -> Option<(String, Vec<WtAct>)> {
     let sh = s.borrow();
@@ -182,6 +198,8 @@ pub struct ScmView {
     list_focus: bool,
     scrollbar: Scrollbar,
     seen_commit_seq: u64,
+    /// The worktree rows of the last paint: (list row, path).
+    painted_wt: Vec<(usize, std::path::PathBuf)>,
 }
 
 fn build_groups(st: Option<&HostRepoState>) -> [Vec<Entry>; 3] {
@@ -240,6 +258,7 @@ impl ScmView {
             list_focus: false,
             scrollbar: Scrollbar::vertical(),
             seen_commit_seq: 0,
+            painted_wt: Vec::new(),
         }
     }
 
@@ -712,6 +731,7 @@ impl SidebarView for ScmView {
         self.wt_on = wb.workspace.as_ref().is_some_and(|w| !w.git.is_dormant());
         self.rebuild();
         self.hits.clear();
+        self.painted_wt.clear();
         let m = wb.m;
         let th = wb.theme.clone();
         // The explorer's row geometry (density row height; highlight
@@ -927,6 +947,7 @@ impl SidebarView for ScmView {
                     let (row, t) = {
                         let mut sh = self.s.borrow_mut();
                         let Some(row) = sh.wt.rows.get(i).cloned() else { continue };
+                        self.painted_wt.push((vi, row.path.clone()));
                         let busy = sh.wt.busy.is_some();
                         sh.wt.texts_built += 1;
                         let t = worktrees_view::row_texts(&row, sh.wt.sizes.get(&row.path).map(|(_, s)| s), busy, worktrees_view::now_ms());
@@ -1141,8 +1162,7 @@ impl SidebarView for ScmView {
                 }
                 if *button == MouseButton::Right
                     && let Some(Hit::Row(vi) | Hit::WtRowAction(vi, _)) = hit
-                    && let Some(RowKind::Wt(i)) = self.rows.get(vi).copied()
-                    && let Some((path, acts)) = wt_row_actions(&self.s, i)
+                    && let Some((path, acts)) = self.resolve(vi)
                 {
                     self.list_focus = true;
                     self.selected = Some(vi);
@@ -1173,8 +1193,9 @@ impl SidebarView for ScmView {
                     }
                     Some(Hit::WtRowAction(vi, act)) => {
                         self.list_focus = true;
-                        if let Some(RowKind::Wt(i)) = self.rows.get(vi).copied()
-                            && let Some((path, _)) = wt_row_actions(&self.s, i)
+                        // Only the painted worktree, and only if it still offers this action.
+                        if let Some((path, acts)) = self.resolve(vi)
+                            && acts.contains(&act)
                         {
                             wb.run_command(cx, act.command(), &json!({ "path": path }));
                         }
@@ -1229,6 +1250,11 @@ impl SidebarView for ScmView {
 }
 
 impl ScmView {
+    fn resolve(&self, vi: usize) -> Option<(String, Vec<WtAct>)> {
+        let sh = self.s.borrow();
+        resolve_wt(&self.painted_wt, vi, &sh.wt.rows, &sh.wt.sizes)
+    }
+
     fn scrollbar_move(&mut self, wb: &Workbench, pos: Point) -> Option<f32> {
         let m = wb.m;
         let track = Rect::new(self.list_rect.right() - m.px(10.0), self.list_rect.y, m.px(10.0), self.list_rect.h);
@@ -1252,5 +1278,57 @@ fn act_glyph(sc: &mut Scene, act: Act, r: ferrum_gfx::Rect, c: ferrum_gfx::Color
         Act::Stage | Act::StageAll => view_kit::draw_glyph(sc, Glyph::Plus, r, c),
         Act::Unstage | Act::UnstageAll => view_kit::draw_glyph(sc, Glyph::Minus, r, c),
         Act::Discard | Act::DiscardAll => view_kit::draw_glyph(sc, Glyph::Discard, r, c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_workspace::git::worktrees::{Badge, Creator, Row};
+    use std::path::PathBuf;
+
+    fn row(p: &str, badge: Badge) -> Row {
+        Row {
+            path: PathBuf::from(p),
+            name: p.trim_start_matches('/').into(),
+            head: None,
+            branch: None,
+            main: false,
+            protected: false,
+            contains_worktree: false,
+            creator: Creator::ClaudeCode,
+            badge,
+            lock: None,
+            holders: Vec::new(),
+            bases: Vec::new(),
+            lost: Vec::new(),
+            changes: Vec::new(),
+            changes_more: 0,
+            ignored_other: Vec::new(),
+            ignored_other_count: 0,
+            stamp_ms: None,
+            last_activity_ms: None,
+            note: None,
+            git_dir: None,
+        }
+    }
+
+    #[test]
+    fn a_click_acts_on_the_row_that_was_painted_not_on_its_old_index() {
+        let painted = vec![(3usize, PathBuf::from("/w/a"))];
+        // Painted: list row 3 showed "/w/a" (Has work). Then a scan replaced the rows: index 0
+        // is now "/w/b", and "/w/a" moved to index 1.
+        let rows = vec![row("/w/b", Badge::HasWork), row("/w/a", Badge::HasWork)];
+        let (path, acts) = resolve_wt(&painted, 3, &rows, &Default::default()).unwrap();
+        assert_eq!(path, "/w/a");
+        assert_eq!(acts, vec![WtAct::Delete]);
+        // The painted row is gone: nothing to act on.
+        let rows = vec![row("/w/b", Badge::HasWork)];
+        assert_eq!(resolve_wt(&painted, 3, &rows, &Default::default()), None);
+        // It is still there but no longer offers Delete… (Safe now): the action is not offered.
+        let rows = vec![row("/w/a", Badge::Safe)];
+        assert_eq!(resolve_wt(&painted, 3, &rows, &Default::default()).unwrap().1, Vec::<WtAct>::new());
+        // A list row that was not a painted worktree row.
+        assert_eq!(resolve_wt(&painted, 4, &rows, &Default::default()), None);
     }
 }
