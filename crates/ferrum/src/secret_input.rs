@@ -193,7 +193,8 @@ impl SecretInput {
                     Key::Insert if mods.shift && !mods.ctrl => self.paste_clipboard(cx),
                     Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End => self.all_selected = false,
                     // copy, cut, undo, redo and the rest: nothing
-                    Key::Delete | Key::Insert | Key::Char('c' | 'x' | 'z' | 'y') => {}
+                    Key::Char('c' | 'x' | 'z' | 'y') if cmd => {}
+                    Key::Delete | Key::Insert => {}
                     _ => match text {
                         Some(t) if !mods.has_command_mods() => {
                             self.push_typed(t);
@@ -264,11 +265,40 @@ mod tests {
         input.event(&Event::KeyDown { key, mods, text: None, repeat: false }, cx)
     }
 
+    /// One real keypress per character, as a keyboard delivers it: `KeyDown` with its text,
+    /// the key lowercased and Shift held for a capital (`Event::TextInput` is an IME commit).
+    fn press(input: &mut SecretInput, cx: &mut Cx, c: char) -> TextInputResponse {
+        let key = if c == ' ' { Key::Space } else { Key::Char(c.to_ascii_lowercase()) };
+        let mods = if c.is_ascii_uppercase() { Modifiers::SHIFT } else { Modifiers::NONE };
+        input.event(&Event::KeyDown { key, mods, text: Some(c.to_string()), repeat: false }, cx)
+    }
+
     fn typed(s: &str, cx: &mut Cx) -> SecretInput {
         let mut input = SecretInput::new();
         input.set_focused(true);
-        input.event(&Event::TextInput(s.into()), cx);
+        for c in s.chars() {
+            press(&mut input, cx, c);
+        }
         input
+    }
+
+    #[test]
+    fn every_typed_key_appends() {
+        let mut cx = cx();
+        let all = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_=+[]{};:'\",.<>/?`~!@#$%^&*()|";
+        let mut input = SecretInput::new();
+        input.set_focused(true);
+        for c in all.chars() {
+            let r = press(&mut input, &mut cx, c);
+            assert!(r.handled && r.changed, "{c:?} was not typed");
+        }
+        assert_eq!(input.take().expose(), all);
+        let mut input = typed("correct horse battery staple", &mut cx);
+        assert_eq!(input.take().expose(), "correct horse battery staple");
+        // an IME commit appends too
+        let mut input = typed("ab", &mut cx);
+        input.event(&Event::TextInput("世界".into()), &mut cx);
+        assert_eq!(input.take().expose(), "ab世界");
     }
 
     #[test]
