@@ -407,19 +407,31 @@ pub fn paint_row(
     let text_x = x + m.px(22.0);
     paint_mark(scene, cx, th, m, row, Rect::new(x + m.px(2.0), rr.y, m.px(14.0), lh), lh);
     let right = rr.right() - m.px(8.0);
-    let size = cx.text().shape(&t.size, FontId::UI, m.ui_small, th.text_subtle);
-    let sx = (right - size.width()).max(text_x);
-    let left_clip = Rect::new(text_x, rr.y, (sx - text_x - m.px(8.0)).max(0.0), lh);
+    let avail = (right - text_x).max(0.0);
+    let gap = m.px(8.0);
+    // Line 1: the name always wins. The total size (right-aligned) and the branch give way,
+    // the branch first; a name that cannot fit even alone is ellipsized.
+    let (total, breakdown) = split_size(&t.size);
+    let size = cx.text().shape(total, FontId::UI, m.ui_small, th.text_subtle);
     let name = cx.text().shape(&t.name, FontId::UI, m.ui, name_fg);
-    scene.push_clip(left_clip);
-    scene.draw_text_line(&name, Point::new(text_x, rr.y), lh);
-    let branch = cx.text().shape(&t.branch, FontId::UI, m.ui_small, th.text_subtle);
-    scene.draw_text_line(&branch, Point::new(text_x + name.width() + m.px(8.0), rr.y), lh);
-    scene.pop_clip();
-    scene.push_clip(Rect::new(sx, rr.y, (right - sx).max(0.0), lh));
-    scene.draw_text_line(&size, Point::new(sx, rr.y), lh);
-    scene.pop_clip();
-    // Line 2: creator · activity · badge · detail.
+    let with_size = size.width() + gap;
+    let (name_max, show_size) = if name.width() + with_size <= avail { (avail - with_size, true) } else { (avail, false) };
+    let name_line = if name.width() <= name_max { Some(name) } else { fit(cx, &t.name, FontId::UI, m.ui, name_fg, name_max) };
+    let mut used = 0.0;
+    if let Some(l) = name_line {
+        used = l.width();
+        scene.draw_text_line(&l, Point::new(text_x, rr.y), lh);
+    }
+    if show_size {
+        scene.draw_text_line(&size, Point::new(right - size.width(), rr.y), lh);
+        let room = avail - with_size - used - gap;
+        if room >= m.px(36.0)
+            && let Some(l) = fit(cx, &t.branch, FontId::UI, m.ui_small, th.text_subtle, room)
+        {
+            scene.draw_text_line(&l, Point::new(text_x + used + gap, rr.y), lh);
+        }
+    }
+    // Line 2: creator, activity, badge, detail, then the size breakdown; cut with "…".
     let mut parts: Vec<&str> = Vec::new();
     if !t.creator.is_empty() {
         parts.push(t.creator);
@@ -429,11 +441,49 @@ pub fn paint_row(
     if let Some(d) = &t.detail {
         parts.push(d);
     }
-    let line2 = parts.join(" · ");
-    let l = cx.text().shape(&line2, FontId::UI, m.ui_small, th.text_subtle);
-    scene.push_clip(Rect::new(text_x, rr.y + lh, (right - reserve - text_x).max(0.0), lh));
-    scene.draw_text_line(&l, Point::new(text_x, rr.y + lh), lh);
-    scene.pop_clip();
+    let mut line2 = parts.join(" · ");
+    if let Some(b) = breakdown {
+        line2.push_str(" · ");
+        line2.push_str(b);
+    }
+    if let Some(l) = fit(cx, &line2, FontId::UI, m.ui_small, th.text_subtle, (avail - reserve).max(0.0)) {
+        scene.draw_text_line(&l, Point::new(text_x, rr.y + lh), lh);
+    }
+}
+
+/// "3.2 MB (code 20.5 KB · target 3.1 MB)" as ("3.2 MB", Some("(code 20.5 KB · target 3.1 MB)")).
+fn split_size(s: &str) -> (&str, Option<&str>) {
+    match s.find(" (") {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    }
+}
+
+/// `text` shaped to fit `max` px: whole when it fits, else the longest prefix followed by "…";
+/// None when not even the "…" fits.
+fn fit(cx: &mut Cx, text: &str, font: FontId, size: f32, color: Color, max: f32) -> Option<std::sync::Arc<ferrum_gfx::ShapedLine>> {
+    let whole = cx.text().shape(text, font, size, color);
+    if whole.width() <= max {
+        return Some(whole);
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cut = chars[mid - 1].0 + chars[mid - 1].1.len_utf8();
+        let w = cx.text().shape(&format!("{}…", text[..cut].trim_end()), font, size, color).width();
+        if w <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        let dots = cx.text().shape("…", font, size, color);
+        return (dots.width() <= max).then_some(dots);
+    }
+    let cut = chars[lo - 1].0 + chars[lo - 1].1.len_utf8();
+    Some(cx.text().shape(&format!("{}…", text[..cut].trim_end()), font, size, color))
 }
 
 /// The section header's text, one shaped line: the title in the section-header colour, the

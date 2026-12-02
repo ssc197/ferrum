@@ -761,8 +761,8 @@ impl Runner {
                     .inspect()
                     .into_iter()
                     .map(|p| match p {
-                        ferrum_gfx::Painted::Text { layer, text, origin, size, color, clip } => {
-                            json!({"kind": "text", "layer": layer, "text": text, "x": origin.x, "y": origin.y, "size": size, "color": color.map(hex), "clip": rj(clip)})
+                        ferrum_gfx::Painted::Text { layer, text, origin, size, width, color, clip } => {
+                            json!({"kind": "text", "layer": layer, "text": text, "x": origin.x, "y": origin.y, "size": size, "width": width, "color": color.map(hex), "clip": rj(clip)})
                         }
                         ferrum_gfx::Painted::Rect { layer, rect, style, clip } => json!({
                             "kind": "rect", "layer": layer, "rect": rj(rect), "fill": hex(style.fill), "border": hex(style.border_color),

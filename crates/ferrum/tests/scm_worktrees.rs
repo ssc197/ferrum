@@ -264,7 +264,12 @@ const SHOW: &str = "cmd git.worktrees.show\nwait-state 30000 /scm/worktrees/busy
 #[test]
 fn the_section_paints_rows_and_marks() {
     let e = shown();
-    let (items, side, st) = painted(&e, &e.fx.main, SHOW);
+    // A wide side bar, so that the size breakdown on line 2 is not cut.
+    let (_, _, st0) = painted(&e, &e.fx.main, SHOW);
+    let sash: Vec<f64> = st0["layout"]["sashes"]["sidebar"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    let (sx, sy) = (sash[0] + sash[2] / 2.0, sash[1] + 200.0);
+    let wide = format!("{SHOW}drag {sx} {sy} {} {sy}\nsettle\n", sx + 400.0);
+    let (items, side, st) = painted(&e, &e.fx.main, &wide);
     let texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect();
     let all = texts.join("\n");
     for want in ["Worktrees", "Safe to delete", "Has work", "(code ", "target "] {
@@ -310,6 +315,52 @@ fn a_collapsed_section_builds_no_texts() {
     assert_eq!(wt(&st)["textsBuilt"], 0, "{}", wt(&st));
     assert_eq!(wt(&st)["expanded"], false);
     header_y(&items);
+}
+
+#[test]
+fn row_names_win_at_every_side_bar_width() {
+    let e = shown();
+    for want in [240.0, 170.0, 320.0] {
+        // The width is remembered between runs: measure it, then drag the sash.
+        let (_, side, st) = painted(&e, &e.fx.main, SHOW);
+        let sash: Vec<f64> = st["layout"]["sashes"]["sidebar"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let (sx, sy) = (sash[0] + sash[2] / 2.0, sash[1] + 200.0);
+        let script = format!("{SHOW}drag {sx} {sy} {} {sy}\nsettle\n", sx + want - side[2]);
+        let (items, side2, st) = painted(&e, &e.fx.main, &script);
+        assert!((side2[2] - want).abs() < 2.0, "the side bar is {} wide, wanted {want}", side2[2]);
+        let names: Vec<String> = wt(&st)["rows"].as_array().unwrap().iter().map(|r| Path::new(r["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let mut checked = 0;
+        for (k, r) in list_rows(&st) {
+            let Some(i) = k.strip_prefix("Wt(").and_then(|s| s.strip_suffix(')')).and_then(|s| s.parse::<usize>().ok()) else { continue };
+            // The painted texts of this row, left to right.
+            let mut row: Vec<(f64, f64, &str, f64)> = items
+                .iter()
+                .filter(|t| t["kind"] == "text")
+                .filter(|t| t["x"].as_f64().unwrap() >= r[0] && t["y"].as_f64().unwrap() >= r[1] - 0.5 && t["y"].as_f64().unwrap() < r[1] + r[3] - 0.5)
+                .filter(|t| t["x"].as_f64().unwrap() >= r[0] + 20.0 && t["x"].as_f64().unwrap() < r[0] + r[2])
+                .map(|t| (t["x"].as_f64().unwrap(), t["width"].as_f64().unwrap(), t["text"].as_str().unwrap(), t["y"].as_f64().unwrap()))
+                .collect();
+            row.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let name = &names[i];
+            let first = row.iter().find(|t| t.3 < r[1] + r[3] / 2.0).unwrap_or_else(|| panic!("no text on line 1 of {name} at {want}: {row:?}"));
+            let stem = first.2.strip_suffix('…').unwrap_or(first.2);
+            assert!(name.starts_with(stem) && !stem.is_empty(), "the name of {name} at {want} is {:?}", first.2);
+            if want >= 240.0 {
+                assert_eq!(first.2, name, "the whole name fits at {want}");
+            }
+            for w in row.windows(2) {
+                if (w[0].3 - w[1].3).abs() < 0.5 {
+                    assert!(w[0].0 + w[0].1 <= w[1].0 + 0.5, "overlap at {want}: {:?} and {:?}", w[0], w[1]);
+                }
+            }
+            // Nothing leaves the side bar.
+            for t in &row {
+                assert!(t.0 + t.1 <= side2[0] + side2[2] + 0.5, "{t:?} leaves the side bar at {want}");
+            }
+            checked += 1;
+        }
+        assert!(checked >= 3, "rows checked at {want}: {checked}");
+    }
 }
 
 #[test]

@@ -66,7 +66,7 @@ impl Image {
 /// One painted item ([`Scene::inspect`]).
 #[derive(Clone, Debug)]
 pub enum Painted {
-    Text { layer: usize, text: String, origin: Point, size: f32, color: Option<Color>, clip: Rect },
+    Text { layer: usize, text: String, origin: Point, size: f32, width: f32, color: Option<Color>, clip: Rect },
     Rect { layer: usize, rect: Rect, style: RectStyle, clip: Rect },
     Shadow { layer: usize, rect: Rect, blur: f32, clip: Rect },
 }
@@ -205,6 +205,7 @@ impl Scene {
                         text: t.line.text.to_string(),
                         origin: t.origin,
                         size: t.line.font_size,
+                        width: t.line.width(),
                         color: t.color.or_else(|| t.line.styles.first().map(|s| s.color)),
                         clip: t.clip,
                     }),
