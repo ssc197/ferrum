@@ -146,7 +146,7 @@ fn when(wb: &mut Workbench, ms: i64) -> String {
 
 /// Paint the page's body (below the 44 px header) and the header's Add project button left
 /// of `back` (the header's "Back to chat").
-pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, head: Rect, back: Rect, body: Rect, focused: bool) {
+pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, (head, back): (Rect, Rect), body: Rect, focused: bool) {
     let m = wb.m;
     if wb.am.pages.projects.rows.is_empty() && wb.am.pages.projects.lines.is_empty() {
         refresh(wb);

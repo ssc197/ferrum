@@ -297,10 +297,8 @@ pub(crate) fn remote_target(wb: &Workbench, key: &str) -> Option<(crate::host::A
         if test { Authority::Test(d.to_string()) } else { Authority::Wsl(Some(d.to_string())) }
     } else if let Some(h) = label.strip_prefix("SSH: ") {
         Authority::Ssh(h.to_string())
-    } else if let Some(n) = label.strip_prefix("Container: ") {
-        Authority::Container { name: n.to_string(), user: None }
     } else {
-        return None;
+        Authority::Container { name: label.strip_prefix("Container: ")?.to_string(), user: None }
     };
     Some((a, rp))
 }

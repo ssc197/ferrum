@@ -160,7 +160,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, r
     let focused = wb.focus == Focus::Aux && wb.quick.is_none() && wb.modal.is_none() && wb.window_focused;
     if p == AgentPage::Projects {
         scene.push_clip(Rect::new(rect.x, rect.y, rect.w, rect.h));
-        super::projects::paint(wb, scene, cx, th, head, back, b, focused);
+        super::projects::paint(wb, scene, cx, th, (head, back), b, focused);
         scene.pop_clip();
     }
     scene.push_clip(Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0)));

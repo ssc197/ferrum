@@ -189,16 +189,6 @@ fn host_setting(wb: &Workbench) -> Result<Option<ScratchHost>, String> {
     }
 }
 
-/// The automatic choice: this machine when an added agent is
-/// installed here; otherwise the first WSL distribution where one is (asked in order);
-/// none anywhere: this machine (its chat then shows the "Not installed" rows).
-pub fn choose_auto(local_installed: bool, wsl_installed: &[(Authority, bool)]) -> ScratchHost {
-    if local_installed {
-        return ScratchHost::Local;
-    }
-    wsl_installed.iter().find(|(_, yes)| *yes).map_or(ScratchHost::Local, |(a, _)| ScratchHost::Remote(a.clone()))
-}
-
 /// Local detection's answer for the added agents: `None` while it runs.
 fn local_installed(wb: &Workbench) -> Option<bool> {
     use crate::agent::Avail;
