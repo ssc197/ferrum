@@ -503,6 +503,11 @@ fn import_writes_the_vault_once_and_tells_the_user_to_delete_the_file() {
     assert_eq!(vault_ids(&e).len(), 300);
 }
 
+/// Moves a file to the trash: only where the trash is the freedesktop one, which
+/// `run_own_trash` keeps inside the test's folder (Windows and macOS would use the user's
+/// own Recycle Bin or Trash). That nothing moves the file before the click is checked on
+/// every platform by `import_writes_the_vault_once_and_tells_the_user_to_delete_the_file`.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn move_file_to_trash_happens_only_on_the_click() {
     let e = setup();
@@ -736,4 +741,62 @@ fn forget_all_keys_asks_and_then_every_row_has_no_keys() {
     let c = &state(&e, "a.json")["connections"]["counts"];
     assert_eq!((c["templates"].as_u64(), c["instances"].as_u64(), c["noKeys"].as_u64()), (Some(1), Some(150), Some(150)));
     assert_eq!(vault_ids(&e), Vec::<String>::new(), "the keys left the vault");
+}
+
+/// A vault locked under the preview: Import asks for the passphrase; Escape there ends the
+/// import (nothing stays applying, nothing is written).
+#[test]
+fn a_cancelled_unlock_on_import_ends_the_import() {
+    let e = setup();
+    let p = fixture(&e, "keys.csv", &csv());
+    let s = format!(
+        "{}{}{}wait-for 15000 /connections/vault/state == \"locked\"\n{IMPORT}wait-for 5000 /quickInput/mode == \"secret\"\nkey escape\nwait 500\n{}",
+        from_file(&p),
+        continue_to_preview(),
+        cmd("connections.lockVault", json!({})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["import"]["stage"], "source", "{}", a["connections"]["import"]);
+    assert_eq!(a["connections"]["import"]["last"], Value::Null);
+    assert_eq!(a["connections"]["counts"]["instances"], 0);
+    assert_eq!(a["quickInput"], Value::Null);
+}
+
+/// Test first while another test run goes: the import is not applied, and says so.
+#[test]
+fn test_first_during_a_test_run_is_refused() {
+    let (script, _) = Script::catalogs(&csv());
+    let server = FakeServer::start(script).expect("the fake server");
+    let e = env();
+    let mut t = catalogs_template(&server.origin());
+    // 2 tests a second: the run of every instance is still going when Import comes
+    t.limits.per_second = 2;
+    let (_, keys) = Script::catalogs(&csv());
+    let refs: Vec<String> = keys.iter().map(|k| format!("catalogs/{}/{}", k.project, k.env)).collect();
+    let pairs: Vec<[(&str, &str); 2]> = keys.iter().map(|k| [("public_key", k.public_key.as_str()), ("secret_key", k.secret_key.as_str())]).collect();
+    let entries: Vec<(&str, &[(&str, &str)])> = refs.iter().zip(&pairs).map(|(r, p)| (r.as_str(), &p[..])).collect();
+    seed(&e, &[t], &entries);
+    let vault_before = std::fs::read(conn_dir(&e).join("vault.bin")).unwrap();
+    let p = fixture(&e, "rotated.csv", &csv_changing(|p, _| p < 3));
+    let s = format!(
+        "{SHOWN}{}{}wait-for 15000 /connections/tests/running == true\n{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{IMPORT}wait 500\n{}{}wait-for 15000 /connections/tests/running == false\n",
+        unlock(),
+        cmd("connections.test", json!({})),
+        // the flow without its view and unlock steps (both done above)
+        &from_file(&p)[SHOWN.len() + unlock().len()..],
+        continue_to_preview(),
+        dump(&e, "a.json"),
+        cmd("connections.cancelTests", json!({}))
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let n = notifications(&e, "a.json");
+    assert!(n.contains(&"A test run is in progress; the import was not applied. Import the file again when it ends.".to_string()), "{n:?}");
+    assert_eq!(a["connections"]["import"]["stage"], "source");
+    assert_eq!(a["connections"]["import"]["last"], Value::Null);
+    assert_eq!(std::fs::read(conn_dir(&e).join("vault.bin")).unwrap(), vault_before, "nothing was written");
 }

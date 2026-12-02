@@ -72,10 +72,15 @@ pub fn running(wb: &Workbench) -> bool {
 }
 
 /// Start a bulk test (the vault must be usable: call it from `with_vault`). One run at a
-/// time: while one runs this says so and starts nothing (false).
+/// time: while one runs this starts nothing (false) and says so; an import's `then` gets
+/// that as `Invalid` [`IN_PROGRESS`] instead (as it gets a send that failed).
 pub fn start_run(wb: &mut Workbench, cx: &mut Cx, scope: Scope, origin: Origin) -> bool {
     if running(wb) {
-        wb.notify(Level::Info, IN_PROGRESS);
+        match origin {
+            Origin::View => wb.notify(Level::Info, IN_PROGRESS),
+            // the import says it itself
+            Origin::Import { then, .. } => then(wb, cx, Err(Failure { code: FailureCode::Invalid, message: IN_PROGRESS.into() })),
+        }
         return false;
     }
     let total = scope.refs.len();

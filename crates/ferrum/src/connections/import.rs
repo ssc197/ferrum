@@ -49,6 +49,8 @@ const TOAST_KEY: &str = "connections.import";
 const MOVE_TO_TRASH: &str = "Move File to Trash";
 /// `connections.moveFileToTrash` with another path than the last import's.
 const NOT_THE_IMPORT: &str = "Only the file of the last import can be moved to the trash.";
+/// A test-first Import while another test run goes.
+const BUSY: &str = "A test run is in progress; the import was not applied. Import the file again when it ends.";
 const EXPORT_PROMPT: &str = "Export templates to (a file path)";
 const EXPORT_NAME: &str = "ferrum-connections-templates.json";
 
@@ -567,29 +569,56 @@ fn apply(wb: &mut Workbench, cx: &mut Cx) {
     let u = ui(wb);
     let Some(p) = u.preview.take() else { return };
     let import = p.import;
+    let ran = Rc::new(Cell::new(false));
+    let mark = ran.clone();
     if !(u.test_first.get() && p.can_test) {
         u.stage = Stage::Applying;
         with_vault(wb, cx, move |wb, _cx| {
+            mark.set(true);
             send(wb, Command::ImportApply { import, test_first: false }, move |wb, cx, r| applied(wb, cx, import, r));
         });
-        return;
+        return unless_unlocked(wb, import, &ran);
     }
+    // no prompt for the vault when the tests cannot run anyway
     if testing::running(wb) {
-        wb.notify(Level::Info, testing::IN_PROGRESS);
-        return discard_import(wb, import);
+        return busy(wb, import);
     }
     ui(wb).stage = Stage::Testing;
     let refs: Vec<Reference> = p.rows.iter().filter(|r| matches!(r.status, Status::New | Status::Replaces)).filter_map(|r| r.reference.clone()).collect();
     let scope = Scope { refs, what: p.template.clone() };
     with_vault(wb, cx, move |wb, cx| {
-        // a run started while the vault was being opened
-        if testing::running(wb) {
-            wb.notify(Level::Info, testing::IN_PROGRESS);
-            return discard_import(wb, import);
-        }
-        // false: it could not be sent, and `then` got that failure
+        mark.set(true);
+        // `then` gets every way it does not start: a run in progress, the service stopped
         testing::start_run(wb, cx, scope, Origin::Import { import, then: Box::new(move |wb, cx, r| applied(wb, cx, import, r)) });
     });
+    unless_unlocked(wb, import, &ran);
+}
+
+/// After `with_vault` in [`apply`]: when it did not run its step (the vault prompt is up, or
+/// the vault cannot be opened), the import must not stay applying. A prompt cancelled (or
+/// replaced) ends the import; no prompt means it never will run: it ends now.
+fn unless_unlocked(wb: &mut Workbench, import: u64, ran: &Rc<Cell<bool>>) {
+    if ran.get() || st(wb).snap.is_none() {
+        return;
+    }
+    if st(wb).unlock.asking.is_none() {
+        return discard_import(wb, import);
+    }
+    if let Some(q) = wb.quick.as_mut() {
+        let before = q.hooks.on_cancel.take();
+        q.hooks.on_cancel = Some(Rc::new(move |wb: &mut Workbench| {
+            if let Some(h) = &before {
+                h(wb);
+            }
+            discard_import(wb, import);
+        }));
+    }
+}
+
+/// A test-first Import while another test run goes: not applied, and said so.
+fn busy(wb: &mut Workbench, import: u64) {
+    wb.notify(Level::Info, BUSY);
+    discard_import(wb, import);
 }
 
 /// Drop an import that was handed to `ImportApply` (its preview is gone already).
@@ -624,10 +653,12 @@ fn applied(wb: &mut Workbench, _cx: &mut Cx, import: u64, r: Result<Outcome, Fai
         }
         // the tests were cancelled: nothing was written
         Ok(_) => discard_import(wb, import),
+        Err(f) if f.code == FailureCode::Invalid && f.message == testing::IN_PROGRESS => busy(wb, import),
         Err(f) => {
             fail(wb, &f);
-            // the import is still open in the service unless it is gone
-            if f.code != FailureCode::Gone {
+            // the import is still open in the service unless it is gone, or the service
+            // stopped (a discard would only start a new one)
+            if f.code != FailureCode::Gone && f.message != super::STOPPED {
                 discard_import(wb, import);
             }
         }
