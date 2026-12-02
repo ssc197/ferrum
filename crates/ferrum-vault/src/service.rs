@@ -871,7 +871,7 @@ impl State {
             }
         }
         if any && let Err(e) = self.save_connections(next) {
-            log::warn!("connections: the test results could not be saved: {e}");
+            log::warn!("vault: the test results could not be saved: {e}");
         }
     }
 
@@ -1102,7 +1102,7 @@ impl State {
         let root = self.dir()?.root().to_path_buf();
         let ks = self.cfg.keystore.clone();
         match self.kind {
-            None if !create => Err(fail(FailureCode::NoVault, "there is no vault")),
+            None if !create => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
             None => match self.setup.get_or_insert_with(|| setup(&*ks)) {
                 Setup::Passphrase { why } => Err(no_keyring(why)),
                 Setup::KeyStore => match VaultFile::create(&root, NewKey::KeyStore(&*ks)) {
@@ -1145,7 +1145,7 @@ impl State {
             VaultFileError::Io(e) => fail(FailureCode::Io, e.to_string()),
             VaultFileError::Refused(_) => {
                 self.kind = None;
-                fail(FailureCode::NoVault, "there is no vault")
+                fail(FailureCode::NoVault, "the vault is not set up yet")
             }
             e => {
                 let why = e.to_string();
@@ -1201,7 +1201,7 @@ impl State {
     fn set_passphrase(&mut self, new: &SecretValue) -> Result<(), Failure> {
         check_secret_value(new.expose()).map_err(|e| invalid(format!("the passphrase is {e}")))?;
         if self.kind.is_some() {
-            return Err(invalid("a vault exists already; use Change Passphrase"));
+            return Err(invalid("the vault is set up already; use Change Passphrase"));
         }
         let root = self.dir()?.root().to_path_buf();
         match VaultFile::create(&root, NewKey::Passphrase(new, self.cfg.kdf)) {
@@ -1222,7 +1222,7 @@ impl State {
             return Ok(());
         }
         match self.kind {
-            None => Err(fail(FailureCode::NoVault, "there is no vault")),
+            None => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
             Some(KeyKind::KeyStore) => self.need_vault(false),
             Some(KeyKind::Passphrase) => {
                 let root = self.dir()?.root().to_path_buf();
@@ -1244,7 +1244,7 @@ impl State {
             return Err(fail(FailureCode::VaultFailed, why.clone()));
         }
         match self.kind {
-            None => return Err(fail(FailureCode::NoVault, "there is no vault")),
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
             Some(KeyKind::KeyStore) => return Err(invalid("the vault is kept by the system keyring, not a passphrase")),
             Some(KeyKind::Passphrase) => {}
         }
@@ -1262,7 +1262,7 @@ impl State {
     fn start_new_vault(&mut self) -> Result<(), Failure> {
         let root = self.dir()?.root().to_path_buf();
         if self.kind.is_none() && self.failed.is_none() {
-            return Err(fail(FailureCode::NoVault, "there is no vault"));
+            return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
         }
         self.close_vault();
         VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
@@ -2088,7 +2088,7 @@ impl State {
         if let Err(e) = self.save_connections(next) {
             let back: Vec<(Reference, Reference)> = moves.into_iter().map(|(a, b)| (b, a)).collect();
             if let Err(e2) = self.move_secrets(&back) {
-                log::warn!("connections: the keys of a failed rename could not be moved back: {e2}");
+                log::warn!("vault: the keys of a failed rename could not be moved back: {e2}");
             }
             return Err(e);
         }
@@ -2111,7 +2111,7 @@ impl State {
         if next != self.folders
             && let Err(e) = self.save_folders(next)
         {
-            log::warn!("connections: {FOLDERS_FILE} could not follow a rename: {e}");
+            log::warn!("vault: {FOLDERS_FILE} could not follow a rename: {e}");
         }
     }
 

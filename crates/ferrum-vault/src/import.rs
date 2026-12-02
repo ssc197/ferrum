@@ -909,7 +909,7 @@ pub fn rows_from_env(t: &Template, entries: &[EnvEntry], pattern: &str) -> Resul
             match unique(strict) {
                 Some(c) => (c, None),
                 None => {
-                    log::debug!("connections import: {} matches the pattern in several ways", e.name);
+                    log::debug!("vault import: {} matches the pattern in several ways", e.name);
                     let key = (None, format!("?{}", e.name));
                     order.push(key.clone());
                     rows.insert(key, Row { line: e.line, error: Some(format!("{} matches the pattern in several ways", e.name)), ..Default::default() });

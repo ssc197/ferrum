@@ -85,7 +85,7 @@ fn first_time_setup_without_a_keyring() {
     let why = a["vault"]["file"]["reason"].as_str().expect("the reason there is no keyring");
     assert_eq!(
         m["detail"],
-        format!("No system keyring was found ({why}). Ferrum asks for the passphrase once each time it runs. A lost passphrase cannot be recovered: the keys are gone and you start a new vault.")
+        format!("No system keyring was found ({why}). Ferrum asks for the passphrase once each time it runs. A lost passphrase cannot be recovered: the keys are gone and you start over.")
     );
     assert_eq!(m["buttons"], serde_json::json!(["Set Passphrase...", "Cancel"]));
     assert_eq!(m["default"], "Cancel");
@@ -209,7 +209,7 @@ fn a_cancelled_unlock_says_so_once_and_runs_nothing() {
 
 #[cfg(not(windows))]
 #[test]
-fn lock_vault_locks_and_the_banner_offers_unlock() {
+fn lock_locks_and_the_banner_offers_unlock() {
     let e = env();
     seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
     let s = format!("{REFRESH}{}{}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\n{}", unlock(), dump(&e, "a.json"), dump(&e, "b.json"));
@@ -290,11 +290,11 @@ fn a_damaged_vault_shows_the_reason_and_start_over_keeps_the_old_file() {
     let why = a["vault"]["file"]["reason"].as_str().unwrap().to_string();
     assert!(why.contains("damaged"), "{why}");
     let failed = format!("The vault could not be opened: {why}");
-    assert_eq!(a["vault"]["unlock"]["banner"], serde_json::json!([failed, "Open Folder", "Start a New Vault..."]));
+    assert_eq!(a["vault"]["unlock"]["banner"], serde_json::json!([failed, "Open Folder", "Start Over..."]));
     assert!(a["quickInput"].is_null(), "no passphrase prompt for a vault that cannot open");
     assert_eq!(a["notifications"], serde_json::json!([failed]), "unlock says why");
     let m = &state(&e, "m.json")["modal"];
-    assert_eq!(m["message"], "Start a new vault?");
+    assert_eq!(m["message"], "Start over with an empty vault?");
     assert_eq!(
         m["detail"],
         format!(
@@ -302,8 +302,8 @@ fn a_damaged_vault_shows_the_reason_and_start_over_keeps_the_old_file() {
             ferrum_vault::today_utc()
         )
     );
-    assert_eq!(m["buttons"], serde_json::json!(["Start a New Vault", "Cancel"]));
-    assert_eq!(m["irreversible"], serde_json::json!(["Start a New Vault"]));
+    assert_eq!(m["buttons"], serde_json::json!(["Start Over", "Cancel"]));
+    assert_eq!(m["irreversible"], serde_json::json!(["Start Over"]));
     assert_eq!(m["default"], "Cancel");
     let b = state(&e, "b.json");
     assert_eq!(b["vault"]["file"]["state"], "none");
@@ -526,7 +526,7 @@ fn start_over_is_refused_on_an_open_vault_and_without_one() {
     let (code, out) = run(&e, &format!("{REFRESH}cmd vault.startOver\nwait 200\n{}", dump(&e, "n.json")));
     assert_eq!(code, 0, "{out}");
     let n = state(&e, "n.json");
-    assert_eq!(n["notifications"], serde_json::json!(["There is no vault to replace."]));
+    assert_eq!(n["notifications"], serde_json::json!(["The vault is not set up yet; there is nothing to replace."]));
     assert!(n["modal"].is_null());
 
     seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
@@ -538,7 +538,7 @@ fn start_over_is_refused_on_an_open_vault_and_without_one() {
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(state(&e, "l.json")["modal"]["message"], "Start a new vault?", "a locked vault (a lost passphrase) may start again");
+    assert_eq!(state(&e, "l.json")["modal"]["message"], "Start over with an empty vault?", "a locked vault (a lost passphrase) may start again");
     let o = state(&e, "o.json");
     assert_eq!(o["notifications"], serde_json::json!(["The vault is open; lock it first or change its passphrase."]));
     assert!(o["modal"].is_null());

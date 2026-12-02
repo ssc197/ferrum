@@ -816,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn every_menu_entry_and_action_names_a_connections_command() {
+    fn every_menu_entry_and_action_names_a_vault_command() {
         for kind in [CKind::Template, CKind::Project, CKind::Environment] {
             let menu = menu_items(kind, true, false);
             for (_, c) in menu.iter().filter(|(l, _)| !l.is_empty()) {

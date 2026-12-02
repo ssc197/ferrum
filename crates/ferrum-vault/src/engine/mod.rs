@@ -324,7 +324,7 @@ pub struct EngineConfig {
     pub os_roots: bool,
     /// Where the call log goes (`<config>/connections/log`); None: no log.
     pub log_dir: Option<PathBuf>,
-    /// For `User-Agent: Ferrum-Connections/<version>`.
+    /// For `User-Agent: Ferrum/<version>`.
     pub version: String,
     /// Requests at once over all templates, and the most workers.
     pub workers: usize,
@@ -474,7 +474,7 @@ impl Engine {
                 why: masker.as_ref().map_or(String::new(), |m| m.mask_text(&ctx.why).0),
             };
             if let Err(e) = log.append(&target.template, &entry) {
-                log::warn!("connections: the call log could not be written: {e}");
+                log::warn!("vault: the call log could not be written: {e}");
             }
         }
         result

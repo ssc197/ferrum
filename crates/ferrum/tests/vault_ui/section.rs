@@ -1,7 +1,7 @@
 use crate::vault_env::*;
 
 #[test]
-fn dump_state_has_connections_and_nothing_starts_at_startup() {
+fn dump_state_has_vault_and_nothing_starts_at_startup() {
     let e = env();
     let (code, out) = run(&e, &format!("wait 300\n{}", dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
@@ -25,8 +25,8 @@ fn refresh_loads_a_snapshot_without_opening_the_vault() {
     assert_eq!(c["counts"]["instances"], 1);
     assert_eq!(c["counts"]["noKeys"], 0);
     assert_eq!(c["counts"]["failed"], 0);
-    assert_eq!(c["vault"]["state"], "locked", "Load never opens the vault");
-    assert_eq!(c["vault"]["kind"], if cfg!(windows) { "keystore" } else { "passphrase" });
+    assert_eq!(c["file"]["state"], "locked", "Load never opens the vault");
+    assert_eq!(c["file"]["kind"], if cfg!(windows) { "keystore" } else { "passphrase" });
     assert_eq!(c["folder"]["switch"], "enabled");
     assert_eq!(c["folder"]["key"], e.ws.to_string_lossy().as_ref());
     assert_eq!(c["folder"]["on"], serde_json::json!([]));
@@ -94,7 +94,7 @@ fn the_section_lists_templates_projects_and_environments() {
     assert_eq!(
         got,
         vec![
-            row("Header", "Connections", json!([3, 3]), "", "none"),
+            row("Header", "Vault", json!([3, 3]), "", "none"),
             row("Template", "catalogs", json!(null), "Catalog services · 1 project · off for this folder", "none"),
             row("Project", "catalog", json!([2, 3]), "! 1 without keys", "none"),
             row("Environment", "stage", json!(null), "not tested", "none"),
@@ -882,16 +882,18 @@ fn the_section_follows_forge() {
 }
 
 #[test]
-fn the_palette_has_exactly_the_connections_commands() {
+fn the_palette_has_exactly_the_vault_commands() {
     let e = env();
-    let s = format!("{REFRESH}key ctrl+shift+p\ntype Connections: \nsettle\n{}", dump(&e, "a.json"));
+    let s = format!("{REFRESH}key ctrl+shift+p\ntype Vault: \nsettle\n{}", dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
     let items = st["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("palette items: {}", st["quickInput"]));
-    let mut got: Vec<String> = items.iter().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).filter(|t| t.starts_with("Connections: ")).map(str::to_string).collect();
+    let mut got: Vec<String> = items.iter().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).filter(|t| t.starts_with("Vault: ")).map(str::to_string).collect();
     got.sort();
-    // Refresh, Cancel Connection Tests and Clear Log,
+    assert!(!items.iter().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).any(|t| t.starts_with("Connections: ")), "nothing is left under the old category: {items:?}");
+    // Eleven commands, plus the vault's (Unlock, Set Passphrase, Start
+    // Over, Open Folder), Refresh, Cancel Connection Tests and Clear Log,
     // and titled two in full ("Add Connection Instance...", "Import Connection Keys..."). Replace
     // Keys has no palette title: it needs a row to say whose keys (a row menu entry).
     let mut want: Vec<String> = [
@@ -900,21 +902,21 @@ fn the_palette_has_exactly_the_connections_commands() {
         "Import Connection Keys...",
         "Test Connections",
         "Cancel Connection Tests",
-        "Refresh Connections",
+        "Refresh",
         "Show Log",
         "Clear Log",
         "Turn On for This Folder...",
-        "Unlock Vault...",
-        "Lock Vault",
-        "Set Vault Passphrase...",
-        "Change Vault Passphrase...",
-        "Start a New Vault...",
-        "Open Vault Folder",
+        "Unlock...",
+        "Lock",
+        "Set Passphrase...",
+        "Change Passphrase...",
+        "Start Over...",
+        "Open Folder",
         "Export Templates (No Keys)...",
         "Forget All Keys...",
     ]
     .iter()
-    .map(|t| format!("Connections: {t}"))
+    .map(|t| format!("Vault: {t}"))
     .collect();
     want.sort();
     assert_eq!(got, want, "{items:?}");

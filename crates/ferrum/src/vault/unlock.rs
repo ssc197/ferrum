@@ -110,7 +110,7 @@ pub const SET_LINK: &str = "Set Passphrase...";
 pub const LOCKED: &str = "The vault is locked.";
 pub const UNLOCK_LINK: &str = "Unlock...";
 pub const OPEN_FOLDER_LINK: &str = "Open Folder";
-pub const START_OVER_LINK: &str = "Start a New Vault...";
+pub const START_OVER_LINK: &str = "Start Over...";
 const SET_QUESTION: &str = "Protect the vault with a passphrase?";
 const NEW_PROMPT: &str = "New vault passphrase (at least 12 characters)";
 const REPEAT_PROMPT: &str = "Type the passphrase again";
@@ -122,9 +122,9 @@ const KEYRING_VAULT: &str = "The vault's key is in the system keyring; it has no
 /// A cancelled Set Passphrase inside [`with_vault`].
 const NOT_SET: &str = "The vault has no passphrase yet.";
 const SET_ALREADY: &str = "The vault is set up already.";
-pub const GUEST: &str = "Connections are only available to the host.";
+pub const GUEST: &str = "The vault is only available to the host.";
 const START_OVER_OPEN: &str = "The vault is open; lock it first or change its passphrase.";
-const START_OVER_NONE: &str = "There is no vault to replace.";
+const START_OVER_NONE: &str = "The vault is not set up yet; there is nothing to replace.";
 /// Characters a new passphrase needs at least.
 const MIN_CHARS: usize = 12;
 
@@ -142,7 +142,7 @@ fn vault(wb: &Workbench) -> Option<(VaultState, Option<KeyKind>)> {
     wb.agent.custom.vault.snap.as_ref().map(|s| (s.vault.clone(), s.kind))
 }
 
-/// Register the vault commands (palette category "Connections").
+/// Register the vault commands (palette category "Vault").
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     let host_only = |f: Action| {
@@ -155,19 +155,19 @@ pub fn register(wb: &mut Workbench) {
         }
     };
     let cmds: [(&str, &str, Action); 6] = [
-        ("vault.setPassphrase", "Set Vault Passphrase...", |wb, cx| after_load(wb, cx, set_passphrase)),
-        ("vault.unlock", "Unlock Vault...", |wb, cx| after_load(wb, cx, |wb, cx| need(wb, cx, None))),
-        ("vault.lock", "Lock Vault", |wb, _| lock(wb)),
-        ("vault.changePassphrase", "Change Vault Passphrase...", |wb, cx| after_load(wb, cx, change_passphrase)),
-        ("vault.startOver", "Start a New Vault...", |wb, cx| after_load(wb, cx, start_over)),
-        ("vault.openFolder", "Open Vault Folder", |wb, _| open_folder(wb)),
+        ("vault.setPassphrase", "Set Passphrase...", |wb, cx| after_load(wb, cx, set_passphrase)),
+        ("vault.unlock", "Unlock...", |wb, cx| after_load(wb, cx, |wb, cx| need(wb, cx, None))),
+        ("vault.lock", "Lock", |wb, _| lock(wb)),
+        ("vault.changePassphrase", "Change Passphrase...", |wb, cx| after_load(wb, cx, change_passphrase)),
+        ("vault.startOver", "Start Over...", |wb, cx| after_load(wb, cx, start_over)),
+        ("vault.openFolder", "Open Folder", |wb, _| open_folder(wb)),
     ];
     for (id, title, f) in cmds {
         wb.commands.register(Cmd::new(id, title, host_only(f)).category("Vault"));
     }
     // scripted tests: an action that needs the vault; counts the times it ran
     wb.commands.register(
-        Cmd::new("vault.test.needOpen", "Test Need Vault", |wb, cx, _| {
+        Cmd::new("vault.test.needOpen", "Test Need Open Vault", |wb, cx, _| {
             with_vault_or(wb, cx, |wb, _| st(wb).unlock.test_ok += 1, |wb| st(wb).unlock.test_aborted += 1);
         })
         .test_only(),
@@ -312,7 +312,7 @@ fn set_passphrase(wb: &mut Workbench, _cx: &mut Cx) {
 /// The Set Passphrase dialog, then the new passphrase twice, then `SetPassphrase`.
 fn ask_set(wb: &mut Workbench, why: &str, job: Option<Job>) {
     let detail = format!(
-        "No system keyring was found ({why}). Ferrum asks for the passphrase once each time it runs. A lost passphrase cannot be recovered: the keys are gone and you start a new vault."
+        "No system keyring was found ({why}). Ferrum asks for the passphrase once each time it runs. A lost passphrase cannot be recovered: the keys are gone and you start over."
     );
     let on_cancel = job.is_some().then_some(NOT_SET);
     wb.show_modal(Modal::new(SET_QUESTION, &detail, &[SET_LINK, "Cancel"], 1, move |wb, _, i| {
@@ -400,7 +400,7 @@ fn ask_change(wb: &mut Workbench, message: &str) {
 
 // --- a damaged vault ------------------------------------------------------------------
 
-/// Start a New Vault...: for a vault that does not open, or a locked one whose passphrase
+/// Start Over...: for a vault that does not open, or a locked one whose passphrase
 /// is lost. An open vault is refused (lock it, or change its passphrase); with no vault
 /// there is nothing to replace.
 fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
@@ -415,7 +415,7 @@ fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
         "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again.",
         ferrum_vault::today_utc()
     );
-    let m = Modal::new("Start a new vault?", &detail, &["Start a New Vault", "Cancel"], 1, |wb, _, i| {
+    let m = Modal::new("Start over with an empty vault?", &detail, &["Start Over", "Cancel"], 1, |wb, _, i| {
         if i == 0 {
             send(wb, Command::StartOver, |wb, _, r| {
                 if let Err(f) = r {

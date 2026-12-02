@@ -41,7 +41,7 @@ fn billing() -> ferrum_vault::model::Template {
 #[test]
 fn show_log_opens_a_read_only_virtual_tab_with_one_line_per_call() {
     let e = seeded(&[("catalogs/catalog/stage", "/echo"), ("catalogs/other/stage", "/echo"), ("catalogs/catalog/tst", "/echo")]);
-    let s = format!("{REFRESH}{}wait-for 5000 /active/title == \"Connections log: catalogs/catalog\"\n{}", cmd("vault.showLog", json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
+    let s = format!("{REFRESH}{}wait-for 5000 /active/title == \"Vault log: catalogs/catalog\"\n{}", cmd("vault.showLog", json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
@@ -53,7 +53,7 @@ fn show_log_opens_a_read_only_virtual_tab_with_one_line_per_call() {
     for w in ["GET", "/echo", "200", "test"] {
         assert!(text.contains(w), "{text}");
     }
-    assert_eq!(st["vault"]["log"]["tabs"], json!(["Connections log: catalogs/catalog"]));
+    assert_eq!(st["vault"]["log"]["tabs"], json!(["Vault log: catalogs/catalog"]));
 }
 
 #[test]

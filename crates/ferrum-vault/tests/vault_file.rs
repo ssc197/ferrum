@@ -95,11 +95,11 @@ fn linux_build_uses_the_passphrase_vault() {
 }
 
 /// The real OS store: create, reopen, rotate, delete. Touches the user's credential store,
-/// so it is run by hand: `cargo test -p ferrum-vault --test vault -- --ignored`.
+/// so it is run by hand: `cargo test -p ferrum-vault --test vault_file -- --ignored`.
 #[test]
 #[ignore]
 fn real_os_store_vault() {
-    let ks = OsKeyStore { service: "Ferrum Connections test".into(), account: "vault-key-test".into() };
+    let ks = OsKeyStore { service: "Ferrum Vault test".into(), account: "vault-key-test".into() };
     let d = tempfile::tempdir().unwrap();
     let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();

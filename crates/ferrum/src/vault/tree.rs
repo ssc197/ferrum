@@ -230,7 +230,7 @@ impl Tree {
         self.default_open.clear();
 
         let mut out = Vec::new();
-        let mut header = CRow::new(CKind::Header, "header".into(), 0, "Connections".into());
+        let mut header = CRow::new(CKind::Header, "header".into(), 0, "Vault".into());
         header.count = Some((self.shown as u32, self.total as u32));
         header.expanded = Some(!self.section_collapsed);
         out.push(header);
@@ -571,7 +571,7 @@ mod tests {
             rows.iter().map(|r| (r.kind, r.indent, r.label.as_str(), r.text.as_str(), r.state)).collect();
         assert_eq!(rows[0].kind, CKind::Header);
         assert_eq!(rows[0].count, Some((9, 9)));
-        assert_eq!(rows[0].label, "Connections");
+        assert_eq!(rows[0].label, "Vault");
         assert_eq!(
             got[1..],
             [

@@ -197,7 +197,7 @@ impl Masker {
                 Err(e) => {
                     // Only a size limit can fail here; refuse everything rather than mask
                     // nothing.
-                    log::error!("connections: the masker could not be built: {e}");
+                    log::error!("vault: the masker could not be built: {e}");
                     return Masker { ac: None, pattern_label: vec![u32::MAX], labels };
                 }
             }

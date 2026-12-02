@@ -134,7 +134,7 @@ fn auth_bearer_and_the_added_headers() {
     assert_eq!(q.method, "GET");
     assert_eq!(q.target, "/api/v1/items");
     assert_eq!(q.header("authorization"), Some(format!("Bearer {TOKEN}").as_str()));
-    assert_eq!(q.header("user-agent"), Some("Ferrum-Connections/9.9.9"));
+    assert_eq!(q.header("user-agent"), Some("Ferrum/9.9.9"));
     assert_eq!(q.header("accept-encoding"), Some("identity"));
     assert_eq!(q.header("x-team"), Some("core"));
     assert_eq!(q.header("host"), Some(format!("127.0.0.1:{}", r.server.port()).as_str()));

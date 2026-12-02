@@ -108,7 +108,7 @@ mod imp {
     pub fn write(service: &str, account: &str, secret: &[u8]) -> Result<(), Error> {
         let name = target(service, account);
         let user = wide(account);
-        let comment = wide("Key of Ferrum's Connections vault");
+        let comment = wide("Key of Ferrum's vault");
         let mut blob = secret.to_vec();
         let cred = CREDENTIALW {
             Flags: 0,
@@ -282,9 +282,9 @@ mod tests {
     #[test]
     fn linux_without_secret_service_is_unavailable() {
         const { assert!(!HAS_BACKEND) };
-        assert!(matches!(read("Ferrum Connections test", "a"), Err(Error::Unavailable(_))));
-        assert!(matches!(write("Ferrum Connections test", "a", b"x"), Err(Error::Unavailable(_))));
-        assert!(matches!(delete("Ferrum Connections test", "a"), Err(Error::Unavailable(_))));
+        assert!(matches!(read("Ferrum Vault test", "a"), Err(Error::Unavailable(_))));
+        assert!(matches!(write("Ferrum Vault test", "a", b"x"), Err(Error::Unavailable(_))));
+        assert!(matches!(delete("Ferrum Vault test", "a"), Err(Error::Unavailable(_))));
     }
 
     /// The real store of this OS: write, read back, replace, delete. Touches the user's
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_store_round_trip() {
-        let (svc, acc) = ("Ferrum Connections test", "round-trip-v1");
+        let (svc, acc) = ("Ferrum Vault test", "round-trip-v1");
         let _ = delete(svc, acc);
         assert_eq!(read(svc, acc).unwrap(), None);
         write(svc, acc, b"first value").unwrap();

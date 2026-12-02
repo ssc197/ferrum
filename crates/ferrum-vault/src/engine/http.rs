@@ -89,7 +89,7 @@ impl Client {
                 }
                 let found = rustls_native_certs::load_native_certs();
                 for e in &found.errors {
-                    log::debug!("connections: a certificate of the OS store was skipped: {e}");
+                    log::debug!("vault: a certificate of the OS store was skipped: {e}");
                 }
                 Arc::new(found.certs.iter().map(|c| Certificate::from_der(c.as_ref()).to_owned()).collect())
             })

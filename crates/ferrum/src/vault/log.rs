@@ -108,7 +108,7 @@ fn show(wb: &mut Workbench, scope: Scope) {
     send(wb, Command::ReadLog { template, project, environment, last: TAB_LINES }, move |wb, cx, r| match r {
         Ok(Outcome::Log(lines)) => {
             let key = format!("{DOC_PREFIX}{path}");
-            let doc = wb.docs.open_virtual(&key, &format!("Connections log: {path}"), "Read-only: the Connections call log");
+            let doc = wb.docs.open_virtual(&key, &format!("Vault log: {path}"), "Read-only: the vault's call log");
             fill(wb, doc, &lines);
             st(wb).log.tabs.insert(key, doc);
             let last = lines.len().max(1) as u32;
@@ -122,7 +122,7 @@ fn show(wb: &mut Workbench, scope: Scope) {
 /// Put `lines` (newest last, no trailing newline) in a log tab.
 fn fill(wb: &mut Workbench, doc: DocId, lines: &[String]) {
     if wb.replace_text(doc, &ferrum_text::Rope::from(lines.join("\n").as_str()), crate::docs::bus::EditOrigin::Virtual).is_err() {
-        ::log::warn!("the Connections log tab could not be filled");
+        ::log::warn!("vault: the log tab could not be filled");
     }
     wb.docs.mark_clean(doc);
 }

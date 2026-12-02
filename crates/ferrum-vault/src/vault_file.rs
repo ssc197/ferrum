@@ -278,10 +278,10 @@ impl Header {
     /// Parse the header; returns it and its length.
     fn parse(b: &[u8]) -> Result<(Header, usize), VaultFileError> {
         if b.len() < 6 || &b[..4] != MAGIC {
-            return Err(VaultFileError::Damaged("not a Ferrum vault".into()));
+            return Err(VaultFileError::Damaged("not a Ferrum vault file".into()));
         }
         if b[4] != VERSION {
-            return Err(VaultFileError::Damaged(format!("vault version {} is not supported", b[4])));
+            return Err(VaultFileError::Damaged(format!("vault file version {} is not supported", b[4])));
         }
         match b[5] {
             KIND_KEYSTORE => Ok((Header { kind: KeyKind::KeyStore, kdf: None }, 6)),
@@ -339,7 +339,7 @@ fn key_from_item(item: &[u8]) -> Result<Key, VaultFileError> {
 fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultFileError> {
     let est = 64 + plain.secrets.iter().map(|(k, e)| k.len() + 2 * (e.v.len() + e.prev.as_ref().map_or(0, |p| p.len())) + 64).sum::<usize>();
     let mut buf = ZBuf::with_capacity(est + TAG_LEN);
-    serde_json::to_writer(&mut buf, plain).map_err(|e| VaultFileError::Refused(format!("could not encode the vault: {e}")))?;
+    serde_json::to_writer(&mut buf, plain).map_err(|e| VaultFileError::Refused(format!("could not encode the vault file: {e}")))?;
     buf.reserve(TAG_LEN);
     let aad = header.encode();
     let nonce: [u8; NONCE_LEN] = random()?;
@@ -387,12 +387,12 @@ fn read_file(path: &Path) -> Result<(Vec<u8>, Stamp), VaultFileError> {
     let f = ferrum_platform::private::open_private_read(path)?;
     let st = stamp_of(&f)?;
     if st.len > MAX_FILE {
-        return Err(VaultFileError::Damaged("the file is larger than any vault".into()));
+        return Err(VaultFileError::Damaged("the file is larger than any vault file".into()));
     }
     let mut b = Vec::with_capacity(st.len as usize);
     f.take(MAX_FILE + 1).read_to_end(&mut b)?;
     if b.len() as u64 > MAX_FILE {
-        return Err(VaultFileError::Damaged("the file is larger than any vault".into()));
+        return Err(VaultFileError::Damaged("the file is larger than any vault file".into()));
     }
     Ok((b, st))
 }
@@ -483,7 +483,7 @@ impl VaultFile {
         ferrum_platform::private::ensure_private_dir(dir)?;
         let _lock = WriteLock::take(dir)?;
         if dir.join(VAULT_FILE).exists() {
-            return Err(VaultFileError::Refused("a vault exists already".into()));
+            return Err(VaultFileError::Refused("a vault file exists already".into()));
         }
         let (k, header) = match key {
             NewKey::KeyStore(ks) => {
@@ -507,7 +507,7 @@ impl VaultFile {
     pub fn open(dir: &Path, unlock: Unlock) -> Result<VaultFile, VaultFileError> {
         let path = dir.join(VAULT_FILE);
         let (bytes, stamp) = match read_file(&path) {
-            Err(VaultFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(VaultFileError::Refused("there is no vault".into())),
+            Err(VaultFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(VaultFileError::Refused("there is no vault file".into())),
             r => r?,
         };
         let (header, hlen) = Header::parse(&bytes)?;
@@ -540,7 +540,7 @@ impl VaultFile {
                 let plain = unseal(&key, &pb, plen).map_err(|_| VaultFileError::WrongKey)?;
                 ferrum_platform::fsx::replace(&pending, &path).map_err(|e| VaultFileError::Io(e.into_io()))?;
                 ferrum_platform::private::sync_dir(dir);
-                log::info!("connections: finished an interrupted vault key rotation");
+                log::info!("vault: finished an interrupted key rotation");
                 let (_, stamp) = read_file(&path)?;
                 Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0 })
             }
@@ -566,7 +566,7 @@ impl VaultFile {
                 Err(e) => return Err(e.into()),
             }
         }
-        Err(VaultFileError::Refused("too many damaged vaults are kept; remove some".into()))
+        Err(VaultFileError::Refused("too many damaged vault files are kept; remove some".into()))
     }
 
     pub fn kind(&self) -> KeyKind {

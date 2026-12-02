@@ -239,7 +239,7 @@ fn no_secret_appears_in_the_ui_the_dumps_the_logs_or_any_file_but_the_vault() {
     st.step(&e, "wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n");
     // 7. select a row (its details), Show Log
     st.step(&e, &format!("{}{}settle\n", cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})), cmd("vault.test.select", json!({"key": KEY}))));
-    st.step(&e, &format!("{}wait-for 5000 /active/title == \"Connections log: catalogs/catalog\"\n", cmd("vault.showLog", json!({"key": "p:catalogs/catalog"}))));
+    st.step(&e, &format!("{}wait-for 5000 /active/title == \"Vault log: catalogs/catalog\"\n", cmd("vault.showLog", json!({"key": "p:catalogs/catalog"}))));
     // 8. lock; unlock with a wrong passphrase, then the right one (outside Windows)
     if !cfg!(windows) {
         st.step(&e, &format!("{}wait-for 15000 /vault/file/state == \"locked\"\n", cmd("vault.lock", Value::Null)));

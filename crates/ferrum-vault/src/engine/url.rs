@@ -382,7 +382,7 @@ pub fn build(base: &Base, path: &str, query: &str, allow_encoded_slash: bool) ->
 /// parser did not change the path (resolve a `..`, re-encode a byte).
 pub fn parse_back(base: &Base, final_url: &str) -> Result<(), UrlError> {
     let fail = || {
-        log::warn!("connections: a built URL did not parse back to its base");
+        log::warn!("vault: a built URL did not parse back to its base");
         bad_path("the URL does not parse back to the connection's base")
     };
     let p = ::url::Url::parse(final_url).map_err(|_| fail())?;

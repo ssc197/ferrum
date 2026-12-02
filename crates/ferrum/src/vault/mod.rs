@@ -176,7 +176,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 pub fn install(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     wb.commands.register(
-        Cmd::new("vault.refresh", "Refresh Connections", |wb, _cx, _| {
+        Cmd::new("vault.refresh", "Refresh", |wb, _cx, _| {
             if ui(wb).svc.is_some() {
                 load(wb);
             } else {
@@ -213,7 +213,7 @@ pub fn folder_key(wb: &Workbench) -> Option<String> {
 }
 
 /// The failure every command in flight gets when the service thread ends.
-pub const STOPPED: &str = "The connections service stopped.";
+pub const STOPPED: &str = "The vault service stopped.";
 
 fn stopped() -> Failure {
     Failure { code: FailureCode::Io, message: STOPPED.into() }

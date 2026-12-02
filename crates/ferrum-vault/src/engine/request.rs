@@ -179,7 +179,7 @@ pub fn prepare(target: &Target, req: &AgentRequest, version: &str) -> Result<Pre
     }
 
     let mut headers: Vec<(String, String)> = target.fixed_headers.clone();
-    headers.push(("User-Agent".into(), format!("Ferrum-Connections/{version}")));
+    headers.push(("User-Agent".into(), format!("Ferrum/{version}")));
     headers.push(("Accept-Encoding".into(), "identity".into()));
     headers.extend(agent_headers);
     let path_and_query = if query.is_empty() { req.path.clone() } else { format!("{}?{}", req.path, query) };
