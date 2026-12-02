@@ -197,10 +197,8 @@ fn source(wb: &mut Workbench, cx: &mut Cx, template: String, from: Src) {
     u.template = template;
     u.stage = Stage::Source;
     match from {
-        Src::File(p) => match crate::dialogs::validate_open_file(&p) {
-            Ok(p) => file_chosen(wb, cx, p),
-            Err(e) => wb.notify(Level::Error, &e),
-        },
+        // the service checks and reads it (no file IO here; its answers name no path)
+        Src::File(p) => file_chosen(wb, cx, p),
         Src::Clipboard => paste(wb, cx),
         Src::Ask => {
             let items = vec![item(CHOOSE_FILE, "file"), item(PASTE, "clipboard")];
@@ -258,17 +256,17 @@ fn parse(wb: &mut Workbench, source: ImportSource, path: Option<PathBuf>) {
 /// A new preview. `fresh` (just parsed, or another format): the mapping step opens by itself
 /// when a needed column has none; a `.env` file asks for its name pattern.
 fn got_preview(wb: &mut Workbench, p: ImportPreview, fresh: bool) {
-    let template = st(wb).snap.as_ref().and_then(|s| s.connections.template(&p.template).cloned());
     let u = ui(wb);
     u.stage = Stage::Mapping;
     let format = p.format;
     let unmatched = unmatched(&p);
-    let needs = template.as_ref().is_some_and(|t| needs_mapping(t, &p));
+    // a secret field, the project or the environment has no column (the service says which)
+    let needs = !p.missing.is_empty();
     u.preview = Some(p);
     if fresh {
         match format {
             Format::Env => return env_pattern(wb),
-            Format::Csv | Format::Tsv if needs && !unmatched.is_empty() => return ask_columns(wb, unmatched),
+            _ if needs && !unmatched.is_empty() => return ask_columns(wb, unmatched),
             _ => {}
         }
     }
@@ -281,13 +279,21 @@ fn unmatched(p: &ImportPreview) -> Vec<usize> {
     m.columns.iter().enumerate().filter(|(_, c)| **c == Column::Ignore).map(|(i, _)| i).collect()
 }
 
-/// A secret field, the project (for a template with projects) or the environment has no
-/// column (a title split with a pattern gives the project and the environment).
-fn needs_mapping(t: &Template, p: &ImportPreview) -> bool {
-    let Some(m) = &p.mapping else { return false };
-    let has = |c: &Column| m.columns.contains(c);
-    let title = has(&Column::Title);
-    t.secret_fields().iter().any(|f| !has(&Column::Field(f.to_string()))) || (t.has_projects && !has(&Column::Project) && !title) || (!has(&Column::Env) && !title)
+/// Can a header be shown? A name of at most 40 letters, digits, spaces, `_`, `.` and `-`,
+/// with at most two digits. Anything else (a header row the service did not catch as data,
+/// a key-like cell) is shown by its number only.
+fn header_is_name(h: &str) -> bool {
+    let ok_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '-');
+    !h.trim().is_empty() && h.chars().count() <= 40 && h.chars().all(ok_char) && h.chars().filter(char::is_ascii_digit).count() <= 2
+}
+
+/// Column `col` in the question of its pick: `'Secret'`, or `3` when its header cannot be
+/// shown (or there is none: a file whose first row is data).
+fn column_name(p: &ImportPreview, col: usize) -> String {
+    match p.headers.get(col).filter(|h| header_is_name(h)) {
+        Some(h) => format!("'{h}'"),
+        None => (col + 1).to_string(),
+    }
 }
 
 fn format_name(f: Format) -> &'static str {
@@ -312,8 +318,12 @@ fn format_label(f: Format) -> &'static str {
 fn describe(p: &ImportPreview) -> String {
     let n = p.rows.len();
     let mut s = format!("{}, {n} {}", format_label(p.format), if n == 1 { "row" } else { "rows" });
+    let cols = p.mapping.as_ref().map_or(0, |m| m.columns.len());
     if !p.headers.is_empty() {
-        s += &format!(", columns: {}", p.headers.join(", "));
+        let names: Vec<String> = (0..cols).map(|i| p.headers.get(i).filter(|h| header_is_name(h)).cloned().unwrap_or_else(|| format!("column {}", i + 1))).collect();
+        s += &format!(", columns: {}", names.join(", "));
+    } else if cols > 0 {
+        s += &format!(", {cols} columns without names");
     }
     if let Some(pat) = p.env_pattern.as_ref().filter(|_| p.format == Format::Env) {
         s += &format!(", names: {pat}");
@@ -325,15 +335,12 @@ fn describe(p: &ImportPreview) -> String {
 fn detected(wb: &mut Workbench) {
     let Some(p) = ui(wb).preview.clone() else { return };
     ui(wb).stage = Stage::Mapping;
-    let mut items = vec![item(CONTINUE, "continue"), item(CHANGE_FORMAT, "format")];
-    if p.format != Format::Json {
-        items.push(item(CHANGE_MAPPING, "mapping"));
-    }
+    let items = vec![item(CONTINUE, "continue"), item(CHANGE_FORMAT, "format"), item(CHANGE_MAPPING, "mapping")];
     step_pick(wb, &describe(&p), items, move |wb, _cx, it| match it.id.as_str() {
         "continue" => show_preview(wb),
         "format" => change_format(wb, p.format),
         _ if p.format == Format::Env => env_pattern(wb),
-        _ => ask_columns(wb, (0..p.headers.len()).collect()),
+        _ => ask_columns(wb, (0..p.mapping.as_ref().map_or(0, |m| m.columns.len())).collect()),
     });
 }
 
@@ -372,7 +379,10 @@ fn ask_columns(wb: &mut Workbench, mut left: Vec<usize>) {
         return detected(wb);
     }
     let col = left.remove(0);
-    let Some(header) = p.headers.get(col).cloned() else { return ask_columns(wb, left) };
+    if col >= mapping.columns.len() {
+        return ask_columns(wb, left);
+    }
+    let name = column_name(&p, col);
     let current = mapping.columns.get(col).cloned().unwrap_or(Column::Ignore);
     let choices = column_choices(&t);
     let items = choices
@@ -380,7 +390,7 @@ fn ask_columns(wb: &mut Workbench, mut left: Vec<usize>) {
         .enumerate()
         .map(|(i, (label, c))| QuickItem { label: label.clone(), description: if *c == current { "current".into() } else { String::new() }, id: i.to_string(), ..QuickItem::default() })
         .collect();
-    step_pick(wb, &format!("Column '{header}' is:"), items, move |wb, _cx, it| {
+    step_pick(wb, &format!("Column {name} is:"), items, move |wb, _cx, it| {
         let Some((_, c)) = it.id.parse::<usize>().ok().and_then(|i| choices.get(i)).cloned() else { return };
         let mut m = mapping;
         if let Some(slot) = m.columns.get_mut(col) {
@@ -556,6 +566,16 @@ mod tests {
         assert_eq!(choice(true, 0), Choice::Import);
         assert_eq!(choice(true, 1), Choice::Discard, "Cancel, and Escape");
         assert_eq!(choice(false, 0), Choice::Discard, "Close");
+    }
+
+    #[test]
+    fn only_name_like_headers_are_shown() {
+        for h in ["project", "Secret", "public_key", "var.region", "Base URL", "env2"] {
+            assert!(header_is_name(h), "{h}");
+        }
+        for h in ["pk-zq7canary-00-stage-0001", "sk+abc", "abc=", "", "a".repeat(41).as_str(), "key 123"] {
+            assert!(!header_is_name(h), "{h}");
+        }
     }
 
     #[test]

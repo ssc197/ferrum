@@ -100,6 +100,10 @@ fn holds(bytes: &[u8], what: &str) -> bool {
     bytes.windows(what.len()).any(|w| w == what.as_bytes())
 }
 
+fn a_dump_holds(e: &Env, name: &str, what: &str) -> bool {
+    holds(&std::fs::read(e.root.join(name)).unwrap(), what)
+}
+
 #[test]
 fn the_150_row_file_previews_with_counts_and_masked_cells() {
     let e = setup();
@@ -140,6 +144,11 @@ fn the_file_is_not_opened_or_remembered() {
     let b = state(&e, "b.json");
     assert!(b["tabs"].as_array().unwrap().iter().all(|t| !t.to_string().contains("keys.csv")), "{}", b["tabs"]);
     assert!(b["docs"].as_array().unwrap().iter().all(|d| !d.to_string().contains("keys.csv")), "{}", b["docs"]);
+    // the folder of the key file is not remembered either
+    let saved: Value = serde_json::from_slice(&std::fs::read(e.cfg.join("state.json")).unwrap_or_default()).unwrap_or(Value::Null);
+    assert_ne!(saved["last_dialog_dir"], json!(e.root.display().to_string()), "state.json remembers the key file's folder");
+    // nor the path in the dialog's dump
+    assert!(!a_dump_holds(&e, "b.json", &p.display().to_string()), "the dump holds the path");
     let path = p.display().to_string();
     let mut files = walk(&e.cfg);
     files.extend(walk(&e.root.join("state")));
@@ -181,7 +190,8 @@ fn an_unknown_environment_is_an_error_row() {
     let d = details(&e, "a.json");
     let errors: Vec<&Value> = d.iter().filter(|r| r["tag"].as_str().is_some_and(|t| t.starts_with("Error:"))).collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0]["text"].as_str().unwrap().contains("qa"), "{}", errors[0]);
+    assert_eq!(errors[0]["text"], "line 151", "an error row is shown by its line");
+    assert!(errors[0]["tag"].as_str().unwrap().contains("not one of catalogs"), "{}", errors[0]);
     assert!(!std::fs::read_to_string(e.root.join("a.json")).unwrap().contains(MARK));
 }
 
@@ -232,7 +242,7 @@ fn paste_from_clipboard_is_a_source() {
     let e = setup();
     let text = csv().replace('\n', "\\n");
     let s = format!(
-        "{SHOWN}{}cmd workbench.action.files.newUntitledFile\ntext {text}\nkey ctrl+a\nkey ctrl+c\nsettle\n{}{}{}",
+        "{SHOWN}{}cmd workbench.action.files.newUntitledFile\ntext {text}\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}{}{}",
         unlock(),
         cmd("connections.importKeys", json!({"key": "t:catalogs", "source": "clipboard"})),
         continue_to_preview(),
@@ -244,6 +254,10 @@ fn paste_from_clipboard_is_a_source() {
     assert_eq!(a["modal"]["message"], "Import 150 key sets into catalogs?", "{}", a["modal"]);
     assert_eq!(bullets(&e, "a.json")[0], "150 key sets: 150 new, 0 replace, 0 unchanged, 0 errors");
     assert_eq!(a["connections"]["import"]["rows"], 150);
+    // The preview (and the rest of the dump) holds no pasted value
+    assert!(!a["modal"].to_string().contains(MARK), "the preview holds a secret cell");
+    assert!(!a_dump_holds(&e, "a.json", MARK), "the dump holds a secret cell");
+    assert!(!out.contains(MARK), "the app's output holds a secret cell");
 }
 
 #[test]
@@ -272,4 +286,111 @@ fn an_empty_file_says_why_and_shows_no_preview() {
     assert_eq!(a["notifications"], json!(["The file has no rows."]), "{}", a["notifications"]);
     assert_eq!(a["modal"], Value::Null);
     assert_eq!(a["quickInput"], Value::Null);
+}
+
+/// Rows without a header row. The service hands out no header (the first
+/// row is data), so neither the mapping picks nor the detected pick nor the preview paints
+/// or dumps a cell of it.
+#[test]
+fn rows_without_a_header_are_never_shown() {
+    let e = setup();
+    let text = csv();
+    let body = text.split_once('\n').unwrap().1;
+    let p = fixture(&e, "keys.csv", body);
+    let painted = |n: &str| format!("dump-painted {}\n", e.root.join(n).display());
+    let s = format!(
+        "{}wait-for 15000 /quickInput/mode == \"pick\"\nsettle\n{}{}{}{}{}{}wait-for 15000 /quickInput/items/0 == \"Continue\"\nsettle\n{}{}{}{MODAL}settle\n{}{}",
+        from_file(&p),
+        dump(&e, "map.json"),
+        painted("map-p.json"),
+        pick("project"),
+        pick("environment"),
+        pick("public_key"),
+        pick("secret_key"),
+        dump(&e, "detected.json"),
+        painted("detected-p.json"),
+        pick("Continue"),
+        dump(&e, "a.json"),
+        painted("a-p.json")
+    );
+    let (code, out) = run_rendered(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in ["map.json", "map-p.json", "detected.json", "detected-p.json", "a.json", "a-p.json"] {
+        assert!(!a_dump_holds(&e, n, MARK), "{n} holds a secret cell");
+    }
+    assert!(!out.contains(MARK), "the app's output holds a secret cell");
+    assert_eq!(state(&e, "map.json")["quickInput"]["message"], "Column 1 is:");
+    assert_eq!(state(&e, "detected.json")["quickInput"]["message"], "CSV, 149 rows, 4 columns without names");
+    assert_eq!(bullets(&e, "a.json")[0], "149 key sets: 149 new, 0 replace, 0 unchanged, 0 errors");
+}
+
+/// Ruling (security): a secret column mapped by mistake to the project is never shown: the
+/// rows are errors shown by their line, and their reasons repeat no cell.
+#[test]
+fn a_secret_column_mapped_to_the_project_is_never_shown() {
+    let e = setup();
+    let mut text = String::from("env,public_key,key\n");
+    for (i, env) in ENVS.iter().enumerate() {
+        text += &format!("{env},pk-{MARK}-{i}-0001,sk+{MARK}+{i}+secret+0001\n");
+    }
+    let p = fixture(&e, "keys.csv", &text);
+    let painted = e.root.join("a-p.json");
+    let s = format!(
+        "{}wait-for 15000 /quickInput/message == \"Column 'key' is:\"\n{}wait-for 15000 /quickInput/items/0 == \"Continue\"\n{}{MODAL}settle\n{}dump-painted {}\n",
+        from_file(&p),
+        pick("project"),
+        pick("Continue"),
+        dump(&e, "a.json"),
+        painted.display()
+    );
+    let (code, out) = run_rendered(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(!a_dump_holds(&e, "a.json", MARK), "the dump holds a secret cell");
+    assert!(!a_dump_holds(&e, "a-p.json", MARK), "the painted text holds a secret cell");
+    assert!(!out.contains(MARK));
+    let d = details(&e, "a.json");
+    assert_eq!(d[0]["text"], "line 2");
+    assert!(d[0]["tag"].as_str().unwrap().starts_with("Error: not a valid project name ("), "{}", d[0]);
+    assert_eq!(state(&e, "a.json")["modal"]["buttons"], json!(["Close"]), "nothing importable");
+}
+
+/// Security: a folder or a missing file is refused by the service with a message that
+/// names no path (notifications, the dump, the app's output and log).
+#[test]
+fn a_file_that_cannot_be_read_is_named_by_no_path() {
+    let e = setup();
+    let dir = e.root.join("zq7folder");
+    std::fs::create_dir(&dir).unwrap();
+    let missing = e.root.join("zq7missing.csv");
+    let s = format!(
+        "{SHOWN}{}{}wait-for 15000 /notifications != []\n{}wait-for 15000 /notifications/1 != null\nsettle\n{}",
+        unlock(),
+        cmd("connections.importKeys", json!({"key": "t:catalogs", "path": dir.display().to_string()})),
+        cmd("connections.importKeys", json!({"key": "t:catalogs", "path": missing.display().to_string()})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(!a_dump_holds(&e, "a.json", "zq7"), "the dump holds the path");
+    assert!(!out.contains("zq7folder") && !out.contains("zq7missing"), "the app's output holds the path: {out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["notifications"], json!(["That is a folder, not a file.", "The file does not exist."]));
+    assert_eq!(a["connections"]["error"], "The file does not exist.");
+}
+
+/// Ruling: JSON gets the automatic mapping step like CSV.
+#[test]
+fn a_json_key_that_does_not_match_is_mapped_by_a_pick() {
+    let e = setup();
+    let mut items = Vec::new();
+    for (i, env) in ENVS.iter().enumerate() {
+        items.push(json!({"project": "catalog", "env": env, "public_key": format!("pk-{MARK}-{i}-0001"), "Secret": format!("sk-{MARK}-{i}-secret-0001")}));
+    }
+    let p = fixture(&e, "keys.json", &serde_json::to_string(&items).unwrap());
+    let s = format!("{}wait-for 15000 /quickInput/message == \"Column 'Secret' is:\"\n{}{}{}", from_file(&p), pick("secret_key"), continue_to_preview(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(bullets(&e, "a.json")[0], "3 key sets: 3 new, 0 replace, 0 unchanged, 0 errors");
+    assert_eq!(state(&e, "a.json")["connections"]["import"]["format"], "json");
+    assert!(!a_dump_holds(&e, "a.json", MARK));
 }

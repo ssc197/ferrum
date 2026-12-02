@@ -289,7 +289,8 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
     if msg.is_empty() {
         msg = match d.purpose {
             Purpose::OpenFolder => "Tab completes; Enter selects the highlighted folder.".into(),
-            Purpose::OpenFile | Purpose::ImportKeys => "Tab completes; Enter opens a file or enters a folder.".into(),
+            Purpose::OpenFile => "Tab completes; Enter opens a file or enters a folder.".into(),
+            Purpose::ImportKeys => "Tab completes; Enter selects the file or enters a folder.".into(),
             Purpose::SaveAs(_) => "Type a file name; Tab completes; Enter saves.".into(),
         };
     }

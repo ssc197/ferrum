@@ -693,3 +693,34 @@ fn a_locked_vault_refuses_and_writes_nothing() {
     assert!(f.snap().connections.template("catalogs").is_some());
     assert_eq!(f.count(), 150);
 }
+
+/// Security: a file without a header row has data in its first row:
+/// the preview hands out no header (the columns are known by number) and its Debug holds
+/// no cell of that row.
+#[test]
+fn a_header_row_of_data_is_never_handed_out() {
+    let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
+    let p = f.parse_text("keys.csv", "catalog,stage,pk-zq7canary-0001,sk-zq7canary-0001\ncatalog,tst,pk-zq7canary-0002,sk-zq7canary-0002\n");
+    assert_eq!(p.headers, Vec::<String>::new());
+    assert_eq!(p.mapping.as_ref().map(|m| m.columns.len()), Some(4));
+    assert_eq!(p.missing, ["public_key", "secret_key", "project", "env"]);
+    assert!(!format!("{p:?}").contains("zq7canary"), "{p:?}");
+    // a real header row is handed out
+    let p = f.parse_text("named.csv", "project,env,public_key,Secret\ncatalog,stage,pk-12345678,sk-12345678\n");
+    assert_eq!(p.headers, ["project", "env", "public_key", "Secret"]);
+    assert_eq!(p.missing, ["secret_key"]);
+}
+
+/// Security: a file that cannot be read is said so without its path (the message reaches a
+/// notification, the app log and dump-state).
+#[test]
+fn a_file_that_cannot_be_read_is_named_by_no_path() {
+    let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
+    let dir = f.d.path().join("zq7folder");
+    std::fs::create_dir(&dir).unwrap();
+    let e = f.parse(ImportSource::File(dir.clone())).unwrap_err();
+    assert_eq!(e.message, "That is a folder, not a file.");
+    let e = f.parse(ImportSource::File(f.d.path().join("zq7missing.csv"))).unwrap_err();
+    assert_eq!(e.message, "The file does not exist.");
+    assert!(!e.message.contains("zq7"));
+}

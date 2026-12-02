@@ -72,7 +72,16 @@ impl Source {
     }
 
     /// Read `path` once (a worker thread's job: up to 8 MiB) and close it.
+    /// A folder (`IsADirectory`) or anything but a regular file (`InvalidInput`) is refused
+    /// before it is opened (opening a FIFO would block).
     pub fn read_file(path: &Path) -> io::Result<Self> {
+        let m = std::fs::metadata(path)?;
+        if m.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::IsADirectory, "a folder"));
+        }
+        if !m.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
         let f = std::fs::File::open(path)?;
         let len = f.metadata()?.len();
         if len > MAX_IMPORT {
@@ -202,7 +211,16 @@ impl Table {
 
 impl fmt::Debug for Table {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Table {{ headers: {:?}, rows: {} }}", self.headers, self.rows.len())
+        write!(f, "Table {{ headers: {}, rows: {} }}", self.headers.len(), self.rows.len())
+    }
+}
+
+impl Drop for Table {
+    /// A file without a header row has its first record here: wipe it like the others.
+    fn drop(&mut self) {
+        for h in &mut self.headers {
+            zeroize::Zeroize::zeroize(h);
+        }
     }
 }
 
@@ -358,6 +376,28 @@ pub fn propose_mapping(t: &Template, headers: &[String]) -> Mapping {
     Mapping { columns: headers.iter().map(|h| column_for(t, h)).collect(), title_pattern: None }
 }
 
+/// Do these headers name columns? When none of them does, the "header" row is most likely
+/// a row of data (a file or a paste without a header row): it must never be shown.
+pub fn headers_are_names(t: &Template, headers: &[String]) -> bool {
+    headers.iter().any(|h| column_for(t, h) != Column::Ignore)
+}
+
+/// The columns a mapping still lacks: each secret field, `project` (a template with
+/// projects) and `env`, unless the structure gives them (`nested` JSON) or a title column
+/// is split for them.
+pub fn missing_columns(t: &Template, m: &Mapping, nested: bool) -> Vec<String> {
+    let has = |c: &Column| m.columns.contains(c);
+    let title = has(&Column::Title) && m.title_pattern.is_some();
+    let mut out: Vec<String> = t.secret_fields().iter().filter(|f| !has(&Column::Field(f.to_string()))).map(|f| f.to_string()).collect();
+    if t.has_projects && !nested && !has(&Column::Project) && !title {
+        out.push("project".into());
+    }
+    if !nested && !has(&Column::Env) && !title {
+        out.push("env".into());
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------
 // Rows
 
@@ -422,41 +462,48 @@ pub fn rows_from_table(t: &Template, table: &Table, m: &Mapping) -> Vec<Row> {
                 }
             }
             if let (Some(text), Some(p)) = (title_text, &title) {
-                match p {
-                    Err(e) => r.error = Some(e.to_string()),
-                    Ok(toks) => match unique(match_pattern(toks, &text, &|k, s| accept(t, k, s, true))) {
-                        Some(c) => {
-                            r.label.get_or_insert_with(|| c.project.clone().unwrap_or_default());
-                            if r.project.is_none() {
-                                r.project = c.project;
-                            }
-                            if r.env.is_none() {
-                                r.env = c.env;
-                            }
-                        }
-                        None => r.error = Some(format!("the title '{text}' does not match {}", m.title_pattern.as_deref().unwrap_or(""))),
-                    },
-                }
+                split_title(t, &mut r, &text, p, m);
             }
             r
         })
         .collect()
 }
 
+/// Split a title cell with the mapping's pattern into the row's project and environment.
+/// A title that does not match is an error that does not repeat it (it may be a secret
+/// column mapped by mistake).
+fn split_title(t: &Template, r: &mut Row, text: &str, pattern: &Result<Vec<Tok>, ImportError>, m: &Mapping) {
+    match pattern {
+        Err(e) => r.error = Some(e.to_string()),
+        Ok(toks) => match unique(match_pattern(toks, text, &|k, s| accept(t, k, s, true))) {
+            Some(c) => {
+                r.label.get_or_insert_with(|| c.project.clone().unwrap_or_default());
+                if r.project.is_none() {
+                    r.project = c.project;
+                }
+                if r.env.is_none() {
+                    r.env = c.env;
+                }
+            }
+            None => r.error = Some(format!("the title does not match {}", m.title_pattern.as_deref().unwrap_or(""))),
+        },
+    }
+}
+
 fn json_line(e: &serde_json::Error) -> usize {
     e.line()
 }
 
-/// Apply one JSON member to a row.
-fn json_member(t: &Template, r: &mut Row, key: &str, v: Value) {
-    let col = column_for(t, key);
+/// Apply one JSON member to a row, under the column its key is mapped to (a title is
+/// returned to be split).
+fn json_member(t: &Template, r: &mut Row, key: &str, col: Column, v: Value) -> Option<String> {
     let text = match v {
         Value::String(s) => s,
-        Value::Null => return,
+        Value::Null => return None,
         Value::Number(n) if !matches!(col, Column::Field(_)) => n.to_string(),
         _ => {
             r.error.get_or_insert_with(|| format!("{key} must be a string"));
-            return;
+            return None;
         }
     };
     match col {
@@ -469,8 +516,9 @@ fn json_member(t: &Template, r: &mut Row, key: &str, v: Value) {
         }
         // The string moves into the wiped buffer: no copy.
         Column::Field(f) => r.set_field(t, &f, SecretValue::new(text)),
-        Column::Title | Column::Ignore => {
-            if norm_key(key).starts_with("var.") {
+        Column::Title => return nonempty(&text),
+        Column::Ignore => {
+            if norm_key(key).starts_with("var.") && column_for(t, key) == Column::Ignore {
                 r.error.get_or_insert_with(|| format!("the template has no variable {key}"));
             } else {
                 // Unknown members could be a mistyped key name: never keep their values.
@@ -478,25 +526,82 @@ fn json_member(t: &Template, r: &mut Row, key: &str, v: Value) {
             }
         }
     }
+    None
+}
+
+/// The shape of a JSON document: the member keys of its key sets, each once, in the order
+/// the JSON reader keeps an object's keys (sorted; they are mapped like a header row), and whether project and environment come from its
+/// structure (`{"<project>": {"<env>": {...}}}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JsonShape {
+    pub keys: Vec<String>,
+    pub nested: bool,
+}
+
+fn add_keys(keys: &mut Vec<String>, v: &Value) {
+    if let Value::Object(m) = v {
+        for k in m.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+}
+
+fn json_shape(t: &Template, v: &Value) -> JsonShape {
+    let mut keys = Vec::new();
+    match v {
+        Value::Array(items) => items.iter().for_each(|i| add_keys(&mut keys, i)),
+        Value::Object(top) => {
+            for inner in top.values() {
+                match inner {
+                    Value::Object(envs) if t.has_projects => envs.values().for_each(|f| add_keys(&mut keys, f)),
+                    f => add_keys(&mut keys, f),
+                }
+            }
+        }
+        _ => {}
+    }
+    JsonShape { keys, nested: matches!(v, Value::Object(_)) }
 }
 
 /// Rows of a JSON document: an array of objects with the CSV's column names as keys, or
 /// the nested `{"<project>": {"<env>": {"<field>": "..."}}}` (`{"<env>": {...}}` for a
 /// template without projects).
 pub fn rows_from_json(t: &Template, src: &Source) -> Result<Vec<Row>, ImportError> {
+    json_rows(t, src, None).map(|(_, _, rows)| rows)
+}
+
+/// [`rows_from_json`] under a mapping of the member keys ([`JsonShape::keys`]; none: the
+/// proposed one). The document is parsed once. Returns its shape and the mapping used.
+pub fn json_rows(t: &Template, src: &Source, mapping: Option<&Mapping>) -> Result<(JsonShape, Mapping, Vec<Row>), ImportError> {
     let text = src.text()?;
     let v: Value = serde_json::from_str(text).map_err(|e| ImportError::Syntax { line: json_line(&e), why: e.to_string() })?;
+    let shape = json_shape(t, &v);
+    let m = match mapping {
+        Some(m) if m.columns.len() == shape.keys.len() => m.clone(),
+        _ => propose_mapping(t, &shape.keys),
+    };
+    let title = m.title_pattern.as_deref().map(|p| parse_pattern(p, false));
+    let col_of = |k: &str| shape.keys.iter().position(|x| x == k).and_then(|i| m.columns.get(i)).cloned().unwrap_or(Column::Ignore);
+    let members = |r: &mut Row, obj: serde_json::Map<String, Value>| {
+        let mut title_text = None;
+        for (k, v) in obj {
+            if let Some(x) = json_member(t, r, &k, col_of(&k), v) {
+                title_text = Some(x);
+            }
+        }
+        if let (Some(text), Some(p)) = (title_text, &title) {
+            split_title(t, r, &text, p, &m);
+        }
+    };
     let mut rows = Vec::new();
     match v {
         Value::Array(items) => {
             for (i, item) in items.into_iter().enumerate() {
                 let mut r = Row { line: i + 1, ..Default::default() };
                 match item {
-                    Value::Object(m) => {
-                        for (k, v) in m {
-                            json_member(t, &mut r, &k, v);
-                        }
-                    }
+                    Value::Object(obj) => members(&mut r, obj),
                     _ => r.error = Some("not an object".into()),
                 }
                 rows.push(r);
@@ -505,11 +610,7 @@ pub fn rows_from_json(t: &Template, src: &Source) -> Result<Vec<Row>, ImportErro
         Value::Object(top) => {
             let mut item = 0;
             let fields_row = |r: &mut Row, fields: Value| match fields {
-                Value::Object(f) => {
-                    for (k, v) in f {
-                        json_member(t, r, &k, v);
-                    }
-                }
+                Value::Object(f) => members(r, f),
                 _ => r.error = Some("the fields must be an object".into()),
             };
             for (a, inner) in top {
@@ -538,7 +639,7 @@ pub fn rows_from_json(t: &Template, src: &Source) -> Result<Vec<Row>, ImportErro
         }
         _ => return Err(ImportError::Syntax { line: 1, why: "expected an array or an object".into() }),
     }
-    Ok(rows)
+    Ok((shape, m, rows))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1012,7 +1113,7 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
                 fields.push(FieldShown::Plain { name: f.into(), value: v.clone() });
             }
         }
-        let display = match (&project, &env) {
+        let names = match (&project, &env) {
             (Some(p), Some(e)) => format!("{p} / {e}"),
             (None, Some(e)) => e.clone(),
             (Some(p), None) => format!("{p} / ?"),
@@ -1025,15 +1126,15 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
                 let e = env.as_deref().ok_or("no environment")?;
                 if t.has_projects {
                     let p = project.as_deref().ok_or("no project")?;
-                    check_project_name(p).map_err(|e| e.to_string())?;
+                    check_project_name(p).map_err(|_| format!("not a valid project name ({} characters)", p.chars().count()))?;
                 } else if project.is_some() {
                     return Err(format!("{} has no projects", t.name));
                 }
                 if t.environment(e).is_none() {
                     let names: Vec<&str> = t.environments.iter().map(|x| x.name.as_str()).collect();
-                    return Err(format!("the environment '{e}' is not in {} ({})", t.name, names.join(", ")));
+                    return Err(format!("the environment is not one of {} ({})", t.name, names.join(", ")));
                 }
-                let r = Reference::new(&t.name, project.as_deref(), e).map_err(|e| e.to_string())?;
+                let r = Reference::new(&t.name, project.as_deref(), e).map_err(|_| "not a valid connection name".to_string())?;
                 for f in t.secret_fields() {
                     match row.secrets.get(f) {
                         None => return Err(format!("{f} is missing")),
@@ -1046,17 +1147,24 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
                     }
                 }
                 if let Some(u) = &row.base_url {
-                    t.check_instance_base_url(u).map_err(|e| e.to_string())?;
+                    t.check_instance_base_url(u).map_err(|_| "the base URL is not allowed for this template".to_string())?;
                 }
                 if let Some(first) = seen.get(&r) {
-                    return Err(format!("{r} is listed twice (first on line {first})"));
+                    return Err(format!("this key set is listed twice (first on line {first})"));
                 }
                 reference = Some(r);
                 Ok(())
             })()
             .err();
         }
-        let label = row.label.clone().or_else(|| row.project.clone().filter(|raw| Some(raw.trim()) != project.as_deref()).map(|s| s.trim().to_string()));
+        // An error row is shown by its line: its names may be cells of a column mapped by
+        // mistake (a secret as the project), so neither they nor its label are shown.
+        let display = if err.is_some() { format!("line {}", row.line) } else { names };
+        let label = if err.is_some() {
+            None
+        } else {
+            row.label.clone().or_else(|| row.project.clone().filter(|raw| Some(raw.trim()) != project.as_deref()).map(|s| s.trim().to_string()))
+        };
         let status = match (&err, &reference) {
             (Some(e), _) => Status::Error(e.clone()),
             (None, Some(r)) => {

@@ -189,10 +189,15 @@ pub struct ImportPreview {
     pub import: u64,
     pub template: String,
     pub format: Format,
-    /// The header row (CSV / TSV); empty otherwise.
+    /// The header row (CSV / TSV) or the member keys (JSON). Empty for `.env`, and when
+    /// none of them names a column: then the "header" is most likely a row of data, and is
+    /// never handed out (the columns are known by number, see `mapping`).
     pub headers: Vec<String>,
-    /// The column mapping (CSV / TSV).
+    /// The column mapping (CSV / TSV / JSON), one entry per column.
     pub mapping: Option<Mapping>,
+    /// The columns the mapping still lacks (`import::missing_columns`): a secret field,
+    /// `project`, `env`. The app opens its mapping step when there are any.
+    pub missing: Vec<String>,
     /// The `.env` name pattern; None when none was given and none could be guessed.
     pub env_pattern: Option<String>,
     pub rows: Vec<PreviewRow>,
@@ -1456,6 +1461,20 @@ fn import_failure(e: ImportError) -> Failure {
     }
 }
 
+/// Why the import file cannot be read, without its path (a notification, the log and
+/// dump-state show it).
+fn read_failure(e: std::io::Error) -> Failure {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::InvalidData => invalid(TOO_LARGE),
+        ErrorKind::IsADirectory => invalid("That is a folder, not a file."),
+        ErrorKind::InvalidInput => invalid("That is not a regular file."),
+        ErrorKind::NotFound => fail(FailureCode::Io, "The file does not exist."),
+        ErrorKind::PermissionDenied => fail(FailureCode::Io, "The file cannot be read: permission denied."),
+        k => fail(FailureCode::Io, format!("The file cannot be read ({k}).")),
+    }
+}
+
 /// `the file is not UTF-8 text` → `The file is not UTF-8 text.`
 fn sentence(s: &str) -> String {
     let mut c = s.chars();
@@ -1478,6 +1497,7 @@ struct Parsed {
     format: Format,
     headers: Vec<String>,
     mapping: Option<Mapping>,
+    missing: Vec<String>,
     env_pattern: Option<String>,
     rows: Vec<import::Row>,
 }
@@ -1490,7 +1510,9 @@ fn parse_source(t: &Template, src: &Source, name: Option<&str>, format: Option<F
         return Err(invalid(NO_ROWS));
     }
     let format = format.unwrap_or_else(|| import::detect(name, src));
-    let mut p = Parsed { format, headers: Vec::new(), mapping: None, env_pattern: None, rows: Vec::new() };
+    let mut p = Parsed { format, headers: Vec::new(), mapping: None, missing: Vec::new(), env_pattern: None, rows: Vec::new() };
+    // headers that name no column are a row of data: never handed out
+    let shown = |headers: &[String]| if import::headers_are_names(t, headers) { headers.to_vec() } else { Vec::new() };
     match format {
         Format::Csv | Format::Tsv => {
             let table = import::parse_delimited(src, if format == Format::Tsv { b'\t' } else { b',' }).map_err(import_failure)?;
@@ -1499,10 +1521,17 @@ fn parse_source(t: &Template, src: &Source, name: Option<&str>, format: Option<F
             }
             let m = mapping.unwrap_or_else(|| import::propose_mapping(t, &table.headers));
             p.rows = import::rows_from_table(t, &table, &m);
-            p.headers = table.headers.clone();
+            p.headers = shown(&table.headers);
+            p.missing = import::missing_columns(t, &m, false);
             p.mapping = Some(m);
         }
-        Format::Json => p.rows = import::rows_from_json(t, src).map_err(import_failure)?,
+        Format::Json => {
+            let (shape, m, rows) = import::json_rows(t, src, mapping.as_ref()).map_err(import_failure)?;
+            p.rows = rows;
+            p.headers = shown(&shape.keys);
+            p.missing = import::missing_columns(t, &m, shape.nested);
+            p.mapping = Some(m);
+        }
         Format::Env => {
             let entries = import::env_entries(src).map_err(import_failure)?;
             if entries.is_empty() {
@@ -1533,6 +1562,7 @@ struct Import {
     format: Format,
     headers: Vec<String>,
     mapping: Option<Mapping>,
+    missing: Vec<String>,
     env_pattern: Option<String>,
     preview: import::Preview,
     /// "Test new keys first" in progress.
@@ -1616,9 +1646,7 @@ impl State {
         self.need_existing_vault()?;
         let (source, path) = match source {
             ImportSource::File(p) => {
-                let src = Source::read_file(&p).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::InvalidData { invalid(TOO_LARGE) } else { fail(FailureCode::Io, format!("{}: {e}", p.display())) }
-                })?;
+                let src = Source::read_file(&p).map_err(read_failure)?;
                 (src, Some(p))
             }
             ImportSource::Bytes(s) => (s, None),
@@ -1633,6 +1661,7 @@ impl State {
             format: parsed.format,
             headers: parsed.headers,
             mapping: parsed.mapping,
+            missing: parsed.missing,
             env_pattern: parsed.env_pattern,
             preview,
             test: None,
@@ -1649,6 +1678,7 @@ impl State {
             format: i.format,
             headers: i.headers.clone(),
             mapping: i.mapping.clone(),
+            missing: i.missing.clone(),
             env_pattern: i.env_pattern.clone(),
             rows: i.preview.rows().to_vec(),
             summary: i.preview.summary(),
@@ -1677,6 +1707,7 @@ impl State {
             i.format = parsed.format;
             i.headers = parsed.headers;
             i.mapping = parsed.mapping;
+            i.missing = parsed.missing;
             i.env_pattern = parsed.env_pattern;
             i.preview = preview;
             Ok(Outcome::Preview(Box::new(self.shown(&i, &t))))

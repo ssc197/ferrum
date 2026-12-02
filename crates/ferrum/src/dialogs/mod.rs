@@ -381,6 +381,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 
 fn route(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, a: BackendAnswer) {
     let res = match &a.result {
+        // the path of a key file is not kept, also not here
+        DialogResult::Picked(p) if purpose == Purpose::ImportKeys => json!({ "picked": p.len() }),
         DialogResult::Picked(p) => json!({ "picked": p.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>() }),
         DialogResult::Cancelled => json!("cancelled"),
         DialogResult::Unavailable(w) => json!({ "unavailable": w }),
@@ -455,11 +457,10 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
             }
         }
         Purpose::ImportKeys => {
-            // read once by the connections service; never opened, never a recent file
-            let Some(p) = paths.into_iter().next() else { return };
-            match validate_open_file(&p) {
-                Ok(p) => crate::connections::import::file_chosen(wb, cx, p),
-                Err(e) => wb.notify(Level::Error, &e),
+            // checked and read once by the connections service (no file IO here; its answers
+            // name no path); never opened, never a recent file
+            if let Some(p) = paths.into_iter().next() {
+                crate::connections::import::file_chosen(wb, cx, p);
             }
         }
     }

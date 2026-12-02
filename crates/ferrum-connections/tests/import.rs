@@ -136,7 +136,9 @@ fn csv_rows_normalisation_and_errors() {
     assert_eq!(st[0], (2, "big-catalog / stage".into(), Status::New));
     assert_eq!(p.rows()[0].label.as_deref(), Some("Big Catalog"));
     assert_eq!(st[1], (3, "catalog-2 / tst".into(), Status::New));
-    assert!(matches!(&st[2].2, Status::Error(e) if e.contains("dev")), "{:?}", st[2]);
+    // an error row is shown by its line, and its reason repeats no cell
+    assert_eq!(st[2].1, "line 4");
+    assert!(matches!(&st[2].2, Status::Error(e) if e.contains("not one of loremapi") && !e.contains("dev")), "{:?}", st[2]);
     assert!(matches!(&st[3].2, Status::Error(e) if e.contains("secret_key")), "{:?}", st[3]);
     assert!(matches!(&st[4].2, Status::Error(e) if e.contains("too short")), "{:?}", st[4]);
     assert!(matches!(&st[5].2, Status::Error(e) if e.contains("project")), "{:?}", st[5]);
@@ -390,4 +392,71 @@ fn plain_user_name_is_not_a_secret() {
     assert_eq!(i.plain["email"], "me@example.com");
     assert_eq!(vault.len(), 1);
     assert!(vault.secret(&sid("jira/ops/stage", "api_token")).is_some());
+}
+
+/// Security: a file without a header row has data in its first row.
+/// Such "headers" are recognised (they name no column) and the Debug of the table holds no
+/// cell of them.
+#[test]
+fn a_header_row_of_data_is_recognised_and_never_printed() {
+    let t = loremapi();
+    let table = parse_delimited(&src("catalog,stage,pk-zq7canary-1,sk-zq7canary-1\ncatalog,tst,pk-zq7canary-2,sk-zq7canary-2\n"), b',').unwrap();
+    assert!(!headers_are_names(&t, &table.headers));
+    assert!(!format!("{table:?}").contains("zq7canary"), "{table:?}");
+    assert!(headers_are_names(&t, &["project".into(), "Secret".into()]));
+    let m = propose_mapping(&t, &table.headers);
+    assert_eq!(missing_columns(&t, &m, false), ["public_key", "secret_key", "project", "env"]);
+    assert_eq!(missing_columns(&t, &propose_mapping(&t, &["project".into(), "env".into(), "public_key".into(), "secret_key".into()]), false), Vec::<String>::new());
+    assert_eq!(missing_columns(&t, &propose_mapping(&t, &["public_key".into(), "secret_key".into()]), true), Vec::<String>::new(), "nested JSON gives them");
+}
+
+/// Security: a secret column mapped by mistake to the project (or a title) is never shown:
+/// the row is an error shown by its line, and no reason repeats a cell.
+#[test]
+fn a_secret_mapped_as_a_name_is_never_shown() {
+    let c = model();
+    let t = loremapi();
+    let table = parse_delimited(&src("env,public_key,key\nstage,pk-12345678,sk+zq7canary+0001\ntst,pk-23456789,sk-zq7canary-0002\n"), b',').unwrap();
+    let mut m = propose_mapping(&t, &table.headers);
+    m.columns[2] = Column::Project;
+    let p = preview(&c, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows_from_table(&t, &table, &m)).unwrap();
+    let shown = format!("{:?}", p.rows().iter().map(|r| (r.display.clone(), r.label.clone(), r.status.clone(), r.fields_text())).collect::<Vec<_>>());
+    assert!(!shown.contains("zq7canary"), "{shown}");
+    assert_eq!(p.rows()[0].display, "line 2");
+    assert!(matches!(&p.rows()[0].status, Status::Error(e) if e.contains("not a valid project name (17 characters)")), "{:?}", p.rows()[0].status);
+    // a title that does not match is not repeated either
+    let table = parse_delimited(&src("title,public_key,secret_key\nzq7canary-title,pk-12345678,sk-12345678\n"), b',').unwrap();
+    let mut m = propose_mapping(&t, &table.headers);
+    m.title_pattern = Some("{project} {env}".into());
+    let rows = rows_from_table(&t, &table, &m);
+    assert!(rows[0].error.as_deref().is_some_and(|e| e.starts_with("the title does not match") && !e.contains("zq7canary")), "{:?}", rows[0].error);
+}
+
+/// JSON members are mapped like columns (the keys are the header row).
+#[test]
+fn json_keys_are_mapped_like_columns() {
+    let t = loremapi();
+    let text = r#"[{"project": "catalog", "env": "stage", "public_key": "pk-12345678", "Secret": "sk-12345678"}]"#;
+    let (shape, m, rows) = json_rows(&t, &src(text), None).unwrap();
+    // (in the order the JSON reader keeps them: sorted)
+    assert_eq!(shape.keys, ["Secret", "env", "project", "public_key"]);
+    assert!(!shape.nested);
+    assert_eq!(m.columns[0], Column::Ignore);
+    assert_eq!(missing_columns(&t, &m, shape.nested), ["secret_key"]);
+    assert!(!rows[0].secrets.contains_key("secret_key"));
+    let mut m2 = m.clone();
+    m2.columns[0] = Column::Field("secret_key".into());
+    let (_, used, rows) = json_rows(&t, &src(text), Some(&m2)).unwrap();
+    assert_eq!(used, m2);
+    assert_eq!(rows[0].secrets.get("secret_key").map(|v| v.len()), Some(11));
+    let (shape, _, _) = json_rows(&t, &src(r#"{"catalog": {"stage": {"public_key": "pk-12345678", "secret_key": "sk-12345678"}}}"#), None).unwrap();
+    assert_eq!((shape.keys.clone(), shape.nested), (vec!["public_key".to_string(), "secret_key".to_string()], true));
+}
+
+/// A folder or a special file is refused before it is opened (a FIFO would block).
+#[test]
+fn read_file_refuses_a_folder() {
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(Source::read_file(d.path()).unwrap_err().kind(), std::io::ErrorKind::IsADirectory);
+    assert_eq!(Source::read_file(&d.path().join("missing.csv")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
