@@ -593,6 +593,8 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 results.push(JobResult::Branches(Ok(b)));
             }
             HostGitResult::Net { id, outcome } => results.push(JobResult::Net { id, outcome }),
+            // The worktree section consumes these (its task); until then nothing asks for one.
+            HostGitResult::Worktrees { .. } => {}
             HostGitResult::Init(result) => {
                 {
                     let mut sh = shared.borrow_mut();

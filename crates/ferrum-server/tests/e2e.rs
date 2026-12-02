@@ -4,6 +4,8 @@
 
 #[path = "../../ferrum-remote/tests/common/mod.rs"]
 mod common;
+#[path = "../../ferrum-workspace/tests/worktrees_fixture/mod.rs"]
+mod worktrees_fixture;
 
 use common::*;
 use ferrum_remote::msg_types::*;
@@ -132,6 +134,98 @@ fn documents_load_save_encodings_readonly_conflict() {
 fn git_on_a_temp_repo() {
     let (e, _x) = env_with(&[("GIT_CONFIG_NOSYSTEM", "1"), ("HOME", "/nonexistent-home-for-git")]);
     git(&e);
+    e.finish();
+}
+
+/// The worktree answers of `g` in arrival order (other git events dropped), until `n` arrived.
+fn worktree_answers(e: &Env, g: &mut RemoteGit, n: usize) -> Vec<(u64, ferrum_workspace::git::worktrees::ops::Response)> {
+    use ferrum_workspace::git::worktrees::ops::Response;
+    let mut got = Vec::new();
+    e.wait("GitWorktreesDone", 20, || {
+        for ev in g.poll() {
+            if let RemoteGitEvent::WorktreesDone { id, json } = ev {
+                got.push((id, Response::from_json(&json).unwrap_or_else(|err| panic!("{err}: {json}"))));
+            }
+        }
+        (got.len() >= n).then_some(())
+    });
+    assert_eq!(got.len(), n, "{got:?}");
+    got
+}
+
+fn worktree_answer(e: &Env, g: &mut RemoteGit, id: u64, req: &str) -> ferrum_workspace::git::worktrees::ops::Response {
+    g.worktrees(id, req.to_string());
+    let (got, resp) = worktree_answers(e, g, 1).remove(0);
+    assert_eq!(got, id);
+    resp
+}
+
+#[test]
+fn git_worktrees_scan_and_clean_through_the_server() {
+    use ferrum_workspace::git::worktrees::actions::Expect;
+    use ferrum_workspace::git::worktrees::ops::{Request, Response, SizeWhat};
+    use ferrum_workspace::git::worktrees::{Badge, Row};
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    let user = fx.add_outside("u", "feature");
+    let vars: Vec<(String, String)> =
+        fx.git_env().into_iter().map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap())).collect();
+    let extra: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (e, _x) = env_with(&extra);
+    // The channel's folder is main: the merged worktree lies inside it and is not protected.
+    let mut g = RemoteGit::new(&e.conn, RemotePath::from_native(&fx.main), e.waker.clone(), false);
+    let scan = Request::Scan { protect: vec![], sizes: SizeWhat::All }.to_json();
+    let s = match worktree_answer(&e, &mut g, 1, &scan) {
+        Response::Scanned(s) => s,
+        other => panic!("{other:?}"),
+    };
+    let row = |p: &std::path::Path| -> Row { s.rows.iter().find(|r| r.path == p).cloned().unwrap_or_else(|| panic!("no row {}: {s:?}", p.display())) };
+    assert!(s.rows[0].main && s.rows[0].protected, "{:?}", s.rows[0]);
+    let m = row(&merged);
+    assert!(!m.protected);
+    assert_eq!(m.badge, Badge::Safe, "{m:?}");
+    assert!(s.sizes.get(&merged).is_some_and(|z| z.total() > 0), "{:?}", s.sizes);
+    // Clean the safe one.
+    let clean = Request::CleanSafe { protect: vec![], want: vec![Expect::from_row(&m, None)] }.to_json();
+    match worktree_answer(&e, &mut g, 2, &clean) {
+        Response::Done { removed, .. } => assert_eq!(removed.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    assert!(!merged.exists());
+    // Main is never deleted.
+    let del = Request::Delete { protect: vec![], want: Expect::from_row(&s.rows[0], None) }.to_json();
+    match worktree_answer(&e, &mut g, 3, &del) {
+        Response::Failed { message } => assert!(message.ends_with("never deleted."), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(fx.main.join("README.md").exists());
+    // Bad JSON.
+    match worktree_answer(&e, &mut g, 4, "{\"op\":\"x\"}") {
+        Response::Failed { message } => assert!(message.starts_with("Bad request"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // Two requests back to back: both answered, in order.
+    g.worktrees(5, scan.clone());
+    g.worktrees(6, Request::Prune.to_json());
+    let got = worktree_answers(&e, &mut g, 2);
+    assert_eq!(got.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 6]);
+    assert!(matches!(got[0].1, Response::Scanned(_)), "{:?}", got[0].1);
+    assert!(matches!(got[1].1, Response::Done { .. }), "{:?}", got[1].1);
+    // A channel opened on a linked worktree protects that folder itself.
+    let mut gu = RemoteGit::new(&e.conn, RemotePath::from_native(&user), e.waker.clone(), false);
+    let su = match worktree_answer(&e, &mut gu, 7, &Request::Scan { protect: vec![], sizes: SizeWhat::None }.to_json()) {
+        Response::Scanned(s) => s,
+        other => panic!("{other:?}"),
+    };
+    let u = su.rows.iter().find(|r| r.path == user).unwrap_or_else(|| panic!("{su:?}"));
+    assert!(u.protected, "{u:?}");
+    let del = Request::Delete { protect: vec![], want: Expect::from_row(u, None) }.to_json();
+    match worktree_answer(&e, &mut gu, 8, &del) {
+        Response::Failed { message } => assert!(message.ends_with("never deleted."), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(user.exists());
+    drop((g, gu));
     e.finish();
 }
 
