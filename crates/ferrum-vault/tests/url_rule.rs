@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use ferrum_connections::engine::url::{
+use ferrum_vault::engine::url::{
     build, check_path, encode_component, encode_query, parse_back, parse_base, substitute, UrlError,
 };
 use serde_json::json;
 
-fn base(s: &str) -> ferrum_connections::engine::url::Base {
+fn base(s: &str) -> ferrum_vault::engine::url::Base {
     parse_base(s, false).unwrap_or_else(|e| panic!("{s}: {e:?}"))
 }
 

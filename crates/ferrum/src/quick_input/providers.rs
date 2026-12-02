@@ -2,7 +2,7 @@
 
 use super::{PickCallback, PromptCallback, QuickInput, QuickItem, QuickMode, SecretCallback, SecretCheck};
 use crate::secret_input::SecretInput;
-use ferrum_connections::secret::SecretValue;
+use ferrum_vault::secret::SecretValue;
 use crate::fuzzy::fuzzy_match;
 use crate::icons::Icon;
 use crate::workbench::{OpenOptions, Workbench};

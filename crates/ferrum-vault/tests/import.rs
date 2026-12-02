@@ -3,12 +3,12 @@
 use std::path::Path;
 
 use base64::Engine as _;
-use ferrum_connections::import::*;
-use ferrum_connections::keystore::MemoryKeyStore;
-use ferrum_connections::model::*;
-use ferrum_connections::secret::{SecretId, SecretSource};
-use ferrum_connections::store::ConnectionsDir;
-use ferrum_connections::vault::{NewKey, Unlock, Vault};
+use ferrum_vault::import::*;
+use ferrum_vault::keystore::MemoryKeyStore;
+use ferrum_vault::model::*;
+use ferrum_vault::secret::{SecretId, SecretSource};
+use ferrum_vault::store::ConnectionsDir;
+use ferrum_vault::vault::{NewKey, Unlock, Vault};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/catalogs-keys.csv");
 
@@ -131,7 +131,7 @@ fn csv_rows_normalisation_and_errors() {
                 Big Catalog,stage,pk-gggggggg,sk-gggggggg,\n\
                 bad/name,stage,pk-hhhhhhhh,sk-hhhhhhhh,\n";
     let rows = csv_rows(&t, text);
-    let p = preview(&c, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
     let st: Vec<(usize, String, Status)> = p.rows().iter().map(|r| (r.line, r.display.clone(), r.status.clone())).collect();
     assert_eq!(st[0], (2, "big-catalog / stage".into(), Status::New));
     assert_eq!(p.rows()[0].label.as_deref(), Some("Big Catalog"));
@@ -173,7 +173,7 @@ fn title_column_with_a_pattern() {
     m.columns[2] = Column::Field("secret_key".into());
     m.title_pattern = Some("{project} {env}".into());
     let rows = rows_from_table(&t, &table, &m);
-    let p = preview(&model(), &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    let p = preview(&model(), &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
     assert_eq!(p.rows()[0].display, "catalog / tst");
     assert_eq!(p.rows()[1].display, "big-catalog / stage");
     assert!(matches!(p.rows()[2].status, Status::Error(_)));
@@ -192,14 +192,14 @@ fn json_both_shapes() {
     let nested = r#"{"catalog": {"stage": {"public_key": "pk-12345678", "secret_key": "sk-12345678"}, "tst": {"public_key": "pk-22345678", "secret_key": "sk-22345678"}},
                      "billing": {"prod": {"public_key": "pk-32345678", "secret_key": "sk-32345678"}}}"#;
     let rows = rows_from_json(&t, &src(nested)).unwrap();
-    let p = preview(&model(), &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    let p = preview(&model(), &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
     let mut names: Vec<&str> = p.rows().iter().map(|r| r.display.as_str()).collect();
     names.sort();
     assert_eq!(names, vec!["billing / prod", "catalog / stage", "catalog / tst"]);
     assert!(p.rows().iter().all(|r| r.status == Status::New));
     // Without projects the nested shape has two levels.
     let rows = rows_from_json(&stripe(), &src(r#"{"live": {"secret_key": "sk_live_12345678"}}"#)).unwrap();
-    let p = preview(&model(), &ferrum_connections::secret::MemorySecrets::default(), "stripe", rows).unwrap();
+    let p = preview(&model(), &ferrum_vault::secret::MemorySecrets::default(), "stripe", rows).unwrap();
     assert_eq!(p.rows()[0].display, "live");
     assert_eq!(p.rows()[0].status, Status::New);
     assert!(rows_from_json(&t, &src("[1, 2]")).is_err() || rows_from_json(&t, &src("[1, 2]")).unwrap().iter().all(|r| r.error.is_some()));
@@ -221,7 +221,7 @@ fn env_files_with_a_pattern() {
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(propose_env_pattern(&t, &names).as_deref(), Some("LOREMAPI_{PROJECT}_{ENV}_{FIELD}"));
     let rows = rows_from_env(&t, &entries, "LOREMAPI_{PROJECT}_{ENV}_{FIELD}").unwrap();
-    let p = preview(&model(), &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    let p = preview(&model(), &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
     let got: Vec<(String, Status)> = p.rows().iter().map(|r| (r.display.clone(), r.status.clone())).collect();
     assert_eq!(got[0], ("catalog / stage".into(), Status::New));
     assert_eq!(got[1], ("big-catalog / tst".into(), Status::New));
@@ -352,7 +352,7 @@ fn nothing_to_import_writes_nothing_and_errors_are_skipped() {
 fn preview_retain_for_test_first() {
     let conns = model();
     let text = "project,env,public_key,secret_key\ncatalog,stage,pk-11111111,sk-11111111\nlegal,stage,pk-22222222,sk-22222222\n";
-    let mut p = preview(&conns, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", csv_rows(&loremapi(), text)).unwrap();
+    let mut p = preview(&conns, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", csv_rows(&loremapi(), text)).unwrap();
     assert_eq!(p.importable().len(), 2);
     // The tester found legal's keys wrong.
     p.retain(|reference| reference.project.as_deref() != Some("legal"));
@@ -420,7 +420,7 @@ fn an_invalid_name_or_unmatched_title_is_not_repeated() {
     let table = parse_delimited(&src("env,public_key,key\nstage,pk-12345678,sk+zq7canary+0001\ntst,pk-23456789,sk-zq7canary-0002\n"), b',').unwrap();
     let mut m = propose_mapping(&t, &table.headers);
     m.columns[2] = Column::Project;
-    let p = preview(&c, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows_from_table(&t, &table, &m)).unwrap();
+    let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows_from_table(&t, &table, &m)).unwrap();
     let shown = format!("{:?}", p.rows().iter().map(|r| (r.display.clone(), r.label.clone(), r.status.clone(), r.fields_text())).collect::<Vec<_>>());
     assert!(!shown.contains("zq7canary"), "{shown}");
     assert_eq!(p.rows()[0].display, "line 2");
@@ -475,7 +475,7 @@ fn a_key_shaped_name_is_an_error_row() {
     let table = parse_delimited(&src(&text), b',').unwrap();
     let mut m = propose_mapping(&t, &table.headers);
     m.columns[0] = Column::Project;
-    let p = preview(&c, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows_from_table(&t, &table, &m)).unwrap();
+    let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows_from_table(&t, &table, &m)).unwrap();
     let shown = format!("{:?} {p:?}", p.rows());
     assert!(!shown.contains("zq7canary") && !shown.contains("samekey9"), "{shown}");
     for (i, line) in [(0, "line 2"), (1, "line 3")] {
@@ -510,6 +510,6 @@ fn a_json_error_row_is_shown_by_its_item() {
     let c = model();
     let t = loremapi();
     let rows = rows_from_json(&t, &src(r#"[{"project": "catalog", "env": "dev", "public_key": "pk-12345678", "secret_key": "sk-12345678"}]"#)).unwrap();
-    let p = preview(&c, &ferrum_connections::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
     assert_eq!(p.rows()[0].display, "item 1");
 }

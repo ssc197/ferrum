@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ferrum_connections::engine::mask::{MaskItem, Masker};
-use ferrum_connections::engine::request::classify;
-use ferrum_connections::engine::{
+use ferrum_vault::engine::mask::{MaskItem, Masker};
+use ferrum_vault::engine::request::classify;
+use ferrum_vault::engine::{
     Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Code, Decision, Engine, EngineConfig,
     FakeClock, Gate, Prepared, RateSpec, ReadPolicy, Response, SystemClock, Target, needs_approval,
 };
-use ferrum_connections::fake_http::{Fault, FakeServer, Script};
-use ferrum_connections::secret::{MemorySecrets, SecretId, SecretSource, SecretValue};
+use ferrum_vault::fake_http::{Fault, FakeServer, Script};
+use ferrum_vault::secret::{MemorySecrets, SecretId, SecretSource, SecretValue};
 use serde_json::json;
 
 const TOKEN: &str = "tok-0123456789abcdef/+=";
@@ -51,7 +51,7 @@ fn secrets() -> Arc<Mutex<MemorySecrets>> {
     s
 }
 
-fn rig_with(script: Script, auth: Auth, clock: Arc<dyn ferrum_connections::engine::Clock>) -> Rig {
+fn rig_with(script: Script, auth: Auth, clock: Arc<dyn ferrum_vault::engine::Clock>) -> Rig {
     let server = FakeServer::start(script).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let log_dir = dir.path().join("connections").join("log");
@@ -168,7 +168,7 @@ fn auth_header_query_none_and_extra_headers() {
     req.query = Some(json!({"limit": 5}).as_object().unwrap().clone());
     r.call(&req).unwrap();
     let q = &r.server.requests()[0];
-    let enc = ferrum_connections::engine::url::encode_component(TOKEN);
+    let enc = ferrum_vault::engine::url::encode_component(TOKEN);
     assert_eq!(q.target, format!("/api/x?limit=5&api_key={enc}"));
     // The agent cannot set that parameter itself.
     let mut req = AgentRequest::get("/x");

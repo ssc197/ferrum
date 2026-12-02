@@ -4,7 +4,7 @@
 //! no file the run left and not the app's output holds it.
 
 use crate::connections_env::*;
-use ferrum_connections::fake_http::{FakeServer, Script};
+use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -361,7 +361,7 @@ fn a_pasted_key_with_a_newline_is_accepted() {
 }
 
 /// The catalogs template with a plain user name (`username_is_secret: false`).
-fn plain_user_template(origin: &str) -> ferrum_connections::model::Template {
+fn plain_user_template(origin: &str) -> ferrum_vault::model::Template {
     let mut t = catalogs_template(origin);
     t.auth = serde_json::from_value(json!({"scheme": "basic", "username": "public_key", "password": "secret_key", "username_is_secret": false})).unwrap();
     t

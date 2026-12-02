@@ -1,5 +1,5 @@
 use crate::connections_env::*;
-use ferrum_connections::fake_http::{FakeServer, Script};
+use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ fn tests(e: &Env, name: &str) -> Value {
 
 /// The catalogs fixture against a fake server that wants each pair; the vault opened.
 fn catalogs() -> (Env, FakeServer) {
-    let (script, _) = Script::catalogs(include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv"));
+    let (script, _) = Script::catalogs(include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv"));
     let server = FakeServer::start(script).expect("the fake server");
     let e = env();
     seed_catalogs(&e, &server.origin());
@@ -51,7 +51,7 @@ fn testing_one_instance_marks_its_row() {
 
 #[test]
 fn a_wrong_key_shows_401_on_the_row() {
-    let (script, keys) = Script::catalogs(include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv"));
+    let (script, keys) = Script::catalogs(include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv"));
     let server = FakeServer::start(script).expect("the fake server");
     let e = env();
     // catalog/stage carries catalog/tst's pair
@@ -147,7 +147,7 @@ fn a_template_without_a_test_request_says_so() {
 
 #[test]
 fn cancel_stops_under_the_rate_limit() {
-    let (script, _) = Script::catalogs(include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv"));
+    let (script, _) = Script::catalogs(include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv"));
     let server = FakeServer::start(script).expect("the fake server");
     let e = env();
     seed_catalogs(&e, &server.origin());

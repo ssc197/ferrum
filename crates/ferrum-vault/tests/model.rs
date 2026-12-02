@@ -1,5 +1,5 @@
 
-use ferrum_connections::model::*;
+use ferrum_vault::model::*;
 
 fn loremapi() -> Template {
     serde_json::from_str(

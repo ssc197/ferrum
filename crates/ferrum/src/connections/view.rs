@@ -13,9 +13,9 @@ use crate::icons::{self, Icon};
 use crate::menu::MenuEntry;
 use crate::view_kit;
 use crate::workbench::Workbench;
-use ferrum_connections::filter::Filter;
-use ferrum_connections::model::{Auth, Instance, Reads, Reference, Template};
-use ferrum_connections::service::Snapshot;
+use ferrum_vault::filter::Filter;
+use ferrum_vault::model::{Auth, Instance, Reads, Reference, Template};
+use ferrum_vault::service::Snapshot;
 use ferrum_gfx::{Color, Cx, FontId, Key, Modifiers, Point, Rect, Scene};
 use serde_json::{Value, json};
 

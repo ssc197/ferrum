@@ -12,12 +12,12 @@ use super::{send, st};
 use crate::modal::Modal;
 use crate::notify::Level;
 use crate::workbench::Workbench;
-use ferrum_connections::engine::url::{parse_base, substitute};
-use ferrum_connections::model::{
+use ferrum_vault::engine::url::{parse_base, substitute};
+use ferrum_vault::model::{
     Auth, Environment, ExtraSecretHeader, Limits, MAX_ENVIRONMENTS, MAX_EXTRA_SECRET_HEADERS, MAX_NOTES, METHODS, ModelError, Reads, Reference, Template, TestRequest,
     check_environment_name, check_field_name, check_template_name,
 };
-use ferrum_connections::service::{Command, Snapshot};
+use ferrum_vault::service::{Command, Snapshot};
 use ferrum_gfx::Cx;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -911,8 +911,8 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_connections::model::{Connections, Folders, Instance, Reference, Template};
-    use ferrum_connections::service::{Snapshot, VaultState};
+    use ferrum_vault::model::{Connections, Folders, Instance, Reference, Template};
+    use ferrum_vault::service::{Snapshot, VaultState};
     use serde_json::json;
 
     fn snap(templates: &[Template], refs: &[&str]) -> Snapshot {

@@ -11,8 +11,8 @@ use crate::modal::Modal;
 use crate::notify::Level;
 use crate::quick_input::{self, QuickItem};
 use crate::workbench::{OpenOptions, Workbench};
-use ferrum_connections::model::Reference;
-use ferrum_connections::service::{Command, Outcome};
+use ferrum_vault::model::Reference;
+use ferrum_vault::service::{Command, Outcome};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

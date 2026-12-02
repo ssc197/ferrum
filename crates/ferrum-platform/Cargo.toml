@@ -10,7 +10,7 @@ description = "Ferrum platform layer: Windows path rules, program resolution pol
 # tree already uses, so nothing new is compiled).
 
 [features]
-# only `ferrum-connections` turns it on, so `ferrum-server` and the other users of this
+# only `ferrum-vault` turns it on, so `ferrum-server` and the other users of this
 # crate never build a key-store client. Windows Credential Manager and the macOS Keychain.
 keystore = ["dep:security-framework", "windows-sys/Win32_Security_Credentials"]
 # Linux Secret Service through `dbus-secret-service` with libdbus built in. NOT turned on by

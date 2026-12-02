@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ferrum_connections::engine::limits::{Clock, FakeClock, Limits, RateLimited, RateSpec};
+use ferrum_vault::engine::limits::{Clock, FakeClock, Limits, RateLimited, RateSpec};
 
 const SPEC: RateSpec = RateSpec { per_second: 5, concurrent: 4 };
 

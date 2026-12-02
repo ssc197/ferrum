@@ -14,8 +14,8 @@ use crate::modal::Modal;
 use crate::notify::Level;
 use crate::quick_input::{self, QuickItem};
 use crate::workbench::Workbench;
-use ferrum_connections::model::{Instance, Reference, check_project_name, check_template_name};
-use ferrum_connections::service::{Command, Failure, Outcome, Snapshot, VaultState};
+use ferrum_vault::model::{Instance, Reference, check_project_name, check_template_name};
+use ferrum_vault::service::{Command, Failure, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
 use serde_json::Value;
 

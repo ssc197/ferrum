@@ -8,7 +8,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 
-use ferrum_connections::fake_http::{FakeServer, Script};
+use ferrum_vault::fake_http::{FakeServer, Script};
 
 fn main() {
     let mut args = std::env::args().skip(1);

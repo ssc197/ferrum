@@ -3,9 +3,9 @@
 //! nothing is rebuilt unless an input changed. No row holds a secret value.
 
 use crate::workbench::Workbench;
-use ferrum_connections::filter::Filter;
-use ferrum_connections::model::Instance;
-use ferrum_connections::service::Snapshot;
+use ferrum_vault::filter::Filter;
+use ferrum_vault::model::Instance;
+use ferrum_vault::service::Snapshot;
 use ferrum_gfx::Rect;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -498,8 +498,8 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_connections::model::{FieldInfo, Folders, LastTest, Reference, Template};
-    use ferrum_connections::service::VaultState;
+    use ferrum_vault::model::{FieldInfo, Folders, LastTest, Reference, Template};
+    use ferrum_vault::service::VaultState;
     use std::time::Instant;
 
     const NOW: u64 = 1_800_000_000;
@@ -521,7 +521,7 @@ mod tests {
 
     fn passed(i: &mut Instance, secs_ago: u64) {
         i.last_test = Some(LastTest {
-            at: ferrum_connections::log::format_utc(NOW - secs_ago),
+            at: ferrum_vault::log::format_utc(NOW - secs_ago),
             status: Some(200),
             ms: Some(5),
             ok: true,
@@ -534,7 +534,7 @@ mod tests {
         for t in on {
             folders.set_on("/w", t, true);
         }
-        let c = ferrum_connections::model::Connections { templates, instances, ..Default::default() };
+        let c = ferrum_vault::model::Connections { templates, instances, ..Default::default() };
         Snapshot { rev, connections: c, folders, vault: VaultState::Locked, kind: None, previous: Default::default() }
     }
 
@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn ago_texts() {
-        let at = |back: u64| ferrum_connections::log::format_utc(NOW - back);
+        let at = |back: u64| ferrum_vault::log::format_utc(NOW - back);
         assert_eq!(ago(NOW, &at(0)), "just now");
         assert_eq!(ago(NOW, &at(59)), "just now");
         assert_eq!(ago(NOW, &at(300)), "5 min ago");

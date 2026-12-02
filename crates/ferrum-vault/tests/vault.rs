@@ -2,9 +2,9 @@
 use std::path::Path;
 use std::time::Instant;
 
-use ferrum_connections::keystore::{KeyStore, MemoryKeyStore, OsKeyStore, Setup, setup};
-use ferrum_connections::secret::{SecretId, SecretSource, SecretValue};
-use ferrum_connections::vault::*;
+use ferrum_vault::keystore::{KeyStore, MemoryKeyStore, OsKeyStore, Setup, setup};
+use ferrum_vault::secret::{SecretId, SecretSource, SecretValue};
+use ferrum_vault::vault::*;
 
 const CANARY: &str = "canary-9f3b2e-vault-secret";
 
@@ -95,7 +95,7 @@ fn linux_build_uses_the_passphrase_vault() {
 }
 
 /// The real OS store: create, reopen, rotate, delete. Touches the user's credential store,
-/// so it is run by hand: `cargo test -p ferrum-connections --test vault -- --ignored`.
+/// so it is run by hand: `cargo test -p ferrum-vault --test vault -- --ignored`.
 #[test]
 #[ignore]
 fn real_os_store_vault() {

@@ -1,5 +1,5 @@
 //! The Connections section of the Agent Customizations view: the UI
-//! on top of `ferrum-connections`. Nothing here runs, reads or creates anything until the
+//! on top of `ferrum-vault`. Nothing here runs, reads or creates anything until the
 //! section is first used (a `connections.*` command; showing the section will start it too
 //! once the view exists, later work): then [`ensure_started`] starts the service thread and
 //! sends `Load`.
@@ -31,10 +31,10 @@ pub mod view;
 
 use crate::notify::Level;
 use crate::workbench::Workbench;
-use ferrum_connections::engine::SystemClock;
-use ferrum_connections::keystore::{OsKeyStore, SERVICE, Setup};
-use ferrum_connections::service::{Command, Event, Failure, FailureCode, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
-use ferrum_connections::vault::{KdfParams, KeyKind};
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::keystore::{OsKeyStore, SERVICE, Setup};
+use ferrum_vault::service::{Command, Event, Failure, FailureCode, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
+use ferrum_vault::vault::{KdfParams, KeyKind};
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -189,7 +189,7 @@ pub fn install(wb: &mut Workbench) {
     // `test_secret_len` (`/connections/testSecretLen`)
     wb.commands.register(
         Cmd::new("connections.test.secretPrompt", "Test Secret Prompt", |wb, _cx, _| {
-            crate::quick_input::open_secret_prompt(wb, "Type a test secret", Some(ferrum_connections::secret::check_secret_value), |wb, _cx, v| {
+            crate::quick_input::open_secret_prompt(wb, "Type a test secret", Some(ferrum_vault::secret::check_secret_value), |wb, _cx, v| {
                 st(wb).test_secret_len = Some(v.len());
             });
         })

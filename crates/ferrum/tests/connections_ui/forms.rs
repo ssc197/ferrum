@@ -1,5 +1,5 @@
 use crate::connections_env::*;
-use ferrum_connections::fake_http::{FakeServer, Script};
+use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 
 fn set(field: &str, value: Value) -> String {

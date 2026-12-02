@@ -9,7 +9,7 @@
 mod connections_env;
 
 use connections_env::*;
-use ferrum_connections::fake_http::{FakeServer, Script};
+use ferrum_vault::fake_http::{FakeServer, Script};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 

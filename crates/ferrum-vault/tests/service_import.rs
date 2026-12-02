@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use ferrum_connections::engine::SystemClock;
-use ferrum_connections::fake_http::{CatalogKey, Fault, FakeServer, Script};
-use ferrum_connections::import::{Format, Source, Status};
-use ferrum_connections::keystore::MemoryKeyStore;
-use ferrum_connections::model::{Instance, Reference, Template};
-use ferrum_connections::secret::SecretValue;
-use ferrum_connections::service::*;
-use ferrum_connections::vault::{KdfParams, Unlock, VAULT_FILE, Vault};
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::fake_http::{CatalogKey, Fault, FakeServer, Script};
+use ferrum_vault::import::{Format, Source, Status};
+use ferrum_vault::keystore::MemoryKeyStore;
+use ferrum_vault::model::{Instance, Reference, Template};
+use ferrum_vault::secret::SecretValue;
+use ferrum_vault::service::*;
+use ferrum_vault::vault::{KdfParams, Unlock, VAULT_FILE, Vault};
 
 const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
 const PASS: &str = "correct horse battery staple";
@@ -574,7 +574,7 @@ fn forget_all_keys_clears_every_field() {
     assert!(f.snap().connections.instances.iter().all(|i| i.fields_set.is_empty()));
     let v = Vault::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
     assert!(v.is_empty());
-    let on_disk: ferrum_connections::model::Connections = serde_json::from_str(&std::fs::read_to_string(f.root().join("connections.json")).unwrap()).unwrap();
+    let on_disk: ferrum_vault::model::Connections = serde_json::from_str(&std::fs::read_to_string(f.root().join("connections.json")).unwrap()).unwrap();
     assert!(on_disk.instances.iter().all(|i| i.fields_set.is_empty()));
 }
 
@@ -602,7 +602,7 @@ fn a_rename_drops_a_result_in_flight() {
     assert!(matches!(f.wait(run), Ok(Outcome::Tests { done: 1, .. })));
     assert!(f.snap().connections.instance(&new).is_none());
     assert!(f.snap().connections.instance(&reference("towns/borough/stage")).unwrap().last_test.is_none());
-    let on_disk: ferrum_connections::model::Connections = serde_json::from_str(&std::fs::read_to_string(f.root().join("connections.json")).unwrap()).unwrap();
+    let on_disk: ferrum_vault::model::Connections = serde_json::from_str(&std::fs::read_to_string(f.root().join("connections.json")).unwrap()).unwrap();
     assert!(on_disk.instances.iter().all(|i| i.last_test.is_none()));
 }
 

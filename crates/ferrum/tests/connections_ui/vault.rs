@@ -38,7 +38,7 @@ fn a_rejected_secret_keeps_the_prompt_and_escape_closes_it() {
 // --- the vault flows -------------------------------------------------------------
 
 #[cfg(not(windows))]
-use ferrum_connections::vault::{KeyKind, Vault};
+use ferrum_vault::vault::{KeyKind, Vault};
 
 /// The new passphrase of the change-passphrase tests (outside Windows).
 const NEW: &str = "a different passphrase 2026";
@@ -299,7 +299,7 @@ fn a_damaged_vault_shows_the_reason_and_start_new_keeps_the_old_file() {
         m["detail"],
         format!(
             "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again.",
-            ferrum_connections::today_utc()
+            ferrum_vault::today_utc()
         )
     );
     assert_eq!(m["buttons"], serde_json::json!(["Start a New Vault", "Cancel"]));

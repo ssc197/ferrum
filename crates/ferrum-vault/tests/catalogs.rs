@@ -2,10 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use ferrum_connections::engine::{AgentRequest, AllowAll, Auth, BasicUser, CallContext, Engine, EngineConfig, RateSpec, SystemClock, Target};
-use ferrum_connections::fake_http::{FakeServer, Script};
-use ferrum_connections::model::Reference;
-use ferrum_connections::secret::{MemorySecrets, SecretId};
+use ferrum_vault::engine::{AgentRequest, AllowAll, Auth, BasicUser, CallContext, Engine, EngineConfig, RateSpec, SystemClock, Target};
+use ferrum_vault::fake_http::{FakeServer, Script};
+use ferrum_vault::model::Reference;
+use ferrum_vault::secret::{MemorySecrets, SecretId};
 
 const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
 

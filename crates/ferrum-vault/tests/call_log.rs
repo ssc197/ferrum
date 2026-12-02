@@ -1,6 +1,6 @@
 //! The call log: lines, query values elided, rotation, clearing.
 
-use ferrum_connections::log::{format_line, format_utc, log_path, CallLog, LogEntry};
+use ferrum_vault::log::{format_line, format_utc, log_path, CallLog, LogEntry};
 
 fn entry(i: usize) -> LogEntry {
     LogEntry {

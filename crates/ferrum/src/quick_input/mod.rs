@@ -11,7 +11,7 @@ pub use providers::{
 
 use crate::icons::{self, Icon};
 use crate::secret_input::SecretInput;
-use ferrum_connections::secret::SecretValue;
+use ferrum_vault::secret::SecretValue;
 use crate::theme::UiTheme;
 use crate::workbench::{Metrics, Workbench};
 use ferrum_gfx::ui::{TextInput, TextInputStyle};

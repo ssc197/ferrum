@@ -24,9 +24,9 @@ use crate::modal::{DetailRow, Modal, Summary, Tone};
 use crate::notify::{Level, ToastAction};
 use crate::quick_input::{self, QuickItem};
 use crate::workbench::Workbench;
-use ferrum_connections::import::{Column, Format, Mapping, PreviewRow, Source, Status};
-use ferrum_connections::model::{Reference, Template};
-use ferrum_connections::service::{Command, Failure, FailureCode, ImportPreview, ImportSource, Outcome, VaultState};
+use ferrum_vault::import::{Column, Format, Mapping, PreviewRow, Source, Status};
+use ferrum_vault::model::{Reference, Template};
+use ferrum_vault::service::{Command, Failure, FailureCode, ImportPreview, ImportSource, Outcome, VaultState};
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -691,7 +691,7 @@ fn move_to_trash(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
     wb.toasts.dismiss_key(TOAST_KEY);
     let (tx, rx) = std::sync::mpsc::channel();
     let waker = wb.waker.clone();
-    let spawned = std::thread::Builder::new().name("ferrum-connections-trash".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("ferrum-vault-trash".into()).spawn(move || {
         let _ = tx.send(trash_file(&p));
         waker();
     });

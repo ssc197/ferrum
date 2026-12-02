@@ -354,7 +354,7 @@ fn the_selected_environment_shows_what_is_set_and_never_a_value() {
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let today = ferrum_connections::today_utc();
+    let today = ferrum_vault::today_utc();
     let d = details(&e, "a.json");
     assert_eq!(
         d,
@@ -789,9 +789,9 @@ fn paint_line(e: &Env, name: &str) -> String {
 
 #[test]
 fn the_section_follows_forge() {
-    use ferrum_connections::fake_http::{FakeServer, Script};
+    use ferrum_vault::fake_http::{FakeServer, Script};
     use serde_json::json;
-    let (script, keys) = Script::catalogs(include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv"));
+    let (script, keys) = Script::catalogs(include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv"));
     let server = FakeServer::start(script).expect("the fake server");
     let e = env();
     settings(&e, json!({"workbench.colorTheme": "Ferrum Forge"}));

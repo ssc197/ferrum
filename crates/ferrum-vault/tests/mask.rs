@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use ferrum_connections::engine::mask::{MaskItem, Masker};
+use ferrum_vault::engine::mask::{MaskItem, Masker};
 
 const SECRET: &str = "sk-lf/ab+cd=\"q\\x é<1>&";
 const TOKEN: &str = "tok_8f3a9c2e1d";

@@ -3,8 +3,8 @@
 //! `zq7canary`; no dump, no painted text and no file the run left may hold it.
 
 use crate::connections_env::*;
-use ferrum_connections::fake_http::{FakeServer, Script};
-use ferrum_connections::model::Template;
+use ferrum_vault::fake_http::{FakeServer, Script};
+use ferrum_vault::model::Template;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 

@@ -271,11 +271,11 @@ fn connections_painted_clean(e: &connections_env::Env, secrets: &[&str]) {
 #[test]
 #[ignore]
 fn connections_screenshots() {
-    use ferrum_connections::fake_http::{FakeServer, Script};
-    use ferrum_connections::log::{CallLog, LogEntry};
+    use ferrum_vault::fake_http::{FakeServer, Script};
+    use ferrum_vault::log::{CallLog, LogEntry};
     use connections_env as ce;
     let dir = out_dir();
-    let csv_keys = include_str!("../../ferrum-connections/tests/fixtures/catalogs-keys.csv");
+    let csv_keys = include_str!("../../ferrum-vault/tests/fixtures/catalogs-keys.csv");
     let forge = json!({"workbench.colorTheme": "Ferrum Forge"});
 
     // 1: the tree with its states (✓ ✕ ● !), a selected row with its details, the switch
@@ -379,7 +379,7 @@ fn connections_screenshots() {
     for n in 0..14u64 {
         let (status, outcome) = if n % 5 == 3 { (Some(401), "failed") } else { (Some(200), "ok") };
         let entry = LogEntry {
-            at: ferrum_connections::log::format_utc(1_700_000_000 + n * 61),
+            at: ferrum_vault::log::format_utc(1_700_000_000 + n * 61),
             connection: "catalogs/catalog/stage".into(),
             method: "GET".into(),
             path: if n % 2 == 0 { "/echo".into() } else { format!("/v1/applications/{n}") },

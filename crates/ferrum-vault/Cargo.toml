@@ -1,8 +1,8 @@
 [package]
-name = "ferrum-connections"
+name = "ferrum-vault"
 version = "0.1.0"
 edition = "2024"
-description = "Ferrum Connections, headless: the API keys and MCP tokens vault, the connection model, the import parsers, the request engine (URL rule, HTTP, masking, limits) and the call log"
+description = "Ferrum Vault, headless: the encrypted vault file for API keys and MCP tokens, the connection model, the import parsers, the request engine (URL rule, HTTP, masking, limits) and the call log"
 
 # `getrandom`, `base64` and `serde_json` are the versions already in the tree. `argon2` is
 # the passphrase vault's key derivation. The OS key store is `ferrum-platform`'s

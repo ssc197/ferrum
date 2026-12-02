@@ -1,7 +1,7 @@
 //! Filter words for the Connections section (`env:`, `project:`, `state:`).
 
-use ferrum_connections::filter::{Filter, StateWord};
-use ferrum_connections::model::{FieldInfo, Instance, LastTest, Reference, Template};
+use ferrum_vault::filter::{Filter, StateWord};
+use ferrum_vault::model::{FieldInfo, Instance, LastTest, Reference, Template};
 
 fn template(name: &str, description: &str) -> Template {
     serde_json::from_value(serde_json::json!({

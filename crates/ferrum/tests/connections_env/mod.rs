@@ -7,13 +7,13 @@
 #[path = "../common/mod.rs"]
 pub mod common;
 
-use ferrum_connections::fake_http::{CatalogKey, Script};
-use ferrum_connections::model::{Connections, FieldInfo, Instance, Reference, Template};
-use ferrum_connections::secret::{SecretId, SecretValue};
+use ferrum_vault::fake_http::{CatalogKey, Script};
+use ferrum_vault::model::{Connections, FieldInfo, Instance, Reference, Template};
+use ferrum_vault::secret::{SecretId, SecretValue};
 #[cfg(windows)]
-use ferrum_connections::service::key_account;
-use ferrum_connections::store::ConnectionsDir;
-use ferrum_connections::vault::{Change, KdfParams, NewKey, Unlock, Vault};
+use ferrum_vault::service::key_account;
+use ferrum_vault::store::ConnectionsDir;
+use ferrum_vault::vault::{Change, KdfParams, NewKey, Unlock, Vault};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,7 +28,7 @@ pub const REFRESH: &str = "cmd connections.refresh\nwait-for 15000 /connections/
 /// snapshot.
 pub const SHOWN: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /connections/loaded == true\n";
 
-const CATALOGS_CSV: &str = include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv");
+const CATALOGS_CSV: &str = include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv");
 
 pub struct Env {
     _dir: tempfile::TempDir,
@@ -41,7 +41,7 @@ impl Drop for Env {
     fn drop(&mut self) {
         // the key-store vault of this config directory has its own OS item: remove it
         #[cfg(windows)]
-        let _ = ferrum_platform::keystore::delete(ferrum_connections::keystore::SERVICE, &key_account(Some(&self.cfg)));
+        let _ = ferrum_platform::keystore::delete(ferrum_vault::keystore::SERVICE, &key_account(Some(&self.cfg)));
     }
 }
 
@@ -175,7 +175,7 @@ pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
     for t in templates {
         conns.add_template(t.clone()).expect("a valid template");
     }
-    let today = ferrum_connections::today_utc();
+    let today = ferrum_vault::today_utc();
     let mut changes = Vec::new();
     for (reference, fields) in keys {
         let r = Reference::parse(reference).expect("a reference");
@@ -193,7 +193,7 @@ pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
 
 #[cfg(windows)]
 fn open_or_create_vault(e: &Env, dir: &ConnectionsDir) -> Vault {
-    let ks = ferrum_connections::keystore::OsKeyStore { service: ferrum_connections::keystore::SERVICE.into(), account: key_account(Some(&e.cfg)) };
+    let ks = ferrum_vault::keystore::OsKeyStore { service: ferrum_vault::keystore::SERVICE.into(), account: key_account(Some(&e.cfg)) };
     match Vault::probe(dir.root()).expect("probe") {
         Some(_) => Vault::open(dir.root(), Unlock::KeyStore(&ks)).expect("open the vault"),
         None => Vault::create(dir.root(), NewKey::KeyStore(&ks)).expect("create the vault"),
@@ -215,7 +215,7 @@ fn open_or_create_vault(_e: &Env, dir: &ConnectionsDir) -> Vault {
 pub fn seed_many(e: &Env, templates: usize, projects: usize) -> usize {
     let dir = ConnectionsDir::open(&e.cfg).expect("the connections directory");
     let mut conns = Connections::default();
-    let today = ferrum_connections::today_utc();
+    let today = ferrum_vault::today_utc();
     for t in 0..templates {
         let mut tpl = catalogs_template("http://127.0.0.1:9");
         tpl.name = format!("t{t}");

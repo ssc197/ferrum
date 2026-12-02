@@ -1,10 +1,10 @@
 use crate::connections_env::*;
-use ferrum_connections::log::{CallLog, LogEntry};
+use ferrum_vault::log::{CallLog, LogEntry};
 use serde_json::json;
 
 fn entry(n: u64, connection: &str, path: &str) -> LogEntry {
     LogEntry {
-        at: ferrum_connections::log::format_utc(1_700_000_000 + n),
+        at: ferrum_vault::log::format_utc(1_700_000_000 + n),
         connection: connection.into(),
         method: "GET".into(),
         path: path.into(),
@@ -29,7 +29,7 @@ fn seeded(entries: &[(&str, &str)]) -> Env {
     e
 }
 
-fn billing() -> ferrum_connections::model::Template {
+fn billing() -> ferrum_vault::model::Template {
     let mut t = catalogs_template("http://127.0.0.1:9");
     t.name = "billing".into();
     t.has_projects = false;

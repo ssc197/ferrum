@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use ferrum_connections::engine::SystemClock;
-use ferrum_connections::fake_http::{CatalogKey, Fault, FakeServer, Script};
-use ferrum_connections::keystore::MemoryKeyStore;
-use ferrum_connections::model::{Instance, LastTest, Reference, Template};
-use ferrum_connections::secret::{SecretSource, SecretValue};
-use ferrum_connections::service::*;
-use ferrum_connections::store::ConnectionsDir;
-use ferrum_connections::vault::{KdfParams, Unlock, VAULT_FILE, Vault};
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::fake_http::{CatalogKey, Fault, FakeServer, Script};
+use ferrum_vault::keystore::MemoryKeyStore;
+use ferrum_vault::model::{Instance, LastTest, Reference, Template};
+use ferrum_vault::secret::{SecretSource, SecretValue};
+use ferrum_vault::service::*;
+use ferrum_vault::store::ConnectionsDir;
+use ferrum_vault::vault::{KdfParams, Unlock, VAULT_FILE, Vault};
 
 const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
 const PASS: &str = "correct horse battery staple";

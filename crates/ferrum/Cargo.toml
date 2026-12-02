@@ -27,7 +27,7 @@ ferrum-platform = { path = "../ferrum-platform" }
 ferrum-remote = { path = "../ferrum-remote" }
 ferrum-agent = { path = "../ferrum-agent" }
 # Connections: the vault, the request engine and the log.
-ferrum-connections = { path = "../ferrum-connections" }
+ferrum-vault = { path = "../ferrum-vault" }
 zeroize = "1"
 # Collaboration: sessions, the gateway, the guest's transport.
 ferrum-collab = { path = "../ferrum-collab" }

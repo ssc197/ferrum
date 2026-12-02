@@ -6,14 +6,14 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ferrum_connections::engine::SystemClock;
-use ferrum_connections::keystore::{MemoryKeyStore, Setup};
-use ferrum_connections::model::{Instance, Reference, Template};
-use ferrum_connections::secret::SecretValue;
-use ferrum_connections::service::*;
-use ferrum_connections::store::{CONNECTIONS_FILE, ConnectionsDir};
-use ferrum_connections::secret::SecretSource;
-use ferrum_connections::vault::{KdfParams, KeyKind, Unlock, VAULT_FILE, Vault};
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::keystore::{MemoryKeyStore, Setup};
+use ferrum_vault::model::{Instance, Reference, Template};
+use ferrum_vault::secret::SecretValue;
+use ferrum_vault::service::*;
+use ferrum_vault::store::{CONNECTIONS_FILE, ConnectionsDir};
+use ferrum_vault::secret::SecretSource;
+use ferrum_vault::vault::{KdfParams, KeyKind, Unlock, VAULT_FILE, Vault};
 
 const CANARY: &str = "sk-canary-0123456789";
 const PASS: &str = "correct horse battery staple";
@@ -218,7 +218,7 @@ fn first_secret_creates_a_key_store_vault_in_one_write() {
     let inst = snap.connections.instance(&reference("catalogs/catalog/stage")).unwrap();
     assert_eq!(inst.fields_set["secret_key"].len, 20);
     assert_eq!(inst.fields_set["public_key"].len, 19);
-    assert_eq!(inst.fields_set["secret_key"].changed, ferrum_connections::today_utc());
+    assert_eq!(inst.fields_set["secret_key"].changed, ferrum_vault::today_utc());
     assert!(!format!("{snap:?}").contains("canary"));
     // Both values went in ONE apply: the new vault's generation 0, then 1.
     let v = Vault::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
@@ -316,7 +316,7 @@ fn a_damaged_vault_is_never_overwritten() {
     assert_eq!(run(Command::RemoveKeys { reference: reference("catalogs/catalog/stage") }, &mut last).unwrap_err().code, FailureCode::VaultFailed);
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "the damaged file is left as it is");
     run(Command::StartNewVault, &mut last).unwrap();
-    let today = ferrum_connections::today_utc();
+    let today = ferrum_vault::today_utc();
     assert!(f.root().join(format!("{VAULT_FILE}.damaged-{today}")).exists());
     assert!(!path.exists());
     let snap = last.as_ref().unwrap();
@@ -450,7 +450,7 @@ fn the_service_is_silent_when_idle() {
 #[test]
 fn the_key_account_is_per_overridden_directory() {
     assert_eq!(key_account(None), "vault-key-v1");
-    assert_eq!(key_account(None), ferrum_connections::keystore::ACCOUNT);
+    assert_eq!(key_account(None), ferrum_vault::keystore::ACCOUNT);
     let a = key_account(Some(Path::new("/home/u/.config/ferrum-test-a")));
     let b = key_account(Some(Path::new("/home/u/.config/ferrum-test-b")));
     assert_ne!(a, b);

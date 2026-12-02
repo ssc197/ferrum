@@ -14,7 +14,7 @@
 //!   Ctrl+Insert, Shift+Delete, Ctrl+Z, Ctrl+Y, the arrows, Home, End and IME preedit do
 //!   nothing.
 
-use ferrum_connections::secret::SecretValue;
+use ferrum_vault::secret::SecretValue;
 use ferrum_gfx::ui::{TextInputResponse, TextInputStyle};
 use ferrum_gfx::{Cx, Event, Key, MouseButton, Point, Rect, RectStyle, Scene};
 use std::fmt;
