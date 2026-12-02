@@ -285,6 +285,8 @@ pub struct Custom {
     pub live_sent: u64,
     /// The Routines sections (`crate::routines`).
     pub routines: crate::routines::Routines,
+    /// The Connections section (`crate::connections`).
+    pub connections: crate::connections::Conn,
     /// Feedback of running actions (`progress`).
     pub progress: progress::Progress,
 }
@@ -331,6 +333,7 @@ impl Default for Custom {
             started: None,
             live_sent: 0,
             routines: Default::default(),
+            connections: Default::default(),
             progress: Default::default(),
         }
     }

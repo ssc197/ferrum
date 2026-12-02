@@ -12,6 +12,7 @@ pub mod clock;
 pub mod collab;
 pub mod applog;
 pub mod commands;
+pub mod connections;
 pub mod dialogs;
 pub mod docs;
 pub mod editor;
