@@ -28,6 +28,9 @@ use std::rc::Rc;
 /// What runs once the vault can be used.
 type Then = Box<dyn FnOnce(&mut Workbench, &mut Cx)>;
 
+/// A vault command's body (run only outside a guest window).
+type Action = fn(&mut Workbench, &mut Cx);
+
 /// The secret step that is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asking {
@@ -98,7 +101,7 @@ fn vault(wb: &Workbench) -> Option<(VaultState, Option<KeyKind>)> {
 /// Register the vault commands (palette category "Connections").
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
-    let host_only = |f: fn(&mut Workbench, &mut Cx)| {
+    let host_only = |f: Action| {
         move |wb: &mut Workbench, cx: &mut Cx, _: &Value| {
             if guest(wb) {
                 wb.notify(Level::Info, GUEST);
@@ -107,7 +110,7 @@ pub fn register(wb: &mut Workbench) {
             }
         }
     };
-    let cmds: [(&str, &str, fn(&mut Workbench, &mut Cx)); 6] = [
+    let cmds: [(&str, &str, Action); 6] = [
         ("connections.setPassphrase", "Set Vault Passphrase...", |wb, cx| after_load(wb, cx, set_passphrase)),
         ("connections.unlock", "Unlock Vault...", |wb, cx| after_load(wb, cx, |wb, cx| need(wb, cx, None))),
         ("connections.lockVault", "Lock Vault", |wb, _| lock(wb)),
