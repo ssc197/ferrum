@@ -255,6 +255,13 @@ fn finish(wb: &mut Workbench, cx: &mut Cx) {
     wb.agent.handoff.written += 1;
     wb.agent.handoff.last_doc = Some(path.clone());
     set_stage(wb, Stage::Review { path: path.clone() });
+    if crate::agent_mode::is_agent(wb) {
+        // Agent Mode: the document in the side pane with its actions; the pane is the
+        // prompt, so no sticky notification
+        crate::agent_mode::pane::open_doc(wb, cx, crate::agent_mode::pane::Doc { title: "Handoff".into(), text, handoff: Some(path) });
+        wb.agent.chat_dirty = true;
+        return;
+    }
     wb.open_file(cx, &path, OpenOptions::default());
     wb.toasts.push_keyed(
         TOAST_REVIEW,
@@ -274,6 +281,11 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
     f.agent = wb.agent.display_name(&job.conn);
     f.folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     f.branch = wb.workspace.as_ref().and_then(|w| w.branch.clone());
+    // the git service is dormant in Agent Mode: the branch from `.git/HEAD` (no `git`
+    // process)
+    if f.branch.is_none() && !super::hostfs::folder_is_remote(wb) {
+        f.branch = super::hostfs::git_head_branch(wb, &root);
+    }
     // the mode the USER had (the notes request switched the chat to the read-only one)
     if matches!(job.stage, Stage::Notes { .. } | Stage::Mode { .. }) {
         f.mode = wb.agent.handoff_prev_mode.clone().or(f.mode);
@@ -305,7 +317,7 @@ fn build(wb: &Workbench, job: &Job) -> (String, String) {
 }
 
 /// The document as it is now: the open buffer (edited or not), else the file.
-fn current_text(wb: &Workbench, path: &Path) -> Option<String> {
+pub(crate) fn current_text(wb: &Workbench, path: &Path) -> Option<String> {
     let norm = crate::docs::normalize_path(path);
     match wb.docs.iter().find(|d| d.buffer.path().map(crate::docs::normalize_path).as_deref() == Some(norm.as_path())) {
         Some(d) => Some(d.buffer.text()),
@@ -360,6 +372,7 @@ pub fn continue_with(wb: &mut Workbench, cx: &mut Cx, agent: &str) {
         wb.save_doc(cx, id, crate::docs::lane::SaveKind::Manual);
     }
     wb.toasts.dismiss_key(TOAST_REVIEW);
+    crate::agent_mode::pane::close_doc_of(wb, cx, &path);
     let (_, at) = hf::local_time(ferrum_agent::util::now_ms());
     wb.agent.handoff.handed.insert(extras_key(&conn, &session), Handed { at: at.clone(), doc: path.clone() });
     wb.agent.handoff.job = None;

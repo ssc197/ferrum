@@ -407,6 +407,8 @@ pub enum Focus {
     Panel,
     /// The Secondary Side Bar (VS Code's auxiliary bar: Chat).
     Aux,
+    /// Agent Mode's side pane.
+    Pane,
 }
 
 /// The opened folder and its background services, on the window's host (`crate::host`).

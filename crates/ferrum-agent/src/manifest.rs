@@ -447,6 +447,17 @@ pub struct Tracker {
     walk_delay: std::time::Duration,
 }
 
+/// The regular files of a snapshot ([`Tracker::paths`]), without the Git directories the
+/// snapshot also records.
+#[derive(Clone, Debug)]
+pub struct Paths(pub Arc<Manifest>);
+
+impl Paths {
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.0.entries.iter().filter(|(p, s)| s.kind == 'f' && !p.components().any(|c| c.as_os_str() == ".git")).map(|(p, _)| p.as_path())
+    }
+}
+
 /// One snapshot of a [`Tracker`] and the paths it recorded anew (`None`: the whole folder
 /// was walked).
 pub struct Taken {
@@ -504,6 +515,12 @@ impl Tracker {
     /// The last snapshot taken, if any.
     pub fn last(&self) -> Option<Arc<Manifest>> {
         self.base.clone()
+    }
+
+    /// The regular files the last snapshot holds (up to its bound), as a cheap `Arc` of it:
+    /// Agent Mode's `@` lists them instead of the finder's.
+    pub fn paths(&self) -> Option<Paths> {
+        self.base.clone().map(Paths)
     }
 
     pub fn root(&self) -> &Path {
@@ -816,6 +833,25 @@ mod tests {
         // bounded: control files are still compared
         let small = snapshot(&dir, 1);
         assert!(small.truncated && small.entries.contains_key(&dir.join(".git/config")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_lists_the_regular_files_of_the_last_snapshot() {
+        let dir = std::env::temp_dir().join(format!("ferrum-manifest-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "a").unwrap();
+        std::fs::write(dir.join("src/deep/z.md"), "z").unwrap();
+        std::fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+        let mut t = Tracker::new(&dir, MAX_ENTRIES);
+        assert!(t.paths().is_none(), "nothing before the first snapshot");
+        let _ = t.snapshot();
+        let p = t.paths().unwrap();
+        let mut files: Vec<PathBuf> = p.files().map(Path::to_path_buf).collect();
+        files.sort();
+        assert_eq!(files, vec![dir.join("src/a.rs"), dir.join("src/deep/z.md")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

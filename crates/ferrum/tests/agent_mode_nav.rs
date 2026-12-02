@@ -33,8 +33,19 @@ const F: &str = "66666666-6666-4666-8666-666666666666"; // WSL, 2 days
 const SCRATCH_NAME: &str = "20261130-a1b2c3";
 const WSL_KEY: &str = "WSL: Ubuntu:/home/u/proj";
 
+/// The "now" of these tests: noon UTC of the current UTC day, given to the app as
+/// `FERRUM_TEST_NOW_MS` with `TZ=UTC`, and the fixture's times are relative to it. The day
+/// grouping is then the same whenever the run happens (a run across midnight included).
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64
+    static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *NOW.get_or_init(|| {
+        let real = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64;
+        real.div_euclid(86_400_000) * 86_400_000 + 12 * 3_600_000
+    })
+}
+
+fn fixed_now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms() as u64)
 }
 
 fn home(e: &Env) -> PathBuf {
@@ -66,7 +77,7 @@ fn session(e: &Env, folder: &Path, id: &str, prompt: &str, age: Duration) {
     s += &(json!({"type": "assistant", "cwd": f, "sessionId": id, "message": {"role": "assistant", "content": [{"type": "text", "text": format!("Answer to {prompt}")}]}}).to_string() + "\n");
     let p = dir.join(format!("{id}.jsonl"));
     std::fs::write(&p, s).unwrap();
-    std::fs::File::options().write(true).open(&p).unwrap().set_modified(SystemTime::now() - age).unwrap();
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(fixed_now() - age).unwrap();
 }
 
 fn entry(folder: &str, agent: &str, id: &str, title: &str, age_s: i64, pinned: bool) -> Value {
@@ -136,6 +147,8 @@ fn run_nav(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_SCRATCH_DIR", scratch_root(e))
         .env("FERRUM_LOG", "warn")
+        .env("FERRUM_TEST_NOW_MS", now_ms().to_string())
+        .env("TZ", "UTC")
         .env("HOME", home(e))
         .env_remove("CLAUDE_CONFIG_DIR")
         .env("CODEX_HOME", home(e).join(".codex"))
@@ -511,4 +524,59 @@ fn the_keyboard_order_of_the_nav() {
     let o = state(&e, "opened.json");
     assert_eq!(o["focus"], "aux", "Enter opens the chat and moves to the composer");
     assert_eq!(row(&o, "Write the docs")["current"], true);
+}
+
+/// The day groups at the edges, with the clock fixed by `FERRUM_TEST_NOW_MS` (UTC): just
+/// after midnight a chat of 23:59 is yesterday's; just before midnight both are today's;
+/// six calendar days back is "Last 7 days", seven is "Older".
+#[test]
+fn day_groups_at_midnight_and_the_seven_day_edge_with_a_fixed_clock() {
+    let e = env_claude();
+    let day = 86_400_000i64;
+    let midnight = now_ms().div_euclid(day) * day;
+    let at = |ms: i64, title: &str, id: &str| json!({"folder": p(&e.ws), "agent": "claude-code", "id": id, "title": title, "created": ms, "updated": ms, "messages": 1, "pinned": false});
+    let ix = json!({
+        "version": 1,
+        "entries": [
+            at(midnight - 10_000, "Late last night", "a1111111-1111-4111-8111-111111111111"),
+            at(midnight + 10_000, "Just after midnight", "a2222222-2222-4222-8222-222222222222"),
+            at(midnight - 6 * day + 1_000, "Six days back", "a3333333-3333-4333-8333-333333333333"),
+            at(midnight - 6 * day - 1_000, "Seven days back", "a4444444-4444-4444-8444-444444444444"),
+        ],
+        "hidden": [], "cleared": {}, "open": {},
+    });
+    std::fs::write(e.root.join("state/chat-history.json"), ix.to_string()).unwrap();
+    let groups = |now: i64| {
+        let script_path = e.root.join("script.txt");
+        std::fs::write(&script_path, format!("{SETTLE}{}", dump(&e, "g.json"))).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+        cmd.arg("--no-render").arg("--script").arg(&script_path).arg("--agent").arg(&e.ws);
+        cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+            .env("FERRUM_STATE_DIR", e.root.join("state"))
+            .env("FERRUM_SCRATCH_DIR", scratch_root(&e))
+            .env("FERRUM_LOG", "warn")
+            .env("FERRUM_TEST_NOW_MS", now.to_string())
+            .env("TZ", "UTC")
+            .env("HOME", home(&e))
+            .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+        let out = agent_env::common::output(&mut cmd);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let st = state(&e, "g.json");
+        nav(&st)["sections"].as_array().unwrap().iter().map(|s| (s["title"].as_str().unwrap().to_string(), titles(s))).collect::<Vec<_>>()
+    };
+    let after = groups(midnight + 30_000);
+    assert_eq!(
+        after,
+        vec![
+            ("Today".to_string(), vec!["Just after midnight".to_string()]),
+            ("Yesterday".to_string(), vec!["Late last night".to_string()]),
+            ("Last 7 days".to_string(), vec!["Six days back".to_string()]),
+            ("Older".to_string(), vec!["Seven days back".to_string()]),
+        ],
+        "just after midnight"
+    );
+    let before = groups(midnight - 1_000);
+    assert_eq!(before[0], ("Today".to_string(), vec!["Just after midnight".to_string(), "Late last night".to_string()]), "just before midnight: {before:?}");
+    // seen the evening before, the 6-day chat is 5 days back and the 7-day one 6: both in the week
+    assert_eq!(before[1], ("Last 7 days".to_string(), vec!["Six days back".to_string(), "Seven days back".to_string()]), "{before:?}");
 }

@@ -265,6 +265,27 @@ pub fn revert_turn_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     let Some(c) = compute(wb) else { return };
     let not_undone = if c.side_effects.is_empty() { String::new() } else { format!(" Not undone: {}.", c.side_effects.join("; ")) };
     match wb.revert_group_everywhere(c.group) {
+        Ok(docs) if crate::agent_mode::is_agent(wb) => {
+            // Agent Mode: no tab can show an unsaved revert, so the reverted files are saved
+            // at once
+            save_reverted(wb, cx, &docs);
+            for f in &c.review.files {
+                wb.agent.review.decided(&f.path, "reverted (whole turn)");
+            }
+            let created = created_files(wb, &c.conn, c.turn);
+            let msg = format!(
+                "Restored {} file{} on disk to what they were before turn {}. Commands that ran are not undone.{not_undone}",
+                docs.len(),
+                if docs.len() == 1 { "" } else { "s" },
+                c.turn.0
+            );
+            if !created.is_empty() {
+                let actions = vec![ToastAction::new("Delete Files the Agent Created\u{2026}", "agent.deleteCreatedFiles", Value::Null)];
+                wb.toasts.push_keyed("agent.revert", Level::Info, &msg, actions, true);
+            }
+            wb.agent.review.created = created;
+            wb.agent.review.last_action = Some(msg);
+        }
         Ok(docs) => {
             for id in &docs {
                 if wb.docs.get(*id).is_some_and(|d| d.views == 0) {
@@ -361,8 +382,20 @@ pub fn delete_created_cmd(wb: &mut Workbench, _cx: &mut Cx, _a: &Value) {
     wb.show_modal(if trash { m } else { m.irreversible(0) });
 }
 
-/// Revert one file: the turn's group in that document only.
-pub fn revert_file(wb: &mut Workbench, path: &Path) {
+/// Agent Mode: save the documents a revert changed through the save pipeline (Save All's
+/// kind: a conflicted one is skipped with the existing message; no format on save, as no
+/// language server exists in Agent Mode). `SavedByFerrum` records each save, so the next
+/// turn's Review attributes it "saved by you".
+fn save_reverted(wb: &mut Workbench, cx: &mut Cx, docs: &[crate::docs::DocId]) {
+    for id in docs {
+        if wb.docs.get(*id).is_some_and(|d| d.is_dirty()) {
+            wb.save_doc(cx, *id, crate::docs::lane::SaveKind::SaveAll);
+        }
+    }
+}
+
+/// Revert one file: the turn's group in that document only (Agent Mode: saved at once).
+pub fn revert_file(wb: &mut Workbench, cx: &mut Cx, path: &Path) {
     let Some(c) = compute(wb) else { return };
     let Some(id) = super::hostfs::doc_of(wb, path) else { return };
     let r = {
@@ -382,15 +415,21 @@ pub fn revert_file(wb: &mut Workbench, path: &Path) {
         Ok(edits) => {
             wb.notify_edit(id, None, &edits, EditOrigin::Command);
             wb.agent.review.decided(path, "reverted");
-            wb.agent.review.last_action = Some(format!("Reverted the turn's changes to {name} (the disk keeps them until you save)."));
+            if crate::agent_mode::is_agent(wb) {
+                save_reverted(wb, cx, &[id]);
+                wb.agent.review.last_action = Some(format!("Restored {name} on disk to what it was before this turn."));
+            } else {
+                wb.agent.review.last_action = Some(format!("Reverted the turn's changes to {name} (the disk keeps them until you save)."));
+            }
         }
         Err(e) => wb.agent.review.last_action = Some(format!("{name} cannot be reverted alone: {e}. Nothing was changed.")),
     }
     wb.agent.review.invalidate();
 }
 
-/// Revert one hunk: replace its new lines with its old text
-pub fn revert_hunk(wb: &mut Workbench, path: &Path, key: HunkKey) {
+/// Revert one hunk: replace its new lines with its old text (refused when the document
+/// changed since the review was computed). Agent Mode: that file is saved at once.
+pub fn revert_hunk(wb: &mut Workbench, cx: &mut Cx, path: &Path, key: HunkKey) {
     let Some(c) = compute(wb) else { return };
     let Some(f) = c.review.files.iter().find(|f| f.path == path) else { return };
     let Some(h) = f.hunks.iter().find(|h| h.key == key) else { return };
@@ -405,11 +444,35 @@ pub fn revert_hunk(wb: &mut Workbench, path: &Path, key: HunkKey) {
     if r.is_ok() {
         wb.agent.review.decided(path, "one hunk reverted");
     }
+    let agent_mode = crate::agent_mode::is_agent(wb);
+    if r.is_ok() && agent_mode {
+        save_reverted(wb, cx, &[id]);
+    }
     wb.agent.review.last_action = Some(match r {
+        Ok(_) if agent_mode => "Restored one hunk on disk to what it was before this turn.".into(),
         Ok(_) => "Reverted one hunk (the disk keeps it until you save).".into(),
         Err(e) => format!("The hunk could not be reverted: {e:?}"),
     });
     wb.agent.review.invalidate();
+}
+
+/// `agent.revertFile {"path"}`: Revert File on the turn under review.
+pub fn revert_file_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    arg_turn(wb, a);
+    if let Some(p) = a.get("path").and_then(Value::as_str) {
+        revert_file(wb, cx, Path::new(p));
+    }
+}
+
+/// `agent.revertHunk {"path", "hunk": n}`: Revert Hunk on the n-th hunk of that file in the
+/// turn under review.
+pub fn revert_hunk_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    arg_turn(wb, a);
+    let Some(p) = a.get("path").and_then(Value::as_str).map(PathBuf::from) else { return };
+    let n = a.get("hunk").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let Some(c) = compute(wb) else { return };
+    let Some(key) = c.review.files.iter().find(|f| f.path == p).and_then(|f| f.hunks.get(n)).map(|h| h.key) else { return };
+    revert_hunk(wb, cx, &p, key);
 }
 
 /// Replay: `{"step": k}` (or `{"delta": ±1}`), opens the document state at that step.
@@ -566,6 +629,9 @@ enum Act {
     ExtRevert(String),
 }
 
+/// Syntax colours of one hunk side: per line, the style runs.
+type HunkColours = std::rc::Rc<Vec<Vec<(std::ops::Range<usize>, TextStyle)>>>;
+
 #[derive(Default)]
 pub struct ReviewView {
     acts: Vec<(Rect, Act)>,
@@ -577,11 +643,36 @@ pub struct ReviewView {
     expanded: BTreeMap<PathBuf, bool>,
     show_collapsed: BTreeMap<PathBuf, bool>,
     rect: Rect,
+    /// Painted in Agent Mode's side pane: no header tabs, no
+    /// Replay, the pane's hunk painter with syntax colours.
+    pub pane: bool,
+    /// The file to scroll to (and expand) on the next paint.
+    reveal: Option<PathBuf>,
+    /// Syntax colours per hunk side (hunk key, new side), computed within the chat frame's
+    /// layout budget; a hunk not highlighted yet is painted plain and repainted once.
+    hl: std::collections::HashMap<(u64, bool), HunkColours>,
+    /// The last paint: hunks painted, of them highlighted, waiting for colours.
+    pub painted_hunks: usize,
+    pub painted_highlighted: usize,
+    pub painted_pending: usize,
 }
 
 impl ReviewView {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// The pane's review: `file` is scrolled to and expanded on the next paint.
+    pub fn reveal(&mut self, file: Option<PathBuf>) {
+        if let Some(f) = &file {
+            self.expanded.insert(f.clone(), true);
+        } else {
+            self.scroll = 0.0;
+        }
+        self.reveal = file;
+        self.focus = None;
+    }
+    pub fn set_focused(&mut self, f: bool) {
+        self.focused = f;
     }
     fn push(&mut self, r: Rect, a: Act) -> usize {
         self.acts.push((r, a));
@@ -594,6 +685,8 @@ impl ReviewView {
     fn button(&mut self, scene: &mut Scene, cx: &mut Cx, wb: &Workbench, x: f32, y: f32, label: &str, a: Act, primary: bool) -> f32 {
         let th = &wb.theme;
         let m = wb.m;
+        // the side pane holds no Ember element
+        let primary = primary && !self.pane;
         let l = cx.text().shape(label, FontId::UI, m.ui, if primary { th.button_fg } else { th.button_secondary_fg });
         let r = Rect::new(x, y, l.width() + m.px(16.0), m.px(24.0));
         let i = self.push(r, a);
@@ -713,15 +806,26 @@ impl SidebarView for ReviewView {
         self.rect = rect;
         let th = wb.theme.clone();
         let m = wb.m;
-        let header = header_rect(&m, rect);
-        let rect = below_header(&m, rect);
+        // the pane paints its own header: no tabs there
+        let rect = if self.pane {
+            rect
+        } else {
+            let header = header_rect(&m, rect);
+            let rect = below_header(&m, rect);
+            let tabs = header_tabs(wb, cx, header);
+            let kc = self.push(tabs.chat, Act::TabChat);
+            let kh = self.push(tabs.history, Act::History);
+            let hot = [self.hover == Some(kc), false, self.hover == Some(kh)];
+            let foc = [self.focused && self.focus == Some(kc), false, self.focused && self.focus == Some(kh)];
+            paint_header(wb, scene, cx, header, &tabs, true, hot, foc);
+            rect
+        };
         self.rect = rect;
-        let tabs = header_tabs(wb, cx, header);
-        let kc = self.push(tabs.chat, Act::TabChat);
-        let kh = self.push(tabs.history, Act::History);
-        let hot = [self.hover == Some(kc), false, self.hover == Some(kh)];
-        let foc = [self.focused && self.focus == Some(kc), false, self.focused && self.focus == Some(kh)];
-        paint_header(wb, scene, cx, header, &tabs, true, hot, foc);
+        self.painted_hunks = 0;
+        self.painted_highlighted = 0;
+        self.painted_pending = 0;
+        let mut reveal_y: Option<f32> = None;
+        let deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + super::chat::CHAT_LAYOUT_BUDGET_NS);
         let pad = m.px(12.0);
         let w = rect.w - pad * 2.0;
         scene.push_clip(rect);
@@ -756,8 +860,11 @@ impl SidebarView for ReviewView {
         let mut bx = x;
         bx = self.button(scene, cx, wb, bx, y, "Keep", Act::Keep, true);
         bx = self.button(scene, cx, wb, bx, y, "Revert This Turn", Act::Revert, false);
-        bx = self.button(scene, cx, wb, bx, y, "\u{25c0}", Act::ReplayPrev, false);
-        let _ = self.button(scene, cx, wb, bx, y, "Replay \u{25b6}", Act::ReplayNext, false);
+        // Replay needs an editor: not in Agent Mode's pane
+        if !self.pane {
+            bx = self.button(scene, cx, wb, bx, y, "\u{25c0}", Act::ReplayPrev, false);
+            let _ = self.button(scene, cx, wb, bx, y, "Replay \u{25b6}", Act::ReplayNext, false);
+        }
         y += m.px(32.0);
         if let Some(a) = wb.agent.review.last_action.clone() {
             let st = crate::lsp::markdown::Style { th: &th, m: &m, fg: th.fg, default_lang: None };
@@ -848,6 +955,9 @@ impl SidebarView for ReviewView {
         for &fi in &c.review.order {
             let Some(f) = c.review.files.get(fi) else { continue };
             let open = *self.expanded.get(&f.path).unwrap_or(&(fi == c.review.order[0]));
+            if self.reveal.as_ref() == Some(&f.path) {
+                reveal_y = Some(y + self.scroll - rect.y);
+            }
             let row = Rect::new(x - m.px(4.0), y, w + m.px(8.0), m.px(24.0));
             let k = self.push(row, Act::ToggleFile(f.path.clone()));
             if self.hot(k) {
@@ -909,6 +1019,10 @@ impl SidebarView for ReviewView {
                 bx = self.button(scene, cx, wb, bx, y - m.px(2.0), if reviewed { "Mark Unread" } else { "Mark Reviewed" }, Act::Mark(h.key, !reviewed), !reviewed);
                 let _ = self.button(scene, cx, wb, bx, y - m.px(2.0), "Revert", Act::RevertHunk(f.path.clone(), h.key), false);
                 y += m.px(26.0);
+                if self.pane {
+                    y = self.paint_pane_hunk(wb, scene, cx, h, &f.path, Rect::new(x + m.px(20.0), y, w - m.px(20.0), 0.0), deadline);
+                    continue;
+                }
                 let lines: Vec<(String, char)> = h.old_text.lines().map(|l| (format!("- {l}"), '-')).chain(h.new_text.lines().map(|l| (format!("+ {l}"), '+'))).take(30).collect();
                 let box_r = Rect::new(x + m.px(20.0), y, w - m.px(20.0), lines.len() as f32 * lh + m.px(4.0));
                 scene.fill_rounded(box_r, 3.0, th.editor_bg);
@@ -927,6 +1041,19 @@ impl SidebarView for ReviewView {
         }
         self.content_h = y + self.scroll - rect.y;
         scene.pop_clip();
+        // the revealed file at the top of the pane (the next paint shows it there)
+        if let Some(ry) = reveal_y.take() {
+            self.reveal = None;
+            let to = ry.min((self.content_h - rect.h).max(0.0)).max(0.0);
+            if (to - self.scroll).abs() > 0.5 {
+                self.scroll = to;
+                cx.request_redraw();
+            }
+        }
+        if self.painted_pending > 0 {
+            // colours for the hunks the budget left: the next frame
+            cx.request_redraw();
+        }
         if let Some(f) = self.focus
             && f >= self.acts.len()
         {
@@ -974,6 +1101,7 @@ impl SidebarView for ReviewView {
                             self.activate(wb, cx, a);
                         }
                     }
+                    Key::Escape if self.pane => return false,
                     Key::Escape => wb.focus_editor(cx),
                     _ => return false,
                 }
@@ -990,6 +1118,79 @@ impl SidebarView for ReviewView {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+impl ReviewView {
+    /// A hunk in the side pane: fill `textCodeBlock.background`
+    /// (#141210), radius 8, `code.small`; removed / added lines on the diff editor's line
+    /// colours with "−" Clay / "+" Moss in a 14 px gutter; syntax colours from the chat's
+    /// code-block highlighter per hunk side, cached by the hunk key, computed while the
+    /// frame's layout budget lasts (a hunk not highlighted yet is painted in
+    /// `editor.foreground` and repainted once). Returns the y under the hunk.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_pane_hunk(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, h: &rv::Hunk, path: &Path, at: Rect, deadline: Option<u64>) -> f32 {
+        let th = &wb.theme;
+        let m = wb.m;
+        let code = (m.editor_font - 1.5).max(8.0);
+        let lh = m.px(18.0);
+        let pad = m.px(6.0);
+        let gutter = m.px(14.0);
+        let old: Vec<&str> = h.old_text.lines().collect();
+        let new: Vec<&str> = h.new_text.lines().collect();
+        let total = (old.len() + new.len()).min(30);
+        let box_r = Rect::new(at.x, at.y, at.w, total as f32 * lh + pad * 2.0);
+        self.painted_hunks += 1;
+        let visible = box_r.bottom() >= self.rect.y && box_r.y <= self.rect.bottom();
+        if !visible {
+            return box_r.bottom() + m.px(8.0);
+        }
+        // syntax colours of both sides, within the budget
+        let lang = wb.docs.registry.detect(Some(path), None);
+        let mut ready = true;
+        for (side, text) in [(false, &h.old_text), (true, &h.new_text)] {
+            let key = (h.key.0, side);
+            if self.hl.contains_key(&key) {
+                continue;
+            }
+            let within = match (deadline, ferrum_platform::process::thread_cpu_ns()) {
+                (Some(d), Some(now)) => now < d,
+                _ => true,
+            };
+            if !within {
+                ready = false;
+                continue;
+            }
+            if self.hl.len() > 512 {
+                self.hl.clear();
+            }
+            self.hl.insert(key, std::rc::Rc::new(crate::lsp::markdown::highlight(text, Some(lang), th, th.editor_fg)));
+        }
+        if ready {
+            self.painted_highlighted += 1;
+        } else {
+            self.painted_pending += 1;
+        }
+        scene.fill_rounded(box_r, m.px(8.0), th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
+        let ins = th.get("diffEditor.insertedLineBackground", th.git_added.fade(0.2));
+        let rem = th.get("diffEditor.removedLineBackground", th.git_deleted.fade(0.2));
+        scene.push_clip(box_r);
+        let mut yy = box_r.y + pad;
+        let rows = old.iter().enumerate().map(|(i, l)| (false, i, *l)).chain(new.iter().enumerate().map(|(i, l)| (true, i, *l))).take(30);
+        for (added, i, line) in rows {
+            let row = Rect::new(box_r.x, yy, box_r.w, lh);
+            scene.fill_rect(row, if added { ins } else { rem });
+            let mark = if added { "+" } else { "\u{2212}" };
+            let ml = cx.text().shape(mark, FontId::MONO, code, if added { th.state_success } else { th.state_danger });
+            scene.draw_text_line(&ml, Point::new(row.x + (gutter - ml.width()) * 0.5 + m.px(2.0), yy), lh);
+            let runs = self.hl.get(&(h.key.0, added)).and_then(|v| v.get(i)).filter(|r| r.last().map_or(line.is_empty(), |x| x.0.end == line.len())).cloned();
+            let runs = runs.unwrap_or_else(|| vec![(0..line.len(), TextStyle::color(th.editor_fg))]);
+            let sl = cx.text().shape_line(line, FontId::MONO, code, &runs);
+            scene.draw_text_line(&sl, Point::new(row.x + gutter + m.px(6.0), yy), lh);
+            yy += lh;
+        }
+        scene.pop_clip();
+        box_r.bottom() + m.px(8.0)
     }
 }
 
@@ -1021,12 +1222,16 @@ impl ReviewView {
                 let first = wb.agent.review.cache.as_ref().and_then(|c| c.review.order.first().and_then(|&i| c.review.files.get(i)).map(|f| f.path == p)).unwrap_or(false);
                 self.expanded.insert(p, !cur.unwrap_or(first));
             }
+            // Agent Mode: Open in Editor on that file
+            Act::OpenFile(p, _) if crate::agent_mode::is_agent(wb) => {
+                wb.run_command(cx, crate::agent_mode::OPEN_IN_EDITOR, &json!({"file": p.to_string_lossy()}));
+            }
             Act::OpenFile(p, line) => {
                 super::hostfs::open_in_editor(wb, cx, &p, crate::workbench::OpenOptions { preview: true, goto: Some((line, 1)), ..Default::default() });
             }
-            Act::RevertFile(p) => revert_file(wb, &p),
+            Act::RevertFile(p) => revert_file(wb, cx, &p),
             Act::Mark(k, on) => mark(wb, k, on),
-            Act::RevertHunk(p, k) => revert_hunk(wb, &p, k),
+            Act::RevertHunk(p, k) => revert_hunk(wb, cx, &p, k),
             Act::ExpandCollapsed(p) => {
                 let v = self.show_collapsed.get(&p).copied().unwrap_or(false);
                 self.show_collapsed.insert(p, !v);

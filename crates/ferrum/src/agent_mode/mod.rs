@@ -11,6 +11,7 @@
 //! The mode, the dormant services, the chat-only window and the switch.
 //! `scratch`: the private folder of a chat without a project.
 //! `nav`: the navigation and the chat list.
+//! `pane`: the side pane and the sign-in task sheet.
 //! `firstrun`: the startup choice and the first-run page; `pages`: Customize and Settings in
 //! the centre; `commands`: the command and keybinding filter.
 
@@ -21,6 +22,7 @@ pub mod layout;
 pub mod light;
 pub mod nav;
 pub mod pages;
+pub mod pane;
 pub mod projects;
 pub mod scratch;
 
@@ -78,6 +80,8 @@ pub struct State {
     pub switches: u32,
     /// The navigation.
     pub nav: nav::Nav,
+    /// The side pane and the sign-in sheet.
+    pub pane: pane::Pane,
     /// The first-run page while it is on screen.
     pub first_run: Option<firstrun::FirstRun>,
     /// The page in the centre.
@@ -103,6 +107,7 @@ pub fn register(wb: &mut Workbench) {
     );
     c.register(Command::new(SWITCH_TO_AGENT, "Switch to Agent Mode", |wb, cx, _| enter_agent(wb, cx)).category("Ferrum"));
     nav::register(wb);
+    pane::register(wb);
     firstrun::register(wb);
     projects::register(wb);
 }
@@ -293,11 +298,16 @@ pub fn dump(wb: &mut Workbench) -> Value {
     let services = services(wb);
     let terminals = crate::terminal::running_count(wb);
     let nav = nav::dump(wb);
+    let sheet = pane::dump_sheet(wb);
+    let pane_v = pane::dump(wb);
     let pages = pages::dump(wb);
     json!({
         "page": pages["page"].clone(),
         "pages": pages,
         "nav": nav,
+        "pane": pane_v,
+        "sheet": sheet,
+        "chatFill": "editor.background",
         "newWindows": wb.am.nav.new_windows,
         "services": services,
         "lastSwitch": wb.am.last_switch.map(|s| json!({ "to": s.to.name(), "cpuNs": s.cpu_ns, "wallUs": s.wall_us })),
@@ -359,7 +369,14 @@ pub fn dump_process(wb: &Workbench) -> Value {
             let f: Vec<&str> = after.split_whitespace().collect();
             f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
         };
-        let ticks = ticks_of(&std::fs::read_to_string("/proc/self/stat").unwrap_or_default());
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let ticks = ticks_of(&stat);
+        // cutime + cstime (fields 16 and 17): the CPU of the children this process waited
+        // for (a `git status`, a reaped agent), 8.2 "CPU of reaped children"
+        let child_ticks = {
+            let f: Vec<&str> = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("").split_whitespace().collect();
+            f.get(13).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(14).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        };
         // CPU of the live threads by name (threads that ended are only in `cpuMs`)
         let mut thread_cpu = serde_json::Map::new();
         for e in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
@@ -384,6 +401,7 @@ pub fn dump_process(wb: &Workbench) -> Value {
             "threadNames": names,
             "children": children(),
             "cpuMs": ticks * 10,
+            "childrenCpuMs": child_ticks * 10,
             "threadCpuMs": thread_cpu,
             "inotify": inotify,
             "watches": wb.watcher.as_ref().map(|w| w.watch_count()),

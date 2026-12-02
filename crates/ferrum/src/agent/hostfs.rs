@@ -238,6 +238,33 @@ pub fn policy_places(wb: &Workbench) -> (Vec<PathBuf>, Option<PathBuf>) {
     }
 }
 
+/// The branch named by `<root>/.git/HEAD` (at most 256 bytes read): `ref: refs/heads/<name>`
+/// gives the name; a `.git` file with `gitdir:` is followed once; anything else: none. For
+/// this machine's folder only (Agent Mode's dormant Git service knows no branch, and no
+/// process is started for the handoff's Facts).
+pub fn git_head_branch(wb: &Workbench, root: &Path) -> Option<String> {
+    if folder_is_remote(wb) {
+        return None;
+    }
+    fn read_small(p: &Path) -> Option<String> {
+        use std::io::Read;
+        let mut buf = [0u8; 256];
+        let n = std::fs::File::open(p).ok()?.read(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    }
+    let dot = root.join(".git");
+    let git_dir = if dot.is_dir() {
+        dot
+    } else {
+        let t = read_small(&dot)?;
+        let d = PathBuf::from(t.trim().strip_prefix("gitdir:")?.trim());
+        if d.is_absolute() { d } else { root.join(d) }
+    };
+    let head = read_small(&git_dir.join("HEAD"))?;
+    let name = head.trim().strip_prefix("ref: refs/heads/")?.trim();
+    (!name.is_empty() && !name.contains(['\n', '\0'])).then(|| name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     /// The agent layer reaches a file system only through this module (a remote path in a

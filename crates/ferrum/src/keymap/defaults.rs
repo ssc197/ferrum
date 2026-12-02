@@ -238,6 +238,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+shift+n", "ferrum.agentMode.newChatNoProject", "ferrumAgentMode"),
     ("ctrl+tab", "ferrum.agentMode.nextChat", "ferrumAgentMode"),
     ("ctrl+shift+tab", "ferrum.agentMode.previousChat", "ferrumAgentMode"),
+    // the side pane on the last turn's changes
+    ("ctrl+shift+r", "ferrum.agentMode.toggleChanges", "ferrumAgentMode"),
 ];
 
 /// VS Code's Windows keymap where it differs from the Linux one (added after

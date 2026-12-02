@@ -30,7 +30,7 @@ pub const NEW_CHAT: &str = "ferrum.agentMode.newChat";
 pub const NEW_CHAT_NO_PROJECT: &str = "ferrum.agentMode.newChatNoProject";
 pub const SEARCH: &str = "ferrum.agentMode.search";
 /// The row actions (`{"do", "folder", "agent", "id"}`; the row menu runs it).
-const CHAT_ACTION: &str = "ferrum.agentMode.chatAction";
+pub(crate) const CHAT_ACTION: &str = "ferrum.agentMode.chatAction";
 
 /// Width limits of the nav, logical px.
 pub const WIDTH_DEFAULT: f32 = 280.0;
@@ -310,7 +310,7 @@ fn agent_label(wb: &Workbench, agent: &str) -> String {
 fn day_now(wb: &mut Workbench) -> i64 {
     // the day boundary moves the Today / Yesterday sections; the zone is cached by History
     let (_, _) = crate::agent::history::when(wb, 1);
-    ferrum_agent::util::now_ms() as i64 / 86_400_000
+    crate::agent::history::grouping_now_ms() / 86_400_000
 }
 
 /// Rebuild the sections when what they are made of changed.
@@ -437,7 +437,7 @@ fn first_row(items: &[Item]) -> Option<usize> {
 }
 
 /// The chat on screen in this window: (folder key, agent, id).
-fn current(wb: &Workbench) -> Option<(String, String, String)> {
+pub(crate) fn current(wb: &Workbench) -> Option<(String, String, String)> {
     let (key, _) = crate::agent::history::folder(wb)?;
     let (a, i) = crate::agent::history::current(wb)?;
     Some((key, a, i))

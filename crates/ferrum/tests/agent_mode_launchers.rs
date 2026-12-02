@@ -1,0 +1,258 @@
+//! The Agent Mode launchers: `ferrum --agent` is the
+//! command every launcher runs; the Windows MSI has a "Ferrum Agent" Start-menu shortcut
+//! (and the desktop one under `DESKTOPSHORTCUT=1`); the Linux packages carry
+//! `ferrum-agent.desktop` and an "Agent Mode" action on `ferrum.desktop`, installed,
+//! rewritten and removed by the same steps as `ferrum.desktop`.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn ferrum(args: &[&str]) -> (i32, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.args(args)
+        .env("FERRUM_CONFIG_DIR", dir.path().join("cfg"))
+        .env("FERRUM_STATE_DIR", dir.path().join("state"))
+        .env("HOME", dir.path().join("home"))
+        .env("FERRUM_LOG", "warn");
+    let o = common::output(&mut cmd);
+    (o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+#[test]
+fn the_command_line_names_agent_and_ide() {
+    let (code, out) = ferrum(&["--agent", "--help"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("[--agent | --ide]"), "usage lists the modes: {out}");
+    let (code, out) = ferrum(&["--agent", "--ide"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("--agent and --ide cannot be used together"), "{out}");
+}
+
+/// What the shortcuts run, headless: `--agent` gives an Agent Mode window, `--ide` the IDE.
+#[test]
+fn the_launcher_arguments_choose_the_window_mode() {
+    for (arg, want) in [("--agent", "agent"), ("--ide", "ide")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("st.json");
+        let script = dir.path().join("s.txt");
+        std::fs::write(&script, format!("settle\ndump-state {}\n", out.display())).unwrap();
+        let script = script.to_string_lossy().into_owned();
+        let (code, log) = ferrum(&["--no-render", "--script", &script, arg]);
+        assert_eq!(code, 0, "{arg}: {log}");
+        let st: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(st["mode"], want, "{arg}");
+    }
+}
+
+/// Element nesting of an XML document (comments, declarations and quoted attribute values
+/// skipped): `Err` on a tag that is not closed or closed out of order.
+fn xml_well_formed(s: &str) -> Result<(), String> {
+    let mut stack: Vec<String> = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        rest = &rest[i..];
+        if let Some(r) = rest.strip_prefix("<!--") {
+            let end = r.find("-->").ok_or("unclosed comment")?;
+            rest = &r[end + 3..];
+            continue;
+        }
+        if rest.starts_with("<?") {
+            let end = rest.find("?>").ok_or("unclosed declaration")?;
+            rest = &rest[end + 2..];
+            continue;
+        }
+        // the tag's end: the first '>' outside quotes
+        let (mut q, mut end) = (None, None);
+        for (k, c) in rest.char_indices().skip(1) {
+            match (q, c) {
+                (None, '"' | '\'') => q = Some(c),
+                (Some(x), c) if c == x => q = None,
+                (None, '<') => return Err(format!("'<' inside a tag: {}", &rest[..k.min(80)])),
+                (None, '>') => {
+                    end = Some(k);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let end = end.ok_or("unclosed tag")?;
+        let tag = &rest[1..end];
+        if let Some(name) = tag.strip_prefix('/') {
+            let open = stack.pop().ok_or_else(|| format!("</{name}> without an open tag"))?;
+            if open != name.trim() {
+                return Err(format!("<{open}> closed by </{name}>"));
+            }
+        } else if !tag.ends_with('/') {
+            stack.push(tag.split_whitespace().next().unwrap_or("").to_string());
+        }
+        rest = &rest[end + 1..];
+    }
+    if stack.is_empty() { Ok(()) } else { Err(format!("unclosed: {stack:?}")) }
+}
+
+/// The `<Component Id="id" ...>...</Component>` element of the .wxs.
+fn component<'a>(wxs: &'a str, id: &str) -> &'a str {
+    let start = wxs.find(&format!("<Component Id=\"{id}\"")).unwrap_or_else(|| panic!("no component {id}"));
+    let end = wxs[start..].find("</Component>").expect("closed") + start;
+    &wxs[start..end]
+}
+
+#[test]
+fn the_msi_has_the_ferrum_agent_shortcuts() {
+    let wxs = std::fs::read_to_string(repo().join("packaging/windows/ferrum.wxs")).unwrap();
+    xml_well_formed(&wxs).unwrap_or_else(|e| panic!("ferrum.wxs is not well-formed XML: {e}"));
+    if let Ok(o) = Command::new("xmllint").arg("--noout").arg(repo().join("packaging/windows/ferrum.wxs")).output() {
+        assert!(o.status.success(), "xmllint: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    for (comp, id) in [("StartMenu", "FerrumAgentShortcut"), ("DesktopShortcutC", "FerrumAgentDesktopShortcut")] {
+        let c = component(&wxs, comp);
+        let line = c.lines().find(|l| l.contains(&format!("Id=\"{id}\""))).unwrap_or_else(|| panic!("{id} missing in {comp}:\n{c}"));
+        for want in ["Name=\"Ferrum Agent\"", "Target=\"[INSTALLFOLDER]ferrum.exe\"", "Arguments=\"--agent\"", "Icon=\"FerrumIcon\"", "WorkingDirectory=\"INSTALLFOLDER\""] {
+            assert!(line.contains(want), "{id}: {want} missing: {line}");
+        }
+        // the IDE shortcut stays as it was: no arguments
+        let ide = c.lines().find(|l| l.contains("<Shortcut ") && l.contains("Name=\"Ferrum\"")).unwrap_or_else(|| panic!("the Ferrum shortcut in {comp}"));
+        assert!(!ide.contains("Arguments"), "{ide}");
+    }
+    // the desktop pair stays under DESKTOPSHORTCUT (off by default)
+    let feature = &wxs[wxs.find("<Feature Id=\"DesktopIcon\"").unwrap()..];
+    let feature = &feature[..feature.find("</Feature>").unwrap()];
+    assert!(feature.contains("DESKTOPSHORTCUT = 0") && feature.contains("FerrumAgentDesktopShortcut"), "{feature}");
+}
+
+#[test]
+fn the_xml_check_finds_broken_documents() {
+    assert!(xml_well_formed("<a><b x=\"1>2\"/></a>").is_ok());
+    assert!(xml_well_formed("<a><b></a></b>").is_err());
+    assert!(xml_well_formed("<a><b>").is_err());
+    assert!(xml_well_formed("<!-- <x> --><a/>").is_ok());
+}
+
+/// A file of a tar stream (`dpkg-deb --fsys-tarfile`, `tar -xO`).
+fn tar_text(archive: &Path, member: &str, deb: bool) -> String {
+    let o = if deb {
+        let tar = Command::new("dpkg-deb").arg("--fsys-tarfile").arg(archive).output().expect("dpkg-deb");
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("fs.tar");
+        std::fs::write(&t, tar.stdout).unwrap();
+        Command::new("tar").arg("-xOf").arg(&t).arg(member).output().expect("tar")
+    } else {
+        Command::new("tar").arg("-xzOf").arg(archive).arg(member).output().expect("tar")
+    };
+    assert!(o.status.success(), "{member}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn desktop_key<'a>(entry: &'a str, group: &str, key: &str) -> Option<&'a str> {
+    let mut in_group = false;
+    for l in entry.lines() {
+        if l.starts_with('[') {
+            in_group = l == format!("[{group}]");
+        } else if in_group && let Some(v) = l.strip_prefix(&format!("{key}=")) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn assert_entries(main: &str, agent: &str, exec: &str, what: &str) {
+    assert_eq!(desktop_key(agent, "Desktop Entry", "Name"), Some("Ferrum Agent"), "{what}: {agent}");
+    assert_eq!(desktop_key(agent, "Desktop Entry", "Exec"), Some(format!("{exec} --agent").as_str()), "{what}: {agent}");
+    assert_eq!(desktop_key(agent, "Desktop Entry", "Icon"), Some("ferrum"), "{what}");
+    assert_eq!(desktop_key(agent, "Desktop Entry", "StartupWMClass"), Some("ferrum"), "{what}: same window class as the IDE");
+    assert_eq!(desktop_key(agent, "Desktop Entry", "Categories"), desktop_key(main, "Desktop Entry", "Categories"), "{what}");
+    assert_eq!(desktop_key(main, "Desktop Entry", "Exec"), Some(format!("{exec} %F").as_str()), "{what}: {main}");
+    assert_eq!(desktop_key(main, "Desktop Entry", "Actions"), Some("agent;"), "{what}: {main}");
+    assert_eq!(desktop_key(main, "Desktop Action agent", "Name"), Some("Agent Mode"), "{what}: {main}");
+    assert_eq!(desktop_key(main, "Desktop Action agent", "Exec"), Some(format!("{exec} --agent").as_str()), "{what}: {main}");
+}
+
+/// `scripts/package-linux.sh --bin <this build's ferrum>`: the .deb and the tar.gz carry
+/// both desktop entries; `install.sh` into a temporary prefix writes both with `Exec`
+/// rewritten to the installed binary, which runs `--agent`; the uninstallers remove them.
+/// Ignored: it strips and compresses the whole binary (run it with `--ignored`).
+#[test]
+#[ignore]
+fn package_linux_installs_the_agent_launcher() {
+    if Command::new("dpkg-deb").arg("--version").output().is_err() {
+        eprintln!("dpkg-deb not installed: skipped");
+        return;
+    }
+    let out_dir = tempfile::tempdir().expect("tempdir");
+    let mut cmd = Command::new("bash");
+    cmd.arg(repo().join("scripts/package-linux.sh")).arg("--bin").arg(env!("CARGO_BIN_EXE_ferrum")).arg("--out").arg(out_dir.path());
+    let o = common::output(&mut cmd);
+    assert!(o.status.success(), "{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let find = |suffix: &str| {
+        std::fs::read_dir(out_dir.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"))
+    };
+    // .deb
+    let deb = find(".deb");
+    let list = Command::new("dpkg-deb").arg("-c").arg(&deb).output().expect("dpkg-deb -c");
+    let list = String::from_utf8_lossy(&list.stdout);
+    for f in ["usr/share/applications/ferrum.desktop", "usr/share/applications/ferrum-agent.desktop"] {
+        assert!(list.contains(f), "{f} missing:\n{list}");
+    }
+    let main = tar_text(&deb, "./usr/share/applications/ferrum.desktop", true);
+    let agent = tar_text(&deb, "./usr/share/applications/ferrum-agent.desktop", true);
+    assert_entries(&main, &agent, "ferrum", ".deb");
+    // tar.gz
+    let tgz = find(".tar.gz");
+    let t = Command::new("tar").arg("tzf").arg(&tgz).output().expect("tar");
+    let t = String::from_utf8_lossy(&t.stdout).into_owned();
+    let top = t.lines().next().unwrap().split('/').next().unwrap().to_string();
+    assert!(t.lines().any(|l| l == format!("{top}/ferrum-agent.desktop")), "{t}");
+    let main = tar_text(&tgz, &format!("{top}/ferrum.desktop"), false);
+    let agent = tar_text(&tgz, &format!("{top}/ferrum-agent.desktop"), false);
+    assert_entries(&main, &agent, "ferrum", "tar.gz");
+    // install.sh into a temporary prefix
+    let root = tempfile::tempdir().unwrap();
+    let st = Command::new("tar").arg("xzf").arg(&tgz).arg("-C").arg(root.path()).status().unwrap();
+    assert!(st.success());
+    let prefix = root.path().join("prefix");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let install = |args: &[&str]| {
+        let mut c = Command::new("sh");
+        c.arg(root.path().join(&top).join("install.sh")).args(args).env("PREFIX", &prefix).env("HOME", &home);
+        let o = common::output(&mut c);
+        assert!(o.status.success(), "install.sh {args:?}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    };
+    install(&[]);
+    let apps = prefix.join("share/applications");
+    let bin = prefix.join("bin/ferrum");
+    let main = std::fs::read_to_string(apps.join("ferrum.desktop")).unwrap();
+    let agent = std::fs::read_to_string(apps.join("ferrum-agent.desktop")).expect("ferrum-agent.desktop installed");
+    assert_entries(&main, &agent, &bin.to_string_lossy(), "install.sh");
+    // the installed launcher's command line runs: `<bin> --agent` with a script
+    let exec = desktop_key(&agent, "Desktop Entry", "Exec").unwrap().to_string();
+    let mut words = exec.split(' ');
+    let (prog, arg) = (words.next().unwrap(), words.next().unwrap());
+    let dump = root.path().join("st.json");
+    let script = root.path().join("s.txt");
+    std::fs::write(&script, format!("settle\ndump-state {}\n", dump.display())).unwrap();
+    let mut c = Command::new(prog);
+    c.arg("--no-render").arg("--script").arg(&script).arg(arg).env("FERRUM_CONFIG_DIR", root.path().join("cfg")).env("FERRUM_STATE_DIR", root.path().join("state")).env("HOME", &home);
+    let o = common::output(&mut c);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let st: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&dump).unwrap()).unwrap();
+    assert_eq!(st["mode"], "agent");
+    // the standalone uninstaller removes both entries
+    let un = prefix.join("share/ferrum/uninstall.sh");
+    let o = common::output(Command::new("sh").arg(&un).env("HOME", &home));
+    assert!(o.status.success());
+    assert!(!apps.join("ferrum.desktop").exists() && !apps.join("ferrum-agent.desktop").exists(), "uninstall.sh removed both entries");
+    assert!(!bin.exists());
+    // and `install.sh --uninstall` too
+    install(&[]);
+    assert!(apps.join("ferrum-agent.desktop").exists());
+    install(&["--uninstall"]);
+    assert!(!apps.join("ferrum.desktop").exists() && !apps.join("ferrum-agent.desktop").exists(), "install.sh --uninstall removed both entries");
+}

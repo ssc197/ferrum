@@ -644,6 +644,10 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     ("ferrum.collab.followForeground", "ferrum.collab.followBackground", 4.5),
     ("statusBarItem.warningForeground", "statusBarItem.warningBackground", 4.5),
     ("statusBarItem.remoteForeground", "statusBarItem.remoteBackground", 4.5),
+    // Agent Mode: a nav row's text on the selected row, the project
+    // chip's label
+    ("sideBar.foreground", "list.activeSelectionBackground", 4.5),
+    ("sideBar.foreground", "ferrum.surface.chip", 4.5),
     // icons, marks, focus rings
     ("editorCursor.foreground", "editor.background", 3.0),
     ("ferrum.accent.mark", "editor.background", 3.0),
