@@ -1,0 +1,151 @@
+project,env,public_key,secret_key
+Catalog,stage,pk-ex-catalog-stage-5714,sk-ex-catalog-stage-canary-5714
+Catalog,TST,pk-ex-catalog-tst-7136,sk-ex-catalog-tst-canary-7136
+Catalog,prod,pk-ex-catalog-prod-7852,sk-ex-catalog-prod-canary-7852
+Billing,stage,pk-ex-billing-stage-9888,sk-ex-billing-stage-canary-9888
+Billing,TST,pk-ex-billing-tst-5513,sk-ex-billing-tst-canary-5513
+Billing,prod,pk-ex-billing-prod-6426,sk-ex-billing-prod-canary-6426
+Onboarding,stage,pk-ex-onboarding-stage-1402,sk-ex-onboarding-stage-canary-1402
+Onboarding,TST,pk-ex-onboarding-tst-4936,sk-ex-onboarding-tst-canary-4936
+Onboarding,prod,pk-ex-onboarding-prod-4157,sk-ex-onboarding-prod-canary-4157
+Legal,stage,pk-ex-legal-stage-4142,sk-ex-legal-stage-canary-4142
+Legal,TST,pk-ex-legal-tst-4770,sk-ex-legal-tst-canary-4770
+Legal,prod,pk-ex-legal-prod-5056,sk-ex-legal-prod-canary-5056
+Ops,stage,pk-ex-ops-stage-3590,sk-ex-ops-stage-canary-3590
+Ops,TST,pk-ex-ops-tst-5313,sk-ex-ops-tst-canary-5313
+Ops,prod,pk-ex-ops-prod-3981,sk-ex-ops-prod-canary-3981
+HR,stage,pk-ex-hr-stage-8034,sk-ex-hr-stage-canary-8034
+HR,TST,pk-ex-hr-tst-1720,sk-ex-hr-tst-canary-1720
+HR,prod,pk-ex-hr-prod-5511,sk-ex-hr-prod-canary-5511
+Pay,stage,pk-ex-pay-stage-7478,sk-ex-pay-stage-canary-7478
+Pay,TST,pk-ex-pay-tst-8157,sk-ex-pay-tst-canary-8157
+Pay,prod,pk-ex-pay-prod-5111,sk-ex-pay-prod-canary-5111
+Project 08,stage,pk-ex-project-08-stage-7751,sk-ex-project-08-stage-canary-7751
+Project 08,TST,pk-ex-project-08-tst-5424,sk-ex-project-08-tst-canary-5424
+Project 08,prod,pk-ex-project-08-prod-4908,sk-ex-project-08-prod-canary-4908
+Project 09,stage,pk-ex-project-09-stage-7914,sk-ex-project-09-stage-canary-7914
+Project 09,TST,pk-ex-project-09-tst-3471,sk-ex-project-09-tst-canary-3471
+Project 09,prod,pk-ex-project-09-prod-8297,sk-ex-project-09-prod-canary-8297
+Project 10,stage,pk-ex-project-10-stage-2829,sk-ex-project-10-stage-canary-2829
+Project 10,TST,pk-ex-project-10-tst-2648,sk-ex-project-10-tst-canary-2648
+Project 10,prod,pk-ex-project-10-prod-4457,sk-ex-project-10-prod-canary-4457
+Project 11,stage,pk-ex-project-11-stage-7183,sk-ex-project-11-stage-canary-7183
+Project 11,TST,pk-ex-project-11-tst-6042,sk-ex-project-11-tst-canary-6042
+Project 11,prod,pk-ex-project-11-prod-1596,sk-ex-project-11-prod-canary-1596
+Project 12,stage,pk-ex-project-12-stage-1955,sk-ex-project-12-stage-canary-1955
+Project 12,TST,pk-ex-project-12-tst-3834,sk-ex-project-12-tst-canary-3834
+Project 12,prod,pk-ex-project-12-prod-1128,sk-ex-project-12-prod-canary-1128
+Project 13,stage,pk-ex-project-13-stage-9228,sk-ex-project-13-stage-canary-9228
+Project 13,TST,pk-ex-project-13-tst-2741,sk-ex-project-13-tst-canary-2741
+Project 13,prod,pk-ex-project-13-prod-4088,sk-ex-project-13-prod-canary-4088
+Project 14,stage,pk-ex-project-14-stage-9874,sk-ex-project-14-stage-canary-9874
+Project 14,TST,pk-ex-project-14-tst-6580,sk-ex-project-14-tst-canary-6580
+Project 14,prod,pk-ex-project-14-prod-9314,sk-ex-project-14-prod-canary-9314
+Project 15,stage,pk-ex-project-15-stage-4106,sk-ex-project-15-stage-canary-4106
+Project 15,TST,pk-ex-project-15-tst-7056,sk-ex-project-15-tst-canary-7056
+Project 15,prod,pk-ex-project-15-prod-2341,sk-ex-project-15-prod-canary-2341
+Project 16,stage,pk-ex-project-16-stage-5700,sk-ex-project-16-stage-canary-5700
+Project 16,TST,pk-ex-project-16-tst-9875,sk-ex-project-16-tst-canary-9875
+Project 16,prod,pk-ex-project-16-prod-7427,sk-ex-project-16-prod-canary-7427
+Project 17,stage,pk-ex-project-17-stage-3129,sk-ex-project-17-stage-canary-3129
+Project 17,TST,pk-ex-project-17-tst-3747,sk-ex-project-17-tst-canary-3747
+Project 17,prod,pk-ex-project-17-prod-9129,sk-ex-project-17-prod-canary-9129
+Project 18,stage,pk-ex-project-18-stage-5575,sk-ex-project-18-stage-canary-5575
+Project 18,TST,pk-ex-project-18-tst-2784,sk-ex-project-18-tst-canary-2784
+Project 18,prod,pk-ex-project-18-prod-4179,sk-ex-project-18-prod-canary-4179
+Project 19,stage,pk-ex-project-19-stage-5340,sk-ex-project-19-stage-canary-5340
+Project 19,TST,pk-ex-project-19-tst-7307,sk-ex-project-19-tst-canary-7307
+Project 19,prod,pk-ex-project-19-prod-3667,sk-ex-project-19-prod-canary-3667
+Project 20,stage,pk-ex-project-20-stage-1644,sk-ex-project-20-stage-canary-1644
+Project 20,TST,pk-ex-project-20-tst-3319,sk-ex-project-20-tst-canary-3319
+Project 20,prod,pk-ex-project-20-prod-6865,sk-ex-project-20-prod-canary-6865
+Project 21,stage,pk-ex-project-21-stage-6703,sk-ex-project-21-stage-canary-6703
+Project 21,TST,pk-ex-project-21-tst-9290,sk-ex-project-21-tst-canary-9290
+Project 21,prod,pk-ex-project-21-prod-8668,sk-ex-project-21-prod-canary-8668
+Project 22,stage,pk-ex-project-22-stage-3089,sk-ex-project-22-stage-canary-3089
+Project 22,TST,pk-ex-project-22-tst-5874,sk-ex-project-22-tst-canary-5874
+Project 22,prod,pk-ex-project-22-prod-4277,sk-ex-project-22-prod-canary-4277
+Project 23,stage,pk-ex-project-23-stage-5563,sk-ex-project-23-stage-canary-5563
+Project 23,TST,pk-ex-project-23-tst-9579,sk-ex-project-23-tst-canary-9579
+Project 23,prod,pk-ex-project-23-prod-8532,sk-ex-project-23-prod-canary-8532
+Project 24,stage,pk-ex-project-24-stage-6206,sk-ex-project-24-stage-canary-6206
+Project 24,TST,pk-ex-project-24-tst-6393,sk-ex-project-24-tst-canary-6393
+Project 24,prod,pk-ex-project-24-prod-1883,sk-ex-project-24-prod-canary-1883
+Project 25,stage,pk-ex-project-25-stage-5373,sk-ex-project-25-stage-canary-5373
+Project 25,TST,pk-ex-project-25-tst-2087,sk-ex-project-25-tst-canary-2087
+Project 25,prod,pk-ex-project-25-prod-5143,sk-ex-project-25-prod-canary-5143
+Project 26,stage,pk-ex-project-26-stage-2971,sk-ex-project-26-stage-canary-2971
+Project 26,TST,pk-ex-project-26-tst-3653,sk-ex-project-26-tst-canary-3653
+Project 26,prod,pk-ex-project-26-prod-4921,sk-ex-project-26-prod-canary-4921
+Project 27,stage,pk-ex-project-27-stage-4620,sk-ex-project-27-stage-canary-4620
+Project 27,TST,pk-ex-project-27-tst-4368,sk-ex-project-27-tst-canary-4368
+Project 27,prod,pk-ex-project-27-prod-8534,sk-ex-project-27-prod-canary-8534
+Project 28,stage,pk-ex-project-28-stage-2716,sk-ex-project-28-stage-canary-2716
+Project 28,TST,pk-ex-project-28-tst-4308,sk-ex-project-28-tst-canary-4308
+Project 28,prod,pk-ex-project-28-prod-7933,sk-ex-project-28-prod-canary-7933
+Project 29,stage,pk-ex-project-29-stage-2120,sk-ex-project-29-stage-canary-2120
+Project 29,TST,pk-ex-project-29-tst-7286,sk-ex-project-29-tst-canary-7286
+Project 29,prod,pk-ex-project-29-prod-7398,sk-ex-project-29-prod-canary-7398
+Project 30,stage,pk-ex-project-30-stage-4431,sk-ex-project-30-stage-canary-4431
+Project 30,TST,pk-ex-project-30-tst-2314,sk-ex-project-30-tst-canary-2314
+Project 30,prod,pk-ex-project-30-prod-5437,sk-ex-project-30-prod-canary-5437
+Project 31,stage,pk-ex-project-31-stage-4599,sk-ex-project-31-stage-canary-4599
+Project 31,TST,pk-ex-project-31-tst-6537,sk-ex-project-31-tst-canary-6537
+Project 31,prod,pk-ex-project-31-prod-7221,sk-ex-project-31-prod-canary-7221
+Project 32,stage,pk-ex-project-32-stage-1505,sk-ex-project-32-stage-canary-1505
+Project 32,TST,pk-ex-project-32-tst-9417,sk-ex-project-32-tst-canary-9417
+Project 32,prod,pk-ex-project-32-prod-7123,sk-ex-project-32-prod-canary-7123
+Project 33,stage,pk-ex-project-33-stage-5258,sk-ex-project-33-stage-canary-5258
+Project 33,TST,pk-ex-project-33-tst-7693,sk-ex-project-33-tst-canary-7693
+Project 33,prod,pk-ex-project-33-prod-8506,sk-ex-project-33-prod-canary-8506
+Project 34,stage,pk-ex-project-34-stage-8946,sk-ex-project-34-stage-canary-8946
+Project 34,TST,pk-ex-project-34-tst-9649,sk-ex-project-34-tst-canary-9649
+Project 34,prod,pk-ex-project-34-prod-4896,sk-ex-project-34-prod-canary-4896
+Project 35,stage,pk-ex-project-35-stage-1777,sk-ex-project-35-stage-canary-1777
+Project 35,TST,pk-ex-project-35-tst-7823,sk-ex-project-35-tst-canary-7823
+Project 35,prod,pk-ex-project-35-prod-2916,sk-ex-project-35-prod-canary-2916
+Project 36,stage,pk-ex-project-36-stage-6487,sk-ex-project-36-stage-canary-6487
+Project 36,TST,pk-ex-project-36-tst-2694,sk-ex-project-36-tst-canary-2694
+Project 36,prod,pk-ex-project-36-prod-8319,sk-ex-project-36-prod-canary-8319
+Project 37,stage,pk-ex-project-37-stage-7175,sk-ex-project-37-stage-canary-7175
+Project 37,TST,pk-ex-project-37-tst-9733,sk-ex-project-37-tst-canary-9733
+Project 37,prod,pk-ex-project-37-prod-9633,sk-ex-project-37-prod-canary-9633
+Project 38,stage,pk-ex-project-38-stage-9444,sk-ex-project-38-stage-canary-9444
+Project 38,TST,pk-ex-project-38-tst-7583,sk-ex-project-38-tst-canary-7583
+Project 38,prod,pk-ex-project-38-prod-5451,sk-ex-project-38-prod-canary-5451
+Project 39,stage,pk-ex-project-39-stage-2000,sk-ex-project-39-stage-canary-2000
+Project 39,TST,pk-ex-project-39-tst-2812,sk-ex-project-39-tst-canary-2812
+Project 39,prod,pk-ex-project-39-prod-4693,sk-ex-project-39-prod-canary-4693
+Project 40,stage,pk-ex-project-40-stage-2793,sk-ex-project-40-stage-canary-2793
+Project 40,TST,pk-ex-project-40-tst-2755,sk-ex-project-40-tst-canary-2755
+Project 40,prod,pk-ex-project-40-prod-3107,sk-ex-project-40-prod-canary-3107
+Project 41,stage,pk-ex-project-41-stage-3696,sk-ex-project-41-stage-canary-3696
+Project 41,TST,pk-ex-project-41-tst-9422,sk-ex-project-41-tst-canary-9422
+Project 41,prod,pk-ex-project-41-prod-5275,sk-ex-project-41-prod-canary-5275
+Project 42,stage,pk-ex-project-42-stage-6536,sk-ex-project-42-stage-canary-6536
+Project 42,TST,pk-ex-project-42-tst-3787,sk-ex-project-42-tst-canary-3787
+Project 42,prod,pk-ex-project-42-prod-9348,sk-ex-project-42-prod-canary-9348
+Project 43,stage,pk-ex-project-43-stage-4429,sk-ex-project-43-stage-canary-4429
+Project 43,TST,pk-ex-project-43-tst-1218,sk-ex-project-43-tst-canary-1218
+Project 43,prod,pk-ex-project-43-prod-8130,sk-ex-project-43-prod-canary-8130
+Project 44,stage,pk-ex-project-44-stage-2839,sk-ex-project-44-stage-canary-2839
+Project 44,TST,pk-ex-project-44-tst-8522,sk-ex-project-44-tst-canary-8522
+Project 44,prod,pk-ex-project-44-prod-1045,sk-ex-project-44-prod-canary-1045
+Project 45,stage,pk-ex-project-45-stage-1995,sk-ex-project-45-stage-canary-1995
+Project 45,TST,pk-ex-project-45-tst-1641,sk-ex-project-45-tst-canary-1641
+Project 45,prod,pk-ex-project-45-prod-2813,sk-ex-project-45-prod-canary-2813
+Project 46,stage,pk-ex-project-46-stage-8989,sk-ex-project-46-stage-canary-8989
+Project 46,TST,pk-ex-project-46-tst-9167,sk-ex-project-46-tst-canary-9167
+Project 46,prod,pk-ex-project-46-prod-5223,sk-ex-project-46-prod-canary-5223
+Project 47,stage,pk-ex-project-47-stage-6939,sk-ex-project-47-stage-canary-6939
+Project 47,TST,pk-ex-project-47-tst-5214,sk-ex-project-47-tst-canary-5214
+Project 47,prod,pk-ex-project-47-prod-4086,sk-ex-project-47-prod-canary-4086
+Project 48,stage,pk-ex-project-48-stage-9681,sk-ex-project-48-stage-canary-9681
+Project 48,TST,pk-ex-project-48-tst-7063,sk-ex-project-48-tst-canary-7063
+Project 48,prod,pk-ex-project-48-prod-6492,sk-ex-project-48-prod-canary-6492
+Project 49,stage,pk-ex-project-49-stage-1542,sk-ex-project-49-stage-canary-1542
+Project 49,TST,pk-ex-project-49-tst-7300,sk-ex-project-49-tst-canary-7300
+Project 49,prod,pk-ex-project-49-prod-3598,sk-ex-project-49-prod-canary-3598
+Project 50,stage,pk-ex-project-50-stage-4756,sk-ex-project-50-stage-canary-4756
+Project 50,TST,pk-ex-project-50-tst-3540,sk-ex-project-50-tst-canary-3540
+Project 50,prod,pk-ex-project-50-prod-2929,sk-ex-project-50-prod-canary-2929

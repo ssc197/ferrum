@@ -440,8 +440,23 @@ impl Template {
         }
     }
 
+    /// Every auth field, secret or plain, in the scheme's order (user name before password).
+    pub fn auth_fields(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = match &self.auth {
+            Auth::Basic { username, password, .. } => vec![username, password],
+            _ => return self.secret_fields(),
+        };
+        v.extend(self.extra_secret_headers.iter().map(|h| h.field.as_str()));
+        v
+    }
+
     pub fn environment(&self, name: &str) -> Option<&Environment> {
         self.environments.iter().find(|e| e.name == name)
+    }
+
+    /// The shape check of an instance's base URL override (placeholders of this template).
+    pub fn check_instance_base_url(&self, url: &str) -> Result<(), ModelError> {
+        check_base_url_shape(url, &self.placeholders())
     }
 
     fn placeholders(&self) -> Vec<&str> {
