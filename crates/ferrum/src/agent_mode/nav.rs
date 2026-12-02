@@ -1147,6 +1147,41 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part) {
     }
 }
 
+// ---------------------------------------------------------------------------- project pick
+
+/// The project chip of an empty chat: a Quick Pick "Start this chat in" with "No
+/// project", the projects of the Projects page (local and remote, with their host tags),
+/// "Open folder..." and "Connect to WSL, SSH or a container...".
+pub(crate) fn projects_pick(wb: &mut Workbench) {
+    use crate::quick_input::QuickItem;
+    let mut items = vec![QuickItem { label: "No project".into(), description: "a private scratch folder".into(), id: "none".into(), ..Default::default() }];
+    for p in super::projects::build(wb).into_iter().take(30) {
+        let description = match &p.tag {
+            Some(t) => format!("{} [{t}]", p.parent),
+            None => p.parent.clone(),
+        };
+        items.push(QuickItem { label: p.name, description, id: format!("project:{}", p.key), ..Default::default() });
+    }
+    items.push(QuickItem { label: "Open folder...".into(), id: "open".into(), ..Default::default() });
+    items.push(QuickItem { label: "Connect to WSL, SSH or a container...".into(), id: "connect".into(), ..Default::default() });
+    crate::quick_input::open_pick(wb, "Start this chat in", items, |wb, cx, it| match it.id.as_str() {
+        "none" => {
+            wb.run_command(cx, NEW_CHAT_NO_PROJECT, &Value::Null);
+        }
+        "open" => {
+            wb.run_command(cx, "workbench.action.files.openFolder", &Value::Null);
+        }
+        "connect" => {
+            wb.run_command(cx, "workbench.action.remote.showMenu", &Value::Null);
+        }
+        id => {
+            if let Some(k) = id.strip_prefix("project:") {
+                new_chat_in(wb, cx, k);
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------- actions
 
 fn summary(r: &Row) -> Summary {

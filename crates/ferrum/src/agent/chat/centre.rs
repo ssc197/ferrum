@@ -70,7 +70,8 @@ pub fn chat_title(wb: &mut Workbench) -> String {
 /// and the host tag of a remote folder.
 pub fn chip_text(wb: &Workbench) -> (String, Option<String>) {
     let root = wb.workspace.as_ref().map(|w| w.root.clone());
-    let scratch = crate::agent::root(wb).is_some_and(|r| crate::agent_mode::scratch::is_scratch(&r));
+    // (a remote scratch folder: the server said so when it opened, `trust.scratch`)
+    let scratch = wb.trust.scratch || crate::agent::root(wb).is_some_and(|r| crate::agent_mode::scratch::is_scratch(&r));
     match root {
         Some(r) if !scratch => (r.file_name().unwrap_or_default(), wb.host.is_remote().then(|| wb.host.label())),
         _ => ("No project".into(), None),
