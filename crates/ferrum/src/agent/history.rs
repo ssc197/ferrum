@@ -343,14 +343,28 @@ fn gather_done(wb: &mut Workbench) {
     open_list(wb, g.purpose, all, notes, g.generation, true);
 }
 
+/// "Now" for the day grouping of chats (Today / Yesterday / ...): the wall clock, or in
+/// tests the fixed instant `FERRUM_TEST_NOW_MS` names (read once), so a run that crosses
+/// midnight groups the same way.
+pub(crate) fn grouping_now_ms() -> i64 {
+    static FIXED: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    FIXED.get_or_init(|| std::env::var("FERRUM_TEST_NOW_MS").ok().and_then(|v| v.trim().parse().ok())).unwrap_or_else(now_ms)
+}
+
 /// Today / Yesterday / Last 7 days / Older (local time), and the time to show.
 pub(crate) fn when(wb: &mut Workbench, ms: i64) -> (&'static str, String) {
     let zone = wb.agent.history.zone.get_or_insert_with(ferrum_agent::routines::Zone::local);
+    day_group(zone, grouping_now_ms(), ms)
+}
+
+/// The day group of `ms` seen at `now` (both ms since the epoch) in `zone`: calendar days
+/// in local time, not 24-hour spans (a chat at 23:59 is "Yesterday" at 00:01).
+fn day_group(zone: &ferrum_agent::routines::Zone, now: i64, ms: i64) -> (&'static str, String) {
     if ms <= 0 {
         return ("Older", String::new());
     }
-    let now = zone.to_local(now_ms() / 1000);
-    let t = zone.to_local(ms / 1000);
+    let now = zone.to_local(now.div_euclid(1000));
+    let t = zone.to_local(ms.div_euclid(1000));
     let days = now.days() - t.days();
     let hm = format!("{:02}:{:02}", t.hh, t.mm);
     match days {
@@ -1014,6 +1028,35 @@ pub fn dump(wb: &Workbench) -> Value {
 mod tests {
     use super::*;
     use ferrum_agent::history::Item;
+
+    /// ms since the epoch of a UTC date and time.
+    fn at(y: i64, mo: u32, d: u32, h: i64, mi: i64, s: i64) -> i64 {
+        (ferrum_agent::routines::tz::days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s) * 1000
+    }
+
+    #[test]
+    fn day_groups_follow_local_calendar_days_around_midnight_and_the_seven_day_edge() {
+        let utc = ferrum_agent::routines::Zone::utc();
+        let g = |now: i64, ms: i64| day_group(&utc, now, ms).0;
+        let late = at(2026, 11, 14, 23, 59, 50);
+        let early = at(2026, 11, 15, 0, 0, 10);
+        // just after midnight: the chat of 23:59 is yesterday's
+        let after = at(2026, 11, 15, 0, 0, 30);
+        assert_eq!(g(after, late), "Yesterday");
+        assert_eq!(g(after, early), "Today");
+        // just before midnight: both are today (a later one is never in the future's group)
+        let before = at(2026, 11, 14, 23, 59, 59);
+        assert_eq!(g(before, late), "Today");
+        assert_eq!(g(before, early), "Today");
+        // the 7-day edge: 6 calendar days back is "Last 7 days", 7 is "Older"
+        assert_eq!(g(after, at(2026, 11, 9, 0, 0, 1)), "Last 7 days");
+        assert_eq!(g(after, at(2026, 11, 8, 23, 59, 59)), "Older");
+        assert_eq!(g(after, at(2026, 11, 13, 12, 0, 0)), "Last 7 days");
+        assert_eq!(g(after, 0), "Older");
+        // a zone east of UTC moves the boundary to its own midnight
+        let ist = ferrum_agent::routines::Zone::posix("IST-5:30").unwrap();
+        assert_eq!(day_group(&ist, at(2026, 11, 14, 18, 31, 0), at(2026, 11, 14, 18, 29, 0)).0, "Yesterday");
+    }
 
     #[test]
     fn restored_state_is_sanitised() {

@@ -274,7 +274,7 @@ fn agent_label(wb: &Workbench, agent: &str) -> String {
 fn day_now(wb: &mut Workbench) -> i64 {
     // the day boundary moves the Today / Yesterday sections; the zone is cached by History
     let (_, _) = crate::agent::history::when(wb, 1);
-    ferrum_agent::util::now_ms() as i64 / 86_400_000
+    crate::agent::history::grouping_now_ms() / 86_400_000
 }
 
 /// Rebuild the sections when what they are made of changed.
