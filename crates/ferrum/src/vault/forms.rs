@@ -752,7 +752,7 @@ fn replace(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
 
 /// The row key of the command's arguments, else the selected row.
 fn key_arg(wb: &Workbench, a: &Value) -> Option<String> {
-    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.connections.tree.selected.clone())
+    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.vault.tree.selected.clone())
 }
 
 /// The template a `t:` or `p:` key names.
@@ -902,7 +902,7 @@ pub fn register(wb: &mut Workbench) {
 /// `/connections/form`: the open form's dump, else null.
 /// The painted rects and the focus come from `form_view` (the last frame).
 pub fn dump(wb: &Workbench) -> Value {
-    let Some(f) = wb.agent.custom.connections.form.as_ref() else { return Value::Null };
+    let Some(f) = wb.agent.custom.vault.form.as_ref() else { return Value::Null };
     let mut v = f.dump();
     super::form_view::decorate(wb, &mut v);
     v

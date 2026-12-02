@@ -348,7 +348,7 @@ fn fv(wb: &mut Workbench) -> &mut FormView {
 }
 
 fn form(wb: &Workbench) -> Option<&TemplateForm> {
-    wb.agent.custom.connections.form.as_ref()
+    wb.agent.custom.vault.form.as_ref()
 }
 
 /// The stops of Tab: every row that can change, then Save and Cancel.
@@ -434,7 +434,7 @@ fn sync(wb: &mut Workbench) {
 
 /// The template form has the keyboard: a row or button is focused, or Escape just left one.
 pub fn has_focus(wb: &Workbench) -> bool {
-    let v = &wb.agent.custom.connections.form_view;
+    let v = &wb.agent.custom.vault.form_view;
     form(wb).is_some() && (v.focus.is_some() || v.armed)
 }
 
@@ -454,13 +454,13 @@ pub fn scroll_by(wb: &mut Workbench, dy: f32) {
 /// The form's height: 0 without a form; at most `max` (the view passes 60 % of its height).
 pub fn height(wb: &Workbench, max: f32) -> f32 {
     let Some(f) = form(wb) else { return 0.0 };
-    let v = &wb.agent.custom.connections.form_view;
+    let v = &wb.agent.custom.vault.form_view;
     let (_, body, footer) = layout(f, v, &wb.m, width(wb));
     (body + footer).min(max.max(footer))
 }
 
 fn width(wb: &Workbench) -> f32 {
-    let w = wb.agent.custom.connections.form_view.width;
+    let w = wb.agent.custom.vault.form_view.width;
     if w > 0.0 { w } else { wb.m.px(300.0) }
 }
 
@@ -478,7 +478,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
     }
     let m = wb.m;
     let th = wb.theme.clone();
-    let (pieces, content_h, footer_h) = layout(&f, &wb.agent.custom.connections.form_view, &m, area.w);
+    let (pieces, content_h, footer_h) = layout(&f, &wb.agent.custom.vault.form_view, &m, area.w);
     let body = Rect::new(area.x, area.y, area.w, (area.h - footer_h).max(0.0));
     let foot = Rect::new(area.x, body.bottom(), area.w, area.bottom() - body.bottom());
     // keep the focus in view (once per focus change), then clamp
@@ -509,7 +509,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
         v.scroll = v.scroll.clamp(0.0, (content_h - body.h).max(0.0));
     }
     let (scroll, hover, focus) = {
-        let v = &wb.agent.custom.connections.form_view;
+        let v = &wb.agent.custom.vault.form_view;
         (v.scroll, v.hover.clone(), v.focus.clone())
     };
     let at = |r: Rect, footer: bool| if footer { Rect::new(area.x + r.x, foot.y + r.y, r.w, r.h) } else { Rect::new(area.x + r.x, area.y + r.y - scroll, r.w, r.h) };
@@ -756,7 +756,7 @@ fn walk(wb: &mut Workbench, d: i64) {
 /// focused text control places its caret. True when the form used it.
 pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     sync(wb);
-    let focus = wb.agent.custom.connections.form_view.focus.clone();
+    let focus = wb.agent.custom.vault.form_view.focus.clone();
     let Some(f) = form(wb) else { return false };
     let saving = f.saving;
     let row = focus.as_deref().and_then(|id| row_of(f, id));
@@ -885,7 +885,7 @@ pub fn tooltip(wb: &Workbench, h: &FHit) -> Option<String> {
 /// Add the last paint's rects and the focus to the form's dump (`/connections/form`):
 /// each row's `rect`, `save`, `cancel`, `focus`.
 pub fn decorate(wb: &Workbench, out: &mut Value) {
-    let v = &wb.agent.custom.connections.form_view;
+    let v = &wb.agent.custom.vault.form_view;
     let Some(f) = form(wb) else { return };
     if v.form_id != Some(f.id()) {
         return;

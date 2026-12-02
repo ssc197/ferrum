@@ -15,7 +15,7 @@ use ferrum_agent::customize::{Agent, Item, Scope, Section, State};
 use ferrum_gfx::ui::{ScrollMetrics, Scrollbar, TextInput, visible_range};
 use ferrum_gfx::{Color, Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene};
 use serde_json::{Value, json};
-use crate::connections::form_view::{self, FHit};
+use crate::vault::form_view::{self, FHit};
 use std::any::Any;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +123,7 @@ pub struct CustomView {
     rhits: Vec<crate::routines::view::RHit>,
     rcollapsed: Vec<crate::routines::view::RSec>,
     /// The Connections section's hits of the last paint.
-    chits: Vec<crate::connections::view::CHit>,
+    chits: Vec<crate::vault::view::CHit>,
     /// The template form's hits of the last paint, its rect, and whether it has the keyboard
     /// (its rows take keys: single-key bindings stay off).
     fhits: Vec<FHit>,
@@ -202,7 +202,7 @@ impl CustomView {
         let th = &wb.theme;
         let mut out = Vec::new();
         // the Connections section sits after MCP Servers
-        let connections = |out: &mut Vec<Row>| out.extend((0..wb.agent.custom.connections.tree.cached().len() as u32).map(Row::C));
+        let connections = |out: &mut Vec<Row>| out.extend((0..wb.agent.custom.vault.tree.cached().len() as u32).map(Row::C));
         for sec in Section::ALL {
             let items: Vec<&(Item, State)> = all.iter().filter(|(i, _)| i.section == sec).collect();
             out.push(Row::Header(sec, items.len()));
@@ -551,7 +551,7 @@ impl SidebarView for CustomView {
             Hit::C(i) if r.contains(pos) => Some((*r, *i)),
             _ => None,
         })?;
-        let text = crate::connections::view::tooltip(wb, self.chits.get(i as usize)?)?;
+        let text = crate::vault::view::tooltip(wb, self.chits.get(i as usize)?)?;
         Some(crate::tooltip::Target::new(r, text, crate::tooltip::Place::Below))
     }
     fn on_focus(&mut self, _wb: &mut Workbench, focused: bool) {
@@ -690,13 +690,13 @@ impl SidebarView for CustomView {
         };
         self.fhits.clear();
         self.form_rect = Rect::ZERO;
-        crate::connections::st(wb).form_view.width = rect.w;
+        crate::vault::st(wb).form_view.width = rect.w;
         let fh = form_view::height(wb, (rect.bottom() - y).min(rect.h * 0.6));
         if fh > 0.0 {
             if self.focus.is_some() && form_view::has_focus(wb) {
                 form_view::blur(wb);
             }
-            crate::connections::st(wb).form_view.hover = fhover.clone();
+            crate::vault::st(wb).form_view.hover = fhover.clone();
             let area = Rect::new(rect.x, y, rect.w, fh);
             self.form_rect = area;
             for (r, h) in form_view::paint(wb, scene, cx, area, focused && self.focus.is_none()) {
@@ -724,10 +724,10 @@ impl SidebarView for CustomView {
             let bar = Rect::new(x.max(rect.x), rect.y, (x + bw).min(rect.right()) - x.max(rect.x), m.px(2.0));
             scene.fill_rect(bar, th.progress);
         }
-        if let Some(k) = crate::connections::view::take_select_request(wb) {
+        if let Some(k) = crate::vault::view::take_select_request(wb) {
             self.selected = Some(k);
         }
-        crate::connections::view::prepare(wb, self.selected.as_deref());
+        crate::vault::view::prepare(wb, self.selected.as_deref());
         let rows = self.build_rows(wb);
         self.rows_len = rows.len();
         self.order = rows
@@ -737,7 +737,7 @@ impl SidebarView for CustomView {
                 Row::Header(s, _) => Some(Hit::Header(*s)),
                 Row::Item(..) => Some(Hit::Row(i)),
                 Row::R(x) if x.key().is_some() => Some(Hit::Row(i)),
-                Row::C(c) if crate::connections::view::selectable(wb, *c as usize) => Some(Hit::Row(i)),
+                Row::C(c) if crate::vault::view::selectable(wb, *c as usize) => Some(Hit::Row(i)),
                 _ => None,
             })
             .collect();
@@ -835,9 +835,9 @@ impl SidebarView for CustomView {
                 Row::C(c) => {
                     let hover = chover.clone();
                     let c = *c as usize;
-                    let sel = crate::connections::view::key_of(wb, c).is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
-                    let hits = crate::connections::view::paint_row(wb, scene, cx, c, rr, hover.as_ref(), sel, focused && self.focus.is_none() && !self.form_keys);
-                    cpainted.push(crate::connections::view::painted(wb, c, rr, &hits));
+                    let sel = crate::vault::view::key_of(wb, c).is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
+                    let hits = crate::vault::view::paint_row(wb, scene, cx, c, rr, hover.as_ref(), sel, focused && self.focus.is_none() && !self.form_keys);
+                    cpainted.push(crate::vault::view::painted(wb, c, rr, &hits));
                     for (r, h) in hits {
                         self.hits.push((r, Hit::C(self.chits.len() as u16)));
                         self.chits.push(h);
@@ -954,7 +954,7 @@ impl SidebarView for CustomView {
             }
         }
         scene.pop_clip();
-        crate::connections::view::set_painted(wb, cpainted);
+        crate::vault::view::set_painted(wb, cpainted);
         // the hover follows its hit into this frame's lists
         if let Some(h) = rhover {
             self.hover = self.rhits.iter().position(|x| *x == h).map(|i| Hit::R(i as u16));
@@ -1046,7 +1046,7 @@ impl SidebarView for CustomView {
                 true
             }
             // Tab from the list goes into the template form
-            Event::KeyDown { key: Key::Tab, mods, .. } if wb.agent.custom.connections.form.is_some() => {
+            Event::KeyDown { key: Key::Tab, mods, .. } if wb.agent.custom.vault.form.is_some() => {
                 form_view::enter(wb, mods.shift);
                 cx.request_redraw();
                 true
@@ -1058,7 +1058,7 @@ impl SidebarView for CustomView {
                     return false;
                 }
                 // a selected connections row: its own keys first
-                if self.selected.as_deref().is_some_and(crate::connections::view::is_row_key) && crate::connections::view::key(wb, cx, *key, *mods, &mut self.selected) {
+                if self.selected.as_deref().is_some_and(crate::vault::view::is_row_key) && crate::vault::view::key(wb, cx, *key, *mods, &mut self.selected) {
                     self.reveal = true;
                     cx.request_redraw();
                     return true;
@@ -1146,7 +1146,7 @@ impl SidebarView for CustomView {
                     && let Some(Hit::C(i)) = hit
                 {
                     if let Some(h) = self.chits.get(i as usize).cloned() {
-                        crate::connections::view::right_click(wb, &h, *pos, &mut self.selected);
+                        crate::vault::view::right_click(wb, &h, *pos, &mut self.selected);
                         cx.request_redraw();
                     }
                     return true;
@@ -1236,7 +1236,7 @@ impl CustomView {
         match rows.get(r)? {
             Row::Item(i, _) => Some(i.key()),
             Row::R(x) => x.key(),
-            Row::C(c) => crate::connections::view::key_of(wb, *c as usize),
+            Row::C(c) => crate::vault::view::key_of(wb, *c as usize),
             _ => None,
         }
     }
@@ -1330,7 +1330,7 @@ impl CustomView {
             }
             Hit::C(i) => {
                 if let Some(h) = self.chits.get(i as usize).cloned() {
-                    crate::connections::view::click(wb, cx, &h, pos, clicks, &mut self.selected);
+                    crate::vault::view::click(wb, cx, &h, pos, clicks, &mut self.selected);
                 }
             }
         }

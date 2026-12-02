@@ -9,7 +9,7 @@
 //!   the service calls the window's waker after each batch; [`on_wake`] drains them with
 //!   `try_recv`, so the UI thread never waits on the service and an idle service costs no
 //!   wakeup.
-//! * The handle lives in [`Conn`] for the window's life: its `Drop` joins the thread, which
+//! * The handle lives in [`VaultUi`] for the window's life: its `Drop` joins the thread, which
 //!   happens only when the window (the workbench) goes away.
 //! * Every other file of this module owns its own state struct and hooks, so later work
 //!   never edits this file: `tree` (the rows; dump `/connections/tree`), `view` (painting),
@@ -47,7 +47,7 @@ pub type Pending = Box<dyn FnOnce(&mut Workbench, &mut Cx, Result<Outcome, Failu
 
 /// The section's state.
 #[derive(Default)]
-pub struct Conn {
+pub struct VaultUi {
     /// The service was started in this window (the section was used).
     pub started: bool,
     /// The last `Load` finished (a snapshot is here unless it failed).
@@ -74,12 +74,12 @@ pub struct Conn {
     stop_shown: bool,
 }
 
-pub fn st(wb: &mut Workbench) -> &mut Conn {
-    &mut wb.agent.custom.connections
+pub fn st(wb: &mut Workbench) -> &mut VaultUi {
+    &mut wb.agent.custom.vault
 }
 
-fn conn(wb: &Workbench) -> &Conn {
-    &wb.agent.custom.connections
+fn ui(wb: &Workbench) -> &VaultUi {
+    &wb.agent.custom.vault
 }
 
 /// The service's configuration for this window: the config directory, and its OS key item
@@ -101,7 +101,7 @@ fn config() -> ServiceConfig {
 /// Start the service (once per window) and send `Load`. Spawning the thread is the only
 /// work done here; the files are read on the service thread.
 pub fn ensure_started(wb: &mut Workbench) {
-    if conn(wb).svc.is_some() {
+    if ui(wb).svc.is_some() {
         return;
     }
     let (svc, rx) = Service::start(config(), wb.waker.clone());
@@ -140,7 +140,7 @@ pub fn send(wb: &mut Workbench, c: Command, then: impl FnOnce(&mut Workbench, &m
 /// arrived.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut any = false;
-    while let Some(rx) = conn(wb).rx.as_ref() {
+    while let Some(rx) = ui(wb).rx.as_ref() {
         let ev = match rx.try_recv() {
             Ok(ev) => ev,
             Err(TryRecvError::Empty) => break,
@@ -177,7 +177,7 @@ pub fn install(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     wb.commands.register(
         Cmd::new("connections.refresh", "Refresh Connections", |wb, _cx, _| {
-            if conn(wb).svc.is_some() {
+            if ui(wb).svc.is_some() {
                 load(wb);
             } else {
                 ensure_started(wb);
@@ -221,7 +221,7 @@ fn stopped() -> Failure {
 
 /// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
 /// the order they were sent. From now on [`fail`] shows [`STOPPED`] once.
-fn stop(c: &mut Conn) -> Vec<Pending> {
+fn stop(c: &mut VaultUi) -> Vec<Pending> {
     c.rx = None;
     c.svc = None;
     c.loaded = false;
@@ -233,7 +233,7 @@ fn stop(c: &mut Conn) -> Vec<Pending> {
 
 /// Does `f` get a toast? Everything does, except [`STOPPED`] after its first one (each
 /// command in flight fails with it at once).
-fn toast_once(c: &mut Conn, f: &Failure) -> bool {
+fn toast_once(c: &mut VaultUi, f: &Failure) -> bool {
     if f.code == FailureCode::Io && f.message == STOPPED {
         return !std::mem::replace(&mut c.stop_shown, true);
     }
@@ -284,7 +284,7 @@ fn counts_json(snap: Option<&Snapshot>) -> Value {
 /// The section's part of dump-state (`/connections`). Names, counts and states only: no
 /// key of it ever holds a value, a passphrase or a part of one.
 pub fn dump(wb: &Workbench) -> Value {
-    let c = conn(wb);
+    let c = ui(wb);
     let snap = c.snap.as_deref();
     let mut out = json!({
         "started": c.started,
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_hands_back_every_callback_in_order() {
-        let mut c = Conn { started: true, loaded: true, ..Default::default() };
+        let mut c = VaultUi { started: true, loaded: true, ..Default::default() };
         for id in [3, 1, 2] {
             c.pending.insert(id, noop());
         }
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn the_stop_is_toasted_once_and_other_failures_always() {
-        let mut c = Conn::default();
+        let mut c = VaultUi::default();
         let _ = stop(&mut c);
         assert!(toast_once(&mut c, &stopped()));
         assert!(!toast_once(&mut c, &stopped()), "the callbacks' failures add no toast");

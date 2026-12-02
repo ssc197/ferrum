@@ -100,7 +100,7 @@ fn sentence(m: &str) -> String {
 
 /// The key of the command's arguments, else the selected row.
 fn key_arg(wb: &Workbench, a: &Value) -> Option<String> {
-    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.connections.tree.selected.clone())
+    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.vault.tree.selected.clone())
 }
 
 /// A command's answer: a failure is shown; success shows itself in the next snapshot.

@@ -285,8 +285,8 @@ pub struct Custom {
     pub live_sent: u64,
     /// The Routines sections (`crate::routines`).
     pub routines: crate::routines::Routines,
-    /// The Connections section (`crate::connections`).
-    pub connections: crate::connections::Conn,
+    /// The Vault section (`crate::vault`).
+    pub vault: crate::vault::VaultUi,
     /// Feedback of running actions (`progress`).
     pub progress: progress::Progress,
 }
@@ -333,7 +333,7 @@ impl Default for Custom {
             started: None,
             live_sent: 0,
             routines: Default::default(),
-            connections: Default::default(),
+            vault: Default::default(),
             progress: Default::default(),
         }
     }
@@ -1437,7 +1437,7 @@ fn start_form(wb: &mut Workbench, cx: &mut Cx, text: &str) {
             let first = v.remove(0);
             let f = Form::from_draft(first, v);
             // one form at a time: the template form closes first (asking if it changed)
-            crate::connections::forms::close_then(wb, cx, move |wb, cx| {
+            crate::vault::forms::close_then(wb, cx, move |wb, cx| {
                 wb.agent.custom.form = Some(f);
                 show_view(wb, cx);
             });

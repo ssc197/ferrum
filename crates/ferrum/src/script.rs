@@ -1562,7 +1562,7 @@ impl Workbench {
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
-        out["connections"] = crate::connections::dump(self);
+        out["connections"] = crate::vault::dump(self);
         // Agent Mode
         out["mode"] = Value::from(self.mode.name());
         out["firstRun"] = crate::agent_mode::firstrun::dump(self);

@@ -137,7 +137,7 @@ pub fn busy_label(wb: &Workbench, key: &str) -> Option<String> {
 /// Is anything of the view in progress?
 pub fn any(wb: &Workbench) -> bool {
     let c = &wb.agent.custom;
-    !c.busy.is_empty() || crate::connections::testing::running(wb) || c.tests.values().any(|t| matches!(t, super::TestState::Running)) || c.form.as_ref().is_some_and(|f| f.saving || matches!(f.test, Some(super::TestState::Running)))
+    !c.busy.is_empty() || crate::vault::testing::running(wb) || c.tests.values().any(|t| matches!(t, super::TestState::Running)) || c.form.as_ref().is_some_and(|f| f.saving || matches!(f.test, Some(super::TestState::Running)))
 }
 
 fn armed(wb: &Workbench) -> bool {

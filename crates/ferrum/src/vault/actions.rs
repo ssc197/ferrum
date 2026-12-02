@@ -72,7 +72,7 @@ impl SwitchState {
 /// state (`enabled`, `guest`, `noFolder`, `restricted`).
 pub fn dump_folder(wb: &Workbench) -> Value {
     let key = super::folder_key(wb);
-    let on: Vec<String> = match (&key, wb.agent.custom.connections.snap.as_ref()) {
+    let on: Vec<String> = match (&key, wb.agent.custom.vault.snap.as_ref()) {
         (Some(k), Some(s)) => s.folders.0.get(k).map(|f| f.on.clone()).unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -112,7 +112,7 @@ fn name_of(key: &str) -> &str {
 
 /// The key of the command's arguments, else the selected row.
 fn key_arg(wb: &Workbench, a: &Value) -> Option<String> {
-    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.connections.tree.selected.clone())
+    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.vault.tree.selected.clone())
 }
 
 fn confirmed(a: &Value) -> bool {

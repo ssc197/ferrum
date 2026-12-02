@@ -68,7 +68,7 @@ pub enum Origin {
 
 /// Is a run in progress?
 pub fn running(wb: &Workbench) -> bool {
-    wb.agent.custom.connections.tests.current.is_some()
+    wb.agent.custom.vault.tests.current.is_some()
 }
 
 /// Start a bulk test (the vault must be usable: call it from `with_vault`). One run at a
@@ -217,7 +217,7 @@ pub fn register(wb: &mut Workbench) {
 
 /// `/connections/tests`: the run in progress, else the last one's numbers (`running: false`).
 pub fn dump(wb: &Workbench) -> Value {
-    let t = &wb.agent.custom.connections.tests;
+    let t = &wb.agent.custom.vault.tests;
     let running = t.current.is_some();
     match t.current.as_ref().or(t.last.as_ref()) {
         Some(r) => json!({"running": running, "done": r.done, "total": r.total, "failed": r.failed, "cancelled": r.cancelled}),
@@ -232,7 +232,7 @@ fn row(label: String, text: &str, command: Option<(&'static str, Value)>) -> CRo
 /// The first row of the section: the run in progress ("Testing 37 of 156", Cancel), else
 /// the last run's note while it lasts.
 pub fn progress_row(wb: &Workbench) -> Option<CRow> {
-    if let Some(r) = &wb.agent.custom.connections.tests.current {
+    if let Some(r) = &wb.agent.custom.vault.tests.current {
         return Some(row(format!("Testing {} of {}", r.done, r.total), "Cancel", Some(("connections.cancelTests", json!({})))));
     }
     let (text, _, until) = wb.agent.custom.progress.notes.get(NOTE_KEY)?;

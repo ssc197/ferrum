@@ -476,7 +476,7 @@ pub fn edit_mcp(wb: &mut Workbench, cx: &mut Cx, it: &Item) {
     }
     match Form::edit(it) {
         // one form at a time: the template form closes first (asking if it changed)
-        Some(f) => crate::connections::forms::close_then(wb, cx, move |wb, cx| {
+        Some(f) => crate::vault::forms::close_then(wb, cx, move |wb, cx| {
             wb.agent.custom.form = Some(f);
             show_view(wb, cx);
         }),
@@ -492,7 +492,7 @@ pub fn pin(wb: &mut Workbench, cx: &mut Cx, it: &Item, version: Option<&str>) {
     let Some(mut f) = Form::edit(it) else { return };
     f.def = def;
     out(OUTPUT, &format!("{} `{}`: {}", if version.is_some() { "Pinning" } else { "Using the latest version of" }, it.name, f.args_text()));
-    crate::connections::forms::close_then(wb, cx, move |wb, cx| {
+    crate::vault::forms::close_then(wb, cx, move |wb, cx| {
         wb.agent.custom.form = Some(f);
         save_form(wb, cx, &json!({}));
     });

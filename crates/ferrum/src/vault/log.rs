@@ -35,7 +35,7 @@ pub struct LogUi {
 /// The last log lines of the row `key` (shown under the selected row); empty for any row
 /// but an environment, and until the first answer.
 pub fn tail(wb: &Workbench, key: &str) -> Vec<String> {
-    match &wb.agent.custom.connections.log.tail {
+    match &wb.agent.custom.vault.log.tail {
         Some((k, lines)) if k == key => lines.clone(),
         _ => Vec::new(),
     }
@@ -129,7 +129,7 @@ fn fill(wb: &mut Workbench, doc: DocId, lines: &[String]) {
 
 /// The row key of the arguments, else the selected row.
 fn key_arg(wb: &Workbench, a: &Value) -> Option<String> {
-    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.connections.tree.selected.clone())
+    a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.vault.tree.selected.clone())
 }
 
 fn pick_template(wb: &mut Workbench, title: &str, then: impl Fn(&mut Workbench, String) + 'static) {
@@ -211,7 +211,7 @@ pub fn register(wb: &mut Workbench) {
 
 /// This part's dump-state: the open log tabs and the tail under the selected row.
 pub fn dump(wb: &Workbench) -> Value {
-    let log = &wb.agent.custom.connections.log;
+    let log = &wb.agent.custom.vault.log;
     let mut tabs: Vec<String> = log.tabs.values().filter_map(|d| wb.docs.get(*d)).filter_map(|d| d.virtual_name.clone()).collect();
     tabs.sort();
     let tail = log.tail.as_ref().map(|(k, l)| json!({"key": k, "lines": l.len()}));

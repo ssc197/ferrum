@@ -819,7 +819,7 @@ pub fn register(wb: &mut Workbench) {
 /// (never a value; the file's path only in `last`, after it was imported, as the
 /// notification names it).
 pub fn dump(wb: &Workbench) -> Value {
-    let u = &wb.agent.custom.connections.import;
+    let u = &wb.agent.custom.vault.import;
     let p = u.preview.as_ref();
     json!({
         "stage": u.stage.name(),

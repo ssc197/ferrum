@@ -469,7 +469,7 @@ const LISTED: usize = 400;
 /// (names, states and counts; never a secret), each painted one with its rect, twistie and
 /// actions.
 pub fn dump(wb: &Workbench) -> Value {
-    let t = &wb.agent.custom.connections.tree;
+    let t = &wb.agent.custom.vault.tree;
     let rows = t.cached();
     let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
     let painted: BTreeMap<usize, &PaintedRow> = t.painted.iter().map(|p| (p.i, p)).collect();

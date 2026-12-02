@@ -495,7 +495,7 @@ pub fn install(wb: &mut Workbench) {
     handoff::register(wb);
     history::register(wb);
     customize::install(wb);
-    crate::connections::install(wb);
+    crate::vault::install(wb);
     crate::agent_mode::scratch::register_commands(wb);
 }
 
@@ -1631,8 +1631,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         return false;
     }
     let mut visible = customize::on_wake(wb, cx);
-    visible |= crate::connections::on_wake(wb, cx);
-    visible |= crate::connections::import::on_wake(wb, cx);
+    visible |= crate::vault::on_wake(wb, cx);
+    visible |= crate::vault::import::on_wake(wb, cx);
     visible |= history::on_wake(wb, cx);
     modes::store_pending(wb);
     if !wb.agent.conns.is_empty() {

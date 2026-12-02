@@ -273,7 +273,7 @@ pub fn open_file(wb: &mut Workbench, cx: &mut Cx) {
     start(wb, cx, Purpose::OpenFile);
 }
 
-/// Connections: the key file of an import (its answer goes to `connections::import::file_chosen`).
+/// Connections: the key file of an import (its answer goes to `vault::import::file_chosen`).
 pub fn import_keys(wb: &mut Workbench, cx: &mut Cx) {
     start(wb, cx, Purpose::ImportKeys);
 }
@@ -460,7 +460,7 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
             // checked and read once by the connections service (no file IO here; its answers
             // name no path); never opened, never a recent file
             if let Some(p) = paths.into_iter().next() {
-                crate::connections::import::file_chosen(wb, cx, p);
+                crate::vault::import::file_chosen(wb, cx, p);
             }
         }
     }

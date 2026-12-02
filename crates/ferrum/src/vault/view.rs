@@ -108,7 +108,7 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
 /// The lines under the selected row: names, lengths, dates and rules; never a value (nor
 /// anything of `Instance.extra`, which is not the model's to show).
 pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
-    let Some(snap) = wb.agent.custom.connections.snap.as_deref() else { return Vec::new() };
+    let Some(snap) = wb.agent.custom.vault.snap.as_deref() else { return Vec::new() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut out = if let Some(name) = key.strip_prefix("t:") {
         let mut d = template_details(snap, name);
@@ -286,11 +286,11 @@ fn tooltip_of(kind: Option<CKind>, h: &CHit) -> Option<&'static str> {
 pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
     match h {
         CHit::Act(k, _) => {
-            let kind = wb.agent.custom.connections.tree.cached().iter().find(|r| &r.key == k)?.kind;
+            let kind = wb.agent.custom.vault.tree.cached().iter().find(|r| &r.key == k)?.kind;
             tooltip_of(Some(kind), h).map(str::to_string)
         }
         CHit::Switch(k) => {
-            let on = wb.agent.custom.connections.tree.cached().iter().find(|r| &r.key == k)?.on?;
+            let on = wb.agent.custom.vault.tree.cached().iter().find(|r| &r.key == k)?.on?;
             let state = super::actions::switch_state(wb);
             if state != super::actions::SwitchState::Enabled {
                 return Some(state.reason().into());
@@ -352,8 +352,8 @@ pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &
 /// The context menu of a row (empty for a row without one); every entry runs its command
 /// with `{"key": <row key>}`.
 pub fn context_menu(wb: &Workbench, key: &str) -> Vec<MenuEntry> {
-    let Some((kind, on)) = wb.agent.custom.connections.tree.cached().iter().find(|r| r.key == key).map(|r| (r.kind, r.on == Some(true))) else { return Vec::new() };
-    let previous = wb.agent.custom.connections.snap.as_deref().is_some_and(|s| super::actions::refs_of(s, key).iter().any(|r| s.previous.contains(&r.to_string())));
+    let Some((kind, on)) = wb.agent.custom.vault.tree.cached().iter().find(|r| r.key == key).map(|r| (r.kind, r.on == Some(true))) else { return Vec::new() };
+    let previous = wb.agent.custom.vault.snap.as_deref().is_some_and(|s| super::actions::refs_of(s, key).iter().any(|r| s.previous.contains(&r.to_string())));
     menu_items(kind, previous, on)
         .into_iter()
         .map(|(label, cmd)| if cmd.is_empty() { MenuEntry::Separator } else { MenuEntry::with_args(label, cmd, json!({"key": key})) })
@@ -362,7 +362,7 @@ pub fn context_menu(wb: &Workbench, key: &str) -> Vec<MenuEntry> {
 
 /// The cached row `i` (of the last [`prepare`]).
 pub fn row(wb: &Workbench, i: usize) -> Option<&CRow> {
-    wb.agent.custom.connections.tree.cached().get(i)
+    wb.agent.custom.vault.tree.cached().get(i)
 }
 
 /// Can row `i` be selected (a template, a project or an environment)?
@@ -674,12 +674,12 @@ pub fn toggle(wb: &mut Workbench, key: &str) {
 /// selected row into view.
 pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected: &mut Option<String>) -> bool {
     let Some(k) = selected.clone().filter(|k| is_row_key(k)) else { return false };
-    let rows = wb.agent.custom.connections.tree.cached();
+    let rows = wb.agent.custom.vault.tree.cached();
     let Some(i) = rows.iter().position(|r| r.key == k) else { return false };
     let (kind, indent, has_children) = (rows[i].kind, rows[i].indent, rows[i].expanded.is_some());
     // a filtered tree shows every row open (toggling changes nothing there)
     let filtered = !Filter::parse(&wb.agent.custom.filter).is_empty();
-    let open = has_children && (filtered || wb.agent.custom.connections.tree.is_expanded(&k));
+    let open = has_children && (filtered || wb.agent.custom.vault.tree.is_expanded(&k));
     let plain = mods == Modifiers::NONE;
     let args = json!({"key": k});
     match key {
@@ -697,7 +697,7 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
         Key::Left if plain => {
             if open && !filtered {
                 super::st(wb).tree.toggle(&k);
-            } else if let Some(p) = wb.agent.custom.connections.tree.parent(&k).filter(|p| rows.iter().any(|r| &r.key == p)) {
+            } else if let Some(p) = wb.agent.custom.vault.tree.parent(&k).filter(|p| rows.iter().any(|r| &r.key == p)) {
                 *selected = Some(p);
             }
         }
@@ -735,7 +735,7 @@ fn key_kind(k: CKind) -> bool {
 /// The context menu of row `i` under its label (Shift+F10, the Menu key).
 fn open_menu_at_row(wb: &mut Workbench, i: usize, key: &str) {
     let m = wb.m;
-    let at = wb.agent.custom.connections.tree.painted.iter().find(|p| p.i == i).map(|p| p.rect);
+    let at = wb.agent.custom.vault.tree.painted.iter().find(|p| p.i == i).map(|p| p.rect);
     let Some(r) = at else { return };
     open_menu(wb, Point::new(r.x + m.px(24.0), r.bottom()), key);
 }

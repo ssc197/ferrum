@@ -139,7 +139,7 @@ fn guest(wb: &Workbench) -> bool {
 
 /// The vault part of the last snapshot: its state and kind.
 fn vault(wb: &Workbench) -> Option<(VaultState, Option<KeyKind>)> {
-    wb.agent.custom.connections.snap.as_ref().map(|s| (s.vault.clone(), s.kind))
+    wb.agent.custom.vault.snap.as_ref().map(|s| (s.vault.clone(), s.kind))
 }
 
 /// Register the vault commands (palette category "Connections").
@@ -493,11 +493,11 @@ fn banner_whole(wb: &Workbench) -> Vec<CRow> {
 /// counter. Never a passphrase, nor its length.
 pub fn dump(wb: &Workbench) -> Value {
     let secret_open = wb.quick.as_ref().is_some_and(|q| matches!(q.mode, QuickMode::Secret { .. }));
-    let asking = wb.agent.custom.connections.unlock.asking.filter(|_| secret_open);
+    let asking = wb.agent.custom.vault.unlock.asking.filter(|_| secret_open);
     json!({
         "asking": asking.map(Asking::name),
         "banner": banner_whole(wb).iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
-        "testOk": wb.agent.custom.connections.unlock.test_ok,
-        "testAborted": wb.agent.custom.connections.unlock.test_aborted,
+        "testOk": wb.agent.custom.vault.unlock.test_ok,
+        "testAborted": wb.agent.custom.vault.unlock.test_aborted,
     })
 }
