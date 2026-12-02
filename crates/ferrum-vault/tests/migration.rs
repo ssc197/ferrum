@@ -1555,6 +1555,7 @@ mod through_the_service {
         assert_eq!(named.len(), 1, "{:?}", snap.notices);
         assert!(named[0].contains(&in_use.display().to_string()), "{} vs {}", named[0], in_use.display());
         assert!(!named[0].contains(&legacy.display().to_string()), "{}", named[0]);
+        assert_eq!(*named[0], format!("The vault folder in use is now {}, which holds no vault file.", in_use.display()));
     }
 
     /// A key-store vault made while the folder in use is `connections/` (its rename
