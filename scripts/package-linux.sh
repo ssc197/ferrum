@@ -5,11 +5,18 @@
 #   .rpm                             only when `rpmbuild` exists (it is skipped with a note otherwise)
 #   AppImage                         never built here: needs `appimagetool`
 #
-# Usage: scripts/package-linux.sh [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR]
+# Usage: scripts/package-linux.sh [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR] [--components DIR]
 #   --bin PATH        use this ferrum binary instead of building target/release/ferrum
 #   --no-build        do not run cargo (the binary must already exist)
+#   --components DIR  DIR holds components.tsv, written by scripts/release-components.sh. It is the
+#                     component list compiled into the binary (FERRUM_COMPONENTS_MANIFEST) and the
+#                     package fails without it; after the build, scripts/check-built-manifest.sh
+#                     runs the binary once and fails unless it carries exactly that list. Without
+#                     --components the binary has no list: it builds as before and the packages
+#                     cannot download components (a development package).
 #   --out DIR         output directory (default <repo>/dist)
 #   --target-dir DIR  cargo target directory (default <repo>/target)
+# The server is never embedded in the editor: it is a component (see release-components.sh).
 # The version comes from crates/ferrum/Cargo.toml. Nothing is installed and no root is needed
 # (the .deb is built with fakeroot when available so the files are owned by root:root inside).
 set -euo pipefail
@@ -19,13 +26,15 @@ OUT="$REPO/dist"
 TARGET_DIR="$REPO/target"
 BIN=""
 BUILD=1
+COMPONENTS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --bin) BIN="$2"; BUILD=0; shift 2;;
     --no-build) BUILD=0; shift;;
     --out) OUT="$2"; shift 2;;
     --target-dir) TARGET_DIR="$2"; shift 2;;
-    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    --components) [ $# -ge 2 ] || { echo "--components needs a directory" >&2; exit 2; }; COMPONENTS="$2"; shift 2;;
+    -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -35,14 +44,27 @@ VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml
 ARCH="$(uname -m)"
 [ "$ARCH" = x86_64 ] || { echo "package-linux.sh only packages x86_64 (this machine is $ARCH)" >&2; exit 1; }
 
+MANIFEST=""
+if [ -n "$COMPONENTS" ]; then
+  MANIFEST="$COMPONENTS/components.tsv"
+  [ -s "$MANIFEST" ] || { echo "no component list: $MANIFEST is missing or empty (run scripts/release-components.sh --out $COMPONENTS)" >&2; exit 1; }
+  MANIFEST="$(cd "$COMPONENTS" && pwd -P)/components.tsv"
+fi
+
 if [ -z "$BIN" ]; then
   if [ "$BUILD" = 1 ]; then
     echo "==> cargo build --release -p ferrum --locked"
-    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release -p ferrum --locked)
+    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" FERRUM_COMPONENTS_MANIFEST="$MANIFEST" cargo build --release -p ferrum --locked)
   fi
   BIN="$TARGET_DIR/release/ferrum"
 fi
 [ -x "$BIN" ] || { echo "no ferrum binary at $BIN" >&2; exit 1; }
+if [ -n "$MANIFEST" ]; then
+  echo "==> checking the component list the binary carries"
+  bash "$REPO/scripts/check-built-manifest.sh" "$BIN" "$MANIFEST"
+else
+  echo "note: no --components: this binary has no component list, so these packages cannot download components" >&2
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-pkg.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

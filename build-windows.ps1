@@ -2,7 +2,8 @@
 #
 #   .\build-windows.ps1                 # release build (target\release\ferrum.exe)
 #   .\build-windows.ps1 -Test           # cargo test --workspace (twice), then build
-#   .\build-windows.ps1 -Package        # build with the embedded Linux server, then dist\:
+#   .\build-windows.ps1 -Package        # build the components in WSL (dist\components), then the exe that
+#                                       # carries their manifest, then dist\:
 #                                       #   Ferrum-<version>-x64.msi (per-user installer, needs WiX)
 #                                       #   Ferrum-<version>-x64.zip (portable)
 #                                       # <version> is read from crates\ferrum\Cargo.toml.
@@ -99,22 +100,27 @@ if ($Test) {
 }
 
 if ($Package) {
-    # The package ships the static Linux server inside ferrum.exe (feature `embed-server`),
-    # so connecting to WSL needs nothing else. The binary comes from FERRUM_EMBED_SERVER, else
-    # the default build location (target\x86_64-unknown-linux-musl\release-server), else it
-    # is built here through WSL with scripts/build-server.sh (a user-level command in the
-    # default distribution; nothing is installed).
-    $server = $env:FERRUM_EMBED_SERVER
-    if (-not $server) { $server = Join-Path $PSScriptRoot "target\x86_64-unknown-linux-musl\release-server\ferrum-server" }
-    if (-not (Test-Path $server)) {
-        Step "building the Linux server in WSL (scripts/build-server.sh)"
-        $linuxRoot = (wsl.exe -e wslpath -a "$PSScriptRoot").Trim()
-        wsl.exe -e sh -c 'cd "$1" && sh scripts/build-server.sh' sh "$linuxRoot"
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $server)) { throw "no Linux server binary at $server (set FERRUM_EMBED_SERVER)" }
+    # The Linux server is not embedded in ferrum.exe: it is a component, downloaded on demand and
+    # checked against the size and SHA-256 compiled into the exe. So the package first builds the
+    # components and their manifest, in WSL with scripts/release-components.sh (the static servers
+    # come from scripts/build-server.sh, a user-level command; nothing is installed), into
+    # dist\components of this checkout (sync-to-windows.sh excludes /dist, so it is not involved),
+    # and cargo compiles dist\components\components.tsv into the exe (FERRUM_COMPONENTS_MANIFEST).
+    # A package never ships without its component list: a missing or empty file stops the build.
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        throw "-Package needs WSL: the components (the Linux server) are built there with scripts/release-components.sh. Install WSL, or build without -Package."
     }
-    $env:FERRUM_EMBED_SERVER = (Resolve-Path $server).ProviderPath
-    Step "cargo build --release -p ferrum --features embed-server (server: $env:FERRUM_EMBED_SERVER)"
-    cargo build --release -p ferrum --features embed-server
+    $componentsDir = Join-Path $PSScriptRoot "dist\components"
+    $manifest = Join-Path $componentsDir "components.tsv"
+    Step "building the components and their manifest in WSL (scripts/release-components.sh)"
+    $linuxRoot = (wsl.exe -e wslpath -a "$PSScriptRoot").Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $linuxRoot) { throw "wslpath could not translate $PSScriptRoot" }
+    wsl.exe -e bash -c 'cd "$1" && bash scripts/release-components.sh --out "$1/dist/components" --target windows-x86_64' bash "$linuxRoot"
+    if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
+    if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
+    $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
+    Step "cargo build --release -p ferrum (components: $env:FERRUM_COMPONENTS_MANIFEST)"
+    cargo build --release -p ferrum
 } else {
     Step "cargo build --release -p ferrum"
     cargo build --release -p ferrum
@@ -122,6 +128,45 @@ if ($Package) {
 if ($LASTEXITCODE -ne 0) { throw "release build failed" }
 $exe = Join-Path $PSScriptRoot "target\release\ferrum.exe"
 Write-Host ("ferrum.exe: {0:N1} MB" -f ((Get-Item $exe).Length / 1MB))
+
+if ($Package) {
+    # Prove the list the exe carries: run it once in script mode (the same run as
+    # scripts/check-built-manifest.sh) and require /components/manifest to hold exactly the ids of
+    # components.tsv. build.rs rejects a malformed list, but not a list that is wrong for this
+    # platform; an exe with an empty list has no font, no grammars and no server download.
+    Step "checking the component list the exe carries"
+    $tmp = Join-Path $env:TEMP ("ferrum-manifest-check-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path (Join-Path $tmp "config"), (Join-Path $tmp "state"), (Join-Path $tmp "components") | Out-Null
+    $dump = Join-Path $tmp "state.json"
+    Set-Content -Path (Join-Path $tmp "script.txt") -Value "dump-state $dump" -Encoding ascii
+    $names = "FERRUM_CONFIG_DIR", "FERRUM_STATE_DIR", "FERRUM_COMPONENTS_DIR", "FERRUM_TEST_COMPONENTS_MANIFEST", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"
+    $saved = @{}
+    foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, "Process") }
+    try {
+        $env:FERRUM_CONFIG_DIR = Join-Path $tmp "config"
+        $env:FERRUM_STATE_DIR = Join-Path $tmp "state"
+        $env:FERRUM_COMPONENTS_DIR = Join-Path $tmp "components"
+        foreach ($n in "FERRUM_TEST_COMPONENTS_MANIFEST", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME") {
+            [Environment]::SetEnvironmentVariable($n, $null, "Process")
+        }
+        # ferrum.exe is a GUI program: Start-Process -Wait is what waits for it.
+        $p = Start-Process -FilePath $exe -ArgumentList "--no-render", "--script", ('"{0}"' -f (Join-Path $tmp "script.txt")) `
+            -Wait -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmp "out.log") -RedirectStandardError (Join-Path $tmp "err.log")
+        if ($p.ExitCode -ne 0) { throw "ferrum.exe exited with $($p.ExitCode) in the manifest check: $(Get-Content -Raw (Join-Path $tmp 'err.log'))" }
+        if (-not (Test-Path $dump)) { throw "the manifest check run wrote no state dump" }
+        $expected = @(Get-Content $manifest | Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") } | ForEach-Object { ($_ -split "`t")[0].Trim() } | Sort-Object -CaseSensitive)
+        $actual = @((Get-Content -Raw $dump | ConvertFrom-Json).components.manifest | Sort-Object -CaseSensitive)
+        if ($expected.Count -eq 0 -or (($expected -join ",") -cne ($actual -join ","))) {
+            Write-Host "ids in ${manifest}:" ; $expected | ForEach-Object { Write-Host "  $_" }
+            Write-Host "ids in ferrum.exe (/components/manifest):" ; $actual | ForEach-Object { Write-Host "  $_" }
+            throw "the component list in ferrum.exe differs from $manifest"
+        }
+        Write-Host ("ok: ferrum.exe carries exactly the {0} ids of components.tsv" -f $expected.Count)
+    } finally {
+        foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $saved[$n], "Process") }
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
+}
 
 if ($Package) {
     $dist = Join-Path $PSScriptRoot "dist"

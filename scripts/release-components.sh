@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Build the release components and their manifest.
+#
+# Usage: scripts/release-components.sh [--out DIR] [--no-aarch64] [--target NAME] [--target-dir DIR]
+#   --out DIR         output directory (default <repo>/dist/components). Replaced as a whole: it is
+#                     built beside DIR and moved into place only when everything succeeded. An
+#                     existing DIR is removed first only if it is empty or was written by this
+#                     script (it holds the marker file .ferrum-components); anything else is refused.
+#   --no-aarch64      build the x86_64 server only (for a machine without the aarch64 Rust target;
+#                     the manifest then has no server-aarch64 line, so do not release that output)
+#   --target NAME     the name in the zip: ferrum-components-<version>-NAME.zip (default linux-x86_64)
+#   --target-dir DIR  cargo target directory, passed to scripts/build-server.sh
+#
+# Writes into DIR:
+#   ferrum-server-<version>-x86_64, ferrum-server-<version>-aarch64   scripts/build-server.sh builds
+#   SymbolsNerdFontMono-Regular.ttf                                   the symbols font
+#   components.tsv                                                    the manifest (the one place it lives)
+#   ferrum-components-<version>-<target>.zip                          the component files at the zip's root
+# The manifest is computed after the last write to every file, so its hashes are those of the files
+# in DIR; those files are the ones to upload to the release. Then it prints "server lines:" and the
+# server lines of the manifest: the Windows and the Linux release are two runs of this script, and
+# their server lines must agree before anything is uploaded (build-server.sh is reproducible only
+# with the same commit and toolchain). Needs: cargo with the musl target(s), sha256sum, zip.
+# Nothing is fetched from the network by this script, and nothing outside DIR is deleted.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+OUT="$REPO/dist/components"
+AARCH64=1
+ZIP_TARGET=linux-x86_64
+TARGET_DIR=""
+
+die() { echo "release-components: $*" >&2; exit 1; }
+need_arg() { [ "$1" -ge 2 ] || die "$2 needs a value"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) need_arg $# --out; OUT="$2"; shift 2;;
+    --out=*) OUT="${1#--out=}"; shift;;
+    --no-aarch64) AARCH64=0; shift;;
+    --target) need_arg $# --target; ZIP_TARGET="$2"; shift 2;;
+    --target=*) ZIP_TARGET="${1#--target=}"; shift;;
+    --target-dir) need_arg $# --target-dir; TARGET_DIR="$2"; shift 2;;
+    --target-dir=*) TARGET_DIR="${1#--target-dir=}"; shift;;
+    -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    *) die "unknown argument: $1 (see --help)";;
+  esac
+done
+[ -n "$OUT" ] || die "--out is empty"
+[[ "$ZIP_TARGET" =~ ^[A-Za-z0-9._+-]+$ ]] || die "bad --target '$ZIP_TARGET'"
+
+VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
+[ -n "$VERSION" ] || die "no version in crates/ferrum/Cargo.toml"
+FONT="$REPO/crates/ferrum-gfx/fonts/SymbolsNerdFontMono-Regular.ttf"
+[ -s "$FONT" ] || die "no symbols font at $FONT"
+
+# ---- preflight: everything that can be missing, before a long build -----------------------------
+for tool in cargo sha256sum zip rustc; do
+  command -v "$tool" >/dev/null 2>&1 || die "'$tool' is not installed (needed to build and zip the components)"
+done
+SYSROOT="$(rustc --print sysroot)"
+TARGETS=(x86_64-unknown-linux-musl)
+[ "$AARCH64" = 1 ] && TARGETS+=(aarch64-unknown-linux-musl)
+for t in "${TARGETS[@]}"; do
+  [ -d "$SYSROOT/lib/rustlib/$t" ] || die "the Rust target $t is not installed: run 'rustup target add $t' (user level; the aarch64 build links with the toolchain's rust-lld and needs no cross C compiler), or pass --no-aarch64 for an x86_64-only test build"
+done
+
+# ---- the output directory: a fresh one, moved into place at the end -------------------------------
+OUT_PARENT="$(dirname "$OUT")"
+mkdir -p "$OUT_PARENT"
+OUT="$(cd "$OUT_PARENT" && pwd -P)/$(basename "$OUT")"
+case "$OUT" in /|"$REPO"|"$HOME"|"$REPO/dist") die "refusing to use $OUT as the output directory";; esac
+if [ -e "$OUT" ]; then
+  [ -d "$OUT" ] || die "$OUT exists and is not a directory"
+  if [ -n "$(ls -A "$OUT")" ] && [ ! -f "$OUT/.ferrum-components" ]; then
+    die "$OUT is not empty and was not written by this script (no .ferrum-components marker); choose another --out"
+  fi
+fi
+NEW="$(mktemp -d "$OUT.new.XXXXXX")"
+BUILD="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-components-build.XXXXXX")"
+trap 'rm -rf "$NEW" "$BUILD"' EXIT
+
+# ---- the servers -----------------------------------------------------------------------------------
+BS_ARGS=()
+[ -z "$TARGET_DIR" ] || BS_ARGS+=(--target-dir "$TARGET_DIR")
+echo "==> x86_64 server (scripts/build-server.sh)"
+bash "$REPO/scripts/build-server.sh" "${BS_ARGS[@]+"${BS_ARGS[@]}"}" --out "$BUILD/x86_64"
+cp -f "$BUILD/x86_64/ferrum-server" "$NEW/ferrum-server-$VERSION-x86_64"
+if [ "$AARCH64" = 1 ]; then
+  echo "==> aarch64 server (scripts/build-server.sh)"
+  bash "$REPO/scripts/build-server.sh" "${BS_ARGS[@]+"${BS_ARGS[@]}"}" --target aarch64-unknown-linux-musl --out "$BUILD/aarch64"
+  cp -f "$BUILD/aarch64/ferrum-server-aarch64" "$NEW/ferrum-server-$VERSION-aarch64"
+fi
+cp -f "$FONT" "$NEW/SymbolsNerdFontMono-Regular.ttf"
+chmod 644 "$NEW"/ferrum-server-* "$NEW/SymbolsNerdFontMono-Regular.ttf"
+
+# ---- the offline zip, then the manifest (the zip is not a component and holds no hash) --------------
+# Reproducible: fixed order, no extra attributes (-X), best compression, no directory entries (-j),
+# one timestamp (the commit's, or SOURCE_DATE_EPOCH) in one time zone.
+EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$REPO" log -1 --format=%ct 2>/dev/null || echo 0)}"
+[[ "$EPOCH" =~ ^[0-9]+$ ]] || EPOCH=0
+FILES=()
+for f in "$NEW/ferrum-server-$VERSION-x86_64" "$NEW/ferrum-server-$VERSION-aarch64" "$NEW/SymbolsNerdFontMono-Regular.ttf"; do
+  [ -f "$f" ] && FILES+=("$f")
+done
+ZIP="$NEW/ferrum-components-$VERSION-$ZIP_TARGET.zip"
+for f in "${FILES[@]}"; do touch -d "@$EPOCH" "$f"; done
+( TZ=UTC zip -X -9 -j -q "$ZIP" "${FILES[@]}" ) || die "zip failed"
+
+bash "$REPO/scripts/components-manifest.sh" "$VERSION" "$NEW" > "$NEW/components.tsv.tmp" || die "could not write the manifest"
+mv -f "$NEW/components.tsv.tmp" "$NEW/components.tsv"
+[ -s "$NEW/components.tsv" ] || die "the manifest is empty"
+: > "$NEW/.ferrum-components"
+chmod 755 "$NEW"
+
+# ---- into place ----------------------------------------------------------------------------------------
+if [ -e "$OUT" ]; then rm -rf "$OUT"; fi   # empty, or marked as ours (checked above); never outside $OUT
+mv "$NEW" "$OUT"
+trap 'rm -rf "$BUILD"' EXIT
+
+echo
+echo "components written to $OUT:"
+ls -l "$OUT"
+echo
+echo "upload exactly these files to the release: $(cd "$OUT" && ls ferrum-server-* SymbolsNerdFontMono-Regular.ttf ferrum-components-*.zip | tr '\n' ' ')"
+echo "build the editor with: FERRUM_COMPONENTS_MANIFEST=$OUT/components.tsv"
+echo
+echo "server lines:"
+grep -E '^server-' "$OUT/components.tsv" || die "no server line in the manifest"
