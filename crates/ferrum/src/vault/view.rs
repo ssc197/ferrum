@@ -616,8 +616,10 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             // with the action buttons shown the hint gets what is left: whole or not at all
             // (a "t..." says nothing)
             let room = right - tx;
-            let whole = !r.text.is_empty() && cx.text().shape(&r.text, FontId::UI, m.ui_small, th.desc_fg).width() <= room;
-            if whole || !(hovered || selected) {
+            // (shaped only while the buttons are shown: that is the only time it matters)
+            let buttons = hovered || selected;
+            let whole = buttons && !r.text.is_empty() && cx.text().shape(&r.text, FontId::UI, m.ui_small, th.desc_fg).width() <= room;
+            if whole || !buttons {
                 fit(scene, cx, &r.text, FontId::UI, m.ui_small, th.desc_fg, Point::new(tx, yy), room, row_h);
             }
         }
