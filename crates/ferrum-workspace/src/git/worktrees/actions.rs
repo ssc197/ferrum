@@ -77,8 +77,11 @@ fn within(inner: &Path, outer: &Path) -> bool {
     }
 }
 
-/// [`recheck`], with the fresh listing (the branch step needs it).
-fn recheck_listed(repo: &Path, cx: &Context, want: &Expect) -> Result<(Row, Vec<ListEntry>), String> {
+/// The shared re-check: re-list, require `want.path` in the list, re-classify; refuse a
+/// protected row (main, the window's folder, or the folder `repo` names), one that contains
+/// another worktree, a Missing one and one In use; then compare head, digest, badge and note
+/// with `want`. Returns the fresh row. Blocking: runs git.
+pub fn recheck(repo: &Path, cx: &Context, want: &Expect) -> Result<Row, String> {
     let all = super::list(repo)?;
     let Some(i) = all.iter().position(|e| same_path(&e.path, &want.path)) else {
         return Err(format!("'{}' is not a worktree of this repository.", want.path.display()));
@@ -103,52 +106,71 @@ fn recheck_listed(repo: &Path, cx: &Context, want: &Expect) -> Result<(Row, Vec<
     if row.head != want.head || row.digest() != want.digest || row.badge != want.badge || row.note != want.note {
         return Err(format!("'{name}' changed since it was checked; look at it again."));
     }
-    Ok((row, all))
+    Ok(row)
 }
 
-/// The shared re-check: re-list, require `want.path` in the list, re-classify; refuse a
-/// protected row (main, the window's folder, or the folder `repo` names), one that contains
-/// another worktree, a Missing one and one In use; then compare head, digest, badge and note
-/// with `want`. Returns the fresh row. Blocking: runs git.
-pub fn recheck(repo: &Path, cx: &Context, want: &Expect) -> Result<Row, String> {
-    recheck_listed(repo, cx, want).map(|(row, _)| row)
-}
-
-/// [`recheck`]; with `require_safe`, refuse anything but Safe; measure (unless `want.size`);
-/// `git worktree remove --force -- <path>`; then the branch step: the row's branch is
-/// deleted at the checked oid only when it is not the default branch, no other listed worktree
-/// has it checked out, and it still points at the checked head. Any doubt keeps the branch
-/// (`Removed::branch` is None). Blocking: runs git.
+/// [`recheck`]; with `require_safe`, refuse anything but Safe; list again and refuse if a
+/// worktree now lies inside the row; `git worktree remove --force -- <path>`; then the branch
+/// step: the row's branch is deleted at the checked oid only when it is not the
+/// default branch (nor `main`, nor `master`), no worktree listed after the removal has it
+/// checked out (a bare repository's HEAD counts), and it still points at the checked head.
+/// Any doubt keeps the branch (`Removed::branch` is None). Blocking: runs git.
 pub fn remove(repo: &Path, cx: &Context, want: &Expect, require_safe: bool, budget: &mut Budget) -> Result<Removed, String> {
-    let (row, all) = recheck_listed(repo, cx, want)?;
+    // Measured first (read only): the walk may take up to the budget's 120 s and must not
+    // widen the window between the re-check and the removal.
+    let freed = match want.size {
+        Some(s) => s,
+        None => disk_usage::measure(&want.path, &[], &[], budget, &AtomicBool::new(false)).total(),
+    };
+    let row = recheck(repo, cx, want)?;
     if require_safe && row.badge != Badge::Safe {
         return Err(format!("'{}' is no longer safe to delete.", row.name));
     }
-    // Decided before the folder goes: the listing is the re-checked one.
-    let branch = deletable_branch(repo, &row, &all);
-    let freed = match want.size {
-        Some(s) => s,
-        None => disk_usage::measure(&row.path, &[], &[], budget, &AtomicBool::new(false)).total(),
-    };
+    let branch = branch_candidate(repo, &row);
+    run_before_remove();
+    // Listed again just before the removal: `--force` would delete a worktree added inside
+    // since the re-check, unchecked, with its files.
+    let now = super::list(repo)?;
+    if now.iter().any(|e| super::strictly_inside(&e.path, &row.path)) {
+        return Err(format!("'{}' contains another worktree.", row.name));
+    }
     // `--force` once: git still refuses a locked worktree (a second guard).
     let args = [os("worktree"), os("remove"), os("--force"), os("--"), row.path.clone().into_os_string()];
     crate::git::exec_no_hooks(repo, &args)?;
+    // Listed again after the removal: `update-ref -d` does not look at worktrees, and would
+    // leave one that checked the branch out since on an unborn branch. A failed listing keeps it.
+    let branch = branch.filter(|(b, _)| super::list(repo).is_ok_and(|after| !checked_out(&after, b)));
     let branch = branch.and_then(|(b, oid)| delete_branch(repo, &b, &oid).then(|| (b, oid[..7].to_string())));
     Ok(Removed { path: row.path, name: row.name, freed, branch })
 }
 
-/// The row's branch and the oid to delete it at, when the branch step applies.
-fn deletable_branch(repo: &Path, row: &Row, all: &[ListEntry]) -> Option<(String, String)> {
+/// The row's branch and the oid to delete it at, unless it is the default branch, `main` or
+/// `master`; an unknown default branch keeps it.
+fn branch_candidate(repo: &Path, row: &Row) -> Option<(String, String)> {
     let b = row.branch.as_deref()?;
     let head = row.head.as_deref().filter(|h| super::is_oid(h))?;
-    // Unknown default branch: keep.
-    if super::default_branch(repo).ok()?.as_deref() == Some(b) {
+    if b == "main" || b == "master" {
         return None;
     }
-    if all.iter().any(|e| e.branch.as_deref() == Some(b) && !same_path(&e.path, &row.path)) {
-        return None;
+    match super::default_branch(repo) {
+        Ok(Some(d)) if d != b => Some((b.to_string(), head.to_string())),
+        _ => None,
     }
-    Some((b.to_string(), head.to_string()))
+}
+
+/// A listed worktree has `b` checked out; a bare repository's HEAD naming `b` counts (and an
+/// unreadable one is taken to).
+fn checked_out(entries: &[ListEntry], b: &str) -> bool {
+    entries.iter().any(|e| {
+        if e.bare {
+            match std::fs::read_to_string(e.path.join("HEAD")) {
+                Ok(t) => t.trim().strip_prefix("ref:").map(str::trim) == Some(&format!("refs/heads/{b}")),
+                Err(_) => true,
+            }
+        } else {
+            e.branch.as_deref() == Some(b)
+        }
+    })
 }
 
 /// `git update-ref -d refs/heads/<b> <oid>` when the branch is still at `oid`, then `git config
@@ -165,6 +187,31 @@ fn delete_branch(repo: &Path, b: &str, oid: &str) -> bool {
     }
     let _ = crate::git::exec_no_hooks(repo, &[os("config"), os("--remove-section"), os(&format!("branch.{b}"))]);
     true
+}
+
+thread_local! {
+    static BEFORE_REMOVE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: run `f` with `hook` called by [`remove`] (on this thread) after its re-check and
+/// before it lists the worktrees again and removes the folder, to simulate a change made in
+/// that window. Not for production use.
+#[doc(hidden)]
+pub fn with_before_remove<R>(hook: impl FnMut() + 'static, f: impl FnOnce() -> R) -> R {
+    let prev = BEFORE_REMOVE.with(|h| h.replace(Some(Box::new(hook))));
+    let r = f();
+    BEFORE_REMOVE.with(|h| *h.borrow_mut() = prev);
+    r
+}
+
+fn run_before_remove() {
+    let hook = BEFORE_REMOVE.with(|h| h.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook();
+        BEFORE_REMOVE.with(|h| {
+            h.borrow_mut().get_or_insert(hook);
+        });
+    }
 }
 
 fn os(s: &str) -> OsString {

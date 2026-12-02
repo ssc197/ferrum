@@ -234,7 +234,7 @@ fn delete_with_work_removes_it_after_confirmation() {
 }
 
 #[test]
-fn the_default_branch_and_a_branch_checked_out_elsewhere_are_kept() {
+fn the_default_branch_is_kept() {
     let fx = repo();
     // A worktree on the default branch's name cannot exist beside main's checkout; detach
     // main so that one can.
@@ -257,6 +257,72 @@ fn a_branch_checked_out_in_another_worktree_is_kept() {
     let r = remove_one(&fx, &cx(), &expect(&rows, &wt), false).expect("removed");
     assert_eq!(r.branch, None);
     assert!(!wt.exists() && branch_listed(&fx, "claude/m") && other.is_dir());
+}
+
+#[test]
+fn a_local_main_is_kept_when_origin_head_names_another_branch() {
+    let fx = repo();
+    fx.git(&fx.main, &["push", "-q", "origin", "main:dev"]);
+    fx.git(&fx.main, &["remote", "set-head", "origin", "dev"]);
+    fx.git(&fx.main, &["checkout", "-q", "--detach"]);
+    let on_main = fx.add_outside("onmain", "unused");
+    fx.git(&on_main, &["checkout", "-q", "main"]);
+    let rows = scan_with(&fx, &cx());
+    let r = remove_one(&fx, &cx(), &expect(&rows, &on_main), false).expect("removed");
+    assert_eq!(r.branch, None);
+    assert!(!on_main.exists() && branch_listed(&fx, "main"));
+}
+
+/// [`remove`] with `hook` run after its re-check, before the folder is removed.
+fn remove_with_hook(fx: &Fixture, want: &Expect, hook: impl FnMut() + 'static) -> Result<Removed, String> {
+    isolated(fx, || with_before_remove(hook, || remove(&fx.main, &cx(), want, false, &mut budget())))
+}
+
+#[test]
+fn a_worktree_added_inside_after_the_check_is_seen() {
+    let fx = repo();
+    let wt = fx.merged("m");
+    let rows = scan_with(&fx, &cx());
+    let inner = wt.join("inner");
+    let (root, main, ip) = (fx.root(), fx.main.clone(), inner.clone());
+    let r = remove_with_hook(&fx, &expect(&rows, &wt), move || {
+        worktrees_fixture::git(&root, &main, &["worktree", "add", "-q", "-b", "inner", ip.to_str().unwrap(), "main"]);
+        std::fs::write(ip.join("untracked.txt"), "work\n").unwrap();
+    });
+    assert_eq!(r.err(), Some("'m' contains another worktree.".to_string()));
+    assert!(inner.join("untracked.txt").is_file() && wt.join("README.md").is_file());
+}
+
+#[test]
+fn a_branch_checked_out_elsewhere_after_the_check_is_kept() {
+    let fx = repo();
+    let wt = fx.merged("m");
+    let other = fx.add_outside("other", "other");
+    let rows = scan_with(&fx, &cx());
+    let (root, o) = (fx.root(), other.clone());
+    let r = remove_with_hook(&fx, &expect(&rows, &wt), move || {
+        worktrees_fixture::git(&root, &o, &["checkout", "-q", "--ignore-other-worktrees", "claude/m"]);
+    })
+    .expect("removed");
+    assert_eq!(r.branch, None);
+    assert!(!wt.exists() && branch_listed(&fx, "claude/m"));
+    assert_eq!(fx.git(&other, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/claude/m");
+}
+
+#[test]
+fn the_branch_a_bare_repository_head_names_is_kept() {
+    let fx = repo();
+    let bare = fx.origin.clone();
+    fx.git(&bare, &["branch", "feat", "main"]);
+    fx.git(&bare, &["symbolic-ref", "HEAD", "refs/heads/feat"]);
+    let wt = fx.root().join("wt-feat");
+    fx.git(&bare, &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"]);
+    let rows = isolated(&fx, || scan(&bare, &cx(), &AtomicBool::new(false))).expect("scan");
+    let want = expect(&rows, &wt);
+    let r = isolated(&fx, || remove(&bare, &cx(), &want, false, &mut budget())).expect("removed");
+    assert_eq!(r.branch, None);
+    assert!(!wt.exists());
+    assert!(!fx.git(&bare, &["branch", "--list", "feat"]).trim().is_empty());
 }
 
 #[test]
