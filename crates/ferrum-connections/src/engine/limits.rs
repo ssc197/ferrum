@@ -1,7 +1,10 @@
-//! Limits: a token bucket and a concurrency cap per key (the
+//! Limits: a rate limit and a concurrency cap per key (the
 //! template, i.e. the service), and a cap over all keys.
 //!
-//! The bucket is computed when a request is taken: no timer, no thread. A request that has
+//! The rate limit has no burst: requests are admitted evenly spaced, `1 / per_second` apart,
+//! from the first one (a service that allows 5 a second never sees more than 5 in any 1 s
+//! window, `[t, t + 1 s)`, not even right after an idle period). It is computed when a request
+//! is taken: no timer, no thread. A request that has
 //! to wait sleeps on its own worker, inside a run the user started.
 
 use std::collections::HashMap;
@@ -86,7 +89,7 @@ impl Clock for FakeClock {
     }
 }
 
-/// A key's limits: requests per second (burst twice that) and requests at once.
+/// A key's limits: requests per second (evenly spaced, no burst) and requests at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateSpec {
     pub per_second: u32,
@@ -139,11 +142,14 @@ impl Limits {
         clock: &dyn Clock,
     ) -> Result<Permit<'_>, RateLimited> {
         let concurrent = spec.concurrent.clamp(1, 8) as usize;
-        // GCRA: the bucket is a "theoretical arrival time"; integer nanoseconds, so waits are
-        // exact. Emission interval T = 1 s / rate, burst 2 x rate: tolerance (burst - 1) T.
+        // GCRA: the limiter is a "theoretical arrival time"; integer nanoseconds, so waits are
+        // exact. Emission interval T = 1 s / rate, tolerance 0 (burst 1): a request is never
+        // admitted before the previous one's slot + T, so admissions are >= T apart and any
+        // half-open 1 s window holds at most `rate`. Any tolerance >= T would admit two at
+        // once, and a burst of `rate` (tolerance (rate - 1) T) lets a window that straddles an
+        // idle period hold up to 2 x rate - 1; so 0 is the only choice that keeps the bound.
         let rate = spec.per_second.clamp(1, 10_000) as u128;
         let interval = 1_000_000_000u128 / rate;
-        let tolerance = (2 * rate - 1) * interval;
         let mut st = self.lock();
         loop {
             let busy = st.keys.get(key).map_or(0, |k| k.in_flight);
@@ -155,8 +161,7 @@ impl Limits {
         let now = clock.now().as_nanos();
         let k = st.keys.entry(key.to_string()).or_default();
         let tat = k.tat.max(now);
-        let allowed_at = tat.saturating_sub(tolerance);
-        let wait = Duration::from_nanos(allowed_at.saturating_sub(now) as u64);
+        let wait = Duration::from_nanos(tat.saturating_sub(now) as u64);
         if max_wait.is_some_and(|m| wait > m) {
             return Err(RateLimited { wait });
         }
@@ -202,7 +207,7 @@ struct State {
 
 #[derive(Default)]
 struct KeyState {
-    /// The bucket's theoretical arrival time, in the clock's nanoseconds.
+    /// The limiter's theoretical arrival time, in the clock's nanoseconds.
     tat: u128,
     in_flight: usize,
 }

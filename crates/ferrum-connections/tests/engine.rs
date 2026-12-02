@@ -637,12 +637,12 @@ fn a_single_fetch_gives_up_on_the_rate_limit() {
     let mut r = rig_with(Script::default(), bearer(), Arc::new(FakeClock::frozen()));
     r.target.limits = RateSpec { per_second: 1, concurrent: 4 };
     let single = CallContext { single_fetch: true, ..ctx() };
-    for _ in 0..12 {
+    for _ in 0..11 {
         r.engine.call(&r.target, &AgentRequest::get("/x"), &single, &AllowAll).unwrap();
     }
     let e = r.engine.call(&r.target, &AgentRequest::get("/x"), &single, &AllowAll).unwrap_err();
     assert_eq!(e.code, Code::RateLimited);
-    assert_eq!(r.server.requests().len(), 12);
+    assert_eq!(r.server.requests().len(), 11);
 }
 
 // ----------------------------------------------------------------------------- faults
@@ -671,7 +671,8 @@ fn faults_as_the_agent_sees_them() {
     let resp = r.get("/p/hr/x").unwrap();
     assert_eq!(resp.status, 429);
     assert!(resp.headers.contains(&("retry-after".into(), "1".into())));
-    assert!(clock.slept().is_empty());
+    // Nothing waited for Retry-After; only the 1000 a second spacing of the fake clock (no burst).
+    assert!(clock.slept().iter().all(|d| *d < Duration::from_millis(10)), "{:?}", clock.slept());
 }
 
 #[test]

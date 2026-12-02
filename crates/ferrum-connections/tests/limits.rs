@@ -4,42 +4,54 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ferrum_connections::engine::limits::{FakeClock, Limits, RateLimited, RateSpec};
+use ferrum_connections::engine::limits::{Clock, FakeClock, Limits, RateLimited, RateSpec};
 
 const SPEC: RateSpec = RateSpec { per_second: 5, concurrent: 4 };
 
 #[test]
-fn burst_is_twice_the_rate_then_paced() {
+fn requests_are_evenly_spaced_from_the_first() {
     let clock = FakeClock::new();
     let l = Limits::new(8);
-    for _ in 0..10 {
+    for _ in 0..30 {
         drop(l.acquire("loremapi", SPEC, None, &clock).unwrap());
     }
-    assert!(clock.slept().is_empty(), "the burst of 10 does not wait");
-    drop(l.acquire("loremapi", SPEC, None, &clock).unwrap());
-    assert_eq!(clock.slept(), vec![Duration::from_millis(200)]);
-    for _ in 0..19 {
-        drop(l.acquire("loremapi", SPEC, None, &clock).unwrap());
-    }
-    // 30 requests at 5 per second with a burst of 10: 20 paced ones, 4 s.
-    let total: Duration = clock.slept().iter().sum();
-    assert!((total.as_secs_f64() - 4.0).abs() < 1e-6, "{total:?}");
+    // no initial burst: the first goes at once, then one each 200 ms
+    let slept = clock.slept();
+    assert_eq!(slept.len(), 29);
+    assert!(slept.iter().all(|d| *d == Duration::from_millis(200)), "{slept:?}");
 }
 
 #[test]
-fn the_bucket_refills_with_time() {
+fn a_sliding_second_holds_at_most_per_second_requests() {
+    // Requests of a hungry caller from idle, and again after a long idle period: the times
+    // at which they are admitted never put more than 5 into any [t, t + 1 s).
     let clock = FakeClock::new();
     let l = Limits::new(8);
-    for _ in 0..10 {
-        drop(l.acquire("t", SPEC, None, &clock).unwrap());
+    let mut at: Vec<Duration> = Vec::new();
+    for round in 0..2 {
+        if round == 1 {
+            clock.advance(Duration::from_millis(3_300));
+        }
+        for _ in 0..12 {
+            drop(l.acquire("t", SPEC, None, &clock).unwrap());
+            at.push(clock.now());
+        }
     }
+    for (i, t0) in at.iter().enumerate() {
+        let n = at[i..].iter().take_while(|t| **t < *t0 + Duration::from_secs(1)).count();
+        assert!(n <= 5, "{n} requests in [{t0:?}, +1 s): {at:?}");
+    }
+}
+
+#[test]
+fn an_idle_period_saves_no_burst() {
+    let clock = FakeClock::new();
+    let l = Limits::new(8);
     clock.advance(Duration::from_secs(60));
-    for _ in 0..10 {
+    for _ in 0..2 {
         drop(l.acquire("t", SPEC, None, &clock).unwrap());
     }
-    assert!(clock.slept().is_empty(), "a full bucket again, capped at the burst");
-    drop(l.acquire("t", SPEC, None, &clock).unwrap());
-    assert_eq!(clock.slept().len(), 1);
+    assert_eq!(clock.slept(), vec![Duration::from_millis(200)], "the first goes at once, the second waits");
 }
 
 #[test]
@@ -49,9 +61,8 @@ fn a_single_fetch_gives_up_after_ten_seconds_of_waiting() {
     let l = Limits::new(8);
     let spec = RateSpec { per_second: 1, concurrent: 4 };
     let max = Some(Duration::from_secs(10));
-    for _ in 0..2 {
-        drop(l.acquire("s", spec, max, &clock).unwrap());
-    }
+    drop(l.acquire("s", spec, max, &clock).unwrap());
+    assert!(clock.slept().is_empty());
     for i in 1..=10u64 {
         drop(l.acquire("s", spec, max, &clock).unwrap());
         assert_eq!(*clock.slept().last().unwrap(), Duration::from_secs(i));

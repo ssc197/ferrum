@@ -151,7 +151,7 @@ fn cancel_stops_under_the_rate_limit() {
     let server = FakeServer::start(script).expect("the fake server");
     let e = env();
     seed_catalogs(&e, &server.origin());
-    // the template at 5 a second (burst 2 x 5)
+    // the template at 5 a second (no burst: one each 200 ms from the first)
     let mut v = connections_json(&e);
     v["templates"][0]["limits"]["per_second"] = json!(5);
     write_connections_json(&e, &v);
@@ -196,15 +196,17 @@ fn cancel_stops_under_the_rate_limit() {
     assert!(sent < 150, "{sent}");
     let note = &state(&e, "a.json")["connections"]["tree"]["list"][1];
     assert_eq!(note["label"], format!("Cancelled after {} of 150.", t["done"]), "{note}");
-    // GCRA at 5 a second, burst 10: any one second holds at most the burst and that second's
-    // 5 (10 at once, then one each 200 ms)
+    // GCRA at 5 a second, no burst: requests go >= 200 ms apart, so a window of 1 s holds at
+    // most 5 (a sixth would be 1 s after the first: outside a half-open window). The samples
+    // are 5 ms apart and a closed window of 1 s is measured from a sample, so the count is of
+    // requests seen after the sample at t0 up to t0 + 1 s: also at most 5.
     let most = samples
         .iter()
         .enumerate()
         .map(|(i, (t0, n0))| samples[i..].iter().take_while(|(t, _)| t.duration_since(*t0) <= Duration::from_secs(1)).map(|(_, n)| n - n0).max().unwrap_or(0))
         .max()
         .unwrap_or(0);
-    assert!(most <= 15, "{most} requests in one second");
+    assert!(most <= 5, "{most} requests in one second");
     assert!(most >= 1, "the sampler saw the run");
 }
 
