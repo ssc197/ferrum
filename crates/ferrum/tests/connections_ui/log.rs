@@ -101,11 +101,55 @@ fn clear_log_asks_and_empties_the_tab() {
 
 #[test]
 fn the_log_holds_no_secret() {
+    // the vault holds `sk-zq7canary-...` for the instance whose masked reference the entry carries
     let e = seeded(&[("catalogs/catalog/stage", "/echo?k=[masked:catalogs/catalog/stage#secret_key]")]);
-    let s = format!("{REFRESH}{}wait-for 5000 /active/virtual == true\n{}", cmd("connections.showLog", json!({"key": "t:catalogs"})), dump(&e, "a.json"));
+    let key = "i:catalogs/catalog/stage";
+    let s = format!(
+        "{SHOWN}{}{}wait-for 5000 /connections/log/tail/lines == 1\n{}wait-for 5000 /active/virtual == true\n{}",
+        cmd("connections.test.select", json!({"key": key})),
+        "",
+        cmd("connections.showLog", json!({"key": key})),
+        dump(&e, "a.json")
+    );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let raw = std::fs::read_to_string(e.root.join("a.json")).unwrap();
-    assert!(raw.contains("[masked:catalogs/catalog/stage#secret_key]"));
-    assert!(!raw.contains("zq7canary"));
+    let st = state(&e, "a.json");
+    let text = st["active"]["text"].as_str().unwrap();
+    assert!(text.contains("[masked:catalogs/catalog/stage#secret_key]"), "{text}");
+    for (name, hay) in [("tab", text.to_string()), ("dump", st.to_string()), ("output", out)] {
+        assert!(!hay.contains("zq7canary"), "{name} holds the secret");
+    }
+    fn scan(d: &std::path::Path, hits: &mut Vec<String>) {
+        for f in std::fs::read_dir(d).unwrap().flatten() {
+            let p = f.path();
+            if p.is_dir() {
+                scan(&p, hits);
+            } else if std::fs::read(&p).is_ok_and(|b| b.windows(9).any(|w| w == b"zq7canary")) {
+                hits.push(p.display().to_string());
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    scan(&e.root, &mut hits);
+    assert!(hits.is_empty(), "files hold the secret: {hits:?}");
+}
+
+#[test]
+fn a_late_reply_for_the_old_selection_does_not_replace_the_new_tail() {
+    // Both selections are asked in one script step with no wait between them, but the harness
+    // takes the select request at paint (one per frame), so the first answer may arrive
+    // before the second ask; the counter drop is also unit-reachable only through ordering the
+    // service, which the harness cannot do. What is checked: after selecting A then B the
+    // tail is B's.
+    let e = seeded(&[("catalogs/catalog/stage", "/a"), ("catalogs/catalog/tst", "/b"), ("catalogs/catalog/tst", "/c")]);
+    let (a, b) = ("i:catalogs/catalog/stage", "i:catalogs/catalog/tst");
+    let s = format!(
+        "{SHOWN}{}{}wait-for 5000 /connections/log/tail/key == \"{b}\"\nwait 300\n{}",
+        cmd("connections.test.select", json!({"key": a})),
+        cmd("connections.test.select", json!({"key": b})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["connections"]["log"]["tail"], json!({"key": b, "lines": 2}));
 }

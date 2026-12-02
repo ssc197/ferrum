@@ -121,7 +121,9 @@ fn show(wb: &mut Workbench, scope: Scope) {
 
 /// Put `lines` (newest last, no trailing newline) in a log tab.
 fn fill(wb: &mut Workbench, doc: DocId, lines: &[String]) {
-    let _ = wb.replace_text(doc, &ferrum_text::Rope::from(lines.join("\n").as_str()), crate::docs::bus::EditOrigin::Virtual);
+    if wb.replace_text(doc, &ferrum_text::Rope::from(lines.join("\n").as_str()), crate::docs::bus::EditOrigin::Virtual).is_err() {
+        ::log::warn!("the Connections log tab could not be filled");
+    }
     wb.docs.mark_clean(doc);
 }
 
