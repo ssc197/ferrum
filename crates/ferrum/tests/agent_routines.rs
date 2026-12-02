@@ -708,3 +708,21 @@ fn hovering_the_routines_header_shows_its_actions() {
     acts.sort();
     assert_eq!(acts, ["HeaderAct(\"routines.new\")", "HeaderAct(\"routines.sectionMenu\")"], "the hovered header shows New and More");
 }
+
+/// A real Enter on a selected routine row edits it (the view's own key, not `list.select`).
+#[test]
+fn enter_on_a_routine_row_edits_it() {
+    let e = setup(json!([]));
+    let r = routine(&e, "r0000000000e1", Schedule::Daily { hh: 9, mm: 0 }, now());
+    store(&e).save(std::slice::from_ref(&r)).unwrap();
+    let s = format!(
+        "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nsettle\n{}wait 300\ncmd workbench.action.focusSideBar\nkey enter\nwait 300\n{}",
+        cmd("agentCustomizations.test.select", json!({"key": "routine:r0000000000e1"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let q = state(&e, "a.json")["quickInput"].clone();
+    let items: Vec<&str> = q["items"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(items.contains(&"Name: Tidy README"), "the routine's edit form: {q}");
+}

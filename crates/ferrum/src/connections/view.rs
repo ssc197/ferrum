@@ -563,7 +563,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
                 scene.fill_rect(rr, if focused { th.list_active_bg } else { th.list_inactive_bg });
                 // the list's focus ring, inside the row, while the view has the keyboard
                 if focused {
-                    scene.stroke_rect(rr, m.px(1.0).max(1.0), th.focus_border);
+                    scene.stroke_rect(rr, m.px(1.0).max(1.0), th.list_focus_outline);
                 }
             } else if hovered {
                 scene.fill_rect(rr, th.list_hover_bg);

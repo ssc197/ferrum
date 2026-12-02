@@ -1051,45 +1051,42 @@ impl SidebarView for CustomView {
                 true
             }
             Event::KeyDown { key, mods, .. } => {
+                // a text field or the template form has the keyboard: the keys it did not
+                // take never act on the list's selection
+                if self.focus.is_some() || form_view::has_focus(wb) {
+                    return false;
+                }
                 // a selected connections row: its own keys first
                 if self.selected.as_deref().is_some_and(crate::connections::view::is_row_key) && crate::connections::view::key(wb, cx, *key, *mods, &mut self.selected) {
                     self.reveal = true;
                     cx.request_redraw();
                     return true;
                 }
-                if mods.has_command_mods() {
+                if mods.has_command_mods() || !matches!(key, Key::Down | Key::Up | Key::Home | Key::End | Key::Enter) {
                     return false;
                 }
-                // the rows once per key
+                // the rows once per key; the selectable ones in order (the section headers
+                // are skipped)
                 let rows = self.build_rows(wb);
                 let key_at = |r: usize| Self::key_of(wb, &rows, r);
-                let cur = self.order.iter().position(|h| match (h, &self.selected) {
-                    (Hit::Row(i), Some(_)) => key_at(*i) == self.selected,
-                    _ => false,
-                });
-                let selectable = || self.order.iter().filter_map(|h| if let Hit::Row(r) = h { Some(*r) } else { None });
+                let sel: Vec<usize> = self.order.iter().filter_map(|h| if let Hit::Row(r) = h { Some(*r) } else { None }).collect();
+                let cur = self.selected.as_ref().and_then(|k| sel.iter().position(|r| key_at(*r).as_ref() == Some(k)));
                 match key {
-                    Key::Down | Key::Up => {
-                        let n = self.order.len() as i64;
-                        if n == 0 {
-                            return false;
-                        }
-                        let d = if *key == Key::Down { 1 } else { -1 };
-                        let i = cur.map(|c| (c as i64 + d).clamp(0, n - 1)).unwrap_or(0) as usize;
-                        if let Some(Hit::Row(r)) = self.order.get(i).copied() {
-                            self.selected = key_at(r);
-                        }
-                    }
-                    Key::Home | Key::End => {
-                        let r = if *key == Key::Home { selectable().next() } else { selectable().next_back() };
-                        let Some(r) = r else { return false };
-                        self.selected = key_at(r);
+                    Key::Down | Key::Up | Key::Home | Key::End => {
+                        let Some(last) = sel.len().checked_sub(1) else { return false };
+                        let i = match (key, cur) {
+                            (Key::Down, Some(c)) => (c + 1).min(last),
+                            (Key::Up, Some(c)) => c.saturating_sub(1),
+                            (Key::Down | Key::Home, _) => 0,
+                            _ => last,
+                        };
+                        self.selected = key_at(sel[i]);
                         if *key == Key::Home {
                             // the headers above the first row too
                             self.scroll = 0.0;
                         }
                     }
-                    Key::Enter => {
+                    _ => {
                         if let Some(k) = self.selected.clone() {
                             if let Some(id) = k.strip_prefix("routine:") {
                                 wb.run_command(cx, "routines.edit", &json!({"id": id}));
@@ -1098,7 +1095,6 @@ impl SidebarView for CustomView {
                             }
                         }
                     }
-                    _ => return false,
                 }
                 self.reveal = true;
                 cx.request_redraw();

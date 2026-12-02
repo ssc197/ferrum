@@ -143,6 +143,43 @@ fn view_lists_every_scope_with_states(remote: bool) {
     assert_eq!(st["agent"]["customize"]["runs"], 0);
 }
 
+/// The view's own dump (`selected`, `rows`) in the dump `name`.
+fn view_state(e: &Env, name: &str) -> Value {
+    let st = state(e, name);
+    st["sidebarViews"].as_array().into_iter().flatten().find(|v| v["id"] == "workbench.view.agentCustomizations").map(|v| v["state"].clone()).unwrap_or(Value::Null)
+}
+
+/// Real keys in the list: Down from no selection starts one, Down and Up walk the item rows
+/// across the sections (never stopping on a section's header), Home and End go to the first
+/// and last row, Enter opens an item.
+#[test]
+fn the_list_walks_by_keyboard_across_sections() {
+    let e = setup(true, false);
+    let mut s = format!("{SCANNED}cmd workbench.action.focusSideBar\nsettle\n");
+    for i in 0..9 {
+        s += &format!("key down\n{}", dump(&e, &format!("d{i}.json")));
+    }
+    s += &format!("key end\n{}key down\n{}key up\n{}key home\n{}key up\n{}", dump(&e, "end.json"), dump(&e, "end2.json"), dump(&e, "up.json"), dump(&e, "home.json"), dump(&e, "home2.json"));
+    s += &format!("{}settle\ncmd workbench.action.focusSideBar\nkey enter\nsettle\n{}", cmd("agentCustomizations.test.select", json!({"key": "claude:user:skills:pdf"})), dump(&e, "open.json"));
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let sel = |n: &str| view_state(&e, n)["selected"].as_str().map(str::to_string);
+    let walk: Vec<String> = (0..9).map(|i| sel(&format!("d{i}.json")).unwrap_or_else(|| panic!("down {i} selects a row"))).collect();
+    for w in walk.windows(2) {
+        assert_ne!(w[0], w[1], "every Down moves: {walk:?}");
+    }
+    let first_other = walk.iter().position(|k| !k.contains(":mcp:")).unwrap_or_else(|| panic!("the walk leaves the MCP section: {walk:?}"));
+    assert!(first_other > 0 && walk[..first_other].iter().all(|k| k.contains(":mcp:")), "the MCP servers come first: {walk:?}");
+    let end = sel("end.json").expect("end selects");
+    assert_eq!(sel("end2.json").as_deref(), Some(end.as_str()), "Down at the end stays");
+    assert_ne!(sel("up.json").as_deref(), Some(end.as_str()), "Up from the end moves");
+    assert_eq!(sel("home.json").as_deref(), Some(walk[0].as_str()), "Home: the first row");
+    assert_eq!(sel("home2.json").as_deref(), Some(walk[0].as_str()), "Up at the top stays");
+    let st = state(&e, "open.json");
+    let opened: Vec<&str> = st["docs"].as_array().unwrap().iter().filter_map(|d| d["path"].as_str()).collect();
+    assert!(opened.iter().any(|p| p.ends_with("pdf/SKILL.md")), "Enter opened the skill: {opened:?}");
+}
+
 #[test]
 fn the_view_lists_every_scope_with_ferrums_states() {
     view_lists_every_scope_with_states(false);

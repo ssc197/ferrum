@@ -272,3 +272,37 @@ fn every_action_has_a_label_and_a_22_px_target_in_compact_density() {
     assert_eq!(header["actions"].as_array().map(Vec::len), Some(3), "the header's actions on hover: {header}");
     assert!(checked >= 14, "{checked}");
 }
+
+/// The keys the template form or the filter box does not take never act on the list's
+/// selected row: no Delete question from the focused Cancel button, no Rename from a text
+/// row, no expand or collapse, no move.
+#[test]
+fn keys_in_the_form_or_the_filter_never_reach_the_selected_row() {
+    let e = env();
+    seed_one_project(&e, "http://127.0.0.1:9");
+    let s = format!(
+        "{SHOWN}{PAINTED}{FOCUS}{}{}click-at /connections/form/rows/0/rect\ntype x\nkey f2\nkey left\nkey home\nwait 100\n{}key shift+tab\nkey delete\nkey f2\nkey left\nkey end\nkey contextmenu\nwait 100\n{}{}key /\nkey delete\nkey f2\nkey left\nkey end\nwait 100\n{}",
+        select("t:catalogs"),
+        cmd("connections.addTemplate", Value::Null),
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        "key escape\nkey escape\nwait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\nwait-for 5000 /connections/form == null\n",
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s);
+    // the dumps first: a leaked key breaks the rest of the script
+    let a = state(&e, "a.json");
+    assert!(!a["connections"]["form"].is_null(), "the form is open");
+    assert_eq!(a["connections"]["form"]["rows"][0]["value"], "x", "the text row took the typing");
+    for (f, st) in [("a", &a), ("b", &state(&e, "b.json")), ("c", &state(&e, "c.json"))] {
+        assert_eq!(st["quickInput"], Value::Null, "{f}: no rename prompt");
+        assert_eq!(st["contextMenu"], Value::Null, "{f}: no row menu");
+        assert_eq!(st["connections"]["tree"]["selected"], "t:catalogs", "{f}: the selection stays");
+        let t = st["connections"]["tree"]["list"].as_array().unwrap().iter().find(|r| r["key"] == "t:catalogs").cloned().unwrap();
+        assert_eq!(t["expanded"], true, "{f}: the template stays open");
+    }
+    assert_eq!(state(&e, "b.json")["modal"], Value::Null, "Delete on the form's button asks nothing");
+    assert_eq!(state(&e, "c.json")["modal"], Value::Null, "Delete in the filter box asks nothing");
+    assert!(view(&e, "c.json")["focus"] == "Filter", "the filter box had the keyboard: {}", view(&e, "c.json"));
+    assert_eq!(code, 0, "{out}");
+}
