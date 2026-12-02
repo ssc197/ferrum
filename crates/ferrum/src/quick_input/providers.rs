@@ -1,6 +1,8 @@
 //! Item providers and accept/cancel behaviour for each quick input mode.
 
-use super::{PickCallback, PromptCallback, QuickInput, QuickItem, QuickMode};
+use super::{PickCallback, PromptCallback, QuickInput, QuickItem, QuickMode, SecretCallback};
+use crate::secret_input::SecretInput;
+use ferrum_connections::secret::SecretValue;
 use crate::fuzzy::fuzzy_match;
 use crate::icons::Icon;
 use crate::workbench::{OpenOptions, Workbench};
@@ -88,6 +90,26 @@ pub fn open_prompt(
     if let Some(r) = select {
         q.input.set_selection(r.start, r.end);
     }
+    wb.quick = Some(q);
+}
+
+/// A secret step (a passphrase, a key): `message` is shown under the input, which paints one
+/// "•" per character. Enter runs `check` on the value: an error replaces the message and keeps
+/// the prompt; otherwise the prompt closes and `on_accept` gets the value. Escape, or closing
+/// any other way, wipes it.
+pub fn open_secret_prompt(
+    wb: &mut Workbench,
+    message: &str,
+    check: Option<fn(&str) -> Result<(), String>>,
+    on_accept: impl FnOnce(&mut Workbench, &mut Cx, SecretValue) + 'static,
+) {
+    let cb: SecretCallback = Box::new(on_accept);
+    let mut q = QuickInput::new(QuickMode::Secret { check, on_accept: Some(cb) }, "", "");
+    q.message = message.to_string();
+    q.input.set_focused(false);
+    let mut secret = SecretInput::new();
+    secret.set_focused(true);
+    q.secret = Some(secret);
     wb.quick = Some(q);
 }
 
@@ -447,6 +469,19 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx) {
         crate::dialogs::simple::accept(wb, cx, q);
         return;
     }
+    if let QuickMode::Secret { check, on_accept } = &mut q.mode {
+        let Some(secret) = q.secret.as_mut() else { return };
+        if let Some(Err(reason)) = check.map(|f| secret.check(f)) {
+            q.message = reason;
+            wb.quick = Some(q);
+        } else if let Some(cb) = on_accept.take() {
+            let value = secret.take();
+            drop(q);
+            cb(wb, cx, value);
+        }
+        cx.request_redraw();
+        return;
+    }
     let item = q.selected_item().cloned();
     let text = q.text().to_string();
     match &mut q.mode {
@@ -508,7 +543,7 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx) {
                 cb(wb, cx, text);
             }
         }
-        QuickMode::Path(_) => {}
+        QuickMode::Path(_) | QuickMode::Secret { .. } => {}
     }
     cx.request_redraw();
 }
@@ -518,10 +553,14 @@ pub fn cancel(wb: &mut Workbench, cx: &mut Cx) {
     if let Some(h) = wb.quick.as_ref().and_then(|q| q.hooks.on_cancel.clone()) {
         h(wb);
     }
-    if let Some(q) = wb.quick.take()
-        && let QuickMode::Themes { original } = &q.mode
-    {
-        wb.set_theme(original, false);
+    if let Some(mut q) = wb.quick.take() {
+        if let QuickMode::Themes { original } = &q.mode {
+            wb.set_theme(original, false);
+        }
+        // (dropping it wipes it too)
+        if let Some(s) = q.secret.as_mut() {
+            s.wipe();
+        }
     }
     cx.request_redraw();
 }

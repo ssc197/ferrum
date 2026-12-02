@@ -1377,6 +1377,18 @@ impl Workbench {
             })
             .collect();
         let quick = self.quick.as_ref().map(|q| {
+            // The secret step: its length only, never the value (`text` is the empty text input).
+            if let Some(secret) = &q.secret {
+                return json!({
+                    "mode": q.mode.name(),
+                    "secret": true,
+                    "len": secret.len(),
+                    "text": q.text(),
+                    "message": q.message,
+                    "rect": q.dump_rects()["rect"],
+                    "input": q.dump_rects()["input"],
+                });
+            }
             json!({
                 "mode": q.mode.name(),
                 // An invite link in the box (the join prompt) is a secret.

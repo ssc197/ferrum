@@ -1,14 +1,17 @@
 //! Quick input: one reusable widget on a top layer for the command palette, quick open,
-//! go to line, theme / language pickers, generic picks and text prompts.
+//! go to line, theme / language pickers, generic picks, text prompts and the secret step
+//! ([`QuickMode::Secret`]: a [`SecretInput`] takes the text input's place).
 
 mod providers;
 
 pub use providers::{
     accept, cancel, open_commands, open_files, open_goto_line, open_languages, open_pick, open_prompt,
-    open_themes, refresh, selection_moved, split_line_suffix,
+    open_secret_prompt, open_themes, refresh, selection_moved, split_line_suffix,
 };
 
 use crate::icons::{self, Icon};
+use crate::secret_input::SecretInput;
+use ferrum_connections::secret::SecretValue;
 use crate::theme::UiTheme;
 use crate::workbench::{Metrics, Workbench};
 use ferrum_gfx::ui::{TextInput, TextInputStyle};
@@ -45,6 +48,7 @@ pub struct QuickHooks {
     pub on_change: Option<QuickTextHook>,
 }
 pub type PromptCallback = Box<dyn FnOnce(&mut Workbench, &mut Cx, String)>;
+pub type SecretCallback = Box<dyn FnOnce(&mut Workbench, &mut Cx, SecretValue)>;
 
 pub enum QuickMode {
     Commands,
@@ -54,6 +58,10 @@ pub enum QuickMode {
     Languages,
     Pick { items: Vec<QuickItem>, on_pick: Option<PickCallback> },
     Prompt { on_accept: Option<PromptCallback> },
+    /// A secret (a passphrase, a key): typed into [`QuickInput::secret`], never into the text
+    /// input. Enter runs `check` on it (an error replaces the message and keeps the prompt);
+    /// then the prompt closes and `on_accept` gets the value. Closing any other way wipes it.
+    Secret { check: Option<fn(&str) -> Result<(), String>>, on_accept: Option<SecretCallback> },
     /// The built-in file dialog (`dialogs::simple`).
     Path(Box<crate::dialogs::simple::PathDialog>),
 }
@@ -68,6 +76,7 @@ impl QuickMode {
             QuickMode::Languages => "languages",
             QuickMode::Pick { .. } => "pick",
             QuickMode::Prompt { .. } => "prompt",
+            QuickMode::Secret { .. } => "secret",
             QuickMode::Path(_) => "path",
         }
     }
@@ -76,6 +85,9 @@ impl QuickMode {
 pub struct QuickInput {
     pub mode: QuickMode,
     pub input: TextInput,
+    /// The secret step's input ([`QuickMode::Secret`] only); painted and fed in place of
+    /// `input`, which stays empty.
+    pub secret: Option<SecretInput>,
     pub items: Vec<QuickItem>,
     pub selected: usize,
     pub scroll: usize,
@@ -112,6 +124,7 @@ impl QuickInput {
         QuickInput {
             mode,
             input,
+            secret: None,
             items: Vec::new(),
             selected: 0,
             scroll: 0,
@@ -244,6 +257,17 @@ impl QuickInput {
             }
             _ => {}
         }
+        if let Some(secret) = self.secret.as_mut() {
+            // no items to refresh: a change only repaints
+            let r = secret.event(ev, cx);
+            return if r.cancelled {
+                QuickOutcome::Cancel
+            } else if r.submitted {
+                QuickOutcome::Accept
+            } else {
+                QuickOutcome::None
+            };
+        }
         let before = self.input.text().to_string();
         let r = self.input.event(ev, cx);
         if r.cancelled {
@@ -289,7 +313,7 @@ impl QuickInput {
             scene.draw_text_line(&l, Point::new((r.x + (r.w - l.width()) * 0.5).round(), y), title_h);
             y += title_h;
         }
-        self.input.style = TextInputStyle {
+        let style = TextInputStyle {
             font: FontId::UI,
             font_size: m.ui,
             text: th.input_fg,
@@ -303,7 +327,13 @@ impl QuickInput {
             padding: m.px(12.0),
         };
         self.input_rect = Rect::new(r.x + pad, y, r.w - pad * 2.0, input_h);
-        self.input.paint(scene, cx, self.input_rect);
+        if let Some(secret) = self.secret.as_mut() {
+            secret.style = style;
+            secret.paint(scene, cx, self.input_rect);
+        } else {
+            self.input.style = style;
+            self.input.paint(scene, cx, self.input_rect);
+        }
         y += input_h;
         if msg_h > 0.0 {
             let l = cx.text().shape(&self.message, FontId::UI, label_fs, th.desc_fg);

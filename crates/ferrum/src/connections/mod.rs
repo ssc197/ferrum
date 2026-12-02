@@ -185,6 +185,16 @@ pub fn install(wb: &mut Workbench) {
         })
         .category("Connections"),
     );
+    // scripted tests: the Quick Input's secret step; the accepted length lands in
+    // `test_secret_len` (`/connections/testSecretLen`)
+    wb.commands.register(
+        Cmd::new("connections.test.secretPrompt", "Test Secret Prompt", |wb, _cx, _| {
+            crate::quick_input::open_secret_prompt(wb, "Type a test secret", Some(ferrum_connections::secret::check_secret_value), |wb, _cx, v| {
+                st(wb).test_secret_len = Some(v.len());
+            });
+        })
+        .test_only(),
+    );
     tree::register(wb);
     view::register(wb);
     actions::register(wb);
