@@ -442,7 +442,7 @@ impl Engine {
         let started = std::time::Instant::now();
         let mut logged_path = None;
         let masks = self.masks(target);
-        let mut result = self.call_inner(target, req, ctx, gate, &masks, &mut logged_path, started);
+        let mut result = self.call_inner(target, req, ctx, gate, &masks, &mut logged_path);
         // Every text that leaves the engine is masked, errors included.
         let masker = Some(&masks);
         if let Err(e) = &mut result {
@@ -488,8 +488,8 @@ impl Engine {
         gate: &dyn Gate,
         masker: &Masks,
         logged_path: &mut Option<String>,
-        started: std::time::Instant,
     ) -> Result<Response, CallError> {
+        let started = std::time::Instant::now();
         let cancelled = || CallError::new(Code::Cancelled, "the call was cancelled");
         if ctx.cancelled() {
             return Err(cancelled());
