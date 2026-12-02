@@ -367,3 +367,58 @@ fn no_repository_program_runs_during_a_scan() {
     assert_eq!(r.lost.len(), 2, "{:?}", r.lost);
     assert!(!marker.exists(), "a repository program ran during the scan");
 }
+
+#[test]
+fn a_commit_left_behind_by_a_detached_head_is_lost() {
+    let fx = repo();
+    let wt = fx.merged("r");
+    fx.git(&wt, &["checkout", "-q", "--detach"]);
+    let oid = fx.commit(&wt, "src/detached.rs", "pub fn d() {}\n", "detached work");
+    fx.git(&wt, &["checkout", "-q", "claude/r"]);
+    let r = scan_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::HasWork, "{r:?}");
+    assert_eq!(r.lost, vec![LostCommit { oid, subject: "detached work".into(), merge: false }]);
+}
+
+#[test]
+fn a_reset_away_commit_whose_patch_is_merged_is_not_lost() {
+    // The commit was cherry-picked to main, then the worktree reset back: its patch survives.
+    let fx = repo();
+    let wt = fx.merged("r");
+    fx.git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    let r = scan_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::Safe, "{r:?}");
+}
+
+#[test]
+fn a_collected_reflog_commit_is_ignored() {
+    let fx = repo();
+    let wt = fx.merged("r");
+    let gd = fx.git(&wt, &["rev-parse", "--absolute-git-dir"]).trim().to_string();
+    let mut f = std::fs::OpenOptions::new().append(true).open(Path::new(&gd).join("logs/HEAD")).unwrap();
+    let head = head(&fx, &wt);
+    let gone = "1234567".repeat(6)[..40].to_string();
+    std::io::Write::write_all(&mut f, format!("{head} {gone} F <f@x> 1 +0000\tgone\n").as_bytes()).unwrap();
+    drop(f);
+    assert_eq!(scan_row(&fx, &wt).badge, Badge::Safe);
+}
+
+#[test]
+fn an_untracked_build_folder_is_work_unless_ignored() {
+    let fx = repo();
+    let wt = fx.merged("b");
+    write(&wt.join("build/x.txt"), "x\n");
+    let r = scan_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::HasWork, "{r:?}");
+    assert_eq!(r.changes.iter().map(|c| (c.code.as_str(), c.path.as_str())).collect::<Vec<_>>(), [("??", "build")]);
+
+    let fx = repo();
+    write(&fx.main.join(".gitignore"), "target/\nbuild/\n");
+    fx.git(&fx.main, &["commit", "-q", "-am", "ignore build"]);
+    fx.git(&fx.main, &["push", "-q", "origin", "main"]);
+    let wt = fx.merged("b");
+    write(&wt.join("build/x.txt"), "x\n");
+    let r = scan_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::Safe, "{r:?}");
+    assert!(r.changes.is_empty() && r.ignored_other.is_empty(), "{r:?}");
+}

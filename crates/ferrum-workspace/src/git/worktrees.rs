@@ -64,6 +64,14 @@ pub fn is_cache_name(name: &str) -> bool {
     CACHE_DIR_NAMES.contains(&name)
 }
 
+/// Cache names that are also ordinary source folder names: a directory with one of these
+/// names is a cache only when git reports it ignored; untracked and not ignored, it is work
+pub const AMBIGUOUS_CACHE_NAMES: &[&str] = &["build", "out", "dist", "coverage"];
+
+pub fn is_ambiguous_cache_name(name: &str) -> bool {
+    AMBIGUOUS_CACHE_NAMES.contains(&name)
+}
+
 /// `nul`: output of `--porcelain -z` (fields NUL-terminated, records end with an empty field);
 /// else the newline format (records separated by a blank line; a quoted lock reason is unquoted).
 pub fn parse_list(out: &[u8], nul: bool) -> Vec<ListEntry> {
@@ -580,32 +588,20 @@ fn is_oid(s: &str) -> bool {
 /// Commits of `head` that no base has: the `+` lines of `git cherry <b> <head>` for
 /// EVERY base, plus every merge commit of `git rev-list --merges <head> --not <bases>`
 /// (merges are not judged by patch id). Bases are full refnames.
-fn lost_commits(dir: &Path, head: &str, bases: &[&str], cancel: &AtomicBool) -> Result<Vec<LostCommit>, Stop> {
-    let mut plus: Option<Vec<String>> = None;
-    for b in bases {
-        check(cancel)?;
-        let out = git_read(dir, &["cherry", b, head]).map_err(Stop::Failed)?;
-        let text = String::from_utf8_lossy(&out);
-        let mine: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("+ ")).map(|o| o.trim().to_string()).collect();
-        plus = Some(match plus {
-            None => mine,
-            Some(mut prev) => {
-                prev.retain(|o| mine.contains(o));
-                prev
-            }
-        });
-    }
-    let mut lost: Vec<(String, bool)> = plus.unwrap_or_default().into_iter().map(|o| (o, false)).collect();
+fn lost_commits(
+    dir: &Path,
+    git_dir: &Path,
+    head: &str,
+    bases: &[&str],
+    cancel: &AtomicBool,
+) -> Result<Vec<LostCommit>, Stop> {
+    let mut lost: Vec<(String, bool)> = cherry_plus(dir, head, bases, cancel)?.into_iter().map(|o| (o, false)).collect();
     check(cancel)?;
     let mut args = vec!["rev-list", "--merges", head, "--not"];
     args.extend_from_slice(bases);
     let out = git_read(dir, &args).map_err(Stop::Failed)?;
-    for o in String::from_utf8_lossy(&out).lines().map(str::trim).filter(|o| !o.is_empty()) {
-        match lost.iter_mut().find(|(x, _)| x == o) {
-            Some(e) => e.1 = true,
-            None => lost.push((o.to_string(), true)),
-        }
-    }
+    mark(&mut lost, oids(&out), true);
+    reflog_lost(dir, git_dir, head, bases, &mut lost, cancel)?;
     if let Some((bad, _)) = lost.iter().find(|(o, _)| !is_oid(o)) {
         return Err(Stop::Failed(format!("unexpected git output: {bad}")));
     }
@@ -631,6 +627,114 @@ fn lost_commits(dir: &Path, head: &str, bases: &[&str], cancel: &AtomicBool) -> 
         .collect())
 }
 
+/// The `+` oids of `git cherry <b> <tip>` for EVERY base `b`, in the first base's order.
+fn cherry_plus(dir: &Path, tip: &str, bases: &[&str], cancel: &AtomicBool) -> Result<Vec<String>, Stop> {
+    let mut plus: Option<Vec<String>> = None;
+    for b in bases {
+        check(cancel)?;
+        let out = git_read(dir, &["cherry", b, tip]).map_err(Stop::Failed)?;
+        let text = String::from_utf8_lossy(&out);
+        let mine: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("+ ")).map(|o| o.trim().to_string()).collect();
+        plus = Some(match plus {
+            None => mine,
+            Some(mut prev) => {
+                prev.retain(|o| mine.contains(o));
+                prev
+            }
+        });
+    }
+    Ok(plus.unwrap_or_default())
+}
+
+/// The non-empty lines of a `git rev-list` output.
+fn oids(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out).lines().map(str::trim).filter(|o| !o.is_empty()).map(str::to_string).collect()
+}
+
+/// Add `found` to `lost` (deduplicated); `merge` marks merge commits.
+fn mark(lost: &mut Vec<(String, bool)>, found: Vec<String>, merge: bool) {
+    for o in found {
+        match lost.iter_mut().find(|(x, _)| *x == o) {
+            Some(e) => e.1 |= merge,
+            None => lost.push((o, merge)),
+        }
+    }
+}
+
+/// Every oid (old and new columns) of the worktree's own HEAD reflog (`<git_dir>/logs/HEAD`,
+/// deleted with the worktree), deduplicated; the null oid is left out. Read as a file: no git.
+fn reflog_oids(git_dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read(git_dir.join("logs").join("HEAD")) else { return Vec::new() };
+    let mut v: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&text).lines() {
+        for o in line.split(' ').take(2) {
+            if is_oid(o) && o.bytes().any(|b| b != b'0') && !v.iter().any(|x| x == o) {
+                v.push(o.to_string());
+            }
+        }
+    }
+    v
+}
+
+/// At most this many abandoned reflog tips are compared patch by patch; more is Not checked.
+const REFLOG_TIP_LIMIT: usize = 50;
+/// Oids per `git rev-list` call over reflog tips.
+const REV_CHUNK: usize = 300;
+pub const NOTE_TOO_MANY_REFLOG: &str = "too many abandoned commits in the worktree's history to check";
+
+/// Commits the worktree's HEAD once pointed at (detached work, amended or reset-away commits)
+/// that neither HEAD (judged above) nor any base reaches are lost too; as for
+/// HEAD, a commit whose patch is in every base is not.
+fn reflog_lost(
+    dir: &Path,
+    git_dir: &Path,
+    head: &str,
+    bases: &[&str],
+    lost: &mut Vec<(String, bool)>,
+    cancel: &AtomicBool,
+) -> Result<(), Stop> {
+    let tips: Vec<String> = reflog_oids(git_dir).into_iter().filter(|o| o != head).collect();
+    if tips.is_empty() {
+        return Ok(());
+    }
+    // Commits reachable only from the reflog. `--ignore-missing`: an oid that git has
+    // collected is gone, not lost here.
+    let mut only: Vec<String> = Vec::new();
+    for chunk in tips.chunks(REV_CHUNK) {
+        check(cancel)?;
+        let mut args = vec!["rev-list", "--ignore-missing"];
+        args.extend(chunk.iter().map(String::as_str));
+        args.extend(["--not", head]);
+        args.extend_from_slice(bases);
+        let out = git_read(dir, &args).map_err(Stop::Failed)?;
+        for o in oids(&out) {
+            if !only.contains(&o) {
+                only.push(o);
+            }
+        }
+    }
+    if only.is_empty() {
+        return Ok(());
+    }
+    // Every such commit is reachable from a tip that is itself such a commit.
+    let abandoned: Vec<&str> = tips.iter().map(String::as_str).filter(|t| only.iter().any(|o| o == t)).collect();
+    if abandoned.len() > REFLOG_TIP_LIMIT {
+        return Err(Stop::Failed(NOTE_TOO_MANY_REFLOG.to_string()));
+    }
+    for t in &abandoned {
+        let plus = cherry_plus(dir, t, bases, cancel)?;
+        mark(lost, plus.into_iter().filter(|o| only.contains(o)).collect(), false);
+    }
+    check(cancel)?;
+    let mut args = vec!["rev-list", "--merges"];
+    args.extend(abandoned.iter().copied());
+    args.extend(["--not", head]);
+    args.extend_from_slice(bases);
+    let out = git_read(dir, &args).map_err(Stop::Failed)?;
+    mark(lost, oids(&out), true);
+    Ok(())
+}
+
 /// `path` relative to `root`, '/'-separated.
 fn rel_slash(path: &Path, root: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
@@ -639,6 +743,10 @@ fn rel_slash(path: &Path, root: &Path) -> String {
 
 fn last_is_cache(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n.to_str().is_some_and(is_cache_name))
+}
+
+fn last_is_ambiguous(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_str().is_some_and(is_ambiguous_cache_name))
 }
 
 /// Uncommitted changes and ignored files from one `git status --porcelain=v2 -z
@@ -668,7 +776,8 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
             }
             // An untracked cache directory is not work; an untracked FILE named
             // `build` is.
-            super::GitStatusKind::Untracked if is_dir && last_is_cache(abs) => continue,
+            // `build`, `out`, `dist`, `coverage` only when ignored.
+            super::GitStatusKind::Untracked if is_dir && last_is_cache(abs) && !last_is_ambiguous(abs) => continue,
             super::GitStatusKind::Untracked => "??",
             super::GitStatusKind::Modified => "M",
             super::GitStatusKind::Added => "A",
@@ -696,6 +805,7 @@ fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), Stri
 /// worktree whose `.git` resolves to its own git directory.
 fn judge(
     dir: &Path,
+    git_dir: &Path,
     head: Option<&str>,
     bases: &[&str],
     trusted: bool,
@@ -711,7 +821,7 @@ fn judge(
             if !is_oid(h) {
                 return Err(Stop::Failed(format!("unexpected HEAD: {h}")));
             }
-            lost_commits(dir, h, bases, cancel)?
+            lost_commits(dir, git_dir, h, bases, cancel)?
         }
         // Without a base the row is Not checked anyway; with one, no head means the commits
         // were not compared.
@@ -836,9 +946,9 @@ fn classify_with(
     };
 
     let mut work = Work::default();
-    if usable && git_error.is_none() && !cancelled {
+    if let Some(gd) = git_dir.as_deref().filter(|_| usable && git_error.is_none() && !cancelled) {
         let full: Vec<&str> = bases.iter().map(|b| b.full.as_str()).collect();
-        match judge(&path, entry.head.as_deref(), &full, cx.trusted, lazy_fetch_off, cancel) {
+        match judge(&path, gd, entry.head.as_deref(), &full, cx.trusted, lazy_fetch_off, cancel) {
             Ok(w) => work = w,
             Err(Stop::Cancelled) => cancelled = true,
             Err(Stop::Failed(e)) => git_error = Some(e),
@@ -938,7 +1048,7 @@ mod tests {
     fn no_head_with_a_base_is_not_judged() {
         // Returns before any git runs (the folder is never used).
         let cancel = AtomicBool::new(false);
-        let r = judge(Path::new("/nonexistent"), None, &["refs/heads/main"], false, true, &cancel);
+        let r = judge(Path::new("/nonexistent"), Path::new("/nonexistent/.git"), None, &["refs/heads/main"], false, true, &cancel);
         assert!(matches!(r, Err(Stop::Failed(ref e)) if e == NOTE_NO_HEAD));
     }
 
@@ -948,5 +1058,21 @@ mod tests {
         assert!(promisor_in_listing(b"remote.origin.url\nx\0remote.Origin.Promisor\ntrue\0"));
         assert!(!promisor_in_listing(b"remote.origin.url\nx\0core.bare\nfalse\0"));
         assert!(!promisor_in_listing(b""));
+    }
+}
+
+#[cfg(test)]
+mod reflog_tests {
+    use super::*;
+
+    #[test]
+    fn reflog_oids_take_both_columns_once_without_the_null_oid() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let (z, a, b) = ("0".repeat(40), "a".repeat(40), "b".repeat(40));
+        let text = format!("{z} {a} F <f@x> 1 +0000\tclone\n{a} {b} F <f@x> 2 +0000\tcommit\n{b} {a} F <f@x> 3 +0000\treset\n");
+        std::fs::write(dir.path().join("logs/HEAD"), text).unwrap();
+        assert_eq!(reflog_oids(dir.path()), vec![a, b]);
+        assert!(reflog_oids(&dir.path().join("none")).is_empty());
     }
 }
