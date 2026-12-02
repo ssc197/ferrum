@@ -213,9 +213,9 @@ fn check_url(t: &Template, url: &str, env: &str) -> Result<(), String> {
     let full = substitute(url, project, env, &vars).map_err(|e| e.reason().to_string())?;
     match parse_base(&full, t.allow_http) {
         Ok(_) => Ok(()),
-        Err(e) if e.reason().contains("plain http") => Err(format!(
-            "The base URL must start with https://; plain http is allowed only for localhost or a loopback address, or with Allow plain HTTP under More"
-        )),
+        Err(e) if e.reason().contains("plain http") => {
+            Err("The base URL must start with https://; plain http is allowed only for localhost or a loopback address, or with Allow plain HTTP under More".into())
+        }
         Err(e) => Err(e.reason().to_string()),
     }
 }
@@ -501,11 +501,13 @@ impl TemplateForm {
         let (i, what) = field.strip_prefix("env.").and_then(|r| r.split_once('.')).ok_or_else(unknown)?;
         let i = i.parse::<usize>().ok().filter(|i| *i < t.environments.len()).ok_or_else(unknown)?;
         match what {
-            "up" if i > 0 => return Ok(t.environments.swap(i, i - 1)),
-            "down" if i + 1 < t.environments.len() => return Ok(t.environments.swap(i, i + 1)),
-            "up" | "down" => return Ok(()),
-            "remove" => {
-                t.environments.remove(i);
+            "up" | "down" | "remove" => {
+                match what {
+                    "up" if i > 0 => t.environments.swap(i, i - 1),
+                    "down" if i + 1 < t.environments.len() => t.environments.swap(i, i + 1),
+                    "remove" => drop(t.environments.remove(i)),
+                    _ => {}
+                }
                 return Ok(());
             }
             _ => {}
@@ -601,7 +603,8 @@ impl TemplateForm {
         // what is left is how the parts meet (a field named twice, a secret header the
         // agent may set): the part whose removal makes the draft valid
         if let Err(e) = t.validate() {
-            let resets: [(&str, fn(&mut Template)); 3] = [
+            type Reset = (&'static str, fn(&mut Template));
+            let resets: [Reset; 3] = [
                 ("agent_headers", |p| p.agent_headers.clear()),
                 ("extra_secret_headers.add", |p| p.extra_secret_headers.clear()),
                 ("auth.scheme", |p| p.auth = Auth::None),
@@ -957,7 +960,7 @@ mod tests {
         assert_eq!(field(&f), ("env.add".to_string(), "Add at least one environment.".to_string()));
         // the name is unique, unless the form edits that template
         let t = filled().validate(&s).unwrap();
-        let s = snap(&[t.clone()], &[]);
+        let s = snap(std::slice::from_ref(&t), &[]);
         let (id, m) = filled().validate(&s).unwrap_err();
         assert_eq!(id, "name");
         assert!(m.contains("orders"), "{m}");
@@ -998,7 +1001,7 @@ mod tests {
         let mut f = filled();
         f.set("env.add", &json!("tst")).unwrap();
         let t = f.validate(&empty()).unwrap();
-        let s = snap(&[t.clone()], &["orders/a/tst", "orders/b/tst", "orders/c/tst", "orders/a/stage"]);
+        let s = snap(std::slice::from_ref(&t), &["orders/a/tst", "orders/b/tst", "orders/c/tst", "orders/a/stage"]);
         let mut f = TemplateForm::edit(&t);
         f.set("env.1.remove", &json!(true)).unwrap();
         assert_eq!(f.validate(&s).unwrap_err(), ("env.add".to_string(), "3 instances use tst. Delete them first.".to_string()));
@@ -1007,7 +1010,7 @@ mod tests {
         f.set("env.0.name", &json!("staging")).unwrap();
         assert_eq!(f.validate(&s).unwrap_err().1, "1 instance uses stage. Delete it first.");
         // an unused one goes
-        let s = snap(&[t.clone()], &["orders/a/stage"]);
+        let s = snap(std::slice::from_ref(&t), &["orders/a/stage"]);
         let mut f = TemplateForm::edit(&t);
         f.set("env.1.remove", &json!(true)).unwrap();
         assert!(f.validate(&s).is_ok());
