@@ -18,7 +18,7 @@ pub enum Location {
     Path(PathBuf),
 }
 
-const HTTP_REFUSED: &str = "A components source must use https (plain http is allowed only for 127.0.0.1).";
+const HTTP_REFUSED: &str = "A components source must use https (plain http is allowed only for 127.0.0.1 and [::1]).";
 
 /// Parse the `ferrum.components.source` setting. Empty means the release.
 pub fn parse_source(setting: &str, release_base: &str) -> Result<Source, String> {
@@ -41,7 +41,7 @@ fn parse_url(s: &str) -> Result<String, String> {
     let u = url::Url::parse(s).map_err(|e| format!("The components source is not a valid URL: {e}."))?;
     match u.scheme() {
         "https" => {}
-        "http" if u.host_str() == Some("127.0.0.1") => {}
+        "http" if is_loopback(u.host()) => {}
         _ => return Err(HTTP_REFUSED.into()),
     }
     if u.host_str().is_none_or(str::is_empty) {
@@ -53,7 +53,18 @@ fn parse_url(s: &str) -> Result<String, String> {
     if u.query().is_some() || u.fragment().is_some() {
         return Err("A components source URL must not contain a query or a fragment.".into());
     }
-    Ok(s.trim_end_matches('/').to_string())
+    // The normalised form (lower-case scheme and host, IDN as punycode), so what is stored
+    // and compared later is canonical.
+    Ok(u.as_str().trim_end_matches('/').to_string())
+}
+
+/// Exactly the IPv4 loopback address 127.0.0.1 or the IPv6 loopback ::1; never a name.
+fn is_loopback(host: Option<url::Host<&str>>) -> bool {
+    match host {
+        Some(url::Host::Ipv4(a)) => a == std::net::Ipv4Addr::new(127, 0, 0, 1),
+        Some(url::Host::Ipv6(a)) => a == std::net::Ipv6Addr::LOCALHOST,
+        _ => false,
+    }
 }
 
 impl Source {
@@ -114,8 +125,8 @@ mod tests {
     #[test]
     fn refuses_other_schemes_and_non_loopback_http() {
         for s in [
-            "http://localhost:1", "http://127.0.0.2", "http://[::1]:1", "http://127.0.0.1.evil.example",
-            "http://user@127.0.0.1", "ftp://x.example", "file:///srv/ferrum", "HTTP://mirror.example",
+            "http://localhost:1", "http://127.0.0.2", "http://[::2]:1", "http://[::ffff:127.0.0.1]:1", "http://[::1].evil.example", "http://127.0.0.1.evil.example",
+            "http://user@127.0.0.1", "ftp://x.example", "file:///srv/ferrum", "HTTP://mirror.example", "HTTP://localhost",
             "http://", "https://",
         ] {
             assert!(parse_source(s, BASE).is_err(), "{s}");
@@ -127,6 +138,21 @@ mod tests {
         for s in ["https://u:p@m.example", "https://u@m.example", "https://m.example/?a=1", "https://m.example/#x"] {
             assert!(parse_source(s, BASE).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn loopback_http_accepts_127_0_0_1_and_ipv6_loopback() {
+        for s in ["http://[::1]:8123", "http://[::1]", "http://[::1]/"] {
+            assert!(matches!(parse_source(s, BASE), Ok(Source::Mirror(_))), "{s}");
+        }
+        assert_eq!(parse_source("http://[::1]:8123/", BASE), Ok(Source::Mirror("http://[::1]:8123".into())));
+        assert_eq!(parse_source("http://127.0.0.1", BASE), Ok(Source::Mirror("http://127.0.0.1".into())));
+    }
+
+    #[test]
+    fn mirror_is_stored_normalised() {
+        assert_eq!(parse_source("HTTPS://Mirror.Example/ferrum/", BASE), Ok(Source::Mirror("https://mirror.example/ferrum".into())));
+        assert_eq!(parse_source("https://b\u{fc}cher.example/x", BASE), Ok(Source::Mirror("https://xn--bcher-kva.example/x".into())));
     }
 
     #[test]

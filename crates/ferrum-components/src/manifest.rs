@@ -50,6 +50,10 @@ fn parse_line(line: &str) -> Result<Entry, String> {
         return Err(format!("unknown id {id:?}"));
     }
     check_file_name(file)?;
+    // Digits only: no sign, no spaces, no leading zero (the one canonical spelling).
+    if !size.bytes().all(|b| b.is_ascii_digit()) || (size.len() > 1 && size.starts_with('0')) {
+        return Err(format!("bad size {size:?}"));
+    }
     let size: u64 = size.parse().map_err(|_| format!("bad size {size:?}"))?;
     if size == 0 {
         return Err("size must be greater than zero".into());
@@ -70,18 +74,18 @@ fn check_file_name(file: &str) -> Result<(), String> {
     if file.contains("..") {
         return bad("contains ..");
     }
-    if file.ends_with(' ') {
-        return bad("ends with a space");
+    if file.ends_with(' ') || file.ends_with('.') {
+        return bad("ends with a space or a dot");
     }
     // A whitelist covers `/`, `\`, NUL, `:` (Windows streams, drive letters), control and
-    // non-ASCII characters in one rule.
+    // non-ASCII characters (a BOM among them) in one rule.
     if !file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')) {
         return bad("only letters, digits and . - _ + are allowed");
     }
     // Windows device names, with or without an extension (`CON`, `nul.txt`, `COM1.ttf`).
     let stem = file.split('.').next().unwrap_or("");
     let up = stem.to_ascii_uppercase();
-    let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+    let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((up.starts_with("COM") || up.starts_with("LPT"))
             && up.len() == 4
             && matches!(up.as_bytes()[3], b'1'..=b'9'));
@@ -153,7 +157,7 @@ mod tests {
     #[test]
     fn refuses_bad_sizes() {
         let h = h();
-        for s in ["0", "-1", "", "1.5", "+", "abc", "18446744073709551616", " 1"] {
+        for s in ["0", "-1", "", "1.5", "+", "+5", "007", "00", "abc", "18446744073709551616", " 1"] {
             assert!(parse_tsv(&line("symbols-font", "f", s, &h)).is_err(), "size {s:?}");
         }
         assert!(parse_tsv(&line("symbols-font", "f", "18446744073709551615", &h)).is_ok());
@@ -174,7 +178,7 @@ mod tests {
     fn refuses_unsafe_file_names() {
         let h = h();
         let bad = [
-            "", ".", "..", ".hidden", "a..b", "a/b", "a\\b", "/abs", "C:\\x", "C:x", "a:b", "a\0b", "a b",
+            "", ".", "..", ".hidden", "f.", "a.b.", "\u{feff}f", "a..b", "a/b", "a\\b", "/abs", "C:\\x", "C:x", "a:b", "a\0b", "a b",
             "trailing ", "a\u{e9}", "CON", "con", "NUL", "nul.txt", "Aux.ttf", "COM1", "lpt9.so", "PRN",
             "name?", "na*me", "a|b", "a\"b", "~", "-rf ", "f\n",
         ];
