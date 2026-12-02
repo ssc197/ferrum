@@ -1,22 +1,265 @@
 //! The Connections section of the Agent Customizations view: the UI
 //! on top of `ferrum-connections`. Nothing here runs, reads or creates anything until the
-//! section is first used.
+//! section is first used (a `connections.*` command, or the section shown): then
+//! [`ensure_started`] starts the service thread and sends `Load`.
+//!
+//! * The service thread owns the files, the vault and the engine; this side only sends
+//!   commands and keeps the last secret-free [`Snapshot`]. Events come back on a channel and
+//!   the service calls the window's waker after each batch; [`on_wake`] drains them with
+//!   `try_recv`, so the UI thread never waits on the service and an idle service costs no
+//!   wakeup.
+//! * The handle lives in [`Conn`] for the window's life: its `Drop` joins the thread, which
+//!   happens only when the window (the workbench) goes away.
+//! * Every other file of this module owns its own state struct and hooks, so later work
+//!   never edits this file: `tree` (the rows; dump `/connections/tree`), `view` (painting),
+//!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
+//!   template form's model; dump `/connections/form`), `form_view` (its painting),
+//!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
+//!   `log` (the call log).
 
+pub mod actions;
+pub mod form_view;
+pub mod forms;
+pub mod import;
+pub mod instances;
+pub mod log;
+pub mod testing;
+pub mod tree;
+pub mod unlock;
+pub mod view;
+
+use crate::notify::Level;
 use crate::workbench::Workbench;
+use ferrum_connections::engine::SystemClock;
+use ferrum_connections::keystore::{OsKeyStore, SERVICE, Setup};
+use ferrum_connections::service::{Command, Event, Failure, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
+use ferrum_connections::vault::{KdfParams, KeyKind};
+use ferrum_gfx::Cx;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// What runs when a command's `Finished` arrives (on the UI thread, from [`on_wake`]).
+pub type Pending = Box<dyn FnOnce(&mut Workbench, &mut Cx, Result<Outcome, Failure>)>;
 
 /// The section's state.
 #[derive(Default)]
 pub struct Conn {
-    /// The section was used in this window (the vault opened, a file read).
+    /// The service was started in this window (the section was used).
     pub started: bool,
+    /// The last `Load` finished (a snapshot is here unless it failed).
+    pub loaded: bool,
+    /// The service's last snapshot: names, fields set, tests; never a value.
+    pub snap: Option<Arc<Snapshot>>,
+    /// The last failure shown (Load, or a command's).
+    pub error: Option<String>,
+    /// Events received from the service (tests, diagnostics: an idle service sends none).
+    pub events: u64,
+    /// `connections.test.secretPrompt`: the length of the accepted value (tests).
+    pub test_secret_len: Option<usize>,
+    pub tree: tree::Tree,
+    pub form: Option<forms::TemplateForm>,
+    pub form_view: form_view::FormView,
+    pub tests: testing::Tests,
+    pub import: import::ImportUi,
+    pub log: log::LogUi,
+    pub unlock: unlock::UnlockUi,
+    svc: Option<Service>,
+    rx: Option<Receiver<Event>>,
+    pending: HashMap<u64, Pending>,
 }
 
 pub fn st(wb: &mut Workbench) -> &mut Conn {
     &mut wb.agent.custom.connections
 }
 
-/// The section's part of dump-state (`/connections`).
+fn conn(wb: &Workbench) -> &Conn {
+    &wb.agent.custom.connections
+}
+
+/// The service's configuration for this window: the config directory, and its OS key item
+/// (`vault-key-v1`, or a per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed
+/// from the variable's bytes as given so tests and development builds never touch the real
+/// vault's key).
+fn config() -> ServiceConfig {
+    let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
+    ServiceConfig {
+        config_dir: ferrum_workspace::settings::config_dir(),
+        keystore: Arc::new(OsKeyStore { service: SERVICE.into(), account: key_account(overridden.as_deref()) }),
+        clock: Arc::new(SystemClock::new()),
+        kdf: KdfParams::DEFAULT,
+        os_roots: true,
+        version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
+/// Start the service (once per window) and send `Load`. Spawning the thread is the only
+/// work done here; the files are read on the service thread.
+pub fn ensure_started(wb: &mut Workbench) {
+    if conn(wb).svc.is_some() {
+        return;
+    }
+    let (svc, rx) = Service::start(config(), wb.waker.clone());
+    let c = st(wb);
+    c.svc = Some(svc);
+    c.rx = Some(rx);
+    c.started = true;
+    load(wb);
+}
+
+/// Send `Load`; `loaded` turns true when it finishes.
+fn load(wb: &mut Workbench) {
+    st(wb).loaded = false;
+    send(wb, Command::Load, |wb, _cx, r| {
+        st(wb).loaded = true;
+        match r {
+            Ok(_) => st(wb).error = None,
+            Err(f) => fail(wb, &f),
+        }
+    });
+}
+
+/// Queue a command (starting the service first if needed); `then` runs on the UI thread when
+/// its `Finished` arrives. Returns the command's id.
+pub fn send(wb: &mut Workbench, c: Command, then: impl FnOnce(&mut Workbench, &mut Cx, Result<Outcome, Failure>) + 'static) -> u64 {
+    ensure_started(wb);
+    let st = st(wb);
+    let Some(svc) = st.svc.as_ref() else { return 0 };
+    let id = svc.send(c);
+    st.pending.insert(id, Box::new(then));
+    id
+}
+
+/// Drain the service's events (never blocks). A snapshot replaces the last one; `Finished`
+/// runs its [`Pending`]; test progress goes to [`testing::on_progress`]. True when anything
+/// arrived.
+pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let mut any = false;
+    while let Some(rx) = conn(wb).rx.as_ref() {
+        let ev = match rx.try_recv() {
+            Ok(ev) => ev,
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                // the thread ended (it panicked): forget it; the next use starts a new one
+                let c = st(wb);
+                c.rx = None;
+                c.svc = None;
+                c.pending.clear();
+                c.loaded = false;
+                fail(wb, &Failure { code: ferrum_connections::service::FailureCode::Io, message: "The connections service stopped.".into() });
+                any = true;
+                break;
+            }
+        };
+        any = true;
+        st(wb).events += 1;
+        match ev {
+            Event::Snapshot(s) => st(wb).snap = Some(s),
+            Event::Finished { id, result } => {
+                if let Some(then) = st(wb).pending.remove(&id) {
+                    then(wb, cx, result);
+                }
+            }
+            Event::TestProgress { run, done, total, failed } => testing::on_progress(wb, run, done, total, failed),
+        }
+    }
+    any
+}
+
+/// Register the section's commands (cheap: nothing starts).
+pub fn install(wb: &mut Workbench) {
+    use crate::commands::Command as Cmd;
+    wb.commands.register(
+        Cmd::new("connections.refresh", "Refresh Connections", |wb, _cx, _| {
+            if conn(wb).svc.is_some() {
+                load(wb);
+            } else {
+                ensure_started(wb);
+            }
+        })
+        .category("Connections"),
+    );
+    tree::register(wb);
+    view::register(wb);
+    actions::register(wb);
+    unlock::register(wb);
+    forms::register(wb);
+    form_view::register(wb);
+    instances::register(wb);
+    testing::register(wb);
+    import::register(wb);
+    log::register(wb);
+}
+
+/// The open folder as `folders.json` keys it (the agent layer's folder key).
+pub fn folder_key(wb: &Workbench) -> Option<String> {
+    crate::agent::customize::root_key(wb)
+}
+
+/// Record a failure and show it (an error toast with the message; messages never hold a value).
+pub fn fail(wb: &mut Workbench, f: &Failure) {
+    st(wb).error = Some(f.message.clone());
+    wb.notify(Level::Error, &f.message);
+}
+
+fn vault_json(snap: Option<&Snapshot>) -> Value {
+    let Some(s) = snap else { return json!({"state": Value::Null, "kind": Value::Null, "setup": Value::Null, "reason": Value::Null}) };
+    let kind = |k: Option<KeyKind>| match k {
+        Some(KeyKind::KeyStore) => json!("keystore"),
+        Some(KeyKind::Passphrase) => json!("passphrase"),
+        None => Value::Null,
+    };
+    let (state, setup, reason) = match &s.vault {
+        VaultState::None { setup: Setup::KeyStore } => ("none", json!("keystore"), Value::Null),
+        VaultState::None { setup: Setup::Passphrase { why } } => ("none", json!("passphrase"), json!(why)),
+        VaultState::Locked => ("locked", Value::Null, Value::Null),
+        VaultState::Open => ("open", Value::Null, Value::Null),
+        VaultState::Failed(why) => ("failed", Value::Null, json!(why)),
+    };
+    json!({"state": state, "kind": kind(s.kind), "setup": setup, "reason": reason})
+}
+
+fn counts_json(snap: Option<&Snapshot>) -> Value {
+    let Some(s) = snap else { return json!({"templates": 0, "instances": 0, "noKeys": 0, "failed": 0}) };
+    let c = &s.connections;
+    let no_keys = c
+        .instances
+        .iter()
+        .filter(|i| c.template(&i.template).is_some_and(|t| t.secret_fields().iter().any(|f| !i.fields_set.contains_key(*f))))
+        .count();
+    let failed = c.instances.iter().filter(|i| i.last_test.as_ref().is_some_and(|t| !t.ok)).count();
+    json!({"templates": c.templates.len(), "instances": c.instances.len(), "noKeys": no_keys, "failed": failed})
+}
+
+/// The section's part of dump-state (`/connections`). Names, counts and states only: no
+/// key of it ever holds a value, a passphrase or a part of one.
 pub fn dump(wb: &Workbench) -> Value {
-    json!({ "started": wb.agent.custom.connections.started })
+    let c = conn(wb);
+    let snap = c.snap.as_deref();
+    let mut out = json!({
+        "started": c.started,
+        "loaded": c.loaded,
+        "rev": snap.map(|s| s.rev),
+        "events": c.events,
+        "vault": vault_json(snap),
+        "counts": counts_json(snap),
+        "folder": actions::dump_folder(wb),
+        "error": c.error,
+        "tree": tree::dump(wb),
+        "form": forms::dump(wb),
+        "tests": testing::dump(wb),
+        "import": import::dump(wb),
+        "log": log::dump(wb),
+        "unlock": unlock::dump(wb),
+        "testSecretLen": c.test_secret_len,
+    });
+    // the files without a key of their own appear only once they dump something
+    for (key, v) in [("view", view::dump(wb)), ("actions", actions::dump(wb)), ("formView", form_view::dump(wb)), ("instances", instances::dump(wb))] {
+        if !v.is_null() {
+            out[key] = v;
+        }
+    }
+    out
 }

@@ -5,15 +5,38 @@
 #[path = "../common/mod.rs"]
 pub mod common;
 
-use serde_json::Value;
+use ferrum_connections::fake_http::{CatalogKey, Script};
+use ferrum_connections::model::{Connections, FieldInfo, Instance, Reference, Template};
+use ferrum_connections::secret::{SecretId, SecretValue};
+#[cfg(windows)]
+use ferrum_connections::service::key_account;
+use ferrum_connections::store::ConnectionsDir;
+use ferrum_connections::vault::{Change, KdfParams, NewKey, Unlock, Vault};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
+
+/// The passphrase of the vaults [`seed`] writes (outside Windows).
+pub const PASS: &str = "correct horse battery staple";
+
+/// Starts the service and waits for its first snapshot.
+pub const REFRESH: &str = "cmd connections.refresh\nwait-for 15000 /connections/loaded == true\n";
+
+const CATALOGS_CSV: &str = include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv");
 
 pub struct Env {
     _dir: tempfile::TempDir,
     pub root: PathBuf,
     pub ws: PathBuf,
     pub cfg: PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // the key-store vault of this config directory has its own OS item: remove it
+        #[cfg(windows)]
+        let _ = ferrum_platform::keystore::delete(ferrum_connections::keystore::SERVICE, &key_account(Some(&self.cfg)));
+    }
 }
 
 /// A trusted folder `ws` and an empty `settings.json`.
@@ -77,4 +100,84 @@ pub fn cmd(id: &str, args: Value) -> String {
 /// The user-scope Connections directory.
 pub fn conn_dir(e: &Env) -> PathBuf {
     e.cfg.join("connections")
+}
+
+/// The `catalogs` template: Basic `public_key` / `secret_key`, projects, `stage`, `tst`,
+/// `prod` (protected), base URL `<origin>/p/{project}/{env}`, test `GET /echo` 200-299,
+/// limits 100 / s, 8 at a time, 30 s.
+pub fn catalogs_template(origin: &str) -> Template {
+    serde_json::from_value(json!({
+        "name": "catalogs",
+        "description": "Catalog services",
+        "base_url": format!("{origin}/p/{{project}}/{{env}}"),
+        "has_projects": true,
+        "environments": [{"name": "stage"}, {"name": "tst"}, {"name": "prod", "protected": true}],
+        "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"},
+        "test": {"method": "GET", "path": "/echo", "expect": "200-299"},
+        "limits": {"per_second": 100, "concurrent": 8, "timeout_secs": 30}
+    }))
+    .expect("the catalogs template")
+}
+
+/// Write `connections.json` (these templates, one instance per `keys` entry) and the vault
+/// (the entries' values) with the library, as the app would have. Windows: a key-store
+/// vault under this config directory's own OS item. Elsewhere: a passphrase vault ([`PASS`]).
+pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
+    let dir = ConnectionsDir::open(&e.cfg).expect("the connections directory");
+    let mut conns = Connections::default();
+    for t in templates {
+        conns.add_template(t.clone()).expect("a valid template");
+    }
+    let today = ferrum_connections::today_utc();
+    let mut changes = Vec::new();
+    for (reference, fields) in keys {
+        let r = Reference::parse(reference).expect("a reference");
+        let mut inst = Instance::new(&r);
+        for (f, v) in fields.iter() {
+            inst.fields_set.insert(f.to_string(), FieldInfo { len: v.len(), changed: today.clone() });
+            changes.push(Change::Set { id: SecretId::conn(&r, f), value: SecretValue::from_str_copy(v), keep_previous: false, changed: today.clone() });
+        }
+        conns.upsert_instance(inst).expect("a valid instance");
+    }
+    dir.save_connections(&conns).expect("connections.json");
+    let mut vault = open_or_create_vault(e, &dir);
+    vault.apply(changes).expect("the vault write");
+}
+
+#[cfg(windows)]
+fn open_or_create_vault(e: &Env, dir: &ConnectionsDir) -> Vault {
+    let ks = ferrum_connections::keystore::OsKeyStore { service: ferrum_connections::keystore::SERVICE.into(), account: key_account(Some(&e.cfg)) };
+    match Vault::probe(dir.root()).expect("probe") {
+        Some(_) => Vault::open(dir.root(), Unlock::KeyStore(&ks)).expect("open the vault"),
+        None => Vault::create(dir.root(), NewKey::KeyStore(&ks)).expect("create the vault"),
+    }
+}
+
+#[cfg(not(windows))]
+fn open_or_create_vault(_e: &Env, dir: &ConnectionsDir) -> Vault {
+    let pass = SecretValue::from_str_copy(PASS);
+    match Vault::probe(dir.root()).expect("probe") {
+        Some(_) => Vault::open(dir.root(), Unlock::Passphrase(&pass)).expect("open the vault"),
+        None => Vault::create(dir.root(), NewKey::Passphrase(&pass, KdfParams { m_kib: 64, t: 1, p: 1 })).expect("create the vault"),
+    }
+}
+
+/// [`seed`] with the catalogs template and the fixture's 150 key pairs (the import file).
+pub fn seed_catalogs(e: &Env, origin: &str) -> Vec<CatalogKey> {
+    let (_, keys) = Script::catalogs(CATALOGS_CSV);
+    let refs: Vec<String> = keys.iter().map(|k| format!("catalogs/{}/{}", k.project, k.env)).collect();
+    let pairs: Vec<[(&str, &str); 2]> = keys.iter().map(|k| [("public_key", k.public_key.as_str()), ("secret_key", k.secret_key.as_str())]).collect();
+    let entries: Vec<(&str, &[(&str, &str)])> = refs.iter().zip(&pairs).map(|(r, p)| (r.as_str(), &p[..])).collect();
+    seed(e, &[catalogs_template(origin)], &entries);
+    keys
+}
+
+/// The script lines that open the vault [`seed`] wrote: nothing on Windows (the key store
+/// opens it); elsewhere the passphrase prompt.
+pub fn unlock() -> String {
+    if cfg!(windows) {
+        String::new()
+    } else {
+        format!("cmd connections.unlock\nwait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\nwait-for 15000 /connections/vault/state == \"open\"\n")
+    }
 }
