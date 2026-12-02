@@ -1,12 +1,14 @@
 //! End-to-end tests of the Source Control view's Worktrees section (scripted headless mode,
 //! real temporary repositories from the agent-worktrees fixture, isolated git configuration).
 
-mod common;
+#[path = "agent_env/mod.rs"]
+mod agent_env;
+use agent_env::common;
 
 #[path = "../../ferrum-workspace/tests/worktrees_fixture/mod.rs"]
 mod worktrees_fixture;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use worktrees_fixture::Fixture;
@@ -25,6 +27,9 @@ fn env(fx: Fixture) -> Env {
     let xdg = root.join("xdg");
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
+    // The repository-open scan (the size reminder) is off unless a test turns it on, so the
+    // scan counts of the other tests stay those of Show / Refresh / actions.
+    std::fs::write(cfg.join("settings.json"), json!({ "git.agentWorktrees.sizeReminder": 0 }).to_string()).unwrap();
     Env { fx, root, cfg, xdg }
 }
 
@@ -82,6 +87,11 @@ fn run_raw(e: &Env, folder: &Path, script: &str) -> (i32, String, Value) {
     (out.status.code().unwrap_or(-1), stderr, v)
 }
 
+/// The user settings of the run.
+fn settings(e: &Env, v: Value) {
+    std::fs::write(e.cfg.join("settings.json"), v.to_string()).unwrap();
+}
+
 const WAIT_DONE: &str = "wait-state 30000 /scm/worktrees/busy false\n";
 
 fn wt(st: &Value) -> &Value {
@@ -137,6 +147,9 @@ fn startup_runs_no_scan_and_show_runs_one() {
     fx.merged("m");
     let e = env(fx);
     record_trust(&e.cfg, &e.fx.main, false);
+    // The repository-open scan is an allowed start (the size reminder); with the reminder off
+    // nothing scans by itself.
+    settings(&e, json!({ "git.agentWorktrees.sizeReminder": 0 }));
     let (code, err, st) = run(&e, &e.fx.main, "wait 500\n");
     assert_eq!(code, 0, "{err}");
     assert_eq!(wt(&st)["scans"], 0, "{}", wt(&st));
@@ -625,4 +638,117 @@ fn ineligible_rows_are_refused_without_a_dialog_or_a_request() {
     assert!(notes.contains("'u' has no build caches to delete."), "{notes}");
     assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "no request: {}", wt(&st)["lastRequest"]);
     assert_eq!(wt(&st)["scans"], 1);
+}
+
+// ------------------------------------------------------------------------- the size reminder
+
+fn reminder_env(setting: f64) -> (Env, PathBuf) {
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    fx.with_target(&merged);
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    settings(&e, json!({ "git.agentWorktrees.sizeReminder": setting }));
+    (e, merged)
+}
+
+const REMINDER: &str = "scm.worktrees.reminder";
+
+#[test]
+fn the_reminder_appears_over_the_setting() {
+    let (e, _) = reminder_env(0.001);
+    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}");
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    let total = wt(&st)["agentTotal"].as_u64().unwrap();
+    assert!(total > 1_000_000, "{}", wt(&st));
+    let want = format!("Agent worktrees {}", ferrum_workspace::disk_usage::human_bytes(total));
+    assert_eq!(st["statusById"][REMINDER], want.as_str(), "{}", st["statusById"]);
+    assert_eq!(wt(&st)["reminder"]["total"], total);
+    let tip = st["statusTooltips"][REMINDER].as_str().unwrap();
+    assert_eq!(tip, format!("Agent worktrees use {}, more than 0.001 GB. Click to review them.", ferrum_workspace::disk_usage::human_bytes(total)));
+}
+
+#[test]
+fn the_reminder_stays_away_under_it() {
+    let (e, _) = reminder_env(20.0);
+    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}wait 300\n");
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(st["statusById"].get(REMINDER).is_none(), "{}", st["statusById"]);
+    assert_eq!(wt(&st)["scans"], 1, "the repository-open scan only");
+    let (e, _) = reminder_env(0.0);
+    let (code, err, st) = run(&e, &e.fx.main, "wait 800\n");
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(wt(&st)["scans"], 0, "{}", wt(&st));
+    assert!(st["statusById"].get(REMINDER).is_none());
+}
+
+#[test]
+fn clicking_it_shows_the_section() {
+    let (e, _) = reminder_env(0.001);
+    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}hover-status {REMINDER}\nclick-status {REMINDER}\n{WAIT_DONE}");
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(wt(&st)["expanded"], true, "{}", wt(&st));
+}
+
+#[test]
+fn idle_after_the_scan_costs_no_wakes() {
+    let (e, _) = reminder_env(0.001);
+    let a = e.root.join("idle-a.json");
+    let script = format!("wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}settle\ndump-state {}\nwait 2000\n", a.display());
+    let (code, err, after) = run_raw(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    assert!(before["statusById"].get(REMINDER).is_some(), "the reminder is up: {}", before["statusById"]);
+    assert_eq!(before["wakes"], after["wakes"], "idle wakes");
+    assert_eq!(before["redraws"], after["redraws"], "idle frames");
+}
+
+/// Settings for a window whose fake agent runs `turns` (as the agent_env ones).
+fn agent_settings(e: &Env, turns: Value, reminder: f64) {
+    let script = e.root.join("fake.json");
+    std::fs::write(&script, json!({ "profile": "claude", "turns": turns }).to_string()).unwrap();
+    settings(
+        e,
+        json!({
+            "git.agentWorktrees.sizeReminder": reminder,
+            "ferrum.agent.defaultAgent": "fake",
+            "ferrum.agent.customAgents": [{ "id": "fake", "name": "Fake Agent", "command": agent_env::FAKE, "args": [script.to_string_lossy()],
+                "preferredMode": "default", "usesClientFs": false, "usesClientTerminal": false }],
+        }),
+    );
+}
+
+#[test]
+fn a_turn_end_resizes_only_changed_worktrees() {
+    let fx = worktrees_fixture::repo();
+    let one = fx.unmerged("one");
+    let two = fx.unmerged("two");
+    fx.with_target(&one);
+    fx.with_target(&two);
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, true); // agents need a trusted folder
+    // The fake agent writes one more (valid) reflog line of worktree `one`, as its commit
+    // would (the stamp of a row is the mtime of its index and reflog), and ends its turn.
+    let log = e.fx.main.join(".git/worktrees/one/logs/HEAD");
+    let old = std::fs::read_to_string(&log).unwrap();
+    let oid = e.fx.git(&one, &["rev-parse", "HEAD"]).trim().to_string();
+    let content = format!("{old}{oid} {oid} Agent <agent@example.com> 1700000000 +0000\tcommit: agent turn\n");
+    let turns = json!([[{"write_disk": {"path": log.to_string_lossy(), "content": content}}, {"text": "Done."}]]);
+    agent_settings(&e, turns, 0.001);
+    let script = format!(
+        "wait-state 30000 /scm/worktrees/scans 1\n{WAIT_DONE}{}type go\nkey enter\n{}wait-state 30000 /scm/worktrees/scans 2\n{WAIT_DONE}",
+        agent_env::OPEN,
+        agent_env::turn_done(0),
+    );
+    let (code, err, st) = run_raw(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    let w = wt(&st);
+    assert_eq!(w["scans"], 2, "{w}");
+    assert!(w["lastRequest"].as_str().unwrap().contains("\"kind\":\"changed\""), "{}", w["lastRequest"]);
+    let sized: Vec<&str> = w["lastSized"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(sized.len(), 1, "only the worktree that changed is measured: {sized:?}");
+    assert!(ferrum_platform::paths::eq(Path::new(sized[0]), &ferrum_platform::paths::canonicalize(&one).unwrap()), "{sized:?}");
 }

@@ -12,7 +12,7 @@
 //!
 //! Locally a request runs on an SCM job thread ([`ops::handle`]); in a remote window the
 //! server runs it (capability `git-worktrees`; it protects its own folder itself). Nothing
-//! here runs by itself: a scan starts only from Show / Refresh, or after an action ended.
+//! here runs by itself: a scan starts only from Show / Refresh, after an action ended, on the first repository state of a generation, or at an agent turn end (the size reminder); never on a schedule.
 
 use super::jobs::JobResult;
 use super::{SCM_VIEW_ID, ScmShared, Shared, worktrees_view};
@@ -62,6 +62,14 @@ pub struct WtState {
     sent_for: Option<(HostPath, Option<u64>)>,
     /// Cancels the local request in flight (a scan stops early; an action is not cut short).
     cancel: Option<Arc<AtomicBool>>,
+    /// The folder and generation `on_repo_open` already ran for (once per generation).
+    opened_for: Option<(HostPath, Option<u64>)>,
+    /// The agent worktrees' total as of the last scan, while the status bar reminder shows.
+    pub reminder_total: Option<u64>,
+    /// A turn end asked for a scan that has not answered yet.
+    pub turn_end_pending: bool,
+    /// The paths the last scan answer measured (dump-state).
+    pub last_sized: Vec<PathBuf>,
 }
 
 /// The window has a folder with a live git service (not Agent Mode's dormant one).
@@ -349,6 +357,7 @@ pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Resp
         return;
     };
     let mut toast: Option<(Level, String)> = None;
+    let scanned = matches!(resp, ops::Response::Scanned(_));
     {
         let mut sh = shared.borrow_mut();
         let st = &mut sh.wt;
@@ -356,6 +365,8 @@ pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Resp
             ops::Response::Scanned(r) => {
                 st.error = None;
                 st.unsupported = false;
+                st.last_sized = r.sizes.keys().cloned().collect();
+                st.last_sized.sort();
                 for row in &r.rows {
                     if let Some(s) = r.sizes.get(&row.path) {
                         st.sizes.insert(row.path.clone(), (row.stamp_ms, s.clone()));
@@ -382,6 +393,12 @@ pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Resp
     if let Some((level, msg)) = toast {
         wb.notify(level, &msg);
     }
+    if was_scan {
+        shared.borrow_mut().wt.turn_end_pending = false;
+        if scanned {
+            update_reminder(wb, shared);
+        }
+    }
     if !was_scan {
         // The end of an action: the list changed (queued behind any waiting actions).
         let req = full_scan(wb, shared);
@@ -398,6 +415,7 @@ pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Resp
 pub fn on_generation(wb: &mut Workbench, shared: &Shared) {
     let now = wb.workspace.as_ref().map(|w| (w.root.clone(), Some(w.generation)));
     let mut note: Option<String> = None;
+    let mut gone = false;
     {
         let mut sh = shared.borrow_mut();
         let st = &mut sh.wt;
@@ -425,10 +443,16 @@ pub fn on_generation(wb: &mut Workbench, shared: &Shared) {
             st.error = None;
             st.message = None;
             st.unsupported = false;
+            st.reminder_total = None;
+            st.turn_end_pending = false;
+            gone = true;
             if dropped > 0 {
                 note = Some(format!("{dropped} waiting worktree action(s) were not run: the folder changed."));
             }
         }
+    }
+    if gone {
+        wb.status.remove(REMINDER_ID);
     }
     if let Some(n) = note {
         wb.notify(Level::Warning, &n);
@@ -700,6 +724,79 @@ fn ready(wb: &mut Workbench, shared: &Shared) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------- the reminder
+
+const REMINDER_ID: &str = "scm.worktrees.reminder";
+const REMINDER_SETTING: &str = "git.agentWorktrees.sizeReminder";
+
+/// `git.agentWorktrees.sizeReminder` in GB; 0 (or anything unusable) is off.
+fn reminder_gb(wb: &Workbench) -> f64 {
+    wb.settings.value(REMINDER_SETTING).as_f64().filter(|g| g.is_finite() && *g > 0.0).unwrap_or(0.0)
+}
+
+/// True once per folder and services generation, when its first repository state is there.
+pub fn first_state(wb: &Workbench, shared: &Shared) -> bool {
+    let Some(ws) = wb.workspace.as_ref() else { return false };
+    let mut sh = shared.borrow_mut();
+    if sh.state.is_none() {
+        return false;
+    }
+    let now = Some((ws.root.clone(), Some(ws.generation)));
+    if sh.wt.opened_for == now {
+        return false;
+    }
+    sh.wt.opened_for = now;
+    true
+}
+
+/// The first repository state of a git service generation (`scm::sync`): one scan of the
+/// agent worktrees' sizes, unless the reminder is off. Never repeated on a schedule.
+pub fn on_repo_open(wb: &mut Workbench, shared: &Shared) {
+    if !available(wb) || reminder_gb(wb) == 0.0 {
+        return;
+    }
+    let req = ops::Request::Scan { protect: protect_list(wb, shared), sizes: ops::SizeWhat::Agent };
+    request(wb, shared, req);
+}
+
+/// An agent turn ended (F2; also an inline turn): a scan that sizes only the worktrees that are
+/// new or whose stamp changed since they were sized. No-op without a Source Control view, in
+/// Agent Mode (no repository), for a folder that is no repository, or with the reminder
+/// off. It merges with a queued scan.
+pub fn on_agent_turn_end(wb: &mut Workbench) {
+    if !available(wb) || reminder_gb(wb) == 0.0 {
+        return;
+    }
+    let Some(shared) = super::shared(wb) else { return };
+    if shared.borrow().is_repo == Some(false) {
+        return;
+    }
+    let known = shared.borrow().wt.sizes.iter().map(|(p, (stamp, _))| (p.clone(), *stamp)).collect();
+    let sizes = ops::SizeWhat::Changed { known, also: Vec::new() };
+    shared.borrow_mut().wt.turn_end_pending = true;
+    let req = ops::Request::Scan { protect: protect_list(wb, &shared), sizes };
+    request(wb, &shared, req);
+}
+
+/// Shows or removes the status bar reminder (after every scan answer).
+pub fn update_reminder(wb: &mut Workbench, shared: &Shared) {
+    let gb = reminder_gb(wb);
+    let total = agent_total(&shared.borrow().wt);
+    if gb == 0.0 || (total as f64) <= gb * 1e9 {
+        shared.borrow_mut().wt.reminder_total = None;
+        wb.status.remove(REMINDER_ID);
+        return;
+    }
+    shared.borrow_mut().wt.reminder_total = Some(total);
+    let size = ferrum_workspace::disk_usage::human_bytes(total);
+    let item = crate::statusbar::StatusItem::new(REMINDER_ID, format!("Agent worktrees {size}"))
+        .left(98)
+        .dot(wb.theme.state_warning)
+        .command("git.worktrees.show")
+        .tooltip(&format!("Agent worktrees use {size}, more than {gb} GB. Click to review them."));
+    wb.status.set(item);
+}
+
 /// The total size of the Claude Code and Codex worktrees' last measured sizes.
 pub fn agent_total(st: &WtState) -> u64 {
     st.rows
@@ -748,6 +845,8 @@ pub fn dump(sh: &ScmShared) -> Value {
         "expanded": st.expanded,
         "message": st.message,
         "textsBuilt": st.texts_built,
+        "reminder": { "total": st.reminder_total, "turnEndPending": st.turn_end_pending },
+        "lastSized": st.last_sized.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     })
 }
 
@@ -758,6 +857,25 @@ mod tests {
 
     fn scan(sizes: SizeWhat) -> Request {
         Request::Scan { protect: vec![PathBuf::from("/w")], sizes }
+    }
+
+    #[test]
+    fn turn_ends_during_a_scan_coalesce() {
+        // Two turn ends while a scan runs (on_agent_turn_end -> request -> enqueue): one queued
+        // scan whose sizes are the union; nothing else is queued, no scan is started.
+        let changed = |k: &[(&str, Option<u64>)]| {
+            scan(SizeWhat::Changed { known: k.iter().map(|(p, v)| (PathBuf::from(p), *v)).collect(), also: Vec::new() })
+        };
+        let mut st = WtState { busy: Some(1), running_scan: true, scans: 1, ..Default::default() };
+        enqueue(&mut st, changed(&[("/a", Some(1)), ("/b", Some(2))]));
+        enqueue(&mut st, changed(&[("/a", Some(1)), ("/b", Some(3))]));
+        assert_eq!(st.scans, 1);
+        assert!(st.queued_actions.is_empty());
+        let Some(Request::Scan { sizes: SizeWhat::Changed { known, .. }, .. }) = &st.queued_scan else { panic!("{:?}", st.queued_scan) };
+        assert_eq!(known.len(), 1, "only the stamp both agree on stays known: {known:?}");
+        // The repository-open scan (Agent) absorbs a turn end's.
+        enqueue(&mut st, scan(SizeWhat::Agent));
+        assert!(matches!(&st.queued_scan, Some(Request::Scan { sizes: SizeWhat::Agent, .. })));
     }
 
     #[test]

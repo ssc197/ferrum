@@ -576,6 +576,11 @@ impl Runner {
                 let r = self.wb.status.rect_of(rest.trim()).with_context(|| format!("no status item {rest:?}"))?;
                 self.event(Event::MouseMove { pos: Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5), mods: Modifiers::NONE });
             }
+            "click-status" => {
+                // click-status <status item id>: a left click on the middle of that item.
+                let r = self.wb.status.rect_of(rest.trim()).with_context(|| format!("no status item {rest:?}"))?;
+                self.click(r.x + r.w * 0.5, r.y + r.h * 0.5, MouseButton::Left, 1, Modifiers::NONE);
+            }
             "move" => {
                 let v = nums(2)?;
                 self.event(Event::MouseMove { pos: Point::new(v[0], v[1]), mods: Modifiers::NONE });
