@@ -45,13 +45,21 @@ impl Backend {
     /// [`Backend::resolve`] with the environment override passed in. In a build without the
     /// `gpu` feature a `Gpu` result becomes `Software` (logged once).
     pub(crate) fn resolve_with(self, env: Option<Backend>) -> Backend {
-        let b = match env.unwrap_or(self) {
+        let asked = env.unwrap_or(self);
+        let b = match asked {
             Backend::Auto => Backend::auto_detect(),
             b => b,
         };
         if b == Backend::Gpu && !crate::GPU_BUILD {
             static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| log::warn!("this build has no GPU renderer; using the CPU renderer"));
+            // Warn only when the GPU was asked for; `Auto` picking it is normal.
+            WARNED.call_once(|| {
+                if asked == Backend::Gpu {
+                    log::warn!("this build has no GPU renderer; using the CPU renderer");
+                } else {
+                    log::info!("this build has no GPU renderer; using the CPU renderer");
+                }
+            });
             return Backend::Software;
         }
         b
@@ -113,11 +121,9 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "gpu"))]
-    #[allow(clippy::assertions_on_constants)]
     fn without_the_gpu_feature_gpu_resolves_to_software() {
         assert_eq!(Backend::Gpu.resolve_with(None), Backend::Software);
         assert_eq!(Backend::Auto.resolve_with(Some(Backend::Gpu)), Backend::Software);
-        assert!(!crate::GPU_BUILD);
     }
 
     #[test]
