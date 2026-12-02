@@ -651,6 +651,14 @@ fn exec(cwd: &Path, args: &[OsString], mode: Mode) -> Result<Vec<u8>, String> {
     }
 }
 
+/// A destructive worktree action (`worktree remove`, `update-ref -d`, `config
+/// --remove-section`): a user operation that runs no hook and no repository filter, also in a
+/// trusted workspace (`git update-ref` would run `reference-transaction`), and never fetches
+/// lazily. `OsString` arguments: a worktree path need not be UTF-8.
+pub(crate) fn exec_no_hooks(cwd: &Path, args: &[OsString]) -> Result<Vec<u8>, String> {
+    exec(cwd, args, Mode { trusted: false, user_op: true, net: false })
+}
+
 /// `-c` overrides that stop repository-local (hostile) config from running
 /// programs: clean/smudge/process filters and signing programs.
 fn neutralizers(cwd: &Path) -> Vec<String> {

@@ -11,6 +11,8 @@ use std::time::UNIX_EPOCH;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+pub mod actions;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListEntry {
@@ -381,19 +383,48 @@ struct Base {
     display: String,
 }
 
-/// [`bases`], with git's error.
-fn try_bases(repo: &Path, branch: Option<&str>) -> Result<Vec<Base>, String> {
+/// `git for-each-ref` over branches, remote-tracking refs and tags: (refname, upstream, symref).
+fn ref_listing(repo: &Path) -> Result<String, String> {
     let out = git_read(
         repo,
         &["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", "refs/heads", "refs/remotes", "refs/tags"],
     )?;
-    let text = String::from_utf8_lossy(&out);
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn ref_rows(text: &str) -> Vec<(&str, &str, &str)> {
     let mut refs: Vec<(&str, &str, &str)> = Vec::new();
     for line in text.lines() {
         let mut f = line.split('\0');
         let (Some(name), up, sym) = (f.next(), f.next().unwrap_or(""), f.next().unwrap_or("")) else { continue };
         refs.push((name, up, sym));
     }
+    refs
+}
+
+/// The default branch's name: origin/HEAD's target, else `main`, else `master` (local or
+/// remote-tracking, whichever exists).
+fn default_of<'a>(refs: &[(&'a str, &'a str, &'a str)]) -> Option<&'a str> {
+    let exists = |full: &str| refs.iter().any(|(n, _, sym)| *n == full && sym.is_empty());
+    let origin_head = refs
+        .iter()
+        .find(|(n, _, _)| *n == "refs/remotes/origin/HEAD")
+        .and_then(|(_, _, sym)| sym.strip_prefix("refs/remotes/origin/"))
+        .filter(|d| !d.is_empty());
+    let has = |d: &str| exists(&format!("refs/heads/{d}")) || exists(&format!("refs/remotes/origin/{d}"));
+    origin_head.or_else(|| ["main", "master"].into_iter().find(|d| has(d)))
+}
+
+/// The repository's default branch name ([`default_of`]), with git's error.
+fn default_branch(repo: &Path) -> Result<Option<String>, String> {
+    let text = ref_listing(repo)?;
+    Ok(default_of(&ref_rows(&text)).map(str::to_string))
+}
+
+/// [`bases`], with git's error.
+fn try_bases(repo: &Path, branch: Option<&str>) -> Result<Vec<Base>, String> {
+    let text = ref_listing(repo)?;
+    let refs = ref_rows(&text);
     let exists = |full: &str| refs.iter().any(|(n, _, sym)| *n == full && sym.is_empty());
     let mut full: Vec<String> = Vec::new();
     let push = |r: String, full: &mut Vec<String>| {
@@ -407,14 +438,7 @@ fn try_bases(repo: &Path, branch: Option<&str>) -> Result<Vec<Base>, String> {
     {
         push(up.to_string(), &mut full);
     }
-    let origin_head = refs
-        .iter()
-        .find(|(n, _, _)| *n == "refs/remotes/origin/HEAD")
-        .and_then(|(_, _, sym)| sym.strip_prefix("refs/remotes/origin/"))
-        .filter(|d| !d.is_empty());
-    let has = |d: &str| exists(&format!("refs/heads/{d}")) || exists(&format!("refs/remotes/origin/{d}"));
-    let default = origin_head.or_else(|| ["main", "master"].into_iter().find(|d| has(d)));
-    if let Some(d) = default {
+    if let Some(d) = default_of(&refs) {
         push(format!("refs/heads/{d}"), &mut full);
         push(format!("refs/remotes/origin/{d}"), &mut full);
     }
