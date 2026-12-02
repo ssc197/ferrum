@@ -97,9 +97,6 @@ fn full_scan(wb: &Workbench, shared: &Shared) -> ops::Request {
 /// Run `req` now when nothing runs; otherwise queue it: scans merge into the one
 /// queued scan, actions wait in order and are never dropped.
 pub fn request(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
-    if !available(wb) {
-        return;
-    }
     enqueue(&mut shared.borrow_mut().wt, req);
     pump(wb, shared);
 }
@@ -113,6 +110,71 @@ fn enqueue(st: &mut WtState, req: ops::Request) {
     } else {
         st.queued_actions.push_back(req);
     }
+}
+
+/// Where a request can go now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Local,
+    Remote,
+    /// The remote host is not connected: requests wait for the reconnect.
+    Offline,
+    /// A remote server without `git-worktrees`.
+    Unsupported,
+    /// Agent Mode: no git service, never a git process.
+    Dormant,
+    NoFolder,
+    /// Neither a local folder nor a remote git service.
+    NoService,
+}
+
+fn route(wb: &Workbench) -> Route {
+    let Some(ws) = wb.workspace.as_ref() else { return Route::NoFolder };
+    if ws.git.is_dormant() {
+        return Route::Dormant;
+    }
+    if ws.git.is_remote() {
+        if ws.git.remote_service().is_none() {
+            return Route::NoService;
+        }
+        if wb.host.offline().is_some() {
+            return Route::Offline;
+        }
+        if !wb.host.conn().is_some_and(|c| c.server_has(CAP)) {
+            return Route::Unsupported;
+        }
+        return Route::Remote;
+    }
+    if ws.root.as_local().is_some() { Route::Local } else { Route::NoService }
+}
+
+/// What a pump does on `route`: `Ok(request to send)` (none while one runs, or while the
+/// host is offline: the queue waits), or `Err(the warning to show)` when nothing queued can
+/// run there: the queue is discarded, and a confirmation is never kept to run later (a scan
+/// goes silently; actions are counted in the warning).
+fn take_next(st: &mut WtState, route: Route) -> Result<Option<ops::Request>, Option<String>> {
+    let why = match route {
+        Route::Local | Route::Remote => return Ok(next_request(st)),
+        Route::Offline => return Ok(None),
+        Route::Unsupported => {
+            st.unsupported = true;
+            None
+        }
+        Route::Dormant => Some("this window switched to Agent Mode"),
+        Route::NoFolder => Some("the folder was closed"),
+        Route::NoService => Some("Git is not available for this folder"),
+    };
+    let n = st.queued_actions.len();
+    st.queued_actions.clear();
+    st.queued_scan = None;
+    if n == 0 {
+        return Err(None);
+    }
+    log::warn!("worktrees: {n} queued action(s) discarded ({route:?})");
+    Err(Some(match why {
+        Some(w) => format!("{n} worktree action(s) were not run: {w}."),
+        None => format!("The remote server is too old for worktree cleanup; {n} action(s) were not run."),
+    }))
 }
 
 /// The request to start now: none while one runs; else the oldest action, else the scan.
@@ -144,35 +206,49 @@ fn merge_scans(old: ops::Request, new: ops::Request) -> ops::Request {
 
 /// When idle, start the oldest queued action, else the queued scan.
 fn pump(wb: &mut Workbench, shared: &Shared) {
-    let next = next_request(&mut shared.borrow_mut().wt);
-    if let Some(req) = next {
-        send(wb, shared, req);
+    let r = route(wb);
+    let next = take_next(&mut shared.borrow_mut().wt, r);
+    match next {
+        Ok(Some(req)) => send(wb, shared, req),
+        Ok(None) | Err(None) => {}
+        Err(Some(warning)) => wb.notify(Level::Warning, &warning),
     }
 }
 
+/// The window went dormant (Agent Mode, `scm::sync`): a remote request in flight is lost with
+/// the service (a local one still answers, and its follow-up scan is discarded), and nothing
+/// queued runs (see [`take_next`]).
+pub fn on_dormant(wb: &mut Workbench, shared: &Shared) {
+    {
+        let mut sh = shared.borrow_mut();
+        let st = &mut sh.wt;
+        if st.queued_actions.is_empty() && st.queued_scan.is_none() && !(st.busy.is_some() && st.sent_for.as_ref().is_some_and(|s| s.0.as_remote().is_some())) {
+            return;
+        }
+        if st.sent_for.as_ref().is_some_and(|s| s.0.as_remote().is_some())
+            && let Some(id) = st.busy.take()
+        {
+            log::warn!("worktrees: request {id} lost when the window went dormant");
+        }
+    }
+    pump(wb, shared);
+}
+
+/// Sends `req` on a route [`take_next`] chose (`Local` or `Remote`).
 fn send(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
-    let Some(ws) = wb.workspace.as_ref() else { return };
+    // (The route was checked just before the request was taken: these cannot fail; if one
+    // did, the user is told.)
+    let not_sent = |wb: &mut Workbench, is_scan: bool| {
+        if !is_scan {
+            wb.notify(Level::Warning, "1 worktree action(s) were not run: Git is not available for this folder.");
+        }
+    };
+    let Some(ws) = wb.workspace.as_ref() else { return not_sent(wb, req.is_scan()) };
     let sent_for = Some((ws.root.clone(), Some(ws.generation)));
     let json = req.to_json();
     let is_scan = req.is_scan();
     if ws.git.is_remote() {
-        let Some(g) = ws.git.remote_service() else {
-            log::warn!("worktrees: no remote git service; request not sent");
-            return;
-        };
-        if !wb.host.conn().is_some_and(|c| c.server_has(CAP)) {
-            // An older server: nothing is sent, and nothing queued can run either.
-            let mut sh = shared.borrow_mut();
-            let st = &mut sh.wt;
-            st.unsupported = true;
-            let dropped = st.queued_actions.len() + usize::from(!is_scan);
-            st.queued_actions.clear();
-            st.queued_scan = None;
-            if dropped > 0 {
-                log::warn!("worktrees: the server has no {CAP}; {dropped} action(s) not sent");
-            }
-            return;
-        }
+        let Some(g) = ws.git.remote_service() else { return not_sent(wb, is_scan) };
         let mut sh = shared.borrow_mut();
         let st = &mut sh.wt;
         st.next_id += 1;
@@ -183,10 +259,7 @@ fn send(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
     }
     // Local: the repository's root (or the folder, before the first state) and the window's
     // folder, which `ops::handle` always protects.
-    let Some(folder) = ws.root.as_local().map(|p| p.to_path_buf()) else {
-        log::warn!("worktrees: the folder is neither local nor served by a remote git service; request not sent");
-        return;
-    };
+    let Some(folder) = ws.root.as_local().map(|p| p.to_path_buf()) else { return not_sent(wb, is_scan) };
     let trusted = wb.is_trusted();
     let mut sh = shared.borrow_mut();
     let repo = sh.state.as_ref().and_then(|s| s.root.as_local().map(|p| p.to_path_buf())).unwrap_or_else(|| folder.clone());
@@ -302,7 +375,7 @@ pub fn on_generation(wb: &mut Workbench, shared: &Shared) {
             }
             log::warn!("worktrees: request {id} belongs to an earlier folder or connection");
             if !st.running_scan && sent.0.as_remote().is_some() {
-                note = Some("The connection changed while a worktree action ran. Refresh Worktrees to see what it did.".into());
+                note = Some("The connection changed while a worktree action was sent; it may not have run. Refresh Worktrees to see.".into());
             }
         }
         let same_folder = now.as_ref().is_some_and(|(root, _)| *root == sent.0);
@@ -490,5 +563,50 @@ mod tests {
             st.sizes.insert(PathBuf::from(p), (None, Sizes { code: n, ..Default::default() }));
         }
         assert_eq!(agent_total(&st), 320);
+    }
+
+    fn unlock() -> Request {
+        Request::Unlock { protect: Vec::new(), path: PathBuf::from("/w/a"), allow_unknown: false }
+    }
+
+    #[test]
+    fn a_dormant_window_runs_nothing_and_says_so_once() {
+        // In flight when the window went dormant: the queue is still discarded.
+        let mut st = WtState { busy: Some(3), ..Default::default() };
+        enqueue(&mut st, Request::Prune);
+        enqueue(&mut st, unlock());
+        enqueue(&mut st, scan(SizeWhat::All));
+        let msg = take_next(&mut st, Route::Dormant).unwrap_err();
+        assert_eq!(msg.as_deref(), Some("2 worktree action(s) were not run: this window switched to Agent Mode."));
+        assert!(st.queued_actions.is_empty() && st.queued_scan.is_none());
+        st.busy = None;
+        // Nothing to start (no git process), and no second toast.
+        assert_eq!(take_next(&mut st, Route::Dormant), Err(None));
+        enqueue(&mut st, scan(SizeWhat::All));
+        assert_eq!(take_next(&mut st, Route::Dormant), Err(None));
+        assert!(st.queued_scan.is_none());
+    }
+
+    #[test]
+    fn an_older_server_says_how_many_actions_did_not_run() {
+        let mut st = WtState::default();
+        enqueue(&mut st, Request::Prune);
+        enqueue(&mut st, scan(SizeWhat::All));
+        let msg = take_next(&mut st, Route::Unsupported).unwrap_err();
+        assert_eq!(msg.as_deref(), Some("The remote server is too old for worktree cleanup; 1 action(s) were not run."));
+        assert!(st.unsupported && st.queued_actions.is_empty() && st.queued_scan.is_none());
+        for (route, text) in [(Route::NoFolder, "1 worktree action(s) were not run: the folder was closed."), (Route::NoService, "1 worktree action(s) were not run: Git is not available for this folder.")] {
+            enqueue(&mut st, unlock());
+            assert_eq!(take_next(&mut st, route), Err(Some(text.to_string())));
+        }
+    }
+
+    #[test]
+    fn an_offline_host_keeps_the_queue_until_it_reconnects() {
+        let mut st = WtState::default();
+        enqueue(&mut st, Request::Prune);
+        assert_eq!(take_next(&mut st, Route::Offline), Ok(None));
+        assert_eq!(st.queued_actions.len(), 1);
+        assert_eq!(take_next(&mut st, Route::Remote), Ok(Some(Request::Prune)));
     }
 }

@@ -532,6 +532,9 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
     if folder_changed {
         worktrees::on_generation(wb, shared);
     }
+    if wb.workspace.as_ref().is_some_and(|w| w.git.is_dormant()) {
+        worktrees::on_dormant(wb, shared);
+    }
     // Remote gutter: ask the server for the HEAD text the documents need (once per file
     // and commit).
     let wanted: Vec<ferrum_remote::RemotePath> = shared.borrow().remote_heads_wanted.borrow_mut().drain(..).collect();
