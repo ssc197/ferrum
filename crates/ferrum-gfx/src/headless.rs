@@ -5,7 +5,9 @@
 use crate::app::Cx;
 use crate::backend::Backend;
 use crate::geometry::Size;
-use crate::renderer::{self, Gpu, GpuInfo, Renderer};
+use crate::gpu_info::GpuInfo;
+#[cfg(feature = "gpu")]
+use crate::renderer::{self, Gpu, Renderer};
 use crate::scene::Scene;
 use crate::software::{SoftwareRenderer, SoftwareStats};
 use crate::text::{TextConfig, TextSystem};
@@ -61,6 +63,7 @@ pub(crate) fn software_info() -> GpuInfo {
     }
 }
 
+#[cfg(feature = "gpu")]
 struct GpuEngine {
     // Field order is drop order: GPU resources before the device/instance.
     renderer: Renderer,
@@ -68,6 +71,7 @@ struct GpuEngine {
 }
 
 enum Engine {
+    #[cfg(feature = "gpu")]
     Gpu(Box<GpuEngine>),
     Software {
         renderer: Box<SoftwareRenderer>,
@@ -97,20 +101,33 @@ impl Headless {
     /// A GPU that cannot be initialized falls back to the software renderer.
     pub fn with_backend(text: TextConfig, backend: Backend) -> Result<Self> {
         let resolved = backend.resolve();
-        let mut engine = None;
-        let mut info = software_info();
-        if resolved == Backend::Gpu {
-            renderer::prepare_env();
-            match renderer::create_gpu(None, None) {
-                Ok((gpu, _)) => {
-                    let renderer =
-                        Renderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm);
-                    info = gpu.info.clone();
-                    engine = Some(Engine::Gpu(Box::new(GpuEngine { renderer, gpu })));
+        #[cfg(feature = "gpu")]
+        let (engine, info) = {
+            let mut engine = None;
+            let mut info = software_info();
+            if resolved == Backend::Gpu {
+                renderer::prepare_env();
+                match renderer::create_gpu(None, None) {
+                    Ok((gpu, _)) => {
+                        let renderer = Renderer::new(
+                            &gpu.device,
+                            &gpu.queue,
+                            wgpu::TextureFormat::Rgba8Unorm,
+                        );
+                        info = gpu.info.clone();
+                        engine = Some(Engine::Gpu(Box::new(GpuEngine { renderer, gpu })));
+                    }
+                    Err(e) => log::warn!("GPU unavailable ({e:#}); using the software renderer"),
                 }
-                Err(e) => log::warn!("GPU unavailable ({e:#}); using the software renderer"),
             }
-        }
+            (engine, info)
+        };
+        // `resolve` never returns `Gpu` in this build.
+        #[cfg(not(feature = "gpu"))]
+        let (engine, info): (Option<Engine>, GpuInfo) = {
+            debug_assert_ne!(resolved, Backend::Gpu);
+            (None, software_info())
+        };
         let engine = engine.unwrap_or_else(|| Engine::Software {
             renderer: Box::new(SoftwareRenderer::new()),
             fb: Vec::new(),
@@ -118,6 +135,7 @@ impl Headless {
             size: (0, 0),
         });
         let backend = match engine {
+            #[cfg(feature = "gpu")]
             Engine::Gpu(_) => Backend::Gpu,
             Engine::Software { .. } => Backend::Software,
         };
@@ -148,6 +166,7 @@ impl Headless {
     pub fn software_stats(&self) -> Option<&SoftwareStats> {
         match &self.engine {
             Engine::Software { renderer, .. } => Some(renderer.stats()),
+            #[cfg(feature = "gpu")]
             Engine::Gpu(_) => None,
         }
     }
@@ -173,6 +192,7 @@ impl Headless {
         let t0 = std::time::Instant::now();
         let text = self.cx.text();
         let data = match &mut self.engine {
+            #[cfg(feature = "gpu")]
             Engine::Gpu(g) => {
                 let GpuEngine { renderer, gpu } = &mut **g;
                 renderer::render_offscreen(gpu, renderer, &self.scene, text, w, h)?
@@ -209,6 +229,7 @@ impl Headless {
     }
 }
 
+#[cfg(feature = "gpu")]
 impl Drop for Headless {
     fn drop(&mut self) {
         if let Engine::Gpu(g) = &self.engine {

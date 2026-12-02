@@ -4,15 +4,20 @@ version = "0.1.0"
 edition = "2024"
 description = "Ferrum window, GPU renderer, text shaping, input events, clipboard and UI primitives"
 
+[features]
+# The wgpu renderer. Without it the GPU backend falls back to the CPU renderer and wgpu is not linked.
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
 [dependencies]
 ferrum-platform = { path = "../ferrum-platform" }
 anyhow = "1"
 log = "0.4"
-bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"], optional = true }
+pollster = { version = "0.4", optional = true }
 raw-window-handle = "0.6"
 png = "0.18"
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"], optional = true }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "fontconfig"] }
 # Same versions cosmic-text uses (no extra compile); needed to name their types.

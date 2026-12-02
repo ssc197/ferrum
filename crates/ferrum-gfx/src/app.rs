@@ -4,7 +4,9 @@ use crate::backend::Backend;
 use crate::clipboard::Clipboard;
 use crate::geometry::{Color, Point, Rect, Size};
 use crate::input::{ClickTracker, CursorIcon, Event, Key, Modifiers, MouseButton};
-use crate::renderer::{self, Gpu, GpuInfo, RenderStats, Renderer};
+use crate::gpu_info::{GpuInfo, RenderStats};
+#[cfg(feature = "gpu")]
+use crate::renderer::{self, Gpu, Renderer};
 use crate::scene::Scene;
 use crate::software::{SoftwareRenderer, SoftwareStats};
 use crate::text::{TextConfig, TextSystem};
@@ -528,6 +530,7 @@ fn map_cursor(c: CursorIcon) -> winit::window::CursorIcon {
     }
 }
 
+#[cfg(feature = "gpu")]
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -542,6 +545,7 @@ struct SoftState {
     _context: softbuffer::Context<Arc<Window>>,
 }
 
+#[cfg(feature = "gpu")]
 struct GpuState {
     // Field order is drop order: renderer, surface, then the device/instance.
     renderer: Renderer,
@@ -550,6 +554,7 @@ struct GpuState {
 }
 
 enum Gfx {
+    #[cfg(feature = "gpu")]
     Gpu(Box<GpuState>),
     Software(Box<SoftState>),
 }
@@ -608,6 +613,7 @@ struct Runner<A: AppHandler> {
     /// Retry a failed frame at this time (no busy loop on persistent errors).
     retry_at: Option<Instant>,
     /// GPU device/instance kept until the event loop is gone (EGL teardown order).
+    #[cfg(feature = "gpu")]
     late_gpu: Option<Gpu>,
     /// Software frames still owed a full-surface present (see [`present_plan`]).
     full_present_frames: u32,
@@ -627,6 +633,7 @@ pub fn run(config: WindowConfig, app: impl AppHandler + 'static) -> Result<()> {
     let backend = config.backend.resolve();
     // Must stay first: may set an environment variable, which is only sound before any
     // thread is spawned (this crate spawns the font thread right below).
+    #[cfg(feature = "gpu")]
     if backend == Backend::Gpu {
         renderer::prepare_env();
     }
@@ -665,6 +672,7 @@ pub fn run(config: WindowConfig, app: impl AppHandler + 'static) -> Result<()> {
         occluded: false,
         surface_failures: 0,
         retry_at: None,
+        #[cfg(feature = "gpu")]
         late_gpu: None,
         full_present_frames: 0,
         settle_at: None,
@@ -673,7 +681,10 @@ pub fn run(config: WindowConfig, app: impl AppHandler + 'static) -> Result<()> {
     event_loop.run_app(&mut runner).context("event loop")?;
     // Drop renderer objects before the window.
     runner.gfx = None;
-    runner.late_gpu = None;
+    #[cfg(feature = "gpu")]
+    {
+        runner.late_gpu = None;
+    }
     if let Some(e) = runner.error.take() {
         return Err(e);
     }
@@ -688,6 +699,7 @@ fn schedule_retry(failures: &mut u32, retry_at: &mut Option<Instant>) {
     *retry_at = Some(Instant::now() + Duration::from_millis(ms));
 }
 
+#[cfg(feature = "gpu")]
 fn create_gpu_gfx(el: &ActiveEventLoop, window: &Arc<Window>) -> Result<Gfx> {
     let odh = el.owned_display_handle();
     let make_display = move || -> renderer::DisplayHandle { Box::new(odh.clone()) };
@@ -814,7 +826,9 @@ impl<A: AppHandler> Runner<A> {
             t_window
         );
 
+        #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
         let mut backend = self.config.backend;
+        #[cfg(feature = "gpu")]
         let gfx = if backend == Backend::Gpu {
             match create_gpu_gfx(el, &window) {
                 Ok(g) => g,
@@ -827,7 +841,10 @@ impl<A: AppHandler> Runner<A> {
         } else {
             create_soft_gfx(&window)?
         };
+        #[cfg(not(feature = "gpu"))]
+        let gfx = create_soft_gfx(&window)?;
         let info = match &gfx {
+            #[cfg(feature = "gpu")]
             Gfx::Gpu(g) => g.gpu.info.clone(),
             Gfx::Software(_) => crate::headless::software_info(),
         };
@@ -907,6 +924,7 @@ impl<A: AppHandler> Runner<A> {
         }
     }
 
+    #[cfg(feature = "gpu")]
     fn reconfigure(&mut self, w: u32, h: u32) {
         if let Some(Gfx::Gpu(g)) = self.gfx.as_mut()
             && w > 0
@@ -922,6 +940,7 @@ impl<A: AppHandler> Runner<A> {
 
     fn redraw(&mut self) {
         match self.gfx {
+            #[cfg(feature = "gpu")]
             Some(Gfx::Gpu(_)) => self.redraw_gpu(),
             Some(Gfx::Software(_)) => self.redraw_soft(),
             None => {}
@@ -946,6 +965,7 @@ impl<A: AppHandler> Runner<A> {
         }
     }
 
+    #[cfg(feature = "gpu")]
     fn redraw_gpu(&mut self) {
         let (Some(cx), Some(Gfx::Gpu(g))) = (self.cx.as_mut(), self.gfx.as_mut()) else {
             return;
@@ -1186,6 +1206,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
                 cx.redraw = true;
                 self.retry_at = None;
                 self.surface_failures = 0;
+                #[cfg(feature = "gpu")]
                 self.reconfigure(s.width, s.height);
                 changed = true;
                 Some(Event::Resize(logical))
@@ -1392,6 +1413,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
     fn exiting(&mut self, _el: &ActiveEventLoop) {
         // Renderer + surfaces go now (while the display is alive); the GPU device and
         // instance are dropped after the event loop, as before.
+        #[cfg(feature = "gpu")]
         if let Some(Gfx::Gpu(g)) = self.gfx.take() {
             let GpuState {
                 renderer,

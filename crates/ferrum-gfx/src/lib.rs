@@ -14,8 +14,10 @@ pub mod clipimage;
 mod draw;
 pub mod fonts;
 pub mod geometry;
+mod gpu_info;
 mod headless;
 pub mod input;
+#[cfg(feature = "gpu")]
 mod renderer;
 pub mod scene;
 pub mod software;
@@ -27,12 +29,15 @@ pub use backend::Backend;
 pub use geometry::{Color, Point, Rect, Size};
 pub use headless::{Headless, RgbaImage, render_to_png};
 pub use input::{CursorIcon, Event, Key, Keystroke, KeystrokeParseError, Modifiers, MouseButton, key_press_text};
-pub use renderer::{GpuInfo, RenderStats};
+pub use gpu_info::{GpuInfo, RenderStats};
 pub use scene::{Image, Painted, RectStyle, Scene, ring_strips};
 pub use software::{PixelRect, SoftwareRenderer, SoftwareStats};
 pub use text::{
     FontId, FontSpec, MonoMetrics, ShapedLine, TextConfig, TextStats, TextStyle, TextSystem, is_pua,
 };
+
+/// True when this build contains the wgpu renderer (the `gpu` cargo feature).
+pub const GPU_BUILD: bool = cfg!(feature = "gpu");
 
 /// Default text contrast boost shared by both renderers.
 pub(crate) const DEFAULT_TEXT_CONTRAST: f32 = 0.6;

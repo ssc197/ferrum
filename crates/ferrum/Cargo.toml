@@ -12,7 +12,7 @@ name = "ferrum"
 path = "src/main.rs"
 
 [dependencies]
-ferrum-gfx = { path = "../ferrum-gfx" }
+ferrum-gfx = { path = "../ferrum-gfx", default-features = false }
 ferrum-text = { path = "../ferrum-text" }
 ferrum-syntax = { path = "../ferrum-syntax" }
 ferrum-workspace = { path = "../ferrum-workspace" }
@@ -31,6 +31,9 @@ ferrum-collab = { path = "../ferrum-collab" }
 ferrum-remote-proto = { path = "../ferrum-remote-proto" }
 
 [features]
+default = ["gpu"]
+# The wgpu renderer; without it the GPU backend falls back to the CPU renderer.
+gpu = ["ferrum-gfx/gpu"]
 # Embed the static Linux `ferrum-server` (built by scripts/build-server.sh) so the Windows
 # build can install it into WSL distributions (see build.rs).
 embed-server = []

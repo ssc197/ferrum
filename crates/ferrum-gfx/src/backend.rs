@@ -39,10 +39,22 @@ impl Backend {
     /// The concrete backend to use: the env override if any, else `self`, with `Auto`
     /// resolved by [`Backend::auto_detect`]. Never returns `Auto`.
     pub fn resolve(self) -> Backend {
-        match Backend::from_env().unwrap_or(self) {
+        self.resolve_with(Backend::from_env())
+    }
+
+    /// [`Backend::resolve`] with the environment override passed in. In a build without the
+    /// `gpu` feature a `Gpu` result becomes `Software` (logged once).
+    pub(crate) fn resolve_with(self, env: Option<Backend>) -> Backend {
+        let b = match env.unwrap_or(self) {
             Backend::Auto => Backend::auto_detect(),
             b => b,
+        };
+        if b == Backend::Gpu && !crate::GPU_BUILD {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| log::warn!("this build has no GPU renderer; using the CPU renderer"));
+            return Backend::Software;
         }
+        b
     }
 
     /// Decide from cheap signals only — no GPU driver is loaded:
@@ -97,5 +109,20 @@ mod tests {
         assert_eq!(Backend::parse("auto"), Some(Backend::Auto));
         assert_eq!(Backend::parse("metal"), None);
         assert_ne!(Backend::auto_detect(), Backend::Auto);
+    }
+
+    #[test]
+    #[cfg(not(feature = "gpu"))]
+    #[allow(clippy::assertions_on_constants)]
+    fn without_the_gpu_feature_gpu_resolves_to_software() {
+        assert_eq!(Backend::Gpu.resolve_with(None), Backend::Software);
+        assert_eq!(Backend::Auto.resolve_with(Some(Backend::Gpu)), Backend::Software);
+        assert!(!crate::GPU_BUILD);
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn with_the_gpu_feature_gpu_stays_gpu() {
+        assert_eq!(Backend::Gpu.resolve_with(None), Backend::Gpu);
     }
 }

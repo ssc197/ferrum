@@ -4,6 +4,7 @@
 
 use crate::draw::{Draw, flatten};
 use crate::geometry::Color;
+use crate::gpu_info::{GpuInfo, RenderStats};
 use crate::scene::Scene;
 use crate::text::TextSystem;
 use anyhow::{Context as _, Result};
@@ -12,34 +13,6 @@ use cosmic_text::{CacheKey, SwashContent};
 use std::collections::HashMap;
 
 // ------------------------------------------------------------------ GPU selection
-
-/// Information about the GPU adapter in use.
-#[derive(Clone, Debug)]
-pub struct GpuInfo {
-    pub name: String,
-    pub backend: String,
-    pub device_type: String,
-    pub driver: String,
-    /// True for CPU rasterizers (llvmpipe, lavapipe, WARP).
-    pub software: bool,
-}
-
-impl std::fmt::Display for GpuInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} ({}, {}{})",
-            self.name,
-            self.backend,
-            self.device_type,
-            if self.driver.is_empty() {
-                String::new()
-            } else {
-                format!(", {}", self.driver)
-            }
-        )
-    }
-}
 
 /// Field order is drop order: device/queue must go before the instance (EGL teardown
 /// with a live context segfaults on Mesa).
@@ -922,16 +895,6 @@ pub(crate) fn premultiply(rgba: &[u8]) -> Vec<u8> {
 }
 
 // ------------------------------------------------------------------ renderer
-
-/// Frame statistics from the last render.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RenderStats {
-    pub quads: u32,
-    pub glyphs: u32,
-    pub draw_calls: u32,
-    pub mask_atlas_size: u32,
-    pub color_atlas_size: u32,
-}
 
 /// Instance-array lengths before a primitive (to undo a partially prepared one).
 #[derive(Clone, Copy)]
