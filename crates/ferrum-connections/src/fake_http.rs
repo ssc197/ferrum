@@ -57,6 +57,44 @@ pub struct Script {
     pub other_origin: Option<String>,
 }
 
+/// One row of the catalogs key file: the normalised project and environment (lower case,
+/// spaces and `_` to `-`) and the Basic pair.
+#[derive(Clone, Debug)]
+pub struct CatalogKey {
+    pub project: String,
+    pub env: String,
+    pub public_key: String,
+    pub secret_key: String,
+}
+
+impl Script {
+    /// The `catalogs` fixture: the 150 key pairs of
+    /// `tests/fixtures/catalogs-keys.csv` (the import fixture), each required as
+    /// `Authorization: Basic …` under `/p/<project>/<env>/`; a wrong pair gets `401`.
+    pub fn catalogs(csv: &str) -> (Script, Vec<CatalogKey>) {
+        let norm = |s: &str| s.trim().to_lowercase().replace([' ', '_'], "-");
+        let mut keys = Vec::new();
+        for line in csv.lines().skip(1) {
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols.len() != 4 {
+                continue;
+            }
+            keys.push(CatalogKey {
+                project: norm(cols[0]),
+                env: norm(cols[1]),
+                public_key: cols[2].trim().to_string(),
+                secret_key: cols[3].trim().to_string(),
+            });
+        }
+        let mut s = Script::default();
+        for k in &keys {
+            let auth = format!("Basic {}", STANDARD.encode(format!("{}:{}", k.public_key, k.secret_key)));
+            s.keys.insert(format!("{}/{}", k.project, k.env), auth);
+        }
+        (s, keys)
+    }
+}
+
 /// One request as the server received it.
 #[derive(Clone, Debug)]
 pub struct Recorded {
@@ -237,7 +275,17 @@ fn serve(tcp: TcpStream, sh: &Shared) {
                 return;
             }
         }
-        if let Some(want) = script.keys.get(project)
+        // A key for `<project>/<env>` (the catalogs fixture) or for the project.
+        let env = tail.trim_start_matches('/').split('/').next().unwrap_or("");
+        let per_env = script.keys.get(&format!("{project}/{env}"));
+        if per_env.is_some() {
+            route = tail.trim_start_matches('/')[env.len()..].to_string();
+            if route.is_empty() {
+                route.push('/');
+            }
+        }
+        let want = per_env.or_else(|| script.keys.get(project));
+        if let Some(want) = want
             && req.header("authorization") != Some(want.as_str())
         {
             respond(&mut stream, 401, &[("Content-Type", "application/json".into())], b"{\"error\":\"unauthorized\"}");
