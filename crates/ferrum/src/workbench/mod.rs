@@ -1796,6 +1796,7 @@ impl Workbench {
         pt.mark("wake:views");
         // AI agents (reports itself whether anything visible changed).
         redraw |= crate::agent::on_wake(self, cx);
+        redraw |= crate::agent_mode::on_wake(self, cx);
         pt.mark("wake:agent");
         for i in 0..self.aux.views.len() {
             let v = views::with_aux(self, i, |v, wb| v.on_wake(wb, cx));

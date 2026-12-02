@@ -281,7 +281,7 @@ impl Workbench {
         self.store.state.add_recent_folder(&root);
         self.apply_settings(cx);
         if agent {
-            crate::agent_mode::light::opened(self);
+            crate::agent_mode::light::opened(self, cx);
         } else {
             self.load_ui_state_workspace();
             if restore {
@@ -375,10 +375,13 @@ impl Workbench {
             self.drop_folder_modals(&host_root);
         }
         crate::trust::set_open_folder(None);
-        let decision = crate::trust::decide_remote_folder(self);
+        // a scratch folder of Agent Mode on that host (the server's fact, protocol 15): never
+        // trusted, never prompted, agents allowed
+        let scratch = !self.host.is_collab() && self.host.remote().and_then(|r| r.facts.as_ref()).is_some_and(|f| f.scratch && f.canonical == root);
+        let decision = if scratch { crate::trust::Decision::Untrusted } else { crate::trust::decide_remote_folder(self) };
         let trusted = decision == crate::trust::Decision::Trusted;
         let was = self.trust.trusted;
-        self.trust = crate::trust::TrustState { root: Some(host_root.clone()), trusted, decided: decision != crate::trust::Decision::Undecided, scratch: false };
+        self.trust = crate::trust::TrustState { root: Some(host_root.clone()), trusted, decided: decision != crate::trust::Decision::Undecided, scratch };
         // The user layer is local; the workspace layer comes from the server (requested
         // below) and is restricted until the folder is trusted.
         let mut settings = crate::trust::load_settings(None, trusted);
@@ -407,7 +410,7 @@ impl Workbench {
         }
         self.apply_settings(cx);
         if agent {
-            crate::agent_mode::light::opened(self);
+            crate::agent_mode::light::opened(self, cx);
         } else if !reopen && !self.host.is_collab() {
             self.load_ui_state_workspace();
             self.restore_remote_session(cx);

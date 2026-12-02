@@ -296,7 +296,7 @@ pub fn remote_refusal(path: &str, home: Option<&str>, mount_point: bool, contain
 /// The folder facts of a server `PathInfo` answer for the opened folder.
 pub fn remote_facts(info: &ferrum_remote::msg_types::PathInfo, canonical: ferrum_remote::RemotePath) -> crate::host::FolderFacts {
     let ident = ferrum_remote::path_identity(info).map(|(dev, ino, btime)| Identity { dev, ino, btime });
-    crate::host::FolderFacts { canonical, ident, mount_point: info.mount_point, contains_mount: info.contains_mount }
+    crate::host::FolderFacts { canonical, ident, mount_point: info.mount_point, contains_mount: info.contains_mount, scratch: info.scratch }
 }
 
 /// The decision for the folder recorded under `key` whose identity is now `now` (rule 1:

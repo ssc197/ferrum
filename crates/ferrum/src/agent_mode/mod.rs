@@ -14,12 +14,14 @@
 //! `firstrun`: the startup choice and the first-run page; `pages`: Customize and Settings in
 //! the centre; `commands`: the command and keybinding filter.
 
+pub mod attach;
 pub mod commands;
 pub mod firstrun;
 pub mod layout;
 pub mod light;
 pub mod nav;
 pub mod pages;
+pub mod projects;
 pub mod scratch;
 
 use crate::host::HostPath;
@@ -80,6 +82,8 @@ pub struct State {
     pub first_run: Option<firstrun::FirstRun>,
     /// The page in the centre.
     pub pages: pages::Pages,
+    /// The remote `@` pick.
+    pub attach: attach::Attach,
 }
 
 /// Is `wb` in Agent Mode?
@@ -100,6 +104,7 @@ pub fn register(wb: &mut Workbench) {
     c.register(Command::new(SWITCH_TO_AGENT, "Switch to Agent Mode", |wb, cx, _| enter_agent(wb, cx)).category("Ferrum"));
     nav::register(wb);
     firstrun::register(wb);
+    projects::register(wb);
 }
 
 /// Agent Mode's start-up instead of `open_start_paths`: with a
@@ -152,6 +157,14 @@ fn restore_last(wb: &mut Workbench, cx: &mut Cx) {
         messages: entry.as_ref().and_then(|e| e.messages),
     };
     crate::agent::history::open_past(wb, cx, s);
+}
+
+/// Wake: Agent Mode's own work in progress (a first message held while its scratch folder is
+/// made on a remote host; the remote `@` pick's answers). Free when nothing waits.
+pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let mut changed = scratch::on_wake(wb, cx);
+    changed |= attach::on_wake(wb);
+    changed
 }
 
 /// The chat fills the window and has the keyboard.
@@ -289,6 +302,8 @@ pub fn dump(wb: &mut Workbench) -> Value {
         "services": services,
         "lastSwitch": wb.am.last_switch.map(|s| json!({ "to": s.to.name(), "cpuNs": s.cpu_ns, "wallUs": s.wall_us })),
         "switches": wb.am.switches,
+        "attach": attach::dump(wb),
+        "projects": projects::dump(wb),
         "titleBar": {
             "title": layout::title_text(wb),
             "navToggle": (wb.mode == WindowMode::Agent).then(|| { let r = layout::left_buttons(wb).0; json!([r.x, r.y, r.w, r.h]) }),

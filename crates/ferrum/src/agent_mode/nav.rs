@@ -171,6 +171,8 @@ pub struct Nav {
     /// Headless runs record the windows "Open in New Window" would start.
     pub new_windows: Vec<Vec<String>>,
     pub loaded: bool,
+    /// A remote project is being opened for a chat: (its index key, what follows).
+    after_open: Option<(String, Then)>,
 }
 
 impl Default for Nav {
@@ -193,6 +195,7 @@ impl Default for Nav {
             painted_rows: 0,
             new_windows: Vec::new(),
             loaded: false,
+            after_open: None,
         }
     }
 }
@@ -237,7 +240,7 @@ pub fn save_state(wb: &mut Workbench) {
 
 /// The host tag and the path of an index folder key: a local path has no tag; a remote one
 /// is `<host label>:<path>` (`agent::history::folder`).
-fn split_key(key: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_key(key: &str) -> (Option<&str>, &str) {
     if Path::new(key).is_absolute() {
         return (None, key);
     }
@@ -248,23 +251,58 @@ fn split_key(key: &str) -> (Option<&str>, &str) {
 }
 
 /// The local folder of a key (`None`: a remote project).
-fn local_path(key: &str) -> Option<PathBuf> {
+pub(crate) fn local_path(key: &str) -> Option<PathBuf> {
     match split_key(key) {
         (None, p) => Some(PathBuf::from(p)),
         _ => None,
     }
 }
 
-fn folder_name(key: &str) -> String {
+pub(crate) fn folder_name(key: &str) -> String {
     let (_, p) = split_key(key);
     p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
 }
 
 /// A scratch folder by its name and place only (no file system access while painting; the
 /// trust rules check it again when it is opened).
-fn is_scratch_key(key: &str, root: Option<&Path>) -> bool {
+pub(crate) fn is_scratch_key(key: &str, root: Option<&Path>) -> bool {
+    if let (Some(_), path) = split_key(key) {
+        // a remote host's scratch folder (`.../ferrum/scratch/<name>`): by its name and
+        // place only, for the list; its server says what it is when it opens
+        let mut parts = path.trim_end_matches('/').rsplit('/');
+        return parts.next().is_some_and(ferrum_agent::scratch::is_scratch_name) && parts.next() == Some("scratch");
+    }
     let (Some(root), Some(p)) = (root, local_path(key)) else { return false };
     p.parent() == Some(root) && p.file_name().is_some_and(|n| ferrum_agent::scratch::is_scratch_name(&n.to_string_lossy()))
+}
+
+/// The host and folder of a remote index key (`WSL: Ubuntu:/home/u/p`): the recent remote
+/// folder with that label and path when there is one (its authority as it was opened: a
+/// container's user, a resolved distribution), else the authority the label names.
+pub(crate) fn remote_target(wb: &Workbench, key: &str) -> Option<(crate::host::Authority, ferrum_remote::RemotePath)> {
+    use crate::host::Authority;
+    let (Some(label), path) = split_key(key) else { return None };
+    let rp = ferrum_remote::RemotePath::parse(path).ok().filter(ferrum_remote::RemotePath::is_absolute)?;
+    for k in &wb.store.state.recent_remote_folders {
+        if let Some((auth, p)) = crate::trust::split_remote_key(k)
+            && Authority::label_of_prefix(auth) == label
+            && crate::host::launch::percent_decoded_path(p).as_ref() == Some(&rp)
+            && let Some(a) = Authority::parse(auth)
+        {
+            return Some((a, rp));
+        }
+    }
+    let test = wb.start.test_mode && cfg!(not(windows));
+    let a = if let Some(d) = label.strip_prefix("WSL: ") {
+        if test { Authority::Test(d.to_string()) } else { Authority::Wsl(Some(d.to_string())) }
+    } else if let Some(h) = label.strip_prefix("SSH: ") {
+        Authority::Ssh(h.to_string())
+    } else if let Some(n) = label.strip_prefix("Container: ") {
+        Authority::Container { name: n.to_string(), user: None }
+    } else {
+        return None;
+    };
+    Some((a, rp))
 }
 
 fn agent_label(wb: &Workbench, agent: &str) -> String {
@@ -1103,39 +1141,12 @@ fn activate(wb: &mut Workbench, cx: &mut Cx, p: Part) {
             wb.run_command(cx, NEW_CHAT, &Value::Null);
         }
         Part::Search => set_part(wb, Part::Search),
-        Part::Projects => projects_pick(wb),
+        Part::Projects => super::pages::show(wb, cx, super::pages::AgentPage::Projects),
         Part::Customize => super::pages::show(wb, cx, super::pages::AgentPage::Customize),
         Part::Settings => super::pages::show(wb, cx, super::pages::AgentPage::Settings),
         Part::Group => set_group(wb, if wb.am.nav.group_by == GroupBy::Day { GroupBy::Project } else { GroupBy::Day }),
         Part::List => {}
     }
-}
-
-// ---------------------------------------------------------------------------- pages (interim)
-
-/// Projects: a Quick Pick "Start a chat in" with "No
-/// project", the recent folders and "Open folder...".
-pub(crate) fn projects_pick(wb: &mut Workbench) {
-    use crate::quick_input::QuickItem;
-    let mut items = vec![QuickItem { label: "No project".into(), description: "a private scratch folder".into(), id: "none".into(), ..Default::default() }];
-    for f in wb.store.state.recent_folders.iter().filter(|f| !super::scratch::is_scratch(f)).take(20) {
-        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.to_string_lossy().into_owned());
-        items.push(QuickItem { label: name, description: crate::pathfmt::path(f), id: format!("folder:{}", f.to_string_lossy()), ..Default::default() });
-    }
-    items.push(QuickItem { label: "Open folder...".into(), id: "open".into(), ..Default::default() });
-    crate::quick_input::open_pick(wb, "Start a chat in", items, |wb, cx, it| match it.id.as_str() {
-        "none" => {
-            wb.run_command(cx, NEW_CHAT_NO_PROJECT, &Value::Null);
-        }
-        "open" => {
-            wb.run_command(cx, "workbench.action.files.openFolder", &Value::Null);
-        }
-        id => {
-            if let Some(f) = id.strip_prefix("folder:") {
-                new_chat_in(wb, cx, f);
-            }
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------- actions
@@ -1160,12 +1171,14 @@ fn delete_row(wb: &mut Workbench, r: Row) {
 #[derive(Clone, Debug)]
 enum Target {
     Folder(PathBuf),
+    /// A remote project: the window connects to its host and opens it light there.
+    Remote(crate::host::Authority, ferrum_remote::RemotePath, String),
     NoProject,
 }
 
 /// What follows the switch.
 #[derive(Clone, Debug)]
-enum Then {
+pub(crate) enum Then {
     Open(Row),
     NewChat,
 }
@@ -1180,7 +1193,11 @@ pub(crate) fn open_row(wb: &mut Workbench, cx: &mut Cx, r: Row) {
         return;
     }
     let Some(path) = local_path(&r.folder) else {
-        wb.notify(crate::notify::Level::Info, &format!("{} is a remote project: open it with \u{201c}Connect to WSL, SSH or a container\u{201d}, then pick the chat.", folder_name(&r.folder)));
+        // a remote project: the host switch, then the chat
+        match remote_target(wb, &r.folder) {
+            Some((a, rp)) => guarded_switch(wb, cx, Target::Remote(a, rp, r.folder.clone()), Then::Open(r)),
+            None => wb.notify(crate::notify::Level::Info, &format!("{} cannot be opened from here.", folder_name(&r.folder))),
+        }
         return;
     };
     if !path.is_dir() {
@@ -1190,17 +1207,62 @@ pub(crate) fn open_row(wb: &mut Workbench, cx: &mut Cx, r: Row) {
     guarded_switch(wb, cx, Target::Folder(path), Then::Open(r));
 }
 
-/// A new chat in project `key` (the section's plus, the Projects pick).
-fn new_chat_in(wb: &mut Workbench, cx: &mut Cx, key: &str) {
+/// A new chat in project `key` (the section's plus, the Projects page).
+pub(crate) fn new_chat_in(wb: &mut Workbench, cx: &mut Cx, key: &str) {
     let here = crate::agent::history::folder(wb).map(|(k, _)| k);
     if here.as_deref() == Some(key) {
         wb.run_command(cx, NEW_CHAT, &Value::Null);
+        return;
+    }
+    if local_path(key).is_none() {
+        match remote_target(wb, key) {
+            Some((a, rp)) => guarded_switch(wb, cx, Target::Remote(a, rp, key.to_string()), Then::NewChat),
+            None => wb.notify(crate::notify::Level::Info, &format!("{} cannot be opened from here.", folder_name(key))),
+        }
         return;
     }
     match local_path(key).filter(|p| p.is_dir()) {
         Some(p) => guarded_switch(wb, cx, Target::Folder(p), Then::NewChat),
         None => wb.notify(crate::notify::Level::Info, &format!("{} cannot be opened from here.", folder_name(key))),
     }
+}
+
+/// `ferrum --agent` arguments that open project `key` in a window of its own.
+pub(crate) fn window_args(wb: &Workbench, key: &str) -> Option<Vec<String>> {
+    if let Some(p) = local_path(key) {
+        return Some(vec!["--agent".into(), p.to_string_lossy().into_owned()]);
+    }
+    let (a, rp) = remote_target(wb, key)?;
+    let auth = crate::host::RemoteHost::new(a, None).authority_arg();
+    Some(vec!["--agent".into(), "--remote".into(), auth, rp.display().into_owned()])
+}
+
+/// The window's folder opened light (local or remote): what a remote row asked for
+/// follows (the chat, or a new chat), and a project removed from the list returns.
+pub(crate) fn opened(wb: &mut Workbench, cx: &mut Cx) {
+    let here = crate::agent::history::folder(wb).map(|(k, _)| k);
+    if let Some(k) = here.as_deref()
+        && crate::agent::history::index(wb).hidden_projects.iter().any(|h| h == k)
+    {
+        crate::agent::history::index(wb).hide_project(k, false);
+        crate::agent::history::save(wb);
+    }
+    let Some((key, then)) = wb.am.nav.after_open.take() else { return };
+    if here.as_deref() != Some(key.as_str()) {
+        return;
+    }
+    crate::agent::history::skip_reopen(wb);
+    match then {
+        Then::Open(r) => {
+            crate::agent::history::open_past(wb, cx, summary(&r));
+            crate::agent::open_chat(wb, cx);
+        }
+        Then::NewChat => {
+            crate::agent::new_chat(wb, cx);
+            crate::agent::open_chat(wb, cx);
+        }
+    }
+    cx.request_redraw();
 }
 
 /// Switch this window's project, asking first while its agent works.
@@ -1213,15 +1275,17 @@ fn guarded_switch(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
     let project = if wb.trust.scratch { "a chat without a project".to_string() } else { super::layout::project_name(wb) };
     let detail = match &target {
         Target::Folder(p) => format!("Switching to {} stops it. Open the chat in a new window to keep both.", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        Target::Remote(_, _, key) => format!("Switching to {} stops it. Open the chat in a new window to keep both.", folder_name(key)),
         Target::NoProject => "Starting a chat without a project stops it. Open a new window to keep both.".to_string(),
     };
     let m = crate::modal::Modal::new(&format!("{agent} is still working in {project}."), &detail, &["Stop and Switch", "Open in New Window", "Cancel"], 2, move |wb, cx, c| match c {
         0 => switch_now(wb, cx, target.clone(), then.clone()),
         1 => {
-            let mut args = vec!["--agent".to_string()];
-            if let Target::Folder(p) = &target {
-                args.push(p.to_string_lossy().into_owned());
-            }
+            let args = match &target {
+                Target::Folder(p) => vec!["--agent".to_string(), p.to_string_lossy().into_owned()],
+                Target::Remote(_, _, key) => window_args(wb, key).unwrap_or_else(|| vec!["--agent".to_string()]),
+                Target::NoProject => vec!["--agent".to_string()],
+            };
             spawn_window(wb, args);
         }
         _ => {}
@@ -1231,7 +1295,7 @@ fn guarded_switch(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
 }
 
 /// Start `ferrum <args>` as a window of its own (headless runs only record it).
-fn spawn_window(wb: &mut Workbench, args: Vec<String>) {
+pub(crate) fn spawn_window(wb: &mut Workbench, args: Vec<String>) {
     if wb.headless {
         wb.am.nav.new_windows.push(args);
         return;
@@ -1274,6 +1338,11 @@ fn switch_now(wb: &mut Workbench, cx: &mut Cx, target: Target, then: Then) {
                     crate::agent::new_chat(wb, cx);
                 }
             }
+        }
+        Target::Remote(a, rp, key) => {
+            // the connection opens the folder later: the chat follows in `opened`
+            wb.am.nav.after_open = Some((key, then));
+            super::light::open_remote_project(wb, cx, a, rp);
         }
         Target::NoProject => {
             super::light::close_project(wb, cx);
@@ -1332,9 +1401,9 @@ fn chat_action(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
         "unpin" => crate::agent::history::pin_in(wb, &r.folder, &r.agent, &r.id, false),
         "rename" => rename_row(wb, r),
         "delete" => delete_row(wb, r),
-        "newWindow" => match local_path(&r.folder) {
-            Some(p) => spawn_window(wb, vec!["--agent".into(), p.to_string_lossy().into_owned()]),
-            None => wb.notify(crate::notify::Level::Info, "A remote project opens in a new window from the Remote menu."),
+        "newWindow" => match window_args(wb, &r.folder) {
+            Some(args) => spawn_window(wb, args),
+            None => wb.notify(crate::notify::Level::Info, &format!("{} cannot be opened from here.", folder_name(&r.folder))),
         },
         "openInEditor" => {
             open_row(wb, cx, r.clone());
@@ -1373,7 +1442,7 @@ pub fn register(wb: &mut Workbench) {
     c.register(Command::new(SEARCH, "Search Chats", |wb, cx, _| focus(wb, cx, Part::Search)).category("Ferrum"));
     c.register(Command::new("ferrum.agentMode.nextChat", "Next Chat", |wb, cx, _| step_chat(wb, cx, true)).category("Ferrum"));
     c.register(Command::new("ferrum.agentMode.previousChat", "Previous Chat", |wb, cx, _| step_chat(wb, cx, false)).category("Ferrum"));
-    c.register(Command::new("ferrum.agentMode.showProjects", "Show Projects", |wb, _cx, _| projects_pick(wb)).category("Ferrum"));
+    c.register(Command::new("ferrum.agentMode.showProjects", "Show Projects", |wb, cx, _| super::pages::show(wb, cx, super::pages::AgentPage::Projects)).category("Ferrum"));
     c.register(Command::new("ferrum.agentMode.showCustomize", "Show Customize", |wb, cx, _| super::pages::show(wb, cx, super::pages::AgentPage::Customize)).category("Ferrum"));
     c.register(Command::new("ferrum.agentMode.showSettings", "Show Settings", |wb, cx, _| super::pages::show(wb, cx, super::pages::AgentPage::Settings)).category("Ferrum"));
     c.register(

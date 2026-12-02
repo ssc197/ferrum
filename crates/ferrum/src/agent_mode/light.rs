@@ -10,11 +10,16 @@
 use crate::workbench::Workbench;
 use ferrum_gfx::Cx;
 
-/// The folder was opened light (Agent Mode).
-pub fn opened(wb: &mut Workbench) {
+/// The folder was opened light (Agent Mode): a local or a remote one (`open_folder_now` /
+/// `open_remote_folder_now`). What waited for it continues: the chat a remote row asked for
+/// (`nav`), the first message of a chat without a project whose scratch folder was made on
+/// a remote host (`scratch`).
+pub fn opened(wb: &mut Workbench, cx: &mut Cx) {
     if let Some(ws) = &wb.workspace {
         log::info!("agent mode: opened {} with dormant services", ws.root.display());
     }
+    super::scratch::opened(wb);
+    super::nav::opened(wb, cx);
 }
 
 /// Open in Editor, steps 2 to 5: the workspace settings layer,
@@ -95,11 +100,33 @@ pub fn sleep(wb: &mut Workbench, cx: &mut Cx) {
 /// dormant services, the user settings layer only. Documents stay as they are (none is on
 /// screen; a dirty one keeps its journal).
 pub fn open_project(wb: &mut Workbench, cx: &mut Cx, root: &std::path::Path) {
+    if wb.mode == super::WindowMode::Agent {
+        super::scratch::cancel_remote(wb);
+    }
     if wb.host.is_remote() {
         wb.switch_host(cx, crate::host::ui::HostTarget::Local(Some(root.to_path_buf())));
         return;
     }
     wb.open_folder_now(cx, root, false);
+}
+
+/// Agent Mode's light open of a REMOTE folder (WSL, SSH, a container): the window switches
+/// to that host (the connection manager connects, installs the server when needed) and the
+/// folder opens with dormant services there too (`open_remote_folder_now`'s Agent Mode
+/// branch: the server's tree, finder and git are created by the client's requests, so none
+/// starts). The same host: only the folder changes.
+pub fn open_remote_project(wb: &mut Workbench, cx: &mut Cx, authority: crate::host::Authority, root: ferrum_remote::RemotePath) {
+    super::scratch::cancel_remote(wb);
+    let same_host = wb.host.remote().is_some_and(|r| r.reopen_authority() == authority && r.phase == crate::host::Phase::Connected);
+    if same_host {
+        crate::lsp::stop_all(wb, "folder switched");
+        crate::agent::stop_all(wb, "folder switched");
+        wb.workspace = None;
+        crate::host::open_folder(wb, root);
+        cx.request_redraw();
+        return;
+    }
+    wb.switch_host(cx, crate::host::ui::HostTarget::Remote(authority, Some(root)));
 }
 
 /// The window leaves its project (a new chat without a project): the agents stop, no

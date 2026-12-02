@@ -192,6 +192,9 @@ pub fn default_settings() -> Value {
         "ferrum.agent.handoff.confirm": true,
         // How Ferrum starts, user layer only: "ask" | "ide" | "agent".
         "ferrum.startupMode": "ask",
+        // Where chats without a project run, user layer only:
+        // "auto" | "local" | a remote authority ("wsl+Ubuntu").
+        "ferrum.agentMode.scratchHost": "auto",
         "ferrum.collab.userName": ""
     })
 }

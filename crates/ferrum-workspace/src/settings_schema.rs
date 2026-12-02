@@ -291,6 +291,14 @@ pub static SCHEMA: &[SettingDef] = &[
     .titled("Start in")
     .labeled(&[("ide", "IDE"), ("agent", "Agent Mode"), ("ask", "Ask")])
     .user_only(),
+    d(
+        "ferrum.agentMode.scratchHost",
+        Agents,
+        "Where chats without a project run: \"auto\" (this machine when an added agent is installed here, otherwise the WSL distribution where one is), \"local\", or a host such as \"wsl+Ubuntu\".",
+        Text,
+    )
+    .titled("Chats without a project run on")
+    .user_only(),
     d("ferrum.agent.enabled", Agents, "Allow AI agents in Ferrum.", Bool).user_only(),
     d(
         "ferrum.agent.follow",

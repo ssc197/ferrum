@@ -3387,11 +3387,20 @@ fn submit_from_view_inner(v: &mut ChatView, wb: &mut Workbench, cx: &mut Cx, tex
     }
     // a chat without a project: its scratch folder is made (and opened) now, before the
     // message goes the normal way
-    if let Err(e) = crate::agent_mode::scratch::before_send(wb, cx) {
-        let sel = wb.agent.selected.clone();
-        super::push_extra(wb, &sel, Extra::Error(e));
-        cx.request_redraw();
-        return;
+    match crate::agent_mode::scratch::before_send(wb, cx, &text) {
+        Ok(true) => {}
+        // held while its scratch folder is made on a remote host (sent from there)
+        Ok(false) => {
+            v.input.set_text("");
+            cx.request_redraw();
+            return;
+        }
+        Err(e) => {
+            let sel = wb.agent.selected.clone();
+            super::push_extra(wb, &sel, Extra::Error(e));
+            cx.request_redraw();
+            return;
+        }
     }
     // the user's own message shows in the frame of the Enter that sent it
     v.force_layout = true;
@@ -3621,6 +3630,10 @@ pub fn open_model_pick(wb: &mut Workbench) {
 /// `@` / Attach: pick a workspace file (open documents, recent files, the Explorer's
 /// listed files) with the quick-open matcher.
 pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
+    // Agent Mode on a remote project: the server lists the folder
+    if crate::agent_mode::attach::remote_pick(wb) {
+        return;
+    }
     let root = super::hostfs::root_display(wb);
     let remote = super::hostfs::folder_is_remote(wb);
     let mut paths: Vec<PathBuf> = wb.docs.iter().filter_map(super::hostfs::doc_path).collect();

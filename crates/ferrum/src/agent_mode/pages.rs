@@ -8,6 +8,8 @@
 //!   Editor first (`agent_mode::commands::gate`).
 //! * **Settings**: the Settings editor painted into the page
 //!   rect: an instance of its own, so the IDE's Settings tab is untouched.
+//! * **Projects**: the projects of the chat index and the recent lists, local and remote
+//!   (`agent_mode::projects`).
 
 use crate::settings_ui::SettingsEditor;
 use crate::settings_ui::schema_view::Scope;
@@ -58,6 +60,8 @@ pub struct Pages {
     body: Rect,
     back: Rect,
     back_hover: bool,
+    /// The Projects page.
+    pub projects: super::projects::ProjectsPage,
 }
 
 /// The page on screen.
@@ -86,9 +90,7 @@ pub fn show(wb: &mut Workbench, cx: &mut Cx, p: AgentPage) {
         return;
     }
     if p == AgentPage::Projects {
-        // The Projects page; until then the nav's pick.
-        super::nav::projects_pick(wb);
-        return;
+        super::projects::shown(wb);
     }
     if p == AgentPage::Settings && wb.am.pages.settings.is_none() {
         wb.am.pages.settings = Some(Box::new(SettingsEditor::new(Scope::User)));
@@ -156,6 +158,11 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, r
     scene.fill_rect(Rect::new(rect.x, head.bottom() - 1.0, rect.w, 1.0), th.panel_divider);
     let b = body(wb, rect, p);
     let focused = wb.focus == Focus::Aux && wb.quick.is_none() && wb.modal.is_none() && wb.window_focused;
+    if p == AgentPage::Projects {
+        scene.push_clip(Rect::new(rect.x, rect.y, rect.w, rect.h));
+        super::projects::paint(wb, scene, cx, th, head, back, b, focused);
+        scene.pop_clip();
+    }
     scene.push_clip(Rect::new(rect.x, head.bottom(), rect.w, (rect.bottom() - head.bottom()).max(0.0)));
     match p {
         AgentPage::Settings => {
@@ -221,7 +228,7 @@ impl PageView for Customize<'_> {
 /// A key (or text) for the page with the keyboard. Escape the view does not use returns
 /// to the chat.
 pub fn key(wb: &mut Workbench, ev: &Event, cx: &mut Cx) {
-    let used = with_view(wb, |v, wb, r| v.event(wb, ev, cx, r)).unwrap_or(false);
+    let used = if page(wb) == AgentPage::Projects { super::projects::key(wb, ev, cx) } else { with_view(wb, |v, wb, r| v.event(wb, ev, cx, r)).unwrap_or(false) };
     if !used && matches!(ev, Event::KeyDown { key: Key::Escape, .. }) {
         close(wb, cx);
     }
@@ -250,6 +257,11 @@ pub fn pointer(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     }
     if matches!(ev, Event::MouseDown { .. }) && pos.is_some_and(|p| wb.am.pages.rect.contains(p)) && wb.focus != Focus::Aux {
         wb.focus_aux(cx);
+    }
+    if page(wb) == AgentPage::Projects {
+        super::projects::pointer(wb, ev, cx);
+        cx.request_redraw();
+        return true;
     }
     with_view(wb, |v, wb, r| v.event(wb, ev, cx, r));
     cx.request_redraw();

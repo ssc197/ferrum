@@ -27,28 +27,94 @@ use std::path::{Path, PathBuf};
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
 
+use crate::host::Authority;
 use crate::workbench::Workbench;
 
 /// The answer when this run has no scratch root.
 pub const NOT_CONFIGURED: &str = "No scratch folder is configured for this run";
 
-/// Where a chat's scratch folder is made. v1: this machine.
+/// The user setting that says where chats without a project run:
+/// `"auto"` (the default), `"local"`, or a remote authority (`wsl+Ubuntu`,
+/// `ssh-remote+box`, ...).
+pub const HOST_SETTING: &str = "ferrum.agentMode.scratchHost";
+
+/// Where a chat's scratch folder is made: this machine, or a remote host whose Ferrum server
+/// makes it with the same `ferrum_agent::scratch` rules (`ScratchNew`, protocol 15).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ScratchHost {
     #[default]
     Local,
+    Remote(Authority),
+}
+
+impl ScratchHost {
+    /// `local`, or the authority (`wsl+Ubuntu`).
+    pub fn name(&self) -> String {
+        match self {
+            ScratchHost::Local => "local".into(),
+            ScratchHost::Remote(a) => crate::host::RemoteHost::new(a.clone(), None).authority_arg(),
+        }
+    }
 }
 
 /// The per-window state of a chat without a project.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct ScratchChat {
     /// A new chat without a project is shown and has no folder yet: the first message
     /// creates it.
     pub pending: bool,
-    /// Where its folder will be made.
+    /// Where its folder was last made (or is being made).
     pub host: ScratchHost,
+    /// How that host was chosen (dump-state): "setting", "local agents", "agents in WSL:
+    /// Ubuntu", "no agent found".
+    pub why: String,
     /// Scratch folders this window created (tests, diagnostics).
     pub created: u64,
+    /// The first message waits while its scratch folder is made on a remote host.
+    remote: Option<RemoteScratch>,
+}
+
+/// The first message of a chat without a project, held while its folder is made remotely:
+/// the window connects to the host, asks it which added agents it has (auto), asks its
+/// server for a scratch folder, opens it light, waits for detection there, then sends.
+struct RemoteScratch {
+    text: String,
+    step: Step,
+    /// Auto: the hosts still to try after this one.
+    candidates: Vec<Authority>,
+    authority: Authority,
+    auto: bool,
+}
+
+enum Step {
+    /// Auto: local detection still runs.
+    LocalDetection,
+    /// Auto: the WSL distributions are listed (`wsl.exe -l -v` on a thread).
+    Listing(crossbeam_channel::Receiver<Vec<String>>),
+    /// The window connects to the host (no folder).
+    Connecting,
+    /// `AgentFind` sent (auto).
+    Finding,
+    /// `ScratchNew` sent.
+    Making,
+    /// The folder is being opened (its facts).
+    Opening(ferrum_remote::RemotePath),
+    /// The folder is open; detection runs there.
+    Detecting,
+}
+
+impl Step {
+    fn name(&self) -> &'static str {
+        match self {
+            Step::LocalDetection => "localDetection",
+            Step::Listing(_) => "listing",
+            Step::Connecting => "connecting",
+            Step::Finding => "finding",
+            Step::Making => "making",
+            Step::Opening(_) => "opening",
+            Step::Detecting => "detecting",
+        }
+    }
 }
 
 /// The scratch root of this machine (see the module docs). `Err`: no scratch folder can be
@@ -101,11 +167,90 @@ pub fn is_scratch(path: &Path) -> bool {
     root().is_ok_and(|r| ferrum_agent::scratch::is_scratch_in(&r, path))
 }
 
-/// Create a new scratch folder on `host` (two `mkdir`). Returns its path.
-pub fn create(host: &ScratchHost) -> Result<PathBuf, String> {
-    match host {
-        ScratchHost::Local => ferrum_agent::scratch::create_in(&root()?, &ferrum_agent::scratch::today()),
+/// Create a new scratch folder on this machine (two `mkdir`). Returns its path.
+pub fn create_local() -> Result<PathBuf, String> {
+    ferrum_agent::scratch::create_in(&root()?, &ferrum_agent::scratch::today())
+}
+
+/// The `ferrum.agentMode.scratchHost` setting (user layer only): `None` = automatic.
+fn host_setting(wb: &Workbench) -> Result<Option<ScratchHost>, String> {
+    let v = ferrum_workspace::settings::lookup(wb.settings.user_layer(), HOST_SETTING).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    match v.trim() {
+        "" | "auto" => Ok(None),
+        "local" => Ok(Some(ScratchHost::Local)),
+        a => match Authority::parse(a) {
+            Some(Authority::Collab(_)) | None => Err(format!("{HOST_SETTING} is \u{201c}{a}\u{201d}, which is neither \u{201c}local\u{201d} nor a WSL, SSH or container host (such as \u{201c}wsl+Ubuntu\u{201d}).")),
+            Some(auth) => Ok(Some(ScratchHost::Remote(auth))),
+        },
     }
+}
+
+/// The automatic choice: this machine when an added agent is
+/// installed here; otherwise the first WSL distribution where one is (asked in order);
+/// none anywhere: this machine (its chat then shows the "Not installed" rows).
+pub fn choose_auto(local_installed: bool, wsl_installed: &[(Authority, bool)]) -> ScratchHost {
+    if local_installed {
+        return ScratchHost::Local;
+    }
+    wsl_installed.iter().find(|(_, yes)| *yes).map_or(ScratchHost::Local, |(a, _)| ScratchHost::Remote(a.clone()))
+}
+
+/// Local detection's answer for the added agents: `None` while it runs.
+fn local_installed(wb: &Workbench) -> Option<bool> {
+    use crate::agent::Avail;
+    let mut any = false;
+    for e in wb.agent.entries.iter().filter(|e| crate::agent::added::is_added(wb, &e.id)) {
+        match wb.agent.avail.get(&e.id) {
+            None | Some(Avail::Unknown | Avail::Detecting) => return None,
+            Some(Avail::Ready { .. } | Avail::NotSignedIn { .. }) => any = true,
+            _ => {}
+        }
+    }
+    Some(any)
+}
+
+/// The programs of the added agents, as a host resolves them (`AgentFind`).
+fn added_programs(wb: &Workbench) -> Vec<ferrum_remote::msg_types::AgentProgramW> {
+    let mut out = Vec::new();
+    for e in wb.agent.entries.iter().filter(|e| crate::agent::added::is_added(wb, &e.id)) {
+        let names: Vec<&String> = match &e.kind {
+            ferrum_agent::registry::AgentKind::Native { program, .. } => vec![program],
+            ferrum_agent::registry::AgentKind::Acp => e.programs.iter().collect(),
+        };
+        for n in names {
+            let r = ferrum_agent::registry::program_ref(n, false);
+            out.push(ferrum_remote::msg_types::AgentProgramW { name: r.name, user_defined: r.user_defined });
+        }
+    }
+    out
+}
+
+/// The WSL distributions to try (on a thread: `wsl.exe -l -v` can take a second), the
+/// default one first. Scripted tests on Linux: `FERRUM_TEST_WSL_DISTROS` (comma separated),
+/// each the direct test server (`test+<name>`). Elsewhere: none.
+fn list_distros(wb: &Workbench) -> Option<crossbeam_channel::Receiver<Vec<String>>> {
+    let test = wb.start.test_mode && cfg!(not(windows));
+    if !test && !cfg!(windows) {
+        return None;
+    }
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let w = wb.waker.clone();
+    let spawned = std::thread::Builder::new().name("ferrum-wsl-list".into()).spawn(move || {
+        let names: Vec<String> = if test {
+            std::env::var("FERRUM_TEST_WSL_DISTROS").unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+        } else {
+            let mut l = ferrum_remote::bootstrap::Installer::new(&ferrum_remote::bootstrap::WslExe, "").distros().unwrap_or_default();
+            l.sort_by_key(|d| !d.default);
+            l.into_iter().map(|d| d.name).collect()
+        };
+        let _ = tx.send(names);
+        w();
+    });
+    spawned.ok().map(|_| rx)
+}
+
+fn wsl_authority(wb: &Workbench, name: &str) -> Authority {
+    if wb.start.test_mode && cfg!(not(windows)) { Authority::Test(name.to_string()) } else { Authority::Wsl(Some(name.to_string())) }
 }
 
 /// "New chat" with "No project": the window (which has no folder) shows a new chat whose
@@ -122,12 +267,60 @@ pub fn new_chat(wb: &mut Workbench) {
 
 /// The chat's message is about to be submitted: a chat without a project gets its scratch
 /// folder now, which becomes the window's folder, then the message goes the normal way.
-/// `Err`: nothing was created, the message stays in the input box.
-pub fn before_send(wb: &mut Workbench, cx: &mut Cx) -> Result<(), String> {
+/// `Ok(true)`: send it now. `Ok(false)`: it is held while its folder is made on a remote
+/// host and sent from there (the caller clears the input box). `Err`: nothing was created,
+/// the message stays in the input box.
+///
+/// Where (`ferrum.agentMode.scratchHost`): the setting
+/// when it names a host; automatically, this machine when an added agent is installed
+/// here, otherwise the first WSL distribution where one is.
+pub fn before_send(wb: &mut Workbench, cx: &mut Cx, text: &str) -> Result<bool, String> {
     if !wb.agent.scratch.pending || wb.workspace.is_some() {
-        return Ok(());
+        return Ok(true);
     }
-    let folder = create(&wb.agent.scratch.host)?;
+    if wb.agent.scratch.remote.is_some() {
+        return Err("The scratch folder of this chat is still being made.".into());
+    }
+    match host_setting(wb)? {
+        Some(ScratchHost::Local) => {
+            wb.agent.scratch.why = "setting".into();
+            create_and_open_local(wb, cx).map(|_| true)
+        }
+        Some(ScratchHost::Remote(a)) => {
+            wb.agent.scratch.why = "setting".into();
+            start_remote(wb, cx, text, a, Vec::new(), false);
+            Ok(false)
+        }
+        None => match local_installed(wb) {
+            Some(true) => {
+                wb.agent.scratch.why = "local agents".into();
+                create_and_open_local(wb, cx).map(|_| true)
+            }
+            // no agent here (or detection still runs): look in WSL, then decide
+            installed => {
+                let step = if installed.is_none() {
+                    Step::LocalDetection
+                } else {
+                    match list_distros(wb) {
+                        Some(rx) => Step::Listing(rx),
+                        None => {
+                            wb.agent.scratch.why = "no agent found".into();
+                            return create_and_open_local(wb, cx).map(|_| true);
+                        }
+                    }
+                };
+                wb.agent.scratch.remote = Some(RemoteScratch { text: text.to_string(), step, candidates: Vec::new(), authority: Authority::Wsl(None), auto: true });
+                notice(wb, "Looking for your agents\u{2026}");
+                Ok(false)
+            }
+        },
+    }
+}
+
+/// The local scratch folder, opened as the window's folder.
+fn create_and_open_local(wb: &mut Workbench, cx: &mut Cx) -> Result<(), String> {
+    wb.agent.scratch.host = ScratchHost::Local;
+    let folder = create_local()?;
     wb.agent.scratch.pending = false;
     wb.agent.scratch.created += 1;
     // What detection found does not depend on an empty folder just made (no program can be
@@ -147,6 +340,243 @@ pub fn before_send(wb: &mut Workbench, cx: &mut Cx) -> Result<(), String> {
     }
     log::info!("scratch folder {} created for a chat without a project", folder.display());
     Ok(())
+}
+
+fn notice(wb: &mut Workbench, text: &str) {
+    let sel = wb.agent.selected.clone();
+    crate::agent::push_extra(wb, &sel, crate::agent::Extra::Notice(text.to_string()));
+    wb.agent.chat_dirty = true;
+}
+
+/// Connect the window to `authority` (no folder yet) for a scratch folder there.
+fn start_remote(wb: &mut Workbench, cx: &mut Cx, text: &str, authority: Authority, candidates: Vec<Authority>, auto: bool) {
+    wb.agent.scratch.host = ScratchHost::Remote(authority.clone());
+    let label = crate::host::RemoteHost::new(authority.clone(), None).label();
+    notice(wb, &format!("Making a scratch folder in {label}\u{2026}"));
+    let connected = wb.host.remote().is_some_and(|r| r.reopen_authority() == authority && r.phase == crate::host::Phase::Connected && wb.workspace.is_none());
+    if !connected {
+        wb.switch_host_now(cx, crate::host::ui::HostTarget::Remote(authority.clone(), None));
+        // the switch forgets the chat state: still a chat without a project
+        wb.agent.scratch.pending = true;
+    }
+    wb.agent.scratch.remote = Some(RemoteScratch { text: text.to_string(), step: Step::Connecting, candidates, authority, auto });
+    // (connected already: the next wake asks)
+    (wb.waker)();
+}
+
+/// The next host to try (auto), or give up: back to this machine with the message in the
+/// input box.
+fn next_candidate(wb: &mut Workbench, cx: &mut Cx) {
+    let Some(mut r) = wb.agent.scratch.remote.take() else { return };
+    if !r.candidates.is_empty() {
+        let next = r.candidates.remove(0);
+        start_remote(wb, cx, &r.text, next, r.candidates, true);
+        return;
+    }
+    // nowhere: this machine; the chat shows the "Not installed" rows of local detection
+    wb.agent.scratch.why = "no agent found".into();
+    wb.agent.scratch.host = ScratchHost::Local;
+    if wb.host.is_remote() {
+        wb.switch_host_now(cx, crate::host::ui::HostTarget::Local(None));
+        wb.agent.scratch.pending = true;
+    }
+    give_back(wb, &r.text, "No added agent is installed on this machine or in WSL.");
+}
+
+/// The held message goes back into the input box, with why.
+fn give_back(wb: &mut Workbench, text: &str, why: &str) {
+    let t = text.to_string();
+    crate::workbench::views::with_aux_of::<crate::agent::chat::ChatView, _>(wb, crate::agent::VIEW_ID, |v, _| {
+        v.set_input(&t);
+    });
+    notice(wb, why);
+}
+
+/// Something else took the window to another project: the held message is given back.
+pub fn cancel_remote(wb: &mut Workbench) {
+    if let Some(r) = wb.agent.scratch.remote.take() {
+        give_back(wb, &r.text, "The scratch folder was not made: the window opened another project.");
+    }
+}
+
+fn held_step(wb: &Workbench) -> Option<&'static str> {
+    wb.agent.scratch.remote.as_ref().map(|r| r.step.name())
+}
+
+/// Wake: advance a held first message (local detection done, distributions listed, the
+/// connection up, detection on the remote host done). Free when nothing is held.
+pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let Some(step) = held_step(wb) else { return false };
+    match step {
+        "localDetection" => match local_installed(wb) {
+            None => false,
+            Some(true) => {
+                let Some(r) = wb.agent.scratch.remote.take() else { return false };
+                wb.agent.scratch.why = "local agents".into();
+                send_local(wb, cx, &r.text);
+                true
+            }
+            Some(false) => {
+                match list_distros(wb) {
+                    Some(rx) => {
+                        if let Some(r) = wb.agent.scratch.remote.as_mut() {
+                            r.step = Step::Listing(rx);
+                        }
+                    }
+                    None => {
+                        if let Some(r) = wb.agent.scratch.remote.take() {
+                            wb.agent.scratch.why = "no agent found".into();
+                            send_local(wb, cx, &r.text);
+                        }
+                    }
+                }
+                true
+            }
+        },
+        "listing" => {
+            let got = match wb.agent.scratch.remote.as_ref().map(|r| &r.step) {
+                Some(Step::Listing(rx)) => rx.try_recv().ok(),
+                _ => None,
+            };
+            let Some(names) = got else { return false };
+            let mut cands: Vec<Authority> = names.iter().map(|n| wsl_authority(wb, n)).collect();
+            let Some(r) = wb.agent.scratch.remote.take() else { return false };
+            if cands.is_empty() {
+                wb.agent.scratch.why = "no agent found".into();
+                send_local(wb, cx, &r.text);
+            } else {
+                let first = cands.remove(0);
+                start_remote(wb, cx, &r.text, first, cands, true);
+            }
+            true
+        }
+        "connecting" => {
+            let phase = wb.host.remote().map(|h| h.phase.clone());
+            let auto = wb.agent.scratch.remote.as_ref().is_some_and(|r| r.auto);
+            match phase {
+                Some(crate::host::Phase::Connected) => {
+                    let has = wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_AGENT_SCRATCH));
+                    if !has {
+                        if auto {
+                            next_candidate(wb, cx);
+                        } else if let Some(r) = wb.agent.scratch.remote.take() {
+                            let label = wb.host.label();
+                            give_back(wb, &r.text, &format!("The Ferrum server in {label} is too old to make a scratch folder. Reconnect to update it."));
+                        }
+                        return true;
+                    }
+                    let sent = if auto {
+                        let programs = added_programs(wb);
+                        crate::host::request(wb, crate::host::Pending::Find, |id| ferrum_remote::Msg::AgentFind(ferrum_remote::msg_types::AgentFind { id, programs }))
+                    } else {
+                        crate::host::request(wb, crate::host::Pending::Scratch, |id| ferrum_remote::Msg::ScratchNew(ferrum_remote::msg_types::ScratchNew { id }))
+                    };
+                    if sent && let Some(r) = wb.agent.scratch.remote.as_mut() {
+                        r.step = if auto { Step::Finding } else { Step::Making };
+                    }
+                    true
+                }
+                Some(crate::host::Phase::Failed(why)) | Some(crate::host::Phase::Disconnected(why)) => {
+                    if auto {
+                        next_candidate(wb, cx);
+                    } else if let Some(r) = wb.agent.scratch.remote.take() {
+                        let label = wb.host.label();
+                        give_back(wb, &r.text, &format!("Could not connect to {label}: {why}"));
+                    }
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    // the window left the host (another project): the message comes back
+                    cancel_remote(wb);
+                    true
+                }
+            }
+        }
+        "detecting" => {
+            let sel = wb.agent.selected.clone();
+            let detecting = matches!(wb.agent.avail.get(&sel), None | Some(crate::agent::Avail::Unknown | crate::agent::Avail::Detecting));
+            if detecting {
+                crate::agent::ensure_detect(wb, false);
+                return false;
+            }
+            let Some(r) = wb.agent.scratch.remote.take() else { return false };
+            wb.run_command(cx, "workbench.action.chat.submit", &serde_json::json!({ "text": r.text }));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Send the held message in a local scratch folder (made now).
+fn send_local(wb: &mut Workbench, cx: &mut Cx, text: &str) {
+    match create_and_open_local(wb, cx) {
+        Ok(()) => {
+            wb.run_command(cx, "workbench.action.chat.submit", &serde_json::json!({ "text": text }));
+        }
+        Err(e) => give_back(wb, text, &e),
+    }
+}
+
+/// A control-channel answer of the host (`ScratchMade`, `AgentFound`, or an error).
+pub fn on_reply(wb: &mut Workbench, cx: &mut Cx, m: ferrum_remote::Msg) {
+    use ferrum_remote::Msg;
+    if wb.agent.scratch.remote.is_none() {
+        return;
+    }
+    match m {
+        Msg::AgentFound(f) => {
+            if f.found.iter().any(|b| *b) {
+                let label = wb.host.label();
+                wb.agent.scratch.why = format!("agents in {label}");
+                let sent = crate::host::request(wb, crate::host::Pending::Scratch, |id| Msg::ScratchNew(ferrum_remote::msg_types::ScratchNew { id }));
+                if sent && let Some(r) = wb.agent.scratch.remote.as_mut() {
+                    r.step = Step::Making;
+                }
+            } else {
+                next_candidate(wb, cx);
+            }
+        }
+        Msg::ScratchMade(made) => match made.path {
+            Some(p) => {
+                log::info!("scratch folder {} made in {}", p.display(), wb.host.label());
+                if let Some(r) = wb.agent.scratch.remote.as_mut() {
+                    r.step = Step::Opening(p.clone());
+                }
+                crate::host::open_folder(wb, p);
+            }
+            None => {
+                if let Some(r) = wb.agent.scratch.remote.take() {
+                    let label = wb.host.label();
+                    give_back(wb, &r.text, &format!("No scratch folder could be made in {label}: {}", made.error));
+                }
+            }
+        },
+        Msg::Error(e) => {
+            if let Some(r) = wb.agent.scratch.remote.take() {
+                let label = wb.host.label();
+                give_back(wb, &r.text, &format!("No scratch folder could be made in {label}: {}", e.message));
+            }
+        }
+        _ => {}
+    }
+    cx.request_redraw();
+}
+
+/// The window's folder opened (light): the remote scratch folder of a held message, when it
+/// is that one and the server says it is a scratch folder.
+pub fn opened(wb: &mut Workbench) {
+    let root = wb.workspace.as_ref().and_then(|w| w.root.as_remote().cloned());
+    let scratch = wb.trust.scratch;
+    let Some(r) = wb.agent.scratch.remote.as_mut() else { return };
+    let Step::Opening(p) = &r.step else { return };
+    if root.as_ref() != Some(p) || !scratch {
+        return;
+    }
+    r.step = Step::Detecting;
+    wb.agent.scratch.pending = false;
+    wb.agent.scratch.created += 1;
+    (wb.waker)();
 }
 
 /// The empty chat's second intro line (`agent::intro`) while it works, or will work, in a
@@ -175,6 +605,9 @@ pub fn dump(wb: &Workbench) -> (Value, Value) {
     let scratch = json!({
         "pending": wb.agent.scratch.pending,
         "created": wb.agent.scratch.created,
+        "host": wb.agent.scratch.host.name(),
+        "why": wb.agent.scratch.why,
+        "held": wb.agent.scratch.remote.as_ref().map(|r| json!({ "step": r.step.name(), "host": ScratchHost::Remote(r.authority.clone()).name(), "candidates": r.candidates.len() })),
         "root": root_display(),
         "unavailable": self::root().err(),
     });

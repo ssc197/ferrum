@@ -156,10 +156,14 @@ enum Boot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending {
+pub(crate) enum Pending {
     Env,
     Folder,
     Settings,
+    /// Agent Mode: a scratch folder on this host (`ScratchNew`) and which added agents
+    /// the host has (`AgentFind`); answered to `agent_mode::scratch::on_reply`.
+    Scratch,
+    Find,
 }
 
 /// What the server said about the opened folder (trust identity and checks).
@@ -169,6 +173,9 @@ pub struct FolderFacts {
     pub ident: Option<crate::trust::Identity>,
     pub mount_point: bool,
     pub contains_mount: bool,
+    /// The server says the folder is a scratch folder of Agent Mode on its host
+    /// (`PathInfo.scratch`, protocol 15: computed there from the path, owner and mode).
+    pub scratch: bool,
 }
 
 pub struct RemoteHost {
@@ -665,6 +672,7 @@ fn reply(wb: &mut Workbench, cx: &mut Cx, id: u64, m: Msg) {
             r.folder = Some(canonical);
             maybe_open_folder(wb, cx);
         }
+        (Pending::Scratch | Pending::Find, m) => crate::agent_mode::scratch::on_reply(wb, cx, m),
         (Pending::Settings, Msg::SettingsLayer(l)) => {
             if let Some(r) = wb.host.remote_mut() {
                 r.settings_pending = false;
@@ -688,6 +696,29 @@ fn reply(wb: &mut Workbench, cx: &mut Cx, id: u64, m: Msg) {
         }
         _ => {}
     }
+}
+
+/// A control-channel request of Agent Mode (`p`: `Scratch` or `Find`) on the connected
+/// host; its answer goes to `agent_mode::scratch::on_reply`. False: not connected.
+pub(crate) fn request(wb: &mut Workbench, p: Pending, build: impl FnOnce(u64) -> Msg) -> bool {
+    let Some(r) = wb.host.remote_mut() else { return false };
+    let Some(conn) = r.conn.clone().filter(|_| r.phase == Phase::Connected) else { return false };
+    let id = conn.next_id();
+    r.pending.insert(id, p);
+    conn.request(id, build(id));
+    true
+}
+
+/// Open the folder `folder` of the connected host (Agent Mode's remote scratch folder, made
+/// by the server after the connection): its facts are asked, then it opens as any folder.
+pub(crate) fn open_folder(wb: &mut Workbench, folder: RemotePath) {
+    let Some(r) = wb.host.remote_mut() else { return };
+    let Some(conn) = r.conn.clone().filter(|_| r.phase == Phase::Connected) else { return };
+    r.folder = Some(folder.clone());
+    r.facts = None;
+    let id = conn.next_id();
+    r.pending.insert(id, Pending::Folder);
+    conn.request(id, Msg::PathQuery(msg::PathQuery { id, path: folder, canonicalize: true }));
 }
 
 /// Open the remote folder once the environment and the folder facts are known.
