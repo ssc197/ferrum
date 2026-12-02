@@ -994,6 +994,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-components"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "ferrum-platform",
+ "flate2",
+ "getrandom 0.3.4",
+ "log",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "tempfile",
+ "ureq",
+ "url",
+]
+
+[[package]]
 name = "ferrum-connections"
 version = "0.1.0"
 dependencies = [
