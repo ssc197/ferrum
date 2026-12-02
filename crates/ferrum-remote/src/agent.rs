@@ -61,6 +61,7 @@ fn answer_id(m: &Msg) -> Option<u64> {
         Msg::AgentCustomizeDone(x) => x.id,
         Msg::AgentRoutineDone(x) => x.id,
         Msg::AgentHistoryDone(x) => x.id,
+        Msg::AgentPathsDone(x) => x.id,
         Msg::Error(x) => x.id,
         _ => return None,
     })
@@ -267,6 +268,16 @@ impl RemoteAgentHost {
     pub fn history(&self, json: &str) -> Result<String, String> {
         match self.call(|id| msg::AgentHistory { id, json: json.to_string() }.into(), Duration::from_secs(30))? {
             Msg::AgentHistoryDone(d) => Ok(d.json),
+            m => Err(format!("unexpected answer {}", m.name())),
+        }
+    }
+
+    /// The remote `@` (protocol 15, `agent-paths`): files of the channel's folder matching
+    /// `query`, relative with `/`, best first, at most `limit` (the server caps it at 400);
+    /// `more`: further files matched. Blocking: call it from a background thread.
+    pub fn paths(&self, query: &str, limit: u32) -> Result<(Vec<String>, bool), String> {
+        match self.call(|id| msg::AgentPaths { id, query: query.to_string(), limit }.into(), Duration::from_secs(30))? {
+            Msg::AgentPathsDone(d) => Ok((d.paths, d.more)),
             m => Err(format!("unexpected answer {}", m.name())),
         }
     }

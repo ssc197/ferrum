@@ -588,3 +588,121 @@ fn snapshots_of_a_large_unchanged_folder_walk_it_once_and_attribute_right() {
         assert!(d.as_millis() < 50, "{times:?} (walk {walk:?})");
     }
 }
+
+// ---------------------------------------------------------------- Agent Mode (protocol 15)
+
+fn scratch_new(t: &T) -> ScratchMade {
+    let id = t.e.conn.next_id();
+    match t.e.conn.call_blocking(id, Msg::ScratchNew(ScratchNew { id }), Duration::from_secs(10)) {
+        Msg::ScratchMade(m) => m,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn scratch_fact(t: &T, p: &Path) -> bool {
+    let id = t.e.conn.next_id();
+    match t.e.conn.call_blocking(id, Msg::PathQuery(PathQuery { id, path: rp_of(p), canonicalize: true }), Duration::from_secs(10)) {
+        Msg::PathInfo(i) => i.scratch,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A chat without a project on the remote host: the
+/// server makes the scratch folder with the rules of `ferrum_agent::scratch` on ITS host
+/// (its root: `$XDG_DATA_HOME/ferrum/scratch` here), and recognises one from the path,
+/// owner and mode every time; nothing else is a scratch folder.
+#[test]
+fn the_server_makes_and_recognises_scratch_folders_with_the_section_5_rules() {
+    let t = setup();
+    assert!(t.e.conn.server_has(ferrum_remote_proto::version::CAP_AGENT_SCRATCH), "{:?}", t.e.info.caps);
+    let root = t.bin.parent().unwrap().join("ferrum/scratch");
+    let made = scratch_new(&t);
+    assert_eq!(made.error, "");
+    let f = made.path.expect("a folder").to_native();
+    assert_eq!(f.parent(), Some(root.as_path()), "{}", f.display());
+    assert!(ferrum_agent::scratch::is_scratch_name(&f.file_name().unwrap().to_string_lossy()));
+    let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&f), mode(&root)), (0o700, 0o700));
+    assert!(scratch_fact(&t, &f), "the folder it made is a scratch folder");
+    let second = scratch_new(&t).path.unwrap().to_native();
+    assert_ne!(second, f, "one folder per chat");
+    // look-alikes: a project folder, the same name outside the root, a folder below a
+    // scratch folder, a scratch-named folder with an open mode
+    assert!(!scratch_fact(&t, &t.ws));
+    let outside = t.ws.join(f.file_name().unwrap());
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!scratch_fact(&t, &outside), "a sibling outside the root");
+    std::fs::create_dir(f.join("sub")).unwrap();
+    std::fs::set_permissions(f.join("sub"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!scratch_fact(&t, &f.join("sub")), "below a scratch folder");
+    let open = root.join("20260101-abcdef");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!scratch_fact(&t, &open), "mode 0755");
+    // a link to a scratch folder: the canonical path (what the window opens) is the folder
+    let link = t.ws.join("link");
+    std::os::unix::fs::symlink(&f, &link).unwrap();
+    assert!(scratch_fact(&t, &link));
+    // a PathQuery without canonicalize does not say
+    let id = t.e.conn.next_id();
+    match t.e.conn.call_blocking(id, Msg::PathQuery(PathQuery { id, path: rp_of(&f), canonicalize: false }), Duration::from_secs(10)) {
+        Msg::PathInfo(i) => assert!(!i.scratch),
+        other => panic!("{other:?}"),
+    }
+    t.e.finish();
+}
+
+/// Which agents the host has (to choose where a chat without a project goes): the server's
+/// own resolution, nothing is run.
+#[test]
+fn the_server_says_which_agent_programs_it_would_start() {
+    let t = setup();
+    script(&t.bin.join("claude"), "echo ran >> \"$HOME/ran.log\"");
+    let id = t.e.conn.next_id();
+    let programs = vec![prog("claude", false), prog("codex", false), prog("/nowhere/agent", true), prog("sh", false)];
+    match t.e.conn.call_blocking(id, Msg::AgentFind(AgentFind { id, programs }), Duration::from_secs(10)) {
+        Msg::AgentFound(f) => assert_eq!(f.found, vec![true, false, false, false]),
+        other => panic!("{other:?}"),
+    }
+    assert!(!t.bin.parent().unwrap().join("home/ran.log").exists(), "nothing ran");
+    t.e.finish();
+}
+
+/// The remote `@` (protocol 15, `agent-paths`): files of the channel's folder by the fuzzy
+/// matcher, best first, bounded, only inside the folder, refused in an untrusted channel; a
+/// scratch folder's channel answers too.
+#[test]
+fn agent_paths_lists_the_folders_files_by_the_fuzzy_matcher() {
+    let t = setup();
+    std::fs::create_dir_all(t.ws.join("src/deep")).unwrap();
+    for f in ["src/main.rs", "src/deep/maintain.rs", "README.md", "src/lib.rs"] {
+        std::fs::write(t.ws.join(f), "x").unwrap();
+    }
+    for i in 0..500 {
+        std::fs::write(t.ws.join(format!("src/deep/m{i:03}.txt")), "x").unwrap();
+    }
+    std::fs::write(t.bin.join("main.rs"), "outside").unwrap();
+    std::os::unix::fs::symlink(t.bin.join("main.rs"), t.ws.join("linked-main.rs")).unwrap();
+    let h = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), true);
+    let (paths, more) = h.paths("mainrs", 50).unwrap();
+    assert_eq!(paths.first().map(String::as_str), Some("src/main.rs"), "{paths:?}");
+    assert!(paths.contains(&"src/deep/maintain.rs".to_string()), "{paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("linked")), "a link is not a regular file of the folder: {paths:?}");
+    assert!(!more, "{paths:?}");
+    let (all, more) = h.paths("", 1000).unwrap();
+    assert_eq!(all.len(), 400, "capped at 400");
+    assert!(more);
+    assert!(all.iter().all(|p| !p.starts_with('/') && !p.contains("..")), "relative, inside");
+    drop(h);
+    let u = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), false);
+    assert!(u.paths("main", 10).is_err_and(|e| e.contains("not trusted")));
+    drop(u);
+    // a scratch folder made by the server
+    let f = scratch_new(&t).path.unwrap();
+    std::fs::write(f.to_native().join("notes.md"), "x").unwrap();
+    let s = RemoteAgentHost::open(&t.e.conn, &f, true);
+    assert_eq!(s.paths("notes", 10).unwrap().0, vec!["notes.md".to_string()]);
+    drop(s);
+    t.e.finish();
+}

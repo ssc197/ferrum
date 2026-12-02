@@ -234,6 +234,8 @@ impl Conn {
                     Msg::SettingsLayer(s) => Some(s.id),
                     Msg::Done(d) => Some(d.id),
                     Msg::PathProbed(a) => Some(a.id),
+                    Msg::ScratchMade(a) => Some(a.id),
+                    Msg::AgentFound(a) => Some(a.id),
                     Msg::Error(e) => Some(e.id),
                     _ => None,
                 };

@@ -134,6 +134,7 @@ fn path_info_identity_fields_skew_both_ways() {
         btime: Some((1_600_000_000, 999_999_999)),
         mount_point: true,
         contains_mount: true,
+        scratch: false,
     };
     assert_eq!(Msg::decode(&Msg::PathInfo(new.clone()).encode()), Msg::PathInfo(new.clone()));
     // An old client reads a new server's reply: the extra fields are skipped.

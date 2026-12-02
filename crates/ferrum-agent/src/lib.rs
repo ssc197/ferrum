@@ -33,6 +33,7 @@ pub mod contain;
 pub mod customize;
 pub mod diff;
 pub mod follow;
+pub mod fuzzy;
 pub mod glob;
 pub mod handoff;
 pub mod history;

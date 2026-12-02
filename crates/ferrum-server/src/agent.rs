@@ -73,6 +73,40 @@ fn home() -> PathBuf {
     h.filter(|h| h.is_absolute() && h.is_dir()).unwrap_or_else(std::env::temp_dir)
 }
 
+// ---------------------------------------------------------------- Agent Mode (protocol 15)
+
+/// This host's scratch root for Agent Mode's chats without a project
+/// (`ferrum_agent::scratch::host_root` of the server's environment; never inside the
+/// server's own `~/.ferrum-server`).
+pub fn scratch_root() -> Result<PathBuf, String> {
+    ferrum_agent::scratch::host_root(&|k| std::env::var_os(k), &[home().join(".ferrum-server")])
+}
+
+/// Is `p` (canonical) a scratch folder of this host? From the path, owner and mode, now.
+pub fn is_scratch(p: &Path) -> bool {
+    scratch_root().is_ok_and(|r| ferrum_agent::scratch::is_scratch_in(&r, p))
+}
+
+/// `ScratchNew`: a new scratch folder on this host.
+pub fn scratch_new(id: u64) -> msg::ScratchMade {
+    let made = scratch_root().and_then(|r| ferrum_agent::scratch::create_in(&r, &ferrum_agent::scratch::today()));
+    match made {
+        Ok(p) => {
+            log::info!("agent mode: scratch folder {} made", p.display());
+            msg::ScratchMade { id, path: Some(rp(&p)), error: String::new() }
+        }
+        Err(e) => msg::ScratchMade { id, path: None, error: e },
+    }
+}
+
+/// `AgentFind`: which programs this server would start (resolution only, nothing runs).
+pub fn agent_find(q: &msg::AgentFind) -> msg::AgentFound {
+    msg::AgentFound { id: q.id, found: q.programs.iter().take(64).map(|p| resolve_program(p, &[]).is_ok()).collect() }
+}
+
+/// Most paths one `AgentPaths` answers (the client's pick shows 400).
+const MAX_PATHS: usize = 400;
+
 /// A program of the distro found by the program policy.
 pub struct Found {
     pub path: PathBuf,
@@ -161,6 +195,9 @@ fn stamp_w_at(s: &manifest::Stamp, p: &Path) -> AgentStampW {
 pub struct HostShared {
     root: PathBuf,
     trusted: bool,
+    /// The folder is a scratch folder of this host (Agent Mode, protocol 15): routines never
+    /// run in one.
+    scratch: bool,
     once_used: Mutex<std::collections::HashSet<u64>>,
     slots: Mutex<HashMap<u32, Arc<Manifest>>>,
     running: AtomicUsize,
@@ -193,9 +230,11 @@ impl AgentHost {
         }
         let root = std::fs::canonicalize(&root).map_err(|e| (code::NOT_FOUND, format!("{}: {e}", root.display())))?;
         let tracker = manifest::Tracker::new(&root, manifest::MAX_ENTRIES);
+        let scratch = is_scratch(&root);
         let sh = Arc::new(HostShared {
             root,
             trusted: o.trusted,
+            scratch,
             once_used: Mutex::new(std::collections::HashSet::new()),
             slots: Mutex::new(HashMap::new()),
             running: AtomicUsize::new(0),
@@ -233,6 +272,14 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
                 Some((c, output)) => msg::AgentProbeDone { id: q.id, ran: true, code: c, output }.into(),
                 None => msg::AgentProbeDone { id: q.id, ran: false, code: -1, output: String::new() }.into(),
             }
+        }
+        Msg::AgentPaths(q) => {
+            // the regular files of the folder from its tracker (one walk, then updates)
+            let m = lock(&sh.tracker).snapshot().manifest;
+            let rels: Vec<String> = m.entries.iter().filter(|(_, s)| s.kind == 'f').map(|(p, _)| p.strip_prefix(&sh.root).unwrap_or(p)).filter(|r| r.is_relative()).map(|r| r.to_string_lossy().replace('\\', "/")).filter(|r| !r.is_empty()).collect();
+            let limit = (q.limit as usize).min(MAX_PATHS);
+            let (paths, more) = ferrum_agent::fuzzy::rank(rels.iter().map(String::as_str), &q.query, limit);
+            msg::AgentPathsDone { id: q.id, paths, more: more || m.truncated }.into()
         }
         Msg::AgentScan(q) => {
             let c = sh.walks.scan(&sh.root, &LaunchProfile { tag: q.tag });
@@ -491,6 +538,10 @@ impl Service for AgentHost {
         // there too: `customize::ops::serve` refuses everything else of an untrusted one).
         if !self.sh.trusted && !matches!(m, Msg::AgentCustomize(_)) {
             cx.error(id, code::REFUSED, format!("refused: the folder {} is not trusted", self.sh.root.display()));
+            return;
+        }
+        if self.sh.scratch && matches!(m, Msg::AgentRoutine(_)) {
+            cx.error(id, code::REFUSED, "refused: a routine never runs in a scratch folder".to_string());
             return;
         }
         if self.sh.running.load(Ordering::SeqCst) >= MAX_REQUESTS {

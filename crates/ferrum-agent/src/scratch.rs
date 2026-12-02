@@ -25,6 +25,23 @@ pub fn folder_name(yyyymmdd: &str, random: u32) -> String {
     format!("{yyyymmdd}-{:06x}", random & 0x00ff_ffff)
 }
 
+/// The scratch root of a host from its environment, as the Ferrum server uses it on a
+/// remote host: `$FERRUM_SCRATCH_DIR`, else `$XDG_DATA_HOME/ferrum/scratch`, else
+/// `$HOME/.local/share/ferrum/scratch`; only absolute paths. `editor_dirs`: the host's
+/// Ferrum folders the root may not be in or contain ([`check_root`]).
+pub fn host_root(env: &dyn Fn(&str) -> Option<std::ffi::OsString>, editor_dirs: &[PathBuf]) -> Result<PathBuf, String> {
+    let abs = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    let root = match abs("FERRUM_SCRATCH_DIR") {
+        Some(r) => r,
+        None => match abs("XDG_DATA_HOME").or_else(|| abs("HOME").map(|h| h.join(".local/share"))) {
+            Some(d) => d.join("ferrum").join("scratch"),
+            None => return Err("No scratch folder can be made on this host (no home folder)".into()),
+        },
+    };
+    check_root(&root, editor_dirs)?;
+    Ok(root)
+}
+
 /// Is `root` inside (or equal to) one of the editor's own config / state / journal folders?
 /// The agent's read policy denies those, so a scratch folder there could not be used.
 /// `Err` names the folder.
@@ -225,6 +242,18 @@ pub fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hosts_root_comes_from_its_environment() {
+        let env = |vars: &'static [(&'static str, &'static str)]| move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| std::ffi::OsString::from(v));
+        let dirs = [PathBuf::from("/home/u/.ferrum-server")];
+        assert_eq!(host_root(&env(&[("HOME", "/home/u")]), &dirs), Ok(PathBuf::from("/home/u/.local/share/ferrum/scratch")));
+        assert_eq!(host_root(&env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/d")]), &dirs), Ok(PathBuf::from("/d/ferrum/scratch")));
+        assert_eq!(host_root(&env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "rel"), ("FERRUM_SCRATCH_DIR", "/s")]), &dirs), Ok(PathBuf::from("/s")));
+        assert_eq!(host_root(&env(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "rel")]), &dirs), Ok(PathBuf::from("/home/u/.local/share/ferrum/scratch")), "a relative XDG_DATA_HOME is ignored");
+        assert!(host_root(&env(&[("FERRUM_SCRATCH_DIR", "/home/u/.ferrum-server/s")]), &dirs).is_err(), "never inside the server's own folder");
+        assert!(host_root(&env(&[]), &dirs).is_err());
+    }
 
     fn base() -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();

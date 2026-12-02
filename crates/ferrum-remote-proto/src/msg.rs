@@ -233,6 +233,11 @@ record! {
         mount_point: bool = false,
         /// Some mount point of `/proc/self/mountinfo` lies strictly below the path.
         contains_mount: bool = false,
+        /// Protocol 15 (`agent-scratch`): the canonical path is a scratch folder of Agent
+        /// Mode on the server's host (`ferrum_agent::scratch::is_scratch_in` with the
+        /// server's scratch root, computed now from the path, owner and mode; only answered
+        /// when `canonicalize` was asked). An older server: never.
+        scratch: bool = false,
     }
 }
 record! { pub struct SettingsQuery { id: u64, root: RemotePath } }
@@ -262,6 +267,25 @@ record! {
     /// was missing, too large, not UTF-8, without `contains`, or past the answer's budget.
     pub struct PathProbed { id: u64, kinds: Vec<u8>, texts: Vec<Option<String>>, lists: Vec<Vec<String>> }
 }
+record! {
+    /// Protocol 15 (`agent-scratch`): make a new scratch folder of Agent Mode on the server's
+    /// host (`<scratch root>/<yyyymmdd>-<6 hex>`, root and folder 0700, owned by the user:
+    /// `ferrum_agent::scratch::create_in` with the server's root). Answered by
+    /// [`ScratchMade`].
+    pub struct ScratchNew { id: u64 }
+}
+record! {
+    /// The new folder (canonical), or `error` (no scratch root on that host, it is refused,
+    /// the folder could not be made).
+    pub struct ScratchMade { id: u64, path: Option<RemotePath>, error: String }
+}
+record! {
+    /// Protocol 15 (`agent-scratch`): which of `programs` the server would start (its own
+    /// program policy and login `PATH`, outside every folder): one answer per program in
+    /// [`AgentFound`]. Nothing is run. Used to choose where a chat without a project goes.
+    pub struct AgentFind { id: u64, programs: Vec<AgentProgramW> }
+}
+record! { pub struct AgentFound { id: u64, found: Vec<bool> } }
 
 // ---- channel opening ---------------------------------------------------------------------
 
@@ -747,6 +771,17 @@ record! {
     pub struct AgentHistory { id: u64, json: String }
 }
 record! { pub struct AgentHistoryDone { id: u64, json: String } }
+record! {
+    /// Protocol 15 (`agent-paths`): the regular files of the channel's folder whose path
+    /// (relative to it) matches `query` with Quick Open's fuzzy matcher, best first, at most
+    /// `limit` (the server caps it at 400). Answered from the server's snapshot tracker of
+    /// the folder (one walk, kept up to date); never a path outside the folder.
+    pub struct AgentPaths { id: u64, query: String, limit: u32 }
+}
+record! {
+    /// The matches, relative to the folder with `/`; `more`: further files matched.
+    pub struct AgentPathsDone { id: u64, paths: Vec<String>, more: bool }
+}
 record! { pub struct AgentStarted { pid: u32, cgroup: bool, program: RemotePath } }
 record! {
     /// The spawn did not happen. `gate`: the project configuration is not the accepted one
@@ -1037,6 +1072,10 @@ messages! {
     0x0013 => Done,
     0x8014 => PathProbe,
     0x0015 => PathProbed,
+    0x8016 => ScratchNew,
+    0x0017 => ScratchMade,
+    0x8018 => AgentFind,
+    0x0019 => AgentFound,
 
     0x0101 => OpenFs,
     0x0102 => OpenTree,
@@ -1169,6 +1208,8 @@ messages! {
     0x0A1B => AgentRoutineDone,
     0x8A1C => AgentHistory,
     0x0A1D => AgentHistoryDone,
+    0x8A1E => AgentPaths,
+    0x0A1F => AgentPathsDone,
 
     0x0C01 => Roster,
     0x0C02 => FocusRequested,

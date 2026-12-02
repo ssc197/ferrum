@@ -273,6 +273,8 @@ fn path_info(id: u64, path: &RemotePath, canonicalize: bool) -> msg::PathInfo {
         btime: ident.as_ref().and_then(|i| i.btime),
         mount_point: ident.as_ref().is_some_and(|i| i.mount_point),
         contains_mount: ident.as_ref().is_some_and(|i| i.contains_mount),
+        // protocol 15: computed now from the canonical path, owner and mode (never recorded)
+        scratch: kind == 2 && canon.as_deref().is_some_and(crate::agent::is_scratch),
     }
 }
 
@@ -537,6 +539,8 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
                 send(Msg::Error(msg::Error { id, code: code::BUSY, message: "no thread for the probe".into() }));
             }
         }
+        Msg::ScratchNew(q) => send(Msg::ScratchMade(crate::agent::scratch_new(q.id))),
+        Msg::AgentFind(q) => send(Msg::AgentFound(crate::agent::agent_find(&q))),
         Msg::MkTemp(q) => match mk_temp(host, &q.prefix) {
             Ok(d) => send(Msg::Done(msg::Done { id: q.id, path: Some(rp(&d)) })),
             Err(e) => send(Msg::Error(msg::Error { id: q.id, code: code::IO, message: e.to_string() })),

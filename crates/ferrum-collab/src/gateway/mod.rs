@@ -589,6 +589,8 @@ fn path_info(sh: &Arc<Shared>, q: msg::PathQuery) -> Msg {
         btime: None,
         mount_point: false,
         contains_mount: false,
+        // a guest never learns that a host folder is a scratch folder (no trust from it)
+        scratch: false,
     })
 }
 

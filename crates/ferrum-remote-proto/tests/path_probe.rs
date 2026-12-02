@@ -6,7 +6,7 @@ use ferrum_remote_proto::version::{self, CAP_PATH_PROBE, CAPABILITIES, MIN_COMPA
 
 #[test]
 fn path_probe_round_trips_and_is_announced() {
-    assert_eq!(PROTOCOL_VERSION, 14);
+    const { assert!(PROTOCOL_VERSION >= 14) };
     assert_eq!(MIN_COMPATIBLE, 1, "additions never raise the minimum");
     assert!(version::check((14, 1), (13, 1)).is_ok());
     assert!(version::check((13, 1), (14, 1)).is_ok());

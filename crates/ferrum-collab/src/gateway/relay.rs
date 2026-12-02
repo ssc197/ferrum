@@ -131,6 +131,8 @@ pub(crate) fn path_info(share: &RelayShare, jail: &Jail, q: msg::PathQuery) -> M
             btime: None,
             mount_point: false,
             contains_mount: false,
+            // a guest never learns that a host folder is a scratch folder (no trust from it)
+            scratch: false,
         }),
         Err(RelayRefusal::Offline(t)) => Msg::Error(msg::Error { id: q.id, code: code::DISCONNECTED, message: t }),
         Err(RelayRefusal::NotFound(_)) => Msg::Error(msg::Error { id: q.id, code: code::NOT_FOUND, message: "not found".into() }),

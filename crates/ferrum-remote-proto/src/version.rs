@@ -72,7 +72,14 @@
 /// `PathProbed` on the control channel (kinds, small reads, directory listings in one round
 /// trip), for Ctrl+click's resolver and definition search in a remote window. Without it a
 /// remote window's Ctrl+click has the language server and the same-file fallback only.
-pub const PROTOCOL_VERSION: u16 = 14;
+/// 15 = Agent Mode (additive): `AgentPaths` / `AgentPathsDone` on
+/// the agent host channel ([`CAP_AGENT_PATHS`]: the remote `@` of a window whose finder is
+/// dormant); `ScratchNew` / `ScratchMade`, `AgentFind` / `AgentFound` on the control
+/// channel and `PathInfo.scratch` ([`CAP_AGENT_SCRATCH`]: a chat without a project in a
+/// scratch folder on the remote host, created and recognised by the server with the rules
+/// of `ferrum_agent::scratch`). Without them: `@` lists the files named in the chat and asks
+/// to reconnect; no scratch folder on that host.
+pub const PROTOCOL_VERSION: u16 = 15;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -107,7 +114,16 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_ROUTINES,
     CAP_AGENT_HISTORY,
     CAP_PATH_PROBE,
+    CAP_AGENT_PATHS,
+    CAP_AGENT_SCRATCH,
 ];
+
+/// The agent host channel answers `AgentPaths` (protocol 15).
+pub const CAP_AGENT_PATHS: &str = "agent-paths";
+
+/// The server makes and recognises scratch folders (`ScratchNew`, `AgentFind`,
+/// `PathInfo.scratch`; protocol 15).
+pub const CAP_AGENT_SCRATCH: &str = "agent-scratch";
 
 /// The server answers `PathProbe` (protocol 14, see [`PROTOCOL_VERSION`]).
 pub const CAP_PATH_PROBE: &str = "path-probe";
