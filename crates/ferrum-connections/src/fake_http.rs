@@ -9,6 +9,7 @@
 //! | `/echo` | `text/plain`: the method, target and headers, then every credential it received (the `Authorization` value, a Bearer token, a Basic pair and its halves, `X-*` header values, query values of 8+ bytes) in plain, base64 (both alphabets, padded and not, after 1 and 2 other bytes), percent-encoded (upper, lower, form), hex (lower, upper) and JSON-escaped forms |
 //! | `/echo-json` | the same credentials as a JSON document |
 //! | `/headers` | response headers carrying the credential (`x-request-id`, `location`), plus `set-cookie`, `www-authenticate`, `x-ratelimit-remaining`, `x-custom` |
+//! | `/concat?a=…&b=…` | `text/plain`: the two values joined |
 //! | `/split` | chunked body with the Bearer token cut in two chunks, sent 30 ms apart |
 //! | `/redirect/same`, `/redirect/other`, `/redirect/307` | 302 to `/echo` here; 302 / 307 to `<other_origin>/echo` |
 //! | `/slow?ms=N` | the answer after N ms; `/slow-body?ms=N`: half the body, N ms, the rest |
@@ -284,7 +285,20 @@ fn serve(tcp: TcpStream, sh: &Shared) {
             let _ = stream.write_all(format!("{:x}\r\n{b}\r\n0\r\n\r\n", b.len()).as_bytes());
             let _ = stream.flush();
         }
-        "/redirect/same" => respond(&mut stream, 302, &[("Location", "/echo".into())], b""),
+        "/concat" => {
+            // The values of `a` and `b` joined: a value the request did not carry whole.
+            let get = |n: &str| {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{n}=")))
+                    .and_then(|v| percent_encoding::percent_decode_str(v).decode_utf8().ok())
+                    .map(|v| v.into_owned())
+                    .unwrap_or_default()
+            };
+            let text = format!("{}{}", get("a"), get("b"));
+            respond(&mut stream, 200, &[("Content-Type", "text/plain; charset=utf-8".into())], text.as_bytes());
+        }
+        "/redirect/same" =>respond(&mut stream, 302, &[("Location", "/echo".into())], b""),
         "/redirect/other" => respond(&mut stream, 302, &[("Location", format!("{other}/echo"))], b""),
         "/redirect/307" => respond(
             &mut stream,
