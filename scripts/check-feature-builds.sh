@@ -17,4 +17,7 @@ for flags in "--no-default-features" ""; do
     # shellcheck disable=SC2086
     run cargo test -p ferrum-gfx $flags --lib
 done
+echo "== ferrum-gfx without the bundled symbols font =="
+run cargo clippy -p ferrum-gfx --no-default-features --features gpu --all-targets -- -D warnings
+run cargo test -p ferrum-gfx --no-default-features --features gpu --lib
 echo "all feature builds OK"

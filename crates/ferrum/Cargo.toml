@@ -31,9 +31,11 @@ ferrum-collab = { path = "../ferrum-collab" }
 ferrum-remote-proto = { path = "../ferrum-remote-proto" }
 
 [features]
-default = ["gpu"]
+default = ["gpu", "bundled-symbols-font"]
 # The wgpu renderer; without it the GPU backend falls back to the CPU renderer.
 gpu = ["ferrum-gfx/gpu"]
+# The symbols (icon) font inside the binary; without it the font is a downloadable component.
+bundled-symbols-font = ["ferrum-gfx/bundled-symbols-font"]
 # Embed the static Linux `ferrum-server` (built by scripts/build-server.sh) so the Windows
 # build can install it into WSL distributions (see build.rs).
 embed-server = []

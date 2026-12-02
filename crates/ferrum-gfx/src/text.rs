@@ -537,6 +537,42 @@ impl TextSystem {
         self.pua.clear();
     }
 
+    /// Where the symbols font comes from: `"bundled"` (inside the binary), `"component"`
+    /// (the loader of [`crate::fonts::set_symbols_loader`] or [`TextSystem::add_symbols_font`])
+    /// or `"none"` (icons fall back like any missing glyph).
+    pub fn symbols_source(&self) -> &'static str {
+        if cfg!(feature = "bundled-symbols-font") {
+            return "bundled";
+        }
+        let p = crate::fonts::COMPONENT_DATA.load(std::sync::atomic::Ordering::Relaxed);
+        let has = p != 0
+            && self.fs.db().faces().any(|f| {
+                crate::fonts::is_bundled(&f.source) && f.families.iter().any(|(n, _)| n == crate::fonts::SYMBOLS_FAMILY)
+            });
+        if has { "component" } else { "none" }
+    }
+
+    /// Adds the symbols font at run time (a downloaded or installed component) and clears
+    /// the symbol cache. False, and nothing changes, when `data` does not parse as
+    /// "Symbols Nerd Font Mono" or when the font is already bundled. Call it on the UI
+    /// thread only with bytes already read (it parses, it does no file or network I/O).
+    pub fn add_symbols_font(&mut self, data: Vec<u8>) -> bool {
+        #[cfg(feature = "bundled-symbols-font")]
+        {
+            let _ = data;
+            false
+        }
+        #[cfg(not(feature = "bundled-symbols-font"))]
+        {
+            if !add_symbols_to_db(self.fs.db_mut(), data) {
+                return false;
+            }
+            self.pua.clear();
+            self.cache.clear();
+            true
+        }
+    }
+
     /// Whether the installed (or bundled) family `family` has a glyph for `ch` (its
     /// regular face; case-insensitive name).
     pub fn has_glyph(&mut self, family: &str, ch: char) -> bool {
@@ -1210,12 +1246,50 @@ fn resolve_family(fs: &FontSystem, list: &str, want_mono: bool) -> Option<String
     None
 }
 
+/// Loads `data` as the symbols face. Kept only when it parses as one face of
+/// "Symbols Nerd Font Mono"; a face from an earlier call is replaced. Records the address
+/// of the data so `fonts::is_bundled` recognises the face.
+#[cfg(not(feature = "bundled-symbols-font"))]
+fn add_symbols_to_db(db: &mut fontdb::Database, data: Vec<u8>) -> bool {
+    let data = Arc::new(data);
+    let mut scratch = fontdb::Database::new();
+    let ids = scratch.load_font_source(fontdb::Source::Binary(data.clone()));
+    let ok = !ids.is_empty()
+        && scratch.faces().all(|f| f.families.iter().any(|(n, _)| n == crate::fonts::SYMBOLS_FAMILY));
+    if !ok {
+        return false;
+    }
+    let old: Vec<fontdb::ID> = db
+        .faces()
+        .filter(|f| {
+            matches!(&f.source, fontdb::Source::Binary(d)
+                if (**d).as_ref().as_ptr() as usize == crate::fonts::COMPONENT_DATA.load(std::sync::atomic::Ordering::Relaxed))
+        })
+        .map(|f| f.id)
+        .collect();
+    for id in old {
+        db.remove_face(id);
+    }
+    let ptr = (*data).as_ptr() as usize;
+    crate::fonts::COMPONENT_DATA.store(ptr, std::sync::atomic::Ordering::Relaxed);
+    !db.load_font_source(fontdb::Source::Binary(data)).is_empty()
+}
+
 /// Build the font database: the system fonts plus the bundled ones (`crate::fonts`). Only
 /// metadata is parsed; system font data is mmapped on first use, bundled data is already
 /// in the binary.
 pub(crate) fn load_font_system() -> FontSystem {
     let t = std::time::Instant::now();
-    let fs = FontSystem::new_with_fonts(crate::fonts::sources());
+    #[allow(unused_mut)]
+    let mut fs = FontSystem::new_with_fonts(crate::fonts::sources());
+    // Without the bundled symbols font the loader (set by the app; it reads the installed
+    // component) supplies it. This runs on the `ferrum-fonts` thread, never the UI thread.
+    #[cfg(not(feature = "bundled-symbols-font"))]
+    if let Some(data) = crate::fonts::load_symbols()
+        && !add_symbols_to_db(fs.db_mut(), data)
+    {
+        log::warn!("the symbols font from the loader is not Symbols Nerd Font Mono; ignored");
+    }
     log::debug!("font db: {} faces in {:?}", fs.db().len(), t.elapsed());
     fs
 }
@@ -1402,6 +1476,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "bundled-symbols-font")]
     fn has_glyph_reads_the_character_map() {
         let mut t = bundled_only();
         assert!(t.has_glyph("JetBrains Mono", 'a'));
@@ -1413,6 +1488,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "bundled-symbols-font")]
     fn font_for_pua_prefers_the_configured_font_then_the_bundled_symbols() {
         let mut t = bundled_only();
         // The configured font has the glyph: it is used.
@@ -1432,6 +1508,44 @@ mod tests {
         assert_eq!(t.font_for_pua('\u{F07B}', FontId::MONO), Some(f));
     }
 
+    /// The recorded address of the added symbols face is process-wide (one text system in
+    /// the app): tests that add one run one at a time.
+    #[cfg(not(feature = "bundled-symbols-font"))]
+    static ADDS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[cfg(not(feature = "bundled-symbols-font"))]
+    fn without_the_font_symbols_come_from_the_loader() {
+        let _g = ADDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = TextSystem::with_font_system(load_font_system(), TextConfig::default());
+        assert_eq!(t.symbols_source(), "none");
+        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/fonts/SymbolsNerdFontMono-Regular.ttf")).unwrap();
+        assert!(t.add_symbols_font(data));
+        assert_eq!(t.symbols_source(), "component");
+        assert!(t.has_glyph(crate::fonts::SYMBOLS_FAMILY, '\u{F07B}'));
+    }
+
+    #[test]
+    #[cfg(not(feature = "bundled-symbols-font"))]
+    fn add_symbols_font_refuses_other_fonts() {
+        let mut t = TextSystem::new(TextConfig::default());
+        assert!(!t.add_symbols_font(crate::fonts::BUNDLED[0].1.to_vec()));
+        assert_eq!(t.symbols_source(), "none");
+    }
+
+    #[test]
+    #[cfg(not(feature = "bundled-symbols-font"))]
+    fn without_the_font_a_symbol_falls_back_like_a_missing_glyph() {
+        let _g = ADDS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = bundled_only();
+        assert_eq!(t.font_for_pua('\u{F07B}', FontId::MONO), None);
+        let line = t.shape_line("a\u{F07B}b", FontId::MONO, 14.0, &[]);
+        assert_eq!(line.glyphs.len(), 3, "a missing glyph is still one (notdef) glyph");
+        assert!(t.add_symbols_font(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/fonts/SymbolsNerdFontMono-Regular.ttf")).unwrap()));
+        let f = t.font_for_pua('\u{F07B}', FontId::MONO).expect("the added font, cache cleared");
+        assert_eq!(t.resolved_family(f), Some(crate::fonts::SYMBOLS_FAMILY));
+    }
+
     #[test]
     fn installed_nerd_fonts_are_tried_symbols_first_then_by_name() {
         let installed = ["Hack Nerd Font Mono", "DejaVu Sans", "Symbols Nerd Font", "FiraCode Nerd Font", "Symbols Nerd Font Mono", "Hack Nerd Font Mono"];
@@ -1443,6 +1557,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "bundled-symbols-font")]
     fn shaping_takes_private_use_characters_from_the_symbol_chain() {
         let mut t = bundled_only();
         let face = |t: &TextSystem, family: &str| t.fs.db().faces().find(|f| f.families[0].0 == family).map(|f| f.id).expect("face");

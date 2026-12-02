@@ -9,7 +9,8 @@
 //! `Source::Binary` over the `&'static [u8]` (no copy), so a page is only touched when a
 //! glyph of that face is actually shaped or rasterised.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Family name the UI font is configured by (`TextConfig::ui_family`, settings).
 pub const UI_FAMILY: &str = "Inter";
@@ -24,6 +25,7 @@ pub const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
 pub const SYMBOLS_FILE: &str = "SymbolsNerdFontMono-Regular.ttf";
 
 /// `(file name, bytes)` of every bundled face.
+#[cfg(feature = "bundled-symbols-font")]
 pub const BUNDLED: [(&str, &[u8]); 6] = [
     ("InterVariable.ttf", include_bytes!("../fonts/InterVariable.ttf")),
     ("JetBrainsMono-Regular.ttf", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
@@ -36,6 +38,37 @@ pub const BUNDLED: [(&str, &[u8]); 6] = [
     //   file    sha256 fe471e538392f51910faab985fa8e192a39dd3426125edd15b71b3680df0e749 (2,610,012 B)
     (SYMBOLS_FILE, include_bytes!("../fonts/SymbolsNerdFontMono-Regular.ttf")),
 ];
+
+/// `(file name, bytes)` of every bundled face (without the symbols font: it comes from
+/// [`set_symbols_loader`] or [`crate::TextSystem::add_symbols_font`]).
+#[cfg(not(feature = "bundled-symbols-font"))]
+pub const BUNDLED: [(&str, &[u8]); 5] = [
+    ("InterVariable.ttf", include_bytes!("../fonts/InterVariable.ttf")),
+    ("JetBrainsMono-Regular.ttf", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
+    ("JetBrainsMono-Italic.ttf", include_bytes!("../fonts/JetBrainsMono-Italic.ttf")),
+    ("JetBrainsMono-Bold.ttf", include_bytes!("../fonts/JetBrainsMono-Bold.ttf")),
+    ("JetBrainsMono-BoldItalic.ttf", include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf")),
+];
+
+type SymbolsLoader = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+static SYMBOLS_LOADER: OnceLock<SymbolsLoader> = OnceLock::new();
+/// Address of the data of the symbols face that came from the loader or `add_symbols_font`
+/// (0 when there is none), so [`is_bundled`] can recognise it.
+pub(crate) static COMPONENT_DATA: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers where the symbols font comes from when it is not bundled (feature
+/// `bundled-symbols-font` off). The loader returns the font file or `None`; it runs once per
+/// font-system load, on the `ferrum-fonts` thread (never the UI thread), only when the
+/// feature is off. The first call wins; later calls are ignored.
+pub fn set_symbols_loader(f: Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>) {
+    let _ = SYMBOLS_LOADER.set(f);
+}
+
+/// The font file the loader gives, when the feature is off and a loader is set.
+#[cfg(not(feature = "bundled-symbols-font"))]
+pub(crate) fn load_symbols() -> Option<Vec<u8>> {
+    SYMBOLS_LOADER.get().and_then(|f| f())
+}
 
 /// The family a bundled face answers to for `name` when `name` itself is not installed
 /// ("Inter" → "Inter Variable").
@@ -50,6 +83,7 @@ pub fn is_bundled(source: &fontdb::Source) -> bool {
         fontdb::Source::Binary(data) => {
             let p = (**data).as_ref().as_ptr();
             BUNDLED.iter().any(|(_, b)| std::ptr::eq(p, b.as_ptr()))
+                || (p as usize == COMPONENT_DATA.load(Ordering::Relaxed) && p as usize != 0)
         }
         _ => false,
     }
@@ -80,10 +114,11 @@ mod tests {
         assert_eq!(alias("inter"), Some(UI_FAMILY_VARIABLE));
         assert_eq!(alias("JetBrains Mono"), None);
         assert_eq!(fams.iter().filter(|f| *f == MONO_FAMILY).count(), 4, "{fams:?}");
-        assert!(fams.iter().any(|f| f == SYMBOLS_FAMILY), "{fams:?}");
+        assert_eq!(fams.iter().any(|f| f == SYMBOLS_FAMILY), cfg!(feature = "bundled-symbols-font"), "{fams:?}");
     }
 
     #[test]
+    #[cfg(feature = "bundled-symbols-font")]
     fn the_symbols_font_is_the_pinned_release_file() {
         let (name, data) = BUNDLED.iter().find(|(n, _)| *n == SYMBOLS_FILE).expect("bundled");
         assert_eq!(*name, "SymbolsNerdFontMono-Regular.ttf");
@@ -99,6 +134,8 @@ mod tests {
         // The same bytes loaded from elsewhere (an installed copy) are not "bundled".
         db.load_font_data(BUNDLED[0].1.to_vec());
         let bundled: Vec<bool> = db.faces().map(|f| is_bundled(&f.source)).collect();
-        assert_eq!(bundled, [true, true, true, true, true, true, false]);
+        let mut want = vec![true; BUNDLED.len()];
+        want.push(false);
+        assert_eq!(bundled, want);
     }
 }

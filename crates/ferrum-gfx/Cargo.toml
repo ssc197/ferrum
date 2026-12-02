@@ -6,8 +6,12 @@ description = "Ferrum window, GPU renderer, text shaping, input events, clipboar
 
 [features]
 # The wgpu renderer. Without it the GPU backend falls back to the CPU renderer and wgpu is not linked.
-default = ["gpu"]
+default = ["gpu", "bundled-symbols-font"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Symbols Nerd Font Mono (about 2.6 MB) inside the binary. Without it the font comes from
+# `fonts::set_symbols_loader` or `TextSystem::add_symbols_font`; with neither, icons fall back
+# like any missing glyph.
+bundled-symbols-font = []
 
 [dependencies]
 ferrum-platform = { path = "../ferrum-platform" }
