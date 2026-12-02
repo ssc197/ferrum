@@ -471,3 +471,98 @@ fn a_second_escape_cancels_the_form_and_asks_when_it_changed() {
     assert_eq!(c["connections"]["form"]["rows"][1]["value"], "Orders");
     assert_eq!(form(&e, "d.json"), Value::Null, "Discard closed it");
 }
+
+/// The customize view's own dump (`/sidebarViews/<i>`) in the dump `name`.
+fn custom_view(e: &Env, name: &str) -> Value {
+    state(e, name)["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.agentCustomizations").map(|v| v["state"].clone()).expect("the view")
+}
+
+#[test]
+fn an_environments_controls_do_not_overlap_in_a_narrow_side_bar() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += &set("env.add", json!("stage"));
+    s += &set("env.add", json!("prod"));
+    // the side bar starts at x 60, 248 wide; its sash is 4 px right of it
+    let mut cur = 248.0;
+    let widths = [170.0, 200.0, 240.0, 320.0];
+    for w in widths {
+        s += &format!("drag {} 400 {} 400\n", 60.0 + cur + 4.0, 60.0 + w + 4.0);
+        cur = w;
+        s += &dump(&e, &format!("w{w}.json"));
+    }
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for w in widths {
+        let name = format!("w{w}.json");
+        let side = rect(&state(&e, &name)["layout"]["sidebar"]);
+        assert!((side[2] - w).abs() < 1.0, "the side bar is {w} wide: {side:?}");
+        for i in 0..2 {
+            let ids: Vec<String> = ["name", "protected", "reads", "base_url", "up", "down", "remove"].iter().map(|p| format!("env.{i}.{p}")).collect();
+            let rects: Vec<(String, [f64; 4])> = ids.iter().map(|id| (id.clone(), rect(&row(&e, &name, id)["rect"]))).collect();
+            for (a, ra) in &rects {
+                assert!(ra[0] >= side[0] - 0.5 && ra[0] + ra[2] <= side[0] + side[2] + 0.5, "{a} inside the side bar at {w}: {ra:?} {side:?}");
+                for (b, rb) in &rects {
+                    let overlap = a != b && ra[0] < rb[0] + rb[2] && rb[0] < ra[0] + ra[2] && ra[1] < rb[1] + rb[3] && rb[1] < ra[1] + ra[3];
+                    assert!(!overlap, "at {w}: {a} {ra:?} overlaps {b} {rb:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_cancel_button_asks_when_the_draft_changed() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += "click-at /connections/form/cancel\n";
+    s += &dump(&e, "a.json");
+    s += &cmd("connections.addTemplate", Value::Null);
+    s += &set("name", json!("orders"));
+    s += "click-at /connections/form/cancel\nwait-for 5000 /modal != null\n";
+    s += &dump(&e, "b.json");
+    s += "advance 500\nkey escape\nwait 200\n";
+    s += &dump(&e, "c.json");
+    // the keyboard: Cancel focused, Enter
+    s += "click-at /connections/form/rows/0/rect\nkey shift+tab\nkey enter\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait 200\n";
+    s += &dump(&e, "d.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(form(&e, "a.json"), Value::Null, "no changes: closed at once");
+    assert_eq!(state(&e, "a.json")["modal"], Value::Null);
+    let b = state(&e, "b.json");
+    assert_eq!(b["modal"]["message"], "Discard the new template?");
+    assert!(b["connections"]["form"].is_object(), "open while asking");
+    assert_eq!(row(&e, "c.json", "name")["value"], "orders", "Cancel in the question keeps it");
+    assert_eq!(form(&e, "d.json"), Value::Null, "Discard closed it");
+}
+
+#[test]
+fn up_and_down_stay_in_the_form() {
+    let e = env();
+    let mut second = catalogs_template("http://127.0.0.1:9");
+    second.name = "catalogs-b".into();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9"), second], &[]);
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    // the first template's row selected (the filter keeps the Connections rows in view)
+    s += &cmd("agentCustomizations.filter", json!({"text": "catalogs"}));
+    s += "wait-for 15000 /connections/tree/painted > 0\nclick-at /connections/tree/list/3/rect\n";
+    s += &dump(&e, "s.json");
+    s += "click-at /connections/form/rows/0/rect\nkey down\nkey down\nkey up\n";
+    s += &dump(&e, "a.json");
+    // a switch row too
+    s += "key tab tab tab\nkey down\n";
+    s += &dump(&e, "b.json");
+    // the check that the list does take Down once the form lets go (Escape leaves the field)
+    s += "key escape\nkey down\n";
+    s += &dump(&e, "c.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let selected = custom_view(&e, "s.json")["selected"].clone();
+    assert_eq!(selected, "t:catalogs", "{}", custom_view(&e, "s.json"));
+    assert_eq!(form(&e, "a.json")["focus"], "name");
+    assert_eq!(custom_view(&e, "a.json")["selected"], selected, "the list selection did not move");
+    assert_eq!(form(&e, "b.json")["focus"], "has_projects");
+    assert_eq!(custom_view(&e, "b.json")["selected"], selected);
+    assert_ne!(custom_view(&e, "c.json")["selected"], selected, "outside the form Down moves the list");
+}

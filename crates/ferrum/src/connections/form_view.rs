@@ -214,15 +214,20 @@ fn layout(f: &TemplateForm, fv: &FormView, m: &Metrics, width: f32) -> (Vec<Plac
             let b = m.px(22.0);
             let reads_w = m.px(70.0);
             let prot_w = m.px(16.0) + m.px(6.0) + 9.0 * m.ui_small * 0.55 + m.px(4.0);
-            let name_w = (cw - reads_w - prot_w - gap * 2.0).max(m.px(48.0));
+            // a narrow side bar: the reads pick goes to a line of its own
+            let one_line = cw >= m.px(48.0) + prot_w + reads_w + gap * 2.0;
+            let name_w = if one_line { cw - reads_w - prot_w - gap * 2.0 } else { (cw - prot_w - gap).max(m.px(24.0)) };
             let nr = Rect::new(x, l.y, name_w, lh);
             l.put(nr, Piece::Row(r.clone()), Some((nr, hit_of(r))));
             if let Some(p) = part("protected") {
                 let pr = Rect::new(nr.right() + gap, l.y + (lh - line_h) * 0.5, prot_w, line_h);
                 l.put(pr, Piece::Row(p.clone()), Some((pr, hit_of(p))));
             }
+            if !one_line {
+                l.y += lh + m.px(4.0);
+            }
             if let Some(p) = part("reads") {
-                let rr = Rect::new(pad + w - reads_w, l.y, reads_w, lh);
+                let rr = if one_line { Rect::new(pad + w - reads_w, l.y, reads_w, lh) } else { Rect::new(x, l.y, reads_w.min(cw), lh) };
                 l.put(rr, Piece::Row(p.clone()), Some((rr, hit_of(p))));
             }
             l.y += lh + m.px(4.0);
@@ -290,7 +295,7 @@ fn layout(f: &TemplateForm, fv: &FormView, m: &Metrics, width: f32) -> (Vec<Plac
                 let h = match kind {
                     FieldKind::MultiLine => {
                         let text = if fv.focus.as_deref() == Some(r.id.as_str()) { fv.area.text() } else { r.value.as_str() };
-                        area_lines(text) as f32 * m.px(18.0) + 6.0
+                        area_lines(text) as f32 * m.px(18.0) + m.px(6.0)
                     }
                     _ => lh,
                 };
@@ -573,7 +578,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
                         let lh = m.px(18.0);
                         scene.push_clip(r.intersect(&clip));
                         for (k, line) in row.value.split('\n').take(8).enumerate() {
-                            text(scene, cx, line, m.ui, th.input_fg, Rect::new(r.x + m.px(6.0), r.y + 3.0 + k as f32 * lh, r.w - m.px(12.0), lh));
+                            text(scene, cx, line, m.ui, th.input_fg, Rect::new(r.x + m.px(6.0), r.y + m.px(3.0) + k as f32 * lh, r.w - m.px(12.0), lh));
                         }
                         scene.pop_clip();
                     }
@@ -717,8 +722,8 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &FHit) {
             save(wb, cx);
         }
         FHit::Cancel => {
-            set_focus(wb, None);
-            wb.run_command(cx, "connections.form.cancel", &json!({}));
+            set_focus(wb, Some(CANCEL.into()));
+            cancel_asking(wb, cx);
         }
     }
     cx.request_redraw();
@@ -801,15 +806,15 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             if id == SAVE {
                 save(wb, cx);
             } else {
-                set_focus(wb, None);
-                wb.run_command(cx, "connections.form.cancel", &json!({}));
+                cancel_asking(wb, cx);
             }
             return done(cx);
         }
-        return false;
+        // Up and Down stay in the form (they never move the list's selection)
+        return matches!(key, Key::Up | Key::Down);
     }
     let Some(r) = row else { return false };
-    match (&r.kind, key) {
+    let used = match (&r.kind, key) {
         (FieldKind::Text | FieldKind::Number, Key::Enter) => {
             if r.id.ends_with(".add") {
                 let t = fv(wb).input.text().to_string();
@@ -834,7 +839,9 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             done(cx)
         }
         _ => false,
-    }
+    };
+    // Up and Down stay in the form (they never move the list's selection)
+    used || matches!(key, Key::Up | Key::Down)
 }
 
 /// An edit of the focused text row: the control takes it, and a change is set at once
