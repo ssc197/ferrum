@@ -118,9 +118,11 @@ impl StatusBar {
     /// Paint the bar: `ui.label` text on the frame, the left group from
     /// `left_x`, the right group ending 16 px from the right, 18 px between items; an
     /// item's hit rect is its content + 6 px each side, full height. Items with a
-    /// background are pills (20 high, radius 10, a 6 px dot + text).
+    /// background are pills (20 high, radius 10, a 6 px dot + text). An item whose `command` is
+    /// not registered (its feature is off) is not painted: `command_exists` is one hash lookup
+    /// per item.
     #[allow(clippy::too_many_arguments)]
-    pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, rect: Rect, left_x: f32, th: &UiTheme, m: &Metrics, bg: Color) {
+    pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, rect: Rect, left_x: f32, th: &UiTheme, m: &Metrics, bg: Color, command_exists: &dyn Fn(&str) -> bool) {
         self.hits.clear();
         if bg.a > 0.0 {
             scene.fill_rect(rect, bg);
@@ -131,9 +133,10 @@ impl StatusBar {
         let dot_w = m.px(6.0);
         let fs = m.px(12.0);
         let pill_pad = m.px(10.0) - pad;
-        let mut left: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].align == Align::Left).collect();
+        let shown = |it: &StatusItem| it.command.as_deref().is_none_or(command_exists);
+        let mut left: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].align == Align::Left && shown(&self.items[i])).collect();
         left.sort_by_key(|&i| -self.items[i].priority);
-        let mut right: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].align == Align::Right).collect();
+        let mut right: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].align == Align::Right && shown(&self.items[i])).collect();
         // Laid out from the right edge: lowest priority right-most.
         right.sort_by_key(|&i| self.items[i].priority);
         let pill = |it: &StatusItem| it.background.is_some() && !it.text.is_empty();

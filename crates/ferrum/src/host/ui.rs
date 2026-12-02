@@ -43,6 +43,11 @@ pub enum HostTarget {
 
 /// The remote indicator (called from `Workbench::update_builtin_status`).
 pub fn decorate_status(wb: &mut Workbench) {
+    // Remote development is off: no indicator in a local window.
+    if !wb.features.on(crate::features::Feature::Remote) && matches!(wb.host, Host::Local) {
+        wb.status.remove(STATUS_ID);
+        return;
+    }
     let bg = wb.theme.status_remote_bg;
     let fg = wb.theme.status_remote_fg;
     let in_wsl = local_folder_in_wsl(wb);

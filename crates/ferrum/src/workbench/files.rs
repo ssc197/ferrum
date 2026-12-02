@@ -155,6 +155,16 @@ impl Workbench {
         // `--remote wsl+<distro> <path>` / `--folder-uri`: the window starts on that host.
         // `--join <link>`: an empty window joins the session in place.
         // `--open-url <ferrum://...>`: the join prompt with the link (never a join by itself).
+        // A feature that is off has no flag handling here: the argument is dropped quietly
+        if !self.features.on(crate::features::Feature::Collaboration) {
+            let (url, join) = (self.start.open_url.take(), self.start.join.take());
+            if url.is_some() || join.is_some() {
+                log::info!("Collaboration is turned off: a link given at start-up is ignored");
+            }
+        }
+        if !self.features.on(crate::features::Feature::Remote) && self.start.remote.take().is_some() {
+            log::info!("Remote development is turned off: a remote folder given at start-up is ignored");
+        }
         if let Some(u) = self.start.open_url.take() {
             match u {
                 crate::collab::url::UrlArg::Join(link) => crate::collab::commands::prompt_join_with(self, cx, Some(link)),

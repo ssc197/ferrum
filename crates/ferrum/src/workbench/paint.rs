@@ -383,7 +383,8 @@ impl Workbench {
         // The left group starts at the side bar's left edge + 2 (EDGE + 2 without a side bar).
         let left_x = if l.sidebar.w > 0.0 { l.sidebar.x } else { l.activity.x } + m.px(2.0);
         if !agent {
-            self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT);
+            let cmds = &self.commands;
+            self.status.paint(scene, cx, l.status, left_x, &th, &m, Color::TRANSPARENT, &|c| cmds.get(c).is_some());
         }
         super::chrome_focus::paint_ring(self, scene);
 
@@ -512,21 +513,27 @@ impl Workbench {
             right += m.px(10.0) - m.px(12.0);
         }
         let ch = m.px(26.0);
+        // The Chat button belongs to Agents: with Agents off there is none and the Share button
+        // takes its place.
+        let agents = self.features.on(crate::features::Feature::Agents);
         let cw = match self.chat_label_w() {
-            Some(lw) => m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0),
-            None => ch,
+            Some(lw) if agents => m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0),
+            _ if agents => ch,
+            _ => 0.0,
         };
-        out.push((Rect::new((right - cw).round(), (t.y + (t.h - ch) * 0.5).round(), cw.round(), ch), Hit::TitleChat));
+        if agents {
+            out.push((Rect::new((right - cw).round(), (t.y + (t.h - ch) * 0.5).round(), cw.round(), ch), Hit::TitleChat));
+        }
         // The Share button, 8 px left of Chat.
         let mut left = (right - cw).round();
-        if crate::collab::ui::share_visible(self) {
+        if self.features.on(crate::features::Feature::Collaboration) && crate::collab::ui::share_visible(self) {
             let sw = crate::collab::ui::share_width(self);
             let x = left - m.px(8.0) - sw;
             out.push((Rect::new(x.round(), (t.y + (t.h - ch) * 0.5).round(), sw.round(), ch), Hit::TitleShare));
             left = x.round();
         }
         // The avatar stack: where the Share button is (guest) or left of it.
-        if let Some(aw) = crate::collab::ui::avatars_width(self) {
+        if let Some(aw) = crate::collab::ui::avatars_width(self).filter(|_| self.features.on(crate::features::Feature::Collaboration)) {
             let ah = m.px(24.0);
             out.push((Rect::new((left - m.px(8.0) - aw).round(), (t.y + (t.h - ah) * 0.5).round(), aw.round(), ah), Hit::TitleAvatars));
         }

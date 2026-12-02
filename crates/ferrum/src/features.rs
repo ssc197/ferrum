@@ -96,6 +96,11 @@ impl Features {
         Features((1u8 << Feature::ALL.len()) - 1)
     }
 
+    /// No feature: what [`Workbench::features_installed`] starts as.
+    pub fn none() -> Features {
+        Features(0)
+    }
+
     pub fn on(self, f: Feature) -> bool {
         self.0 & (1 << f.index()) != 0
     }
@@ -140,11 +145,38 @@ fn warn_invalid(user: &Map<String, Value>) {
     }
 }
 
-/// `/features` of the state dump: `{"<id>": {"on", "commands", "registered"}}`. The counts
+/// Install a feature: run its install function inside the feature's command scope, record the
+/// views it registers in `wb.feature_views`, once per process. A feature that is off is not
+/// installed at all: no view, extension, decoration, subscription or command. The switches
+/// are read once at start-up, so a feature that is off stays uninstalled until a later task
+/// installs it live.
+pub fn install(wb: &mut Workbench, f: Feature) {
+    if !wb.features.on(f) || wb.features_installed.on(f) {
+        return;
+    }
+    wb.features_installed = wb.features_installed.with(f, true);
+    wb.commands.begin_feature(f);
+    wb.installing = Some(f);
+    match f {
+        Feature::Agents => crate::agent::install(wb),
+        // The Collaboration commands are registered, tagged, with the built-in ones.
+        Feature::Collaboration => {}
+        // Not built in this tree yet.
+        Feature::Vault => {}
+        Feature::Remote => crate::host::ui::register(wb),
+        Feature::LanguageServers => crate::lsp::install(wb),
+    }
+    wb.installing = None;
+    wb.commands.end_feature();
+}
+
+/// `/features` of the state dump: `{"<id>": {"on", "commands", "registered"}}`: `registered`
+/// is what the feature put in the registry, `commands` how many of them are found now.
 pub fn dump(wb: &Workbench) -> Value {
     let mut m = Map::new();
     for f in Feature::ALL {
-        m.insert(f.id().to_string(), json!({"on": wb.features.on(f), "commands": 0, "registered": 0}));
+        let (registered, commands) = wb.commands.counts(f);
+        m.insert(f.id().to_string(), json!({"on": wb.features.on(f), "commands": commands, "registered": registered}));
     }
     Value::Object(m)
 }

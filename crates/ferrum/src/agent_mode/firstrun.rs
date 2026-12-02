@@ -230,8 +230,11 @@ pub fn choose(wb: &mut Workbench, cx: &mut Cx, mode: WindowMode, remember: bool)
 pub fn choose_startup_pick(wb: &mut Workbench) {
     use crate::quick_input::QuickItem;
     let cur = user_setting(&wb.settings).unwrap_or_else(|| "ask".into());
+    // With Agents off there is no mode to choose.
+    let agents = wb.features.on(crate::features::Feature::Agents);
     let items: Vec<QuickItem> = [("ide", "IDE"), ("agent", "Agent Mode"), ("ask", "Ask every time")]
         .iter()
+        .filter(|(id, _)| agents || *id == "ide")
         .map(|(id, l)| QuickItem { label: l.to_string(), id: id.to_string(), description: if *id == cur { "current".into() } else { String::new() }, ..Default::default() })
         .collect();
     crate::quick_input::open_pick(wb, "How should Ferrum start?", items, |wb, cx, it| {

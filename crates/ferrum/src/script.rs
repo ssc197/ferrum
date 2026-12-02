@@ -680,6 +680,17 @@ impl Runner {
                 }
                 self.layout_pass();
             }
+            "try-cmd" => {
+                // `try-cmd <id> [json]`: like `cmd`, but an unknown command is not an error (the
+                // toast "command '<id>' not found" is what a test looks at).
+                let (id, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let args: Value = if args.trim().is_empty() { Value::Null } else { serde_json::from_str(args.trim()).context("try-cmd args must be JSON")? };
+                let cx = self.h.cx();
+                self.wb.in_user_input = true;
+                let _ = self.wb.run_command(cx, id, &args);
+                self.wb.in_user_input = false;
+                self.layout_pass();
+            }
             "clipboard-image" => {
                 // clipboard-image <path> | none: the image on the (in-process) clipboard
                 let img = if rest.trim() == "none" {

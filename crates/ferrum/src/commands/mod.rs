@@ -14,6 +14,7 @@
 mod editor_cmds;
 pub mod workbench_cmds;
 
+use crate::features::{Feature, Features};
 use crate::workbench::Workbench;
 use ferrum_gfx::Cx;
 use serde_json::Value;
@@ -38,6 +39,9 @@ pub struct Command {
     /// keybindings. Set by [`Command::in_agent_mode`] or the policy of
     /// `agent_mode::commands::flagged_by_default` when registered.
     pub agent_mode: bool,
+    /// The optional feature that registered it (`None`: core). A command of a feature that is
+    /// switched off is not found by [`CommandRegistry::get`] and not listed by `iter`.
+    pub feature: Option<Feature>,
     pub handler: Handler,
 }
 
@@ -79,6 +83,7 @@ impl Command {
             palette: true,
             test_only: false,
             agent_mode: false,
+            feature: None,
             handler: Rc::new(handler),
         }
     }
@@ -112,12 +117,24 @@ impl Command {
     }
 }
 
-#[derive(Default)]
 pub struct CommandRegistry {
     cmds: Vec<Command>,
     by_id: HashMap<String, usize>,
     /// Scripted test mode: test-only commands are accepted.
     pub test_mode: bool,
+    /// The feature whose install function is running: what `register` tags commands with.
+    scope: Option<Feature>,
+    /// Which features are on. `get`, `iter` and `len` skip the commands of one that is off.
+    features: Features,
+    /// How many commands each feature registered (an in-memory count: `len` and `counts` never
+    /// walk the list).
+    tagged: [usize; Feature::ALL.len()],
+}
+
+impl Default for CommandRegistry {
+    fn default() -> Self {
+        CommandRegistry { cmds: Vec::new(), by_id: HashMap::new(), test_mode: false, scope: None, features: Features::all(), tagged: [0; Feature::ALL.len()] }
+    }
 }
 
 impl CommandRegistry {
@@ -127,7 +144,9 @@ impl CommandRegistry {
         workbench_cmds::register(&mut r);
         editor_cmds::register(&mut r);
         crate::terminal::register_commands(&mut r);
+        r.begin_feature(Feature::Collaboration);
         crate::collab::commands::register(&mut r);
+        r.end_feature();
         r
     }
 
@@ -138,7 +157,8 @@ impl CommandRegistry {
         if c.test_only && !self.test_mode {
             return;
         }
-        if self.by_id.contains_key(&c.id) {
+        let same_feature = self.by_id.get(&c.id).is_some_and(|&i| self.cmds[i].feature.is_some() && self.cmds[i].feature == self.scope);
+        if self.by_id.contains_key(&c.id) && !same_feature {
             log::error!("command {} registered twice (use override_command to replace one on purpose)", c.id);
             debug_assert!(false, "command {} registered twice", c.id);
         }
@@ -159,28 +179,67 @@ impl CommandRegistry {
 
     fn insert(&mut self, mut c: Command) {
         c.agent_mode |= crate::agent_mode::commands::flagged_by_default(&c.id);
+        c.feature = self.scope;
         if let Some(&i) = self.by_id.get(&c.id) {
+            if let Some(f) = self.cmds[i].feature {
+                self.tagged[f as usize] -= 1;
+            }
             self.cmds[i] = c;
+            if let Some(f) = self.cmds[i].feature {
+                self.tagged[f as usize] += 1;
+            }
         } else {
+            if let Some(f) = c.feature {
+                self.tagged[f as usize] += 1;
+            }
             self.by_id.insert(c.id.clone(), self.cmds.len());
             self.cmds.push(c);
         }
     }
 
-    pub fn get(&self, id: &str) -> Option<&Command> {
-        self.by_id.get(id).map(|&i| &self.cmds[i])
+    /// Commands registered from here to [`CommandRegistry::end_feature`] belong to `f`.
+    pub fn begin_feature(&mut self, f: Feature) {
+        self.scope = Some(f);
     }
 
+    pub fn end_feature(&mut self) {
+        self.scope = None;
+    }
+
+    /// Set which features are on (read once at start-up).
+    pub fn set_features(&mut self, f: Features) {
+        self.features = f;
+    }
+
+    /// `(registered, available)` commands of `f`: what the feature registered, and how many
+    /// of them are found now (0 while it is off).
+    pub fn counts(&self, f: Feature) -> (usize, usize) {
+        let n = self.tagged[f as usize];
+        (n, if self.features.on(f) { n } else { 0 })
+    }
+
+    fn visible(&self, c: &Command) -> bool {
+        c.feature.is_none_or(|f| self.features.on(f))
+    }
+
+    /// The command with this id, unless its feature is off. Every path that looks a command
+    /// up or runs one by id goes through here (one hash lookup and one bit test).
+    pub fn get(&self, id: &str) -> Option<&Command> {
+        self.by_id.get(id).map(|&i| &self.cmds[i]).filter(|c| self.visible(c))
+    }
+
+    /// The commands whose feature is on. Walks the list once per call: used when a list is
+    /// built (the palette opens), never per frame.
     pub fn iter(&self) -> impl Iterator<Item = &Command> {
-        self.cmds.iter()
+        self.cmds.iter().filter(|c| self.visible(c))
     }
 
     pub fn len(&self) -> usize {
-        self.cmds.len()
+        self.cmds.len() - Feature::ALL.iter().filter(|f| !self.features.on(**f)).map(|f| self.tagged[*f as usize]).sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cmds.is_empty()
+        self.len() == 0
     }
 }
 
@@ -190,6 +249,43 @@ mod tests {
 
     fn cmd(id: &str, title: &str) -> Command {
         Command::new(id, title, |_, _, _| {})
+    }
+
+    #[test]
+    fn scoped_commands_are_tagged_and_filtered() {
+        use crate::features::{Feature, Features};
+        let mut r = CommandRegistry::default();
+        r.register(cmd("core.x", "Core"));
+        r.begin_feature(Feature::Collaboration);
+        r.register(cmd("a.b", "Scoped"));
+        r.end_feature();
+        r.register(cmd("core.y", "Core 2"));
+        assert_eq!(r.get("a.b").map(|c| c.feature), Some(Some(Feature::Collaboration)));
+        assert_eq!(r.get("core.x").map(|c| c.feature), Some(None));
+        assert_eq!(r.counts(Feature::Collaboration), (1, 1));
+        r.set_features(Features::all().with(Feature::Collaboration, false));
+        assert!(r.get("a.b").is_none());
+        assert!(r.iter().all(|c| c.id != "a.b"));
+        assert_eq!(r.len(), 2);
+        assert_eq!(r.counts(Feature::Collaboration), (1, 0));
+        // another feature's switch does not touch it
+        r.set_features(Features::all().with(Feature::Remote, false));
+        assert!(r.get("a.b").is_some());
+        assert_eq!(r.len(), 3);
+        r.set_features(Features::all());
+        assert!(r.get("a.b").is_some());
+    }
+
+    #[test]
+    fn re_registering_in_the_same_feature_replaces_without_the_assertion() {
+        use crate::features::Feature;
+        let mut r = CommandRegistry::default();
+        r.begin_feature(Feature::Remote);
+        r.register(cmd("a.b", "First"));
+        r.register(cmd("a.b", "Second"));
+        r.end_feature();
+        assert_eq!(r.get("a.b").map(|c| c.title.as_str()), Some("Second"));
+        assert_eq!(r.counts(Feature::Remote), (1, 1));
     }
 
     #[test]

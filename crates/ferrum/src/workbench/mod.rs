@@ -665,6 +665,12 @@ pub struct Workbench {
     pub settings: Settings,
     /// Which built-in features are on (read from the user settings at startup).
     pub features: crate::features::Features,
+    /// Which features [`crate::features::install`] has installed (a process installs each once).
+    pub features_installed: crate::features::Features,
+    /// The feature whose install function is running (views register under it).
+    pub installing: Option<crate::features::Feature>,
+    /// The views each feature registered, by view id.
+    pub feature_views: Vec<(crate::features::Feature, &'static str)>,
     pub store: StateStore,
     pub extensions: Vec<Box<dyn EditorExtension>>,
     pub overlays: Vec<Box<dyn EditorOverlay>>,
@@ -803,7 +809,12 @@ impl Workbench {
         let settings = crate::trust::load_settings(None, true);
         // The window's mode: the flags, then the kind of start, then
         // the user's `ferrum.startupMode`; "ask" paints the first-run page first.
-        let startup = crate::agent_mode::firstrun::resolve(&start, crate::agent_mode::firstrun::user_setting(&settings).as_deref());
+        let features = crate::features::Features::from_user(&settings);
+        let mut startup = crate::agent_mode::firstrun::resolve(&start, crate::agent_mode::firstrun::user_setting(&settings).as_deref());
+        if !features.on(crate::features::Feature::Agents) {
+            // No Agent Mode and no question about it.
+            startup = crate::agent_mode::firstrun::Startup::Mode(crate::agent_mode::WindowMode::Ide);
+        }
         let theme_name = settings.color_theme();
         let theme = UiTheme::new(crate::theme::load_theme(&theme_name));
         let base_font = settings.font_size().clamp(6.0, 72.0) as f32;
@@ -831,7 +842,6 @@ impl Workbench {
             None => crate::journal::Journal::for_run(crate::journal::Config::from_settings(&settings), start.unattended || start.headless),
         };
         let effects = start.model.as_ref().map_or_else(crate::docs::effects::os, |m| m.effects.clone());
-        let features = crate::features::Features::from_user(&settings);
         let mut wb = Workbench {
             size,
             theme,
@@ -839,7 +849,11 @@ impl Workbench {
             zoom_level,
             base_editor_font: base_font,
             editor: EditorSettings::default(),
-            commands: CommandRegistry::with_builtins(),
+            commands: {
+                let mut c = CommandRegistry::with_builtins();
+                c.set_features(features);
+                c
+            },
             keymap,
             chord: Vec::new(),
             docs: DocStore::with_effects(waker.clone(), effects),
@@ -865,6 +879,9 @@ impl Workbench {
             watcher: None,
             settings,
             features,
+            features_installed: crate::features::Features::none(),
+            installing: None,
+            feature_views: Vec::new(),
             store,
             extensions: Vec::new(),
             overlays: Vec::new(),
@@ -987,7 +1004,7 @@ impl Workbench {
         crate::trust::register_commands(self);
         crate::dialogs::register(self);
         crate::components::register(self);
-        crate::host::ui::register(self);
+        crate::features::install(self, crate::features::Feature::Remote);
         history::register(self);
         // Scripted tests only: `{"enabled": true, "idleMs": 300}` lets the caret blink
         // headlessly with a short idle stop (the blink timer's armed state is dumped).
@@ -1049,13 +1066,16 @@ impl Workbench {
             message: "The integrated terminal is not available in this build yet.",
         }));
         self.register_panel_view(Box::new(crate::terminal::TerminalView::new()));
-        crate::lsp::install(self);
-        crate::agent::install(self);
+        crate::features::install(self, crate::features::Feature::LanguageServers);
+        crate::features::install(self, crate::features::Feature::Agents);
+        crate::features::install(self, crate::features::Feature::Collaboration);
+        crate::features::install(self, crate::features::Feature::Vault);
     }
 
     /// A view in the Secondary Side Bar (Chat).
     pub fn register_aux_view(&mut self, v: Box<dyn SidebarView>) {
         let id = v.id();
+        self.record_feature_view(id);
         if let Some(i) = self.aux.index_of(id) {
             self.aux.views[i] = Some(v);
         } else {
@@ -1064,8 +1084,18 @@ impl Workbench {
         }
     }
 
+    /// A view registered while a feature installs belongs to that feature.
+    fn record_feature_view(&mut self, id: &'static str) {
+        if let Some(f) = self.installing
+            && !self.feature_views.contains(&(f, id))
+        {
+            self.feature_views.push((f, id));
+        }
+    }
+
     pub fn register_sidebar_view(&mut self, v: Box<dyn SidebarView>) {
         let id = v.id();
+        self.record_feature_view(id);
         if let Some(i) = self.sidebar.index_of(id) {
             self.sidebar.views[i] = Some(v);
         } else {
@@ -1076,6 +1106,7 @@ impl Workbench {
 
     pub fn register_panel_view(&mut self, v: Box<dyn PanelView>) {
         let id = v.id();
+        self.record_feature_view(id);
         if let Some(i) = self.panel.index_of(id) {
             self.panel.views[i] = Some(v);
         } else {
@@ -1329,6 +1360,11 @@ impl Workbench {
     pub fn context(&self) -> ContextKeys {
         let mut k = ContextKeys::new();
         k.set("isLinux", true);
+        for f in crate::features::Feature::ALL {
+            if self.features.on(f) {
+                k.set(&f.context_key(), true);
+            }
+        }
         k.set(crate::agent_mode::CONTEXT_KEY, self.mode == crate::agent_mode::WindowMode::Agent);
         let in_quick = self.quick.is_some();
         let blocked = in_quick || self.modal.is_some() || self.menu_open.is_some() || self.context_menu.is_some();

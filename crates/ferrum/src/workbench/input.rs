@@ -416,15 +416,18 @@ impl Workbench {
                 }
                 let ctx = self.context();
                 let ks = ferrum_gfx::Keystroke::new(*key, *mods);
+                // A binding of a command that does not exist (its feature is off) takes no part,
+                // as if its `when` were false: no toast, nothing runs.
+                let exists = |c: &str| self.commands.get(c).is_some();
                 let resolution = if ctx.get("terminalFocus") {
                     // The shell owns every chord except the skip-shell commands.
                     let allow = crate::terminal::skip_shell_filter(self);
-                    self.keymap.resolve_filtered(&self.chord, ks, &ctx, &allow)
+                    self.keymap.resolve_filtered(&self.chord, ks, &ctx, &|c| exists(c) && allow(c))
                 } else if self.mode == crate::agent_mode::WindowMode::Agent {
                     // Only commands flagged for Agent Mode answer keys.
                     crate::agent_mode::commands::resolve(self, &self.chord, ks, &ctx)
                 } else {
-                    self.keymap.resolve(&self.chord, ks, &ctx)
+                    self.keymap.resolve_filtered(&self.chord, ks, &ctx, &exists)
                 };
                 match resolution {
                     Resolution::Pending => {
@@ -606,6 +609,10 @@ impl Workbench {
     // ------------------------------------------------------------------ menus
 
     pub fn open_context_menu(&mut self, pos: Point, entries: Vec<MenuEntry>) {
+        let entries = crate::menu::available_entries(entries, &|c| self.commands.get(c).is_some());
+        if entries.is_empty() {
+            return;
+        }
         let keys = entries.iter().map(|e| self.entry_key(e)).collect();
         let mut m = PopupMenu::new(entries, pos, keys);
         m.selected = None;
@@ -621,7 +628,8 @@ impl Workbench {
 
     pub fn open_menu(&mut self, i: usize) {
         let menus = crate::menu::menubar();
-        let Some(def) = menus.into_iter().nth(i) else { return };
+        let Some(mut def) = menus.into_iter().nth(i) else { return };
+        def.entries = crate::menu::available_entries(def.entries, &|c| self.commands.get(c).is_some());
         let origin = match self.hits_rect_of(Hit::MenuTitle(i)) {
             Some(r) => Point::new(r.x, r.bottom() + 2.0),
             None => Point::new(0.0, self.layout.titlebar.bottom()),
@@ -756,7 +764,7 @@ impl Workbench {
         {
             let ctx = self.context();
             let ks = ferrum_gfx::Keystroke::new(*key, *mods);
-            let r = if self.mode == crate::agent_mode::WindowMode::Agent { crate::agent_mode::commands::resolve(self, &[], ks, &ctx) } else { self.keymap.resolve(&[], ks, &ctx) };
+            let r = if self.mode == crate::agent_mode::WindowMode::Agent { crate::agent_mode::commands::resolve(self, &[], ks, &ctx) } else { self.keymap.resolve_filtered(&[], ks, &ctx, &|c| self.commands.get(c).is_some()) };
             if let Resolution::Command(c, args) = r {
                 self.run_command(cx, &c, &args);
                 return true;

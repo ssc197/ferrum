@@ -50,6 +50,23 @@ fn it(l: &str, c: &str) -> MenuEntry {
 }
 const SEP: MenuEntry = MenuEntry::Separator;
 
+/// `entries` without the items whose command does not exist (its feature is off), and without
+/// the separators that leave: none first, none last, never two in a row. Runs when a menu opens.
+pub fn available_entries(entries: Vec<MenuEntry>, exists: &dyn Fn(&str) -> bool) -> Vec<MenuEntry> {
+    let mut out: Vec<MenuEntry> = Vec::with_capacity(entries.len());
+    for e in entries {
+        match &e {
+            MenuEntry::Item { command, .. } if !exists(command) => continue,
+            MenuEntry::Separator if matches!(out.last(), None | Some(MenuEntry::Separator)) => continue,
+            _ => out.push(e),
+        }
+    }
+    while matches!(out.last(), Some(MenuEntry::Separator)) {
+        out.pop();
+    }
+    out
+}
+
 /// The application menu bar.
 pub fn menubar() -> Vec<MenuDef> {
     vec![
@@ -311,5 +328,20 @@ impl PopupMenu {
             "radius": MENU_RADIUS * m.zoom,
             "rows": self.rows.iter().map(|(r, _)| j(*r)).collect::<Vec<_>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn missing_commands_leave_no_dangling_separator() {
+        use super::*;
+        let all = vec![SEP, it("A", "a"), SEP, it("B", "b"), SEP, it("C", "c"), SEP, it("D", "d"), SEP];
+        let only = |ids: &'static [&'static str]| move |c: &str| ids.contains(&c);
+        let labels = |v: &[MenuEntry]| v.iter().map(|e| match e { MenuEntry::Item { label, .. } => label.clone(), MenuEntry::Separator => "-".into() }).collect::<Vec<_>>();
+        assert_eq!(labels(&available_entries(all.clone(), &only(&["a", "b", "c", "d"]))), ["A", "-", "B", "-", "C", "-", "D"]);
+        assert_eq!(labels(&available_entries(all.clone(), &only(&["a", "c"]))), ["A", "-", "C"]);
+        assert_eq!(labels(&available_entries(all.clone(), &only(&["b"]))), ["B"]);
+        assert!(available_entries(all, &only(&[])).is_empty());
     }
 }
