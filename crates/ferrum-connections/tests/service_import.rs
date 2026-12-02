@@ -509,6 +509,28 @@ fn export_has_templates_and_names_and_no_key() {
     }
 }
 
+/// Nothing under the connections directory can be an export's target: not its root, not
+/// the call log, not a folder that does not exist yet.
+#[test]
+fn export_never_writes_into_the_connections_directory() {
+    let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
+    let root = f.cfg.join("connections");
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).unwrap();
+    let call_log = log.join("catalogs.log");
+    std::fs::write(&call_log, "a call log\n").unwrap();
+    for target in [root.join("export.json"), call_log.clone(), log.join("new.json"), root.join("new").join("x.json"), log.join("..").join("x.json")] {
+        match f.run(Command::ExportTemplates { path: target.clone() }) {
+            Err(e) => assert!(e.message.contains("outside the connections directory"), "{target:?}: {e:?}"),
+            o => panic!("{target:?} was written: {o:?}"),
+        }
+        if target != call_log {
+            assert!(!target.exists(), "{target:?}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&call_log).unwrap(), "a call log\n", "the call log was overwritten");
+}
+
 #[test]
 fn rename_template_moves_the_secrets() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});

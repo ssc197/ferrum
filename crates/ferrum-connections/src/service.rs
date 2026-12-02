@@ -1586,6 +1586,44 @@ struct ImportTest {
     last_progress: Option<Instant>,
 }
 
+/// Is `p` the directory `root` or anywhere under it? Both are compared as given (`..`
+/// resolved) and through their longest existing ancestor's real path, so neither a folder
+/// that does not exist yet nor a symbolic link gets past it.
+fn inside_dir(p: &Path, root: &Path) -> bool {
+    fn lexical(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    fn real(p: &Path) -> PathBuf {
+        let p = lexical(p);
+        let mut rest = Vec::new();
+        let mut at = p.as_path();
+        loop {
+            if let Ok(c) = std::fs::canonicalize(at) {
+                return rest.iter().rev().fold(c, |acc: PathBuf, n| acc.join(n));
+            }
+            match (at.parent(), at.file_name()) {
+                (Some(up), Some(n)) => {
+                    rest.push(n.to_os_string());
+                    at = up;
+                }
+                _ => return p,
+            }
+        }
+    }
+    let (lp, lr) = (lexical(p), lexical(root));
+    lp.starts_with(&lr) || real(p).starts_with(real(root))
+}
+
 /// Move `from/...` (or `template/from/...`) in a folder grant pattern.
 fn renamed_pattern(pat: &str, template: &str, project: Option<(&str, &str)>, to_template: &str) -> Option<String> {
     let mut segs: Vec<&str> = pat.split('/').collect();
@@ -1983,9 +2021,7 @@ impl State {
             _ => PathBuf::from("."),
         };
         let root = self.dir()?.root().to_path_buf();
-        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&parent), std::fs::canonicalize(&root))
-            && a == b
-        {
+        if inside_dir(&parent, &root) {
             return Err(invalid("choose a folder outside the connections directory"));
         }
         let instances: Vec<String> = self.conns.instances.iter().map(|i| i.reference().to_string()).collect();
