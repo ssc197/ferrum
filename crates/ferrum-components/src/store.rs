@@ -87,6 +87,9 @@ impl Drop for Partial {
     fn drop(&mut self) {
         if !self.committed {
             self.file = None;
+            // A read-only partial (set before the rename) cannot be deleted on Windows.
+            #[cfg(windows)]
+            clear_file_read_only(&self.path);
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -232,6 +235,18 @@ fn make_read_only(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, p)
 }
 
+#[cfg(windows)]
+fn clear_file_read_only(path: &Path) {
+    if let Ok(m) = std::fs::metadata(path) {
+        let mut perm = m.permissions();
+        if perm.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perm);
+        }
+    }
+}
+
 /// Windows cannot delete a read-only file (or a tree of them); clear the attribute first.
 #[cfg(windows)]
 fn clear_read_only(path: &Path) {
@@ -240,13 +255,8 @@ fn clear_read_only(path: &Path) {
             let p = f.path();
             if f.file_type().is_ok_and(|t| t.is_dir()) {
                 clear_read_only(&p);
-            } else if let Ok(m) = std::fs::metadata(&p) {
-                let mut perm = m.permissions();
-                if perm.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perm.set_readonly(false);
-                    let _ = std::fs::set_permissions(&p, perm);
-                }
+            } else {
+                clear_file_read_only(&p);
             }
         }
     }
@@ -258,6 +268,7 @@ fn clear_read_only(_path: &Path) {}
 /// Rename `from` over `to`. Unix replaces atomically. Windows cannot rename onto a read-only
 /// file, so the old file is removed first, only now that the new one is complete.
 fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    // Windows: remove-then-rename, so not atomic; a failed rename leaves no file.
     #[cfg(windows)]
     if let Ok(m) = std::fs::symlink_metadata(to) {
         if m.is_dir() {
@@ -283,7 +294,7 @@ fn verify_handle(mut f: File, e: &Entry, keep: Option<&mut Vec<u8>>) -> Result<F
     let mut total = 0u64;
     let mut keep = keep;
     // At most size + 1 bytes, so a file that grows while read is caught.
-    let mut r = (&mut f).take(e.size + 1);
+    let mut r = (&mut f).take(e.size.saturating_add(1));
     loop {
         let n = r.read(&mut buf).map_err(io)?;
         if n == 0 {

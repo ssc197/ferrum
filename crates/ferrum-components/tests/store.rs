@@ -85,6 +85,13 @@ fn commit_over_a_verified_file_keeps_it() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    #[cfg(windows)]
+    {
+        let mut perm = std::fs::metadata(&a).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&a, perm).unwrap();
+    }
     std::fs::write(&a, b"tampered").unwrap();
     let c = s.commit(partial_with(&s, GOOD), &e, "1.0.0").unwrap();
     assert_eq!(std::fs::read(&c).unwrap(), GOOD);
@@ -170,4 +177,28 @@ fn other_versions_lists_only_other_versions() {
     assert!(!s.root().join("server").join("0.9.0").exists());
     assert!(s.path_of(&e, "1.0.0").exists());
     s.remove("server", "0.9.0").unwrap();
+}
+
+#[test]
+fn commit_and_remove_refuse_hostile_components() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("c");
+    let s = Store::new(root.clone());
+    let before = |d: &std::path::Path| std::fs::read_dir(d).unwrap().count();
+    let hostile = ["..", "a/b", "a\\b", ""];
+    for h in hostile {
+        let mut e = entry("server", GOOD);
+        e.id = h.into();
+        assert!(s.commit(partial_with(&s, GOOD), &e, "1.0.0").is_err(), "id {h:?}");
+        let mut e = entry("server", GOOD);
+        e.file = h.into();
+        assert!(s.commit(partial_with(&s, GOOD), &e, "1.0.0").is_err(), "file {h:?}");
+        let e = entry("server", GOOD);
+        assert!(s.commit(partial_with(&s, GOOD), &e, h).is_err(), "version {h:?}");
+        assert!(s.remove(h, "1.0.0").is_err(), "remove id {h:?}");
+        assert!(s.remove("server", h).is_err(), "remove version {h:?}");
+    }
+    assert_eq!(before(d.path()), 1, "nothing outside the root");
+    assert_eq!(before(&root), 1, "only .partial under the root");
+    assert_eq!(partial_count(&s), 0);
 }
