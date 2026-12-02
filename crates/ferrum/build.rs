@@ -11,6 +11,11 @@
 //! nothing is embedded and the app uses `FERRUM_SERVER_BIN` or a `ferrum-server` next to
 //! the executable at run time.
 
+// The line rules of the component list: the very file `ferrum-components` parses with.
+#[path = "../ferrum-components/src/rules.rs"]
+#[allow(dead_code)]
+mod rules;
+
 fn main() {
     embed_server();
     embed_manifest();
@@ -144,8 +149,10 @@ fn embed_manifest() {
     }
 }
 
-/// Each line has 4 tab fields and 64 hex digits, an id of `BUILD_IDS`, and no id twice (the run
-/// time parser, `ferrum_components::manifest::parse_tsv`, refuses all of these).
+/// Every line must pass `ferrum_components::rules::check_line` (this very file, included above):
+/// 4 tab fields, an id of `BUILD_IDS`, a plain file name, a canonical size, 64 hex digits. The
+/// run-time parser (`manifest::parse_tsv`) applies the same function, and also refuses a
+/// duplicate id, which is checked here too.
 fn check_manifest(text: &str) {
     let mut seen: Vec<&str> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
@@ -154,21 +161,11 @@ fn check_manifest(text: &str) {
             continue;
         }
         let n = i + 1;
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() != 4 {
-            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: expected 4 tab-separated fields: {line:?}");
+        let f = rules::check_line(line, &BUILD_IDS).unwrap_or_else(|e| panic!("FERRUM_COMPONENTS_MANIFEST line {n}: {e}: {line:?}"));
+        if seen.contains(&f.id) {
+            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: id {:?} appears twice: {line:?}", f.id);
         }
-        let (id, hex) = (fields[0], fields[3]);
-        if !BUILD_IDS.contains(&id) {
-            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: unknown id {id:?}: {line:?}");
-        }
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: the sha256 must be 64 hex digits: {line:?}");
-        }
-        if seen.contains(&id) {
-            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: id {id:?} appears twice: {line:?}");
-        }
-        seen.push(id);
+        seen.push(f.id);
     }
 }
 

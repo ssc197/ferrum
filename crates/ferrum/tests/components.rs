@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const FILE: &str = "SymbolsNerdFontMono-Regular.ttf";
+const FILE2: &str = "ferrum-grammars-web-0.1.0-x86_64.so";
+const URL_PATH2: &str = "/v0.1.0/ferrum-grammars-web-0.1.0-x86_64.so";
 const URL_PATH: &str = "/v0.1.0/SymbolsNerdFontMono-Regular.ttf";
 
 fn bytes() -> Vec<u8> {
@@ -39,20 +41,36 @@ fn env() -> Env {
     let mut h = Sha256::new();
     h.update(&data);
     let manifest = root.join("components.tsv");
-    std::fs::write(&manifest, format!("symbols-font\t{FILE}\t{}\t{}\n", data.len(), to_hex(&h.finish()))).unwrap();
-    let server = FakeRelease::start(vec![(URL_PATH.to_string(), data)]).unwrap();
+    let data2 = b"y".repeat(300_000);
+    let mut h2 = Sha256::new();
+    h2.update(&data2);
+    std::fs::write(
+        &manifest,
+        format!("symbols-font\t{FILE}\t{}\t{}\ngrammars-web\t{FILE2}\t{}\t{}\n", data.len(), to_hex(&h.finish()), data2.len(), to_hex(&h2.finish())),
+    )
+    .unwrap();
+    let server = FakeRelease::start(vec![(URL_PATH.to_string(), data), (URL_PATH2.to_string(), data2)]).unwrap();
     std::fs::write(cfg.join("settings.json"), format!("{{\"ferrum.components.source\": \"{}\"}}", server.origin())).unwrap();
     Env { _dir: dir, root, cfg, comps, install, manifest, server }
 }
 
 /// Runs `script` headlessly; `with_manifest` passes the test manifest override.
 fn run_with(e: &Env, script: &str, with_manifest: bool) -> (i32, String, Value) {
+    run_in(e, script, with_manifest, None)
+}
+
+/// As [`run_with`], on the trusted folder `ws`.
+fn run_in(e: &Env, script: &str, with_manifest: bool, ws: Option<&std::path::Path>) -> (i32, String, Value) {
     let sp = e.root.join("script.txt");
     let state = e.root.join("state-dump.json");
     let _ = std::fs::remove_file(&state);
     std::fs::write(&sp, format!("{script}\ndump-state {}\n", state.display())).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--no-render").arg("--size").arg("1440x900").arg("--script").arg(&sp);
+    if let Some(ws) = ws {
+        ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), ws, true).unwrap();
+        cmd.arg(ws);
+    }
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.cfg.join("state"))
         .env("FERRUM_COMPONENTS_DIR", &e.comps)
@@ -80,6 +98,12 @@ fn stored(e: &Env) -> PathBuf {
     e.comps.join("symbols-font").join("0.1.0").join(FILE)
 }
 
+/// A toast's expiry is the one timer a finished or failed download may leave armed.
+fn only_the_toast_timer(st: &Value) {
+    let t = st["timers"].as_array().unwrap();
+    assert!(t.iter().all(|x| *x == ferrum::workbench::TIMER_TOAST), "{t:?}");
+}
+
 fn notified(st: &Value, text: &str) -> bool {
     st["notifications"].as_array().unwrap().iter().any(|n| n.as_str() == Some(text))
 }
@@ -94,7 +118,7 @@ fn install_downloads_and_dumps_installed() {
     assert_eq!(std::fs::read(stored(&e)).unwrap(), bytes());
     assert_eq!(st["timers"], serde_json::json!([]), "{}", st["timers"]);
     assert_eq!(st["components"]["jobs"], serde_json::json!({}));
-    assert_eq!(st["components"]["manifest"], serde_json::json!(["symbols-font"]));
+    assert_eq!(st["components"]["manifest"], serde_json::json!(["symbols-font", "grammars-web"]));
     assert_eq!(st["components"]["storeRoot"], e.comps.display().to_string());
 }
 
@@ -110,6 +134,7 @@ fn tampered_download_shows_the_exact_message() {
     assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
     assert_eq!(st["components"]["lastError"][0], "symbols-font");
     assert!(!stored(&e).exists());
+    only_the_toast_timer(&st);
 }
 
 #[test]
@@ -124,6 +149,7 @@ fn cancel_stops_the_download() {
     assert!(notified(&st, "The download was cancelled."), "{}", st["notifications"]);
     assert_eq!(st["components"]["jobs"], serde_json::json!({}));
     assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
+    only_the_toast_timer(&st);
 }
 
 #[test]
@@ -155,7 +181,7 @@ fn remove_deletes_the_component() {
     let e = env();
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state /components/installed/symbols-font \"downloaded\"\ncmd ferrum.components.remove {\"id\": \"symbols-font\"}\nwait-state 10000 /components/installed/symbols-font null\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state /components/installed/symbols-font \"downloaded\"\n# The file is committed before the job's Done is handled; a removal is refused until then.\nwait-state /components/jobs {}\ncmd ferrum.components.remove {\"id\": \"symbols-font\"}\nwait-state 10000 /components/installed/symbols-font null\nsettle",
     );
     assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
     assert!(!e.comps.join("symbols-font").exists(), "the component's directory is gone");
@@ -180,4 +206,83 @@ fn no_manifest_means_no_download() {
     assert!(notified(&st, "This build of Ferrum has no component list: nothing can be downloaded."), "{}", st["notifications"]);
     assert_eq!(e.server.hits(URL_PATH), 0);
     assert_eq!(st["components"]["manifest"], serde_json::json!([]));
+}
+
+#[test]
+fn two_jobs_show_the_first_and_a_count() {
+    let e = env();
+    e.server.set_fault(URL_PATH, Some(Fault::Stall));
+    e.server.set_fault(URL_PATH2, Some(Fault::Stall));
+    let st = run(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\ncmd ferrum.components.install {\"id\": \"grammars-web\"}\nwait-for 5000 /components/jobs/grammars-web/done > 0\nwait-for 5000 /components/jobs/symbols-font/done > 0\nwait-for 5000 /statusById/status.components contains \"(+1 more)\"\nsettle",
+    );
+    let text = st["statusById"]["status.components"].as_str().unwrap();
+    assert!(text.starts_with("Downloading Nerd Font symbols ") && text.ends_with("% (+1 more)"), "{text}");
+}
+
+#[test]
+fn a_copy_in_the_install_directory_is_reported_as_install() {
+    let e = env();
+    let dir = e.install.join("components").join("symbols-font");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE), bytes()).unwrap();
+    let st = run(&e, "settle");
+    assert_eq!(st["components"]["installed"]["symbols-font"], "install");
+    assert_eq!(st["components"]["installed"]["grammars-web"], Value::Null);
+}
+
+#[test]
+fn a_workspace_cannot_choose_the_source() {
+    let e = env();
+    let other = FakeRelease::start(vec![(URL_PATH.to_string(), bytes())]).unwrap();
+    let ws = e.root.join("proj");
+    std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+    std::fs::write(ws.join(".vscode/settings.json"), format!("{{\"ferrum.components.source\": \"{}\"}}", other.origin())).unwrap();
+    let (code, out, st) = run_in(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state /components/installed/symbols-font \"downloaded\"\nsettle",
+        true,
+        Some(&ws),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(st["components"]["installed"]["symbols-font"], "downloaded");
+    assert_eq!(other.hits(URL_PATH), 0, "the workspace's source got a request");
+    assert!(e.server.hits(URL_PATH) >= 1);
+}
+
+#[test]
+fn remove_is_refused_while_the_component_downloads() {
+    let e = env();
+    e.server.set_fault(URL_PATH, Some(Fault::Stall));
+    let st = run(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\ncmd ferrum.components.remove {\"id\": \"symbols-font\"}\nwait-for 5000 /notifications contains \"Cancel the download first.\"",
+    );
+    assert!(st["components"]["jobs"]["symbols-font"].is_object(), "{}", st["components"]);
+}
+
+#[test]
+fn remove_old_removes_only_old_component_versions() {
+    let e = env();
+    for (dir, name) in [("notes/2024", "file.txt"), ("symbols-font/not-a-version", "file"), ("symbols-font/0.0.1", FILE), ("grammars-web/0.0.2-rc.1", FILE2)] {
+        let p = e.comps.join(dir);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join(name), b"data").unwrap();
+    }
+    let st = run(
+        &e,
+        "settle\ncmd ferrum.components.removeOld\nwait-for 10000 /notifications contains \"Removed the components of older versions.\"\nsettle",
+    );
+    assert!(notified(&st, "Removed the components of older versions."), "{}", st["notifications"]);
+    assert!(!e.comps.join("symbols-font/0.0.1").exists());
+    assert!(!e.comps.join("grammars-web/0.0.2-rc.1").exists());
+    assert!(e.comps.join("notes/2024/file.txt").exists(), "a folder that is not a component was removed");
+    assert!(e.comps.join("symbols-font/not-a-version/file").exists(), "a folder that is not a version was removed");
+    // Nothing left to remove: it says so.
+    let st = run(
+        &e,
+        "settle\ncmd ferrum.components.removeOld\nwait-for 10000 /notifications contains \"There are no components of older versions to remove.\"",
+    );
+    assert!(!notified(&st, "Removed the components of older versions."));
 }

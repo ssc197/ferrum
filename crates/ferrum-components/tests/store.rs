@@ -159,8 +159,8 @@ fn open_verified_returns_a_handle_at_offset_zero() {
 fn other_versions_lists_only_other_versions() {
     let d = tempfile::tempdir().unwrap();
     let s = Store::new(d.path().join("c"));
-    let e = entry("server", GOOD);
-    let f = entry("font", b"abc");
+    let e = entry("server-x86_64", GOOD);
+    let f = entry("symbols-font", b"abc");
     s.commit(partial_with(&s, GOOD), &e, "1.0.0").unwrap();
     s.commit(partial_with(&s, GOOD), &e, "0.9.0").unwrap();
     s.commit(partial_with(&s, b"abc"), &f, "0.9.0").unwrap();
@@ -169,14 +169,62 @@ fn other_versions_lists_only_other_versions() {
     assert_eq!(
         o,
         vec![
-            ("font".to_string(), "0.9.0".to_string(), 3),
-            ("server".to_string(), "0.9.0".to_string(), GOOD.len() as u64)
+            ("server-x86_64".to_string(), "0.9.0".to_string(), GOOD.len() as u64),
+            ("symbols-font".to_string(), "0.9.0".to_string(), 3)
         ]
     );
-    s.remove("server", "0.9.0").unwrap();
-    assert!(!s.root().join("server").join("0.9.0").exists());
+    s.remove("server-x86_64", "0.9.0").unwrap();
+    assert!(!s.root().join("server-x86_64").join("0.9.0").exists());
     assert!(s.path_of(&e, "1.0.0").exists());
-    s.remove("server", "0.9.0").unwrap();
+    s.remove("server-x86_64", "0.9.0").unwrap();
+}
+
+#[test]
+fn other_versions_ignores_what_is_not_a_component() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::new(d.path().join("c"));
+    let e = entry("server-x86_64", GOOD);
+    s.commit(partial_with(&s, GOOD), &e, "0.9.0").unwrap();
+    s.commit(partial_with(&s, GOOD), &e, "0.9.0-rc.1").unwrap();
+    for dir in ["notes/2024", "server-x86_64/not-a-version", "server-x86_64/1.0.0.", "symbols-font/v0.9.0"] {
+        let p = s.root().join(dir);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("file.txt"), b"mine").unwrap();
+    }
+    let mut o: Vec<_> = s.other_versions("1.0.0").into_iter().map(|(i, v, _)| format!("{i}/{v}")).collect();
+    o.sort();
+    assert_eq!(o, vec!["server-x86_64/0.9.0", "server-x86_64/0.9.0-rc.1"]);
+}
+
+#[test]
+fn version_shape() {
+    use ferrum_components::store::is_version;
+    for ok in ["0.1.0", "10.20.30", "1", "0.2.0-rc.1", "1.0.0-beta-2"] {
+        assert!(is_version(ok), "{ok}");
+    }
+    for bad in ["", ".", "1.", ".1", "1..2", "v1.0.0", "1.0.0-", "not-a-version", "1.0/..", "1.0.0-a b", "..", "0.1.0+x"] {
+        assert!(!is_version(bad), "{bad}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_never_follows_a_link() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = d.path().join("outside");
+    std::fs::create_dir_all(outside.join("1.0.0")).unwrap();
+    std::fs::write(outside.join("1.0.0/keep.txt"), b"keep").unwrap();
+    let s = Store::new(d.path().join("c"));
+    std::fs::create_dir_all(s.root()).unwrap();
+    std::os::unix::fs::symlink(&outside, s.root().join("symbols-font")).unwrap();
+    assert!(s.remove("symbols-font", "1.0.0").is_err());
+    assert!(outside.join("1.0.0/keep.txt").exists(), "the id link was followed");
+    // A version directory that is a link.
+    std::fs::remove_file(s.root().join("symbols-font")).unwrap();
+    std::fs::create_dir_all(s.root().join("symbols-font")).unwrap();
+    std::os::unix::fs::symlink(outside.join("1.0.0"), s.root().join("symbols-font/1.0.0")).unwrap();
+    assert!(s.remove("symbols-font", "1.0.0").is_err());
+    assert!(outside.join("1.0.0/keep.txt").exists(), "the version link was followed");
 }
 
 #[test]

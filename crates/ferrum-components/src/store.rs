@@ -174,33 +174,49 @@ impl Store {
     pub fn remove(&self, id: &str, version: &str) -> io::Result<()> {
         plain_component(id)?;
         plain_component(version)?;
-        let vdir = self.root.join(id).join(version);
+        // `<root>/<id>` and the version directory are never followed when they are links: a
+        // link there could point anywhere, and `remove_dir_all` would delete what it points at.
+        let idir = self.root.join(id);
+        match std::fs::symlink_metadata(&idir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain directory", idir.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let vdir = idir.join(version);
         match std::fs::symlink_metadata(&vdir) {
             Ok(m) if m.is_dir() => {
                 clear_read_only(&vdir);
                 std::fs::remove_dir_all(&vdir)?;
             }
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a link", vdir.display())));
+            }
             Ok(_) => std::fs::remove_file(&vdir)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let _ = std::fs::remove_dir(self.root.join(id));
+        let _ = std::fs::remove_dir(&idir);
         Ok(())
     }
 
-    /// `(id, version, bytes)` of every stored version other than `version`.
+    /// `(id, version, bytes)` of every stored version other than `version`. Only what this store
+    /// could have written is listed: the first level must be a component id (`manifest::IDS`)
+    /// and a plain directory, the second a plain directory whose name has the shape of a version
+    /// (see [`is_version`]). Anything else under the root is somebody else's data and is never
+    /// listed, so it can never be removed.
     pub fn other_versions(&self, version: &str) -> Vec<(String, String, u64)> {
         let mut out = Vec::new();
         let Ok(ids) = std::fs::read_dir(&self.root) else { return out };
         for id in ids.flatten() {
             let idn = id.file_name().to_string_lossy().into_owned();
-            if idn.starts_with('.') || !id.file_type().is_ok_and(|t| t.is_dir()) {
+            if !crate::manifest::IDS.contains(&idn.as_str()) || !id.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             let Ok(vs) = std::fs::read_dir(id.path()) else { continue };
             for v in vs.flatten() {
                 let vn = v.file_name().to_string_lossy().into_owned();
-                if vn == version || !v.file_type().is_ok_and(|t| t.is_dir()) {
+                if vn == version || !is_version(&vn) || plain_component(&vn).is_err() || !v.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
                 out.push((idn.clone(), vn, dir_bytes(&v.path())));
@@ -208,6 +224,18 @@ impl Store {
         }
         out
     }
+}
+
+/// The shape of a version directory name: dot-separated decimal numbers (`0.1.0`), optionally
+/// followed by `-` and a pre-release suffix of letters, digits, `.` and `-` (`0.2.0-rc.1`).
+pub fn is_version(s: &str) -> bool {
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let numeric = !core.is_empty() && core.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    let suffix = pre.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'));
+    numeric && suffix
 }
 
 fn dir_bytes(dir: &Path) -> u64 {

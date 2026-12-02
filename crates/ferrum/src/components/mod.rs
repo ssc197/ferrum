@@ -137,17 +137,27 @@ fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// The store: `FERRUM_COMPONENTS_DIR`, else `<FERRUM_CONFIG_DIR>/components`, else the user's
-/// local data directory. It only builds the value: no directory is made and no file read (the
-/// download worker and the install thread create the root's missing parents).
-pub fn store() -> Store {
-    let root = env_path("FERRUM_COMPONENTS_DIR")
-        .or_else(|| env_path("FERRUM_CONFIG_DIR").map(|c| c.join("components")))
-        .unwrap_or_else(|| {
-            dirs::data_local_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share"))).unwrap_or_default().join("ferrum").join("components")
-        });
-    Store::new(root)
+/// The store's root: `FERRUM_COMPONENTS_DIR`, else `<FERRUM_CONFIG_DIR>/components`, else
+/// `<local data directory>/ferrum/components`, else `<home>/.local/share/ferrum/components`. Only an
+/// absolute path is ever a root: a relative one would be the current directory, which may be the
+/// user's project, and removal would delete from it. `None` when there is none.
+fn store_root(components_dir: Option<PathBuf>, config_dir: Option<PathBuf>, data_local: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let abs = |p: PathBuf| p.is_absolute().then_some(p);
+    components_dir
+        .and_then(abs)
+        .or_else(|| config_dir.and_then(abs).map(|c| c.join("components")))
+        .or_else(|| data_local.and_then(abs).map(|d| d.join("ferrum").join("components")))
+        .or_else(|| home.and_then(abs).map(|h| h.join(".local").join("share").join("ferrum").join("components")))
 }
+
+/// The store, or `None` when this machine gives no place for one. It only builds the value: no
+/// directory is made and no file read (the download worker and the install thread create the root's
+/// missing parents).
+pub fn store() -> Option<Store> {
+    store_root(env_path("FERRUM_COMPONENTS_DIR"), env_path("FERRUM_CONFIG_DIR"), dirs::data_local_dir(), dirs::home_dir()).map(Store::new)
+}
+
+const NO_STORE: &str = "Ferrum has no folder to keep components in: no user data folder was found.";
 
 /// `FERRUM_INSTALL_DIR`, else the executable's directory.
 pub fn install_dir() -> Option<PathBuf> {
@@ -161,17 +171,19 @@ pub fn install_dir() -> Option<PathBuf> {
 /// good one in the store.
 pub fn candidates(id: &str) -> Vec<PathBuf> {
     match entry(id) {
-        Some(e) => candidates_in(install_dir().as_deref(), &store(), e),
+        Some(e) => candidates_in(install_dir().as_deref(), store().as_ref(), e),
         None => Vec::new(),
     }
 }
 
-fn candidates_in(install: Option<&Path>, store: &Store, e: &Entry) -> Vec<PathBuf> {
+fn candidates_in(install: Option<&Path>, store: Option<&Store>, e: &Entry) -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(dir) = install {
         v.push(dir.join("components").join(&e.id).join(&e.file));
     }
-    v.push(store.path_of(e, VERSION));
+    if let Some(store) = store {
+        v.push(store.path_of(e, VERSION));
+    }
     v
 }
 
@@ -187,8 +199,8 @@ struct Active {
 }
 
 struct Removals {
-    tx: Sender<(String, Result<(), String>)>,
-    rx: Receiver<(String, Result<(), String>)>,
+    tx: Sender<(String, Result<usize, String>)>,
+    rx: Receiver<(String, Result<usize, String>)>,
     pending: usize,
 }
 
@@ -214,9 +226,11 @@ pub fn download(wb: &mut Workbench, id: &str, then: After) {
         let text = if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) };
         return fail(wb, id, Level::Error, &text);
     };
+    // Already running: nothing starts and the new `then` is dropped. The task that wires the remote
     if wb.components.jobs.iter().any(|j| j.id == id) {
         return;
     }
+    let Some(store) = store() else { return fail(wb, id, Level::Error, NO_STORE) };
     // User layer only: a workspace must not choose where components come from.
     let setting = ferrum_workspace::settings::lookup(wb.settings.user_layer(), "ferrum.components.source")
         .and_then(|v| v.as_str().map(str::to_string))
@@ -226,7 +240,7 @@ pub fn download(wb: &mut Workbench, id: &str, then: After) {
         Err(m) => return fail(wb, id, Level::Error, &m),
     };
     let (tx, rx) = crossbeam_channel::unbounded();
-    let req = Request { entry: e.clone(), version: VERSION.to_string(), source, store: store().root().to_path_buf(), stall: fetch::STALL };
+    let req = Request { entry: e.clone(), version: VERSION.to_string(), source, store: store.root().to_path_buf(), stall: fetch::STALL };
     match fetch::start(req, tx, wb.waker.clone()) {
         Ok(job) => {
             wb.components.last_error = wb.components.last_error.take().filter(|(i, _)| i != id);
@@ -248,6 +262,7 @@ pub fn cancel(wb: &mut Workbench, id: &str) {
 /// Remove this version's copy of `id` (a thread: `remove_dir_all`), or with `None` the stored
 /// versions other than this one's.
 fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
+    let Some(store) = store() else { return fail(wb, id.unwrap_or(OLD_VERSIONS), Level::Error, NO_STORE) };
     let removals = wb.components.removals.get_or_insert_with(|| {
         let (tx, rx) = crossbeam_channel::unbounded();
         Removals { tx, rx, pending: 0 }
@@ -255,13 +270,14 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     let tx = removals.tx.clone();
     let waker = wb.waker.clone();
     let id = id.map(str::to_string);
-    let root = store().root().to_path_buf();
+    let root = store.root().to_path_buf();
     let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
         let store = Store::new(root);
         let (key, result) = match &id {
-            Some(id) => (id.clone(), store.remove(id, VERSION).map_err(|e| e.to_string())),
+            Some(id) => (id.clone(), store.remove(id, VERSION).map(|()| 1).map_err(|e| e.to_string())),
             None => {
-                let r = store.other_versions(VERSION).iter().try_for_each(|(i, v, _)| store.remove(i, v)).map_err(|e| e.to_string());
+                let found = store.other_versions(VERSION);
+                let r = found.iter().try_for_each(|(i, v, _)| store.remove(i, v)).map(|()| found.len()).map_err(|e| e.to_string());
                 (OLD_VERSIONS.to_string(), r)
             }
         };
@@ -280,9 +296,14 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
 }
 
 pub fn remove(wb: &mut Workbench, id: &str) {
-    if manifest::IDS.contains(&id) {
-        remove_on_thread(wb, Some(id));
+    if !manifest::IDS.contains(&id) {
+        return;
     }
+    // A removal must not race the commit of a download of the same component.
+    if wb.components.jobs.iter().any(|j| j.id == id) {
+        return fail(wb, id, Level::Warning, &format!("{} is being downloaded. Cancel the download first.", title(id)));
+    }
+    remove_on_thread(wb, Some(id));
 }
 
 fn refresh_status(wb: &mut Workbench) {
@@ -352,7 +373,7 @@ fn then(_wb: &mut Workbench, _cx: &mut Cx, after: After, id: &str) {
 
 fn drain_removals(wb: &mut Workbench) -> bool {
     let Some(r) = wb.components.removals.as_mut() else { return false };
-    let answers: Vec<(String, Result<(), String>)> = r.rx.try_iter().collect();
+    let answers: Vec<(String, Result<usize, String>)> = r.rx.try_iter().collect();
     r.pending = r.pending.saturating_sub(answers.len());
     if r.pending == 0 {
         wb.components.removals = None;
@@ -362,8 +383,9 @@ fn drain_removals(wb: &mut Workbench) -> bool {
         match result {
             Err(e) if id == OLD_VERSIONS => wb.notify(Level::Error, &format!("Could not remove the components of older versions: {e}.")),
             Err(e) => wb.notify(Level::Error, &format!("Could not remove {}: {e}.", title(&id))),
-            Ok(()) if id == OLD_VERSIONS => wb.notify(Level::Info, "Removed the components of older versions."),
-            Ok(()) => {}
+            Ok(0) if id == OLD_VERSIONS => wb.notify(Level::Info, "There are no components of older versions to remove."),
+            Ok(_) if id == OLD_VERSIONS => wb.notify(Level::Info, "Removed the components of older versions."),
+            Ok(_) => {}
         }
     }
     changed
@@ -379,9 +401,11 @@ pub fn dump(wb: &Workbench) -> Value {
         .iter()
         .map(|e| {
             let present = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == e.size);
-            let paths = candidates_in(install_dir().as_deref(), &store, e);
+            // The install directory is the first candidate when there is one.
+            let install = install_dir();
+            let paths = candidates_in(install.as_deref(), store.as_ref(), e);
             let state = match paths.iter().position(|p| present(p)) {
-                Some(0) if paths.len() == 2 => json!("install"),
+                Some(0) if install.is_some() => json!("install"),
                 Some(_) => json!("downloaded"),
                 None => Value::Null,
             };
@@ -402,7 +426,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "jobs": jobs,
         "installed": installed,
         "lastError": wb.components.last_error.as_ref().map(|(i, t)| json!([i, t])),
-        "storeRoot": store.root().display().to_string(),
+        "storeRoot": store.as_ref().map(|s| s.root().display().to_string()),
     })
 }
 
@@ -486,9 +510,10 @@ mod tests {
     fn candidates_lists_the_install_directory_first() {
         let e = entry_of("symbols-font", "font.ttf");
         let store = Store::new(PathBuf::from("/data/components"));
-        let got = candidates_in(Some(Path::new("/opt/ferrum")), &store, &e);
+        let got = candidates_in(Some(Path::new("/opt/ferrum")), Some(&store), &e);
         assert_eq!(got, vec![PathBuf::from("/opt/ferrum/components/symbols-font/font.ttf"), store.path_of(&e, VERSION)]);
-        assert_eq!(candidates_in(None, &store, &e), vec![store.path_of(&e, VERSION)]);
+        assert_eq!(candidates_in(None, Some(&store), &e), vec![store.path_of(&e, VERSION)]);
+        assert_eq!(candidates_in(None, None, &e), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -498,6 +523,18 @@ mod tests {
         assert_eq!(manifest_source(Some(false), p), ManifestSource::Embedded, "a normal run");
         assert_eq!(manifest_source(Some(true), None), ManifestSource::Embedded);
         assert_eq!(manifest_source(Some(true), p), ManifestSource::TestFile("/tmp/test.tsv"));
+    }
+
+    #[test]
+    fn the_store_root_is_never_relative() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let abs = if cfg!(windows) { "C:\\x" } else { "/x" };
+        assert_eq!(store_root(p(abs), p(abs), p(abs), p(abs)), p(abs));
+        assert_eq!(store_root(None, p(abs), None, None), Some(PathBuf::from(abs).join("components")));
+        assert_eq!(store_root(None, None, p(abs), None), Some(PathBuf::from(abs).join("ferrum").join("components")));
+        // Nothing absolute anywhere: no store, never a path under the current directory.
+        assert_eq!(store_root(p("rel"), p("rel"), None, None), None);
+        assert_eq!(store_root(None, None, None, None), None);
     }
 
     #[test]

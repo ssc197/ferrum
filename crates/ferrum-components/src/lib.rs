@@ -7,5 +7,6 @@ pub mod fetch;
 pub mod hash;
 pub mod install;
 pub mod manifest;
+pub mod rules;
 pub mod source;
 pub mod store;

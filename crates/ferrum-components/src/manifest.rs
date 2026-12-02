@@ -42,57 +42,9 @@ pub fn parse_tsv(text: &str) -> Result<Vec<Entry>, String> {
 }
 
 fn parse_line(line: &str) -> Result<Entry, String> {
-    let fields: Vec<&str> = line.split('\t').collect();
-    let [id, file, size, hex] = fields[..] else {
-        return Err(format!("expected 4 tab-separated fields, found {}", fields.len()));
-    };
-    if !IDS.contains(&id) {
-        return Err(format!("unknown id {id:?}"));
-    }
-    check_file_name(file)?;
-    // Digits only: no sign, no spaces, no leading zero (the one canonical spelling).
-    if !size.bytes().all(|b| b.is_ascii_digit()) || (size.len() > 1 && size.starts_with('0')) {
-        return Err(format!("bad size {size:?}"));
-    }
-    let size: u64 = size.parse().map_err(|_| format!("bad size {size:?}"))?;
-    if size == 0 {
-        return Err("size must be greater than zero".into());
-    }
-    let sha256 = from_hex(hex).ok_or_else(|| "sha256 must be 64 hex digits".to_string())?;
-    Ok(Entry { id: id.into(), file: file.into(), size, sha256 })
-}
-
-/// A single, plain file name: safe to join to a directory or a URL on every platform.
-fn check_file_name(file: &str) -> Result<(), String> {
-    let bad = |why: &str| Err(format!("bad file name {file:?}: {why}"));
-    if file.is_empty() {
-        return bad("empty");
-    }
-    if file.starts_with('.') {
-        return bad("starts with a dot");
-    }
-    if file.contains("..") {
-        return bad("contains ..");
-    }
-    if file.ends_with(' ') || file.ends_with('.') {
-        return bad("ends with a space or a dot");
-    }
-    // A whitelist covers `/`, `\`, NUL, `:` (Windows streams, drive letters), control and
-    // non-ASCII characters (a BOM among them) in one rule.
-    if !file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')) {
-        return bad("only letters, digits and . - _ + are allowed");
-    }
-    // Windows device names, with or without an extension (`CON`, `nul.txt`, `COM1.ttf`).
-    let stem = file.split('.').next().unwrap_or("");
-    let up = stem.to_ascii_uppercase();
-    let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((up.starts_with("COM") || up.starts_with("LPT"))
-            && up.len() == 4
-            && matches!(up.as_bytes()[3], b'1'..=b'9'));
-    if reserved {
-        return bad("reserved on Windows");
-    }
-    Ok(())
+    let f = crate::rules::check_line(line, &IDS)?;
+    let sha256 = from_hex(f.hex).ok_or_else(|| "sha256 must be 64 hex digits".to_string())?;
+    Ok(Entry { id: f.id.into(), file: f.file.into(), size: f.size, sha256 })
 }
 
 #[cfg(test)]
@@ -198,5 +150,24 @@ mod tests {
         assert!(e.contains("line 4"), "{e}");
         let t = format!("symbols-font\tf\t1\t{h}\nsymbols-font\tg\t1\t{h}\n");
         assert!(parse_tsv(&t).unwrap_err().contains("line 2"));
+    }
+
+    #[test]
+    fn the_shared_rules_and_the_parser_refuse_the_same_lines() {
+        let h = h();
+        let bad = [
+            format!("symbols-font\tf\tabc\t{h}"),
+            format!("symbols-font\tf\t0\t{h}"),
+            format!("symbols-font\tf\t01\t{h}"),
+            format!("symbols-font\t../f\t1\t{h}"),
+            format!("symbols-font\tCON\t1\t{h}"),
+            format!("symbols-font\tf\t1\t{}", &h[..63]),
+            "symbols-font\tf\t1".to_string(),
+            format!("nope\tf\t1\t{h}"),
+        ];
+        for b in bad {
+            assert!(crate::rules::check_line(&b, &IDS).is_err(), "rules accept {b:?}");
+            assert!(parse_tsv(&b).is_err(), "parser accepts {b:?}");
+        }
     }
 }
