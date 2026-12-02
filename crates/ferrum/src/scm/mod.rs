@@ -17,6 +17,7 @@ pub mod gutter;
 pub mod jobs;
 pub mod sync;
 pub mod view;
+pub mod worktrees;
 
 use crate::commands::Command;
 use crate::docs::bus::{DocEvent, DocSubscriber};
@@ -147,6 +148,8 @@ pub struct ScmShared {
     pub offline: bool,
     /// Fetch / pull / push / sync / publish ([`sync`]).
     pub net: sync::NetState,
+    /// The Worktrees section ([`worktrees`]).
+    pub wt: worktrees::WtState,
 }
 
 /// The two halves of a remote diff view (`None` = not here yet; `Some(None)` = absent).
@@ -203,6 +206,7 @@ pub fn install(wb: &mut Workbench) {
         remote_heads_pending: Default::default(),
         offline: false,
         net: sync::NetState::default(),
+        wt: worktrees::WtState::default(),
     }));
     wb.register_sidebar_view(Box::new(view::ScmView::new(shared.clone())));
     wb.add_extension(Box::new(Controller { s: shared.clone() }));
@@ -210,6 +214,12 @@ pub fn install(wb: &mut Workbench) {
     wb.file_decorations.push(Box::new(Provider { s: shared.clone() }));
     register_commands(wb, &shared);
     sync::register_commands(wb, &shared);
+    worktrees::register_commands(wb, &shared);
+}
+
+/// The Source Control view's shared state (F2: for callers that only have the workbench).
+pub fn shared(wb: &mut Workbench) -> Option<Shared> {
+    crate::workbench::views::with_sidebar_of::<view::ScmView, _>(wb, SCM_VIEW_ID, |v, _| v.shared())
 }
 
 // ---------------------------------------------------------------------------------- provider
@@ -441,6 +451,7 @@ impl EditorExtension for Controller {
 fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
     let mut redraw = false;
     let mut state_changed = false;
+    let mut folder_changed = false;
     let mut remote_results: Vec<HostGitResult> = Vec::new();
     {
         let mut sh = shared.borrow_mut();
@@ -473,6 +484,7 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             // answer decides (no local disk call for a remote path).
             sh.is_repo = root.as_ref().and_then(HostPath::as_local).map(|r| r.ancestors().any(|a| a.join(".git").exists()));
             sh.trusted = wb.is_trusted();
+            folder_changed = true;
             redraw = true;
         }
         if let Some(ws) = wb.workspace.as_mut() {
@@ -516,6 +528,9 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 request_gutter(&sh, d);
             }
         }
+    }
+    if folder_changed {
+        worktrees::on_generation(wb, shared);
     }
     // Remote gutter: ask the server for the HEAD text the documents need (once per file
     // and commit).
@@ -593,8 +608,14 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 results.push(JobResult::Branches(Ok(b)));
             }
             HostGitResult::Net { id, outcome } => results.push(JobResult::Net { id, outcome }),
-            // The worktree section consumes these (its task); until then nothing asks for one.
-            HostGitResult::Worktrees { .. } => {}
+            // Matched to its request by id in `worktrees::on_response`; an answer that cannot be
+            // read still answers its request (as Failed).
+            HostGitResult::Worktrees { id, json } => {
+                let resp = ferrum_workspace::git::worktrees::ops::Response::from_json(&json).unwrap_or_else(|e| {
+                    ferrum_workspace::git::worktrees::ops::Response::Failed { message: format!("Git: the server's answer could not be read: {e}") }
+                });
+                results.push(JobResult::Worktrees { id, resp });
+            }
             HostGitResult::Init(result) => {
                 {
                     let mut sh = shared.borrow_mut();
@@ -689,6 +710,7 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             JobResult::Branches(Err(e)) => wb.notify(Level::Error, &format!("Git: {e}")),
             JobResult::Diff { path, head, work, staged } => diffdoc::open_diff(wb, cx, shared, &path, head, work, staged),
             JobResult::Net { id, outcome } => sync::finished(wb, cx, shared, id, outcome),
+            JobResult::Worktrees { id, resp } => worktrees::on_response(wb, shared, id, resp),
         }
     }
     redraw |= sync::tick(wb, cx, shared);
@@ -743,6 +765,7 @@ pub fn dump(wb: &mut Workbench) -> Value {
         "gutterEntries": sh.docs.len(),
         "gutterWorkerDocs": sh.jobs.worker_docs.load(std::sync::atomic::Ordering::SeqCst),
         "sync": sync::dump(&sh),
+        "worktrees": worktrees::dump(&sh),
     })
 }
 
@@ -990,13 +1013,27 @@ pub fn run_op(wb: &mut Workbench, shared: &Shared, op: Op) {
         return;
     };
     match op {
-        Op::Stage(p) if !p.is_empty() => s.jobs.spawn("stage", move || jobs::stage(root, local_paths(&p), trusted)),
-        Op::Unstage(p) if !p.is_empty() => s.jobs.spawn("unstage", move || jobs::unstage(root, local_paths(&p), trusted)),
-        Op::Discard(p) if !p.is_empty() => s.jobs.spawn("discard", move || jobs::discard(root, local_paths(&p), trusted)),
-        Op::Commit { message, stage_first } => s.jobs.spawn("commit", move || jobs::commit(root, message, local_paths(&stage_first), trusted)),
-        Op::Checkout(b) => s.jobs.spawn("checkout", move || jobs::checkout(root, b, trusted)),
-        Op::CreateBranch(b) => s.jobs.spawn("branch", move || jobs::create_branch(root, b, trusted)),
-        Op::Branches => s.jobs.spawn("branches", move || jobs::branches(root)),
+        Op::Stage(p) if !p.is_empty() => {
+            s.jobs.spawn("stage", move || jobs::stage(root, local_paths(&p), trusted));
+        }
+        Op::Unstage(p) if !p.is_empty() => {
+            s.jobs.spawn("unstage", move || jobs::unstage(root, local_paths(&p), trusted));
+        }
+        Op::Discard(p) if !p.is_empty() => {
+            s.jobs.spawn("discard", move || jobs::discard(root, local_paths(&p), trusted));
+        }
+        Op::Commit { message, stage_first } => {
+            s.jobs.spawn("commit", move || jobs::commit(root, message, local_paths(&stage_first), trusted));
+        }
+        Op::Checkout(b) => {
+            s.jobs.spawn("checkout", move || jobs::checkout(root, b, trusted));
+        }
+        Op::CreateBranch(b) => {
+            s.jobs.spawn("branch", move || jobs::create_branch(root, b, trusted));
+        }
+        Op::Branches => {
+            s.jobs.spawn("branches", move || jobs::branches(root));
+        }
         Op::Diff(p) => {
             if let Some(p) = p.as_local().map(|p| p.to_path_buf()) {
                 s.jobs.spawn("diff", move || jobs::diff_inputs(root, p));

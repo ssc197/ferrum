@@ -1,0 +1,494 @@
+//! The Worktrees section of Source Control: the window's worktree
+//! state, the request queue, local and remote dispatch, the Show and Refresh commands and the
+//! `/scm/worktrees` dump.
+//!
+//! One request runs at a time per window ([`WtState::busy`], its id). While one runs, scans
+//! merge into one queued scan (the wider `SizeWhat` wins) and every other request (an action)
+//! waits first-in first-out; an action is never dropped or replaced, and the queued scan runs
+//! after the queued actions. Answers are matched by request id, never by
+//! position: an answer whose id is not the one in flight (a request of an earlier folder or
+//! connection) neither clears `busy` nor starts the next request; it is logged, and an
+//! action's message is still shown.
+//!
+//! Locally a request runs on an SCM job thread ([`ops::handle`]); in a remote window the
+//! server runs it (capability `git-worktrees`; it protects its own folder itself). Nothing
+//! here runs by itself: a scan starts only from Show / Refresh, or after an action ended.
+
+use super::jobs::JobResult;
+use super::{SCM_VIEW_ID, ScmShared, Shared};
+use crate::commands::Command;
+use crate::host::HostPath;
+use crate::notify::Level;
+use crate::workbench::Workbench;
+use ferrum_workspace::disk_usage::{Limits, Sizes};
+use ferrum_workspace::git::worktrees::{self, Creator, Row, ops};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const CAP: &str = ferrum_remote::version::CAP_GIT_WORKTREES;
+const NOT_A_REPO: &str = "The open folder is not a Git repository.";
+
+#[derive(Default)]
+pub struct WtState {
+    pub rows: Vec<Row>,
+    pub sizes: HashMap<PathBuf, (Option<u64> /* Row::stamp_ms when sized */, Sizes)>,
+    /// The id of the request in flight.
+    pub busy: Option<u64>,
+    /// At most one; scans merge with `SizeWhat::merge`.
+    pub queued_scan: Option<ops::Request>,
+    /// First in, first out; never dropped.
+    pub queued_actions: VecDeque<ops::Request>,
+    /// Scans started (dump-state; energy tests).
+    pub scans: u64,
+    /// The JSON of the last request sent (dump-state).
+    pub last_request: Option<String>,
+    pub error: Option<String>,
+    /// A remote server without `git-worktrees`.
+    pub unsupported: bool,
+    pub expanded: bool,
+    pub message: Option<String>,
+    /// The request in flight is a scan.
+    running_scan: bool,
+    next_id: u64,
+    /// The folder and services generation the last request was sent for: its rows belong
+    /// there, and its answer is lost when the generation changes.
+    sent_for: Option<(HostPath, Option<u64>)>,
+    /// Cancels the local request in flight (a scan stops early; an action is not cut short).
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+/// The window has a folder with a live git service (not Agent Mode's dormant one).
+fn available(wb: &Workbench) -> bool {
+    wb.workspace.as_ref().is_some_and(|w| !w.git.is_dormant())
+}
+
+/// A host path as the host spells it (`RemotePath` as text on a remote host).
+fn native(p: &HostPath) -> PathBuf {
+    match p {
+        HostPath::Local(p) => p.clone(),
+        HostPath::Remote(r) => PathBuf::from(r.display().into_owned()),
+    }
+}
+
+/// The paths every request protects: the window's folder and the opened repository's root
+/// (the protection rule of `worktrees::is_protected` does the rest).
+pub fn protect_list(wb: &Workbench, shared: &Shared) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    if let Some(ws) = wb.workspace.as_ref() {
+        v.push(native(&ws.root));
+    }
+    if let Some(st) = shared.borrow().state.as_ref() {
+        let r = native(&st.root);
+        if !v.iter().any(|p| ferrum_platform::paths::eq(p, &r)) {
+            v.push(r);
+        }
+    }
+    v
+}
+
+/// A scan of every row with every size (Show, Refresh, the end of an action).
+fn full_scan(wb: &Workbench, shared: &Shared) -> ops::Request {
+    ops::Request::Scan { protect: protect_list(wb, shared), sizes: ops::SizeWhat::All }
+}
+
+/// Run `req` now when nothing runs; otherwise queue it: scans merge into the one
+/// queued scan, actions wait in order and are never dropped.
+pub fn request(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
+    if !available(wb) {
+        return;
+    }
+    enqueue(&mut shared.borrow_mut().wt, req);
+    pump(wb, shared);
+}
+
+fn enqueue(st: &mut WtState, req: ops::Request) {
+    if req.is_scan() {
+        st.queued_scan = Some(match st.queued_scan.take() {
+            Some(old) => merge_scans(old, req),
+            None => req,
+        });
+    } else {
+        st.queued_actions.push_back(req);
+    }
+}
+
+/// The request to start now: none while one runs; else the oldest action, else the scan.
+fn next_request(st: &mut WtState) -> Option<ops::Request> {
+    if st.busy.is_some() {
+        return None;
+    }
+    st.queued_actions.pop_front().or_else(|| st.queued_scan.take())
+}
+
+/// Takes the answer to `id` when it is the request in flight: `Some(was_scan)`, and nothing
+/// runs any more. Any other id changes nothing (`None`).
+fn accept(st: &mut WtState, id: u64) -> Option<bool> {
+    if st.busy != Some(id) {
+        return None;
+    }
+    st.busy = None;
+    st.cancel = None;
+    Some(st.running_scan)
+}
+
+/// One scan doing the work of both: the newer protect list, the union of the sizes.
+fn merge_scans(old: ops::Request, new: ops::Request) -> ops::Request {
+    match (old, new) {
+        (ops::Request::Scan { sizes: a, .. }, ops::Request::Scan { protect, sizes: b }) => ops::Request::Scan { protect, sizes: a.merge(b) },
+        (_, new) => new,
+    }
+}
+
+/// When idle, start the oldest queued action, else the queued scan.
+fn pump(wb: &mut Workbench, shared: &Shared) {
+    let next = next_request(&mut shared.borrow_mut().wt);
+    if let Some(req) = next {
+        send(wb, shared, req);
+    }
+}
+
+fn send(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
+    let Some(ws) = wb.workspace.as_ref() else { return };
+    let sent_for = Some((ws.root.clone(), Some(ws.generation)));
+    let json = req.to_json();
+    let is_scan = req.is_scan();
+    if ws.git.is_remote() {
+        let Some(g) = ws.git.remote_service() else {
+            log::warn!("worktrees: no remote git service; request not sent");
+            return;
+        };
+        if !wb.host.conn().is_some_and(|c| c.server_has(CAP)) {
+            // An older server: nothing is sent, and nothing queued can run either.
+            let mut sh = shared.borrow_mut();
+            let st = &mut sh.wt;
+            st.unsupported = true;
+            let dropped = st.queued_actions.len() + usize::from(!is_scan);
+            st.queued_actions.clear();
+            st.queued_scan = None;
+            if dropped > 0 {
+                log::warn!("worktrees: the server has no {CAP}; {dropped} action(s) not sent");
+            }
+            return;
+        }
+        let mut sh = shared.borrow_mut();
+        let st = &mut sh.wt;
+        st.next_id += 1;
+        let id = st.next_id;
+        start(st, id, is_scan, json.clone(), sent_for, None);
+        g.worktrees(id, json);
+        return;
+    }
+    // Local: the repository's root (or the folder, before the first state) and the window's
+    // folder, which `ops::handle` always protects.
+    let Some(folder) = ws.root.as_local().map(|p| p.to_path_buf()) else {
+        log::warn!("worktrees: the folder is neither local nor served by a remote git service; request not sent");
+        return;
+    };
+    let trusted = wb.is_trusted();
+    let mut sh = shared.borrow_mut();
+    let repo = sh.state.as_ref().and_then(|s| s.root.as_local().map(|p| p.to_path_buf())).unwrap_or_else(|| folder.clone());
+    let env = ops::Env { repo, trusted, own_folder: Some(folder), codex_home: worktrees::codex_home(), limits: Limits::default() };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    sh.wt.next_id += 1;
+    let id = sh.wt.next_id;
+    start(&mut sh.wt, id, is_scan, json, sent_for, Some(cancel));
+    let started = sh.jobs.spawn("worktrees", move || {
+        // This process's environment is the git environment here, as for the git service.
+        let run = || ferrum_workspace::git::with_env(None, || ops::handle(&env, req, &c));
+        let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| ops::Response::Failed { message: "Git: the worktree request failed unexpectedly.".into() });
+        JobResult::Worktrees { id, resp }
+    });
+    drop(sh);
+    if !started {
+        on_response(wb, shared, id, ops::Response::Failed { message: "Git: could not start a worker thread.".into() });
+    }
+}
+
+fn start(st: &mut WtState, id: u64, is_scan: bool, json: String, sent_for: Option<(HostPath, Option<u64>)>, cancel: Option<Arc<AtomicBool>>) {
+    st.busy = Some(id);
+    st.running_scan = is_scan;
+    st.sent_for = sent_for;
+    st.cancel = cancel;
+    st.last_request = Some(json);
+    if is_scan {
+        st.scans += 1;
+    }
+}
+
+/// The answer to request `id`: a scan stores its rows and their sizes (each with the row's
+/// `stamp_ms`); an action's message is shown and a full scan follows it. Then the next queued
+/// action starts, else the queued scan.
+pub fn on_response(wb: &mut Workbench, shared: &Shared, id: u64, resp: ops::Response) {
+    let accepted = accept(&mut shared.borrow_mut().wt, id);
+    let Some(was_scan) = accepted else {
+        // Not the request in flight: of an earlier folder or connection. It must not clear
+        // `busy` nor start the next request; an action it reports is still shown.
+        log::warn!("worktrees: answer {id} ignored (in flight: {:?})", shared.borrow().wt.busy);
+        match &resp {
+            ops::Response::Done { message, .. } => {
+                log::warn!("worktrees: late answer {id}: {message}");
+                wb.notify(Level::Info, message);
+            }
+            ops::Response::Failed { message } => log::warn!("worktrees: late answer {id}: {message}"),
+            ops::Response::Scanned(_) => {}
+        }
+        return;
+    };
+    let mut toast: Option<(Level, String)> = None;
+    {
+        let mut sh = shared.borrow_mut();
+        let st = &mut sh.wt;
+        match resp {
+            ops::Response::Scanned(r) => {
+                st.error = None;
+                st.unsupported = false;
+                for row in &r.rows {
+                    if let Some(s) = r.sizes.get(&row.path) {
+                        st.sizes.insert(row.path.clone(), (row.stamp_ms, s.clone()));
+                    }
+                }
+                st.sizes.retain(|p, _| r.rows.iter().any(|row| ferrum_platform::paths::eq(&row.path, p)));
+                st.rows = r.rows;
+            }
+            ops::Response::Done { message, failed, .. } => {
+                let level = if failed.is_empty() { Level::Info } else { Level::Warning };
+                st.message = Some(message.clone());
+                toast = Some((level, message));
+            }
+            ops::Response::Failed { message } => {
+                if was_scan {
+                    st.error = Some(message);
+                } else {
+                    st.message = Some(message.clone());
+                    toast = Some((Level::Warning, message));
+                }
+            }
+        }
+    }
+    if let Some((level, msg)) = toast {
+        wb.notify(level, &msg);
+    }
+    if !was_scan {
+        // The end of an action: the list changed (queued behind any waiting actions).
+        let req = full_scan(wb, shared);
+        request(wb, shared, req);
+    } else {
+        pump(wb, shared);
+    }
+}
+
+/// The folder or the services generation changed (`scm::sync`): the answer of a request sent
+/// for the earlier one never counts (a local one is cancelled; a remote one is lost with its
+/// connection), so `busy` is cleared. A different folder also drops the rows and what waits;
+/// the same folder on a new connection keeps the queue and runs it.
+pub fn on_generation(wb: &mut Workbench, shared: &Shared) {
+    let now = wb.workspace.as_ref().map(|w| (w.root.clone(), Some(w.generation)));
+    let mut note: Option<String> = None;
+    {
+        let mut sh = shared.borrow_mut();
+        let st = &mut sh.wt;
+        let Some(sent) = st.sent_for.clone() else { return };
+        if Some(&sent) == now.as_ref() {
+            return;
+        }
+        if let Some(id) = st.busy.take() {
+            if let Some(c) = st.cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            log::warn!("worktrees: request {id} belongs to an earlier folder or connection");
+            if !st.running_scan && sent.0.as_remote().is_some() {
+                note = Some("The connection changed while a worktree action ran. Refresh Worktrees to see what it did.".into());
+            }
+        }
+        let same_folder = now.as_ref().is_some_and(|(root, _)| *root == sent.0);
+        st.sent_for = now.clone();
+        if !same_folder {
+            let dropped = st.queued_actions.len();
+            st.queued_actions.clear();
+            st.queued_scan = None;
+            st.rows.clear();
+            st.sizes.clear();
+            st.error = None;
+            st.message = None;
+            st.unsupported = false;
+            if dropped > 0 {
+                note = Some(format!("{dropped} waiting worktree action(s) were not run: the folder changed."));
+            }
+        }
+    }
+    if let Some(n) = note {
+        wb.notify(Level::Warning, &n);
+    }
+    pump(wb, shared);
+}
+
+/// Show Worktrees / Refresh Worktrees. Registered for every window; in Agent Mode the command
+/// gate refuses them (they are not Agent Mode commands) and a dormant git service makes them
+/// no-ops.
+pub fn register_commands(wb: &mut Workbench, shared: &Shared) {
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.worktrees.show", "Show Worktrees", move |wb, cx, _| {
+            if !ready(wb, &sh) {
+                return;
+            }
+            if let Some(i) = wb.sidebar.index_of(SCM_VIEW_ID) {
+                wb.sidebar.active = i;
+                wb.focus_sidebar(cx);
+            }
+            sh.borrow_mut().wt.expanded = true;
+            let req = full_scan(wb, &sh);
+            request(wb, &sh, req);
+            cx.request_redraw();
+        })
+        .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.worktrees.refresh", "Refresh Worktrees", move |wb, cx, _| {
+            if !ready(wb, &sh) {
+                return;
+            }
+            let req = full_scan(wb, &sh);
+            request(wb, &sh, req);
+            cx.request_redraw();
+        })
+        .category("Git"),
+    );
+}
+
+/// The window can ask for worktrees: a live git service on a folder that may be a repository
+/// (else a message, and nothing is sent).
+fn ready(wb: &mut Workbench, shared: &Shared) -> bool {
+    if !available(wb) {
+        if wb.workspace.is_none() {
+            wb.notify(Level::Info, NOT_A_REPO);
+        }
+        return false;
+    }
+    if shared.borrow().is_repo == Some(false) {
+        wb.notify(Level::Info, NOT_A_REPO);
+        return false;
+    }
+    true
+}
+
+/// The total size of the Claude Code and Codex worktrees' last measured sizes.
+pub fn agent_total(st: &WtState) -> u64 {
+    st.rows
+        .iter()
+        .filter(|r| !r.main && matches!(r.creator, Creator::ClaudeCode | Creator::Codex))
+        .filter_map(|r| st.sizes.get(&r.path))
+        .map(|(_, s)| s.total())
+        .sum()
+}
+
+fn row_json(r: &Row, sizes: Option<&Sizes>) -> Value {
+    let caches: serde_json::Map<String, Value> = sizes.map(|s| s.caches.iter().map(|c| (c.rel.clone(), json!(c.bytes))).collect()).unwrap_or_default();
+    json!({
+        "path": r.path.display().to_string(),
+        "name": r.name,
+        "branch": r.branch,
+        "badge": serde_json::to_value(r.badge).unwrap_or(Value::Null),
+        "creator": serde_json::to_value(r.creator).unwrap_or(Value::Null),
+        "protected": r.protected,
+        "containsWorktree": r.contains_worktree,
+        "lock": r.lock.as_ref().map(|l| serde_json::to_value(l).unwrap_or(Value::Null)),
+        "lost": r.lost.iter().map(|c| json!({"oid": c.oid, "subject": c.subject})).collect::<Vec<_>>(),
+        "changes": r.changes.iter().map(|c| format!("{} {}", c.code, c.path)).collect::<Vec<_>>(),
+        "ignoredOther": r.ignored_other,
+        "code": sizes.map(|s| s.code),
+        "caches": caches,
+        "partial": sizes.is_some_and(|s| s.partial),
+        "lastActivityMs": r.last_activity_ms,
+        "note": r.note,
+    })
+}
+
+/// dump-state `/scm/worktrees`.
+pub fn dump(sh: &ScmShared) -> Value {
+    let st = &sh.wt;
+    json!({
+        "rows": st.rows.iter().map(|r| row_json(r, st.sizes.get(&r.path).map(|(_, s)| s))).collect::<Vec<_>>(),
+        "busy": st.busy.is_some(),
+        "queuedActions": st.queued_actions.len(),
+        "queuedScan": st.queued_scan.is_some(),
+        "scans": st.scans,
+        "lastRequest": st.last_request,
+        "agentTotal": agent_total(st),
+        "error": st.error,
+        "unsupported": st.unsupported,
+        "expanded": st.expanded,
+        "message": st.message,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ops::{Request, SizeWhat};
+
+    fn scan(sizes: SizeWhat) -> Request {
+        Request::Scan { protect: vec![PathBuf::from("/w")], sizes }
+    }
+
+    #[test]
+    fn scans_merge_and_actions_wait_in_order() {
+        let mut st = WtState { busy: Some(1), running_scan: true, ..Default::default() };
+        enqueue(&mut st, scan(SizeWhat::Agent));
+        enqueue(&mut st, Request::Prune);
+        enqueue(&mut st, scan(SizeWhat::All));
+        enqueue(&mut st, Request::Unlock { protect: Vec::new(), path: PathBuf::from("/w/a"), allow_unknown: false });
+        enqueue(&mut st, scan(SizeWhat::None));
+        assert_eq!(st.queued_actions.len(), 2);
+        assert_eq!(st.queued_scan, Some(scan(SizeWhat::All)));
+        // Nothing starts while one runs; a stale answer changes nothing.
+        assert_eq!(next_request(&mut st), None);
+        assert_eq!(accept(&mut st, 7), None);
+        assert_eq!(st.busy, Some(1));
+        assert_eq!(accept(&mut st, 1), Some(true));
+        assert_eq!(st.busy, None);
+        assert_eq!(next_request(&mut st), Some(Request::Prune));
+        assert!(matches!(next_request(&mut st), Some(Request::Unlock { .. })));
+        assert_eq!(next_request(&mut st), Some(scan(SizeWhat::All)));
+        assert_eq!(next_request(&mut st), None);
+    }
+
+    #[test]
+    fn agent_total_counts_agent_rows_only() {
+        let mut st = WtState::default();
+        let row = |p: &str, main: bool, creator: Creator| Row {
+            path: PathBuf::from(p),
+            name: p.into(),
+            head: None,
+            branch: None,
+            main,
+            protected: main,
+            contains_worktree: false,
+            creator,
+            badge: worktrees::Badge::Safe,
+            lock: None,
+            holders: Vec::new(),
+            bases: Vec::new(),
+            lost: Vec::new(),
+            changes: Vec::new(),
+            changes_more: 0,
+            ignored_other: Vec::new(),
+            ignored_other_count: 0,
+            stamp_ms: None,
+            last_activity_ms: None,
+            note: None,
+            git_dir: None,
+        };
+        st.rows = vec![row("/m", true, Creator::Main), row("/a", false, Creator::ClaudeCode), row("/c", false, Creator::Codex), row("/u", false, Creator::User)];
+        for (p, n) in [("/m", 1000u64), ("/a", 20), ("/c", 300), ("/u", 4000)] {
+            st.sizes.insert(PathBuf::from(p), (None, Sizes { code: n, ..Default::default() }));
+        }
+        assert_eq!(agent_total(&st), 320);
+    }
+}

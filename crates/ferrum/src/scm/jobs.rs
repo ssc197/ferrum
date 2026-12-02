@@ -33,6 +33,8 @@ pub enum JobResult {
     Diff { path: crate::host::HostPath, head: Option<String>, work: Option<String>, staged: bool },
     /// A network operation (`scm::sync`) ended.
     Net { id: u64, outcome: git::net::NetOutcome },
+    /// A worktree request (`scm::worktrees`) was answered.
+    Worktrees { id: u64, resp: git::worktrees::ops::Response },
 }
 
 pub enum GutterMsg {
@@ -89,7 +91,9 @@ impl Jobs {
         Jobs { tx, rx, gtx, grx, waker, in_flight: 0, worker_docs, idle_worker: std::sync::Mutex::new(Some((greq_rx, gres_tx))) }
     }
 
-    pub fn spawn(&mut self, name: &str, f: impl FnOnce() -> JobResult + Send + 'static) {
+    /// Run `f` on a new thread; its result arrives on `rx` (then the waker runs). Returns
+    /// false when the thread could not be started (`f` is dropped and never runs).
+    pub fn spawn(&mut self, name: &str, f: impl FnOnce() -> JobResult + Send + 'static) -> bool {
         let tx = self.tx.clone();
         let w = self.waker.clone();
         self.in_flight += 1;
@@ -101,6 +105,7 @@ impl Jobs {
         if r.is_err() {
             self.in_flight -= 1;
         }
+        r.is_ok()
     }
 
     /// End the gutter worker (Agent Mode: no editor shows a gutter); the next request
