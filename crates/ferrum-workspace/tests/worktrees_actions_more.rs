@@ -5,7 +5,7 @@ mod worktrees_fixture;
 use ferrum_workspace::disk_usage::{Budget, Limits};
 use ferrum_workspace::git::worktrees::actions::*;
 use ferrum_workspace::git::worktrees::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use worktrees_fixture::{Fixture, isolated, repo};
 
@@ -25,7 +25,7 @@ fn expect(rows: &[Row], path: &Path) -> Expect {
     Expect::from_row(r, None)
 }
 
-fn caches(fx: &Fixture, c: &Context, want: &Expect) -> Result<(u64, Vec<(PathBuf, String)>), String> {
+fn caches(fx: &Fixture, c: &Context, want: &Expect) -> Result<CacheOutcome, String> {
     isolated(fx, || delete_caches(&fx.main, c, want, &mut Budget::new(Limits::default())))
 }
 
@@ -43,9 +43,9 @@ fn delete_caches_frees_space_and_keeps_code() {
     let wt = fx.merged("m");
     let target = fx.with_target(&wt);
     let rows = scan_with(&fx, &cx());
-    let (freed, skipped) = caches(&fx, &cx(), &expect(&rows, &wt)).expect("deleted");
+    let (freed, deleted, skipped) = caches(&fx, &cx(), &expect(&rows, &wt)).expect("deleted");
     assert!(freed >= 3_000_000, "freed {freed}");
-    assert_eq!(skipped, vec![]);
+    assert_eq!((deleted, skipped), (1, vec![]));
     assert!(!target.exists(), "target is gone");
     assert!(wt.join("README.md").is_file());
     assert!(wt.join("src/lib.rs").is_file());
@@ -107,7 +107,7 @@ fn a_symlinked_cache_is_never_touched() {
     std::fs::write(data.join("python"), "bin").unwrap();
     std::os::unix::fs::symlink(&data, wt.join(".venv")).unwrap();
     let rows = scan_with(&fx, &cx());
-    let (_, skipped) = caches(&fx, &cx(), &expect(&rows, &wt)).expect("deleted");
+    let (_, _, skipped) = caches(&fx, &cx(), &expect(&rows, &wt)).expect("deleted");
     assert_eq!(skipped, vec![]);
     assert!(!target.exists(), "target is gone");
     assert!(std::fs::symlink_metadata(wt.join(".venv")).unwrap().file_type().is_symlink(), "the link is intact");
@@ -133,7 +133,7 @@ fn a_build_folder_git_does_not_ignore_is_not_a_cache() {
     std::fs::write(wt.join("build/notes.txt"), "mine").unwrap();
     let target = fx.with_target(&wt);
     let rows = scan_with(&fx, &cx());
-    let (_, skipped) = caches(&fx, &cx(), &expect(&rows, &wt)).expect("deleted");
+    let (_, _, skipped) = caches(&fx, &cx(), &expect(&rows, &wt)).expect("deleted");
     assert_eq!(skipped, vec![]);
     assert!(!target.exists());
     assert!(wt.join("build/notes.txt").is_file(), "an unignored build/ is work, kept");
@@ -156,7 +156,7 @@ fn a_worktree_added_inside_a_cache_after_the_check_is_seen() {
             || delete_caches(&fx.main, &cx(), &want, &mut Budget::new(Limits::default())),
         )
     });
-    assert_eq!(out, Ok((0, vec![(target.clone(), "'target' holds another worktree, left alone".to_string())])));
+    assert_eq!(out, Ok((0, 0, vec![(target.clone(), "'target' holds another worktree, left alone".to_string())])));
     assert!(inner.join("README.md").is_file(), "the inner worktree is intact");
     assert!(target.join("a").is_file());
 }
@@ -183,9 +183,9 @@ fn an_exhausted_budget_is_replaced_by_a_fresh_one() {
     let rows = scan_with(&fx, &cx());
     let mut spent = Budget::new(Limits { max_entries: 0, max_time: std::time::Duration::from_secs(120) });
     assert!(spent.exhausted());
-    let (freed, skipped) =
+    let (freed, deleted, skipped) =
         isolated(&fx, || delete_caches(&fx.main, &cx(), &expect(&rows, &wt), &mut spent)).expect("deleted");
-    assert_eq!(skipped, vec![]);
+    assert_eq!((deleted, skipped), (1, vec![]));
     assert!(freed >= 3_000_000);
     assert!(!target.exists());
 }

@@ -270,6 +270,9 @@ fn folder_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
 }
 
+/// `(bytes freed, caches deleted, caches skipped with their reasons)`.
+pub type CacheOutcome = (u64, usize, Vec<(PathBuf, String)>);
+
 /// Delete Build Cache. [`recheck`] (so a protected row, one containing another worktree, a
 /// Missing and an In use row are refused, F5 / F7), then [`disk_usage::delete_dir_inside`] for
 /// each of [`super::cache_dirs`] listed now, at action time (stricter than "the caches the user
@@ -280,9 +283,10 @@ fn folder_name(path: &Path) -> String {
 /// replaced by a fresh `Budget::new(Limits::default())` for these deletions, else every cache
 /// would be refused as "could not be checked completely".
 ///
-/// Returns the bytes freed (a lower bound, see `delete_dir_inside`) and the skipped caches
+/// Returns the bytes freed (a lower bound, see `delete_dir_inside`), the number of caches
+/// deleted (0 bytes measured still counts) and the skipped caches
 /// with their reasons (full path, reason). Blocking: runs git and walks the caches.
-pub fn delete_caches(repo: &Path, cx: &Context, want: &Expect, budget: &mut Budget) -> Result<(u64, Vec<(PathBuf, String)>), String> {
+pub fn delete_caches(repo: &Path, cx: &Context, want: &Expect, budget: &mut Budget) -> Result<CacheOutcome, String> {
     let row = recheck(repo, cx, want)?;
     let rels = super::cache_dirs(&row.path, cx.trusted)?;
     run_before_remove();
@@ -294,6 +298,7 @@ pub fn delete_caches(repo: &Path, cx: &Context, want: &Expect, budget: &mut Budg
         budget
     };
     let mut freed = 0u64;
+    let mut deleted = 0usize;
     let mut skipped = Vec::new();
     for rel in rels {
         let abs = rel.split('/').fold(row.path.clone(), |p, c| p.join(c));
@@ -311,11 +316,14 @@ pub fn delete_caches(repo: &Path, cx: &Context, want: &Expect, budget: &mut Budg
             continue;
         }
         match disk_usage::delete_dir_inside(&row.path, &rel, budget) {
-            Ok(n) => freed += n,
+            Ok(n) => {
+                freed += n;
+                deleted += 1;
+            }
             Err(e) => skipped.push((abs, e)),
         }
     }
-    Ok((freed, skipped))
+    Ok((freed, deleted, skipped))
 }
 
 /// Prune Stale Entries: `git worktree prune --verbose` (hooks off). git keeps locked records.

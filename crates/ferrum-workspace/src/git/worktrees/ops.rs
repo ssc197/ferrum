@@ -25,6 +25,14 @@ use crate::disk_usage::{self, Budget, Limits, Sizes};
 /// `Changed`: agent rows whose fresh `stamp_ms` differs from `known[path]`, or whose path is not
 /// in `known` (the incremental turn-end sizing; the comparison happens where the fresh stamps
 /// are).
+/// Sorted, without duplicates (compared with `paths::eq`).
+fn union_paths(it: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = it.collect();
+    v.sort();
+    v.dedup_by(|a, b| ferrum_platform::paths::eq(a, b));
+    v
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum SizeWhat {
@@ -32,13 +40,15 @@ pub enum SizeWhat {
     Agent,
     All,
     Only { paths: Vec<PathBuf> },
-    Changed { known: BTreeMap<PathBuf, Option<u64>> },
+    /// `also`: paths measured whatever their creator (an `Only` merged in).
+    Changed { known: BTreeMap<PathBuf, Option<u64>>, #[serde(default)] also: Vec<PathBuf> },
 }
 
 impl SizeWhat {
     /// The union: All > Agent > Only and Changed (Only ∪ Only = the paths merged, sorted;
     /// Changed ∪ Changed = `known` entries kept only where both agree; Only ∪ Changed =
-    /// > None.
+    /// Changed with the Only paths moved from `known` into `also`, so they are measured whatever
+    /// their creator; `also` is unioned) > None.
     pub fn merge(self, other: SizeWhat) -> SizeWhat {
         use SizeWhat::*;
         match (self, other) {
@@ -49,14 +59,13 @@ impl SizeWhat {
                 let set: BTreeSet<PathBuf> = a.into_iter().chain(b).collect();
                 Only { paths: set.into_iter().collect() }
             }
-            (Changed { known: a }, Changed { known: b }) => {
-                Changed { known: a.into_iter().filter(|(p, v)| b.get(p) == Some(v)).collect() }
-            }
-            (Only { paths }, Changed { mut known }) | (Changed { mut known }, Only { paths }) => {
-                for p in &paths {
-                    known.remove(p);
-                }
-                Changed { known }
+            (Changed { known: a, also: x }, Changed { known: b, also: y }) => Changed {
+                known: a.into_iter().filter(|(p, v)| b.get(p) == Some(v)).collect(),
+                also: union_paths(x.into_iter().chain(y)),
+            },
+            (Only { paths }, Changed { mut known, also }) | (Changed { mut known, also }, Only { paths }) => {
+                known.retain(|k, _| !paths.iter().any(|p| ferrum_platform::paths::eq(p, k)));
+                Changed { known, also: union_paths(also.into_iter().chain(paths)) }
             }
         }
     }
@@ -178,9 +187,11 @@ pub fn handle(env: &Env, req: Request, cancel: &AtomicBool) -> Response {
             let mut fresh = Budget::new(env.limits);
             match actions::delete_caches(&env.repo, &cx(protect), &want, &mut fresh) {
                 Err(e) => failed(e),
-                Ok((freed, skipped)) => {
+                Ok((freed, deleted, skipped)) => {
                     let name = folder_name(&want.path);
-                    if freed == 0 {
+                    // Decided on what happened, not on the bytes: a deleted cache that measured
+                    // 0 bytes is still a change on disk and answers Done.
+                    if deleted == 0 {
                         return match skipped.len() {
                             0 => failed(format!("'{name}' has no build caches to delete.")),
                             _ => failed(skipped.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>().join(" ")),
@@ -247,7 +258,9 @@ fn chosen(row: &Row, what: &SizeWhat) -> bool {
         SizeWhat::All => true,
         SizeWhat::Agent => is_agent(row),
         SizeWhat::Only { paths: only } => only.iter().any(|p| paths::eq(p, &row.path)),
-        SizeWhat::Changed { known } => is_agent(row) && known.get(&row.path) != Some(&row.stamp_ms),
+        SizeWhat::Changed { known, also } => {
+            also.iter().any(|p| paths::eq(p, &row.path)) || (is_agent(row) && known.get(&row.path) != Some(&row.stamp_ms))
+        }
     }
 }
 

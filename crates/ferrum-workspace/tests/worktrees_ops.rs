@@ -44,7 +44,7 @@ fn requests_and_responses_round_trip_as_json() {
     let s = scanned(&fx, SizeWhat::All);
     let want = expect_of(row(&s, &wt));
     let reqs = vec![
-        Request::Scan { protect: vec![p("/a")], sizes: SizeWhat::Changed { known: BTreeMap::from([(p("/a"), Some(3)), (p("/b"), None)]) } },
+        Request::Scan { protect: vec![p("/a")], sizes: SizeWhat::Changed { known: BTreeMap::from([(p("/a"), Some(3)), (p("/b"), None)]), also: vec![p("/c")] } },
         Request::Scan { protect: vec![], sizes: SizeWhat::Only { paths: vec![p("/x")] } },
         Request::CleanSafe { protect: vec![p("/a")], want: vec![want.clone()] },
         Request::DeleteCaches { protect: vec![], want: want.clone() },
@@ -77,10 +77,14 @@ fn size_what_merges() {
     assert_eq!(All.merge(None), All);
     let x = Only { paths: vec![a.clone()] };
     assert_eq!(None.merge(x.clone()), x);
-    let k = |v: &[(&PathBuf, u64)]| Changed { known: v.iter().map(|(p, n)| ((*p).clone(), Some(*n))).collect() };
-    assert_eq!(k(&[(&a, 1), (&b, 2)]).merge(k(&[(&a, 1), (&b, 3)])), k(&[(&a, 1)]));
-    assert_eq!(Only { paths: vec![a.clone()] }.merge(k(&[(&a, 1), (&b, 2)])), k(&[(&b, 2)]));
-    assert_eq!(k(&[(&a, 1), (&b, 2)]).merge(Only { paths: vec![a.clone()] }), k(&[(&b, 2)]));
+    let c = p("/c");
+    let k = |v: &[(&PathBuf, u64)], also: &[&PathBuf]| Changed {
+        known: v.iter().map(|(p, n)| ((*p).clone(), Some(*n))).collect(),
+        also: also.iter().map(|p| (*p).clone()).collect(),
+    };
+    assert_eq!(k(&[(&a, 1), (&b, 2)], &[&a]).merge(k(&[(&a, 1), (&b, 3)], &[&c, &a])), k(&[(&a, 1)], &[&a, &c]));
+    assert_eq!(Only { paths: vec![a.clone()] }.merge(k(&[(&a, 1), (&b, 2)], &[])), k(&[(&b, 2)], &[&a]));
+    assert_eq!(k(&[(&a, 1), (&b, 2)], &[&c]).merge(Only { paths: vec![a.clone()] }), k(&[(&b, 2)], &[&a, &c]));
 }
 
 #[test]
@@ -104,10 +108,10 @@ fn changed_sizes_new_and_restamped_agent_rows() {
     assert!(first.sizes.is_empty());
     std::thread::sleep(std::time::Duration::from_millis(1100));
     fx.commit(&a, "src/more.rs", "pub fn h() {}\n", "more");
-    let s = scanned(&fx, SizeWhat::Changed { known: BTreeMap::from([(a.clone(), sa), (b.clone(), sb)]) });
+    let s = scanned(&fx, SizeWhat::Changed { known: BTreeMap::from([(a.clone(), sa), (b.clone(), sb)]), also: vec![] });
     assert_eq!(s.sizes.keys().collect::<Vec<_>>(), vec![&a]);
     let new_a = row(&s, &a).stamp_ms;
-    let s = scanned(&fx, SizeWhat::Changed { known: BTreeMap::from([(a.clone(), new_a)]) });
+    let s = scanned(&fx, SizeWhat::Changed { known: BTreeMap::from([(a.clone(), new_a)]), also: vec![] });
     assert_eq!(s.sizes.keys().collect::<Vec<_>>(), vec![&b]);
 }
 
@@ -206,4 +210,46 @@ fn delete_caches_message() {
         other => panic!("{other:?}"),
     }
     assert!(wt.exists());
+}
+
+#[test]
+fn delete_caches_of_empty_files_is_done_with_zero_freed() {
+    let fx = repo();
+    let wt = fx.merged("m");
+    let target = wt.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("empty"), "").unwrap();
+    let s = scanned(&fx, SizeWhat::None);
+    match run(&fx, None, Request::DeleteCaches { protect: vec![], want: expect_of(row(&s, &wt)) }, &AtomicBool::new(false)) {
+        Response::Done { message, freed, .. } => {
+            assert_eq!(freed, 0);
+            assert_eq!(message, "Deleted build caches of 'm', freed 0 B.");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!target.exists());
+}
+
+#[test]
+fn delete_caches_with_nothing_to_delete_is_failed() {
+    let fx = repo();
+    let wt = fx.merged("m");
+    let s = scanned(&fx, SizeWhat::None);
+    match run(&fx, None, Request::DeleteCaches { protect: vec![], want: expect_of(row(&s, &wt)) }, &AtomicBool::new(false)) {
+        Response::Failed { message } => assert_eq!(message, "'m' has no build caches to delete."),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn also_paths_are_measured_whatever_the_creator() {
+    let fx = repo();
+    let m = fx.merged("m");
+    let u = fx.add_outside("u", "feature");
+    let s = scanned(&fx, SizeWhat::Changed { known: BTreeMap::new(), also: vec![u.clone()] });
+    let mut got: Vec<_> = s.sizes.keys().cloned().collect();
+    got.sort();
+    let mut want = vec![m, u];
+    want.sort();
+    assert_eq!(got, want);
 }
