@@ -8,9 +8,9 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use crate::keystore::{KeyStore, LEGACY_SERVICE, SERVICE};
+use crate::keystore::{KeyStore, KeyStoreError, LEGACY_SERVICE, SERVICE};
 use crate::model::{Connections, Folders, ModelError};
-use crate::vault_file::{KeyKind, VaultFile};
+use crate::vault_file::{KeyCheck, KeyKind, VaultFile};
 
 pub const DIR_NAME: &str = "vault";
 /// The directory of the builds before the rename to Vault ([`choose_dir`]).
@@ -87,18 +87,20 @@ pub struct Choice {
 
 /// Pick the vault directory in `config_dir`, moving the legacy one:
 ///
-/// * `vault` absent, `connections` a directory: first the key. When `connections` holds a
-///   key-store vault (or a file whose header does not read) and the item under
-///   [`LEGACY_SERVICE`] exists, the key must be safe under [`SERVICE`] before the directory
-///   can be seen as moved ([`secure_the_key`]): copied there and read back when that item
-///   is absent, never overwritten when it exists. If that fails the directory stays and is
-///   used for this run. Then ONE rename of the directory in the same parent (no copy, no
-///   merge). The rename fails (a file held open on Windows, permissions): the legacy
-///   directory is used for this run and the next start tries again. It fails because
+/// * `vault` absent, `connections` a directory: first the key ([`secure_the_key`]): when
+///   `connections` holds a key-store vault (or a file whose header does not read) and the
+///   item under [`LEGACY_SERVICE`] exists, the key must be safe under [`SERVICE`] before
+///   the directory can be seen as moved. If it is not, or the answer is unknown (a file
+///   that could not be read), the directory stays and is used for this run. Then ONE rename
+///   in the same parent (no copy, no merge). It fails (a file held open on Windows,
+///   permissions): the legacy directory this run, tried again next start. It fails because
 ///   `vault` exists now (another process moved it first): `vault`.
-/// * Both are directories and `vault` is empty: `vault` is removed (`remove_dir`, which only
-///   removes an empty directory) and the legacy one moved as above.
-/// * Both exist otherwise: `vault`; `connections` is left as it is, with a notice naming both.
+/// * `vault` a directory with no content but an empty `log/` and a lock file, beside a
+///   legacy directory: those and `vault` are removed (`remove_file`, `remove_dir`), then the
+///   move as above. Anything else in it: nothing removed.
+/// * `connections` an empty directory beside a used `vault`: removed (`remove_dir`), silently.
+/// * Both exist otherwise: `vault`; `connections` is left as it is, with a notice naming
+///   both, and saying so when the vault file is in the old one.
 /// * Either is a symbolic link, or `vault` is not a directory: nothing is moved; the path
 ///   is used as before the rename (then refused by [`VaultDir::open`], as it always was).
 /// * Neither: `vault` (made by the caller).
@@ -113,20 +115,26 @@ pub fn choose_dir(config_dir: &Path, ks: &dyn KeyStore) -> Choice {
     let use_old = |notice: String| Choice { root: old.clone(), legacy: true, notice: Some(notice) };
     let both = || {
         if matches!(entry(&old), Entry::Absent) {
-            None
-        } else {
-            Some(format!("Two vault folders exist: {n} is used and {o} is left as it is. Move one of them away to stop this message."))
+            return None;
         }
+        if matches!(entry(&old), Entry::Dir) && is_empty_dir(&old) && std::fs::remove_dir(&old).is_ok() {
+            log::info!("vault: removed the empty {o}");
+            return None;
+        }
+        let file = old.join(crate::vault_file::VAULT_FILE);
+        if std::fs::symlink_metadata(new.join(crate::vault_file::VAULT_FILE)).is_err() && std::fs::symlink_metadata(&file).is_ok() {
+            return Some(format!(
+                "Two vault folders exist, and the vault file is in the old one: {}. Ferrum uses {n}, which has no vault file. Move {n} away to use the vault in {o}.",
+                file.display()
+            ));
+        }
+        Some(format!("Two vault folders exist: {n} is used and {o} is left as it is. Move one of them away to stop this message."))
     };
     match entry(&new) {
         Entry::Absent => {}
         Entry::Link => return use_new(Some(format!("The vault folder {n} is a symbolic link, which Ferrum does not use. Nothing was moved."))),
         Entry::Other => return use_new(Some(format!("{n} is not a directory, so the vault cannot be opened. Nothing was moved; move that file away."))),
-        Entry::Dir if matches!(entry(&old), Entry::Dir) && is_empty_dir(&new) => {
-            // Only an empty directory can be removed: nothing is lost, nothing merged.
-            if std::fs::remove_dir(&new).is_err() {
-                return use_new(both());
-            }
+        Entry::Dir if matches!(entry(&old), Entry::Dir) && remove_leftovers(&new) => {
             log::info!("vault: removed the empty {n} to move {o} in its place");
         }
         _ => return use_new(both()),
@@ -138,7 +146,10 @@ pub fn choose_dir(config_dir: &Path, ks: &dyn KeyStore) -> Choice {
         Entry::Unknown(e) => use_old(format!("The vault folder {o} could not be checked ({e}). It was not moved to {n}.")),
         Entry::Dir => {
             if let Err(why) = secure_the_key(&old, ks) {
-                return use_old(format!("The vault folder {o} was not moved to {n}: {why}. It is used as it is for now; the move is tried again at the next start."));
+                return use_old(match why {
+                    NotMoved::Mismatch => crate::keystore::mismatch_notice(),
+                    NotMoved::Because(why) => format!("The vault folder {o} was not moved to {n}: {why}. It is used as it is for now; the move is tried again at the next start."),
+                });
             }
             match rename_dir(&old, &new) {
                 Ok(()) => {
@@ -160,34 +171,92 @@ fn is_empty_dir(p: &Path) -> bool {
     std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none())
 }
 
+/// `dir` holds nothing but an empty `log/` and a lock file (what a run that never made a
+/// vault leaves): remove those and `dir`. False, with nothing else removed, when anything
+/// else is there or a removal fails.
+fn remove_leftovers(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    let mut names = Vec::new();
+    for e in rd {
+        let Ok(e) = e else { return false };
+        names.push(e.file_name());
+    }
+    let lock = std::ffi::OsStr::new(crate::vault_file::LOCK_FILE);
+    let log = std::ffi::OsStr::new("log");
+    for name in &names {
+        let p = dir.join(name);
+        let ok = if name == lock {
+            matches!(entry(&p), Entry::Other)
+        } else if name == log {
+            matches!(entry(&p), Entry::Dir) && is_empty_dir(&p)
+        } else {
+            false
+        };
+        if !ok {
+            return false;
+        }
+    }
+    for name in &names {
+        let p = dir.join(name);
+        let r = if name == lock { std::fs::remove_file(&p) } else { std::fs::remove_dir(&p) };
+        if r.is_err() {
+            return false;
+        }
+    }
+    std::fs::remove_dir(dir).is_ok()
+}
+
+/// Why [`secure_the_key`] keeps the legacy directory.
+enum NotMoved {
+    /// The vault opens only with the legacy item and the new item differs: the user is told
+    /// which entry to remove ([`crate::keystore::mismatch_notice`]).
+    Mismatch,
+    Because(String),
+}
+
 /// Before the legacy directory `old` moves: make sure the key of its vault is under
-/// [`SERVICE`]. A copy only: the legacy item is deleted later,
-/// by [`crate::vault_file::VaultFile::open`], once a key opened the vault. Err: the reason
-/// not to move (no key material in it).
-fn secure_the_key(old: &Path, ks: &dyn KeyStore) -> Result<(), String> {
+/// [`SERVICE`]. A copy only: the legacy item is deleted later, once a key opened the vault
+/// in the new folder. Err: the reason not to move (no key material in it).
+fn secure_the_key(old: &Path, ks: &dyn KeyStore) -> Result<(), NotMoved> {
     let Some(legacy) = ks.legacy() else { return Ok(()) };
     if matches!(VaultFile::probe(old), Ok(None) | Ok(Some(KeyKind::Passphrase))) {
         return Ok(());
     }
-    let item = legacy.load().map_err(|e| format!("the key under \"{LEGACY_SERVICE}\" could not be read ({e})"))?;
-    let Some(item) = item else { return Ok(()) };
-    match ks.load().map_err(|e| format!("the key under \"{SERVICE}\" could not be read ({e})"))? {
-        Some(cur) if cur[..] == item[..] => Ok(()),
-        // Never overwritten here. It is safe to move when it opens the vault, or when the
-        // legacy item does not either (then there is nothing to protect).
-        Some(cur) => {
-            if VaultFile::key_item_opens(old, &cur) || !VaultFile::key_item_opens(old, &item) {
-                Ok(())
-            } else {
-                Err(format!("its key is stored under \"{LEGACY_SERVICE}\" and the entry under \"{SERVICE}\" does not match it"))
+    let unreadable = || NotMoved::Because("its vault file could not be read".into());
+    let item = match legacy.load() {
+        Ok(item) => item,
+        // No key store under that name (a Linux build): there is no legacy item. A present
+        // new item and a file that cannot be read still keep the folder.
+        Err(KeyStoreError::Unavailable(_)) => {
+            if let Ok(Some(cur)) = ks.load()
+                && VaultFile::check_key_item(old, &cur) == KeyCheck::Unreadable
+            {
+                return Err(unreadable());
             }
+            return Ok(());
         }
+        Err(e) => return Err(NotMoved::Because(format!("the key under \"{LEGACY_SERVICE}\" could not be read ({e})"))),
+    };
+    let Some(item) = item else { return Ok(()) };
+    match ks.load().map_err(|e| NotMoved::Because(format!("the key under \"{SERVICE}\" could not be read ({e})")))? {
+        Some(cur) if cur[..] == item[..] => Ok(()),
+        // Never overwritten here. It moves only on a definite answer: the new item opens
+        // the vault, or the file was read and the legacy item does not open it either.
+        Some(cur) => match VaultFile::check_key_item(old, &cur) {
+            KeyCheck::Opens => Ok(()),
+            KeyCheck::Unreadable => Err(unreadable()),
+            KeyCheck::DoesNotOpen => match VaultFile::check_key_item(old, &item) {
+                KeyCheck::DoesNotOpen => Ok(()),
+                KeyCheck::Unreadable => Err(unreadable()),
+                KeyCheck::Opens => Err(NotMoved::Mismatch),
+            },
+        },
         None => {
-            ks.store(&item).map_err(|e| format!("its key could not be copied to \"{SERVICE}\" ({e})"))?;
+            ks.store(&item).map_err(|e| NotMoved::Because(format!("its key could not be copied to \"{SERVICE}\" ({e})")))?;
             match ks.load() {
                 Ok(Some(back)) if back[..] == item[..] => Ok(()),
-                Ok(_) => Err(format!("its key copied to \"{SERVICE}\" did not read back the same")),
-                Err(e) => Err(format!("its key copied to \"{SERVICE}\" could not be read back ({e})")),
+                Ok(_) => Err(NotMoved::Because(format!("its key copied to \"{SERVICE}\" did not read back the same"))),
+                Err(e) => Err(NotMoved::Because(format!("its key copied to \"{SERVICE}\" could not be read back ({e})"))),
             }
         }
     }
@@ -221,10 +290,28 @@ impl VaultDir {
     pub fn open(config_dir: &Path, ks: &dyn KeyStore) -> io::Result<Self> {
         std::fs::create_dir_all(config_dir)?;
         let c = choose_dir(config_dir, ks);
+        Self::open_chosen(config_dir, c, ks)
+    }
+
+    /// The second half of [`VaultDir::open`] (public for tests of the race below): log the
+    /// choice's warning, then make (or check) the directory. The legacy directory is only
+    /// checked, never made: when another process moved it away between the failed rename
+    /// and this check, the choice is made again (it then finds `vault`).
+    pub fn open_chosen(config_dir: &Path, mut c: Choice, ks: &dyn KeyStore) -> io::Result<Self> {
+        if c.legacy {
+            match ferrum_platform::private::check_private_dir(&c.root) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => c = choose_dir(config_dir, ks),
+                r => r?,
+            }
+        }
         if let Some(n) = &c.notice {
             warn_once(n);
         }
-        ferrum_platform::private::ensure_private_dir(&c.root)?;
+        if c.legacy {
+            ferrum_platform::private::check_private_dir(&c.root)?;
+        } else {
+            ferrum_platform::private::ensure_private_dir(&c.root)?;
+        }
         Ok(VaultDir { root: c.root, config: config_dir.to_path_buf(), legacy: c.legacy, notice: c.notice })
     }
 

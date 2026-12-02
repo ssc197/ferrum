@@ -77,10 +77,11 @@ fn value_of(v: &VaultFile) -> String {
     v.get(&id()).expect("the secret").expose().to_string()
 }
 
-/// Open as the service does: the directory (with its key step), then the vault.
+/// Open as the service does: the directory (with its key step), then the vault, keeping
+/// the legacy item while the directory in use is the legacy one.
 fn open(cfg: &Path, ks: &dyn KeyStore) -> (VaultDir, Result<VaultFile, VaultFileError>) {
     let d = VaultDir::open(cfg, ks).expect("the vault directory");
-    let v = VaultFile::open(d.root(), Unlock::KeyStore(ks));
+    let v = VaultFile::open_with_legacy(d.root(), Unlock::KeyStore(ks), d.is_legacy());
     (d, v)
 }
 
@@ -121,6 +122,27 @@ fn old_build_saves_a_key(cfg: &Path, old: &dyn KeyStore) {
             }
         }
         Some(KeyKind::Passphrase) => {}
+    }
+}
+
+/// The same build starting: it opens a key-store vault in `connections/` with the legacy
+/// item alone. When that fails (the key "is not in the system keyring") the user is led to
+/// Start Over..., which the model then does as 7221067's `start_over` did: `vault.bin`
+/// moved aside as damaged, the pending rekey file removed (the "set" marks of
+/// `connections.json` are cleared too; the layouts here have no instances). Returns the
+/// open's result.
+fn old_build_starts(cfg: &Path, old: &dyn KeyStore) -> Result<(), String> {
+    let dir = cfg.join(LEGACY_DIR_NAME);
+    private_dir(&dir);
+    match VaultFile::probe(&dir) {
+        Ok(Some(KeyKind::KeyStore)) => match VaultFile::open(&dir, Unlock::KeyStore(old)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                VaultFile::start_new(&dir, "2026-12-02").unwrap();
+                Err(e.to_string())
+            }
+        },
+        _ => Ok(()),
     }
 }
 
@@ -502,22 +524,27 @@ impl KeyStore for NoDelete {
     }
 }
 
-/// A store that counts its calls.
+/// A store that counts its calls (and its reads apart).
 #[derive(Default)]
 struct Counting {
     inner: MemoryKeyStore,
     n: AtomicUsize,
+    reads: AtomicUsize,
 }
 
 impl Counting {
     fn calls(&self) -> usize {
         self.n.load(Ordering::SeqCst)
     }
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
 }
 
 impl KeyStore for Counting {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         self.n.fetch_add(1, Ordering::SeqCst);
+        self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.load()
     }
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
@@ -739,6 +766,7 @@ fn a_failed_move_uses_the_legacy_directory_and_the_next_start_moves_it() {
     let p = pair();
     let legacy = legacy_layout(&cfg, &*p.old);
     std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let key = p.old.raw().unwrap();
     let (d, v) = open(&cfg, &p.ks);
     std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(d.root(), legacy);
@@ -746,10 +774,13 @@ fn a_failed_move_uses_the_legacy_directory_and_the_next_start_moves_it() {
     assert!(d.notice().expect("one warning").contains(&legacy.display().to_string()));
     assert_eq!(value_of(&v.unwrap()), VALUE);
     assert!(!cfg.join(DIR_NAME).exists());
+    assert!(p.cur_is(&key), "the key was copied before the rename was tried");
+    assert!(p.old_is(&key), "the legacy item is kept while the folder is the legacy one");
     let (d, v) = open(&cfg, &p.restart());
     assert_eq!(d.root(), cfg.join(DIR_NAME));
     assert!(!legacy.exists());
     assert_eq!(value_of(&v.unwrap()), VALUE);
+    assert!(p.cur_is(&key) && p.old.raw().is_none(), "deleted once the key opened the vault in the new folder");
 }
 
 /// A process that uses the legacy directory sees when another one moved it, and a vault is
@@ -1049,11 +1080,12 @@ fn an_old_build_between_two_starts_never_orphans_the_key() {
     enum Stop {
         Nothing,
         AfterCopy,
+        RenameFailed,
         AfterRename,
         AfterOpen,
         Done,
     }
-    for stop in [Stop::Nothing, Stop::AfterCopy, Stop::AfterRename, Stop::AfterOpen, Stop::Done] {
+    for stop in [Stop::Nothing, Stop::AfterCopy, Stop::RenameFailed, Stop::AfterRename, Stop::AfterOpen, Stop::Done] {
         let t = tempfile::tempdir().unwrap();
         let p = pair();
         let legacy = legacy_layout(t.path(), &*p.old);
@@ -1061,6 +1093,14 @@ fn an_old_build_between_two_starts_never_orphans_the_key() {
         match stop {
             Stop::Nothing => {}
             Stop::AfterCopy => p.cur.store(&key).unwrap(),
+            // The first start's rename failed (as on Windows with a file held open) and
+            // its load completed on `connections/`.
+            Stop::RenameFailed => {
+                p.cur.store(&key).unwrap();
+                let v = VaultFile::open_with_legacy(&legacy, Unlock::KeyStore(&p.restart()), true).unwrap();
+                drop(v);
+                assert!(p.old_is(&key), "{stop:?}: the legacy item is kept in the legacy folder");
+            }
             Stop::AfterRename | Stop::AfterOpen => {
                 p.cur.store(&key).unwrap();
                 std::fs::rename(&legacy, t.path().join(DIR_NAME)).unwrap();
@@ -1073,6 +1113,10 @@ fn an_old_build_between_two_starts_never_orphans_the_key() {
                 assert!(p.cur_is(&key), "{stop:?}: the load alone put the key under the new name");
             }
         }
+        // The old build starts (and if it cannot open the vault, the user starts over),
+        // then saves a key.
+        let started = old_build_starts(t.path(), &*p.old);
+        assert!(started.is_ok(), "{stop:?}: the old build reported {started:?}");
         old_build_saves_a_key(t.path(), &*p.old);
         let (d, v) = open(t.path(), &p.restart());
         assert_eq!(d.root(), t.path().join(DIR_NAME), "{stop:?}");
@@ -1178,9 +1222,11 @@ mod through_the_service {
         r.run(Command::Lock).unwrap();
         r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") }).unwrap();
         let notices = &r.snap().notices;
-        let about: Vec<&String> = notices.iter().filter(|n| n.contains("old name")).collect();
-        assert_eq!(about.len(), 1, "once per run: {notices:?}");
-        assert!(about[0].starts_with(char::is_uppercase), "{}", about[0]);
+        assert_eq!(notices.len(), 1, "one notice per run: {notices:?}");
+        let n = &notices[0];
+        assert!(n.contains("old name") && n.starts_with(char::is_uppercase), "{n}");
+        assert!(n.contains("Remove") && n.contains("\"Ferrum Vault\""), "it names the entry to remove: {n}");
+        assert!(n.contains("meanwhile") || n.contains("until then"), "and what happens meanwhile: {n}");
         for n in notices {
             for v in [&key, &other] {
                 assert!(!n.contains(std::str::from_utf8(v).unwrap()), "a notice holds a key");
@@ -1293,4 +1339,304 @@ mod through_the_service {
         let v = VaultFile::open(&cfg.join(DIR_NAME), Unlock::KeyStore(&p.restart())).unwrap();
         assert!(v.get(&SecretId::parse("conn:catalogs/catalog/stage#secret_key").unwrap()).is_some(), "the moved vault still opens");
     }
+
+    /// A store pair whose reads are counted.
+    fn counted(cur: &Arc<Counting>, old: &Arc<Counting>) -> MigratingKeyStore {
+        MigratingKeyStore::new(cur.clone(), old.clone())
+    }
+
+    /// The eager open at load happens only while a key is being moved. Settled: one
+    /// legacy read and no open. Permanent states (a legacy item that differs, in either
+    /// folder): no open. During a migration: one open, which finishes it.
+    #[test]
+    fn the_load_opens_the_vault_only_while_a_key_is_moved() {
+        let other = b"b3RoZXItbGVnYWN5LWl0ZW0tMDEyMzQ1Njc4OWFiY2Q=".to_vec();
+        // Settled: vault/ and its key under the new name only.
+        let t = tempfile::tempdir().unwrap();
+        let (cur, old) = (Arc::new(Counting::default()), Arc::new(Counting::default()));
+        legacy_layout(t.path(), &cur.inner);
+        std::fs::rename(t.path().join(LEGACY_DIR_NAME), t.path().join(DIR_NAME)).unwrap();
+        let mut r = Run::start(t.path(), counted(&cur, &old));
+        r.run(Command::Load).unwrap();
+        drop(r);
+        assert_eq!((old.reads(), cur.reads()), (1, 0), "settled: one legacy read, no open");
+        // Permanent: vault/ with its key, and a different legacy item (an old build's).
+        old.inner.store(&other).unwrap();
+        let (c0, o0) = (cur.reads(), old.reads());
+        let mut r = Run::start(t.path(), counted(&cur, &old));
+        r.run(Command::Load).unwrap();
+        drop(r);
+        assert_eq!((old.reads() - o0, cur.reads() - c0), (1, 1), "a differing pair: both read once, no open");
+        assert!(old.inner.raw().as_deref() == Some(&other[..]), "left as it is");
+        // Permanent: connections/ with a different new item that does not open it.
+        let t = tempfile::tempdir().unwrap();
+        let (cur, old) = (Arc::new(Counting::default()), Arc::new(Counting::default()));
+        legacy_layout(t.path(), &old.inner);
+        cur.inner.store(b"bmV3LWl0ZW0tbm90LW9wZW5pbmctaXQtMDEyMzQ1Njc=").unwrap();
+        let mut r = Run::start(t.path(), counted(&cur, &old));
+        r.run(Command::Load).unwrap();
+        drop(r);
+        assert!(t.path().join(LEGACY_DIR_NAME).is_dir());
+        assert_eq!((old.reads(), cur.reads()), (1, 1), "the key step's reads, no open");
+        // During a migration (vault/ moved, key only under the old name): one open.
+        let t = tempfile::tempdir().unwrap();
+        let (cur, old) = (Arc::new(Counting::default()), Arc::new(Counting::default()));
+        legacy_layout(t.path(), &old.inner);
+        let key = old.inner.raw().unwrap();
+        std::fs::rename(t.path().join(LEGACY_DIR_NAME), t.path().join(DIR_NAME)).unwrap();
+        let mut r = Run::start(t.path(), counted(&cur, &old));
+        r.run(Command::Load).unwrap();
+        drop(r);
+        assert!(cur.inner.raw().as_deref() == Some(&key[..]) && old.inner.raw().is_none(), "the open moved the key");
+    }
+
+    /// The rename fails and the load completes on `connections/`: the legacy item is
+    /// kept, so an old build started next opens the vault and reports nothing missing.
+    #[cfg(unix)]
+    #[test]
+    fn after_a_failed_rename_an_old_build_still_opens_the_vault() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        let p = pair();
+        let legacy = legacy_layout(&cfg, &*p.old);
+        let key = p.old.raw().unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut r = Run::start(&cfg, p.restart());
+        let loaded = r.run(Command::Load);
+        let unlocked = r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") });
+        drop(r);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        loaded.unwrap();
+        unlocked.unwrap();
+        assert!(legacy.join(VAULT_FILE).exists());
+        assert!(p.cur_is(&key) && p.old_is(&key), "copied, and the legacy item kept");
+        assert_eq!(old_build_starts(&cfg, &*p.old), Ok(()), "the old build opens it");
+        assert!(legacy.join(VAULT_FILE).exists(), "and did not start over");
+    }
+
+    /// `may_create`, folder moved away: a run on `connections/` with a test in flight;
+    /// another Ferrum moves the folder; an old build then makes an empty `connections/`
+    /// again. A key save must not make a new vault there (its key would replace the moved
+    /// vault's under the new name).
+    #[cfg(unix)]
+    #[test]
+    fn no_new_vault_in_a_folder_that_was_moved_away() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (mut script, keys) = Script::catalogs("project,env,public_key,secret_key\nCatalog,stage,pk-mig-0001,sk-mig-0001\n");
+        script.faults.insert("catalog".into(), Fault { delay_ms: 1500, ..Fault::default() });
+        let server = FakeServer::start(script).unwrap();
+        let k = &keys[0];
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        let p = pair();
+        {
+            let seed = Arc::new(MemoryKeyStore::new());
+            let mut r = Run::with(&cfg, seed.clone());
+            r.run(Command::Load).unwrap();
+            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), replaces: None }).unwrap();
+            r.run(save("catalogs/catalog/stage", &k.public_key, &k.secret_key)).unwrap();
+            drop(r);
+            std::fs::rename(cfg.join(DIR_NAME), cfg.join(LEGACY_DIR_NAME)).unwrap();
+            p.old.store(&seed.raw().unwrap()).unwrap();
+        }
+        let legacy = cfg.join(LEGACY_DIR_NAME);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut r = Run::start(&cfg, p.restart());
+        let loaded = r.run(Command::Load);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        loaded.unwrap();
+        let cur = p.cur.raw().expect("the key copied at load");
+        let test = r.s.send(Command::Test { refs: vec![Reference::parse("catalogs/catalog/stage").unwrap()] });
+        std::thread::sleep(Duration::from_millis(300));
+        VaultDir::open(&cfg, &p.restart()).unwrap();
+        // An old build makes `connections/` again and saves its templates there.
+        private_dir(&legacy);
+        std::fs::copy(cfg.join(DIR_NAME).join("connections.json"), legacy.join("connections.json")).unwrap();
+        let saved = r.run(save("catalogs/other/stage", "pk-other-0001", "sk-other-0001"));
+        let _ = r.wait(test);
+        assert!(saved.is_err(), "refused");
+        assert!(!legacy.join(VAULT_FILE).exists(), "no vault made in the old folder");
+        assert!(p.cur_is(&cur), "the new item is unchanged");
+    }
+
+    /// `may_create`, a legacy vault file beside: both folders, `vault/` in use without a
+    /// vault file, `connections/vault.bin` there. A key save is refused, naming both.
+    #[test]
+    fn no_new_vault_beside_the_legacy_vault_file_through_the_service() {
+        let t = tempfile::tempdir().unwrap();
+        let p = pair();
+        let legacy = legacy_layout(t.path(), &*p.old);
+        let new = t.path().join(DIR_NAME);
+        private_dir(&new);
+        std::fs::write(new.join("connections.json"), b"{}\n").unwrap();
+        let mut r = Run::start(t.path(), p.restart());
+        r.run(Command::Load).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), replaces: None }).unwrap();
+        let e = r.run(save("catalogs/catalog/stage", "pk-0001-abcdef", "sk-0001-abcdef")).expect_err("refused");
+        assert!(e.message.contains(&legacy.display().to_string()) && e.message.contains(&new.display().to_string()), "{}", e.message);
+        assert!(!new.join(VAULT_FILE).exists());
+        assert!(p.cur.raw().is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+
+/// A different new item and a vault file that cannot be read: no answer, so no rename;
+/// the next start (file readable again) decides.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_vault_file_with_a_different_new_item_is_not_moved() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    let other = b"bmV3LWl0ZW0tbm90LW9wZW5pbmctaXQtMDEyMzQ1Njc=".to_vec();
+    p.cur.store(&other).unwrap();
+    let key = p.old.raw().unwrap();
+    let file = legacy.join(VAULT_FILE);
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let d = VaultDir::open(t.path(), &p.ks);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    let d = d.unwrap();
+    assert_eq!(d.root(), legacy, "not moved while the vault file cannot be read");
+    assert!(d.notice().is_some_and(|n| n.contains("could not be read")), "{:?}", d.notice());
+    assert!(p.cur_is(&other) && p.old_is(&key));
+}
+
+/// A vault file that was read and that neither item decrypts: a definite answer, no
+/// key to protect, so the folder moves (and both items are left as they are).
+#[test]
+fn a_vault_file_neither_item_opens_is_moved() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let elsewhere = MemoryKeyStore::new();
+    legacy_layout(t.path(), &elsewhere);
+    let (x, y) = (b"bmV3LWl0ZW0tbm90LW9wZW5pbmctaXQtMDEyMzQ1Njc=".to_vec(), b"b2xkLWl0ZW0tbm90LW9wZW5pbmctaXQtMDEyMzQ1Njc=".to_vec());
+    p.cur.store(&x).unwrap();
+    p.old.store(&y).unwrap();
+    let d = VaultDir::open(t.path(), &p.ks).unwrap();
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
+    assert!(p.cur_is(&x) && p.old_is(&y));
+}
+
+/// Another process moves the folder between this one's failed rename and its check of
+/// the folder: the check does not make `connections/` again, and `vault/` is used.
+#[cfg(unix)]
+#[test]
+fn a_move_between_the_failed_rename_and_the_check_is_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let cfg = t.path().join("cfg");
+    let p = pair();
+    let legacy = legacy_layout(&cfg, &*p.old);
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let c = ferrum_vault::store::choose_dir(&cfg, &p.ks);
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(c.legacy, "the rename failed");
+    std::fs::rename(&legacy, cfg.join(DIR_NAME)).unwrap(); // the other process
+    let d = VaultDir::open_chosen(&cfg, c, &p.ks).unwrap();
+    assert!(!legacy.exists(), "connections/ was made again");
+    assert_eq!(d.root(), cfg.join(DIR_NAME));
+}
+
+/// An empty `connections/` beside a used `vault/` (an old build that only loaded) is
+/// removed, and nothing is said.
+#[test]
+fn an_empty_legacy_folder_beside_a_used_one_is_removed_silently() {
+    let t = tempfile::tempdir().unwrap();
+    let new = t.path().join(DIR_NAME);
+    private_dir(&new);
+    std::fs::write(new.join("connections.json"), b"{}\n").unwrap();
+    private_dir(&t.path().join(LEGACY_DIR_NAME));
+    let d = VaultDir::open(t.path(), &plain()).unwrap();
+    assert_eq!(d.root(), new);
+    assert_eq!(d.notice(), None);
+    assert!(!t.path().join(LEGACY_DIR_NAME).exists());
+}
+
+/// A `vault/` holding only an empty `log/` and a stray lock file counts as empty: those
+/// are removed and the legacy folder moves.
+#[test]
+fn a_new_folder_with_only_an_empty_log_and_a_lock_is_replaced_by_the_move() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    let new = t.path().join(DIR_NAME);
+    private_dir(&new);
+    private_dir(&new.join("log"));
+    std::fs::write(new.join(LOCK_FILE), b"").unwrap();
+    let before = files(&legacy);
+    let (d, v) = open(t.path(), &p.ks);
+    assert_eq!(d.root(), new);
+    assert_eq!(d.notice(), None);
+    assert!(!legacy.exists());
+    assert_eq!(files(&new), before);
+    assert_eq!(value_of(&v.unwrap()), VALUE);
+}
+
+/// Anything else in `vault/` (here a non-empty log) leaves both folders as they are,
+/// and the notice says the vault file is in the old folder, with its path.
+#[test]
+fn the_notice_says_which_folder_holds_the_vault_file() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    let new = t.path().join(DIR_NAME);
+    private_dir(&new);
+    private_dir(&new.join("log"));
+    std::fs::write(new.join("log").join("catalogs.jsonl"), b"{}\n").unwrap();
+    std::fs::write(new.join(LOCK_FILE), b"").unwrap();
+    let d = VaultDir::open(t.path(), &p.ks).unwrap();
+    assert_eq!(d.root(), new);
+    assert!(new.join("log").join("catalogs.jsonl").exists() && new.join(LOCK_FILE).exists(), "left as it is");
+    let n = d.notice().expect("a notice");
+    assert!(n.contains(&legacy.join(VAULT_FILE).display().to_string()), "{n}");
+}
+
+/// On a system without a key store (Linux builds), a legacy folder whose vault header
+/// does not read is moved like any other; with a new item present and a file that cannot
+/// be read it still is not.
+#[test]
+fn an_unavailable_legacy_store_counts_as_no_legacy_item() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join(LEGACY_DIR_NAME);
+    private_dir(&dir);
+    std::fs::write(dir.join(VAULT_FILE), b"not a vault").unwrap();
+    let ks = MigratingKeyStore::new(Arc::new(MemoryKeyStore::unavailable("no keyring")), Arc::new(MemoryKeyStore::unavailable("no keyring")));
+    let d = VaultDir::open(t.path(), &ks).unwrap();
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unavailable_legacy_store_with_a_new_item_and_an_unreadable_file_is_not_moved() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let elsewhere = MemoryKeyStore::new();
+    let legacy = legacy_layout(t.path(), &elsewhere);
+    let cur = Arc::new(MemoryKeyStore::new());
+    cur.store(b"bmV3LWl0ZW0tbm90LW9wZW5pbmctaXQtMDEyMzQ1Njc=").unwrap();
+    let ks = MigratingKeyStore::new(cur, Arc::new(MemoryKeyStore::unavailable("no keyring")));
+    let file = legacy.join(VAULT_FILE);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let d = VaultDir::open(t.path(), &ks);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(d.unwrap().root(), legacy);
 }

@@ -33,6 +33,16 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     imp::check_owner_and_mode(path, &m)
 }
 
+/// [`ensure_private_dir`] without making the directory: it must exist (NotFound
+/// otherwise), be a real directory owned by this user; Unix: mode forced to 0700.
+pub fn check_private_dir(path: &Path) -> io::Result<()> {
+    let m = std::fs::symlink_metadata(path)?;
+    if m.file_type().is_symlink() || !m.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain directory", path.display())));
+    }
+    imp::check_owner_and_mode(path, &m)
+}
+
 /// See the module docs.
 pub fn create_new_private(path: &Path) -> io::Result<File> {
     imp::create_new(path)

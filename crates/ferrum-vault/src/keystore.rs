@@ -114,9 +114,10 @@ impl KeyStore for MigratingKeyStore {
 /// The legacy item's `value` opened the vault and `current` has no item: copy it, read
 /// it back, compare, and only then delete the legacy item. A failure at any step leaves
 /// the legacy item as it is (the vault is open with its key for this run either way) and
-/// the next open tries again. Logs name the items, never a value. True: the key is under
-/// the current item (a failed delete of the legacy copy is finished by a later open).
-pub(crate) fn move_legacy(current: &dyn KeyStore, legacy: &dyn KeyStore, value: &[u8]) -> bool {
+/// the next open tries again. Logs name the items, never a value. Without `delete` (the
+/// folder in use is the old one) the legacy item is kept after the check. True: the key is
+/// under the current item (a failed delete of the legacy copy is finished by a later open).
+pub(crate) fn move_legacy(current: &dyn KeyStore, legacy: &dyn KeyStore, value: &[u8], delete: bool) -> bool {
     if let Err(e) = current.store(value) {
         log::warn!("vault: the key could not be copied to the keyring item \"{SERVICE}\" ({e}); the item \"{LEGACY_SERVICE}\" is kept and used");
         return false;
@@ -131,6 +132,10 @@ pub(crate) fn move_legacy(current: &dyn KeyStore, legacy: &dyn KeyStore, value: 
             log::warn!("vault: the key copied to the keyring item \"{SERVICE}\" could not be read back ({e}); the item \"{LEGACY_SERVICE}\" is kept and used");
             return false;
         }
+    }
+    if !delete {
+        log::info!("vault: the key was copied to the keyring item \"{SERVICE}\"; \"{LEGACY_SERVICE}\" is kept while the old folder is in use");
+        return true;
     }
     match legacy.delete() {
         Ok(_) => log::info!("vault: the key moved from the keyring item \"{LEGACY_SERVICE}\" to \"{SERVICE}\""),
@@ -151,6 +156,15 @@ pub(crate) fn drop_legacy_copy(legacy: &dyn KeyStore, value: &[u8]) {
         Ok(Some(_)) => log::info!("vault: the keyring item \"{LEGACY_SERVICE}\" holds another key and is left as it is"),
         Ok(None) | Err(_) => {}
     }
+}
+
+/// The one message for a vault whose key opens only under the old name while the entry
+/// under the new name does not match: what to remove, and what happens
+/// meanwhile. No key material.
+pub fn mismatch_notice() -> String {
+    format!(
+        "The vault opens with its key stored under the old name \"{LEGACY_SERVICE}\", and the newer entry \"{SERVICE}\" in the system keyring does not match it. Remove the \"{SERVICE}\" entry (Credential Manager on Windows, Keychain Access on macOS) and Ferrum finishes moving the vault to its new name at the next start; meanwhile the vault opens with the older entry."
+    )
 }
 
 /// An in-memory store for tests: it can be unavailable (no Secret Service) or fail writes.

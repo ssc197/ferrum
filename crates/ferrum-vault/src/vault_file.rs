@@ -448,11 +448,25 @@ impl Drop for WriteLock {
 // ---------------------------------------------------------------------------------------
 // The vault
 
+/// [`VaultFile::check_key_item`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// The item's key opens the vault file or its pending rotation.
+    Opens,
+    /// Every file there was read, and the key opens none of them.
+    DoesNotOpen,
+    /// A file could not be read (a sharing violation, permissions, an IO error): no answer.
+    Unreadable,
+}
+
 /// How a key-store vault was opened with the item of before the rename.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyKey {
     /// It opened the vault, was copied under the new service, read back, and deleted.
     Moved,
+    /// It opened the vault in the folder of before the rename and was copied under the new
+    /// service and read back; it is kept while that folder is in use.
+    Copied,
     /// It opened the vault; the copy under the new service failed and it was kept.
     NotCopied,
     /// It opened the vault; the item under the new service exists, does not open it, and
@@ -540,6 +554,14 @@ impl VaultFile {
     /// current item if there is none. Nothing is written unless a key
     /// opened the vault or its pending rotation.
     pub fn open(dir: &Path, unlock: Unlock) -> Result<VaultFile, VaultFileError> {
+        Self::open_with_legacy(dir, unlock, false)
+    }
+
+    /// [`VaultFile::open`], keeping the legacy key item whatever happens when
+    /// `keep_legacy` (the folder in use is still the one of before the rename: an old
+    /// build that finds its vault there needs that item). The legacy
+    /// key may still be copied to the current item then; it is never deleted.
+    pub fn open_with_legacy(dir: &Path, unlock: Unlock, keep_legacy: bool) -> Result<VaultFile, VaultFileError> {
         let path = dir.join(VAULT_FILE);
         let (bytes, stamp) = match read_file(&path) {
             Err(VaultFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(VaultFileError::Refused("there is no vault file".into())),
@@ -548,20 +570,22 @@ impl VaultFile {
         let (header, hlen) = Header::parse(&bytes)?;
         let file = Loaded { bytes: &bytes, header, hlen, stamp };
         match (&unlock, header.kdf) {
-            (Unlock::KeyStore(ks), None) => Self::open_keystore(dir, *ks, &file),
+            (Unlock::KeyStore(ks), None) => Self::open_keystore(dir, *ks, &file, keep_legacy),
             (Unlock::Passphrase(pass), Some((salt, p))) => Self::open_with(dir, derive(pass, &salt, p)?, &file),
             _ => Err(VaultFileError::WrongKind),
         }
     }
 
     /// [`VaultFile::open`] of a key-store vault (see there).
-    fn open_keystore(dir: &Path, ks: &dyn KeyStore, file: &Loaded) -> Result<VaultFile, VaultFileError> {
+    fn open_keystore(dir: &Path, ks: &dyn KeyStore, file: &Loaded, keep_legacy: bool) -> Result<VaultFile, VaultFileError> {
         let current = ks.load().map_err(VaultFileError::KeyStore)?;
         let mut first = None;
         if let Some(item) = &current {
             match key_from_item(item).and_then(|key| Self::open_with(dir, key, file)) {
                 Ok(v) => {
-                    if let Some(legacy) = ks.legacy() {
+                    if let Some(legacy) = ks.legacy()
+                        && !keep_legacy
+                    {
                         crate::keystore::drop_legacy_copy(legacy, item);
                     }
                     return Ok(v);
@@ -580,7 +604,9 @@ impl VaultFile {
                 return match ks.load().map_err(VaultFileError::KeyStore)? {
                     Some(item) => {
                         let v = key_from_item(&item).and_then(|key| Self::open_with(dir, key, file))?;
-                        crate::keystore::drop_legacy_copy(legacy, &item);
+                        if !keep_legacy {
+                            crate::keystore::drop_legacy_copy(legacy, &item);
+                        }
                         Ok(v)
                     }
                     None => Err(VaultFileError::NoKey),
@@ -598,8 +624,8 @@ impl VaultFile {
                         crate::keystore::LEGACY_SERVICE
                     );
                     LegacyKey::Mismatch
-                } else if crate::keystore::move_legacy(ks, legacy, &old) {
-                    LegacyKey::Moved
+                } else if crate::keystore::move_legacy(ks, legacy, &old, !keep_legacy) {
+                    if keep_legacy { LegacyKey::Copied } else { LegacyKey::Moved }
                 } else {
                     LegacyKey::NotCopied
                 });
@@ -610,13 +636,27 @@ impl VaultFile {
     }
 
     /// Does the key-store item `item` open the vault file in `dir`, or its pending
-    /// rotation? Reads only: nothing is written, locked or left open.
-    pub fn key_item_opens(dir: &Path, item: &[u8]) -> bool {
-        let Ok(key) = key_from_item(item) else { return false };
-        [VAULT_FILE, PENDING_REKEY_FILE].iter().any(|f| match read_file(&dir.join(f)) {
-            Ok((b, _)) => matches!(Header::parse(&b), Ok((h, hlen)) if h.kind == KeyKind::KeyStore && unseal(&key, &b, hlen).is_ok()),
-            Err(_) => false,
-        })
+    /// rotation? Reads only: nothing is written, locked or left open. A file that could not
+    /// be read gives no answer ([`KeyCheck::Unreadable`]) unless another file opened.
+    pub fn check_key_item(dir: &Path, item: &[u8]) -> KeyCheck {
+        let key = key_from_item(item).ok();
+        let mut unreadable = false;
+        for f in [VAULT_FILE, PENDING_REKEY_FILE] {
+            match read_file(&dir.join(f)) {
+                Ok((b, _)) => {
+                    if let (Some(key), Ok((h, hlen))) = (&key, Header::parse(&b))
+                        && h.kind == KeyKind::KeyStore
+                        && unseal(key, &b, hlen).is_ok()
+                    {
+                        return KeyCheck::Opens;
+                    }
+                }
+                Err(VaultFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound && f == PENDING_REKEY_FILE => {}
+                Err(VaultFileError::Damaged(_)) => {}
+                Err(_) => unreadable = true,
+            }
+        }
+        if unreadable { KeyCheck::Unreadable } else { KeyCheck::DoesNotOpen }
     }
 
     /// Open `file` (read from `dir`) with `key`; a key-store vault whose rotation stopped

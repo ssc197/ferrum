@@ -1053,33 +1053,43 @@ impl State {
     /// The vault stays locked as it was; a failure here changes nothing and is reported by
     /// the vault's first use.
     fn settle_legacy_key(&mut self) {
-        if self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() {
+        if self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() || self.keep_legacy() {
             return;
         }
         let ks = self.cfg.keystore.clone();
         let Some(legacy) = ks.legacy() else { return };
-        if !matches!(legacy.load(), Ok(Some(_))) {
-            return;
+        let Ok(Some(old)) = legacy.load() else { return };
+        // Only while a key is being moved: no new item yet, or the same value (a copy whose
+        // legacy item is still to be deleted). A differing pair is a lasting state, left to
+        // the vault's first real use (no read of the vault, no keyring prompt, per start).
+        match ks.load() {
+            Ok(None) => {}
+            Ok(Some(cur)) if cur[..] == old[..] => {}
+            _ => return,
         }
         let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) else { return };
-        match VaultFile::open(&root, Unlock::KeyStore(&*ks)) {
+        match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), false) {
             Ok(v) => self.note_legacy(&v),
             Err(e) => log::warn!("vault: the vault did not open to settle its key: {e}"),
         }
         self.stamps[2] = stamp(&root.join(VAULT_FILE));
     }
 
+    /// The folder in use is still the one of before the rename: the legacy key item is kept
+    /// (an old build that finds its vault there needs it).
+    fn keep_legacy(&self) -> bool {
+        self.dir.as_ref().is_some_and(VaultDir::is_legacy)
+    }
+
     /// Tell the user when the vault opened only with the key of before the rename.
     fn note_legacy(&mut self, v: &VaultFile) {
         use crate::keystore::{LEGACY_SERVICE, SERVICE};
         match v.legacy_key() {
-            Some(LegacyKey::Mismatch) => self.notice(format!(
-                "The vault opened with its key stored under the old name \"{LEGACY_SERVICE}\". The newer entry \"{SERVICE}\" in the system keyring does not match it and was left as it is."
-            )),
+            Some(LegacyKey::Mismatch) => self.notice(crate::keystore::mismatch_notice()),
             Some(LegacyKey::NotCopied) => self.notice(format!(
                 "The vault opened with its key stored under the old name \"{LEGACY_SERVICE}\". It could not be copied to \"{SERVICE}\" yet; Ferrum tries again next time."
             )),
-            Some(LegacyKey::Moved) | None => {}
+            Some(LegacyKey::Moved | LegacyKey::Copied) | None => {}
         }
     }
 
@@ -1220,7 +1230,7 @@ impl State {
                     }
                 },
             },
-            Some(KeyKind::KeyStore) => match VaultFile::open(&root, Unlock::KeyStore(&*ks)) {
+            Some(KeyKind::KeyStore) => match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), self.keep_legacy()) {
                 Ok(v) => {
                     self.put_vault(v);
                     Ok(())

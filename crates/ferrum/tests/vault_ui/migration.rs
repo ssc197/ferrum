@@ -87,3 +87,29 @@ fn a_legacy_layout_is_moved_and_its_stored_key_still_tests() {
     }
     assert!(e.root.join("a.png").exists(), "the screenshot was taken");
 }
+
+/// Each of the service's notices reaches the user once per run: here the two-folders
+/// notice, through the first load and a Refresh (a second load, a new snapshot).
+#[test]
+fn a_notice_is_shown_once() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", PK), ("secret_key", SK)])]);
+    let legacy = e.cfg.join(ferrum_vault::store::LEGACY_DIR_NAME);
+    std::fs::rename(vault_dir(&e), &legacy).expect("make the legacy layout");
+    // A used `vault/` beside it: both are kept.
+    ferrum_platform::private::ensure_private_dir(&vault_dir(&e)).unwrap();
+    std::fs::write(vault_dir(&e).join("connections.json"), b"{}\n").unwrap();
+    let s = format!("{SHOWN}settle\n{}{REFRESH}settle\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for d in ["a.json", "b.json"] {
+        let st = state(&e, d);
+        let n: Vec<&serde_json::Value> = st["notifications"].as_array().into_iter().flatten().filter(|n| n.as_str().is_some_and(|t| t.contains("Two vault folders"))).collect();
+        assert_eq!(n.len(), 1, "{d}: shown once: {}", st["notifications"]);
+    }
+    // The toast list folds repeats; every `notify` also logs a line: count those (the
+    // folder code's own log line is the one that starts "vault: ").
+    let shown = out.lines().filter(|l| l.contains("Two vault folders") && !l.contains("vault: Two vault folders")).count();
+    assert_eq!(shown, 1, "notified once in the run: {out}");
+    assert!(legacy.join("vault.bin").exists(), "left as it is");
+}
