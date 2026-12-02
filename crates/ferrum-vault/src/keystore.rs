@@ -30,6 +30,15 @@ pub trait KeyStore: Send + Sync {
     fn legacy(&self) -> Option<&dyn KeyStore> {
         None
     }
+
+    /// The item's name for a log line (service and account; never a value).
+    fn name(&self) -> String {
+        "a keyring item".into()
+    }
+
+    /// The vault this key was stored for could not be written after `store`: put back what
+    /// the store replaced, where it can ([`BothItems`]). Nothing by default.
+    fn abandon(&self) {}
 }
 
 /// The system's store (see the module docs).
@@ -46,6 +55,9 @@ impl Default for OsKeyStore {
 }
 
 impl KeyStore for OsKeyStore {
+    fn name(&self) -> String {
+        format!("\"{}\" (account \"{}\")", self.service, self.account)
+    }
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
         ferrum_platform::keystore::read(&self.service, &self.account).map(|v| v.map(Zeroizing::new))
     }
@@ -104,6 +116,9 @@ impl KeyStore for MigratingKeyStore {
     fn legacy(&self) -> Option<&dyn KeyStore> {
         Some(&*self.legacy)
     }
+    fn name(&self) -> String {
+        self.current.name()
+    }
 }
 
 /// The legacy item's `value` opened the vault and `current` has no item: copy it, read
@@ -158,46 +173,81 @@ pub(crate) fn drop_legacy_copy(legacy: &dyn KeyStore, value: &[u8]) {
 /// meanwhile. No key material.
 pub fn mismatch_notice() -> String {
     format!(
-        "The vault opens with the older keyring entry \"{LEGACY_SERVICE}\". The entry \"{SERVICE}\" does not match this vault; it may be the only key of a vault folder that was moved aside or started over. Remove it only if no such folder is wanted: Ferrum then finishes moving this vault to its new name at the next start."
+        "The vault opens with the older keyring entry \"{LEGACY_SERVICE}\". The entry \"{SERVICE}\" does not match this vault; it may be the only key of a vault folder that was moved aside, or of a vault.bin.damaged- file kept by Start Over. Leaving both entries in place is safe. They are kept in Credential Manager on Windows, Keychain Access on macOS: remove \"{SERVICE}\" only if no such folder or file is wanted, and Ferrum then finishes moving this vault to its new name at the next start."
     )
 }
 
 /// The store a new key-store vault is made with while the folder in use is still the one
 /// of before the rename: the key goes under the legacy service too, so
-/// an old build opens that vault. The legacy item is written first and read back; then
-/// the current one. A failure puts back what was there and fails the write, so the vault
-/// is not made (`VaultFile::create` writes no file when the store fails).
-pub struct BothItems<'a>(pub &'a dyn KeyStore);
+/// an old build opens that vault. The legacy item is written first and read back; then the
+/// current one. What each held before is remembered and put back:
+/// * when the legacy write, its read-back or the current write fails (the store fails, so
+///   `VaultFile::create` writes no file): the legacy item;
+/// * when both were written and the vault file's write then fails ([`KeyStore::abandon`]):
+///   both items.
+///
+/// A put-back that fails is logged with the item's name, never a value.
+pub struct BothItems<'a> {
+    ks: &'a dyn KeyStore,
+    /// (the current item, the legacy item) before the last successful `store`.
+    before: Mutex<Option<(Item, Item)>>,
+}
+
+/// What a key store item held: its value, or nothing.
+type Item = Option<Zeroizing<Vec<u8>>>;
+
+impl<'a> BothItems<'a> {
+    pub fn new(ks: &'a dyn KeyStore) -> Self {
+        BothItems { ks, before: Mutex::new(None) }
+    }
+}
+
+/// Put `item` back to `value` (or empty it); a failure is logged with its name.
+fn put_back(item: &dyn KeyStore, value: Option<&[u8]>) {
+    let r = match value {
+        Some(v) => item.store(v),
+        None => item.delete().map(|_| ()),
+    };
+    if let Err(e) = r {
+        log::warn!("vault: the keyring item {} could not be put back as it was ({e})", item.name());
+    }
+}
 
 impl KeyStore for BothItems<'_> {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
-        self.0.load()
+        self.ks.load()
     }
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
-        let Some(legacy) = self.0.legacy() else { return self.0.store(value) };
-        let before = legacy.load()?;
-        let put_back = || {
-            let _ = match &before {
-                Some(v) => legacy.store(v),
-                None => legacy.delete().map(|_| ()),
-            };
-        };
+        let Some(legacy) = self.ks.legacy() else { return self.ks.store(value) };
+        let old_before = legacy.load()?;
+        let cur_before = self.ks.load()?;
         legacy.store(value)?;
         match legacy.load() {
             Ok(Some(back)) if back[..] == value[..] => {}
             _ => {
-                put_back();
+                put_back(legacy, old_before.as_deref().map(|v| &v[..]));
                 return Err(KeyStoreError::Failed(format!("the key could not be stored under \"{LEGACY_SERVICE}\"")));
             }
         }
-        if let Err(e) = self.0.store(value) {
-            put_back();
+        if let Err(e) = self.ks.store(value) {
+            put_back(legacy, old_before.as_deref().map(|v| &v[..]));
             return Err(e);
         }
+        *self.before.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur_before, old_before));
         Ok(())
     }
     fn delete(&self) -> Result<bool, KeyStoreError> {
-        self.0.delete()
+        self.ks.delete()
+    }
+    fn name(&self) -> String {
+        self.ks.name()
+    }
+    fn abandon(&self) {
+        let Some((cur, old)) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        put_back(self.ks, cur.as_deref().map(|v| &v[..]));
+        if let Some(legacy) = self.ks.legacy() {
+            put_back(legacy, old.as_deref().map(|v| &v[..]));
+        }
     }
 }
 

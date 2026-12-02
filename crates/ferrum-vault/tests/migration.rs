@@ -1226,7 +1226,9 @@ mod through_the_service {
         let n = &notices[0];
         assert!(n.contains("opens with the older keyring entry") && n.starts_with(char::is_uppercase), "{n}");
         assert!(n.contains("\"Ferrum Vault\" does not match this vault"), "it names the entry: {n}");
-        assert!(n.contains("only key of a vault folder that was moved aside or started over") && n.contains("Remove it only if"), "and when not to remove it: {n}");
+        assert!(n.contains("only key of a vault folder that was moved aside, or of a vault.bin.damaged-"), "and whose key it may be: {n}");
+        assert!(n.contains("Leaving both entries in place is safe"), "{n}");
+        assert!(n.contains("Credential Manager on Windows, Keychain Access on macOS") && n.contains("only if no such folder or file is wanted"), "where, and when not: {n}");
         for n in notices {
             for v in [&key, &other] {
                 assert!(!n.contains(std::str::from_utf8(v).unwrap()), "a notice holds a key");
@@ -1621,6 +1623,44 @@ mod through_the_service {
         let e = r.run(Command::SetPassphrase { new: SecretValue::from_str_copy("correct horse battery staple") }).expect_err("refused");
         assert!(e.message.contains("Restart Ferrum"), "{}", e.message);
     }
+
+    /// A refused key step beside a `vault/` that holds only leftovers. The
+    /// run stays on `connections/`: `vault/` is not taken for a move at every command (the
+    /// vault stays open, the folder is chosen once, no more key store reads). A real move
+    /// by another process afterwards is still followed.
+    #[test]
+    fn a_refused_key_step_beside_leftovers_is_not_taken_for_a_move() {
+        let t = tempfile::tempdir().unwrap();
+        let (cur, old) = (Arc::new(Counting::default()), Arc::new(Counting::default()));
+        let legacy = legacy_layout(t.path(), &old.inner);
+        let new = t.path().join(DIR_NAME);
+        private_dir(&new);
+        private_dir(&new.join("log"));
+        cur.inner.fail_store(true);
+        let mut r = Run::start(t.path(), counted(&cur, &old));
+        r.run(Command::Load).unwrap();
+        assert_eq!(r.snap().dir.as_deref(), Some(&*legacy), "the key step refused");
+        r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") }).unwrap();
+        assert_eq!(r.snap().vault, VaultState::Open);
+        let reads = (cur.reads(), old.reads());
+        for n in 0..3 {
+            let mut tp = catalogs("http://127.0.0.1:9");
+            tp.name = format!("t{n}");
+            r.run(Command::SaveTemplate { template: tp, replaces: None }).unwrap();
+        }
+        assert_eq!(r.snap().vault, VaultState::Open, "still open");
+        assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
+        assert_eq!((cur.reads(), old.reads()), reads, "no choice again, no key store read");
+        assert!(new.join("log").is_dir(), "vault/ untouched");
+        // Another Ferrum clears `vault/` and moves the folder: followed.
+        std::fs::remove_dir(new.join("log")).unwrap();
+        std::fs::remove_dir(&new).unwrap();
+        std::fs::rename(&legacy, &new).unwrap();
+        let mut tp = catalogs("http://127.0.0.1:9");
+        tp.name = "after".into();
+        r.run(Command::SaveTemplate { template: tp, replaces: None }).unwrap();
+        assert_eq!(r.snap().dir.as_deref(), Some(&*new), "the move is followed");
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1898,6 +1938,7 @@ fn a_held_lock_leaves_the_new_folder_alone() {
     let d = VaultDir::open(t.path(), &p.ks).unwrap();
     assert_eq!(d.root(), new);
     assert!(new.join(LOCK_FILE).exists() && new.join("log").is_dir(), "left as it is");
+    assert!(d.notice().is_some_and(|n| n.contains("Restart Ferrum")), "the restart hint: {:?}", d.notice());
     assert!(legacy.join(VAULT_FILE).exists());
     drop(lock);
 }
@@ -1936,4 +1977,122 @@ fn the_old_build_model_starts_over_when_the_key_is_missing() {
     std::fs::copy(legacy.join(aside), check.path().join(VAULT_FILE)).unwrap();
     let v = VaultFile::open(check.path(), Unlock::KeyStore(&*p.cur)).unwrap();
     assert_eq!(value_of(&v), VALUE);
+}
+
+// ---------------------------------------------------------------------------------------
+
+/// A store whose next read after a write gives another value, once.
+#[derive(Default)]
+struct ReadBackDiffers {
+    inner: MemoryKeyStore,
+    armed: AtomicBool,
+}
+
+impl KeyStore for ReadBackDiffers {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            return Ok(Some(Zeroizing::new(b"another-value".to_vec())));
+        }
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.inner.store(value)?;
+        self.armed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.inner.delete()
+    }
+}
+
+fn legacy_dir(t: &tempfile::TempDir) -> PathBuf {
+    let dir = t.path().join(LEGACY_DIR_NAME);
+    private_dir(&dir);
+    dir
+}
+
+/// The legacy item held a value and the new item's write fails: the legacy item holds
+/// that value again, and no vault file is made.
+#[test]
+fn both_names_put_back_the_legacy_item_when_the_new_write_fails() {
+    use ferrum_vault::keystore::BothItems;
+    let t = tempfile::tempdir().unwrap();
+    let dir = legacy_dir(&t);
+    let p = pair();
+    p.old.store(b"previous-legacy-value").unwrap();
+    p.cur.fail_store(true);
+    assert!(VaultFile::create(&dir, NewKey::KeyStore(&BothItems::new(&p.ks))).is_err());
+    assert!(p.old_is(b"previous-legacy-value"), "put back");
+    assert!(p.cur.raw().is_none() && !dir.join(VAULT_FILE).exists());
+}
+
+/// The legacy item held a value and its read-back differs: put back, no vault file.
+#[test]
+fn both_names_put_back_the_legacy_item_when_the_read_back_differs() {
+    use ferrum_vault::keystore::BothItems;
+    let t = tempfile::tempdir().unwrap();
+    let dir = legacy_dir(&t);
+    let cur = Arc::new(MemoryKeyStore::new());
+    let old = Arc::new(ReadBackDiffers::default());
+    old.inner.store(b"previous-legacy-value").unwrap();
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    assert!(VaultFile::create(&dir, NewKey::KeyStore(&BothItems::new(&ks))).is_err());
+    assert!(old.inner.raw().as_deref() == Some(&b"previous-legacy-value"[..]), "put back");
+    assert!(cur.raw().is_none() && !dir.join(VAULT_FILE).exists());
+}
+
+/// The legacy item was empty and the new item's write fails: empty again.
+#[test]
+fn both_names_leave_an_empty_legacy_item_empty_when_the_new_write_fails() {
+    use ferrum_vault::keystore::BothItems;
+    let t = tempfile::tempdir().unwrap();
+    let dir = legacy_dir(&t);
+    let p = pair();
+    p.cur.fail_store(true);
+    assert!(VaultFile::create(&dir, NewKey::KeyStore(&BothItems::new(&p.ks))).is_err());
+    assert!(p.old.raw().is_none(), "empty again");
+    assert!(!dir.join(VAULT_FILE).exists());
+}
+
+/// m-2: both items were written and then the vault file's write fails: both hold what they
+/// held before.
+#[cfg(unix)]
+#[test]
+fn both_names_put_back_both_items_when_the_file_write_fails() {
+    use ferrum_vault::keystore::BothItems;
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let dir = legacy_dir(&t);
+    std::fs::write(dir.join(LOCK_FILE), b"").unwrap();
+    let p = pair();
+    p.cur.store(b"previous-new-value").unwrap();
+    p.old.store(b"previous-legacy-value").unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let made = VaultFile::create(&dir, NewKey::KeyStore(&BothItems::new(&p.ks)));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(made.is_err(), "the file could not be written");
+    assert!(p.cur_is(b"previous-new-value") && p.old_is(b"previous-legacy-value"), "both put back");
+    assert!(!dir.join(VAULT_FILE).exists());
+}
+
+/// m-5: `connections` is a file or a link beside a used `vault/`: not "two vault folders".
+#[test]
+fn a_file_named_connections_is_not_a_second_vault_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let new = t.path().join(DIR_NAME);
+    private_dir(&new);
+    std::fs::write(new.join("connections.json"), b"{}\n").unwrap();
+    std::fs::write(t.path().join(LEGACY_DIR_NAME), b"a file").unwrap();
+    let d = VaultDir::open(t.path(), &plain()).unwrap();
+    assert!(!d.notice().is_some_and(|n| n.contains("Two vault folders")), "{:?}", d.notice());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(t.path().join(LEGACY_DIR_NAME)).unwrap();
+        std::os::unix::fs::symlink(t.path(), t.path().join(LEGACY_DIR_NAME)).unwrap();
+        let d = VaultDir::open(t.path(), &plain()).unwrap();
+        assert!(!d.notice().is_some_and(|n| n.contains("Two vault folders")), "{:?}", d.notice());
+    }
 }

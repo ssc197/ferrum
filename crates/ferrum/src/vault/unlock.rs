@@ -412,7 +412,7 @@ fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
     }
     // (`VaultFile::start_new` adds "-2", "-3", ... when that name is taken)
     let detail = format!(
-        "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again.",
+        "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again. If its key is in the system keyring, the next key you save replaces that key, and the kept file can then never be opened.",
         ferrum_vault::today_utc()
     );
     let m = Modal::new("Start over with an empty vault?", &detail, &["Start Over", "Cancel"], 1, |wb, _, i| {

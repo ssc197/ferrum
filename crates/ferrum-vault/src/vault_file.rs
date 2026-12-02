@@ -433,9 +433,36 @@ impl WriteLock {
             // O_NOFOLLOW: the lock file must not be a link planted elsewhere.
             o.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
-        let f = o.open(dir.join(LOCK_FILE))?;
-        f.lock()?;
-        Ok(WriteLock(f))
+        // The file can be unlinked while held (the clearing of an empty `vault/`):
+        // a lock that waited on it would be on a file no one else opens. Take it again
+        // on the file the path names.
+        let path = dir.join(LOCK_FILE);
+        for _ in 0..16 {
+            let f = o.open(&path)?;
+            f.lock()?;
+            if names_same_file(&f, &path) {
+                return Ok(WriteLock(f));
+            }
+        }
+        Err(io::Error::other("the vault lock file keeps being replaced"))
+    }
+}
+
+/// Does `path` (not followed) still name the open file `f`? Unix: device and inode. Elsewhere
+/// a held file cannot be removed, so it always does.
+pub(crate) fn names_same_file(f: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (f.metadata(), std::fs::symlink_metadata(path)) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (f, path);
+        true
     }
 }
 
@@ -531,10 +558,12 @@ impl VaultFile {
         if dir.join(VAULT_FILE).exists() {
             return Err(VaultFileError::Refused("a vault file exists already".into()));
         }
+        let mut stored: Option<&dyn KeyStore> = None;
         let (k, header) = match key {
             NewKey::KeyStore(ks) => {
                 let k: Key = Zeroizing::new(random()?);
                 ks.store(key_to_item(&k).as_bytes()).map_err(VaultFileError::KeyStore)?;
+                stored = Some(ks);
                 (k, Header { kind: KeyKind::KeyStore, kdf: None })
             }
             NewKey::Passphrase(pass, p) => {
@@ -543,8 +572,15 @@ impl VaultFile {
             }
         };
         let plain = Plain::default();
-        let bytes = seal(&k, &header, &plain)?;
-        write_atomic(dir, VAULT_FILE, &bytes)?;
+        let written = seal(&k, &header, &plain).and_then(|bytes| Ok(write_atomic(dir, VAULT_FILE, &bytes)?));
+        if let Err(e) = written {
+            // The key was stored for a file that does not exist: let the store put back what
+            // it replaced, where it can (`keystore::BothItems`).
+            if let Some(ks) = stored {
+                ks.abandon();
+            }
+            return Err(e);
+        }
         let (_, stamp) = read_file(&dir.join(VAULT_FILE))?;
         Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1, legacy: None })
     }
@@ -887,5 +923,35 @@ impl SecretSource for VaultFile {
                 f(&id, p);
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// m-4: a lock taken on a lock file that was unlinked meanwhile (the clearing of an
+    /// empty `vault/` removes it while holding it) is taken again on the file the path names.
+    /// flock locks of two open files of one process exclude each other, so one process can
+    /// show it.
+    #[test]
+    fn a_lock_on_an_unlinked_lock_file_is_taken_again_on_the_path() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(LOCK_FILE);
+        let first = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
+        first.lock().unwrap();
+        let dir = d.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let l = WriteLock::take(&dir).unwrap();
+            let held = l.0.metadata().unwrap();
+            let now = std::fs::symlink_metadata(dir.join(LOCK_FILE));
+            now.is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()))
+        });
+        // let the waiter block on the lock, then unlink the file and let go
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_file(&path).unwrap();
+        drop(first);
+        assert!(waiter.join().unwrap(), "the lock held is the one on the file the path names");
     }
 }

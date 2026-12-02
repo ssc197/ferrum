@@ -575,6 +575,8 @@ struct State {
     notices: Vec<String>,
     /// The load's open to settle the key failed in this run: not tried again.
     settle_failed: bool,
+    /// A move by another Ferrum was followed in this run (its warning is logged once).
+    followed: bool,
 }
 
 impl State {
@@ -609,6 +611,7 @@ impl State {
             import: None,
             notices: Vec::new(),
             settle_failed: false,
+            followed: false,
         }
     }
 
@@ -1007,7 +1010,10 @@ impl State {
     /// new one. Waits while tests run (their log is in the directory).
     fn follow_a_move(&mut self) {
         if self.runs.is_empty() && self.dir.as_ref().is_some_and(VaultDir::moved_away) {
-            log::warn!("vault: another Ferrum moved the vault directory; reading it from its new place");
+            if !self.followed {
+                self.followed = true;
+                log::warn!("vault: another Ferrum moved the vault directory; reading it from its new place");
+            }
             self.close_vault();
             self.dir = None;
             self.engine = None;
@@ -1074,7 +1080,8 @@ impl State {
         match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), false) {
             Ok(v) => self.note_legacy(&v),
             Err(e) => {
-                // A lasting state (no item that opens the vault): one attempt per run.
+                // One attempt per run, whether the failure lasts (no item opens the vault)
+                // or passes (a keyring that did not answer this time).
                 self.settle_failed = true;
                 log::warn!("vault: the vault did not open to settle its key: {e}");
             }
@@ -1228,7 +1235,7 @@ impl State {
                 Setup::Passphrase { why } => Err(no_keyring(why)),
                 // In the folder of before the rename, the key goes under both names, so an old
                 // build opens this vault too.
-                Setup::KeyStore => match if keep { VaultFile::create(&root, NewKey::KeyStore(&crate::keystore::BothItems(&*ks))) } else { VaultFile::create(&root, NewKey::KeyStore(&*ks)) } {
+                Setup::KeyStore => match if keep { VaultFile::create(&root, NewKey::KeyStore(&crate::keystore::BothItems::new(&*ks))) } else { VaultFile::create(&root, NewKey::KeyStore(&*ks)) } {
                     Ok(v) => {
                         self.put_vault(v);
                         Ok(())

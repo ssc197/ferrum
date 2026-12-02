@@ -83,6 +83,9 @@ pub struct Choice {
     pub legacy: bool,
     /// The warning to log, naming the paths; None when all went as planned.
     pub notice: Option<String>,
+    /// `vault` was a directory when the choice was made (then a run on the legacy folder
+    /// does not take it for a move by another process: [`VaultDir::moved_away`]).
+    pub new_existed: bool,
 }
 
 /// Pick the vault directory in `config_dir`, moving the legacy one:
@@ -112,18 +115,22 @@ pub fn choose_dir(config_dir: &Path, ks: &dyn KeyStore) -> Choice {
     let new = config_dir.join(DIR_NAME);
     let old = config_dir.join(LEGACY_DIR_NAME);
     let (n, o) = (new.display().to_string(), old.display().to_string());
-    let use_new = |notice: Option<String>| Choice { root: new.clone(), legacy: false, notice };
-    let use_old = |notice: String| Choice { root: old.clone(), legacy: true, notice: Some(notice) };
+    let new_existed = matches!(entry(&new), Entry::Dir);
+    let use_new = |notice: Option<String>| Choice { root: new.clone(), legacy: false, notice, new_existed };
+    let use_old = |notice: String| Choice { root: old.clone(), legacy: true, notice: Some(notice), new_existed };
     let both = || {
-        if matches!(entry(&old), Entry::Absent) {
-            return None;
-        }
-        if matches!(entry(&old), Entry::Dir) && is_empty_dir(&old) && std::fs::remove_dir(&old).is_ok() {
-            log::info!("vault: removed the empty {o}");
-            return None;
+        match entry(&old) {
+            Entry::Absent | Entry::Other => return None,
+            Entry::Link => return Some(format!("{o} is a symbolic link, not a vault folder; it is left as it is. Ferrum uses {n}.")),
+            Entry::Dir if is_empty_dir(&old) && std::fs::remove_dir(&old).is_ok() => {
+                log::info!("vault: removed the empty {o}");
+                return None;
+            }
+            _ => {}
         }
         let file = old.join(crate::vault_file::VAULT_FILE);
-        let keep = "If you move one of them away, keep the system keyring entries \"Ferrum Vault\" and \"Ferrum Connections\" as they are: each folder's vault may need its own.";
+        let restart = if clearable(&new) { format!(" Restart Ferrum to finish moving the vault to {n}.") } else { String::new() };
+        let keep = format!("If you move one of them away, keep the system keyring entries \"Ferrum Vault\" and \"Ferrum Connections\" as they are: each folder's vault may need its own.{restart}");
         if std::fs::symlink_metadata(new.join(crate::vault_file::VAULT_FILE)).is_err() && std::fs::symlink_metadata(&file).is_ok() {
             return Some(format!(
                 "Two vault folders exist: this build uses {n}, which has no vault file, and an older build of Ferrum uses {o}, whose vault file is {}. {keep}",
@@ -200,10 +207,14 @@ pub fn clearable(dir: &Path) -> bool {
     true
 }
 
-/// Remove a [`clearable`] `dir`: first its lock is taken (another running Ferrum that holds
-/// it: nothing is removed), then the lock file, the empty `log/`, and `dir` itself. When a
-/// removal fails part-way, at most the zero-length lock file and the empty `log/` can have
-/// been removed, and `dir` stays. True: `dir` is gone.
+/// Remove a [`clearable`] `dir`: first its lock is taken, and if the path no longer names
+/// the locked file it is left alone. The lock is held only while a Ferrum writes the vault
+/// file (not by an idle Ferrum, not while it writes templates), so it keeps this from
+/// racing a vault write; a folder another run has written anything else to is protected by
+/// the last step, `remove_dir`, which removes only an empty directory. Then the lock file,
+/// the empty `log/`, and `dir` itself. When a removal fails part-way, at most the
+/// zero-length lock file and the empty `log/` can have been removed, and `dir` stays.
+/// True: `dir` is gone.
 fn remove_leftovers(dir: &Path) -> bool {
     remove_leftovers_between(dir, || {})
 }
@@ -223,7 +234,7 @@ fn remove_leftovers_between(dir: &Path, between: impl FnOnce()) -> bool {
             o.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
         match o.open(&lock) {
-            Ok(f) if f.try_lock().is_ok() => Some(f),
+            Ok(f) if f.try_lock().is_ok() && crate::vault_file::names_same_file(&f, &lock) => Some(f),
             _ => return false,
         }
     } else {
@@ -328,6 +339,7 @@ pub struct VaultDir {
     config: PathBuf,
     legacy: bool,
     notice: Option<String>,
+    new_existed: bool,
 }
 
 impl VaultDir {
@@ -359,7 +371,7 @@ impl VaultDir {
         } else {
             ferrum_platform::private::ensure_private_dir(&c.root)?;
         }
-        Ok(VaultDir { root: c.root, config: config_dir.to_path_buf(), legacy: c.legacy, notice: c.notice })
+        Ok(VaultDir { root: c.root, config: config_dir.to_path_buf(), legacy: c.legacy, notice: c.notice, new_existed: c.new_existed })
     }
 
     /// The warning [`VaultDir::open`] logged, if any.
@@ -376,7 +388,9 @@ impl VaultDir {
     /// process moved it. The caller opens the directory again. (Anything else at that name,
     /// or an error checking it, is not taken for a move.)
     pub fn moved_away(&self) -> bool {
-        self.legacy && matches!(entry(&self.config.join(DIR_NAME)), Entry::Dir)
+        // A `vault` that was there at the choice (a refused key step beside leftovers) is a
+        // move only once the legacy folder is gone too.
+        self.legacy && matches!(entry(&self.config.join(DIR_NAME)), Entry::Dir) && (!self.new_existed || matches!(entry(&self.root), Entry::Absent))
     }
 
     /// This run uses `<config>/vault` and `<config>/connections/vault.bin` exists beside it

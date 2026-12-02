@@ -298,7 +298,7 @@ fn a_damaged_vault_shows_the_reason_and_start_over_keeps_the_old_file() {
     assert_eq!(
         m["detail"],
         format!(
-            "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again.",
+            "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again. If its key is in the system keyring, the next key you save replaces that key, and the kept file can then never be opened.",
             ferrum_vault::today_utc()
         )
     );
