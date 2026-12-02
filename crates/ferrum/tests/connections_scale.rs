@@ -114,9 +114,14 @@ fn typing_in_the_filter_stays_under_the_frame_budget() {
     assert_eq!(bench["keys"], 26, "{bench}");
     assert_eq!(n(&tb["shown"]), INSTANCES as u64, "the typed text matches every instance: {tb}");
     assert!(n(&tb["rows"]) > INSTANCES as u64, "every project open under a filter: {}", tb["rows"]);
+    // the CPU budgets run on Unix only: thread CPU time is not measured on Windows
+    #[cfg(unix)]
     let (med, p95) = (bench["cpu_median_ms"].as_f64().unwrap(), bench["cpu_p95_ms"].as_f64().unwrap());
+    #[cfg(unix)]
     assert!(med < 8.0, "a key's UI-thread CPU, median {med:.3} ms (budget 8 ms): {bench}");
+    #[cfg(unix)]
     assert!(p95 < 16.7, "a key's UI-thread CPU, p95 {p95:.3} ms (budget one 60 Hz frame): {bench}");
+    assert!(builds >= 26, "a stale cache would pass the upper bound: {builds} builds for 26 keys");
     assert!(builds <= 26 + 2, "the rows are built once per key at most: {builds} builds for 26 keys");
 }
 
@@ -145,7 +150,10 @@ fn a_repaint_without_a_change_does_not_rebuild_the_tree() {
         .collect();
     assert_eq!(moves.lines().count(), 10, "10 project rows on screen: {rows:?}");
     let s = format!("{}{}{moves}{}", expanded_t0(), dump(&e, "a.json"), dump(&e, "b.json"));
+    let minute = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0);
+    let minute_before = minute();
     let (code, out) = run(&e, &s);
+    let ticked = minute() != minute_before;
     assert_eq!(code, 0, "{out}");
     let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
     println!(
@@ -153,7 +161,9 @@ fn a_repaint_without_a_change_does_not_rebuild_the_tree() {
         a["connections"]["tree"]["builds"], b["connections"]["tree"]["builds"], a["redraws"], b["redraws"]
     );
     assert!(n(&b["redraws"]) > n(&a["redraws"]), "the hover repainted the view");
-    assert_eq!(a["connections"]["tree"]["builds"], b["connections"]["tree"]["builds"], "a hover repaints; it does not rebuild the rows");
+    // the tree rebuilds once when the clock minute changes (its "x min ago" texts)
+    let (ba, bb) = (n(&a["connections"]["tree"]["builds"]), n(&b["connections"]["tree"]["builds"]));
+    assert!(bb == ba || (ticked && bb == ba + 1), "a hover repaints; it does not rebuild the rows: {ba} -> {bb} (minute changed: {ticked})");
 }
 
 #[test]
