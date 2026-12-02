@@ -76,6 +76,8 @@ enum Hit {
     VarRemove(usize),
     /// A hit of the Routines sections (an index into `CustomView::rhits`).
     R(u16),
+    /// A hit of the Connections section (an index into `CustomView::chits`).
+    C(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +89,8 @@ enum Row {
     Empty(&'static str),
     /// A row of the Routines sections (`crate::routines::view`).
     R(crate::routines::view::RRow),
+    /// A row of the Connections section: an index into the tree's cached rows.
+    C(u32),
 }
 
 pub struct CustomView {
@@ -114,6 +118,8 @@ pub struct CustomView {
     /// The Routines sections' hits of the last paint, and their collapsed sections.
     rhits: Vec<crate::routines::view::RHit>,
     rcollapsed: Vec<crate::routines::view::RSec>,
+    /// The Connections section's hits of the last paint.
+    chits: Vec<crate::connections::view::CHit>,
 }
 
 impl CustomView {
@@ -140,6 +146,7 @@ impl CustomView {
             wrap_chars: 40,
             rhits: Vec::new(),
             rcollapsed: Vec::new(),
+            chits: Vec::new(),
         }
     }
 
@@ -179,10 +186,15 @@ impl CustomView {
         let live = super::live(wb, Agent::Claude);
         let th = &wb.theme;
         let mut out = Vec::new();
+        // the Connections section sits after MCP Servers
+        let connections = |out: &mut Vec<Row>| out.extend((0..wb.agent.custom.connections.tree.cached().len() as u32).map(Row::C));
         for sec in Section::ALL {
             let items: Vec<&(Item, State)> = all.iter().filter(|(i, _)| i.section == sec).collect();
             out.push(Row::Header(sec, items.len()));
             if self.collapsed.contains(&sec) {
+                if sec == Section::Mcp {
+                    connections(&mut out);
+                }
                 continue;
             }
             if items.is_empty() {
@@ -244,6 +256,9 @@ impl CustomView {
                         out.push(Row::Detail(it.detail.clone(), th.desc_fg));
                     }
                 }
+            }
+            if sec == Section::Mcp {
+                connections(&mut out);
             }
         }
         out.extend(crate::routines::view::rows(wb, &self.rcollapsed, self.selected.as_deref(), self.wrap_chars.max(10)).into_iter().map(Row::R));
@@ -641,6 +656,10 @@ impl SidebarView for CustomView {
             let bar = Rect::new(x.max(rect.x), rect.y, (x + bw).min(rect.right()) - x.max(rect.x), m.px(2.0));
             scene.fill_rect(bar, th.progress);
         }
+        if let Some(k) = crate::connections::view::take_select_request(wb) {
+            self.selected = Some(k);
+        }
+        crate::connections::view::prepare(wb, self.selected.as_deref());
         let rows = self.build_rows(wb);
         self.rows_len = rows.len();
         self.order = rows
@@ -650,10 +669,13 @@ impl SidebarView for CustomView {
                 Row::Header(s, _) => Some(Hit::Header(*s)),
                 Row::Item(..) => Some(Hit::Row(i)),
                 Row::R(x) if x.key().is_some() => Some(Hit::Row(i)),
+                Row::C(c) if crate::connections::view::key_of(wb, *c as usize).is_some() => Some(Hit::Row(i)),
                 _ => None,
             })
             .collect();
         self.rhits.clear();
+        self.chits.clear();
+        let mut cpainted = Vec::new();
         let n = rows.len();
         let content_h = n as f32 * row_h;
         self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
@@ -722,6 +744,20 @@ impl SidebarView for CustomView {
                     for (r, h) in crate::routines::view::paint_row(wb, scene, cx, x, rr, hover.as_ref(), sel, focused && self.focus.is_none(), collapsed) {
                         self.hits.push((r, Hit::R(self.rhits.len() as u16)));
                         self.rhits.push(h);
+                    }
+                }
+                Row::C(c) => {
+                    let hover = match self.hover {
+                        Some(Hit::C(i)) => self.chits.get(i as usize).cloned(),
+                        _ => None,
+                    };
+                    let c = *c as usize;
+                    let sel = crate::connections::view::key_of(wb, c).is_some_and(|k| self.selected.as_deref() == Some(k.as_str()));
+                    let hits = crate::connections::view::paint_row(wb, scene, cx, c, rr, hover.as_ref(), sel, focused && self.focus.is_none());
+                    cpainted.push(crate::connections::view::painted(c, rr, &hits));
+                    for (r, h) in hits {
+                        self.hits.push((r, Hit::C(self.chits.len() as u16)));
+                        self.chits.push(h);
                     }
                 }
                 Row::Item(it, stt) => {
@@ -835,6 +871,7 @@ impl SidebarView for CustomView {
             }
         }
         scene.pop_clip();
+        crate::connections::view::set_painted(wb, cpainted);
         let track = Rect::new(body.right() - m.px(10.0), body.y, m.px(10.0), body.h);
         let sm = ScrollMetrics { viewport: body.h, content: content_h, offset: self.scroll };
         let style = crate::editor::paint_style(&th);
@@ -943,7 +980,7 @@ impl SidebarView for CustomView {
             Event::MouseMove { pos, .. } => {
                 let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
                 let h = match h {
-                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_)) if !self.list_rect.contains(*pos) => None,
+                    Some(Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_) | Hit::C(_)) if !self.list_rect.contains(*pos) => None,
                     other => other,
                 };
                 if h != self.hover {
@@ -964,7 +1001,7 @@ impl SidebarView for CustomView {
                 true
             }
             Event::MouseDown { button, pos, click_count, .. } => {
-                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::Row(_) | Hit::RowAct(..) | Hit::Toggle(_) | Hit::Header(_) | Hit::HeaderAdd(_) | Hit::R(_) | Hit::C(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
                 if *button == MouseButton::Right
                     && let Some(Hit::R(i)) = hit
                 {
@@ -972,6 +1009,15 @@ impl SidebarView for CustomView {
                         self.selected = Some(k.clone());
                         let menu = crate::routines::view::context_menu(wb, &k);
                         wb.open_context_menu(*pos, menu);
+                        cx.request_redraw();
+                    }
+                    return true;
+                }
+                if *button == MouseButton::Right
+                    && let Some(Hit::C(i)) = hit
+                {
+                    if let Some(h) = self.chits.get(i as usize).cloned() {
+                        crate::connections::view::right_click(wb, &h, *pos, &mut self.selected);
                         cx.request_redraw();
                     }
                     return true;
@@ -1047,6 +1093,7 @@ impl CustomView {
         match self.build_rows(wb).into_iter().nth(r)? {
             Row::Item(i, _) => Some(i.key()),
             Row::R(x) => x.key(),
+            Row::C(c) => crate::connections::view::key_of(wb, c as usize),
             _ => None,
         }
     }
@@ -1136,6 +1183,11 @@ impl CustomView {
             Hit::R(i) => {
                 if let Some(h) = self.rhits.get(i as usize).cloned() {
                     crate::routines::view::click(wb, cx, &h, pos, clicks, &mut self.selected, &mut self.rcollapsed);
+                }
+            }
+            Hit::C(i) => {
+                if let Some(h) = self.chits.get(i as usize).cloned() {
+                    crate::connections::view::click(wb, cx, &h, pos, clicks, &mut self.selected);
                 }
             }
         }

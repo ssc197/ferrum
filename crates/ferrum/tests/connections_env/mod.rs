@@ -22,6 +22,10 @@ pub const PASS: &str = "correct horse battery staple";
 /// Starts the service and waits for its first snapshot.
 pub const REFRESH: &str = "cmd connections.refresh\nwait-for 15000 /connections/loaded == true\n";
 
+/// Shows the Agent Customizations view (which starts the service) and waits for its first
+/// snapshot.
+pub const SHOWN: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /connections/loaded == true\n";
+
 const CATALOGS_CSV: &str = include_str!("../../../ferrum-connections/tests/fixtures/catalogs-keys.csv");
 
 pub struct Env {

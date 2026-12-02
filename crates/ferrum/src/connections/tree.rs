@@ -6,6 +6,7 @@ use crate::workbench::Workbench;
 use ferrum_connections::filter::Filter;
 use ferrum_connections::model::{Instance, Template};
 use ferrum_connections::service::Snapshot;
+use ferrum_gfx::Rect;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +36,8 @@ pub enum CState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CRow {
     pub kind: CKind,
-    /// `t:<template>`, `p:<template>/<project>`, `e:<template>[/<project>]/<env>`.
+    /// `t:<template>`, `p:<template>/<project>`, `i:<reference>` (an environment row: the
+    /// instance `<template>[/<project>]/<env>`).
     pub key: String,
     pub indent: u8,
     pub label: String,
@@ -97,10 +99,23 @@ struct BuildKey {
 /// Templates with more projects than this start collapsed.
 const LAZY_PROJECTS: usize = 30;
 
+/// A row the last frame painted: its index, its rect and its twistie's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintedRow {
+    pub i: usize,
+    pub rect: Rect,
+    pub twistie: Option<Rect>,
+}
+
 #[derive(Default)]
 pub struct Tree {
-    /// The selected row's key.
+    /// The selected row's key: a mirror of the view's selection (set at each paint).
     pub selected: Option<String>,
+    /// A selection asked for by a command (`connections.test.select`); the view takes it at
+    /// its next paint, so the mirror above never overwrites it.
+    pub select_request: Option<String>,
+    /// The rows the last frame painted.
+    pub painted: Vec<PaintedRow>,
     pub section_collapsed: bool,
     /// How many times the rows were built (tests).
     pub builds: u64,
@@ -166,7 +181,7 @@ impl Tree {
 
     /// The row a key sits under: an environment's project (or template), a project's template.
     pub fn parent(&self, key: &str) -> Option<String> {
-        if let Some(rest) = key.strip_prefix("e:") {
+        if let Some(rest) = key.strip_prefix("i:") {
             let (head, _) = rest.rsplit_once('/')?;
             if head.contains('/') {
                 return Some(format!("p:{head}"));
@@ -282,7 +297,7 @@ impl Tree {
                                 if filtered && inst.is_none() {
                                     continue;
                                 }
-                                let ekey = format!("e:{}/{}/{}", t.name, pname, env.name);
+                                let ekey = format!("i:{}/{}/{}", t.name, pname, env.name);
                                 out.push(env_row(ekey, 2, env.name.clone(), env.protected, inst, inst.is_some_and(&lacks), now));
                             }
                         }
@@ -294,7 +309,7 @@ impl Tree {
                         if filtered && inst.is_none() {
                             continue;
                         }
-                        let ekey = format!("e:{}/{}", t.name, env.name);
+                        let ekey = format!("i:{}/{}", t.name, env.name);
                         out.push(env_row(ekey, 1, env.name.clone(), env.protected, inst, inst.is_some_and(&lacks), now));
                     }
                 }
@@ -393,20 +408,29 @@ fn parse_utc(s: &str) -> Option<u64> {
 /// Register this part's commands (none yet).
 pub fn register(_wb: &mut Workbench) {}
 
-/// This part's dump-state: the selection, the counts and the cached rows (capped; no secrets).
+/// The rows of the dump: the first [`LISTED`] and every row the last frame painted.
+const LISTED: usize = 400;
+
+/// This part's dump-state (`/connections/tree`): the counts, the selection and the rows
+/// (names, states and counts; never a secret), each painted one with its rect and twistie.
 pub fn dump(wb: &Workbench) -> Value {
     let t = &wb.agent.custom.connections.tree;
-    let rows: Vec<Value> = t
-        .cached()
-        .iter()
-        .take(200)
-        .map(|r| {
-            json!({"kind": format!("{:?}", r.kind), "key": r.key, "indent": r.indent, "label": r.label,
-                   "text": r.text, "state": format!("{:?}", r.state), "expanded": r.expanded})
+    let rows = t.cached();
+    let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+    let painted: BTreeMap<usize, &PaintedRow> = t.painted.iter().map(|p| (p.i, p)).collect();
+    let listed: BTreeSet<usize> = (0..rows.len().min(LISTED)).chain(painted.keys().copied().filter(|i| *i < rows.len())).collect();
+    let list: Vec<Value> = listed
+        .into_iter()
+        .map(|i| {
+            let r = &rows[i];
+            let p = painted.get(&i);
+            json!({"i": i, "key": r.key, "kind": format!("{:?}", r.kind), "indent": r.indent, "label": r.label, "text": r.text,
+                   "state": format!("{:?}", r.state).to_lowercase(), "count": r.count.map(|(a, b)| json!([a, b])),
+                   "expanded": r.expanded, "on": r.on, "rect": p.map(|p| rj(p.rect)), "twistie": p.and_then(|p| p.twistie).map(rj)})
         })
         .collect();
-    json!({"selected": t.selected, "collapsed": t.section_collapsed, "shown": t.shown, "total": t.total,
-           "builds": t.builds, "row_count": t.cached().len(), "rows": rows})
+    json!({"rows": rows.len(), "painted": t.painted.len(), "builds": t.builds, "selected": t.selected,
+           "sectionCollapsed": t.section_collapsed, "shown": t.shown, "total": t.total, "list": list})
 }
 
 #[cfg(test)]
@@ -577,9 +601,9 @@ mod tests {
         let mut tree = Tree::default();
         let rows = tree.rows(&input(&s, &f, None, NOW, &x)).to_vec();
         assert_eq!(rows[1].text, "1 environment");
-        assert_eq!((rows[2].kind, rows[2].indent, rows[2].key.as_str()), (CKind::Environment, 1, "e:stripe/live"));
-        assert_eq!(tree.parent("e:stripe/live").as_deref(), Some("t:stripe"));
-        assert_eq!(tree.parent("e:loremapi/catalog/tst").as_deref(), Some("p:loremapi/catalog"));
+        assert_eq!((rows[2].kind, rows[2].indent, rows[2].key.as_str()), (CKind::Environment, 1, "i:stripe/live"));
+        assert_eq!(tree.parent("i:stripe/live").as_deref(), Some("t:stripe"));
+        assert_eq!(tree.parent("i:loremapi/catalog/tst").as_deref(), Some("p:loremapi/catalog"));
         assert_eq!(tree.parent("p:loremapi/catalog").as_deref(), Some("t:loremapi"));
         assert_eq!(tree.parent("t:loremapi"), None);
     }
