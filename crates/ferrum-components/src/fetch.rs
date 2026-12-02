@@ -33,6 +33,9 @@ pub struct Request {
     pub stall: Duration,
 }
 
+/// Exactly one terminal event (`Done` or `Failed`) is sent per job. A `Progress` can still
+/// arrive after the terminal event of a cancelled job (the worker may be mid-chunk), so a
+/// consumer ignores every event for a job that has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Progress { id: String, done: u64, total: u64 },
@@ -120,7 +123,8 @@ pub fn start(req: Request, tx: crossbeam_channel::Sender<Event>, wake: Arc<dyn F
     let shared = Arc::new(Shared { id: req.entry.id.clone(), state: AtomicU8::new(RUNNING), tx, wake });
     let worker = shared.clone();
     std::thread::Builder::new().name("ferrum-download".into()).spawn(move || {
-        let result = run(&req, &worker);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &worker)))
+            .unwrap_or_else(|_| Err(FetchError::Network("internal error".into())));
         match result {
             Ok(path) => worker.send(Event::Done { id: worker.id.clone(), path }),
             Err(error) => {
@@ -173,9 +177,11 @@ fn run(req: &Request, sh: &Shared) -> Result<PathBuf, FetchError> {
     if let Some(parent) = req.store.parent() {
         std::fs::create_dir_all(parent).map_err(store_err)?;
     }
-    remove_stale_partials(&req.store.join(".partial"));
     let store = Store::new(req.store.clone());
     let mut partial = store.begin().map_err(store_err)?;
+    // Only now: `begin` has checked the root and `.partial` as plain owner-only directories, so
+    // the cleanup can never follow a link out of the store. The new partial is fresh and stays.
+    remove_stale_partials(&req.store.join(".partial"));
     let mut progress = Progress::new(req.entry.size);
     match req.source.locate(&req.version, &req.entry.file) {
         Location::Path(p) => {
@@ -183,11 +189,11 @@ fn run(req: &Request, sh: &Shared) -> Result<PathBuf, FetchError> {
                 std::io::ErrorKind::NotFound => FetchError::NotInFolder(p.clone()),
                 _ => FetchError::Store(format!("{}: {e}", p.display())),
             })?;
-            pump(f, &mut partial, &req.entry, sh, &mut progress)?;
+            pump(f, &mut partial, &req.entry, sh, &mut progress, true)?;
         }
         Location::Url(u) => {
             let body = http_get(&u, req, sh)?;
-            pump(body, &mut partial, &req.entry, sh, &mut progress)?;
+            pump(body, &mut partial, &req.entry, sh, &mut progress, false)?;
         }
     }
     if !sh.finishing() {
@@ -244,7 +250,7 @@ impl Progress {
     }
 }
 
-fn pump(mut r: impl Read, partial: &mut Partial, e: &Entry, sh: &Shared, progress: &mut Progress) -> Result<(), FetchError> {
+fn pump(mut r: impl Read, partial: &mut Partial, e: &Entry, sh: &Shared, progress: &mut Progress, local: bool) -> Result<(), FetchError> {
     let mut buf = vec![0u8; CHUNK];
     loop {
         if sh.cancelled() {
@@ -271,11 +277,16 @@ fn pump(mut r: impl Read, partial: &mut Partial, e: &Entry, sh: &Shared, progres
                     return Err(FetchError::Stalled);
                 }
                 return Err(match err.kind() {
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => FetchError::Stalled,
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock if !local => FetchError::Stalled,
                     std::io::ErrorKind::UnexpectedEof
                     | std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe => FetchError::Truncated { got: partial.written(), expected: e.size },
+                    | std::io::ErrorKind::BrokenPipe
+                        if !local =>
+                    {
+                        FetchError::Truncated { got: partial.written(), expected: e.size }
+                    }
+                    _ if local => FetchError::Store(truncate_why(err.to_string())),
                     _ => FetchError::Network(truncate_why(err.to_string())),
                 });
             }
@@ -322,6 +333,9 @@ fn build_agent(first: &url::Url, stall: Duration) -> Result<ureq::Agent, FetchEr
         return Err(FetchError::Network("downloads use https".into()));
     }
     let loaded = rustls_native_certs::load_native_certs();
+    if !loaded.errors.is_empty() {
+        log::debug!("{} operating system certificates failed to load", loaded.errors.len());
+    }
     let roots: Vec<ureq::tls::Certificate<'static>> = loaded.certs.iter().map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned()).collect();
     if roots.is_empty() {
         return Err(FetchError::Network("no system root certificates were found".into()));

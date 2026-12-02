@@ -123,10 +123,14 @@ fn tampered_body_is_refused() {
 #[test]
 fn oversize_body_stops_at_the_cap() {
     for f in [Fault::Oversize(1 << 20), Fault::OversizeNoLength(1 << 20)] {
-        let r = Rig::new(50_000);
+        let r = Rig::new(200_000);
         r.server.set_fault(PATH, Some(f.clone()));
-        let (_, last) = run(r.req());
+        let (all, last) = run(r.req());
         assert_eq!(failed(&last), &FetchError::TooLarge, "{f:?}");
+        if f == Fault::Oversize(1 << 20) {
+            // The Content-Length check refuses before a single byte is read.
+            assert!(all.iter().all(|e| !matches!(e, Event::Progress { .. })), "{all:?}");
+        }
         assert_eq!(entries(&r.partial()), 0, "{f:?}");
         assert!(!r.store().join("font").exists());
     }
@@ -368,4 +372,55 @@ fn messages_are_exact() {
     assert_eq!(m(FetchError::Cancelled), "The download was cancelled.");
     assert_eq!(m(FetchError::Store("full".into())), "Ferrum could not save the download: full. Nothing was installed.");
     assert_eq!(m(FetchError::NotInFolder("/x/f".into())), "/x/f was not found in the components folder. Nothing was installed.");
+}
+
+#[cfg(unix)]
+fn old_file_outside(r: &Rig) -> (PathBuf, PathBuf) {
+    let outside = r.tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let old = outside.join("old");
+    std::fs::write(&old, b"keep").unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 3600)).unwrap();
+    (outside, old)
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_cleanup_does_not_follow_a_symlinked_partial_dir() {
+    let r = Rig::new(5000);
+    let (outside, old) = old_file_outside(&r);
+    std::fs::create_dir_all(r.store()).unwrap();
+    std::os::unix::fs::symlink(&outside, r.partial()).unwrap();
+    let (_, last) = run(r.req());
+    assert!(matches!(failed(&last), FetchError::Store(_)), "{last:?}");
+    assert!(old.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_cleanup_does_not_follow_a_symlinked_store_root() {
+    let r = Rig::new(5000);
+    let (outside, old) = old_file_outside(&r);
+    let inner = outside.join(".partial");
+    std::fs::create_dir_all(&inner).unwrap();
+    let old2 = inner.join("old");
+    std::fs::rename(&old, &old2).unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&old2).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 3600)).unwrap();
+    std::os::unix::fs::symlink(&outside, r.store()).unwrap();
+    let (_, last) = run(r.req());
+    assert!(matches!(failed(&last), FetchError::Store(_)), "{last:?}");
+    assert!(old2.exists());
+}
+
+#[test]
+fn folder_with_a_directory_in_place_of_the_file_is_a_store_error() {
+    let r = Rig::new(5000);
+    let dir = r.tmp.path().join("share");
+    std::fs::create_dir_all(dir.join("font.bin")).unwrap();
+    let (_, last) = run(Request { source: Source::Folder(dir), ..r.req() });
+    assert!(matches!(failed(&last), FetchError::Store(_)), "{last:?}");
+    assert!(!failed(&last).message().contains("release server"));
+    assert_eq!(entries(&r.partial()), 0);
 }
