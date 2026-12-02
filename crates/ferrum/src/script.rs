@@ -1450,6 +1450,7 @@ impl Workbench {
                 "learnMore": m.learn_more.is_some(),
                 "expanded": m.expanded,
                 "notes": m.notes,
+                "check": m.dump_check(),
                 "focusOnLearnMore": m.learn_more.is_some() && m.toggle_slot() == Some(m.selected),
                 "rect": m.dump_layout()["rect"],
                 "learnMoreRect": m.dump_layout()["learnMoreRect"],
