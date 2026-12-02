@@ -12,8 +12,8 @@ use ferrum_vault::model::{Connections, FieldInfo, Instance, Reference, Template}
 use ferrum_vault::secret::{SecretId, SecretValue};
 #[cfg(windows)]
 use ferrum_vault::service::key_account;
-use ferrum_vault::store::ConnectionsDir;
-use ferrum_vault::vault::{Change, KdfParams, NewKey, Unlock, Vault};
+use ferrum_vault::store::VaultDir;
+use ferrum_vault::vault_file::{Change, KdfParams, NewKey, Unlock, VaultFile};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::Command;
@@ -170,7 +170,7 @@ pub fn catalogs_template(origin: &str) -> Template {
 /// (the entries' values) with the library, as the app would have. Windows: a key-store
 /// vault under this config directory's own OS item. Elsewhere: a passphrase vault ([`PASS`]).
 pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
-    let dir = ConnectionsDir::open(&e.cfg).expect("the connections directory");
+    let dir = VaultDir::open(&e.cfg).expect("the connections directory");
     let mut conns = Connections::default();
     for t in templates {
         conns.add_template(t.clone()).expect("a valid template");
@@ -192,20 +192,20 @@ pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
 }
 
 #[cfg(windows)]
-fn open_or_create_vault(e: &Env, dir: &ConnectionsDir) -> Vault {
+fn open_or_create_vault(e: &Env, dir: &VaultDir) -> VaultFile {
     let ks = ferrum_vault::keystore::OsKeyStore { service: ferrum_vault::keystore::SERVICE.into(), account: key_account(Some(&e.cfg)) };
-    match Vault::probe(dir.root()).expect("probe") {
-        Some(_) => Vault::open(dir.root(), Unlock::KeyStore(&ks)).expect("open the vault"),
-        None => Vault::create(dir.root(), NewKey::KeyStore(&ks)).expect("create the vault"),
+    match VaultFile::probe(dir.root()).expect("probe") {
+        Some(_) => VaultFile::open(dir.root(), Unlock::KeyStore(&ks)).expect("open the vault"),
+        None => VaultFile::create(dir.root(), NewKey::KeyStore(&ks)).expect("create the vault"),
     }
 }
 
 #[cfg(not(windows))]
-fn open_or_create_vault(_e: &Env, dir: &ConnectionsDir) -> Vault {
+fn open_or_create_vault(_e: &Env, dir: &VaultDir) -> VaultFile {
     let pass = SecretValue::from_str_copy(PASS);
-    match Vault::probe(dir.root()).expect("probe") {
-        Some(_) => Vault::open(dir.root(), Unlock::Passphrase(&pass)).expect("open the vault"),
-        None => Vault::create(dir.root(), NewKey::Passphrase(&pass, KdfParams { m_kib: 64, t: 1, p: 1 })).expect("create the vault"),
+    match VaultFile::probe(dir.root()).expect("probe") {
+        Some(_) => VaultFile::open(dir.root(), Unlock::Passphrase(&pass)).expect("open the vault"),
+        None => VaultFile::create(dir.root(), NewKey::Passphrase(&pass, KdfParams { m_kib: 64, t: 1, p: 1 })).expect("create the vault"),
     }
 }
 
@@ -213,7 +213,7 @@ fn open_or_create_vault(_e: &Env, dir: &ConnectionsDir) -> Vault {
 /// `stage`, `tst`, `prod`), each with `projects` projects `p<n>-abcdefghijklmnopqrstuvwxyz`
 /// in the three environments, every `fields_set` filled. Returns the instance count.
 pub fn seed_many(e: &Env, templates: usize, projects: usize) -> usize {
-    let dir = ConnectionsDir::open(&e.cfg).expect("the connections directory");
+    let dir = VaultDir::open(&e.cfg).expect("the connections directory");
     let mut conns = Connections::default();
     let today = ferrum_vault::today_utc();
     for t in 0..templates {
@@ -296,7 +296,7 @@ pub fn unlock() -> String {
 
 /// The ids of the secrets in the vault [`seed`] wrote (opened with the library).
 pub fn vault_ids(e: &Env) -> Vec<String> {
-    let dir = ConnectionsDir::open(&e.cfg).expect("the connections directory");
+    let dir = VaultDir::open(&e.cfg).expect("the connections directory");
     let vault = open_or_create_vault(e, &dir);
     vault.ids().map(|i| i.as_str().to_string()).collect()
 }

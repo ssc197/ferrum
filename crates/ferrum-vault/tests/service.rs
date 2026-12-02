@@ -11,9 +11,9 @@ use ferrum_vault::keystore::{MemoryKeyStore, Setup};
 use ferrum_vault::model::{Instance, Reference, Template};
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::*;
-use ferrum_vault::store::{CONNECTIONS_FILE, ConnectionsDir};
+use ferrum_vault::store::{CONNECTIONS_FILE, VaultDir};
 use ferrum_vault::secret::SecretSource;
-use ferrum_vault::vault::{KdfParams, KeyKind, Unlock, VAULT_FILE, Vault};
+use ferrum_vault::vault_file::{KdfParams, KeyKind, Unlock, VAULT_FILE, VaultFile};
 
 const CANARY: &str = "sk-canary-0123456789";
 const PASS: &str = "correct horse battery staple";
@@ -175,7 +175,7 @@ fn save_template_validates_and_writes_connections_json() {
     assert_eq!(bad.code, FailureCode::Invalid, "{}", bad.message);
     assert_eq!(f.snap().connections.templates.len(), 1);
     assert_eq!(f.snap().connections.templates[0].name, "catalogs");
-    let on_disk = ConnectionsDir::open(&f.cfg).unwrap().load_connections().unwrap();
+    let on_disk = VaultDir::open(&f.cfg).unwrap().load_connections().unwrap();
     assert_eq!(on_disk.templates, vec![template()]);
     // Replacing keeps one template; replacing a missing one is Gone.
     let mut t = template();
@@ -221,7 +221,7 @@ fn first_secret_creates_a_key_store_vault_in_one_write() {
     assert_eq!(inst.fields_set["secret_key"].changed, ferrum_vault::today_utc());
     assert!(!format!("{snap:?}").contains("canary"));
     // Both values went in ONE apply: the new vault's generation 0, then 1.
-    let v = Vault::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
     assert_eq!(v.generation(), 1);
     assert_eq!(v.len(), 2);
     let mut files = Vec::new();
@@ -315,7 +315,7 @@ fn a_damaged_vault_is_never_overwritten() {
     assert!(matches!(last.as_ref().unwrap().vault, VaultState::Failed(_)), "{:?}", last.as_ref().unwrap().vault);
     assert_eq!(run(Command::RemoveKeys { reference: reference("catalogs/catalog/stage") }, &mut last).unwrap_err().code, FailureCode::VaultFailed);
     assert_eq!(std::fs::read(&path).unwrap(), bytes, "the damaged file is left as it is");
-    run(Command::StartNewVault, &mut last).unwrap();
+    run(Command::StartOver, &mut last).unwrap();
     let today = ferrum_vault::today_utc();
     assert!(f.root().join(format!("{VAULT_FILE}.damaged-{today}")).exists());
     assert!(!path.exists());
@@ -331,7 +331,7 @@ fn a_damaged_vault_is_never_overwritten() {
 #[test]
 fn another_windows_changes_are_seen_before_the_next_command() {
     let mut f = Fixture::new(MemoryKeyStore::new());
-    let other = ConnectionsDir::open(&f.cfg).unwrap();
+    let other = VaultDir::open(&f.cfg).unwrap();
     let mut c = other.load_connections().unwrap();
     c.add_template(named("other")).unwrap();
     other.save_connections(&c).unwrap();
@@ -346,7 +346,7 @@ fn another_windows_changes_are_seen_before_the_next_command() {
 fn a_command_before_load_never_writes_over_the_file() {
     let d = tempfile::tempdir().unwrap();
     let cfg = d.path().join("config");
-    let other = ConnectionsDir::open(&cfg).unwrap();
+    let other = VaultDir::open(&cfg).unwrap();
     let mut c = other.load_connections().unwrap();
     c.add_template(template()).unwrap();
     c.add_template(named("other")).unwrap();
@@ -383,7 +383,7 @@ fn delete_template_removes_its_instances_and_secrets() {
     assert!(snap.connections.template("catalogs").is_none());
     assert_eq!(snap.connections.instances.len(), 1);
     // The vault holds only the towns secrets now.
-    let v = Vault::open(&f.root(), Unlock::Passphrase(&sv(PASS))).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::Passphrase(&sv(PASS))).unwrap();
     let ids: Vec<String> = v.ids().map(|i| i.as_str().to_string()).collect();
     assert_eq!(ids, ["conn:towns/hill/tst#public_key", "conn:towns/hill/tst#secret_key"]);
     // An instance without keys goes without the vault.

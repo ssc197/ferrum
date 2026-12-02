@@ -34,8 +34,8 @@ use crate::secret::{SecretId, SecretSource, SecretValue};
 // Secrets: the `SecretSource`, shared with the workers.
 
 /// The vault as the engine holds it: any [`SecretSource`] that workers can share. An
-/// unlocked `Vault` owned by the connections service goes in behind a lock
-/// (`Arc<Mutex<Vault>>`, through the impls below).
+/// unlocked `VaultFile` owned by the connections service goes in behind a lock
+/// (`Arc<Mutex<VaultFile>>`, through the impls below).
 pub type SharedSecrets = Arc<dyn SecretSource + Send + Sync>;
 
 impl<T: SecretSource> SecretSource for Mutex<T> {

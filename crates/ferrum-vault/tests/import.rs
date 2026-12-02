@@ -7,8 +7,8 @@ use ferrum_vault::import::*;
 use ferrum_vault::keystore::MemoryKeyStore;
 use ferrum_vault::model::*;
 use ferrum_vault::secret::{SecretId, SecretSource};
-use ferrum_vault::store::ConnectionsDir;
-use ferrum_vault::vault::{NewKey, Unlock, Vault};
+use ferrum_vault::store::VaultDir;
+use ferrum_vault::vault_file::{NewKey, Unlock, VaultFile};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/catalogs-keys.csv");
 
@@ -54,14 +54,14 @@ fn sid(reference: &str, field: &str) -> SecretId {
 struct Env {
     _d: tempfile::TempDir,
     config: std::path::PathBuf,
-    dir: ConnectionsDir,
+    dir: VaultDir,
     ks: MemoryKeyStore,
 }
 
 fn env() -> Env {
     let d = tempfile::tempdir().unwrap();
     let config = d.path().join("config");
-    let dir = ConnectionsDir::open(&config).unwrap();
+    let dir = VaultDir::open(&config).unwrap();
     Env { _d: d, config, dir, ks: MemoryKeyStore::new() }
 }
 
@@ -270,7 +270,7 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 fn import_150_rows_in_one_vault_write_and_no_secret_outside_the_vault() {
     let e = env();
     let mut conns = model();
-    let mut vault = Vault::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
+    let mut vault = VaultFile::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
     let writes_before = vault.writes();
     let source = Source::read_file(Path::new(FIXTURE)).unwrap();
     assert_eq!(detect(Some(FIXTURE), &source), Format::Csv);
@@ -299,7 +299,7 @@ fn import_150_rows_in_one_vault_write_and_no_secret_outside_the_vault() {
     canary_free(&e.config, &needles);
     // Reopening gives the same.
     drop(vault);
-    let vault = Vault::open(e.dir.root(), Unlock::KeyStore(&e.ks)).unwrap();
+    let vault = VaultFile::open(e.dir.root(), Unlock::KeyStore(&e.ks)).unwrap();
     assert_eq!(vault.len(), 300);
     assert_eq!(e.dir.load_connections().unwrap(), conns);
 }
@@ -308,7 +308,7 @@ fn import_150_rows_in_one_vault_write_and_no_secret_outside_the_vault() {
 fn rotation_previous_and_unchanged() {
     let e = env();
     let mut conns = model();
-    let mut vault = Vault::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
+    let mut vault = VaultFile::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
     let first = "project,env,public_key,secret_key\ncatalog,stage,pk-11111111,sk-11111111\ncatalog,tst,pk-22222222,sk-22222222\n";
     let p = preview(&conns, &vault, "loremapi", csv_rows(&loremapi(), first)).unwrap();
     apply(p, &mut conns, &mut vault, "2026-12-01").unwrap();
@@ -338,7 +338,7 @@ fn rotation_previous_and_unchanged() {
 fn nothing_to_import_writes_nothing_and_errors_are_skipped() {
     let e = env();
     let mut conns = model();
-    let mut vault = Vault::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
+    let mut vault = VaultFile::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
     let text = "project,env,public_key,secret_key\ncatalog,dev,pk-11111111,sk-11111111\n";
     let p = preview(&conns, &vault, "loremapi", csv_rows(&loremapi(), text)).unwrap();
     let w = vault.writes();
@@ -383,7 +383,7 @@ fn plain_user_name_is_not_a_secret() {
     let mut conns = Connections::default();
     conns.add_template(t.clone()).unwrap();
     let e = env();
-    let mut vault = Vault::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
+    let mut vault = VaultFile::create(e.dir.root(), NewKey::KeyStore(&e.ks)).unwrap();
     let text = "project,env,email,api_token\nops,stage,me@example.com,tok-12345678\n";
     let p = preview(&conns, &vault, "jira", csv_rows(&t, text)).unwrap();
     assert_eq!(p.rows()[0].fields_text(), "email me@example.com · api_token ••• (12)");

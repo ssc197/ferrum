@@ -1,7 +1,7 @@
 //! The files under `<config>/connections/`: the directory is
 //! private (0700 / the profile's ACL), every file is written as a new private file (0600)
 //! and renamed over the old one. `connections.json` and `folders.json` hold no secret;
-//! `vault.bin` is [`crate::vault`]'s.
+//! `vault.bin` is [`crate::vault_file`]'s.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -42,20 +42,20 @@ impl From<io::Error> for StoreError {
 
 /// `<config>/connections/`.
 #[derive(Debug, Clone)]
-pub struct ConnectionsDir {
+pub struct VaultDir {
     root: PathBuf,
 }
 
-impl ConnectionsDir {
+impl VaultDir {
     /// Make (or check) `<config_dir>/connections/` as a private directory.
     pub fn open(config_dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(config_dir)?;
         let root = config_dir.join(DIR_NAME);
         ferrum_platform::private::ensure_private_dir(&root)?;
-        Ok(ConnectionsDir { root })
+        Ok(VaultDir { root })
     }
 
-    /// The directory (the vault lives here too: [`crate::vault::Vault::open`]).
+    /// The directory (the vault lives here too: [`crate::vault_file::VaultFile::open`]).
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -77,7 +77,7 @@ impl ConnectionsDir {
     fn write_json<T: serde::Serialize>(&self, file: &str, v: &T) -> Result<(), StoreError> {
         let mut b = serde_json::to_vec_pretty(v).map_err(|e| StoreError::Io(io::Error::other(e)))?;
         b.push(b'\n');
-        crate::vault::write_atomic(&self.root, file, &b)?;
+        crate::vault_file::write_atomic(&self.root, file, &b)?;
         Ok(())
     }
 
@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn round_trip_and_private_files() {
         let d = tempfile::tempdir().unwrap();
-        let cd = ConnectionsDir::open(&d.path().join("config")).unwrap();
+        let cd = VaultDir::open(&d.path().join("config")).unwrap();
         assert_eq!(cd.load_connections().unwrap(), Connections::default());
         let mut c = Connections::default();
         c.add_template(template()).unwrap();
@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn invalid_model_is_not_written_and_damaged_file_is_reported() {
         let d = tempfile::tempdir().unwrap();
-        let cd = ConnectionsDir::open(d.path()).unwrap();
+        let cd = VaultDir::open(d.path()).unwrap();
         let mut c = Connections::default();
         let mut t = template();
         t.auth = Auth::None;

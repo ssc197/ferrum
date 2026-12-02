@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use ferrum_vault::keystore::{KeyStore, MemoryKeyStore, OsKeyStore, Setup, setup};
 use ferrum_vault::secret::{SecretId, SecretSource, SecretValue};
-use ferrum_vault::vault::*;
+use ferrum_vault::vault_file::*;
 
 const CANARY: &str = "canary-9f3b2e-vault-secret";
 
@@ -35,22 +35,22 @@ fn files(dir: &Path) -> Vec<String> {
 fn create_open_round_trip_with_the_os_store() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    assert_eq!(Vault::probe(d.path()).unwrap(), None);
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), None);
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     assert_eq!(v.kind(), KeyKind::KeyStore);
     // The item is the key in base64 (32 bytes → 44 characters).
     assert_eq!(ks.raw().unwrap().len(), 44);
     v.apply(vec![set("conn:loremapi/catalog/stage#public_key", CANARY), set("mcp:github", "ghp_0123456789abcdef")]).unwrap();
     let g = v.generation();
     drop(v);
-    assert_eq!(Vault::probe(d.path()).unwrap(), Some(KeyKind::KeyStore));
-    let v = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::KeyStore));
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     assert_eq!(v.get(&id("conn:loremapi/catalog/stage#public_key")).unwrap().expose(), CANARY);
     assert_eq!(v.secret(&id("mcp:github")).unwrap().expose(), "ghp_0123456789abcdef");
     assert_eq!(v.generation(), g);
     assert_eq!(v.len(), 2);
     // A second create refuses to replace the vault.
-    assert!(Vault::create(d.path(), NewKey::KeyStore(&ks)).is_err());
+    assert!(VaultFile::create(d.path(), NewKey::KeyStore(&ks)).is_err());
     // Atomic writes leave only the vault and its lock.
     assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
     let raw = std::fs::read(d.path().join("vault.bin")).unwrap();
@@ -61,13 +61,13 @@ fn create_open_round_trip_with_the_os_store() {
 fn missing_key_or_unavailable_store_is_locked_not_damaged() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     let none = MemoryKeyStore::new();
-    assert!(matches!(Vault::open(d.path(), Unlock::KeyStore(&none)), Err(VaultError::NoKey)));
+    assert!(matches!(VaultFile::open(d.path(), Unlock::KeyStore(&none)), Err(VaultFileError::NoKey)));
     let gone = MemoryKeyStore::unavailable("no session bus");
-    assert!(matches!(Vault::open(d.path(), Unlock::KeyStore(&gone)), Err(VaultError::KeyStore(_))));
+    assert!(matches!(VaultFile::open(d.path(), Unlock::KeyStore(&gone)), Err(VaultFileError::KeyStore(_))));
     // A passphrase cannot open a key-store vault.
-    assert!(matches!(Vault::open(d.path(), Unlock::Passphrase(&sv("whatever"))), Err(VaultError::WrongKind)));
+    assert!(matches!(VaultFile::open(d.path(), Unlock::Passphrase(&sv("whatever"))), Err(VaultFileError::WrongKind)));
 }
 
 #[test]
@@ -77,13 +77,13 @@ fn no_secret_service_leads_to_the_passphrase_vault() {
     assert!(matches!(setup(&gone), Setup::Passphrase { .. }));
     assert_eq!(setup(&MemoryKeyStore::new()), Setup::KeyStore);
     // Creating with the store fails and leaves nothing behind.
-    assert!(matches!(Vault::create(d.path(), NewKey::KeyStore(&gone)), Err(VaultError::KeyStore(_))));
+    assert!(matches!(VaultFile::create(d.path(), NewKey::KeyStore(&gone)), Err(VaultFileError::KeyStore(_))));
     assert!(files(d.path()).iter().all(|f| f != "vault.bin"));
-    let mut v = Vault::create(d.path(), NewKey::Passphrase(&sv("correct horse battery"), fast())).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::Passphrase(&sv("correct horse battery"), fast())).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();
     drop(v);
-    assert_eq!(Vault::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
-    let v = Vault::open(d.path(), Unlock::Passphrase(&sv("correct horse battery"))).unwrap();
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
+    let v = VaultFile::open(d.path(), Unlock::Passphrase(&sv("correct horse battery"))).unwrap();
     assert_eq!(v.get(&id("mcp:github")).unwrap().expose(), CANARY);
 }
 
@@ -101,11 +101,11 @@ fn linux_build_uses_the_passphrase_vault() {
 fn real_os_store_vault() {
     let ks = OsKeyStore { service: "Ferrum Connections test".into(), account: "vault-key-test".into() };
     let d = tempfile::tempdir().unwrap();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();
     v.rekey(NewKey::KeyStore(&ks)).unwrap();
     drop(v);
-    let v = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     assert_eq!(v.get(&id("mcp:github")).unwrap().expose(), CANARY);
     assert!(ks.delete().unwrap());
 }
@@ -113,19 +113,19 @@ fn real_os_store_vault() {
 #[test]
 fn passphrase_wrong_and_change() {
     let d = tempfile::tempdir().unwrap();
-    let mut v = Vault::create(d.path(), NewKey::Passphrase(&sv("first passphrase"), fast())).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::Passphrase(&sv("first passphrase"), fast())).unwrap();
     v.apply(vec![set("mcp:a-token", CANARY)]).unwrap();
     drop(v);
-    assert!(matches!(Vault::open(d.path(), Unlock::Passphrase(&sv("wrong passphrase"))), Err(VaultError::WrongKey)));
-    let mut v = Vault::open(d.path(), Unlock::Passphrase(&sv("first passphrase"))).unwrap();
+    assert!(matches!(VaultFile::open(d.path(), Unlock::Passphrase(&sv("wrong passphrase"))), Err(VaultFileError::WrongKey)));
+    let mut v = VaultFile::open(d.path(), Unlock::Passphrase(&sv("first passphrase"))).unwrap();
     let before = std::fs::read(d.path().join("vault.bin")).unwrap();
     v.rekey(NewKey::Passphrase(&sv("second passphrase"), fast())).unwrap();
     let after = std::fs::read(d.path().join("vault.bin")).unwrap();
     // A new salt.
     assert_ne!(before[6..22], after[6..22]);
     drop(v);
-    assert!(matches!(Vault::open(d.path(), Unlock::Passphrase(&sv("first passphrase"))), Err(VaultError::WrongKey)));
-    let v = Vault::open(d.path(), Unlock::Passphrase(&sv("second passphrase"))).unwrap();
+    assert!(matches!(VaultFile::open(d.path(), Unlock::Passphrase(&sv("first passphrase"))), Err(VaultFileError::WrongKey)));
+    let v = VaultFile::open(d.path(), Unlock::Passphrase(&sv("second passphrase"))).unwrap();
     assert_eq!(v.get(&id("mcp:a-token")).unwrap().expose(), CANARY);
 }
 
@@ -137,32 +137,32 @@ fn default_kdf_parameters_are_fixed() {
 #[test]
 fn passphrase_header_parameters_are_bounded() {
     let d = tempfile::tempdir().unwrap();
-    Vault::create(d.path(), NewKey::Passphrase(&sv("first passphrase"), fast())).unwrap();
+    VaultFile::create(d.path(), NewKey::Passphrase(&sv("first passphrase"), fast())).unwrap();
     let p = d.path().join("vault.bin");
     let mut b = std::fs::read(&p).unwrap();
     // m_kib = 0xFFFFFFFF: refused before any key derivation (a tampered header must not
     // make Ferrum allocate 4 TiB).
     b[22..26].copy_from_slice(&u32::MAX.to_le_bytes());
     std::fs::write(&p, &b).unwrap();
-    assert!(matches!(Vault::open(d.path(), Unlock::Passphrase(&sv("first passphrase"))), Err(VaultError::Damaged(_))));
+    assert!(matches!(VaultFile::open(d.path(), Unlock::Passphrase(&sv("first passphrase"))), Err(VaultFileError::Damaged(_))));
 }
 
 #[test]
 fn os_key_rotation() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();
     let old_item = ks.raw().unwrap();
     v.rekey(NewKey::KeyStore(&ks)).unwrap();
     assert_ne!(ks.raw().unwrap(), old_item);
     drop(v);
-    let v = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     assert_eq!(v.get(&id("mcp:github")).unwrap().expose(), CANARY);
     // The old key no longer opens it.
     let old = MemoryKeyStore::new();
     old.store(&old_item).unwrap();
-    assert!(matches!(Vault::open(d.path(), Unlock::KeyStore(&old)), Err(VaultError::WrongKey)));
+    assert!(matches!(VaultFile::open(d.path(), Unlock::KeyStore(&old)), Err(VaultFileError::WrongKey)));
     assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
 }
 
@@ -170,7 +170,7 @@ fn os_key_rotation() {
 fn os_key_rotation_failing_store_changes_nothing() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();
     let item = ks.raw().unwrap();
     let file = std::fs::read(d.path().join("vault.bin")).unwrap();
@@ -183,7 +183,7 @@ fn os_key_rotation_failing_store_changes_nothing() {
     // The handle still works with the old key.
     v.apply(vec![set("mcp:other", "another-secret-value")]).unwrap();
     drop(v);
-    assert!(Vault::open(d.path(), Unlock::KeyStore(&ks)).is_ok());
+    assert!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)).is_ok());
 }
 
 /// A crash after the new key went into the store and before the new file replaced the old
@@ -192,7 +192,7 @@ fn os_key_rotation_failing_store_changes_nothing() {
 fn os_key_rotation_recovers_after_a_crash() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();
     let old_file = std::fs::read(d.path().join("vault.bin")).unwrap();
     v.rekey(NewKey::KeyStore(&ks)).unwrap();
@@ -201,27 +201,27 @@ fn os_key_rotation_recovers_after_a_crash() {
     // place, the store already holding the new key.
     std::fs::rename(d.path().join("vault.bin"), d.path().join(PENDING_REKEY_FILE)).unwrap();
     std::fs::write(d.path().join("vault.bin"), &old_file).unwrap();
-    let v = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     assert_eq!(v.get(&id("mcp:github")).unwrap().expose(), CANARY);
     assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
     drop(v);
-    assert!(Vault::open(d.path(), Unlock::KeyStore(&ks)).is_ok());
+    assert!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)).is_ok());
 }
 
 #[test]
 fn switching_between_store_and_passphrase() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();
     v.rekey(NewKey::Passphrase(&sv("now a passphrase"), fast())).unwrap();
     assert_eq!(v.kind(), KeyKind::Passphrase);
     drop(v);
-    assert_eq!(Vault::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
-    let mut v = Vault::open(d.path(), Unlock::Passphrase(&sv("now a passphrase"))).unwrap();
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
+    let mut v = VaultFile::open(d.path(), Unlock::Passphrase(&sv("now a passphrase"))).unwrap();
     v.rekey(NewKey::KeyStore(&ks)).unwrap();
     drop(v);
-    let v = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     assert_eq!(v.get(&id("mcp:github")).unwrap().expose(), CANARY);
 }
 
@@ -232,9 +232,9 @@ fn a_tampered_byte_anywhere_fails_closed_and_is_never_overwritten() {
         let ks = MemoryKeyStore::new();
         let pw = sv("tamper passphrase");
         let mut v = if passphrase {
-            Vault::create(d.path(), NewKey::Passphrase(&pw, fast())).unwrap()
+            VaultFile::create(d.path(), NewKey::Passphrase(&pw, fast())).unwrap()
         } else {
-            Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap()
+            VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap()
         };
         v.apply(vec![set("mcp:github", CANARY)]).unwrap();
         let unlock = || if passphrase { Unlock::Passphrase(&pw) } else { Unlock::KeyStore(&ks) };
@@ -245,24 +245,24 @@ fn a_tampered_byte_anywhere_fails_closed_and_is_never_overwritten() {
                 let mut b = good.clone();
                 b[i] ^= bit;
                 std::fs::write(&p, &b).unwrap();
-                assert!(Vault::open(d.path(), unlock()).is_err(), "byte {i} bit {bit:#x} accepted (passphrase {passphrase})");
+                assert!(VaultFile::open(d.path(), unlock()).is_err(), "byte {i} bit {bit:#x} accepted (passphrase {passphrase})");
                 assert_eq!(std::fs::read(&p).unwrap(), b, "byte {i}: the file was rewritten");
             }
         }
         // Truncations and an appended byte.
         for n in [0, 3, 5, 6, 29, 30, good.len() - 1] {
             std::fs::write(&p, &good[..n]).unwrap();
-            assert!(Vault::open(d.path(), unlock()).is_err(), "truncated to {n}");
+            assert!(VaultFile::open(d.path(), unlock()).is_err(), "truncated to {n}");
         }
         let mut longer = good.clone();
         longer.push(0);
         std::fs::write(&p, &longer).unwrap();
-        assert!(Vault::open(d.path(), unlock()).is_err());
+        assert!(VaultFile::open(d.path(), unlock()).is_err());
 
         // An open handle whose file is then damaged on disk: the next write refuses and
         // leaves the damaged file as it is.
         std::fs::write(&p, &good).unwrap();
-        let mut v = Vault::open(d.path(), unlock()).unwrap();
+        let mut v = VaultFile::open(d.path(), unlock()).unwrap();
         let mut bad = good.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
@@ -276,16 +276,16 @@ fn a_tampered_byte_anywhere_fails_closed_and_is_never_overwritten() {
 fn start_a_new_vault_keeps_the_damaged_file() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     std::fs::write(d.path().join("vault.bin"), b"FRVT\x01\x01garbage").unwrap();
-    assert!(Vault::open(d.path(), Unlock::KeyStore(&ks)).is_err());
-    let moved = Vault::start_new(d.path(), "2026-12-01").unwrap();
+    assert!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)).is_err());
+    let moved = VaultFile::start_new(d.path(), "2026-12-01").unwrap();
     assert_eq!(moved.file_name().unwrap(), "vault.bin.damaged-2026-12-01");
     assert_eq!(std::fs::read(&moved).unwrap(), b"FRVT\x01\x01garbage");
-    assert_eq!(Vault::probe(d.path()).unwrap(), None);
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), None);
     // A second one the same day gets its own name.
     std::fs::write(d.path().join("vault.bin"), b"x").unwrap();
-    let moved2 = Vault::start_new(d.path(), "2026-12-01").unwrap();
+    let moved2 = VaultFile::start_new(d.path(), "2026-12-01").unwrap();
     assert_ne!(moved, moved2);
 }
 
@@ -293,7 +293,7 @@ fn start_a_new_vault_keeps_the_damaged_file() {
 fn nonce_changes_on_every_write() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     let mut nonces = vec![];
     for i in 0..5 {
         v.apply(vec![set("mcp:github", &format!("{CANARY}-{i}"))]).unwrap();
@@ -314,8 +314,8 @@ fn nonce_changes_on_every_write() {
 fn reload_on_a_changed_file() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut a = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
-    let mut b = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    let mut a = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut b = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     assert!(!b.reload_if_changed().unwrap());
     a.apply(vec![set("mcp:from-a", "value-written-by-a")]).unwrap();
     assert!(b.get(&id("mcp:from-a")).is_none());
@@ -324,7 +324,7 @@ fn reload_on_a_changed_file() {
     // b writes without reloading first: a's entry is kept (the write reloads under the lock).
     a.apply(vec![set("mcp:from-a-2", "second-value-by-a")]).unwrap();
     b.apply(vec![set("mcp:from-b", "value-written-by-b")]).unwrap();
-    let c = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    let c = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     for k in ["mcp:from-a", "mcp:from-a-2", "mcp:from-b"] {
         assert!(c.get(&id(k)).is_some(), "{k} lost");
     }
@@ -335,7 +335,7 @@ fn reload_on_a_changed_file() {
 fn previous_and_restore() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     let k = id("conn:stripe/live#token");
     v.apply(vec![set(k.as_str(), "first-key-value")]).unwrap();
     assert!(v.previous(&k).is_none());
@@ -359,14 +359,14 @@ fn previous_and_restore() {
     v.apply(vec![Change::Remove(k.clone())]).unwrap();
     assert!(v.get(&k).is_none());
     drop(v);
-    assert!(Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap().is_empty());
+    assert!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap().is_empty());
 }
 
 #[test]
 fn a_secret_value_must_pass_the_rules() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     assert!(v.apply(vec![set("mcp:github", "short")]).is_err());
     assert!(v.apply(vec![set("mcp:github", "with\nnewline")]).is_err());
 }
@@ -375,7 +375,7 @@ fn a_secret_value_must_pass_the_rules() {
 fn debug_prints_no_value() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     v.apply(vec![set("mcp:github", CANARY)]).unwrap();
     let s = format!("{v:?} {:?} {:?}", set("mcp:github", CANARY), ks);
     assert!(!s.contains(CANARY), "{s}");
@@ -386,7 +386,7 @@ fn debug_prints_no_value() {
 fn ten_thousand_secrets_open_in_under_100_ms() {
     let d = tempfile::tempdir().unwrap();
     let ks = MemoryKeyStore::new();
-    let mut v = Vault::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
     let changes: Vec<Change> = (0..10_000)
         .map(|i| set(&format!("conn:t{}/p{}/stage#key", i % 64, i), &format!("sk-{i:06}-0123456789abcdefghijklmnopqrstuvwxyz")))
         .collect();
@@ -396,7 +396,7 @@ fn ten_thousand_secrets_open_in_under_100_ms() {
     let mut best = u128::MAX;
     for _ in 0..3 {
         let t = Instant::now();
-        let v = Vault::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
         best = best.min(t.elapsed().as_millis());
         assert_eq!(v.len(), 10_000);
     }
@@ -414,7 +414,7 @@ fn child_writer() {
     let Ok(spec) = std::env::var(CHILD_ENV) else { return };
     let (dir, who) = spec.split_once('|').unwrap();
     let pw = sv("two processes passphrase");
-    let mut v = Vault::open(Path::new(dir), Unlock::Passphrase(&pw)).unwrap();
+    let mut v = VaultFile::open(Path::new(dir), Unlock::Passphrase(&pw)).unwrap();
     for i in 0..15 {
         v.apply(vec![set(&format!("mcp:{who}-{i}"), &format!("value-of-{who}-{i}"))]).unwrap();
     }
@@ -424,7 +424,7 @@ fn child_writer() {
 fn two_processes_write_through_the_lock() {
     let d = tempfile::tempdir().unwrap();
     let pw = sv("two processes passphrase");
-    Vault::create(d.path(), NewKey::Passphrase(&pw, fast())).unwrap();
+    VaultFile::create(d.path(), NewKey::Passphrase(&pw, fast())).unwrap();
     let exe = std::env::current_exe().unwrap();
     let kids: Vec<_> = ["a", "b", "c"]
         .iter()
@@ -440,7 +440,7 @@ fn two_processes_write_through_the_lock() {
     for mut k in kids {
         assert!(k.wait().unwrap().success());
     }
-    let v = Vault::open(d.path(), Unlock::Passphrase(&pw)).unwrap();
+    let v = VaultFile::open(d.path(), Unlock::Passphrase(&pw)).unwrap();
     for who in ["a", "b", "c"] {
         for i in 0..15 {
             assert_eq!(v.get(&id(&format!("mcp:{who}-{i}"))).map(|s| s.expose().to_string()), Some(format!("value-of-{who}-{i}")), "{who}-{i} lost");

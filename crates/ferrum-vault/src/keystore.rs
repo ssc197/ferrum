@@ -10,7 +10,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub use ferrum_platform::keystore::Error as KeyStoreError;
 
-/// The OS item: service `Ferrum Connections`, account `vault-key-v1`.
+/// The OS item: service `Ferrum Connections`, account `vault-key-v1`. The service name
+/// predates the rename to Vault and is kept: changing it would orphan the key
 pub const SERVICE: &str = "Ferrum Connections";
 pub const ACCOUNT: &str = "vault-key-v1";
 

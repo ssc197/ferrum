@@ -10,7 +10,7 @@
 //! * The vault opens on first need. A key-store vault opens (and, when there is none and
 //!   the store answers, is created) silently; a passphrase vault waits for
 //!   [`Command::Unlock`]. A vault that does not open is never written: its state is
-//!   [`VaultState::Failed`] until [`Command::StartNewVault`] moves it aside.
+//!   [`VaultState::Failed`] until [`Command::StartOver`] moves it aside.
 //! * No secret value reaches a snapshot, an event, an error message or a `Debug` output:
 //!   values travel as [`SecretValue`] only, inbound.
 //! * Tests run on the engine's workers (`Engine::submit`); each result comes back
@@ -36,8 +36,8 @@ use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
 use crate::log::{CallLog, format_line};
 use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
 use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
-use crate::store::{CONNECTIONS_FILE, ConnectionsDir, FOLDERS_FILE, StoreError};
-use crate::vault::{Change, KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, Vault, VaultError};
+use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
+use crate::vault_file::{Change, KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
 
 /// Called by the service thread after it pushed events.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -71,6 +71,7 @@ fn fnv1a64(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
+/// The lock state of the vault, as the user sees it; it follows the vault file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VaultState {
     /// There is no vault; `setup` says which form a new one takes.
@@ -107,7 +108,7 @@ pub enum Command {
     Lock,
     ChangePassphrase { old: SecretValue, new: SecretValue },
     /// Move `vault.bin` aside as `vault.bin.damaged-<date>`; every field becomes "not set".
-    StartNewVault,
+    StartOver,
     /// Add a template (`replaces: None`) or replace the one of that name.
     SaveTemplate { template: Template, replaces: Option<String> },
     DeleteTemplate { name: String },
@@ -209,7 +210,7 @@ pub struct ImportPreview {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureCode {
-    /// The command needs a vault and there is none (set a passphrase first).
+    /// The vault is not set up yet (set a passphrase first).
     NoVault,
     VaultLocked,
     WrongPassphrase,
@@ -417,12 +418,12 @@ impl Drop for Service {
 /// locked. The generation changes on every vault change and on lock and unlock.
 #[derive(Default)]
 struct Slot {
-    vault: Option<Vault>,
+    vault: Option<VaultFile>,
     epoch: u64,
 }
 
 impl Slot {
-    fn set(&mut self, v: Option<Vault>) {
+    fn set(&mut self, v: Option<VaultFile>) {
         self.vault = v;
         self.epoch += 1;
     }
@@ -526,7 +527,7 @@ struct State {
     cfg: ServiceConfig,
     events: Sender<Event>,
     waker: Waker,
-    dir: Option<ConnectionsDir>,
+    dir: Option<VaultDir>,
     conns: Connections,
     folders: Folders,
     /// `connections.json` did not read: it is shown as empty and not written over.
@@ -652,7 +653,7 @@ impl State {
                 done(Ok(()))
             }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
-            Command::StartNewVault => done(self.start_new_vault()),
+            Command::StartOver => done(self.start_new_vault()),
             Command::SaveTemplate { template, replaces } => done(self.save_template(template, replaces)),
             Command::DeleteTemplate { name } => done(self.delete_template(&name)),
             Command::SaveInstance { instance, secrets, keep_previous, test_first: false } => done(self.save_instance(instance, secrets, keep_previous)),
@@ -985,9 +986,9 @@ impl State {
         }
     }
 
-    fn dir(&mut self) -> Result<&ConnectionsDir, Failure> {
+    fn dir(&mut self) -> Result<&VaultDir, Failure> {
         if self.dir.is_none() {
-            let d = ConnectionsDir::open(&self.cfg.config_dir).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+            let d = VaultDir::open(&self.cfg.config_dir).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
             self.dir = Some(d);
         }
         Ok(self.dir.as_ref().expect("opened above"))
@@ -1049,7 +1050,7 @@ impl State {
         self.failed = None;
         self.dirty = true;
         let root = path.parent().expect("vault.bin has a directory").to_path_buf();
-        match Vault::probe(&root) {
+        match VaultFile::probe(&root) {
             Ok(k) => self.kind = k,
             Err(e) => {
                 self.close_vault();
@@ -1104,7 +1105,7 @@ impl State {
             None if !create => Err(fail(FailureCode::NoVault, "there is no vault")),
             None => match self.setup.get_or_insert_with(|| setup(&*ks)) {
                 Setup::Passphrase { why } => Err(no_keyring(why)),
-                Setup::KeyStore => match Vault::create(&root, NewKey::KeyStore(&*ks)) {
+                Setup::KeyStore => match VaultFile::create(&root, NewKey::KeyStore(&*ks)) {
                     Ok(v) => {
                         self.put_vault(v);
                         Ok(())
@@ -1112,13 +1113,13 @@ impl State {
                     Err(e) => {
                         self.setup = None;
                         Err(match e {
-                            VaultError::Refused(m) => invalid(m),
+                            VaultFileError::Refused(m) => invalid(m),
                             e => fail(FailureCode::Io, e.to_string()),
                         })
                     }
                 },
             },
-            Some(KeyKind::KeyStore) => match Vault::open(&root, Unlock::KeyStore(&*ks)) {
+            Some(KeyKind::KeyStore) => match VaultFile::open(&root, Unlock::KeyStore(&*ks)) {
                 Ok(v) => {
                     self.put_vault(v);
                     Ok(())
@@ -1129,7 +1130,7 @@ impl State {
         }
     }
 
-    fn put_vault(&mut self, v: Vault) {
+    fn put_vault(&mut self, v: VaultFile) {
         self.kind = Some(v.kind());
         self.setup = None;
         self.failed = None;
@@ -1139,10 +1140,10 @@ impl State {
     }
 
     /// A vault that did not open.
-    fn fail_open(&mut self, e: VaultError) -> Failure {
+    fn fail_open(&mut self, e: VaultFileError) -> Failure {
         match e {
-            VaultError::Io(e) => fail(FailureCode::Io, e.to_string()),
-            VaultError::Refused(_) => {
+            VaultFileError::Io(e) => fail(FailureCode::Io, e.to_string()),
+            VaultFileError::Refused(_) => {
                 self.kind = None;
                 fail(FailureCode::NoVault, "there is no vault")
             }
@@ -1155,11 +1156,11 @@ impl State {
     }
 
     /// An open vault's change failed.
-    fn fail_use(&mut self, e: VaultError) -> Failure {
+    fn fail_use(&mut self, e: VaultFileError) -> Failure {
         match e {
-            VaultError::Refused(m) => invalid(m),
-            VaultError::Io(e) => fail(FailureCode::Io, e.to_string()),
-            VaultError::WrongKey | VaultError::WrongKind => {
+            VaultFileError::Refused(m) => invalid(m),
+            VaultFileError::Io(e) => fail(FailureCode::Io, e.to_string()),
+            VaultFileError::WrongKey | VaultFileError::WrongKind => {
                 // Another window changed the key: this handle is stale. Open it again.
                 self.close_vault();
                 fail(FailureCode::VaultLocked, "the vault was changed in another window; open it again")
@@ -1174,7 +1175,7 @@ impl State {
     }
 
     /// Run `f` on the open vault (one write), then note the file's new stamp.
-    fn with_vault(&mut self, f: impl FnOnce(&mut Vault) -> Result<(), VaultError>) -> Result<(), Failure> {
+    fn with_vault(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
         let slot = self.slot.clone();
         let r = {
             let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
@@ -1203,12 +1204,12 @@ impl State {
             return Err(invalid("a vault exists already; use Change Passphrase"));
         }
         let root = self.dir()?.root().to_path_buf();
-        match Vault::create(&root, NewKey::Passphrase(new, self.cfg.kdf)) {
+        match VaultFile::create(&root, NewKey::Passphrase(new, self.cfg.kdf)) {
             Ok(v) => {
                 self.put_vault(v);
                 Ok(())
             }
-            Err(VaultError::Refused(m)) => Err(invalid(m)),
+            Err(VaultFileError::Refused(m)) => Err(invalid(m)),
             Err(e) => Err(fail(FailureCode::Io, e.to_string())),
         }
     }
@@ -1225,12 +1226,12 @@ impl State {
             Some(KeyKind::KeyStore) => self.need_vault(false),
             Some(KeyKind::Passphrase) => {
                 let root = self.dir()?.root().to_path_buf();
-                match Vault::open(&root, Unlock::Passphrase(pass)) {
+                match VaultFile::open(&root, Unlock::Passphrase(pass)) {
                     Ok(v) => {
                         self.put_vault(v);
                         Ok(())
                     }
-                    Err(VaultError::WrongKey) => Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+                    Err(VaultFileError::WrongKey) => Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
                     Err(e) => Err(self.fail_open(e)),
                 }
             }
@@ -1248,9 +1249,9 @@ impl State {
             Some(KeyKind::Passphrase) => {}
         }
         let root = self.dir()?.root().to_path_buf();
-        let mut v = match Vault::open(&root, Unlock::Passphrase(old)) {
+        let mut v = match VaultFile::open(&root, Unlock::Passphrase(old)) {
             Ok(v) => v,
-            Err(VaultError::WrongKey) => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+            Err(VaultFileError::WrongKey) => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
             Err(e) => return Err(self.fail_open(e)),
         };
         v.rekey(NewKey::Passphrase(new, self.cfg.kdf)).map_err(|e| self.fail_use(e))?;
@@ -1264,7 +1265,7 @@ impl State {
             return Err(fail(FailureCode::NoVault, "there is no vault"));
         }
         self.close_vault();
-        Vault::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+        VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
         self.kind = None;
         self.failed = None;
         self.setup = Some(setup(&*self.cfg.keystore));
@@ -1456,7 +1457,7 @@ fn import_failure(e: ImportError) -> Failure {
         ImportError::TooLarge => invalid(TOO_LARGE),
         ImportError::NoHeader => invalid(NO_ROWS),
         ImportError::UnknownTemplate(t) => fail(FailureCode::Gone, format!("the template '{t}' no longer exists")),
-        ImportError::Vault(e) => fail(FailureCode::Io, e.to_string()),
+        ImportError::VaultFile(e) => fail(FailureCode::Io, e.to_string()),
         e => invalid(sentence(&e.to_string())),
     }
 }
@@ -1650,7 +1651,7 @@ impl State {
     }
 
     fn vault_writes(&self) -> u64 {
-        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map_or(0, Vault::writes)
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map_or(0, VaultFile::writes)
     }
 
     // --- import ------------------------------------------------------------------------
@@ -1887,7 +1888,7 @@ impl State {
                 report = Some(r);
                 Ok(())
             }
-            Err(ImportError::Vault(e)) => Err(e),
+            Err(ImportError::VaultFile(e)) => Err(e),
             Err(e) => {
                 other = Some(e);
                 Ok(())
@@ -1934,7 +1935,7 @@ impl State {
                 n = k;
                 Ok(())
             }
-            Err(ImportError::Vault(e)) => Err(e),
+            Err(ImportError::VaultFile(e)) => Err(e),
             Err(e) => {
                 other = Some(e);
                 Ok(())
@@ -2033,7 +2034,7 @@ impl State {
         });
         let mut b = serde_json::to_vec_pretty(&v).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
         b.push(b'\n');
-        crate::vault::write_atomic(&parent, &name, &b).map_err(|e| fail(FailureCode::Io, format!("{}: {e}", path.display())))?;
+        crate::vault_file::write_atomic(&parent, &name, &b).map_err(|e| fail(FailureCode::Io, format!("{}: {e}", path.display())))?;
         Ok(path)
     }
 

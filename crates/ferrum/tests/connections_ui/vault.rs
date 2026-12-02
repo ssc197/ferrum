@@ -38,7 +38,7 @@ fn a_rejected_secret_keeps_the_prompt_and_escape_closes_it() {
 // --- the vault flows -------------------------------------------------------------
 
 #[cfg(not(windows))]
-use ferrum_vault::vault::{KeyKind, Vault};
+use ferrum_vault::vault_file::{KeyKind, VaultFile};
 
 /// The new passphrase of the change-passphrase tests (outside Windows).
 const NEW: &str = "a different passphrase 2026";
@@ -96,7 +96,7 @@ fn first_time_setup_without_a_keyring() {
     assert_eq!(b["connections"]["unlock"]["banner"], serde_json::json!([]));
     assert_eq!(b["connections"]["unlock"]["asking"], Value::Null);
     assert!(b["quickInput"].is_null());
-    assert_eq!(Vault::probe(&conn_dir(&e)).unwrap(), Some(KeyKind::Passphrase));
+    assert_eq!(VaultFile::probe(&conn_dir(&e)).unwrap(), Some(KeyKind::Passphrase));
 
     // the next run starts locked and the banner offers Unlock...
     let (code, out) = run(&e, &format!("{REFRESH}{}", dump(&e, "c.json")));
@@ -445,7 +445,7 @@ fn an_action_without_a_vault_sets_the_passphrase_then_runs() {
     assert_eq!(a["connections"]["unlock"]["testAborted"], 0);
     assert_eq!(a["connections"]["vault"]["state"], "open");
     assert_eq!(a["notifications"], serde_json::json!([]));
-    assert_eq!(Vault::probe(&conn_dir(&e)).unwrap(), Some(KeyKind::Passphrase));
+    assert_eq!(VaultFile::probe(&conn_dir(&e)).unwrap(), Some(KeyKind::Passphrase));
 }
 
 #[cfg(not(windows))]

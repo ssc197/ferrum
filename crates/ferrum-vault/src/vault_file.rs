@@ -1,4 +1,4 @@
-//! The vault: one encrypted file, `vault.bin`, with every secret
+//! The vault file: one encrypted file, `vault.bin`, with every secret
 //! value.
 //!
 //! ```text
@@ -19,17 +19,17 @@
 //!   `serde_json` copies a string that contains a JSON escape through its own scratch
 //!   buffer, which is freed without wiping; values are printable text and are escaped
 //!   only for `"` and `\`.
-//! * Writes ([`Vault::apply`]): take `vault.lock` (an advisory lock: several Ferrum
+//! * Writes ([`VaultFile::apply`]): take `vault.lock` (an advisory lock: several Ferrum
 //!   processes), reload when the file changed (size, modification time or file identity
 //!   differ from what this handle loaded), apply, write a new file, rename it over the old
 //!   one, release. A bulk import is one call, so one write.
 //! * A vault that does not decrypt (wrong key, damaged file) is never overwritten: a handle
 //!   exists only after a successful open, and a write first reloads a changed file and stops
-//!   if that fails. [`Vault::start_new`] moves a damaged file aside.
-//! * Key rotation ([`Vault::rekey`]): a new key (or passphrase, or a switch between the two
+//!   if that fails. [`VaultFile::start_new`] moves a damaged file aside.
+//! * Key rotation ([`VaultFile::rekey`]): a new key (or passphrase, or a switch between the two
 //!   forms) and one rewrite. With the OS store the order is: write the new file under
 //!   [`PENDING_REKEY_FILE`], put the new key in the store, rename the new file over the
-//!   vault. A crash between the last two steps is finished by the next [`Vault::open`]: the
+//!   vault. A crash between the last two steps is finished by the next [`VaultFile::open`]: the
 //!   store's key no longer opens `vault.bin` but opens the pending file, which then replaces
 //!   it.
 //!
@@ -89,9 +89,9 @@ impl KdfParams {
 
     /// Accepted range when reading a header (and when creating): m 8*p KiB to 1 GiB, t 1 to
     /// 16, p 1 to 16.
-    fn check(&self) -> Result<(), VaultError> {
+    fn check(&self) -> Result<(), VaultFileError> {
         let ok = (1..=16).contains(&self.p) && (1..=16).contains(&self.t) && self.m_kib >= 8 * self.p && self.m_kib <= 1024 * 1024;
-        if ok { Ok(()) } else { Err(VaultError::Damaged(format!("key derivation parameters out of range ({self:?})"))) }
+        if ok { Ok(()) } else { Err(VaultFileError::Damaged(format!("key derivation parameters out of range ({self:?})"))) }
     }
 }
 
@@ -101,7 +101,7 @@ pub enum Unlock<'a> {
     Passphrase(&'a SecretValue),
 }
 
-/// The key of a new vault, or the new key of [`Vault::rekey`].
+/// The key of a new vault, or the new key of [`VaultFile::rekey`].
 pub enum NewKey<'a> {
     /// A new random key, stored in this store.
     KeyStore(&'a dyn KeyStore),
@@ -109,7 +109,7 @@ pub enum NewKey<'a> {
     Passphrase(&'a SecretValue, KdfParams),
 }
 
-/// One change of [`Vault::apply`].
+/// One change of [`VaultFile::apply`].
 #[derive(Debug)]
 pub enum Change {
     /// Set the value. With `keep_previous` the current value (if any) becomes the previous
@@ -123,7 +123,7 @@ pub enum Change {
 }
 
 #[derive(Debug)]
-pub enum VaultError {
+pub enum VaultFileError {
     /// The OS store has no vault key (deleted, or another user profile).
     NoKey,
     /// The vault's key kind is not the one the unlock offered (a passphrase for a
@@ -141,25 +141,25 @@ pub enum VaultError {
     Refused(String),
 }
 
-impl fmt::Display for VaultError {
+impl fmt::Display for VaultFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VaultError::NoKey => f.write_str("the vault key is not in the system keyring"),
-            VaultError::WrongKind => f.write_str("the vault is protected another way"),
-            VaultError::WrongKey => f.write_str("the key does not open the vault (a wrong passphrase or key, or a damaged file)"),
-            VaultError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
-            VaultError::KeyStore(e) => write!(f, "{e}"),
-            VaultError::Io(e) => write!(f, "{e}"),
-            VaultError::Refused(s) => f.write_str(s),
+            VaultFileError::NoKey => f.write_str("the vault key is not in the system keyring"),
+            VaultFileError::WrongKind => f.write_str("the vault is protected another way"),
+            VaultFileError::WrongKey => f.write_str("the key does not open the vault (a wrong passphrase or key, or a damaged file)"),
+            VaultFileError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
+            VaultFileError::KeyStore(e) => write!(f, "{e}"),
+            VaultFileError::Io(e) => write!(f, "{e}"),
+            VaultFileError::Refused(s) => f.write_str(s),
         }
     }
 }
 
-impl std::error::Error for VaultError {}
+impl std::error::Error for VaultFileError {}
 
-impl From<io::Error> for VaultError {
+impl From<io::Error> for VaultFileError {
     fn from(e: io::Error) -> Self {
-        VaultError::Io(e)
+        VaultFileError::Io(e)
     }
 }
 
@@ -276,18 +276,18 @@ impl Header {
     }
 
     /// Parse the header; returns it and its length.
-    fn parse(b: &[u8]) -> Result<(Header, usize), VaultError> {
+    fn parse(b: &[u8]) -> Result<(Header, usize), VaultFileError> {
         if b.len() < 6 || &b[..4] != MAGIC {
-            return Err(VaultError::Damaged("not a Ferrum vault".into()));
+            return Err(VaultFileError::Damaged("not a Ferrum vault".into()));
         }
         if b[4] != VERSION {
-            return Err(VaultError::Damaged(format!("vault version {} is not supported", b[4])));
+            return Err(VaultFileError::Damaged(format!("vault version {} is not supported", b[4])));
         }
         match b[5] {
             KIND_KEYSTORE => Ok((Header { kind: KeyKind::KeyStore, kdf: None }, 6)),
             KIND_PASSPHRASE => {
                 if b.len() < 6 + SALT_LEN + 12 {
-                    return Err(VaultError::Damaged("the header is cut short".into()));
+                    return Err(VaultFileError::Damaged("the header is cut short".into()));
                 }
                 let mut salt = [0u8; SALT_LEN];
                 salt.copy_from_slice(&b[6..6 + SALT_LEN]);
@@ -297,24 +297,24 @@ impl Header {
                 p.check()?;
                 Ok((Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) }, o + 12))
             }
-            k => Err(VaultError::Damaged(format!("unknown key kind {k}"))),
+            k => Err(VaultFileError::Damaged(format!("unknown key kind {k}"))),
         }
     }
 }
 
-fn random<const N: usize>() -> Result<[u8; N], VaultError> {
+fn random<const N: usize>() -> Result<[u8; N], VaultFileError> {
     let mut b = [0u8; N];
-    getrandom::fill(&mut b).map_err(|e| VaultError::Io(io::Error::other(format!("no random numbers: {e}"))))?;
+    getrandom::fill(&mut b).map_err(|e| VaultFileError::Io(io::Error::other(format!("no random numbers: {e}"))))?;
     Ok(b)
 }
 
-fn derive(pass: &SecretValue, salt: &[u8; SALT_LEN], p: KdfParams) -> Result<Key, VaultError> {
+fn derive(pass: &SecretValue, salt: &[u8; SALT_LEN], p: KdfParams) -> Result<Key, VaultFileError> {
     p.check()?;
-    let params = argon2::Params::new(p.m_kib, p.t, p.p, Some(32)).map_err(|e| VaultError::Damaged(format!("key derivation parameters: {e}")))?;
+    let params = argon2::Params::new(p.m_kib, p.t, p.p, Some(32)).map_err(|e| VaultFileError::Damaged(format!("key derivation parameters: {e}")))?;
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut key: Key = Zeroizing::new([0u8; 32]);
     a.hash_password_into(pass.expose().as_bytes(), salt, &mut key[..])
-        .map_err(|e| VaultError::Refused(format!("key derivation failed: {e}")))?;
+        .map_err(|e| VaultFileError::Refused(format!("key derivation failed: {e}")))?;
     Ok(key)
 }
 
@@ -322,13 +322,13 @@ fn key_to_item(key: &Key) -> Zeroizing<String> {
     Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&key[..]))
 }
 
-fn key_from_item(item: &[u8]) -> Result<Key, VaultError> {
+fn key_from_item(item: &[u8]) -> Result<Key, VaultFileError> {
     let mut out = Zeroizing::new([0u8; 33]);
     let n = base64::engine::general_purpose::STANDARD
         .decode_slice(item, &mut out[..])
-        .map_err(|_| VaultError::KeyStore(KeyStoreError::Failed("the keyring item is not a vault key".into())))?;
+        .map_err(|_| VaultFileError::KeyStore(KeyStoreError::Failed("the keyring item is not a vault key".into())))?;
     if n != 32 {
-        return Err(VaultError::KeyStore(KeyStoreError::Failed("the keyring item is not a vault key".into())));
+        return Err(VaultFileError::KeyStore(KeyStoreError::Failed("the keyring item is not a vault key".into())));
     }
     let mut key: Key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&out[..32]);
@@ -336,17 +336,17 @@ fn key_from_item(item: &[u8]) -> Result<Key, VaultError> {
 }
 
 /// Encrypt `plain` under `key` with `header`: the whole file's bytes.
-fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultError> {
+fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultFileError> {
     let est = 64 + plain.secrets.iter().map(|(k, e)| k.len() + 2 * (e.v.len() + e.prev.as_ref().map_or(0, |p| p.len())) + 64).sum::<usize>();
     let mut buf = ZBuf::with_capacity(est + TAG_LEN);
-    serde_json::to_writer(&mut buf, plain).map_err(|e| VaultError::Refused(format!("could not encode the vault: {e}")))?;
+    serde_json::to_writer(&mut buf, plain).map_err(|e| VaultFileError::Refused(format!("could not encode the vault: {e}")))?;
     buf.reserve(TAG_LEN);
     let aad = header.encode();
     let nonce: [u8; NONCE_LEN] = random()?;
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key[..]));
     cipher
         .encrypt_in_place(XNonce::from_slice(&nonce), &aad, &mut buf.0)
-        .map_err(|_| VaultError::Refused("encryption failed".into()))?;
+        .map_err(|_| VaultFileError::Refused("encryption failed".into()))?;
     let mut out = Vec::with_capacity(aad.len() + NONCE_LEN + buf.0.len());
     out.extend_from_slice(&aad);
     out.extend_from_slice(&nonce);
@@ -355,17 +355,17 @@ fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultError
 }
 
 /// Decrypt a whole file's bytes whose header was parsed as `header` (`hlen` bytes).
-fn unseal(key: &Key, bytes: &[u8], hlen: usize) -> Result<Plain, VaultError> {
+fn unseal(key: &Key, bytes: &[u8], hlen: usize) -> Result<Plain, VaultFileError> {
     if bytes.len() < hlen + NONCE_LEN + TAG_LEN {
-        return Err(VaultError::Damaged("the file is cut short".into()));
+        return Err(VaultFileError::Damaged("the file is cut short".into()));
     }
     let (aad, rest) = bytes.split_at(hlen);
     let (nonce, ct) = rest.split_at(NONCE_LEN);
     let mut buf = ZBuf::with_capacity(ct.len());
     buf.0.extend_from_slice(ct);
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key[..]));
-    cipher.decrypt_in_place(XNonce::from_slice(nonce), aad, &mut buf.0).map_err(|_| VaultError::WrongKey)?;
-    let plain: Plain = serde_json::from_slice(&buf.0).map_err(|e| VaultError::Damaged(format!("the content does not read: {e}")))?;
+    cipher.decrypt_in_place(XNonce::from_slice(nonce), aad, &mut buf.0).map_err(|_| VaultFileError::WrongKey)?;
+    let plain: Plain = serde_json::from_slice(&buf.0).map_err(|e| VaultFileError::Damaged(format!("the content does not read: {e}")))?;
     Ok(plain)
 }
 
@@ -383,16 +383,16 @@ fn stamp_of(f: &File) -> io::Result<Stamp> {
 }
 
 /// Read a vault-like file whole (bounded), with its stamp.
-fn read_file(path: &Path) -> Result<(Vec<u8>, Stamp), VaultError> {
+fn read_file(path: &Path) -> Result<(Vec<u8>, Stamp), VaultFileError> {
     let f = ferrum_platform::private::open_private_read(path)?;
     let st = stamp_of(&f)?;
     if st.len > MAX_FILE {
-        return Err(VaultError::Damaged("the file is larger than any vault".into()));
+        return Err(VaultFileError::Damaged("the file is larger than any vault".into()));
     }
     let mut b = Vec::with_capacity(st.len as usize);
     f.take(MAX_FILE + 1).read_to_end(&mut b)?;
     if b.len() as u64 > MAX_FILE {
-        return Err(VaultError::Damaged("the file is larger than any vault".into()));
+        return Err(VaultFileError::Damaged("the file is larger than any vault".into()));
     }
     Ok((b, st))
 }
@@ -444,9 +444,9 @@ impl Drop for WriteLock {
 // ---------------------------------------------------------------------------------------
 // The vault
 
-/// An unlocked vault: its key and its secrets in wiped-on-drop memory. Dropping it is
-/// Lock Vault.
-pub struct Vault {
+/// An unlocked vault file: its key and its secrets in wiped-on-drop memory. Dropping it
+/// locks the vault.
+pub struct VaultFile {
     dir: PathBuf,
     key: Key,
     header: Header,
@@ -455,16 +455,16 @@ pub struct Vault {
     writes: u64,
 }
 
-impl fmt::Debug for Vault {
+impl fmt::Debug for VaultFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Vault {{ dir: {:?}, kind: {:?}, generation: {}, secrets: {} }}", self.dir, self.header.kind, self.plain.generation, self.plain.secrets.len())
+        write!(f, "VaultFile {{ dir: {:?}, kind: {:?}, generation: {}, secrets: {} }}", self.dir, self.header.kind, self.plain.generation, self.plain.secrets.len())
     }
 }
 
-impl Vault {
+impl VaultFile {
     /// How the vault in `dir` is protected, or `None` when there is none. Reads only the
     /// header.
-    pub fn probe(dir: &Path) -> Result<Option<KeyKind>, VaultError> {
+    pub fn probe(dir: &Path) -> Result<Option<KeyKind>, VaultFileError> {
         let path = dir.join(VAULT_FILE);
         let mut f = match ferrum_platform::private::open_private_read(&path) {
             Ok(f) => f,
@@ -479,16 +479,16 @@ impl Vault {
     /// Create a new, empty vault in `dir` (which [`crate::store`] made private). Refused when
     /// one exists. With the OS store the key goes into the store first; if that fails
     /// nothing is written.
-    pub fn create(dir: &Path, key: NewKey) -> Result<Vault, VaultError> {
+    pub fn create(dir: &Path, key: NewKey) -> Result<VaultFile, VaultFileError> {
         ferrum_platform::private::ensure_private_dir(dir)?;
         let _lock = WriteLock::take(dir)?;
         if dir.join(VAULT_FILE).exists() {
-            return Err(VaultError::Refused("a vault exists already".into()));
+            return Err(VaultFileError::Refused("a vault exists already".into()));
         }
         let (k, header) = match key {
             NewKey::KeyStore(ks) => {
                 let k: Key = Zeroizing::new(random()?);
-                ks.store(key_to_item(&k).as_bytes()).map_err(VaultError::KeyStore)?;
+                ks.store(key_to_item(&k).as_bytes()).map_err(VaultFileError::KeyStore)?;
                 (k, Header { kind: KeyKind::KeyStore, kdf: None })
             }
             NewKey::Passphrase(pass, p) => {
@@ -500,24 +500,24 @@ impl Vault {
         let bytes = seal(&k, &header, &plain)?;
         write_atomic(dir, VAULT_FILE, &bytes)?;
         let (_, stamp) = read_file(&dir.join(VAULT_FILE))?;
-        Ok(Vault { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1 })
+        Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1 })
     }
 
     /// Open the vault in `dir`.
-    pub fn open(dir: &Path, unlock: Unlock) -> Result<Vault, VaultError> {
+    pub fn open(dir: &Path, unlock: Unlock) -> Result<VaultFile, VaultFileError> {
         let path = dir.join(VAULT_FILE);
         let (bytes, stamp) = match read_file(&path) {
-            Err(VaultError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(VaultError::Refused("there is no vault".into())),
+            Err(VaultFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(VaultFileError::Refused("there is no vault".into())),
             r => r?,
         };
         let (header, hlen) = Header::parse(&bytes)?;
         let key = match (&unlock, header.kdf) {
-            (Unlock::KeyStore(ks), None) => match ks.load().map_err(VaultError::KeyStore)? {
+            (Unlock::KeyStore(ks), None) => match ks.load().map_err(VaultFileError::KeyStore)? {
                 Some(item) => key_from_item(&item)?,
-                None => return Err(VaultError::NoKey),
+                None => return Err(VaultFileError::NoKey),
             },
             (Unlock::Passphrase(pass), Some((salt, p))) => derive(pass, &salt, p)?,
-            _ => return Err(VaultError::WrongKind),
+            _ => return Err(VaultFileError::WrongKind),
         };
         let pending = dir.join(PENDING_REKEY_FILE);
         match unseal(&key, &bytes, hlen) {
@@ -527,30 +527,30 @@ impl Vault {
                     let _lock = WriteLock::take(dir)?;
                     let _ = std::fs::remove_file(&pending);
                 }
-                Ok(Vault { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0 })
+                Ok(VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0 })
             }
-            Err(VaultError::WrongKey) if header.kind == KeyKind::KeyStore && pending.exists() => {
+            Err(VaultFileError::WrongKey) if header.kind == KeyKind::KeyStore && pending.exists() => {
                 // A rotation that stopped after the store got the new key: finish it.
                 let _lock = WriteLock::take(dir)?;
                 let (pb, _) = read_file(&pending)?;
                 let (ph, plen) = Header::parse(&pb)?;
                 if ph.kind != KeyKind::KeyStore {
-                    return Err(VaultError::WrongKey);
+                    return Err(VaultFileError::WrongKey);
                 }
-                let plain = unseal(&key, &pb, plen).map_err(|_| VaultError::WrongKey)?;
-                ferrum_platform::fsx::replace(&pending, &path).map_err(|e| VaultError::Io(e.into_io()))?;
+                let plain = unseal(&key, &pb, plen).map_err(|_| VaultFileError::WrongKey)?;
+                ferrum_platform::fsx::replace(&pending, &path).map_err(|e| VaultFileError::Io(e.into_io()))?;
                 ferrum_platform::private::sync_dir(dir);
                 log::info!("connections: finished an interrupted vault key rotation");
                 let (_, stamp) = read_file(&path)?;
-                Ok(Vault { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0 })
+                Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0 })
             }
             Err(e) => Err(e),
         }
     }
 
-    /// Start a New Vault...: move `vault.bin` aside as `vault.bin.damaged-<date>` (a
+    /// Start Over...: move `vault.bin` aside as `vault.bin.damaged-<date>` (a
     /// counter is added when that name exists). Returns the new path.
-    pub fn start_new(dir: &Path, today: &str) -> Result<PathBuf, VaultError> {
+    pub fn start_new(dir: &Path, today: &str) -> Result<PathBuf, VaultFileError> {
         let _lock = WriteLock::take(dir)?;
         let from = dir.join(VAULT_FILE);
         for n in 1..1000 {
@@ -566,7 +566,7 @@ impl Vault {
                 Err(e) => return Err(e.into()),
             }
         }
-        Err(VaultError::Refused("too many damaged vaults are kept; remove some".into()))
+        Err(VaultFileError::Refused("too many damaged vaults are kept; remove some".into()))
     }
 
     pub fn kind(&self) -> KeyKind {
@@ -609,7 +609,7 @@ impl Vault {
 
     /// Reload when another process wrote the file since this handle loaded it. A file
     /// that no longer opens with this handle's key is an error and changes nothing.
-    pub fn reload_if_changed(&mut self) -> Result<bool, VaultError> {
+    pub fn reload_if_changed(&mut self) -> Result<bool, VaultFileError> {
         let path = self.dir.join(VAULT_FILE);
         let f = ferrum_platform::private::open_private_read(&path)?;
         if stamp_of(&f)? == self.stamp {
@@ -620,7 +620,7 @@ impl Vault {
         let (header, hlen) = Header::parse(&bytes)?;
         if header.kind != self.header.kind || (header.kind == KeyKind::Passphrase && header.kdf != self.header.kdf) {
             // Rotated or re-protected by another process: this handle's key is stale.
-            return Err(VaultError::WrongKey);
+            return Err(VaultFileError::WrongKey);
         }
         self.plain = unseal(&self.key, &bytes, hlen)?;
         self.stamp = stamp;
@@ -628,10 +628,10 @@ impl Vault {
     }
 
     /// Apply `changes` as ONE write (see the module docs). Either all apply or none.
-    pub fn apply(&mut self, changes: Vec<Change>) -> Result<(), VaultError> {
+    pub fn apply(&mut self, changes: Vec<Change>) -> Result<(), VaultFileError> {
         for c in &changes {
             if let Change::Set { value, id, .. } = c {
-                check_secret_value(value.expose()).map_err(|e| VaultError::Refused(format!("{id}: {e}")))?;
+                check_secret_value(value.expose()).map_err(|e| VaultFileError::Refused(format!("{id}: {e}")))?;
             }
         }
         let _lock = WriteLock::take(&self.dir)?;
@@ -650,9 +650,9 @@ impl Vault {
                     next.secrets.remove(id.as_str());
                 }
                 Change::RestorePrevious(id) => {
-                    let e = next.secrets.get_mut(id.as_str()).ok_or_else(|| VaultError::Refused(format!("{id} is not set")))?;
+                    let e = next.secrets.get_mut(id.as_str()).ok_or_else(|| VaultFileError::Refused(format!("{id} is not set")))?;
                     let Some(prev) = e.prev.take() else {
-                        return Err(VaultError::Refused(format!("{id} has no previous value")));
+                        return Err(VaultFileError::Refused(format!("{id} has no previous value")));
                     };
                     let cur = std::mem::replace(&mut e.v, prev);
                     e.prev = Some(cur);
@@ -676,7 +676,7 @@ impl Vault {
     /// Rotate the key: a new random key in the store, a new passphrase, or a switch between
     /// the two (see the module docs). When the vault leaves the OS store, the old item is
     /// left for the caller to delete ([`KeyStore::delete`]).
-    pub fn rekey(&mut self, new: NewKey) -> Result<(), VaultError> {
+    pub fn rekey(&mut self, new: NewKey) -> Result<(), VaultFileError> {
         let _lock = WriteLock::take(&self.dir)?;
         self.reload_if_changed()?;
         let mut next = self.plain.clone();
@@ -699,14 +699,14 @@ impl Vault {
                 let pending = self.dir.join(PENDING_REKEY_FILE);
                 if let Err(e) = ks.store(key_to_item(&key).as_bytes()) {
                     let _ = std::fs::remove_file(&pending);
-                    return Err(VaultError::KeyStore(e));
+                    return Err(VaultFileError::KeyStore(e));
                 }
                 if let Err(e) = ferrum_platform::fsx::replace(&pending, &self.dir.join(VAULT_FILE)) {
                     // Put the old key back so the old file stays readable.
                     if self.header.kind == KeyKind::KeyStore && ks.store(key_to_item(&self.key).as_bytes()).is_ok() {
                         let _ = std::fs::remove_file(&pending);
                     }
-                    return Err(VaultError::Io(e.into_io()));
+                    return Err(VaultFileError::Io(e.into_io()));
                 }
                 ferrum_platform::private::sync_dir(&self.dir);
                 self.key = key;
@@ -720,7 +720,7 @@ impl Vault {
     }
 }
 
-impl SecretSource for Vault {
+impl SecretSource for VaultFile {
     fn generation(&self) -> u64 {
         self.plain.generation
     }

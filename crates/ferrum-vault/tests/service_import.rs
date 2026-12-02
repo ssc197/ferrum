@@ -13,7 +13,7 @@ use ferrum_vault::keystore::MemoryKeyStore;
 use ferrum_vault::model::{Instance, Reference, Template};
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::*;
-use ferrum_vault::vault::{KdfParams, Unlock, VAULT_FILE, Vault};
+use ferrum_vault::vault_file::{KdfParams, Unlock, VAULT_FILE, VaultFile};
 
 const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
 const PASS: &str = "correct horse battery staple";
@@ -557,7 +557,7 @@ fn rename_template_moves_the_secrets() {
     assert!(f.snap().connections.instance(&towns).is_none());
     assert_eq!(f.test_one(&reference("towns/borough/stage")), Some(200));
     // Only the vault's names changed: no value is left under an old name.
-    let v = Vault::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
     let ids: Vec<String> = v.ids().map(|i| i.as_str().to_string()).collect();
     assert_eq!(ids.len(), 6, "{ids:?}");
     assert!(ids.iter().all(|i| i.starts_with("conn:towns/")), "{ids:?}");
@@ -572,7 +572,7 @@ fn forget_all_keys_clears_every_field() {
     f.run(Command::ForgetAllKeys).unwrap();
     assert_eq!(f.count(), 150);
     assert!(f.snap().connections.instances.iter().all(|i| i.fields_set.is_empty()));
-    let v = Vault::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
     assert!(v.is_empty());
     let on_disk: ferrum_vault::model::Connections = serde_json::from_str(&std::fs::read_to_string(f.root().join("connections.json")).unwrap()).unwrap();
     assert!(on_disk.instances.iter().all(|i| i.fields_set.is_empty()));

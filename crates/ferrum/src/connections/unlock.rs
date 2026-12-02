@@ -24,7 +24,7 @@ use crate::workbench::Workbench;
 use ferrum_vault::keystore::Setup;
 use ferrum_vault::secret::{SecretValue, check_secret_value};
 use ferrum_vault::service::{Command, FailureCode, VaultState};
-use ferrum_vault::vault::KeyKind;
+use ferrum_vault::vault_file::KeyKind;
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -410,14 +410,14 @@ fn start_new_vault(wb: &mut Workbench, _cx: &mut Cx) {
         Some(_) => {}
         None => return,
     }
-    // (`Vault::start_new` adds "-2", "-3", ... when that name is taken)
+    // (`VaultFile::start_new` adds "-2", "-3", ... when that name is taken)
     let detail = format!(
         "The current vault file is kept beside the new one as vault.bin.damaged-{} (a number is added if that name is taken). Every stored key must be entered again.",
         ferrum_vault::today_utc()
     );
     let m = Modal::new("Start a new vault?", &detail, &["Start a New Vault", "Cancel"], 1, |wb, _, i| {
         if i == 0 {
-            send(wb, Command::StartNewVault, |wb, _, r| {
+            send(wb, Command::StartOver, |wb, _, r| {
                 if let Err(f) = r {
                     fail(wb, &f);
                 }

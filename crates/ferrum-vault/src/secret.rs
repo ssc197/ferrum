@@ -152,7 +152,7 @@ impl fmt::Debug for SecretId {
 }
 
 /// Read access to the vault's secrets, for the request engine and the masker. See
-/// the module docs. Implemented by [`crate::vault::Vault`] (an unlocked vault) and by
+/// the module docs. Implemented by [`crate::vault_file::VaultFile`] (an unlocked vault) and by
 /// [`MemorySecrets`] (tests).
 pub trait SecretSource {
     /// Changes whenever any secret changes (the vault's generation).

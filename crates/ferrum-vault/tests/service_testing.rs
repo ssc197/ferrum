@@ -13,8 +13,8 @@ use ferrum_vault::keystore::MemoryKeyStore;
 use ferrum_vault::model::{Instance, LastTest, Reference, Template};
 use ferrum_vault::secret::{SecretSource, SecretValue};
 use ferrum_vault::service::*;
-use ferrum_vault::store::ConnectionsDir;
-use ferrum_vault::vault::{KdfParams, Unlock, VAULT_FILE, Vault};
+use ferrum_vault::store::VaultDir;
+use ferrum_vault::vault_file::{KdfParams, Unlock, VAULT_FILE, VaultFile};
 
 const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
 const PASS: &str = "correct horse battery staple";
@@ -299,7 +299,7 @@ fn save_anyway_writes_the_kept_values() {
     assert!(!lt.ok);
     assert_eq!(lt.status, Some(401));
     // One write: the new vault's generation 0, then 1.
-    let v = Vault::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::KeyStore(&*f.ks)).unwrap();
     assert_eq!(v.generation(), 1);
     assert_eq!(v.len(), 2);
     // The pending values are gone with the save.
@@ -391,7 +391,7 @@ fn a_result_for_a_deleted_instance_is_dropped() {
     assert!(!cancelled);
     assert!(f.snap().connections.instance(&reference_of(&a)).is_none(), "not recreated");
     assert_eq!(f.last_test(&reference_of(&other)).unwrap().status, Some(200));
-    let on_disk = ConnectionsDir::open(&f.cfg).unwrap().load_connections().unwrap();
+    let on_disk = VaultDir::open(&f.cfg).unwrap().load_connections().unwrap();
     assert!(on_disk.instance(&reference_of(&a)).is_none(), "not written back");
     assert_eq!(on_disk.instances.len(), 1);
     // Deleting the template while its tests run: nothing comes back to life either.

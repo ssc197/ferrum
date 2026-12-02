@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 
 use crate::model::{Connections, FieldInfo, Instance, ModelError, Reference, Template, check_environment_name, check_project_name, normalise_name};
 use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
-use crate::vault::{Change, Vault, VaultError};
+use crate::vault_file::{Change, VaultFile, VaultFileError};
 
 pub const MAX_IMPORT: u64 = 8 * 1024 * 1024;
 
@@ -40,7 +40,7 @@ pub enum ImportError {
     Pattern(String),
     UnknownTemplate(String),
     Model(ModelError),
-    Vault(VaultError),
+    VaultFile(VaultFileError),
 }
 
 impl fmt::Display for ImportError {
@@ -53,7 +53,7 @@ impl fmt::Display for ImportError {
             ImportError::Pattern(s) => f.write_str(s),
             ImportError::UnknownTemplate(t) => write!(f, "there is no template named '{t}'"),
             ImportError::Model(e) => write!(f, "{e}"),
-            ImportError::Vault(e) => write!(f, "{e}"),
+            ImportError::VaultFile(e) => write!(f, "{e}"),
         }
     }
 }
@@ -1256,7 +1256,7 @@ pub struct ApplyReport {
 /// changes), then the instances in `conns` (the caller saves `connections.json`). A field
 /// whose value did not change keeps its date and gets no previous value. On any error
 /// nothing changes.
-pub fn apply(preview: Preview, conns: &mut Connections, vault: &mut Vault, today: &str) -> Result<ApplyReport, ImportError> {
+pub fn apply(preview: Preview, conns: &mut Connections, vault: &mut VaultFile, today: &str) -> Result<ApplyReport, ImportError> {
     let s = preview.summary();
     let report = ApplyReport { new: s.new, replaced: s.replace, unchanged: s.unchanged, errors: s.errors };
     let mut next = conns.clone();
@@ -1283,7 +1283,7 @@ pub fn apply(preview: Preview, conns: &mut Connections, vault: &mut Vault, today
         next.upsert_instance(inst).map_err(ImportError::Model)?;
     }
     if !changes.is_empty() {
-        vault.apply(changes).map_err(ImportError::Vault)?;
+        vault.apply(changes).map_err(ImportError::VaultFile)?;
     }
     *conns = next;
     Ok(report)
@@ -1292,7 +1292,7 @@ pub fn apply(preview: Preview, conns: &mut Connections, vault: &mut Vault, today
 /// Restore Previous Keys for a template, one project of it, or one environment of a
 /// project: every secret field with a previous value gets it back (and the current one
 /// becomes the previous). One vault write. Returns the number of fields restored.
-pub fn restore_previous(conns: &mut Connections, vault: &mut Vault, template: &str, project: Option<&str>, environment: Option<&str>, today: &str) -> Result<usize, ImportError> {
+pub fn restore_previous(conns: &mut Connections, vault: &mut VaultFile, template: &str, project: Option<&str>, environment: Option<&str>, today: &str) -> Result<usize, ImportError> {
     let t = conns.template(template).ok_or_else(|| ImportError::UnknownTemplate(template.into()))?.clone();
     let mut next = conns.clone();
     let mut changes = Vec::new();
@@ -1311,7 +1311,7 @@ pub fn restore_previous(conns: &mut Connections, vault: &mut Vault, template: &s
     }
     let n = changes.len();
     if n > 0 {
-        vault.apply(changes).map_err(ImportError::Vault)?;
+        vault.apply(changes).map_err(ImportError::VaultFile)?;
         *conns = next;
     }
     Ok(n)

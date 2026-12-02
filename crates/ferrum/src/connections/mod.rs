@@ -34,7 +34,7 @@ use crate::workbench::Workbench;
 use ferrum_vault::engine::SystemClock;
 use ferrum_vault::keystore::{OsKeyStore, SERVICE, Setup};
 use ferrum_vault::service::{Command, Event, Failure, FailureCode, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
-use ferrum_vault::vault::{KdfParams, KeyKind};
+use ferrum_vault::vault_file::{KdfParams, KeyKind};
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
 use std::collections::HashMap;
