@@ -9,8 +9,7 @@
 //! `Source::Binary` over the `&'static [u8]` (no copy), so a page is only touched when a
 //! glyph of that face is actually shaped or rasterised.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Family name the UI font is configured by (`TextConfig::ui_family`, settings).
 pub const UI_FAMILY: &str = "Inter";
@@ -24,50 +23,86 @@ pub const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
 /// File name of the bundled symbols font.
 pub const SYMBOLS_FILE: &str = "SymbolsNerdFontMono-Regular.ttf";
 
+/// The faces that are always bundled, then `$extra` (the symbols font, with its feature).
+macro_rules! bundled_faces {
+    ($($extra:tt)*) => {
+        [
+            ("InterVariable.ttf", include_bytes!("../fonts/InterVariable.ttf") as &[u8]),
+            ("JetBrainsMono-Regular.ttf", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
+            ("JetBrainsMono-Italic.ttf", include_bytes!("../fonts/JetBrainsMono-Italic.ttf")),
+            ("JetBrainsMono-Bold.ttf", include_bytes!("../fonts/JetBrainsMono-Bold.ttf")),
+            ("JetBrainsMono-BoldItalic.ttf", include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf")),
+            $($extra)*
+        ]
+    };
+}
+
 /// `(file name, bytes)` of every bundled face.
 #[cfg(feature = "bundled-symbols-font")]
-pub const BUNDLED: [(&str, &[u8]); 6] = [
-    ("InterVariable.ttf", include_bytes!("../fonts/InterVariable.ttf")),
-    ("JetBrainsMono-Regular.ttf", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
-    ("JetBrainsMono-Italic.ttf", include_bytes!("../fonts/JetBrainsMono-Italic.ttf")),
-    ("JetBrainsMono-Bold.ttf", include_bytes!("../fonts/JetBrainsMono-Bold.ttf")),
-    ("JetBrainsMono-BoldItalic.ttf", include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf")),
+pub const BUNDLED: [(&str, &[u8]); 6] = bundled_faces!(
     // Nerd Fonts v3.5.1, unmodified, from the official release archive
     //   https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/NerdFontsSymbolsOnly.tar.xz
     //   archive sha256 01172f37db8543edb102e5cb5c64101c9f4686630804d49b419aa07b23a69996
     //   file    sha256 fe471e538392f51910faab985fa8e192a39dd3426125edd15b71b3680df0e749 (2,610,012 B)
-    (SYMBOLS_FILE, include_bytes!("../fonts/SymbolsNerdFontMono-Regular.ttf")),
-];
+    (SYMBOLS_FILE, include_bytes!("../fonts/SymbolsNerdFontMono-Regular.ttf"))
+);
 
 /// `(file name, bytes)` of every bundled face (without the symbols font: it comes from
 /// [`set_symbols_loader`] or [`crate::TextSystem::add_symbols_font`]).
 #[cfg(not(feature = "bundled-symbols-font"))]
-pub const BUNDLED: [(&str, &[u8]); 5] = [
-    ("InterVariable.ttf", include_bytes!("../fonts/InterVariable.ttf")),
-    ("JetBrainsMono-Regular.ttf", include_bytes!("../fonts/JetBrainsMono-Regular.ttf")),
-    ("JetBrainsMono-Italic.ttf", include_bytes!("../fonts/JetBrainsMono-Italic.ttf")),
-    ("JetBrainsMono-Bold.ttf", include_bytes!("../fonts/JetBrainsMono-Bold.ttf")),
-    ("JetBrainsMono-BoldItalic.ttf", include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf")),
-];
+pub const BUNDLED: [(&str, &[u8]); 5] = bundled_faces!();
 
 type SymbolsLoader = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 static SYMBOLS_LOADER: OnceLock<SymbolsLoader> = OnceLock::new();
-/// Address of the data of the symbols face that came from the loader or `add_symbols_font`
-/// (0 when there is none), so [`is_bundled`] can recognise it.
-pub(crate) static COMPONENT_DATA: AtomicUsize = AtomicUsize::new(0);
+
+/// Addresses of the symbols-font data loaded at run time (loader or `add_symbols_font`), so
+/// [`is_bundled`] recognises the face in every text system. That data is leaked
+/// (`Box::leak`, one font per load): a `&'static` buffer's address is never reused by
+/// another allocation, so an address in this set can never name something else, even after
+/// the database that held the face is dropped or the face is replaced.
+static COMPONENT_DATA: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub(crate) fn is_component_data(p: *const u8) -> bool {
+    COMPONENT_DATA.lock().unwrap_or_else(|e| e.into_inner()).contains(&(p as usize))
+}
+
+/// Leaks `data` and records its address; the face source over it.
+#[cfg(not(feature = "bundled-symbols-font"))]
+pub(crate) fn leak_component(data: Vec<u8>) -> fontdb::Source {
+    let leaked: &'static [u8] = Box::leak(data.into_boxed_slice());
+    COMPONENT_DATA.lock().unwrap_or_else(|e| e.into_inner()).push(leaked.as_ptr() as usize);
+    fontdb::Source::Binary(Arc::new(leaked))
+}
 
 /// Registers where the symbols font comes from when it is not bundled (feature
-/// `bundled-symbols-font` off). The loader returns the font file or `None`; it runs once per
-/// font-system load, on the `ferrum-fonts` thread (never the UI thread), only when the
-/// feature is off. The first call wins; later calls are ignored.
+/// `bundled-symbols-font` off). The loader returns the font file or `None`. It is called
+/// by each font-system load that allows it: the `ferrum-fonts` thread at startup, and
+/// `TextSystem::new` (headless and offscreen use) on the caller's thread. The UI-thread
+/// fallback of the window never calls it; the font can still arrive through
+/// `TextSystem::add_symbols_font`. A panic in the loader counts as no font. The first call
+/// wins, later calls are ignored, and a loader set after the first font load has no effect
+/// on systems already built. With the feature on it is stored and never called.
 pub fn set_symbols_loader(f: Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>) {
     let _ = SYMBOLS_LOADER.set(f);
 }
 
-/// The font file the loader gives, when the feature is off and a loader is set.
+/// The font file the global loader gives (None: no loader, no font, or it panicked).
 #[cfg(not(feature = "bundled-symbols-font"))]
 pub(crate) fn load_symbols() -> Option<Vec<u8>> {
-    SYMBOLS_LOADER.get().and_then(|f| f())
+    call_loader(SYMBOLS_LOADER.get().map(|b| &**b))
+}
+
+/// Calls `loader`; a panic is one warning and no font.
+#[cfg(not(feature = "bundled-symbols-font"))]
+pub(crate) fn call_loader(loader: Option<&(dyn Fn() -> Option<Vec<u8>> + Send + Sync)>) -> Option<Vec<u8>> {
+    let f = loader?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(_) => {
+            log::warn!("the symbols-font loader panicked; no symbols font");
+            None
+        }
+    }
 }
 
 /// The family a bundled face answers to for `name` when `name` itself is not installed
@@ -82,8 +117,7 @@ pub fn is_bundled(source: &fontdb::Source) -> bool {
     match source {
         fontdb::Source::Binary(data) => {
             let p = (**data).as_ref().as_ptr();
-            BUNDLED.iter().any(|(_, b)| std::ptr::eq(p, b.as_ptr()))
-                || (p as usize == COMPONENT_DATA.load(Ordering::Relaxed) && p as usize != 0)
+            BUNDLED.iter().any(|(_, b)| std::ptr::eq(p, b.as_ptr())) || is_component_data(p)
         }
         _ => false,
     }

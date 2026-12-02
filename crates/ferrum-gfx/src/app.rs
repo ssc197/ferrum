@@ -855,7 +855,8 @@ impl<A: AppHandler> Runner<A> {
 
         let fs = match self.fonts.take().map(|h| h.join()) {
             Some(Ok(fs)) => fs,
-            _ => crate::text::load_font_system(),
+            // UI thread: never the symbols-font loader (it may block); `add_symbols_font` can add it.
+            _ => crate::text::load_font_system_with(false),
         };
         let text = TextSystem::with_font_system(fs, self.config.text.clone());
         let phys = window.inner_size();
