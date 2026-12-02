@@ -65,8 +65,6 @@ enum Act {
 enum RowKind {
     Header(Section),
     File(Section, usize),
-    /// "No changes." (the first row while no list has a file).
-    NoChanges,
     /// The Worktrees section's header (collapsed by default).
     WtHeader,
     /// A worktree row: an index into `WtState.rows`, which can be stale after the rows
@@ -104,6 +102,8 @@ pub struct ScmView {
     groups_for: Option<Arc<HostRepoState>>,
     collapsed: [bool; 3],
     rows: Vec<RowKind>,
+    /// Height of the static "No changes." line above the rows (0 when a list has a file).
+    lead: f32,
     /// `ys[i]` is the top of row `i`, `ys[rows.len()]` the content height (rows differ in
     /// height: a worktree takes two lines).
     ys: Vec<f32>,
@@ -165,6 +165,7 @@ impl ScmView {
             collapsed: [false; 3],
             rows: Vec::new(),
             ys: vec![0.0],
+            lead: 0.0,
             wt_on: false,
             selected: None,
             focused: false,
@@ -186,9 +187,8 @@ impl ScmView {
             self.groups_for = st;
         }
         self.rows.clear();
-        if self.groups.iter().all(|g| g.is_empty()) {
-            self.rows.push(RowKind::NoChanges);
-        }
+        // "No changes." is static text above the rows, not a row: it cannot be selected.
+        self.lead = if self.groups.iter().all(|g| g.is_empty()) { self.row_h } else { 0.0 };
         for sec in [Section::Merge, Section::Staged, Section::Changes] {
             let g = &self.groups[sec.idx()];
             if g.is_empty() {
@@ -215,7 +215,7 @@ impl ScmView {
             }
         }
         self.ys.clear();
-        let mut y = 0.0;
+        let mut y = self.lead;
         for k in &self.rows {
             self.ys.push(y);
             y += self.height_of(*k);
@@ -327,7 +327,7 @@ impl ScmView {
                 self.set_wt_expanded(wb, on);
             }
             // The worktree actions come with their commands.
-            Some(RowKind::Wt(_) | RowKind::WtNote | RowKind::NoChanges) | None => {}
+            Some(RowKind::Wt(_) | RowKind::WtNote) | None => {}
         }
     }
 
@@ -590,7 +590,18 @@ impl SidebarView for ScmView {
                 })
             })
             .collect();
+        let rows: Vec<Value> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let r = [self.list_rect.x, self.list_rect.y + self.ys[i] - self.scroll, self.list_rect.w, self.ys[i + 1] - self.ys[i]];
+                json!({ "kind": format!("{k:?}"), "rect": r })
+            })
+            .collect();
         json!({
+            "listRows": rows,
+            "selected": self.selected,
             "repo": sh.is_repo,
             "branch": sh.state.as_ref().and_then(|s| s.branch.name.clone()),
             "trusted": sh.trusted,
@@ -772,10 +783,6 @@ impl SidebarView for ScmView {
             let btn = m.px(20.0);
             let by = y + (row_h - btn) * 0.5;
             match self.rows[vi] {
-                RowKind::NoChanges => {
-                    let l = cx.text().shape("No changes.", FontId::UI, m.ui, th.desc_fg);
-                    texts.push((rr, l, Point::new(rr.x + m.px(20.0), y)));
-                }
                 RowKind::WtHeader => {
                     if th.section_header_bg.a > 0.0 {
                         scene.fill_rect(rr, th.section_header_bg);
@@ -788,7 +795,8 @@ impl SidebarView for ScmView {
                     let ic = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
                     icons::draw(scene, ic, Rect::new(rr.x + m.px(2.0), y + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
                     worktrees_view::paint_header_text(scene, cx, &th, &m, &text, Point::new(rr.x + m.px(20.0), y), row_h);
-                    if hovered || selected || self.hover == Some(Hit::WtRefresh) {
+                    let key_focus = selected && focused && !self.msg.is_focused();
+                    if hovered || key_focus || self.hover == Some(Hit::WtRefresh) {
                         let b = Rect::new(rr.right() - m.px(8.0) - btn, by, btn, btn);
                         let hv = self.hover == Some(Hit::WtRefresh);
                         view_kit::icon_button(scene, &th, b, hv, |sc, r, _| icons::draw(sc, Icon::Refresh, r, th.icon_subtle));
@@ -883,6 +891,10 @@ impl SidebarView for ScmView {
                     let _ = col;
                 }
             }
+        }
+        if self.lead > 0.0 {
+            let l = cx.text().shape("No changes.", FontId::UI, m.ui, th.desc_fg);
+            texts.push((body, l, Point::new(body.x + m.px(20.0), body.y - self.scroll)));
         }
         for (clip, l, p) in texts {
             scene.push_clip(clip);
@@ -1059,7 +1071,7 @@ impl SidebarView for ScmView {
                                 let on = !self.s.borrow().wt.expanded;
                                 self.set_wt_expanded(wb, on);
                             }
-                            Some(RowKind::Wt(_) | RowKind::WtNote | RowKind::NoChanges) | None => {}
+                            Some(RowKind::Wt(_) | RowKind::WtNote) | None => {}
                         }
                     }
                     None => {

@@ -202,16 +202,56 @@ fn inside(r: &Value, s: [f64; 4]) -> bool {
     a[0] >= s[0] && a[1] >= s[1] && a[0] + a[2] <= s[0] + s[2] + 0.5 && a[1] + a[3] <= s[1] + s[3] + 0.5
 }
 
-#[test]
-fn the_section_paints_rows_and_marks() {
+/// No Ember or Rust fill or border in the side bar's list (below `top`; the Commit button
+/// above it is a text button and keeps its Rust fill).
+fn assert_no_ember(items: &[Value], side: [f64; 4], top: f64) {
+    for i in items.iter().filter(|i| i["kind"] == "rect" && inside(&i["rect"], side) && i["rect"][1].as_f64().unwrap() >= top - 1.0) {
+        for k in ["fill", "border"] {
+            let c = i[k].as_str().unwrap().to_uppercase();
+            assert!(!c.starts_with("#C8551F") && !c.starts_with("#B7410E") && !c.starts_with("#A3380B"), "{k}: {i}");
+        }
+    }
+}
+
+fn header_y(items: &[Value]) -> f64 {
+    items.iter().find(|i| i["kind"] == "text" && i["text"].as_str().is_some_and(|t| t.starts_with("Worktrees"))).expect("a painted Worktrees header")["y"].as_f64().unwrap()
+}
+
+/// The Source Control list's rows as the view dumps them: (kind, [x, y, w, h]).
+fn list_rows(st: &Value) -> Vec<(String, [f64; 4])> {
+    let v = st["sidebarViews"].as_array().unwrap().iter().find(|v| v["state"]["listRows"].is_array()).expect("the Source Control view");
+    v["state"]["listRows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let a: Vec<f64> = r["rect"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            (r["kind"].as_str().unwrap().to_string(), [a[0], a[1], a[2], a[3]])
+        })
+        .collect()
+}
+
+fn selected(st: &Value) -> Value {
+    st["sidebarViews"].as_array().unwrap().iter().find(|v| v["state"]["listRows"].is_array()).unwrap()["state"]["selected"].clone()
+}
+
+/// A fixture with two agent worktrees, shown and sized; returns the env.
+fn shown() -> Env {
     let fx = worktrees_fixture::repo();
     let merged = fx.merged("m");
     fx.with_target(&merged);
     fx.unmerged("u");
     let e = env(fx);
     record_trust(&e.cfg, &e.fx.main, false);
-    let script = format!("cmd git.worktrees.show\n{WAIT_DONE}settle\n");
-    let (items, side, st) = painted(&e, &e.fx.main, &script);
+    e
+}
+
+const SHOW: &str = "cmd git.worktrees.show\nwait-state 30000 /scm/worktrees/busy false\nsettle\n";
+
+#[test]
+fn the_section_paints_rows_and_marks() {
+    let e = shown();
+    let (items, side, st) = painted(&e, &e.fx.main, SHOW);
     let texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect();
     let all = texts.join("\n");
     for want in ["Worktrees", "Safe to delete", "Has work", "(code ", "target "] {
@@ -219,25 +259,67 @@ fn the_section_paints_rows_and_marks() {
     }
     let header = texts.iter().find(|t| t.starts_with("Worktrees")).unwrap();
     assert!(header.contains(" · "), "{header}");
-    // No Ember or Rust fill in the side bar's list (the Commit button above it is a
-    // text button and keeps its Rust fill).
-    let top = items.iter().find(|i| i["kind"] == "text" && i["text"].as_str().is_some_and(|t| t.starts_with("Worktrees"))).unwrap()["y"].as_f64().unwrap();
-    for i in items.iter().filter(|i| i["kind"] == "rect" && inside(&i["rect"], side) && i["rect"][1].as_f64().unwrap() >= top - 1.0) {
-        let fill = i["fill"].as_str().unwrap().to_uppercase();
-        assert!(!fill.starts_with("#C8551F") && !fill.starts_with("#B7410E") && !fill.starts_with("#A3380B"), "{i}");
-    }
+    assert_no_ember(&items, side, header_y(&items));
     assert_eq!(wt(&st)["error"], Value::Null);
+    // The same with a row selected and hovered, then with the Refresh button hovered.
+    let (_, rows) = {
+        let (_, _, st) = painted(&e, &e.fx.main, SHOW);
+        ((), list_rows(&st))
+    };
+    let (_, r) = rows.iter().find(|(k, _)| k.starts_with("Wt(")).unwrap();
+    let (_, h) = rows.iter().find(|(k, _)| k == "WtHeader").unwrap();
+    let script = format!("{SHOW}click {} {}\nmove {} {}\n", r[0] + 40.0, r[1] + 10.0, h[0] + h[2] - 20.0, h[1] + h[3] / 2.0);
+    let (items, side, _) = painted(&e, &e.fx.main, &script);
+    assert_no_ember(&items, side, header_y(&items));
+    let script = format!("{SHOW}move {} {}\n", r[0] + 40.0, r[1] + 10.0);
+    let (items, side, _) = painted(&e, &e.fx.main, &script);
+    assert_no_ember(&items, side, header_y(&items));
 }
 
 #[test]
 fn a_collapsed_section_builds_no_texts() {
-    let fx = worktrees_fixture::repo();
-    fx.merged("m");
-    let e = env(fx);
-    record_trust(&e.cfg, &e.fx.main, false);
-    let (items, _, st) = painted(&e, &e.fx.main, "wait 300\nsettle\n");
+    let e = shown();
+    let (_, _, st) = painted(&e, &e.fx.main, SHOW);
+    let (_, h) = list_rows(&st).into_iter().find(|(k, _)| k == "WtHeader").unwrap();
+    assert!(wt(&st)["textsBuilt"].as_u64().unwrap() > 0, "an expanded section builds texts");
+    // Show, collapse with a click on the header, then paint again: nothing more is built.
+    let mid = e.root.join("mid.json");
+    let script = format!("{SHOW}click {} {}\nsettle\ndump-state {}\n", h[0] + 40.0, h[1] + h[3] / 2.0, mid.display());
+    let (items, _, st) = painted(&e, &e.fx.main, &script);
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&mid).unwrap()).unwrap();
+    assert_eq!(wt(&before)["expanded"], false, "{}", wt(&before));
+    assert_eq!(wt(&st)["textsBuilt"], wt(&before)["textsBuilt"], "painting a collapsed section built texts");
+    assert!(header_y(&items) > 0.0, "the header is painted");
+    let texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect();
+    assert!(!texts.iter().any(|t| t.contains("Safe to delete")), "{texts:?}");
+    // Never shown: no texts, and the header is there.
+    let (items, _, st) = painted(&e, &e.fx.main, "cmd workbench.view.scm\nwait 300\nsettle\n");
     assert_eq!(wt(&st)["textsBuilt"], 0, "{}", wt(&st));
     assert_eq!(wt(&st)["expanded"], false);
-    let texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str()).collect();
-    assert!(!texts.iter().any(|t| t.contains("Safe to delete")));
+    header_y(&items);
+}
+
+#[test]
+fn a_header_click_toggles_expanded() {
+    let e = shown();
+    let (_, _, st) = painted(&e, &e.fx.main, SHOW);
+    let (_, h) = list_rows(&st).into_iter().find(|(k, _)| k == "WtHeader").unwrap();
+    let c = format!("click {} {}\n", h[0] + 40.0, h[1] + h[3] / 2.0);
+    let script = format!("{SHOW}{c}assert-state /scm/worktrees/expanded false\n{c}assert-state /scm/worktrees/expanded true\n");
+    let (code, err, _) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn a_click_on_the_second_line_selects_that_worktree() {
+    let e = shown();
+    let (_, _, st) = painted(&e, &e.fx.main, SHOW);
+    let rows = list_rows(&st);
+    let (i, (_, r)) = rows.iter().enumerate().find(|(_, (k, _))| k.starts_with("Wt(")).unwrap();
+    assert!(rows[i + 1].0.starts_with("Wt("), "a next row exists");
+    assert_eq!(r[3], 52.0, "two lines");
+    // The second line is the lower half of the row; the next row starts below it.
+    let script = format!("{SHOW}click {} {}\n", r[0] + 40.0, r[1] + r[3] - 4.0);
+    let (_, _, st) = painted(&e, &e.fx.main, &script);
+    assert_eq!(selected(&st), serde_json::json!(i), "{:?}", list_rows(&st));
 }

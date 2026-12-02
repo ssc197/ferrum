@@ -190,7 +190,7 @@ fn paint_mark(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, row: &R
     }
 }
 
-/// One two-line row inside `rr` (height `2 * m.row_h`). `right` is the right edge for the size.
+/// One two-line row inside `rr` (height `2 * m.row_h`); the size is right-aligned 8 px inside it.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_row(
     scene: &mut Scene,
@@ -205,7 +205,6 @@ pub fn paint_row(
     let lh = m.row_h;
     let x = rr.x + m.px(8.0);
     let text_x = x + m.px(22.0);
-    let line1 = Rect::new(rr.x, rr.y, rr.w, lh);
     paint_mark(scene, cx, th, m, row, Rect::new(x + m.px(2.0), rr.y, m.px(14.0), lh), lh);
     let right = rr.right() - m.px(8.0);
     let size = cx.text().shape(&t.size, FontId::UI, m.ui_small, th.text_subtle);
@@ -217,7 +216,7 @@ pub fn paint_row(
     let branch = cx.text().shape(&t.branch, FontId::UI, m.ui_small, th.text_subtle);
     scene.draw_text_line(&branch, Point::new(text_x + name.width() + m.px(8.0), rr.y), lh);
     scene.pop_clip();
-    scene.push_clip(Rect::new(sx, line1.y, (right - sx).max(0.0), lh));
+    scene.push_clip(Rect::new(sx, rr.y, (right - sx).max(0.0), lh));
     scene.draw_text_line(&size, Point::new(sx, rr.y), lh);
     scene.pop_clip();
     // Line 2: creator · activity · badge · detail.
@@ -238,7 +237,7 @@ pub fn paint_row(
 }
 
 /// The section header's text, one shaped line: the title in the section-header colour, the
-/// count and sum after it in the subtle colour. Returns the width used.
+/// count and sum after it in the subtle colour.
 pub fn paint_header_text(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, text: &str, at: Point, h: f32) {
     let title_len = "Worktrees".len().min(text.len());
     let ranges = [

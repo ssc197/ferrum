@@ -426,11 +426,7 @@ pub fn register_commands(wb: &mut Workbench, shared: &Shared) {
     let sh = shared.clone();
     wb.commands.register(
         Command::new("git.worktrees.refresh", "Refresh Worktrees", move |wb, cx, _| {
-            if !ready(wb, &sh) {
-                return;
-            }
-            let req = full_scan(wb, &sh);
-            request(wb, &sh, req);
+            scan_now(wb, &sh);
             cx.request_redraw();
         })
         .category("Git"),
