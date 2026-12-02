@@ -77,8 +77,10 @@ const PAINTED: &str = "wait-for 15000 /connections/tree/painted > 0\n";
 #[test]
 fn the_section_lists_templates_projects_and_environments() {
     let e = env();
+    // an open vault: no banner rows above the tree (the vault tests cover those)
+    let unlocked = unlock();
     seed_one_project(&e);
-    let s = format!("{SHOWN}{PAINTED}{}{}", cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{unlocked}{PAINTED}{}{}", cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
@@ -127,9 +129,11 @@ fn showing_the_view_starts_the_service() {
 #[test]
 fn a_click_on_the_twistie_collapses_and_expands() {
     let e = env();
+    // an open vault: no banner rows above the tree (the vault tests cover those)
+    let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{PAINTED}{}click-at /connections/tree/list/1/twistie\n{}click-at /connections/tree/list/1/twistie\n{}",
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /connections/tree/list/1/twistie\n{}click-at /connections/tree/list/1/twistie\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json"),
         dump(&e, "c.json")
@@ -146,9 +150,11 @@ fn a_click_on_the_twistie_collapses_and_expands() {
 #[test]
 fn a_click_selects_a_row() {
     let e = env();
+    // an open vault: no banner rows above the tree (the vault tests cover those)
+    let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{PAINTED}{}click-at /connections/tree/list/3/rect\n{}",
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /connections/tree/list/3/rect\n{}",
         cmd("connections.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json")
     );
@@ -215,13 +221,15 @@ fn only_the_visible_rows_are_painted() {
 #[test]
 fn a_long_description_is_cut_not_overlapping() {
     let e = env();
+    // an open vault: no banner rows above the tree (the vault tests cover those)
+    let unlocked = unlock();
     let mut t = catalogs_template("http://127.0.0.1:9");
     t.description = "a very long description ".repeat(9)[..200].to_string();
     assert_eq!(t.description.chars().count(), 200);
     seed(&e, &[t], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
     // filtering gives the template row its count badge ("1": one project of one)
     let s = format!(
-        "{SHOWN}{}{PAINTED}dump-painted {}\n{}",
+        "{SHOWN}{unlocked}{}{PAINTED}dump-painted {}\n{}",
         cmd("agentCustomizations.filter", serde_json::json!({"text": "catalogs"})),
         e.root.join("p.json").display(),
         dump(&e, "a.json")
@@ -288,9 +296,11 @@ fn hovering_the_header_shows_its_actions_and_refresh_reloads() {
 #[test]
 fn enter_on_a_connection_row_warns_nothing() {
     let e = env();
+    // an open vault: no banner rows above the tree (the vault tests cover those)
+    let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{PAINTED}cmd notifications.clearAll
+        "{SHOWN}{unlocked}{PAINTED}cmd notifications.clearAll
 {}click-at /connections/tree/list/3/rect
 key enter
 wait 100
