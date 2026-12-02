@@ -15,12 +15,14 @@
 //! here runs by itself: a scan starts only from Show / Refresh, or after an action ended.
 
 use super::jobs::JobResult;
-use super::{SCM_VIEW_ID, ScmShared, Shared};
+use super::{SCM_VIEW_ID, ScmShared, Shared, worktrees_view};
 use crate::commands::Command;
 use crate::host::HostPath;
+use crate::modal::Modal;
 use crate::notify::Level;
 use crate::workbench::Workbench;
 use ferrum_workspace::disk_usage::{Limits, Sizes};
+use ferrum_workspace::git::worktrees::actions::Expect;
 use ferrum_workspace::git::worktrees::{self, Creator, Row, ops};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -99,6 +101,13 @@ fn full_scan(wb: &Workbench, shared: &Shared) -> ops::Request {
 /// Run `req` now when nothing runs; otherwise queue it: scans merge into the one
 /// queued scan, actions wait in order and are never dropped.
 pub fn request(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
+    if !req.is_scan() && route(wb) == Route::Offline {
+        // It waits in the queue; the reconnect runs it (`on_generation`).
+        let host = Some(wb.host.label()).filter(|l| !l.is_empty()).unwrap_or_else(|| "the remote host".into());
+        let msg = format!("Waiting for the connection; the action will run when {host} reconnects.");
+        shared.borrow_mut().wt.message = Some(msg.clone());
+        wb.notify(Level::Info, &msg);
+    }
     enqueue(&mut shared.borrow_mut().wt, req);
     pump(wb, shared);
 }
@@ -221,20 +230,35 @@ fn pump(wb: &mut Workbench, shared: &Shared) {
 /// the service (a local one still answers, and its follow-up scan is discarded), and nothing
 /// queued runs (see [`take_next`]).
 pub fn on_dormant(wb: &mut Workbench, shared: &Shared) {
+    let mut note = None;
     {
         let mut sh = shared.borrow_mut();
         let st = &mut sh.wt;
-        if st.queued_actions.is_empty() && st.queued_scan.is_none() && !(st.busy.is_some() && st.sent_for.as_ref().is_some_and(|s| s.0.as_remote().is_some())) {
+        // A local request in flight is told to stop: no git process goes on in an Agent Mode
+        // window. A scan stops early; Clean Up leaves the rows it has not reached.
+        if st.busy.is_some()
+            && let Some(c) = st.cancel.as_ref()
+        {
+            c.store(true, Ordering::Relaxed);
+        }
+        let remote = st.sent_for.as_ref().is_some_and(|s| s.0.as_remote().is_some());
+        if st.queued_actions.is_empty() && st.queued_scan.is_none() && !(st.busy.is_some() && remote) {
             return;
         }
-        if st.sent_for.as_ref().is_some_and(|s| s.0.as_remote().is_some())
-            && let Some(id) = st.busy.take()
-        {
+        if remote && let Some(id) = st.busy.take() {
             log::warn!("worktrees: request {id} lost when the window went dormant");
+            if !st.running_scan {
+                note = Some(DORMANT_IN_FLIGHT.to_string());
+            }
         }
+    }
+    if let Some(n) = note {
+        wb.notify(Level::Warning, &n);
     }
     pump(wb, shared);
 }
+
+const DORMANT_IN_FLIGHT: &str = "This window switched to Agent Mode while a worktree action was sent; it may not have run. Refresh Worktrees to see.";
 
 /// Sends `req` on a route [`take_next`] chose (`Local` or `Remote`).
 fn send(wb: &mut Workbench, shared: &Shared, req: ops::Request) {
@@ -431,6 +455,193 @@ pub fn register_commands(wb: &mut Workbench, shared: &Shared) {
         })
         .category("Git"),
     );
+    register_actions(wb, shared);
+}
+
+/// The worktree actions. Each takes the row as it is painted (`Expect` of
+/// that row: the worker refuses it if it changed since); a protected row is refused here,
+/// without a request. On an older remote server no dialog is shown.
+fn register_actions(wb: &mut Workbench, shared: &Shared) {
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.worktrees.cleanSafe", "Clean Up Safe Worktrees", move |wb, cx, _| {
+            clean_safe(wb, &sh);
+            cx.request_redraw();
+        })
+        .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.worktrees.deleteCache", "Delete Build Cache", move |wb, cx, args| {
+            if let Some((row, size)) = action_row(wb, &sh, args) {
+                let protect = protect_list(wb, &sh);
+                request(wb, &sh, ops::Request::DeleteCaches { protect, want: Expect::from_row(&row, size) });
+            }
+            cx.request_redraw();
+        })
+        .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.worktrees.delete", "Delete Worktree…", move |wb, cx, args| {
+            if let Some((row, size)) = action_row(wb, &sh, args) {
+                let sizes = sh.borrow().wt.sizes.get(&row.path).map(|(_, s)| s.clone());
+                let want = Expect::from_row(&row, size);
+                let s2 = sh.clone();
+                let m = worktrees_view::delete_dialog(&row, sizes.as_ref()).with_result(move |wb, cx, c| {
+                    if c == 0 {
+                        let protect = protect_list(wb, &s2);
+                        request(wb, &s2, ops::Request::Delete { protect, want });
+                        cx.request_redraw();
+                    }
+                });
+                show(wb, m);
+            }
+            cx.request_redraw();
+        })
+        .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.worktrees.prune", "Prune Stale Entries", move |wb, cx, _| {
+            if action_ready(wb, &sh) {
+                request(wb, &sh, ops::Request::Prune);
+            }
+            cx.request_redraw();
+        })
+        .category("Git"),
+    );
+    let sh = shared.clone();
+    wb.commands.register(
+        Command::new("git.worktrees.unlock", "Unlock Stale Lock", move |wb, cx, args| {
+            unlock(wb, &sh, args);
+            cx.request_redraw();
+        })
+        .category("Git"),
+    );
+}
+
+/// The window can run a worktree action now: [`ready`], and not an older remote server
+/// (then the user is told, and no dialog is shown).
+fn action_ready(wb: &mut Workbench, shared: &Shared) -> bool {
+    if !ready(wb, shared) {
+        return false;
+    }
+    if shared.borrow().wt.unsupported || route(wb) == Route::Unsupported {
+        wb.notify(Level::Warning, TOO_OLD);
+        return false;
+    }
+    true
+}
+
+const TOO_OLD: &str = "The remote server is too old for worktree cleanup. Reconnect to update the Ferrum server to manage worktrees here.";
+
+/// A dialog tied to the window's folder (dropped if another folder opens before it is answered).
+fn show(wb: &mut Workbench, m: Modal) {
+    let m = match wb.workspace.as_ref() {
+        Some(ws) => m.for_folder(ws.root.clone()),
+        None => m,
+    };
+    wb.show_modal(m);
+}
+
+/// The size the user saw of `row` (its `Sizes::total`), when measured.
+fn painted_size(st: &WtState, row: &Row) -> Option<u64> {
+    st.sizes.get(&row.path).map(|(_, s)| s.total())
+}
+
+/// The painted row named by `args.path`, with its painted size, for an action that may delete
+/// something: none (and a message) when the window cannot act, the row is not listed, or it is
+/// protected.
+fn action_row(wb: &mut Workbench, shared: &Shared, args: &Value) -> Option<(Row, Option<u64>)> {
+    let (row, size) = listed_row(wb, shared, args)?;
+    if row.main || row.protected {
+        wb.notify(Level::Warning, &worktrees_view::protected_text(&row));
+        return None;
+    }
+    Some((row, size))
+}
+
+/// The painted row named by `args.path` (compared with `paths::eq`), after [`action_ready`].
+fn listed_row(wb: &mut Workbench, shared: &Shared, args: &Value) -> Option<(Row, Option<u64>)> {
+    if !action_ready(wb, shared) {
+        return None;
+    }
+    let Some(p) = args.get("path").and_then(Value::as_str).map(PathBuf::from) else {
+        wb.notify(Level::Info, "Choose a worktree in the Worktrees section of Source Control.");
+        return None;
+    };
+    let found = {
+        let sh = shared.borrow();
+        sh.wt.rows.iter().find(|r| ferrum_platform::paths::eq(&r.path, &p)).map(|r| (r.clone(), painted_size(&sh.wt, r)))
+    };
+    if found.is_none() {
+        wb.notify(Level::Info, &format!("'{}' is not listed as a worktree. Refresh Worktrees to see the list again.", p.display()));
+    }
+    found
+}
+
+/// Clean Up Safe Worktrees: a confirmation listing the Safe rows as painted, then one request.
+fn clean_safe(wb: &mut Workbench, shared: &Shared) {
+    if !action_ready(wb, shared) {
+        return;
+    }
+    let found = {
+        let sh = shared.borrow();
+        let st = &sh.wt;
+        let rows: Vec<&Row> = st.rows.iter().filter(|r| worktrees_view::is_clean_candidate(r)).collect();
+        (!rows.is_empty()).then(|| {
+            let freed: u64 = rows.iter().filter_map(|r| painted_size(st, r)).sum();
+            let want: Vec<Expect> = rows.iter().map(|r| Expect::from_row(r, painted_size(st, r))).collect();
+            (worktrees_view::clean_dialog(&rows, freed), want)
+        })
+    };
+    let Some((m, want)) = found else {
+        wb.notify(Level::Info, "No worktree is safe to delete.");
+        return;
+    };
+    let sh = shared.clone();
+    let m = m.with_result(move |wb, cx, c| {
+        if c == 0 {
+            let protect = protect_list(wb, &sh);
+            request(wb, &sh, ops::Request::CleanSafe { protect, want });
+            cx.request_redraw();
+        }
+    });
+    show(wb, m);
+}
+
+/// Unlock Stale Lock: a stale lock right away; a lock without a pid (or an unknown pid) after
+/// a confirmation; a lock held by a running process not at all.
+fn unlock(wb: &mut Workbench, shared: &Shared, args: &Value) {
+    let Some((row, _)) = listed_row(wb, shared, args) else { return };
+    let name = worktrees_view::display_name(&row);
+    let Some(lock) = row.lock.clone() else {
+        wb.notify(Level::Info, &format!("'{name}' is not locked."));
+        return;
+    };
+    if let (Some(pid), Some(true)) = (lock.pid, lock.alive) {
+        wb.notify(Level::Info, &format!("The lock on '{name}' is held by a running process (pid {pid})."));
+        return;
+    }
+    let path = row.path.clone();
+    match worktrees_view::unlock_dialog(&row) {
+        None => {
+            let protect = protect_list(wb, shared);
+            request(wb, shared, ops::Request::Unlock { protect, path, allow_unknown: false });
+        }
+        Some(m) => {
+            let sh = shared.clone();
+            let m = m.with_result(move |wb, cx, c| {
+                if c == 0 {
+                    let protect = protect_list(wb, &sh);
+                    request(wb, &sh, ops::Request::Unlock { protect, path, allow_unknown: true });
+                    cx.request_redraw();
+                }
+            });
+            show(wb, m);
+        }
+    }
 }
 
 /// A full scan for a click on the section's Refresh button or its first expansion: what

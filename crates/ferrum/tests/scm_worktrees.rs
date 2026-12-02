@@ -323,3 +323,202 @@ fn a_click_on_the_second_line_selects_that_worktree() {
     let (_, _, st) = painted(&e, &e.fx.main, &script);
     assert_eq!(selected(&st), serde_json::json!(i), "{:?}", list_rows(&st));
 }
+
+// ---- actions ----------------------------------------------------------------------
+
+fn path_arg(p: &Path) -> String {
+    serde_json::json!({ "path": p.display().to_string() }).to_string()
+}
+
+fn rows_of(st: &Value) -> Vec<PathBuf> {
+    wt(st)["rows"].as_array().unwrap().iter().map(|r| ferrum_platform::paths::canonicalize(Path::new(r["path"].as_str().unwrap())).unwrap_or_else(|_| PathBuf::from(r["path"].as_str().unwrap()))).collect()
+}
+
+fn has_row(st: &Value, p: &Path) -> bool {
+    let want = ferrum_platform::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    rows_of(st).iter().any(|r| ferrum_platform::paths::eq(r, &want))
+}
+
+fn branch_exists(e: &Env, b: &str) -> bool {
+    !e.fx.git(&e.fx.main, &["branch", "--list", b]).trim().is_empty()
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_up_removes_only_safe_rows() {
+    let mut fx = worktrees_fixture::repo();
+    let a = fx.merged("a");
+    let b = fx.merged("b");
+    let unmerged = fx.unmerged("u");
+    let (locked, _) = fx.live_locked("l");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    // Confirm with a deliberate focus move, then Prune right away: it waits behind.
+    let script = format!(
+        "{SHOW}cmd git.worktrees.cleanSafe\nassert-state /modal/message \"Clean up 2 worktrees?\"\nkey Tab\nkey Enter\n\
+         cmd git.worktrees.prune\nassert-state /scm/worktrees/queuedActions 1\n\
+         wait-for 30000 /notifications contains \"Removed 2 worktrees, freed \"\n\
+         wait-for 30000 /notifications contains \"Nothing to prune.\"\n{WAIT_DONE}"
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rows_of(&st).len(), 3, "{}", wt(&st));
+    for p in [&e.fx.main, &unmerged, &locked] {
+        assert!(has_row(&st, p), "{} kept: {}", p.display(), wt(&st));
+    }
+    assert!(!a.exists() && !b.exists());
+    assert!(unmerged.exists() && locked.exists());
+    assert!(!branch_exists(&e, "claude/a") && branch_exists(&e, "claude/u"));
+}
+
+#[test]
+fn cancel_deletes_nothing() {
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    let unmerged = fx.unmerged("u");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    // Enter on the focused Cancel; then Escape on the Delete dialog.
+    let script = format!(
+        "{SHOW}cmd git.worktrees.cleanSafe\nassert-state /modal/default \"Cancel\"\nkey Enter\nassert-state /modal null\n\
+         cmd git.worktrees.delete {}\nkey Escape\nassert-state /modal null\nwait 500\nsettle\n",
+        path_arg(&unmerged)
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(merged.exists() && unmerged.exists());
+    assert_eq!(wt(&st)["scans"], 1, "{}", wt(&st));
+    assert_eq!(wt(&st)["busy"], false);
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "{}", wt(&st)["lastRequest"]);
+    assert_eq!(rows_of(&st).len(), 3);
+}
+
+/// An unmerged worktree with an edited README.md and an ignored `.env`.
+fn lossy() -> (Env, PathBuf) {
+    let fx = worktrees_fixture::repo();
+    let u = fx.unmerged("u");
+    std::fs::write(u.join("README.md"), "# fixture\nedited\n").unwrap();
+    std::fs::write(u.join(".env"), "SECRET=1\n").unwrap();
+    let exclude = fx.main.join(".git").join("info").join("exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, ".env\n").unwrap();
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    (e, u)
+}
+
+#[test]
+fn the_delete_dialog_lists_what_is_lost() {
+    let (e, u) = lossy();
+    let script = format!("{SHOW}cmd git.worktrees.delete {}\n", path_arg(&u));
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    let m = &st["modal"];
+    assert_eq!(m["message"], "Delete 'u' and its work?", "{m}");
+    let text = m["summary"].to_string();
+    for want in ["add parser", "README.md", ".env", "This cannot be undone.", "claude/u (deleted)"] {
+        assert!(text.contains(want), "no {want:?} in {text}");
+    }
+    assert_eq!(m["buttons"], serde_json::json!(["Delete Worktree and Branch", "Cancel"]));
+    assert_eq!(m["irreversible"], serde_json::json!(["Delete Worktree and Branch"]));
+    assert_eq!(m["default"], "Cancel");
+    assert_eq!(m["selected"], "Cancel");
+    // The input guard: an Enter right away does not delete anything.
+    let raw = format!("{SHOW}cmd git.worktrees.delete {}\nkey Enter\nwait 500\nsettle\n", path_arg(&u));
+    let (code, err, st) = run_raw(&e, &e.fx.main, &raw);
+    assert_eq!(code, 0, "{err}");
+    assert!(u.join(".env").exists());
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "{}", wt(&st)["lastRequest"]);
+    assert_eq!(wt(&st)["scans"], 1);
+}
+
+#[test]
+fn delete_after_confirmation_removes_work() {
+    let (e, u) = lossy();
+    let script = format!(
+        "{SHOW}cmd git.worktrees.delete {}\nkey Tab\nassert-state /modal/selected \"Delete Worktree and Branch\"\nkey Enter\n\
+         wait-for 30000 /notifications contains \"Removed 1 worktree\"\n{WAIT_DONE}",
+        path_arg(&u)
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(!u.exists(), "the folder is gone");
+    assert!(!branch_exists(&e, "claude/u"), "the branch is gone");
+    assert!(!has_row(&st, &u));
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "a scan follows the action");
+}
+
+#[test]
+fn delete_build_cache_keeps_the_code() {
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    let target = fx.with_target(&merged);
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let script = format!(
+        "{SHOW}cmd git.worktrees.deleteCache {}\nwait-for 30000 /notifications contains \"Deleted build caches of\"\n{WAIT_DONE}",
+        path_arg(&merged)
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(!target.exists(), "target/ is gone");
+    assert!(merged.join("README.md").exists(), "the code is kept");
+    assert!(e.fx.outside.join("keep.txt").exists(), "nothing behind a symlink");
+    assert!(has_row(&st, &merged));
+}
+
+#[test]
+fn delete_build_cache_of_main_is_refused() {
+    let fx = worktrees_fixture::repo();
+    let target = fx.with_target(&fx.main.clone());
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let script = format!(
+        "{SHOW}cmd git.worktrees.deleteCache {}\nwait 300\nsettle\n",
+        path_arg(&e.fx.main)
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(st["notifications"].to_string().contains("is the main worktree or this window's folder and is never deleted."), "{}", st["notifications"]);
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "no request: {}", wt(&st)["lastRequest"]);
+    assert_eq!(wt(&st)["scans"], 1);
+    assert!(target.join("a").exists(), "target/ intact");
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_and_unlock() {
+    let fx = worktrees_fixture::repo();
+    let gone = fx.merged("gone");
+    std::fs::remove_dir_all(&gone).unwrap();
+    let (locked, _) = fx.dead_locked("d");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let (code, err, st) = run(&e, &e.fx.main, SHOW);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(row(&st, &locked)["badge"], "inUse", "{}", wt(&st));
+    assert_eq!(rows_of(&st).len(), 3, "{}", wt(&st));
+    let script = format!(
+        "{SHOW}cmd git.worktrees.prune\nwait-for 30000 /notifications contains \"Pruned 1 stale entry.\"\n{WAIT_DONE}\
+         cmd git.worktrees.unlock {}\nassert-state /modal null\nwait-for 30000 /notifications contains \"Unlocked 'd'.\"\n{WAIT_DONE}",
+        path_arg(&locked)
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rows_of(&st).len(), 2, "{}", wt(&st));
+    assert_eq!(row(&st, &locked)["badge"], "safe", "{}", wt(&st));
+}
+
+#[test]
+fn delete_of_main_is_not_offered() {
+    let fx = worktrees_fixture::repo();
+    fx.merged("m");
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let script = format!("{SHOW}cmd git.worktrees.delete {}\nwait 300\nsettle\n", path_arg(&e.fx.main));
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(st["modal"], Value::Null);
+    assert!(st["notifications"].to_string().contains("'main' is the main worktree or this window's folder and is never deleted."), "{}", st["notifications"]);
+    assert_eq!(wt(&st)["scans"], 1);
+}

@@ -276,6 +276,13 @@ impl Modal {
         }
     }
 
+    /// Replace what runs with the chosen button (a dialog built by a pure function gets its
+    /// action from the caller).
+    pub fn with_result(mut self, on_result: impl FnOnce(&mut Workbench, &mut Cx, usize) + 'static) -> Modal {
+        self.on_result = Some(Box::new(on_result));
+        self
+    }
+
     /// A "Learn more" link under the body that shows `text` in place.
     pub fn with_learn_more(mut self, text: impl Into<String>) -> Modal {
         self.learn_more = Some(text.into());

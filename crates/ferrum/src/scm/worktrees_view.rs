@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::icons::{self, Icon};
+use crate::modal::{DetailRow, Modal, Summary, Tone};
+use crate::notify::Level;
 use crate::theme::UiTheme;
 use crate::view_kit::{self, Glyph};
 use crate::workbench::Metrics;
@@ -165,6 +167,160 @@ pub fn header_text(rows: &[Row], sizes: &HashMap<PathBuf, (Option<u64>, Sizes)>)
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+// ---- actions and dialogs ---------------------------------------------------------------------
+
+/// The row's name as dialogs and messages show it (plain text).
+pub fn display_name(row: &Row) -> String {
+    clean(&row.name)
+}
+
+/// The text of a refusal for a protected row (the same words as the worker's re-check).
+pub fn protected_text(row: &Row) -> String {
+    format!("'{}' is the main worktree or this window's folder and is never deleted.", clean(&row.name))
+}
+
+/// Which actions a row offers (inline on hover, and in its context menu).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowActions {
+    pub delete_cache: bool,
+    pub delete: bool,
+    pub unlock: bool,
+}
+
+/// Delete Build Cache: the row has measured caches and is not protected, does not contain a
+/// worktree, is not in use and not missing. Delete…: Has work and Not checked rows, the same
+/// exclusions. Unlock: a stale lock, or a lock whose pid is absent or unknown.
+pub fn row_actions(row: &Row, sizes: Option<&Sizes>) -> RowActions {
+    let deletable = !row.main && !row.protected && !row.contains_worktree && !matches!(row.badge, Badge::InUse | Badge::Missing);
+    RowActions {
+        delete_cache: deletable && sizes.is_some_and(|s| s.cache_total() > 0),
+        delete: deletable && matches!(row.badge, Badge::HasWork | Badge::NotChecked),
+        unlock: row.lock.as_ref().is_some_and(|l| l.alive != Some(true)),
+    }
+}
+
+/// The rows Clean Up Safe Worktrees removes: Safe, not protected, not containing a worktree.
+pub fn is_clean_candidate(row: &Row) -> bool {
+    !row.main && !row.protected && !row.contains_worktree && row.badge == Badge::Safe
+}
+
+/// At most this many lines of one kind in a dialog's details, then "and N more".
+const DIALOG_LINES: usize = 50;
+
+fn more_line(n: usize) -> Option<DetailRow> {
+    (n > 0).then(|| DetailRow::line(format!("and {n} more"), Tone::Muted))
+}
+
+fn ignored_lines(row: &Row, prefix: &str) -> Vec<DetailRow> {
+    let mut v: Vec<DetailRow> = row.ignored_other.iter().take(DIALOG_LINES).map(|p| DetailRow::line(format!("{prefix}{}", clean(p)), Tone::Warning)).collect();
+    v.extend(more_line(row.ignored_other_count.saturating_sub(v.len())));
+    v
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The details as plain text (the dialog's `detail`, for a reader of the full text).
+fn details_text(rows: &[DetailRow], footer: &str) -> String {
+    let mut s: Vec<String> = rows.iter().map(|r| if r.strong { r.text.clone() } else { format!("  {}", r.text) }).collect();
+    if !footer.is_empty() {
+        s.push(footer.to_string());
+    }
+    s.join("\n")
+}
+
+/// Clean Up Safe Worktrees: "Clean up 5 worktrees?", what it frees, one line per row and the
+/// ignored files that go with them. Not irreversible (nothing in it is unique); Cancel is the
+/// default. The caller sets the action with [`Modal::with_result`].
+pub fn clean_dialog(rows: &[&Row], freed: u64) -> Modal {
+    let title = format!("Clean up {}?", plural(rows.len(), "worktree", "worktrees"));
+    let body = if freed > 0 {
+        format!("Frees about {}. Their commits are all in the upstream or main.", human_bytes(freed))
+    } else {
+        "Their commits are all in the upstream or main.".to_string()
+    };
+    let mut details: Vec<DetailRow> = rows
+        .iter()
+        .map(|r| DetailRow::line(format!("{}  {}", clean(&r.name), branch_text(r)), Tone::Normal))
+        .collect();
+    if rows.iter().any(|r| !r.ignored_other.is_empty()) {
+        details.push(DetailRow::head("Ignored files that will be deleted", None));
+        for r in rows.iter().filter(|r| !r.ignored_other.is_empty()) {
+            details.extend(ignored_lines(r, &format!("{}/", clean(&r.name))));
+        }
+    }
+    let detail = format!("{body}\n{}", details_text(&details, ""));
+    Modal::new(&title, &detail, &["Clean Up", "Cancel"], 1, |_, _, _| {}).with_summary(Summary::new(Vec::new(), &body, details))
+}
+
+/// Delete…: a wide warning dialog listing exactly what is lost: the commits that are not in
+/// the upstream or main, the uncommitted changes, the ignored files and the branch. The
+/// delete button is irreversible; Cancel is the default and has the focus.
+pub fn delete_dialog(row: &Row, sizes: Option<&Sizes>) -> Modal {
+    let name = clean(&row.name);
+    let title = format!("Delete '{name}' and its work?");
+    let mut bullets: Vec<(String, Tone)> = Vec::new();
+    let mut details: Vec<DetailRow> = Vec::new();
+    if !row.lost.is_empty() {
+        bullets.push((format!("{} not in the upstream or main", plural(row.lost.len(), "commit", "commits")), Tone::Warning));
+        details.push(DetailRow::head("Commits not in the upstream or main", None));
+        for c in row.lost.iter().take(DIALOG_LINES) {
+            let oid: String = c.oid.chars().take(7).collect();
+            details.push(DetailRow::line(format!("{}  {}", clean(&oid), clean(&c.subject)), Tone::Warning));
+        }
+        details.extend(more_line(row.lost.len().saturating_sub(DIALOG_LINES)));
+    }
+    if !row.changes.is_empty() {
+        let n = row.changes.len() + row.changes_more;
+        bullets.push((plural(n, "uncommitted change", "uncommitted changes"), Tone::Warning));
+        details.push(DetailRow::head("Uncommitted changes", None));
+        for c in row.changes.iter().take(DIALOG_LINES) {
+            details.push(DetailRow::line(format!("{:<2} {}", clean(&c.code), clean(&c.path)), Tone::Warning));
+        }
+        details.extend(more_line(n.saturating_sub(DIALOG_LINES.min(row.changes.len()))));
+    }
+    if !row.ignored_other.is_empty() {
+        bullets.push((plural(row.ignored_other_count.max(row.ignored_other.len()), "ignored file", "ignored files"), Tone::Warning));
+        details.push(DetailRow::head("Ignored files", None));
+        details.extend(ignored_lines(row, ""));
+    }
+    if let Some(b) = &row.branch {
+        details.push(DetailRow::head("Branch", None));
+        // The worker never deletes the default branch, main or master.
+        let fate = if matches!(b.as_str(), "main" | "master") { "kept" } else { "deleted" };
+        details.push(DetailRow::line(format!("{} ({fate})", clean(b)), Tone::Normal));
+    }
+    if let Some(s) = sizes {
+        let lead = if s.partial { "at least " } else { "" };
+        bullets.push((format!("Frees {lead}{}", human_bytes(s.total())), Tone::Normal));
+    }
+    let footer = "This cannot be undone.";
+    let detail = details_text(&details, footer);
+    Modal::new(&title, &detail, &["Delete Worktree and Branch", "Cancel"], 1, |_, _, _| {})
+        .irreversible(0)
+        .with_level(Level::Warning)
+        .with_summary(Summary::new(bullets.into_iter().take(3).collect(), footer, details))
+}
+
+/// Unlock: no dialog for a stale lock (its pid is known to be gone); a confirmation for a lock
+/// without a pid or whose pid's liveness is unknown. (A lock held by a running pid offers no
+/// Unlock at all.)
+pub fn unlock_dialog(row: &Row) -> Option<Modal> {
+    let lock = row.lock.as_ref()?;
+    if lock.stale() {
+        return None;
+    }
+    let title = format!("Unlock '{}'?", clean(&row.name));
+    Some(Modal::new(
+        &title,
+        "Ferrum cannot tell whether a program still uses it. Unlock only if no agent works there.",
+        &["Unlock", "Cancel"],
+        1,
+        |_, _, _| {},
+    ))
 }
 
 // ---- painting -------------------------------------------------------------------------------
