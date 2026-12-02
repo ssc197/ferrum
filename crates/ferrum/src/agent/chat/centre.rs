@@ -163,7 +163,8 @@ impl ChatView {
             Some(t) => format!("{chip} \u{b7} {t}"),
             None => chip,
         };
-        let chip_l = shape(cx, &format!("{chip_label} \u{25be}"), m.px(12.0), th.desc_fg);
+        // `sideBar.foreground`: `descriptionForeground` is 4.28:1 on the chip
+        let chip_l = shape(cx, &format!("{chip_label} \u{25be}"), m.px(12.0), th.sidebar_fg);
         let chip_w = (m.px(8.0) + m.px(12.0) + m.px(6.0) + chip_l.width() + m.px(8.0)).ceil();
         let title_max = (right_edge - x0 - m.px(12.0) - chip_w).max(m.px(40.0));
         let tl = view_kit::ellipsize(cx, &title, crate::workbench::UI_SEMIBOLD, m.ui, title_max, th.text_strong);
