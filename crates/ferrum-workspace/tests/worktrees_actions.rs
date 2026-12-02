@@ -352,3 +352,72 @@ fn no_hook_runs_even_when_trusted() {
         assert!(marker.exists(), "the test hook is not wired");
     }
 }
+
+/// `wt-x` on `feat`, and `wt-w`, detached at main, then switched to `feat` too and given
+/// `commits` more commits on it. Returns (x, w).
+fn feat_twice(fx: &Fixture, commits: usize) -> (PathBuf, PathBuf) {
+    let x = fx.add_outside("x", "feat");
+    let w = fx.root().join("wt-w");
+    fx.git(&fx.main, &["worktree", "add", "-q", "--detach", w.to_str().unwrap(), "main"]);
+    fx.git(&w, &["checkout", "-q", "--ignore-other-worktrees", "feat"]);
+    for i in 0..commits {
+        fx.commit(&w, &format!("src/feat{i}.rs"), "pub fn f() {}\n", &format!("feat {i}"));
+    }
+    (x, w)
+}
+
+fn detached_in_listing(fx: &Fixture, w: &Path) -> bool {
+    let out = fx.git(&fx.main, &["worktree", "list", "--porcelain"]);
+    out.split("\n\n").any(|rec| rec.starts_with(&format!("worktree {}\n", w.display())) && rec.contains("\ndetached"))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_being_rebased_in_another_worktree_is_kept() {
+    let fx = repo();
+    let (x, w) = feat_twice(&fx, 1);
+    // An interactive rebase that stops at its first commit: HEAD detached, the branch named
+    // only in rebase-merge/head-name.
+    fx.git(&w, &["-c", "sequence.editor=sed -i -e s/^pick/edit/", "rebase", "-q", "-i", "HEAD~1"]);
+    assert!(detached_in_listing(&fx, &w), "git lists the rebasing worktree as detached");
+    let rows = scan_with(&fx, &cx());
+    let r = remove_one(&fx, &cx(), &expect(&rows, &x), false).expect("removed");
+    assert_eq!(r.branch, None);
+    assert!(!x.exists() && branch_listed(&fx, "feat"));
+}
+
+#[test]
+fn a_branch_being_bisected_in_another_worktree_is_kept() {
+    let fx = repo();
+    let (x, w) = feat_twice(&fx, 3);
+    fx.git(&w, &["bisect", "start", "HEAD", "main"]);
+    assert!(detached_in_listing(&fx, &w), "git lists the bisecting worktree as detached");
+    let rows = scan_with(&fx, &cx());
+    let r = remove_one(&fx, &cx(), &expect(&rows, &x), false).expect("removed");
+    assert_eq!(r.branch, None);
+    assert!(!x.exists() && branch_listed(&fx, "feat"));
+}
+
+#[test]
+fn an_unreadable_rebase_state_of_a_detached_worktree_keeps_the_branch() {
+    let fx = repo();
+    let (x, w) = feat_twice(&fx, 0);
+    fx.git(&w, &["checkout", "-q", "--detach"]);
+    let admin = PathBuf::from(fx.git(&w, &["rev-parse", "--absolute-git-dir"]).trim());
+    std::fs::create_dir_all(admin.join("rebase-merge").join("head-name")).unwrap();
+    let rows = scan_with(&fx, &cx());
+    let r = remove_one(&fx, &cx(), &expect(&rows, &x), false).expect("removed");
+    assert_eq!(r.branch, None);
+    assert!(branch_listed(&fx, "feat"));
+}
+
+#[test]
+fn a_detached_worktree_without_rebase_or_bisect_does_not_keep_the_branch() {
+    let fx = repo();
+    let (x, w) = feat_twice(&fx, 0);
+    fx.git(&w, &["checkout", "-q", "--detach"]);
+    let rows = scan_with(&fx, &cx());
+    let r = remove_one(&fx, &cx(), &expect(&rows, &x), false).expect("removed");
+    assert_eq!(r.branch.as_ref().map(|(b, _)| b.as_str()), Some("feat"));
+    assert!(!branch_listed(&fx, "feat"));
+}

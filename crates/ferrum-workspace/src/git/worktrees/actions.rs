@@ -159,7 +159,8 @@ fn branch_candidate(repo: &Path, row: &Row) -> Option<(String, String)> {
 }
 
 /// A listed worktree has `b` checked out; a bare repository's HEAD naming `b` counts (and an
-/// unreadable one is taken to).
+/// unreadable one is taken to), and so does a worktree rebasing or bisecting `b`
+/// ([`rebasing_or_bisecting`]), which git lists as detached.
 fn checked_out(entries: &[ListEntry], b: &str) -> bool {
     entries.iter().any(|e| {
         if e.bare {
@@ -168,7 +169,27 @@ fn checked_out(entries: &[ListEntry], b: &str) -> bool {
                 Err(_) => true,
             }
         } else {
-            e.branch.as_deref() == Some(b)
+            e.branch.as_deref() == Some(b) || rebasing_or_bisecting(e, b)
+        }
+    })
+}
+
+/// The worktree's git directory names `b` in `rebase-merge/head-name`, `rebase-apply/head-name`
+/// (`refs/heads/<b>`) or `BISECT_START` (`<b>` or `refs/heads/<b>`): a rebase or bisect started
+/// on `b` and not finished, during which git lists the worktree as detached. For a detached
+/// worktree any doubt counts as yes: its git directory cannot be found (the folder or its
+/// `.git` is gone), or a state file exists but cannot be read.
+fn rebasing_or_bisecting(e: &ListEntry, b: &str) -> bool {
+    let Some(gd) = super::git_dir_of(&e.path) else { return e.detached };
+    let full = format!("refs/heads/{b}");
+    ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"].iter().any(|rel| {
+        match std::fs::read_to_string(gd.join(rel)) {
+            Ok(t) => {
+                let t = t.trim();
+                t == full || (*rel == "BISECT_START" && t == b)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => e.detached,
         }
     })
 }
