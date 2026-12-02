@@ -65,6 +65,9 @@ pub fn decorate_status(wb: &mut Workbench) {
             Phase::Connected => (r.label(), format!("Editing on {}", r.label())),
             Phase::Opening | Phase::Connecting => ("Opening Remote…".into(), format!("Connecting to {}", r.label())),
             Phase::Installing => (format!("Installing Ferrum server in {}…", r.distro_or_default()), format!("Copying the Ferrum server to {} (once per Ferrum version)", r.label())),
+            Phase::NeedsServer(id) if crate::components::is_downloading(wb, id) => {
+                ("Needs the Ferrum server".into(), format!("Downloading the Ferrum server for {}. It connects when the download is done.", r.label()))
+            }
             Phase::NeedsServer(_) => ("Needs the Ferrum server".into(), format!("{} has no Ferrum server: download it to connect.", r.label())),
             Phase::SigningIn(why) => (format!("{}: sign in in the terminal…", r.label()), format!("ssh needs you: {why}. Answer its prompts in the terminal.")),
             Phase::Disconnected(why) => (format!("Disconnected from {}", r.label()), format!("The connection was lost: {why}. Click for options.")),
@@ -210,7 +213,10 @@ pub fn show_menu(wb: &mut Workbench) {
     match &wb.host {
         // SSH / container windows: VS Code's Remote-SSH / Dev Containers entries.
         Host::Remote(r) if !r.is_wsl() => {
-            if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_)) {
+            if matches!(r.phase, Phase::NeedsServer(_)) {
+                add("Download Ferrum server", "ferrum.remote.downloadServer", &r.label());
+            }
+            if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_) | Phase::NeedsServer(_)) {
                 add("Reconnect", "ferrum.remote.reconnect", &r.label());
             }
             add("Close Remote Connection", "workbench.action.remote.close", "Remote");
@@ -224,7 +230,10 @@ pub fn show_menu(wb: &mut Workbench) {
             add("Show Log", "remote-wsl.showLog", "Remote");
         }
         Host::Remote(r) => {
-            if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_)) {
+            if matches!(r.phase, Phase::NeedsServer(_)) {
+                add("Download Ferrum server", "ferrum.remote.downloadServer", &r.label());
+            }
+            if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_) | Phase::NeedsServer(_)) {
                 add("Reconnect", "ferrum.remote.reconnect", &r.label());
             }
             if r.folder.is_some() && matches!(r.authority, Authority::Wsl(_)) {
@@ -370,6 +379,10 @@ pub fn register(wb: &mut Workbench) {
         })
         .category("WSL"),
     );
+    r.register(Command::new("ferrum.remote.downloadServer", "Download Ferrum Server", |wb, cx, _| {
+        crate::components::server::download_for_window(wb);
+        cx.request_redraw();
+    }).category("Remote"));
     r.register(Command::new("ferrum.remote.reconnect", "Reconnect", |wb, cx, _| super::reconnect(wb, cx)).category("Remote"));
     r.register(
         Command::new("ferrum.remote.dontShowMntWarning", "Don't Show the Windows Drive Warning Again", |wb, _cx, _| {

@@ -25,15 +25,25 @@ use std::path::{Path, PathBuf};
 
 include!(concat!(env!("OUT_DIR"), "/server_embed.rs"));
 
+/// What was on this computer when no copy could be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// No copy anywhere: "not installed".
+    Nothing,
+    /// A copy whose size or checksum did not match this build's list (logged, never used).
+    Refused,
+    /// A copy that could not be read or is not a file (logged): not a mismatch.
+    Unusable,
+}
+
 /// What [`server_for`] found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServerBin {
     /// The server, verified when the build has an entry for it.
     Bytes(Cow<'static, [u8]>),
     /// The build has an entry but no source holds a matching copy: it can be downloaded.
-    /// `refused`: a copy was found and did not match (it was logged and never used), so the
-    /// message says that and not "not installed".
-    Missing { id: &'static str, size: u64, sha256: [u8; 32], refused: bool },
+    /// `found` says why the user is asked, so the message is true.
+    Missing { id: &'static str, size: u64, sha256: [u8; 32], found: Found },
 }
 
 /// The component id of the server for `uname -m` output `arch`.
@@ -91,7 +101,7 @@ fn choose_logged(
         };
     };
     let named = env.map(|p| (ENV_PLACE, p));
-    let mut refused = false;
+    let mut found = Found::Nothing;
     for (place, path) in named.iter().chain(candidates.iter()) {
         match read_verified(path, e) {
             Ok(bytes) => return Ok(ServerBin::Bytes(Cow::Owned(bytes))),
@@ -101,12 +111,20 @@ fn choose_logged(
             Err(err) => {
                 // Only a copy that was there and did not match is "refused"; an environment
                 // variable naming nothing is logged but nothing was found.
-                refused |= err != VerifyError::Missing;
+                match err {
+                    VerifyError::Missing => {}
+                    VerifyError::Size { .. } | VerifyError::Mismatch => found = Found::Refused,
+                    VerifyError::NotAFile | VerifyError::Io(_) => {
+                        if found == Found::Nothing {
+                            found = Found::Unusable;
+                        }
+                    }
+                }
                 log(format!("{}: the copy in the {place} ({}) was not used: {}", e.id, path.display(), err.message()));
             }
         }
     }
-    Ok(ServerBin::Missing { id: static_id(&e.id), size: e.size, sha256: e.sha256, refused })
+    Ok(ServerBin::Missing { id: static_id(&e.id), size: e.size, sha256: e.sha256, found })
 }
 
 fn choose(env: Option<PathBuf>, candidates: &[(&'static str, PathBuf)], entry: Option<&Entry>, embedded: Option<&'static [u8]>) -> Result<ServerBin, Fail> {
@@ -232,7 +250,7 @@ mod tests {
         let e = entry_of(b"the server");
         assert_eq!(run(Some(good), &[], Some(&e), None).0, bytes(b"the server"));
         let (r, logs) = run(Some(bad), &[], Some(&e), None);
-        assert!(matches!(r, Ok(ServerBin::Missing { refused: true, .. })), "a refused copy is said to be refused: {r:?}");
+        assert!(matches!(r, Ok(ServerBin::Missing { found: Found::Refused, .. })), "a refused copy is said to be refused: {r:?}");
         assert_eq!(logs.len(), 1);
         assert!(logs[0].contains("environment variable"), "{logs:?}");
     }
@@ -270,12 +288,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_mismatch_is_refused_other_trouble_is_unusable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let e = entry_of(b"the server");
+        let say = |p: PathBuf| match run(None, &[("store", p)], Some(&e), None).0 {
+            Ok(ServerBin::Missing { found, .. }) => found,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(say(file(&d, "same-size", b"the sErver")), Found::Refused);
+        assert_eq!(say(file(&d, "short", b"the")), Found::Refused);
+        assert_eq!(say(d.path().to_path_buf()), Found::Unusable, "a directory is not a copy");
+        let locked = file(&d, "locked", b"the server");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        if std::fs::read(&locked).is_err() {
+            assert_eq!(say(locked), Found::Unusable, "a read error is not a mismatch");
+        }
+    }
+
+    #[test]
     fn refused_is_only_for_a_copy_that_was_there() {
         let d = tempfile::tempdir().unwrap();
         let e = entry_of(b"the server");
         // An environment variable naming nothing: logged, but nothing was found and refused.
         let (r, logs) = run(Some(d.path().join("none")), &[], Some(&e), None);
-        assert!(matches!(r, Ok(ServerBin::Missing { refused: false, .. })), "{r:?}");
+        assert!(matches!(r, Ok(ServerBin::Missing { found: Found::Nothing, .. })), "{r:?}");
         assert_eq!(logs.len(), 1);
     }
 
@@ -295,7 +332,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let e = entry_of(b"the server");
         let (r, logs) = run(None, &[("store", d.path().join("none"))], Some(&e), Some(b"emb"));
-        assert_eq!(r, Ok(ServerBin::Missing { id: "server-x86_64", size: e.size, sha256: e.sha256, refused: false }));
+        assert_eq!(r, Ok(ServerBin::Missing { id: "server-x86_64", size: e.size, sha256: e.sha256, found: Found::Nothing }));
         assert!(logs.is_empty());
     }
 

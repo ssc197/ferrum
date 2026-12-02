@@ -337,6 +337,8 @@ impl Workbench {
         self.toasts.dismiss_key(crate::host::ui::TOAST_DISCONNECTED);
         self.toasts.dismiss_key(crate::host::ui::TOAST_FAILED);
         self.toasts.dismiss_key(crate::host::ui::TOAST_MNT);
+        // The prompt for the old window's server: nothing here waits for it any more.
+        self.toasts.dismiss_key(crate::components::server::TOAST);
         self.trust = Default::default();
         crate::trust::set_open_folder(None);
         self.settings = crate::trust::load_settings(None, true);

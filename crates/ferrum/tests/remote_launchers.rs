@@ -596,12 +596,24 @@ fn comp(e: &Env) -> Comp {
 }
 
 fn run_comp(e: &Env, c: &Comp, script: &str) -> Run {
+    run_comp_on(e, c, Launcher::Ssh, script)
+}
+
+fn run_comp_on(e: &Env, c: &Comp, l: Launcher, script: &str) -> Run {
     let env: Vec<(&str, &str)> = c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    run_full(e, Some(Launcher::Ssh), script, &env, false)
+    run_full(e, Some(l), script, &env, false)
+}
+
+fn size_mb(c: &Comp) -> String {
+    format!("{:.1} MB", c.bytes.len() as f64 / 1_000_000.0)
+}
+
+fn needs_text_for(c: &Comp, label: &str) -> String {
+    format!("Ferrum needs its server for {label} ({} download).", size_mb(c))
 }
 
 fn needs_text(c: &Comp) -> String {
-    format!("Ferrum needs its server for SSH: devbox ({:.1} MB download).", c.bytes.len() as f64 / 1_000_000.0)
+    needs_text_for(c, "SSH: devbox")
 }
 
 /// The server's exec line on the fake ssh: the channel that runs it.
@@ -609,20 +621,21 @@ fn executed_server(e: &Env) -> bool {
     remote_fakes::log_lines(&e.log).iter().any(|l| l.ends_with("--stdio']"))
 }
 
-#[test]
-fn server_is_downloaded_on_first_connect() {
+const INSTALL: &str = "cmd ferrum.components.install {\"id\": \"server-x86_64\", \"then\": \"resumeRemote\"}";
+
+fn downloaded_on_first_connect(l: Launcher) {
     let e = env();
-    record_trust(&e, Launcher::Ssh, false);
+    record_trust(&e, l, false);
     let c = comp(&e);
     let script = format!(
         "wait-for 60000 /notifications contains \"{}\"\n\
          wait-for 5000 /remote/state == \"needsServer\"\n\
          assert-state /statusById/status.remote \"Needs the Ferrum server\"\n\
-         cmd ferrum.components.install {{\"id\": \"server-x86_64\", \"then\": \"resumeRemote\"}}\n\
+         {INSTALL}\n\
          wait-for 60000 /remote/state == \"connected\"\nsettle",
-        needs_text(&c)
+        needs_text_for(&c, &l.label())
     );
-    let r = run_comp(&e, &c, &script);
+    let r = run_comp_on(&e, &c, l, &script);
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert_eq!(r.state["remote"]["state"], "connected");
     assert_eq!(uploads(&e), 1, "one upload");
@@ -632,6 +645,7 @@ fn server_is_downloaded_on_first_connect() {
     assert_eq!(std::fs::read(&inst[0]).unwrap(), c.bytes);
     assert!(r.err.contains("sha256 verified on the host"), "{}", tail(&r.err));
 }
+both!(server_is_downloaded_on_first_connect, downloaded_on_first_connect);
 
 #[test]
 fn server_already_on_the_host_needs_no_download() {
@@ -719,6 +733,186 @@ fn a_cancelled_download_leaves_the_connection_asking() {
     assert_eq!(r.state["remote"]["state"], "needsServer");
     assert_eq!(uploads(&e), 0);
     assert!(!executed_server(&e));
+}
+
+// ---- how a wait for the server ends
+
+fn notified(r: &Run, text: &str) -> bool {
+    r.state["notifications"].as_array().unwrap().iter().any(|t| t.as_str().is_some_and(|t| t.contains(text)))
+}
+
+/// A download that holds back after 1 MB until the script writes `release`.
+fn hold(e: &Env, c: &Comp) -> String {
+    let release = e.root.join("release");
+    c.release.set_fault(&c.path, Some(ferrum_components::fake_release::Fault::HoldUntil { after: 1_000_000, release: release.clone() }));
+    release.display().to_string()
+}
+
+#[test]
+fn leaving_the_window_removes_the_prompt() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let wait = format!("wait-for 60000 /notifications contains \"{}\"\n", needs_text(&c));
+    // Close the remote connection: back to a local window with no needs-server notice.
+    let r = run_comp(&e, &c, &format!("{wait}cmd workbench.action.remote.close\nsettle"));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["host"], "local");
+    assert!(!notified(&r, "needs its server"), "{}", r.state["notifications"]);
+    // Connect to another host instead: only that host's prompt is there.
+    let other = needs_text_for(&c, "SSH: other");
+    let script = format!("{wait}cmd opensshremotes.openEmptyWindowInCurrentWindow {{\"host\": \"other\"}}\nwait-for 60000 /notifications contains \"{other}\"\nsettle");
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(!notified(&r, &needs_text(&c)), "{}", r.state["notifications"]);
+    assert!(notified(&r, &other));
+}
+
+#[test]
+fn a_download_that_cannot_start_asks_again_and_the_menu_is_the_way_back() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    // A source that is neither https nor an absolute folder: the download cannot start.
+    std::fs::write(e.cfg.join("settings.json"), "{\"ferrum.components.source\": \"relative/dir\"}").unwrap();
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         click-toast Download\n\
+         wait-for 20000 /notifications contains \"The download failed. A components source must be an https URL or an absolute folder path. Ferrum still needs its server for SSH: devbox\"\n\
+         assert-state /remote/state \"needsServer\"\n\
+         cmd notifications.clearAll\n\
+         assert-state /toasts []\n\
+         cmd workbench.action.remote.showMenu\n\
+         wait-for 5000 /quickInput/items contains \"Download Ferrum server\"\n\
+         assert-state /quickInput/items [\"Download Ferrum server\",\"Reconnect\",\"Close Remote Connection\",\"Reopen Folder Locally\",\"Connect Current Window to Host...\",\"Attach to Running Container...\",\"Connect to WSL\",\"Recent Remotes...\",\"Show Log\"]\n\
+         key enter\n\
+         wait-for 20000 /notifications contains \"The download failed.\"\n\
+         cmd notifications.clearAll\n\
+         cmd workbench.action.remote.showMenu\n\
+         wait-for 5000 /quickInput/items contains \"Reconnect\"\n\
+         key down\nkey enter\n\
+         wait-for 20000 /notifications contains \"{}\"\n\
+         assert-state /remote/state \"needsServer\"\nsettle",
+        needs_text(&c),
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(uploads(&e), 0);
+    assert!(!executed_server(&e));
+}
+
+#[test]
+fn a_download_from_the_components_command_resumes_the_waiting_connection() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let release = hold(&e, &c);
+    // Started with no follow-up, after the connection already asked.
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         cmd ferrum.components.install {{\"id\": \"server-x86_64\"}}\n\
+         wait-for 20000 /components/jobs/server-x86_64/done > 0\n\
+         write-file {release} go\n\
+         wait-for 60000 /remote/state == \"connected\"\nsettle",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "connected");
+    assert_eq!(uploads(&e), 1);
+    assert_eq!(c.release.hits(&c.path), 1);
+}
+
+#[test]
+fn a_connection_that_needs_the_server_while_it_downloads_resumes_when_it_ends() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let release = hold(&e, &c);
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         cmd ferrum.components.install {{\"id\": \"server-x86_64\"}}\n\
+         wait-for 20000 /components/jobs/server-x86_64/done > 0\n\
+         cmd ferrum.remote.reconnect\n\
+         wait-for 60000 /notifications contains \"Ferrum is downloading its server for SSH: devbox ({}). It connects when the download is done.\"\n\
+         assert-state /remote/state \"needsServer\"\n\
+         write-file {release} go\n\
+         wait-for 60000 /remote/state == \"connected\"\nsettle",
+        needs_text(&c),
+        size_mb(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "connected");
+    assert_eq!(c.release.hits(&c.path), 1, "one download for both");
+    assert!(!notified(&r, "is downloading its server"), "the notice goes when it connects");
+}
+
+#[test]
+fn a_download_that_ends_after_the_window_moved_on_resumes_nothing() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let release = hold(&e, &c);
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         {INSTALL}\n\
+         wait-for 20000 /components/jobs/server-x86_64/done > 0\n\
+         cmd workbench.action.remote.close\n\
+         write-file {release} go\n\
+         wait-for 20000 /components/installed/server-x86_64 == \"downloaded\"\n\
+         wait 1000\nsettle",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["host"], "local", "no connection was started");
+    assert_eq!(uploads(&e), 0);
+    assert!(!executed_server(&e));
+}
+
+#[test]
+fn a_late_end_of_a_cancelled_download_does_nothing() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let release = hold(&e, &c);
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         {INSTALL}\n\
+         wait-for 20000 /components/jobs/server-x86_64/done > 0\n\
+         cmd ferrum.components.cancel {{\"id\": \"server-x86_64\"}}\n\
+         wait-for 20000 /notifications contains \"The download was cancelled.\"\n\
+         write-file {release} go\n\
+         wait 1500\nsettle",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "needsServer");
+    assert_eq!(uploads(&e), 0);
+    assert!(!executed_server(&e));
+}
+
+#[test]
+fn the_status_tooltip_follows_the_download() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let release = hold(&e, &c);
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         assert-state /statusTooltips/status.remote \"SSH: devbox has no Ferrum server: download it to connect.\"\n\
+         {INSTALL}\n\
+         wait-for 20000 /components/jobs/server-x86_64/done > 0\n\
+         assert-state /statusTooltips/status.remote \"Downloading the Ferrum server for SSH: devbox. It connects when the download is done.\"\n\
+         write-file {release} go\n\
+         wait-for 60000 /remote/state == \"connected\"",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
 }
 
 // ------------------------------------------------------------------------ containers only

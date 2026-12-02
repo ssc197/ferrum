@@ -229,26 +229,38 @@ fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
     wb.notify(level, text);
 }
 
-/// Start downloading `id` on its own thread. Nothing happens if it is already running.
+/// Is this window downloading `id` now?
+pub fn is_downloading(wb: &Workbench, id: &str) -> bool {
+    wb.components.jobs.iter().any(|j| j.id == id)
+}
+
+/// Start downloading `id` on its own thread. Nothing happens if it is already running (a
+/// follow-up asked for now is kept). A download that cannot start is reported, and a connection
+/// that waited for it is asked again, as after a failed download.
 pub fn download(wb: &mut Workbench, id: &str, then: After) {
+    if let Err(text) = try_download(wb, id, then) {
+        fail(wb, id, Level::Error, &text);
+        if then == After::ResumeRemote {
+            server::download_ended(wb, id, false, &text);
+        }
+    }
+}
+
+fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String> {
     let Some(e) = entry(id) else {
-        let text = if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) };
-        return fail(wb, id, Level::Error, &text);
+        return Err(if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) });
     };
     // Already running: nothing starts, but a follow-up asked for now is not lost.
     if let Some(a) = wb.components.jobs.iter_mut().find(|j| j.id == id) {
         a.after = merged_after(a.after, then);
-        return;
+        return Ok(());
     }
-    let Some(store) = store() else { return fail(wb, id, Level::Error, NO_STORE) };
+    let Some(store) = store() else { return Err(NO_STORE.to_string()) };
     // User layer only: a workspace must not choose where components come from.
     let setting = ferrum_workspace::settings::lookup(wb.settings.user_layer(), "ferrum.components.source")
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
-    let source = match source::parse_source(&setting, RELEASE_BASE) {
-        Ok(s) => s,
-        Err(m) => return fail(wb, id, Level::Error, &m),
-    };
+    let source = source::parse_source(&setting, RELEASE_BASE)?;
     let (tx, rx) = crossbeam_channel::unbounded();
     let req = Request { entry: e.clone(), version: VERSION.to_string(), source, store: store.root().to_path_buf(), stall: fetch::STALL };
     match fetch::start(req, tx, wb.waker.clone()) {
@@ -256,8 +268,11 @@ pub fn download(wb: &mut Workbench, id: &str, then: After) {
             wb.components.last_error = wb.components.last_error.take().filter(|(i, _)| i != id);
             wb.components.jobs.push(Active { id: id.to_string(), job, after: then, rx, progress: None });
             refresh_status(wb);
+            // A connection that waits for it shows that it is downloading.
+            wb.update_builtin_status();
+            Ok(())
         }
-        Err(err) => fail(wb, id, Level::Error, &format!("Ferrum could not start the download: {err}.")),
+        Err(err) => Err(format!("Ferrum could not start the download: {err}.")),
     }
 }
 
@@ -392,8 +407,9 @@ fn failed(wb: &mut Workbench, id: &str, error: &FetchError, after: After) {
     fail(wb, id, if cancelled { Level::Info } else { Level::Error }, &error.message());
     // A connection that waited for this file says so: it is still waiting, and asks again.
     if after == After::ResumeRemote {
-        server::download_ended(wb, id, cancelled);
+        server::download_ended(wb, id, cancelled, &error.message());
     }
+    wb.update_builtin_status();
 }
 
 /// What the finished download was for. The tasks that need it replace these arms.

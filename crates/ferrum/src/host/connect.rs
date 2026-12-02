@@ -133,36 +133,55 @@ pub(super) enum ServerStep {
     /// The host already holds this build's server (by the manifest hash): its path there.
     AlreadyInstalled(String),
     /// Neither this computer nor the host has it: it has to be downloaded here first.
-    /// `refused`: a copy on this computer was found and did not match what this build expects.
-    NeedsServer { id: &'static str, size: u64, refused: bool },
+    /// `found`: what this computer had, so the message is true.
+    NeedsServer { id: &'static str, size: u64, found: bundle::Found },
 }
 
 /// The server for a host whose `uname -m` is `arch`: the verified bytes, a copy the host already
 /// has, or the need to download. The one function both `install_via` and `bootstrap_wsl` use.
 pub(super) fn server_or_needs<R: WslRunner>(installer: &Installer<'_, R>, version: &str, arch: &str) -> Result<ServerStep, String> {
-    step_for(installer, version, bundle::server_for(arch)?)
+    server_or_needs_with(installer, version, || bundle::server_for(arch))
+}
+
+/// [`server_or_needs`] over a search `find`. When the host has none either, the search runs once
+/// more before the user is asked: a download that finished while the host was probed is a copy
+/// here, and asking for it again would download it twice. (This runs on the bootstrap thread,
+/// where reading and hashing the file is allowed.)
+pub(super) fn server_or_needs_with<R: WslRunner>(installer: &Installer<'_, R>, version: &str, find: impl Fn() -> Result<bundle::ServerBin, String>) -> Result<ServerStep, String> {
+    match step_for(installer, version, find()?)? {
+        ServerStep::NeedsServer { .. } => match find()? {
+            bundle::ServerBin::Bytes(b) => Ok(ServerStep::Upload(b)),
+            again => step_for(installer, version, again),
+        },
+        step => Ok(step),
+    }
 }
 
 /// [`server_or_needs`] over what the search found. With no verified bytes here, the host is
 /// asked for the build under the manifest's hash.
 ///
-/// Trust: the host's answer (a size, and a SHA-256 where it has `sha256sum`) comes from commands
-/// run on the host, so a host can claim anything about its own copy. That decides only whether
-/// the host runs the file it holds (it can run anything anyway) and whether an upload is
-/// skipped; it never touches what this computer verifies, uploads or runs. A host with no
-/// `sha256sum` is taken on its size alone, as `ensure_probed` already does for an upload.
+/// Trust: the host's answer (a size, and a SHA-256 where it has a hashing tool) comes from
+/// commands run on the host, so a host can claim anything about its own copy. That decides only
+/// whether the host runs the file it holds (it can run anything anyway) and whether an upload is
+/// skipped; it never touches what this computer verifies, uploads or runs. With no verified
+/// bytes here and a host with no hashing tool at all, the copy is taken on its size alone (and
+/// the log says so); with the bytes here, such a host is sent them again (`installed_matches`).
 pub(super) fn step_for<R: WslRunner>(installer: &Installer<'_, R>, version: &str, found: bundle::ServerBin) -> Result<ServerStep, String> {
     match found {
         bundle::ServerBin::Bytes(bin) => Ok(ServerStep::Upload(bin)),
-        bundle::ServerBin::Missing { id, size, sha256, refused } => {
+        bundle::ServerBin::Missing { id, size, sha256, found } => {
             let hex = ferrum_components::hash::to_hex(&sha256);
             let build = build_id_from_hash(version, &hex);
             let probe = installer.probe(&build).map_err(|e| e.to_string())?;
             match &probe.installed {
                 Some((have, sum)) if *have == size && sum.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&hex)) => {
+                    log::info!(
+                        "remote: server on the host already installed ({})",
+                        if sum.is_some() { "sha256 matches the built-in checksum" } else { "size only: the host has no hashing tool" }
+                    );
                     Ok(ServerStep::AlreadyInstalled(format!("{}/{build}/ferrum-server", probe.root.trim_end_matches('/'))))
                 }
-                _ => Ok(ServerStep::NeedsServer { id, size, refused }),
+                _ => Ok(ServerStep::NeedsServer { id, size, found }),
             }
         }
     }
@@ -188,20 +207,17 @@ pub(super) fn install_server<R: WslRunner>(installer: &Installer<'_, R>, label: 
         return Err(format!("{label} runs {what}: the Ferrum server supports Linux hosts only ({what} hosts are not supported yet)"));
     }
     let bin = match server_or_needs(installer, version, &probe.arch)? {
-        ServerStep::AlreadyInstalled(path) => {
-            log::info!("remote: server on {label} already installed (matches the built-in checksum)");
-            return Ok(Some(path));
-        }
-        ServerStep::NeedsServer { id, size, refused } => {
+        ServerStep::AlreadyInstalled(path) => return Ok(Some(path)),
+        ServerStep::NeedsServer { id, size, found } => {
             log::info!("remote: {label} has no {id} and this computer has none: asking to download it");
-            send(Boot::NeedsServer { id, size, refused });
+            send(Boot::NeedsServer { id, size, found });
             return Ok(None);
         }
         ServerStep::Upload(bin) => bin,
     };
     let id = build_id(version, &bin);
     let probe = installer.probe(&id).map_err(|e| e.to_string())?;
-    if probe.installed.as_ref().is_none_or(|(size, _)| *size != bin.len() as u64) {
+    if !ferrum_remote::bootstrap::installed_matches(&probe, bin.len() as u64, &ferrum_components::hash::to_hex(&digest_of(&bin))) {
         send(Boot::Installing);
     }
     let done = installer.ensure_probed(version, &bin, &probe).map_err(|e| e.to_string())?;
@@ -210,6 +226,12 @@ pub(super) fn install_server<R: WslRunner>(installer: &Installer<'_, R>, label: 
         v => log::warn!("remote: server on {label} {}; the host has no SHA-256 tool, verified: {}", if done.uploaded { "uploaded" } else { "present" }, v.unwrap_or("size only")),
     }
     Ok(Some(done.path))
+}
+
+fn digest_of(bin: &[u8]) -> [u8; 32] {
+    let mut h = ferrum_components::hash::Sha256::new();
+    h.update(bin);
+    h.finish()
 }
 
 /// [`install_server`] for an SSH host or a container.
@@ -277,7 +299,7 @@ pub fn task_exited(wb: &mut Workbench, tag: &str, code: Option<i32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_components::hash::Sha256;
+    use ferrum_components::hash::{Sha256, to_hex};
     use ferrum_remote::bootstrap::{LocalRunner, build_id_from_hash};
     use std::borrow::Cow;
     use std::os::unix::fs::PermissionsExt;
@@ -291,32 +313,55 @@ mod tests {
     }
 
     fn missing(b: &[u8]) -> bundle::ServerBin {
-        bundle::ServerBin::Missing { id: "server-x86_64", size: b.len() as u64, sha256: digest(b), refused: false }
+        bundle::ServerBin::Missing { id: "server-x86_64", size: b.len() as u64, sha256: digest(b), found: bundle::Found::Nothing }
     }
 
-    /// The remote side run on this machine, with its install root in a temporary directory.
+    /// The remote side run on this machine with a `PATH` of its own: the few tools the probe
+    /// needs, and the hashing tool the test chooses (a fake `shasum` that says what the test
+    /// decides, so no test depends on what this machine has installed).
     struct Fx {
         dir: tempfile::TempDir,
         runner: LocalRunner,
     }
 
-    fn fx() -> Fx {
+    fn find_tool(name: &str) -> std::path::PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join(name)).find(|p| p.is_file()).unwrap_or_else(|| panic!("{name} not found"))
+    }
+
+    fn fx_with(shasum: bool) -> Fx {
         let dir = tempfile::tempdir().unwrap();
-        let runner = LocalRunner { env: vec![("HOME".into(), dir.path().display().to_string())] };
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for t in ["sh", "uname", "ls", "wc", "tr", "cut", "cat"] {
+            std::os::unix::fs::symlink(find_tool(t), bin.join(t)).unwrap();
+        }
+        if shasum {
+            // `shasum -a 256 <file>`: the hash of BIN for BIN's bytes, zeros for anything else.
+            let script = format!("#!/bin/sh\nif [ \"$(cat \"$3\")\" = \"{}\" ]; then echo \"{}  $3\"; else echo \"{}  $3\"; fi\n", String::from_utf8_lossy(BIN), to_hex(&digest(BIN)), "0".repeat(64));
+            std::fs::write(bin.join("shasum"), script).unwrap();
+            std::fs::set_permissions(bin.join("shasum"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runner = LocalRunner { env: vec![("HOME".into(), dir.path().display().to_string()), ("PATH".into(), bin.display().to_string())] };
         Fx { dir, runner }
+    }
+
+    fn fx() -> Fx {
+        fx_with(true)
     }
 
     impl Fx {
         fn root(&self) -> String {
             self.dir.path().join("root").display().to_string()
         }
+        fn installer(&self) -> Installer<'_, LocalRunner> {
+            Installer::new(&self.runner, "Local").with_root(&self.root())
+        }
         fn step(&self, found: bundle::ServerBin) -> Result<ServerStep, String> {
-            let installer = Installer::new(&self.runner, "Local").with_root(&self.root());
-            step_for(&installer, "0.1.0", found)
+            step_for(&self.installer(), "0.1.0", found)
         }
         /// A copy of the server on the "host" under the build id of `BIN`.
         fn put(&self, content: &[u8]) -> String {
-            let d = format!("{}/{}", self.root(), build_id_from_hash("0.1.0", &ferrum_components::hash::to_hex(&digest(BIN))));
+            let d = format!("{}/{}", self.root(), build_id_from_hash("0.1.0", &to_hex(&digest(BIN))));
             std::fs::create_dir_all(&d).unwrap();
             let f = format!("{d}/ferrum-server");
             std::fs::write(&f, content).unwrap();
@@ -328,7 +373,7 @@ mod tests {
     #[test]
     fn needs_server_when_neither_side_has_it() {
         let f = fx();
-        assert_eq!(f.step(missing(BIN)), Ok(ServerStep::NeedsServer { id: "server-x86_64", size: BIN.len() as u64, refused: false }));
+        assert_eq!(f.step(missing(BIN)), Ok(ServerStep::NeedsServer { id: "server-x86_64", size: BIN.len() as u64, found: bundle::Found::Nothing }));
     }
 
     #[test]
@@ -341,7 +386,7 @@ mod tests {
     #[test]
     fn a_copy_on_the_host_that_differs_is_not_used() {
         let f = fx();
-        // Same size, other bytes: the host's own sha256sum says so.
+        // Same size, other bytes: the host's hashing tool says so.
         f.put(b"the verified server bytez");
         assert!(matches!(f.step(missing(BIN)), Ok(ServerStep::NeedsServer { .. })));
         // Other size.
@@ -350,9 +395,44 @@ mod tests {
     }
 
     #[test]
+    fn a_host_with_no_hashing_tool_is_taken_on_size_when_we_hold_nothing() {
+        let f = fx_with(false);
+        let path = f.put(b"the verified server bytez");
+        assert_eq!(f.step(missing(BIN)), Ok(ServerStep::AlreadyInstalled(path)), "the only evidence left is the size");
+        // And the probe really has no hash, so with the bytes in hand that copy is not trusted.
+        let hash = to_hex(&digest(BIN));
+        let probe = f.installer().probe(&build_id_from_hash("0.1.0", &hash)).unwrap();
+        assert!(matches!(probe.installed, Some((25, None))), "{probe:?}");
+        assert!(!ferrum_remote::bootstrap::installed_matches(&probe, BIN.len() as u64, &hash));
+    }
+
+    #[test]
+    fn a_host_with_only_shasum_gets_its_hash_used() {
+        let f = fx();
+        f.put(BIN);
+        let hash = to_hex(&digest(BIN));
+        let probe = f.installer().probe(&build_id_from_hash("0.1.0", &hash)).unwrap();
+        assert_eq!(probe.installed, Some((BIN.len() as u64, Some(hash.clone()))));
+        assert!(ferrum_remote::bootstrap::installed_matches(&probe, BIN.len() as u64, &hash));
+    }
+
+    #[test]
     fn upload_when_the_store_has_it() {
         let f = fx();
         let got = f.step(bundle::ServerBin::Bytes(Cow::Owned(BIN.to_vec())));
         assert_eq!(got, Ok(ServerStep::Upload(Cow::Owned(BIN.to_vec()))));
+    }
+
+    #[test]
+    fn a_copy_that_landed_while_the_host_was_probed_is_uploaded_not_asked_for() {
+        let f = fx();
+        let calls = std::cell::Cell::new(0);
+        let got = server_or_needs_with(&f.installer(), "0.1.0", || {
+            calls.set(calls.get() + 1);
+            // The first look finds nothing; the second (after the host was asked) finds the file.
+            Ok(if calls.get() == 1 { missing(BIN) } else { bundle::ServerBin::Bytes(Cow::Owned(BIN.to_vec())) })
+        });
+        assert_eq!(got, Ok(ServerStep::Upload(Cow::Owned(BIN.to_vec()))));
+        assert_eq!(calls.get(), 2);
     }
 }

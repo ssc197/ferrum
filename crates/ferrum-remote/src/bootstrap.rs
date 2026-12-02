@@ -270,8 +270,24 @@ pub fn build_id_from_hash(version: &str, sha256_hex: &str) -> String {
     format!("{version}-{}", sha256_hex.chars().take(16).collect::<String>().to_ascii_lowercase())
 }
 
-const PROBE_SCRIPT: &str = r#"set -u
-root="${1:-}"; build="$2"
+/// The SHA-256 of the file `$1`, empty when the host has no hashing tool at all: the one chain
+/// both the probe and the install script use (`sha256sum`, `shasum -a 256`, `openssl dgst`).
+macro_rules! h256_fn {
+    () => {
+        r#"h256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 -r "$1" | cut -d' ' -f1
+  fi
+}
+"#
+    };
+}
+
+const PROBE_SCRIPT: &str = concat!(
+    "set -u\n",
+    h256_fn!(),
+    r#"root="${1:-}"; build="$2"
 [ -n "$root" ] || root="$HOME/.ferrum-server"
 printf 'root=%s\n' "$root"
 printf 'os=%s\n' "$(uname -s)"
@@ -282,14 +298,17 @@ f="$root/$build/ferrum-server"
 if [ -f "$f" ] && [ -x "$f" ]; then
   printf 'installed=1\n'
   printf 'size=%s\n' "$(wc -c < "$f" | tr -d ' ')"
-  if command -v sha256sum >/dev/null 2>&1; then printf 'sha256=%s\n' "$(sha256sum "$f" | cut -d' ' -f1)"; fi
+  h=$(h256 "$f"); if [ -n "$h" ]; then printf 'sha256=%s\n' "$h"; fi
 else
   printf 'installed=0\n'
 fi
-"#;
+"#
+);
 
-const INSTALL_SCRIPT: &str = r#"set -eu
-root="${1:-}"; build="$2"; size="$3"; hash="$4"
+const INSTALL_SCRIPT: &str = concat!(
+    "set -eu\n",
+    h256_fn!(),
+    r#"root="${1:-}"; build="$2"; size="$3"; hash="$4"
 [ -n "$root" ] || root="$HOME/.ferrum-server"
 case "$root" in /*) ;; *) echo "install root must be absolute" >&2; exit 2;; esac
 [ "$root" != "/" ] || { echo "refusing / as install root" >&2; exit 2; }
@@ -301,11 +320,7 @@ trap 'rm -f "$t"' EXIT
 cat > "$t"
 got=$(wc -c < "$t" | tr -d ' ')
 [ "$got" = "$size" ] || { echo "size mismatch: got $got, expected $size" >&2; exit 3; }
-h=
-if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum "$t" | cut -d' ' -f1)
-elif command -v shasum >/dev/null 2>&1; then h=$(shasum -a 256 "$t" | cut -d' ' -f1)
-elif command -v openssl >/dev/null 2>&1; then h=$(openssl dgst -sha256 -r "$t" | cut -d' ' -f1)
-fi
+h=$(h256 "$t")
 if [ -n "$h" ]; then
   [ "$h" = "$hash" ] || { echo "hash mismatch" >&2; exit 4; }
   echo "verified=sha256"
@@ -325,7 +340,8 @@ for v in "$root"/*; do
   rm -rf "$v"
 done
 echo "installed=$d/ferrum-server"
-"#;
+"#
+);
 
 /// The `ferrum` launcher installed as `<root>/bin/ferrum` ([`Installer::install_launcher`]):
 /// `ferrum [--wait] [PATH...]` from a WSL shell opens the paths (default `.`) in the
@@ -497,6 +513,13 @@ pub fn launcher_path_hint(root: &str) -> String {
     format!("To open folders from a WSL shell with `ferrum .`, add {bin} to your PATH, for example: echo '{line}' >> ~/.profile")
 }
 
+/// Does the host hold exactly the `len`-byte server whose SHA-256 is `hash` (the client has the
+/// bytes)? Only when the host reported a hash and it is equal (any case); a host with no hashing
+/// tool proves nothing, so the bytes are sent again.
+pub fn installed_matches(p: &Probe, len: u64, hash: &str) -> bool {
+    matches!(&p.installed, Some((size, Some(sum))) if *size == len && sum.eq_ignore_ascii_case(hash))
+}
+
 /// The outcome of [`Installer::ensure_detailed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
@@ -611,11 +634,8 @@ impl<'a, R: WslRunner> Installer<'a, R> {
             }
         }
         let path = format!("{}/{build}/ferrum-server", p.root.trim_end_matches('/'));
-        if let Some((size, sum)) = &p.installed
-            && *size == bin.len() as u64
-            && sum.as_deref().is_none_or(|s| s == hash)
-        {
-            return Ok(Installed { path, uploaded: false, verified: sum.as_ref().map(|_| "sha256".to_string()) });
+        if installed_matches(&p, bin.len() as u64, &hash) {
+            return Ok(Installed { path, uploaded: false, verified: Some("sha256".to_string()) });
         }
         let root = self.root.clone().unwrap_or_default();
         let size = bin.len().to_string();
@@ -698,6 +718,18 @@ mod tests {
         assert_eq!(build_id_from_hash("0.1.0", &hex), build_id("0.1.0", bin));
         assert_eq!(build_id_from_hash("0.1.0", &hex.to_ascii_uppercase()), build_id("0.1.0", bin), "case does not matter");
         assert_eq!(build_id_from_hash("0.1.0", &"ab".repeat(32)), format!("0.1.0-{}", "ab".repeat(8)));
+    }
+
+    #[test]
+    fn a_copy_without_a_hash_is_not_trusted_when_we_hold_the_bytes() {
+        let hash = sha256_hex(b"abc");
+        let probe = |installed| Probe { os: "Linux".into(), arch: "x86_64".into(), home: String::new(), libc: String::new(), installed, root: "/r".into() };
+        assert!(installed_matches(&probe(Some((3, Some(hash.clone())))), 3, &hash));
+        assert!(installed_matches(&probe(Some((3, Some(hash.to_ascii_uppercase())))), 3, &hash), "case does not matter");
+        assert!(!installed_matches(&probe(Some((3, Some("0".repeat(64))))), 3, &hash));
+        assert!(!installed_matches(&probe(Some((4, Some(hash.clone())))), 3, &hash));
+        assert!(!installed_matches(&probe(Some((3, None))), 3, &hash), "size alone is not enough when the bytes are here");
+        assert!(!installed_matches(&probe(None), 3, &hash));
     }
 
     #[test]

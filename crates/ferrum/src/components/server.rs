@@ -6,7 +6,7 @@
 //! bootstrap thread (`host::connect`), the download on its own thread (`components::download`),
 //! and the restart is driven by that download's last event and a wake. No timer, no polling.
 
-use crate::host::Phase;
+use crate::host::{Phase, bundle::Found};
 use crate::notify::{Level, ToastAction};
 use crate::workbench::Workbench;
 use serde_json::{Value, json};
@@ -30,32 +30,49 @@ fn actions(id: &str, download: bool) -> Vec<ToastAction> {
 }
 
 /// Ask the user to download the server for `label` (a host that has none, on a computer that has
-/// none). `refused`: a copy here was found and did not match this build's checksum.
+/// none). `found` says what this computer had, so the text is true: nothing, a copy that did not
+/// match this build's checksum, or a copy that could not be used.
 ///
-/// When the same download is already running (started from Extensions, or by another window),
-pub fn prompt(wb: &mut Workbench, label: &str, id: &str, size: u64, refused: bool) {
+/// When this window's own download of the same file is already running (started from Extensions
+/// or by an earlier prompt), nothing is asked: the running job gets the follow-up and the
+/// connection resumes when it ends. (Each window is its own process with its own downloads.)
+pub fn prompt(wb: &mut Workbench, label: &str, id: &str, size: u64, found: Found) {
     if super::attach_resume(wb, id) {
         let text = format!("Ferrum is downloading its server for {label} ({}). It connects when the download is done.", size_text(size));
         wb.toasts.push_keyed(TOAST, Level::Info, &text, actions(id, false), true);
+        wb.update_builtin_status();
         return;
     }
     let need = format!("Ferrum needs its server for {label} ({} download).", size_text(size));
-    let text = if refused { format!("The Ferrum server found on this computer did not match what this build expects, so it was not used. {need}") } else { need };
+    let text = match found {
+        Found::Nothing => need,
+        Found::Refused => format!("The Ferrum server found on this computer did not match what this build expects, so it was not used. {need}"),
+        Found::Unusable => format!("A Ferrum server found on this computer could not be used (the log says why). {need}"),
+    };
     wb.toasts.push_keyed(TOAST, Level::Info, &text, actions(id, true), true);
 }
 
-/// The download that was to resume the connection ended without the file (`cancelled`, or failed:
-/// the reason has been shown). The connection stays as it is, asking again, and says so.
-pub fn download_ended(wb: &mut Workbench, id: &str, cancelled: bool) {
+/// The download that was to resume the connection ended without the file: `cancelled`, or failed
+/// with `reason` (also shown as its own notice). The connection stays as it is, asks again, and
+/// says so.
+pub fn download_ended(wb: &mut Workbench, id: &str, cancelled: bool, reason: &str) {
+    wb.update_builtin_status();
     let Some(r) = wb.host.remote() else { return };
     if !matches!(&r.phase, Phase::NeedsServer(n) if n == id) {
         return;
     }
     let label = r.label();
     let size = super::entry(id).map_or(0, |e| e.size);
-    let what = if cancelled { "The download was cancelled." } else { "The download failed." };
+    let what = if cancelled { "The download was cancelled.".to_string() } else { format!("The download failed. {reason}").trim_end().to_string() };
     let text = format!("{what} Ferrum still needs its server for {label} ({} download).", size_text(size));
     wb.toasts.push_keyed(TOAST, Level::Warning, &text, actions(id, true), true);
+}
+
+/// The menu's "Download Ferrum server": the same download the prompt's button starts.
+pub fn download_for_window(wb: &mut Workbench) {
+    let Some(Phase::NeedsServer(id)) = wb.host.remote().map(|r| r.phase.clone()) else { return };
+    super::download(wb, &id, super::After::ResumeRemote);
+    wb.update_builtin_status();
 }
 
 /// The server `id` is in the store: start the connection's bootstrap again, if the connection is

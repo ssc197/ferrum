@@ -152,8 +152,9 @@ enum Boot {
     Spawned(Connection),
     Failed(String),
     /// The server is on neither side: ask the user to download it (`components::server`).
-    /// `refused`: a copy on this computer was found and did not match this build's checksum.
-    NeedsServer { id: &'static str, size: u64, refused: bool },
+    /// `found`: what this computer had (nothing, a copy that did not match, a copy that could
+    /// not be used), so the message is true.
+    NeedsServer { id: &'static str, size: u64, found: bundle::Found },
     /// Run this command in the integrated terminal (the user answers ssh there), then
     /// bootstrap again.
     NeedsSignIn { program: String, args: Vec<String>, why: String },
@@ -548,11 +549,11 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 ui::show_failed(wb, &label, &why);
             }
             Boot::Ssh(l) => r.ssh = Some(l),
-            Boot::NeedsServer { id, size, refused } => {
+            Boot::NeedsServer { id, size, found } => {
                 r.boot = None;
                 r.phase = Phase::NeedsServer(id.to_string());
                 let label = r.label();
-                crate::components::server::prompt(wb, &label, id, size, refused);
+                crate::components::server::prompt(wb, &label, id, size, found);
             }
             Boot::NeedsSignIn { program, args, why } => {
                 r.boot = None;
@@ -815,6 +816,7 @@ pub fn reconnect(wb: &mut Workbench, cx: &mut Cx) {
     r.signed_in = false;
     wb.toasts.dismiss_key(ui::TOAST_DISCONNECTED);
     wb.toasts.dismiss_key(ui::TOAST_FAILED);
+    wb.toasts.dismiss_key(crate::components::server::TOAST);
     let Some(r) = wb.host.remote_mut() else { return };
     // The old process is gone; its proxies stay dead and are replaced once connected.
     if let Some(c) = r.conn.take() {
