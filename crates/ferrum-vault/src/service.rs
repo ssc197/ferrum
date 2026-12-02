@@ -37,7 +37,7 @@ use crate::log::{CallLog, format_line};
 use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
 use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
-use crate::vault_file::{Change, KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
+use crate::vault_file::{Change, KdfParams, KeyKind, LegacyKey, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
 
 /// Called by the service thread after it pushed events.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -97,6 +97,10 @@ pub struct Snapshot {
     /// The vault directory in use (`<config>/vault`, or the legacy one for a run whose
     /// move failed). None until it was opened.
     pub dir: Option<PathBuf>,
+    /// Messages for the user, each once per run, in the order they arose
+    /// The list only grows: show
+    /// the ones after those already shown. Never key material.
+    pub notices: Vec<String>,
 }
 
 // A command is sent once and moved: the size of `SaveTemplate` does not matter.
@@ -567,6 +571,8 @@ struct State {
     edit_seq: u64,
     /// The open import (at most one).
     import: Option<Import>,
+    /// What the user is told once per run: sentences, no key material.
+    notices: Vec<String>,
 }
 
 impl State {
@@ -599,6 +605,7 @@ impl State {
             edits: BTreeMap::new(),
             edit_seq: 0,
             import: None,
+            notices: Vec::new(),
         }
     }
 
@@ -981,6 +988,7 @@ impl State {
             kind: self.kind,
             previous,
             dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
+            notices: self.notices.clone(),
         }
     }
 
@@ -1010,7 +1018,16 @@ impl State {
 
     fn dir(&mut self) -> Result<&VaultDir, Failure> {
         if self.dir.is_none() {
-            let d = VaultDir::open(&self.cfg.config_dir).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+            let d = match VaultDir::open(&self.cfg.config_dir, &*self.cfg.keystore) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.notice(format!("The vault folder could not be opened: {e}"));
+                    return Err(fail(FailureCode::Io, e.to_string()));
+                }
+            };
+            if let Some(n) = d.notice() {
+                self.notice(n.to_string());
+            }
             self.dir = Some(d);
         }
         Ok(self.dir.as_ref().expect("opened above"))
@@ -1022,6 +1039,67 @@ impl State {
 
     // --- reading -----------------------------------------------------------------------
 
+    /// Tell the user `n` (once per run).
+    fn notice(&mut self, n: String) {
+        if !self.notices.contains(&n) {
+            self.notices.push(n);
+            self.dirty = true;
+        }
+    }
+
+    /// A key-store vault whose key may still be under the legacy service: open it once and
+    /// drop it, so the move of the key ends in the same command as the move of the folder
+    /// (the legacy item is deleted only after a key opened the vault).
+    /// The vault stays locked as it was; a failure here changes nothing and is reported by
+    /// the vault's first use.
+    fn settle_legacy_key(&mut self) {
+        if self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() {
+            return;
+        }
+        let ks = self.cfg.keystore.clone();
+        let Some(legacy) = ks.legacy() else { return };
+        if !matches!(legacy.load(), Ok(Some(_))) {
+            return;
+        }
+        let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) else { return };
+        match VaultFile::open(&root, Unlock::KeyStore(&*ks)) {
+            Ok(v) => self.note_legacy(&v),
+            Err(e) => log::warn!("vault: the vault did not open to settle its key: {e}"),
+        }
+        self.stamps[2] = stamp(&root.join(VAULT_FILE));
+    }
+
+    /// Tell the user when the vault opened only with the key of before the rename.
+    fn note_legacy(&mut self, v: &VaultFile) {
+        use crate::keystore::{LEGACY_SERVICE, SERVICE};
+        match v.legacy_key() {
+            Some(LegacyKey::Mismatch) => self.notice(format!(
+                "The vault opened with its key stored under the old name \"{LEGACY_SERVICE}\". The newer entry \"{SERVICE}\" in the system keyring does not match it and was left as it is."
+            )),
+            Some(LegacyKey::NotCopied) => self.notice(format!(
+                "The vault opened with its key stored under the old name \"{LEGACY_SERVICE}\". It could not be copied to \"{SERVICE}\" yet; Ferrum tries again next time."
+            )),
+            Some(LegacyKey::Moved) | None => {}
+        }
+    }
+
+    /// No new vault while the folder in use was moved by another Ferrum, or while the
+    /// vault file of before the rename is beside it.
+    fn may_create(&self) -> Result<(), Failure> {
+        let Some(d) = &self.dir else { return Ok(()) };
+        if d.moved_away() {
+            return Err(fail(FailureCode::Io, "another Ferrum moved the vault folder; nothing was saved. Try again"));
+        }
+        if let Some(beside) = d.legacy_vault_beside() {
+            return Err(invalid(format!(
+                "A vault file is still in {} beside {}: Ferrum does not make a new vault while it is there. Move one of the two folders away",
+                beside.parent().unwrap_or(&beside).display(),
+                d.root().display()
+            )));
+        }
+        Ok(())
+    }
+
     fn load(&mut self) -> Result<(), Failure> {
         self.dir()?;
         self.loaded = true;
@@ -1029,6 +1107,7 @@ impl State {
         let c = self.reload_connections();
         let f = self.reload_folders();
         self.reprobe();
+        self.settle_legacy_key();
         self.setup = if self.kind.is_none() { Some(setup(&*self.cfg.keystore)) } else { None };
         c.and(f)
     }
@@ -1125,7 +1204,7 @@ impl State {
         let ks = self.cfg.keystore.clone();
         match self.kind {
             None if !create => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
-            None => match self.setup.get_or_insert_with(|| setup(&*ks)) {
+            None => match self.may_create().map(|()| self.setup.get_or_insert_with(|| setup(&*ks)))? {
                 Setup::Passphrase { why } => Err(no_keyring(why)),
                 Setup::KeyStore => match VaultFile::create(&root, NewKey::KeyStore(&*ks)) {
                     Ok(v) => {
@@ -1153,6 +1232,7 @@ impl State {
     }
 
     fn put_vault(&mut self, v: VaultFile) {
+        self.note_legacy(&v);
         self.kind = Some(v.kind());
         self.setup = None;
         self.failed = None;
@@ -1226,6 +1306,7 @@ impl State {
             return Err(invalid("the vault is set up already; use Change Passphrase"));
         }
         let root = self.dir()?.root().to_path_buf();
+        self.may_create()?;
         match VaultFile::create(&root, NewKey::Passphrase(new, self.cfg.kdf)) {
             Ok(v) => {
                 self.put_vault(v);

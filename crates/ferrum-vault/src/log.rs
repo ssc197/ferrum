@@ -69,12 +69,9 @@ impl CallLog {
     pub fn append(&self, template: &str, e: &LogEntry) -> io::Result<()> {
         use std::io::Write;
         let path = self.path(template)?;
-        if let Some(parent) = self.dir.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.exists()
-        {
-            ferrum_platform::private::ensure_private_dir(parent)?;
-        }
+        // Only the log folder itself is made, never its parent (the vault folder): a vault
+        // folder another Ferrum moved away must not come back. Then
+        // the line is dropped.
         ferrum_platform::private::ensure_private_dir(&self.dir)?;
         let mut line = serde_json::to_vec(e).map_err(io::Error::other)?;
         line.push(b'\n');

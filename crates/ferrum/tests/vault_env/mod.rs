@@ -172,7 +172,7 @@ pub fn catalogs_template(origin: &str) -> Template {
 /// (the entries' values) with the library, as the app would have. Windows: a key-store
 /// vault under this config directory's own OS item. Elsewhere: a passphrase vault ([`PASS`]).
 pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
-    let dir = VaultDir::open(&e.cfg).expect("the vault directory");
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
     let mut conns = Connections::default();
     for t in templates {
         conns.add_template(t.clone()).expect("a valid template");
@@ -215,7 +215,7 @@ fn open_or_create_vault(_e: &Env, dir: &VaultDir) -> VaultFile {
 /// `stage`, `tst`, `prod`), each with `projects` projects `p<n>-abcdefghijklmnopqrstuvwxyz`
 /// in the three environments, every `fields_set` filled. Returns the instance count.
 pub fn seed_many(e: &Env, templates: usize, projects: usize) -> usize {
-    let dir = VaultDir::open(&e.cfg).expect("the vault directory");
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
     let mut conns = Connections::default();
     let today = ferrum_vault::today_utc();
     for t in 0..templates {
@@ -298,7 +298,7 @@ pub fn unlock() -> String {
 
 /// The ids of the secrets in the vault [`seed`] wrote (opened with the library).
 pub fn vault_ids(e: &Env) -> Vec<String> {
-    let dir = VaultDir::open(&e.cfg).expect("the vault directory");
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
     let vault = open_or_create_vault(e, &dir);
     vault.ids().map(|i| i.as_str().to_string()).collect()
 }

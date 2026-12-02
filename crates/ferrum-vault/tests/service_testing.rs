@@ -392,7 +392,7 @@ fn a_result_for_a_deleted_instance_is_dropped() {
     assert!(!cancelled);
     assert!(f.snap().connections.instance(&reference_of(&a)).is_none(), "not recreated");
     assert_eq!(f.last_test(&reference_of(&other)).unwrap().status, Some(200));
-    let on_disk = VaultDir::open(&f.cfg).unwrap().load_connections().unwrap();
+    let on_disk = VaultDir::open(&f.cfg, &MemoryKeyStore::new()).unwrap().load_connections().unwrap();
     assert!(on_disk.instance(&reference_of(&a)).is_none(), "not written back");
     assert_eq!(on_disk.instances.len(), 1);
     // Deleting the template while its tests run: nothing comes back to life either.

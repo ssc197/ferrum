@@ -62,7 +62,7 @@ struct Env {
 fn env() -> Env {
     let d = tempfile::tempdir().unwrap();
     let config = d.path().join("config");
-    let dir = VaultDir::open(&config).unwrap();
+    let dir = VaultDir::open(&config, &ferrum_vault::keystore::MemoryKeyStore::new()).unwrap();
     Env { _d: d, config, dir, ks: MemoryKeyStore::new() }
 }
 

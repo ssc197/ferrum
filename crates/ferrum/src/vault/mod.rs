@@ -56,6 +56,8 @@ pub struct VaultUi {
     pub snap: Option<Arc<Snapshot>>,
     /// The last failure shown (Load, or a command's).
     pub error: Option<String>,
+    /// How many of the running service's `Snapshot::notices` were shown.
+    notices_shown: usize,
     /// Events received from the service (tests, diagnostics: an idle service sends none).
     pub events: u64,
     /// `vault.test.secretPrompt`: the length of the accepted value (tests).
@@ -109,6 +111,7 @@ pub fn ensure_started(wb: &mut Workbench) {
     let c = st(wb);
     c.svc = Some(svc);
     c.rx = Some(rx);
+    c.notices_shown = 0;
     c.started = true;
     load(wb);
 }
@@ -161,7 +164,15 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         any = true;
         st(wb).events += 1;
         match ev {
-            Event::Snapshot(s) => st(wb).snap = Some(s),
+            Event::Snapshot(s) => {
+                // Each notice once per run (the service's list only grows).
+                let new: Vec<String> = s.notices.iter().skip(st(wb).notices_shown).cloned().collect();
+                st(wb).notices_shown = s.notices.len();
+                st(wb).snap = Some(s);
+                for n in new {
+                    wb.notify(Level::Warning, &n);
+                }
+            }
             Event::Finished { id, result } => {
                 if let Some(then) = st(wb).pending.remove(&id) {
                     then(wb, cx, result);

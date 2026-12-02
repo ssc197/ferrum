@@ -59,9 +59,11 @@ impl KeyStore for OsKeyStore {
 
 /// The vault key's item with the item of before the rename behind it.
 /// `load`, `store` and `delete` are the current item's: a new vault and a key rotation
-/// write only [`SERVICE`]. The legacy item is read by [`crate::vault_file::VaultFile::open`]
-/// alone, and moved by it only after its key opened the vault: see [`move_legacy`] and
-/// [`drop_legacy_copy`]. A probe ([`setup`]) reads the current item only and moves nothing.
+/// write only [`SERVICE`]. The legacy item is read by `store::choose_dir`, which copies it
+/// to [`SERVICE`] (never over an existing item) before the folder of before the rename
+/// moves, and by [`crate::vault_file::VaultFile::open`], which deletes it only after a key
+/// opened the vault: see [`move_legacy`] and [`drop_legacy_copy`]. A probe ([`setup`])
+/// reads the current item only and moves nothing.
 pub struct MigratingKeyStore {
     current: Arc<dyn KeyStore>,
     legacy: Arc<dyn KeyStore>,
@@ -112,27 +114,29 @@ impl KeyStore for MigratingKeyStore {
 /// The legacy item's `value` opened the vault and `current` has no item: copy it, read
 /// it back, compare, and only then delete the legacy item. A failure at any step leaves
 /// the legacy item as it is (the vault is open with its key for this run either way) and
-/// the next open tries again. Logs name the items, never a value.
-pub(crate) fn move_legacy(current: &dyn KeyStore, legacy: &dyn KeyStore, value: &[u8]) {
+/// the next open tries again. Logs name the items, never a value. True: the key is under
+/// the current item (a failed delete of the legacy copy is finished by a later open).
+pub(crate) fn move_legacy(current: &dyn KeyStore, legacy: &dyn KeyStore, value: &[u8]) -> bool {
     if let Err(e) = current.store(value) {
         log::warn!("vault: the key could not be copied to the keyring item \"{SERVICE}\" ({e}); the item \"{LEGACY_SERVICE}\" is kept and used");
-        return;
+        return false;
     }
     match current.load() {
         Ok(Some(back)) if back[..] == value[..] => {}
         Ok(_) => {
             log::warn!("vault: the key copied to the keyring item \"{SERVICE}\" did not read back the same; the item \"{LEGACY_SERVICE}\" is kept and used");
-            return;
+            return false;
         }
         Err(e) => {
             log::warn!("vault: the key copied to the keyring item \"{SERVICE}\" could not be read back ({e}); the item \"{LEGACY_SERVICE}\" is kept and used");
-            return;
+            return false;
         }
     }
     match legacy.delete() {
         Ok(_) => log::info!("vault: the key moved from the keyring item \"{LEGACY_SERVICE}\" to \"{SERVICE}\""),
         Err(e) => log::warn!("vault: the keyring item \"{LEGACY_SERVICE}\" could not be deleted ({e}); the next start deletes it"),
     }
+    true
 }
 
 /// The current item's `value` opened the vault: a legacy item with the same value is the

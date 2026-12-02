@@ -176,7 +176,7 @@ fn save_template_validates_and_writes_connections_json() {
     assert_eq!(bad.code, FailureCode::Invalid, "{}", bad.message);
     assert_eq!(f.snap().connections.templates.len(), 1);
     assert_eq!(f.snap().connections.templates[0].name, "catalogs");
-    let on_disk = VaultDir::open(&f.cfg).unwrap().load_connections().unwrap();
+    let on_disk = VaultDir::open(&f.cfg, &MemoryKeyStore::new()).unwrap().load_connections().unwrap();
     assert_eq!(on_disk.templates, vec![template()]);
     // Replacing keeps one template; replacing a missing one is Gone.
     let mut t = template();
@@ -332,7 +332,7 @@ fn a_damaged_vault_is_never_overwritten() {
 #[test]
 fn another_windows_changes_are_seen_before_the_next_command() {
     let mut f = Fixture::new(MemoryKeyStore::new());
-    let other = VaultDir::open(&f.cfg).unwrap();
+    let other = VaultDir::open(&f.cfg, &MemoryKeyStore::new()).unwrap();
     let mut c = other.load_connections().unwrap();
     c.add_template(named("other")).unwrap();
     other.save_connections(&c).unwrap();
@@ -347,7 +347,7 @@ fn another_windows_changes_are_seen_before_the_next_command() {
 fn a_command_before_load_never_writes_over_the_file() {
     let d = tempfile::tempdir().unwrap();
     let cfg = d.path().join("config");
-    let other = VaultDir::open(&cfg).unwrap();
+    let other = VaultDir::open(&cfg, &MemoryKeyStore::new()).unwrap();
     let mut c = other.load_connections().unwrap();
     c.add_template(template()).unwrap();
     c.add_template(named("other")).unwrap();

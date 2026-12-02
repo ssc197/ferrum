@@ -448,6 +448,18 @@ impl Drop for WriteLock {
 // ---------------------------------------------------------------------------------------
 // The vault
 
+/// How a key-store vault was opened with the item of before the rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyKey {
+    /// It opened the vault, was copied under the new service, read back, and deleted.
+    Moved,
+    /// It opened the vault; the copy under the new service failed and it was kept.
+    NotCopied,
+    /// It opened the vault; the item under the new service exists, does not open it, and
+    /// was left as it is (so was the legacy one).
+    Mismatch,
+}
+
 /// A vault file as read by [`VaultFile::open`]: its bytes, parsed header and stamp.
 struct Loaded<'a> {
     bytes: &'a [u8],
@@ -465,6 +477,7 @@ pub struct VaultFile {
     plain: Plain,
     stamp: Stamp,
     writes: u64,
+    legacy: Option<LegacyKey>,
 }
 
 impl fmt::Debug for VaultFile {
@@ -494,10 +507,12 @@ impl VaultFile {
     pub fn create(dir: &Path, key: NewKey) -> Result<VaultFile, VaultFileError> {
         // Never made here: a directory that is gone was moved by another process
         // and a vault made in its place would take the key's item.
-        if let Err(e) = std::fs::symlink_metadata(dir) {
-            return Err(VaultFileError::Io(io::Error::new(e.kind(), format!("the vault directory {} is gone: {e}", dir.display()))));
+        // Checked with a call that cannot make it.
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() && ferrum_platform::private::owned_by_me(&m) => {}
+            Ok(_) => return Err(VaultFileError::Io(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain directory of this user", dir.display())))),
+            Err(e) => return Err(VaultFileError::Io(io::Error::new(e.kind(), format!("the vault directory {} is gone: {e}", dir.display())))),
         }
-        ferrum_platform::private::ensure_private_dir(dir)?;
         let _lock = WriteLock::take(dir)?;
         if dir.join(VAULT_FILE).exists() {
             return Err(VaultFileError::Refused("a vault file exists already".into()));
@@ -517,7 +532,7 @@ impl VaultFile {
         let bytes = seal(&k, &header, &plain)?;
         write_atomic(dir, VAULT_FILE, &bytes)?;
         let (_, stamp) = read_file(&dir.join(VAULT_FILE))?;
-        Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1 })
+        Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1, legacy: None })
     }
 
     /// Open the vault in `dir`. With the key store: the current item's key, then (when it
@@ -558,24 +573,50 @@ impl VaultFile {
         let Some(legacy) = ks.legacy() else { return Err(first.unwrap_or(VaultFileError::NoKey)) };
         let old = match legacy.load() {
             Ok(Some(old)) if current.as_ref().is_none_or(|c| c[..] != old[..]) => old,
-            Ok(_) => return Err(first.unwrap_or(VaultFileError::NoKey)),
+            Ok(Some(_)) => return Err(first.unwrap_or(VaultFileError::NoKey)),
+            Ok(None) if current.is_none() => {
+                // Another Ferrum may have moved the key between the two reads (it copied,
+                // read back and deleted the legacy item): read the current item once more.
+                return match ks.load().map_err(VaultFileError::KeyStore)? {
+                    Some(item) => {
+                        let v = key_from_item(&item).and_then(|key| Self::open_with(dir, key, file))?;
+                        crate::keystore::drop_legacy_copy(legacy, &item);
+                        Ok(v)
+                    }
+                    None => Err(VaultFileError::NoKey),
+                };
+            }
+            Ok(None) => return Err(first.unwrap_or(VaultFileError::NoKey)),
             Err(e) => return Err(first.unwrap_or(VaultFileError::KeyStore(e))),
         };
         match key_from_item(&old).and_then(|key| Self::open_with(dir, key, file)) {
-            Ok(v) => {
-                if current.is_none() {
-                    crate::keystore::move_legacy(ks, legacy, &old);
-                } else {
+            Ok(mut v) => {
+                v.legacy = Some(if current.is_some() {
                     log::warn!(
                         "vault: the keyring item \"{}\" does not open the vault and \"{}\" does: it is used, and both are kept",
                         crate::keystore::SERVICE,
                         crate::keystore::LEGACY_SERVICE
                     );
-                }
+                    LegacyKey::Mismatch
+                } else if crate::keystore::move_legacy(ks, legacy, &old) {
+                    LegacyKey::Moved
+                } else {
+                    LegacyKey::NotCopied
+                });
                 Ok(v)
             }
             Err(e) => Err(first.unwrap_or(e)),
         }
+    }
+
+    /// Does the key-store item `item` open the vault file in `dir`, or its pending
+    /// rotation? Reads only: nothing is written, locked or left open.
+    pub fn key_item_opens(dir: &Path, item: &[u8]) -> bool {
+        let Ok(key) = key_from_item(item) else { return false };
+        [VAULT_FILE, PENDING_REKEY_FILE].iter().any(|f| match read_file(&dir.join(f)) {
+            Ok((b, _)) => matches!(Header::parse(&b), Ok((h, hlen)) if h.kind == KeyKind::KeyStore && unseal(&key, &b, hlen).is_ok()),
+            Err(_) => false,
+        })
     }
 
     /// Open `file` (read from `dir`) with `key`; a key-store vault whose rotation stopped
@@ -591,7 +632,7 @@ impl VaultFile {
                     let _lock = WriteLock::take(dir)?;
                     let _ = std::fs::remove_file(&pending);
                 }
-                Ok(VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0 })
+                Ok(VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, legacy: None })
             }
             Err(VaultFileError::WrongKey) if header.kind == KeyKind::KeyStore && pending.exists() => {
                 // A rotation that stopped after the store got the new key: finish it.
@@ -606,7 +647,7 @@ impl VaultFile {
                 ferrum_platform::private::sync_dir(dir);
                 log::info!("vault: finished an interrupted key rotation");
                 let (_, stamp) = read_file(&path)?;
-                Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0 })
+                Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0, legacy: None })
             }
             Err(e) => Err(e),
         }
@@ -631,6 +672,11 @@ impl VaultFile {
             }
         }
         Err(VaultFileError::Refused("too many damaged vault files are kept; remove some".into()))
+    }
+
+    /// Whether, and how, this vault was opened with the key of before the rename.
+    pub fn legacy_key(&self) -> Option<LegacyKey> {
+        self.legacy
     }
 
     pub fn kind(&self) -> KeyKind {

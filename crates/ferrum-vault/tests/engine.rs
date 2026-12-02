@@ -54,6 +54,8 @@ fn secrets() -> Arc<Mutex<MemorySecrets>> {
 fn rig_with(script: Script, auth: Auth, clock: Arc<dyn ferrum_vault::engine::Clock>) -> Rig {
     let server = FakeServer::start(script).unwrap();
     let dir = tempfile::tempdir().unwrap();
+    // The vault folder exists (the service made it); the log makes only `log/` in it.
+    ferrum_platform::private::ensure_private_dir(&dir.path().join(ferrum_vault::store::DIR_NAME)).unwrap();
     let log_dir = dir.path().join(ferrum_vault::store::DIR_NAME).join("log");
     let secrets = secrets();
     let engine = Engine::new(

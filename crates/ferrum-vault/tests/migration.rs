@@ -1,10 +1,13 @@
 //! The move from the names of before the rename (directory
 //! `connections`, key store service `Ferrum Connections`) to `vault` and `Ferrum Vault`.
 //! In-memory key stores and temporary directories only: no test here reads, writes or
-//! deletes the real OS store or the real config directory.
+//! deletes the real OS store or the real config directory. Items are compared with
+//! `assert!(a == b, ..)`: a failure never prints a key.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 
 use ferrum_vault::keystore::{KeyStore, KeyStoreError, MemoryKeyStore, MigratingKeyStore, Setup, setup};
@@ -17,6 +20,10 @@ const VALUE: &str = "sk-migration-0123456789";
 
 fn id() -> SecretId {
     SecretId::parse("conn:catalogs/catalog/stage#secret_key").unwrap()
+}
+
+fn id2() -> SecretId {
+    SecretId::parse("conn:catalogs/catalog/tst#secret_key").unwrap()
 }
 
 fn set(v: &str) -> Change {
@@ -41,6 +48,12 @@ impl Pair {
     fn restart(&self) -> MigratingKeyStore {
         MigratingKeyStore::new(self.cur.clone(), self.old.clone())
     }
+    fn cur_is(&self, v: &[u8]) -> bool {
+        self.cur.raw().as_deref() == Some(v)
+    }
+    fn old_is(&self, v: &[u8]) -> bool {
+        self.old.raw().as_deref() == Some(v)
+    }
 }
 
 fn private_dir(p: &Path) {
@@ -64,9 +77,9 @@ fn value_of(v: &VaultFile) -> String {
     v.get(&id()).expect("the secret").expose().to_string()
 }
 
-/// Open as the service does: the directory, then the vault with the key store.
+/// Open as the service does: the directory (with its key step), then the vault.
 fn open(cfg: &Path, ks: &dyn KeyStore) -> (VaultDir, Result<VaultFile, VaultFileError>) {
-    let d = VaultDir::open(cfg).expect("the vault directory");
+    let d = VaultDir::open(cfg, ks).expect("the vault directory");
     let v = VaultFile::open(d.root(), Unlock::KeyStore(ks));
     (d, v)
 }
@@ -79,6 +92,36 @@ fn names(dir: &Path) -> Vec<String> {
 
 fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
     names(dir).into_iter().filter(|n| dir.join(n).is_file()).map(|n| (n.clone(), std::fs::read(dir.join(&n)).unwrap())).collect()
+}
+
+/// A store with no legacy item (the test harness's, or a plain `MemoryKeyStore`).
+fn plain() -> MemoryKeyStore {
+    MemoryKeyStore::new()
+}
+
+/// A model of the build at 7221067, which knows only `connections/` and `Ferrum
+/// Connections` (`old`), saving one key: `VaultDir::open` made `connections/` if absent;
+/// with no vault file there its probe asked the legacy service only and, the store
+/// answering, `VaultFile::create` stored a fresh key under the legacy service
+/// unconditionally; with a key-store vault there it opened it with the legacy item alone.
+fn old_build_saves_a_key(cfg: &Path, old: &dyn KeyStore) {
+    let dir = cfg.join(LEGACY_DIR_NAME);
+    private_dir(&dir);
+    let change = Change::Set { id: id2(), value: SecretValue::from_str_copy("sk-old-build-0123456789"), keep_previous: false, changed: "2026-12-02".into() };
+    match VaultFile::probe(&dir).unwrap() {
+        None => {
+            if setup(old) == Setup::KeyStore {
+                let mut v = VaultFile::create(&dir, NewKey::KeyStore(old)).unwrap();
+                v.apply(vec![change]).unwrap();
+            }
+        }
+        Some(KeyKind::KeyStore) => {
+            if let Ok(mut v) = VaultFile::open(&dir, Unlock::KeyStore(old)) {
+                v.apply(vec![change]).unwrap();
+            }
+        }
+        Some(KeyKind::Passphrase) => {}
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -110,6 +153,109 @@ fn the_account_does_not_depend_on_the_directory_name() {
 }
 
 // ---------------------------------------------------------------------------------------
+// The key before the directory moves
+
+/// The key is copied under the new service and read back BEFORE the directory moves; the
+/// legacy item is not deleted by that step.
+#[test]
+fn the_key_is_copied_before_the_directory_moves() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    legacy_layout(t.path(), &*p.old);
+    let key = p.old.raw().unwrap();
+    let d = VaultDir::open(t.path(), &p.ks).unwrap();
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
+    assert!(p.cur_is(&key), "the new item holds the vault's key");
+    assert!(p.old_is(&key), "a copy only: the legacy item is still there");
+}
+
+/// The copy fails: the directory is not moved, the legacy directory is used for this run,
+/// the user is told, and the next start moves both.
+#[test]
+fn a_failed_copy_keeps_the_legacy_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    let key = p.old.raw().unwrap();
+    p.cur.fail_store(true);
+    let (d, v) = open(t.path(), &p.ks);
+    assert_eq!(d.root(), legacy);
+    assert!(d.notice().is_some());
+    assert_eq!(value_of(&v.unwrap()), VALUE);
+    assert!(p.cur.raw().is_none() && p.old_is(&key));
+    p.cur.fail_store(false);
+    let (d, v) = open(t.path(), &p.restart());
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
+    assert_eq!(value_of(&v.unwrap()), VALUE);
+    assert!(p.cur_is(&key) && p.old.raw().is_none());
+}
+
+/// A new item that exists is never overwritten by the copy: one that opens the vault lets
+/// the directory move; one that does not keeps the directory where it is.
+#[test]
+fn an_existing_new_item_is_never_overwritten_by_the_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    let other = b"bmV3LWl0ZW0tbm90LW9wZW5pbmctaXQtMDEyMzQ1Njc=".to_vec();
+    p.cur.store(&other).unwrap();
+    let (d, v) = open(t.path(), &p.ks);
+    assert_eq!(d.root(), legacy, "the vault's key is only under the old name: not moved");
+    assert!(d.notice().is_some());
+    assert_eq!(value_of(&v.unwrap()), VALUE, "opened with the legacy item");
+    assert!(p.cur_is(&other), "not overwritten");
+    // With the right key under the new name the directory moves.
+    let key = p.old.raw().unwrap();
+    p.cur.store(&key).unwrap();
+    let (d, _) = open(t.path(), &p.restart());
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
+}
+
+/// The copy reads back different: not moved; the next start finds a new item that does not
+/// open the vault and still does not move, and the vault opens with the legacy item each
+/// time, changing neither item.
+#[test]
+fn a_copy_that_reads_back_different_keeps_the_legacy_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let old = Arc::new(MemoryKeyStore::new());
+    let cur = Arc::new(Garbling(MemoryKeyStore::new()));
+    let legacy = legacy_layout(t.path(), &*old);
+    let key = old.raw().unwrap();
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    let (d, v) = open(t.path(), &ks);
+    assert_eq!(d.root(), legacy);
+    let v = v.unwrap();
+    assert_eq!(value_of(&v), VALUE);
+    assert_eq!(v.legacy_key(), Some(LegacyKey::Mismatch));
+    assert!(old.raw().as_deref() == Some(&key[..]), "kept");
+    let garbled = cur.0.raw();
+    let (d, v) = open(t.path(), &MigratingKeyStore::new(cur.clone(), old.clone()));
+    assert_eq!(d.root(), legacy);
+    assert_eq!(value_of(&v.unwrap()), VALUE);
+    assert!(old.raw().as_deref() == Some(&key[..]));
+    assert!(cur.0.raw() == garbled, "not written over");
+}
+
+/// A passphrase vault moves its directory; the key store is neither read nor written.
+#[test]
+fn a_passphrase_vault_moves_without_the_key_store() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join(LEGACY_DIR_NAME);
+    private_dir(&dir);
+    let pass = SecretValue::from_str_copy("correct horse battery staple");
+    let mut v = VaultFile::create(&dir, NewKey::Passphrase(&pass, KdfParams { m_kib: 64, t: 1, p: 1 })).unwrap();
+    v.apply(vec![set(VALUE)]).unwrap();
+    drop(v);
+    let (cur, old) = (Arc::new(Counting::default()), Arc::new(Counting::default()));
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    let d = VaultDir::open(t.path(), &ks).unwrap();
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
+    let v = VaultFile::open(d.root(), Unlock::Passphrase(&pass)).unwrap();
+    assert_eq!(value_of(&v), VALUE);
+    assert_eq!((cur.calls(), old.calls()), (0, 0), "no key store call");
+}
+
+// ---------------------------------------------------------------------------------------
 // The key store item: the seven cases
 
 /// 1. Only the legacy item: it opens the vault, is copied to the new service, read back,
@@ -122,8 +268,8 @@ fn a_legacy_item_is_moved_to_the_new_service_and_deleted() {
     let key = p.old.raw().unwrap();
     let (_, v) = open(t.path(), &p.ks);
     assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(p.cur.raw().as_deref(), Some(&key[..]), "the same key under the new service");
-    assert_eq!(p.old.raw(), None, "the legacy item is deleted");
+    assert!(p.cur_is(&key), "the same key under the new service");
+    assert!(p.old.raw().is_none(), "the legacy item is deleted");
     let (_, v) = open(t.path(), &p.restart());
     assert_eq!(value_of(&v.unwrap()), VALUE);
 }
@@ -135,7 +281,7 @@ fn both_items_the_new_one_wins_and_the_legacy_is_untouched() {
     let t = tempfile::tempdir().unwrap();
     let p = pair();
     let cfg = t.path();
-    let d = VaultDir::open(cfg).unwrap();
+    let d = VaultDir::open(cfg, &plain()).unwrap();
     let mut v = VaultFile::create(d.root(), NewKey::KeyStore(&*p.cur)).unwrap();
     v.apply(vec![set(VALUE)]).unwrap();
     drop(v);
@@ -143,9 +289,11 @@ fn both_items_the_new_one_wins_and_the_legacy_is_untouched() {
     p.old.store(&stale).unwrap();
     let cur = p.cur.raw().unwrap();
     let (_, v) = open(cfg, &p.ks);
-    assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(p.cur.raw().unwrap(), cur);
-    assert_eq!(p.old.raw().unwrap(), stale, "the legacy item is left as it is");
+    let v = v.unwrap();
+    assert_eq!(value_of(&v), VALUE);
+    assert_eq!(v.legacy_key(), None);
+    assert!(p.cur_is(&cur));
+    assert!(p.old_is(&stale), "the legacy item is left as it is");
 }
 
 /// 3. Neither item: a new vault's key goes under the new service only.
@@ -154,32 +302,34 @@ fn neither_item_a_new_vault_goes_under_the_new_service_only() {
     let t = tempfile::tempdir().unwrap();
     let p = pair();
     assert_eq!(setup(&p.ks), Setup::KeyStore);
-    let d = VaultDir::open(t.path()).unwrap();
+    let d = VaultDir::open(t.path(), &p.ks).unwrap();
     VaultFile::create(d.root(), NewKey::KeyStore(&p.ks)).unwrap();
     assert!(p.cur.raw().is_some());
-    assert_eq!(p.old.raw(), None);
+    assert!(p.old.raw().is_none());
     assert_eq!(d.root(), t.path().join(DIR_NAME));
     assert!(!t.path().join(LEGACY_DIR_NAME).exists());
 }
 
-/// 4. The write of the new item fails: the legacy item stays, the vault opens with it, and
-///    the next start migrates.
+/// 4. The write of the new item fails when the vault opens (the directory already moved):
+///    the legacy item stays, the vault opens with it, and the next open migrates.
 #[test]
 fn a_failed_write_of_the_new_item_keeps_the_legacy_one_and_the_vault_opens() {
     let t = tempfile::tempdir().unwrap();
     let p = pair();
-    legacy_layout(t.path(), &*p.old);
+    let legacy = legacy_layout(t.path(), &*p.old);
+    std::fs::rename(&legacy, t.path().join(DIR_NAME)).unwrap();
     let key = p.old.raw().unwrap();
     p.cur.fail_store(true);
     let (_, v) = open(t.path(), &p.ks);
-    assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(p.cur.raw(), None);
-    assert_eq!(p.old.raw().unwrap(), key, "kept");
+    let v = v.unwrap();
+    assert_eq!(value_of(&v), VALUE);
+    assert_eq!(v.legacy_key(), Some(LegacyKey::NotCopied));
+    assert!(p.cur.raw().is_none());
+    assert!(p.old_is(&key), "kept");
     p.cur.fail_store(false);
     let (_, v) = open(t.path(), &p.restart());
-    assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(p.cur.raw().unwrap(), key);
-    assert_eq!(p.old.raw(), None);
+    assert_eq!(v.unwrap().legacy_key(), Some(LegacyKey::Moved));
+    assert!(p.cur_is(&key) && p.old.raw().is_none());
 }
 
 /// 5. A crash between the copy and the delete: both items hold the same value. The next
@@ -193,8 +343,7 @@ fn a_crash_between_copy_and_delete_is_finished_by_the_next_open() {
     p.cur.store(&key).unwrap();
     let (_, v) = open(t.path(), &p.ks);
     assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(p.cur.raw().unwrap(), key);
-    assert_eq!(p.old.raw(), None);
+    assert!(p.cur_is(&key) && p.old.raw().is_none());
 }
 
 /// 6. A key rotation after the migration writes the new item only.
@@ -206,17 +355,17 @@ fn a_rotation_after_the_migration_touches_only_the_new_item() {
     let key = p.old.raw().unwrap();
     let (_, v) = open(t.path(), &p.ks);
     let mut v = v.unwrap();
-    assert_eq!(p.old.raw(), None);
+    assert!(p.old.raw().is_none());
     // A legacy item that appears later (an old build's new vault elsewhere) is not touched.
     let other = b"b3RoZXItbGVnYWN5LWl0ZW0tMDEyMzQ1Njc4OWFiY2Q=".to_vec();
     p.old.store(&other).unwrap();
     v.rekey(NewKey::KeyStore(&p.ks)).unwrap();
-    assert_ne!(p.cur.raw().unwrap(), key, "a new key");
-    assert_eq!(p.old.raw().unwrap(), other);
+    assert!(!p.cur_is(&key), "a new key");
+    assert!(p.old_is(&other));
     drop(v);
     let (_, v) = open(t.path(), &p.restart());
     assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(p.old.raw().unwrap(), other);
+    assert!(p.old_is(&other));
 }
 
 /// (service, account) → value.
@@ -271,22 +420,21 @@ fn an_overridden_config_directory_migrates_its_own_account_only() {
     map.item(LEGACY_SERVICE, &theirs).store(b"another-directory-item").unwrap();
     let (_, v) = open(&cfg, &ks);
     assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(map.get(SERVICE, &mine).unwrap(), key);
-    assert_eq!(map.get(LEGACY_SERVICE, &mine), None);
-    assert_eq!(map.get(LEGACY_SERVICE, ACCOUNT).unwrap(), b"the-real-default-item");
-    assert_eq!(map.get(LEGACY_SERVICE, &theirs).unwrap(), b"another-directory-item");
-    assert_eq!(map.get(SERVICE, ACCOUNT), None);
-    assert_eq!(map.get(SERVICE, &theirs), None);
+    assert!(map.get(SERVICE, &mine) == Some(key), "moved to its own account");
+    assert!(map.get(LEGACY_SERVICE, &mine).is_none());
+    assert!(map.get(LEGACY_SERVICE, ACCOUNT).as_deref() == Some(&b"the-real-default-item"[..]));
+    assert!(map.get(LEGACY_SERVICE, &theirs).as_deref() == Some(&b"another-directory-item"[..]));
+    assert!(map.get(SERVICE, ACCOUNT).is_none());
+    assert!(map.get(SERVICE, &theirs).is_none());
 }
 
-/// The key-store probe of a directory without a vault reads, and changes nothing: a legacy
-/// item is moved only once it has opened the vault it belongs to.
+/// The key-store probe of a directory without a vault reads, and changes nothing.
 #[test]
 fn the_probe_moves_nothing() {
     let p = pair();
     p.old.store(b"b3JwaGFuLWxlZ2FjeS1pdGVtLTAxMjM0NTY3ODlhYmNk").unwrap();
     assert_eq!(setup(&p.ks), Setup::KeyStore);
-    assert_eq!(p.cur.raw(), None);
+    assert!(p.cur.raw().is_none());
     assert!(p.old.raw().is_some());
 }
 
@@ -308,24 +456,126 @@ impl KeyStore for Garbling {
     }
 }
 
-/// The copy reads back different: the legacy item is kept and used; the next open finds a
-/// neither.
+/// A store whose next read after a write fails once.
+#[derive(Default)]
+struct ReadBackFails {
+    inner: MemoryKeyStore,
+    armed: AtomicBool,
+}
+
+impl KeyStore for ReadBackFails {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            return Err(KeyStoreError::Failed("read refused by the test".into()));
+        }
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.inner.store(value)?;
+        self.armed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.inner.delete()
+    }
+}
+
+/// A store whose delete can be refused.
+#[derive(Default)]
+struct NoDelete {
+    inner: MemoryKeyStore,
+    refuse: AtomicBool,
+}
+
+impl KeyStore for NoDelete {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.inner.store(value)
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(KeyStoreError::Failed("delete refused by the test".into()));
+        }
+        self.inner.delete()
+    }
+}
+
+/// A store that counts its calls.
+#[derive(Default)]
+struct Counting {
+    inner: MemoryKeyStore,
+    n: AtomicUsize,
+}
+
+impl Counting {
+    fn calls(&self) -> usize {
+        self.n.load(Ordering::SeqCst)
+    }
+}
+
+impl KeyStore for Counting {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.n.fetch_add(1, Ordering::SeqCst);
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.n.fetch_add(1, Ordering::SeqCst);
+        self.inner.store(value)
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.n.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete()
+    }
+}
+
+/// The read-back of the copy fails, before the move and at the open: the legacy item is
+/// kept each time, and a later open finishes.
 #[test]
-fn a_copy_that_reads_back_different_keeps_the_legacy_item() {
+fn a_read_back_error_keeps_the_legacy_item() {
+    // Before the move: not moved.
     let t = tempfile::tempdir().unwrap();
     let old = Arc::new(MemoryKeyStore::new());
-    let cur = Arc::new(Garbling(MemoryKeyStore::new()));
-    legacy_layout(t.path(), &*old);
+    let cur = Arc::new(ReadBackFails::default());
+    let legacy = legacy_layout(t.path(), &*old);
     let key = old.raw().unwrap();
+    let d = VaultDir::open(t.path(), &MigratingKeyStore::new(cur.clone(), old.clone())).unwrap();
+    assert_eq!(d.root(), legacy);
+    assert!(old.raw().as_deref() == Some(&key[..]), "kept");
+    // At the open of a moved directory: kept, and the vault opens.
+    let t = tempfile::tempdir().unwrap();
+    let old = Arc::new(MemoryKeyStore::new());
+    let cur = Arc::new(ReadBackFails::default());
+    let legacy = legacy_layout(t.path(), &*old);
+    std::fs::rename(&legacy, t.path().join(DIR_NAME)).unwrap();
     let ks = MigratingKeyStore::new(cur.clone(), old.clone());
-    let (_, v) = open(t.path(), &ks);
-    assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(old.raw().unwrap(), key, "kept");
-    let garbled = cur.0.raw().unwrap();
+    let v = VaultFile::open(&t.path().join(DIR_NAME), Unlock::KeyStore(&ks)).unwrap();
+    assert_eq!(value_of(&v), VALUE);
+    assert_eq!(v.legacy_key(), Some(LegacyKey::NotCopied));
+    assert!(old.raw().is_some(), "kept");
+    drop(v);
+    let v = VaultFile::open(&t.path().join(DIR_NAME), Unlock::KeyStore(&MigratingKeyStore::new(cur.clone(), old.clone()))).unwrap();
+    assert_eq!(value_of(&v), VALUE);
+    assert!(old.raw().is_none(), "the copy opened the vault: the legacy item is deleted");
+}
+
+/// The delete of the legacy item fails: the vault works, and the next open deletes it.
+#[test]
+fn a_failed_delete_of_the_legacy_item_is_finished_by_the_next_open() {
+    let t = tempfile::tempdir().unwrap();
+    let cur = Arc::new(MemoryKeyStore::new());
+    let old = Arc::new(NoDelete::default());
+    legacy_layout(t.path(), &*old);
+    let key = old.inner.raw().unwrap();
+    old.refuse.store(true, Ordering::SeqCst);
     let (_, v) = open(t.path(), &MigratingKeyStore::new(cur.clone(), old.clone()));
     assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(old.raw().unwrap(), key);
-    assert_eq!(cur.0.raw().unwrap(), garbled, "not written over");
+    assert!(cur.raw().as_deref() == Some(&key[..]) && old.inner.raw().is_some());
+    old.refuse.store(false, Ordering::SeqCst);
+    let (_, v) = open(t.path(), &MigratingKeyStore::new(cur.clone(), old.clone()));
+    assert_eq!(value_of(&v.unwrap()), VALUE);
+    assert!(old.inner.raw().is_none());
 }
 
 /// Neither item opens the vault: the error of the new item, nothing changed.
@@ -340,8 +590,8 @@ fn no_item_that_opens_the_vault_is_an_error_and_changes_nothing() {
     let (cur, old) = (p.cur.raw(), p.old.raw());
     let (d, v) = open(t.path(), &p.ks);
     let before = files(d.root());
-    assert!(matches!(v, Err(VaultFileError::WrongKey)), "{v:?}");
-    assert_eq!((p.cur.raw(), p.old.raw()), (cur, old));
+    assert!(matches!(v, Err(VaultFileError::WrongKey)), "{:?}", v.err());
+    assert!(p.cur.raw() == cur && p.old.raw() == old);
     assert_eq!(files(d.root()), before);
     // And with no item at all: NoKey.
     let q = pair();
@@ -367,7 +617,7 @@ fn a_legacy_directory_is_moved_whole_by_one_rename() {
     let before = files(&legacy);
     #[cfg(unix)]
     let (dir_ino, file_ino) = (ino(&legacy), ino(&legacy.join("vault.bin")));
-    let d = VaultDir::open(t.path()).unwrap();
+    let d = VaultDir::open(t.path(), &p.ks).unwrap();
     assert_eq!(d.root(), t.path().join(DIR_NAME));
     assert!(!d.is_legacy());
     assert!(!legacy.exists(), "the legacy directory is gone");
@@ -375,19 +625,14 @@ fn a_legacy_directory_is_moved_whole_by_one_rename() {
     assert_eq!(std::fs::read(d.root().join("log").join("catalogs.jsonl")).unwrap(), b"{}\n");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(ino(d.root()), dir_ino, "moved, not copied");
         assert_eq!(ino(&d.root().join("vault.bin")), file_ino);
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(d.root()), 0o700, "owner only, kept by the rename");
-        assert_eq!(mode(&d.root().join("vault.bin")), 0o600);
-        assert_eq!(mode(&d.root().join("connections.json")), 0o600);
     }
     assert_eq!(d.notice(), None);
 }
 
-/// The rename keeps the directory's mode: shown with a mode `ensure_private_dir` would
-/// not leave (it forces 0700), read before the vault directory is checked again.
+/// The rename keeps the modes: distinctive owner-only modes the vault directory check
+/// would never set, read right after the move.
 #[cfg(unix)]
 #[test]
 fn the_move_keeps_the_owner_only_mode() {
@@ -396,10 +641,15 @@ fn the_move_keeps_the_owner_only_mode() {
     let legacy = t.path().join(LEGACY_DIR_NAME);
     private_dir(&legacy);
     std::fs::write(legacy.join("connections.json"), b"{}").unwrap();
-    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let moved = ferrum_vault::store::choose_dir(t.path());
+    std::fs::set_permissions(legacy.join("connections.json"), std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let moved = ferrum_vault::store::choose_dir(t.path(), &plain());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let (dir_mode, file_mode) = (mode(&t.path().join(DIR_NAME)), mode(&t.path().join(DIR_NAME).join("connections.json")));
+    std::fs::set_permissions(t.path().join(DIR_NAME), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(moved.root, t.path().join(DIR_NAME));
-    assert_eq!(std::fs::metadata(&moved.root).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(dir_mode, 0o500, "the directory's mode is the one it had");
+    assert_eq!(file_mode, 0o400, "a file's mode is the one it had");
 }
 
 #[test]
@@ -411,21 +661,68 @@ fn both_directories_the_new_one_is_used_and_the_legacy_untouched() {
     private_dir(&new);
     std::fs::write(new.join("connections.json"), b"{}\n").unwrap();
     let before = files(&legacy);
-    let d = VaultDir::open(t.path()).unwrap();
+    let d = VaultDir::open(t.path(), &p.ks).unwrap();
     assert_eq!(d.root(), new);
     assert_eq!(files(&legacy), before, "untouched");
     let n = d.notice().expect("one warning");
     assert!(n.contains(&new.display().to_string()) && n.contains(&legacy.display().to_string()), "{n}");
+    assert!(n.starts_with(char::is_uppercase), "a sentence: {n}");
+}
+
+/// An empty `vault/` beside the legacy directory (a new build ran once on an empty config,
+/// then an old build did the real work) is removed, and the legacy directory moves.
+#[test]
+fn an_empty_new_directory_beside_the_legacy_one_is_replaced_by_the_move() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    private_dir(&t.path().join(DIR_NAME));
+    let before = files(&legacy);
+    let (d, v) = open(t.path(), &p.ks);
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
+    assert_eq!(d.notice(), None);
+    assert!(!legacy.exists());
+    assert_eq!(files(d.root()), before, "the legacy files");
+    assert_eq!(value_of(&v.unwrap()), VALUE);
+}
+
+/// No new vault is made in `vault/` while `connections/vault.bin` is there.
+#[test]
+fn no_new_vault_beside_a_legacy_vault_file() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    let new = t.path().join(DIR_NAME);
+    private_dir(&new);
+    std::fs::write(new.join("connections.json"), b"{}\n").unwrap();
+    let d = VaultDir::open(t.path(), &p.ks).unwrap();
+    let beside = d.legacy_vault_beside().expect("the legacy vault file is seen");
+    assert_eq!(beside, legacy.join(VAULT_FILE));
 }
 
 #[test]
 fn neither_directory_the_new_one_is_made() {
     let t = tempfile::tempdir().unwrap();
-    let d = VaultDir::open(&t.path().join("cfg")).unwrap();
+    let d = VaultDir::open(&t.path().join("cfg"), &plain()).unwrap();
     assert_eq!(d.root(), t.path().join("cfg").join(DIR_NAME));
     assert!(d.root().is_dir());
     assert!(!t.path().join("cfg").join(LEGACY_DIR_NAME).exists());
     assert_eq!(d.notice(), None);
+}
+
+/// A file named `vault`: nothing is moved, the directory check fails as before, and the
+/// notice says why.
+#[test]
+fn a_file_named_vault_is_not_replaced() {
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    std::fs::write(t.path().join(DIR_NAME), b"not a directory").unwrap();
+    let c = ferrum_vault::store::choose_dir(t.path(), &p.ks);
+    assert!(c.notice.as_deref().is_some_and(|n| n.contains("not a directory")), "{:?}", c.notice);
+    assert!(VaultDir::open(t.path(), &p.ks).is_err());
+    assert!(legacy.join(VAULT_FILE).exists());
+    assert_eq!(std::fs::read(t.path().join(DIR_NAME)).unwrap(), b"not a directory");
 }
 
 /// The move fails (here: the config directory is not writable): the legacy directory is
@@ -470,16 +767,16 @@ fn a_process_on_the_legacy_directory_sees_the_move() {
     let legacy = cfg.join(LEGACY_DIR_NAME);
     private_dir(&legacy);
     std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let first = VaultDir::open(&cfg).unwrap();
+    let first = VaultDir::open(&cfg, &plain()).unwrap();
     std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(first.is_legacy() && !first.moved_away());
-    let second = VaultDir::open(&cfg).unwrap();
+    let second = VaultDir::open(&cfg, &plain()).unwrap();
     assert_eq!(second.root(), cfg.join(DIR_NAME));
     assert!(first.moved_away());
     let p = pair();
     assert!(VaultFile::create(first.root(), NewKey::KeyStore(&p.ks)).is_err(), "no vault in a directory that is gone");
     assert!(!legacy.exists());
-    assert_eq!(p.cur.raw(), None, "and no key written");
+    assert!(p.cur.raw().is_none(), "and no key written");
 }
 
 #[cfg(unix)]
@@ -492,11 +789,11 @@ fn a_symlinked_legacy_directory_is_not_moved() {
     private_dir(&target);
     std::fs::write(target.join("connections.json"), b"{}").unwrap();
     std::os::unix::fs::symlink(&target, cfg.join(LEGACY_DIR_NAME)).unwrap();
-    let c = ferrum_vault::store::choose_dir(&cfg);
+    let c = ferrum_vault::store::choose_dir(&cfg, &plain());
     assert_eq!(c.root, cfg.join(LEGACY_DIR_NAME), "used as before");
     assert!(c.notice.expect("logged").contains("symbolic link"));
     // As before the rename, a linked directory is refused.
-    assert!(VaultDir::open(&cfg).is_err());
+    assert!(VaultDir::open(&cfg, &plain()).is_err());
     assert!(std::fs::symlink_metadata(cfg.join(LEGACY_DIR_NAME)).unwrap().file_type().is_symlink());
     assert!(!cfg.join(DIR_NAME).exists());
     assert_eq!(names(&target), vec!["connections.json"]);
@@ -513,17 +810,44 @@ fn a_symlinked_new_directory_is_not_replaced() {
     private_dir(&target);
     std::os::unix::fs::symlink(&target, cfg.join(DIR_NAME)).unwrap();
     let before = files(&legacy);
-    let c = ferrum_vault::store::choose_dir(&cfg);
+    let c = ferrum_vault::store::choose_dir(&cfg, &p.ks);
     assert_eq!(c.root, cfg.join(DIR_NAME));
     assert!(c.notice.is_some());
-    assert!(VaultDir::open(&cfg).is_err(), "a linked directory is refused, as before");
+    assert!(VaultDir::open(&cfg, &p.ks).is_err(), "a linked directory is refused, as before");
     assert_eq!(files(&legacy), before);
     assert!(std::fs::symlink_metadata(cfg.join(DIR_NAME)).unwrap().file_type().is_symlink());
     assert!(names(&target).is_empty());
 }
 
+/// A legacy store whose first read waits until the test lets it go: process B reads the
+/// new item (absent), pauses, process A moves the key and deletes the legacy item, then B
+/// reads the legacy item (absent).
+struct Gate {
+    inner: Arc<MemoryKeyStore>,
+    reached: Mutex<Option<mpsc::Sender<()>>>,
+    go: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl KeyStore for Gate {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        if let Some(tx) = self.reached.lock().unwrap().take() {
+            tx.send(()).unwrap();
+            self.go.lock().unwrap().take().expect("go").recv().unwrap();
+        }
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.inner.store(value)
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.inner.delete()
+    }
+}
+
 /// Two processes start at once: both may try the move; one wins and the other finds the
-/// Threads stand in for the processes (the move is one rename either way).
+/// new directory and the key. Threads stand in for the processes. Then the interleaving of
+/// the two opens, made deterministic: B must not end with "the vault key is not in the
+/// system keyring" because A moved the key between B's two reads.
 #[test]
 fn two_processes_starting_at_once_both_open_the_moved_directory() {
     for _ in 0..40 {
@@ -552,8 +876,32 @@ fn two_processes_starting_at_once_both_open_the_moved_directory() {
         assert!(!legacy.exists());
         assert_eq!(files(&cfg.join(DIR_NAME)), before);
         assert!(p.cur.raw().is_some());
-        assert_eq!(p.old.raw(), None);
+        assert!(p.old.raw().is_none());
     }
+
+    // The interleaving, deterministic: the directory already moved, the key only under
+    // the legacy name (as after a crash right after the move).
+    let t = tempfile::tempdir().unwrap();
+    let p = pair();
+    let legacy = legacy_layout(t.path(), &*p.old);
+    let dir = t.path().join(DIR_NAME);
+    std::fs::rename(&legacy, &dir).unwrap();
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let gate = Arc::new(Gate { inner: p.old.clone(), reached: Mutex::new(Some(reached_tx)), go: Mutex::new(Some(go_rx)) });
+    let b = {
+        let (cur, dir) = (p.cur.clone(), dir.clone());
+        std::thread::spawn(move || {
+            let ks = MigratingKeyStore::new(cur, gate);
+            VaultFile::open(&dir, Unlock::KeyStore(&ks)).map(|v| value_of(&v)).map_err(|e| e.to_string())
+        })
+    };
+    reached_rx.recv().unwrap(); // B read the new item (absent) and waits at the legacy one
+    let a = VaultFile::open(&dir, Unlock::KeyStore(&p.restart())).unwrap();
+    assert_eq!(value_of(&a), VALUE);
+    assert!(p.cur.raw().is_some() && p.old.raw().is_none(), "A moved the key");
+    go_tx.send(()).unwrap();
+    assert_eq!(b.join().unwrap().as_deref(), Ok(VALUE), "B reads the new item again");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -569,15 +917,14 @@ fn crash_after_store(dir: &Path, rotate: impl FnOnce()) {
     std::fs::write(dir.join(VAULT_FILE), &old_file).unwrap();
 }
 
-/// The directory moved, the process ended before the vault was opened: the legacy item
-/// alone. The next start opens and migrates.
+/// The directory moved by an older process, the key still only under the legacy name (the
+/// state an older version could leave): the next open migrates.
 #[test]
 fn state_moved_directory_and_legacy_item() {
     let t = tempfile::tempdir().unwrap();
     let p = pair();
-    legacy_layout(t.path(), &*p.old);
-    drop(VaultDir::open(t.path()).unwrap());
-    assert!(t.path().join(DIR_NAME).is_dir() && p.old.raw().is_some() && p.cur.raw().is_none());
+    let legacy = legacy_layout(t.path(), &*p.old);
+    std::fs::rename(&legacy, t.path().join(DIR_NAME)).unwrap();
     let (_, v) = open(t.path(), &p.restart());
     assert_eq!(value_of(&v.unwrap()), VALUE);
     assert!(p.cur.raw().is_some() && p.old.raw().is_none());
@@ -600,12 +947,12 @@ fn state_legacy_directory_and_new_item() {
     let (d, v) = open(t.path(), &p.restart());
     assert_eq!(d.root(), t.path().join(DIR_NAME));
     assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert_eq!(p.cur.raw().unwrap(), key);
+    assert!(p.cur_is(&key));
 }
 
 /// A rotation of an old build stopped after its store got the new key: the legacy item
-/// holds the pending file's key. The next start moves the directory, finishes the rotation
-/// with the legacy key and migrates that key.
+/// holds the pending file's key. The next start copies it, moves the directory, finishes
+/// the rotation and deletes the legacy item.
 #[test]
 fn state_pending_rotation_under_the_legacy_item() {
     let t = tempfile::tempdir().unwrap();
@@ -618,10 +965,10 @@ fn state_pending_rotation_under_the_legacy_item() {
     });
     let key = p.old.raw().unwrap();
     let (d, v) = open(t.path(), &p.ks);
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
     assert_eq!(value_of(&v.unwrap()), "sk-rotated-0123456789");
     assert!(!d.root().join(PENDING_REKEY_FILE).exists(), "the rotation is finished");
-    assert_eq!(p.cur.raw().unwrap(), key);
-    assert_eq!(p.old.raw(), None);
+    assert!(p.cur_is(&key) && p.old.raw().is_none());
 }
 
 /// A rotation stopped before its key reached the store: the pending file opens with no
@@ -643,8 +990,9 @@ fn state_pending_rotation_before_the_store() {
 }
 
 /// A new build's rotation stopped after the store while the legacy item was still there
-/// (its migration had failed): the new item holds the pending file's key, the legacy item
-/// the old file's. The next open finishes the rotation and leaves the legacy item.
+/// (its copy had failed): the new item holds the pending file's key, the legacy item the
+/// old file's. The next start moves the directory (the new item opens the pending file),
+/// finishes the rotation and leaves the legacy item.
 #[test]
 fn state_pending_rotation_under_the_new_item_with_the_legacy_item_kept() {
     let t = tempfile::tempdir().unwrap();
@@ -659,12 +1007,13 @@ fn state_pending_rotation_under_the_new_item_with_the_legacy_item_kept() {
     crash_after_store(&dir, || v.rekey(NewKey::KeyStore(&p.ks)).unwrap());
     drop(v);
     let new_key = p.cur.raw().unwrap();
-    assert_ne!(new_key, old_key);
-    let (_, v) = open(t.path(), &p.restart());
+    assert!(new_key != old_key);
+    let (d, v) = open(t.path(), &p.restart());
+    assert_eq!(d.root(), t.path().join(DIR_NAME));
     assert_eq!(value_of(&v.unwrap()), VALUE);
-    assert!(!dir.join(PENDING_REKEY_FILE).exists());
-    assert_eq!(p.cur.raw().unwrap(), new_key);
-    assert_eq!(p.old.raw().unwrap(), old_key, "a different value: left as it is");
+    assert!(!d.root().join(PENDING_REKEY_FILE).exists());
+    assert!(p.cur_is(&new_key));
+    assert!(p.old_is(&old_key), "a different value: left as it is");
 }
 
 /// An old build ran after the move and the migration: it found no `connections/` and no
@@ -678,8 +1027,8 @@ fn state_an_old_build_started_fresh_after_the_migration() {
     let (_, v) = open(t.path(), &p.ks);
     drop(v.unwrap());
     let key = p.cur.raw().unwrap();
-    // The old build: the legacy names only.
-    let old_dir = legacy_layout(t.path(), &*p.old);
+    old_build_saves_a_key(t.path(), &*p.old);
+    let old_dir = t.path().join(LEGACY_DIR_NAME);
     let old_key = p.old.raw().unwrap();
     let before = files(&old_dir);
     let (d, v) = open(t.path(), &p.restart());
@@ -687,7 +1036,49 @@ fn state_an_old_build_started_fresh_after_the_migration() {
     assert_eq!(value_of(&v.unwrap()), VALUE);
     assert!(d.notice().is_some());
     assert_eq!(files(&old_dir), before);
-    assert_eq!((p.cur.raw().unwrap(), p.old.raw().unwrap()), (key, old_key));
+    assert!(p.cur_is(&key) && p.old_is(&old_key));
+}
+
+/// The first start of the new build, then an old build that saves a
+/// key, then the new build again. At every point a crash can stop the first start (after
+/// the copy, after the rename, after the open, after the delete), the second start opens
+/// the original vault with the original key.
+#[test]
+fn an_old_build_between_two_starts_never_orphans_the_key() {
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        Nothing,
+        AfterCopy,
+        AfterRename,
+        AfterOpen,
+        Done,
+    }
+    for stop in [Stop::Nothing, Stop::AfterCopy, Stop::AfterRename, Stop::AfterOpen, Stop::Done] {
+        let t = tempfile::tempdir().unwrap();
+        let p = pair();
+        let legacy = legacy_layout(t.path(), &*p.old);
+        let key = p.old.raw().unwrap();
+        match stop {
+            Stop::Nothing => {}
+            Stop::AfterCopy => p.cur.store(&key).unwrap(),
+            Stop::AfterRename | Stop::AfterOpen => {
+                p.cur.store(&key).unwrap();
+                std::fs::rename(&legacy, t.path().join(DIR_NAME)).unwrap();
+            }
+            Stop::Done => {
+                // The real first start, through the service: load, then quit.
+                let mut r = through_the_service::Run::start(t.path(), p.restart());
+                r.run(ferrum_vault::service::Command::Load).unwrap();
+                drop(r);
+                assert!(p.cur_is(&key), "{stop:?}: the load alone put the key under the new name");
+            }
+        }
+        old_build_saves_a_key(t.path(), &*p.old);
+        let (d, v) = open(t.path(), &p.restart());
+        assert_eq!(d.root(), t.path().join(DIR_NAME), "{stop:?}");
+        assert_eq!(value_of(&v.unwrap_or_else(|e| panic!("{stop:?}: {e}"))), VALUE, "{stop:?}");
+        assert!(p.cur_is(&key), "{stop:?}: the original key, under the new name");
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -696,36 +1087,51 @@ fn state_an_old_build_started_fresh_after_the_migration() {
 mod through_the_service {
     use super::*;
     use ferrum_vault::engine::SystemClock;
-    use ferrum_vault::service::{Command, Event, Outcome, Failure, Service, ServiceConfig, Snapshot, VaultState};
+    use ferrum_vault::fake_http::{Fault, FakeServer, Script};
+    use ferrum_vault::model::{Instance, Reference, Template};
+    use ferrum_vault::service::{Command, Event, Failure, Outcome, Service, ServiceConfig, Snapshot, VaultState};
     use std::sync::mpsc::Receiver;
     use std::time::Duration;
 
-    struct Run {
+    pub(super) struct Run {
         s: Service,
         rx: Receiver<Event>,
         last: Option<Arc<Snapshot>>,
+        early: Vec<(u64, Result<Outcome, Failure>)>,
     }
 
     impl Run {
-        fn start(cfg: &Path, ks: MigratingKeyStore) -> Run {
+        pub(super) fn start(cfg: &Path, ks: MigratingKeyStore) -> Run {
+            Run::with(cfg, Arc::new(ks))
+        }
+
+        fn with(cfg: &Path, ks: Arc<dyn KeyStore>) -> Run {
             let c = ServiceConfig {
                 config_dir: cfg.to_path_buf(),
-                keystore: Arc::new(ks),
+                keystore: ks,
                 clock: Arc::new(SystemClock::new()),
                 kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
                 os_roots: false,
                 version: "test".into(),
             };
             let (s, rx) = Service::start(c, Arc::new(|| {}));
-            Run { s, rx, last: None }
+            Run { s, rx, last: None, early: Vec::new() }
         }
 
-        fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        pub(super) fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
             let id = self.s.send(c);
+            self.wait(id)
+        }
+
+        fn wait(&mut self, id: u64) -> Result<Outcome, Failure> {
+            if let Some(i) = self.early.iter().position(|(got, _)| *got == id) {
+                return self.early.remove(i).1;
+            }
             loop {
-                match self.rx.recv_timeout(Duration::from_secs(10)).expect("an event within 10 s") {
+                match self.rx.recv_timeout(Duration::from_secs(20)).expect("an event within 20 s") {
                     Event::Snapshot(s) => self.last = Some(s),
                     Event::Finished { id: got, result } if got == id => return result,
+                    Event::Finished { id: got, result } => self.early.push((got, result)),
                     _ => {}
                 }
             }
@@ -736,10 +1142,10 @@ mod through_the_service {
         }
     }
 
-    /// A legacy layout: the first command moves the directory; the first use of the vault
-    /// opens it with the legacy item and moves the key.
+    /// A legacy layout: the load alone moves the directory and the key (copy, rename,
+    /// open, delete); the vault stays locked.
     #[test]
-    fn a_legacy_layout_opens_through_the_service() {
+    fn a_legacy_layout_is_settled_by_the_load() {
         let t = tempfile::tempdir().unwrap();
         let p = pair();
         legacy_layout(t.path(), &*p.old);
@@ -749,11 +1155,38 @@ mod through_the_service {
         assert_eq!(r.snap().dir.as_deref(), Some(&*t.path().join(DIR_NAME)));
         assert!(!t.path().join(LEGACY_DIR_NAME).exists());
         assert_eq!(r.snap().vault, VaultState::Locked);
-        assert_eq!(p.old.raw().unwrap(), key, "not moved before the vault is opened");
+        assert!(p.cur_is(&key), "the key is under the new name after the load");
+        assert!(p.old.raw().is_none(), "and the legacy item, verified, is deleted");
+        assert!(r.snap().notices.is_empty(), "{:?}", r.snap().notices);
         r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") }).unwrap();
         assert_eq!(r.snap().vault, VaultState::Open);
-        assert_eq!(p.cur.raw().unwrap(), key);
-        assert_eq!(p.old.raw(), None);
+    }
+
+    /// The vault opens only with the key under the old name, and the new entry does not
+    /// match: the user is told once, in a sentence that holds no key.
+    #[test]
+    fn a_key_only_under_the_old_name_is_told_once() {
+        let t = tempfile::tempdir().unwrap();
+        let p = pair();
+        legacy_layout(t.path(), &*p.old);
+        let other = b"bmV3LWl0ZW0tbm90LW9wZW5pbmctaXQtMDEyMzQ1Njc=".to_vec();
+        p.cur.store(&other).unwrap();
+        let key = p.old.raw().unwrap();
+        let mut r = Run::start(t.path(), p.restart());
+        r.run(Command::Load).unwrap();
+        r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") }).unwrap();
+        r.run(Command::Lock).unwrap();
+        r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") }).unwrap();
+        let notices = &r.snap().notices;
+        let about: Vec<&String> = notices.iter().filter(|n| n.contains("old name")).collect();
+        assert_eq!(about.len(), 1, "once per run: {notices:?}");
+        assert!(about[0].starts_with(char::is_uppercase), "{}", about[0]);
+        for n in notices {
+            for v in [&key, &other] {
+                assert!(!n.contains(std::str::from_utf8(v).unwrap()), "a notice holds a key");
+            }
+        }
+        assert!(p.cur_is(&other) && p.old_is(&key), "neither item changed");
     }
 
     /// A run on the legacy directory (its move failed) follows when another Ferrum moves
@@ -775,12 +1208,89 @@ mod through_the_service {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
         loaded.unwrap();
         assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
+        assert!(r.snap().notices.iter().any(|n| n.contains(&legacy.display().to_string())), "the failed move is told");
         // Another Ferrum starts and moves it.
-        let other = VaultDir::open(&cfg).unwrap();
+        let other = VaultDir::open(&cfg, &p.restart()).unwrap();
         assert_eq!(other.root(), cfg.join(DIR_NAME));
         r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") }).unwrap();
         assert_eq!(r.snap().dir.as_deref(), Some(&*cfg.join(DIR_NAME)));
         assert_eq!(r.snap().vault, VaultState::Open);
         assert!(!legacy.exists(), "not made again");
+    }
+
+    fn catalogs(origin: &str) -> Template {
+        serde_json::from_value(serde_json::json!({
+            "name": "catalogs",
+            "base_url": format!("{origin}/p/{{project}}/{{env}}"),
+            "has_projects": true,
+            "environments": [{"name": "stage"}, {"name": "tst"}, {"name": "prod", "protected": true}],
+            "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"},
+            "test": {"method": "GET", "path": "/echo", "expect": "200-299"}
+        }))
+        .unwrap()
+    }
+
+    fn save(r: &str, pk: &str, sk: &str) -> Command {
+        Command::SaveInstance {
+            instance: Instance::new(&Reference::parse(r).unwrap()),
+            secrets: vec![("public_key".into(), SecretValue::from_str_copy(pk)), ("secret_key".into(), SecretValue::from_str_copy(sk))],
+            keep_previous: false,
+            test_first: false,
+        }
+    }
+
+    /// A run on `connections/` (its move failed) with a test in flight;
+    /// another Ferrum moves the directory; the test's call is logged, then a template save
+    /// and a key save. Nothing makes `connections/` again and the new item is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_on_a_moved_directory_never_makes_it_again() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (mut script, keys) = Script::catalogs("project,env,public_key,secret_key\nCatalog,stage,pk-mig-0001,sk-mig-0001\n");
+        script.faults.insert("catalog".into(), Fault { delay_ms: 1500, ..Fault::default() });
+        let server = FakeServer::start(script).unwrap();
+        let k = &keys[0];
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        let p = pair();
+        // A vault with one instance, laid out by a build before the rename.
+        {
+            let seed = Arc::new(MemoryKeyStore::new());
+            let mut r = Run::with(&cfg, seed.clone());
+            r.run(Command::Load).unwrap();
+            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), replaces: None }).unwrap();
+            r.run(save("catalogs/catalog/stage", &k.public_key, &k.secret_key)).unwrap();
+            drop(r);
+            std::fs::rename(cfg.join(DIR_NAME), cfg.join(LEGACY_DIR_NAME)).unwrap();
+            p.old.store(&seed.raw().unwrap()).unwrap();
+        }
+        let legacy = cfg.join(LEGACY_DIR_NAME);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut r = Run::start(&cfg, p.restart());
+        let loaded = r.run(Command::Load);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        loaded.unwrap();
+        assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
+        let cur = p.cur.raw().expect("the key copied at load");
+        // A test in flight (the server waits 1.5 s), then the move by another Ferrum.
+        let test = r.s.send(Command::Test { refs: vec![Reference::parse("catalogs/catalog/stage").unwrap()] });
+        std::thread::sleep(Duration::from_millis(300));
+        let other = VaultDir::open(&cfg, &p.restart()).unwrap();
+        assert_eq!(other.root(), cfg.join(DIR_NAME));
+        assert!(!legacy.exists());
+        // While the test runs: a template save and a key save (a new vault would be made).
+        let mut t2 = catalogs(&server.origin());
+        t2.name = "second".into();
+        let _ = r.run(Command::SaveTemplate { template: t2, replaces: None });
+        let _ = r.run(save("catalogs/other/stage", "pk-other-0001", "sk-other-0001"));
+        let _ = r.wait(test);
+        let _ = r.run(save("catalogs/third/stage", "pk-third-0001", "sk-third-0001"));
+        assert!(!legacy.exists(), "connections/ was made again");
+        assert!(p.cur_is(&cur), "the new item is unchanged");
+        let v = VaultFile::open(&cfg.join(DIR_NAME), Unlock::KeyStore(&p.restart())).unwrap();
+        assert!(v.get(&SecretId::parse("conn:catalogs/catalog/stage#secret_key").unwrap()).is_some(), "the moved vault still opens");
     }
 }
