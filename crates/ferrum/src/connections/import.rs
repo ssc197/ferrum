@@ -8,22 +8,31 @@
 //! * The service keeps the bytes and the values under the import's id; this side keeps only
 //!   the preview (names, statuses and lengths). Every way out of the flow (Cancel, Escape,
 //!   Close, a step cancelled with Escape, a new import) sends `ImportDiscard` once: the
-//!   preview is taken when it is sent.
+//!   preview is taken when it is sent. Import sends `ImportApply` (through a test run of
+//!   [`testing::start_run`] when "Test new keys first" is on): the service closes the import
+//!   when it writes; a cancelled or failed apply sends `ImportDiscard` too.
+//! * After an import from a file a notification says it can be deleted, with the button
+//!   Move File to Trash (`connections.moveFileToTrash`), which acts only on the file of the
+//!   last import (`last_path`) and only when clicked; the trash is used on a thread of its
+//!   own (never unlinked, never on the UI thread).
+//! * Also here: Export Templates (No Keys)... and Forget All Keys....
 
+use super::testing::{self, Origin, Scope};
 use super::unlock::with_vault;
 use super::{fail, send, st};
 use crate::modal::{DetailRow, Modal, Summary, Tone};
-use crate::notify::Level;
+use crate::notify::{Level, ToastAction};
 use crate::quick_input::{self, QuickItem};
 use crate::workbench::Workbench;
 use ferrum_connections::import::{Column, Format, Mapping, PreviewRow, Source, Status};
-use ferrum_connections::model::Template;
-use ferrum_connections::service::{Command, FailureCode, ImportPreview, ImportSource, Outcome};
+use ferrum_connections::model::{Reference, Template};
+use ferrum_connections::service::{Command, Failure, FailureCode, ImportPreview, ImportSource, Outcome, VaultState};
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 const CHOOSE_FILE: &str = "Choose File...";
 const PASTE: &str = "Paste from Clipboard";
@@ -35,6 +44,13 @@ const TITLE_ITEM: &str = "Title to split with a pattern...";
 pub const TEST_FIRST: &str = "Test new keys first and import only the ones that pass";
 const FROM_FILE: &str = "Ferrum reads the file once and does not keep it.";
 const FROM_CLIPBOARD: &str = "Ferrum reads the clipboard once and does not keep it.";
+/// The key of the notification an import ends with (a new import's replaces it).
+const TOAST_KEY: &str = "connections.import";
+const MOVE_TO_TRASH: &str = "Move File to Trash";
+/// `connections.moveFileToTrash` with another path than the last import's.
+const NOT_THE_IMPORT: &str = "Only the file of the last import can be moved to the trash.";
+const EXPORT_PROMPT: &str = "Export templates to (a file path)";
+const EXPORT_NAME: &str = "ferrum-connections-templates.json";
 
 /// The import UI's state. Holds no value: the preview has names and lengths only.
 #[derive(Default)]
@@ -46,10 +62,25 @@ pub struct ImportUi {
     pub preview: Option<ImportPreview>,
     /// The preview's "Test new keys first" check row.
     pub test_first: Rc<Cell<bool>>,
-    /// The file of the last import (memory only: never written anywhere).
+    /// The file of the last import that wrote (memory only: never written anywhere); the
+    /// one file Move File to Trash acts on. Cleared once it is moved.
     pub last_path: Option<PathBuf>,
+    /// What the last import wrote (`/connections/import/last`).
+    pub last: Option<LastImport>,
     /// Counts the flows and parses started: an answer to an older one is discarded.
     generation: u64,
+    /// A Move File to Trash in progress: its thread's answer (the notification's text).
+    trash: Option<Receiver<(Level, String)>>,
+}
+
+/// What the last import wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastImport {
+    pub imported: usize,
+    pub failed_tests: usize,
+    pub vault_writes: u64,
+    /// The file (None: the clipboard).
+    pub path: Option<PathBuf>,
 }
 
 /// Where the flow is.
@@ -216,7 +247,7 @@ pub fn file_chosen(wb: &mut Workbench, cx: &mut Cx, path: PathBuf) {
     if ui(wb).template.is_empty() {
         return;
     }
-    with_vault(wb, cx, move |wb, _cx| parse(wb, ImportSource::File(path.clone()), Some(path)));
+    with_vault(wb, cx, move |wb, _cx| parse(wb, ImportSource::File(path)));
 }
 
 /// The clipboard's text as the source (moved into the command, wiped by the service).
@@ -225,13 +256,12 @@ fn paste(wb: &mut Workbench, cx: &mut Cx) {
         wb.notify(Level::Info, "The clipboard has no text.");
         return;
     };
-    parse(wb, ImportSource::Bytes(Source::from_bytes(text.into_bytes())), None);
+    parse(wb, ImportSource::Bytes(Source::from_bytes(text.into_bytes())));
 }
 
-fn parse(wb: &mut Workbench, source: ImportSource, path: Option<PathBuf>) {
+fn parse(wb: &mut Workbench, source: ImportSource) {
     let u = ui(wb);
     u.stage = Stage::Parsing;
-    u.last_path = path;
     u.generation += 1;
     let generation = u.generation;
     let template = u.template.clone();
@@ -530,20 +560,250 @@ fn show_preview(wb: &mut Workbench) {
     wb.show_modal(m);
 }
 
-/// Import (the preview's first button): `ImportApply`, and with the check row on its tests
-/// first.
-fn apply(wb: &mut Workbench, _cx: &mut Cx) {
-    ui(wb).stage = Stage::Applying;
+/// Import (the preview's first button): `ImportApply`; with the check row on, through a test
+/// run of the rows it would write ("Testing 37 of 150", Cancel). The preview is taken: from
+/// here the import ends in [`applied`].
+fn apply(wb: &mut Workbench, cx: &mut Cx) {
+    let u = ui(wb);
+    let Some(p) = u.preview.take() else { return };
+    let import = p.import;
+    if !(u.test_first.get() && p.can_test) {
+        u.stage = Stage::Applying;
+        with_vault(wb, cx, move |wb, _cx| {
+            send(wb, Command::ImportApply { import, test_first: false }, move |wb, cx, r| applied(wb, cx, import, r));
+        });
+        return;
+    }
+    if testing::running(wb) {
+        wb.notify(Level::Info, testing::IN_PROGRESS);
+        return discard_import(wb, import);
+    }
+    ui(wb).stage = Stage::Testing;
+    let refs: Vec<Reference> = p.rows.iter().filter(|r| matches!(r.status, Status::New | Status::Replaces)).filter_map(|r| r.reference.clone()).collect();
+    let scope = Scope { refs, what: p.template.clone() };
+    with_vault(wb, cx, move |wb, cx| {
+        // a run started while the vault was being opened
+        if testing::running(wb) {
+            wb.notify(Level::Info, testing::IN_PROGRESS);
+            return discard_import(wb, import);
+        }
+        // false: it could not be sent, and `then` got that failure
+        testing::start_run(wb, cx, scope, Origin::Import { import, then: Box::new(move |wb, cx, r| applied(wb, cx, import, r)) });
+    });
+}
+
+/// Drop an import that was handed to `ImportApply` (its preview is gone already).
+fn discard_import(wb: &mut Workbench, import: u64) {
+    ui(wb).stage = Stage::Source;
+    send(wb, Command::ImportDiscard { import }, |wb, _cx, r| {
+        if let Err(f) = r {
+            fail(wb, &f);
+        }
+    });
+}
+
+/// The answer of `ImportApply`. Written: the notification and `last`. A cancelled test run
+/// (nothing written) or a failure: the import is discarded.
+fn applied(wb: &mut Workbench, _cx: &mut Cx, import: u64, r: Result<Outcome, Failure>) {
+    ui(wb).stage = Stage::Source;
+    match r {
+        Ok(Outcome::Imported { report, failed_tests, vault_writes, path }) => {
+            let imported = report.new + report.replaced;
+            let template = ui(wb).template.clone();
+            let inside = path.as_deref().is_some_and(|p| inside_folder(wb, p));
+            let (level, text) = imported_text(&template, imported, failed_tests, path.as_deref(), inside);
+            let actions = match &path {
+                Some(p) if imported > 0 => vec![ToastAction::new(MOVE_TO_TRASH, "connections.moveFileToTrash", json!({"path": p.to_string_lossy()}))],
+                _ => Vec::new(),
+            };
+            let u = ui(wb);
+            u.last_path = path.clone().filter(|_| imported > 0);
+            u.last = Some(LastImport { imported, failed_tests, vault_writes, path });
+            // not `notify`: the path is the user's own, but it stays out of the app's log
+            wb.toasts.push_keyed(TOAST_KEY, level, &text, actions, true);
+        }
+        // the tests were cancelled: nothing was written
+        Ok(_) => discard_import(wb, import),
+        Err(f) => {
+            fail(wb, &f);
+            // the import is still open in the service unless it is gone
+            if f.code != FailureCode::Gone {
+                discard_import(wb, import);
+            }
+        }
+    }
+}
+
+/// "1 key set" / "3 key sets".
+fn key_sets(n: usize) -> String {
+    if n == 1 { "1 key set".into() } else { format!("{n} key sets") }
+}
+
+/// The notification an import ends with: what it wrote, what failed its test, and for a file
+/// that it can be deleted now (and a warning when it is inside the open folder).
+fn imported_text(template: &str, imported: usize, failed_tests: usize, path: Option<&Path>, inside: bool) -> (Level, String) {
+    let mut s = if imported == 0 { format!("No key sets were imported into {template}.") } else { format!("Imported {} into {template}.", key_sets(imported)) };
+    if let Some(p) = path.filter(|_| imported > 0) {
+        s += &format!(" Ferrum did not keep the file. You can delete {} now.", p.display());
+    }
+    if failed_tests > 0 {
+        s += &format!(" {} failed the test and {} not imported.", key_sets(failed_tests), if failed_tests == 1 { "was" } else { "were" });
+    }
+    if inside && imported > 0 {
+        s += " This file is inside your project folder; make sure it is not committed.";
+    }
+    (if imported == 0 { Level::Warning } else { Level::Info }, s)
+}
+
+/// Is `p` inside the open (local) folder?
+fn inside_folder(wb: &Workbench, p: &Path) -> bool {
+    wb.workspace.as_ref().and_then(|w| w.local_root()).is_some_and(|root| ferrum_platform::paths::starts_with(p, &root))
+}
+
+/// `connections.moveFileToTrash {"path"}`: the notification's button. Acts only on the file
+/// of the last import, and only on that path: anything else is refused. The trash is used on
+/// a thread of its own; its answer comes back through [`on_wake`].
+fn move_to_trash(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+    let given = a.get("path").and_then(Value::as_str).map(PathBuf::from);
+    let last = ui(wb).last_path.clone();
+    let Some(p) = last.filter(|l| given.as_deref() == Some(l.as_path())) else {
+        wb.notify(Level::Info, NOT_THE_IMPORT);
+        return;
+    };
+    if ui(wb).trash.is_some() {
+        return;
+    }
+    ui(wb).last_path = None;
+    wb.toasts.dismiss_key(TOAST_KEY);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waker = wb.waker.clone();
+    let spawned = std::thread::Builder::new().name("ferrum-connections-trash".into()).spawn(move || {
+        let _ = tx.send(trash_file(&p));
+        waker();
+    });
+    match spawned {
+        Ok(_) => ui(wb).trash = Some(rx),
+        Err(_) => wb.notify(Level::Warning, "The file was not moved to the trash: no thread could be started."),
+    }
+}
+
+/// Move the import's file to the trash (blocking: on the trash thread). The answer names the
+/// file by its name only.
+fn trash_file(p: &Path) -> (Level, String) {
+    let name = p.file_name().map_or_else(|| "The file".to_string(), |n| n.to_string_lossy().into_owned());
+    let not_moved = |why: &str| (Level::Warning, format!("{name} was not moved to the trash: {why}"));
+    match p.symlink_metadata() {
+        Err(_) => return not_moved("it no longer exists."),
+        Ok(md) if !md.is_file() => return not_moved("it is not a file any more."),
+        Ok(_) => {}
+    }
+    let Some(dir) = p.parent().and_then(|d| ferrum_platform::paths::canonicalize(d).ok()) else { return not_moved("its folder cannot be read.") };
+    let op = ferrum_workspace::fsops::ResourceOp::Delete { path: dir.join(p.file_name().unwrap_or_default()), recursive: false, ignore_if_not_exists: false };
+    match ferrum_workspace::fsops::apply(&op, &[dir]) {
+        Ok(_) => (Level::Info, format!("Moved {name} to the trash.")),
+        Err(_) => not_moved("the trash refused it."),
+    }
+}
+
+/// The trash thread's answer (never blocks). True when it arrived.
+pub fn on_wake(wb: &mut Workbench, _cx: &mut Cx) -> bool {
+    let Some(rx) = ui(wb).trash.as_ref() else { return false };
+    match rx.try_recv() {
+        Ok((level, text)) => {
+            ui(wb).trash = None;
+            wb.notify(level, &text);
+            true
+        }
+        Err(TryRecvError::Empty) => false,
+        Err(TryRecvError::Disconnected) => {
+            ui(wb).trash = None;
+            false
+        }
+    }
+}
+
+// --- Export Templates (No Keys)..., Forget All Keys... ------------------------------------
+
+/// "2 templates and 156 instance names".
+fn exported_text(templates: usize, instances: usize) -> String {
+    let t = if templates == 1 { "1 template".to_string() } else { format!("{templates} templates") };
+    let i = if instances == 1 { "1 instance name".to_string() } else { format!("{instances} instance names") };
+    format!("Exported {t} and {i}. The file contains no keys.")
+}
+
+/// `connections.exportTemplates {"path"?}`: the path (asked for when not given; a relative
+/// one is under the home folder), then `ExportTemplates`. No key is in the file.
+fn export_templates(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+    if let Some(p) = a.get("path").and_then(Value::as_str) {
+        return export_to(wb, p);
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let initial = home.join(EXPORT_NAME).to_string_lossy().into_owned();
+    // the name is selected, without its extension
+    let end = initial.len() - ".json".len();
+    let start = initial.len() - EXPORT_NAME.len();
+    quick_input::open_prompt(wb, EXPORT_PROMPT, &initial, Some(start..end), |wb, _cx, text| export_to(wb, &text));
+}
+
+fn export_to(wb: &mut Workbench, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let p = PathBuf::from(text);
+    let path = if p.is_absolute() { p } else { dirs::home_dir().unwrap_or_default().join(p) };
+    send(wb, Command::ExportTemplates { path }, |wb, _cx, r| match r {
+        Ok(_) => {
+            let (t, i) = st(wb).snap.as_ref().map_or((0, 0), |s| (s.connections.templates.len(), s.connections.instances.len()));
+            wb.notify(Level::Info, &exported_text(t, i));
+        }
+        Err(f) => fail(wb, &f),
+    });
+}
+
+/// `connections.forgetAllKeys {"confirmed"?}`: ask (irreversible), then through the vault
+/// `ForgetAllKeys`: every stored key goes, the templates and instances stay.
+fn forget_all_keys(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    if a.get("confirmed").and_then(Value::as_bool) == Some(true) {
+        return forget_all_now(wb, cx);
+    }
+    let detail = "Every stored key of every connection is removed from the vault. Templates and instances stay. This cannot be undone.";
+    let m = Modal::new("Forget all keys?", detail, &["Forget All Keys", "Cancel"], 1, |wb, cx, c| {
+        if c == 0 {
+            forget_all_now(wb, cx);
+        }
+    })
+    .irreversible(0);
+    wb.show_modal(m);
+}
+
+fn forget_all_now(wb: &mut Workbench, cx: &mut Cx) {
+    let go = |wb: &mut Workbench, _cx: &mut Cx| {
+        send(wb, Command::ForgetAllKeys, |wb, _cx, r| match r {
+            Ok(_) => wb.notify(Level::Info, "Every stored key was removed from the vault."),
+            Err(f) => fail(wb, &f),
+        });
+    };
+    // without a vault there is no key to forget (and no vault to create for it)
+    if st(wb).snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::None { .. })) {
+        go(wb, cx);
+    } else {
+        with_vault(wb, cx, go);
+    }
 }
 
 /// Register this part's commands: Import Keys (palette).
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
     wb.commands.register(Cmd::new("connections.importKeys", "Import Connection Keys...", import_keys).category("Connections"));
+    wb.commands.register(Cmd::new("connections.moveFileToTrash", "Move Imported Key File to Trash", move_to_trash).hidden());
+    wb.commands.register(Cmd::new("connections.exportTemplates", "Export Templates (No Keys)...", export_templates).category("Connections"));
+    wb.commands.register(Cmd::new("connections.forgetAllKeys", "Forget All Keys...", forget_all_keys).category("Connections"));
 }
 
 /// `/connections/import`: the stage, the template, and the preview's format and counts
-/// (never a value, never the file's path).
+/// (never a value; the file's path only in `last`, after it was imported, as the
+/// notification names it).
 pub fn dump(wb: &Workbench) -> Value {
     let u = &wb.agent.custom.connections.import;
     let p = u.preview.as_ref();
@@ -553,7 +813,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "format": p.map(|p| format_name(p.format)),
         "summary": p.map(|p| json!({"total": p.summary.total, "new": p.summary.new, "replace": p.summary.replace, "unchanged": p.summary.unchanged, "errors": p.summary.errors})),
         "rows": p.map_or(0, |p| p.rows.len()),
-        "last": Value::Null,
+        "last": u.last.as_ref().map(|l| json!({"imported": l.imported, "failedTests": l.failed_tests, "vaultWrites": l.vault_writes, "path": l.path.as_ref().map(|p| p.display().to_string())})),
     })
 }
 

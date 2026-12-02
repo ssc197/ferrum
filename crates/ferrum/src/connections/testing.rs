@@ -14,7 +14,9 @@ use crate::agent::customize::progress;
 use crate::notify::Level;
 use crate::workbench::Workbench;
 use ferrum_connections::model::Reference;
-use ferrum_connections::service::{Command, Failure, Outcome, Snapshot};
+use ferrum_connections::service::{Command, Failure, FailureCode, Outcome, Snapshot};
+use std::cell::RefCell;
+use std::rc::Rc;
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -81,8 +83,13 @@ pub fn start_run(wb: &mut Workbench, cx: &mut Cx, scope: Scope, origin: Origin) 
         Origin::View => (Command::Test { refs: scope.refs }, None),
         Origin::Import { import, then } => (Command::ImportApply { import, test_first: true }, Some(then)),
     };
+    // shared with the callback: when the command could not be sent, `then` still gets its
+    // answer (the service stopped) instead of being dropped
+    let then = Rc::new(RefCell::new(then));
+    let mine = then.clone();
     let run = send(wb, command, move |wb, cx, r| {
         ended(wb, cx, &r);
+        let then = mine.borrow_mut().take();
         match then {
             Some(then) => then(wb, cx, r),
             None => {
@@ -93,6 +100,10 @@ pub fn start_run(wb: &mut Workbench, cx: &mut Cx, scope: Scope, origin: Origin) 
         }
     });
     if run == 0 {
+        let then = then.borrow_mut().take();
+        if let Some(then) = then {
+            then(wb, cx, Err(Failure { code: FailureCode::Io, message: super::STOPPED.into() }));
+        }
         return false;
     }
     st(wb).tests.current = Some(TestRun { run, done: 0, total, failed: 0, cancelled: false, what: scope.what });
@@ -226,7 +237,6 @@ pub fn progress_row(wb: &Workbench) -> Option<CRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferrum_connections::service::FailureCode;
 
     fn run() -> TestRun {
         TestRun { run: 7, done: 37, total: 156, failed: 1, cancelled: false, what: "all connections".into() }

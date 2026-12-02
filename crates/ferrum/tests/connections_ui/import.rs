@@ -3,6 +3,7 @@
 //! `zq7canary`; no dump, no painted text and no file the run left may hold it.
 
 use crate::connections_env::*;
+use ferrum_connections::fake_http::{FakeServer, Script};
 use ferrum_connections::model::Template;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -427,4 +428,312 @@ fn a_key_shaped_project_is_an_error_row() {
     assert_eq!(d[0]["tag"], "Error: the project looks like a key");
     assert_eq!(bullets(&e, "a.json")[0], "3 key sets: 0 new, 0 replace, 0 unchanged, 3 errors");
     assert_eq!(state(&e, "a.json")["modal"]["buttons"], json!(["Close"]));
+}
+
+// --- apply, test first, the notification, Move File to Trash, rotation, export,
+// forget all keys ----------------------------------------------------------------------------
+
+/// Choose Import on the preview (after its input guard; Import is left of Cancel).
+const IMPORT: &str = "wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\n";
+/// The import's answer is here (`/connections/import/last`), and a frame after it.
+const IMPORTED: &str = "wait-for 60000 /connections/import/last != null\nsettle\n";
+
+/// `ferrum --no-render --script` on the workspace, as [`run`], with the trash of the
+/// freedesktop spec (`XDG_DATA_HOME`) inside the test's folder: Move File to Trash never
+/// reaches the user's own trash.
+fn run_own_trash(e: &Env, script: &str) -> (i32, String) {
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws);
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn").env("XDG_DATA_HOME", e.root.join("xdg"));
+    let out = crate::connections_env::common::output(&mut cmd);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn notifications(e: &Env, name: &str) -> Vec<String> {
+    state(e, name)["notifications"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// The notification a file import of `n` key sets into catalogs shows.
+fn imported_text(n: usize, p: &Path) -> String {
+    format!("Imported {n} key sets into catalogs. Ferrum did not keep the file. You can delete {} now.", p.display())
+}
+
+/// The catalogs template against `server`; the vault holds the key pairs of `text` (a CSV
+/// as [`csv_rows`] writes it), one instance each.
+fn seed_from(e: &Env, origin: &str, text: &str) {
+    let (_, keys) = Script::catalogs(text);
+    let refs: Vec<String> = keys.iter().map(|k| format!("catalogs/{}/{}", k.project, k.env)).collect();
+    let pairs: Vec<[(&str, &str); 2]> = keys.iter().map(|k| [("public_key", k.public_key.as_str()), ("secret_key", k.secret_key.as_str())]).collect();
+    let entries: Vec<(&str, &[(&str, &str)])> = refs.iter().zip(&pairs).map(|(r, p)| (r.as_str(), &p[..])).collect();
+    seed(e, &[catalogs_template(origin)], &entries);
+}
+
+/// [`csv`] with the secret key of the rows `which` (project, environment) changed.
+fn csv_changing(which: impl Fn(usize, &str) -> bool) -> String {
+    let mut s = String::from("project,env,public_key,secret_key\n");
+    for p in 0..50 {
+        for env in ENVS {
+            let n = if which(p, env) { "0002" } else { "0001" };
+            s += &format!("Catalog{p:02},{env},pk-{MARK}-{p:02}-{env}-0001,sk-{MARK}-{p:02}-{env}-secret-{n}\n");
+        }
+    }
+    s
+}
+
+#[test]
+fn import_writes_the_vault_once_and_tells_the_user_to_delete_the_file() {
+    let e = setup();
+    let p = fixture(&e, "keys.csv", &csv());
+    let s = format!("{}{}{IMPORT}{IMPORTED}{}", from_file(&p), continue_to_preview(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    // Security: no value in the dump (the notification is in it) or the output
+    assert!(!a_dump_holds(&e, "a.json", MARK), "the dump holds a secret cell");
+    assert!(!out.contains(MARK), "the app's output holds a secret cell");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["counts"]["instances"], 150, "{}", a["connections"]["import"]);
+    assert_eq!(a["connections"]["counts"]["noKeys"], 0);
+    assert_eq!(a["connections"]["import"]["last"], json!({"imported": 150, "failedTests": 0, "vaultWrites": 1, "path": p.display().to_string()}));
+    assert_eq!(a["connections"]["import"]["stage"], "source");
+    assert_eq!(a["modal"], Value::Null);
+    assert_eq!(notifications(&e, "a.json"), [imported_text(150, &p)]);
+    assert!(p.exists(), "nothing deletes the file without the click");
+    assert_eq!(vault_ids(&e).len(), 300);
+}
+
+#[test]
+fn move_file_to_trash_happens_only_on_the_click() {
+    let e = setup();
+    let p = fixture(&e, "keys.csv", &csv());
+    let s = format!(
+        "{}{}{IMPORT}{IMPORTED}wait 1000\n{}click-toast Move File to Trash\nwait 1000\n{}",
+        from_file(&p),
+        continue_to_preview(),
+        dump(&e, "before.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_own_trash(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(notifications(&e, "before.json"), [imported_text(150, &p)], "the file stays until the click");
+    assert!(!p.exists(), "the click moved the file to the trash");
+    let n = notifications(&e, "a.json");
+    assert!(n.contains(&"Moved keys.csv to the trash.".to_string()), "{n:?}");
+    assert!(!n.contains(&imported_text(150, &p)), "the notification with the button went: {n:?}");
+    assert!(walk(&e.root.join("xdg")).iter().any(|f| f.file_name().is_some_and(|n| n == "keys.csv")), "in the trash, not unlinked");
+}
+
+#[test]
+fn the_trash_command_refuses_any_other_path() {
+    let e = setup();
+    let p = fixture(&e, "keys.csv", &csv());
+    let keep = e.ws.join("keep.txt");
+    std::fs::write(&keep, "keep").unwrap();
+    let other = cmd("connections.moveFileToTrash", json!({"path": keep.display().to_string()}));
+    // before any import, and after one
+    let s = format!("{SHOWN}{other}wait 1000\n{}{}{IMPORT}{IMPORTED}{other}wait 1000\n{}{}wait 1000\n{}", from_file(&p), continue_to_preview(), dump(&e, "a.json"), cmd("connections.moveFileToTrash", json!({})), dump(&e, "b.json"));
+    let (code, out) = run_own_trash(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(keep.exists(), "another path is never moved");
+    assert!(p.exists(), "only the click moves the import's file");
+    let n = notifications(&e, "a.json");
+    assert!(n.contains(&"Only the file of the last import can be moved to the trash.".to_string()), "{n:?}");
+    assert!(n.contains(&imported_text(150, &p)), "{n:?}");
+}
+
+#[test]
+fn a_file_inside_the_folder_gets_the_commit_warning() {
+    let e = setup();
+    let p = e.ws.join("keys.csv");
+    std::fs::write(&p, csv()).unwrap();
+    let s = format!("{}{}{IMPORT}{IMPORTED}{}", from_file(&p), continue_to_preview(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let want = format!("{} This file is inside your project folder; make sure it is not committed.", imported_text(150, &p));
+    assert_eq!(notifications(&e, "a.json"), [want]);
+}
+
+#[test]
+fn a_clipboard_import_has_no_file_to_delete() {
+    let e = setup();
+    let s = format!(
+        "{SHOWN}{}cmd workbench.action.files.newUntitledFile\ntext {}\nkey ctrl+a\nkey ctrl+c\nkey backspace\nsettle\n{}{}{IMPORT}{IMPORTED}{}",
+        unlock(),
+        csv().replace('\n', "\\n"),
+        cmd("connections.importKeys", json!({"key": "t:catalogs", "source": "clipboard"})),
+        continue_to_preview(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(notifications(&e, "a.json"), ["Imported 150 key sets into catalogs."]);
+    assert_eq!(state(&e, "a.json")["connections"]["import"]["last"]["path"], Value::Null);
+}
+
+#[test]
+fn test_first_imports_147_of_150() {
+    let (script, _) = Script::catalogs(&csv());
+    let server = FakeServer::start(script).expect("the fake server");
+    let e = setup_with(catalogs_template(&server.origin()));
+    // three rows carry a secret key the server does not know
+    let p = fixture(&e, "keys.csv", &csv_changing(|p, env| env == "tst" && p % 20 == 5));
+    let s = format!(
+        "{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{}{IMPORT}wait-for 15000 /connections/tests/running == true\n{}{IMPORTED}{}",
+        from_file(&p),
+        continue_to_preview(),
+        dump(&e, "checked.json"),
+        dump(&e, "running.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "checked.json")["modal"]["check"]["on"], true);
+    let running = state(&e, "running.json");
+    let first = &running["connections"]["tree"]["list"][1];
+    assert_eq!(first["kind"], "Progress", "{first}");
+    assert!(first["label"].as_str().unwrap().starts_with("Testing ") && first["label"].as_str().unwrap().ends_with(" of 150"), "{first}");
+    assert_eq!(first["text"], "Cancel");
+    let a = state(&e, "a.json");
+    let want = format!("{} 3 key sets failed the test and were not imported.", imported_text(147, &p));
+    assert_eq!(notifications(&e, "a.json"), [want]);
+    assert_eq!(a["connections"]["counts"]["instances"], 147);
+    assert_eq!(a["connections"]["import"]["last"]["imported"], 147);
+    assert_eq!(a["connections"]["import"]["last"]["failedTests"], 3);
+    assert_eq!(a["connections"]["import"]["last"]["vaultWrites"], 1);
+    assert_eq!(server.requests().len(), 150);
+    assert!(!out.contains(MARK));
+}
+
+#[test]
+fn cancel_during_test_first_imports_nothing() {
+    let (script, _) = Script::catalogs(&csv());
+    let server = FakeServer::start(script).expect("the fake server");
+    let mut t = catalogs_template(&server.origin());
+    // 2 tests a second: the run is still going when Cancel comes
+    t.limits.per_second = 2;
+    let e = setup_with(t);
+    let vault_before = std::fs::read(conn_dir(&e).join("vault.bin")).unwrap();
+    let p = fixture(&e, "keys.csv", &csv());
+    let s = format!(
+        "{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey shift+tab\nkey enter\n{IMPORT}wait-for 15000 /connections/tests/running == true\n{}wait-for 15000 /connections/tests/running == false\nsettle\nwait 500\n{}",
+        from_file(&p),
+        continue_to_preview(),
+        cmd("connections.cancelTests", json!({})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["counts"]["instances"], 0);
+    assert_eq!(a["connections"]["tests"]["cancelled"], true);
+    assert_eq!(a["connections"]["import"]["stage"], "source");
+    assert_eq!(a["connections"]["import"]["last"], Value::Null);
+    assert!(notifications(&e, "a.json").iter().all(|n| !n.starts_with("Imported")), "{:?}", notifications(&e, "a.json"));
+    assert_eq!(std::fs::read(conn_dir(&e).join("vault.bin")).unwrap(), vault_before, "nothing was written");
+}
+
+#[test]
+fn rotation_replaces_and_restore_previous_brings_the_old_keys_back() {
+    let (script, _) = Script::catalogs(&csv());
+    let server = FakeServer::start(script).expect("the fake server");
+    let e = env();
+    seed_from(&e, &server.origin(), &csv());
+    // nine key sets rotated: catalog00..02, every environment
+    let p = fixture(&e, "rotated.csv", &csv_changing(|p, _| p < 3));
+    let test = cmd("connections.test", json!({"key": "i:catalogs/catalog00/stage"}));
+    let ended = "wait-for 60000 /connections/tests/running == false\nsettle\n";
+    let s = format!(
+        "{}{}{}{IMPORT}{IMPORTED}{test}wait-for 15000 /connections/tests/running == true\n{ended}{}{}{test}wait-for 15000 /connections/tests/running == true\n{ended}{}",
+        from_file(&p),
+        continue_to_preview(),
+        dump(&e, "preview.json"),
+        dump(&e, "a.json"),
+        cmd("connections.restorePrevious", json!({"key": "t:catalogs"})),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(bullets(&e, "preview.json")[0], "150 key sets: 0 new, 9 replace, 141 unchanged, 0 errors");
+    let d = details(&e, "preview.json");
+    assert_eq!(d[0]["text"], "catalog00 / stage");
+    assert_eq!(d[0]["tag"], "Replaces keys");
+    assert_eq!(state(&e, "preview.json")["modal"]["message"], "Import 9 key sets into catalogs?");
+    let a = state(&e, "a.json");
+    assert_eq!(a["connections"]["import"]["last"]["imported"], 9);
+    assert_eq!(a["connections"]["import"]["last"]["vaultWrites"], 1);
+    assert_eq!(a["connections"]["tests"]["failed"], 1, "the server knows the old key: 401");
+    let b = state(&e, "b.json");
+    assert_eq!(b["connections"]["tests"], json!({"running": false, "done": 1, "total": 1, "failed": 0, "cancelled": false}), "the old keys are back");
+    assert!(!out.contains(MARK));
+}
+
+#[test]
+fn export_writes_names_and_no_key() {
+    let e = env();
+    seed_from(&e, "http://127.0.0.1:9", &csv());
+    let out_file = e.root.join("templates.json");
+    let s = format!(
+        "{SHOWN}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\n{}key escape\n{}wait-for 15000 /notifications/0 != null\n{}",
+        // the vault is open: its values are at hand, and still none may reach the file
+        unlock(),
+        cmd("connections.exportTemplates", json!({})),
+        dump(&e, "prompt.json"),
+        cmd("connections.exportTemplates", json!({"path": out_file.display().to_string()})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = &state(&e, "prompt.json")["quickInput"];
+    assert_eq!(q["message"], "Export templates to (a file path)", "{q}");
+    assert!(q["text"].as_str().is_some_and(|v| v.ends_with("ferrum-connections-templates.json")), "{q}");
+    assert_eq!(notifications(&e, "a.json"), ["Exported 1 template and 150 instance names. The file contains no keys."]);
+    let text = std::fs::read_to_string(&out_file).unwrap();
+    assert!(text.contains("contains_no_keys"), "{text}");
+    assert!(text.contains("catalogs/catalog00/stage"), "{text}");
+    // Security: no key, nor a part of one
+    assert!(!text.contains(MARK), "the export holds a key");
+    assert!(!text.contains("secret-0001") && !text.contains("-0001\""), "the export holds a key");
+}
+
+#[test]
+fn export_into_the_connections_directory_is_refused() {
+    let e = env();
+    seed_from(&e, "http://127.0.0.1:9", &csv());
+    let log_dir = conn_dir(&e).join("log");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("catalogs.log");
+    std::fs::write(&log, "a call log\n").unwrap();
+    let s = format!("{SHOWN}{}wait-for 15000 /notifications/0 != null\n{}", cmd("connections.exportTemplates", json!({"path": log.display().to_string()})), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "a call log\n", "the call log was overwritten");
+    let n = notifications(&e, "a.json");
+    assert!(n.iter().any(|m| m.contains("outside the connections directory")), "{n:?}");
+}
+
+#[test]
+fn forget_all_keys_asks_and_then_every_row_has_no_keys() {
+    let e = env();
+    seed_from(&e, "http://127.0.0.1:9", &csv());
+    let s = format!(
+        "{SHOWN}{}{}{}{}wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /connections/counts/noKeys == 150\n{}",
+        unlock(),
+        cmd("connections.forgetAllKeys", json!({})),
+        MODAL,
+        dump(&e, "ask.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let m = &state(&e, "ask.json")["modal"];
+    assert_eq!(m["message"], "Forget all keys?");
+    assert_eq!(m["detail"], "Every stored key of every connection is removed from the vault. Templates and instances stay. This cannot be undone.");
+    assert_eq!(m["buttons"], json!(["Forget All Keys", "Cancel"]));
+    assert_eq!(m["default"], "Cancel");
+    assert_eq!(m["irreversible"], json!(["Forget All Keys"]));
+    assert_eq!(state(&e, "ask.json")["connections"]["counts"]["noKeys"], 0, "nothing is removed before the answer");
+    let c = &state(&e, "a.json")["connections"]["counts"];
+    assert_eq!((c["templates"].as_u64(), c["instances"].as_u64(), c["noKeys"].as_u64()), (Some(1), Some(150), Some(150)));
+    assert_eq!(vault_ids(&e), Vec::<String>::new(), "the keys left the vault");
 }

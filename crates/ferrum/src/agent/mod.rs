@@ -1632,6 +1632,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     }
     let mut visible = customize::on_wake(wb, cx);
     visible |= crate::connections::on_wake(wb, cx);
+    visible |= crate::connections::import::on_wake(wb, cx);
     visible |= history::on_wake(wb, cx);
     modes::store_pending(wb);
     if !wb.agent.conns.is_empty() {
