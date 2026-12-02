@@ -1,0 +1,371 @@
+use crossbeam_channel::Receiver;
+use ferrum_components::fake_release::{FakeRelease, Fault};
+use ferrum_components::fetch::{Event, FetchError, Job, Request, start};
+use ferrum_components::hash::Sha256;
+use ferrum_components::manifest::Entry;
+use ferrum_components::source::Source;
+use ferrum_components::store::Store;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PATH: &str = "/v0.1.0/font.bin";
+
+fn body(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+fn entry_for(bytes: &[u8]) -> Entry {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    Entry { id: "font".into(), file: "font.bin".into(), size: bytes.len() as u64, sha256: h.finish() }
+}
+
+struct Rig {
+    tmp: tempfile::TempDir,
+    bytes: Vec<u8>,
+    entry: Entry,
+    server: FakeRelease,
+}
+
+impl Rig {
+    fn new(n: usize) -> Rig {
+        let bytes = body(n);
+        let entry = entry_for(&bytes);
+        let server = FakeRelease::start(vec![(PATH.into(), bytes.clone())]).unwrap();
+        Rig { tmp: tempfile::tempdir().unwrap(), bytes, entry, server }
+    }
+    fn store(&self) -> PathBuf {
+        self.tmp.path().join("components")
+    }
+    fn partial(&self) -> PathBuf {
+        self.store().join(".partial")
+    }
+    fn request(&self, stall: Duration) -> Request {
+        Request { entry: self.entry.clone(), version: "0.1.0".into(), source: Source::Mirror(self.server.origin()), store: self.store(), stall }
+    }
+    fn req(&self) -> Request {
+        self.request(Duration::from_millis(500))
+    }
+}
+
+fn begin(req: Request) -> (Job, Receiver<Event>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let job = start(req, tx, Arc::new(|| {})).unwrap();
+    (job, rx)
+}
+
+fn is_terminal(e: &Event) -> bool {
+    !matches!(e, Event::Progress { .. })
+}
+
+/// All events up to and including the terminal one, and the terminal one.
+fn run(req: Request) -> (Vec<Event>, Event) {
+    let (_job, rx) = begin(req);
+    collect(&rx)
+}
+
+fn collect(rx: &Receiver<Event>) -> (Vec<Event>, Event) {
+    let mut all = Vec::new();
+    loop {
+        let e = rx.recv_timeout(Duration::from_secs(30)).expect("a terminal event within 30 s");
+        all.push(e.clone());
+        if is_terminal(&e) {
+            return (all, e);
+        }
+    }
+}
+
+fn failed(e: &Event) -> &FetchError {
+    match e {
+        Event::Failed { error, .. } => error,
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+fn entries(p: &Path) -> usize {
+    std::fs::read_dir(p).map(|d| d.count()).unwrap_or(0)
+}
+
+fn wait_empty(p: &Path, within: Duration) -> bool {
+    let t = Instant::now();
+    loop {
+        if entries(p) == 0 {
+            return true;
+        }
+        if t.elapsed() > within {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn downloads_and_installs() {
+    let r = Rig::new(100_000);
+    let (_, last) = run(r.req());
+    let want = Store::new(r.store()).path_of(&r.entry, "0.1.0");
+    assert_eq!(last, Event::Done { id: "font".into(), path: want.clone() });
+    assert_eq!(std::fs::read(&want).unwrap(), r.bytes);
+    assert_eq!(r.server.hits(PATH), 1);
+}
+
+#[test]
+fn tampered_body_is_refused() {
+    let r = Rig::new(50_000);
+    r.server.set_fault(PATH, Some(Fault::Tamper));
+    let (_, last) = run(r.req());
+    assert_eq!(failed(&last), &FetchError::Mismatch);
+    assert!(!r.store().join("font").exists());
+    assert_eq!(entries(&r.partial()), 0);
+}
+
+#[test]
+fn oversize_body_stops_at_the_cap() {
+    for f in [Fault::Oversize(1 << 20), Fault::OversizeNoLength(1 << 20)] {
+        let r = Rig::new(50_000);
+        r.server.set_fault(PATH, Some(f.clone()));
+        let (_, last) = run(r.req());
+        assert_eq!(failed(&last), &FetchError::TooLarge, "{f:?}");
+        assert_eq!(entries(&r.partial()), 0, "{f:?}");
+        assert!(!r.store().join("font").exists());
+    }
+}
+
+#[test]
+fn truncated_then_retry_installs_once() {
+    let r = Rig::new(50_000);
+    r.server.set_fault(PATH, Some(Fault::DropAfter(1000)));
+    let (_, last) = run(r.req());
+    assert_eq!(failed(&last), &FetchError::Truncated { got: 1000, expected: 50_000 });
+    assert_eq!(entries(&r.partial()), 0);
+    r.server.set_fault(PATH, None);
+    let (_, last) = run(r.req());
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+    let dir = r.store().join("font").join("0.1.0");
+    assert_eq!(entries(&dir), 1);
+    // A short body with an honest Content-Length is also a truncation.
+    let r2 = Rig::new(50_000);
+    r2.server.set_fault(PATH, Some(Fault::Truncate(300)));
+    let (_, last) = run(r2.req());
+    assert_eq!(failed(&last), &FetchError::Truncated { got: 300, expected: 50_000 });
+}
+
+#[test]
+fn status_404_is_reported() {
+    let r = Rig::new(1000);
+    let mut req = r.req();
+    req.version = "9.9.9".into();
+    let (_, last) = run(req);
+    assert_eq!(failed(&last), &FetchError::Status(404));
+    assert_eq!(entries(&r.partial()), 0);
+}
+
+#[test]
+fn same_origin_redirect_is_followed() {
+    let bytes = body(20_000);
+    let server = FakeRelease::start(vec![(PATH.into(), vec![]), ("/elsewhere/f".into(), bytes.clone())]).unwrap();
+    server.set_fault(PATH, Some(Fault::Redirect("/elsewhere/f".into())));
+    let tmp = tempfile::tempdir().unwrap();
+    let req = Request {
+        entry: entry_for(&bytes),
+        version: "0.1.0".into(),
+        source: Source::Mirror(server.origin()),
+        store: tmp.path().join("c"),
+        stall: Duration::from_millis(500),
+    };
+    let (_, last) = run(req);
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+    assert_eq!(server.hits("/elsewhere/f"), 1);
+}
+
+#[test]
+fn other_origin_redirect_is_refused() {
+    let r = Rig::new(1000);
+    let other = FakeRelease::start(vec![("/x".into(), r.bytes.clone())]).unwrap();
+    r.server.set_fault(PATH, Some(Fault::Redirect(format!("{}/x", other.origin()))));
+    let (_, last) = run(r.req());
+    assert!(matches!(failed(&last), FetchError::Redirect(_)), "{last:?}");
+    assert_eq!(other.hits("/x"), 0);
+    assert_eq!(entries(&r.partial()), 0);
+}
+
+#[test]
+fn stall_is_reported() {
+    let r = Rig::new(50_000);
+    r.server.set_fault(PATH, Some(Fault::Stall));
+    let t = Instant::now();
+    let (_, last) = run(r.req());
+    assert_eq!(failed(&last), &FetchError::Stalled);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_eq!(entries(&r.partial()), 0);
+}
+
+#[test]
+fn cancel_removes_the_partial() {
+    let r = Rig::new(50_000);
+    r.server.set_fault(PATH, Some(Fault::Stall));
+    let (job, rx) = begin(r.request(Duration::from_secs(5)));
+    let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(first, Event::Progress { .. }), "{first:?}");
+    let t = Instant::now();
+    job.cancel();
+    let e = rx.recv_timeout(Duration::from_secs(1)).expect("Cancelled at once");
+    assert_eq!(failed(&e), &FetchError::Cancelled);
+    assert!(t.elapsed() < Duration::from_secs(1));
+    assert!(wait_empty(&r.partial(), Duration::from_secs(6)), "partial left behind");
+    // The blocked read ends at the stall timeout; nothing more is ever sent.
+    assert!(rx.recv_timeout(Duration::from_secs(1)).is_err());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn cancel_after_done_sends_nothing() {
+    let r = Rig::new(10_000);
+    let (job, rx) = begin(r.req());
+    let (_, last) = collect(&rx);
+    assert!(matches!(last, Event::Done { .. }));
+    job.cancel();
+    job.cancel();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+#[test]
+fn hold_until_releases() {
+    let r = Rig::new(50_000);
+    let release = r.tmp.path().join("release");
+    r.server.set_fault(PATH, Some(Fault::HoldUntil { after: 1000, release: release.clone() }));
+    let (_job, rx) = begin(r.request(Duration::from_secs(5)));
+    let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(first, Event::Progress { .. }), "{first:?}");
+    assert!(rx.recv_timeout(Duration::from_millis(700)).map_or(true, |e| !is_terminal(&e)));
+    std::fs::write(&release, b"go").unwrap();
+    let (_, last) = collect(&rx);
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+}
+
+#[test]
+fn store_root_with_missing_parents_is_created() {
+    let r = Rig::new(5000);
+    let mut req = r.req();
+    req.store = r.tmp.path().join("a").join("b").join("components");
+    let (_, last) = run(req);
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+}
+
+#[test]
+fn stale_partial_is_removed() {
+    let r = Rig::new(5000);
+    let p = r.partial();
+    std::fs::create_dir_all(&p).unwrap();
+    let old = p.join("old");
+    let new = p.join("new");
+    std::fs::write(&old, b"x").unwrap();
+    std::fs::write(&new, b"y").unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+    drop(f);
+    #[cfg(unix)]
+    let victim = {
+        let victim = r.tmp.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&victim).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(30 * 3600)).unwrap();
+        std::os::unix::fs::symlink(&victim, p.join("link")).unwrap();
+        victim
+    };
+    let (_, last) = run(r.req());
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+    assert!(!old.exists());
+    assert!(new.exists());
+    #[cfg(unix)]
+    {
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(p.join("link")).is_ok(), "the link itself is not a regular file: left alone");
+    }
+}
+
+#[test]
+fn offline_is_a_network_error() {
+    let r = Rig::new(1000);
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut req = r.req();
+    req.source = Source::Mirror(format!("http://127.0.0.1:{closed}"));
+    let (_, last) = run(req);
+    assert!(matches!(failed(&last), FetchError::Network(_)), "{last:?}");
+    assert!(failed(&last).message().starts_with("Could not reach the release server: "));
+}
+
+#[test]
+fn folder_source_copies_and_verifies() {
+    let r = Rig::new(30_000);
+    let dir = r.tmp.path().join("share");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut req = r.req();
+    req.source = Source::Folder(dir.clone());
+    let (_, last) = run(Request { source: Source::Folder(dir.clone()), ..r.req() });
+    assert!(matches!(failed(&last), FetchError::NotInFolder(p) if p == &dir.join("font.bin")), "{last:?}");
+    let mut bad = r.bytes.clone();
+    bad[5] ^= 1;
+    std::fs::write(dir.join("font.bin"), &bad).unwrap();
+    let (_, last) = run(Request { source: Source::Folder(dir.clone()), ..r.req() });
+    assert_eq!(failed(&last), &FetchError::Mismatch);
+    std::fs::write(dir.join("font.bin"), &r.bytes).unwrap();
+    let (_, last) = run(req);
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+    assert_eq!(r.server.hits(PATH), 0);
+    assert_eq!(entries(&r.partial()), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_store_reports_and_leaves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(1) == 0 {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let r = Rig::new(5000);
+    let parent = r.tmp.path().join("ro");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut req = r.req();
+    req.store = parent.join("components");
+    let (_, last) = run(req);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let e = failed(&last).clone();
+    assert!(matches!(e, FetchError::Store(_)), "{e:?}");
+    let m = e.message();
+    assert!(!m.contains("Could not store"), "{m}");
+    assert!(m.starts_with("Ferrum could not save the download: "), "{m}");
+    assert_eq!(entries(&parent), 0);
+}
+
+#[test]
+fn progress_is_throttled() {
+    let r = Rig::new(4 << 20);
+    let (all, last) = run(r.req());
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+    let dones: Vec<u64> = all.iter().filter_map(|e| if let Event::Progress { done, total, .. } = e { assert_eq!(*total, 4 << 20); Some(*done) } else { None }).collect();
+    assert!(dones.len() <= 101, "{}", dones.len());
+    assert!(dones.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(*dones.last().unwrap(), 4 << 20);
+}
+
+#[test]
+fn messages_are_exact() {
+    let m = |e: FetchError| e.message();
+    assert_eq!(m(FetchError::Mismatch), "The download did not match the expected checksum. Nothing was installed.");
+    assert_eq!(m(FetchError::TooLarge), "The download was larger than expected. Nothing was installed.");
+    assert_eq!(m(FetchError::Truncated { got: 3, expected: 9 }), "The download ended early (3 of 9 bytes). Nothing was installed.");
+    assert_eq!(m(FetchError::Redirect("to x".into())), "The download was redirected somewhere Ferrum does not download from (to x). Nothing was installed.");
+    assert_eq!(m(FetchError::Status(503)), "The release server answered 503. Nothing was installed.");
+    assert_eq!(m(FetchError::Network("down".into())), "Could not reach the release server: down. Nothing was installed.");
+    assert_eq!(m(FetchError::Stalled), "The download stopped receiving data. Nothing was installed.");
+    assert_eq!(m(FetchError::Cancelled), "The download was cancelled.");
+    assert_eq!(m(FetchError::Store("full".into())), "Ferrum could not save the download: full. Nothing was installed.");
+    assert_eq!(m(FetchError::NotInFolder("/x/f".into())), "/x/f was not found in the components folder. Nothing was installed.");
+}
