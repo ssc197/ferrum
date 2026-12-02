@@ -9,6 +9,9 @@
 //! `shot <path.png>`, `dump-painted <path.json>`, `assert-text <substr>`, `assert-no-text <substr>`,
 //! `assert-state <json-pointer> <json value>`, `dump-state <path.json>`,
 //! `resize w h`, `write-file <path> <text with \n escapes>`, `blur`, `focus`.
+//! `win-key <chord> [text]`: one key press as Windows reports it, the chord's modifiers plus
+//! the text the layout produced (`win-key ctrl+alt+q @` is AltGr+Q on a German layout),
+//! through the window's own translation (`ferrum_gfx::key_press_text`, AltGr rule on).
 //! Terminal: `wait-term <timeout_ms> <text>` (until the terminal screen contains text),
 //! `assert-term-text <text>`, `assert-no-term-text <text>`,
 //! `wait-state [timeout_ms] <json-pointer> <json value>`,
@@ -298,6 +301,16 @@ impl Runner {
                     let qc = |f: f64| if tcpu.is_empty() { 0.0 } else { tcpu[((tcpu.len() - 1) as f64 * f).round() as usize] };
                     self.wb.bench_type = Some(json!({"keys": n, "median_ms": q(0.5), "p95_ms": q(0.95), "max_ms": cpu.last().copied().unwrap_or(0.0), "cpu_median_ms": qc(0.5), "cpu_p95_ms": qc(0.95)}));
                 }
+            }
+            "win-key" => {
+                let (chord, raw) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let ks = Keystroke::parse(chord).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let raw = unescape(raw.trim());
+                let (mods, text) = ferrum_gfx::key_press_text(ks.mods, Some(&raw), true);
+                self.event(Event::ModifiersChanged(ks.mods));
+                self.event(Event::KeyDown { key: ks.key, mods, text, repeat: false });
+                self.event(Event::KeyUp { key: ks.key, mods });
+                self.event(Event::ModifiersChanged(Modifiers::NONE));
             }
             "bench-key" => {
                 // One key press (`bench-key ctrl+end`): its event + paint, wall and UI-thread

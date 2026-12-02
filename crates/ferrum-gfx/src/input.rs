@@ -65,6 +65,30 @@ impl Modifiers {
     }
 }
 
+/// The modifiers and text a key press carries into the app, from what the OS reported
+/// (`mods` held, `text` the layout produced). The one rule for "is this chord typing?":
+///
+/// - Printable text with Ctrl+Alt held (and not Super) is AltGr text when
+///   `ctrl_alt_is_altgr` (Windows): Windows reports AltGr as Ctrl+Alt and Ctrl+Alt+<key>
+///   types the layout's AltGr character (German AltGr+Q = "@", AltGr+E = "€"). The text is
+///   kept and Ctrl and Alt are dropped (Shift stays), so no Ctrl+Alt binding matches it and
+///   every text field inserts it. On a layout without that character (US Ctrl+Alt+E) winit
+///   reports no text and the chord stays a shortcut.
+/// - Otherwise any of Ctrl/Alt/Super makes the key a shortcut: the text is dropped. On
+///   Linux AltGr is its own level (no Ctrl/Alt reported) and xkb's text ignores Ctrl
+///   (Ctrl+Alt+E reports "e"), so there text never means AltGr: `ctrl_alt_is_altgr` false.
+/// - Control characters (Enter's "\r", Ctrl+letter codes) are never text.
+pub fn key_press_text(mods: Modifiers, text: Option<&str>, ctrl_alt_is_altgr: bool) -> (Modifiers, Option<String>) {
+    let text = text.filter(|t| !t.is_empty() && t.chars().all(|c| !c.is_control()));
+    if ctrl_alt_is_altgr && mods.ctrl && mods.alt && !mods.meta && text.is_some() {
+        return (Modifiers { ctrl: false, alt: false, ..mods }, text.map(str::to_string));
+    }
+    if mods.has_command_mods() {
+        return (mods, None);
+    }
+    (mods, text.map(str::to_string))
+}
+
 /// A logical key. `Char` always carries the *unshifted* character (lowercase for letters)
 /// so `ctrl+shift+p` arrives as `Key::Char('p')` with `shift` set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -425,6 +449,64 @@ impl ClickTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CTRL_ALT: Modifiers = Modifiers { ctrl: true, shift: false, alt: true, meta: false };
+    const CTRL_ALT_SHIFT: Modifiers = Modifiers { ctrl: true, shift: true, alt: true, meta: false };
+
+    #[test]
+    fn us_ctrl_alt_e_has_no_text_and_stays_a_shortcut() {
+        // Windows, US layout: Ctrl+Alt+E produces no character.
+        assert_eq!(key_press_text(CTRL_ALT, None, true), (CTRL_ALT, None));
+        assert_eq!(key_press_text(CTRL_ALT_SHIFT, None, true), (CTRL_ALT_SHIFT, None));
+    }
+
+    #[test]
+    fn altgr_q_on_german_types_at_and_drops_ctrl_alt() {
+        // Windows, German layout: AltGr (= Ctrl+Alt) + Q produces "@".
+        assert_eq!(key_press_text(CTRL_ALT, Some("@"), true), (Modifiers::NONE, Some("@".into())));
+    }
+
+    #[test]
+    fn altgr_e_types_euro() {
+        assert_eq!(key_press_text(CTRL_ALT, Some("€"), true), (Modifiers::NONE, Some("€".into())));
+        for t in ["{", "[", "]", "}", "\\", "|", "~"] {
+            assert_eq!(key_press_text(CTRL_ALT, Some(t), true), (Modifiers::NONE, Some(t.into())), "{t}");
+        }
+    }
+
+    #[test]
+    fn ctrl_alt_shift_chord_with_text_keeps_shift() {
+        // A layout with a Shift+AltGr level (e.g. Polish AltGr+Shift+A = "Ą").
+        assert_eq!(key_press_text(CTRL_ALT_SHIFT, Some("Ą"), true), (Modifiers::SHIFT, Some("Ą".into())));
+    }
+
+    #[test]
+    fn ctrl_alt_with_meta_or_control_text_is_not_altgr() {
+        let with_meta = Modifiers { meta: true, ..CTRL_ALT };
+        assert_eq!(key_press_text(with_meta, Some("@"), true), (with_meta, None));
+        assert_eq!(key_press_text(CTRL_ALT, Some("\u{5}"), true), (CTRL_ALT, None));
+        assert_eq!(key_press_text(CTRL_ALT, Some(""), true), (CTRL_ALT, None));
+    }
+
+    #[test]
+    fn ctrl_or_alt_alone_never_types() {
+        assert_eq!(key_press_text(Modifiers::CTRL, Some("c"), true), (Modifiers::CTRL, None));
+        assert_eq!(key_press_text(Modifiers::CTRL, None, true), (Modifiers::CTRL, None));
+        assert_eq!(key_press_text(Modifiers::ALT, Some("e"), true), (Modifiers::ALT, None));
+    }
+
+    #[test]
+    fn without_the_windows_rule_ctrl_alt_text_is_dropped() {
+        // Linux reports Ctrl+Alt+E with the unmodified text "e" (xkb ignores Ctrl): a shortcut.
+        assert_eq!(key_press_text(CTRL_ALT, Some("e"), false), (CTRL_ALT, None));
+    }
+
+    #[test]
+    fn plain_and_shifted_text_pass_through() {
+        assert_eq!(key_press_text(Modifiers::NONE, Some("a"), true), (Modifiers::NONE, Some("a".into())));
+        assert_eq!(key_press_text(Modifiers::SHIFT, Some("@"), false), (Modifiers::SHIFT, Some("@".into())));
+        assert_eq!(key_press_text(Modifiers::NONE, Some("\r"), true), (Modifiers::NONE, None));
+    }
 
     #[test]
     fn parse_simple() {
