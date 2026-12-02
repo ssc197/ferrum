@@ -68,7 +68,10 @@ fn ten_thousand_instances_load_and_show_collapsed() {
     assert_eq!(st["vault"]["counts"]["instances"], INSTANCES);
     let t = &st["vault"]["tree"];
     println!("  rows {} painted {} builds {}", t["rows"], t["painted"], t["builds"]);
-    assert!(n(&t["rows"]) <= 8, "the header and the 5 templates (and the vault banner), all collapsed: {}", t["list"]);
+    // The no-keyring banner wraps to as many rows as its text needs (and shows only where
+    // there is no keyring): count the rest.
+    let rest = t["list"].as_array().unwrap().iter().filter(|r| r["kind"] != "Banner" && r["kind"] != "Link").count();
+    assert_eq!(rest, 6, "the header and the 5 templates, all collapsed: {}", t["list"]);
     let templates: Vec<&Value> = t["list"].as_array().unwrap().iter().filter(|r| r["kind"] == "Template").collect();
     assert_eq!(templates.len(), 5);
     assert!(templates.iter().all(|r| r["expanded"] == false), "666 projects: collapsed: {}", t["list"]);

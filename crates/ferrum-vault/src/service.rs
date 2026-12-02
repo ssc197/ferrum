@@ -653,7 +653,7 @@ impl State {
                 done(Ok(()))
             }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
-            Command::StartOver => done(self.start_new_vault()),
+            Command::StartOver => done(self.start_over()),
             Command::SaveTemplate { template, replaces } => done(self.save_template(template, replaces)),
             Command::DeleteTemplate { name } => done(self.delete_template(&name)),
             Command::SaveInstance { instance, secrets, keep_previous, test_first: false } => done(self.save_instance(instance, secrets, keep_previous)),
@@ -1259,7 +1259,7 @@ impl State {
         Ok(())
     }
 
-    fn start_new_vault(&mut self) -> Result<(), Failure> {
+    fn start_over(&mut self) -> Result<(), Failure> {
         let root = self.dir()?.root().to_path_buf();
         if self.kind.is_none() && self.failed.is_none() {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));

@@ -891,7 +891,6 @@ fn the_palette_has_exactly_the_vault_commands() {
     let items = st["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("palette items: {}", st["quickInput"]));
     let mut got: Vec<String> = items.iter().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).filter(|t| t.starts_with("Vault: ")).map(str::to_string).collect();
     got.sort();
-    assert!(!items.iter().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).any(|t| t.starts_with("Connections: ")), "nothing is left under the old category: {items:?}");
     // Eleven commands, plus the vault's (Unlock, Set Passphrase, Start
     // Over, Open Folder), Refresh, Cancel Connection Tests and Clear Log,
     // and titled two in full ("Add Connection Instance...", "Import Connection Keys..."). Replace
@@ -920,6 +919,15 @@ fn the_palette_has_exactly_the_vault_commands() {
     .collect();
     want.sort();
     assert_eq!(got, want, "{items:?}");
+
+    // Nothing is left under the old category: the palette filtered by the old name itself.
+    let s = format!("{REFRESH}key ctrl+shift+p\ntype Connections: \nsettle\n{}", dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "b.json");
+    let items = st["quickInput"]["items"].as_array().unwrap_or_else(|| panic!("palette items: {}", st["quickInput"]));
+    let labels: Vec<&str> = items.iter().filter_map(|i| i.as_str().or_else(|| i["label"].as_str())).collect();
+    assert!(!labels.iter().any(|t| t.starts_with("Connections: ")), "nothing is left under the old category: {labels:?}");
 }
 
 /// The painted text items whose origin lies in the row `key` of the dump `st`.
