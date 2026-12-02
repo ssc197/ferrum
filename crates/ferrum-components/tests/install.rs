@@ -129,6 +129,19 @@ fn messages_are_exact() {
     assert_eq!(InstallError::Io("why".into()).message("1"), "Ferrum could not install the component: why. Nothing was installed.");
 }
 
+#[test]
+fn same_size_entries_match_by_hash() {
+    let m = vec![entry("one", "one.bin", b"aaaa"), entry("two", "two.bin", b"bbbb")];
+    let src = tempfile::tempdir().unwrap();
+    let st = tempfile::tempdir().unwrap();
+    let f = src.path().join("x.bin");
+    fs::write(&f, b"bbbb").unwrap();
+    let store = Store::new(st.path().join("components"));
+    let out = install_from_path(&f, &m, V, &store).unwrap();
+    assert_eq!(out.installed, vec!["two".to_string()]);
+    assert!(!store.root().join("one").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_source_file_is_refused() {
@@ -138,24 +151,66 @@ fn symlinked_source_file_is_refused() {
     let src = tempfile::tempdir().unwrap();
     let st = tempfile::tempdir().unwrap();
     fs::write(real.path().join("real.bin"), &a).unwrap();
-    // inside a folder
     symlink(real.path().join("real.bin"), src.path().join("ferrum-server-x86_64")).unwrap();
     let store = Store::new(st.path().join("components"));
-    let r = install_from_path(src.path(), &m, V, &store);
-    match r {
-        Ok(o) => {
-            assert!(o.installed.is_empty());
-            assert_eq!(o.failed.len(), 1);
-            assert!(matches!(o.failed[0].1, InstallError::Io(_)));
-        }
-        Err(e) => assert!(matches!(e, InstallError::Io(_) | InstallError::NoComponents)),
-    }
+    let o = install_from_path(src.path(), &m, V, &store).unwrap();
+    assert!(o.installed.is_empty());
+    assert_eq!(o.failed, vec![("ferrum-server-x86_64".to_string(), InstallError::Io("ferrum-server-x86_64 is not a regular file".into()))]);
     assert!(!store.path_of(&m[0], V).exists());
-    // a single file
     let link = src.path().join("link.bin");
     symlink(real.path().join("real.bin"), &link).unwrap();
-    let r = install_from_path(&link, &m, V, &store);
-    assert!(matches!(r, Err(InstallError::Io(_))), "{r:?}");
+    assert_eq!(install_from_path(&link, &m, V, &store).unwrap_err(), InstallError::Io("link.bin is not a regular file".into()));
     assert!(!store.path_of(&m[0], V).exists());
     assert!(partial_empty(store.root()));
+}
+
+#[cfg(unix)]
+#[test]
+fn fifo_and_directory_named_like_a_component_are_refused() {
+    let (m, _, _) = manifest();
+    let src = tempfile::tempdir().unwrap();
+    let st = tempfile::tempdir().unwrap();
+    let fifo = src.path().join("ferrum-server-x86_64");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    fs::create_dir(src.path().join("symbols.ttf")).unwrap();
+    let store_dir = st.path().join("components");
+    let (srcp, mm) = (src.path().to_path_buf(), m.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let store = Store::new(store_dir);
+        let _ = tx.send(install_from_path(&srcp, &mm, V, &store));
+    });
+    let o = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("install hung on a FIFO").unwrap();
+    assert!(o.installed.is_empty());
+    assert_eq!(
+        o.failed,
+        vec![
+            ("ferrum-server-x86_64".to_string(), InstallError::Io("ferrum-server-x86_64 is not a regular file".into())),
+            ("symbols.ttf".to_string(), InstallError::Io("symbols.ttf is not a regular file".into())),
+        ]
+    );
+    assert!(partial_empty(&st.path().join("components")));
+}
+
+#[cfg(unix)]
+#[test]
+fn unwritable_store_parent_fails_the_whole_call() {
+    use std::os::unix::fs::PermissionsExt;
+    let (m, a, b) = manifest();
+    let src = tempfile::tempdir().unwrap();
+    let st = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("ferrum-server-x86_64"), &a).unwrap();
+    fs::write(src.path().join("symbols.ttf"), &b).unwrap();
+    let ro = st.path().join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(ro.join("probe"), b"x").is_ok() {
+        // running as root: permissions do not bind
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let store = Store::new(ro.join("sub").join("components"));
+    let r = install_from_path(src.path(), &m, V, &store);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(r, Err(InstallError::Io(_))), "{r:?}");
 }
