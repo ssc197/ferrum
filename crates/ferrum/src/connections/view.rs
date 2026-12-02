@@ -124,6 +124,10 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
     } else {
         return Vec::new();
     };
+    // what the row's last action did ("Restored the previous keys of 3 instances.") first
+    if let Some(n) = super::instances::note(wb, key) {
+        out.insert(0, n);
+    }
     out.extend(super::log::tail(wb, key));
     out
 }

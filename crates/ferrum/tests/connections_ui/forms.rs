@@ -546,7 +546,10 @@ fn up_and_down_stay_in_the_form() {
     let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
     // the first template's row selected (the filter keeps the Connections rows in view)
     s += &cmd("agentCustomizations.filter", json!({"text": "catalogs"}));
-    s += "wait-for 15000 /connections/tree/painted > 0\nclick-at /connections/tree/list/3/rect\n";
+    // (selected by command: the row's middle is its inline actions' place, Add Instance first)
+    s += "wait-for 15000 /connections/tree/painted > 0\n";
+    s += &cmd("connections.test.select", json!({"key": "t:catalogs"}));
+    s += "settle\n";
     s += &dump(&e, "s.json");
     s += "click-at /connections/form/rows/0/rect\nkey down\nkey down\nkey up\n";
     s += &dump(&e, "a.json");
