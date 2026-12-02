@@ -10,6 +10,9 @@
 //! The request engine: [`engine`] (the URL rule, the request, HTTP, masking, limits; it reads
 //! secrets through [`secret::SecretSource`]), [`log`] (the per-connection call log) and
 //! [`fake_http`] (the test server).
+//!
+//! The service: [`service`] (the background thread the app talks to: it owns the files,
+//! the vault and the engine, takes commands and sends secret-free snapshots).
 
 pub mod engine;
 pub mod fake_http;
@@ -18,6 +21,7 @@ pub mod keystore;
 pub mod log;
 pub mod model;
 pub mod secret;
+pub mod service;
 pub mod store;
 pub mod vault;
 

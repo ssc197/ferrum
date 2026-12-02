@@ -1,0 +1,798 @@
+//! The connections service: one background thread that owns the
+//! JSON files, the vault and the request engine. The app sends [`Command`]s and
+//! receives [`Event`]s: secret-free [`Snapshot`]s and one `Finished` per command, each batch
+//! followed by one call of the waker.
+//!
+//! * The thread (`connections-service`) blocks in `recv` while idle: no timer, no polling.
+//! * Before every command it compares the size and modification time of
+//!   `connections.json`, `folders.json` and `vault.bin` with what it loaded and reloads on a
+//!   difference, so another Ferrum window's changes are seen and never written over.
+//! * The vault opens on first need. A key-store vault opens (and, when there is none and
+//!   the store answers, is created) silently; a passphrase vault waits for
+//!   [`Command::Unlock`]. A vault that does not open is never written: its state is
+//!   [`VaultState::Failed`] until [`Command::StartNewVault`] moves it aside.
+//! * No secret value reaches a snapshot, an event, an error message or a `Debug` output:
+//!   values travel as [`SecretValue`] only, inbound.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::SystemTime;
+
+use crate::engine::Clock;
+use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
+use crate::model::{Connections, FieldInfo, Folders, Instance, Reference, Template};
+use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
+use crate::store::{CONNECTIONS_FILE, ConnectionsDir, FOLDERS_FILE, StoreError};
+use crate::vault::{Change, KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, Vault, VaultError};
+
+/// Called by the service thread after it pushed events.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+pub struct ServiceConfig {
+    /// The config directory; the files live in `<config_dir>/connections/`.
+    pub config_dir: PathBuf,
+    /// The store of the vault key (account [`key_account`]).
+    pub keystore: Arc<dyn KeyStore>,
+    pub clock: Arc<dyn Clock>,
+    /// The cost of a new passphrase's key derivation.
+    pub kdf: KdfParams,
+    /// For the engine: trust the OS certificate store.
+    pub os_roots: bool,
+    /// For the engine's `User-Agent`.
+    pub version: String,
+}
+
+/// The OS key item's account: `vault-key-v1`, or `vault-key-v1:<16 hex of FNV-1a 64 of the
+/// path's bytes>` for an overridden config directory (`FERRUM_CONFIG_DIR`), so a test or a
+/// development build never replaces the real vault's key. Hash the path as given (not
+/// canonicalised): the app and the harness must agree on the bytes.
+pub fn key_account(overridden_config_dir: Option<&Path>) -> String {
+    match overridden_config_dir {
+        None => ACCOUNT.to_string(),
+        Some(p) => format!("{ACCOUNT}:{:016x}", fnv1a64(p.as_os_str().as_encoded_bytes())),
+    }
+}
+
+fn fnv1a64(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultState {
+    /// There is no vault; `setup` says which form a new one takes.
+    None { setup: Setup },
+    /// There is one and it is not open (a passphrase vault before Unlock, or any vault
+    /// before its first need).
+    Locked,
+    Open,
+    /// The vault does not open (damaged, or its key is gone). It is never written.
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    /// Goes up by one with every snapshot.
+    pub rev: u64,
+    pub connections: Connections,
+    pub folders: Folders,
+    pub vault: VaultState,
+    pub kind: Option<KeyKind>,
+    /// References (as text) that have a previous value to restore. Empty while the vault is not open.
+    pub previous: BTreeSet<String>,
+}
+
+// A command is sent once and moved: the size of `SaveTemplate` does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum Command {
+    /// Read the files and probe the vault (the first command). Always sends a snapshot.
+    Load,
+    /// Create a passphrase vault (there is none).
+    SetPassphrase { new: SecretValue },
+    Unlock { passphrase: SecretValue },
+    Lock,
+    ChangePassphrase { old: SecretValue, new: SecretValue },
+    /// Move `vault.bin` aside as `vault.bin.damaged-<date>`; every field becomes "not set".
+    StartNewVault,
+    /// Add a template (`replaces: None`) or replace the one of that name.
+    SaveTemplate { template: Template, replaces: Option<String> },
+    DeleteTemplate { name: String },
+    /// Add or replace an instance and set the given secret fields in one vault write.
+    /// The instance's `fields_set` is the service's to keep: the one passed is ignored.
+    SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool },
+    RemoveKeys { reference: Reference },
+    DeleteInstance { reference: Reference },
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureCode {
+    /// The command needs a vault and there is none (set a passphrase first).
+    NoVault,
+    VaultLocked,
+    WrongPassphrase,
+    /// The vault does not open; see [`VaultState::Failed`].
+    VaultFailed,
+    /// A name, a value or a template that is not allowed; the message says why.
+    Invalid,
+    /// The template or instance no longer exists.
+    Gone,
+    Io,
+}
+
+/// Why a command failed. The message names fields and references, never a value.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub code: FailureCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
+    Failure { code, message: message.into() }
+}
+
+fn invalid(e: impl std::fmt::Display) -> Failure {
+    fail(FailureCode::Invalid, e.to_string())
+}
+
+const LOCKED: &str = "the vault is locked";
+
+#[derive(Debug)]
+pub enum Outcome {
+    Done,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Snapshot(Arc<Snapshot>),
+    Finished { id: u64, result: Result<Outcome, Failure> },
+}
+
+/// The handle the app keeps. Dropping it stops the thread (and wipes the open vault).
+pub struct Service {
+    tx: Sender<(u64, Command)>,
+    thread: Option<JoinHandle<()>>,
+    next: AtomicU64,
+}
+
+impl Service {
+    pub fn start(cfg: ServiceConfig, waker: Waker) -> (Service, Receiver<Event>) {
+        let (tx, rx) = mpsc::channel::<(u64, Command)>();
+        let (etx, erx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("connections-service".into())
+            .spawn(move || {
+                let mut st = State::new(cfg, etx, waker);
+                while let Ok((id, c)) = rx.recv() {
+                    if matches!(c, Command::Shutdown) {
+                        break;
+                    }
+                    st.handle(id, c);
+                }
+                st.close_vault();
+            })
+            .expect("spawn the connections service thread");
+        (Service { tx, thread: Some(thread), next: AtomicU64::new(1) }, erx)
+    }
+
+    /// Queue a command; the id comes back in `Event::Finished`.
+    pub fn send(&self, c: Command) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send((id, c));
+        id
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.tx.send((0, Command::Shutdown));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The vault slot
+
+/// The open vault, shared with the engine as its [`SecretSource`]: empty while
+/// locked. The generation changes on every vault change and on lock and unlock.
+#[derive(Default)]
+struct Slot {
+    vault: Option<Vault>,
+    epoch: u64,
+}
+
+impl Slot {
+    fn set(&mut self, v: Option<Vault>) {
+        self.vault = v;
+        self.epoch += 1;
+    }
+}
+
+impl SecretSource for Slot {
+    fn generation(&self) -> u64 {
+        (self.epoch << 32) ^ self.vault.as_ref().map_or(0, |v| v.generation())
+    }
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.vault.as_ref()?.get(id).cloned()
+    }
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        if let Some(v) = &self.vault {
+            v.for_each_secret(f);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The thread
+
+/// Size and modification time of a file; `None` when it does not exist.
+type Stamp = Option<(u64, Option<SystemTime>)>;
+
+fn stamp(p: &Path) -> Stamp {
+    std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+struct State {
+    cfg: ServiceConfig,
+    events: Sender<Event>,
+    waker: Waker,
+    dir: Option<ConnectionsDir>,
+    conns: Connections,
+    folders: Folders,
+    /// `connections.json` did not read: it is shown as empty and not written over.
+    conns_error: Option<String>,
+    /// The stamps of `connections.json`, `folders.json` and `vault.bin` as last read or
+    /// written by this thread.
+    stamps: [Stamp; 3],
+    slot: Arc<RwLock<Slot>>,
+    kind: Option<KeyKind>,
+    /// How a new vault would be protected (known while there is no vault).
+    setup: Option<Setup>,
+    failed: Option<String>,
+    rev: u64,
+    /// Something a snapshot shows changed during this command.
+    dirty: bool,
+}
+
+impl State {
+    fn new(cfg: ServiceConfig, events: Sender<Event>, waker: Waker) -> State {
+        State {
+            cfg,
+            events,
+            waker,
+            dir: None,
+            conns: Connections::default(),
+            folders: Folders::default(),
+            conns_error: None,
+            stamps: [None, None, None],
+            slot: Arc::default(),
+            kind: None,
+            setup: None,
+            failed: None,
+            rev: 0,
+            dirty: false,
+        }
+    }
+
+    fn handle(&mut self, id: u64, c: Command) {
+        let before = (self.vault_state(), self.kind);
+        if !matches!(c, Command::Load) {
+            self.refresh();
+        }
+        let result = self.run(c);
+        if self.kind.is_none() && self.setup.is_none() {
+            self.setup = Some(setup(&*self.cfg.keystore));
+        }
+        if self.dirty || before != (self.vault_state(), self.kind) {
+            self.dirty = false;
+            self.rev += 1;
+            let _ = self.events.send(Event::Snapshot(Arc::new(self.snapshot())));
+        }
+        let _ = self.events.send(Event::Finished { id, result });
+        (self.waker)();
+    }
+
+    fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        match c {
+            Command::Load => self.load(),
+            Command::SetPassphrase { new } => self.set_passphrase(&new),
+            Command::Unlock { passphrase } => self.unlock(&passphrase),
+            Command::Lock => {
+                self.close_vault();
+                Ok(())
+            }
+            Command::ChangePassphrase { old, new } => self.change_passphrase(&old, &new),
+            Command::StartNewVault => self.start_new_vault(),
+            Command::SaveTemplate { template, replaces } => self.save_template(template, replaces),
+            Command::DeleteTemplate { name } => self.delete_template(&name),
+            Command::SaveInstance { instance, secrets, keep_previous } => self.save_instance(instance, secrets, keep_previous),
+            Command::RemoveKeys { reference } => self.remove_keys(&reference),
+            Command::DeleteInstance { reference } => self.delete_instance(&reference),
+            Command::Shutdown => Ok(()),
+        }
+        .map(|()| Outcome::Done)
+    }
+
+    // --- state -------------------------------------------------------------------------
+
+    fn is_open(&self) -> bool {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.is_some()
+    }
+
+    fn vault_state(&self) -> VaultState {
+        if let Some(why) = &self.failed {
+            return VaultState::Failed(why.clone());
+        }
+        if self.is_open() {
+            return VaultState::Open;
+        }
+        match (self.kind, &self.setup) {
+            (Some(_), _) => VaultState::Locked,
+            (None, Some(s)) => VaultState::None { setup: s.clone() },
+            (None, None) => VaultState::Locked,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut previous = BTreeSet::new();
+        if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
+            for id in v.ids() {
+                if let (Some(_), Some((r, _))) = (v.previous(&id), id.conn_parts()) {
+                    previous.insert(r.to_string());
+                }
+            }
+        }
+        Snapshot {
+            rev: self.rev,
+            connections: self.conns.clone(),
+            folders: self.folders.clone(),
+            vault: self.vault_state(),
+            kind: self.kind,
+            previous,
+        }
+    }
+
+    fn close_vault(&mut self) {
+        let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        if g.vault.is_some() {
+            g.set(None);
+        }
+    }
+
+    fn dir(&mut self) -> Result<&ConnectionsDir, Failure> {
+        if self.dir.is_none() {
+            let d = ConnectionsDir::open(&self.cfg.config_dir).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+            self.dir = Some(d);
+        }
+        Ok(self.dir.as_ref().expect("opened above"))
+    }
+
+    fn path(&self, file: &str) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.root().join(file))
+    }
+
+    // --- reading -----------------------------------------------------------------------
+
+    fn load(&mut self) -> Result<(), Failure> {
+        self.dir()?;
+        self.dirty = true;
+        let c = self.reload_connections();
+        let f = self.reload_folders();
+        self.reprobe();
+        self.setup = if self.kind.is_none() { Some(setup(&*self.cfg.keystore)) } else { None };
+        c.and(f)
+    }
+
+    fn reload_connections(&mut self) -> Result<(), Failure> {
+        let dir = self.dir()?.clone();
+        self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+        self.dirty = true;
+        match dir.load_connections() {
+            Ok(c) => {
+                self.conns = c;
+                self.conns_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                let why = format!("{CONNECTIONS_FILE}: {e}");
+                self.conns_error = Some(why.clone());
+                Err(fail(FailureCode::Io, why))
+            }
+        }
+    }
+
+    fn reload_folders(&mut self) -> Result<(), Failure> {
+        let dir = self.dir()?.clone();
+        self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
+        self.dirty = true;
+        match dir.load_folders() {
+            Ok(f) => {
+                self.folders = f;
+                Ok(())
+            }
+            Err(e) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}"))),
+        }
+    }
+
+    /// Read `vault.bin` again after it changed on disk: its kind, and the open vault's
+    /// contents. A file that no longer opens with the open handle's key closes it.
+    fn reprobe(&mut self) {
+        let Some(path) = self.path(VAULT_FILE) else { return };
+        self.stamps[2] = stamp(&path);
+        self.failed = None;
+        self.dirty = true;
+        let root = path.parent().expect("vault.bin has a directory").to_path_buf();
+        match Vault::probe(&root) {
+            Ok(k) => self.kind = k,
+            Err(e) => {
+                self.close_vault();
+                self.failed = Some(e.to_string());
+                return;
+            }
+        }
+        if self.kind.is_none() {
+            self.close_vault();
+            self.setup = None;
+            return;
+        }
+        let r = match self.slot.write().unwrap_or_else(|e| e.into_inner()).vault.as_mut() {
+            Some(v) => v.reload_if_changed().map(|_| ()),
+            None => Ok(()),
+        };
+        if let Err(e) = r {
+            let _ = self.fail_use(e);
+        }
+    }
+
+    /// Reload what another window changed (size or modification time differ).
+    fn refresh(&mut self) {
+        let (Some(c), Some(f), Some(v)) = (self.path(CONNECTIONS_FILE), self.path(FOLDERS_FILE), self.path(VAULT_FILE)) else {
+            return;
+        };
+        if stamp(&c) != self.stamps[0] {
+            let _ = self.reload_connections();
+        }
+        if stamp(&f) != self.stamps[1] {
+            let _ = self.reload_folders();
+        }
+        if stamp(&v) != self.stamps[2] {
+            self.reprobe();
+        }
+    }
+
+    // --- the vault ---------------------------------------------------------------------
+
+    /// Open the vault if it is not open. With `create`, a missing vault is created when
+    /// the key store answers.
+    fn need_vault(&mut self, create: bool) -> Result<(), Failure> {
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        if self.is_open() {
+            return Ok(());
+        }
+        let root = self.dir()?.root().to_path_buf();
+        let ks = self.cfg.keystore.clone();
+        match self.kind {
+            None if !create => Err(fail(FailureCode::NoVault, "there is no vault")),
+            None => match self.setup.get_or_insert_with(|| setup(&*ks)) {
+                Setup::Passphrase { why } => Err(fail(FailureCode::NoVault, format!("No system keyring was found ({why}). Protect the vault with a passphrase."))),
+                Setup::KeyStore => match Vault::create(&root, NewKey::KeyStore(&*ks)) {
+                    Ok(v) => {
+                        self.put_vault(v);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.setup = None;
+                        Err(match e {
+                            VaultError::Refused(m) => invalid(m),
+                            e => fail(FailureCode::Io, e.to_string()),
+                        })
+                    }
+                },
+            },
+            Some(KeyKind::KeyStore) => match Vault::open(&root, Unlock::KeyStore(&*ks)) {
+                Ok(v) => {
+                    self.put_vault(v);
+                    Ok(())
+                }
+                Err(e) => Err(self.fail_open(e)),
+            },
+            Some(KeyKind::Passphrase) => Err(fail(FailureCode::VaultLocked, LOCKED)),
+        }
+    }
+
+    fn put_vault(&mut self, v: Vault) {
+        self.kind = Some(v.kind());
+        self.setup = None;
+        self.failed = None;
+        self.slot.write().unwrap_or_else(|e| e.into_inner()).set(Some(v));
+        self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
+        self.dirty = true;
+    }
+
+    /// A vault that did not open.
+    fn fail_open(&mut self, e: VaultError) -> Failure {
+        match e {
+            VaultError::Io(e) => fail(FailureCode::Io, e.to_string()),
+            VaultError::Refused(_) => {
+                self.kind = None;
+                fail(FailureCode::NoVault, "there is no vault")
+            }
+            e => {
+                let why = e.to_string();
+                self.failed = Some(why.clone());
+                fail(FailureCode::VaultFailed, why)
+            }
+        }
+    }
+
+    /// An open vault's change failed.
+    fn fail_use(&mut self, e: VaultError) -> Failure {
+        match e {
+            VaultError::Refused(m) => invalid(m),
+            VaultError::Io(e) => fail(FailureCode::Io, e.to_string()),
+            VaultError::WrongKey | VaultError::WrongKind => {
+                // Another window changed the key: this handle is stale. Open it again.
+                self.close_vault();
+                fail(FailureCode::VaultLocked, "the vault was changed in another window; open it again")
+            }
+            e => {
+                self.close_vault();
+                let why = e.to_string();
+                self.failed = Some(why.clone());
+                fail(FailureCode::VaultFailed, why)
+            }
+        }
+    }
+
+    /// Run `f` on the open vault (one write), then note the file's new stamp.
+    fn with_vault(&mut self, f: impl FnOnce(&mut Vault) -> Result<(), VaultError>) -> Result<(), Failure> {
+        let slot = self.slot.clone();
+        let r = {
+            let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
+            let Some(v) = g.vault.as_mut() else {
+                return Err(fail(FailureCode::VaultLocked, LOCKED));
+            };
+            let r = f(v);
+            if r.is_ok() {
+                g.epoch += 1;
+            }
+            r
+        };
+        match r {
+            Ok(()) => {
+                self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
+                self.dirty = true;
+                Ok(())
+            }
+            Err(e) => Err(self.fail_use(e)),
+        }
+    }
+
+    fn set_passphrase(&mut self, new: &SecretValue) -> Result<(), Failure> {
+        check_secret_value(new.expose()).map_err(|e| invalid(format!("the passphrase is {e}")))?;
+        if self.kind.is_some() {
+            return Err(invalid("a vault exists already; use Change Passphrase"));
+        }
+        let root = self.dir()?.root().to_path_buf();
+        match Vault::create(&root, NewKey::Passphrase(new, self.cfg.kdf)) {
+            Ok(v) => {
+                self.put_vault(v);
+                Ok(())
+            }
+            Err(VaultError::Refused(m)) => Err(invalid(m)),
+            Err(e) => Err(fail(FailureCode::Io, e.to_string())),
+        }
+    }
+
+    fn unlock(&mut self, pass: &SecretValue) -> Result<(), Failure> {
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        if self.is_open() {
+            return Ok(());
+        }
+        match self.kind {
+            None => Err(fail(FailureCode::NoVault, "there is no vault")),
+            Some(KeyKind::KeyStore) => self.need_vault(false),
+            Some(KeyKind::Passphrase) => {
+                let root = self.dir()?.root().to_path_buf();
+                match Vault::open(&root, Unlock::Passphrase(pass)) {
+                    Ok(v) => {
+                        self.put_vault(v);
+                        Ok(())
+                    }
+                    Err(VaultError::WrongKey) => Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+                    Err(e) => Err(self.fail_open(e)),
+                }
+            }
+        }
+    }
+
+    fn change_passphrase(&mut self, old: &SecretValue, new: &SecretValue) -> Result<(), Failure> {
+        check_secret_value(new.expose()).map_err(|e| invalid(format!("the new passphrase is {e}")))?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "there is no vault")),
+            Some(KeyKind::KeyStore) => return Err(invalid("the vault is kept by the system keyring, not a passphrase")),
+            Some(KeyKind::Passphrase) => {}
+        }
+        let root = self.dir()?.root().to_path_buf();
+        let mut v = match Vault::open(&root, Unlock::Passphrase(old)) {
+            Ok(v) => v,
+            Err(VaultError::WrongKey) => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+            Err(e) => return Err(self.fail_open(e)),
+        };
+        v.rekey(NewKey::Passphrase(new, self.cfg.kdf)).map_err(|e| self.fail_use(e))?;
+        self.put_vault(v);
+        Ok(())
+    }
+
+    fn start_new_vault(&mut self) -> Result<(), Failure> {
+        let root = self.dir()?.root().to_path_buf();
+        if self.kind.is_none() && self.failed.is_none() {
+            return Err(fail(FailureCode::NoVault, "there is no vault"));
+        }
+        self.close_vault();
+        Vault::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+        self.kind = None;
+        self.failed = None;
+        self.setup = Some(setup(&*self.cfg.keystore));
+        self.stamps[2] = stamp(&root.join(VAULT_FILE));
+        self.dirty = true;
+        // The keys went with the old vault.
+        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) {
+            let mut next = self.conns.clone();
+            for i in &mut next.instances {
+                i.fields_set.clear();
+            }
+            self.save_connections(next)?;
+        }
+        Ok(())
+    }
+
+    /// Remove every secret of `refs` (one vault write). Needs the vault when any of them
+    /// has a field set.
+    fn remove_secrets(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        if refs.iter().any(|r| self.conns.instance(r).is_some_and(|i| !i.fields_set.is_empty())) {
+            self.need_vault(false)?;
+        }
+        if !self.is_open() {
+            return Ok(());
+        }
+        let names: BTreeSet<String> = refs.iter().map(Reference::to_string).collect();
+        let ids: Vec<SecretId> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            g.vault.as_ref().map(|v| v.ids().filter(|id| id.conn_parts().is_some_and(|(r, _)| names.contains(r))).collect()).unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(ids.into_iter().map(Change::Remove).collect()))
+    }
+
+    // --- connections.json --------------------------------------------------------------
+
+    fn writable(&self) -> Result<(), Failure> {
+        match &self.conns_error {
+            Some(why) => Err(fail(FailureCode::Io, format!("{why}; it is left as it is"))),
+            None => Ok(()),
+        }
+    }
+
+    fn save_connections(&mut self, next: Connections) -> Result<(), Failure> {
+        self.writable()?;
+        let dir = self.dir()?.clone();
+        dir.save_connections(&next).map_err(|e| match e {
+            StoreError::Invalid(e) => invalid(e),
+            e => fail(FailureCode::Io, e.to_string()),
+        })?;
+        self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+        self.conns = next;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn save_template(&mut self, t: Template, replaces: Option<String>) -> Result<(), Failure> {
+        let mut next = self.conns.clone();
+        match replaces {
+            None => next.add_template(t).map_err(invalid)?,
+            Some(name) => {
+                if next.template(&name).is_none() {
+                    return Err(fail(FailureCode::Gone, format!("the template '{name}' no longer exists")));
+                }
+                if name != t.name {
+                    return Err(invalid(format!("'{name}' cannot be renamed by saving it; use Rename")));
+                }
+                next.replace_template(t).map_err(invalid)?;
+            }
+        }
+        self.save_connections(next)
+    }
+
+    fn delete_template(&mut self, name: &str) -> Result<(), Failure> {
+        if self.conns.template(name).is_none() {
+            return Err(fail(FailureCode::Gone, format!("the template '{name}' no longer exists")));
+        }
+        self.writable()?;
+        let refs: Vec<Reference> = self.conns.instances_of(name).map(Instance::reference).collect();
+        self.remove_secrets(&refs)?;
+        let mut next = self.conns.clone();
+        next.remove_template(name);
+        self.save_connections(next)
+    }
+
+    fn save_instance(&mut self, mut inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
+        let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
+        let t = self.conns.check_reference(&r).map_err(invalid)?;
+        let fields = t.secret_fields();
+        let mut seen = BTreeSet::new();
+        for (f, v) in &secrets {
+            if !fields.contains(&f.as_str()) {
+                return Err(invalid(format!("{r}: the template {} has no secret field '{f}'", t.name)));
+            }
+            if !seen.insert(f.as_str()) {
+                return Err(invalid(format!("{r}: the field {f} is given twice")));
+            }
+            check_secret_value(v.expose()).map_err(|e| invalid(format!("{r}: {f} is {e}")))?;
+        }
+        self.writable()?;
+        let today = crate::today_utc();
+        inst.fields_set = self.conns.instance(&r).map(|i| i.fields_set.clone()).unwrap_or_default();
+        for (f, v) in &secrets {
+            inst.fields_set.insert(f.clone(), FieldInfo { len: v.len(), changed: today.clone() });
+        }
+        let mut next = self.conns.clone();
+        next.upsert_instance(inst).map_err(invalid)?;
+        next.validate().map_err(invalid)?;
+        if !secrets.is_empty() {
+            self.need_vault(true)?;
+            let changes = secrets.into_iter().map(|(f, value)| Change::Set { id: SecretId::conn(&r, &f), value, keep_previous, changed: today.clone() }).collect();
+            self.with_vault(|v| v.apply(changes))?;
+        }
+        self.save_connections(next)
+    }
+
+    fn remove_keys(&mut self, r: &Reference) -> Result<(), Failure> {
+        let Some(i) = self.conns.instance(r) else {
+            return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
+        };
+        let had = !i.fields_set.is_empty();
+        self.writable()?;
+        self.remove_secrets(std::slice::from_ref(r))?;
+        if had {
+            let mut next = self.conns.clone();
+            if let Some(i) = next.instance_mut(r) {
+                i.fields_set.clear();
+            }
+            self.save_connections(next)?;
+        }
+        Ok(())
+    }
+
+    fn delete_instance(&mut self, r: &Reference) -> Result<(), Failure> {
+        if self.conns.instance(r).is_none() {
+            return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
+        }
+        self.writable()?;
+        self.remove_secrets(std::slice::from_ref(r))?;
+        let mut next = self.conns.clone();
+        next.remove_instance(r);
+        self.save_connections(next)
+    }
+}
