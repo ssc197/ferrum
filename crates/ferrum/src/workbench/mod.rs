@@ -790,6 +790,8 @@ pub struct Workbench {
     pub mode: crate::agent_mode::WindowMode,
     /// Agent Mode's own state (`crate::agent_mode`).
     pub am: crate::agent_mode::State,
+    /// Optional components: downloads in flight, removals, the last error.
+    pub components: crate::components::State,
 }
 
 impl Workbench {
@@ -938,6 +940,7 @@ impl Workbench {
             folding: Default::default(),
             mode: startup.mode(),
             am: Default::default(),
+            components: Default::default(),
         };
         wb.docs.journal_root = wb.journal.loader_root();
         wb.commands.test_mode = start.test_mode;
@@ -979,6 +982,7 @@ impl Workbench {
         crate::scm::install(self);
         crate::trust::register_commands(self);
         crate::dialogs::register(self);
+        crate::components::register(self);
         crate::host::ui::register(self);
         history::register(self);
         // Scripted tests only: `{"enabled": true, "idleMs": 300}` lets the caret blink
@@ -1618,6 +1622,7 @@ impl Workbench {
         // watcher events) and the remote commands' background answers.
         redraw |= crate::host::on_wake(self, cx);
         redraw |= crate::host::ui::on_wake(self);
+        redraw |= crate::components::on_wake(self, cx);
         redraw |= crate::collab::on_wake(self, cx);
         // File watcher -> tree, finder, git, settings, keybindings, open documents.
         // Their visible effects arrive through the pollers below (tree reloads, git

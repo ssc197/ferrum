@@ -29,6 +29,8 @@ ferrum-agent = { path = "../ferrum-agent" }
 # Collaboration: sessions, the gateway, the guest's transport.
 ferrum-collab = { path = "../ferrum-collab" }
 ferrum-remote-proto = { path = "../ferrum-remote-proto" }
+# Optional components: the manifest, the store and the download thread.
+ferrum-components = { path = "../ferrum-components" }
 
 [features]
 default = ["gpu", "bundled-symbols-font"]

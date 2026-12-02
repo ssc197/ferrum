@@ -940,6 +940,7 @@ dependencies = [
  "dirs",
  "ferrum-agent",
  "ferrum-collab",
+ "ferrum-components",
  "ferrum-gfx",
  "ferrum-lsp",
  "ferrum-platform",

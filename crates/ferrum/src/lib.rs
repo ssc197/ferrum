@@ -10,6 +10,7 @@ pub mod app;
 pub mod brand;
 pub mod clock;
 pub mod collab;
+pub mod components;
 pub mod applog;
 pub mod commands;
 pub mod dialogs;

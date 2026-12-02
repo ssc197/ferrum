@@ -340,6 +340,13 @@ pub static SCHEMA: &[SettingDef] = &[
     d("search.useIgnoreFiles", Files, "Respect .gitignore and .ignore files when searching.", Bool),
     d("explorer.confirmDelete", Files, "Ask before deleting a file.", Bool),
     d("explorer.confirmDragAndDrop", Files, "Ask before moving files by drag and drop.", Bool),
+    d(
+        "ferrum.components.source",
+        Files,
+        "Where Ferrum downloads its components from: empty for the official release page, or a mirror URL or a folder. Every file is checked against the checksum built into Ferrum.",
+        Text,
+    )
+    .user_only(),
     d("ferrum.journal.enabled", Files, "Keep unsaved changes in a crash-recovery journal.", Bool),
     // ---- Terminal
     d("terminal.integrated.fontSize", Terminal, "The font size of the terminal in pixels.", Number { min: 6.0, max: 100.0, step: 0.5 }),

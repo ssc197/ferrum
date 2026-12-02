@@ -13,6 +13,7 @@
 
 fn main() {
     embed_server();
+    embed_manifest();
     println!("cargo:rerun-if-changed=windows/ferrum.exe.manifest");
     println!("cargo:rerun-if-changed=windows/ferrum.rc");
     println!("cargo:rerun-if-changed=windows/ferrum.ico");
@@ -106,6 +107,68 @@ fn embed_server() {
     };
     if std::fs::read_to_string(&dest).ok().as_deref() != Some(code.as_str()) {
         std::fs::write(&dest, code).expect("write server_embed.rs");
+    }
+}
+
+/// The component ids: the ids a manifest line may carry. The unit test
+/// `build_ids_match_the_crate` compares this list with `ferrum_components::manifest::IDS`.
+const BUILD_IDS: [&str; 7] =
+    ["server-x86_64", "server-aarch64", "symbols-font", "grammars-web", "grammars-systems", "grammars-scripting", "grammars-data"];
+
+/// `components_manifest.rs`: the component list built into the executable. It decides what Ferrum
+/// will ever run or load after a download, so a list that would not parse at run time is a build
+/// error here (a release binary without a usable list has no font, no grammars and no server
+/// download). `FERRUM_COMPONENTS_MANIFEST` names the TSV file; without it the list is empty.
+fn embed_manifest() {
+    use std::path::PathBuf;
+    println!("cargo:rerun-if-env-changed=FERRUM_COMPONENTS_MANIFEST");
+    let dest = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default()).join("components_manifest.rs");
+    let tsv = match std::env::var_os("FERRUM_COMPONENTS_MANIFEST").filter(|v| !v.is_empty()) {
+        Some(p) => {
+            // An `include_str!` of a relative path would resolve against OUT_DIR.
+            let path = match std::fs::canonicalize(&p) {
+                Ok(c) => c,
+                Err(e) => panic!("FERRUM_COMPONENTS_MANIFEST: no manifest at {} ({e})", PathBuf::from(&p).display()),
+            };
+            println!("cargo:rerun-if-changed={}", path.display());
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("FERRUM_COMPONENTS_MANIFEST: cannot read {}: {e}", path.display()));
+            check_manifest(&text);
+            format!("pub static MANIFEST_TSV: &str = include_str!({:?});\n", path.to_string_lossy())
+        }
+        None => "pub static MANIFEST_TSV: &str = \"\";\n".to_string(),
+    };
+    let ids = BUILD_IDS.iter().map(|i| format!("{i:?}")).collect::<Vec<_>>().join(", ");
+    let code = format!("/// The component list built into this executable (a TSV; empty in a development build).\n{tsv}/// The ids `build.rs` checked the list against.\npub static BUILD_IDS: &[&str] = &[{ids}];\n");
+    if std::fs::read_to_string(&dest).ok().as_deref() != Some(code.as_str()) {
+        std::fs::write(&dest, code).expect("write components_manifest.rs");
+    }
+}
+
+/// Each line has 4 tab fields and 64 hex digits, an id of `BUILD_IDS`, and no id twice (the run
+/// time parser, `ferrum_components::manifest::parse_tsv`, refuses all of these).
+fn check_manifest(text: &str) {
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let n = i + 1;
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 4 {
+            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: expected 4 tab-separated fields: {line:?}");
+        }
+        let (id, hex) = (fields[0], fields[3]);
+        if !BUILD_IDS.contains(&id) {
+            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: unknown id {id:?}: {line:?}");
+        }
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: the sha256 must be 64 hex digits: {line:?}");
+        }
+        if seen.contains(&id) {
+            panic!("FERRUM_COMPONENTS_MANIFEST line {n}: id {id:?} appears twice: {line:?}");
+        }
+        seen.push(id);
     }
 }
 

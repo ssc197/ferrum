@@ -196,7 +196,9 @@ pub fn default_settings() -> Value {
         // Where chats without a project run, user layer only:
         // "auto" | "local" | a remote authority ("wsl+Ubuntu").
         "ferrum.agentMode.scratchHost": "auto",
-        "ferrum.collab.userName": ""
+        "ferrum.collab.userName": "",
+        // Where components are downloaded from (user layer only): "" is the official release.
+        "ferrum.components.source": ""
     })
 }
 

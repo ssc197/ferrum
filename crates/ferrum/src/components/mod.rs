@@ -1,0 +1,509 @@
+//! Optional components in the editor: the list of
+//! files Ferrum may download, built into the executable; where the store is; the downloads in
+//! flight with their status item and cancel; removal; the `/components` state dump.
+//!
+//! The built-in list is what makes a downloaded file trusted. It can be replaced only by the
+//! test-only `FERRUM_TEST_COMPONENTS_MANIFEST` and only in scripted test mode ([`init`]): never
+//! from a setting, an environment variable in a normal run, or a workspace file.
+//!
+//! Nothing here runs on the UI thread except state changes and paint. A download is a
+//! `ferrum_components::fetch` thread, a removal a short-lived thread; both answer on a channel
+//! and call the waker. No timer and no polling: with nothing running the editor makes no wakeups
+//! for this feature, and the receivers exist only while a download or a removal does.
+
+use crate::notify::Level;
+use crate::statusbar::StatusItem;
+use crate::workbench::Workbench;
+use crossbeam_channel::{Receiver, Sender};
+use ferrum_components::fetch::{self, Event, FetchError, Job, Request};
+use ferrum_components::manifest::{self, Entry};
+use ferrum_components::source;
+use ferrum_components::store::Store;
+use ferrum_gfx::Cx;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+// `MANIFEST_TSV` and `BUILD_IDS`, written by `build.rs` (`embed_manifest`).
+include!(concat!(env!("OUT_DIR"), "/components_manifest.rs"));
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The release page components are downloaded from (`FERRUM_RELEASE_BASE` at build time).
+pub const RELEASE_BASE: &str = match option_env!("FERRUM_RELEASE_BASE") {
+    Some(b) => b,
+    None => "https://github.com/ssc197/ferrum/releases/download",
+};
+
+const NO_LIST: &str = "This build of Ferrum has no component list: nothing can be downloaded.";
+/// The id a "remove older versions" answer carries on the removals channel.
+const OLD_VERSIONS: &str = "*old";
+
+/// What to do when a download is done (the tasks that use it fill these in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    ResumeRemote,
+    AddSymbolsFont,
+    ReloadGrammars,
+}
+
+// ---------------------------------------------------------------- the manifest
+
+/// `Some(script_mode)` once [`init`] ran.
+static MODE: OnceLock<bool> = OnceLock::new();
+static MANIFEST: OnceLock<Vec<Entry>> = OnceLock::new();
+/// What [`manifest`] gives when called before [`init`]: never the override, and never cached as
+/// the answer of the run.
+static EARLY: OnceLock<Vec<Entry>> = OnceLock::new();
+
+/// Called once, from `main.rs` right after argument parsing: fixes whether the test override of
+/// the component list is honoured. Only records the mode; the text is parsed on first use.
+pub fn init(script_mode: bool) {
+    let _ = MODE.set(script_mode);
+}
+
+/// Where the component list text comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManifestSource<'a> {
+    /// The list built into the executable.
+    Embedded,
+    /// The test-only override: the TSV file this path names.
+    TestFile(&'a str),
+}
+
+/// `initialised` is `None` before [`init`]. Only a scripted test run (`Some(true)`) with the
+/// variable set uses the override.
+pub fn manifest_source(initialised: Option<bool>, env: Option<&str>) -> ManifestSource<'_> {
+    match (initialised, env) {
+        (Some(true), Some(p)) if !p.is_empty() => ManifestSource::TestFile(p),
+        _ => ManifestSource::Embedded,
+    }
+}
+
+fn parse_logged(what: &str, text: &str) -> Vec<Entry> {
+    manifest::parse_tsv(text).unwrap_or_else(|e| {
+        log::error!("component list ({what}): {e}; every download will say there is no component list");
+        Vec::new()
+    })
+}
+
+fn load() -> Vec<Entry> {
+    let env = std::env::var("FERRUM_TEST_COMPONENTS_MANIFEST").ok();
+    match manifest_source(MODE.get().copied(), env.as_deref()) {
+        ManifestSource::Embedded => parse_logged("built in", MANIFEST_TSV),
+        ManifestSource::TestFile(path) => match std::fs::read_to_string(path) {
+            Ok(text) => parse_logged(path, &text),
+            Err(e) => {
+                log::error!("component list ({path}): {e}");
+                Vec::new()
+            }
+        },
+    }
+}
+
+/// The component list of this executable. Empty in a development build.
+pub fn manifest() -> &'static [Entry] {
+    if MODE.get().is_none() {
+        // The unit tests of this crate never run `main`, so they may ask early.
+        #[cfg(not(test))]
+        debug_assert!(false, "components::manifest() called before components::init()");
+        return EARLY.get_or_init(|| parse_logged("built in", MANIFEST_TSV));
+    }
+    MANIFEST.get_or_init(load)
+}
+
+pub fn entry(id: &str) -> Option<&'static Entry> {
+    manifest().iter().find(|e| e.id == id)
+}
+
+/// The name a component has in the UI.
+pub fn title(id: &str) -> &'static str {
+    match id {
+        "server-x86_64" => "Ferrum server (x86_64)",
+        "server-aarch64" => "Ferrum server (Arm64)",
+        "symbols-font" => "Nerd Font symbols",
+        "grammars-web" => "Syntax highlighting: Web",
+        "grammars-systems" => "Syntax highlighting: Systems",
+        "grammars-scripting" => "Syntax highlighting: Scripting",
+        "grammars-data" => "Syntax highlighting: Data and docs",
+        _ => "Component",
+    }
+}
+
+// ---------------------------------------------------------------- where files are
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The store: `FERRUM_COMPONENTS_DIR`, else `<FERRUM_CONFIG_DIR>/components`, else the user's
+/// local data directory. It only builds the value: no directory is made and no file read (the
+/// download worker and the install thread create the root's missing parents).
+pub fn store() -> Store {
+    let root = env_path("FERRUM_COMPONENTS_DIR")
+        .or_else(|| env_path("FERRUM_CONFIG_DIR").map(|c| c.join("components")))
+        .unwrap_or_else(|| {
+            dirs::data_local_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local").join("share"))).unwrap_or_default().join("ferrum").join("components")
+        });
+    Store::new(root)
+}
+
+/// `FERRUM_INSTALL_DIR`, else the executable's directory.
+pub fn install_dir() -> Option<PathBuf> {
+    env_path("FERRUM_INSTALL_DIR").or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+}
+
+/// Where a component file may be, in the order to try: the install directory, then the store.
+/// Both are listed whether or not they exist and no file is touched. There is deliberately no
+/// `locate`: a caller verifies each candidate in turn, takes the first that verifies and logs
+/// every refusal other than `Missing`, so a damaged copy in the install directory never hides a
+/// good one in the store.
+pub fn candidates(id: &str) -> Vec<PathBuf> {
+    match entry(id) {
+        Some(e) => candidates_in(install_dir().as_deref(), &store(), e),
+        None => Vec::new(),
+    }
+}
+
+fn candidates_in(install: Option<&Path>, store: &Store, e: &Entry) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(dir) = install {
+        v.push(dir.join("components").join(&e.id).join(&e.file));
+    }
+    v.push(store.path_of(e, VERSION));
+    v
+}
+
+// ---------------------------------------------------------------- state
+
+struct Active {
+    id: String,
+    job: Job,
+    after: After,
+    /// A channel of its own: an event of an ended job can never be taken for a later one's.
+    rx: Receiver<Event>,
+    progress: Option<(u64, u64)>,
+}
+
+struct Removals {
+    tx: Sender<(String, Result<(), String>)>,
+    rx: Receiver<(String, Result<(), String>)>,
+    pending: usize,
+}
+
+/// Downloads in flight, in the order they started (the status item shows the first), removals in
+/// flight and the last failure. Receivers exist only while something runs.
+#[derive(Default)]
+pub struct State {
+    jobs: Vec<Active>,
+    removals: Option<Removals>,
+    pub last_error: Option<(String, String)>,
+}
+
+fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
+    if level == Level::Error {
+        wb.components.last_error = Some((id.to_string(), text.to_string()));
+    }
+    wb.notify(level, text);
+}
+
+/// Start downloading `id` on its own thread. Nothing happens if it is already running.
+pub fn download(wb: &mut Workbench, id: &str, then: After) {
+    let Some(e) = entry(id) else {
+        let text = if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) };
+        return fail(wb, id, Level::Error, &text);
+    };
+    if wb.components.jobs.iter().any(|j| j.id == id) {
+        return;
+    }
+    // User layer only: a workspace must not choose where components come from.
+    let setting = ferrum_workspace::settings::lookup(wb.settings.user_layer(), "ferrum.components.source")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let source = match source::parse_source(&setting, RELEASE_BASE) {
+        Ok(s) => s,
+        Err(m) => return fail(wb, id, Level::Error, &m),
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let req = Request { entry: e.clone(), version: VERSION.to_string(), source, store: store().root().to_path_buf(), stall: fetch::STALL };
+    match fetch::start(req, tx, wb.waker.clone()) {
+        Ok(job) => {
+            wb.components.last_error = wb.components.last_error.take().filter(|(i, _)| i != id);
+            wb.components.jobs.push(Active { id: id.to_string(), job, after: then, rx, progress: None });
+            refresh_status(wb);
+        }
+        Err(err) => fail(wb, id, Level::Error, &format!("Ferrum could not start the download: {err}.")),
+    }
+}
+
+/// Cancel a download. The job reports `Failed(Cancelled)` itself at once; the UI never waits for
+/// the download thread, which may live until its blocked read returns.
+pub fn cancel(wb: &mut Workbench, id: &str) {
+    if let Some(a) = wb.components.jobs.iter().find(|j| j.id == id) {
+        a.job.cancel();
+    }
+}
+
+/// Remove this version's copy of `id` (a thread: `remove_dir_all`), or with `None` the stored
+/// versions other than this one's.
+fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
+    let removals = wb.components.removals.get_or_insert_with(|| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Removals { tx, rx, pending: 0 }
+    });
+    let tx = removals.tx.clone();
+    let waker = wb.waker.clone();
+    let id = id.map(str::to_string);
+    let root = store().root().to_path_buf();
+    let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
+        let store = Store::new(root);
+        let (key, result) = match &id {
+            Some(id) => (id.clone(), store.remove(id, VERSION).map_err(|e| e.to_string())),
+            None => {
+                let r = store.other_versions(VERSION).iter().try_for_each(|(i, v, _)| store.remove(i, v)).map_err(|e| e.to_string());
+                (OLD_VERSIONS.to_string(), r)
+            }
+        };
+        let _ = tx.send((key, result));
+        waker();
+    });
+    match spawned {
+        Ok(_) => removals.pending += 1,
+        Err(e) => {
+            if removals.pending == 0 {
+                wb.components.removals = None;
+            }
+            wb.notify(Level::Error, &format!("Ferrum could not start the removal: {e}."));
+        }
+    }
+}
+
+pub fn remove(wb: &mut Workbench, id: &str) {
+    if manifest::IDS.contains(&id) {
+        remove_on_thread(wb, Some(id));
+    }
+}
+
+fn refresh_status(wb: &mut Workbench) {
+    let Some(first) = wb.components.jobs.first() else {
+        wb.status.remove("status.components");
+        return;
+    };
+    let (done, total) = first.progress.unwrap_or((0, 0));
+    let pct = (done.min(total) * 100).checked_div(total).unwrap_or(0);
+    let mut text = format!("Downloading {} {pct}%", title(&first.id));
+    if wb.components.jobs.len() > 1 {
+        text.push_str(&format!(" (+{} more)", wb.components.jobs.len() - 1));
+    }
+    let mut item = StatusItem::new("status.components", text).left(40).command("ferrum.components.cancel").tooltip("Click to cancel");
+    item.args = json!({ "id": first.id });
+    wb.status.set(item);
+}
+
+/// Drain the download and removal channels. Returns whether something visible changed.
+pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    if wb.components.jobs.is_empty() && wb.components.removals.is_none() {
+        return false;
+    }
+    let mut changed = false;
+    let ids: Vec<String> = wb.components.jobs.iter().map(|j| j.id.clone()).collect();
+    for id in ids {
+        let Some(i) = wb.components.jobs.iter().position(|j| j.id == id) else { continue };
+        let events: Vec<Event> = wb.components.jobs[i].rx.try_iter().collect();
+        for ev in events {
+            changed = true;
+            match ev {
+                Event::Progress { done, total, .. } => wb.components.jobs[i].progress = Some((done, total)),
+                Event::Done { path, .. } => {
+                    // The job has ended: its receiver goes with it, so a late event is ignored.
+                    let a = wb.components.jobs.remove(i);
+                    log::info!("component {} installed at {}", a.id, path.display());
+                    then(wb, cx, a.after, &a.id);
+                    break;
+                }
+                Event::Failed { error, .. } => {
+                    let a = wb.components.jobs.remove(i);
+                    failed(wb, &a.id, &error);
+                    break;
+                }
+            }
+        }
+    }
+    if changed {
+        refresh_status(wb);
+    }
+    changed |= drain_removals(wb);
+    changed
+}
+
+fn failed(wb: &mut Workbench, id: &str, error: &FetchError) {
+    let level = if *error == FetchError::Cancelled { Level::Info } else { Level::Error };
+    fail(wb, id, level, &error.message());
+}
+
+/// What the finished download was for. The tasks that need it replace these arms.
+fn then(_wb: &mut Workbench, _cx: &mut Cx, after: After, id: &str) {
+    match after {
+        After::Nothing => {}
+        After::ResumeRemote | After::AddSymbolsFont | After::ReloadGrammars => log::debug!("component {id}: {after:?} is not wired yet"),
+    }
+}
+
+fn drain_removals(wb: &mut Workbench) -> bool {
+    let Some(r) = wb.components.removals.as_mut() else { return false };
+    let answers: Vec<(String, Result<(), String>)> = r.rx.try_iter().collect();
+    r.pending = r.pending.saturating_sub(answers.len());
+    if r.pending == 0 {
+        wb.components.removals = None;
+    }
+    let changed = !answers.is_empty();
+    for (id, result) in answers {
+        match result {
+            Err(e) if id == OLD_VERSIONS => wb.notify(Level::Error, &format!("Could not remove the components of older versions: {e}.")),
+            Err(e) => wb.notify(Level::Error, &format!("Could not remove {}: {e}.", title(&id))),
+            Ok(()) if id == OLD_VERSIONS => wb.notify(Level::Info, "Removed the components of older versions."),
+            Ok(()) => {}
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------- the dump
+
+/// `/components`. `installed` only looks at the file's size on disk (no read, no hash): the loaders
+/// verify before they use a file.
+pub fn dump(wb: &Workbench) -> Value {
+    let store = store();
+    let installed: serde_json::Map<String, Value> = manifest()
+        .iter()
+        .map(|e| {
+            let present = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == e.size);
+            let paths = candidates_in(install_dir().as_deref(), &store, e);
+            let state = match paths.iter().position(|p| present(p)) {
+                Some(0) if paths.len() == 2 => json!("install"),
+                Some(_) => json!("downloaded"),
+                None => Value::Null,
+            };
+            (e.id.clone(), state)
+        })
+        .collect();
+    let jobs: serde_json::Map<String, Value> = wb
+        .components
+        .jobs
+        .iter()
+        .map(|a| {
+            let (done, total) = a.progress.unwrap_or((0, entry(&a.id).map_or(0, |e| e.size)));
+            (a.id.clone(), json!({ "done": done, "total": total }))
+        })
+        .collect();
+    json!({
+        "manifest": manifest().iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+        "jobs": jobs,
+        "installed": installed,
+        "lastError": wb.components.last_error.as_ref().map(|(i, t)| json!([i, t])),
+        "storeRoot": store.root().display().to_string(),
+    })
+}
+
+// ---------------------------------------------------------------- commands
+
+fn id_arg(a: &Value) -> Option<&str> {
+    a.get("id").and_then(Value::as_str)
+}
+
+pub fn register(wb: &mut Workbench) {
+    use crate::commands::Command;
+    wb.commands.register(
+        Command::new("ferrum.components.install", "Install Component", |wb, cx, a| {
+            let then = match a.get("then").and_then(Value::as_str) {
+                None => After::Nothing,
+                Some("resumeRemote") => After::ResumeRemote,
+                Some("addSymbolsFont") => After::AddSymbolsFont,
+                Some("reloadGrammars") => After::ReloadGrammars,
+                Some(other) => {
+                    log::warn!("ferrum.components.install: unknown \"then\": {other:?}");
+                    After::Nothing
+                }
+            };
+            if let Some(id) = id_arg(a) {
+                download(wb, id, then);
+            }
+            cx.request_redraw();
+        })
+        .category("Ferrum")
+        .hidden(),
+    );
+    wb.commands.register(
+        Command::new("ferrum.components.cancel", "Cancel Component Download", |wb, cx, a| {
+            if let Some(id) = id_arg(a) {
+                cancel(wb, id);
+            }
+            cx.request_redraw();
+        })
+        .category("Ferrum")
+        .hidden(),
+    );
+    wb.commands.register(
+        Command::new("ferrum.components.remove", "Remove Component", |wb, cx, a| {
+            if let Some(id) = id_arg(a) {
+                remove(wb, id);
+            }
+            cx.request_redraw();
+        })
+        .category("Ferrum")
+        .hidden(),
+    );
+    wb.commands.register(
+        Command::new("ferrum.components.removeOld", "Remove Components of Older Versions", |wb, cx, _| {
+            remove_on_thread(wb, None);
+            cx.request_redraw();
+        })
+        .category("Ferrum"),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry_of(id: &str, file: &str) -> Entry {
+        Entry { id: id.into(), file: file.into(), size: 1, sha256: [0; 32] }
+    }
+
+    #[test]
+    fn embedded_manifest_parses() {
+        assert!(manifest::parse_tsv(MANIFEST_TSV).is_ok());
+        assert_eq!(manifest::parse_tsv("").unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn build_ids_match_the_crate() {
+        assert_eq!(BUILD_IDS, manifest::IDS);
+    }
+
+    #[test]
+    fn candidates_lists_the_install_directory_first() {
+        let e = entry_of("symbols-font", "font.ttf");
+        let store = Store::new(PathBuf::from("/data/components"));
+        let got = candidates_in(Some(Path::new("/opt/ferrum")), &store, &e);
+        assert_eq!(got, vec![PathBuf::from("/opt/ferrum/components/symbols-font/font.ttf"), store.path_of(&e, VERSION)]);
+        assert_eq!(candidates_in(None, &store, &e), vec![store.path_of(&e, VERSION)]);
+    }
+
+    #[test]
+    fn override_ignored_outside_script_mode() {
+        let p = Some("/tmp/test.tsv");
+        assert_eq!(manifest_source(None, p), ManifestSource::Embedded, "before init");
+        assert_eq!(manifest_source(Some(false), p), ManifestSource::Embedded, "a normal run");
+        assert_eq!(manifest_source(Some(true), None), ManifestSource::Embedded);
+        assert_eq!(manifest_source(Some(true), p), ManifestSource::TestFile("/tmp/test.tsv"));
+    }
+
+    #[test]
+    fn titles_cover_every_id() {
+        for id in manifest::IDS {
+            assert_ne!(title(id), "Component", "{id}");
+        }
+    }
+}

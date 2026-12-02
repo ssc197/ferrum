@@ -120,6 +120,8 @@ fn main() {
         eprintln!("ferrum: test+ remotes are only available with --script");
         usage();
     }
+    // Fixes whether the test-only component list override is honoured (scripted test mode only).
+    ferrum::components::init(script.is_some());
     applog::init(true);
     log::info!("ferrum {} starting", env!("CARGO_PKG_VERSION"));
     if headless {

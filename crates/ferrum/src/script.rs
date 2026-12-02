@@ -1561,6 +1561,7 @@ impl Workbench {
         out["journal"] = self.journal.dump(&self.docs);
         out["statusRects"] = Value::Object(status_rects);
         out["remote"] = crate::host::ui::dump(self);
+        out["components"] = crate::components::dump(self);
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
