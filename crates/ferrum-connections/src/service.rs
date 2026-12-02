@@ -120,6 +120,12 @@ pub enum Command {
     SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, test_first: bool },
     RemoveKeys { reference: Reference },
     DeleteInstance { reference: Reference },
+    /// [`Command::RemoveKeys`] of several instances at once: every reference is checked
+    /// first (one that is gone changes nothing), then one `connections.json` write and one
+    /// vault write.
+    RemoveKeysOf { references: Vec<Reference> },
+    /// [`Command::DeleteInstance`] of several instances at once, all or nothing the same way.
+    DeleteInstances { references: Vec<Reference> },
     /// Test these instances. `Finished` comes when the run ends, with `Outcome::Tests`;
     /// `TestProgress` events (with `run` = this command's id) come before it.
     Test { refs: Vec<Reference> },
@@ -536,6 +542,9 @@ struct State {
     /// Tests: make the next writes of `connections.json` fail.
     #[cfg(test)]
     fail_json: bool,
+    /// Tests: how many times `connections.json` was written.
+    #[cfg(test)]
+    json_writes: u64,
     /// This thread's own channel, for the workers' results.
     me: Sender<Msg>,
     /// The engine over the vault slot, made on the first test.
@@ -571,6 +580,8 @@ impl State {
             loaded: false,
             #[cfg(test)]
             fail_json: false,
+            #[cfg(test)]
+            json_writes: 0,
             me,
             engine: None,
             runs: BTreeMap::new(),
@@ -643,8 +654,10 @@ impl State {
             Command::SaveInstance { instance, secrets, keep_previous, test_first: true } => {
                 self.save_and_test(id, instance, secrets, keep_previous).err().map(Err)
             }
-            Command::RemoveKeys { reference } => done(self.remove_keys(&reference)),
-            Command::DeleteInstance { reference } => done(self.delete_instance(&reference)),
+            Command::RemoveKeys { reference } => done(self.remove_keys(std::slice::from_ref(&reference))),
+            Command::DeleteInstance { reference } => done(self.delete_instances(std::slice::from_ref(&reference))),
+            Command::RemoveKeysOf { references } => done(self.remove_keys(&references)),
+            Command::DeleteInstances { references } => done(self.delete_instances(&references)),
             Command::Test { refs } => self.start_tests(id, refs).transpose(),
             Command::CancelTests { run } => {
                 if let Some(r) = self.runs.get(&run) {
@@ -1312,6 +1325,10 @@ impl State {
             e => fail(FailureCode::Io, e.to_string()),
         })?;
         self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+        #[cfg(test)]
+        {
+            self.json_writes += 1;
+        }
         self.conns = next;
         self.dirty = true;
         Ok(())
@@ -1372,35 +1389,51 @@ impl State {
         self.save_connections(next)
     }
 
-    fn remove_keys(&mut self, r: &Reference) -> Result<(), Failure> {
-        self.touch(r);
-        let Some(i) = self.conns.instance(r) else {
-            return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
-        };
-        let had = !i.fields_set.is_empty();
+    /// Every reference names an instance; else nothing changes (the first gone one is named).
+    fn all_there(&self, refs: &[Reference]) -> Result<(), Failure> {
+        match refs.iter().find(|r| self.conns.instance(r).is_none()) {
+            Some(r) => Err(fail(FailureCode::Gone, format!("{r} no longer exists"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The keys of `refs` go (one `connections.json` write, one vault write); the
+    /// instances stay.
+    fn remove_keys(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        for r in refs {
+            self.touch(r);
+        }
+        self.all_there(refs)?;
+        let had = refs.iter().any(|r| self.conns.instance(r).is_some_and(|i| !i.fields_set.is_empty()));
         self.writable()?;
-        let refs = std::slice::from_ref(r);
         self.prepare_removal(refs)?;
         if had {
             let mut next = self.conns.clone();
-            if let Some(i) = next.instance_mut(r) {
-                i.fields_set.clear();
+            for r in refs {
+                if let Some(i) = next.instance_mut(r) {
+                    i.fields_set.clear();
+                }
             }
             self.save_connections(next)?;
         }
         self.remove_secrets(refs)
     }
 
-    fn delete_instance(&mut self, r: &Reference) -> Result<(), Failure> {
-        self.touch(r);
-        if self.conns.instance(r).is_none() {
-            return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
+    /// The instances `refs` and their keys go (one `connections.json` write, one vault write).
+    fn delete_instances(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        for r in refs {
+            self.touch(r);
+        }
+        self.all_there(refs)?;
+        if refs.is_empty() {
+            return Ok(());
         }
         self.writable()?;
-        let refs = std::slice::from_ref(r);
         self.prepare_removal(refs)?;
         let mut next = self.conns.clone();
-        next.remove_instance(r);
+        for r in refs {
+            next.remove_instance(r);
+        }
         self.save_connections(next)?;
         self.remove_secrets(refs)
     }
@@ -2164,6 +2197,65 @@ mod tests {
                 assert!(v.get(&SecretId::conn(&i.reference(), f)).is_some(), "{} #{f} is shown as set without its value", i.reference());
             }
         }
+    }
+
+    /// Handle `c`: its result and the number of snapshots it sent.
+    fn run_counted(st: &mut State, rx: &Receiver<Event>, c: Command) -> (Result<Outcome, Failure>, usize) {
+        st.handle(7, c);
+        let mut snaps = 0;
+        let mut result = None;
+        for e in rx.try_iter() {
+            match e {
+                Event::Snapshot(_) => snaps += 1,
+                Event::Finished { result: r, .. } => result = Some(r),
+                _ => {}
+            }
+        }
+        (result.expect("Finished"), snaps)
+    }
+
+    #[test]
+    fn batched_removals_write_once_and_a_gone_reference_changes_nothing() {
+        let (_d, mut st, rx) = state();
+        run(&mut st, &rx, Command::Load).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        for p in ["a", "b", "c", "d"] {
+            save(&mut st, &rx, &format!("catalogs/{p}/stage"));
+        }
+        let r = |p: &str| Reference::parse(&format!("catalogs/{p}/stage")).unwrap();
+        let ids = |st: &State| -> Vec<String> { st.slot.read().unwrap().vault.as_ref().unwrap().ids().map(|i| i.as_str().to_string()).collect() };
+        let counts = |st: &State| (st.json_writes, st.vault_writes());
+
+        // one reference is gone: nothing changes
+        let before = counts(&st);
+        let (res, _) = run_counted(&mut st, &rx, Command::RemoveKeysOf { references: vec![r("a"), r("b"), r("zz")] });
+        assert_eq!(res.unwrap_err().code, FailureCode::Gone);
+        let (res, _) = run_counted(&mut st, &rx, Command::DeleteInstances { references: vec![r("a"), r("zz")] });
+        assert_eq!(res.unwrap_err().code, FailureCode::Gone);
+        assert_eq!(counts(&st), before);
+        assert_eq!(st.conns.instances.len(), 4);
+        assert_eq!(ids(&st).len(), 8);
+
+        // the keys of two: one json write, one vault write, one snapshot
+        let (res, snaps) = run_counted(&mut st, &rx, Command::RemoveKeysOf { references: vec![r("a"), r("b")] });
+        res.unwrap();
+        assert_eq!(snaps, 1);
+        assert_eq!(counts(&st), (before.0 + 1, before.1 + 1));
+        assert!(st.conns.instance(&r("a")).unwrap().fields_set.is_empty() && st.conns.instance(&r("b")).unwrap().fields_set.is_empty());
+        assert_eq!(st.conns.instances.len(), 4, "the instances stay");
+        assert!(ids(&st).iter().all(|i| i.starts_with("conn:catalogs/c/") || i.starts_with("conn:catalogs/d/")), "{:?}", ids(&st));
+        consistent(&st);
+
+        // two instances deleted: the same
+        let before = counts(&st);
+        let (res, snaps) = run_counted(&mut st, &rx, Command::DeleteInstances { references: vec![r("a"), r("c")] });
+        res.unwrap();
+        assert_eq!(snaps, 1);
+        assert_eq!(counts(&st), (before.0 + 1, before.1 + 1));
+        let left: Vec<String> = st.conns.instances.iter().map(|i| i.reference().to_string()).collect();
+        assert_eq!(left, ["catalogs/b/stage", "catalogs/d/stage"]);
+        assert!(ids(&st).iter().all(|i| i.starts_with("conn:catalogs/d/")), "{:?}", ids(&st));
+        consistent(&st);
     }
 
     #[test]

@@ -334,10 +334,11 @@ fn details(e: &Env, name: &str) -> Vec<String> {
 fn the_selected_environment_shows_what_is_set_and_never_a_value() {
     let e = env();
     let unlocked = unlock();
-    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-canary-0123456789")])]);
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-zq7canary1"), ("secret_key", "sk-zq7canary-0123456")])]);
+    assert_eq!(("pk-zq7canary1".len(), "sk-zq7canary-0123456".len()), (13, 20));
     // a key the model does not know: it lands in `Instance.extra` and is never shown
     let mut j = connections_json(&e);
-    j["instances"][0]["x_note"] = serde_json::json!("sk-canary-extra");
+    j["instances"][0]["x_note"] = serde_json::json!("sk-zq7canary-extra");
     write_connections_json(&e, &j);
     let s = format!(
         "{SHOWN}{unlocked}{PAINTED}{}{}wait-for 5000 /connections/tree/selected == \"i:catalogs/catalog/stage\"\nsettle\ndump-painted {}\n{}",
@@ -369,8 +370,8 @@ fn the_selected_environment_shows_what_is_set_and_never_a_value() {
     assert_eq!(ids, ["connections.test", "connections.replaceKeys", "connections.showLog", "more"]);
     for f in ["a.json", "p.json"] {
         let text = std::fs::read_to_string(e.root.join(f)).unwrap();
-        // "sk-canary": the agent inventory may hold the word "canary" on its own
-        assert!(!text.contains("sk-canary"), "{f} holds a value");
+        // the substring every seeded value (and the unknown key) shares
+        assert!(!text.contains("zq7canary"), "{f} holds a value");
     }
     let painted = std::fs::read_to_string(e.root.join("p.json")).unwrap();
     assert!(painted.contains("public_key: set"), "the details were painted");
@@ -471,7 +472,7 @@ fn rename_refuses_a_reserved_name() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
-    assert_eq!(st["notifications"], serde_json::json!(["the name 'ferrum' is reserved"]));
+    assert_eq!(st["notifications"], serde_json::json!(["The name 'ferrum' is reserved"]));
     assert_eq!(connections_json(&e)["templates"][0]["name"], "catalogs", "the template keeps its name");
 }
 
@@ -520,4 +521,34 @@ fn rename_waits_for_the_vault_and_moves_the_template() {
     let mut ids = vault_ids(&e);
     ids.sort();
     assert!(ids.len() == 5 && ids.iter().all(|i| i.starts_with("conn:towns/catalog/")), "the keys moved with it: {ids:?}");
+}
+
+#[test]
+fn remove_keys_of_a_template_is_one_service_command() {
+    let e = env();
+    let unlocked = unlock();
+    seed_catalogs(&e, "http://127.0.0.1:9");
+    let s = format!(
+        "{REFRESH}{unlocked}cmd notifications.clearAll\nsettle\n{}{}wait-for 30000 /connections/counts/noKeys == 150\nsettle\n{}",
+        dump(&e, "a.json"),
+        cmd("connections.removeKeys", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    let events = b["connections"]["events"].as_u64().unwrap() - a["connections"]["events"].as_u64().unwrap();
+    assert!(events <= 2, "one snapshot and one Finished, not one per instance: {events} events");
+    assert!(b["notifications"].as_array().unwrap().len() <= 1, "{}", b["notifications"]);
+    assert_eq!(b["connections"]["counts"]["instances"], 150, "the instances stay");
+    assert_eq!(vault_ids(&e), Vec::<String>::new(), "the keys left the vault");
+}
+
+#[test]
+fn delete_names_keys_only_when_there_are_some() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[]), ("catalogs/catalog/tst", &[])]);
+    let (code, out) = run(&e, &format!("{REFRESH}{}{}", cmd("connections.delete", serde_json::json!({"key": "t:catalogs"})), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["modal"]["detail"], "The template, its 2 instances are deleted. This cannot be undone.");
 }

@@ -70,33 +70,43 @@ fn confirmed(a: &Value) -> bool {
     a.get("confirmed").and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// "its 150 instances and their keys" / "its instance and its keys".
-fn instances_and_keys(n: usize) -> String {
-    if n == 1 { "its instance and its keys".into() } else { format!("its {n} instances and their keys") }
+/// "its 150 instances and their keys" / "its instance and its keys" / "its 3 instances"
+/// (`keys`: one of them has a key).
+fn instances_and_keys(n: usize, keys: bool) -> String {
+    match (n == 1, keys) {
+        (true, true) => "its instance and its keys".into(),
+        (true, false) => "its instance".into(),
+        (false, true) => format!("its {n} instances and their keys"),
+        (false, false) => format!("its {n} instances"),
+    }
 }
 
 /// The question, its detail and what goes, for Delete on `key`.
 fn delete_plan(snap: &Snapshot, key: &str) -> Plan {
     let refs = refs_of(snap, key);
     let name = name_of(key);
+    let keys = refs.iter().any(|r| has_keys(snap, r));
     if let Some(t) = key.strip_prefix("t:") {
         snap.connections.template(t)?;
         let detail = if refs.is_empty() {
             "The template is deleted. This cannot be undone.".to_string()
         } else {
-            format!("The template, {} are deleted. This cannot be undone.", instances_and_keys(refs.len()))
+            format!("The template, {} are deleted. This cannot be undone.", instances_and_keys(refs.len(), keys))
         };
         return Some((format!("Delete {name}?"), detail, Removal::Template(t.to_string())));
     }
     if refs.is_empty() {
         return None;
     }
-    let detail = if key.starts_with("p:") {
-        let n = refs.len();
-        if n == 1 { "The project's instance and its keys are deleted. This cannot be undone.".to_string() } else { format!("The project's {n} instances and their keys are deleted. This cannot be undone.") }
+    let what = if key.starts_with("p:") {
+        let w = instances_and_keys(refs.len(), keys);
+        format!("The project's {}", w.strip_prefix("its ").unwrap_or(&w))
+    } else if keys {
+        "The instance and its keys".to_string()
     } else {
-        "The instance and its keys are deleted. This cannot be undone.".to_string()
+        "The instance".to_string()
     };
+    let detail = format!("{what} {} deleted. This cannot be undone.", if refs.len() == 1 && !keys { "is" } else { "are" });
     Some((format!("Delete {name}?"), detail, Removal::Instances(refs)))
 }
 
@@ -138,15 +148,12 @@ fn remove(wb: &mut Workbench, cx: &mut Cx, what: Removal) {
         Removal::Template(name) => {
             send(wb, Command::DeleteTemplate { name }, shown);
         }
-        Removal::Instances(refs) => {
-            for reference in refs {
-                send(wb, Command::DeleteInstance { reference }, shown);
-            }
+        // one command each: one json write, one vault write, all or nothing
+        Removal::Instances(references) => {
+            send(wb, Command::DeleteInstances { references }, shown);
         }
-        Removal::Keys(refs) => {
-            for reference in refs {
-                send(wb, Command::RemoveKeys { reference }, shown);
-            }
+        Removal::Keys(references) => {
+            send(wb, Command::RemoveKeysOf { references }, shown);
         }
     };
     if keys {
@@ -190,6 +197,12 @@ fn with_existing_vault(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut W
     }
 }
 
+/// The model's message as a sentence: its first letter capitalised.
+fn sentence(m: &str) -> String {
+    let mut c = m.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// The whole of `s` selected in a prompt.
 fn all(s: &str) -> Option<std::ops::Range<usize>> {
     Some(0..s.chars().count())
@@ -205,7 +218,7 @@ fn rename(wb: &mut Workbench, a: &Value) {
                 return;
             }
             if let Err(e) = check_template_name(&to) {
-                wb.notify(Level::Error, &e.0);
+                wb.notify(Level::Error, &sentence(&e.0));
                 return;
             }
             with_existing_vault(wb, cx, move |wb, _| {
@@ -220,7 +233,7 @@ fn rename(wb: &mut Workbench, a: &Value) {
                 return;
             }
             if let Err(e) = check_project_name(&to) {
-                wb.notify(Level::Error, &e.0);
+                wb.notify(Level::Error, &sentence(&e.0));
                 return;
             }
             with_existing_vault(wb, cx, move |wb, _| {
@@ -236,7 +249,7 @@ fn duplicate(wb: &mut Workbench, a: &Value) {
     quick_input::open_prompt(wb, &format!("Name of the copy of the template '{from}'"), &initial, all(&initial), move |wb, _cx, to| {
         let to = to.trim().to_string();
         if let Err(e) = check_template_name(&to) {
-            wb.notify(Level::Error, &e.0);
+            wb.notify(Level::Error, &sentence(&e.0));
             return;
         }
         send(wb, Command::DuplicateTemplate { from, to }, shown);
