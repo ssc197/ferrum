@@ -364,6 +364,9 @@ pub fn prune_blocker(row: &Row) -> Option<String> {
     if row.badge != Badge::Missing || row.main {
         return None;
     }
+    if row.note.as_deref() == Some(NOTE_NOT_JUDGED) {
+        return Some(format!("'{}' is not checked yet (Refresh Worktrees)", row.name));
+    }
     let n = row.lost.len();
     if n > 0 {
         let what = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
@@ -1316,8 +1319,9 @@ fn classify_light(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Cont
     let stamp_ms =
         git_dir.as_ref().and_then(|g| [g.join("index"), g.join("logs").join("HEAD")].iter().filter_map(|p| mtime_ms(p)).max());
     let not_a_worktree = present && !entry.bare && !git_dir.as_ref().is_some_and(|g| g.is_dir());
+    // A Missing row's commits are not judged either: Prune refuses it until a full scan.
     let (badge, note) = if (missing || not_a_worktree) && lock.is_none() {
-        (Badge::Missing, not_a_worktree.then(|| NOTE_NOT_A_WORKTREE.to_string()))
+        (Badge::Missing, Some(NOTE_NOT_JUDGED.to_string()))
     } else if let Some(l) = &lock {
         (Badge::InUse, Some(lock_note(l, missing, not_a_worktree)))
     } else {

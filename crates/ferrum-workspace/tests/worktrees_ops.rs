@@ -276,7 +276,9 @@ fn a_light_scan_judges_nothing_and_still_sizes_agent_rows() {
         assert!(r.stamp_ms.is_some(), "{r:?}");
         assert!(s.sizes.contains_key(p.as_path()), "agent rows are sized: {:?}", s.sizes.keys());
     }
-    assert_eq!(row(&s, &gone).badge, Badge::Missing);
+    let g = row(&s, &gone);
+    assert_eq!((g.badge, g.note.as_deref()), (Badge::Missing, Some(NOTE_NOT_JUDGED)));
+    assert!(ferrum_workspace::git::worktrees::prune_blocker(g).is_some_and(|b| b.contains("not checked yet")), "Prune waits for a full scan");
     // A full scan judges every row.
     let full = scanned(&fx, SizeWhat::None);
     assert!(!full.light);
