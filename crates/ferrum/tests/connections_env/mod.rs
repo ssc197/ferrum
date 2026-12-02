@@ -69,14 +69,20 @@ pub fn env_untrusted() -> Env {
 
 /// `ferrum --no-render --script` with no folder argument.
 pub fn run_no_folder(e: &Env, script: &str) -> (i32, String) {
-    run_in(e, script, false, false)
+    run_in(e, script, false, false, &[])
 }
 
 fn run_with(e: &Env, script: &str, rendered: bool) -> (i32, String) {
-    run_in(e, script, rendered, true)
+    run_in(e, script, rendered, true, &[])
 }
 
-fn run_in(e: &Env, script: &str, rendered: bool, folder: bool) -> (i32, String) {
+/// [`run_rendered`] with more environment variables, set after the harness's own (so
+/// `("FERRUM_LOG", "debug")` replaces its `warn`).
+pub fn run_rendered_with_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, String) {
+    run_in(e, script, true, true, vars)
+}
+
+fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &str)]) -> (i32, String) {
     let script_path = e.root.join("script.txt");
     std::fs::write(&script_path, script).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
@@ -90,6 +96,9 @@ fn run_in(e: &Env, script: &str, rendered: bool, folder: bool) -> (i32, String) 
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn");
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
     if rendered {
         cmd.env("FERRUM_RENDERER", "software").env("FERRUM_RASTER_THREADS", "1");
     }
