@@ -142,7 +142,7 @@ fn install_via(l: &dyn Launcher, send: &impl Fn(Boot)) -> Result<String, String>
         };
         return Err(format!("{label} runs {what}: the Ferrum server supports Linux hosts only ({what} hosts are not supported yet)"));
     }
-    let bin = bundle::server_binary_for(&probe.arch)?;
+    let bin = bundle::server_for(&probe.arch)?.into_bytes()?;
     let id = build_id(version, &bin);
     let probe = installer.probe(&id).map_err(|e| e.to_string())?;
     if probe.installed.as_ref().is_none_or(|(size, _)| *size != bin.len() as u64) {
