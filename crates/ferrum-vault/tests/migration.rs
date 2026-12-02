@@ -1523,6 +1523,40 @@ mod through_the_service {
         assert!(p.cur.raw().is_none() && p.old.raw().is_none(), "no key written");
     }
 
+    /// The "folder in use is now ..." notice names the folder the run is in once it has
+    /// followed a move: the same folder the snapshot reports, and never the folder the run
+    /// left. (The notice is raised in `Service::dir`, after the reopen, from the folder the
+    /// open chose; the test cannot make the open choose another folder than `vault/` here,
+    /// so it pins the notice to the snapshot's folder rather than to a fixed name.)
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_notice_names_the_folder_the_run_ended_in() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let cfg = t.path().join("cfg");
+        let legacy = cfg.join(LEGACY_DIR_NAME);
+        std::fs::create_dir_all(&cfg).unwrap();
+        private_dir(&legacy);
+        let p = pair();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut r = Run::start(&cfg, p.restart());
+        let loaded = r.run(Command::Load);
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        loaded.unwrap();
+        VaultDir::open(&cfg, &p.restart()).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), replaces: None }).unwrap();
+        let snap = r.snap();
+        let in_use = snap.dir.clone().expect("a folder in use");
+        assert_ne!(in_use, legacy, "the run followed the move");
+        let named: Vec<&String> = snap.notices.iter().filter(|n| n.contains("The vault folder in use is now")).collect();
+        assert_eq!(named.len(), 1, "{:?}", snap.notices);
+        assert!(named[0].contains(&in_use.display().to_string()), "{} vs {}", named[0], in_use.display());
+        assert!(!named[0].contains(&legacy.display().to_string()), "{}", named[0]);
+    }
+
     /// A key-store vault made while the folder in use is `connections/` (its rename
     /// failed) gets its key under both names, so an old build opens it; a later start whose
     /// rename works ends with `vault/` and the new item only.
