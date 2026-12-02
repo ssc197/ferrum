@@ -181,6 +181,34 @@ impl Fixture {
         wt
     }
 
+    /// Branch `claude/<name>` with one commit "add parser" (`src/parser.rs`) that is not on main.
+    pub fn unmerged(&self, name: &str) -> PathBuf {
+        let wt = self.add(name, &format!("claude/{name}"));
+        self.commit(&wt, "src/parser.rs", "pub fn parse() {}\n", "add parser");
+        wt
+    }
+
+    /// Branch `claude/<name>` with two commits; main gets ONE commit with their combined
+    /// change (`git merge --squash`), pushed.
+    pub fn squashed(&self, name: &str) -> PathBuf {
+        let branch = format!("claude/{name}");
+        let wt = self.add(name, &branch);
+        self.commit(&wt, &format!("src/{name}_a.rs"), "pub fn a() {}\n", &format!("{name}: part one"));
+        self.commit(&wt, &format!("src/{name}_b.rs"), "pub fn b() {}\n", &format!("{name}: part two"));
+        self.git(&self.main, &["merge", "-q", "--squash", &branch]);
+        self.git(&self.main, &["commit", "-q", "-m", &format!("squashed {name}")]);
+        self.git(&self.main, &["push", "-q", "origin", "main"]);
+        wt
+    }
+
+    /// `merged`, then `README.md` modified and `notes.txt` untracked.
+    pub fn dirty(&self, name: &str) -> PathBuf {
+        let wt = self.merged(name);
+        write(&wt.join("README.md"), "# fixture\nedited\n");
+        write(&wt.join("notes.txt"), "notes\n");
+        wt
+    }
+
     /// `merged`, locked with reason "claude agent pid <pid>" for a live `sleep 600` child.
     #[cfg(unix)]
     pub fn live_locked(&mut self, name: &str) -> (PathBuf, u32) {

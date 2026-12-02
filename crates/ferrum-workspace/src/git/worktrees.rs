@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use regex::Regex;
@@ -332,6 +332,8 @@ pub struct Context {
 pub const NOTE_NO_BASE: &str = "no upstream or main branch to compare with";
 pub const NOTE_STALE_LOCK: &str = "stale lock";
 pub const NOTE_FOLDER_MISSING: &str = "folder missing";
+pub const NOTE_CANCELLED: &str = "cancelled";
+pub const NOTE_NO_GIT_FILE: &str = "the folder has no .git file";
 
 /// Bound on the `/proc` entries examined per worktree for holders.
 const HOLDER_PID_LIMIT: usize = 4096;
@@ -354,12 +356,21 @@ pub fn list(repo: &Path) -> Result<Vec<ListEntry>, String> {
 /// Upstream of `branch` (if any), then the default branch (origin/HEAD's target, else `main`, else `master`)
 /// as local and remote-tracking refs that exist.
 pub fn bases(repo: &Path, branch: Option<&str>) -> Vec<String> {
-    try_bases(repo, branch).unwrap_or_default()
+    try_bases(repo, branch).unwrap_or_default().into_iter().map(|b| b.display).collect()
 }
 
-/// [`bases`], with git's error. Names are short (`main`, `origin/main`) unless the short name
-/// could resolve to another ref (a local branch named `origin/main`, a tag), then the full refname.
-fn try_bases(repo: &Path, branch: Option<&str>) -> Result<Vec<String>, String> {
+/// A base: the full refname git is given, and the name shown.
+struct Base {
+    /// `refs/heads/main`, `refs/remotes/origin/main`: what `git cherry` / `git rev-list` get,
+    /// so no other ref (`$GIT_DIR/<short>`, a tag) can stand in for it.
+    full: String,
+    /// Short (`main`, `origin/main`) unless the short name could resolve to another ref (a
+    /// local branch named `origin/main`, a tag), then the full refname. Display only.
+    display: String,
+}
+
+/// [`bases`], with git's error.
+fn try_bases(repo: &Path, branch: Option<&str>) -> Result<Vec<Base>, String> {
     let out = git_read(
         repo,
         &["for-each-ref", "--format=%(refname)%00%(upstream)%00%(symref)", "refs/heads", "refs/remotes", "refs/tags"],
@@ -396,7 +407,7 @@ fn try_bases(repo: &Path, branch: Option<&str>) -> Result<Vec<String>, String> {
         push(format!("refs/remotes/origin/{d}"), &mut full);
     }
     let names: Vec<&str> = refs.iter().map(|(n, _, _)| *n).collect();
-    Ok(full.iter().map(|r| short_ref(r, &names)).collect())
+    Ok(full.into_iter().map(|r| Base { display: short_ref(&r, &names), full: r }).collect())
 }
 
 /// `refs/heads/x` → `x`, `refs/remotes/o/x` → `o/x`, unless that short name is also the short
@@ -467,11 +478,240 @@ fn folder_gone(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Classify one listed worktree (`all` = the whole listing, for `contains_worktree`).
-/// This fills identity, protection, creator, lock, holders, bases and stamps, and the
-/// Missing / InUse / NotChecked badges; any other row is Safe here (commits and changes are
-/// judged on top of this).
+/// At most this many changes are kept in a row ([`Row::changes`]); the rest are counted.
+const CHANGES_LIMIT: usize = 200;
+/// At most this many ignored non-cache paths are kept in a row ([`Row::ignored_other`]).
+const IGNORED_LIMIT: usize = 50;
+/// Oids per `git log --no-walk` call (keeps the command line short on every platform).
+const LOG_CHUNK: usize = 200;
+
+impl Row {
+    /// FNV-1a 64 over head, each lost oid, each change's code, path, len and mtime_ms,
+    /// changes_more. Actions compare it with the digest of the row the user saw.
+    pub fn digest(&self) -> u64 {
+        let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+        h.opt_str(self.head.as_deref());
+        h.u64(self.lost.len() as u64);
+        for l in &self.lost {
+            h.str(&l.oid);
+        }
+        h.u64(self.changes.len() as u64);
+        for c in &self.changes {
+            h.str(&c.code);
+            h.str(&c.path);
+            h.opt_u64(c.len);
+            h.opt_u64(c.mtime_ms);
+        }
+        h.u64(self.changes_more as u64);
+        h.0
+    }
+}
+
+/// FNV-1a 64; every field is length- or tag-prefixed so that no two rows share an encoding.
+struct Fnv(u64);
+
+impl Fnv {
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= x as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+    fn str(&mut self, s: &str) {
+        self.u64(s.len() as u64);
+        self.bytes(s.as_bytes());
+    }
+    fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            None => self.bytes(&[0]),
+            Some(s) => {
+                self.bytes(&[1]);
+                self.str(s);
+            }
+        }
+    }
+    fn opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            None => self.bytes(&[0]),
+            Some(v) => {
+                self.bytes(&[1]);
+                self.u64(v);
+            }
+        }
+    }
+}
+
+/// Why judging a row's commits and changes stopped.
+enum Stop {
+    Cancelled,
+    Failed(String),
+}
+
+/// What [`judge`] found.
+#[derive(Default)]
+struct Work {
+    lost: Vec<LostCommit>,
+    changes: Vec<Change>,
+    changes_more: usize,
+    ignored_other: Vec<String>,
+    ignored_other_count: usize,
+}
+
+fn check(cancel: &AtomicBool) -> Result<(), Stop> {
+    if cancel.load(Ordering::Relaxed) { Err(Stop::Cancelled) } else { Ok(()) }
+}
+
+fn is_oid(s: &str) -> bool {
+    (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Commits of `head` that no base has: the `+` lines of `git cherry <b> <head>` for
+/// EVERY base, plus every merge commit of `git rev-list --merges <head> --not <bases>`
+/// (merges are not judged by patch id). Bases are full refnames.
+fn lost_commits(dir: &Path, head: &str, bases: &[&str], cancel: &AtomicBool) -> Result<Vec<LostCommit>, Stop> {
+    let mut plus: Option<Vec<String>> = None;
+    for b in bases {
+        check(cancel)?;
+        let out = git_read(dir, &["cherry", b, head]).map_err(Stop::Failed)?;
+        let text = String::from_utf8_lossy(&out);
+        let mine: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("+ ")).map(|o| o.trim().to_string()).collect();
+        plus = Some(match plus {
+            None => mine,
+            Some(mut prev) => {
+                prev.retain(|o| mine.contains(o));
+                prev
+            }
+        });
+    }
+    let mut lost: Vec<(String, bool)> = plus.unwrap_or_default().into_iter().map(|o| (o, false)).collect();
+    check(cancel)?;
+    let mut args = vec!["rev-list", "--merges", head, "--not"];
+    args.extend_from_slice(bases);
+    let out = git_read(dir, &args).map_err(Stop::Failed)?;
+    for o in String::from_utf8_lossy(&out).lines().map(str::trim).filter(|o| !o.is_empty()) {
+        match lost.iter_mut().find(|(x, _)| x == o) {
+            Some(e) => e.1 = true,
+            None => lost.push((o.to_string(), true)),
+        }
+    }
+    if let Some((bad, _)) = lost.iter().find(|(o, _)| !is_oid(o)) {
+        return Err(Stop::Failed(format!("unexpected git output: {bad}")));
+    }
+    let mut subjects: Vec<(String, String)> = Vec::new();
+    for chunk in lost.chunks(LOG_CHUNK) {
+        check(cancel)?;
+        // `--no-show-signature`: a repository's `log.showSignature` would run its gpg program.
+        let mut args = vec!["log", "--no-walk", "--no-show-signature", "--format=%H%x00%s"];
+        args.extend(chunk.iter().map(|(o, _)| o.as_str()));
+        let out = git_read(dir, &args).map_err(Stop::Failed)?;
+        for line in String::from_utf8_lossy(&out).lines() {
+            if let Some((o, subj)) = line.split_once('\0') {
+                subjects.push((o.to_string(), subj.to_string()));
+            }
+        }
+    }
+    Ok(lost
+        .into_iter()
+        .map(|(oid, merge)| {
+            let subject = subjects.iter().find(|(o, _)| *o == oid).map(|(_, s)| s.clone()).unwrap_or_default();
+            LostCommit { oid, subject, merge }
+        })
+        .collect())
+}
+
+/// `path` relative to `root`, '/'-separated.
+fn rel_slash(path: &Path, root: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+fn last_is_cache(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_str().is_some_and(is_cache_name))
+}
+
+/// Uncommitted changes and ignored files from one `git status --porcelain=v2 -z
+/// --untracked-files=normal --ignored=traditional` in the worktree.
+fn changes(dir: &Path, trusted: bool) -> Result<(Vec<Change>, Vec<String>), String> {
+    let st = super::read_state_with(dir, true, trusted)?;
+    let mut changes = Vec::new();
+    let mut ignored = Vec::new();
+    for (abs, s) in &st.statuses {
+        let md = std::fs::symlink_metadata(abs).ok();
+        let is_dir = md.as_ref().is_some_and(|m| m.is_dir());
+        let code = match s.kind {
+            super::GitStatusKind::Ignored => {
+                // Caches are sized and deleted on their own; everything else ignored goes
+                // with the worktree, so the confirmations list it.
+                if !(is_dir && last_is_cache(abs)) {
+                    let mut p = rel_slash(abs, &st.root);
+                    if is_dir {
+                        p.push('/');
+                    }
+                    ignored.push(p);
+                }
+                continue;
+            }
+            // An untracked cache directory is not work; an untracked FILE named
+            // `build` is.
+            super::GitStatusKind::Untracked if is_dir && last_is_cache(abs) => continue,
+            super::GitStatusKind::Untracked => "??",
+            super::GitStatusKind::Modified => "M",
+            super::GitStatusKind::Added => "A",
+            super::GitStatusKind::Deleted => "D",
+            super::GitStatusKind::Renamed => "R",
+            super::GitStatusKind::Conflicted => "U",
+        };
+        changes.push(Change {
+            code: code.to_string(),
+            path: rel_slash(abs, &st.root),
+            len: md.as_ref().map(|m| m.len()),
+            mtime_ms: md
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64),
+        });
+    }
+    changes.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.code.cmp(&b.code)));
+    ignored.sort();
+    Ok((changes, ignored))
+}
+
+/// Lost commits (when there is a head and a base), changes and ignored files of a present
+/// worktree whose `.git` resolves to its own git directory.
+fn judge(dir: &Path, head: Option<&str>, bases: &[&str], trusted: bool, cancel: &AtomicBool) -> Result<Work, Stop> {
+    check(cancel)?;
+    let lost = match head {
+        Some(h) if !bases.is_empty() => {
+            if !is_oid(h) {
+                return Err(Stop::Failed(format!("unexpected HEAD: {h}")));
+            }
+            lost_commits(dir, h, bases, cancel)?
+        }
+        _ => Vec::new(),
+    };
+    check(cancel)?;
+    let (mut changes, mut ignored) = changes(dir, trusted).map_err(Stop::Failed)?;
+    let changes_more = changes.len().saturating_sub(CHANGES_LIMIT);
+    changes.truncate(CHANGES_LIMIT);
+    let ignored_other_count = ignored.len();
+    ignored.truncate(IGNORED_LIMIT);
+    Ok(Work { lost, changes, changes_more, ignored_other: ignored, ignored_other_count })
+}
+
+/// Classify one listed worktree (`all` = the whole listing, for `contains_worktree`): identity,
+/// protection, creator, lock, holders, bases, stamps, lost commits, changes, ignored files and
+/// the badge. Blocking: runs git.
 pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Context) -> Row {
+    classify_with(entry, is_main, all, cx, &AtomicBool::new(false))
+}
+
+/// [`classify`]; once `cancel` is set, commits and changes are no longer looked at and the
+/// row is Not checked ("cancelled") unless Missing or In use. Never Safe without a judgement.
+fn classify_with(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Context, cancel: &AtomicBool) -> Row {
     let path = entry.path.clone();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
     let lock = entry.locked.as_ref().map(|reason| {
@@ -480,7 +720,9 @@ pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Contex
     });
     let gone = folder_gone(&path);
     let present = matches!(gone, Ok(false));
-    let missing = entry.prunable.is_some() || matches!(gone, Ok(true));
+    // `prunable` alone is not enough: git also says so when the folder is there but its
+    // `.git` file is gone, and such a folder may hold work (it is Not checked below).
+    let missing = matches!(gone, Ok(true)) || (entry.prunable.is_some() && !present);
 
     // An empty result is "no evidence" only (no /proc, unreadable entries, a folder that
     // cannot be canonicalised): it never proves that nothing holds the folder. Only a
@@ -497,7 +739,20 @@ pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Contex
         git_dir.as_ref().and_then(|g| [g.join("index"), g.join("logs").join("HEAD")].iter().filter_map(|p| mtime_ms(p)).max());
 
     let mut git_error: Option<String> = gone.err();
-    let bases = if present && !entry.bare {
+    // Without its own `.git` (file gone, or naming a directory that is gone) git would walk
+    // up from the folder into an enclosing repository (the main worktree's) and report that
+    // one's state: no git runs there at all.
+    let usable = present && !entry.bare && git_dir.as_ref().is_some_and(|g| g.is_dir());
+    if present && !entry.bare && !usable {
+        git_error.get_or_insert_with(|| NOTE_NO_GIT_FILE.to_string());
+    }
+    let mut cancelled = false;
+    let bases = if !usable || git_error.is_some() {
+        Vec::new()
+    } else if cancel.load(Ordering::Relaxed) {
+        cancelled = true;
+        Vec::new()
+    } else {
         match try_bases(&path, entry.branch.as_deref()) {
             Ok(b) => b,
             Err(e) => {
@@ -505,9 +760,17 @@ pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Contex
                 Vec::new()
             }
         }
-    } else {
-        Vec::new()
     };
+
+    let mut work = Work::default();
+    if usable && git_error.is_none() && !cancelled {
+        let full: Vec<&str> = bases.iter().map(|b| b.full.as_str()).collect();
+        match judge(&path, entry.head.as_deref(), &full, cx.trusted, cancel) {
+            Ok(w) => work = w,
+            Err(Stop::Cancelled) => cancelled = true,
+            Err(Stop::Failed(e)) => git_error = Some(e),
+        }
+    }
 
     let (badge, note) = if missing && lock.is_none() {
         (Badge::Missing, None)
@@ -526,8 +789,16 @@ pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Contex
         (Badge::InUse, None)
     } else if let Some(e) = git_error {
         (Badge::NotChecked, Some(e))
+    } else if cancelled {
+        (Badge::NotChecked, Some(NOTE_CANCELLED.to_string()))
     } else if bases.is_empty() {
         (Badge::NotChecked, Some(NOTE_NO_BASE.to_string()))
+    } else if !usable {
+        // Unreachable today (no bases without a usable folder); kept so that no path can
+        // reach Safe without a judgement.
+        (Badge::NotChecked, Some(NOTE_NO_GIT_FILE.to_string()))
+    } else if !work.lost.is_empty() || !work.changes.is_empty() || work.changes_more > 0 {
+        (Badge::HasWork, None)
     } else {
         (Badge::Safe, None)
     };
@@ -543,12 +814,12 @@ pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Contex
         badge,
         lock,
         holders,
-        bases,
-        lost: Vec::new(),
-        changes: Vec::new(),
-        changes_more: 0,
-        ignored_other: Vec::new(),
-        ignored_other_count: 0,
+        bases: bases.into_iter().map(|b| b.display).collect(),
+        lost: work.lost,
+        changes: work.changes,
+        changes_more: work.changes_more,
+        ignored_other: work.ignored_other,
+        ignored_other_count: work.ignored_other_count,
         stamp_ms,
         last_activity_ms: stamp_ms,
         note,
@@ -558,9 +829,10 @@ pub fn classify(entry: &ListEntry, is_main: bool, all: &[ListEntry], cx: &Contex
 }
 
 /// Blocking: list the worktrees of `repo` (any of its worktrees) and classify each; the first
-/// row is the main worktree. Listing is never cancelled; a failed listing is an error.
+/// row is the main worktree. Listing is never cancelled and every listed row is returned; once
+/// `cancel` is set, the rows not yet judged are Not checked ("cancelled"), never Safe. A
+/// failed listing is an error.
 pub fn scan(repo: &Path, cx: &Context, cancel: &AtomicBool) -> Result<Vec<Row>, String> {
-    let _ = cancel;
     let all = list(repo)?;
-    Ok(all.iter().enumerate().map(|(i, e)| classify(e, i == 0, &all, cx)).collect())
+    Ok(all.iter().enumerate().map(|(i, e)| classify_with(e, i == 0, &all, cx, cancel)).collect())
 }
