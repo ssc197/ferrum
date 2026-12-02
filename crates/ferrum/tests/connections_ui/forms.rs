@@ -158,3 +158,83 @@ fn editing_keeps_unknown_fields_and_the_name_is_read_only() {
     let d = &state(&e, "d.json")["connections"]["form"];
     assert_eq!((d["editing"].as_str(), d["focus"].as_str()), (Some("catalogs"), Some("notes")));
 }
+
+#[test]
+fn plain_http_as_text_needs_the_dialog_too() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += &set("name", json!("orders"));
+    s += &set("more", json!(true));
+    s += &set("allow_http", json!("true"));
+    s += &format!("wait 200\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["modal"]["message"], "Allow plain HTTP for orders?");
+    assert_eq!(row(&e, "a.json", "allow_http")["value"], "false");
+}
+
+#[test]
+fn allow_changes_only_the_form_it_was_asked_for() {
+    let e = env();
+    let mut s = format!("{REFRESH}{}", cmd("connections.addTemplate", Value::Null));
+    s += &set("more", json!(true));
+    s += &set("allow_http", json!(true));
+    s += "wait-for 5000 /modal/message == \"Allow plain HTTP for this template?\"\n";
+    // the form is cancelled and a new one opened while the dialog is up
+    s += &cmd("connections.form.cancel", Value::Null);
+    s += &cmd("connections.addTemplate", Value::Null);
+    s += &set("more", json!(true));
+    s += "advance 500\nkey left\nkey enter\nwait 200\n";
+    s += &dump(&e, "a.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["modal"], Value::Null, "Allow was chosen");
+    assert_eq!(row(&e, "a.json", "allow_http")["value"], "false", "the new form is not changed");
+}
+
+#[test]
+fn opening_another_form_asks_before_discarding_changes() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let add = cmd("connections.addTemplate", Value::Null);
+    let edit = cmd("connections.edit", json!({"key": "t:catalogs"}));
+    // no changes: no question
+    let mut s = format!("{REFRESH}{add}{edit}wait 200\n{}", dump(&e, "a.json"));
+    // a changed template being edited
+    s += &set("description", json!("changed"));
+    s += &format!("{add}wait 200\n{}", dump(&e, "b.json"));
+    s += "advance 500\nkey escape\nwait 200\n";
+    s += &dump(&e, "c.json");
+    // Discard opens the new form; a changed new one asks too
+    s += &format!("{add}wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait 200\n{}", dump(&e, "d.json"));
+    s += &set("name", json!("orders"));
+    s += &format!("{edit}wait 200\n{}", dump(&e, "e.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"], Value::Null, "nothing to discard");
+    assert_eq!(a["connections"]["form"]["editing"], "catalogs");
+    let b = state(&e, "b.json");
+    assert_eq!(b["modal"]["message"], "Discard changes to catalogs?");
+    assert_eq!(b["modal"]["buttons"], json!(["Discard", "Cancel"]));
+    assert_eq!(b["modal"]["default"], "Cancel");
+    assert_eq!(b["connections"]["form"]["editing"], "catalogs", "nothing replaced while asking");
+    let c = state(&e, "c.json");
+    assert_eq!(c["connections"]["form"]["editing"], "catalogs", "Cancel keeps the changes");
+    assert_eq!(row(&e, "c.json", "description")["value"], "changed");
+    let d = state(&e, "d.json");
+    assert_eq!(d["modal"], Value::Null);
+    assert_eq!(d["connections"]["form"]["editing"], Value::Null, "Discard opened the new form");
+    assert_eq!(state(&e, "e.json")["modal"]["message"], "Discard the new template?");
+}
+
+#[test]
+fn save_before_the_first_snapshot_says_it_is_loading() {
+    let e = env();
+    let s = format!("{}{}{}", cmd("connections.addTemplate", Value::Null), cmd("connections.form.save", Value::Null), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let f = &state(&e, "a.json")["connections"]["form"];
+    assert_eq!(f["error"], json!(["save", "Loading connections..."]), "{f}");
+    assert_eq!(f["saving"], false);
+}

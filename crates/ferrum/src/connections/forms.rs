@@ -21,6 +21,7 @@ use ferrum_connections::service::{Command, Snapshot};
 use ferrum_gfx::Cx;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The kind of a form row (how `form_view` paints it and what `set` takes).
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +98,14 @@ pub struct TemplateForm {
     pub saving: bool,
     /// The field to focus when the form opens (`notes` for Open API Notes).
     pub focus: Option<String>,
+    /// This form among the forms opened in this process (a dialog answers only its own).
+    id: u64,
+    /// The draft as the form opened ([`changed`](Self::changed)).
+    base: Template,
 }
+
+/// The id of the next form.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Default for TemplateForm {
     fn default() -> Self {
@@ -249,13 +257,19 @@ impl TemplateForm {
             vars: Vec::new(),
             extra: Map::new(),
         };
-        TemplateForm { draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        TemplateForm { base: draft.clone(), draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None, id }
     }
 
     /// Edit `t` (members this Ferrum does not know are kept). Its name is read-only: Rename...
     /// renames.
     pub fn edit(t: &Template) -> TemplateForm {
-        TemplateForm { draft: t.clone(), original: Some(t.name.clone()), ..TemplateForm::new() }
+        TemplateForm { draft: t.clone(), base: t.clone(), original: Some(t.name.clone()), ..TemplateForm::new() }
+    }
+
+    /// The draft differs from the template the form opened with.
+    pub fn changed(&self) -> bool {
+        self.draft != self.base
     }
 
     pub fn rows(&self) -> Vec<FormRow> {
@@ -540,9 +554,7 @@ impl TemplateForm {
         if self.original.as_deref() != Some(t.name.as_str()) && c.template(&t.name).is_some() {
             return refuse("name", format!("A template named '{}' exists", t.name));
         }
-        if t.description.chars().count() > 200 || t.description.contains(['\n', '\r']) {
-            return refuse("description", "The description must be one line of at most 200 characters");
-        }
+        alone(|p| p.description = t.description.clone()).or_else(|e| refuse("description", e.0))?;
         alone(|p| p.vars = t.vars.clone()).or_else(|e| refuse("vars", e.0))?;
         if t.base_url.is_empty() {
             return refuse("base_url", "Type the base URL, like https://api.example.com");
@@ -583,19 +595,16 @@ impl TemplateForm {
         }
         self.check_auth()?;
         if let Some(r) = &t.test {
-            let path_ok = r.path.starts_with('/') && r.path.len() <= 2048 && !r.path.contains(['?', '#', ' ']);
-            if !path_ok {
-                return refuse("test.path", "The test request's path must start with / and have no query");
-            }
+            // the path with the default statuses, then the statuses
+            let path = TestRequest { method: r.method.clone(), path: r.path.clone(), expect: "200-299".into() };
+            alone(|p| p.test = Some(path)).or_else(|e| refuse("test.path", e.0))?;
             alone(|p| p.test = Some(r.clone())).or_else(|e| refuse("test.expect", e.0))?;
         }
         let l = t.limits;
         alone(|p| p.limits.per_second = l.per_second).or_else(|e| refuse("limits.per_second", e.0))?;
         alone(|p| p.limits.concurrent = l.concurrent).or_else(|e| refuse("limits.concurrent", e.0))?;
         alone(|p| p.limits.timeout_secs = l.timeout_secs).or_else(|e| refuse("limits.timeout_secs", e.0))?;
-        if t.notes.len() > MAX_NOTES {
-            return refuse("notes", "The notes are longer than 32 KiB");
-        }
+        alone(|p| p.notes = t.notes.clone()).or_else(|e| refuse("notes", e.0))?;
         alone(|p| p.fixed_headers = t.fixed_headers.clone()).or_else(|e| refuse("fixed_headers.add", e.0))?;
         alone(|p| p.agent_headers = t.agent_headers.clone()).or_else(|e| refuse("agent_headers", e.0))?;
         alone(|p| p.extra_secret_headers = t.extra_secret_headers.clone()).or_else(|e| refuse("extra_secret_headers.add", e.0))?;
@@ -678,8 +687,36 @@ impl TemplateForm {
 
 // ------------------------------------------------------------------ commands
 
-/// Open `form` (closing the Add MCP Server form) and show the view.
+/// The message of a question before an open form with changes is replaced.
+fn discard_question(f: &TemplateForm) -> String {
+    match &f.original {
+        Some(name) => format!("Discard changes to {name}?"),
+        None => "Discard the new template?".into(),
+    }
+}
+
+pub const DISCARD_DETAIL: &str = "Your changes to the form are not saved.";
+/// The form's error when Save or Edit comes before the first snapshot.
+pub const LOADING: &str = "Loading connections...";
+
+/// Open `form`; a form with changes open asks first (Discard / Cancel).
 fn open(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
+    let Some(old) = st(wb).form.as_ref().filter(|f| f.changed()) else {
+        replace(wb, cx, form);
+        return;
+    };
+    let (message, id) = (discard_question(old), old.id);
+    let m = Modal::new(&message, DISCARD_DETAIL, &["Discard", "Cancel"], 1, move |wb, cx, c| {
+        // only the form the question was about (it may have been saved or closed since)
+        if c == 0 && st(wb).form.as_ref().is_some_and(|f| f.id == id && !f.saving) {
+            replace(wb, cx, form);
+        }
+    });
+    wb.show_modal(m);
+}
+
+/// Put `form` in place (closing the Add MCP Server form) and show the view.
+fn replace(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
     st(wb).form = Some(form);
     wb.agent.custom.form = None;
     crate::agent::customize::show_view(wb, cx);
@@ -719,6 +756,10 @@ fn edit(wb: &mut Workbench, cx: &mut Cx, a: &Value, focus: Option<&str>) {
 fn edit_template(wb: &mut Workbench, cx: &mut Cx, name: &str, focus: Option<&str>) {
     let Some(snap) = st(wb).snap.clone() else {
         super::ensure_started(wb);
+        match st(wb).form.as_mut() {
+            Some(f) => f.error = Some((SAVE_FIELD.into(), LOADING.into())),
+            None => wb.notify(Level::Info, LOADING),
+        }
         return;
     };
     let Some(t) = snap.connections.template(name) else {
@@ -740,10 +781,14 @@ fn form_set(wb: &mut Workbench, a: &Value) {
         return;
     }
     let confirmed = a.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
-    if field == "allow_http" && value == json!(true) && !f.draft.allow_http && !confirmed {
+    // "turning on" is decided by the parser `set` uses, so `"true"` asks too
+    if field == "allow_http" && flag(&value) == Ok(true) && !f.draft.allow_http && !confirmed {
         let name = if f.draft.name.is_empty() { "this template".to_string() } else { f.draft.name.clone() };
+        let (id, original, rev) = (f.id, f.original.clone(), f.rev);
         let m = Modal::new(&format!("Allow plain HTTP for {name}?"), HTTP_DETAIL, &["Allow", "Cancel"], 1, move |wb, _cx, c| {
-            if c == 0 {
+            // only the form it was asked for, unchanged since and not saving
+            let same = st(wb).form.as_ref().is_some_and(|f| f.id == id && f.original == original && f.rev == rev && !f.saving);
+            if c == 0 && same {
                 set_field(wb, "allow_http", &json!(true));
             }
         })
@@ -771,6 +816,9 @@ fn save(wb: &mut Workbench) {
         return;
     }
     let Some(snap) = c.snap.clone() else {
+        if let Some(f) = c.form.as_mut() {
+            f.error = Some((SAVE_FIELD.into(), LOADING.into()));
+        }
         super::ensure_started(wb);
         return;
     };
@@ -1018,4 +1066,55 @@ mod tests {
         assert!(TemplateForm::edit(&t).rows()[0].read_only);
         assert!(TemplateForm::edit(&t).set("name", &json!("other")).is_err());
     }
+
+    #[test]
+    fn environments_move_up_and_down() {
+        let mut f = filled();
+        f.set("env.add", &json!("tst")).unwrap();
+        f.set("env.add", &json!("prod")).unwrap();
+        let names = |f: &TemplateForm| f.draft.environments.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let ro = |f: &TemplateForm, id: &str| f.rows().into_iter().find(|r| r.id == id).unwrap().read_only;
+        assert!(ro(&f, "env.0.up") && !ro(&f, "env.0.down"), "the first cannot move up");
+        assert!(!ro(&f, "env.1.up") && !ro(&f, "env.1.down"));
+        assert!(!ro(&f, "env.2.up") && ro(&f, "env.2.down"), "the last cannot move down");
+        f.set("env.2.up", &json!(true)).unwrap();
+        assert_eq!(names(&f), ["stage", "prod", "tst"]);
+        f.set("env.0.down", &json!(true)).unwrap();
+        assert_eq!(names(&f), ["prod", "stage", "tst"]);
+        f.set("env.0.up", &json!(true)).unwrap();
+        f.set("env.2.down", &json!(true)).unwrap();
+        assert_eq!(names(&f), ["prod", "stage", "tst"], "at the ends nothing moves");
+        assert!(f.set("env.3.up", &json!(true)).is_err());
+    }
+
+    #[test]
+    fn an_environments_unknown_members_survive_an_edit() {
+        let t: Template = serde_json::from_value(json!({
+            "name": "orders", "base_url": "https://orders.example", "auth": {"scheme": "none"},
+            "environments": [{"name": "stage", "x_env": 1}, {"name": "prod", "x_env": 2}],
+            "x_future": true
+        }))
+        .unwrap();
+        let mut f = TemplateForm::edit(&t);
+        f.set("env.1.protected", &json!(true)).unwrap();
+        f.set("env.1.up", &json!(true)).unwrap();
+        let s = snap(std::slice::from_ref(&t), &[]);
+        let saved = serde_json::to_value(f.validate(&s).unwrap()).unwrap();
+        assert_eq!(saved["environments"][0], json!({"name": "prod", "protected": true, "reads": "ask", "base_url": null, "x_env": 2}));
+        assert_eq!(saved["environments"][1]["x_env"], 1);
+        assert_eq!(saved["x_future"], true);
+    }
+
+    #[test]
+    fn a_form_knows_whether_it_changed() {
+        let mut f = TemplateForm::new();
+        assert!(!f.changed());
+        f.set("more", &json!(true)).unwrap();
+        assert!(!f.changed(), "opening More changes nothing");
+        f.set("name", &json!("orders")).unwrap();
+        assert!(f.changed());
+        f.set("name", &json!("")).unwrap();
+        assert!(!f.changed(), "back as it was");
+    }
+
 }
