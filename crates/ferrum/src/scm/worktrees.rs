@@ -538,9 +538,7 @@ fn register_actions(wb: &mut Workbench, shared: &Shared) {
     let sh = shared.clone();
     wb.commands.register(
         Command::new("git.worktrees.prune", "Prune Stale Entries", move |wb, cx, _| {
-            if action_ready(wb, &sh) {
-                request(wb, &sh, ops::Request::Prune);
-            }
+            prune(wb, &sh);
             cx.request_redraw();
         })
         .category("Git"),
@@ -645,6 +643,39 @@ fn clean_safe(wb: &mut Workbench, shared: &Shared) {
         if c == 0 {
             let protect = protect_list(wb, &sh);
             request(wb, &sh, ops::Request::CleanSafe { protect, want });
+            cx.request_redraw();
+        }
+    });
+    show(wb, m);
+}
+
+/// Prune Stale Entries: refused, naming the rows, when a painted Missing row
+/// would lose commits or could not be judged; else a confirmation listing the entries it
+/// forgets (Cancel default). With no Missing row painted, the request goes out with none
+/// confirmed: the worker refuses any stale entry it finds then.
+fn prune(wb: &mut Workbench, shared: &Shared) {
+    if !action_ready(wb, shared) {
+        return;
+    }
+    let (blockers, rows): (Vec<String>, Vec<Row>) = {
+        let sh = shared.borrow();
+        let stale: Vec<&Row> = sh.wt.rows.iter().filter(|r| !r.main && r.badge == worktrees::Badge::Missing).collect();
+        (stale.iter().filter_map(|r| worktrees::prune_blocker(r)).collect(), stale.into_iter().cloned().collect())
+    };
+    if !blockers.is_empty() {
+        wb.notify(Level::Warning, &format!("Prune Stale Entries was not run: {}.", blockers.join("; ")));
+        return;
+    }
+    if rows.is_empty() {
+        request(wb, shared, ops::Request::Prune { paths: Vec::new() });
+        return;
+    }
+    let paths: Vec<PathBuf> = rows.iter().map(|r| r.path.clone()).collect();
+    let refs: Vec<&Row> = rows.iter().collect();
+    let sh = shared.clone();
+    let m = worktrees_view::prune_dialog(&refs).with_result(move |wb, cx, c| {
+        if c == 0 {
+            request(wb, &sh, ops::Request::Prune { paths });
             cx.request_redraw();
         }
     });
@@ -882,7 +913,7 @@ mod tests {
     fn scans_merge_and_actions_wait_in_order() {
         let mut st = WtState { busy: Some(1), running_scan: true, ..Default::default() };
         enqueue(&mut st, scan(SizeWhat::Agent));
-        enqueue(&mut st, Request::Prune);
+        enqueue(&mut st, Request::Prune { paths: vec![] });
         enqueue(&mut st, scan(SizeWhat::All));
         enqueue(&mut st, Request::Unlock { protect: Vec::new(), path: PathBuf::from("/w/a"), allow_unknown: false });
         enqueue(&mut st, scan(SizeWhat::None));
@@ -894,7 +925,7 @@ mod tests {
         assert_eq!(st.busy, Some(1));
         assert_eq!(accept(&mut st, 1), Some(true));
         assert_eq!(st.busy, None);
-        assert_eq!(next_request(&mut st), Some(Request::Prune));
+        assert_eq!(next_request(&mut st), Some(Request::Prune { paths: vec![] }));
         assert!(matches!(next_request(&mut st), Some(Request::Unlock { .. })));
         assert_eq!(next_request(&mut st), Some(scan(SizeWhat::All)));
         assert_eq!(next_request(&mut st), None);
@@ -941,7 +972,7 @@ mod tests {
     fn a_dormant_window_runs_nothing_and_says_so_once() {
         // In flight when the window went dormant: the queue is still discarded.
         let mut st = WtState { busy: Some(3), ..Default::default() };
-        enqueue(&mut st, Request::Prune);
+        enqueue(&mut st, Request::Prune { paths: vec![] });
         enqueue(&mut st, unlock());
         enqueue(&mut st, scan(SizeWhat::All));
         let msg = take_next(&mut st, Route::Dormant).unwrap_err();
@@ -958,7 +989,7 @@ mod tests {
     #[test]
     fn an_older_server_says_how_many_actions_did_not_run() {
         let mut st = WtState::default();
-        enqueue(&mut st, Request::Prune);
+        enqueue(&mut st, Request::Prune { paths: vec![] });
         enqueue(&mut st, scan(SizeWhat::All));
         let msg = take_next(&mut st, Route::Unsupported).unwrap_err();
         assert_eq!(msg.as_deref(), Some("The remote server is too old for worktree cleanup; 1 action(s) were not run."));
@@ -997,9 +1028,9 @@ mod tests {
     #[test]
     fn an_offline_host_keeps_the_queue_until_it_reconnects() {
         let mut st = WtState::default();
-        enqueue(&mut st, Request::Prune);
+        enqueue(&mut st, Request::Prune { paths: vec![] });
         assert_eq!(take_next(&mut st, Route::Offline), Ok(None));
         assert_eq!(st.queued_actions.len(), 1);
-        assert_eq!(take_next(&mut st, Route::Remote), Ok(Some(Request::Prune)));
+        assert_eq!(take_next(&mut st, Route::Remote), Ok(Some(Request::Prune { paths: vec![] })));
     }
 }

@@ -563,7 +563,8 @@ fn prune_and_unlock() {
     assert_eq!(row(&st, &locked)["badge"], "inUse", "{}", wt(&st));
     assert_eq!(rows_of(&st).len(), 3, "{}", wt(&st));
     let script = format!(
-        "{SHOW}cmd git.worktrees.prune\nwait-for 30000 /notifications contains \"Pruned 1 stale entry.\"\n{WAIT_DONE}\
+        "{SHOW}cmd git.worktrees.prune\nassert-state /modal/message \"Prune 1 stale entry?\"\nkey Tab\nkey Enter\n\
+         wait-for 30000 /notifications contains \"Pruned 1 stale entry.\"\n{WAIT_DONE}\
          cmd git.worktrees.unlock {}\nassert-state /modal null\nwait-for 30000 /notifications contains \"Unlocked 'd'.\"\n{WAIT_DONE}",
         path_arg(&locked)
     );
@@ -571,6 +572,28 @@ fn prune_and_unlock() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(rows_of(&st).len(), 2, "{}", wt(&st));
     assert_eq!(row(&st, &locked)["badge"], "safe", "{}", wt(&st));
+}
+
+/// A missing folder whose detached HEAD holds a commit no branch has. Prune
+/// is refused without a dialog or a request, and names the row; its record stays.
+#[test]
+fn prune_refuses_when_a_missing_worktree_would_lose_commits() {
+    let fx = worktrees_fixture::repo();
+    let gone = fx.merged("p");
+    fx.git(&gone, &["checkout", "-q", "--detach"]);
+    fx.commit(&gone, "src/detached.rs", "pub fn d() {}\n", "detached work");
+    std::fs::remove_dir_all(&gone).unwrap();
+    let e = env(fx);
+    record_trust(&e.cfg, &e.fx.main, false);
+    let script = format!(
+        "{SHOW}cmd git.worktrees.prune\nassert-state /modal null\n\
+         wait-for 30000 /notifications contains \"Prune Stale Entries was not run: 'p' has 1 commit not in its branch, the upstream or main.\"\n{WAIT_DONE}"
+    );
+    let (code, err, st) = run(&e, &e.fx.main, &script);
+    assert_eq!(code, 0, "{err}");
+    assert!(wt(&st)["lastRequest"].as_str().unwrap().contains("\"op\":\"scan\""), "no prune request: {}", wt(&st)["lastRequest"]);
+    assert_eq!(wt(&st)["scans"], 1);
+    assert!(e.fx.main.join(".git/worktrees/p/logs/HEAD").exists(), "its record is kept");
 }
 
 #[test]

@@ -49,7 +49,7 @@ fn requests_and_responses_round_trip_as_json() {
         Request::CleanSafe { protect: vec![p("/a")], want: vec![want.clone()] },
         Request::DeleteCaches { protect: vec![], want: want.clone() },
         Request::Delete { protect: vec![], want },
-        Request::Prune,
+        Request::Prune { paths: vec![p("/gone")] },
         Request::Unlock { protect: vec![], path: p("/w"), allow_unknown: true },
     ];
     for r in reqs {
@@ -183,7 +183,7 @@ fn a_non_utf8_path_is_refused_not_converted() {
 #[test]
 fn prune_and_unlock_messages() {
     let fx = repo();
-    match run(&fx, None, Request::Prune, &AtomicBool::new(false)) {
+    match run(&fx, None, Request::Prune { paths: vec![] }, &AtomicBool::new(false)) {
         Response::Done { message, .. } => assert_eq!(message, "Nothing to prune."),
         other => panic!("{other:?}"),
     }

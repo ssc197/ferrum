@@ -206,7 +206,7 @@ fn git_worktrees_scan_and_clean_through_the_server() {
     }
     // Two requests back to back: both answered, in order.
     g.worktrees(5, scan.clone());
-    g.worktrees(6, Request::Prune.to_json());
+    g.worktrees(6, Request::Prune { paths: vec![] }.to_json());
     let got = worktree_answers(&e, &mut g, 2);
     assert_eq!(got.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 6]);
     assert!(matches!(got[0].1, Response::Scanned(_)), "{:?}", got[0].1);

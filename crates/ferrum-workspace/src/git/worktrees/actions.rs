@@ -326,9 +326,41 @@ pub fn delete_caches(repo: &Path, cx: &Context, want: &Expect, budget: &mut Budg
     Ok((freed, deleted, skipped))
 }
 
-/// Prune Stale Entries: `git worktree prune --verbose` (hooks off). git keeps locked records.
-/// Returns the names git reports (the admin directory names, `worktrees/<name>`). Blocking.
-pub fn prune(repo: &Path) -> Result<Vec<String>, String> {
+/// Prune Stale Entries: list again and judge every stale entry git would forget (a Missing,
+/// unlocked row: its folder or `.git` is gone) from its admin directory; refuse when one of
+/// them would lose commits or could not be judged ([`super::prune_blocker`], naming the rows),
+/// or when one is not among `expect` (the entries the user confirmed); then `git worktree
+/// prune --verbose` (hooks off; git keeps locked records). Returns the names git reports (the
+/// admin directory names, `worktrees/<name>`). Blocking: runs git.
+pub fn prune(repo: &Path, cx: &Context, expect: &[PathBuf]) -> Result<Vec<String>, String> {
+    let all = super::list(repo)?;
+    let lazy_off = super::lazy_fetch_off(repo);
+    let mut blockers: Vec<String> = Vec::new();
+    let mut unconfirmed: Vec<String> = Vec::new();
+    for (i, e) in all.iter().enumerate() {
+        if i == 0 || e.bare || e.locked.is_some() {
+            continue;
+        }
+        // Cheap pre-check: a present worktree with its git directory is not stale.
+        if super::folder_gone(&e.path) == Ok(false) && super::git_dir_of(&e.path).is_some_and(|g| g.is_dir()) {
+            continue;
+        }
+        let row = super::classify_with(e, false, &all, cx, lazy_off, &AtomicBool::new(false));
+        if row.badge != Badge::Missing {
+            continue;
+        }
+        if let Some(b) = super::prune_blocker(&row) {
+            blockers.push(b);
+        } else if !expect.iter().any(|p| same_path(p, &row.path) || ferrum_platform::paths::eq(p, &row.path)) {
+            unconfirmed.push(row.name);
+        }
+    }
+    if !blockers.is_empty() {
+        return Err(format!("Prune Stale Entries was not run: {}.", blockers.join("; ")));
+    }
+    if let Some(n) = unconfirmed.first() {
+        return Err(format!("'{n}' became a stale entry after the confirmation; look at it again."));
+    }
     let out = crate::git::exec_no_hooks_output(repo, &[os("worktree"), os("prune"), os("--verbose")])?;
     // `LC_ALL=C`: "Removing worktrees/<name>: <reason>", on stderr (stdout read too).
     let text = [String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)].concat();

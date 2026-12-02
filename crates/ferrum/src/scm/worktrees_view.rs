@@ -110,7 +110,13 @@ fn badge_text(row: &Row) -> &'static str {
 
 fn detail_text(row: &Row) -> Option<String> {
     match row.badge {
-        Badge::Missing => Some(row.note.as_deref().map(clean).unwrap_or_else(|| NOTE_FOLDER_MISSING.into())),
+        Badge::Missing => {
+            let base = row.note.as_deref().map(clean).unwrap_or_else(|| NOTE_FOLDER_MISSING.into());
+            Some(match row.lost.len() {
+                0 => base,
+                n => format!("{base} · {} only in its history", plural(n, "commit", "commits")),
+            })
+        }
         Badge::InUse => {
             if row.note.as_deref() == Some(NOTE_FOLDER_MISSING) {
                 return Some(NOTE_FOLDER_MISSING.into());
@@ -345,6 +351,19 @@ pub fn delete_dialog(row: &Row, sizes: Option<&Sizes>) -> Modal {
         .irreversible(0)
         .with_level(Level::Warning)
         .with_summary(Summary::new(bullets.into_iter().take(3).collect(), footer, details))
+}
+
+/// Prune Stale Entries: "Prune 2 stale entries?", one line per entry (name and path). Git
+/// forgets the records; the rows were judged to lose no commits. Cancel is the default.
+pub fn prune_dialog(rows: &[&Row]) -> Modal {
+    let title = format!("Prune {}?", plural(rows.len(), "stale entry", "stale entries"));
+    let body = "Git forgets these worktrees. Their folders are gone, and their commits are in a branch, the upstream or main.";
+    let details: Vec<DetailRow> = rows
+        .iter()
+        .map(|r| DetailRow::line(format!("{}  {}", clean(&r.name), clean(&r.path.display().to_string())), Tone::Normal))
+        .collect();
+    let detail = format!("{body}\n{}", details_text(&details, ""));
+    Modal::new(&title, &detail, &["Prune", "Cancel"], 1, |_, _, _| {}).with_summary(Summary::new(Vec::new(), body, details))
 }
 
 /// Unlock: no dialog for a stale lock (its pid is known to be gone); a confirmation for a lock
@@ -739,6 +758,23 @@ mod tests {
         assert_eq!(refusal(&r, Some(&with), Act::Delete).as_deref(), Some("'a' contains another worktree."));
         r.protected = true;
         assert_eq!(refusal(&r, Some(&with), Act::Delete).as_deref(), Some("'a' is the main worktree or this window's folder and is never deleted."));
+    }
+
+    #[test]
+    fn the_prune_dialog_lists_the_entries_and_defaults_to_cancel() {
+        let (mut a, mut b) = (row(), row());
+        a.badge = Badge::Missing;
+        b.badge = Badge::Missing;
+        b.name = "b".into();
+        b.path = PathBuf::from("/w/b");
+        let m = prune_dialog(&[&a, &b]);
+        assert_eq!(m.message, "Prune 2 stale entries?");
+        assert_eq!(texts(&m), vec!["a  /w/a".to_string(), "b  /w/b".to_string()]);
+        assert_eq!(m.default, 1);
+        assert_eq!(prune_dialog(&[&a]).message, "Prune 1 stale entry?");
+        // A Missing row lists the commits only its history has.
+        a.lost = vec![ferrum_workspace::git::worktrees::LostCommit { oid: "1".repeat(40), subject: "x".into(), merge: false }];
+        assert_eq!(row_texts(&a, None, false, 0).detail.as_deref(), Some("folder missing · 1 commit only in its history"));
     }
 
     #[test]

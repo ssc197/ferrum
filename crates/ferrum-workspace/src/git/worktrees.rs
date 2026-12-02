@@ -352,6 +352,98 @@ pub const NOTE_SUBMODULES: &str = "submodules not checked in Restricted Mode";
 pub const NOTE_SUBMODULES_UNCHECKED: &str = "submodules not checked";
 pub const NOTE_PARTIAL_CLONE: &str = "partial clone not checked";
 pub const NOTE_NO_HEAD: &str = "no HEAD commit to compare";
+/// The start of a Missing row's note when its commits could not be compared (Prune refuses).
+pub const NOTE_PRUNE_UNCHECKED: &str = "its commits could not be checked";
+
+/// Why Prune Stale Entries must not forget `row` (None: it may): a Missing row with commits
+/// that only its HEAD or HEAD reflog reaches (prune deletes both), or one whose commits could
+/// not be compared. Other rows are not pruned.
+pub fn prune_blocker(row: &Row) -> Option<String> {
+    if row.badge != Badge::Missing || row.main {
+        return None;
+    }
+    let n = row.lost.len();
+    if n > 0 {
+        let what = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+        return Some(format!("'{}' has {what} not in its branch, the upstream or main", row.name));
+    }
+    row.note
+        .as_deref()
+        .is_some_and(|t| t.contains(NOTE_PRUNE_UNCHECKED))
+        .then(|| format!("the commits of '{}' could not be checked", row.name))
+}
+
+/// The admin directory (`<common git dir>/worktrees/<id>`) of the linked worktree at `path`:
+/// the one whose `gitdir` file names `<path>/.git`. `main` is the first listed entry.
+fn admin_dir_of(main: &ListEntry, path: &Path) -> Option<PathBuf> {
+    let common = if main.bare { main.path.clone() } else { git_dir_of(&main.path)? };
+    let entries = std::fs::read_dir(common.join("worktrees")).ok()?;
+    for e in entries.flatten() {
+        let admin = e.path();
+        let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else { continue };
+        let named = PathBuf::from(text.trim_end_matches(['\n', '\r']));
+        // `worktree.useRelativePaths`: relative to the admin directory.
+        let named = if named.is_absolute() { named } else { lexical(&admin.join(named)) };
+        if named.parent().is_some_and(|p| ferrum_platform::paths::eq(p, path)) {
+            return Some(admin);
+        }
+    }
+    None
+}
+
+/// `p` with `.` and `..` resolved lexically (the folder may not exist).
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The commits that forgetting a Missing worktree would lose: those of its listed head and of
+/// its HEAD reflog (`<admin>/logs/HEAD`) that no base has, run in `repo` (no folder needed).
+/// The row's branch counts as a base, since prune keeps the branch. Never Ok without a
+/// comparison: no base, no head with a reflog, a partial clone on old git all fail.
+fn judge_missing(
+    repo: &Path,
+    admin: &Path,
+    entry: &ListEntry,
+    lazy_fetch_off: bool,
+    cancel: &AtomicBool,
+) -> Result<Vec<LostCommit>, Stop> {
+    check(cancel)?;
+    if !lazy_fetch_off && is_promisor(repo).map_err(Stop::Failed)? {
+        return Err(Stop::Failed(NOTE_PARTIAL_CLONE.to_string()));
+    }
+    let mut full: Vec<String> = try_bases(repo, entry.branch.as_deref()).map_err(Stop::Failed)?.into_iter().map(|b| b.full).collect();
+    if let Some(b) = entry.branch.as_deref() {
+        let r = format!("refs/heads/{b}");
+        // An error reads as "no such branch": one base less only finds more commits lost.
+        if git_read(repo, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]).is_ok() && !full.contains(&r) {
+            full.push(r);
+        }
+    }
+    let bases: Vec<&str> = full.iter().map(String::as_str).collect();
+    match entry.head.as_deref() {
+        Some(h) => {
+            if !is_oid(h) {
+                return Err(Stop::Failed(format!("unexpected HEAD: {h}")));
+            }
+            if bases.is_empty() {
+                return Err(Stop::Failed(NOTE_NO_BASE.to_string()));
+            }
+            lost_commits(repo, admin, h, &bases, cancel)
+        }
+        None if reflog_oids(admin).map_err(Stop::Failed)?.is_empty() => Ok(Vec::new()),
+        None => Err(Stop::Failed(NOTE_NO_HEAD.to_string())),
+    }
+}
 
 /// Bound on the `/proc` entries examined per worktree for holders.
 const HOLDER_PID_LIMIT: usize = 4096;
@@ -1113,8 +1205,28 @@ fn classify_with(
         }
     }
 
+    // A Missing row is for Prune, which deletes its admin directory (HEAD, reflog): judged
+    // from there, in the main worktree. A locked one is kept by git.
+    let mut prune_note: Option<String> = None;
+    if (missing || not_a_worktree) && lock.is_none() && !is_main && !entry.bare {
+        let r = match all.first().and_then(|m| admin_dir_of(m, &path)) {
+            None => Err(Stop::Failed("its git record was not found".to_string())),
+            Some(admin) => judge_missing(&all[0].path, &admin, entry, lazy_fetch_off, cancel),
+        };
+        match r {
+            Ok(l) => work.lost = l,
+            Err(Stop::Cancelled) => prune_note = Some(format!("{NOTE_PRUNE_UNCHECKED}: {NOTE_CANCELLED}")),
+            Err(Stop::Failed(e)) => prune_note = Some(format!("{NOTE_PRUNE_UNCHECKED}: {e}")),
+        }
+    }
+
     let (badge, note) = if (missing || not_a_worktree) && lock.is_none() {
-        (Badge::Missing, not_a_worktree.then(|| NOTE_NOT_A_WORKTREE.to_string()))
+        let note = match (not_a_worktree, prune_note) {
+            (true, Some(p)) => Some(format!("{NOTE_NOT_A_WORKTREE}; {p}")),
+            (true, None) => Some(NOTE_NOT_A_WORKTREE.to_string()),
+            (false, p) => p,
+        };
+        (Badge::Missing, note)
     } else if let Some(l) = &lock {
         let note = if missing {
             NOTE_FOLDER_MISSING.to_string()

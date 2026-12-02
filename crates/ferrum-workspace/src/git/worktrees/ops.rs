@@ -78,7 +78,11 @@ pub enum Request {
     CleanSafe { protect: Vec<PathBuf>, want: Vec<Expect> },
     DeleteCaches { protect: Vec<PathBuf>, want: Expect },
     Delete { protect: Vec<PathBuf>, want: Expect },
-    Prune,
+    /// `paths`: the stale entries the user confirmed; the worker refuses any other one.
+    Prune {
+        #[serde(default)]
+        paths: Vec<PathBuf>,
+    },
     Unlock { protect: Vec<PathBuf>, path: PathBuf, allow_unknown: bool },
 }
 
@@ -205,7 +209,7 @@ pub fn handle(env: &Env, req: Request, cancel: &AtomicBool) -> Response {
                 }
             }
         }
-        Request::Prune => match actions::prune(&env.repo) {
+        Request::Prune { paths } => match actions::prune(&env.repo, &cx(Vec::new()), &paths) {
             Err(e) => failed(e),
             Ok(names) => {
                 let message = if names.is_empty() {

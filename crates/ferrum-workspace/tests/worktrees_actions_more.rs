@@ -198,12 +198,75 @@ fn prune_removes_records_of_missing_folders() {
     fx.lock(&q, "keep");
     std::fs::remove_dir_all(&p).unwrap();
     std::fs::remove_dir_all(&q).unwrap();
-    let names = isolated(&fx, || prune(&fx.main)).expect("pruned");
+    let names = isolated(&fx, || prune(&fx.main, &cx(), std::slice::from_ref(&p))).expect("pruned");
     assert_eq!(names, vec!["p".to_string()]);
     let after = listed(&fx);
     assert!(!after.iter().any(|e| e.path == p), "p's record is gone");
     assert!(after.iter().any(|e| e.path == q), "the locked missing one stays");
-    assert_eq!(isolated(&fx, || prune(&fx.main)), Ok(vec![]), "nothing left to prune");
+    assert_eq!(isolated(&fx, || prune(&fx.main, &cx(), &[])), Ok(vec![]), "nothing left to prune");
+}
+
+fn missing_row(fx: &Fixture, wt: &Path) -> Row {
+    scan_with(fx, &cx()).into_iter().find(|r| r.path == wt).expect("listed")
+}
+
+/// A folder that is only unreachable for a while, with a detached HEAD on a
+/// commit no branch has. `git worktree prune` would delete its HEAD and reflog, and the commit
+/// with them.
+#[test]
+fn a_missing_worktree_with_detached_work_is_judged_and_prune_refuses() {
+    let fx = repo();
+    let wt = fx.merged("p");
+    fx.git(&wt, &["checkout", "-q", "--detach"]);
+    let oid = fx.commit(&wt, "src/detached.rs", "pub fn d() {}\n", "detached work");
+    std::fs::remove_dir_all(&wt).unwrap();
+    let r = missing_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::Missing, "{r:?}");
+    assert_eq!(r.lost.iter().map(|c| (c.oid.as_str(), c.subject.as_str())).collect::<Vec<_>>(), vec![(oid.as_str(), "detached work")], "{r:?}");
+    assert!(prune_blocker(&r).is_some_and(|b| b.contains("'p'")), "{r:?}");
+    let got = isolated(&fx, || prune(&fx.main, &cx(), std::slice::from_ref(&wt)));
+    let err = got.expect_err("refused");
+    assert!(err.starts_with("Prune Stale Entries was not run:") && err.contains("'p'"), "{err}");
+    assert!(listed(&fx).iter().any(|e| e.path == wt), "the record is kept");
+    assert!(fx.main.join(".git/worktrees/p/logs/HEAD").exists(), "its reflog is kept");
+}
+
+#[test]
+fn a_missing_worktree_on_its_branch_loses_nothing_to_prune() {
+    // The branch survives prune: commits on it are not lost by forgetting the worktree.
+    let fx = repo();
+    let wt = fx.unmerged("u");
+    std::fs::remove_dir_all(&wt).unwrap();
+    let r = missing_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::Missing);
+    assert!(r.lost.is_empty() && r.note.is_none() && prune_blocker(&r).is_none(), "{r:?}");
+}
+
+#[test]
+fn a_missing_worktree_that_cannot_be_judged_refuses_prune() {
+    let fx = repo();
+    let wt = fx.merged("p");
+    std::fs::remove_dir_all(&wt).unwrap();
+    // An unreadable HEAD history: the commits cannot be compared.
+    let log = fx.main.join(".git/worktrees/p/logs/HEAD");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir_all(&log).unwrap();
+    let r = missing_row(&fx, &wt);
+    assert_eq!(r.badge, Badge::Missing);
+    assert!(r.note.as_deref().is_some_and(|n| n.starts_with(NOTE_PRUNE_UNCHECKED)), "{r:?}");
+    assert!(prune_blocker(&r).is_some(), "{r:?}");
+    assert!(isolated(&fx, || prune(&fx.main, &cx(), std::slice::from_ref(&wt))).is_err());
+    assert!(listed(&fx).iter().any(|e| e.path == wt), "the record is kept");
+}
+
+#[test]
+fn prune_refuses_a_stale_entry_the_user_did_not_confirm() {
+    let fx = repo();
+    let wt = fx.merged("p");
+    std::fs::remove_dir_all(&wt).unwrap();
+    let err = isolated(&fx, || prune(&fx.main, &cx(), &[])).expect_err("refused");
+    assert_eq!(err, "'p' became a stale entry after the confirmation; look at it again.");
+    assert!(listed(&fx).iter().any(|e| e.path == wt));
 }
 
 #[cfg(unix)]
