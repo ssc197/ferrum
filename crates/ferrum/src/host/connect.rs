@@ -242,6 +242,9 @@ fn install_via(l: &dyn Launcher, send: &impl Fn(Boot)) -> Result<Option<String>,
 /// `ssh` needs the user: run the first connection in the integrated terminal (on this
 /// machine). The bootstrap starts again when that command ends ([`task_exited`]).
 pub(crate) fn start_sign_in(wb: &mut Workbench, cx: &mut Cx, label: &str, program: String, args: Vec<String>, why: &str) {
+    if super::refused_off(wb) {
+        return;
+    }
     let task = crate::terminal::Task {
         program,
         args,
@@ -264,6 +267,9 @@ pub(crate) fn start_sign_in(wb: &mut Workbench, cx: &mut Cx, label: &str, progra
 pub fn task_exited(wb: &mut Workbench, tag: &str, code: Option<i32>) -> bool {
     if tag != SIGNIN_TAG {
         return false;
+    }
+    if super::refused_off(wb) {
+        return true;
     }
     let waker = wb.waker.clone();
     let test_mode = wb.start.test_mode;

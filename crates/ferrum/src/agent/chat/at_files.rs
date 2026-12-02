@@ -63,6 +63,9 @@ pub fn open(wb: &mut Workbench) -> bool {
 
 /// A query: a thread matches the snapshot's files (a newer query supersedes it).
 fn search(wb: &mut Workbench, text: &str) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let q = text.trim().to_string();
     if !wb.agent.at.active || wb.agent.at.query.as_deref() == Some(q.as_str()) {
         return;

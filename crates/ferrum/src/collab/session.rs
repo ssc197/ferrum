@@ -317,6 +317,9 @@ fn class_label(ip: IpAddr) -> &'static str {
 
 /// `ferrum.collab.start` / `startReadOnly`.
 pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option<PathBuf>) {
+    if super::refused_off(wb) {
+        return;
+    }
     if wb.collab.host.is_some() {
         wb.notify(Level::Info, "A collaboration session is already running.");
         return;
@@ -487,6 +490,9 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
 /// -R 127.0.0.1:0:127.0.0.1:<port> -- <dest>`, and the link names the port the server
 /// allocated.
 pub fn copy_link_ssh(wb: &mut Workbench, cx: &mut Cx, args: &Value) {
+    if super::refused_off(wb) {
+        return;
+    }
     let Some(h) = wb.collab.host.as_ref() else {
         return wb.notify(Level::Info, "Start a collaboration session first.");
     };

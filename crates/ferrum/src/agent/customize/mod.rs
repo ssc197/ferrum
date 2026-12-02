@@ -726,6 +726,9 @@ fn timeout_of(req: &Request) -> Duration {
 
 /// Run `req` on the agent host on a background thread; the answer comes back on a wake.
 fn submit(wb: &mut Workbench, req: Request, tag: Tag) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let tx = wb.agent.custom.tx.clone();
     let waker = wb.waker.clone();
     let need_trust = !matches!(req, Request::Scan);

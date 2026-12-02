@@ -520,6 +520,7 @@ workbench.files.action.showActiveFileInExplorer core
 workbench.mcp.addConfiguration agents
 workbench.test.caretBlink core
 workbench.test.crashAt core
+workbench.test.featureEntry core
 workbench.test.holdSaves core
 workbench.test.journalFlush core
 workbench.test.leftover core

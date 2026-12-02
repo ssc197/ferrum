@@ -90,7 +90,9 @@ pub fn install(wb: &mut Workbench) {
         s.settings_json = config::configuration_for(wb);
         log_workspace_keys(&mut s, None);
         let tables = config::server_tables(wb);
-        s.manager = new_manager(wb, &tables, &s.settings_json);
+        // Language servers switched off (user layer): no manager at all, so nothing can be spawned.
+        let feature_on = crate::features::Features::from_user(&wb.settings).on(crate::features::Feature::LanguageServers);
+        s.manager = if feature_on { new_manager(wb, &tables, &s.settings_json) } else { None };
         s.limits = Some(compute_limits(wb, &tables));
         s.colors = diagnostics::Colors::from_theme(&wb.theme);
         // One watcher for the whole app: the LSP only adds directories to the workbench's.

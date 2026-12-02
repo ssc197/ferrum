@@ -115,6 +115,9 @@ fn open(wb: &mut Workbench, items: Vec<QuickItem>, message: &str) {
 
 /// The text changed: ask the server (a newer query supersedes).
 fn query(wb: &mut Workbench, agents: &std::sync::Arc<crate::agent::remote::RemoteAgents>, text: &str) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let st = &mut wb.am.attach;
     if st.asked == text && st.seq > 0 {
         return;

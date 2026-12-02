@@ -1077,6 +1077,7 @@ impl Workbench {
             })
             .test_only(),
         );
+        crate::features::register_test_entry(self);
         // Scripted tests only: Open Recent's handler given an id directly (`{"id": "<recent id>"}`),
         // to reach `switch_host` with a target that got past every filter.
         self.commands.register(

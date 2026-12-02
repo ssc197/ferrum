@@ -200,6 +200,17 @@ pub fn update_status(wb: &mut Workbench) {
     }
 }
 
+/// Collaboration is switched off: say so and tell the caller to stop. Every entry point that
+/// would open a listener, dial, resolve an address or start a child asks this first.
+pub(crate) fn refused_off(wb: &mut Workbench) -> bool {
+    if wb.features.on(crate::features::Feature::Collaboration) {
+        return false;
+    }
+    log::info!("Collaboration is turned off: nothing was started");
+    wb.notify(crate::notify::Level::Info, crate::features::Feature::Collaboration.off_text());
+    true
+}
+
 /// `/collab` of dump-state (fields documented in `crates/ferrum/tests/collab.rs`).
 pub fn dump(wb: &Workbench) -> Value {
     let c = &wb.collab;

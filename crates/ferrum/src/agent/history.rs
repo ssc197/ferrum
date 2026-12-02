@@ -189,6 +189,9 @@ pub fn agents_used(wb: &mut Workbench) -> Vec<String> {
 
 /// Write the index on the writer thread (blocked on its queue when idle).
 pub(crate) fn save(wb: &mut Workbench) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let Some(ix) = wb.agent.history.index.as_ref() else { return };
     let text = ix.to_json().to_string();
     let hs = &mut wb.agent.history;
@@ -241,6 +244,9 @@ fn trash_local(p: &Path) -> Result<(), String> {
 /// machine, or on the remote host through its Ferrum server. `done` turns the answer into
 /// a message for the UI.
 fn claude_request(wb: &mut Workbench, req: Value, done: impl FnOnce(Value) -> Msg + Send + 'static) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let tx = wb.agent.history.tx.clone();
     let waker = wb.waker.clone();
     let Some((_, path)) = folder(wb) else { return };

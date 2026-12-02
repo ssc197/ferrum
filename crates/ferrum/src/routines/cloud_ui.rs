@@ -234,6 +234,9 @@ fn program(agent: AgentKind) -> Result<ferrum_platform::cli::Program, String> {
 
 
 fn job(wb: &mut Workbench, what: &str, f: impl FnOnce() -> CloudMsg + Send + 'static) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let (tx, waker) = (st(wb).tx.clone(), wb.waker.clone());
     st(wb).cloud.commands.push(what.to_string());
     let _ = std::thread::Builder::new().name("ferrum-routine-cloud".into()).spawn(move || {
@@ -571,6 +574,9 @@ pub fn on_msg(wb: &mut Workbench, cx: &mut Cx, m: CloudMsg) {
 /// A run of a routine whose folder is in a WSL distribution: through the Ferrum server
 /// there (the window's agent host channel of that folder).
 pub fn start_remote_run(wb: &mut Workbench, r: &Routine, trigger: Trigger, due: Option<i64>) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let fail = |wb: &mut Workbench, why: &str| {
         let now = super::headless::now_ms();
         let mut rec = RunRecord::new(ferrum_agent::routines::store::new_run_id(now, &st(wb).zone), now, RunStatus::Failed, trigger, due);

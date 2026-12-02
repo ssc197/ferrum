@@ -25,6 +25,10 @@ pub enum Listing {
 }
 
 fn spawn_listing(wb: &mut Workbench, name: &str, f: impl FnOnce() -> Listing + Send + 'static) {
+    if !wb.features.on(crate::features::Feature::Remote) {
+        wb.notify(Level::Info, crate::features::Feature::Remote.off_text());
+        return;
+    }
     let (tx, rx) = crossbeam_channel::bounded(1);
     let w = wb.waker.clone();
     match std::thread::Builder::new().name(name.into()).spawn(move || {

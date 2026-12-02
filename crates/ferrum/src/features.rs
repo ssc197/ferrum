@@ -221,6 +221,63 @@ pub fn install(wb: &mut Workbench, f: Feature) {
     wb.commands.end_feature();
 }
 
+/// Scripted tests only: `workbench.test.featureEntry {"feature": "<id>", "entry": "<name>"}` calls
+/// a feature's entry point directly, bypassing the command table (which hides a switched-off
+/// feature's commands), to prove that the entry point itself refuses. Entries, per feature:
+/// collaboration `start` (default), `join` (`"link"`), `copyLinkSsh`; agents `detect`, `start`
+/// (the selected agent); remote `reconnect`, `taskExited` (a finished ssh sign-in), `resume`
+/// (a finished server download); languageServers `install`. `"switchOff": true` first turns the
+/// feature off in this window (what a live switch does; the switches are read once at
+/// start-up until then).
+pub fn register_test_entry(wb: &mut Workbench) {
+    use crate::commands::Command;
+    wb.commands.register(
+        Command::new("workbench.test.featureEntry", "Feature Entry Point (test)", |wb, cx, a| {
+            let Some(f) = a.get("feature").and_then(Value::as_str).and_then(Feature::from_id) else { return };
+            if a.get("switchOff").and_then(Value::as_bool).unwrap_or(false) {
+                wb.features = wb.features.with(f, false);
+            }
+            let entry = a.get("entry").and_then(Value::as_str).unwrap_or("");
+            let link = a.get("link").and_then(Value::as_str).unwrap_or("");
+            match (f, entry) {
+                (Feature::Collaboration, "join") => crate::collab::guest::start_join_via(wb, cx, link, None),
+                (Feature::Collaboration, "copyLinkSsh") => crate::collab::session::copy_link_ssh(wb, cx, a),
+                (Feature::Collaboration, _) => crate::collab::session::start(wb, cx, false, None),
+                (Feature::Agents, e) => {
+                    if !wb.agent.installed {
+                        crate::agent::reload_settings(wb);
+                    }
+                    if e == "start" {
+                        let id = wb.agent.selected.clone();
+                        if let Err(why) = crate::agent::start(wb, &id) {
+                            wb.notify(crate::notify::Level::Info, &why);
+                        }
+                    } else {
+                        crate::agent::ensure_detect(wb, true);
+                    }
+                }
+                (Feature::Remote, "taskExited") => {
+                    if let Some(r) = wb.host.remote_mut() {
+                        r.phase = crate::host::Phase::SigningIn(String::new());
+                    }
+                    crate::host::connect::task_exited(wb, crate::host::connect::SIGNIN_TAG, Some(0));
+                }
+                (Feature::Remote, "resume") => {
+                    let id = "server-x86_64";
+                    if let Some(r) = wb.host.remote_mut() {
+                        r.phase = crate::host::Phase::NeedsServer(id.into());
+                    }
+                    crate::components::server::resume(wb, id);
+                }
+                (Feature::Remote, _) => crate::host::reconnect(wb, cx),
+                (Feature::LanguageServers, _) => crate::lsp::install(wb),
+                (Feature::Vault, _) => {}
+            }
+        })
+        .test_only(),
+    );
+}
+
 /// `/features` of the state dump: `{"<id>": {"on", "commands", "registered"}}`: `registered`
 /// is what the feature put in the registry, `commands` how many of them are found now.
 pub fn dump(wb: &Workbench) -> Value {

@@ -13,6 +13,11 @@ fn dump(settings: &str) -> Value {
 /// Run `body` (a script) on the real binary with the user settings `settings` and extra
 /// files (relative to the config directory); returns (exit code and stderr, the final state).
 fn run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str]) -> ((Option<i32>, String), Value) {
+    run_x(settings, files, body, args, false, &[])
+}
+
+/// [`run`] with the folder arguments trusted (or not) and extra environment variables.
+fn run_x(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str], trusted: bool, envs: &[(&str, &str)]) -> ((Option<i32>, String), Value) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let (cfg, install) = (root.join("cfg"), root.join("install"));
@@ -25,7 +30,7 @@ fn run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str]) -> ((O
     }
     // Restricted Mode for a folder argument (a folder with no decision gets the trust prompt).
     for a in args.iter().map(std::path::Path::new).filter(|a| a.is_dir()) {
-        ferrum::trust::record_to(&cfg.join("workspace-trust.json"), a, false).unwrap();
+        ferrum::trust::record_to(&cfg.join("workspace-trust.json"), a, trusted).unwrap();
     }
     let state = root.join("state-dump.json");
     let script = root.join("script.txt");
@@ -39,6 +44,9 @@ fn run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str]) -> ((O
         .env("HOME", root.join("home"))
         .env("FERRUM_LOG", "warn")
         .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     let out = common::output(&mut cmd);
     let status = (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned());
     let st = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
@@ -674,4 +682,141 @@ fn a_switch_that_is_not_a_boolean_puts_one_warning_in_the_log() {
     let ((code, err), _) = run(r#"{"ferrum.features.collaboration": false}"#, &[], "settle", &[]);
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains("must be true or false"), "{err}");
+}
+
+
+const FAKE_ACP: &str = env!("CARGO_BIN_EXE_ferrum-fake-acp-agent");
+const FAKE_LSP: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
+
+fn entry(feature: &str, extra: &str) -> String {
+    format!("cmd workbench.test.featureEntry {{\"feature\": \"{feature}\"{extra}}}\n")
+}
+
+fn names(st: &Value) -> String {
+    st["process"]["threadNames"].to_string().to_lowercase()
+}
+
+fn children(st: &Value) -> usize {
+    st["process"]["children"].as_array().map_or(0, Vec::len)
+}
+
+fn sockets(st: &Value) -> u64 {
+    st["process"]["sockets"].as_u64().unwrap_or(0)
+}
+
+fn has_toast(st: &Value, text: &str) -> bool {
+    st["toasts"].to_string().contains(text)
+}
+
+/// Settings with the fake ACP agent as the default agent (its program file is `turns`).
+fn agent_settings(dir: &std::path::Path, extra: &str) -> String {
+    let turns = dir.join("fake-acp.json");
+    std::fs::write(&turns, r#"{"profile": "claude", "turns": [[{"text": "done"}]]}"#).unwrap();
+    format!(
+        r#"{{{extra}"ferrum.collab.listen": "loopback", "ferrum.agent.defaultAgent": "fake",
+        "ferrum.agent.customAgents": [{{"id": "fake", "name": "Fake Agent", "command": "{FAKE_ACP}", "args": ["{}"], "preferredMode": "acceptEdits", "usesClientFs": true, "usesClientTerminal": false}}]}}"#,
+        turns.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn collaboration_off_opens_no_listener() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let before_path = scratch.path().join("before.json");
+    let script = format!("settle\ndump-state {}\n{}wait 300", before_path.display(), entry("collaboration", ""));
+    let go = |settings: &str| {
+        let ((code, err), st) = run_x(settings, &[], &script, &[w], true, &[]);
+        assert_eq!(code, Some(0), "{err}");
+        let before: Value = serde_json::from_str(&std::fs::read_to_string(&before_path).unwrap()).unwrap();
+        (before, st)
+    };
+    let (before, st) = go(r#"{"ferrum.collab.listen": "loopback", "ferrum.features.collaboration": false}"#);
+    assert_eq!(sockets(&st), sockets(&before), "a socket was opened");
+    assert_eq!(st["collab"]["role"], "none", "{}", st["collab"]);
+    assert!(st["collab"]["host"].is_null());
+    assert!(!names(&st).contains("collab"), "{}", names(&st));
+    assert!(has_toast(&st, ferrum::features::Feature::Collaboration.off_text()), "{}", st["toasts"]);
+    // control: with Collaboration on the same call opens the listener
+    let (before, st) = go(r#"{"ferrum.collab.listen": "loopback"}"#);
+    assert!(sockets(&st) > sockets(&before), "control: no listener: {} vs {}", sockets(&st), sockets(&before));
+    assert_eq!(st["collab"]["role"], "host", "{}", st["collab"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn collaboration_off_joins_nothing() {
+    let st = run_ok(&off("collaboration"), &[], &format!("settle\n{}wait 300", entry("collaboration", &format!(r#", "entry": "join", "link": "{LINK}""#))));
+    assert!(has_toast(&st, ferrum::features::Feature::Collaboration.off_text()), "{}", st["toasts"]);
+    assert_eq!(st["remote"]["host"], "local");
+    assert!(!names(&st).contains("collab"), "{}", names(&st));
+    assert_eq!(st["collab"]["role"], "none");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agents_off_spawns_no_agent() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let settings = agent_settings(scratch.path(), r#""ferrum.features.agents": false,"#);
+    let script = format!("settle\n{}wait 500\n{}wait 500", entry("agents", r#", "entry": "detect""#), entry("agents", r#", "entry": "start""#));
+    let ((code, err), st) = run_x(&settings, &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(children(&st), 0, "{}", st["process"]["children"]);
+    assert_eq!(st["agent"]["detectRuns"], 0, "a detection ran");
+    assert!(!names(&st).contains("ferrum-agent") && !names(&st).contains("acp-"), "{}", names(&st));
+    assert_eq!(st["agent"]["conns"].as_array().map_or(0, Vec::len), 0);
+    assert_eq!(st["agent"]["unavailable"], ferrum::features::Feature::Agents.off_text(), "{}", st["agent"]["unavailable"]);
+    // control: with Agents on the agent is found and started
+    let settings = agent_settings(scratch.path(), "");
+    let script = format!("settle\n{}wait-for 15000 /agent/availKind/fake == \"ready\"\n{s}wait 1500\n{s}wait 1500", entry("agents", r#", "entry": "detect""#), s = entry("agents", r#", "entry": "start""#));
+    let ((code, err), on) = run_x(&settings, &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "control: {err}");
+    assert!(on["agent"]["detectRuns"].as_u64().unwrap_or(0) >= 1, "control");
+    assert!(on["agent"]["conns"].as_array().map_or(0, Vec::len) >= 1 || children(&on) >= 1, "control: no agent started: {} {}", on["agent"]["conns"], on["toasts"]);
+}
+
+#[cfg(target_os = "linux")]
+fn lsp_run(settings: &str, ws_settings: Option<&str>, install: bool) -> (Value, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    if let Some(w) = ws_settings {
+        std::fs::write(ws.join(".vscode/settings.json"), w).unwrap();
+    }
+    let (log, cfgf) = (root.join("fake.jsonl"), root.join("fake.json"));
+    std::fs::write(&cfgf, serde_json::json!({"doc_dir": root.join("docs").to_string_lossy(), "log": log.to_string_lossy()}).to_string()).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    let mut s: Value = serde_json::from_str(settings).unwrap();
+    s["ferrum.lsp.servers"] = serde_json::json!({"rust": {"command": FAKE_LSP, "args": []}});
+    let body = format!("settle\n{}cmd workbench.test.open {{\"path\": \"{}\"}}\nwait 800", if install { entry("languageServers", "") } else { String::new() }, ws.join("src/main.rs").display());
+    let ((code, err), st) = run_x(&s.to_string(), &[], &body, &[ws.to_str().unwrap()], true, &[("FERRUM_FAKE_LSP", cfgf.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{err}");
+    (st, log.exists())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn language_servers_off_starts_no_server() {
+    // The entry point called directly (the command table would not find it).
+    let (st, started) = lsp_run(&off("languageServers"), None, true);
+    assert_eq!(children(&st), 0, "{}", st["process"]["children"]);
+    assert!(!started, "the fake server ran");
+    // control: the same with the feature on starts the server
+    let (st, started) = lsp_run("{}", None, true);
+    assert!(started || children(&st) > 0, "control: no server started");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_cannot_reenable_language_servers() {
+    let (st, started) = lsp_run(&off("languageServers"), Some(r#"{"ferrum.features.languageServers": true, "ferrum.lsp.enabled": true}"#), true);
+    assert_eq!(children(&st), 0, "{}", st["process"]["children"]);
+    assert!(!started, "a workspace value started the server");
 }

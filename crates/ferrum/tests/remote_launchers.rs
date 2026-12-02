@@ -983,3 +983,51 @@ fn attach_to_running_container_pick() {
     assert_eq!(r.state["title"], "[Container: devbox] - Ferrum");
     assert!(remote_fakes::log_lines(&e.log).iter().any(|x| x.starts_with("docker [ps]")));
 }
+
+
+/// Server channels the fake ssh was asked to open.
+fn stdio_runs(e: &Env) -> usize {
+    remote_fakes::log_lines(&e.log).iter().filter(|l| l.ends_with("--stdio']")).count()
+}
+
+/// A connected ssh window, then `entry` of the feature-entry test command (with Remote turned
+/// off in the window first when `off`); returns the final state and the server channels opened.
+fn remote_entry(entry: &str, off: bool) -> (Run, usize) {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let kill = if entry == "reconnect" { "cmd workbench.test.remote.kill\nwait-for 20000 /remote/state == \"disconnected\"\n" } else { "" };
+    let sw = if off { ", \"switchOff\": true" } else { "" };
+    let after = if off { "wait 800\n" } else { "wait-for 60000 /remote/state == \"connected\"\n" };
+    let script = format!("{kill}cmd workbench.test.featureEntry {{\"feature\": \"remote\", \"entry\": \"{entry}\"{sw}}}\n{after}settle");
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let n = stdio_runs(&e);
+    (r, n)
+}
+
+fn remote_off_refuses(entry: &str) {
+    let (r, n) = remote_entry(entry, true);
+    assert_eq!(n, 1, "{entry}: a second connection was started ({n})");
+    let names = r.state["process"]["threadNames"].to_string();
+    assert!(!names.contains("ferrum-remote-boot"), "{entry}: {names}");
+    assert!(notified(&r, ferrum::features::Feature::Remote.off_text()), "{entry}: {}", r.state["notifications"]);
+    // control: with Remote on the same entry connects again
+    let (r, n) = remote_entry(entry, false);
+    assert!(n >= 2, "control {entry}: {n}");
+    assert_eq!(r.state["remote"]["state"], "connected");
+}
+
+#[test]
+fn remote_off_starts_no_launcher_from_reconnect() {
+    remote_off_refuses("reconnect");
+}
+
+#[test]
+fn remote_off_starts_no_launcher_after_an_ssh_sign_in() {
+    remote_off_refuses("taskExited");
+}
+
+#[test]
+fn remote_off_starts_no_launcher_when_a_server_download_ends() {
+    remote_off_refuses("resume");
+}

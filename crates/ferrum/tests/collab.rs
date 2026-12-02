@@ -2543,3 +2543,23 @@ fn waiting_states_cost_no_wakes() {
         assert_eq!(a["redraws"], b["redraws"], "{who}: redraws while idle");
     }
 }
+
+/// A guest joins with Remote development switched off: the guest window uses the remote
+/// machinery, which the Remote switch never refuses for a collaboration guest.
+#[test]
+fn collaboration_guest_works_with_remote_off() {
+    let e = env();
+    std::fs::write(e.guest_cfg.join("settings.json"), json!({"ferrum.collab.userName": "Guest", "ferrum.features.remote": false}).to_string()).unwrap();
+    let mut h = host(&e, &format!("{ACCEPT}wait-for 30000 /collab/marks/guestLoaded == true\ncmd ferrum.collab.end\nwait-for 5000 /modal != null\nadvance 500\nkey enter\nwait-for 10000 /collab/role == \"none\"\n"));
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!("{JOINED}cmd workbench.test.open {{\"path\": \"/proj/notes.txt\"}}\nwait-for 20000 /active/text contains \"a needle\"\ncmd ferrum.collab.test.mark {{\"guestLoaded\": true}}\nwait-for 30000 /collab/role == \"none\""),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    assert_eq!(gr.state["features"]["remote"]["on"], false, "the guest ran with Remote off");
+}

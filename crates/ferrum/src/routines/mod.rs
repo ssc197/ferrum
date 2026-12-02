@@ -223,6 +223,9 @@ pub fn remove(wb: &mut Workbench, id: &str) {
 // ------------------------------------------------------------------ the scheduler
 
 fn ensure_timer(wb: &mut Workbench) -> Option<Arc<ferrum_platform::walltimer::WallTimer>> {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return None;
+    }
     if let Some(t) = &st(wb).timer {
         return Some(t.timer.clone());
     }
@@ -322,6 +325,9 @@ pub fn replan(wb: &mut Workbench) {
 
 /// Start a run of `id` now (Run Now, the scheduler).
 pub fn start_run(wb: &mut Workbench, id: &str, trigger: Trigger, due: Option<i64>) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let Some(r) = get(wb, id) else { return };
     if st(wb).running.contains_key(id) || store().is_running(id) {
         if trigger == Trigger::Manual {
@@ -437,6 +443,9 @@ fn unit_dir() -> PathBuf {
 }
 
 fn os_job(wb: &mut Workbench, id: String, routine: Option<Routine>) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let (tx, waker, zone) = (st(wb).tx.clone(), wb.waker.clone(), st(wb).zone.clone());
     let temp = store().dir;
     let _ = std::thread::Builder::new().name("ferrum-routine-os".into()).spawn(move || {

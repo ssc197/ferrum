@@ -804,8 +804,23 @@ fn watcher_events(wb: &mut Workbench, _cx: &mut Cx) -> bool {
     false
 }
 
+/// Remote development is off and this window is a remote window that is not a collaboration
+/// guest's: say so and tell the caller to stop. Every caller of [`start`] that has a `Workbench`
+/// asks this first (a guest uses the remote machinery and is never refused by this switch).
+pub(crate) fn refused_off(wb: &mut Workbench) -> bool {
+    if wb.features.on(crate::features::Feature::Remote) || !wb.host.is_remote() || wb.host.is_collab() {
+        return false;
+    }
+    log::info!("Remote development is turned off: the connection was not started");
+    wb.notify(Level::Info, crate::features::Feature::Remote.off_text());
+    true
+}
+
 /// Explicit reconnect ("Reconnect" on the banner, or the command).
 pub fn reconnect(wb: &mut Workbench, cx: &mut Cx) {
+    if refused_off(wb) {
+        return;
+    }
     let waker = wb.waker.clone();
     let test_mode = wb.start.test_mode;
     let Some(r) = wb.host.remote_mut() else { return };

@@ -206,6 +206,9 @@ fn snapshot_misses(snap: Option<&super::remote::Snap>) -> bool {
 /// scan runs or the dialog waits; the caller keeps what it wanted to send and retries after
 /// the decision. `Ok(key)`: the key the start was allowed for (None: nothing to remember).
 pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, String> {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return Err(crate::features::Feature::Agents.off_text().into());
+    }
     let Some(root) = super::root(wb) else { return Ok(None) };
     if wb.agent.project.root.as_ref() != Some(&root) {
         // Another folder: nothing of the old one is carried over.
@@ -797,6 +800,9 @@ pub fn sessions_start_processes(wb: &Workbench, id: &str) -> bool {
 /// thread; the session is opened on the wake that brings the result, or the user is asked
 /// again). `Ok(())`: opened or on its way (the caller marks it as being created).
 pub fn new_session(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime::Purpose) -> Result<(), String> {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return Err(crate::features::Feature::Agents.off_text().into());
+    }
     let Some(root) = super::root(wb) else { return Err("no folder".into()) };
     if sessions_start_processes(wb, id)
         && let Some(g) = wb.agent.gates.get(id).cloned()
@@ -929,6 +935,9 @@ pub(crate) fn attach_source(wb: &mut Workbench) -> Option<(Arc<std::sync::Mutex<
 /// now, off the UI thread, so the message does not wait for it. Started by typing only
 /// (never by a timer); at most one at a time; nothing when no walk is due.
 pub fn warm(wb: &mut Workbench) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     if wb.agent.scans.pending.is_some() || wb.agent.scans.job.is_some() || wb.agent.scans.warming.as_ref().is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire)) {
         return;
     }
@@ -973,6 +982,9 @@ pub fn snapshot_stats(wb: &Workbench) -> Value {
 }
 
 fn spawn_snapshot(wb: &mut Workbench, job: Job) {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return;
+    }
     let Some(root) = super::root(wb) else { return };
     let before = match &job {
         Job::After(c, t) => wb.agent.scans.before.get(&(c.clone(), *t)).cloned(),
@@ -1062,6 +1074,9 @@ pub fn send_prompt(wb: &mut Workbench, id: &str, session: &str, text: String, bl
 /// The configuration check before a prompt of `id` (background thread; `poll_scans` reads
 /// the result). Returns whether one runs.
 fn prompt_check(wb: &mut Workbench, id: &str) -> bool {
+    if !wb.features.on(crate::features::Feature::Agents) {
+        return false;
+    }
     // Claude Code (bridge or adapter): a prompt can start a `claude` process (a resume)
     let claude = sessions_start_processes(wb, id) || wb.agent.entry(id).is_some_and(|e| matches!(e.kind, ferrum_agent::registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Claude, .. }));
     let Some(g) = wb.agent.gates.get(id).cloned().filter(|_| claude) else { return false };

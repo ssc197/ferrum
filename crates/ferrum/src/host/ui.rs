@@ -275,6 +275,10 @@ pub fn show_menu(wb: &mut Workbench) {
 
 /// Distros for the picker, read on a thread (`wsl.exe -l -v` can take a second).
 fn start_distro_list(wb: &mut Workbench) {
+    if !wb.features.on(crate::features::Feature::Remote) {
+        wb.notify(Level::Info, crate::features::Feature::Remote.off_text());
+        return;
+    }
     let (tx, rx) = crossbeam_channel::bounded(1);
     let w = wb.waker.clone();
     let test = wb.start.test_mode;

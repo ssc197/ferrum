@@ -338,7 +338,7 @@ impl Unavailable {
     /// A short title and the explanation.
     pub fn text(&self) -> (&'static str, &'static str) {
         match self {
-            Unavailable::Off => ("Agents are turned off", "Agents are turned off (`ferrum.agent.enabled` is false in your user settings)."),
+            Unavailable::Off => ("Agents are turned off", crate::features::Feature::Agents.off_text()),
             Unavailable::NoFolder => (
                 "Open a folder to chat with an agent",
                 "Open a folder to work with an agent. The agent starts in that folder, but it reads, writes and runs commands with your user's permissions anywhere your account can reach.",
@@ -521,7 +521,9 @@ pub fn reload_settings(wb: &mut Workbench) {
 
 /// Why agents cannot run in this window at all (no folder, Restricted Mode, WSL, off).
 pub fn unavailable(wb: &Workbench) -> Option<Unavailable> {
-    if !wb.agent.settings.enabled {
+    // The feature switch comes first: with Agents off nothing below is asked, and every caller
+    // that starts a probe, a connection or a remote agent host asks this.
+    if !wb.features.on(crate::features::Feature::Agents) || !wb.agent.settings.enabled {
         return Some(Unavailable::Off);
     }
     let Some(ws) = wb.workspace.as_ref() else {
