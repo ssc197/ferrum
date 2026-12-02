@@ -197,6 +197,35 @@ fn open_or_create_vault(_e: &Env, dir: &ConnectionsDir) -> Vault {
     }
 }
 
+/// `connections.json` only (no vault): `templates` templates `t<n>` (the catalogs shape:
+/// `stage`, `tst`, `prod`), each with `projects` projects `p<n>-abcdefghijklmnopqrstuvwxyz`
+/// in the three environments, every `fields_set` filled. Returns the instance count.
+pub fn seed_many(e: &Env, templates: usize, projects: usize) -> usize {
+    let dir = ConnectionsDir::open(&e.cfg).expect("the connections directory");
+    let mut conns = Connections::default();
+    let today = ferrum_connections::today_utc();
+    for t in 0..templates {
+        let mut tpl = catalogs_template("http://127.0.0.1:9");
+        tpl.name = format!("t{t}");
+        conns.add_template(tpl).expect("a valid template");
+    }
+    // pushed, not upserted (an upsert looks every earlier instance up); the save validates
+    for t in 0..templates {
+        for p in 0..projects {
+            for env in ["stage", "tst", "prod"] {
+                let r = Reference::new(&format!("t{t}"), Some(&format!("p{p}-abcdefghijklmnopqrstuvwxyz")), env).expect("a reference");
+                let mut inst = Instance::new(&r);
+                for f in ["public_key", "secret_key"] {
+                    inst.fields_set.insert(f.to_string(), FieldInfo { len: 24, changed: today.clone() });
+                }
+                conns.instances.push(inst);
+            }
+        }
+    }
+    dir.save_connections(&conns).expect("connections.json");
+    conns.instances.len()
+}
+
 /// [`seed`] with the catalogs template and the fixture's 150 key pairs (the import file).
 pub fn seed_catalogs(e: &Env, origin: &str) -> Vec<CatalogKey> {
     let (_, keys) = Script::catalogs(CATALOGS_CSV);
