@@ -516,10 +516,8 @@ impl Template {
                     check_header_value(header, p)?;
                 }
             }
-            Auth::Query { param, .. } => {
-                if param.is_empty() || param.len() > 64 || !param.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
-                    return err(format!("'{param}' is not a valid query parameter name"));
-                }
+            Auth::Query { param, .. } if param.is_empty() || param.len() > 64 || !param.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) => {
+                return err(format!("'{param}' is not a valid query parameter name"));
             }
             _ => {}
         }

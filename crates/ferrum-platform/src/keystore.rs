@@ -281,7 +281,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos"), not(feature = "keystore-secret-service")))]
     #[test]
     fn linux_without_secret_service_is_unavailable() {
-        assert!(!HAS_BACKEND);
+        const { assert!(!HAS_BACKEND) };
         assert!(matches!(read("Ferrum Connections test", "a"), Err(Error::Unavailable(_))));
         assert!(matches!(write("Ferrum Connections test", "a", b"x"), Err(Error::Unavailable(_))));
         assert!(matches!(delete("Ferrum Connections test", "a"), Err(Error::Unavailable(_))));

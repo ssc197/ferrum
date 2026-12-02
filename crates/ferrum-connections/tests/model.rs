@@ -82,7 +82,8 @@ fn name_grammar_table() {
 
 #[test]
 fn reference_grammar_table() {
-    let table: &[(&str, Option<(&str, Option<&str>, &str)>)] = &[
+    type Parts<'a> = Option<(&'a str, Option<&'a str>, &'a str)>;
+    let table: &[(&str, Parts)] = &[
         ("loremapi/catalog/stage", Some(("loremapi", Some("catalog"), "stage"))),
         ("stripe/live", Some(("stripe", None, "live"))),
         ("loremapi/catalog.v2/stage", Some(("loremapi", Some("catalog.v2"), "stage"))),
@@ -126,7 +127,7 @@ fn template_validates_and_keeps_unknown_members() {
     t.validate().unwrap();
     assert_eq!(t.secret_fields(), vec!["public_key", "secret_key"]);
     assert!(t.plain_fields().is_empty());
-    assert_eq!(t.environment("prod").unwrap().protected, true);
+    assert!(t.environment("prod").unwrap().protected);
     let back = serde_json::to_value(&t).unwrap();
     assert_eq!(back["future_member"]["kept"], true);
     assert_eq!(back["auth"]["scheme"], "basic");
@@ -150,7 +151,8 @@ fn template_defaults() {
 
 #[test]
 fn template_validation_refusals() {
-    let cases: Vec<(&str, Box<dyn Fn(&mut Template)>)> = vec![
+    type Mutation = Box<dyn Fn(&mut Template)>;
+    let cases: Vec<(&str, Mutation)> = vec![
         ("reserved name", Box::new(|t| t.name = "ferrum".into())),
         ("reserved name mcp", Box::new(|t| t.name = "mcp".into())),
         ("bad name", Box::new(|t| t.name = "Lang".into())),

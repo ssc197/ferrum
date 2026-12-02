@@ -88,7 +88,7 @@ fn no_secret_service_leads_to_the_passphrase_vault() {
 }
 
 /// This build's real store on Linux has no Secret Service client: setup says passphrase.
-#[cfg(all(target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn linux_build_uses_the_passphrase_vault() {
     assert!(matches!(setup(&OsKeyStore::default()), Setup::Passphrase { .. }));
