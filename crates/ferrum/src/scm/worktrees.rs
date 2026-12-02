@@ -736,17 +736,19 @@ fn unlock(wb: &mut Workbench, shared: &Shared, args: &Value) {
         return;
     }
     let path = row.path.clone();
+    // The reason the user saw: the worker refuses a lock that changed since.
+    let reason = lock.reason.clone();
     match worktrees_view::unlock_dialog(&row) {
         None => {
             let protect = protect_list(wb, shared);
-            request(wb, shared, ops::Request::Unlock { protect, path, allow_unknown: false });
+            request(wb, shared, ops::Request::Unlock { protect, path, reason, allow_unknown: false });
         }
         Some(m) => {
             let sh = shared.clone();
             let m = m.with_result(move |wb, cx, c| {
                 if c == 0 {
                     let protect = protect_list(wb, &sh);
-                    request(wb, &sh, ops::Request::Unlock { protect, path, allow_unknown: true });
+                    request(wb, &sh, ops::Request::Unlock { protect, path, reason, allow_unknown: true });
                     cx.request_redraw();
                 }
             });
@@ -996,7 +998,7 @@ mod tests {
         enqueue(&mut st, scan(SizeWhat::Agent));
         enqueue(&mut st, Request::Prune { paths: vec![] });
         enqueue(&mut st, scan(SizeWhat::All));
-        enqueue(&mut st, Request::Unlock { protect: Vec::new(), path: PathBuf::from("/w/a"), allow_unknown: false });
+        enqueue(&mut st, Request::Unlock { protect: Vec::new(), path: PathBuf::from("/w/a"), reason: String::new(), allow_unknown: false });
         enqueue(&mut st, scan(SizeWhat::None));
         assert_eq!(st.queued_actions.len(), 2);
         assert_eq!(st.queued_scan, Some(scan(SizeWhat::All)));
@@ -1050,7 +1052,7 @@ mod tests {
     }
 
     fn unlock() -> Request {
-        Request::Unlock { protect: Vec::new(), path: PathBuf::from("/w/a"), allow_unknown: false }
+        Request::Unlock { protect: Vec::new(), path: PathBuf::from("/w/a"), reason: String::new(), allow_unknown: false }
     }
 
     #[test]

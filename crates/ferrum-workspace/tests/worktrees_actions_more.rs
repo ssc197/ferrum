@@ -276,12 +276,12 @@ fn unlock_frees_a_stale_lock_only() {
     let lock_of = |fx: &Fixture, wt: &Path| listed(fx).into_iter().find(|e| e.path == wt).expect("listed").locked;
 
     let (dead, _) = fx.dead_locked("d");
-    assert_eq!(isolated(&fx, || unlock(&fx.main, &cx(), &dead, false)), Ok(()));
+    assert_eq!(isolated(&fx, || unlock(&fx.main, &cx(), &dead, &reason_of(&fx, &dead), false)), Ok(()));
     assert_eq!(lock_of(&fx, &dead), None);
 
     let (live, pid) = fx.live_locked("l");
     assert_eq!(
-        isolated(&fx, || unlock(&fx.main, &cx(), &live, true)),
+        isolated(&fx, || unlock(&fx.main, &cx(), &live, &reason_of(&fx, &live), true)),
         Err(format!("The lock on 'l' is held by a running process (pid {pid})."))
     );
     assert!(lock_of(&fx, &live).is_some());
@@ -289,22 +289,43 @@ fn unlock_frees_a_stale_lock_only() {
     let keep = fx.merged("k");
     fx.lock(&keep, "keep");
     assert_eq!(
-        isolated(&fx, || unlock(&fx.main, &cx(), &keep, false)),
+        isolated(&fx, || unlock(&fx.main, &cx(), &keep, &reason_of(&fx, &keep), false)),
         Err("Ferrum cannot tell whether a program still uses 'k'.".to_string())
     );
     assert!(lock_of(&fx, &keep).is_some());
-    assert_eq!(isolated(&fx, || unlock(&fx.main, &cx(), &keep, true)), Ok(()));
+    assert_eq!(isolated(&fx, || unlock(&fx.main, &cx(), &keep, &reason_of(&fx, &keep), true)), Ok(()));
     assert_eq!(lock_of(&fx, &keep), None);
+}
+
+/// The lock reason as listed now ("" when not locked or not listed).
+fn reason_of(fx: &Fixture, wt: &Path) -> String {
+    listed(fx).into_iter().find(|e| e.path == wt).and_then(|e| e.locked).unwrap_or_default()
+}
+
+#[test]
+fn unlock_refuses_a_lock_that_changed_since_it_was_seen() {
+    let fx = repo();
+    let wt = fx.merged("k");
+    fx.lock(&wt, "first");
+    let seen = reason_of(&fx, &wt);
+    fx.git(&fx.main, &["worktree", "unlock", wt.to_str().unwrap()]);
+    fx.lock(&wt, "second");
+    assert_eq!(
+        isolated(&fx, || unlock(&fx.main, &cx(), &wt, &seen, true)),
+        Err("The lock on 'k' changed since it was checked; look at it again.".to_string())
+    );
+    assert_eq!(reason_of(&fx, &wt), "second", "still locked");
+    assert_eq!(isolated(&fx, || unlock(&fx.main, &cx(), &wt, "second", true)), Ok(()));
 }
 
 #[test]
 fn unlock_refuses_a_path_that_is_not_listed_or_not_locked() {
     let fx = repo();
     let wt = fx.merged("m");
-    assert_eq!(isolated(&fx, || unlock(&fx.main, &cx(), &wt, true)), Err("'m' is not locked.".to_string()));
+    assert_eq!(isolated(&fx, || unlock(&fx.main, &cx(), &wt, &reason_of(&fx, &wt), true)), Err("'m' is not locked.".to_string()));
     let other = fx.root().join("nowhere");
     assert_eq!(
-        isolated(&fx, || unlock(&fx.main, &cx(), &other, true)),
+        isolated(&fx, || unlock(&fx.main, &cx(), &other, &reason_of(&fx, &other), true)),
         Err(format!("'{}' is not a worktree of this repository.", other.display()))
     );
 }

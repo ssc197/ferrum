@@ -371,12 +371,12 @@ pub fn prune(repo: &Path, cx: &Context, expect: &[PathBuf]) -> Result<Vec<String
         .collect())
 }
 
-/// Unlock: the lock is read again from a fresh listing. A pid named in the reason that is
-/// alive refuses; no pid, or a pid whose liveness is unknown, refuses unless `allow_unknown`
+/// Unlock: the lock is read again from a fresh listing and must still have the reason the user
+/// saw (`seen`), else it is refused as changed. A pid named in the reason that is alive refuses; no pid, or a pid whose liveness is unknown, refuses unless `allow_unknown`
 /// (the user confirmed that Ferrum cannot tell); then `git worktree unlock -- <path>` (hooks
 /// off). A path that is not listed or not locked is refused. Unlocking deletes nothing, so the
 /// protection rule (`cx`) does not apply. Blocking: runs git.
-pub fn unlock(repo: &Path, _cx: &Context, path: &Path, allow_unknown: bool) -> Result<(), String> {
+pub fn unlock(repo: &Path, _cx: &Context, path: &Path, seen: &str, allow_unknown: bool) -> Result<(), String> {
     let all = super::list(repo)?;
     let Some(e) = all.iter().find(|e| same_path(&e.path, path)) else {
         return Err(format!("'{}' is not a worktree of this repository.", path.display()));
@@ -385,6 +385,9 @@ pub fn unlock(repo: &Path, _cx: &Context, path: &Path, allow_unknown: bool) -> R
     let Some(reason) = e.locked.as_deref() else {
         return Err(format!("'{name}' is not locked."));
     };
+    if reason != seen {
+        return Err(format!("The lock on '{name}' changed since it was checked; look at it again."));
+    }
     let pid = super::lock_pid(reason);
     match (pid, pid.and_then(ferrum_platform::process::pid_alive)) {
         (Some(p), Some(true)) => return Err(format!("The lock on '{name}' is held by a running process (pid {p}).")),

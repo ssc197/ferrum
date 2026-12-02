@@ -50,14 +50,14 @@ fn requests_and_responses_round_trip_as_json() {
         Request::DeleteCaches { protect: vec![], want: want.clone() },
         Request::Delete { protect: vec![], want },
         Request::Prune { paths: vec![p("/gone")] },
-        Request::Unlock { protect: vec![], path: p("/w"), allow_unknown: true },
+        Request::Unlock { protect: vec![], path: p("/w"), reason: "pid 7".into(), allow_unknown: true },
     ];
     for r in reqs {
         let j = r.to_json();
         assert_eq!(Request::from_json(&j).unwrap(), r, "{j}");
         assert_eq!(r.is_scan(), matches!(r, Request::Scan { .. }));
     }
-    assert!(Request::Unlock { protect: vec![], path: p("/w"), allow_unknown: true }.to_json().contains("\"allowUnknown\":true"));
+    assert!(Request::Unlock { protect: vec![], path: p("/w"), reason: "pid 7".into(), allow_unknown: true }.to_json().contains("\"allowUnknown\":true"));
     let resp = Response::Scanned(s.clone());
     assert!(!s.sizes.is_empty());
     assert_eq!(Response::from_json(&resp.to_json()).unwrap(), resp);
@@ -176,7 +176,7 @@ fn unknown_json_is_an_error_not_a_panic() {
 fn a_non_utf8_path_is_refused_not_converted() {
     use std::os::unix::ffi::OsStringExt;
     let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()));
-    let j = Request::Unlock { protect: vec![], path: bad, allow_unknown: true }.to_json();
+    let j = Request::Unlock { protect: vec![], path: bad, reason: String::new(), allow_unknown: true }.to_json();
     assert!(Request::from_json(&j).is_err());
 }
 
@@ -188,12 +188,12 @@ fn prune_and_unlock_messages() {
         other => panic!("{other:?}"),
     }
     let wt = fx.merged("m");
-    let (dead, _) = fx.dead_locked("d");
-    match run(&fx, None, Request::Unlock { protect: vec![], path: wt.clone(), allow_unknown: false }, &AtomicBool::new(false)) {
+    let (dead, pid) = fx.dead_locked("d");
+    match run(&fx, None, Request::Unlock { protect: vec![], path: wt.clone(), reason: String::new(), allow_unknown: false }, &AtomicBool::new(false)) {
         Response::Failed { message } => assert_eq!(message, "'m' is not locked."),
         other => panic!("{other:?}"),
     }
-    match run(&fx, None, Request::Unlock { protect: vec![], path: dead, allow_unknown: false }, &AtomicBool::new(false)) {
+    match run(&fx, None, Request::Unlock { protect: vec![], path: dead, reason: format!("claude agent pid {pid}"), allow_unknown: false }, &AtomicBool::new(false)) {
         Response::Done { message, .. } => assert_eq!(message, "Unlocked 'd'."),
         other => panic!("{other:?}"),
     }

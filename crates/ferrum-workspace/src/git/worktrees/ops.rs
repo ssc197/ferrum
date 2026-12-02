@@ -90,7 +90,8 @@ pub enum Request {
         #[serde(default)]
         paths: Vec<PathBuf>,
     },
-    Unlock { protect: Vec<PathBuf>, path: PathBuf, allow_unknown: bool },
+    /// `reason`: the lock reason the user saw; a lock that changed since is refused.
+    Unlock { protect: Vec<PathBuf>, path: PathBuf, reason: String, allow_unknown: bool },
 }
 
 impl Request {
@@ -233,7 +234,7 @@ pub fn handle(env: &Env, req: Request, cancel: &AtomicBool) -> Response {
                 Response::Done { message, removed: Vec::new(), failed: Vec::new(), freed: 0 }
             }
         },
-        Request::Unlock { protect, path, allow_unknown } => match actions::unlock(&env.repo, &cx(protect), &path, allow_unknown) {
+        Request::Unlock { protect, path, reason, allow_unknown } => match actions::unlock(&env.repo, &cx(protect), &path, &reason, allow_unknown) {
             Err(e) => failed(e),
             Ok(()) => Response::Done {
                 message: format!("Unlocked '{}'.", folder_name(&path)),
