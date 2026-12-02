@@ -68,6 +68,16 @@ pub fn download_ended(wb: &mut Workbench, id: &str, cancelled: bool, reason: &st
     wb.toasts.push_keyed(TOAST, Level::Warning, &text, actions(id, true), true);
 }
 
+/// Is this window's connection waiting for a server to be downloaded?
+pub fn waiting_for_server(wb: &Workbench) -> bool {
+    matches!(wb.host.remote().map(|r| &r.phase), Some(Phase::NeedsServer(_)))
+}
+
+/// Does this window's connection wait for the server `id`?
+pub fn waiting_for(wb: &Workbench, id: &str) -> bool {
+    matches!(wb.host.remote().map(|r| &r.phase), Some(Phase::NeedsServer(n)) if n == id)
+}
+
 /// The menu's "Download Ferrum server": the same download the prompt's button starts.
 pub fn download_for_window(wb: &mut Workbench) {
     let Some(Phase::NeedsServer(id)) = wb.host.remote().map(|r| r.phase.clone()) else { return };

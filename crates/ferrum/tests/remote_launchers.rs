@@ -759,7 +759,15 @@ fn leaving_the_window_removes_the_prompt() {
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert_eq!(r.state["remote"]["host"], "local");
     assert!(!notified(&r, "needs its server"), "{}", r.state["notifications"]);
-    // Connect to another host instead: only that host's prompt is there.
+    // Move to a container that does not exist (its start fails): no prompt
+    // of its own replaces the old one, so only the window's leaving can have removed it.
+    let script = format!("{wait}cmd remote-containers.attachToRunningContainer {{\"container\": \"nosuch\"}}\nwait-for 20000 /remote/state == \"failed\"\nsettle");
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "failed", "{}", r.state["remote"]);
+    assert!(!notified(&r, "needs its server"), "the old prompt stayed: {}", r.state["notifications"]);
+    // Control: the same move to a host that does need the server shows that host's prompt, and
+    // only that one.
     let other = needs_text_for(&c, "SSH: other");
     let script = format!("{wait}cmd opensshremotes.openEmptyWindowInCurrentWindow {{\"host\": \"other\"}}\nwait-for 60000 /notifications contains \"{other}\"\nsettle");
     let r = run_comp(&e, &c, &script);
@@ -800,6 +808,45 @@ fn a_download_that_cannot_start_asks_again_and_the_menu_is_the_way_back() {
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert_eq!(uploads(&e), 0);
     assert!(!executed_server(&e));
+}
+
+/// The reason a download could not start is shown once, in the prompt, not also as an error.
+#[test]
+fn a_download_that_cannot_start_says_why_once() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    std::fs::write(e.cfg.join("settings.json"), "{\"ferrum.components.source\": \"relative/dir\"}").unwrap();
+    let script = format!(
+        "wait-for 60000 /notifications contains \"{}\"\n\
+         click-toast Download\n\
+         wait-for 20000 /notifications contains \"The download failed.\"\nsettle",
+        needs_text(&c)
+    );
+    let r = run_comp(&e, &c, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let n = r.state["notifications"].as_array().unwrap().iter().filter(|t| t.as_str().is_some_and(|t| t.contains("A components source must be"))).count();
+    assert_eq!(n, 1, "{}", r.state["notifications"]);
+    assert!(!r.state["notifications"].to_string().contains("Could not"), "{}", r.state["notifications"]);
+}
+
+/// The palette lists "Remote: Download Ferrum Server" only in a window that waits for it.
+#[test]
+fn the_download_command_is_in_the_palette_only_while_the_window_waits() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let c = comp(&e);
+    let ask = "cmd workbench.action.showCommands\ntype Download Ferrum\nsettle";
+    let r = run_comp(&e, &c, &format!("wait-for 60000 /notifications contains \"{}\"\n{ask}", needs_text(&c)));
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(r.state["quickInput"]["items"].to_string().contains("Remote: Download Ferrum Server"), "{}", r.state["quickInput"]);
+    // control: a local window, and a connected remote window, do not list it
+    let r = run_full(&e, None, ask, &[], false);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(!r.state["quickInput"]["items"].to_string().contains("Download Ferrum Server"), "{}", r.state["quickInput"]);
+    let r = run(&e, Launcher::Ssh, ask);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(!r.state["quickInput"]["items"].to_string().contains("Download Ferrum Server"), "{}", r.state["quickInput"]);
 }
 
 #[test]
@@ -855,11 +902,15 @@ fn a_download_that_ends_after_the_window_moved_on_resumes_nothing() {
     record_trust(&e, Launcher::Ssh, false);
     let c = comp(&e);
     let release = hold(&e, &c);
+    // The window is still a remote window when the download ends, but no longer one that waits
+    // for this server (it moved to a container that failed to start): the phase check of `resume`
+    // is what stops the connection, not the absence of a remote window.
     let script = format!(
         "wait-for 60000 /notifications contains \"{}\"\n\
          {INSTALL}\n\
          wait-for 20000 /components/jobs/server-x86_64/done > 0\n\
-         cmd workbench.action.remote.close\n\
+         cmd remote-containers.attachToRunningContainer {{\"container\": \"nosuch\"}}\n\
+         wait-for 20000 /remote/state == \"failed\"\n\
          write-file {release} go\n\
          wait-for 20000 /components/installed/server-x86_64 == \"downloaded\"\n\
          wait 1000\nsettle",
@@ -867,7 +918,9 @@ fn a_download_that_ends_after_the_window_moved_on_resumes_nothing() {
     );
     let r = run_comp(&e, &c, &script);
     assert_eq!(r.code, 0, "{}", tail(&r.err));
-    assert_eq!(r.state["remote"]["host"], "local", "no connection was started");
+    assert_eq!(r.state["remote"]["host"], "remote", "still a remote window: it never went local");
+    assert_eq!(r.state["remote"]["state"], "failed", "no connection was started again: {}", r.state["remote"]);
+    assert!(!r.err.contains("is here; connecting"), "resume went past the phase check: {}", tail(&r.err));
     assert_eq!(uploads(&e), 0);
     assert!(!executed_server(&e));
 }

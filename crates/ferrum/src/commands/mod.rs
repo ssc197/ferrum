@@ -33,6 +33,9 @@ pub struct Command {
     pub category: Option<String>,
     /// Shown in the command palette.
     pub palette: bool,
+    /// Listed in the palette only while this holds (an in-memory check, made when the palette
+    /// is built): a command that does something in one state of the window only.
+    pub palette_when: Option<fn(&Workbench) -> bool>,
     /// Only registered in scripted test mode (never in a normal window).
     pub test_only: bool,
     /// Available in Agent Mode: listed in its palette and run by its
@@ -81,6 +84,7 @@ impl Command {
             title: title.to_string(),
             category: None,
             palette: true,
+            palette_when: None,
             test_only: false,
             agent_mode: false,
             feature: None,
@@ -94,6 +98,11 @@ impl Command {
     /// Hide from the command palette (still runnable by id / keybinding).
     pub fn hidden(mut self) -> Command {
         self.palette = false;
+        self
+    }
+    /// Listed in the palette only while `when` is true (still runnable by id).
+    pub fn palette_when(mut self, when: fn(&Workbench) -> bool) -> Command {
+        self.palette_when = Some(when);
         self
     }
     /// Scripted-test-only command: registered only when the app runs with `--script`

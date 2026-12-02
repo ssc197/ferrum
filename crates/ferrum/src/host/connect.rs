@@ -149,8 +149,11 @@ pub(super) fn server_or_needs<R: WslRunner>(installer: &Installer<'_, R>, versio
 /// where reading and hashing the file is allowed.)
 pub(super) fn server_or_needs_with<R: WslRunner>(installer: &Installer<'_, R>, version: &str, find: impl Fn() -> Result<bundle::ServerBin, String>) -> Result<ServerStep, String> {
     match step_for(installer, version, find()?)? {
-        ServerStep::NeedsServer { .. } => match find()? {
+        ServerStep::NeedsServer { id, size, found } => match find()? {
             bundle::ServerBin::Bytes(b) => Ok(ServerStep::Upload(b)),
+            // The same nothing again: the answer already given stands, and the host is not
+            // probed a second time.
+            bundle::ServerBin::Missing { id: id2, size: size2, found: found2, .. } if id2 == id && size2 == size && found2 == found => Ok(ServerStep::NeedsServer { id, size, found }),
             again => step_for(installer, version, again),
         },
         step => Ok(step),
@@ -176,7 +179,8 @@ pub(super) fn step_for<R: WslRunner>(installer: &Installer<'_, R>, version: &str
             match &probe.installed {
                 Some((have, sum)) if *have == size && sum.as_deref().is_none_or(|s| s.eq_ignore_ascii_case(&hex)) => {
                     log::info!(
-                        "remote: server on the host already installed ({})",
+                        "remote: server on {} already installed ({})",
+                        installer.distro,
                         if sum.is_some() { "sha256 matches the built-in checksum" } else { "size only: the host has no hashing tool" }
                     );
                     Ok(ServerStep::AlreadyInstalled(format!("{}/{build}/ferrum-server", probe.root.trim_end_matches('/'))))
@@ -217,7 +221,7 @@ pub(super) fn install_server<R: WslRunner>(installer: &Installer<'_, R>, label: 
     };
     let id = build_id(version, &bin);
     let probe = installer.probe(&id).map_err(|e| e.to_string())?;
-    if !ferrum_remote::bootstrap::installed_matches(&probe, bin.len() as u64, &ferrum_components::hash::to_hex(&digest_of(&bin))) {
+    if !ferrum_remote::bootstrap::installed_matches(&probe, bin.len() as u64, &ferrum_remote::sha256::sha256_hex(&bin)) {
         send(Boot::Installing);
     }
     let done = installer.ensure_probed(version, &bin, &probe).map_err(|e| e.to_string())?;
@@ -226,12 +230,6 @@ pub(super) fn install_server<R: WslRunner>(installer: &Installer<'_, R>, label: 
         v => log::warn!("remote: server on {label} {}; the host has no SHA-256 tool, verified: {}", if done.uploaded { "uploaded" } else { "present" }, v.unwrap_or("size only")),
     }
     Ok(Some(done.path))
-}
-
-fn digest_of(bin: &[u8]) -> [u8; 32] {
-    let mut h = ferrum_components::hash::Sha256::new();
-    h.update(bin);
-    h.finish()
 }
 
 /// [`install_server`] for an SSH host or a container.
@@ -434,5 +432,38 @@ mod tests {
         });
         assert_eq!(got, Ok(ServerStep::Upload(Cow::Owned(BIN.to_vec()))));
         assert_eq!(calls.get(), 2);
+    }
+
+    /// Counts the commands run on the host.
+    struct Counting<'a>(&'a LocalRunner, std::cell::Cell<usize>);
+    impl ferrum_remote::bootstrap::WslRunner for Counting<'_> {
+        fn run(&self, distro: &str, argv: &[&str], stdin: Option<&[u8]>, timeout: std::time::Duration) -> std::io::Result<std::process::Output> {
+            self.1.set(self.1.get() + 1);
+            self.0.run(distro, argv, stdin, timeout)
+        }
+        fn list_verbose(&self) -> std::io::Result<Vec<u8>> {
+            self.0.list_verbose()
+        }
+    }
+
+    #[test]
+    fn a_server_that_is_nowhere_probes_the_host_once() {
+        let f = fx();
+        let counting = Counting(&f.runner, std::cell::Cell::new(0));
+        let installer = Installer::new(&counting, "Local").with_root(&f.root());
+        let searches = std::cell::Cell::new(0);
+        let got = server_or_needs_with(&installer, "0.1.0", || {
+            searches.set(searches.get() + 1);
+            Ok(missing(BIN))
+        });
+        assert!(matches!(got, Ok(ServerStep::NeedsServer { .. })), "{got:?}");
+        assert_eq!(searches.get(), 2, "the second search is the one that catches a download that just finished");
+        let once = {
+            let c = Counting(&f.runner, std::cell::Cell::new(0));
+            let i = Installer::new(&c, "Local").with_root(&f.root());
+            let _ = step_for(&i, "0.1.0", missing(BIN));
+            c.1.get()
+        };
+        assert_eq!(counting.1.get(), once, "one probe of the host, not two");
     }
 }

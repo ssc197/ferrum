@@ -143,13 +143,16 @@ pub fn first_start() -> bool {
     FIRST_START.get().copied().unwrap_or(false)
 }
 
+/// Neither a user `settings.json` nor a state store file in `dir`.
+fn first_start_in(dir: &std::path::Path) -> bool {
+    !dir.join("settings.json").exists() && !dir.join("state.json").exists()
+}
+
 /// The switches as the user's settings file says them, read once at the start of the process
 /// (`main`, right after the log is up so that a warning reaches it). Also records whether this
 /// is a genuine first start.
 pub fn at_process_start() -> Features {
-    let dir = ferrum_workspace::settings::config_dir();
-    let first = !dir.join("settings.json").exists() && !dir.join("state.json").exists();
-    let _ = FIRST_START.set(first);
+    let _ = FIRST_START.set(first_start_in(&ferrum_workspace::settings::config_dir()));
     Features::from_user(&Settings::load_default(None))
 }
 
@@ -253,6 +256,21 @@ mod tests {
         write(d.path(), "ws/.vscode/settings.json", ws);
         let s = Settings::load(d.path().join("user/settings.json"), Some(&d.path().join("ws")));
         (d, s)
+    }
+
+    #[test]
+    fn a_first_start_has_neither_settings_nor_state() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(first_start_in(d.path()));
+        write(d.path(), "settings.json", "{}");
+        assert!(!first_start_in(d.path()), "a settings file");
+        let e = tempfile::tempdir().unwrap();
+        write(e.path(), "state.json", "{}");
+        assert!(!first_start_in(e.path()), "a state file");
+        // an unrelated file does not count
+        let f = tempfile::tempdir().unwrap();
+        write(f.path(), "keybindings.json", "[]");
+        assert!(first_start_in(f.path()));
     }
 
     #[test]

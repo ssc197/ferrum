@@ -388,10 +388,15 @@ pub fn register(wb: &mut Workbench) {
         })
         .category("WSL"),
     );
-    r.register(Command::new("ferrum.remote.downloadServer", "Download Ferrum Server", |wb, cx, _| {
-        crate::components::server::download_for_window(wb);
-        cx.request_redraw();
-    }).category("Remote"));
+    r.register(
+        Command::new("ferrum.remote.downloadServer", "Download Ferrum Server", |wb, cx, _| {
+            crate::components::server::download_for_window(wb);
+            cx.request_redraw();
+        })
+        .category("Remote")
+        // Listed only in a window that waits for its server: anywhere else it does nothing.
+        .palette_when(crate::components::server::waiting_for_server),
+    );
     r.register(Command::new("ferrum.remote.reconnect", "Reconnect", |wb, cx, _| super::reconnect(wb, cx)).category("Remote"));
     r.register(
         Command::new("ferrum.remote.dontShowMntWarning", "Don't Show the Windows Drive Warning Again", |wb, _cx, _| {

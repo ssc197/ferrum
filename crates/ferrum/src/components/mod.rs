@@ -239,9 +239,13 @@ pub fn is_downloading(wb: &Workbench, id: &str) -> bool {
 /// that waited for it is asked again, as after a failed download.
 pub fn download(wb: &mut Workbench, id: &str, then: After) {
     if let Err(text) = try_download(wb, id, then) {
-        fail(wb, id, Level::Error, &text);
-        if then == After::ResumeRemote {
+        if then == After::ResumeRemote && server::waiting_for(wb, id) {
+            // The prompt of the connection that waits carries the reason: it is not also shown
+            // as an error of its own. (The Extensions row still has it.)
+            wb.components.last_error = Some((id.to_string(), text.clone()));
             server::download_ended(wb, id, false, &text);
+        } else {
+            fail(wb, id, Level::Error, &text);
         }
     }
 }

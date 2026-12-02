@@ -214,6 +214,7 @@ fn command_items(wb: &Workbench, q: &str) -> Vec<QuickItem> {
         .commands
         .iter()
         .filter(|c| c.palette)
+        .filter(|c| c.palette_when.is_none_or(|when| when(wb)))
         // Agent Mode lists only the commands flagged for it.
         .filter(|c| wb.mode != crate::agent_mode::WindowMode::Agent || c.agent_mode)
         .map(|c| QuickItem {

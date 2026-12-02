@@ -37,6 +37,8 @@ fn main() {
             applog::init(true);
             // user settings only; no window and no feature object exists here
             if !ferrum::features::Features::from_user(&ferrum_workspace::Settings::load_default(None)).on(ferrum::features::Feature::Agents) {
+                // (a run with no console, from the OS scheduler, leaves this line and nothing else)
+                log::warn!("--run-routine was refused: {}", ferrum::features::Feature::Agents.off_text());
                 eprintln!("ferrum: {}", ferrum::features::Feature::Agents.off_text());
                 std::process::exit(2);
             }
@@ -134,6 +136,9 @@ fn main() {
     let feats = ferrum::features::at_process_start();
     // A flag that names a switched-off feature: a terminal or the OS scheduler sees the code.
     if let Some(why) = ferrum::features::refuse_cli(feats, &ferrum::features::CliFlags { join: join.is_some(), remote: remote.is_some() }) {
+        // Never any part of the link or the invite: the text is the feature's own.
+        let flag = if join.is_some() && !feats.on(ferrum::features::Feature::Collaboration) { "--join" } else { "--remote" };
+        log::warn!("{flag} was refused: {why}");
         eprintln!("ferrum: {why}");
         std::process::exit(2);
     }

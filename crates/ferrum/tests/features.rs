@@ -541,6 +541,8 @@ fn join_flag_is_refused_when_collaboration_is_off() {
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains(ferrum::features::Feature::Collaboration.off_text()), "{err}");
     assert!(!err.contains("192.168.1.20"), "the link is not echoed: {err}");
+    assert!(err.lines().any(|l| l.contains("WARN") && l.contains("--join was refused")), "no warning in the log: {err}");
+    assert!(!err.contains("aaaaaaaaaaaaaaaaaaaaaaaaaa"), "no part of the invite is logged: {err}");
     // control: with Collaboration on the same flag is accepted and the window runs
     let ((code, err), st) = run("{}", &[], "settle", &["--join", LINK]);
     assert_eq!(code, Some(0), "control: {err}");
@@ -553,6 +555,7 @@ fn remote_flag_is_refused_when_remote_is_off() {
         let (code, err) = raw(&off("remote"), &args);
         assert_eq!(code, Some(2), "{err}");
         assert!(err.contains(ferrum::features::Feature::Remote.off_text()), "{err}");
+        assert!(err.lines().any(|l| l.contains("WARN") && l.contains("--remote was refused")), "no warning in the log: {err}");
     }
     // control: with Remote on `--remote` is accepted and the window runs
     let ((code, err), st) = run("{}", &[], "wait-state /remote/state \"connected\"", &["--remote", "test+direct:Ubuntu", "/tmp"]);
@@ -566,6 +569,7 @@ fn run_routine_is_refused_when_agents_are_off() {
         let (code, err) = raw(&settings, &["--run-routine", "nope"]);
         assert_eq!(code, Some(2), "{err}");
         assert!(err.contains(ferrum::features::Feature::Agents.off_text()), "{err}");
+        assert!(err.lines().any(|l| l.contains("WARN") && l.contains("--run-routine was refused")), "no warning in the log: {err}");
     }
     // control: with Agents on the routine runner itself answers (an unknown routine), not the refusal
     let (_code, err) = raw("{}", &["--run-routine", "nope"]);
@@ -604,4 +608,70 @@ fn open_url_with_collaboration_off_offers_turn_on() {
     // control: with Collaboration on the same link opens the join prompt
     let on = remote_run("{}", &[], "settle", &["--open-url", LINK]);
     assert!(!on["quickInput"].is_null(), "control: {}", on["toasts"]);
+}
+
+
+/// The real binary on the config directory `cfg` as it is (nothing is written into it first).
+fn run_on(root: &std::path::Path, cfg: &std::path::Path, body: &str) -> (String, Value) {
+    for d in [root.join("install"), root.join("home")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let state = root.join("state-dump.json");
+    let script = root.join("script.txt");
+    std::fs::write(&script, format!("{body}\ndump-state {}\n", state.display())).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--size").arg("1440x900").arg("--script").arg(&script);
+    cmd.env("FERRUM_CONFIG_DIR", cfg)
+        .env("FERRUM_STATE_DIR", cfg.join("state"))
+        .env("FERRUM_COMPONENTS_DIR", root.join("components"))
+        .env("FERRUM_INSTALL_DIR", root.join("install"))
+        .env("HOME", root.join("home"))
+        .env("FERRUM_LOG", "warn")
+        .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
+    let out = common::output(&mut cmd);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let st = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    (String::from_utf8_lossy(&out.stderr).into_owned(), st)
+}
+
+#[test]
+fn the_first_start_is_recorded_before_anything_writes_settings_or_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let cfg = root.join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let (_, st) = run_on(&root, &cfg, "settle");
+    assert_eq!(st["firstStart"], true, "an empty config directory is a first start");
+    // What the first run itself writes (the window layout) does not turn the next start into an
+    // ordinary one: only a settings file or a state store file does.
+    assert!(cfg.join("ui-state.json").exists(), "the first run wrote its layout");
+    let (_, st) = run_on(&root, &cfg, "settle");
+    assert_eq!(st["firstStart"], true, "the layout file is not a settings or state file");
+    // control: a user settings file alone, and a state file alone, are not first starts
+    for file in ["settings.json", "state.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+        let cfg = root.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join(file), "{}").unwrap();
+        let (_, st) = run_on(&root, &cfg, "settle");
+        assert_eq!(st["firstStart"], false, "{file}");
+    }
+}
+
+#[test]
+fn a_switch_that_is_not_a_boolean_puts_one_warning_in_the_log() {
+    let ((code, err), st) = run(r#"{"ferrum.features.collaboration": "false", "ferrum.features.remote": 0}"#, &[], "settle", &[]);
+    assert_eq!(code, Some(0), "{err}");
+    for key in ["ferrum.features.collaboration", "ferrum.features.remote"] {
+        let n = err.lines().filter(|l| l.contains("WARN") && l.contains(&format!("{key} must be true or false; using the default"))).count();
+        assert_eq!(n, 1, "{key}: {err}");
+    }
+    // the feature keeps its default
+    assert_eq!(st["features"]["collaboration"]["on"], true);
+    assert_eq!(st["features"]["remote"]["on"], true);
+    // control: booleans warn about nothing
+    let ((code, err), _) = run(r#"{"ferrum.features.collaboration": false}"#, &[], "settle", &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("must be true or false"), "{err}");
 }
