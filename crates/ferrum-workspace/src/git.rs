@@ -23,6 +23,12 @@
 //!   `SSH_ASKPASS` to `false`, `GIT_PAGER=cat`, `GIT_EDITOR=true`, and removes
 //!   `GIT_EXTERNAL_DIFF`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_DIR`,
 //!   `GIT_WORK_TREE`, `GIT_INDEX_FILE` from the environment;
+//! * sets `GIT_NO_LAZY_FETCH=1` (git 2.44 and later) for every process except a network
+//!   operation and a user operation of a TRUSTED workspace: a partial clone never fetches a
+//!   missing object behind the user's back, through the repository's own `core.sshCommand` or
+//!   `remote.<name>.uploadpack`. This covers the untrusted user operations too: in Restricted
+//!   Mode a checkout (or any other user operation) of a partial clone that needs a missing
+//!   object fails instead of fetching it;
 //! * enforces a timeout and kills a hung process.
 //!
 //! Network operations (fetch / pull / push, [`net`]) of a TRUSTED workspace are the one
