@@ -1273,3 +1273,22 @@ fn the_remote_menu_with_remote_off_lists_only_the_ways_out_and_they_run() {
     assert!(items.contains("Reopen Folder Locally") && items.contains("Show Log"), "{items}");
     assert_eq!(r.state["remote"]["host"], "local", "{}", r.state["remote"]);
 }
+
+/// In a remote window with Remote off the palette lists the ways out.
+#[test]
+fn the_palette_in_a_connected_window_with_remote_off_lists_the_ways_out() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype X\nwrite-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /modal != null\nkey escape\nwait 800\ncmd workbench.action.showCommands\nsettle\ntype Close Remote\nsettle\ndump-state {}\nkey escape\ncmd workbench.action.showCommands\nsettle\ntype Show Remote Menu\nsettle",
+        open_cmd(&f),
+        e.cfg.display(),
+        e.root.join("palette.json").display()
+    );
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("palette.json")).unwrap()).unwrap();
+    assert!(p["quickInput"]["ids"].to_string().contains("workbench.action.remote.close"), "{}", p["quickInput"]);
+    assert!(r.state["quickInput"]["ids"].to_string().contains("workbench.action.remote.showMenu"), "{}", r.state["quickInput"]);
+}

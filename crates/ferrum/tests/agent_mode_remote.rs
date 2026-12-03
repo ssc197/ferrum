@@ -582,3 +582,26 @@ fn screenshots() {
     let (code, out) = run_shot(&e, &s, &[], &[("FERRUM_TEST_WSL_DISTROS", "Ubuntu")]);
     assert_eq!(code, 0, "{out}");
 }
+
+/// The Projects page's add menu offers the connection entry only with Remote on (its command is core,
+/// so with Remote off the entry would do nothing).
+#[test]
+fn the_projects_add_menu_lists_connect_only_with_remote_on() {
+    let menu = |remote_off: bool| -> Value {
+        let e = env_claude(true, json!({"turns": []}));
+        if remote_off {
+            let path = e.cfg.join("settings.json");
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|_| "{}".into())).unwrap();
+            v["ferrum.features.remote"] = json!(false);
+            std::fs::write(&path, v.to_string()).unwrap();
+        }
+        let s = format!("settle\ncmd ferrum.agentMode.showProjects\nsettle\nclick-at /agentMode/projects/add\nsettle\n{}", dump(&e, "menu.json"));
+        let (code, out) = run_local_agent(&e, &s, &[&p(&e.ws)], &[]);
+        assert_eq!(code, 0, "{out}");
+        state(&e, "menu.json")["contextMenu"].clone()
+    };
+    let on = menu(false).to_string();
+    assert!(on.contains("Connect to WSL") && on.contains("Open folder"), "{on}");
+    let off = menu(true).to_string();
+    assert!(off.contains("Open folder") && !off.contains("Connect to WSL"), "{off}");
+}

@@ -368,10 +368,11 @@ pub fn key(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
 }
 
 fn add_menu(wb: &mut Workbench, pos: Point) {
-    let entries = vec![
-        MenuEntry::with_args("Open folder...", ACTION, json!({"do": "openFolder"})),
-        MenuEntry::with_args("Connect to WSL, SSH or a container...", ACTION, json!({"do": "connect"})),
-    ];
+    let mut entries = vec![MenuEntry::with_args("Open folder...", ACTION, json!({"do": "openFolder"}))];
+    // (The remote menu command is core: with Remote off the entry would do nothing.)
+    if wb.features.on(crate::features::Feature::Remote) {
+        entries.push(MenuEntry::with_args("Connect to WSL, SSH or a container...", ACTION, json!({"do": "connect"})));
+    }
     wb.open_context_menu(pos, entries);
 }
 

@@ -127,7 +127,10 @@ pub fn begin_frame(wb: &mut Workbench) {
 }
 
 fn shown_start(wb: &Workbench) -> Vec<usize> {
-    (0..START.len()).filter(|i| wb.commands.get(START[*i].1).is_some()).collect()
+    // The remote menu command is core (it is the way out of a window kept connected), so the row that
+    // starts a connection also asks for the switch: a turned-off feature has no entry.
+    let remote = wb.features.on(crate::features::Feature::Remote);
+    (0..START.len()).filter(|i| wb.commands.get(START[*i].1).is_some() && (remote || START[*i].1 != "workbench.action.remote.showMenu")).collect()
 }
 
 fn paint_compact(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: Rect) {

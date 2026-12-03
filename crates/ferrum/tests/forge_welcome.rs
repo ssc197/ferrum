@@ -225,3 +225,19 @@ fn screenshots() {
     shot("welcome-narrow", "760x900", &[], "settle");
     shot("welcome-compact", "1440x900", &[&e.ws], "settle");
 }
+
+/// The row that starts a connection runs the remote menu command, which stays registered with Remote
+/// off (it is the way out of a connected window): the row is listed only with Remote on.
+#[test]
+fn the_connect_row_is_listed_only_with_remote_on() {
+    let labels = |settings: Option<Value>| -> Vec<String> {
+        let e = env(settings);
+        let st = run_empty(&e, "settle");
+        st["welcome"]["start"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap().to_string()).collect()
+    };
+    let on = labels(None);
+    assert!(on.iter().any(|l| l.starts_with("Connect to WSL")), "{on:?}");
+    let off = labels(Some(json!({"ferrum.features.remote": false})));
+    assert!(!off.iter().any(|l| l.starts_with("Connect to WSL")), "{off:?}");
+    assert!(off.iter().any(|l| l.starts_with("Open folder")), "{off:?}");
+}

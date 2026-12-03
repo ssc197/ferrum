@@ -1172,7 +1172,10 @@ pub(crate) fn projects_pick(wb: &mut Workbench) {
         items.push(QuickItem { label: p.name, description, id: format!("project:{}", p.key), ..Default::default() });
     }
     items.push(QuickItem { label: "Open folder...".into(), id: "open".into(), ..Default::default() });
-    items.push(QuickItem { label: "Connect to WSL, SSH or a container...".into(), id: "connect".into(), ..Default::default() });
+    // (The remote menu command is core: with Remote off the entry would do nothing.)
+    if wb.features.on(crate::features::Feature::Remote) {
+        items.push(QuickItem { label: "Connect to WSL, SSH or a container...".into(), id: "connect".into(), ..Default::default() });
+    }
     crate::quick_input::open_pick(wb, "Start this chat in", items, |wb, cx, it| match it.id.as_str() {
         "none" => {
             wb.run_command(cx, NEW_CHAT_NO_PROJECT, &Value::Null);
