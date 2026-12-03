@@ -448,9 +448,14 @@ fn reject_and_full() {
         assert!(g1.running() && Instant::now() < deadline, "the first guest never joined:\n{}", tail(&std::fs::read_to_string(&g1.err).unwrap_or_default()));
         std::thread::sleep(Duration::from_millis(50));
     }
+    // A settings file of its own: an empty config directory is a first start, whose written
+    // defaults have Collaboration off (the join would be refused before it is tried).
+    let third = e.root.join("third-cfg");
+    std::fs::create_dir_all(&third).unwrap();
+    std::fs::write(third.join("settings.json"), json!({"ferrum.collab.userName": "Third"}).to_string()).unwrap();
     let g2 = ferrum(
         &e,
-        &e.root.join("third-cfg"),
+        &third,
         "guest-home",
         "wait-for 60000 /collab/phase == \"failed\"\nwait-for 5000 /notifications contains \"This collaboration session is full (8 participants).\"\ncmd ferrum.collab.test.mark {\"thirdRefused\": true}",
         &["--join".into(), l.clone()],
