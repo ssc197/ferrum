@@ -341,7 +341,7 @@ fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String>
     let source = source::parse_source(&setting, RELEASE_BASE)?;
     let (tx, rx) = crossbeam_channel::unbounded();
     let req = Request { entry: e.clone(), version: VERSION.to_string(), source, store: store.root().to_path_buf(), stall: fetch::STALL };
-    match fetch::start(req, tx, wb.waker.clone()) {
+    match fetch::start_after(req, tx, wb.waker.clone(), wait_for_retry) {
         Ok(job) => {
             wb.components.last_error = wb.components.last_error.take().filter(|(i, _)| i != id);
             wb.components.notes.remove(id);
@@ -397,6 +397,7 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     let root = store.root().to_path_buf();
     let injected = script_mode();
     let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
+        wait_for_retry();
         let store = Store::new(root);
         let (key, result) = match &id {
             Some(id) => match remove_one(&store, id, VERSION, injected) {
@@ -819,6 +820,7 @@ pub fn install_from(wb: &mut Workbench, path: PathBuf, folder: bool) {
     let tx = installs.tx.clone();
     let waker = wb.waker.clone();
     let spawned = std::thread::Builder::new().name("ferrum-components-install".into()).spawn(move || {
+        wait_for_retry();
         let _ = tx.send(install_checked(&path, folder, &store));
         waker();
     });
@@ -932,6 +934,33 @@ impl Gate {
 }
 
 static RETRY: Gate = Gate::new();
+
+/// Ends the gate when dropped, so a retry that unwinds never leaves a worker waiting for good.
+struct Release<'a>(&'a Gate);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.set(2);
+    }
+}
+
+/// Runs the start-up retry's `body` and ends the gate, however `body` ends.
+fn run_retry(gate: &Gate, body: impl FnOnce()) {
+    let _release = Release(gate);
+    body();
+}
+
+/// Wait for the retry, then run `job`: what every install, download and removal worker does first,
+/// on its own thread (a condition variable, no polling).
+fn after_retry(gate: &Gate, job: impl FnOnce()) {
+    gate.wait();
+    job();
+}
+
+/// The same, for the start-up retry of this process.
+fn wait_for_retry() {
+    RETRY.wait();
+}
 
 /// What the retry could not do and gave up on, for a notification the first time the view is shown.
 static RETRY_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -1054,14 +1083,15 @@ pub fn start_pending_removal() {
     let injected = script_mode();
     RETRY.set(1);
     let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
-        if let Some(store) = store() {
-            let r = retry_pending(store.root(), &|s, i, v| remove_one(s, i, v, injected));
-            let mut errors = RETRY_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, v, e) in r.dropped {
-                errors.push(format!("Ferrum could not remove {} ({v}): {e}. It was dropped from the list of removals to retry.", title(&i)));
+        run_retry(&RETRY, || {
+            if let Some(store) = store() {
+                let r = retry_pending(store.root(), &|s, i, v| remove_one(s, i, v, injected));
+                let mut errors = RETRY_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+                for (i, v, e) in r.dropped {
+                    errors.push(format!("Ferrum could not remove {} ({v}): {e}. It was dropped from the list of removals to retry.", title(&i)));
+                }
             }
-        }
-        RETRY.set(2);
+        });
     });
     if spawned.is_err() {
         RETRY.set(2);
@@ -1360,6 +1390,36 @@ mod tests {
         assert!(gate.done());
         // Never started: nothing waits.
         Gate::new().wait();
+    }
+
+    #[test]
+    fn the_gate_is_released_even_when_the_retry_unwinds() {
+        let gate = std::sync::Arc::new(Gate::new());
+        gate.set(1);
+        let g2 = gate.clone();
+        let t = std::thread::spawn(move || run_retry(&g2, || panic!("retry failed")));
+        assert!(t.join().is_err());
+        assert!(gate.done(), "the gate was released by the drop guard");
+        gate.wait();
+    }
+
+    #[test]
+    fn a_job_runs_only_after_the_retry_has_ended() {
+        let gate = std::sync::Arc::new(Gate::new());
+        gate.set(1);
+        let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
+        let g2 = gate.clone();
+        let releaser = std::thread::spawn(move || {
+            go_rx.recv().unwrap();
+            g2.set(2);
+        });
+        go_tx.send(()).unwrap();
+        let mut saw = None;
+        after_retry(&gate, || saw = Some(gate.done()));
+        releaser.join().unwrap();
+        assert_eq!(saw, Some(true), "the job saw the retry already ended");
+        // Never started: nothing waits.
+        after_retry(&Gate::new(), || {});
     }
 
     #[test]

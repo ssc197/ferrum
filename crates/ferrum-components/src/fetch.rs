@@ -120,9 +120,21 @@ impl Job {
 
 /// Start a download on its own thread (`ferrum-download`). The thread ends with the job.
 pub fn start(req: Request, tx: crossbeam_channel::Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<Job> {
+    start_after(req, tx, wake, || {})
+}
+
+/// Like [`start`], but `before` runs first on the download thread (the caller's gate, for example:
+/// the store is not touched until it returns). It never runs on the caller's thread.
+pub fn start_after(
+    req: Request,
+    tx: crossbeam_channel::Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    before: impl FnOnce() + Send + 'static,
+) -> std::io::Result<Job> {
     let shared = Arc::new(Shared { id: req.entry.id.clone(), state: AtomicU8::new(RUNNING), tx, wake });
     let worker = shared.clone();
     std::thread::Builder::new().name("ferrum-download".into()).spawn(move || {
+        before();
         // The shipped editor builds with `panic = "abort"`, so there a panic ends the process and
         // this catch only takes effect in unwind builds (dev, test and the server profile).
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &worker)))

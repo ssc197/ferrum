@@ -424,3 +424,25 @@ fn folder_with_a_directory_in_place_of_the_file_is_a_store_error() {
     assert!(!failed(&last).message().contains("release server"));
     assert_eq!(entries(&r.partial()), 0);
 }
+
+#[test]
+fn the_before_hook_runs_on_the_download_thread_before_the_store_is_touched() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let r = Rig::new(30_000);
+    let store = r.store();
+    let ran = Arc::new(AtomicBool::new(false));
+    let seen: Arc<Mutex<Option<(bool, bool)>>> = Arc::new(Mutex::new(None));
+    let (ran2, seen2, store2) = (ran.clone(), seen.clone(), store.clone());
+    let caller = std::thread::current().id();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let _job = ferrum_components::fetch::start_after(r.req(), tx, Arc::new(|| {}), move || {
+        *seen2.lock().unwrap() = Some((std::thread::current().id() != caller, store2.exists()));
+        ran2.store(true, Ordering::SeqCst);
+    })
+    .unwrap();
+    let (_, last) = collect(&rx);
+    assert!(matches!(last, Event::Done { .. }), "{last:?}");
+    assert!(ran.load(Ordering::SeqCst), "the hook ran");
+    assert_eq!(*seen.lock().unwrap(), Some((true, false)), "on the worker, before the store exists");
+}
