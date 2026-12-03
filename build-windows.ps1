@@ -121,8 +121,10 @@ if ($Package) {
     if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
     try {
         $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
-        Step "cargo build --release -p ferrum (components: $env:FERRUM_COMPONENTS_MANIFEST)"
-        cargo build --release -p ferrum
+        # No bundled symbols font: it is the component `symbols-font`, installed beside the exe by the
+        # MSI.
+        Step "cargo build --release -p ferrum --no-default-features --features gpu (components: $env:FERRUM_COMPONENTS_MANIFEST)"
+        cargo build --release -p ferrum --no-default-features --features gpu
         if ($LASTEXITCODE -ne 0) { throw "release build failed" }
     } finally {
         Remove-Item Env:FERRUM_COMPONENTS_MANIFEST -ErrorAction SilentlyContinue
@@ -214,6 +216,26 @@ if ($Package) {
     Copy-Item (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts\SymbolsNerdFont-*.txt") $bin
     $pexe = Join-Path $bin "ferrum.exe"
     Sign-File $pexe
+
+    # The symbols font component for the MSI: components\symbols-font\<file> under $bin (the install
+    # folder gets the same layout; the app looks there first). It is the file dist\components holds,
+    # the one the manifest compiled into the exe describes, and the script proves that here: size and
+    # SHA-256 must equal the line of components.tsv (columns: id, file, size, sha256).
+    $fontLine = Get-Content -LiteralPath $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } |
+        Where-Object { $_.StartsWith("symbols-font`t") } | Select-Object -First 1
+    if (-not $fontLine) { throw "no symbols-font line in $manifest" }
+    $fc = $fontLine -split "`t"
+    $fontSrc = Join-Path $PSScriptRoot ("dist\components\" + $fc[1])
+    if (-not (Test-Path $fontSrc)) { throw "the symbols font is missing: $fontSrc" }
+    if ((Get-Item $fontSrc).Length -ne [int64]$fc[2]) { throw "$fontSrc has not the size components.tsv lists ($($fc[2]))" }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $fontSrc).Hash.ToLowerInvariant() -ne $fc[3].Trim().ToLowerInvariant()) { throw "$fontSrc has not the SHA-256 components.tsv lists" }
+    if ($fc[1] -ne "SymbolsNerdFontMono-Regular.ttf") { throw "ferrum.wxs installs SymbolsNerdFontMono-Regular.ttf but components.tsv names $($fc[1])" }
+    $fontDir = Join-Path $bin "components\symbols-font"
+    New-Item -ItemType Directory -Force -Path $fontDir | Out-Null
+    Copy-Item $fontSrc (Join-Path $fontDir $fc[1])
+    # The empty feature marker the MSI installs under each name (packaging\windows\feature-marker.txt).
+    $marker = Join-Path $PSScriptRoot "packaging\windows\feature-marker.txt"
+    if (-not (Test-Path $marker) -or (Get-Item $marker).Length -ne 0) { throw "$marker must exist and be empty" }
 
     Step "portable zip"
     $stage = Join-Path $dist "Ferrum-$Version-x64"

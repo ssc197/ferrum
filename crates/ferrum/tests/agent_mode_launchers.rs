@@ -127,6 +127,122 @@ fn the_msi_has_the_ferrum_agent_shortcuts() {
     assert!(feature.contains("DESKTOPSHORTCUT = 0") && feature.contains("FerrumAgentDesktopShortcut"), "{feature}");
 }
 
+fn wxs_text() -> String {
+    std::fs::read_to_string(repo().join("packaging/windows/ferrum.wxs")).unwrap()
+}
+
+/// The `<Feature Id="id" ...>...</Feature>` element of the .wxs.
+fn wxs_feature<'a>(wxs: &'a str, id: &str) -> &'a str {
+    let start = wxs.find(&format!("<Feature Id=\"{id}\"")).unwrap_or_else(|| panic!("no feature {id}"));
+    let end = wxs[start..].find("</Feature>").expect("closed") + start;
+    &wxs[start..end]
+}
+
+/// Every `Id="..."` of a `<Component ` in `text`.
+fn component_ids(text: &str) -> Vec<String> {
+    text.split("<Component Id=\"").skip(1).map(|r| r[..r.find('"').unwrap()].to_string()).collect()
+}
+
+/// The marker files the MSI installs are named by `Feature::id`, because the first start reads
+/// `<install dir>/features/<id>` (`features::first_run_defaults`): one `Name=` too many or too few,
+/// or a different spelling, and a feature silently comes up off.
+#[test]
+fn the_msi_installs_a_marker_for_each_feature_id_and_installed() {
+    let wxs = wxs_text();
+    xml_well_formed(&wxs).unwrap_or_else(|e| panic!("ferrum.wxs is not well-formed XML: {e}"));
+    let mut names: Vec<String> = wxs
+        .lines()
+        .filter(|l| l.contains("Source=\"packaging\\windows\\feature-marker.txt\""))
+        .map(|l| {
+            let at = l.find(" Name=\"").unwrap_or_else(|| panic!("a marker without a Name: {l}")) + 7;
+            l[at..at + l[at..].find('"').unwrap()].to_string()
+        })
+        .collect();
+    names.sort();
+    let mut want: Vec<String> = ferrum::features::Feature::ALL.iter().map(|f| f.id().to_string()).collect();
+    want.push("installed".into());
+    want.sort();
+    assert_eq!(names, want, "the markers of the .wxs against Feature::ALL's ids");
+    assert!(repo().join("packaging/windows/feature-marker.txt").metadata().unwrap().len() == 0, "the marker file is empty");
+    // every marker file is a File of its own component whose KeyPath is a registry value (per-user rule)
+    for n in &names {
+        let line = wxs.lines().find(|l| l.contains(&format!("Name=\"{n}\"")) && l.contains("feature-marker.txt")).unwrap();
+        assert!(line.contains(&format!("Id=\"marker_{n}\"")) && line.contains("KeyPath=\"no\""), "{line}");
+    }
+    // the markers an administrator can drop follow their property; "installed" and Collaboration's do not
+    for (comp, prop) in [("FeatureAgents", "AGENTS"), ("FeatureVault", "VAULT"), ("FeatureRemote", "REMOTE"), ("FeatureLanguageServers", "LANGUAGESERVERS")] {
+        let c = component(&wxs, comp);
+        assert!(c.contains(&format!("<Condition>{prop} &lt;&gt; 0</Condition>")), "{comp}: {c}");
+        assert!(c.contains("KeyPath=\"yes\""), "{comp}");
+        assert!(wxs.contains(&format!("<Property Id=\"{prop}\" Value=\"1\" />")), "{prop} defaults to 1");
+    }
+    assert!(!component(&wxs, "FeatureInstalled").contains("<Condition>"));
+    assert!(wxs.contains("<Property Id=\"COLLABORATION\" Value=\"0\" />"));
+    // the properties are documented in the header
+    let header = &wxs[..wxs.find("<Wix ").unwrap()];
+    for p in ["COLLABORATION=1", "AGENTS=0", "VAULT=0", "REMOTE=0", "LANGUAGESERVERS=0"] {
+        assert!(header.contains(p), "{p} in the header");
+    }
+}
+
+#[test]
+fn the_msi_keeps_collaboration_out_of_main_and_behind_its_property() {
+    let wxs = wxs_text();
+    let main = wxs_feature(&wxs, "Main");
+    let collab = wxs_feature(&wxs, "Collaboration");
+    assert!(!main.contains("UrlHandler") && !main.contains("marker_collaboration"), "Main holds neither");
+    assert!(component_ids(collab).contains(&"UrlHandler".to_string()), "{collab}");
+    assert!(collab.contains("Name=\"collaboration\"") && collab.contains("Id=\"marker_collaboration\""));
+    assert!(
+        collab.contains("<Level Value=\"0\" Condition=\"COLLABORATION &lt;&gt; 1 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED\" />"),
+        "{collab}"
+    );
+    // the moved component keeps its GUID (an upgrade would otherwise orphan the key)
+    assert!(component(&wxs, "UrlHandler").starts_with("<Component Id=\"UrlHandler\" Guid=\"0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a06\""));
+    // the four values are the ones Ferrum writes itself (url_handler.rs)
+    let c = component(&wxs, "UrlHandler");
+    for want in [
+        "Key=\"Software\\Classes\\ferrum\" Value=\"URL:Ferrum collaboration link\"",
+        "Name=\"URL Protocol\" Value=\"\"",
+        "Key=\"Software\\Classes\\ferrum\\DefaultIcon\" Value=\"&quot;[INSTALLFOLDER]ferrum.exe&quot;,0\"",
+        "Key=\"Software\\Classes\\ferrum\\shell\\open\\command\" Value=\"&quot;[INSTALLFOLDER]ferrum.exe&quot; --open-url &quot;%1&quot;\"",
+    ] {
+        assert!(c.contains(want), "{want}\n{c}");
+    }
+    // the feature has no UI of its own and no new feature is added to the tree
+    assert!(!wxs.contains("WixUI") && wxs.contains("Id=\"ARPNOMODIFY\" Value=\"1\""));
+    // an uninstall removes the key Ferrum wrote, from the component that is always installed
+    let installed = component(&wxs, "FeatureInstalled");
+    assert!(installed.contains("<RemoveRegistryKey Id=\"RemoveFerrumUrlKey\" Root=\"HKCU\" Key=\"Software\\Classes\\ferrum\" Action=\"removeOnUninstall\" />"), "{installed}");
+    assert!(main.contains("<Component Id=\"FeatureInstalled\""));
+}
+
+#[test]
+fn the_msi_ships_the_symbols_font_as_a_component_and_leaves_the_others_alone() {
+    let wxs = wxs_text();
+    let main = wxs_feature(&wxs, "Main");
+    let font = component(&wxs, "SymbolsFont");
+    assert!(main.contains("<Component Id=\"SymbolsFont\""));
+    assert!(
+        font.contains("Source=\"$(var.BinDir)\\components\\symbols-font\\SymbolsNerdFontMono-Regular.ttf\""),
+        "the path the app reads: components/<id>/<file>\n{font}"
+    );
+    assert!(wxs.contains("<Directory Id=\"ComponentsDir\" Name=\"components\">") && wxs.contains("<Directory Id=\"SymbolsFontDir\" Name=\"symbols-font\" />"));
+    assert!(font.contains("KeyPath=\"yes\"") && font.contains("Directory=\"SymbolsFontDir\""));
+    assert!(font.contains("RemoveFolder Id=\"RemoveSymbolsFontDir\"") && font.contains("RemoveFolder Id=\"RemoveComponentsDir\""));
+    // FerrumExe: same GUID, the five licence files still there, and the font file is not in it
+    let exe = component(&wxs, "FerrumExe");
+    assert!(exe.starts_with("<Component Id=\"FerrumExe\" Guid=\"0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a01\""));
+    assert_eq!(exe.matches("Source=\"$(var.BinDir)\\SymbolsNerdFont-").count(), 5, "{exe}");
+    assert!(!exe.contains(".ttf"));
+    // every component GUID is unique
+    let mut guids: Vec<&str> = wxs.split("Guid=\"").skip(1).map(|r| &r[..36]).collect();
+    let n = guids.len();
+    guids.sort();
+    guids.dedup();
+    assert_eq!(guids.len(), n, "component GUIDs are unique");
+}
+
 #[test]
 fn the_xml_check_finds_broken_documents() {
     assert!(xml_well_formed("<a><b x=\"1>2\"/></a>").is_ok());
