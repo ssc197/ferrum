@@ -119,6 +119,16 @@ pub fn paint_button(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r
     scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
 }
 
+/// A secondary button (`button.secondaryBackground`): the style for buttons in the side bar, where
+/// no accent fill is allowed. The label is `ui.small`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_secondary_button(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool) {
+    let bg = if hover { th.button_secondary_hover_bg } else { th.button_secondary_bg };
+    scene.fill_rounded(r, m.px(8.0), bg);
+    let l = cx.text().shape(label, FontId::UI, m.ui_small, th.button_secondary_fg);
+    scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
+}
+
 /// Count badge (pill) right-aligned ending at `right`; returns its width.
 pub fn paint_badge(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, right: f32, cy: f32, n: usize) -> f32 {
     let s = n.to_string();

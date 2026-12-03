@@ -76,9 +76,7 @@ impl Feature {
         }
     }
 
-    /// What is shown where a turned-off feature was asked for. The Extensions view arrives
-    /// Until then the sentence names a view that does not exist yet (an accepted
-    /// interim).
+    /// What is shown where a turned-off feature was asked for.
     pub fn off_text(self) -> &'static str {
         match self {
             Feature::Agents => "Agents is turned off. Turn it on in the Extensions view, Built-in section.",
@@ -601,6 +599,8 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             set_state(wb, wb.features.with(f, false));
             if remote_window(wb) {
                 // Through the unsaved-changes prompt: if the user keeps the window, it stays what it
+                // was (connected), and the remote menu, Close Remote Connection and Reopen Folder Locally (core
+                // commands) are the ways out.
                 // `announce`: the notice is posted when the switch completes, here or after the prompt.
                 wb.switch_host_noted(cx, crate::host::ui::HostTarget::Local(None), announce);
                 said.clear();

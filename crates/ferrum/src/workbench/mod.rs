@@ -775,8 +775,6 @@ pub struct Workbench {
     pub trust: crate::trust::TrustState,
     /// A "close every editor" flow waiting for saves / answers.
     pub pending_close_all: Option<AfterCloseAll>,
-    /// What to say when a switch to the local host that is waiting on the unsaved-changes prompt
-    /// completes (a change of the Remote switch from the settings): said only if it does.
     /// Saves at the HEAD of their document's lane waiting for their `will_save` participant
     /// (format on save): the lane operation and its request.
     pub save_requests: std::collections::HashMap<DocId, (crate::docs::lane::Token, crate::docs::lane::SaveReq)>,
@@ -1034,6 +1032,7 @@ impl Workbench {
         crate::search_view::install(self);
         crate::scm::install(self);
         crate::extensions_view::install(self);
+        crate::host::ui::register_exits(self);
         crate::trust::register_commands(self);
         crate::dialogs::register(self);
         crate::components::register(self);
@@ -1101,14 +1100,6 @@ impl Workbench {
                 if let Some(id) = a.get("id").and_then(Value::as_str) {
                     crate::commands::workbench_cmds::open_recent(wb, cx, id);
                 }
-            })
-            .test_only(),
-        );
-        // Scripted tests only: the switch to a local window that Close Remote Connection makes, as a
-        // core command (that one is hidden while Remote is off).
-        self.commands.register(
-            crate::commands::Command::new("workbench.test.switchLocal", "Switch to Local Window (test)", |wb, cx, _| {
-                wb.switch_host(cx, crate::host::ui::HostTarget::Local(None));
             })
             .test_only(),
         );

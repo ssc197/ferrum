@@ -9,6 +9,11 @@ use std::process::Command;
 /// Run `body` (a script) with the user settings `settings`; returns the exit code with stderr, and
 /// the final state.
 fn run(settings: &str, body: &str, render: Option<&std::path::Path>) -> ((Option<i32>, String), Value) {
+    run_in(settings, body, render, false)
+}
+
+/// [`run`], optionally with a trusted folder as the argument (`$WS` in the script is not needed).
+fn run_in(settings: &str, body: &str, render: Option<&std::path::Path>, folder: bool) -> ((Option<i32>, String), Value) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let (cfg, install) = (root.join("cfg"), root.join("install"));
@@ -21,6 +26,13 @@ fn run(settings: &str, body: &str, render: Option<&std::path::Path>) -> ((Option
     std::fs::write(&script, format!("{body}\ndump-state {}\n", state.display())).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--size").arg("1440x900").arg("--script").arg(&script);
+    if folder {
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "first\n").unwrap();
+        ferrum::trust::record_to(&cfg.join("workspace-trust.json"), &ws, true).unwrap();
+        cmd.arg(&ws);
+    }
     match render {
         Some(p) => cmd.arg("--screenshot").arg(p),
         None => cmd.arg("--no-render"),
@@ -112,6 +124,22 @@ fn keyboard_enter_toggles() {
     let st = run_ok("cmd workbench.view.extensions\nsettle\nkey down\nkey enter\nsettle\nkey enter\nsettle");
     assert_eq!(st["features"]["collaboration"]["on"], true, "{}", st["features"]);
     assert_eq!(rows(&st)[1]["state"], "Enabled");
+}
+
+/// The buttons go through `features::set`: with a session in use the question comes first and nothing
+/// changes until it is answered.
+#[test]
+fn disable_asks_first_when_the_feature_is_in_use() {
+    let ((code, err), st) = run_in(
+        r#"{"ferrum.collab.listen": "loopback"}"#,
+        "settle\ncmd workbench.test.featureEntry {\"feature\": \"collaboration\"}\nwait-state 10000 /collab/role \"host\"\ncmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/1/buttonRects/0\nwait-for 5000 /modal != null",
+        None,
+        true,
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st["modal"]["message"], "End the collaboration session to turn Collaboration off?", "{}", st["modal"]);
+    assert_eq!(st["features"]["collaboration"]["on"], true);
+    assert_eq!(st["collab"]["role"], "host", "{}", st["collab"]);
 }
 
 #[test]

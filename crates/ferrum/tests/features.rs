@@ -1317,3 +1317,35 @@ fn language_servers_off_stops_the_server_and_on_starts_it_again() {
     assert_eq!(file_says(&file, "languageServers"), Some(true));
     assert_eq!(st["features"]["languageServers"]["on"], true);
 }
+
+/// A local window with Remote off lists none of the commands that leave a remote window (they are core,
+/// so that a connected window keeps them), and the Remote menu does nothing there; with Remote on the
+/// menu command is listed.
+#[test]
+fn a_local_window_with_remote_off_lists_none_of_the_ways_out() {
+    let scratch = tempfile::tempdir().unwrap();
+    let ids = ["workbench.action.remote.showMenu", "workbench.action.remote.close", "ferrum.remote.reopenLocally", "remote-wsl.reopenInWindows", "remote-wsl.showLog"];
+    let titles = ["Show Remote Menu", "Close Remote Connection", "Reopen Folder Locally", "Reopen Folder in Windows", "Show Log"];
+    let mut script = String::new();
+    for (i, t) in titles.iter().enumerate() {
+        script += &format!("cmd workbench.action.showCommands\nsettle\ntype {t}\nsettle\ndump-state {}\nkey escape\n", scratch.path().join(format!("p{i}.json")).display());
+    }
+    script += "cmd workbench.action.remote.showMenu\nsettle";
+    let run_with = |settings: &str| {
+        let ((code, err), st) = run(settings, &[], &script, &[]);
+        assert_eq!(code, Some(0), "{err}");
+        let listed: Vec<Vec<String>> = (0..5).map(|i| {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(scratch.path().join(format!("p{i}.json"))).unwrap()).unwrap();
+            v["quickInput"]["ids"].as_array().unwrap().iter().filter_map(|x| x.as_str().map(str::to_string)).collect()
+        }).collect();
+        (listed, st)
+    };
+    let (listed, st) = run_with(&off("remote"));
+    for (i, l) in listed.iter().enumerate() {
+        assert!(!l.iter().any(|x| x == ids[i]), "{} listed with Remote off: {l:?}", ids[i]);
+    }
+    assert!(st["quickInput"].is_null(), "the menu does nothing in a local window: {}", st["quickInput"]);
+    // control: with Remote on they are listed (the palette's own ids are the command ids)
+    let (listed, _) = run_with("{}");
+    assert!(listed[0].iter().any(|x| x == ids[0]), "{:?}", listed[0]);
+}

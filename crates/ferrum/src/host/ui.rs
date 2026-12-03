@@ -218,6 +218,13 @@ pub fn local_folder_in_wsl(wb: &Workbench) -> Option<(String, RemotePath)> {
 
 /// The remote menu (click on the indicator), VS Code's order.
 pub fn show_menu(wb: &mut Workbench) {
+    if !wb.features.on(crate::features::Feature::Remote) {
+        // Remote is off: a local window has no menu, a remote one only the ways out.
+        if wb.host.is_remote() {
+            show_exits(wb);
+        }
+        return;
+    }
     let reconnect = reconnect_offered(wb);
     let mut items = Vec::new();
     let mut add = |label: &str, id: &str, description: &str| {
@@ -272,6 +279,19 @@ pub fn show_menu(wb: &mut Workbench) {
         }
     }
     quick_input::open_pick(wb, "Select an option to open a Remote Window", items, |wb, cx, it| {
+        let id = it.id.clone();
+        wb.run_command(cx, &id, &Value::Null);
+    });
+}
+
+/// The remote menu while Remote is off: only what leaves the remote window.
+fn show_exits(wb: &mut Workbench) {
+    let mut items = vec![QuickItem { label: "Close Remote Connection".into(), id: "workbench.action.remote.close".into(), description: "Remote".into(), ..Default::default() }];
+    if wb.host.remote().is_some_and(|r| r.folder.is_some()) {
+        items.push(QuickItem { label: "Reopen Folder Locally".into(), id: "ferrum.remote.reopenLocally".into(), description: "Remote".into(), ..Default::default() });
+    }
+    items.push(QuickItem { label: "Show Log".into(), id: "remote-wsl.showLog".into(), description: "Remote".into(), ..Default::default() });
+    quick_input::open_pick(wb, "Remote development is turned off", items, |wb, cx, it| {
         let id = it.id.clone();
         wb.run_command(cx, &id, &Value::Null);
     });
@@ -333,10 +353,66 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
     true
 }
 
+/// Where the ways out of a remote window are listed in the palette: whenever Remote is on, and in a
+/// window that is still remote with it off (a local window with Remote off lists none of them).
+pub(super) fn exit_listed(wb: &Workbench) -> bool {
+    wb.features.on(crate::features::Feature::Remote) || (wb.host.is_remote() && !wb.host.is_collab())
+}
+
+/// The commands that leave a remote window. Core, outside the Remote scope: with Remote switched
+/// off in a window that stays connected (the unsaved-changes prompt was cancelled, or the
+/// connection dropped) they are the only way out, and the indicator and the notices run them.
+pub fn register_exits(wb: &mut Workbench) {
+    let r = &mut wb.commands;
+    r.register(
+        Command::new("workbench.action.remote.showMenu", "Show Remote Menu", |wb, _cx, _| show_menu(wb))
+            .category("Remote")
+            .palette_when(exit_listed),
+    );
+    r.register(
+        Command::new("remote-wsl.reopenInWindows", "Reopen Folder in Windows", |wb, cx, _| {
+            let target = wb.host.remote().and_then(|r| {
+                let f = r.folder.as_ref()?;
+                let auto = r.env.as_ref().map(|e| e.automount_root.clone()).unwrap_or_else(|| "/mnt/".into());
+                ferrum_remote::path::wsl_to_windows(f, &r.distro, &auto)
+            });
+            match target {
+                Some(w) if cfg!(windows) => {
+                    wb.skip_wsl_prompt = true;
+                    wb.switch_host(cx, HostTarget::Local(Some(std::path::PathBuf::from(w))));
+                }
+                _ => wb.notify(Level::Info, "Reopening a WSL folder in Windows needs the Windows build."),
+            }
+        })
+        .category("WSL")
+        .palette_when(exit_listed),
+    );
+    r.register(
+        Command::new("workbench.action.remote.close", "Close Remote Connection", |wb, cx, _| {
+            if wb.host.is_remote() {
+                wb.switch_host(cx, HostTarget::Local(None));
+            }
+        })
+        .category("Remote")
+        .palette_when(exit_listed),
+    );
+    r.register(
+        Command::new("remote-wsl.showLog", "Show Log", |wb, cx, _| {
+            if let Some(i) = wb.panel.index_of(crate::output::ID) {
+                wb.panel.active = i;
+                wb.panel.visible = true;
+            }
+            cx.request_redraw();
+        })
+        .category("WSL")
+        .palette_when(exit_listed),
+    );
+    super::hosts::register_reopen_locally(r);
+}
+
 pub fn register(wb: &mut Workbench) {
     super::hosts::register(wb);
     let r = &mut wb.commands;
-    r.register(Command::new("workbench.action.remote.showMenu", "Show Remote Menu", |wb, _cx, _| show_menu(wb)).category("Remote"));
     r.register(
         Command::new("remote-wsl.connect", "Connect to WSL", |wb, cx, _| {
             let a = if wb.start.test_mode && cfg!(not(windows)) { Authority::Test("test".into()) } else { Authority::Wsl(None) };
@@ -358,41 +434,6 @@ pub fn register(wb: &mut Workbench) {
         Command::new("remote-wsl.reopenInWSL", "Reopen Folder in WSL", |wb, cx, _| match local_folder_in_wsl(wb) {
             Some((distro, linux)) => wb.switch_host(cx, HostTarget::Remote(Authority::Wsl(Some(distro)), Some(linux))),
             None => wb.notify(Level::Info, "The open folder is not in a WSL distribution (\\\\wsl$\\ or \\\\wsl.localhost\\)."),
-        })
-        .category("WSL"),
-    );
-    r.register(
-        Command::new("remote-wsl.reopenInWindows", "Reopen Folder in Windows", |wb, cx, _| {
-            let target = wb.host.remote().and_then(|r| {
-                let f = r.folder.as_ref()?;
-                let auto = r.env.as_ref().map(|e| e.automount_root.clone()).unwrap_or_else(|| "/mnt/".into());
-                ferrum_remote::path::wsl_to_windows(f, &r.distro, &auto)
-            });
-            match target {
-                Some(w) if cfg!(windows) => {
-                    wb.skip_wsl_prompt = true;
-                    wb.switch_host(cx, HostTarget::Local(Some(std::path::PathBuf::from(w))));
-                }
-                _ => wb.notify(Level::Info, "Reopening a WSL folder in Windows needs the Windows build."),
-            }
-        })
-        .category("WSL"),
-    );
-    r.register(
-        Command::new("workbench.action.remote.close", "Close Remote Connection", |wb, cx, _| {
-            if wb.host.is_remote() {
-                wb.switch_host(cx, HostTarget::Local(None));
-            }
-        })
-        .category("Remote"),
-    );
-    r.register(
-        Command::new("remote-wsl.showLog", "Show Log", |wb, cx, _| {
-            if let Some(i) = wb.panel.index_of(crate::output::ID) {
-                wb.panel.active = i;
-                wb.panel.visible = true;
-            }
-            cx.request_redraw();
         })
         .category("WSL"),
     );

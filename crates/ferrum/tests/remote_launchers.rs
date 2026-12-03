@@ -1216,14 +1216,14 @@ fn a_hand_edit_with_an_unsaved_remote_file_says_it_after_dont_save() {
 }
 
 /// The notice belongs to the prompt it was made for: after Cancel, a later switch to the local window
-/// (Close Remote Connection, which is hidden while Remote is off, so a test command stands for it) does not post "turned off in the settings".
+/// (Close Remote Connection, a core command that stays while Remote is off) does not post "turned off in the settings".
 #[test]
 fn a_cancelled_hand_edit_prompt_leaves_no_notice_for_a_later_switch() {
     let e = env();
     record_trust(&e, Launcher::Ssh, false);
     let f = e.ws.join("notes.txt");
     let script = format!(
-        "{}key ctrl+end\ntype X\nwrite-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /modal != null\nkey escape\nwait 800\ncmd workbench.test.switchLocal\nwait-for 20000 /modal != null\nkey right\nkey enter\nwait-for 20000 /remote/host == \"local\"\nwait 500\nsettle",
+        "{}key ctrl+end\ntype X\nwrite-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /modal != null\nkey escape\nwait 800\ncmd workbench.action.remote.close\nwait-for 20000 /modal != null\nkey right\nkey enter\nwait-for 20000 /remote/host == \"local\"\nwait 500\nsettle",
         open_cmd(&f),
         e.cfg.display()
     );
@@ -1231,4 +1231,45 @@ fn a_cancelled_hand_edit_prompt_leaves_no_notice_for_a_later_switch() {
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert_eq!(r.state["remote"]["host"], "local", "{}", r.state["remote"]);
     assert!(!r.state["toasts"].to_string().contains("turned off in the settings"), "{}", r.state["toasts"]);
+}
+
+/// Remote is off in a window that stays connected: Close Remote Connection runs (the registry does not
+/// hide it) and returns the window to local.
+#[test]
+fn close_remote_connection_runs_with_remote_off_in_a_connected_window() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype X\nwrite-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /modal != null\nkey escape\nwait 800\nassert-state /remote/state \"connected\"\ncmd workbench.action.remote.close\nwait-for 20000 /modal != null\nkey right\nkey enter\nwait-for 20000 /remote/host == \"local\"\nsettle",
+        open_cmd(&f),
+        e.cfg.display()
+    );
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["host"], "local", "{}", r.state["remote"]);
+}
+
+/// The remote menu built by the real menu code, with Remote off, lists only the ways out, and its
+/// first item works.
+#[test]
+fn the_remote_menu_with_remote_off_lists_only_the_ways_out_and_they_run() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype X\nwrite-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /modal != null\nkey escape\nwait 800\ncmd workbench.action.remote.showMenu\nwait-for 5000 /quickInput/items contains \"Close Remote Connection\"\ndump-state {}\nkey enter\nwait-for 20000 /modal != null\nkey right\nkey enter\nwait-for 20000 /remote/host == \"local\"\nsettle",
+        open_cmd(&f),
+        e.cfg.display(),
+        e.root.join("menu.json").display()
+    );
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("menu.json")).unwrap()).unwrap();
+    let items = m["quickInput"]["items"].to_string();
+    for no in ["Connect to WSL", "Attach to Running Container", "Recent Remotes", "Connect Current Window", "Reconnect"] {
+        assert!(!items.contains(no), "{items}");
+    }
+    assert!(items.contains("Reopen Folder Locally") && items.contains("Show Log"), "{items}");
+    assert_eq!(r.state["remote"]["host"], "local", "{}", r.state["remote"]);
 }

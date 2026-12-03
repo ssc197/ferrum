@@ -75,6 +75,8 @@ impl ExtensionsView {
         if wb.features.on(f) { "Disable" } else { "Enable" }
     }
 
+    /// (`features::set` runs while this view's slot is taken out of the side bar; features install
+    /// their own views after the built-in ones, so no index below this one shifts.)
     fn toggle(wb: &mut Workbench, cx: &mut Cx, f: Feature) {
         let on = wb.features.on(f);
         features::set(wb, cx, f, !on);
@@ -86,15 +88,6 @@ impl Default for ExtensionsView {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// The secondary button style.
-#[allow(clippy::too_many_arguments)]
-fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &crate::workbench::Metrics, r: Rect, label: &str, hover: bool) {
-    let bg = if hover { th.button_secondary_hover_bg } else { th.button_secondary_bg };
-    scene.fill_rounded(r, m.px(8.0), bg);
-    let l = cx.text().shape(label, FontId::UI, m.ui_small, th.button_secondary_fg);
-    scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
 }
 
 impl SidebarView for ExtensionsView {
@@ -174,7 +167,7 @@ impl SidebarView for ExtensionsView {
                 let bl = cx.text().shape(label, FontId::UI, m.ui_small, th.button_secondary_fg);
                 let (bw, bh) = (bl.width() + m.px(20.0), m.px(22.0));
                 let button = Rect::new(right - bw, rr.y + pad + (title_h - bh) * 0.5, bw, bh);
-                secondary_button(scene, cx, &th, &m, button, label, self.hover == Some(Hit::Button(i)));
+                view_kit::paint_secondary_button(scene, cx, &th, &m, button, label, self.hover == Some(Hit::Button(i)));
                 let t = view_kit::ellipsize(cx, f.title(), crate::workbench::UI_SEMIBOLD, m.ui, button.x - m.px(8.0) - x_in, th.fg);
                 scene.draw_text_line(&t, Point::new(x_in, rr.y + pad), title_h);
                 let mut ly = rr.y + pad + title_h;

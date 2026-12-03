@@ -279,7 +279,7 @@ ferrum.remote.dontShowLauncherHint remote
 ferrum.remote.dontShowMntWarning remote
 ferrum.remote.downloadServer remote
 ferrum.remote.reconnect remote
-ferrum.remote.reopenLocally remote
+ferrum.remote.reopenLocally core
 ferrum.remote.showRecent remote
 ferrum.remote.ssh.addHostCancel remote
 ferrum.remote.ssh.addHostConfirmed remote
@@ -351,8 +351,8 @@ remote-containers.attachToRunningContainer remote
 remote-wsl.connect remote
 remote-wsl.connectUsingDistro remote
 remote-wsl.reopenInWSL remote
-remote-wsl.reopenInWindows remote
-remote-wsl.showLog remote
+remote-wsl.reopenInWindows core
+remote-wsl.showLog core
 removeSecondaryCursors core
 renameFile core
 revealFileInOS core
@@ -474,8 +474,8 @@ workbench.action.output.toggleOutput core
 workbench.action.previousEditor core
 workbench.action.quickOpen core
 workbench.action.quit core
-workbench.action.remote.close remote
-workbench.action.remote.showMenu remote
+workbench.action.remote.close core
+workbench.action.remote.showMenu core
 workbench.action.reopenClosedEditor core
 workbench.action.replaceInFiles core
 workbench.action.search.toggleQueryDetails core
@@ -540,7 +540,6 @@ workbench.test.resumeSaves core
 workbench.test.revertGroup core
 workbench.test.setUndoBudget core
 workbench.test.statusItem core
-workbench.test.switchLocal core
 workbench.trust.manage core
 workbench.trust.manageFolders core
 workbench.trust.set core

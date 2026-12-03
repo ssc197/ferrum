@@ -244,6 +244,10 @@ pub fn register(wb: &mut Workbench) {
         })
         .category("Dev Containers"),
     );
-    r.register(Command::new("ferrum.remote.reopenLocally", "Reopen Folder Locally", |wb, cx, _| reopen_locally(wb, cx)).category("Remote"));
     r.register(Command::new("ferrum.remote.showRecent", "Recent Remotes...", |wb, _cx, _| recent_remotes(wb)).category("Remote Explorer"));
+}
+
+/// The way out of a remote window, a core command (see `ui::register_exits`).
+pub(super) fn register_reopen_locally(r: &mut crate::commands::CommandRegistry) {
+    r.register(Command::new("ferrum.remote.reopenLocally", "Reopen Folder Locally", |wb, cx, _| reopen_locally(wb, cx)).category("Remote").palette_when(super::ui::exit_listed));
 }
