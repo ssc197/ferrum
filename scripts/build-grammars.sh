@@ -13,9 +13,12 @@
 #   - its NEEDED libraries are only libc.so.6, libm.so.6, libgcc_s.so.1, libdl.so.2,
 #     libpthread.so.0 and ld-linux-*;
 #   - it has no RPATH and no RUNPATH;
-#   - it defines exactly the dynamic symbols ferrum_grammar_<lang>: no other symbol, in
-#     particular no ts_* of tree-sitter's runtime (the app has its own copy).
-# (tests/load.rs of the crate compares the symbols with ferrum_syntax::grammar_symbol.)
+#   - it defines only dynamic symbols ferrum_grammar_<lang>: no other symbol, in particular no ts_*
+#     of tree-sitter's runtime (the app has its own copy).
+#   - then `cargo test -p ferrum-grammar-pack --features <group> --test load` compares the exact set
+#     of exported symbols with ferrum_syntax::grammar_symbol for the kinds of the group (no extra
+#     ferrum_grammar_* export, none missing) and parses a sample with each. A file is moved into
+#     --out only after all of this passed.
 # Prints the name and size of each file. Needs cargo and objdump; nothing else, no network.
 set -euo pipefail
 
@@ -48,6 +51,7 @@ done
 VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
 [ -n "$VERSION" ] || die "no version in crates/ferrum/Cargo.toml"
 mkdir -p "$OUT"
+trap 'rm -f "$OUT"/*.so.tmp' EXIT
 
 check_file() { # <file>
   local f="$1" dump syms bad n
@@ -77,9 +81,13 @@ for group in web systems scripting data; do
   [ -f "$built" ] || die "no $built after the build"
   dest="$OUT/ferrum-grammars-$group-$VERSION-$TARGET_NAME.so"
   cp -f "$built" "$dest.tmp"
+  # check before the move: a rejected file is never left in --out
+  check_file "$dest.tmp" || { rm -f "$dest.tmp"; exit 1; }
+  # the exact export set: tests/load.rs compares it with ferrum_syntax::grammar_symbol for this group
+  ( cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" cargo test --locked -q -p ferrum-grammar-pack --features "$group" --test load ) \
+    || { rm -f "$dest.tmp"; die "tests/load.rs failed for $group: the exports differ from ferrum_syntax::grammar_symbol"; }
+  chmod 644 "$dest.tmp"
   mv -f "$dest.tmp" "$dest"
-  chmod 644 "$dest"
-  check_file "$dest"
   echo "    $(basename "$dest") $(wc -c < "$dest" | tr -d ' ') bytes"
 done
 echo "grammars written to $OUT"

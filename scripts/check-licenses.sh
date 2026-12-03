@@ -86,6 +86,7 @@ pkgs = {p["id"]: p for p in meta["packages"]}
 
 # --components: which components the directory holds (components.tsv: id, file, size, sha256).
 comp_failed = []
+pack_checked = False
 grammar_crates = set()  # crate names of the grammar groups in the directory
 comp_files = {}  # id -> file name
 if comp_dir:
@@ -109,6 +110,15 @@ if comp_dir:
             if not deps:
                 comp_failed.append("%s: package ferrum-grammar-pack has no feature %s naming grammar crates" % (i, i[len("grammars-"):]))
             grammar_crates.update(deps)
+            if pack and not pack_checked:
+                # an optional dependency in no group feature would ship in no library: refuse
+                pack_checked = True
+                in_groups = set()
+                for g in ("web", "systems", "scripting", "data"):
+                    in_groups.update(f[4:] for f in pack[0]["features"].get(g, []) if f.startswith("dep:"))
+                stray = sorted(d["name"] for d in pack[0]["dependencies"] if d.get("optional") and d.get("kind") is None and d["name"] not in in_groups)
+                if stray:
+                    comp_failed.append("ferrum-grammar-pack: optional dependencies in no group feature: " + ", ".join(stray))
         elif i != "symbols-font" and not i.startswith("server-"):
             comp_failed.append("%s: no licence rule for this component (add one to scripts/check-licenses.sh --components)" % i)
     for i, f in comp_files.items():

@@ -94,6 +94,8 @@ fi
 NEED_TOOLS=(cargo sha256sum rustc)
 [ "$ZIP" = 0 ] || NEED_TOOLS+=(zip)
 [ "$GRAMMARS" = 0 ] || NEED_TOOLS+=(objdump)
+# The grammar libraries are built for the host and named with the zip target (x86_64 by default).
+[ "$GRAMMARS" = 0 ] || [ "$(uname -m)" = x86_64 ] || die "the grammar libraries are built for the host architecture and named $ZIP_TARGET: run on an x86_64 host (or pass --no-grammars)"
 for tool in "${NEED_TOOLS[@]}"; do
   command -v "$tool" >/dev/null 2>&1 || die "'$tool' is not installed (needed to build and zip the components)"
 done
@@ -143,6 +145,7 @@ cp -f "$FONT" "$NEW/SymbolsNerdFontMono-Regular.ttf"
 # components: the manifest ignores them, and Install from Folder looks only for manifest files).
 cp -f "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$NEW/"
 chmod 644 "$NEW"/ferrum-server-* "$NEW/SymbolsNerdFontMono-Regular.ttf" "$NEW"/SymbolsNerdFont-*.txt
+[ "$GRAMMARS" = 0 ] || chmod 644 "$NEW"/ferrum-grammars-*.so
 
 # ---- the offline zip, then the manifest (the zip is not a component and holds no hash) --------------
 # Reproducible: fixed order, no extra attributes (-X), best compression, no directory entries (-j),

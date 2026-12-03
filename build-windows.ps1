@@ -70,9 +70,10 @@ function Get-DllImports([string]$dll) {
     if ($objdump) {
         $text = & $objdump.Source -p $dll
         if ($LASTEXITCODE -ne 0) { throw "llvm-objdump -p failed for $dll" }
-        return @($text | ForEach-Object { if ($_ -match 'DLL Name:\s*(\S+)') { $Matches[1] } })
+        # Case-sensitive and anchored: the export table prints "DLL name: <this dll>" (lower-case n), which is not an import.
+        return @($text | ForEach-Object { if ($_ -cmatch '^\s+DLL Name:\s*(\S+)') { $Matches[1] } })
     }
-    throw "neither dumpbin.exe nor llvm-objdump.exe is on PATH: cannot check the imports of $dll (use a Developer PowerShell for VS, or rustup component add llvm-tools)"
+    throw "neither dumpbin.exe nor llvm-objdump.exe is on PATH: cannot check the imports of $dll (use a Developer PowerShell for VS, or add the rustup toolchain's lib\rustlib\x86_64-pc-windows-msvc\bin, which holds llvm-objdump.exe once `rustup component add llvm-tools` is done, to PATH)"
 }
 
 if (-not $Version) {
@@ -167,12 +168,15 @@ if ($Package) {
     $grammarTarget = Join-Path $PSScriptRoot "target\grammars"
     $grammarDlls = @{}
     Step "building the grammar DLLs (cargo build -p ferrum-grammar-pack, +crt-static)"
+    # CARGO_ENCODED_RUSTFLAGS, when set, wins over RUSTFLAGS: save and clear it too, for these builds only.
     $savedRustflags = $env:RUSTFLAGS
+    $savedEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
     try {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
         $env:RUSTFLAGS = "-C target-feature=+crt-static"
         foreach ($g in $grammarGroups) {
             Write-Host "  grammars-$g"
-            cargo build --release -p ferrum-grammar-pack --no-default-features --features $g --target-dir $grammarTarget
+            cargo build --release --locked -p ferrum-grammar-pack --no-default-features --features $g --target-dir $grammarTarget
             if ($LASTEXITCODE -ne 0) { throw "cargo build of the grammar DLL '$g' failed" }
             $built = Join-Path $grammarTarget "release\ferrum_grammar_pack.dll"
             if (-not (Test-Path -LiteralPath $built)) { throw "no $built after the build of '$g'" }
@@ -182,6 +186,7 @@ if ($Package) {
         }
     } finally {
         if ($null -eq $savedRustflags) { Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue } else { $env:RUSTFLAGS = $savedRustflags }
+        if ($null -eq $savedEncodedRustflags) { Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue } else { $env:CARGO_ENCODED_RUSTFLAGS = $savedEncodedRustflags }
     }
     # The imports: none of the C runtime (it is linked in), every one an API set of the core or a file of System32.
     $system32 = Join-Path $env:SystemRoot "System32"
@@ -190,7 +195,7 @@ if ($Package) {
         $imports = @(Get-DllImports $dll)
         if ($imports.Count -eq 0) { throw "found no import in $dll (the import listing could not be read)" }
         foreach ($i in $imports) {
-            if ($i -match '^(VCRUNTIME|MSVCP)' -or $i -ieq "ucrtbase.dll" -or $i -match '^api-ms-win-crt-') {
+            if ($i -match '^(VCRUNTIME|MSVCP|MSVCR|VCOMP|CONCRT)' -or $i -ieq "ucrtbase.dll" -or $i -match '^api-ms-win-crt-') {
                 throw "$dll imports the C runtime ($i): build with -C target-feature=+crt-static"
             }
             if ($i -notmatch '^api-ms-win-core-' -and -not (Test-Path -LiteralPath (Join-Path $system32 $i))) {

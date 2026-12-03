@@ -296,16 +296,17 @@ fn the_portable_zip_takes_its_markers_from_the_feature_ids() {
 /// imports are checked; a DLL is signed before it is hashed; the zip is written with forward slashes.
 #[test]
 fn the_windows_script_builds_the_grammar_dlls_the_safe_way() {
-    let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap();
+    // a Windows checkout may have CRLF line endings
+    let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap().replace("\r\n", "\n");
     let at = |needle: &str| ps.find(needle).unwrap_or_else(|| panic!("build-windows.ps1 lacks {needle}"));
     // the Linux script writes neither grammar lines nor a zip
     assert!(ps.contains("release-components.sh --out dist/components --target windows-x86_64 --no-grammars --no-zip"));
     // +crt-static only around the four grammar builds, restored in finally, with their own target dir
     assert_eq!(ps.matches("$env:RUSTFLAGS = \"").count(), 1, "RUSTFLAGS is set once");
     let set = at("$env:RUSTFLAGS = \"-C target-feature=+crt-static\"");
-    let build = at("cargo build --release -p ferrum-grammar-pack --no-default-features --features $g --target-dir $grammarTarget");
+    let build = at("cargo build --release --locked -p ferrum-grammar-pack --no-default-features --features $g --target-dir $grammarTarget");
     let restore = at("$env:RUSTFLAGS = $savedRustflags");
-    assert!(at("$savedRustflags = $env:RUSTFLAGS") < at("try {\n        $env:RUSTFLAGS"));
+    assert!(at("$savedRustflags = $env:RUSTFLAGS") < at("try {\n        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue\n        $env:RUSTFLAGS"));
     assert!(set < build && build < restore && at("} finally {\n        if ($null -eq $savedRustflags)") < restore);
     assert!(ps.contains("target\\grammars") && ps.contains("$LASTEXITCODE -ne 0) { throw \"cargo build of the grammar DLL"));
     // everything before the cargo build of ferrum
@@ -315,8 +316,12 @@ fn the_windows_script_builds_the_grammar_dlls_the_safe_way() {
     }
     // the import check: dumpbin or llvm-objdump (throw when neither), the forbidden names
     assert!(ps.contains("dumpbin.exe") && ps.contains("llvm-objdump.exe") && ps.contains("neither dumpbin.exe nor llvm-objdump.exe"));
-    assert!(ps.contains("^(VCRUNTIME|MSVCP)") && ps.contains("ucrtbase.dll") && ps.contains("^api-ms-win-crt-") && ps.contains("^api-ms-win-core-"));
+    assert!(ps.contains("^(VCRUNTIME|MSVCP|MSVCR|VCOMP|CONCRT)") && ps.contains("ucrtbase.dll") && ps.contains("^api-ms-win-crt-") && ps.contains("^api-ms-win-core-"));
     assert!(ps.contains("Join-Path $env:SystemRoot \"System32\""));
+    assert!(ps.contains("-cmatch '^\\s+DLL Name:\\s*(\\S+)'"), "the llvm-objdump import line is matched case-sensitively and anchored");
+    assert!(ps.contains("if ($imports.Count -eq 0) { throw") && ps.contains(".Replace('\\', '/')"));
+    assert!(ps.contains("Remove-Item Env:CARGO_ENCODED_RUSTFLAGS") && ps.contains("$env:CARGO_ENCODED_RUSTFLAGS = $savedEncodedRustflags"));
+    assert!(ps.contains("cargo build --release --locked -p ferrum-grammar-pack"));
     // a duplicate id stops the build with the id's name
     assert!(ps.contains("throw \"components.tsv lists an id twice:"));
     // signing rule: the comment sits at the hash, and Sign-File comes first

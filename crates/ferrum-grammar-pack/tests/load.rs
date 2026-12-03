@@ -58,6 +58,10 @@ fn library_path() -> std::path::PathBuf {
     let out = std::process::Command::new(env!("CARGO"))
         .args(["build", "-p", "ferrum-grammar-pack", "--no-default-features", "--features"])
         .arg(features.join(","))
+        // Its own target directory: no lock shared with the cargo that runs this test, and no other
+        // run can replace the library between this build and the load.
+        .arg("--target-dir")
+        .arg(concat!(env!("CARGO_TARGET_TMPDIR"), "/grammar-pack"))
         .args(["--message-format=json-render-diagnostics"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
@@ -156,4 +160,62 @@ fn a_library_exports_exactly_the_symbols_of_its_groups_kinds() {
         let tree = p.parse(src, None).unwrap();
         assert_eq!(tree.root_node().kind(), root, "{sym} on {src:?}");
     }
+}
+
+/// The exact set of dynamic symbols the built library defines (Linux: `nm -D`): no
+/// `ferrum_grammar_*` beyond the group's kinds, and nothing else at all.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_built_file_defines_exactly_the_groups_symbols() {
+    let groups = enabled_groups();
+    if groups.is_empty() {
+        return;
+    }
+    let out = match std::process::Command::new("nm").args(["-D", "--defined-only"]).arg(library_path()).output() {
+        Ok(o) if o.status.success() => o,
+        _ => panic!("nm -D failed: install binutils to run this test"),
+    };
+    let mut got: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_whitespace().last().map(str::to_string))
+        .collect();
+    got.sort();
+    let mut want: Vec<String> = all_kinds()
+        .into_iter()
+        .filter(|k| k.group().is_some_and(|g| groups.contains(&g)))
+        .map(|k| grammar_symbol(k).to_string())
+        .collect();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+/// The pack and ferrum-syntax name the same grammar crates at the same version requirement
+/// (one Cargo.lock then holds one version of each, which scripts/check-feature-builds.sh checks):
+/// a grammar newer in one than in the other would ship node names the compiled-in highlight
+/// queries do not know, with an ABI that still passes.
+#[test]
+fn the_pack_and_ferrum_syntax_list_the_same_grammar_crates() {
+    fn grammars(manifest: &str) -> Vec<(String, String)> {
+        let text = std::fs::read_to_string(manifest).unwrap();
+        let mut in_deps = false;
+        let mut v = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_deps = line == "[dependencies]";
+            } else if in_deps && line.starts_with("tree-sitter-") && !line.starts_with("tree-sitter-language") {
+                let (name, rest) = line.split_once('=').unwrap();
+                let rest = rest.trim();
+                let version = rest.split('"').nth(1).unwrap_or_else(|| panic!("no version in {line}"));
+                v.push((name.trim().to_string(), version.to_string()));
+            }
+        }
+        v.sort();
+        v
+    }
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let pack = grammars(&format!("{dir}/Cargo.toml"));
+    let syntax = grammars(&format!("{dir}/../ferrum-syntax/Cargo.toml"));
+    assert!(pack.len() >= 14, "read {} grammar crates from the pack's manifest", pack.len());
+    assert_eq!(pack, syntax, "the grammar crates of ferrum-grammar-pack and ferrum-syntax differ");
 }

@@ -49,4 +49,10 @@ for group in web systems scripting data; do
     run cargo clippy -p ferrum-grammar-pack --features "$group" --all-targets -- -D warnings
     run cargo test -p ferrum-grammar-pack --features "$group" --test load
 done
+echo "== one version of every tree-sitter grammar crate in Cargo.lock =="
+dups="$(awk '/^name = "tree-sitter-/{print $3}' Cargo.lock | sort | uniq -d)"
+if [ -n "$dups" ]; then
+    echo "Cargo.lock holds two versions of: $dups (the pack and ferrum-syntax must use the same grammars)" >&2
+    exit 1
+fi
 echo "all feature builds OK"
