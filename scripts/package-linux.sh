@@ -127,12 +127,16 @@ no_bundled_font() {
   local d
   d="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-font-check.XXXXXX")"
   if ! ferrum_dump "$1" "$d"; then rm -rf "$d"; return 1; fi
-  local src; src="$(jget "$d/state.json" /fonts/symbols)"
+  local src
+  src="$(jget "$d/state.json" /fonts/symbols)" || { rm -rf "$d"; echo "$1: /fonts/symbols cannot be read from its state dump" >&2; return 1; }
   rm -rf "$d"
-  if [ "$src" = bundled ]; then
-    echo "$1 has the symbols font compiled in (/fonts/symbols is \"bundled\"): build with --no-default-features --features gpu" >&2
-    return 1
-  fi
+  # only a binary that looks for the font as a component (or finds none) is acceptable
+  case "$src" in
+    component|none) ;;
+    *)
+      echo "$1 reports /fonts/symbols \"$src\" (want \"component\" or \"none\"; \"bundled\" means the font is compiled in): build with --no-default-features --features gpu" >&2
+      return 1;;
+  esac
 }
 if [ -n "$MANIFEST" ]; then
   echo "==> checking the component list the binary carries"
@@ -315,6 +319,14 @@ case "$PREFIX" in
   /*) ;;
   *) PREFIX="$(pwd -P)/$PREFIX";;
 esac
+# /x/ and /x are the same prefix (and so are /x//y and /x/y): the ownership test below compares paths.
+while :; do
+  case "$PREFIX" in
+    ?*//*) PREFIX="$(printf '%s\n' "$PREFIX" | sed 's|//*|/|g')";;
+    ?*/) PREFIX="${PREFIX%/}";;
+    *) break;;
+  esac
+done
 # The generated files (menu entries, uninstall.sh) cannot carry these characters.
 case "$PREFIX" in
   *'"'*|*'$'*|*'`'*|*'|'*|*'&'*|*'\'*|*'%'*|*'
@@ -373,9 +385,10 @@ register() {
 # file next to the uninstall.sh that install wrote.
 bin_is_ours() {
   if [ -L "$BIN/ferrum" ]; then
-    [ "$(readlink "$BIN/ferrum")" = "$LIB/ferrum" ]
+    [ "$(readlink "$BIN/ferrum" | sed 's|//*|/|g')" = "$LIB/ferrum" ]
   elif [ -f "$BIN/ferrum" ]; then
-    [ -f "$SHARE/uninstall.sh" ]
+    # an older install: its uninstall.sh is there and the current layout's LIB is not
+    [ -f "$SHARE/uninstall.sh" ] && [ ! -e "$LIB" ]
   else
     return 1
   fi
@@ -784,6 +797,19 @@ if [ "$CHECK" = 1 ]; then
   [ ! -e "$CK/p-foreign/lib" ] || fail "install.sh wrote files before it refused a foreign bin/ferrum"
   run_install "$CK/p-foreign" --uninstall
   [ "$(readlink "$CK/p-foreign/bin/ferrum")" = "$CK/elsewhere" ] || fail "install.sh --uninstall removed a bin/ferrum link that points elsewhere"
+  # a plain file at bin/ferrum is an older install's only with its uninstall.sh and no lib/ferrum: a user's own file
+  # next to a current install (lib/ferrum, uninstall.sh) is refused on install and survives --uninstall
+  run_install "$CK/p-own"
+  rm -f "$CK/p-own/bin/ferrum"; printf 'mine' > "$CK/p-own/bin/ferrum"
+  refuses_install "$CK/p-own" || fail "install.sh replaced a user's own plain bin/ferrum next to a current install"
+  run_install "$CK/p-own" --uninstall
+  [ "$(cat "$CK/p-own/bin/ferrum" 2>/dev/null)" = mine ] || fail "install.sh --uninstall removed a user's own plain bin/ferrum after a current install"
+  [ ! -e "$CK/p-own/lib/ferrum" ] || fail "install.sh --uninstall left lib/ferrum beside a user's own bin/ferrum"
+  # a trailing slash on PREFIX is the same prefix: reinstall and uninstall own the link made without it
+  run_install "$CK/p-slash"
+  run_install "$CK/p-slash/"
+  run_install "$CK/p-slash//" --uninstall
+  { [ ! -e "$CK/p-slash/bin/ferrum" ] && [ ! -L "$CK/p-slash/bin/ferrum" ] && [ ! -e "$CK/p-slash/lib/ferrum" ]; } || fail "a PREFIX with a trailing slash does not own what the same PREFIX without it installed"
   # a relative PREFIX and a PREFIX with a space
   mkdir -p "$CK/rel.home"
   (cd "$CK" && "${XDGLESS[@]}" HOME="$CK/rel.home" PREFIX=p-rel FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" >/dev/null 2>&1) || fail "install.sh with a relative PREFIX failed"
@@ -820,10 +846,13 @@ fi
 
 # ---- into place -------------------------------------------------------------------------------
 # Only now (the run, and --check when asked, succeeded) do the packages reach the output directory.
-if [ "$DEV_NO_COMPONENTS" = 1 ]; then
-  # a development run must not leave a release's component packages beside it
-  rm -f "$FINAL_OUT/ferrum-symbols-font_${VERSION}_all.deb" "$FINAL_OUT/ferrum-server_${VERSION}_amd64.deb"
-fi
-mv -f "$TAR" "${DEBS[@]}" "$FINAL_OUT/"
+# The files are first moved to a temporary directory inside the output directory (same filesystem,
+# so every later move is a rename), then renamed into place: a failure cannot leave a mixed set.
+# A development run (names with -dev) leaves a release's packages in the same directory alone.
+FINAL_STAGE="$(mktemp -d "$FINAL_OUT/.ferrum-pkg.XXXXXX")"
+trap 'rm -rf "$WORK" "$FINAL_STAGE"' EXIT
+for f in "$TAR" "${DEBS[@]}"; do cp "$f" "$FINAL_STAGE/$(basename "$f")"; done
+for f in "$TAR" "${DEBS[@]}"; do mv -f "$FINAL_STAGE/$(basename "$f")" "$FINAL_OUT/$(basename "$f")"; done
+rmdir "$FINAL_STAGE"
 echo "written to $FINAL_OUT:"
 for f in "$TAR" "${DEBS[@]}"; do ls -l "$FINAL_OUT/$(basename "$f")"; done
