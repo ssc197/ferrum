@@ -2,6 +2,7 @@
 name = "ferrum-vault"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Ferrum Vault, headless: the encrypted vault file for API keys and MCP tokens, the connection model, the import parsers, the request engine (URL rule, HTTP, masking, limits) and the call log"
 
 # `chacha20poly1305` (XChaCha20-Poly1305), `zeroize`,

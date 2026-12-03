@@ -2,6 +2,7 @@
 name = "ferrum-grammar-pack"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "The tree-sitter grammars as four shared libraries (downloadable components)"
 
 # One library per group, built with exactly one feature on (scripts/build-grammars.sh).

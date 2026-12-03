@@ -2,6 +2,7 @@
 name = "ferrum-collab"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Ferrum real-time collaboration, headless: secure transport, sync state machines, presence model, jail and invite links"
 
 # `snow` without its `std` feature: `std` names `ring/std` and

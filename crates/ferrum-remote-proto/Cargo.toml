@@ -2,6 +2,7 @@
 name = "ferrum-remote-proto"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Ferrum remote protocol: message types, framing, flow control, versioning (no OS IO, no platform code)"
 
 # Only `log`: the same crate is compiled into the Windows client and the

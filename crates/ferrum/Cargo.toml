@@ -2,6 +2,7 @@
 name = "ferrum"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Ferrum: a native, lightweight code editor with VS Code's UX"
 
 [lib]

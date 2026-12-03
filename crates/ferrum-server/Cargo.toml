@@ -2,6 +2,7 @@
 name = "ferrum-server"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Headless Ferrum server for remote (WSL) development: hosts the workspace, LSP and terminal services behind ferrum-remote-proto"
 
 [[bin]]
