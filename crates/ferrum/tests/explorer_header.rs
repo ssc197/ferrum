@@ -120,3 +120,52 @@ fn refresh_shows_a_file_created_behind_ferrums_back_and_collapse_collapses() {
     let names: Vec<&str> = st["sidebarViews"][0]["state"]["rows"].as_array().unwrap().iter().filter(|r| r["shown"] == true).filter_map(|r| r["name"].as_str()).collect();
     assert!(!names.contains(&"s.txt"), "{names:?}");
 }
+
+/// The Explorer takes the focus (the first row, the folder `sub`, is auto-selected); `keys`
+/// are what the user does next; then the New File icon (or the palette command) creates
+/// `made.txt`. Returns where it was created.
+fn created_in(keys: &str, by_command: bool) -> &'static str {
+    let e = env();
+    let act = if by_command { "cmd explorer.newFile\nsettle\n".to_string() } else { icon(NEW_FILE) };
+    run(&e, &format!("settle\n{FOCUSED}{keys}{act}type made.txt\nkey enter\nsettle"));
+    if e.ws.join("sub/made.txt").is_file() {
+        "sub"
+    } else if e.ws.join("made.txt").is_file() {
+        "root"
+    } else {
+        "nowhere"
+    }
+}
+
+#[test]
+fn an_untouched_auto_selection_creates_at_the_root_by_icon_and_by_command() {
+    assert_eq!(created_in("", false), "root");
+    assert_eq!(created_in("", true), "root", "the palette command picks the icon's target");
+}
+
+#[test]
+fn moving_the_selection_with_the_keys_ends_the_auto_state() {
+    // Down then Up lands on the same folder again: the user chose it
+    assert_eq!(created_in("key down\nkey up\nsettle\n", false), "sub");
+    assert_eq!(created_in("key down\nkey up\nsettle\n", true), "sub");
+}
+
+#[test]
+fn expanding_the_auto_selected_folder_with_right_ends_the_auto_state() {
+    assert_eq!(created_in("key right\nsettle\n", false), "sub");
+    assert_eq!(created_in("key right\nsettle\n", true), "sub");
+}
+
+#[test]
+fn new_file_on_a_collapsed_root_expands_it_and_shows_the_name_row() {
+    let e = env();
+    let st = run(&e, "settle\ncmd workbench.view.explorer\nsettle");
+    let a = &st["sidebarViews"][0]["state"]["headerActions"][0]["rect"];
+    let side = &st["layout"]["sidebar"];
+    let (x, y) = (side[0].as_f64().unwrap() + 90.0, a[1].as_f64().unwrap() + a[3].as_f64().unwrap() / 2.0);
+    let c = run(&e, &format!("settle\n{FOCUSED}click {x} {y}\nsettle"));
+    assert_eq!(c["sidebarViews"][0]["state"]["collapsed"], true, "the click collapsed the section");
+    let st = run(&e, &format!("settle\n{FOCUSED}click {x} {y}\nsettle\n{}settle", icon(NEW_FILE)));
+    assert!(!editing(&st).is_null(), "{}", st["sidebarViews"][0]["state"]);
+    assert_eq!(st["sidebarViews"][0]["state"]["collapsed"], false, "the section is expanded");
+}

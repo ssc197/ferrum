@@ -7,6 +7,7 @@ agent.discardHeldMessage agents
 agent.followInSideGroup agents
 agent.followOff agents
 agent.followPeek agents
+agent.historyTab.action agents
 agent.keepTurn agents
 agent.pause agents
 agent.refreshAgents agents

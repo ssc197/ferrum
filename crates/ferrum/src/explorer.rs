@@ -132,7 +132,7 @@ impl Explorer {
             return;
         }
         ws.tree.reveal(path);
-        self.selected = Some(path.clone());
+        self.set_selected(Some(path.clone()));
         self.pending_reveal = Some(path.clone());
         self.try_scroll_reveal(wb);
     }
@@ -167,7 +167,7 @@ impl Explorer {
             next += step;
         }
         if let Some((p, ..)) = Self::row_path(wb, next as usize) {
-            self.selected = Some(p);
+            self.set_selected(Some(p));
         }
         self.ensure_selected_visible(wb);
     }
@@ -179,7 +179,7 @@ impl Explorer {
         }
         let i = if last { n - 1 } else { 0 };
         if let Some((p, ..)) = Self::row_path(wb, i) {
-            self.selected = Some(p);
+            self.set_selected(Some(p));
         }
         self.ensure_selected_visible(wb);
     }
@@ -190,6 +190,7 @@ impl Explorer {
 
     /// Left arrow: collapse, or go to the parent.
     pub fn collapse(&mut self, wb: &mut Workbench) {
+        self.auto_selected = None;
         let Some(i) = self.selected_index(wb) else { return };
         let Some((p, is_dir, expanded)) = Self::row_path(wb, i) else { return };
         if is_dir && expanded {
@@ -199,13 +200,14 @@ impl Explorer {
         } else if let Some(parent) = p.parent()
             && wb.workspace.as_ref().is_some_and(|w| parent != w.root)
         {
-            self.selected = Some(parent);
+            self.set_selected(Some(parent));
             self.ensure_selected_visible(wb);
         }
     }
 
     /// Right arrow: expand, or go to the first child.
     pub fn expand(&mut self, wb: &mut Workbench) {
+        self.auto_selected = None;
         let Some(i) = self.selected_index(wb) else { return };
         let Some((p, is_dir, expanded)) = Self::row_path(wb, i) else { return };
         if !is_dir {
@@ -221,6 +223,7 @@ impl Explorer {
     }
 
     pub fn toggle(&mut self, wb: &mut Workbench) {
+        self.auto_selected = None;
         let Some(i) = self.selected_index(wb) else { return };
         if let Some((p, true, _)) = Self::row_path(wb, i)
             && let Some(ws) = wb.workspace.as_mut()
@@ -231,6 +234,7 @@ impl Explorer {
 
     /// Enter: open the file (pinned) or toggle the folder.
     pub fn select(&mut self, wb: &mut Workbench, cx: &mut Cx) {
+        self.auto_selected = None;
         let Some(i) = self.selected_index(wb) else { return };
         let Some((p, is_dir, _)) = Self::row_path(wb, i) else { return };
         if is_dir {
@@ -242,6 +246,13 @@ impl Explorer {
         }
     }
 
+    /// The selection changed by the user or by an action: it is no longer the one
+    /// `on_focus` made on its own (`auto_selected`).
+    fn set_selected(&mut self, p: Option<HostPath>) {
+        self.selected = p;
+        self.auto_selected = None;
+    }
+
     pub fn selected_path(&self) -> Option<HostPath> {
         self.selected.clone()
     }
@@ -250,7 +261,10 @@ impl Explorer {
     /// (Whether a path is a folder comes from the tree, never from the local disk.)
     fn target_dir(&self, wb: &Workbench, explicit: Option<&HostPath>) -> Option<HostPath> {
         let ws = wb.workspace.as_ref()?;
-        let p = explicit.cloned().or_else(|| self.selected.clone());
+        // a selection the Explorer made by itself on focus is not a choice: the root
+        // (one rule for the header icon and the commands)
+        let own = self.selected.is_some() && self.selected == self.auto_selected;
+        let p = explicit.cloned().or_else(|| if own { None } else { self.selected.clone() });
         match p {
             Some(p) if p == ws.root || ws.tree.entry_is_dir(&p) == Some(true) => Some(p),
             Some(p) if !p.starts_with(&ws.root) => Some(ws.root.clone()),
@@ -261,6 +275,8 @@ impl Explorer {
 
     pub fn start_new(&mut self, wb: &mut Workbench, folder: bool, at: Option<&HostPath>) {
         let Some(dir) = self.target_dir(wb, at) else { return };
+        // the name row is painted in the expanded section only
+        self.collapsed = false;
         if let Some(ws) = wb.workspace.as_mut()
             && dir != ws.root
         {
@@ -280,6 +296,7 @@ impl Explorer {
     }
 
     pub fn start_rename(&mut self, wb: &mut Workbench, at: Option<&HostPath>) {
+        self.auto_selected = None;
         let Some(p) = at.cloned().or_else(|| self.selected.clone()) else {
             return;
         };
@@ -291,7 +308,7 @@ impl Explorer {
         let stem = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
         input.set_selection(0, stem);
         input.set_focused(true);
-        self.selected = Some(p.clone());
+        self.set_selected(Some(p.clone()));
         self.edit = Some(InlineEdit {
             kind: EditKind::Rename(p),
             input,
@@ -314,20 +331,20 @@ impl Explorer {
                 // is being written (the documents' lanes), then the tree performs it.
                 if let Some(parent) = p.parent() {
                     let to = parent.join(&name);
-                    self.selected = Some(to.clone());
+                    self.set_selected(Some(to.clone()));
                     wb.request_move(cx, &p, &to, crate::docs::lane::MoveExec::Tree);
                 }
             }
             EditKind::NewFile(dir) => {
                 let path = dir.join(&name);
                 ws.tree.create_file(&path);
-                self.selected = Some(path.clone());
+                self.set_selected(Some(path.clone()));
                 wb.pending_open_after_create = Some(path);
             }
             EditKind::NewFolder(dir) => {
                 let path = dir.join(&name);
                 ws.tree.create_dir(&path);
-                self.selected = Some(path);
+                self.set_selected(Some(path));
             }
         }
         cx.request_redraw();
@@ -493,6 +510,7 @@ impl SidebarView for Explorer {
                 "rect": [g.rect.x, g.rect.y, g.rect.w, g.rect.h],
                 "mark": g.mark,
             })).collect::<Vec<_>>(),
+            "collapsed": self.collapsed,
             "headerActions": self.action_rects.iter().map(|(r, c)| json!({"command": c, "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "openFolderButton": self.open_folder_button.map(|r| json!([r.x, r.y, r.w, r.h])),
         })
@@ -836,8 +854,7 @@ impl SidebarView for Explorer {
                             // commands (which look the Explorer up) would find nothing: do it here.
                             "explorer.newFile" | "explorer.newFolder" => {
                                 wb.focus_sidebar(cx);
-                                let root = (self.selected.is_some() && self.selected == self.auto_selected).then(|| wb.workspace.as_ref().map(|w| w.root.clone())).flatten();
-                                self.start_new(wb, cmd == "explorer.newFolder", root.as_ref());
+                                self.start_new(wb, cmd == "explorer.newFolder", None);
                             }
                             _ => {
                                 wb.run_command(cx, cmd, &Value::Null);
@@ -868,7 +885,7 @@ impl SidebarView for Explorer {
                 match button {
                     MouseButton::Left => {
                         let Some((p, is_dir, _)) = hit else {
-                            self.selected = None;
+                            self.set_selected(None);
                             self.extra.clear();
                             cx.request_redraw();
                             return true;
@@ -877,7 +894,8 @@ impl SidebarView for Explorer {
                         if ctrl {
                             // Ctrl+click: add to / remove from the selection (nothing opens)
                             if self.selected.as_ref() == Some(&p) {
-                                self.selected = self.extra.pop();
+                                let next = self.extra.pop();
+                                self.set_selected(next);
                             } else if let Some(i) = self.extra.iter().position(|x| *x == p) {
                                 self.extra.remove(i);
                             } else if let Some(s) = self.selected.replace(p) {
@@ -891,7 +909,7 @@ impl SidebarView for Explorer {
                         if !self.extra.contains(&p) && self.selected.as_ref() != Some(&p) {
                             self.extra.clear();
                         }
-                        self.selected = Some(p.clone());
+                        self.set_selected(Some(p.clone()));
                         if is_dir {
                             if let Some(ws) = wb.workspace.as_mut() {
                                 ws.tree.toggle(&p);
@@ -914,7 +932,7 @@ impl SidebarView for Explorer {
                     MouseButton::Right => {
                         let path = hit.map(|h| h.0);
                         if path.is_some() {
-                            self.selected = path.clone();
+                            self.set_selected(path.clone());
                         }
                         self.context_menu(wb, *pos, path);
                         cx.request_redraw();
