@@ -146,6 +146,10 @@ else
 fi
 echo "==> checking the binary has no bundled symbols font"
 no_bundled_font "$BIN" || exit 1
+if [ "$HAVE_COMPONENTS" = 1 ]; then
+  echo "==> checking the licences of the components"
+  bash "$REPO/scripts/check-licenses.sh" --components "$COMPONENTS" > /dev/null || { echo "scripts/check-licenses.sh --components $COMPONENTS failed (run it to see why)" >&2; exit 1; }
+fi
 if [ "$HAVE_COMPONENTS" = 1 ] && [ -f "$COMPONENTS/.incomplete" ]; then
   echo "WARNING: --allow-incomplete: the component list is incomplete; do not release these packages." >&2
 fi

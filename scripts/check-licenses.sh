@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 # Check the licences of the third-party crates against scripts/licenses-allowed.txt.
 #
-# Usage: scripts/check-licenses.sh [-p PACKAGE]... [--list]
+# Usage: scripts/check-licenses.sh [-p PACKAGE]... [--list] [--components DIR]
 #   (no -p)       every crate of Cargo.lock (all platforms, normal, build and dev dependencies)
 #   -p PACKAGE    only the crates this workspace package ships with or builds with: its normal
 #                 and build dependencies, transitively (repeatable)
 #   --list        also print every crate with the licence it passes under
+#   --components DIR
+#                 check a components directory as scripts/release-components.sh writes it (it
+#                 holds components.tsv) instead of the crates of Cargo.lock: every component
+#                 must have its licences, checked per component. symbols-font: the file in DIR
+#                 is byte for byte the font the [assets] section lists, whose five licence files
+#                 (SymbolsNerdFont-*.txt) exist, name its licences and are the texts those need
+#                 (the packages put those files beside the font: the .deb of the font, the
+#                 tar.gz's licenses/ and components/symbols-font/, the zip's
+#                 components\symbols-font\, the MSI's install folder). server-*: the crates the
+#                 server (package ferrum-server) is built from pass the crate check. A component
+#                 with no rule here fails: a new component needs its rule before it is released.
 #
 # A crate passes when its SPDX expression can be satisfied with the allowed licences ("A
 # OR B": one side; "A AND B": both; "A WITH exception": A; the legacy "A/B" is "A OR B").
@@ -22,24 +33,31 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 ALLOWED="${FERRUM_LICENSES_ALLOWED:-$REPO/scripts/licenses-allowed.txt}"
 ROOTS=()
+COMPONENTS=""
 LIST=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -p) [ $# -ge 2 ] || { echo "-p needs a package" >&2; exit 2; }; ROOTS+=("$2"); shift 2;;
     --list) LIST=1; shift;;
-    -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    --components) [ $# -ge 2 ] || { echo "--components needs a directory" >&2; exit 2; }; COMPONENTS="$2"; shift 2;;
+    -h|--help) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1" >&2; exit 2;;
   esac
 done
 
+if [ -n "$COMPONENTS" ]; then
+  [ -d "$COMPONENTS" ] || { echo "--components: $COMPONENTS is not a directory" >&2; exit 2; }
+  [ -s "$COMPONENTS/components.tsv" ] || { echo "--components: $COMPONENTS/components.tsv is missing or empty (the output of scripts/release-components.sh)" >&2; exit 2; }
+  COMPONENTS="$(cd "$COMPONENTS" && pwd -P)"
+fi
 META="$(mktemp)"
 trap 'rm -f "$META"' EXIT
 cargo metadata --manifest-path "$REPO/Cargo.toml" --format-version 1 --locked > "$META"
 
-python3 -I - "$META" "$ALLOWED" "$LIST" "${ROOTS[@]}" <<'PY'
-import json, re, sys
+python3 -I - "$META" "$ALLOWED" "$LIST" "$COMPONENTS" "${ROOTS[@]}" <<'PY'
+import hashlib, json, os, re, sys
 
-meta_path, allowed_path, list_all, roots = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4:]
+meta_path, allowed_path, list_all, comp_dir, roots = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4], sys.argv[5:]
 allowed = {}  # licence -> rank (its line in the file): "A OR B" reports the better ranked side
 asset_allowed = []  # licences allowed for bundled assets only ([asset-licenses])
 assets = []   # (path, licence expression, [licence files]) from the [assets] section
@@ -61,6 +79,30 @@ for line in open(allowed_path, encoding="utf-8"):
         allowed[line] = len(allowed)
 meta = json.load(open(meta_path, encoding="utf-8"))
 pkgs = {p["id"]: p for p in meta["packages"]}
+
+# --components: which components the directory holds (components.tsv: id, file, size, sha256).
+comp_failed = []
+comp_files = {}  # id -> file name
+if comp_dir:
+    for n, line in enumerate(open(os.path.join(comp_dir, "components.tsv"), encoding="utf-8"), 1):
+        line = line.rstrip("\r\n")
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 4:
+            comp_failed.append("components.tsv line %d: want id, file, size, sha256" % n)
+            continue
+        comp_files[cols[0].strip()] = cols[1].strip()
+    if not comp_files and not comp_failed:
+        comp_failed.append("components.tsv lists no component")
+    if any(i.startswith("server-") for i in comp_files):
+        roots = sorted(set(roots) | {"ferrum-server"})
+    for i in comp_files:
+        if i != "symbols-font" and not i.startswith("server-"):
+            comp_failed.append("%s: no licence rule for this component (add one to scripts/check-licenses.sh --components)" % i)
+    for i, f in comp_files.items():
+        if not os.path.isfile(os.path.join(comp_dir, f)):
+            comp_failed.append("%s: %s is listed in components.tsv but missing from %s" % (i, f, comp_dir))
 
 def tokens(expr):
     expr = expr.replace("/", " OR ")
@@ -147,6 +189,8 @@ if roots:
         seen.add(i)
         todo.extend(deps.get(i, []))
     ids = seen
+elif comp_dir:
+    ids = set()  # no server component: no crate belongs to the components
 else:
     ids = set(pkgs)
 
@@ -182,7 +226,6 @@ for g in sorted(used):
 # Bundled assets: each listed file and its licence files exist, the expression is allowed
 # (crate licences plus [asset-licenses]), every licence it names whose text is known is in
 # one of the licence files, and no font file in a listed directory is missing from the list.
-import os
 repo = os.path.dirname(os.path.abspath(allowed_path)) + "/.."
 asset_failed = []
 LICENCE_TEXT = {
@@ -195,6 +238,14 @@ LICENCE_TEXT = {
 crate_allowed = dict(allowed)
 for a in asset_allowed:
     allowed.setdefault(a, len(allowed))
+if comp_dir:
+    # Only the assets that are components: the file name in components.tsv names the [assets] entry.
+    wanted = set(comp_files.values())
+    asset_entries = [e for e in assets if e is not None and os.path.basename(e[0]) in wanted]
+    for i, f in comp_files.items():
+        if not i.startswith("server-") and i == "symbols-font" and not any(os.path.basename(e[0]) == f for e in asset_entries):
+            comp_failed.append("%s: %s is not listed under [assets] (no licence is recorded for it)" % (i, f))
+    assets = asset_entries
 listed = set()
 for entry in assets:
     if entry is None:
@@ -223,11 +274,30 @@ for entry in assets:
             asset_failed.append("%s: no licence file (%s) has the %s text" % (path, ", ".join(lic_files), lic))
 allowed.clear()
 allowed.update(crate_allowed)
-for d in sorted({os.path.dirname(p) for p in listed}):
+for d in sorted({os.path.dirname(p) for p in listed} if not comp_dir else ()):
     for f in sorted(os.listdir(os.path.join(repo, d))):
         rel = os.path.normpath(os.path.join(d, f))
         if f.lower().endswith((".ttf", ".otf", ".ttc", ".woff", ".woff2")) and rel not in listed:
             asset_failed.append("%s: bundled but not listed under [assets]" % rel)
+if comp_dir:
+    # The licences are those of the very file in the directory, and every one of the five ships with it.
+    for e in assets:
+        shipped = os.path.join(comp_dir, os.path.basename(e[0]))
+        if os.path.isfile(shipped):
+            sha = lambda q: hashlib.sha256(open(q, "rb").read()).hexdigest()
+            if sha(shipped) != sha(os.path.join(repo, e[0])):
+                comp_failed.append("%s: the file in %s is not the font %s that the licences are recorded for" % (os.path.basename(e[0]), comp_dir, e[0]))
+        fonts_dir = os.path.join(repo, os.path.dirname(e[0]))
+        ship = sorted(f for f in os.listdir(fonts_dir) if f.startswith("SymbolsNerdFont-") and f.endswith(".txt"))
+        have = sorted(os.path.basename(x) for x in e[2])
+        if len(ship) != 5 or ship != have:
+            comp_failed.append("%s: its licence files in [assets] (%s) are not the five SymbolsNerdFont-*.txt of the font directory (%s)" % (e[0], ", ".join(have), ", ".join(ship)))
+        for f in ship:
+            if os.path.getsize(os.path.join(fonts_dir, f)) == 0:
+                comp_failed.append("%s is empty" % f)
+    print("%d component(s) checked: %s" % (len(comp_files), ", ".join(sorted(comp_files)) or "none"))
+    for f in comp_failed:
+        asset_failed.append(f)
 print("%d bundled asset(s) checked: %s" % (len(assets), "; ".join(sorted({e[1] for e in assets if e})) or "none"))
 if asset_failed:
     print("%d asset problem(s):" % len(asset_failed))

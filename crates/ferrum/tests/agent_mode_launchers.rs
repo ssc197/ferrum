@@ -249,6 +249,42 @@ fn the_msi_ships_the_symbols_font_as_a_component_and_leaves_the_others_alone() {
     assert_eq!(guids.len(), n, "component GUIDs are unique");
 }
 
+/// The portable zip (`build-windows.ps1 -Package`): the marker names are read from
+/// `Feature::id` in features.rs by the script, never listed in it, so they cannot drift from
+/// `Feature::ALL`. The script's extraction is run here the way PowerShell runs it: the body of
+/// `pub fn id(self)` up to the first line that is a lone four-space `}`, then every `=> "<id>"`.
+#[test]
+fn the_portable_zip_takes_its_markers_from_the_feature_ids() {
+    let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap();
+    let src = std::fs::read_to_string(repo().join("crates/ferrum/src/features.rs")).unwrap();
+    // the anchors the script uses are the ones this test runs
+    assert!(ps.contains("pub fn id\\(self\\)[^{]*\\{(.*?)\\r?\\n    \\}"), "the script's pattern for Feature::id changed: update this test");
+    assert!(ps.contains("crates\\ferrum\\src\\features.rs") && ps.contains("'=>\\s*\"([A-Za-z0-9-]+)\"'"));
+    let at = src.find("pub fn id(self)").expect("Feature::id");
+    let body_start = at + src[at..].find('{').unwrap() + 1;
+    let body_end = body_start + src[body_start..].find("\n    }").expect("end of Feature::id");
+    let body = &src[body_start..body_end];
+    let mut ids: Vec<String> = Vec::new();
+    for part in body.split("=>").skip(1) {
+        let q = part.trim_start();
+        assert!(q.starts_with('"'), "an arm of Feature::id that is not a string: {q:.40}");
+        ids.push(q[1..1 + q[1..].find('"').unwrap()].to_string());
+    }
+    assert_eq!(body.matches("Feature::").count(), ids.len(), "every arm of Feature::id has a string id");
+    let want: Vec<String> = ferrum::features::Feature::ALL.iter().map(|f| f.id().to_string()).collect();
+    assert_eq!(ids, want, "the ids the script reads against Feature::ALL");
+    // no id is written into the script (Collaboration is named: it is the one left out)
+    for id in want.iter().filter(|i| *i != "collaboration") {
+        assert!(!ps.contains(&format!("\"{id}\"")), "build-windows.ps1 hard-codes the feature id {id}: read it from features.rs");
+    }
+    assert!(ps.contains("-cne \"collaboration\"") && ps.contains("@(\"installed\") + $featureIds"));
+    // the zip's layout: markers, the font component with its licences beside it, no licences at the root
+    assert!(ps.contains("Join-Path $stage \"features\"") && ps.contains("Join-Path $stage \"components\\symbols-font\""));
+    assert!(ps.contains("Copy-Item (Join-Path $bin \"SymbolsNerdFont-*.txt\") $zipFont"));
+    assert!(!ps.contains("SymbolsNerdFont-*.txt\") $stage"), "the zip's root must not hold the font's licences");
+    assert!(ps.contains("features/collaboration") && ps.contains("scripts/check-licenses.sh --components dist/components"));
+}
+
 #[test]
 fn the_xml_check_finds_broken_documents() {
     assert!(xml_well_formed("<a><b x=\"1>2\"/></a>").is_ok());

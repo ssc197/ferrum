@@ -5,7 +5,9 @@
 #   .\build-windows.ps1 -Package        # build the components in WSL (dist\components), then the exe that
 #                                       # carries their manifest, then dist\:
 #                                       #   Ferrum-<version>-x64.msi (per-user installer, needs WiX)
-#                                       #   Ferrum-<version>-x64.zip (portable)
+#                                       #   Ferrum-<version>-x64.zip (portable: ferrum.exe, features\installed and a
+#                                       #     marker per feature but Collaboration, components\symbols-font\ with the
+#                                       #     font and its licences)
 #                                       # <version> is read from crates\ferrum\Cargo.toml.
 #
 # Prerequisites (see docs\WINDOWS.md): rustup with the stable-x86_64-pc-windows-msvc
@@ -119,6 +121,11 @@ if ($Package) {
     if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
     if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
     if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
+    # The licences, per component: the font in dist\components is the font whose five licence files go beside
+    # it in the zip, and the server's crates pass the licence check (WSL: it needs cargo).
+    Step "checking the licences of the components (scripts/check-licenses.sh --components)"
+    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/check-licenses.sh --components dist/components
+    if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh --components dist/components failed in WSL (see its output above)" }
     try {
         $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
         # No bundled symbols font: it is the component `symbols-font`, installed beside the exe by the
@@ -236,6 +243,19 @@ if ($Package) {
     # The empty feature marker the MSI installs under each name (packaging\windows\feature-marker.txt).
     $marker = Join-Path $PSScriptRoot "packaging\windows\feature-marker.txt"
     if (-not (Test-Path $marker) -or (Get-Item $marker).Length -ne 0) { throw "$marker must exist and be empty" }
+    # The marker names are the ids of crates\ferrum\src\features.rs (Feature::id), read from there so they cannot
+    # drift (scripts/package-linux.sh reads them the same way; crates\ferrum\tests\agent_mode_launchers.rs checks
+    # this script against Feature::ALL). Every feature but Collaboration gets a marker: it is chosen later.
+    $featuresSrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "crates\ferrum\src\features.rs")
+    $idFn = [regex]::Match($featuresSrc, '(?s)pub fn id\(self\)[^{]*\{(.*?)\r?\n    \}')
+    if (-not $idFn.Success) { throw "no Feature::id in crates\ferrum\src\features.rs" }
+    $allIds = @([regex]::Matches($idFn.Groups[1].Value, '=>\s*"([A-Za-z0-9-]+)"') | ForEach-Object { $_.Groups[1].Value })
+    if ($allIds.Count -ne [regex]::Matches($idFn.Groups[1].Value, 'Feature::').Count) { throw "the feature ids read from features.rs ($($allIds -join ', ')) are not all of Feature::id's arms" }
+    if (-not ($allIds -ccontains "collaboration")) { throw "no collaboration id in Feature::id" }
+    $featureIds = @($allIds | Where-Object { $_ -cne "collaboration" })
+    if ($featureIds.Count -lt 1) { throw "no feature ids read from features.rs" }
+    $fontLicences = @(Get-ChildItem -Path (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts") -Filter "SymbolsNerdFont-*.txt" | ForEach-Object { $_.Name })
+    if ($fontLicences.Count -ne 5) { throw "expected the five SymbolsNerdFont-*.txt licence files, found $($fontLicences.Count)" }
 
     Step "portable zip"
     $stage = Join-Path $dist "Ferrum-$Version-x64"
@@ -243,13 +263,34 @@ if ($Package) {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Copy-Item $pexe $stage
     Copy-Item (Join-Path $bin "OFL-*.txt") $stage
-    Copy-Item (Join-Path $bin "SymbolsNerdFont-*.txt") $stage
+    # The features the user gets by default (same rule as the MSI, the .deb and the tar.gz): imported on a
+    # genuine first start only. No marker for Collaboration.
+    $zipFeatures = Join-Path $stage "features"
+    New-Item -ItemType Directory -Force -Path $zipFeatures | Out-Null
+    foreach ($n in (@("installed") + $featureIds)) { Copy-Item $marker (Join-Path $zipFeatures $n) }
+    # The symbols font is a component beside the exe (components\symbols-font\, the layout the MSI installs),
+    # and its licences sit with it: in the zip the font's licences are in the same folder as the font.
+    $zipFont = Join-Path $stage "components\symbols-font"
+    New-Item -ItemType Directory -Force -Path $zipFont | Out-Null
+    Copy-Item (Join-Path $fontDir $fc[1]) (Join-Path $zipFont $fc[1])
+    Copy-Item (Join-Path $bin "SymbolsNerdFont-*.txt") $zipFont
     Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
     $zip = Join-Path $dist "Ferrum-$Version-x64.zip"
     Remove-Item -Force $zip -ErrorAction SilentlyContinue
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
     Remove-Item -Recurse -Force $stage
+    # Look inside the finished zip (entry names with / whatever the separator Compress-Archive wrote).
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
+    try { $entries = @($za.Entries | ForEach-Object { $_.FullName.Replace('\', '/') } | Where-Object { -not $_.EndsWith("/") }) } finally { $za.Dispose() }
+    $need = @("ferrum.exe", "features/installed", "components/symbols-font/$($fc[1])")
+    $need += @($featureIds | ForEach-Object { "features/$_" })
+    $need += @($fontLicences | ForEach-Object { "components/symbols-font/$_" })
+    foreach ($e in $need) { if (-not ($entries -ccontains $e)) { throw "the zip lacks $e" } }
+    if ($entries -ccontains "features/collaboration") { throw "the zip holds features/collaboration: Collaboration is off at install" }
+    if (@($entries | Where-Object { $_.StartsWith("features/") }).Count -ne ($featureIds.Count + 1)) { throw "the zip holds other files under features/ than installed and $($featureIds -join ', ')" }
+    if (@($entries | Where-Object { $_.StartsWith("SymbolsNerdFont-") }).Count -ne 0) { throw "the font's licences must sit with the font (components/symbols-font/), not at the zip's root" }
     Write-Host ("zip: {0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
 
     $wix = Get-Command wix -ErrorAction SilentlyContinue
