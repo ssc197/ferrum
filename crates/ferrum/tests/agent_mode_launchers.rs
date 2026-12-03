@@ -275,13 +275,19 @@ fn the_portable_zip_takes_its_markers_from_the_feature_ids() {
     assert_eq!(ids, want, "the ids the script reads against Feature::ALL");
     // no id is written into the script (Collaboration is named: it is the one left out)
     for id in want.iter().filter(|i| *i != "collaboration") {
-        assert!(!ps.contains(&format!("\"{id}\"")), "build-windows.ps1 hard-codes the feature id {id}: read it from features.rs");
+        for q in ['"', '\''] {
+            assert!(!ps.contains(&format!("{q}{id}{q}")), "build-windows.ps1 hard-codes the feature id {id}: read it from features.rs");
+        }
     }
     assert!(ps.contains("-cne \"collaboration\"") && ps.contains("@(\"installed\") + $featureIds"));
     // the zip's layout: markers, the font component with its licences beside it, no licences at the root
     assert!(ps.contains("Join-Path $stage \"features\"") && ps.contains("Join-Path $stage \"components\\symbols-font\""));
     assert!(ps.contains("Copy-Item (Join-Path $bin \"SymbolsNerdFont-*.txt\") $zipFont"));
     assert!(!ps.contains("SymbolsNerdFont-*.txt\") $stage"), "the zip's root must not hold the font's licences");
+    // the zip is written with forward-slash entry names, not by Compress-Archive (backslashes on 5.1)
+    assert!(ps.contains("[System.IO.Compression.ZipFile]::Open(") && ps.contains("CreateEntryFromFile") && ps.contains(".Replace('\\', '/')"));
+    assert!(!ps.contains("Compress-Archive -"), "Compress-Archive writes backslash entry names on Windows PowerShell 5.1");
+    assert!(ps.contains("-Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot \"crates\\ferrum\\src\\features.rs\")"));
     assert!(ps.contains("features/collaboration") && ps.contains("scripts/check-licenses.sh --components dist/components"));
 }
 

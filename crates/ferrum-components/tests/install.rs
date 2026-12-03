@@ -33,6 +33,9 @@ fn folder_with_two_components_installs_both() {
     let st = tempfile::tempdir().unwrap();
     fs::write(src.path().join("ferrum-server-x86_64"), &a).unwrap();
     fs::write(src.path().join("symbols.ttf"), &b).unwrap();
+    // files that are not in the manifest (the font's licences, components.tsv of an offline folder) are ignored
+    fs::write(src.path().join("SymbolsNerdFont-LICENSE.txt"), b"licence").unwrap();
+    fs::write(src.path().join("components.tsv"), b"x").unwrap();
     let store = Store::new(st.path().join("components"));
     let out = install_from_path(src.path(), &m, V, &store).unwrap();
     assert_eq!(out.installed, vec!["server-x86_64".to_string(), "font-symbols".to_string()]);

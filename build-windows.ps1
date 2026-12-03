@@ -246,7 +246,7 @@ if ($Package) {
     # The marker names are the ids of crates\ferrum\src\features.rs (Feature::id), read from there so they cannot
     # drift (scripts/package-linux.sh reads them the same way; crates\ferrum\tests\agent_mode_launchers.rs checks
     # this script against Feature::ALL). Every feature but Collaboration gets a marker: it is chosen later.
-    $featuresSrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "crates\ferrum\src\features.rs")
+    $featuresSrc = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot "crates\ferrum\src\features.rs")
     $idFn = [regex]::Match($featuresSrc, '(?s)pub fn id\(self\)[^{]*\{(.*?)\r?\n    \}')
     if (-not $idFn.Success) { throw "no Feature::id in crates\ferrum\src\features.rs" }
     $allIds = @([regex]::Matches($idFn.Groups[1].Value, '=>\s*"([A-Za-z0-9-]+)"') | ForEach-Object { $_.Groups[1].Value })
@@ -278,12 +278,21 @@ if ($Package) {
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
     $zip = Join-Path $dist "Ferrum-$Version-x64.zip"
     Remove-Item -Force $zip -ErrorAction SilentlyContinue
-    Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
+    # Compress-Archive writes backslashes, which Python's zipfile and bsdtar on Linux keep as part of the name.
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $zroot = (Resolve-Path -LiteralPath $stage).ProviderPath.TrimEnd('\')
+    $zw = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        Get-ChildItem -LiteralPath $zroot -Recurse -File | ForEach-Object {
+            $zname = $_.FullName.Substring($zroot.Length + 1).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zw, $_.FullName, $zname, [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $zw.Dispose() }
     Remove-Item -Recurse -Force $stage
-    # Look inside the finished zip (entry names with / whatever the separator Compress-Archive wrote).
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # Look inside the finished zip: every entry name uses / and none is a folder.
     $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
-    try { $entries = @($za.Entries | ForEach-Object { $_.FullName.Replace('\', '/') } | Where-Object { -not $_.EndsWith("/") }) } finally { $za.Dispose() }
+    try { $entries = @($za.Entries | ForEach-Object { $_.FullName } | Where-Object { -not $_.EndsWith("/") }) } finally { $za.Dispose() }
+    if (@($entries | Where-Object { $_.Contains('\') }).Count -ne 0) { throw "the zip has entry names with a backslash" }
     $need = @("ferrum.exe", "features/installed", "components/symbols-font/$($fc[1])")
     $need += @($featureIds | ForEach-Object { "features/$_" })
     $need += @($fontLicences | ForEach-Object { "components/symbols-font/$_" })

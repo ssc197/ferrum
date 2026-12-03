@@ -18,8 +18,10 @@
 # Writes into DIR:
 #   ferrum-server-<version>-x86_64, ferrum-server-<version>-aarch64   scripts/build-server.sh builds
 #   SymbolsNerdFontMono-Regular.ttf                                   the symbols font
+#   SymbolsNerdFont-*.txt                                             its five licence files (not components)
 #   components.tsv                                                    the manifest (the one place it lives)
-#   ferrum-components-<version>-<target>.zip                          the component files at the zip's root
+#   ferrum-components-<version>-<target>.zip                          the component files and the font's
+#                                                                     licences at the zip's root (no components.tsv)
 # The manifest is computed after the last write to every file, so its hashes are those of the files
 # in DIR; those files are the ones to upload to the release. Then it prints "server lines:" and the
 # server lines of the manifest: the Windows and the Linux release are two runs of this script, and
@@ -46,7 +48,7 @@ while [ $# -gt 0 ]; do
     --target=*) ZIP_TARGET="${1#--target=}"; shift;;
     --target-dir) need_arg $# --target-dir; TARGET_DIR="$2"; shift 2;;
     --target-dir=*) TARGET_DIR="${1#--target-dir=}"; shift;;
-    -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) die "unknown argument: $1 (see --help)";;
   esac
 done
@@ -106,7 +108,10 @@ if [ "$AARCH64" = 1 ]; then
   cp -f "$BUILD/aarch64/ferrum-server-aarch64" "$NEW/ferrum-server-$VERSION-aarch64"
 fi
 cp -f "$FONT" "$NEW/SymbolsNerdFontMono-Regular.ttf"
-chmod 644 "$NEW"/ferrum-server-* "$NEW/SymbolsNerdFontMono-Regular.ttf"
+# The font's licences travel with it: in this directory and in the offline zip (they are not
+# components: the manifest ignores them, and Install from Folder looks only for manifest files).
+cp -f "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$NEW/"
+chmod 644 "$NEW"/ferrum-server-* "$NEW/SymbolsNerdFontMono-Regular.ttf" "$NEW"/SymbolsNerdFont-*.txt
 
 # ---- the offline zip, then the manifest (the zip is not a component and holds no hash) --------------
 # Reproducible: fixed order, no extra attributes (-X), best compression, no directory entries (-j),
@@ -117,6 +122,7 @@ FILES=()
 for f in "$NEW/ferrum-server-$VERSION-x86_64" "$NEW/ferrum-server-$VERSION-aarch64" "$NEW/SymbolsNerdFontMono-Regular.ttf"; do
   [ -f "$f" ] && FILES+=("$f")
 done
+for f in "$NEW"/SymbolsNerdFont-*.txt; do FILES+=("$f"); done
 ZIP_SUFFIX=""
 [ "$AARCH64" = 1 ] || ZIP_SUFFIX="-incomplete"
 ZIP="$NEW/ferrum-components-$VERSION-$ZIP_TARGET$ZIP_SUFFIX.zip"

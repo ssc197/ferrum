@@ -52,6 +52,39 @@ mkdir "$T/empty"
 expect_fail "no component file" bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/empty"
 pass "a directory without component files fails, and says why"
 
+# 2b. check-licenses.sh --components: the font's five licence files must be beside the font, and in
+#     an offline zip; a file that is not a manifest file is no component (stand-ins, no build)
+FD="$REPO/crates/ferrum-gfx/fonts"
+mkdir "$T/lic"
+cp "$FD/SymbolsNerdFontMono-Regular.ttf" "$FD"/SymbolsNerdFont-*.txt "$T/lic/"
+font_line="$(bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/lic")"
+printf '%s\n' "$font_line" > "$T/lic/components.tsv"
+python3 -I - "$T/lic" "$FD" <<'PYZ'
+import glob, os, sys, zipfile
+d, fd = sys.argv[1:3]
+with zipfile.ZipFile(os.path.join(d, "ferrum-components-1.2.3-linux-x86_64.zip"), "w") as z:
+    for f in ["SymbolsNerdFontMono-Regular.ttf"] + sorted(os.path.basename(p) for p in glob.glob(fd + "/SymbolsNerdFont-*.txt")):
+        z.write(os.path.join(d, f), f)
+PYZ
+LIC=(bash "$REPO/scripts/check-licenses.sh" --components)
+"${LIC[@]}" "$T/lic" > "$T/lic.out" 2>&1 || { cat "$T/lic.out" >&2; fail "check-licenses.sh --components on a complete stand-in directory"; }
+rm "$T/lic/SymbolsNerdFont-NOTICE.txt"
+expect_fail "SymbolsNerdFont-NOTICE.txt is not beside the font" "${LIC[@]}" "$T/lic"
+cp "$FD/SymbolsNerdFont-NOTICE.txt" "$T/lic/"
+python3 -I - "$T/lic" <<'PYZ'
+import os, sys, zipfile
+d = sys.argv[1]
+src = os.path.join(d, "ferrum-components-1.2.3-linux-x86_64.zip")
+with zipfile.ZipFile(src) as zi, zipfile.ZipFile(src + ".new", "w") as zo:
+    for n in zi.namelist():
+        if n != "SymbolsNerdFont-LICENSE.txt":
+            zo.writestr(n, zi.read(n))
+os.replace(src + ".new", src)
+PYZ
+expect_fail "SymbolsNerdFont-LICENSE.txt is not in the zip" "${LIC[@]}" "$T/lic"
+expect_fail "--components needs a directory" bash "$REPO/scripts/check-licenses.sh" --components ""
+pass "check-licenses.sh --components: licences beside the font and in the zip"
+
 # 3. check-built-manifest.sh against stub binaries. A stub writes the dump the real binary writes;
 #    like the real binary it carries the manifest text (here in a comment), as build.rs embeds it.
 make_stub() { # <path> <tsv the stub was "built" from>
@@ -147,7 +180,10 @@ for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf; do
   [ "$(printf '%s' "$line" | cut -f3)" = "$(wc -c < "$R/$f" | tr -d ' ')" ] || fail "size of $f"
 done
 grep -q '^server lines:' "$T/release.log" && grep -q "^server-x86_64	" "$T/release.log" || fail "the server lines are not printed"
-unzip -Z1 "$R/$ZIPN" | sort | tr '\n' ' ' | grep -qx "SymbolsNerdFontMono-Regular.ttf ferrum-server-$V-x86_64 " || fail "the zip does not hold exactly the two files at its root"
+WANT_ZIP="$( { echo "ferrum-server-$V-x86_64"; echo SymbolsNerdFontMono-Regular.ttf; (cd "$REPO/crates/ferrum-gfx/fonts" && ls SymbolsNerdFont-*.txt); } | LC_ALL=C sort | tr '\n' ' ')"
+[ "$(unzip -Z1 "$R/$ZIPN" | LC_ALL=C sort | tr '\n' ' ')" = "$WANT_ZIP" ] || fail "the zip does not hold exactly the server, the font and its five licence files at its root"
+for f in "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt; do cmp -s "$f" "$R/$(basename "$f")" || fail "$(basename "$f") beside the font differs from the repository's"; done
+bash "$REPO/scripts/check-licenses.sh" --components "$R" > "$T/lic-real.out" 2>&1 || { cat "$T/lic-real.out" >&2; fail "check-licenses.sh --components on the real output"; }
 pass "real build: files, manifest hashes and sizes, server lines, zip"
 [ -s "$R/.incomplete" ] && grep -q 'server-aarch64' "$R/.incomplete" || fail "no .incomplete marker naming server-aarch64"
 grep -q 'WARNING: --no-aarch64' "$T/release.log" || fail "no warning for --no-aarch64"

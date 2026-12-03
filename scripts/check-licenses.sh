@@ -12,9 +12,10 @@
 #                 must have its licences, checked per component. symbols-font: the file in DIR
 #                 is byte for byte the font the [assets] section lists, whose five licence files
 #                 (SymbolsNerdFont-*.txt) exist, name its licences and are the texts those need
-#                 (the packages put those files beside the font: the .deb of the font, the
-#                 tar.gz's licenses/ and components/symbols-font/, the zip's
-#                 components\symbols-font\, the MSI's install folder). server-*: the crates the
+#                 (the packages put those files with the font: the .deb of the font in
+#                 /usr/share/doc/ferrum-symbols-font/, the tar.gz in licenses/, the portable zip in
+#                 components\symbols-font\, the MSI in its install folder). In DIR they must be
+#                 beside the font, and in a ferrum-components-*.zip there. server-*: the crates the
 #                 server (package ferrum-server) is built from pass the crate check. A component
 #                 with no rule here fails: a new component needs its rule before it is released.
 #
@@ -39,8 +40,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -p) [ $# -ge 2 ] || { echo "-p needs a package" >&2; exit 2; }; ROOTS+=("$2"); shift 2;;
     --list) LIST=1; shift;;
-    --components) [ $# -ge 2 ] || { echo "--components needs a directory" >&2; exit 2; }; COMPONENTS="$2"; shift 2;;
-    -h|--help) sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    --components) [ $# -ge 2 ] && [ -n "$2" ] || { echo "--components needs a directory" >&2; exit 2; }; COMPONENTS="$2"; shift 2;;
+    -h|--help) sed -n '2,/^set -euo/{/^set -euo/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -295,6 +296,26 @@ if comp_dir:
         for f in ship:
             if os.path.getsize(os.path.join(fonts_dir, f)) == 0:
                 comp_failed.append("%s is empty" % f)
+            # beside the font in DIR: present, and the repository's text
+            beside = os.path.join(comp_dir, f)
+            if not os.path.isfile(beside):
+                comp_failed.append("%s: %s is not beside the font in %s" % (e[0], f, comp_dir))
+            elif open(beside, "rb").read() != open(os.path.join(fonts_dir, f), "rb").read():
+                comp_failed.append("%s: %s in %s is not the repository's licence text" % (e[0], f, comp_dir))
+        # an offline zip in DIR carries the font and the licences too
+        import glob, zipfile
+        for zp in sorted(glob.glob(os.path.join(comp_dir, "ferrum-components-*.zip"))):
+            zn = os.path.basename(zp)
+            try:
+                with zipfile.ZipFile(zp) as zf:
+                    names = set(zf.namelist())
+                    for f in ship + [os.path.basename(e[0])]:
+                        if f not in names:
+                            comp_failed.append("%s: %s is not in the zip" % (zn, f))
+                        elif zf.getinfo(f).file_size == 0:
+                            comp_failed.append("%s: %s is empty in the zip" % (zn, f))
+            except zipfile.BadZipFile:
+                comp_failed.append("%s is not a readable zip" % zn)
     print("%d component(s) checked: %s" % (len(comp_files), ", ".join(sorted(comp_files)) or "none"))
     for f in comp_failed:
         asset_failed.append(f)

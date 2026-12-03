@@ -148,16 +148,20 @@ echo "==> checking the binary has no bundled symbols font"
 no_bundled_font "$BIN" || exit 1
 if [ "$HAVE_COMPONENTS" = 1 ]; then
   echo "==> checking the licences of the components"
-  bash "$REPO/scripts/check-licenses.sh" --components "$COMPONENTS" > /dev/null || { echo "scripts/check-licenses.sh --components $COMPONENTS failed (run it to see why)" >&2; exit 1; }
+  LIC_OUT="$(bash "$REPO/scripts/check-licenses.sh" --components "$COMPONENTS" 2>&1)" || { printf '%s\n' "$LIC_OUT" >&2; echo "scripts/check-licenses.sh --components $COMPONENTS failed (see above)" >&2; exit 1; }
 fi
 if [ "$HAVE_COMPONENTS" = 1 ] && [ -f "$COMPONENTS/.incomplete" ]; then
   echo "WARNING: --allow-incomplete: the component list is incomplete; do not release these packages." >&2
 fi
 
+FINAL_STAGE=""
+trap 'rm -rf "${WORK:-}" "${FINAL_STAGE:-}"' EXIT
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-pkg.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
 FINAL_OUT="$OUT"
 mkdir -p "$FINAL_OUT"
+# A staging directory an earlier run left (it was killed between creating and removing it): only a
+# directory of exactly that name pattern, directly inside the output directory.
+find "$FINAL_OUT" -mindepth 1 -maxdepth 1 -type d -name '.ferrum-pkg.??????' -exec rm -rf {} + 2>/dev/null || true
 # Everything is written into the work directory and moved to the output directory only when the
 # run (and --check) succeeded: a failed run leaves no half set of packages there.
 OUT="$WORK/out"
@@ -326,7 +330,7 @@ esac
 # /x/ and /x are the same prefix (and so are /x//y and /x/y): the ownership test below compares paths.
 while :; do
   case "$PREFIX" in
-    ?*//*) PREFIX="$(printf '%s\n' "$PREFIX" | sed 's|//*|/|g')";;
+    *//*) PREFIX="$(printf '%s\n' "$PREFIX" | sed 's|//*|/|g')";;
     ?*/) PREFIX="${PREFIX%/}";;
     *) break;;
   esac
@@ -389,7 +393,7 @@ register() {
 # file next to the uninstall.sh that install wrote.
 bin_is_ours() {
   if [ -L "$BIN/ferrum" ]; then
-    [ "$(readlink "$BIN/ferrum" | sed 's|//*|/|g')" = "$LIB/ferrum" ]
+    [ "$(readlink "$BIN/ferrum" | sed 's|//*|/|g')" = "$(printf '%s\n' "$LIB/ferrum" | sed 's|//*|/|g')" ]
   elif [ -f "$BIN/ferrum" ]; then
     # an older install: its uninstall.sh is there and the current layout's LIB is not
     [ -f "$SHARE/uninstall.sh" ] && [ ! -e "$LIB" ]
@@ -739,9 +743,10 @@ if [ "$CHECK" = 1 ]; then
   tar -xzf "$TAR" -C "$CK"
   XDGLESS=(env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u XDG_DATA_DIRS)
   run_install() { # PREFIX args...
-    local pfx="$1"; shift
-    mkdir -p "$pfx.home"
-    "${XDGLESS[@]}" HOME="$pfx.home" PREFIX="$pfx" FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" "$@" > "$pfx.log" 2>&1 || { cat "$pfx.log" >&2; fail "install.sh $* failed"; }
+    local pfx="$1" h; shift
+    h="$(printf '%s' "$pfx" | sed 's|/*$||')"   # the helper files stay outside a PREFIX written with a trailing slash
+    mkdir -p "$h.home"
+    "${XDGLESS[@]}" HOME="$h.home" PREFIX="$pfx" FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" "$@" > "$h.log" 2>&1 || { cat "$h.log" >&2; fail "install.sh $* failed"; }
   }
   # refuses_install PREFIX args...: install.sh exits non-zero (and writes nothing of its own)
   refuses_install() {
@@ -814,6 +819,12 @@ if [ "$CHECK" = 1 ]; then
   run_install "$CK/p-slash/"
   run_install "$CK/p-slash//" --uninstall
   { [ ! -e "$CK/p-slash/bin/ferrum" ] && [ ! -L "$CK/p-slash/bin/ferrum" ] && [ ! -e "$CK/p-slash/lib/ferrum" ]; } || fail "a PREFIX with a trailing slash does not own what the same PREFIX without it installed"
+  # a doubled slash inside the prefix is the same prefix: install, reinstall and uninstall are clean
+  run_install "$CK//p-dbl"
+  run_install "$CK/p-dbl//"
+  { [ -L "$CK/p-dbl/bin/ferrum" ] && [ -x "$CK/p-dbl/lib/ferrum/ferrum" ]; } || fail "a PREFIX with a doubled slash did not install"
+  run_install "$CK//p-dbl" --uninstall
+  { [ ! -e "$CK/p-dbl/bin/ferrum" ] && [ ! -L "$CK/p-dbl/bin/ferrum" ] && [ ! -e "$CK/p-dbl/lib/ferrum" ]; } || fail "a PREFIX with a doubled slash left files after --uninstall"
   # a relative PREFIX and a PREFIX with a space
   mkdir -p "$CK/rel.home"
   (cd "$CK" && "${XDGLESS[@]}" HOME="$CK/rel.home" PREFIX=p-rel FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" >/dev/null 2>&1) || fail "install.sh with a relative PREFIX failed"
@@ -835,6 +846,33 @@ if [ "$CHECK" = 1 ]; then
   [ -f "$CK/p-run/share/ferrum/components/x/y" ] || fail "install.sh --uninstall removed a downloaded component"
   [ -z "$(ls -A "$CK/p-old/share" 2>/dev/null)" ] || fail "install.sh --uninstall left share/ferrum of an older install"
 
+  # no_bundled_font accepts only "component" and "none": a stand-in binary that reports "bundled", one
+  # whose dump has no /fonts/symbols, and one that reports something else are all refused
+  fake_ferrum() { # PATH JSON
+    printf '#!/bin/sh\nout="$(awk '"'"'{print $2}'"'"' "$3")"\nprintf '"'"'%%s'"'"' '"'"'%s'"'"' > "$out"\n' "$2" > "$1"
+    chmod +x "$1"
+  }
+  fake_ferrum "$CK/fake-component" '{"fonts":{"symbols":"component"}}'
+  fake_ferrum "$CK/fake-none" '{"fonts":{"symbols":"none"}}'
+  fake_ferrum "$CK/fake-bundled" '{"fonts":{"symbols":"bundled"}}'
+  fake_ferrum "$CK/fake-missing" '{"fonts":{}}'
+  fake_ferrum "$CK/fake-other" '{"fonts":{"symbols":"embedded"}}'
+  no_bundled_font "$CK/fake-component" 2>/dev/null || fail "no_bundled_font refused a binary that reports component"
+  no_bundled_font "$CK/fake-none" 2>/dev/null || fail "no_bundled_font refused a binary that reports none"
+  for v in bundled missing other; do
+    if no_bundled_font "$CK/fake-$v" 2>/dev/null; then fail "no_bundled_font accepted a binary whose /fonts/symbols is $v"; fi
+  done
+  # a --dev-no-components run into a directory that holds a release's packages deletes none of them
+  if [ "$HAVE_COMPONENTS" = 1 ]; then
+    mkdir -p "$CK/devout"
+    printf 'release' > "$CK/devout/ferrum-symbols-font_${VERSION}_all.deb"
+    printf 'release' > "$CK/devout/ferrum-server_${VERSION}_amd64.deb"
+    bash "$REPO/scripts/package-linux.sh" --dev-no-components --bin "$BIN" --out "$CK/devout" > "$CK/devout.log" 2>&1 || { cat "$CK/devout.log" >&2; fail "the nested --dev-no-components run failed"; }
+    { [ "$(cat "$CK/devout/ferrum-symbols-font_${VERSION}_all.deb")" = release ] && [ "$(cat "$CK/devout/ferrum-server_${VERSION}_amd64.deb")" = release ]; } || fail "--dev-no-components deleted or replaced a release's component package"
+    [ -f "$CK/devout/ferrum_${VERSION}_amd64-dev.deb" ] || fail "the --dev-no-components run wrote no -dev package"
+    [ -z "$(ls -A "$CK/devout" | grep '^\.ferrum-pkg\.')" ] || fail "a staging directory was left in --out"
+  fi
+
   # the packaged binaries carry the component list they were built with
   if [ -n "$MANIFEST" ]; then
     mkdir -p "$CK/debroot"
@@ -850,11 +888,12 @@ fi
 
 # ---- into place -------------------------------------------------------------------------------
 # Only now (the run, and --check when asked, succeeded) do the packages reach the output directory.
-# The files are first moved to a temporary directory inside the output directory (same filesystem,
-# so every later move is a rename), then renamed into place: a failure cannot leave a mixed set.
-# A development run (names with -dev) leaves a release's packages in the same directory alone.
+# The files are first copied into a temporary directory inside the output directory (the same
+# filesystem, so each move after that is a rename), then renamed into place one by one. A failure
+# while copying (a full disk) leaves nothing in the output directory; only a failure of one
+# rename after another has succeeded (very unlikely: a rename inside one directory) could leave a
+# mixed set. A development run (names with -dev) leaves a release's packages there alone.
 FINAL_STAGE="$(mktemp -d "$FINAL_OUT/.ferrum-pkg.XXXXXX")"
-trap 'rm -rf "$WORK" "$FINAL_STAGE"' EXIT
 for f in "$TAR" "${DEBS[@]}"; do cp "$f" "$FINAL_STAGE/$(basename "$f")"; done
 for f in "$TAR" "${DEBS[@]}"; do mv -f "$FINAL_STAGE/$(basename "$f")" "$FINAL_OUT/$(basename "$f")"; done
 rmdir "$FINAL_STAGE"
