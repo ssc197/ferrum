@@ -57,8 +57,10 @@ enum Act {
     GaugeClose,
     /// A handed-off chat's banner: open its document.
     OpenHandoff(PathBuf),
-    /// The header's History button (the chat list picker).
+    /// The header's History tab: the chat list in the panel (`history_tab.rs`).
     History,
+    /// The header's Chat tab while the History tab shows: back to the chat.
+    ChatTab,
     /// The header's eye, shown while following: toggles following.
     Follow,
     ReviewTab,
@@ -824,12 +826,16 @@ impl SidebarView for ChatView {
         }
         if !agent_mode {
             let tabs = super::review::header_tabs(wb, cx, header);
+            // while the History tab shows, the Chat tab is a button back to the chat
+            let history = wb.agent.history.tab.is_some();
+            let k_chat = history.then(|| self.push(tabs.chat, Act::ChatTab));
             let k_review = self.push(tabs.review, Act::ReviewTab);
             let k_hist = self.push(tabs.history, Act::History);
-            let hot = [false, self.is_hot(k_review), self.is_hot(k_hist)];
-            let foc = [false, self.is_focus(k_review), self.is_focus(k_hist)];
-            super::review::paint_header(wb, scene, cx, header, &tabs, false, hot, foc);
-            self.painted.tabs = vec![("Chat", tabs.chat, true), ("Review", tabs.review, false), ("History", tabs.history, false)];
+            let hot = [k_chat.is_some_and(|k| self.is_hot(k)), self.is_hot(k_review), self.is_hot(k_hist)];
+            let foc = [k_chat.is_some_and(|k| self.is_focus(k)), self.is_focus(k_review), self.is_focus(k_hist)];
+            let active = if history { super::review::Tab::History } else { super::review::Tab::Chat };
+            super::review::paint_header(wb, scene, cx, header, &tabs, active, hot, foc);
+            self.painted.tabs = vec![("Chat", tabs.chat, !history), ("Review", tabs.review, false), ("History", tabs.history, history)];
             self.painted.review_count = tabs.count;
             let b = m.px(22.0);
             let follow_on = wb.agent.follow.mode != super::follow::Mode::Off;
@@ -854,6 +860,20 @@ impl SidebarView for ChatView {
         // the context use as the agent last reported it (no polling): the gauge in the
         // composer; `meter` stays in dump-state
         self.meter = wb.agent.current().and_then(|(_, rt, s)| rt.session(s)).and_then(|s| s.usage).filter(|u| u.1 > 0).map(|(used, size)| (used, size, used * 100 / size));
+
+        // ---- the History tab: the chat list under the header, in place of the chat
+        if !agent_mode && wb.agent.history.tab.is_some() {
+            self.input.set_focused(false);
+            self.transcript_rect = Rect::ZERO;
+            self.content_h = 0.0;
+            scene.push_clip(rect);
+            super::history_tab::paint(wb, scene, cx, rect, focused);
+            scene.pop_clip();
+            self.mirror(wb, None);
+            wb.agent.view_state["inputShown"] = json!(false);
+            wb.agent.view_state["forge"]["composer"] = Value::Null;
+            return;
+        }
 
         // ---- a handoff's agent choice (two or more agents can take it): the whole view
         if wb.agent.choice == Some(super::ChoicePurpose::Handoff) {
@@ -1307,6 +1327,10 @@ impl SidebarView for ChatView {
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, _rect: Rect) -> bool {
         let now = wb.clock.now();
         self.take_back(wb);
+        // the History tab takes the keys, the text and the mouse in its area
+        if wb.agent.history.tab.is_some() && !centre::is_agent(wb) && super::history_tab::event(wb, ev, cx) {
+            return true;
+        }
         match ev {
             Event::MouseMove { pos, .. } => {
                 let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
@@ -1822,7 +1846,8 @@ impl ChatView {
             Act::OpenHandoff(p) => {
                 wb.open_file(cx, &p, OpenOptions::default());
             }
-            Act::History => show_history(wb, cx),
+            Act::History => show_history_tab(wb, cx),
+            Act::ChatTab => super::history_tab::close(wb),
             Act::Follow => super::follow::toggle(wb, cx),
             Act::ReviewTab => super::review::open_last(wb, cx),
             Act::Input => {}
@@ -3654,6 +3679,11 @@ pub fn show_history(wb: &mut Workbench, cx: &mut Cx) {
     super::history::show(wb, cx);
 }
 
+/// The header's History tab: the chat list in the panel (the command still opens the pick).
+pub fn show_history_tab(wb: &mut Workbench, cx: &mut Cx) {
+    super::history_tab::open(wb, cx);
+}
+
 /// The "+ Add another agent..." item of Select Agent... (never an agent id: those are at most
 /// 64 characters of a settings key).
 const ADD_AGENT_ITEM: &str = "\u{0}add-agent";
@@ -3887,6 +3917,7 @@ pub fn dump_chat(wb: &Workbench) -> Value {
         o.insert("lastChoice".into(), json!(wb.agent.last_choice));
         o.insert("choosing".into(), json!(wb.agent.choice.as_ref().map(|c| format!("{c:?}"))));
         o.insert("placement".into(), crate::agent_mode::layout::placement(wb));
+        o.insert("historyTab".into(), super::history_tab::dump(wb));
     }
     v
 }

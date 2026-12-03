@@ -36,8 +36,8 @@ pub(crate) const CHAT_ACTION: &str = "ferrum.agentMode.chatAction";
 pub const WIDTH_DEFAULT: f32 = 280.0;
 pub const WIDTH_MIN: f32 = 220.0;
 pub const WIDTH_MAX: f32 = 400.0;
-const ROW_H: f32 = 30.0;
-const HEADER_H: f32 = 28.0;
+pub(crate) const ROW_H: f32 = 30.0;
+pub(crate) const HEADER_H: f32 = 28.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GroupBy {
@@ -47,7 +47,7 @@ pub enum GroupBy {
 }
 
 impl GroupBy {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             GroupBy::Day => "day",
             GroupBy::Project => "project",
@@ -111,7 +111,7 @@ pub struct Section {
 
 /// One line of the list: a section header or a row (indices into the model).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Item {
+pub(crate) enum Item {
     Header(usize),
     Row(usize, usize),
 }
@@ -157,6 +157,8 @@ pub struct Nav {
     /// Logical px.
     pub width: f32,
     pub group_by: GroupBy,
+    /// The IDE chat's History tab remembers its own grouping (default by project).
+    pub tab_group_by: GroupBy,
     pub collapsed: BTreeSet<String>,
     pub pinned_projects: Vec<String>,
     pub search: TextInput,
@@ -183,6 +185,7 @@ impl Default for Nav {
             visible: true,
             width: WIDTH_DEFAULT,
             group_by: GroupBy::Day,
+            tab_group_by: GroupBy::Project,
             collapsed: BTreeSet::new(),
             pinned_projects: Vec::new(),
             search: TextInput::new().with_placeholder("Search chats"),
@@ -216,6 +219,7 @@ pub fn load_state(wb: &mut Workbench, v: &Value) {
         nav.visible = b;
     }
     nav.group_by = if a.get("groupBy").and_then(Value::as_str) == Some("project") { GroupBy::Project } else { GroupBy::Day };
+    nav.tab_group_by = if a.get("historyGroupBy").and_then(Value::as_str) == Some("day") { GroupBy::Day } else { GroupBy::Project };
     nav.collapsed = a.get("collapsed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     nav.pinned_projects = a.get("pinnedProjects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
 }
@@ -227,6 +231,7 @@ pub fn state_json(wb: &Workbench) -> Value {
         "navWidth": nav.width,
         "navVisible": nav.visible,
         "groupBy": nav.group_by.name(),
+        "historyGroupBy": nav.tab_group_by.name(),
         "paneWidth": Value::Null,
         "collapsed": nav.collapsed,
         "pinnedProjects": nav.pinned_projects,
@@ -313,7 +318,7 @@ fn agent_label(wb: &Workbench, agent: &str) -> String {
     crate::agent::history::agent_name(wb, agent)
 }
 
-fn day_now(wb: &mut Workbench) -> i64 {
+pub(crate) fn day_now(wb: &mut Workbench) -> i64 {
     // the day boundary moves the Today / Yesterday sections; the zone is cached by History
     let (_, _) = crate::agent::history::when(wb, 1);
     crate::agent::history::grouping_now_ms() / 86_400_000
@@ -329,11 +334,10 @@ fn rebuild(wb: &mut Workbench) {
     if wb.am.nav.built.as_ref() == Some(&want) {
         return;
     }
-    let scratch_root = super::scratch::root().ok();
     let remote_on = wb.features.on(crate::features::Feature::Remote);
     let ix = crate::agent::history::index(wb);
     let hidden_projects = ix.hidden_projects.clone();
-    let mut rows: Vec<Row> = ix
+    let rows: Vec<Row> = ix
         .entries
         .iter()
         .filter(|e| (e.created_ms > 0 || e.updated_ms > 0) && !hidden_projects.contains(&e.folder))
@@ -350,8 +354,26 @@ fn rebuild(wb: &mut Workbench) {
             highlights: Vec::new(),
         })
         .collect();
+    let (sections, items) = build(wb, rows, want.group_by, &want.query, &want.collapsed);
+    let nav = &mut wb.am.nav;
+    // the keyboard row follows its chat
+    let focused = nav.focus_item.and_then(|i| nav.items.get(i)).and_then(|it| row_of(&nav.sections, *it)).map(|r| (r.folder.clone(), r.agent.clone(), r.id.clone()));
+    nav.sections = sections;
+    nav.items = items;
+    nav.focus_item = focused.and_then(|(f, a, i)| nav.items.iter().position(|it| row_of(&nav.sections, *it).is_some_and(|r| r.folder == f && r.agent == a && r.id == i)));
+    if nav.focus_item.is_none() && nav.focus == Part::List {
+        nav.focus_item = first_row(&nav.items);
+    }
+    nav.built = Some(want);
+}
+
+/// The sections and lines of a chat list: `rows` sorted newest first, searched with the
+/// fuzzy matcher (one flat section) or grouped by day or project (pinned chats first).
+/// Agent Mode's list and the IDE chat's History tab both build theirs here.
+pub(crate) fn build(wb: &mut Workbench, mut rows: Vec<Row>, group_by: GroupBy, query: &str, collapsed: &BTreeSet<String>) -> (Vec<Section>, Vec<Item>) {
+    let scratch_root = super::scratch::root().ok();
     rows.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)));
-    let query = want.query.trim().to_string();
+    let query = query.trim().to_string();
     let mut sections: Vec<Section> = Vec::new();
     if !query.is_empty() {
         let mut scored: Vec<(i32, Row)> = Vec::new();
@@ -376,7 +398,7 @@ fn rebuild(wb: &mut Workbench) {
         if !pinned.is_empty() {
             sections.push(Section { title: "Pinned".into(), rows: pinned, ..Default::default() });
         }
-        match want.group_by {
+        match group_by {
             GroupBy::Day => {
                 for r in rest {
                     let (g, _) = crate::agent::history::when(wb, r.updated_ms);
@@ -407,7 +429,7 @@ fn rebuild(wb: &mut Workbench) {
                 }
                 for s in &mut sections {
                     if let Some(f) = &s.folder {
-                        s.collapsed = want.collapsed.contains(f);
+                        s.collapsed = collapsed.contains(f);
                     }
                 }
             }
@@ -422,16 +444,7 @@ fn rebuild(wb: &mut Workbench) {
             items.extend((0..s.rows.len()).map(|ri| Item::Row(si, ri)));
         }
     }
-    let nav = &mut wb.am.nav;
-    // the keyboard row follows its chat
-    let focused = nav.focus_item.and_then(|i| nav.items.get(i)).and_then(|it| row_of(&nav.sections, *it)).map(|r| (r.folder.clone(), r.agent.clone(), r.id.clone()));
-    nav.sections = sections;
-    nav.items = items;
-    nav.focus_item = focused.and_then(|(f, a, i)| nav.items.iter().position(|it| row_of(&nav.sections, *it).is_some_and(|r| r.folder == f && r.agent == a && r.id == i)));
-    if nav.focus_item.is_none() && nav.focus == Part::List {
-        nav.focus_item = first_row(&nav.items);
-    }
-    nav.built = Some(want);
+    (sections, items)
 }
 
 fn row_of(sections: &[Section], it: Item) -> Option<&Row> {
@@ -494,7 +507,7 @@ pub fn busy(wb: &Workbench) -> bool {
 }
 
 /// The agent colour of a chat.
-fn agent_colour(th: &UiTheme, agent: &str) -> Color {
+pub(crate) fn agent_colour(th: &UiTheme, agent: &str) -> Color {
     match agent {
         ferrum_agent::history::CLAUDE => th.participants[3],
         ferrum_agent::history::CODEX => th.participants[2],

@@ -20,6 +20,7 @@ pub mod perf;
 pub mod guard;
 pub mod handoff;
 pub mod history;
+pub mod history_tab;
 pub mod host;
 pub mod hostfs;
 pub mod inline;
@@ -1172,6 +1173,7 @@ pub fn hide_chat(wb: &mut Workbench, cx: &mut Cx) {
 
 /// A new chat with the selected agent (the old one stays in the history list).
 pub fn new_chat(wb: &mut Workbench, cx: &mut Cx) {
+    history_tab::close(wb);
     // the agent is fixed per chat: with one agent available the chat is its; with two or
     // more the empty chat offers the choice (the last one chosen preselected); with none
     // the setup flow shows as before
@@ -2397,6 +2399,7 @@ fn register_commands(wb: &mut Workbench) {
         })
         .test_only(),
     );
+    c.register(Command::new(history_tab::ACTION, "History Tab Action", history_tab::action).hidden());
     c.register(Command::new("workbench.action.chat.selectMode", "Select Mode...", |wb, cx, _| chat::pick_mode(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.selectModel", "Select Model...", |wb, cx, _| chat::pick_model(wb, cx)).category("Chat"));
     c.register(

@@ -47,7 +47,7 @@ fn header_has_chat_review_history_new_and_more_in_keyboard_order() {
     let h = &st["chat"]["header"];
     assert_eq!(h["tabs"].as_array().map(|t| t.iter().map(|x| x["label"].clone()).collect::<Vec<_>>()), Some(vec![json!("Chat"), json!("Review"), json!("History")]), "{h}");
     assert_eq!(h["tabs"][0]["active"], true, "{h}");
-    assert_eq!(h["tabs"][2]["active"], false, "History is a button, never underlined: {h}");
+    assert_eq!(h["tabs"][2]["active"], false, "History is underlined only while its list shows: {h}");
     let acts: Vec<String> = st["agent"]["view"]["acts"].as_array().unwrap().iter().map(|a| a["act"].as_str().unwrap().to_string()).collect();
     let head: Vec<&str> = acts.iter().map(String::as_str).filter(|a| ["ReviewTab", "History", "Follow", "NewChat", "More", "Hide", "Review", "Handoff"].contains(a)).collect();
     assert_eq!(head, ["ReviewTab", "History", "NewChat", "More"], "Follow, Review, Handoff and Hide live in the ··· menu: {acts:?}");
@@ -70,10 +70,10 @@ fn the_more_menu_holds_follow_review_and_hide() {
 }
 
 #[test]
-fn header_tabs_switch_the_container_and_history_opens_the_picker() {
+fn header_tabs_switch_the_container_and_history_opens_the_list_in_the_panel() {
     let e = env(true, "claude", json!([[{"text": "hello"}]]));
     let s = format!(
-        "{OPEN}{}{}settle\nclick-at /chat/header/tabs/1/rect\nsettle\n{}click-at /chat/header/tabs/0/rect\nsettle\n{}click-at /chat/header/tabs/2/rect\nwait-for 10000 /quickInput != null\n{}",
+        "{OPEN}{}{}settle\nclick-at /chat/header/tabs/1/rect\nsettle\n{}click-at /chat/header/tabs/0/rect\nsettle\n{}click-at /chat/header/tabs/2/rect\nwait-for 10000 /chat/historyTab != null\nsettle\n{}",
         submit("hi"),
         turn_done(0),
         dump(&e, "review.json"),
@@ -84,7 +84,8 @@ fn header_tabs_switch_the_container_and_history_opens_the_picker() {
     assert_eq!(state(&e, "review.json")["chat"]["view"], "workbench.view.agentReview");
     assert_eq!(state(&e, "chat.json")["chat"]["view"], "workbench.panel.chat");
     let h = state(&e, "history.json");
-    assert!(h["quickInput"] != Value::Null, "History runs the chat list picker");
+    assert_eq!(h["quickInput"], Value::Null, "History shows the list in the panel, not the Quick Pick");
+    assert_eq!(h["chat"]["header"]["tabs"][2]["active"], true, "{}", h["chat"]["header"]);
     assert_eq!(h["chat"]["view"], "workbench.panel.chat");
 }
 

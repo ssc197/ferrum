@@ -737,6 +737,13 @@ pub fn below_header(m: &crate::workbench::Metrics, content: Rect) -> Rect {
 
 /// Where the header's text tabs are: Chat, Review (with the count of files to review),
 /// History (a button that opens the chat list); 16 px apart from 16 px in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tab {
+    Chat = 0,
+    Review = 1,
+    History = 2,
+}
+
 pub struct HeaderTabs {
     pub chat: Rect,
     pub review: Rect,
@@ -774,18 +781,14 @@ pub fn header_tabs(wb: &Workbench, cx: &mut Cx, header: Rect) -> HeaderTabs {
 
 /// Paint the header: the tabs (active `ui.strong` ivory with a 2 px ivory underline on the
 /// header's bottom line, inactive `panelTitle.inactiveForeground`), the Review pill, the
-/// 1 px divider. `hot` / `focus`: Chat, Review, History.
+/// 1 px divider. `active`: the underlined tab. `hot` / `focus`: Chat, Review, History.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_header(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, header: Rect, tabs: &HeaderTabs, active_review: bool, hot: [bool; 3], focus: [bool; 3]) {
+pub fn paint_header(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, header: Rect, tabs: &HeaderTabs, active: Tab, hot: [bool; 3], focus: [bool; 3]) {
     let th = &wb.theme;
     let m = wb.m;
     scene.fill_rect(Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0), th.panel_divider);
     for (i, (label, r)) in [("Chat", tabs.chat), ("Review", tabs.review), ("History", tabs.history)].into_iter().enumerate() {
-        let on = match i {
-            0 => !active_review,
-            1 => active_review,
-            _ => false,
-        };
+        let on = i == active as usize;
         let fg = if on { th.panel_title_active_fg } else if hot[i] { th.fg } else { th.panel_title_inactive_fg };
         let l = cx.text().shape(label, tab_font(on), m.ui, fg);
         scene.draw_text_line(&l, Point::new(r.x, r.y), r.h);
@@ -839,7 +842,7 @@ impl SidebarView for ReviewView {
             let kh = self.push(tabs.history, Act::History);
             let hot = [self.hover == Some(kc), false, self.hover == Some(kh)];
             let foc = [self.focused && self.focus == Some(kc), false, self.focused && self.focus == Some(kh)];
-            paint_header(wb, scene, cx, header, &tabs, true, hot, foc);
+            paint_header(wb, scene, cx, header, &tabs, Tab::Review, hot, foc);
             rect
         };
         self.rect = rect;
@@ -1237,7 +1240,7 @@ impl ReviewView {
                     wb.aux.active = i;
                 }
             }
-            Act::History => super::chat::show_history(wb, cx),
+            Act::History => super::chat::show_history_tab(wb, cx),
             Act::PickTurn => pick_turn(wb),
             Act::Keep => keep_turn_cmd(wb, cx, &Value::Null),
             Act::Revert => revert_turn_cmd(wb, cx, &Value::Null),

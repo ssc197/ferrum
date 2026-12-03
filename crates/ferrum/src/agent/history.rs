@@ -57,6 +57,9 @@ pub enum Purpose2 {
     Open,
     Rename,
     Delete,
+    /// The History tab of the IDE chat (`history_tab.rs`): no pick opens; the listings go to
+    /// the tab when both stores have answered.
+    Tab,
 }
 
 /// A listing being gathered: Claude Code's store and Codex's threads.
@@ -99,6 +102,8 @@ pub struct History {
     pub resumed: u64,
     /// Bumped on every change of the index (Agent Mode's chat list rebuilds on a change).
     pub version: u64,
+    /// The IDE chat's History tab while it is open (`history_tab.rs`).
+    pub tab: Option<super::history_tab::Tab>,
     /// The index file's modification time when it was read, and after this window's last
     /// write (written by the writer thread): another window's write differs from both.
     loaded_mtime: Option<std::time::SystemTime>,
@@ -127,6 +132,7 @@ impl Default for History {
             reads: 0,
             resumed: 0,
             version: 0,
+            tab: None,
             loaded_mtime: None,
             written_mtime: Default::default(),
         }
@@ -315,9 +321,16 @@ pub fn show(wb: &mut Workbench, cx: &mut Cx) {
     start_pick(wb, cx, Purpose2::Open);
 }
 
+/// The History tab asks for the folder's chats (no pick opens).
+pub(crate) fn start_tab(wb: &mut Workbench, cx: &mut Cx) {
+    start_pick(wb, cx, Purpose2::Tab);
+}
+
 fn start_pick(wb: &mut Workbench, _cx: &mut Cx, purpose: Purpose2) {
     if let Some(why) = super::unavailable_reason(wb) {
-        wb.notify(Level::Info, &why);
+        if purpose != Purpose2::Tab {
+            wb.notify(Level::Info, &why);
+        }
         return;
     }
     wb.agent.history.generation += 1;
@@ -331,7 +344,9 @@ fn start_pick(wb: &mut Workbench, _cx: &mut Cx, purpose: Purpose2) {
     wb.agent.history.gather = Some(Gather { generation, purpose, claude: None, codex });
     // the pick opens at once with Ferrum's own entries (this window's chats included) and
     // is completed when the agents' stores answer
-    if let Some((key, _)) = folder(wb) {
+    if purpose != Purpose2::Tab
+        && let Some((key, _)) = folder(wb)
+    {
         let first = index(wb).merge(&key, &[]);
         open_list(wb, purpose, first, Vec::new(), generation, false);
     }
@@ -353,6 +368,12 @@ fn gather_done(wb: &mut Workbench) {
     let Some(g) = wb.agent.history.gather.take() else { return };
     let Some((key, _)) = folder(wb) else { return };
     let sources = [g.claude.unwrap_or_default(), g.codex.unwrap_or_default()];
+    if g.purpose == Purpose2::Tab {
+        if let Some(t) = wb.agent.history.tab.as_mut() {
+            t.set_sources(sources.into());
+        }
+        return;
+    }
     let mut notes: Vec<String> = sources.iter().flat_map(|l| l.notes.clone()).collect();
     if !codex_ready(wb) && matches!(wb.agent.avail.get(h::CODEX), Some(super::Avail::Ready { .. })) {
         notes.push("Codex is not running: only its chats started in Ferrum are listed.".into());
@@ -415,6 +436,7 @@ fn pick_title(purpose: Purpose2) -> &'static str {
         Purpose2::Open => "Select a chat",
         Purpose2::Rename => "Select a chat to rename",
         Purpose2::Delete => "Select a chat to delete from the history",
+        Purpose2::Tab => "Select a chat",
     }
 }
 
@@ -486,6 +508,7 @@ fn open_list(wb: &mut Workbench, purpose: Purpose2, all: Vec<Summary>, notes: Ve
             Purpose2::Open => open_past(wb, cx, s),
             Purpose2::Rename => rename(wb, s),
             Purpose2::Delete => delete(wb, s),
+            Purpose2::Tab => {}
         }
     });
     // what was not listed: one line under the input (the placeholder stays VS Code's)

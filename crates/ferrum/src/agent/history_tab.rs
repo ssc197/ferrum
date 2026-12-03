@@ -1,0 +1,625 @@
+//! The History tab of the IDE chat panel:
+//! the folder's past chats listed IN the panel under the header, where the user clicked,
+//! instead of the Quick Pick at the top of the window.
+//!
+//! * **Data.** The same model as Agent Mode's chat list: the rows are Ferrum's index merged
+//!   with the agents' own stores (`history::start_tab` gathers those on background threads,
+//!   as the pick does) and `agent_mode::nav::build` searches and groups them (by project or
+//!   by day). Nothing here reads a file; nothing runs while the tab idles.
+//! * **Look.** A search field, a "By project / By day" toggle at its right, then the rows of
+//!   Agent Mode's list (30 px, headers 28 px): the agent's colour square, the one-line
+//!   title, the relative time at the right. Only the rows in view are laid out and painted.
+//! * **Keys.** The search field has the focus; Up / Down / Home / End / PageUp / PageDown
+//!   move the selected row, Enter opens it, Escape clears the text and then leaves.
+//! * **Time.** "2 h ago" is computed at paint from the clock; no timer keeps it fresh.
+//!
+//! The command palette and the key binding of "Show Chats..." still open the Quick Pick.
+
+use std::collections::BTreeSet;
+
+use ferrum_agent::history::{Listing, Summary};
+use ferrum_gfx::ui::TextInput;
+use ferrum_gfx::{Cx, Event, FontId, Key, MouseButton, Point, Rect, Scene};
+use serde_json::{Value, json};
+
+use crate::agent_mode::nav::{self, GroupBy, HEADER_H, Item, ROW_H, Row, Section};
+use crate::icons::{self, Icon};
+use crate::menu::MenuEntry;
+use crate::workbench::Workbench;
+
+/// The context menu's command (hidden): `do` is "rename" or "delete", the chat is named by
+/// its agent, id and title.
+pub const ACTION: &str = "agent.historyTab.action";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hover {
+    Group(usize),
+    Header(usize),
+    Row(usize, usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Built {
+    version: u64,
+    sources: u64,
+    group_by: GroupBy,
+    query: String,
+    collapsed: BTreeSet<String>,
+    day: i64,
+    key: String,
+}
+
+#[derive(Default)]
+struct Geo {
+    search: Rect,
+    toggle: [Rect; 2],
+    list: Rect,
+    /// The painted lines (items in view) and their rects.
+    lines: Vec<(Item, Rect)>,
+}
+
+pub struct Tab {
+    pub search: TextInput,
+    group_by: GroupBy,
+    collapsed: BTreeSet<String>,
+    sections: Vec<Section>,
+    items: Vec<Item>,
+    built: Option<Built>,
+    /// The selected row (an index into `items`, always a row).
+    selected: Option<usize>,
+    /// The selection is placed on the chat on screen (else the first row) at the next build.
+    place: bool,
+    scroll: f32,
+    hover: Option<Hover>,
+    geo: Geo,
+    rect: Rect,
+    sources: Vec<Listing>,
+    sources_version: u64,
+    closed: bool,
+    /// What the last paint drew (dump-state).
+    painted: Value,
+    pub painted_rows: usize,
+}
+
+impl Tab {
+    fn new(group_by: GroupBy) -> Tab {
+        Tab {
+            search: TextInput::new().with_placeholder("Search chats\u{2026}"),
+            group_by,
+            collapsed: BTreeSet::new(),
+            sections: Vec::new(),
+            items: Vec::new(),
+            built: None,
+            selected: None,
+            place: true,
+            scroll: 0.0,
+            hover: None,
+            geo: Geo::default(),
+            rect: Rect::ZERO,
+            sources: Vec::new(),
+            sources_version: 0,
+            closed: false,
+            painted: Value::Null,
+            painted_rows: 0,
+        }
+    }
+
+    /// The agents' own listings arrived (`history::gather_done`).
+    pub fn set_sources(&mut self, s: Vec<Listing>) {
+        self.sources = s;
+        self.sources_version += 1;
+    }
+}
+
+/// The header's History tab was clicked: show the list in the panel.
+pub fn open(wb: &mut Workbench, cx: &mut Cx) {
+    if let Some(why) = super::unavailable_reason(wb) {
+        wb.notify(crate::notify::Level::Info, &why);
+        return;
+    }
+    if wb.agent.history.tab.is_none() {
+        wb.agent.history.tab = Some(Tab::new(wb.am.nav.tab_group_by));
+    }
+    super::history::start_tab(wb, cx);
+    super::open_chat(wb, cx);
+    cx.request_redraw();
+}
+
+/// Back to the chat (the Chat tab, Escape, a chosen row, New Chat).
+pub fn close(wb: &mut Workbench) {
+    if wb.agent.history.tab.take().is_some() {
+        wb.agent.focus_input = true;
+    }
+}
+
+pub fn is_open(wb: &Workbench) -> bool {
+    wb.agent.history.tab.is_some()
+}
+
+// ---------------------------------------------------------------------------- model
+
+fn summary(r: &Row) -> Summary {
+    Summary { agent: r.agent.clone(), id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
+}
+
+fn current_ids(wb: &Workbench) -> Option<(String, String)> {
+    super::history::current(wb)
+}
+
+fn rebuild(wb: &mut Workbench, t: &mut Tab) {
+    let Some((key, _)) = super::history::folder(wb) else {
+        t.sections.clear();
+        t.items.clear();
+        return;
+    };
+    let _ = super::history::index(wb);
+    let want = Built { version: wb.agent.history.version, sources: t.sources_version, group_by: t.group_by, query: t.search.text().to_string(), collapsed: t.collapsed.clone(), day: nav::day_now(wb), key: key.clone() };
+    if t.built.as_ref() == Some(&want) {
+        return;
+    }
+    let rows: Vec<Row> = super::history::index(wb)
+        .merge(&key, &t.sources)
+        .into_iter()
+        .map(|s| Row {
+            folder: key.clone(),
+            agent: s.agent,
+            id: s.id,
+            title: ferrum_agent::policy::reveal(if s.title.is_empty() { "(untitled chat)" } else { &s.title }),
+            pinned: false,
+            updated_ms: s.updated_ms,
+            messages: s.messages,
+            highlights: Vec::new(),
+        })
+        .collect();
+    let (sections, items) = nav::build(wb, rows, want.group_by, &want.query, &want.collapsed);
+    // the selection follows its chat
+    let keep = t.selected.and_then(|i| t.items.get(i)).and_then(|it| row_of(&t.sections, *it)).map(|r| (r.agent.clone(), r.id.clone()));
+    t.sections = sections;
+    t.items = items;
+    t.selected = keep.and_then(|(a, i)| t.items.iter().position(|it| row_of(&t.sections, *it).is_some_and(|r| r.agent == a && r.id == i)));
+    if t.place || (t.selected.is_none() && !t.items.is_empty()) {
+        let cur = current_ids(wb).filter(|_| want.query.trim().is_empty());
+        t.selected = cur.and_then(|(a, i)| t.items.iter().position(|it| row_of(&t.sections, *it).is_some_and(|r| r.agent == a && r.id == i))).or_else(|| first_row(&t.items));
+        if t.place && !t.items.is_empty() {
+            t.place = false;
+            // the chat on screen is in view
+            if let Some(i) = t.selected {
+                t.scroll = (item_top(wb, t, i) - wb.m.px(ROW_H) * 2.0).max(0.0);
+            }
+        }
+    }
+    t.built = Some(want);
+}
+
+fn row_of(sections: &[Section], it: Item) -> Option<&Row> {
+    match it {
+        Item::Row(si, ri) => sections.get(si).and_then(|s| s.rows.get(ri)),
+        Item::Header(_) => None,
+    }
+}
+
+fn first_row(items: &[Item]) -> Option<usize> {
+    items.iter().position(|i| matches!(i, Item::Row(..)))
+}
+
+fn item_h(wb: &Workbench, it: Item) -> f32 {
+    match it {
+        Item::Header(_) => wb.m.px(HEADER_H),
+        Item::Row(..) => wb.m.px(ROW_H),
+    }
+}
+
+fn item_top(wb: &Workbench, t: &Tab, i: usize) -> f32 {
+    t.items.iter().take(i).map(|it| item_h(wb, *it)).sum()
+}
+
+fn content_h(wb: &Workbench, t: &Tab) -> f32 {
+    t.items.iter().map(|it| item_h(wb, *it)).sum()
+}
+
+/// "now", "5 min ago", "2 h ago", "3 d ago", "2 w ago", "4 mo ago", "1 y ago".
+pub(crate) fn relative(now_ms: i64, ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let s = ((now_ms - ms) / 1000).max(0);
+    match s {
+        0..=59 => "now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        86_400..=604_799 => format!("{} d ago", s / 86_400),
+        604_800..=2_591_999 => format!("{} w ago", s / 604_800),
+        2_592_000..=31_535_999 => format!("{} mo ago", s / 2_592_000),
+        _ => format!("{} y ago", s / 31_536_000),
+    }
+}
+
+// ---------------------------------------------------------------------------- paint
+
+/// Paint the tab in `rect` (the chat's content under its header).
+pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+    let Some(mut t) = wb.agent.history.tab.take() else { return };
+    paint_tab(wb, &mut t, scene, cx, rect, focused);
+    if !t.closed {
+        wb.agent.history.tab = Some(t);
+    }
+}
+
+fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
+    rebuild(wb, t);
+    let th = wb.theme.clone();
+    let m = wb.m;
+    t.rect = rect;
+    let pad = m.px(12.0);
+    // search field, then the grouping toggle at the right
+    let search = Rect::new(rect.x + pad, rect.y + m.px(8.0), (rect.w - pad * 2.0).max(0.0), m.px(32.0));
+    let mut style = crate::view_kit::input_style(&th, &m);
+    style.radius = m.px(8.0);
+    style.padding = m.px(28.0);
+    t.search.style = style;
+    t.search.set_focused(focused);
+    t.search.paint(scene, cx, search);
+    let ssz = m.px(13.0);
+    icons::draw(scene, Icon::Search, Rect::new(search.x + m.px(9.0), search.y + ((search.h - ssz) * 0.5).round(), ssz, ssz), th.icon_subtle);
+    let row_y = search.bottom() + m.px(6.0);
+    let toggle_h = m.px(24.0);
+    let labels = ["By project", "By day"];
+    let which = [GroupBy::Project, GroupBy::Day];
+    let shaped: Vec<_> = labels.iter().zip(which).map(|(l, g)| cx.text().shape(l, FontId::UI, m.ui_small, if g == t.group_by { th.text_strong } else { th.desc_fg })).collect();
+    let dot = cx.text().shape("\u{00b7}", FontId::UI, m.ui_small, th.text_subtle);
+    let seg_pad = m.px(6.0);
+    let w1 = shaped[0].width() + seg_pad * 2.0;
+    let w0 = shaped[1].width() + seg_pad * 2.0;
+    let total = w1 + dot.width() + w0;
+    let x0 = (search.right() - total).round();
+    let t0 = Rect::new(x0, row_y, w1, toggle_h);
+    let t1 = Rect::new(x0 + w1 + dot.width(), row_y, w0, toggle_h);
+    for (i, r) in [t0, t1].into_iter().enumerate() {
+        if t.hover == Some(Hover::Group(i)) {
+            scene.fill_rounded(r, m.px(6.0), th.list_hover_bg);
+        }
+        scene.draw_text_line(&shaped[i], Point::new(r.x + seg_pad, r.y), r.h);
+    }
+    scene.draw_text_line(&dot, Point::new(x0 + w1, row_y), toggle_h);
+    let list_top = row_y + toggle_h + m.px(4.0);
+    let list = Rect::new(rect.x + m.px(8.0), list_top, (rect.w - m.px(16.0)).max(0.0), (rect.bottom() - list_top).max(0.0));
+    t.geo = Geo { search, toggle: [t0, t1], list, lines: Vec::new() };
+
+    let total_h = content_h(wb, t);
+    let max = (total_h - list.h).max(0.0);
+    t.scroll = t.scroll.clamp(0.0, max);
+    let scroll = t.scroll;
+    let bar = total_h > list.h;
+    let row_w = list.w - if bar { m.px(6.0) } else { 0.0 };
+    let cur = current_ids(wb);
+    let now = super::history::grouping_now_ms();
+    let mut painted_rows = Vec::new();
+    let mut painted_headers = Vec::new();
+    let mut count = 0;
+    let empty_text = if t.items.is_empty() { Some(if t.search.text().trim().is_empty() { "No chats yet" } else { "No chats match" }) } else { None };
+    if let Some(text) = empty_text {
+        let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui, list.w - m.px(20.0), th.text_subtle);
+        scene.draw_text_line(&l, Point::new((list.x + (list.w - l.width()) * 0.5).round(), list.y + m.px(12.0)), m.px(22.0));
+    }
+    scene.push_clip(list);
+    let mut y = list.y - scroll;
+    for i in 0..t.items.len() {
+        let it = t.items[i];
+        let h = item_h(wb, it);
+        let top = y;
+        y += h;
+        if top + h <= list.y {
+            continue;
+        }
+        if top >= list.bottom() {
+            break;
+        }
+        let rr = Rect::new(list.x, top, row_w, h);
+        match it {
+            Item::Header(si) => {
+                let s = &t.sections[si];
+                let mut x = rr.x + m.px(10.0);
+                if s.folder.is_some() {
+                    let c = m.px(8.0);
+                    icons::draw(scene, if s.collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, Rect::new(x, rr.y + ((h - c) * 0.5).round(), c, c), th.icon_subtle);
+                    x += c + m.px(6.0);
+                }
+                let tl = cx.text().shape(&s.title, crate::workbench::UI_SEMIBOLD, m.ui_small, th.desc_fg);
+                scene.draw_text_line(&tl, Point::new(x, rr.y), h);
+                painted_headers.push(json!({"title": s.title, "rect": rj(rr)}));
+                t.geo.lines.push((it, rr));
+            }
+            Item::Row(si, ri) => {
+                count += 1;
+                let row = &t.sections[si].rows[ri];
+                let on_screen = cur.as_ref().is_some_and(|(a, id)| *a == row.agent && *id == row.id);
+                let hovered = t.hover == Some(Hover::Row(si, ri));
+                let selected = t.selected == Some(i);
+                if on_screen {
+                    scene.fill_rounded(rr, m.px(6.0), if focused { th.list_active_bg } else { th.list_inactive_bg });
+                } else if hovered {
+                    scene.fill_rounded(rr, m.px(6.0), th.list_hover_bg);
+                }
+                if selected && focused {
+                    scene.border(rr, 1.0, m.px(6.0), th.list_focus_outline);
+                }
+                let sq = m.px(14.0);
+                scene.fill_rounded(Rect::new(rr.x + m.px(10.0), rr.y + ((h - sq) * 0.5).round(), sq, sq), m.px(4.0), nav::agent_colour(&th, &row.agent));
+                let tx = rr.x + m.px(10.0) + sq + m.px(8.0);
+                let time = relative(now, row.updated_ms);
+                let tl = cx.text().shape(&time, FontId::UI, m.ui_small, th.text_subtle);
+                let time_x = (rr.right() - m.px(10.0) - tl.width()).round();
+                let fg = if on_screen { th.text_strong } else { th.sidebar_fg };
+                let tw = (time_x - m.px(8.0) - tx).max(0.0);
+                let title = if row.highlights.is_empty() {
+                    crate::view_kit::ellipsize(cx, &row.title, FontId::UI, m.ui, tw, fg)
+                } else {
+                    crate::quick_input::shape_highlighted(cx, &row.title, &row.highlights, m.ui, fg, th.list_highlight_fg)
+                };
+                scene.push_clip(Rect::new(tx, rr.y, tw, h));
+                scene.draw_text_line(&title, Point::new(tx, rr.y), h);
+                scene.pop_clip();
+                scene.draw_text_line(&tl, Point::new(time_x, rr.y), h);
+                painted_rows.push(json!({"title": row.title, "time": time, "agent": row.agent, "id": row.id, "rect": rj(rr), "current": on_screen, "selected": selected, "hover": hovered}));
+                t.geo.lines.push((it, rr));
+            }
+        }
+    }
+    scene.pop_clip();
+    if bar {
+        let track = Rect::new(list.right() - m.px(6.0), list.y, m.px(6.0), list.h);
+        let th_h = (list.h * list.h / total_h).max(m.px(20.0));
+        let ty = track.y + (track.h - th_h) * (scroll / max.max(1.0));
+        scene.fill_rounded(Rect::new(track.x + m.px(1.0), ty, m.px(4.0), th_h), m.px(2.0), th.slider);
+    }
+    t.painted_rows = count;
+    t.painted = json!({
+        "rect": rj(rect),
+        "search": {"rect": rj(search), "text": t.search.text(), "focused": t.search.is_focused(), "placeholder": "Search chats\u{2026}"},
+        "groupBy": t.group_by.name(),
+        "toggle": [
+            {"label": "By project", "rect": rj(t0), "active": t.group_by == GroupBy::Project},
+            {"label": "By day", "rect": rj(t1), "active": t.group_by == GroupBy::Day},
+        ],
+        "list": rj(list),
+        "empty": empty_text,
+        "headers": painted_headers,
+        "rows": painted_rows,
+        "paintedRows": count,
+        "totalRows": t.sections.iter().map(|s| s.rows.len()).sum::<usize>(),
+        "scroll": scroll,
+    });
+}
+
+fn rj(r: Rect) -> Value {
+    json!([r.x, r.y, r.w, r.h])
+}
+
+/// dump-state `/chat/historyTab`.
+pub fn dump(wb: &Workbench) -> Value {
+    wb.agent.history.tab.as_ref().map_or(Value::Null, |t| t.painted.clone())
+}
+
+// ---------------------------------------------------------------------------- input
+
+fn hit(t: &Tab, pos: Point) -> Option<Hover> {
+    if t.geo.toggle[0].contains(pos) {
+        return Some(Hover::Group(0));
+    }
+    if t.geo.toggle[1].contains(pos) {
+        return Some(Hover::Group(1));
+    }
+    if !t.geo.list.contains(pos) {
+        return None;
+    }
+    t.geo.lines.iter().find(|(_, r)| r.contains(pos)).map(|(it, _)| match *it {
+        Item::Header(si) => Hover::Header(si),
+        Item::Row(si, ri) => Hover::Row(si, ri),
+    })
+}
+
+/// An event while the tab is shown. Returns: consumed (an event outside the tab's area, a
+/// mouse move and a mouse up are left to the chat view as well).
+pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
+    let Some(mut t) = wb.agent.history.tab.take() else { return false };
+    let used = handle(wb, &mut t, ev, cx);
+    if !t.closed && wb.agent.history.tab.is_none() {
+        wb.agent.history.tab = Some(t);
+    }
+    used
+}
+
+fn handle(wb: &mut Workbench, t: &mut Tab, ev: &Event, cx: &mut Cx) -> bool {
+    match ev {
+        Event::MouseMove { pos, .. } => {
+            let h = hit(t, *pos);
+            if h != t.hover {
+                t.hover = h;
+                cx.request_redraw();
+            }
+            if t.search.is_focused() {
+                t.search.event(ev, cx);
+            }
+            false
+        }
+        Event::MouseLeave => {
+            t.hover = None;
+            false
+        }
+        Event::MouseUp { .. } => {
+            t.search.event(ev, cx);
+            false
+        }
+        Event::Scroll { delta, pos, .. } if t.rect.contains(*pos) => {
+            t.scroll += delta.y;
+            cx.request_redraw();
+            true
+        }
+        Event::MouseDown { button, pos, .. } if t.rect.contains(*pos) => {
+            let h = hit(t, *pos);
+            t.hover = h;
+            cx.request_redraw();
+            if t.geo.search.contains(*pos) {
+                if *button == MouseButton::Left {
+                    t.search.event(ev, cx);
+                }
+                return true;
+            }
+            match (h, button) {
+                (Some(Hover::Group(i)), MouseButton::Left) => set_group(wb, t, if i == 0 { GroupBy::Project } else { GroupBy::Day }),
+                (Some(Hover::Header(si)), MouseButton::Left) => toggle_section(t, si),
+                (Some(Hover::Row(si, ri)), MouseButton::Left) => {
+                    select(t, si, ri);
+                    if let Some(r) = t.sections.get(si).and_then(|s| s.rows.get(ri)).cloned() {
+                        open_row(wb, t, cx, &r);
+                    }
+                }
+                (Some(Hover::Row(si, ri)), MouseButton::Right) => {
+                    select(t, si, ri);
+                    if let Some(r) = t.sections.get(si).and_then(|s| s.rows.get(ri)).cloned() {
+                        row_menu(wb, *pos, &r);
+                    }
+                }
+                _ => {}
+            }
+            true
+        }
+        Event::KeyDown { key, mods, .. } => {
+            cx.request_redraw();
+            key_down(wb, t, *key, mods.ctrl || mods.alt || mods.meta, ev, cx);
+            true
+        }
+        Event::TextInput(_) | Event::ImePreedit { .. } => {
+            let before = t.search.text().to_string();
+            t.search.event(ev, cx);
+            if t.search.text() != before {
+                query_changed(t);
+            }
+            cx.request_redraw();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn query_changed(t: &mut Tab) {
+    t.scroll = 0.0;
+    t.selected = None;
+    t.place = false;
+}
+
+fn select(t: &mut Tab, si: usize, ri: usize) {
+    t.selected = t.items.iter().position(|it| *it == Item::Row(si, ri));
+}
+
+fn set_group(wb: &mut Workbench, t: &mut Tab, g: GroupBy) {
+    if t.group_by != g {
+        t.group_by = g;
+        t.scroll = 0.0;
+        wb.am.nav.tab_group_by = g;
+        nav::save_state(wb);
+    }
+}
+
+fn toggle_section(t: &mut Tab, si: usize) {
+    let Some(f) = t.sections.get(si).and_then(|s| s.folder.clone()) else { return };
+    if !t.collapsed.remove(&f) {
+        t.collapsed.insert(f);
+    }
+}
+
+fn key_down(wb: &mut Workbench, t: &mut Tab, key: Key, chord: bool, ev: &Event, cx: &mut Cx) {
+    let rows: Vec<usize> = t.items.iter().enumerate().filter(|(_, it)| matches!(it, Item::Row(..))).map(|(i, _)| i).collect();
+    let pos = t.selected.and_then(|c| rows.iter().position(|r| *r == c));
+    let page = ((t.geo.list.h / wb.m.px(ROW_H)) as usize).saturating_sub(1).max(1);
+    let go = |t: &mut Tab, wb: &Workbench, i: Option<usize>| {
+        if let Some(i) = i {
+            t.selected = Some(i);
+            reveal(wb, t, i);
+        }
+    };
+    match key {
+        Key::Down => go(t, wb, pos.map_or(rows.first().copied(), |p| rows.get(p + 1).or(rows.get(p)).copied())),
+        Key::Up => go(t, wb, pos.map_or(rows.first().copied(), |p| rows.get(p.saturating_sub(1)).copied())),
+        Key::PageDown => go(t, wb, pos.map_or(rows.first().copied(), |p| rows.get((p + page).min(rows.len().saturating_sub(1))).copied())),
+        Key::PageUp => go(t, wb, pos.map_or(rows.first().copied(), |p| rows.get(p.saturating_sub(page)).copied())),
+        Key::Home if !chord => go(t, wb, rows.first().copied()),
+        Key::End if !chord => go(t, wb, rows.last().copied()),
+        Key::Enter => {
+            if let Some(r) = t.selected.and_then(|i| t.items.get(i)).and_then(|it| row_of(&t.sections, *it)).cloned() {
+                open_row(wb, t, cx, &r);
+            }
+        }
+        Key::Escape => {
+            if t.search.text().is_empty() {
+                t.closed = true;
+                wb.agent.focus_input = true;
+            } else {
+                t.search.set_text("");
+                query_changed(t);
+            }
+        }
+        Key::Tab => {}
+        _ => {
+            let before = t.search.text().to_string();
+            t.search.event(ev, cx);
+            if t.search.text() != before {
+                query_changed(t);
+            }
+        }
+    }
+}
+
+/// Scroll so item `i` is in view.
+fn reveal(wb: &Workbench, t: &mut Tab, i: usize) {
+    let top = item_top(wb, t, i);
+    let h = item_h(wb, t.items[i]);
+    let view = t.geo.list.h;
+    // a first row of a group shows its header with it
+    let top = if i > 0 && matches!(t.items[i - 1], Item::Header(_)) { top - item_h(wb, t.items[i - 1]) } else { top };
+    if top < t.scroll {
+        t.scroll = top;
+    } else if top + h > t.scroll + view {
+        t.scroll = top + h - view;
+    }
+}
+
+fn open_row(wb: &mut Workbench, t: &mut Tab, cx: &mut Cx, r: &Row) {
+    t.closed = true;
+    super::history::open_past(wb, cx, summary(r));
+}
+
+fn row_menu(wb: &mut Workbench, pos: Point, r: &Row) {
+    let a = |what: &str| json!({"do": what, "folder": r.folder, "agent": r.agent, "id": r.id, "title": r.title, "updated": r.updated_ms});
+    wb.open_context_menu(pos, vec![MenuEntry::with_args("Rename", ACTION, a("rename")), MenuEntry::with_args("Delete", ACTION, a("delete"))]);
+}
+
+/// The context menu's command: Rename and Delete are the history's own actions (the prompt,
+/// the confirmation of the delete dialog).
+pub fn action(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let sum = Summary { agent: s("agent"), id: s("id"), title: s("title"), created_ms: 0, updated_ms: a.get("updated").and_then(Value::as_i64).unwrap_or(0), messages: None };
+    match s("do").as_str() {
+        "rename" => super::history::rename(wb, sum),
+        "delete" => super::history::delete(wb, sum),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative;
+
+    #[test]
+    fn relative_times() {
+        let now = 1_000_000_000_000;
+        assert_eq!(relative(now, now - 30_000), "now");
+        assert_eq!(relative(now, now - 5 * 60_000), "5 min ago");
+        assert_eq!(relative(now, now - 2 * 3_600_000), "2 h ago");
+        assert_eq!(relative(now, now - 3 * 86_400_000), "3 d ago");
+        assert_eq!(relative(now, now - 14 * 86_400_000), "2 w ago");
+        assert_eq!(relative(now, now - 90 * 86_400_000), "3 mo ago");
+        assert_eq!(relative(now, now - 800 * 86_400_000), "2 y ago");
+        assert_eq!(relative(now, 0), "");
+    }
+}
