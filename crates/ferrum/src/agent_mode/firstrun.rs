@@ -9,6 +9,7 @@
 //! user layer only).
 
 use super::WindowMode;
+use crate::features::{Feature, Features};
 use crate::icons::{self, Icon};
 use crate::theme::UiTheme;
 use crate::workbench::{StartOptions, UI_SEMIBOLD, Workbench};
@@ -46,17 +47,27 @@ pub fn user_setting(settings: &Settings) -> Option<String> {
 
 /// The startup resolution of 4.2 (pure: the table-driven tests call it).
 pub fn resolve(start: &StartOptions, setting: Option<&str>, feats: crate::features::Features) -> Startup {
+    resolve_choosing(start, setting, feats, false)
+}
+
+/// [`resolve`], where `choice` says the first-run page also offers the features (a genuine first
+/// start): with Agents off the page is still shown for them, without the mode question.
+pub fn resolve_choosing(start: &StartOptions, setting: Option<&str>, feats: crate::features::Features, choice: bool) -> Startup {
+    let agents = feats.on(crate::features::Feature::Agents);
     // No Agent Mode and no question about it with Agents off.
-    if !feats.on(crate::features::Feature::Agents) {
+    if !agents && !choice {
         return Startup::Mode(WindowMode::Ide);
     }
     if let Some(m) = start.mode {
-        return Startup::Mode(m);
+        return Startup::Mode(if agents { m } else { WindowMode::Ide });
     }
     let not_interactive = start.headless || start.test_mode || start.unattended || start.model.is_some();
     let named = start.join.is_some() || start.open_url.is_some() || start.remote.is_some() || !start.paths.is_empty();
     if not_interactive || named {
         return Startup::Mode(WindowMode::Ide);
+    }
+    if !agents {
+        return Startup::Ask;
     }
     match setting {
         Some("agent") => Startup::Mode(WindowMode::Agent),
@@ -75,6 +86,67 @@ pub struct FirstRun {
     /// The real first run: the window's start (`open_start_paths` / `agent_mode::start`)
     /// waits for the answer. False when a test forced the page over a started window.
     pub deferred: bool,
+    /// The features step, when this start offers one (a genuine first start).
+    pub features: Option<FeatureStep>,
+}
+
+/// The second step: "Choose features".
+#[derive(Clone, Debug)]
+pub struct FeatureStep {
+    /// The checkboxes shown, in order.
+    pub offered: Vec<Feature>,
+    pub on: Features,
+    /// Is the step on screen (the mode question is answered, or skipped with Agents off)?
+    pub active: bool,
+    /// The mode question is part of this page (Agents was on at the start).
+    pub asked: bool,
+    /// The answer to the mode question and whether to remember it.
+    pub mode: (WindowMode, bool),
+    /// 0..offered.len(): a checkbox; offered.len(): Continue.
+    pub focused: usize,
+    pub hover: Option<usize>,
+    pub rows: Vec<Rect>,
+    pub button: Rect,
+}
+
+impl FeatureStep {
+    fn new(defaults: Features, agents_on: bool) -> FeatureStep {
+        let offered: Vec<Feature> = crate::features::offered().collect();
+        let n = offered.len();
+        FeatureStep {
+            offered,
+            on: defaults,
+            // With Agents off there is no mode to ask: the page starts here.
+            active: !agents_on,
+            asked: agents_on,
+            mode: (WindowMode::Ide, false),
+            focused: n,
+            hover: None,
+            rows: vec![Rect::default(); n],
+            button: Rect::default(),
+        }
+    }
+
+    /// Agent Mode was chosen: Agents is on and cannot be turned off.
+    fn agents_forced(&self) -> bool {
+        self.mode.0 == WindowMode::Agent
+    }
+
+    fn enabled(&self, f: Feature) -> bool {
+        !(f == Feature::Agents && self.agents_forced())
+    }
+
+    fn checked(&self, f: Feature) -> bool {
+        self.on.on(f) || !self.enabled(f)
+    }
+}
+
+impl FirstRun {
+    /// The page for a start: `choice` adds the features step, ticked as `defaults` says.
+    pub fn for_start(deferred: bool, choice: bool, feats: Features, defaults: Features) -> FirstRun {
+        let features = choice.then(|| FeatureStep::new(defaults, feats.on(Feature::Agents)));
+        FirstRun { deferred, features, ..Default::default() }
+    }
 }
 
 const TITLES: [&str; 2] = ["IDE", "Agent mode"];
@@ -119,6 +191,9 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
     let mark_px = (logo.w * cx.scale_factor()).round().max(1.0) as u32;
     scene.image(logo, &crate::brand::image(crate::brand::title_mark(mark_px), mark_px));
     let (col, cards, foot_y) = layout(wb);
+    if wb.am.first_run.as_ref().and_then(|f| f.features.as_ref()).is_some_and(|f| f.active) {
+        return paint_features(wb, scene, cx, th, col);
+    }
     let Some(fr) = wb.am.first_run.as_mut() else { return };
     fr.cards = cards;
     let (focused, hover) = (fr.focused, fr.hover);
@@ -167,6 +242,9 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme) {
 /// Input while the page is on screen: everything goes here. True when used.
 pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let Some(fr) = wb.am.first_run.as_mut() else { return false };
+    if fr.features.as_ref().is_some_and(|f| f.active) {
+        return features_event(wb, ev, cx);
+    }
     match ev {
         Event::KeyDown { key, mods, .. } => {
             match key {
@@ -175,9 +253,9 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                 Key::Tab => fr.focused = if mods.shift { fr.focused.saturating_sub(1) } else { (fr.focused + 1).min(1) },
                 Key::Enter | Key::Space => {
                     let mode = if fr.focused == 0 { WindowMode::Ide } else { WindowMode::Agent };
-                    choose(wb, cx, mode, true);
+                    pick(wb, cx, mode, true);
                 }
-                Key::Escape => choose(wb, cx, WindowMode::Ide, false),
+                Key::Escape => pick(wb, cx, WindowMode::Ide, false),
                 _ => {}
             }
             cx.request_redraw();
@@ -194,7 +272,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         Event::MouseDown { pos, button: MouseButton::Left, .. } => {
             if let Some(i) = fr.cards.iter().position(|r| r.contains(*pos)) {
                 fr.focused = i;
-                choose(wb, cx, if i == 0 { WindowMode::Ide } else { WindowMode::Agent }, true);
+                pick(wb, cx, if i == 0 { WindowMode::Ide } else { WindowMode::Agent }, true);
             }
             cx.request_redraw();
             true
@@ -202,6 +280,164 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         Event::MouseDown { .. } | Event::MouseUp { .. } | Event::Scroll { .. } | Event::TextInput(_) | Event::KeyUp { .. } => true,
         _ => false,
     }
+}
+
+/// The answer to the mode question: with a features step the page moves on to it (the answer is
+/// applied by Continue); without one it is applied now.
+fn pick(wb: &mut Workbench, cx: &mut Cx, mode: WindowMode, remember: bool) {
+    if let Some(st) = wb.am.first_run.as_mut().and_then(|f| f.features.as_mut())
+        && !st.active
+    {
+        st.mode = (mode, remember);
+        st.active = true;
+        st.focused = st.offered.len();
+        cx.request_redraw();
+        return;
+    }
+    choose(wb, cx, mode, remember);
+}
+
+// ---------------------------------------------------------------- the features step
+
+/// The step's geometry: the rows of checkboxes under the heading and the button under them.
+fn features_layout(wb: &Workbench, col: Rect, n: usize) -> (Vec<Rect>, Rect) {
+    let m = wb.m;
+    let top = col.y + m.px(56.0) + m.px(20.0) + m.px(34.0) + m.px(8.0) + m.px(20.0) + m.px(24.0);
+    let (w, h) = (col.w.min(m.px(560.0)), m.px(64.0));
+    let x = (col.x + (col.w - w) * 0.5).round();
+    let rows: Vec<Rect> = (0..n).map(|i| Rect::new(x, top + h * i as f32, w, h)).collect();
+    let y = top + h * n as f32 + m.px(24.0);
+    let bw = m.px(120.0);
+    (rows, Rect::new((col.x + (col.w - bw) * 0.5).round(), y, bw, m.px(36.0)))
+}
+
+fn paint_features(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, col: Rect) {
+    let m = wb.m;
+    let n = wb.am.first_run.as_ref().and_then(|f| f.features.as_ref()).map_or(0, |f| f.offered.len());
+    let (rows, button) = features_layout(wb, col, n);
+    let focus = wb.window_focused;
+    let Some(st) = wb.am.first_run.as_mut().and_then(|f| f.features.as_mut()) else { return };
+    st.rows = rows.clone();
+    st.button = button;
+    let big = m.px(56.0);
+    let mark = Rect::new((col.x + (col.w - big) * 0.5).round(), col.y, big, big);
+    let px = (big * cx.scale_factor()).round().max(1.0) as u32;
+    scene.image(mark, &crate::brand::image(crate::brand::Mark::Full, px));
+    let mut y = mark.bottom() + m.px(20.0);
+    let q = cx.text().shape("Choose features", UI_SEMIBOLD, m.px(28.0), th.text_strong);
+    scene.draw_text_line(&q, Point::new((col.x + (col.w - q.width()) * 0.5).round(), y), m.px(34.0));
+    y += m.px(34.0) + m.px(8.0);
+    let s = cx.text().shape("You can change these at any time in the Extensions view.", FontId::UI, m.px(15.0), th.desc_fg);
+    scene.draw_text_line(&s, Point::new((col.x + (col.w - s.width()) * 0.5).round(), y), m.px(20.0));
+    for (i, r) in rows.iter().enumerate() {
+        let f = st.offered[i];
+        let (enabled, checked) = (st.enabled(f), st.checked(f));
+        if st.hover == Some(i) && enabled {
+            scene.fill_rounded(*r, m.px(8.0), th.list_hover_bg);
+        }
+        if focus && st.focused == i {
+            scene.border(*r, 1.0, m.px(8.0), th.focus_border);
+        }
+        let bx = m.px(16.0);
+        let boxr = Rect::new(r.x + m.px(12.0), r.y + m.px(12.0), bx, bx);
+        if checked {
+            scene.fill_rounded(boxr, m.px(4.0), if enabled { th.fg } else { th.fg.fade(0.5) });
+            crate::view_kit::draw_glyph(scene, crate::view_kit::Glyph::Check, boxr.inset(m.px(2.0)), th.editor_bg);
+        } else {
+            scene.border(boxr, 1.0, m.px(4.0), th.switch_off_border);
+        }
+        let tx = boxr.right() + m.px(12.0);
+        let title = cx.text().shape(f.title(), UI_SEMIBOLD, m.px(14.0), if enabled { th.text_strong } else { th.text_strong.fade(0.6) });
+        scene.draw_text_line(&title, Point::new(tx, r.y + m.px(8.0)), m.px(20.0));
+        let text = if enabled { crate::extensions_view::description(f) } else { AGENTS_FORCED };
+        let room = r.right() - m.px(12.0) - tx;
+        let lines = crate::view_kit::wrap_detail(text, room, |s| cx.text().shape(s, FontId::UI, m.ui, th.desc_fg).width());
+        for (k, l) in lines.iter().take(2).enumerate() {
+            let sl = cx.text().shape(l, FontId::UI, m.ui, th.desc_fg);
+            scene.draw_text_line(&sl, Point::new(tx, r.y + m.px(28.0) + m.px(18.0) * k as f32), m.px(18.0));
+        }
+    }
+    // The one primary button of the page.
+    crate::view_kit::paint_button(scene, cx, th, &m, button, "Continue", st.hover == Some(n), true);
+    if focus && st.focused == n {
+        crate::view_kit::focus_ring(scene, th, &m, button, m.px(8.0));
+    }
+}
+
+/// Shown in place of Agents' description while Agent mode forces it on.
+const AGENTS_FORCED: &str = "Agent Mode needs Agents.";
+
+fn features_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
+    let Some(st) = wb.am.first_run.as_mut().and_then(|f| f.features.as_mut()) else { return false };
+    let n = st.offered.len();
+    let toggle = |st: &mut FeatureStep, i: usize| {
+        let f = st.offered[i];
+        if st.enabled(f) {
+            st.on = st.on.with(f, !st.on.on(f));
+        }
+    };
+    match ev {
+        Event::KeyDown { key, mods, .. } => {
+            match key {
+                Key::Up => st.focused = st.focused.saturating_sub(1),
+                Key::Down => st.focused = (st.focused + 1).min(n),
+                Key::Tab => st.focused = if mods.shift { st.focused.saturating_sub(1) } else { (st.focused + 1).min(n) },
+                Key::Space if st.focused < n => toggle(st, st.focused),
+                Key::Enter => {
+                    continue_features(wb, cx);
+                    return true;
+                }
+                // As on the first step: Escape skips. Nothing is written for the features (the
+                // installer's choices, or all on, stand) and the mode answer is this time only.
+                Key::Escape => {
+                    let mode = st.mode.0;
+                    choose(wb, cx, mode, false);
+                    return true;
+                }
+                _ => {}
+            }
+            cx.request_redraw();
+            true
+        }
+        Event::MouseMove { pos, .. } => {
+            let h = if st.button.contains(*pos) { Some(n) } else { st.rows.iter().position(|r| r.contains(*pos)) };
+            if h != st.hover {
+                st.hover = h;
+                cx.request_redraw();
+            }
+            true
+        }
+        Event::MouseDown { pos, button: MouseButton::Left, .. } => {
+            if st.button.contains(*pos) {
+                continue_features(wb, cx);
+                return true;
+            }
+            if let Some(i) = st.rows.iter().position(|r| r.contains(*pos)) {
+                st.focused = i;
+                toggle(st, i);
+            }
+            cx.request_redraw();
+            true
+        }
+        Event::MouseDown { .. } | Event::MouseUp { .. } | Event::Scroll { .. } | Event::TextInput(_) | Event::KeyUp { .. } => true,
+        _ => false,
+    }
+}
+
+/// [Continue]: the keys of the checkboxes shown are written, the window follows them through the
+/// one place that changes feature state ([`crate::features::apply`]), then the mode answer applies.
+fn continue_features(wb: &mut Workbench, cx: &mut Cx) {
+    let Some(st) = wb.am.first_run.as_ref().and_then(|f| f.features.clone()) else { return };
+    for f in &st.offered {
+        if let Err(e) = wb.settings.set_user(f.setting(), Value::Bool(st.checked(*f))) {
+            wb.notify(crate::notify::Level::Warning, &format!("Could not save {}: {e:#}", f.title()));
+            break;
+        }
+    }
+    let new = Features::from_user(&wb.settings);
+    crate::features::apply(wb, cx, new);
+    wb.apply_settings(cx);
+    choose(wb, cx, st.mode.0, st.mode.1);
 }
 
 /// The answer: `remember` writes `ferrum.startupMode` to the user settings; the window
@@ -275,15 +511,39 @@ pub fn register(wb: &mut Workbench) {
         })
         .test_only(),
     );
+    c.register(
+        Command::new("ferrum.test.firstRunFeatures", "Show the First-Run Page with the features step (test)", |wb, cx, _| {
+            wb.am.first_run = Some(FirstRun::for_start(false, true, wb.features, crate::features::default_choice()));
+            cx.request_redraw();
+        })
+        .test_only(),
+    );
 }
 
 /// dump-state `/firstRun`.
 pub fn dump(wb: &Workbench) -> Value {
     let Some(fr) = wb.am.first_run.as_ref() else { return Value::Null };
+    let rect = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+    let step = fr.features.as_ref().filter(|f| f.active);
+    // No mode cards when the mode question was skipped (Agents off).
+    let cards: Vec<Value> = if fr.features.as_ref().is_some_and(|f| !f.asked) {
+        Vec::new()
+    } else {
+        (0..2).map(|i| json!({ "id": IDS[i], "title": TITLES[i], "rect": rect(fr.cards[i]) })).collect()
+    };
     json!({
         "focused": IDS[fr.focused],
         "deferred": fr.deferred,
-        "cards": (0..2).map(|i| json!({ "id": IDS[i], "title": TITLES[i], "rect": [fr.cards[i].x, fr.cards[i].y, fr.cards[i].w, fr.cards[i].h] })).collect::<Vec<_>>(),
+        "step": if step.is_some() { "features" } else { "mode" },
+        "cards": cards,
+        "features": fr.features.as_ref().map(|st| st.offered.iter().enumerate().map(|(i, f)| {
+            let mut o = json!({ "id": f.id(), "title": f.title(), "checked": st.checked(*f), "enabled": st.enabled(*f), "rect": rect(st.rows[i]) });
+            if !st.enabled(*f) {
+                o["note"] = json!(AGENTS_FORCED);
+            }
+            o
+        }).collect::<Vec<_>>()),
+        "continue": fr.features.as_ref().map(|st| json!({ "rect": rect(st.button) })),
     })
 }
 

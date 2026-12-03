@@ -63,6 +63,100 @@ fn notifications(st: &Value) -> Vec<String> {
     st["notifications"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
 }
 
+
+// ---------------------------------------------------------------- the features step
+
+/// The ids the page offers: all five with a Vault switch, else four.
+fn offered() -> Vec<&'static str> {
+    let mut v = vec!["agents", "collaboration"];
+    if ferrum::features::VAULT_SWITCH_BUILT {
+        v.push("vault");
+    }
+    v.extend(["remote", "languageServers"]);
+    v
+}
+
+fn feature_keys(e: &Env) -> std::collections::BTreeMap<String, Value> {
+    user_settings(e).as_object().unwrap().iter().filter(|(k, _)| k.starts_with("ferrum.features.")).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// After the mode question a second step lists the features: Collaboration unchecked, the rest
+/// checked; [Continue] writes exactly the keys of the checkboxes shown, and the mode answer still
+/// applies.
+#[test]
+fn first_run_offers_features_with_collaboration_unchecked() {
+    let e = env(true, "generic", json!([]));
+    let s = format!(
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}{}{}{SETTLE}{}{}{SETTLE}{}",
+        dump(&e, "mode.json"),
+        click("/firstRun/cards/0/rect"),
+        dump(&e, "step2.json"),
+        click("/firstRun/continue/rect"),
+        dump(&e, "done.json"),
+    );
+    ok(&e, &s, &[]);
+    let st = state(&e, "mode.json");
+    assert_eq!(st["firstRun"]["step"], "mode", "{}", st["firstRun"]);
+    let page = state(&e, "step2.json");
+    let fr = &page["firstRun"];
+    assert_eq!(fr["step"], "features", "{fr}");
+    let list = fr["features"].as_array().unwrap_or_else(|| panic!("{fr}"));
+    let ids: Vec<&str> = list.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, offered(), "{fr}");
+    for f in list {
+        assert_eq!(f["checked"], f["id"] != "collaboration", "{f}");
+        assert_eq!(f["enabled"], true, "{f}");
+    }
+    let done = state(&e, "done.json");
+    assert!(done["firstRun"].is_null(), "{}", done["firstRun"]);
+    assert_eq!(done["mode"], "ide");
+    let keys = feature_keys(&e);
+    let want: std::collections::BTreeMap<String, Value> = offered().into_iter().map(|id| (format!("ferrum.features.{id}"), json!(id != "collaboration"))).collect();
+    assert_eq!(keys, want);
+    assert_eq!(user_settings(&e)["ferrum.startupMode"], "ide");
+    assert_eq!(done["features"]["collaboration"]["on"], false, "applied to the window at once");
+}
+
+/// A box can be ticked; with Agent mode chosen, Agents is on and cannot be unticked.
+#[test]
+fn agent_mode_forces_agents_on_in_the_features_step() {
+    let e = env(true, "generic", json!([]));
+    let s = format!(
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}{}{SETTLE}{}{}{SETTLE}{}{SETTLE}{}",
+        click("/firstRun/cards/1/rect"),
+        dump(&e, "step2.json"),
+        click("/firstRun/features/0/rect"),
+        click("/firstRun/features/1/rect"),
+        dump(&e, "toggled.json"),
+    );
+    ok(&e, &s, &[]);
+    let list = state(&e, "toggled.json")["firstRun"]["features"].clone();
+    assert_eq!(list[0]["id"], "agents");
+    assert_eq!((list[0]["checked"].clone(), list[0]["enabled"].clone()), (json!(true), json!(false)), "{list}");
+    assert_eq!(list[0]["note"], "Agent Mode needs Agents.");
+    assert_eq!(list[1]["checked"], true, "Collaboration was ticked");
+}
+
+/// Escape skips on both steps: no feature key and no startup mode is written.
+#[test]
+fn escape_on_the_features_step_writes_nothing() {
+    let e = env(true, "generic", json!([]));
+    ok(&e, &format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key right\nkey enter\n{SETTLE}key escape\n{SETTLE}{}", dump(&e, "esc.json")), &[]);
+    assert!(state(&e, "esc.json")["firstRun"].is_null());
+    assert!(feature_keys(&e).is_empty(), "{:?}", feature_keys(&e));
+    assert!(user_settings(&e).get("ferrum.startupMode").is_none());
+}
+
+/// With Agents off there is no mode question: the page opens on the features step.
+#[test]
+fn first_run_with_agents_off_skips_the_mode_question() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.features.agents": false}));
+    ok(&e, &format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}{}", dump(&e, "page.json")), &[]);
+    let fr = state(&e, "page.json")["firstRun"].clone();
+    assert_eq!(fr["step"], "features", "{fr}");
+    assert!(fr["cards"].as_array().is_none_or(|c| c.is_empty()), "no mode cards: {fr}");
+}
+
 // ---------------------------------------------------------------- the startup choice
 
 /// A scripted run is the IDE and never shows the page, whatever the setting says (existing

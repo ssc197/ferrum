@@ -823,7 +823,9 @@ impl Workbench {
         // the user's `ferrum.startupMode`; "ask" paints the first-run page first.
         let features = crate::features::Features::from_user(&settings);
         // (With Agents off it is always the IDE and never asks.)
-        let startup = crate::agent_mode::firstrun::resolve(&start, crate::agent_mode::firstrun::user_setting(&settings).as_deref(), features);
+        // (A genuine first start also offers the features: `at_process_start` recorded it.)
+        let (first_choice, first_defaults) = crate::features::first_run_choice();
+        let startup = crate::agent_mode::firstrun::resolve_choosing(&start, crate::agent_mode::firstrun::user_setting(&settings).as_deref(), features, first_choice);
         let theme_name = settings.color_theme();
         let theme = UiTheme::new(crate::theme::load_theme(&theme_name));
         let base_font = settings.font_size().clamp(6.0, 72.0) as f32;
@@ -1010,7 +1012,7 @@ impl Workbench {
         wb.load_ui_state_global();
         if startup == crate::agent_mode::firstrun::Startup::Ask {
             // The first-run page: nothing is opened and nothing starts until the answer.
-            wb.am.first_run = Some(crate::agent_mode::firstrun::FirstRun { deferred: true, ..Default::default() });
+            wb.am.first_run = Some(crate::agent_mode::firstrun::FirstRun::for_start(true, first_choice, features, first_defaults));
         } else if wb.mode == crate::agent_mode::WindowMode::Agent {
             crate::agent_mode::start(&mut wb, cx);
         } else {

@@ -31,7 +31,7 @@ fn listed() -> impl Iterator<Item = Feature> {
 }
 
 /// What a feature does, one sentence.
-fn description(f: Feature) -> &'static str {
+pub(crate) fn description(f: Feature) -> &'static str {
     match f {
         Feature::Agents => "Chat, Agent Mode, routines, review and MCP.",
         Feature::Collaboration => "Share a folder with others in real time.",

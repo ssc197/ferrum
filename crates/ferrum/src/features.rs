@@ -151,8 +151,84 @@ fn first_start_in(dir: &std::path::Path) -> bool {
 /// (`main`, right after the log is up so that a warning reaches it). Also records whether this
 /// is a genuine first start.
 pub fn at_process_start() -> Features {
-    let _ = FIRST_START.set(first_start_in(&ferrum_workspace::settings::config_dir()));
-    Features::from_user(&Settings::load_default(None))
+    let first = first_start_in(&ferrum_workspace::settings::config_dir());
+    let _ = FIRST_START.set(first);
+    let mut settings = Settings::load_default(None);
+    // The marker files are read here, before the window exists (a handful of `exists` calls).
+    let install = crate::components::install_dir();
+    let defaults = install.as_deref().map_or_else(default_choice, first_run_defaults);
+    let _ = FIRST_RUN.set((needs_first_run_choice(&settings, first), defaults));
+    if let Some(dir) = install
+        && import_install_choices(&mut settings, &dir, first)
+    {
+        log::info!("the installer's feature choices were copied into the user settings");
+    }
+    Features::from_user(&settings)
+}
+
+
+// ------------------------------------------------------------------------------------- install choices
+/// The markers the installers leave: `<install dir>/features/installed` says the installer ran;
+/// `<install dir>/features/<id>` says that feature was chosen.
+fn marker(install_dir: &std::path::Path, name: &str) -> bool {
+    install_dir.join("features").join(name).exists()
+}
+
+/// The features whose switch exists in the app: the ones the install choices and the first-run
+/// step cover (Vault only once [`VAULT_SWITCH_BUILT`]).
+pub fn offered() -> impl Iterator<Item = Feature> {
+    Feature::ALL.into_iter().filter(|f| *f != Feature::Vault || VAULT_SWITCH_BUILT)
+}
+
+fn has_feature_key(user: &Map<String, Value>) -> bool {
+    ferrum_workspace::settings::flatten_layer(user).iter().any(|(k, _)| k.starts_with("ferrum.features."))
+}
+
+/// What the installer chose, copied into the user settings on a genuine first start only: the
+/// installer ran (`installed` exists), the user layer has no `ferrum.features.` key, and this is
+/// `first_start` (an upgrade never imports). Writes the key of every feature whose switch is built:
+/// `true` iff its marker exists; the Vault marker is ignored while [`VAULT_SWITCH_BUILT`] is false.
+/// True if it wrote. (`ferrum.agent.enabled: false` is still read after these keys, so it keeps
+/// Agents off.)
+pub fn import_install_choices(settings: &mut Settings, install_dir: &std::path::Path, first_start: bool) -> bool {
+    if !first_start || !marker(install_dir, "installed") || has_feature_key(settings.user_layer()) {
+        return false;
+    }
+    let mut wrote = false;
+    for f in offered() {
+        match settings.set_user(f.setting(), Value::Bool(marker(install_dir, f.id()))) {
+            Ok(()) => wrote = true,
+            Err(e) => log::warn!("could not save {}: {e:#}", f.setting()),
+        }
+    }
+    wrote
+}
+
+/// What the first-run step starts from when nothing is known: everything but Collaboration.
+pub fn default_choice() -> Features {
+    Features::all().with(Feature::Collaboration, false)
+}
+
+/// What the first-run step shows ticked: the installer's markers, else [`default_choice`].
+pub fn first_run_defaults(install_dir: &std::path::Path) -> Features {
+    if !marker(install_dir, "installed") {
+        return default_choice();
+    }
+    Feature::ALL.into_iter().fold(Features::none(), |acc, f| acc.with(f, marker(install_dir, f.id())))
+}
+
+/// Is the install-choices step of the first-run page needed? On a genuine first start, when the
+/// user layer (as it was before anything was imported) has no feature switch.
+pub fn needs_first_run_choice(settings: &Settings, first_start: bool) -> bool {
+    first_start && !has_feature_key(settings.user_layer())
+}
+
+/// Recorded by [`at_process_start`]: whether the first-run page offers the features, and what it
+/// shows ticked.
+static FIRST_RUN: std::sync::OnceLock<(bool, Features)> = std::sync::OnceLock::new();
+
+pub fn first_run_choice() -> (bool, Features) {
+    FIRST_RUN.get().copied().unwrap_or((false, default_choice()))
 }
 
 /// The start flags that name a feature (`--agent` is not one: see [`agent_flag_notice`]).
@@ -817,6 +893,116 @@ mod tests {
         let s = Settings::load(d.path().join("user/settings.json"), Some(&d.path().join("ws")));
         (d, s)
     }
+
+
+    // ---- install choices
+
+    /// `<install dir>/features/` with the `installed` marker and one file per id in `markers`.
+    fn install_with(markers: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "features/installed", "");
+        for m in markers {
+            write(d.path(), &format!("features/{m}"), "");
+        }
+        d
+    }
+
+    fn written(s: &Settings, f: Feature) -> Option<Value> {
+        lookup(s.user_layer(), f.setting())
+    }
+
+    #[test]
+    fn markers_are_copied_on_first_start_only() {
+        let inst = install_with(&["agents", "remote"]);
+        let (_d, mut s) = settings_with("{}");
+        assert!(import_install_choices(&mut s, inst.path(), true));
+        assert_eq!(written(&s, Feature::Agents), Some(json!(true)));
+        assert_eq!(written(&s, Feature::Remote), Some(json!(true)));
+        assert_eq!(written(&s, Feature::Collaboration), Some(json!(false)));
+        assert_eq!(written(&s, Feature::LanguageServers), Some(json!(false)));
+        assert_eq!(written(&s, Feature::Vault), if VAULT_SWITCH_BUILT { Some(json!(false)) } else { None });
+        // the file on disk says the same
+        let again = Settings::load(s.user_path().to_path_buf(), None);
+        assert_eq!(written(&again, Feature::Collaboration), Some(json!(false)));
+        // the upgrade case: the same call on a later start writes nothing
+        let (_d2, mut up) = settings_with("{}");
+        assert!(!import_install_choices(&mut up, inst.path(), false));
+        assert!(Feature::ALL.into_iter().all(|f| written(&up, f).is_none()));
+        assert_eq!(std::fs::read_to_string(up.user_path()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn no_installed_marker_imports_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "features/agents", "");
+        let (_s, mut s) = settings_with("{}");
+        assert!(!import_install_choices(&mut s, d.path(), true));
+        assert!(Feature::ALL.into_iter().all(|f| written(&s, f).is_none()));
+    }
+
+    #[test]
+    fn existing_user_key_wins() {
+        let inst = install_with(&["agents"]);
+        let (_d, mut s) = settings_with(r#"{"ferrum.features.collaboration": true}"#);
+        assert!(!import_install_choices(&mut s, inst.path(), true));
+        assert_eq!(written(&s, Feature::Collaboration), Some(json!(true)));
+        assert_eq!(written(&s, Feature::Agents), None, "nothing else was written");
+        let (_d, mut nested) = settings_with(r#"{"ferrum": {"features": {"remote": false}}}"#);
+        assert!(!import_install_choices(&mut nested, inst.path(), true), "a nested key counts too");
+    }
+
+    #[test]
+    fn upgrade_keeps_collaboration() {
+        let inst = install_with(&["agents", "remote", "languageServers"]);
+        let (_d, mut s) = settings_with(r#"{"editor.fontSize": 15}"#);
+        // an upgrade: the settings file existed, so this is not a first start
+        assert!(!import_install_choices(&mut s, inst.path(), false));
+        assert!(Feature::ALL.into_iter().all(|f| written(&s, f).is_none()));
+        assert!(Features::from_user(&s).on(Feature::Collaboration));
+    }
+
+    #[test]
+    fn vault_key_is_written_only_when_its_switch_is_built() {
+        let inst = install_with(&["agents", "collaboration", "vault", "remote", "languageServers"]);
+        let (_d, mut s) = settings_with("{}");
+        assert!(import_install_choices(&mut s, inst.path(), true));
+        assert_eq!(written(&s, Feature::Vault).is_some(), VAULT_SWITCH_BUILT);
+        for f in [Feature::Agents, Feature::Collaboration, Feature::Remote, Feature::LanguageServers] {
+            assert_eq!(written(&s, f), Some(json!(true)), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn the_old_agents_key_still_wins_over_an_imported_choice() {
+        let inst = install_with(&["agents"]);
+        let (_d, mut s) = settings_with(r#"{"ferrum.agent.enabled": false}"#);
+        assert!(import_install_choices(&mut s, inst.path(), true));
+        assert_eq!(written(&s, Feature::Agents), Some(json!(true)));
+        assert!(!Features::from_user(&s).on(Feature::Agents), "ferrum.agent.enabled: false is read after the new keys");
+    }
+
+    #[test]
+    fn first_run_defaults_follow_the_markers_else_everything_but_collaboration() {
+        let none = tempfile::tempdir().unwrap();
+        let f = first_run_defaults(none.path());
+        for x in Feature::ALL {
+            assert_eq!(f.on(x), x != Feature::Collaboration, "{x:?}");
+        }
+        let inst = install_with(&["remote", "collaboration"]);
+        let f = first_run_defaults(inst.path());
+        assert!(f.on(Feature::Remote) && f.on(Feature::Collaboration));
+        assert!(!f.on(Feature::Agents) && !f.on(Feature::LanguageServers) && !f.on(Feature::Vault));
+    }
+
+    #[test]
+    fn the_first_run_choice_is_needed_on_a_first_start_without_keys() {
+        let (_d, s) = settings_with("{}");
+        assert!(needs_first_run_choice(&s, true));
+        assert!(!needs_first_run_choice(&s, false), "an upgrade is never asked");
+        let (_d, keyed) = settings_with(r#"{"ferrum.features.agents": true}"#);
+        assert!(!needs_first_run_choice(&keyed, true));
+    }
+
 
     #[test]
     fn a_first_start_has_neither_settings_nor_state() {

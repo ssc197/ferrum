@@ -292,6 +292,7 @@ ferrum.remote.uncNotNow remote
 ferrum.remote.uncReopen remote
 ferrum.terminal.dontShowSymbolHint core
 ferrum.test.firstRun core
+ferrum.test.firstRunFeatures core
 ferrum.toggleEOL core
 git.branch core
 git.cancelSync core
