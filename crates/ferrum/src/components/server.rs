@@ -24,6 +24,9 @@ fn actions(id: &str, download: bool) -> Vec<ToastAction> {
     if download {
         v.push(ToastAction::new("Download", "ferrum.components.install", json!({ "id": id, "then": "resumeRemote" })));
     }
+    if download {
+        v.push(ToastAction::new("Install from File...", "ferrum.components.installFromFile", Value::Null));
+    }
     // Cancel closes the remote window, as a failed connect does.
     v.push(ToastAction::new("Cancel", "workbench.action.remote.close", Value::Null));
     v

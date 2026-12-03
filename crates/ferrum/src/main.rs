@@ -130,6 +130,8 @@ fn main() {
     }
     // Fixes whether the test-only component list override is honoured (scripted test mode only).
     ferrum::components::init(script.is_some());
+    // Removals that could not be done at the last run (a loaded library cannot be deleted on Windows).
+    ferrum::components::start_pending_removal();
     // Before `ferrum_gfx::run` and `script::run`: a loader set after the first font load has no effect.
     ferrum::components::font::install_loader();
     applog::init(true);

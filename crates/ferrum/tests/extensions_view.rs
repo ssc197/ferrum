@@ -166,3 +166,360 @@ fn screenshots() {
         assert_eq!(code, Some(0), "{err}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Component rows, Install from File or Folder, removal of older versions. Every test runs
+// on a manifest of two test components, a temporary store and install directory, and (where a
+// download happens) a `FakeRelease` on loopback.
+
+use ferrum_components::fake_release::{FakeRelease, Fault};
+use ferrum_components::hash::{Sha256, to_hex};
+use std::path::{Path, PathBuf};
+
+const FONT: &str = "SymbolsNerdFontMono-Regular.ttf";
+const GRAMMAR: &str = "ferrum-grammars-web-0.1.0-x86_64.so";
+const FONT_URL: &str = "/v0.1.0/SymbolsNerdFontMono-Regular.ttf";
+
+fn font_bytes() -> Vec<u8> {
+    b"x".repeat(300_000)
+}
+
+fn grammar_bytes() -> Vec<u8> {
+    b"y".repeat(400_000)
+}
+
+struct CEnv {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    cfg: PathBuf,
+    comps: PathBuf,
+    install: PathBuf,
+    manifest: PathBuf,
+    server: Option<FakeRelease>,
+}
+
+fn cenv(server: bool) -> CEnv {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let (cfg, comps, install) = (root.join("cfg"), root.join("components"), root.join("install"));
+    for d in [&cfg, &install, &root.join("home")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (a, b) = (font_bytes(), grammar_bytes());
+    let hex = |d: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(d);
+        to_hex(&h.finish())
+    };
+    let manifest = root.join("components.tsv");
+    std::fs::write(&manifest, format!("symbols-font\t{FONT}\t{}\t{}\ngrammars-web\t{GRAMMAR}\t{}\t{}\n", a.len(), hex(&a), b.len(), hex(&b))).unwrap();
+    let server = server.then(|| FakeRelease::start(vec![(FONT_URL.to_string(), a)]).unwrap());
+    let settings = match &server {
+        Some(s) => format!("{{\"ferrum.components.source\": \"{}\"}}", s.origin()),
+        None => "{}".to_string(),
+    };
+    std::fs::write(cfg.join("settings.json"), settings).unwrap();
+    CEnv { _dir: dir, root, cfg, comps, install, manifest, server }
+}
+
+/// Runs `body` on a window of `size`; `extra_env` are added to the environment.
+fn crun(e: &CEnv, body: &str, size: &str, manifest: bool, extra_env: &[(&str, &str)]) -> ((Option<i32>, String), Value) {
+    let state = e.root.join("state-dump.json");
+    let _ = std::fs::remove_file(&state);
+    let script = e.root.join("script.txt");
+    std::fs::write(&script, format!("{body}\ndump-state {}\n", state.display())).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--size").arg(size).arg("--script").arg(&script);
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.cfg.join("state"))
+        .env("FERRUM_COMPONENTS_DIR", &e.comps)
+        .env("FERRUM_INSTALL_DIR", &e.install)
+        .env("HOME", e.root.join("home"))
+        .env("FERRUM_LOG", "warn")
+        .env_remove("FERRUM_TEST_REMOVE_FAIL");
+    if manifest {
+        cmd.env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest);
+    } else {
+        cmd.env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = common::output(&mut cmd);
+    let status = (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned());
+    let st = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    (status, st)
+}
+
+fn cok(e: &CEnv, body: &str) -> Value {
+    let ((code, err), st) = crun(e, body, "1440x900", true, &[]);
+    assert_eq!(code, Some(0), "ferrum failed: {err}");
+    st
+}
+
+/// The view shown and its first scan done: the rows are there.
+const OPEN: &str = "cmd workbench.view.extensions\nwait-state 10000 /components/scans 1\nsettle";
+
+fn n_features() -> usize {
+    if ferrum::features::VAULT_SWITCH_BUILT { 5 } else { 4 }
+}
+
+fn component<'a>(st: &'a Value, id: &str) -> &'a Value {
+    rows(st).iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no row {id}: {}", st["extensions"]))
+}
+
+fn stored_file(e: &CEnv, id: &str, version: &str, file: &str) -> PathBuf {
+    e.comps.join(id).join(version).join(file)
+}
+
+fn put(path: &Path, data: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, data).unwrap();
+}
+
+fn flipped(mut d: Vec<u8>) -> Vec<u8> {
+    d[10] ^= 1;
+    d
+}
+
+fn has_toast(st: &Value, needle: &str) -> bool {
+    st["notifications"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|s| s.contains(needle)))
+}
+
+#[test]
+fn rows_are_computed_off_the_ui_thread() {
+    let e = cenv(false);
+    put(&stored_file(&e, "symbols-font", "0.1.0", FONT), &flipped(font_bytes()));
+    // The scan lives for microseconds: the test never looks for its thread. Its own `debug_assert`
+    // on the thread name proves where it ran (a scan on the UI thread would abort the window).
+    let st = cok(&e, &format!("{OPEN}\nwait-state /components/scans 1"));
+    assert_eq!(st["components"]["scans"], 1);
+    let r = component(&st, "symbols-font");
+    assert_eq!(r["kind"], "component", "{r}");
+    assert_eq!(r["state"], "Damaged", "{r}");
+    assert_eq!(r["buttons"], serde_json::json!(["Install"]), "{r}");
+    let g = component(&st, "grammars-web");
+    assert_eq!(g["state"], "Not installed (0.4 MB download)", "{g}");
+    // The features come first, then the components in manifest order.
+    assert_eq!(rows(&st)[n_features()]["id"], "symbols-font");
+    assert_eq!(rows(&st)[n_features() + 1]["id"], "grammars-web");
+}
+
+#[test]
+fn damaged_install_copy_with_a_good_store_copy_is_installed() {
+    let e = cenv(false);
+    put(&e.install.join("components").join("symbols-font").join(FONT), &flipped(font_bytes()));
+    put(&stored_file(&e, "symbols-font", "0.1.0", FONT), &font_bytes());
+    let st = cok(&e, OPEN);
+    let r = component(&st, "symbols-font");
+    assert_eq!(r["state"], "Installed", "{r}");
+    assert_eq!(r["buttons"], serde_json::json!(["Uninstall"]), "{r}");
+    // A damaged copy and no other one reads "Damaged".
+    let e = cenv(false);
+    put(&e.install.join("components").join("symbols-font").join(FONT), &flipped(font_bytes()));
+    assert_eq!(component(&cok(&e, OPEN), "symbols-font")["state"], "Damaged");
+}
+
+#[test]
+fn component_row_installs_with_progress() {
+    let e = cenv(true);
+    let go = e.root.join("go");
+    e.server.as_ref().unwrap().set_fault(FONT_URL, Some(Fault::HoldUntil { after: 1000, release: go.clone() }));
+    let i = n_features();
+    let body = format!(
+        "{OPEN}\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-for 10000 /extensions/rows/{i}/state contains \"Downloading\"\nsettle\ndump-state {held}\nwrite-file {go} go\nwait-state 10000 /extensions/rows/{i}/state \"Installed\"\nsettle",
+        held = e.root.join("held.json").display(),
+        go = go.display()
+    );
+    let st = cok(&e, &body);
+    let held: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("held.json")).unwrap()).unwrap();
+    let r = component(&held, "symbols-font");
+    assert!(r["state"].as_str().unwrap().starts_with("Downloading"), "{r}");
+    assert_eq!(r["buttons"], serde_json::json!(["Cancel"]), "{r}");
+    let r = component(&st, "symbols-font");
+    assert_eq!(r["state"], "Installed", "{r}");
+    assert_eq!(r["buttons"], serde_json::json!(["Uninstall"]), "{r}");
+    assert_eq!(std::fs::read(stored_file(&e, "symbols-font", "0.1.0", FONT)).unwrap(), font_bytes());
+}
+
+#[test]
+fn cancel_button_stops_the_download() {
+    let e = cenv(true);
+    let go = e.root.join("never");
+    e.server.as_ref().unwrap().set_fault(FONT_URL, Some(Fault::HoldUntil { after: 1000, release: go }));
+    let i = n_features();
+    let body = format!("{OPEN}\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-for 10000 /extensions/rows/{i}/state contains \"Downloading\"\nsettle\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-state 10000 /extensions/rows/{i}/state \"Not installed (0.3 MB download)\"\nsettle");
+    let st = cok(&e, &body);
+    assert_eq!(component(&st, "symbols-font")["buttons"], serde_json::json!(["Install"]));
+    assert!(!stored_file(&e, "symbols-font", "0.1.0", FONT).exists());
+}
+
+#[test]
+fn install_from_folder_installs_two_components() {
+    let e = cenv(false);
+    let folder = e.root.join("bundle");
+    put(&folder.join(FONT), &font_bytes());
+    put(&folder.join(GRAMMAR), &grammar_bytes());
+    let body = format!("{OPEN}\ncmd ferrum.components.installFromFolder\ndialog pick {}\nwait-for 10000 /notifications contains \"Installed: \"\nwait-state /components/scans 2\nsettle", folder.display());
+    let st = cok(&e, &body);
+    assert!(has_toast(&st, "Installed: Nerd Font symbols, Syntax highlighting: Web."), "{}", st["notifications"]);
+    assert_eq!(st["dialog"]["last"]["purpose"], "installComponentFolder", "{}", st["dialog"]);
+    assert_eq!(component(&st, "symbols-font")["state"], "Installed");
+    assert_eq!(component(&st, "grammars-web")["state"], "Installed");
+}
+
+#[test]
+fn install_from_file_installs_one_component() {
+    let e = cenv(false);
+    let f = e.root.join("picked.bin");
+    put(&f, &grammar_bytes());
+    let body = format!("{OPEN}\ncmd ferrum.components.installFromFile\ndialog pick {}\nwait-for 10000 /notifications contains \"Installed: \"\nwait-state /components/scans 2\nsettle", f.display());
+    let st = cok(&e, &body);
+    assert!(has_toast(&st, "Installed: Syntax highlighting: Web."), "{}", st["notifications"]);
+    assert_eq!(st["dialog"]["last"]["purpose"], "installComponent", "{}", st["dialog"]);
+    assert_eq!(component(&st, "grammars-web")["state"], "Installed");
+    assert_eq!(component(&st, "symbols-font")["state"], "Not installed (0.3 MB download)");
+    assert_eq!(std::fs::read(stored_file(&e, "grammars-web", "0.1.0", GRAMMAR)).unwrap(), grammar_bytes());
+}
+
+#[test]
+fn install_from_folder_reports_a_bad_file_and_installs_the_other() {
+    let e = cenv(false);
+    let folder = e.root.join("bundle");
+    put(&folder.join(FONT), &font_bytes());
+    put(&folder.join(GRAMMAR), &flipped(grammar_bytes()));
+    let body = format!("{OPEN}\ncmd ferrum.components.installFromFolder\ndialog pick {}\nwait-for 10000 /notifications contains \"Installed: \"\nsettle", folder.display());
+    let st = cok(&e, &body);
+    let all = st["notifications"].as_array().unwrap().iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(all.contains("Installed: Nerd Font symbols."), "{all}");
+    assert!(all.contains(&format!("{GRAMMAR}: {GRAMMAR} did not match the expected checksum. Nothing was installed.")), "{all}");
+    assert!(stored_file(&e, "symbols-font", "0.1.0", FONT).exists());
+    assert!(!stored_file(&e, "grammars-web", "0.1.0", GRAMMAR).exists());
+}
+
+#[test]
+fn install_from_file_refuses_a_stranger() {
+    let e = cenv(false);
+    let f = e.root.join("stranger.txt");
+    put(&f, b"not a component");
+    let body = format!("{OPEN}\ncmd ferrum.components.installFromFile\ndialog pick {}\nwait-for 10000 /notifications contains \"not a component\"\nsettle", f.display());
+    let st = cok(&e, &body);
+    assert!(has_toast(&st, "This file is not a component of Ferrum 0.1.0."), "{}", st["notifications"]);
+    assert!(!e.comps.join("symbols-font").exists());
+}
+
+#[test]
+fn old_versions_link_removes_them() {
+    let e = cenv(false);
+    put(&stored_file(&e, "symbols-font", "0.0.9", FONT), &vec![7u8; 2_000_000]);
+    put(&e.comps.join("symbols-font").join("notes").join("keep.txt"), b"mine");
+    put(&e.comps.join("other").join("0.0.1").join("x"), b"mine");
+    let st = cok(&e, OPEN);
+    let links: Vec<&str> = st["extensions"]["footer"].as_array().unwrap().iter().map(|l| l["label"].as_str().unwrap()).collect();
+    assert_eq!(links, ["Install from File...", "Install from Folder...", "Remove components of older versions (2.0 MB)"], "{}", st["extensions"]["footer"]);
+    let body = format!("{OPEN}\nclick-at /extensions/footer/2/rect\nwait-state 10000 /components/scans 2\nsettle");
+    let st = cok(&e, &body);
+    assert!(!stored_file(&e, "symbols-font", "0.0.9", FONT).exists());
+    assert!(e.comps.join("symbols-font").join("notes").join("keep.txt").exists(), "a stray folder is left alone");
+    assert!(e.comps.join("other").join("0.0.1").join("x").exists());
+    let links: Vec<&str> = st["extensions"]["footer"].as_array().unwrap().iter().map(|l| l["label"].as_str().unwrap()).collect();
+    assert_eq!(links, ["Install from File...", "Install from Folder..."], "{}", st["extensions"]["footer"]);
+    assert!(has_toast(&st, "Removed the components of older versions."), "{}", st["notifications"]);
+}
+
+#[test]
+fn pending_removal_is_retried_at_the_next_start() {
+    let e = cenv(false);
+    put(&stored_file(&e, "grammars-web", "0.0.9", GRAMMAR), b"old");
+    put(&stored_file(&e, "grammars-web", "0.1.0", GRAMMAR), &grammar_bytes());
+    // A line that is not a component of this store is ignored, never followed.
+    std::fs::write(e.comps.join(".pending-removal"), "grammars-web\t0.0.9\n../x\t0.0.1\ngrammars-web\t../../etc\n").unwrap();
+    let st = cok(&e, "wait-state 10000 /components/pendingRetry true\nsettle");
+    assert_eq!(st["components"]["pendingRetry"], true);
+    assert!(!e.comps.join("grammars-web").join("0.0.9").exists());
+    assert!(stored_file(&e, "grammars-web", "0.1.0", GRAMMAR).exists(), "this version stays");
+    assert!(!e.comps.join(".pending-removal").exists());
+}
+
+#[test]
+fn a_removal_that_fails_is_recorded_and_retried() {
+    let e = cenv(false);
+    put(&stored_file(&e, "grammars-web", "0.1.0", GRAMMAR), &grammar_bytes());
+    let i = n_features() + 1;
+    let body = format!("{OPEN}\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-state 10000 /extensions/rows/{i}/state \"Close Ferrum to remove it.\"\nsettle");
+    let ((code, err), st) = crun(&e, &body, "1440x900", true, &[("FERRUM_TEST_REMOVE_FAIL", "grammars-web")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(component(&st, "grammars-web")["state"], "Close Ferrum to remove it.");
+    assert!(stored_file(&e, "grammars-web", "0.1.0", GRAMMAR).exists());
+    assert_eq!(std::fs::read_to_string(e.comps.join(".pending-removal")).unwrap(), "grammars-web\t0.1.0\n");
+    // The next start (nothing fails now) removes it and the record.
+    let ((code, err), _) = crun(&e, "wait-state 10000 /components/pendingRetry true", "1440x900", true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!e.comps.join("grammars-web").exists());
+    assert!(!e.comps.join(".pending-removal").exists());
+}
+
+#[test]
+fn uninstall_removes_the_store_copy_and_says_restart() {
+    let e = cenv(false);
+    put(&stored_file(&e, "symbols-font", "0.1.0", FONT), &font_bytes());
+    let i = n_features();
+    let body = format!("{OPEN}\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-state 10000 /extensions/rows/{i}/state \"Uninstalled. Takes effect after a restart.\"\nsettle");
+    let st = cok(&e, &body);
+    assert!(!stored_file(&e, "symbols-font", "0.1.0", FONT).exists());
+    assert_eq!(component(&st, "symbols-font")["buttons"], serde_json::json!(["Install"]));
+    assert!(st["modal"].is_null(), "removing a component in use asks nothing");
+}
+
+#[test]
+fn uninstall_of_an_installer_file_explains() {
+    let e = cenv(false);
+    put(&e.install.join("components").join("symbols-font").join(FONT), &font_bytes());
+    let i = n_features();
+    let body = format!("{OPEN}\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-for 10000 /notifications contains \"Use the installer\"\nsettle");
+    let st = cok(&e, &body);
+    assert!(has_toast(&st, "This component was installed with Ferrum. Use the installer to remove it."), "{}", st["notifications"]);
+    assert!(e.install.join("components").join("symbols-font").join(FONT).exists());
+    assert_eq!(component(&st, "symbols-font")["state"], "Installed");
+}
+
+#[test]
+fn no_manifest_hides_component_rows() {
+    let e = cenv(false);
+    let ((code, err), st) = crun(&e, "cmd workbench.view.extensions\nsettle", "1440x900", false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(rows(&st).iter().all(|r| r["kind"] == "feature"), "{}", st["extensions"]);
+    assert_eq!(st["extensions"]["footer"], serde_json::json!([]), "no component, nothing to install from a file");
+}
+
+#[test]
+fn the_list_scrolls_and_the_focused_row_stays_visible() {
+    let e = cenv(false);
+    // A window too short for all the rows.
+    let body = "cmd workbench.view.extensions\nwait-state 10000 /components/scans 1\nsettle";
+    let ((code, err), st) = crun(&e, body, "1000x420", true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let view = st["extensions"]["viewport"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let bottom = view[1] + view[3];
+    let last = rows(&st).last().unwrap();
+    let ly = last["rect"][1].as_f64().unwrap();
+    assert!(ly + last["rect"][3].as_f64().unwrap() > bottom, "the last row does not fit: {}", st["extensions"]);
+    assert_eq!(st["extensions"]["scroll"], 0.0);
+    // The wheel moves the list.
+    let (vx, vy) = (view[0] + 20.0, view[1] + 60.0);
+    let ((code, err), st) = crun(&e, &format!("{body}\nscroll {vx} {vy} 100000\nsettle"), "1000x420", true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let last = rows(&st).last().unwrap();
+    let (ly, lh) = (last["rect"][1].as_f64().unwrap(), last["rect"][3].as_f64().unwrap());
+    assert!(st["extensions"]["scroll"].as_f64().unwrap() > 0.0, "{}", st["extensions"]);
+    assert!(ly + lh <= bottom + 0.5, "wheel to the end shows the last row: {} (bottom {bottom})", st["extensions"]);
+    // Down to the last row keeps it in view.
+    let downs = "key down\n".repeat(n_features() + 1);
+    let ((code, err), st) = crun(&e, &format!("{body}\n{downs}settle"), "1000x420", true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let sel = st["extensions"]["selected"].as_u64().unwrap() as usize;
+    assert_eq!(sel, n_features() + 1, "{}", st["extensions"]);
+    let r = &rows(&st)[sel];
+    let (ry, rh) = (r["rect"][1].as_f64().unwrap(), r["rect"][3].as_f64().unwrap());
+    assert!(ry >= view[1] - 0.5 && ry + rh <= bottom + 0.5, "the focused row is visible: {r} in {view:?}");
+}

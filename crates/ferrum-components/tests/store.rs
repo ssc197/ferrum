@@ -227,6 +227,23 @@ fn remove_never_follows_a_link() {
     assert!(outside.join("1.0.0/keep.txt").exists(), "the version link was followed");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symlinked_root_is_neither_listed_nor_removed_from() {
+    let d = tempfile::tempdir().unwrap();
+    let outside = d.path().join("outside");
+    std::fs::create_dir_all(outside.join("symbols-font/0.9.0")).unwrap();
+    std::fs::write(outside.join("symbols-font/0.9.0/f"), b"keep").unwrap();
+    let link = d.path().join("c");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let s = Store::new(link);
+    assert!(s.other_versions("1.0.0").is_empty(), "listed through the link");
+    assert!(s.remove("symbols-font", "0.9.0").is_err());
+    assert!(outside.join("symbols-font/0.9.0/f").exists(), "the root link was followed");
+    // A missing root is nothing to remove.
+    assert!(Store::new(d.path().join("none")).remove("symbols-font", "0.9.0").is_ok());
+}
+
 #[test]
 fn commit_and_remove_refuse_hostile_components() {
     let d = tempfile::tempdir().unwrap();

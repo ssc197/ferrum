@@ -187,6 +187,8 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Pa
         Purpose::OpenFolder => "Open Folder".into(),
         Purpose::OpenFile => "Open File".into(),
         Purpose::SaveAs(_) => "Save As".into(),
+        Purpose::InstallComponent => "Install Component from File".into(),
+        Purpose::InstallComponentFolder => "Install Components from Folder".into(),
     };
     if let Some(r) = select {
         q.input.set_selection(r.start, r.end);
@@ -230,6 +232,7 @@ fn open_remote(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
     q.title = match purpose {
         Purpose::OpenFolder => format!("Open Folder ({})", wb.host.label()),
         Purpose::SaveAs(_) => format!("Save As ({})", wb.host.label()),
+        Purpose::InstallComponent | Purpose::InstallComponentFolder => "Install Components".into(),
         _ => format!("Open File ({})", wb.host.label()),
     };
     if let Some(r) = select {
@@ -263,7 +266,7 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
         return (v, "Type an absolute path (Tab completes).".into());
     };
     d.want(&norm);
-    let folder_mode = d.purpose == Purpose::OpenFolder;
+    let folder_mode = d.purpose.is_folder();
     if folder_mode {
         let target = d.typed_path(text).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| norm.clone());
         v.push(QuickItem { label: "Select Folder".into(), description: target, id: SELECT_ID.into(), icon: Some(Icon::ChevronRight), ..Default::default() });
@@ -287,8 +290,8 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
     }
     if msg.is_empty() {
         msg = match d.purpose {
-            Purpose::OpenFolder => "Tab completes; Enter selects the highlighted folder.".into(),
-            Purpose::OpenFile => "Tab completes; Enter opens a file or enters a folder.".into(),
+            Purpose::OpenFolder | Purpose::InstallComponentFolder => "Tab completes; Enter selects the highlighted folder.".into(),
+            Purpose::OpenFile | Purpose::InstallComponent => "Tab completes; Enter opens a file or enters a folder.".into(),
             Purpose::SaveAs(_) => "Type a file name; Tab completes; Enter saves.".into(),
         };
     }
@@ -395,7 +398,13 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
         Goto(String),
         Stay(&'static str),
     }
-    let next = match (&item, purpose) {
+    // Installing a component picks a file or a folder like Open File and Open Folder do.
+    let eff = match purpose {
+        Purpose::InstallComponent => Purpose::OpenFile,
+        Purpose::InstallComponentFolder => Purpose::OpenFolder,
+        p => p,
+    };
+    let next = match (&item, eff) {
         (Some(it), _) if it.id == UP_ID => up.map(Next::Goto).unwrap_or(Next::Stay("")),
         (Some(it), Purpose::OpenFolder) if it.id == SELECT_ID => match &typed {
             Some(p) if p.is_dir() => Next::Pick(p.clone()),
@@ -416,21 +425,22 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
                 Next::Stay("Type a file name.")
             }
         }
-        _ => match (&typed, purpose) {
+        _ => match (&typed, eff) {
             (Some(p), Purpose::OpenFolder) if p.is_dir() => Next::Pick(p.clone()),
             (Some(p), Purpose::OpenFile) if p.is_file() => Next::Pick(p.clone()),
             (Some(p), Purpose::OpenFile) if p.is_dir() => Next::Goto(format!("{}{}", text, if text.ends_with(['/', '\\']) { "" } else { std::path::MAIN_SEPARATOR_STR })),
             (Some(p), Purpose::SaveAs(_)) if !seg.is_empty() && !p.is_dir() => Next::Pick(p.clone()),
             (Some(_), Purpose::SaveAs(_)) => Next::Stay("Type a file name."),
             (Some(_), Purpose::OpenFile) => Next::Stay("That file does not exist."),
-            (Some(_), Purpose::OpenFolder) => Next::Stay("That is not an existing folder."),
+            (Some(_), Purpose::OpenFolder | Purpose::InstallComponentFolder) => Next::Stay("That is not an existing folder."),
+            (Some(_), Purpose::InstallComponent) => Next::Stay("That file does not exist."),
             (None, _) => Next::Stay("Type an absolute path."),
         },
     };
     match next {
         Next::Pick(p) => {
             // The hook would report a cancel: this is an answer.
-            let dir = if purpose == Purpose::OpenFolder { Some(p.as_path()) } else { p.parent() };
+            let dir = if purpose.is_folder() { Some(p.as_path()) } else { p.parent() };
             if let Some(dir) = dir.filter(|d| d.is_dir()) {
                 wb.store.state.last_dialog_dir = Some(dir.to_path_buf());
             }

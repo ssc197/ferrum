@@ -16,13 +16,17 @@ use crate::statusbar::StatusItem;
 use crate::workbench::Workbench;
 use crossbeam_channel::{Receiver, Sender};
 use ferrum_components::fetch::{self, Event, FetchError, Job, Request};
+use ferrum_components::install::{self, InstallError, Outcome};
 use ferrum_components::manifest::{self, Entry};
 use ferrum_components::source;
 use ferrum_components::store::Store;
 use ferrum_gfx::Cx;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod font;
 pub mod server;
@@ -64,6 +68,11 @@ static EARLY: OnceLock<Vec<Entry>> = OnceLock::new();
 /// the component list is honoured. Only records the mode; the text is parsed on first use.
 pub fn init(script_mode: bool) {
     let _ = MODE.set(script_mode);
+}
+
+/// Is this a scripted test run? (The test-only overrides of this module are honoured only then.)
+fn script_mode() -> bool {
+    MODE.get().copied().unwrap_or(false)
 }
 
 /// Where the component list text comes from.
@@ -205,9 +214,58 @@ struct Active {
     progress: Option<(u64, u64)>,
 }
 
+/// What a removal thread answers.
+enum Removed {
+    /// This many version folders are gone.
+    Done(usize),
+    /// A grammar group that could not be deleted (on Windows a loaded library cannot be): the
+    /// removal is recorded in `.pending-removal` and retried at the next start.
+    Deferred,
+    Failed(String),
+}
+
 struct Removals {
-    tx: Sender<(String, Result<usize, String>)>,
-    rx: Receiver<(String, Result<usize, String>)>,
+    tx: Sender<(String, Removed)>,
+    rx: Receiver<(String, Removed)>,
+    pending: usize,
+}
+
+/// What the scan finds for one component of the manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompState {
+    Installed,
+    NotInstalled,
+    /// Never stored by the scan: the row shows it while a download of the component runs.
+    Downloading(u8),
+    /// A copy exists and none of the copies passes the size and SHA-256 check.
+    Damaged,
+}
+
+/// The cached state of one component's row (the scan's answer; painting reads only this).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowState {
+    pub id: String,
+    pub state: CompState,
+    pub bytes: u64,
+    /// A file of the component is in the install directory / in the store (checked or not).
+    pub in_install: bool,
+    pub in_store: bool,
+}
+
+struct Scanned {
+    rows: Vec<RowState>,
+    old_versions_bytes: u64,
+}
+
+struct Scanning {
+    rx: Receiver<Scanned>,
+    /// Something changed while it ran: scan again when it ends.
+    again: bool,
+}
+
+struct Installs {
+    tx: Sender<Result<Outcome, InstallError>>,
+    rx: Receiver<Result<Outcome, InstallError>>,
     pending: usize,
 }
 
@@ -217,6 +275,17 @@ struct Removals {
 pub struct State {
     jobs: Vec<Active>,
     removals: Option<Removals>,
+    /// The Extensions view's rows, as the last scan found them (empty until the view is shown).
+    pub rows: Vec<RowState>,
+    pub old_versions_bytes: u64,
+    /// How many scans have finished (the `/components/scans` dump).
+    pub scans: u64,
+    /// The view was shown: from then on a scan follows every job, install and removal.
+    shown: bool,
+    scan: Option<Scanning>,
+    installs: Option<Installs>,
+    /// A note that replaces a row's state ("Uninstalled. Takes effect after a restart.").
+    notes: HashMap<String, String>,
     /// The font bytes being read for the live add (a short-lived thread answers once).
     font: Option<Receiver<Option<Vec<u8>>>>,
     pub last_error: Option<(String, String)>,
@@ -274,6 +343,7 @@ fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String>
     match fetch::start(req, tx, wb.waker.clone()) {
         Ok(job) => {
             wb.components.last_error = wb.components.last_error.take().filter(|(i, _)| i != id);
+            wb.components.notes.remove(id);
             wb.components.jobs.push(Active { id: id.to_string(), job, after: then, rx, progress: None });
             refresh_status(wb);
             // A connection that waits for it shows that it is downloading.
@@ -312,7 +382,8 @@ pub fn cancel(wb: &mut Workbench, id: &str) {
 }
 
 /// Remove this version's copy of `id` (a thread: `remove_dir_all`), or with `None` the stored
-/// versions other than this one's.
+/// versions other than this one's. A grammar group that cannot be deleted is recorded for the next
+/// start instead of failing.
 fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     let Some(store) = store() else { return fail(wb, id.unwrap_or(OLD_VERSIONS), Level::Error, NO_STORE) };
     let removals = wb.components.removals.get_or_insert_with(|| {
@@ -323,14 +394,22 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     let waker = wb.waker.clone();
     let id = id.map(str::to_string);
     let root = store.root().to_path_buf();
+    let injected = script_mode();
     let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
         let store = Store::new(root);
         let (key, result) = match &id {
-            Some(id) => (id.clone(), store.remove(id, VERSION).map(|()| 1).map_err(|e| e.to_string())),
+            Some(id) => match remove_one(&store, id, VERSION, injected) {
+                Ok(()) => (id.clone(), Removed::Done(1)),
+                Err(_) if id.starts_with("grammars-") => match append_pending(store.root(), id, VERSION) {
+                    Ok(()) => (id.clone(), Removed::Deferred),
+                    Err(e) => (id.clone(), Removed::Failed(e.to_string())),
+                },
+                Err(e) => (id.clone(), Removed::Failed(e.to_string())),
+            },
             None => {
                 let found = store.other_versions(VERSION);
-                let r = found.iter().try_for_each(|(i, v, _)| store.remove(i, v)).map(|()| found.len()).map_err(|e| e.to_string());
-                (OLD_VERSIONS.to_string(), r)
+                let r = found.iter().try_for_each(|(i, v, _)| remove_one(&store, i, v, injected)).map(|()| found.len()).map_err(|e| e.to_string());
+                (OLD_VERSIONS.to_string(), r.map_or_else(Removed::Failed, Removed::Done))
             }
         };
         let _ = tx.send((key, result));
@@ -347,6 +426,16 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     }
 }
 
+/// One version of one component removed from the store. `injected`: a scripted test run may name
+/// components (`FERRUM_TEST_REMOVE_FAIL`, comma separated ids) whose removal fails, the way a loaded
+/// library fails on Windows, so the deferred removal is testable on every platform.
+fn remove_one(store: &Store, id: &str, version: &str, injected: bool) -> std::io::Result<()> {
+    if injected && std::env::var("FERRUM_TEST_REMOVE_FAIL").is_ok_and(|l| l.split(',').any(|x| x == id)) {
+        return Err(std::io::Error::other("the file is in use (test)"));
+    }
+    store.remove(id, version)
+}
+
 pub fn remove(wb: &mut Workbench, id: &str) {
     if !manifest::IDS.contains(&id) {
         return;
@@ -356,6 +445,20 @@ pub fn remove(wb: &mut Workbench, id: &str) {
         return fail(wb, id, Level::Warning, &format!("{} is being downloaded. Cancel the download first.", title(id)));
     }
     remove_on_thread(wb, Some(id));
+}
+
+/// The Uninstall button: the store's copy goes; a file in the install directory belongs to the
+/// installer, which is told so.
+pub fn uninstall(wb: &mut Workbench, id: &str) {
+    let row = wb.components.rows.iter().find(|r| r.id == id).cloned();
+    match row {
+        Some(r) if r.in_install && !r.in_store => wb.notify(Level::Info, NOTE_INSTALLER),
+        Some(r) if r.in_install => {
+            remove(wb, id);
+            wb.notify(Level::Info, NOTE_INSTALLER);
+        }
+        _ => remove(wb, id),
+    }
 }
 
 fn refresh_status(wb: &mut Workbench) {
@@ -376,7 +479,8 @@ fn refresh_status(wb: &mut Workbench) {
 
 /// Drain the download and removal channels. Returns whether something visible changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    if wb.components.jobs.is_empty() && wb.components.removals.is_none() && wb.components.font.is_none() {
+    let c = &wb.components;
+    if c.jobs.is_empty() && c.removals.is_none() && c.font.is_none() && c.scan.is_none() && c.installs.is_none() {
         return false;
     }
     let mut changed = drain_font(wb, cx);
@@ -392,12 +496,20 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     // The job has ended: its receiver goes with it, so a late event is ignored.
                     let a = wb.components.jobs.remove(i);
                     log::info!("component {} installed at {}", a.id, path.display());
+                    // The download verified it: the row says so now, the scan confirms.
+                    if let Some(r) = wb.components.rows.iter_mut().find(|r| r.id == a.id) {
+                        r.state = CompState::Installed;
+                        r.in_store = true;
+                    }
+                    forget_pending(std::slice::from_ref(&a.id));
                     then(wb, cx, a.after, &a.id);
+                    rescan(wb);
                     break;
                 }
                 Event::Failed { error, .. } => {
                     let a = wb.components.jobs.remove(i);
                     failed(wb, &a.id, &error, a.after);
+                    rescan(wb);
                     break;
                 }
             }
@@ -407,6 +519,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         refresh_status(wb);
     }
     changed |= drain_removals(wb);
+    changed |= drain_scan(wb);
+    changed |= drain_installs(wb, cx);
     changed
 }
 
@@ -462,7 +576,7 @@ fn drain_font(wb: &mut Workbench, cx: &mut Cx) -> bool {
 
 fn drain_removals(wb: &mut Workbench) -> bool {
     let Some(r) = wb.components.removals.as_mut() else { return false };
-    let answers: Vec<(String, Result<usize, String>)> = r.rx.try_iter().collect();
+    let answers: Vec<(String, Removed)> = r.rx.try_iter().collect();
     r.pending = r.pending.saturating_sub(answers.len());
     if r.pending == 0 {
         wb.components.removals = None;
@@ -470,14 +584,360 @@ fn drain_removals(wb: &mut Workbench) -> bool {
     let changed = !answers.is_empty();
     for (id, result) in answers {
         match result {
-            Err(e) if id == OLD_VERSIONS => wb.notify(Level::Error, &format!("Could not remove the components of older versions: {e}.")),
-            Err(e) => wb.notify(Level::Error, &format!("Could not remove {}: {e}.", title(&id))),
-            Ok(0) if id == OLD_VERSIONS => wb.notify(Level::Info, "There are no components of older versions to remove."),
-            Ok(_) if id == OLD_VERSIONS => wb.notify(Level::Info, "Removed the components of older versions."),
-            Ok(_) => {}
+            Removed::Failed(e) if id == OLD_VERSIONS => wb.notify(Level::Error, &format!("Could not remove the components of older versions: {e}.")),
+            Removed::Failed(e) => wb.notify(Level::Error, &format!("Could not remove {}: {e}.", title(&id))),
+            Removed::Done(0) if id == OLD_VERSIONS => wb.notify(Level::Info, "There are no components of older versions to remove."),
+            Removed::Done(_) if id == OLD_VERSIONS => wb.notify(Level::Info, "Removed the components of older versions."),
+            // What is loaded stays loaded: the font and the grammars go at the next start.
+            Removed::Done(_) => {
+                if id == "symbols-font" || id.starts_with("grammars-") {
+                    wb.components.notes.insert(id, NOTE_RESTART.to_string());
+                }
+            }
+            Removed::Deferred => {
+                wb.components.notes.insert(id, NOTE_CLOSE.to_string());
+            }
         }
     }
+    if changed {
+        rescan(wb);
+    }
     changed
+}
+
+// ---------------------------------------------------------------- the rows of the Extensions view
+
+pub const NOTE_RESTART: &str = "Uninstalled. Takes effect after a restart.";
+pub const NOTE_CLOSE: &str = "Close Ferrum to remove it.";
+pub const NOTE_INSTALLER: &str = "This component was installed with Ferrum. Use the installer to remove it.";
+
+/// The Extensions view is painted: the first time, scan (the rows are empty until it answers).
+pub fn view_shown(wb: &mut Workbench) {
+    if !wb.components.shown {
+        wb.components.shown = true;
+        rescan(wb);
+    }
+}
+
+/// Look at the component files again, on a short-lived thread (`ferrum-components-scan`): hash each
+/// present file, walk the store for other versions. Does nothing until the view was shown; if a scan
+/// runs, another follows it.
+pub fn rescan(wb: &mut Workbench) {
+    if !wb.components.shown {
+        return;
+    }
+    if let Some(s) = wb.components.scan.as_mut() {
+        s.again = true;
+        return;
+    }
+    let entries: Vec<(Entry, Vec<(bool, PathBuf)>)> =
+        manifest().iter().map(|e| (e.clone(), located(&e.id).into_iter().map(|(w, p)| (w == INSTALL_DIR, p)).collect())).collect();
+    let root = store().map(|s| s.root().to_path_buf());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let waker = wb.waker.clone();
+    let spawned = std::thread::Builder::new().name("ferrum-components-scan".into()).spawn(move || {
+        let _ = tx.send(scan(entries, root));
+        waker();
+    });
+    match spawned {
+        Ok(_) => wb.components.scan = Some(Scanning { rx, again: false }),
+        Err(e) => log::warn!("components: could not start the scan: {e}"),
+    }
+}
+
+/// The scan itself: runs on its own thread, never on the UI thread (it hashes files and walks the
+/// store). A component is `Installed` when any candidate verifies, `Damaged` when some exist and
+/// none verifies.
+fn scan(entries: Vec<(Entry, Vec<(bool, PathBuf)>)>, root: Option<PathBuf>) -> Scanned {
+    debug_assert_eq!(std::thread::current().name(), Some("ferrum-components-scan"));
+    use ferrum_components::store::{VerifyError, open_verified};
+    let rows = entries
+        .into_iter()
+        .map(|(e, paths)| {
+            let (mut ok, mut present, mut in_install, mut in_store) = (false, false, false, false);
+            for (install, p) in &paths {
+                match open_verified(p, &e) {
+                    Ok(_) => ok = true,
+                    Err(VerifyError::Missing) => continue,
+                    Err(_) => {}
+                }
+                present = true;
+                if *install {
+                    in_install = true;
+                } else {
+                    in_store = true;
+                }
+            }
+            let state = if ok {
+                CompState::Installed
+            } else if present {
+                CompState::Damaged
+            } else {
+                CompState::NotInstalled
+            };
+            RowState { id: e.id, state, bytes: e.size, in_install, in_store }
+        })
+        .collect();
+    let old_versions_bytes = root.map(|r| Store::new(r).other_versions(VERSION).iter().map(|(_, _, b)| b).sum()).unwrap_or(0);
+    Scanned { rows, old_versions_bytes }
+}
+
+fn drain_scan(wb: &mut Workbench) -> bool {
+    let Some(s) = wb.components.scan.as_ref() else { return false };
+    let got = match s.rx.try_recv() {
+        Ok(r) => Some(r),
+        Err(crossbeam_channel::TryRecvError::Empty) => return false,
+        // The thread died without an answer: the rows stay as they were, no scan loop.
+        Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+    };
+    let again = s.again;
+    wb.components.scan = None;
+    if let Some(r) = got {
+        wb.components.rows = r.rows;
+        wb.components.old_versions_bytes = r.old_versions_bytes;
+        wb.components.scans += 1;
+        if again {
+            rescan(wb);
+        }
+    }
+    true
+}
+
+/// The follow-up of a component that was just stored.
+pub fn after_for(id: &str) -> After {
+    if id == "symbols-font" {
+        After::AddSymbolsFont
+    } else if id.starts_with("grammars-") {
+        After::ReloadGrammars
+    } else {
+        After::Nothing
+    }
+}
+
+/// `2.6 MB`.
+pub fn megabytes(bytes: u64) -> String {
+    server::size_text(bytes)
+}
+
+/// What a row shows as its state, from the cached scan and the downloads in flight (no file is
+/// touched): a download's percentage, else the note of the last removal, else the scan's answer.
+pub fn state_text(wb: &Workbench, r: &RowState) -> String {
+    if let Some(p) = download_percent(wb, &r.id) {
+        return format!("Downloading {p}%");
+    }
+    if let Some(n) = wb.components.notes.get(&r.id) {
+        return n.clone();
+    }
+    match r.state {
+        CompState::Installed | CompState::Downloading(_) => "Installed".into(),
+        CompState::Damaged => "Damaged".into(),
+        CompState::NotInstalled => format!("Not installed ({} download)", megabytes(r.bytes)),
+    }
+}
+
+/// The button a row offers.
+pub fn button_label(wb: &Workbench, r: &RowState) -> &'static str {
+    if is_downloading(wb, &r.id) {
+        "Cancel"
+    } else if r.state == CompState::Installed {
+        "Uninstall"
+    } else {
+        "Install"
+    }
+}
+
+fn download_percent(wb: &Workbench, id: &str) -> Option<u8> {
+    let a = wb.components.jobs.iter().find(|j| j.id == id)?;
+    let (done, total) = a.progress.unwrap_or((0, 1));
+    Some(((done.min(total) * 100).checked_div(total).unwrap_or(0)) as u8)
+}
+
+// ---------------------------------------------------------------- Install from File or Folder
+
+/// Install the component file at `path`, or the component files in the folder at `path`, on a
+/// short-lived thread (`ferrum-components-install`); the answer is one notification.
+pub fn install_from(wb: &mut Workbench, path: PathBuf) {
+    if manifest().is_empty() {
+        return wb.notify(Level::Error, NO_LIST);
+    }
+    let Some(store) = store() else { return wb.notify(Level::Error, NO_STORE) };
+    let installs = wb.components.installs.get_or_insert_with(|| {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Installs { tx, rx, pending: 0 }
+    });
+    let tx = installs.tx.clone();
+    let waker = wb.waker.clone();
+    let spawned = std::thread::Builder::new().name("ferrum-components-install".into()).spawn(move || {
+        let _ = tx.send(install::install_from_path(&path, manifest(), VERSION, &store));
+        waker();
+    });
+    match spawned {
+        Ok(_) => installs.pending += 1,
+        Err(e) => {
+            if installs.pending == 0 {
+                wb.components.installs = None;
+            }
+            wb.notify(Level::Error, &format!("Ferrum could not start the installation: {e}."));
+        }
+    }
+}
+
+/// The text of the notification for an answer: `(level, text)`.
+fn install_report(r: &Result<Outcome, InstallError>) -> (Level, String) {
+    match r {
+        Err(e) => (Level::Error, e.message(VERSION)),
+        Ok(o) => {
+            let mut lines = Vec::new();
+            if !o.installed.is_empty() {
+                let titles: Vec<&str> = o.installed.iter().map(|i| title(i)).collect();
+                lines.push(format!("Installed: {}.", titles.join(", ")));
+            }
+            lines.extend(o.failed.iter().map(|(file, e)| format!("{file}: {}", e.message(VERSION))));
+            let level = if o.failed.is_empty() {
+                Level::Info
+            } else if o.installed.is_empty() {
+                Level::Error
+            } else {
+                Level::Warning
+            };
+            (level, lines.join("\n"))
+        }
+    }
+}
+
+fn drain_installs(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let Some(i) = wb.components.installs.as_mut() else { return false };
+    let answers: Vec<_> = i.rx.try_iter().collect();
+    i.pending = i.pending.saturating_sub(answers.len());
+    if i.pending == 0 {
+        wb.components.installs = None;
+    }
+    if answers.is_empty() {
+        return false;
+    }
+    for a in answers {
+        let (level, text) = install_report(&a);
+        wb.notify(level, &text);
+        if let Ok(o) = a {
+            forget_pending(&o.installed);
+            for id in &o.installed {
+                wb.components.notes.remove(id);
+                then(wb, cx, after_for(id), id);
+            }
+        }
+    }
+    rescan(wb);
+    true
+}
+
+// ---------------------------------------------------------------- removals that wait for a restart
+
+/// The record of removals that could not be done (a loaded library cannot be deleted on Windows):
+/// `<id>\t<version>` lines in `<store root>/.pending-removal`. A dot file, so the store's listing of
+/// other versions skips it. Only ever read or written off the UI thread.
+const PENDING: &str = ".pending-removal";
+
+/// Set when the retry at the start has ended (the test dump).
+static RETRY_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Only lines naming a component of this store and a version of the shape of one are kept.
+fn parse_pending(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let Some((id, v)) = line.split_once('\t') else { continue };
+        if manifest::IDS.contains(&id) && ferrum_components::store::is_version(v) && !out.iter().any(|(i, x)| i == id && x == v) {
+            out.push((id.to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
+/// `None` when there is no readable record (a link is never followed).
+fn read_pending(root: &Path) -> Option<Vec<(String, String)>> {
+    let f = ferrum_platform::private::open_private_read(&root.join(PENDING)).ok()?;
+    let mut text = String::new();
+    f.take(64 * 1024).read_to_string(&mut text).ok()?;
+    Some(parse_pending(&text))
+}
+
+/// Replace the record by `list` (an empty list deletes it).
+fn write_pending(root: &Path, list: &[(String, String)]) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = root.join(PENDING);
+    if list.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let tmp = root.join(".pending-removal.new");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = ferrum_platform::private::create_new_private(&tmp)?;
+    for (id, v) in list {
+        writeln!(f, "{id}\t{v}")?;
+    }
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, &path)
+}
+
+fn append_pending(root: &Path, id: &str, version: &str) -> std::io::Result<()> {
+    ferrum_platform::private::ensure_private_dir(root)?;
+    let mut list = read_pending(root).unwrap_or_default();
+    if !list.iter().any(|(i, v)| i == id && v == version) {
+        list.push((id.to_string(), version.to_string()));
+    }
+    write_pending(root, &list)
+}
+
+/// Try each recorded removal with `remove`, then keep only what still fails (or delete the record).
+fn retry_pending(root: &Path, remove: &dyn Fn(&Store, &str, &str) -> std::io::Result<()>) -> Vec<(String, String)> {
+    let Some(list) = read_pending(root) else { return Vec::new() };
+    let store = Store::new(root.to_path_buf());
+    let left: Vec<(String, String)> = list.into_iter().filter(|(i, v)| remove(&store, i, v).is_err()).collect();
+    if let Err(e) = write_pending(root, &left) {
+        log::warn!("components: could not rewrite {PENDING}: {e}");
+    }
+    left
+}
+
+/// The removals recorded as pending: a grammar group listed here is treated as absent by whoever
+/// loads one, because it is about to be deleted. Reads a file: call it on a worker.
+pub fn pending_removal() -> Vec<(String, String)> {
+    store().and_then(|s| read_pending(s.root())).unwrap_or_default()
+}
+
+/// Called by `main` right after [`init`]: retries the recorded removals on a short-lived thread.
+pub fn start_pending_removal() {
+    let injected = script_mode();
+    let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
+        if let Some(store) = store() {
+            let left = retry_pending(store.root(), &|s, i, v| remove_one(s, i, v, injected));
+            if !left.is_empty() {
+                log::info!("components: {} removal(s) still wait for a restart", left.len());
+            }
+        }
+        RETRY_DONE.store(true, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        RETRY_DONE.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A component was installed again: its recorded removal must not delete the new copy at the next
+/// start. (Only this version's records.)
+fn forget_pending(ids: &[String]) {
+    let (Some(store), false) = (store(), ids.is_empty()) else { return };
+    let ids = ids.to_vec();
+    let root = store.root().to_path_buf();
+    let _ = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
+        if let Some(list) = read_pending(&root) {
+            let keep: Vec<_> = list.iter().filter(|(i, v)| !(ids.contains(i) && v == VERSION)).cloned().collect();
+            if keep.len() != list.len() {
+                let _ = write_pending(&root, &keep);
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------- the dump
@@ -514,6 +974,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "manifest": manifest().iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
         "jobs": jobs,
         "installed": installed,
+        "scans": wb.components.scans,
+        "pendingRetry": RETRY_DONE.load(Ordering::SeqCst),
         "lastError": wb.components.last_error.as_ref().map(|(i, t)| json!([i, t])),
         "storeRoot": store.as_ref().map(|s| s.root().display().to_string()),
     })
@@ -566,6 +1028,13 @@ pub fn register(wb: &mut Workbench) {
         })
         .category("Ferrum")
         .hidden(),
+    );
+    wb.commands.register(
+        Command::new("ferrum.components.installFromFile", "Install Components from File...", |wb, cx, _| crate::dialogs::install_component(wb, cx, false)).category("Extensions"),
+    );
+    wb.commands.register(
+        Command::new("ferrum.components.installFromFolder", "Install Components from Folder...", |wb, cx, _| crate::dialogs::install_component(wb, cx, true))
+            .category("Extensions"),
     );
     wb.commands.register(
         Command::new("ferrum.components.removeOld", "Remove Components of Older Versions", |wb, cx, _| {
@@ -631,6 +1100,78 @@ mod tests {
         // Nothing absolute anywhere: no store, never a path under the current directory.
         assert_eq!(store_root(p("rel"), p("rel"), None, None), None);
         assert_eq!(store_root(None, None, None, None), None);
+    }
+
+    #[test]
+    fn pending_lines_name_only_components_of_this_store() {
+        let got = parse_pending("symbols-font\t0.1.0\n../x\t0.1.0\ngrammars-web\t../..\ngrammars-web\t0.0.9\nsymbols-font\t0.1.0\nno tab\n");
+        assert_eq!(got, vec![("symbols-font".to_string(), "0.1.0".to_string()), ("grammars-web".to_string(), "0.0.9".to_string())]);
+    }
+
+    #[test]
+    fn a_removal_that_fails_is_kept_for_the_next_start_and_a_good_one_is_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let store = Store::new(root.clone());
+        for v in ["0.0.8", "0.0.9"] {
+            let f = root.join("grammars-web").join(v).join("x.so");
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        append_pending(&root, "grammars-web", "0.0.8").unwrap();
+        append_pending(&root, "grammars-web", "0.0.9").unwrap();
+        append_pending(&root, "grammars-web", "0.0.9").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(PENDING)).unwrap(), "grammars-web\t0.0.8\ngrammars-web\t0.0.9\n", "no duplicates");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(root.join(PENDING)).unwrap().permissions().mode() & 0o777, 0o600, "owner only");
+        }
+        let left = retry_pending(&root, &|s, i, v| if v == "0.0.8" { Err(std::io::Error::other("in use")) } else { s.remove(i, v) });
+        assert_eq!(left, vec![("grammars-web".to_string(), "0.0.8".to_string())]);
+        assert_eq!(std::fs::read_to_string(root.join(PENDING)).unwrap(), "grammars-web\t0.0.8\n");
+        assert!(root.join("grammars-web/0.0.8").exists() && !root.join("grammars-web/0.0.9").exists());
+        // Nothing fails now: the folder and the record are gone.
+        assert!(retry_pending(&root, &|s, i, v| s.remove(i, v)).is_empty());
+        assert!(!root.join(PENDING).exists() && !root.join("grammars-web").exists());
+        // The record is skipped by the listing of other versions.
+        append_pending(&root, "grammars-web", "0.0.7").unwrap();
+        assert!(store.other_versions(VERSION).is_empty());
+    }
+
+    #[test]
+    fn a_record_that_is_a_link_is_not_read() {
+        #[cfg(unix)]
+        {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("c");
+            std::fs::create_dir_all(&root).unwrap();
+            let other = d.path().join("other");
+            std::fs::write(&other, "grammars-web\t0.0.9\n").unwrap();
+            std::os::unix::fs::symlink(&other, root.join(PENDING)).unwrap();
+            assert_eq!(read_pending(&root), None);
+        }
+    }
+
+    #[test]
+    fn the_scan_tells_installed_damaged_and_missing_apart() {
+        let d = tempfile::tempdir().unwrap();
+        let mut h = ferrum_components::hash::Sha256::new();
+        h.update(b"abcd");
+        let digest = h.finish();
+        let e = |id: &str| Entry { id: id.into(), file: "f".into(), size: 4, sha256: digest };
+        let (good, bad) = (d.path().join("good"), d.path().join("bad"));
+        std::fs::write(&good, b"abcd").unwrap();
+        std::fs::write(&bad, b"abce").unwrap();
+        let entries = vec![
+            (e("a"), vec![(true, bad.clone()), (false, good.clone())]),
+            (e("b"), vec![(true, bad.clone()), (false, d.path().join("none"))]),
+            (e("c"), vec![(true, d.path().join("none"))]),
+        ];
+        // The scan insists on running on its own thread.
+        let r = std::thread::Builder::new().name("ferrum-components-scan".into()).spawn(move || scan(entries, None)).unwrap().join().unwrap();
+        let st: Vec<_> = r.rows.iter().map(|r| (r.state, r.in_install, r.in_store)).collect();
+        assert_eq!(st, vec![(CompState::Installed, true, true), (CompState::Damaged, true, false), (CompState::NotInstalled, false, false)]);
     }
 
     #[test]

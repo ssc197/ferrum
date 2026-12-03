@@ -38,6 +38,10 @@ pub enum Purpose {
     OpenFolder,
     OpenFile,
     SaveAs(DocId),
+    /// Install Components from File: one component file.
+    InstallComponent,
+    /// Install Components from Folder.
+    InstallComponentFolder,
 }
 
 impl Purpose {
@@ -46,7 +50,24 @@ impl Purpose {
             Purpose::OpenFolder => "openFolder",
             Purpose::OpenFile => "openFile",
             Purpose::SaveAs(_) => "saveAs",
+            Purpose::InstallComponent => "installComponent",
+            Purpose::InstallComponentFolder => "installComponentFolder",
         }
+    }
+
+    /// Picks a folder.
+    pub fn is_folder(&self) -> bool {
+        matches!(self, Purpose::OpenFolder | Purpose::InstallComponentFolder)
+    }
+
+    /// Picks an existing file.
+    pub fn is_file(&self) -> bool {
+        matches!(self, Purpose::OpenFile | Purpose::InstallComponent)
+    }
+
+    /// Components are installed on this computer, whatever host the window is connected to.
+    fn local_only(&self) -> bool {
+        matches!(self, Purpose::InstallComponent | Purpose::InstallComponentFolder)
     }
 }
 
@@ -235,7 +256,7 @@ pub(crate) fn remote_dialog(wb: &Workbench, purpose: Purpose) -> bool {
     wb.host.is_remote()
         && match purpose {
             Purpose::SaveAs(d) => !wb.docs.get(d).is_some_and(|d| d.path().is_some()),
-            _ => true,
+            p => !p.local_only(),
         }
 }
 
@@ -266,6 +287,11 @@ pub fn open_folder(wb: &mut Workbench, cx: &mut Cx) {
 /// File > Open File...
 pub fn open_file(wb: &mut Workbench, cx: &mut Cx) {
     start(wb, cx, Purpose::OpenFile);
+}
+
+/// Install Components from File... / from Folder... (a local dialog even in a remote window).
+pub fn install_component(wb: &mut Workbench, cx: &mut Cx, folder: bool) {
+    start(wb, cx, if folder { Purpose::InstallComponentFolder } else { Purpose::InstallComponent });
 }
 
 /// Save As (and the first save of an untitled document).
@@ -300,6 +326,8 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         Purpose::OpenFolder => (DialogKind::OpenFolder, "Open Folder"),
         Purpose::OpenFile => (DialogKind::OpenFile { multiple: true }, "Open File"),
         Purpose::SaveAs(d) => (DialogKind::SaveFile { suggested_name: suggested_name(wb, d) }, "Save As"),
+        Purpose::InstallComponent => (DialogKind::OpenFile { multiple: false }, "Install Component from File"),
+        Purpose::InstallComponentFolder => (DialogKind::OpenFolder, "Install Components from Folder"),
     };
     let req = DialogRequest {
         kind,
@@ -396,7 +424,7 @@ fn route(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, a: BackendAnswer) {
         }
         DialogResult::Picked(paths) => {
             if let Some(first) = paths.first() {
-                let dir = if purpose == Purpose::OpenFolder { Some(first.as_path()) } else { first.parent() };
+                let dir = if purpose.is_folder() { Some(first.as_path()) } else { first.parent() };
                 if let Some(d) = dir.filter(|d| d.is_dir()) {
                     wb.store.state.last_dialog_dir = Some(d.to_path_buf());
                 }
@@ -424,6 +452,13 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
                     }
                     Err(e) => wb.notify(Level::Error, &e),
                 }
+            }
+        }
+        Purpose::InstallComponent | Purpose::InstallComponentFolder => {
+            let Some(p) = paths.into_iter().next() else { return };
+            match if purpose.is_folder() { validate_folder(&p) } else { validate_open_file(&p) } {
+                Ok(p) => crate::components::install_from(wb, p),
+                Err(e) => wb.notify(Level::Error, &e),
             }
         }
         Purpose::SaveAs(doc) => {

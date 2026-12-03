@@ -171,9 +171,23 @@ impl Store {
         Ok(target)
     }
 
+    /// The root is a plain directory (never a link): anything under a symlinked root could be
+    /// somebody else's data, so nothing is listed from it and nothing is removed.
+    fn root_is_plain(&self) -> bool {
+        std::fs::symlink_metadata(&self.root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    }
+
     pub fn remove(&self, id: &str, version: &str) -> io::Result<()> {
         plain_component(id)?;
         plain_component(version)?;
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a plain directory", self.root.display())));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
         // `<root>/<id>` and the version directory are never followed when they are links: a
         // link there could point anywhere, and `remove_dir_all` would delete what it points at.
         let idir = self.root.join(id);
@@ -207,6 +221,9 @@ impl Store {
     /// listed, so it can never be removed.
     pub fn other_versions(&self, version: &str) -> Vec<(String, String, u64)> {
         let mut out = Vec::new();
+        if !self.root_is_plain() {
+            return out;
+        }
         let Ok(ids) = std::fs::read_dir(&self.root) else { return out };
         for id in ids.flatten() {
             let idn = id.file_name().to_string_lossy().into_owned();
