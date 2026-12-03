@@ -8,7 +8,10 @@
 //! Per group: a `Mutex<GroupState>` and a generation. A `Missing` or `Refused` answer is kept until
 //! the generation changes ([`invalidate`]): the syntax state asks for its grammar on every parse
 //! (every keystroke of every open document of the group), so a refused file is opened and hashed
-//! once per generation, not per keystroke. A `Loaded` group stays loaded for the life of the
+//! once per generation, not per keystroke. A failure that may pass (an open or read error) is kept
+//! for the current attempt only: the attempt advances on a user-visible event, never on a parse
+//! (a document of the group, or an injection host, is opened: [`opened`]; Retry in the Extensions
+//! row: [`retry`]; an install or removal: [`invalidate`]). No count, no timer. A `Loaded` group stays loaded for the life of the
 //! process: its library is never unloaded (a `tree_sitter::Language` points into it), even when
 //! the group is removed or installed again. The component list pins one SHA-256 per group, so a
 //! file installed again for a loaded group has the same bytes as the one loaded.
@@ -17,7 +20,7 @@
 //! consulted. With no entry for a group (a development build) nothing is loaded from outside the
 //! binary.
 
-use super::grammar_native::{self, Lib};
+use super::grammar_native::{self, Lib, Refusal};
 use super::{STORE, VERSION, entry, located};
 use ferrum_components::manifest::Entry;
 use ferrum_components::store::{VerifyError, open_verified};
@@ -46,12 +49,16 @@ enum GroupState {
     Missing(u64),
     /// A file existed and none verified and loaded; the generation at which this was found.
     Refused(u64),
+    /// An error that may pass (open, read, too many open files): kept for this generation and
+    /// attempt only, then tried again.
+    Failed { generation: u64, attempt: u64 },
 }
 
 const SHOWN_UNTRIED: u8 = 0;
 const SHOWN_LOADED: u8 = 1;
 const SHOWN_MISSING: u8 = 2;
 const SHOWN_REFUSED: u8 = 3;
+const SHOWN_FAILED: u8 = 4;
 
 struct Slot {
     state: Mutex<GroupState>,
@@ -61,10 +68,12 @@ struct Slot {
     /// How many times the loader hashed a file of this group to the end (a match or a mismatch; a
     /// size mismatch, a non-file or an IO error hashes nothing and is not counted).
     hashes: AtomicU64,
-    /// `(generation, n)`: open or read errors that may pass, in a row, in that generation.
+    /// `(generation, n)`: failures that may pass, in that generation (`/components/grammarIoFailures`).
     io_failures: Mutex<(u64, u32)>,
-    /// `generation + 1` of the last loader thread started for this group (0: none).
-    spawned: AtomicU64,
+    /// The attempt: advanced by a user-visible event while the group is `Failed`.
+    attempt: AtomicU64,
+    /// `(generation, attempt)` of the last loader thread started for this group.
+    spawned: Mutex<Option<(u64, u64)>>,
     /// Why the last answer was `Missing` or `Refused` (for the row).
     why: Mutex<Option<String>>,
 }
@@ -77,7 +86,8 @@ impl Slot {
             shown: AtomicU8::new(SHOWN_UNTRIED),
             hashes: AtomicU64::new(0),
             io_failures: Mutex::new((0, 0)),
-            spawned: AtomicU64::new(0),
+            attempt: AtomicU64::new(0),
+            spawned: Mutex::new(None),
             why: Mutex::new(None),
         }
     }
@@ -173,12 +183,17 @@ fn generation(s: &Slot) -> u64 {
     s.generation.load(Ordering::Acquire)
 }
 
-/// `Untried`, or an answer of an older generation.
+fn attempt(s: &Slot) -> u64 {
+    s.attempt.load(Ordering::Acquire)
+}
+
+/// `Untried`, an answer of an older generation, or a failure of an older attempt.
 fn needs_load(state: &GroupState, s: &Slot) -> bool {
     match state {
         GroupState::Untried => true,
         GroupState::Loaded(_) => false,
         GroupState::Missing(n) | GroupState::Refused(n) => *n != generation(s),
+        GroupState::Failed { generation: g, attempt: a } => *g != generation(s) || *a != attempt(s),
     }
 }
 
@@ -188,6 +203,7 @@ fn publish(s: &Slot, state: &GroupState, why: Option<String>) {
         GroupState::Loaded(_) => SHOWN_LOADED,
         GroupState::Missing(_) => SHOWN_MISSING,
         GroupState::Refused(_) => SHOWN_REFUSED,
+        GroupState::Failed { .. } => SHOWN_FAILED,
     };
     *lock(&s.why) = why;
     s.shown.store(shown, Ordering::Release);
@@ -205,18 +221,19 @@ fn usable_entry(g: GrammarGroup) -> Result<&'static Entry, String> {
 
 /// Every folder between the candidate and its root is a plain folder, never a link: `Ok(false)`
 /// when one does not exist (the file cannot either). The install directory's candidate is
-/// `<dir>/components/<id>/<file>`, the store's `<root>/<id>/<version>/<file>`.
-fn plain_folders(place: &str, path: &Path) -> Result<bool, String> {
+/// `<dir>/components/<id>/<file>`, the store's `<root>/<id>/<version>/<file>`. A link or a
+/// non-folder refuses the candidate; any other error reading a folder may pass.
+fn plain_folders(place: &str, path: &Path) -> Result<bool, Refusal> {
     let levels = if place == STORE { 3 } else { 2 };
     let mut dir = path.parent();
     for _ in 0..levels {
         let Some(d) = dir else { break };
         match std::fs::symlink_metadata(d) {
-            Ok(m) if m.file_type().is_symlink() => return Err(format!("{} is a link", d.display())),
-            Ok(m) if !m.is_dir() => return Err(format!("{} is not a folder", d.display())),
+            Ok(m) if m.file_type().is_symlink() => return Err(Refusal::refused(format!("{} is a link", d.display()))),
+            Ok(m) if !m.is_dir() => return Err(Refusal::refused(format!("{} is not a folder", d.display()))),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(Refusal::transient(format!("{}: {e}", d.display()))),
         }
         dir = d.parent();
     }
@@ -237,12 +254,6 @@ fn test_swap(path: &Path) {
         log::warn!("FERRUM_TEST_GRAMMAR_SWAP: {e}");
     }
 }
-
-/// Open or read errors that may pass (`VerifyError::Io`: too many open files, an IO error, a
-/// Windows sharing violation) are tried again at the next request of a marked thread, at most this
-/// many times in a row in one generation; then the answer is kept as `Refused` (no timer: the
-/// bound is a count).
-pub const IO_RETRIES: u32 = 3;
 
 /// The symbol every library of the group exports: checked after a load, so a library that is not
 /// the group's is never kept as its answer.
@@ -268,8 +279,8 @@ fn injected_io_failure() -> bool {
 }
 
 /// Look at the candidates of `g` and load the first that verifies. Runs on a marked thread only,
-/// with the group's mutex held. Logs once per group and generation: a kept answer is not looked
-/// at again, and a transient failure logs only the first of its retries.
+/// with the group's mutex held. Logs once per group and generation (a kept answer is not looked
+/// at again), and once per attempt for a failure that may pass (an attempt is a user action).
 fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
     debug_assert!(marked(), "a grammar library is loaded on a marked thread only");
     debug_assert!(
@@ -279,6 +290,7 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
     );
     let id = g.id();
     let gen_now = generation(s);
+    let attempt_now = attempt(s);
     let e = match usable_entry(g) {
         Ok(e) => e,
         Err(why) => {
@@ -298,9 +310,10 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
         match plain_folders(place, &path) {
             Ok(true) => {}
             Ok(false) => continue,
-            Err(why) => {
+            Err(r) => {
                 existed = true;
-                reasons.push(format!("the copy in the {place}: {why}"));
+                transient |= r.transient;
+                reasons.push(format!("the copy in the {place}: {}", r.text));
                 continue;
             }
         }
@@ -319,16 +332,18 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
             }
         };
         existed = true;
-        if let Err(why) = grammar_native::check_file(&f) {
-            reasons.push(format!("the copy in the {place}: {why}"));
+        if let Err(r) = grammar_native::check_file(&f) {
+            transient |= r.transient;
+            reasons.push(format!("the copy in the {place}: {}", r.text));
             continue;
         }
         test_swap(&path);
         // The `File` moves into the library and stays open for life (or is closed on a failure).
         let lib = match grammar_native::load_verified(f, &path) {
             Ok(lib) => lib,
-            Err(why) => {
-                reasons.push(format!("the copy in the {place} could not be loaded: {why}"));
+            Err(r) => {
+                transient |= r.transient;
+                reasons.push(format!("the copy in the {place} could not be loaded: {}", r.text));
                 continue;
             }
         };
@@ -356,23 +371,17 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
         return (GroupState::Missing(gen_now), None);
     }
     if transient {
-        let n = {
+        {
             let mut io = lock(&s.io_failures);
             if io.0 != gen_now {
                 *io = (gen_now, 0);
             }
             io.1 += 1;
-            io.1
-        };
-        if n < IO_RETRIES {
-            if n == 1 {
-                for r in &reasons {
-                    log::warn!("{id}: {r} (tried again at the next request)");
-                }
-            }
-            return (GroupState::Untried, reasons.into_iter().next());
         }
-        log::warn!("{id}: {IO_RETRIES} open or read errors in a row; not tried again until it is installed again");
+        for r in &reasons {
+            log::warn!("{id}: {r} (tried again when a file of the group is opened, or from the Extensions view)");
+        }
+        return (GroupState::Failed { generation: gen_now, attempt: attempt_now }, reasons.into_iter().next());
     } else {
         for r in &reasons {
             log::warn!("{id}: {r}");
@@ -396,11 +405,11 @@ fn language_of(state: &GroupState, symbol: &str) -> Option<tree_sitter::Language
     Some(unsafe { tree_sitter::Language::from_raw(p.cast()) })
 }
 
-/// Start the one-shot loader thread for `g`, at most once per generation.
+/// Start the one-shot loader thread for `g`, at most once per generation and attempt.
 fn spawn_loader(g: GrammarGroup) {
     let s = slot(g);
-    let mark = generation(s) + 1;
-    if s.spawned.swap(mark, Ordering::AcqRel) == mark {
+    let mark = (generation(s), attempt(s));
+    if lock(&s.spawned).replace(mark) == Some(mark) {
         return;
     }
     let spawned = std::thread::Builder::new().name(LOADER_THREAD.into()).spawn(move || {
@@ -420,7 +429,7 @@ fn spawn_loader(g: GrammarGroup) {
     });
     if let Err(e) = spawned {
         // A later request may try again.
-        s.spawned.store(0, Ordering::Release);
+        *lock(&s.spawned) = None;
         log::warn!("{}: could not start the thread that loads it: {e}", g.id());
     }
 }
@@ -498,6 +507,42 @@ pub fn invalidate(group: GrammarGroup) {
     slot(group).generation.fetch_add(1, Ordering::AcqRel);
 }
 
+/// A document of `lang` was opened (or given that language): a group whose last try failed with
+/// an error that may pass is tried again by the next request. An injection host (Markdown, HTML)
+/// may hold blocks of any group: every failed group is. Only an attempt counter moves; nothing is
+/// opened here (the UI thread calls it).
+pub fn opened(lang: &ferrum_syntax::Language) {
+    use ferrum_syntax::GrammarKind;
+    let host = matches!(lang.grammar_kind(), GrammarKind::Markdown | GrammarKind::Html);
+    for g in GROUPS {
+        if (host || lang.group() == Some(g)) && slot(g).shown.load(Ordering::Acquire) == SHOWN_FAILED {
+            slot(g).attempt.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Retry in the Extensions row of a group whose last try failed with an error that may pass: a new
+/// attempt, on the one-shot loader thread (its end wakes the UI; a load is reported by
+/// [`take_loaded`]).
+pub fn retry(group: GrammarGroup) {
+    let s = slot(group);
+    if s.shown.load(Ordering::Acquire) != SHOWN_FAILED {
+        return;
+    }
+    s.attempt.fetch_add(1, Ordering::AcqRel);
+    spawn_loader(group);
+}
+
+/// Why the last try of the group failed with an error that may pass (`None` unless it did): the
+/// row offers Retry.
+pub fn failed(id: &str) -> Option<String> {
+    let s = slot(group_of(id)?);
+    if s.shown.load(Ordering::Acquire) != SHOWN_FAILED {
+        return None;
+    }
+    Some(lock(&s.why).clone().unwrap_or_default())
+}
+
 /// The group was just installed: its store copy is no longer one being removed, and the next
 /// request looks again.
 pub fn installed(group: GrammarGroup) {
@@ -523,6 +568,11 @@ pub fn set_wake(f: Arc<dyn Fn() + Send + Sync>) {
     *lock(&WAKE) = Some(f);
 }
 
+/// How many times the wake hook was called (a finished load, whatever it found).
+pub fn wakes() -> u64 {
+    WAKES.load(Ordering::Acquire)
+}
+
 /// The groups loaded (by a syntax worker or the loader thread) since the last call (UI thread; no lock when there are none).
 pub fn take_loaded() -> Vec<GrammarGroup> {
     if !ANY_LOADED.swap(false, Ordering::AcqRel) {
@@ -533,7 +583,8 @@ pub fn take_loaded() -> Vec<GrammarGroup> {
 
 // ---------------------------------------------------------------- what the UI shows
 
-/// `"untried"`, `"loaded"`, `"missing"` or `"refused"` (never locks).
+/// `"untried"`, `"loaded"`, `"missing"` or `"refused"` (never locks). A failure that may pass reads
+/// `"untried"`: it is not an answer ([`failed`] tells it apart).
 pub fn state_name(group: GrammarGroup) -> &'static str {
     match slot(group).shown.load(Ordering::Acquire) {
         SHOWN_LOADED => "loaded",
@@ -564,6 +615,7 @@ pub fn dump() -> Value {
     json!({
         "grammars": per(&|g| json!(state_name(g))),
         "grammarHashes": per(&|g| json!(slot(g).hashes.load(Ordering::Acquire))),
+        "grammarFailed": per(&|g| json!(slot(g).shown.load(Ordering::Acquire) == SHOWN_FAILED)),
         "grammarIoFailures": per(&|g| {
             let s = slot(g);
             let io = *lock(&s.io_failures);
@@ -614,5 +666,31 @@ mod tests {
             assert_eq!(group_of(g.id()), Some(g));
         }
         assert_eq!(group_of("symbols-font"), None);
+    }
+
+    /// A folder that cannot be read (here: one without search permission) may pass; a link or a
+    /// file in place of a folder is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_error_passes_and_a_link_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        let file = root.join("grammars-web").join("0.1.0").join("x.so");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        assert!(matches!(plain_folders(STORE, &file), Ok(true)));
+        let shut = root.join("grammars-web");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = plain_folders(STORE, &file);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root reads any folder: nothing to check then.
+        if !ferrum_platform::private::owned_by_me(&std::fs::metadata("/").unwrap()) {
+            assert!(matches!(r, Err(Refusal { transient: true, .. })), "{r:?}");
+        }
+        let other = d.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&other, file.parent().unwrap()).unwrap();
+        assert!(matches!(plain_folders(STORE, &file), Err(Refusal { transient: false, .. })));
     }
 }

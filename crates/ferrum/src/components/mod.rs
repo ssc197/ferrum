@@ -294,6 +294,8 @@ pub struct State {
     pub last_error: Option<(String, String)>,
     /// What the last `workbench.test.grammarFromUi` found (`/components/grammarFromUi`).
     pub grammar_from_ui: Option<bool>,
+    /// The grammar loader's wake count last seen (a finished load repaints the rows).
+    grammar_wakes: u64,
 }
 
 fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
@@ -379,6 +381,13 @@ pub(crate) fn attach_resume(wb: &mut Workbench, id: &str) -> bool {
             true
         }
         None => false,
+    }
+}
+
+/// Retry of a grammar group whose last try failed with an error that may pass.
+pub fn retry(id: &str) {
+    if let Some(g) = grammars::group_of(id) {
+        grammars::retry(g);
     }
 }
 
@@ -534,11 +543,19 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         let n = wb.docs.reload_grammars(*g, false);
         log::debug!("{}: {n} open documents parsed again", g.id());
     }
+    // A load that ended without loading (an error that may pass) changes what a row says.
+    let wakes = grammars::wakes();
+    let loaded = if wakes != wb.components.grammar_wakes {
+        wb.components.grammar_wakes = wakes;
+        true
+    } else {
+        !loaded.is_empty()
+    };
     let c = &wb.components;
     if c.jobs.is_empty() && c.removals.is_none() && c.font.is_none() && c.scan.is_none() && c.installs.is_none() {
-        return !loaded.is_empty();
+        return loaded;
     }
-    let mut changed = drain_font(wb, cx) | !loaded.is_empty();
+    let mut changed = drain_font(wb, cx) | loaded;
     let ids: Vec<String> = wb.components.jobs.iter().map(|j| j.id.clone()).collect();
     for id in ids {
         let Some(i) = wb.components.jobs.iter().position(|j| j.id == id) else { continue };
@@ -821,6 +838,11 @@ pub fn state_text(wb: &Workbench, r: &RowState) -> String {
     {
         return p;
     }
+    if r.state == CompState::Installed
+        && let Some(why) = grammars::failed(&r.id)
+    {
+        return if why.is_empty() { "Could not be loaded".to_string() } else { format!("Could not be loaded: {why}") };
+    }
     match r.state {
         CompState::Installed | CompState::Downloading(_) => "Installed".into(),
         CompState::Damaged => "Damaged".into(),
@@ -837,6 +859,9 @@ pub fn available_here(id: &str) -> bool {
 pub fn button_label(wb: &Workbench, r: &RowState) -> &'static str {
     if is_downloading(wb, &r.id) {
         "Cancel"
+    } else if r.state == CompState::Installed && grammars::failed(&r.id).is_some() {
+        // An error that may pass (an open or read error): tried again on this click.
+        "Retry"
     } else if r.state == CompState::Installed {
         "Uninstall"
     } else {
@@ -1207,6 +1232,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "grammars": g["grammars"],
         "grammarHashes": g["grammarHashes"],
         "grammarIoFailures": g["grammarIoFailures"],
+        "grammarFailed": g["grammarFailed"],
         "grammarWakes": g["grammarWakes"],
         "grammarFromUi": wb.components.grammar_from_ui,
         "grammarMappings": mappings,

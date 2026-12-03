@@ -191,6 +191,7 @@ impl ExtensionsView {
                 let Some(r) = wb.components.rows.iter().find(|r| r.id == *id).cloned() else { return };
                 match components::button_label(wb, &r) {
                     "Cancel" => components::cancel(wb, id),
+                    "Retry" => components::retry(id),
                     "Uninstall" => components::uninstall(wb, id),
                     _ => components::download(wb, id, components::after_for(id)),
                 }

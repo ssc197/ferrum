@@ -414,37 +414,92 @@ fn store_copy_pending_removal_is_skipped_until_installed_again() {
     assert!(tokens(&st, 0) > 0);
 }
 
-/// An open or read error that may pass (`VerifyError::Io`) is not kept: the next request of a
-/// syntax worker tries again.
+/// An open or read error that may pass (`VerifyError::Io`) is not kept as a refusal, but it is
+/// not tried again on every parse either: a keystroke does not retry it. Opening a document of
+/// the group does (a user-visible event starts a new attempt).
 #[test]
-fn transient_io_failure_is_tried_again() {
+fn transient_io_failure_is_tried_again_when_a_file_is_opened() {
     let e = env();
     put(&e.stored(), &library());
     let st = run(
         &e,
         &format!(
-            "settle\n{}settle\nassert-state /components/grammars/grammars-systems \"untried\"\nassert-state /components/grammarIoFailures/grammars-systems 1\nkey ctrl+end\ntype x\n{LOADED}\n{HIGHLIGHTED}\nsettle",
-            e.open("main.rs")
+            "settle\n{}settle\nassert-state /components/grammars/grammars-systems \"untried\"\nassert-state /components/grammarIoFailures/grammars-systems 1\n\
+             key ctrl+end\ntype x\nsettle\ntype y\nsettle\nassert-state /components/grammars/grammars-systems \"untried\"\nassert-state /components/grammarIoFailures/grammars-systems 1\n\
+             {}{LOADED}\n{HIGHLIGHTED}\nwait-for 15000 /docs/1/syntax/tokens > 0\nsettle",
+            e.open("main.rs"),
+            e.open("lib.rs")
         ),
         &[("FERRUM_TEST_GRAMMAR_IO_FAIL", Path::new("1"))],
     );
     assert_eq!(group_state(&st), "loaded", "{}", st["components"]);
     assert_eq!(hashes(&st), 1, "the failed open hashed nothing");
+    assert!(tokens(&st, 0) > 0, "the first document is highlighted too: {}", st["docs"]);
 }
 
-/// ... but not forever: after three such failures in one generation the answer is kept.
+/// A failure that does not pass is not tried again by parses at all: many keystrokes, one try.
+/// The group is not refused for good either (it is not "refused"): the next open tries again.
 #[test]
-fn io_failures_are_bounded() {
+fn io_failure_is_not_tried_again_on_every_parse() {
     let e = env();
     put(&e.stored(), &library());
     let mut script = format!("settle\n{}settle\nkey ctrl+end\n", e.open("main.rs"));
     for _ in 0..6 {
         script.push_str("type x\nsettle\n");
     }
+    script.push_str("assert-state /components/grammarIoFailures/grammars-systems 1\n");
+    script.push_str(&e.open("lib.rs"));
+    script.push_str("wait-state 15000 /components/grammarIoFailures/grammars-systems 2\nsettle");
     let st = run(&e, &script, &[("FERRUM_TEST_GRAMMAR_IO_FAIL", Path::new("100"))]);
-    assert_eq!(group_state(&st), "refused", "{}", st["components"]);
-    assert_eq!(st["components"]["grammarIoFailures"][ID], 3, "{}", st["components"]);
+    assert_eq!(group_state(&st), "untried", "{}", st["components"]);
+    assert_eq!(st["components"]["grammarIoFailures"][ID], 2, "one try per opened document: {}", st["components"]);
     assert_eq!(hashes(&st), 0);
+}
+
+/// The Extensions row of a group whose load failed this way says why and offers Retry, which
+/// loads it (no document needs to be opened again).
+#[test]
+fn io_failure_is_tried_again_from_the_extensions_row() {
+    let e = env();
+    put(&e.stored(), &library());
+    let row = "/extensions/rows/6";
+    let st = run(
+        &e,
+        &format!(
+            "settle\n{}settle\nassert-state /components/grammarIoFailures/grammars-systems 1\ncmd workbench.view.extensions\nwait-state 10000 /components/scans 1\nsettle\n\
+             assert-state {row}/id \"grammars-systems\"\nassert-state {row}/buttons/0 \"Retry\"\nclick-at {row}/buttonRects/0\n{LOADED}\n{HIGHLIGHTED}\nsettle",
+            e.open("main.rs")
+        ),
+        &[("FERRUM_TEST_GRAMMAR_IO_FAIL", Path::new("1"))],
+    );
+    assert_eq!(group_state(&st), "loaded", "{}", st["components"]);
+    assert!(tokens(&st, 0) > 0);
+}
+
+/// A library that loaded but is refused afterwards (it lacks the group's expected export) keeps
+/// its descriptor: the name `/proc/self/fd/N` it was loaded under is never given to another file,
+/// so the next group is not handed that object by name.
+#[test]
+fn a_library_refused_after_loading_keeps_its_descriptor() {
+    let e = env();
+    // The Systems entry describes the Web library: it verifies and loads, then lacks Rust's export.
+    let web = library_of("grammars-web");
+    let mut tsv = std::fs::read_to_string(&e.manifest).unwrap();
+    let mut h = Sha256::new();
+    h.update(&web);
+    let line = tsv.lines().find(|l| l.starts_with(&format!("{ID}\t"))).unwrap().to_string();
+    tsv = tsv.replace(&line, &format!("{ID}\t{}\t{}\t{}", file_of(ID), web.len(), to_hex(&h.finish())));
+    std::fs::write(&e.manifest, tsv).unwrap();
+    put(&e.stored(), &web);
+    put(&e.stored_of("grammars-data"), &library_of("grammars-data"));
+    let st = run(
+        &e,
+        &format!("settle\n{}wait-state 15000 /components/grammars/grammars-systems \"refused\"\nsettle\n{}{DATA_LOADED}\nwait-for 15000 /docs/1/syntax/tokens > 0\nsettle", e.open("main.rs"), e.open("data.json")),
+        &[],
+    );
+    assert_eq!(group_state(&st), "refused", "{}", st["components"]);
+    assert_eq!(st["components"]["grammars"]["grammars-data"], "loaded", "{}", st["components"]);
+    assert!(tokens(&st, 1) > 0, "{}", st["docs"]);
 }
 
 /// A load done by a syntax worker is signalled once, and the document that caused

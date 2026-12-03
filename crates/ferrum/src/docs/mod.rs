@@ -1640,6 +1640,9 @@ impl DocStore {
         let waker = self.waker.clone();
         let enabled = self.syntax_enabled;
         let Some(d) = self.docs.get_mut(&id) else { return };
+        // An opened document: a grammar group that failed with an error that may pass is tried
+        // again by this document's parse (components::grammars; never on a parse alone).
+        crate::components::grammars::opened(lang);
         d.language = lang;
         d.edit_config = edit_config(lang);
         d.hl = HighlightCache::default();
