@@ -48,6 +48,8 @@ fn run_full(settings: &str, body: &str, render: Option<&std::path::Path>, folder
         .env("FERRUM_COMPONENTS_DIR", root.join("components"))
         .env("FERRUM_INSTALL_DIR", &install)
         .env("HOME", root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", root.join("os.log"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("FERRUM_LOG", "warn")
         .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
     let out = common::output(&mut cmd);
@@ -289,6 +291,8 @@ fn crun(e: &CEnv, body: &str, size: &str, manifest: bool, extra_env: &[(&str, &s
         .env("FERRUM_COMPONENTS_DIR", &e.comps)
         .env("FERRUM_INSTALL_DIR", &e.install)
         .env("HOME", e.root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("FERRUM_LOG", "warn")
         .env_remove("FERRUM_TEST_REMOVE_FAIL");
     if manifest {

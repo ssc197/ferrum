@@ -59,6 +59,8 @@ fn run(e: &Env, script: &str) -> (String, Value) {
         .env("FERRUM_COMPONENTS_DIR", &e.comps)
         .env("FERRUM_INSTALL_DIR", &e.install)
         .env("HOME", e.root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
         .env("FERRUM_LOG", "warn");
     let out = common::output(&mut cmd);
@@ -152,6 +154,8 @@ fn a_missing_font_is_not_fetched_or_loaded_at_startup() {
         .env("FERRUM_COMPONENTS_DIR", &e.comps)
         .env("FERRUM_INSTALL_DIR", &e.install)
         .env("HOME", e.root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
         .env("FERRUM_LOG", "warn");
     let out = common::output(&mut cmd);
@@ -221,6 +225,8 @@ fn component_replaced_while_running_is_rechecked() {
         .env("FERRUM_COMPONENTS_DIR", &e.comps)
         .env("FERRUM_INSTALL_DIR", &e.install)
         .env("HOME", e.root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
         .env("FERRUM_LOG", "warn");
     let swapped = {

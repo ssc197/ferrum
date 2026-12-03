@@ -36,6 +36,8 @@ fn run_am(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
         .env("FERRUM_SCRATCH_DIR", e.root.join("scratch"))
         .env("FERRUM_LOG", "warn")
         .env("HOME", home(e))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("SHELL", "/bin/sh")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
@@ -298,6 +300,8 @@ fn start_with(install: &Path, settings: Option<&str>) -> Env {
         .env("FERRUM_INSTALL_DIR", install)
         .env("FERRUM_LOG", "warn")
         .env("HOME", home(&e))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("SHELL", "/bin/sh")
         .env("XDG_DATA_HOME", e.root.join("xdg"))
         .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
@@ -627,6 +631,8 @@ fn screenshots() {
             .env("FERRUM_SCRATCH_DIR", e.root.join("scratch"))
             .env("FERRUM_LOG", "warn")
             .env("HOME", home(e))
+            .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+            .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));

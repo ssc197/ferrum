@@ -51,6 +51,8 @@ fn run_cfg(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str], tr
         .env("FERRUM_COMPONENTS_DIR", root.join("components"))
         .env("FERRUM_INSTALL_DIR", &install)
         .env("HOME", root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", root.join("os.log"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("FERRUM_LOG", "warn")
         .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
     for (k, v) in envs {
@@ -546,6 +548,8 @@ fn raw(settings: &str, args: &[&str]) -> (Option<i32>, String) {
         .env("FERRUM_COMPONENTS_DIR", root.join("components"))
         .env("FERRUM_INSTALL_DIR", root.join("install"))
         .env("HOME", root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", root.join("os.log"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("FERRUM_LOG", "warn")
         .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
     let out = common::output(&mut cmd);
@@ -642,6 +646,8 @@ fn run_on(root: &std::path::Path, cfg: &std::path::Path, body: &str) -> (String,
         .env("FERRUM_COMPONENTS_DIR", root.join("components"))
         .env("FERRUM_INSTALL_DIR", root.join("install"))
         .env("HOME", root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", root.join("os.log"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("FERRUM_LOG", "warn")
         .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
     let out = common::output(&mut cmd);
@@ -899,6 +905,35 @@ fn agents_off_refuses_every_starter_by_name() {
     let ((code, err), on) = run_x(&settings, &[], &script, &[w], true, &[]);
     assert_eq!(code, Some(0), "control: {err}");
     assert_eq!(refused_list(&on), Vec::<String>::new(), "control");
+}
+
+/// The harness keeps a routine registration off the real OS scheduler: with fake `systemctl` and
+/// `crontab` first on `PATH` that record every call, registering a `when_closed` routine with
+/// Agents on never runs either of them (the harness sends the commands to its own log).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_registered_routine_never_reaches_the_real_scheduler() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let fakes = tempfile::tempdir().unwrap();
+    let calls = fakes.path().join("calls.log");
+    let bin = fakes.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, code) in [("systemctl", 1), ("crontab", 0)] {
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\ncat > /dev/null\nexit {code}\n", calls.display())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let local_extra = format!(r#", "id": "r0000000000f3", "routine": {}"#, routine_json(None));
+    let script = format!("settle\n{}wait 500", entries("agents", &["routine:register"], &local_extra));
+    let settings = agent_settings(scratch.path(), "");
+    let ((code, err), _st) = run_x(&settings, &[], &script, &[w], true, &[("PATH", &path)]);
+    assert_eq!(code, Some(0), "{err}");
+    let got = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(got, "", "the test ran the scheduler commands on PATH");
 }
 
 /// Collaboration: `copy_link_ssh`, `begin`, `retry`, `start_join_via` and `start` each refuse by name.
@@ -1398,6 +1433,8 @@ fn a_failed_first_start_write_leaves_the_window_with_the_defaults_the_page_shows
         .env("FERRUM_COMPONENTS_DIR", root.join("components"))
         .env("FERRUM_INSTALL_DIR", &install)
         .env("HOME", root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", root.join("os.log"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("FERRUM_LOG", "warn")
         .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
     let out = common::output(&mut cmd);

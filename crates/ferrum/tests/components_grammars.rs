@@ -147,6 +147,8 @@ fn run_args(e: &Env, script: &str, extra_env: &[(&str, &Path)], args: &[&str]) -
         .env("FERRUM_COMPONENTS_DIR", &e.comps)
         .env("FERRUM_INSTALL_DIR", &e.install)
         .env("HOME", e.root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("FERRUM_LOG", "warn")
         .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
         .env_remove("FERRUM_TEST_GRAMMAR_SWAP")

@@ -46,8 +46,35 @@ pub fn output(cmd: &mut Command) -> Output {
     output_within(cmd, child_timeout())
 }
 
+/// Keeps the child off the real OS scheduler: unless the test named them itself (set or removed),
+/// `FERRUM_ROUTINES_OS_LOG` (the scheduler commands go to that log instead of `systemctl` /
+/// `crontab`) and `XDG_CONFIG_HOME` (where systemd unit files would be written) are put next to the
+/// `HOME` the test gave the child (in the folder that holds it, so `HOME` itself stays as the test
+/// made it). With no `HOME` given they name a folder that does not exist, so a registration fails
+/// instead of reaching the scheduler.
+pub fn confine(cmd: &mut Command) {
+    let named = |k: &str| cmd.get_envs().any(|(n, _)| n == k);
+    let (log, xdg) = (named("FERRUM_ROUTINES_OS_LOG"), named("XDG_CONFIG_HOME"));
+    if log && xdg {
+        return;
+    }
+    let home = cmd.get_envs().find(|(n, _)| *n == "HOME").and_then(|(_, v)| v.map(std::path::PathBuf::from));
+    let home = home.and_then(|h| if h.is_absolute() { Some(h) } else { cmd.get_current_dir().filter(|d| d.is_absolute()).map(|d| d.join(h)) });
+    let base = match home.as_deref().and_then(std::path::Path::parent).filter(|p| p.parent().is_some()) {
+        Some(p) => p.to_path_buf(),
+        None => std::env::temp_dir().join(format!("ferrum-test-no-scheduler-{}", std::process::id())).join("absent"),
+    };
+    if !log {
+        cmd.env("FERRUM_ROUTINES_OS_LOG", base.join("ferrum-test-os.log"));
+    }
+    if !xdg {
+        cmd.env("XDG_CONFIG_HOME", base.join("ferrum-test-xdg"));
+    }
+}
+
 /// [`output`] with an explicit cap.
 pub fn output_within(cmd: &mut Command, cap: Duration) -> Output {
+    confine(cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("spawn the child process");
     let pid = child.id();

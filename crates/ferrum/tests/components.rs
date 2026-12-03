@@ -83,6 +83,8 @@ fn run_in(e: &Env, script: &str, with_manifest: bool, ws: Option<&std::path::Pat
         .env("FERRUM_COMPONENTS_DIR", &e.comps)
         .env("FERRUM_INSTALL_DIR", &e.install)
         .env("HOME", e.root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("FERRUM_LOG", "warn");
     if with_manifest {
         cmd.env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest);
