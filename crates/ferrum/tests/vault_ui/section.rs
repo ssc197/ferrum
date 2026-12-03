@@ -911,6 +911,7 @@ fn the_palette_has_exactly_the_vault_commands() {
         "Change Passphrase...",
         "Start Over...",
         "Open Folder",
+        "Open Vault",
         "Export Templates (No Keys)...",
         "Forget All Keys...",
     ]

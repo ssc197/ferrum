@@ -732,6 +732,24 @@ impl SidebarView for CustomView {
         crate::vault::view::prepare(wb, self.selected.as_deref());
         let rows = self.build_rows(wb);
         self.rows_len = rows.len();
+        // `vault.open`: the Vault section at the top, the keys on the list, its first row selected
+        // (kept until the first snapshot has made the section's rows)
+        let first = rows.iter().position(|r| matches!(r, Row::C(_)));
+        if crate::vault::st(wb).reveal && (first.is_some() || crate::vault::st(wb).loaded) {
+            crate::vault::st(wb).reveal = false;
+            self.set_focus(None);
+            if let Some(i) = first {
+                self.scroll = i as f32 * row_h;
+                if !self.selected.as_deref().is_some_and(crate::vault::view::is_row_key)
+                    && let Some(k) = (i..rows.len()).find_map(|j| match &rows[j] {
+                        Row::C(c) if crate::vault::view::selectable(wb, *c as usize) => crate::vault::view::key_of(wb, *c as usize),
+                        _ => None,
+                    })
+                {
+                    self.selected = Some(k);
+                }
+            }
+        }
         self.order = rows
             .iter()
             .enumerate()

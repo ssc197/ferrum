@@ -66,6 +66,8 @@ pub struct VaultUi {
     /// `vault.test.secretPrompt`: the length of the accepted value (tests).
     pub test_secret_len: Option<usize>,
     pub tree: tree::Tree,
+    /// `vault.open` asked the view to scroll to the section and take the keys (taken at paint).
+    pub reveal: bool,
     pub form: Option<forms::TemplateForm>,
     pub form_view: form_view::FormView,
     pub tests: testing::Tests,
@@ -236,9 +238,41 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     any
 }
 
+/// `vault.open`: the Agent Customizations view (Agent Mode: its page), scrolled to the Vault
+/// section, the keys on its tree. Starts the service, as the section's own use does.
+pub fn open(wb: &mut Workbench, cx: &mut Cx) {
+    ensure_started(wb);
+    st(wb).reveal = true;
+    wb.run_command(cx, crate::agent::customize::VIEW_ID, &Value::Null);
+    cx.request_redraw();
+}
+
+/// The status bar's Vault item (`status.vault`): the lock state in a word and a sentence, and
+/// nothing of what the vault holds. Set before each paint from the last snapshot, so it changes
+/// only when the snapshot does; absent while Vault is off.
+pub fn decorate_status(wb: &mut Workbench) {
+    use crate::statusbar::StatusItem;
+    if !wb.features.on(crate::features::Feature::Vault) {
+        wb.status.remove(STATUS_ID);
+        return;
+    }
+    let (text, tip) = match wb.agent.custom.vault.snap.as_deref().map(|s| &s.vault) {
+        None => ("Vault", "Open the Vault."),
+        Some(VaultState::None { .. }) => ("Vault", "There is no vault yet. Click to open the Vault."),
+        Some(VaultState::Locked) => ("Vault locked", "The vault is locked. Click to open the Vault."),
+        Some(VaultState::Open) => ("Vault unlocked", "The vault is unlocked. Click to open the Vault."),
+        Some(VaultState::Failed(_)) => ("Vault needs attention", "The vault could not be opened. Click to open the Vault."),
+    };
+    wb.status.set(StatusItem::new(STATUS_ID, text).right(40).icon(crate::icons::Icon::Lock).command("vault.open").tooltip(tip));
+}
+
+/// The id of the status bar item.
+pub const STATUS_ID: &str = "status.vault";
+
 /// Register the section's commands (cheap: nothing starts).
 pub fn install(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
+    wb.commands.register(Cmd::new("vault.open", "Open Vault", |wb, cx, _| open(wb, cx)).category("Vault"));
     wb.commands.register(
         Cmd::new("vault.refresh", "Refresh", |wb, _cx, _| {
             if ui(wb).svc.is_some() {

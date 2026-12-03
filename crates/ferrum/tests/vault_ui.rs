@@ -4,6 +4,8 @@
 #[path = "vault_env/mod.rs"]
 mod vault_env;
 
+#[path = "vault_ui/entry.rs"]
+mod entry;
 #[path = "vault_ui/forms.rs"]
 mod forms;
 #[path = "vault_ui/import.rs"]

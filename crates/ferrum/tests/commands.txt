@@ -425,6 +425,7 @@ vault.form.set vault
 vault.importKeys vault
 vault.lock vault
 vault.moveFileToTrash vault
+vault.open vault
 vault.openFolder vault
 vault.openNotes vault
 vault.refresh vault

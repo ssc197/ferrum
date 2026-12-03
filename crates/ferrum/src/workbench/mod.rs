@@ -2483,6 +2483,7 @@ impl Workbench {
         crate::scm::decorate_status(self);
         crate::trust::decorate_status(self);
         crate::host::ui::decorate_status(self);
+        crate::vault::decorate_status(self);
     }
 
     pub fn request_redraw_soon(&self, cx: &mut Cx) {
