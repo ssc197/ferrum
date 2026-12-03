@@ -68,6 +68,8 @@ struct Slot {
     /// How many times the loader hashed a file of this group to the end (a match or a mismatch; a
     /// size mismatch, a non-file or an IO error hashes nothing and is not counted).
     hashes: AtomicU64,
+    /// Libraries loaded and then given up (`Lib::discard`): each keeps a descriptor for life.
+    discards: AtomicU64,
     /// `(generation, n)`: failures that may pass, in that generation (`/components/grammarIoFailures`).
     io_failures: Mutex<(u64, u32)>,
     /// The attempt: advanced by a user-visible event while the group is `Failed`.
@@ -86,6 +88,7 @@ impl Slot {
             shown: AtomicU8::new(SHOWN_UNTRIED),
             hashes: AtomicU64::new(0),
             io_failures: Mutex::new((0, 0)),
+            discards: AtomicU64::new(0),
             attempt: AtomicU64::new(0),
             spawned: Mutex::new(None),
             why: Mutex::new(None),
@@ -267,10 +270,11 @@ fn expected_symbol(g: GrammarGroup) -> &'static str {
     })
 }
 
-/// Scripted test mode only (`FERRUM_TEST_GRAMMAR_IO_FAIL=<n>`, or `<id>:<n>` for one group): the
-/// first `n` opens of the loader fail with an IO error. Compiled in, reachable only with `--script`
-/// (as `test_swap`).
-fn injected_io_failure(g: GrammarGroup) -> bool {
+/// Scripted test mode only (`FERRUM_TEST_GRAMMAR_IO_FAIL=<n>`, `<id>:<n>` for one group, or
+/// `<id>@<place>:<n>` for one group's copy in one place, `store` or `install`): the first `n` such
+/// opens of the loader fail with an IO error. Compiled in, reachable only with `--script` (as
+/// `test_swap`).
+fn injected_io_failure(g: GrammarGroup, place: &str) -> bool {
     static USED: AtomicU64 = AtomicU64::new(0);
     if !super::script_mode() {
         return false;
@@ -281,7 +285,11 @@ fn injected_io_failure(g: GrammarGroup) -> bool {
         None => (None, v.as_str()),
     };
     let n = n.parse::<u64>().unwrap_or(0);
-    only.is_none_or(|id| id == g.id()) && n > 0 && USED.fetch_add(1, Ordering::AcqRel) < n
+    let wanted = only.is_none_or(|w| match w.split_once('@') {
+        Some((id, at)) => id == g.id() && (at == place || (at == "install" && place == super::INSTALL_DIR)),
+        None => w == g.id(),
+    });
+    wanted && n > 0 && USED.fetch_add(1, Ordering::AcqRel) < n
 }
 
 /// Look at the candidates of `g` and load the first that verifies. Runs on a marked thread only,
@@ -307,6 +315,9 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
     let skip_store = store_copy_pending_removal(g);
     let mut existed = false;
     let mut transient = false;
+    // A library was loaded and given up: its descriptor is kept for life, so this answer must
+    // never be tried again by a later open (each try would keep another descriptor).
+    let mut discarded = false;
     let mut reasons: Vec<String> = Vec::new();
     for (place, path) in located(id) {
         if place == STORE && skip_store {
@@ -323,7 +334,7 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
                 continue;
             }
         }
-        let opened = if injected_io_failure(g) { Err(VerifyError::Io("injected failure (test)".into())) } else { open_verified(&path, e) };
+        let opened = if injected_io_failure(g, place) { Err(VerifyError::Io("injected failure (test)".into())) } else { open_verified(&path, e) };
         if matches!(opened, Ok(_) | Err(VerifyError::Mismatch)) {
             s.hashes.fetch_add(1, Ordering::AcqRel);
         }
@@ -355,6 +366,8 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
         };
         if lib.symbol(expected_symbol(g)).is_none() {
             lib.discard();
+            s.discards.fetch_add(1, Ordering::AcqRel);
+            discarded = true;
             reasons.push(format!("the copy in the {place}: the loader returned another library"));
             continue;
         }
@@ -363,6 +376,8 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
         #[cfg(windows)]
         if !matches!(plain_folders(place, &path), Ok(true)) {
             lib.discard();
+            s.discards.fetch_add(1, Ordering::AcqRel);
+            discarded = true;
             reasons.push(format!("the copy in the {place}: a folder on its path changed during the load"));
             continue;
         }
@@ -376,7 +391,7 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
         log::info!("{id}: not installed");
         return (GroupState::Missing(gen_now), None);
     }
-    if transient {
+    if transient && !discarded {
         {
             let mut io = lock(&s.io_failures);
             if io.0 != gen_now {
@@ -631,6 +646,7 @@ pub fn dump() -> Value {
     json!({
         "grammars": per(&|g| json!(state_name(g))),
         "grammarHashes": per(&|g| json!(slot(g).hashes.load(Ordering::Acquire))),
+        "grammarDiscards": per(&|g| json!(slot(g).discards.load(Ordering::Acquire))),
         "grammarFailed": per(&|g| json!(slot(g).shown.load(Ordering::Acquire) == SHOWN_FAILED)),
         "grammarIoFailures": per(&|g| {
             let s = slot(g);

@@ -15,10 +15,14 @@
 //!   is not installed (<n.n> MB)." [Install] [Not Now] [Don't Ask Again], once per group per
 //!   session, never again after "Don't Ask Again" (`dont_show` key `components.grammars.<group>`);
 //! - `missing` with no entry (a development build) or another platform's: nothing;
-//! - `refused` (damaged, writable by others, a link, no `/proc`): what is wrong and where it is
-//!   fixed (the Extensions view), once per group per session; no download is offered;
+//! - `refused` (damaged, unreadable, writable by others, a link, no `/proc`): what is wrong and
+//!   where it is fixed (the Extensions view), once per group per session, whatever "Don't Ask
+//!   Again" says (that declines the offer, not reports of a broken install); no download is offered;
 //! - failed with an error that may pass, or not tried yet: nothing yet (it is decided when the
 //!   answer comes); `loaded`: nothing.
+//!
+//! When the group arrives another way (installed from the Extensions view, or loaded), its prompt or
+//! notice goes (`components::grammars_arrived`).
 
 use super::grammars;
 use crate::docs::DocId;
@@ -76,7 +80,8 @@ pub fn document_shown(wb: &mut Workbench, doc: DocId) {
 /// Read the loader's answer for the groups that wait; returns whether something was shown. Cheap
 /// when nothing waits (called on every wake).
 pub fn decide(wb: &mut Workbench) -> bool {
-    if wb.components.prompts.waiting.is_empty() {
+    // Nothing to do (also while a group waits for its answer): no allocation on a wake.
+    if wb.components.prompts.waiting.iter().all(|(g, _)| grammars::state_name(*g) == "untried") {
         return false;
     }
     let mut shown = false;
@@ -121,9 +126,6 @@ fn ask(wb: &mut Workbench, g: GrammarGroup, name: &str) -> bool {
 /// download is offered (the Extensions view's row has the actions).
 fn explain(wb: &mut Workbench, g: GrammarGroup, name: &str) -> bool {
     wb.components.prompts.asked.push(g);
-    if dont_show(wb, g) {
-        return false;
-    }
     let why = grammars::reason(g).unwrap_or_default();
     let why = why.trim_end_matches('.');
     let text = if why.is_empty() {

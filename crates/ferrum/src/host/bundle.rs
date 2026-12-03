@@ -114,7 +114,7 @@ fn choose_logged(
                 match err {
                     VerifyError::Missing => {}
                     VerifyError::Size { .. } | VerifyError::Mismatch => found = Found::Refused,
-                    VerifyError::NotAFile | VerifyError::Io(_) => {
+                    VerifyError::NotAFile | VerifyError::Denied | VerifyError::Io(_) => {
                         if found == Found::Nothing {
                             found = Found::Unusable;
                         }

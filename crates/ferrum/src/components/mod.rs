@@ -636,6 +636,7 @@ fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
 /// Grammars of `group` are there now: `installed` (a download, Install from File or Folder; the
 /// library is loaded by the next request) or loaded by some thread (a syntax worker, or the one-shot
 /// loader thread for the UI thread). One path for both:
+/// - the group's prompt or notice, if one is shown, goes;
 /// - the open documents are parsed again on their syntax workers (installed: every document of
 ///   the group and every injection host, from scratch, since an edit-less parse keeps the old
 ///   injection layers; loaded: those whose last parse missed the group, as a document or as a
@@ -644,6 +645,9 @@ fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
 ///   that built it (a review computed without the grammar classified it as plain text). With
 ///   Agents off there is no review: nothing of it runs.
 fn grammars_arrived(wb: &mut Workbench, group: ferrum_syntax::GrammarGroup, installed: bool) {
+    // The group's prompt ("is not installed") or notice ("could not be loaded") is no longer
+    // true, however it arrived (the prompt's Install, the Extensions row, Install from File).
+    wb.toasts.dismiss_key(&grammar_prompt::key(group));
     let n = wb.docs.reload_grammars(group, installed);
     log::debug!("{}: {n} open documents parsed again", group.id());
     if wb.features.on(crate::features::Feature::Agents) {
@@ -1247,6 +1251,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "grammarHashes": g["grammarHashes"],
         "grammarIoFailures": g["grammarIoFailures"],
         "grammarFailed": g["grammarFailed"],
+        "grammarDiscards": g["grammarDiscards"],
         "grammarPrompts": grammar_prompt::dump(wb),
         "grammarWakes": g["grammarWakes"],
         "grammarFromUi": wb.components.grammar_from_ui,

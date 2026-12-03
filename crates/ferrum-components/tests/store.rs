@@ -143,6 +143,25 @@ fn read_verified_refuses_tampered_short_long_and_symlink() {
     }
 }
 
+/// A file this user may not read is told apart from a read error that may pass.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_is_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let e = entry("server", GOOD);
+    let t = d.path().join("t");
+    std::fs::write(&t, GOOD).unwrap();
+    std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&t).is_ok() {
+        // Root reads any file: nothing to check.
+        return;
+    }
+    let err = read_verified(&t, &e).unwrap_err();
+    assert!(matches!(err, VerifyError::Denied), "{err:?}");
+    assert_eq!(err.message(), "The file cannot be read: permission denied.");
+}
+
 #[test]
 fn open_verified_returns_a_handle_at_offset_zero() {
     let d = tempfile::tempdir().unwrap();

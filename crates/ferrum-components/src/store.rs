@@ -36,6 +36,10 @@ pub enum VerifyError {
     NotAFile,
     Size { found: u64, expected: u64 },
     Mismatch,
+    /// This user may not read the file (its permissions): it stays so until someone changes
+    /// them, unlike an [`Io`](VerifyError::Io) error, which may pass. A Windows sharing or lock
+    /// violation (another program holds the file) is `Io`.
+    Denied,
     Io(String),
 }
 
@@ -48,6 +52,7 @@ impl VerifyError {
                 format!("The file has the wrong size ({found} bytes, expected {expected}).")
             }
             VerifyError::Mismatch => MISMATCH.to_string(),
+            VerifyError::Denied => "The file cannot be read: permission denied.".to_string(),
             VerifyError::Io(m) => format!("Could not read the file: {m}"),
         }
     }
@@ -395,6 +400,8 @@ fn open_checked(path: &Path) -> Result<File, VerifyError> {
     open_for_verify(path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => VerifyError::Missing,
         io::ErrorKind::InvalidInput => VerifyError::NotAFile,
+        // Windows: a sharing (32) or lock (33) violation passes when the other program lets go.
+        io::ErrorKind::PermissionDenied if !(cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => VerifyError::Denied,
         _ => VerifyError::Io(e.to_string()),
     })
 }

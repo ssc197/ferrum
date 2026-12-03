@@ -733,3 +733,144 @@ fn agent_review_with_the_group_installed_and_no_document_open_classifies_as_code
     let parsed: Vec<&Value> = st["docs"].as_array().unwrap().iter().filter(|d| !d["syntax"]["parses"].is_null()).collect();
     assert!(parsed.is_empty(), "no document has a syntax worker: {parsed:?}");
 }
+
+
+const JOB_URL: &str = "/components/jobs/grammars-systems";
+
+/// The prompt is shown, the user installs the group another way (the Extensions row's
+/// `ferrum.components.install`): the group loads, the prompt goes, and no second download starts.
+#[test]
+fn prompt_goes_when_the_group_is_installed_another_way() {
+    let e = env();
+    let server = serve(&e, &[ID]);
+    let st = run(
+        &e,
+        &format!(
+            "settle\n{}{MISSING}\n{PROMPTED}\nsettle\ncmd ferrum.components.install {{\"id\": \"{ID}\", \"then\": \"reloadGrammars\"}}\n{LOADED}\n{HIGHLIGHTED}\nsettle\nsettle",
+            e.open("main.rs")
+        ),
+        &[],
+    );
+    assert!(grammar_toasts(&st).is_empty(), "the prompt is gone: {:?}", toasts(&st));
+    assert!(st["components"]["jobs"].as_object().is_some_and(|j| j.is_empty()), "{}", st["components"]["jobs"]);
+    assert_eq!(server.hits(&format!("/v{VERSION}/{}", file_of(ID))), 1, "one download");
+}
+
+/// One copy loads and is discarded (it lacks the group's export), the other fails with an
+/// error that may pass: the answer is a kept refusal, so later opens neither retry nor keep
+/// another descriptor.
+#[test]
+fn a_discarded_copy_makes_the_refusal_final() {
+    let e = env();
+    let web = library_of("grammars-web");
+    let mut tsv = std::fs::read_to_string(&e.manifest).unwrap();
+    let mut h = Sha256::new();
+    h.update(&web);
+    let line = tsv.lines().find(|l| l.starts_with(&format!("{ID}\t"))).unwrap().to_string();
+    tsv = tsv.replace(&line, &format!("{ID}\t{}\t{}\t{}", file_of(ID), web.len(), to_hex(&h.finish())));
+    std::fs::write(&e.manifest, tsv).unwrap();
+    put(&e.in_install(), &web);
+    put(&e.stored(), &web);
+    std::fs::write(e.ws.join("c.rs"), "fn c() {}\n").unwrap();
+    let st = run(
+        &e,
+        &format!("settle\n{}settle\n{}settle\n{}settle\nsettle", e.open("main.rs"), e.open("lib.rs"), e.open("c.rs")),
+        &[("FERRUM_TEST_GRAMMAR_IO_FAIL", Path::new("grammars-systems@store:100"))],
+    );
+    assert_eq!(group_state(&st), "refused", "{}", st["components"]);
+    assert_eq!(st["components"]["grammarDiscards"][ID], 1, "{}", st["components"]);
+}
+
+/// A library this user cannot read is refused (kept), and the notice says why.
+#[cfg(unix)]
+#[test]
+fn unreadable_library_is_refused_with_a_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    put(&e.stored(), &library());
+    std::fs::set_permissions(e.stored(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(e.stored()).is_ok() {
+        // Running as root: the file is still readable, nothing to check.
+        eprintln!("unreadable_library_is_refused_with_a_reason: the file is readable (root); not checked");
+        return;
+    }
+    let st = run(&e, &format!("settle\n{}wait-state 15000 /components/grammars/grammars-systems \"refused\"\n{PROMPTED}\nsettle", e.open("main.rs")), &[]);
+    let t = grammar_toasts(&st);
+    assert_eq!(t.len(), 1, "{:?}", toasts(&st));
+    assert!(t[0].1.contains("cannot be read: permission denied"), "{}", t[0].1);
+}
+
+/// "Don't Ask Again" silences the offer only: a broken install is still explained.
+#[test]
+fn dont_ask_again_does_not_hide_a_broken_install() {
+    let e = env();
+    let _server = serve(&e, &[ID]);
+    run(&e, &format!("settle\n{}{MISSING}\n{PROMPTED}\nsettle\nclick-toast Don't Ask Again\nsettle", e.open("main.rs")), &[]);
+    put(&e.stored(), &flipped(library()));
+    let st = run(&e, &format!("settle\n{}wait-state 15000 /components/grammars/grammars-systems \"refused\"\n{PROMPTED}\nsettle", e.open("main.rs")), &[]);
+    let t = grammar_toasts(&st);
+    assert_eq!(t.len(), 1, "{:?}", toasts(&st));
+    assert!(t[0].1.contains("could not be loaded"), "{}", t[0].1);
+}
+
+/// A download of the group already runs: nothing is asked (for either Rust file), and the
+/// download's end highlights the open documents.
+#[test]
+fn no_prompt_while_the_download_runs() {
+    let e = env();
+    let server = serve(&e, &[ID]);
+    let go = e.root.join("go");
+    server.set_fault(&format!("/v{VERSION}/{}", file_of(ID)), Some(ferrum_components::fake_release::Fault::HoldUntil { after: 1000, release: go.clone() }));
+    let held = e.root.join("held.json");
+    let st = run(
+        &e,
+        &format!(
+            "settle\ncmd ferrum.components.install {{\"id\": \"{ID}\", \"then\": \"reloadGrammars\"}}\nwait-for 10000 {JOB_URL}/done >= 1000\n{}{MISSING}\nsettle\n{}settle\n\
+             dump-state {}\nwrite-file {} go\n{LOADED}\n{HIGHLIGHTED}\nwait-for 15000 /docs/1/syntax/tokens > 0\nsettle",
+            e.open("main.rs"),
+            e.open("lib.rs"),
+            held.display(),
+            go.display()
+        ),
+        &[],
+    );
+    let h: Value = serde_json::from_str(&std::fs::read_to_string(&held).unwrap()).unwrap();
+    assert!(grammar_toasts(&h).is_empty(), "{:?}", toasts(&h));
+    assert_eq!(prompts(&h), 0);
+    assert!(tokens(&st, 0) > 0 && tokens(&st, 1) > 0, "{}", st["docs"]);
+    assert!(grammar_toasts(&st).is_empty() && prompts(&st) == 0, "{:?}", toasts(&st));
+}
+
+/// No folder for components on this machine: nothing is shown (it could not be installed),
+/// nothing fails. Every path is relative (only an absolute path is ever a store root), and the
+/// editor runs in the test's own folder.
+#[test]
+fn no_prompt_without_a_store() {
+    let e = env();
+    let sp = e.root.join("script.txt");
+    let state = e.root.join("state-dump.json");
+    std::fs::write(&sp, format!("settle\n{}{MISSING}\nsettle\nsettle\ndump-state {}\n", e.open("main.rs"), state.display())).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.current_dir(&e.root)
+        .arg("--no-render")
+        .arg("--script")
+        .arg(&sp)
+        .env("FERRUM_CONFIG_DIR", "cfg")
+        .env("FERRUM_STATE_DIR", "cfg/state")
+        .env("FERRUM_INSTALL_DIR", &e.install)
+        .env("HOME", "home")
+        .env("FERRUM_LOG", "warn")
+        .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
+        .env_remove("FERRUM_COMPONENTS_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("FERRUM_TEST_GRAMMAR_IO_FAIL");
+    let out = common::output(&mut cmd);
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(st["components"]["storeRoot"], Value::Null, "no store: {}", st["components"]);
+    assert!(toasts(&st).is_empty(), "{:?}", toasts(&st));
+    assert!(!text.contains("panicked"), "{text}");
+}
