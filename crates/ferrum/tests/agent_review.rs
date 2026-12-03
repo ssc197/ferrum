@@ -53,8 +53,15 @@ fn review_orders_by_risk_collapses_provable_changes_and_tracks_unread() {
     assert_eq!(files.len(), 2, "{rv}");
     assert_eq!(files[0]["rel"], "src/lib.rs", "riskiest first: {rv}");
     assert!(files[0]["reasons"].to_string().contains("etwork"), "{}", files[0]["reasons"]);
-    assert_eq!(files[1]["class"], "FormattingOnly", "{}", files[1]);
-    assert_eq!(files[1]["unread"], 0, "provably formatting-only hunks are collapsed, not unread");
+    if cfg!(feature = "bundled-grammars") {
+        assert_eq!(files[1]["class"], "FormattingOnly", "{}", files[1]);
+        assert_eq!(files[1]["unread"], 0, "provably formatting-only hunks are collapsed, not unread");
+    } else {
+        // The proof parses the file: with no Rust grammar loaded (none is installed as a component
+        // here) nothing is proved and the hunk stays to be read.
+        assert_eq!(files[1]["class"], "Unclassified", "{}", files[1]);
+        assert_eq!(files[1]["unread"], 1, "{}", files[1]);
+    }
     assert!(rv["unread"].as_u64().unwrap() >= 1);
     assert!(rv["claim"].as_str().unwrap().contains("added a connection"), "the agent's summary is shown (as a claim)");
     assert_eq!(rv["revertable"][0][1], "Yes", "{}", rv["revertable"]);

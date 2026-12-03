@@ -55,6 +55,7 @@ fn an_idle_connected_agent_in_agent_mode_costs_zero_wakes() {
 }
 
 /// The reference turn Rust files of this repository.
+#[cfg(feature = "bundled-grammars")]
 fn reference(e: &Env) -> Value {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files: Vec<std::path::PathBuf> = Vec::new();
@@ -87,6 +88,9 @@ fn reference(e: &Env) -> Value {
     json!([steps])
 }
 
+// The IDE side of the comparison highlights the 40 rewritten Rust files; with no grammar inside (and
+// none installed as a component here) the IDE does less and the ratio measures something else.
+#[cfg(feature = "bundled-grammars")]
 #[test]
 fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
     let mut results = Vec::new();

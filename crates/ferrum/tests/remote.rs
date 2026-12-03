@@ -1375,6 +1375,9 @@ fn point(r: &Run, line: u32, col: u32) -> (f64, f64) {
 /// Restricted Mode (no language server): Ctrl+click on an import opens the file and on a
 /// call finds its definition in another file of the folder, both resolved on the remote host
 /// with a bounded number of batched `PathProbe` requests from a worker thread.
+// the fallback without a server finds definitions and import paths with the grammar (none is
+// installed as a component in this test)
+#[cfg(feature = "bundled-grammars")]
 #[test]
 fn ctrl_click_resolves_imports_and_definitions_in_a_remote_window() {
     let e = env();

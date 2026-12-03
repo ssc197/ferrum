@@ -582,6 +582,8 @@ fn glyph(o: &Out, col: u64) -> &Value {
         .unwrap_or_else(|| panic!("no glyph report for column {col}: {g}"))
 }
 
+// the symbols come from the font inside the binary (the component font is tested in components_font)
+#[cfg(feature = "bundled-symbols-font")]
 #[test]
 fn powerline_prompt_draws_separators_and_bundled_symbols_without_boxes() {
     let e = env();

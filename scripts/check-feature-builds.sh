@@ -2,7 +2,10 @@
 # Checks the GPU and no-GPU builds of the renderer and the app: clippy (no warnings) and
 # the ferrum-gfx unit tests, without and with default features.
 # The grammars section proves the no-grammars build and that nothing enables them by unification.
-# Later tasks append their feature combinations here.
+# The last section runs every integration test of the app in the configuration that ships on Linux
+# (--no-default-features --features gpu: the symbols font and the grammars are components), one test
+# binary per cargo command. A test that needs the font or the grammars inside the binary is gated on
+# that feature; a test that needs them as components is gated on its absence.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
@@ -59,4 +62,8 @@ echo "== the grammar libraries loaded at run time, verified through the open han
 # compiled out of a default build: nothing else runs the tamper and swap tests
 run scripts/build-grammars.sh --out "$CARGO_TARGET_DIR/grammar-pack"
 run env FERRUM_TEST_GRAMMAR_PACK="$CARGO_TARGET_DIR/grammar-pack" cargo test -p ferrum --no-default-features --features gpu,bundled-symbols-font --test components_grammars
+echo "== every integration test of the app as shipped on Linux (--no-default-features --features gpu) =="
+for t in crates/ferrum/tests/*.rs; do
+    run env FERRUM_TEST_GRAMMAR_PACK="$CARGO_TARGET_DIR/grammar-pack" cargo test -p ferrum --no-default-features --features gpu --test "$(basename "$t" .rs)"
+done
 echo "all feature builds OK"

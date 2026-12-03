@@ -1219,12 +1219,16 @@ fn point_of(e: &Env, file: &Path, line: u32, col: u32) -> (f64, f64) {
 
 /// A workspace whose only configured server is the fake Rust one: TypeScript, Python,
 /// JSON and Markdown files have none.
+#[cfg(feature = "bundled-grammars")]
 fn click_env() -> Env {
     env(json!({}))
 }
 
 /// Ctrl+hover underlines an import specifier and Ctrl+click opens the imported file (no
 /// server: Ferrum's own resolver); Back returns.
+// the fallback without a server finds definitions and import paths with the grammar (none is
+// installed as a component in this test)
+#[cfg(feature = "bundled-grammars")]
 #[test]
 fn ctrl_click_on_an_import_opens_the_file_without_a_server() {
     let e = click_env();
@@ -1243,6 +1247,9 @@ fn ctrl_click_on_an_import_opens_the_file_without_a_server() {
 
 /// Python: `from .models import User` opens models.py; a path in package.json and in a
 /// Markdown link open the file they name.
+// the fallback without a server finds definitions and import paths with the grammar (none is
+// installed as a component in this test)
+#[cfg(feature = "bundled-grammars")]
 #[test]
 fn ctrl_click_on_python_imports_and_paths_in_json_and_markdown() {
     let e = click_env();
@@ -1272,6 +1279,9 @@ fn ctrl_click_on_python_imports_and_paths_in_json_and_markdown() {
 
 /// No server: Ctrl+click on a call jumps to the definition in the same file; one defined
 /// in two other files offers both in a picker; none says so in the status bar.
+// the fallback without a server finds definitions and import paths with the grammar (none is
+// installed as a component in this test)
+#[cfg(feature = "bundled-grammars")]
 #[test]
 fn ctrl_click_without_a_server_falls_back_to_definitions() {
     let e = click_env();
@@ -1292,6 +1302,9 @@ fn ctrl_click_without_a_server_falls_back_to_definitions() {
 }
 
 /// A server that answers no definition: the same-file fallback, then the status message.
+// the fallback without a server finds definitions and import paths with the grammar (none is
+// installed as a component in this test)
+#[cfg(feature = "bundled-grammars")]
 #[test]
 fn ctrl_click_when_the_server_finds_nothing() {
     let e = env(json!({ "responses": { "textDocument/definition": { "result": [] } } }));
@@ -1335,6 +1348,9 @@ fn real_rust_analyzer_ctrl_click() {
 
 /// Restricted Mode says that language servers are off (and the server-less fallback
 /// still works); a missing server's notice names the install command.
+// the fallback without a server finds definitions and import paths with the grammar (none is
+// installed as a component in this test)
+#[cfg(feature = "bundled-grammars")]
 #[test]
 fn ctrl_click_in_restricted_mode_and_missing_server_notice() {
     let e = click_env();
