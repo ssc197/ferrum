@@ -55,7 +55,6 @@ fn an_idle_connected_agent_in_agent_mode_costs_zero_wakes() {
 }
 
 /// The reference turn Rust files of this repository.
-#[cfg(feature = "bundled-grammars")]
 fn reference(e: &Env) -> Value {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files: Vec<std::path::PathBuf> = Vec::new();
@@ -88,9 +87,9 @@ fn reference(e: &Env) -> Value {
     json!([steps])
 }
 
-// The IDE side of the comparison highlights the 40 rewritten Rust files; with no grammar inside (and
-// none installed as a component here) the IDE does less and the ratio measures something else.
-#[cfg(feature = "bundled-grammars")]
+// The IDE side of the comparison highlights the 40 rewritten Rust files; without the grammars inside
+// the binary they come from `FERRUM_TEST_GRAMMAR_PACK` (`grammars_env`), or the IDE would do less
+// and the ratio would measure something else.
 #[test]
 fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
     let mut results = Vec::new();
@@ -106,7 +105,9 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
             turn_done(0),
             dump(&e, "after.json")
         );
-        let (code, out) = run(&e, &s, &[mode, &p(&e.ws)]);
+        let grammars = grammars_env(&e.root);
+        let grammars: Vec<(&str, &str)> = grammars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (code, out) = run_local_env(&e, &s, &[mode, &p(&e.ws)], &grammars);
         assert_eq!(code, 0, "{mode}: {out}");
         let (a, b) = (state(&e, "before.json"), state(&e, "after.json"));
         assert!(b["agent"]["conns"][0]["stats"]["in"].as_u64().unwrap() > 5000, "{mode}: the flood happened");
