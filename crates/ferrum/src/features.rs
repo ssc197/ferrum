@@ -550,7 +550,10 @@ fn ends(wb: &Workbench, f: Feature) -> Vec<(&'static str, &'static str)> {
                 out.push(("The template form with unsaved changes closes.", "The template form with unsaved changes was closed."));
             }
             if u.import {
-                out.push(("The key import in progress is no longer followed; a request already sent still finishes.", "The key import in progress is no longer followed; a request already sent still finishes."));
+                out.push(("The key import in progress ends; if its request was already sent, it still finishes.", "The key import in progress ended; if its request was already sent, it still finished."));
+            }
+            if u.save_test {
+                out.push(("The key test in progress stops; the keys are not saved.", "The key test in progress was stopped; the keys were not saved."));
             }
             if u.tests {
                 out.push(("The running key test stops.", "The running key test was stopped."));
@@ -613,6 +616,10 @@ pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
                 };
                 out.push(Ask { message: routines_stop(n), detail, button: "Turn off" });
             }
+            // Vault needs Agents: it stops with it, so what is in use there is part of the question.
+            if wb.features.on(Feature::Vault) {
+                out.extend(vault_ask(wb, "Agents is being turned off, and Vault needs Agents."));
+            }
         }
         Feature::Remote => {
             if remote_window(wb) {
@@ -620,15 +627,16 @@ pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
                 out.push(Ask { message: "Turning Remote development off closes the remote folder of this window.".into(), detail: more.join(" "), button: "Close folder and turn off" });
             }
         }
-        Feature::Vault => {
-            let said: Vec<&str> = ends(wb, f).into_iter().map(|e| e.0).collect();
-            if !said.is_empty() {
-                out.push(Ask { message: "Close what Vault has open and stop its work?".into(), detail: format!("Vault is being turned off. {}", said.join(" ")), button: "Stop and turn off" });
-            }
-        }
+        Feature::Vault => out.extend(vault_ask(wb, "Vault is being turned off.")),
         Feature::LanguageServers => {}
     }
     out
+}
+
+/// The question about what is in use in Vault, `lead` saying why it stops.
+fn vault_ask(wb: &Workbench, lead: &str) -> Option<Ask> {
+    let said: Vec<&str> = ends(wb, Feature::Vault).into_iter().map(|e| e.0).collect();
+    (!said.is_empty()).then(|| Ask { message: "Close what Vault has open and stop its work?".into(), detail: format!("{lead} {}", said.join(" ")), button: "Stop and turn off" })
 }
 
 /// Turn `f` on or off from the user's own action (a command, a button): when something is in use
@@ -659,16 +667,26 @@ pub fn shown_on(wb: &Workbench, f: Feature) -> bool {
 }
 
 /// Ask the first of `asks` (never empty); the answer to the last one commits.
-fn ask_then_commit(wb: &mut Workbench, f: Feature, mut asks: Vec<Ask>) {
+fn ask_then_commit(wb: &mut Workbench, f: Feature, asks: Vec<Ask>) {
+    ask_next(wb, f, asks.clone(), asks);
+}
+
+/// `all`: what was asked first. A question can wait behind a dialog, so after the last answer what
+/// is in use is looked at again: if it changed, the user is asked about what is in use now.
+fn ask_next(wb: &mut Workbench, f: Feature, mut asks: Vec<Ask>, all: Vec<Ask>) {
     let ask = asks.remove(0);
     let m = crate::modal::Modal::new(&ask.message, &ask.detail, &[ask.button, "Cancel"], 1, move |wb, cx, i| {
         if i != 0 {
             return;
         }
-        if asks.is_empty() {
+        if !asks.is_empty() {
+            return ask_next(wb, f, asks, all);
+        }
+        let fresh = in_use(wb, f);
+        if fresh.is_empty() || fresh == all {
             commit(wb, cx, f, false);
         } else {
-            ask_then_commit(wb, f, asks);
+            ask_then_commit(wb, f, fresh);
         }
     });
     wb.show_modal(m);
@@ -697,6 +715,10 @@ fn commit(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
     let new = Features::from_user(&wb.settings);
     change(wb, cx, new, false);
     wb.apply_settings(cx);
+    // The key is written, and it takes effect when Agents is on.
+    if f == Feature::Vault && on && !wb.features.on(Feature::Agents) {
+        wb.notify(crate::notify::Level::Info, "Vault needs Agents. It turns on with Agents.");
+    }
 }
 
 /// The settings were reloaded (a hand edit, the Settings editor, a folder opened): bring the window
@@ -805,7 +827,9 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
         }
     }
     if announce && !said.is_empty() {
-        wb.notify(crate::notify::Level::Info, &format!("{} was turned off in the settings. {}", f.title(), said.join(" ")));
+        // Vault stops with Agents: the settings change was to Agents.
+        let lead = if f == Feature::Vault && !wb.features.on(Feature::Agents) { "Vault stopped because Agents was turned off.".to_string() } else { format!("{} was turned off in the settings.", f.title()) };
+        wb.notify(crate::notify::Level::Info, &format!("{lead} {}", said.join(" ")));
     }
 }
 

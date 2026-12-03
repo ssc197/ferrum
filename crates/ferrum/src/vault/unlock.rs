@@ -263,7 +263,9 @@ fn prompt(
     if let Some(q) = wb.quick.as_mut() {
         q.hooks.on_cancel = Some(Rc::new(move |wb: &mut Workbench| {
             st(wb).unlock.asking = None;
-            if let Some(n) = on_cancel {
+            if let Some(n) = on_cancel
+                && !st(wb).closing
+            {
                 wb.notify(Level::Info, n);
             }
             abort(&job, wb);
@@ -317,7 +319,9 @@ fn ask_set(wb: &mut Workbench, why: &str, job: Option<Job>) {
     let on_cancel = job.is_some().then_some(NOT_SET);
     wb.show_modal(Modal::new(SET_QUESTION, &detail, &[SET_LINK, "Cancel"], 1, move |wb, _, i| {
         if i != 0 {
-            if let Some(n) = on_cancel {
+            if let Some(n) = on_cancel
+                && !st(wb).closing
+            {
                 wb.notify(Level::Info, n);
             }
             return abort(&job, wb);

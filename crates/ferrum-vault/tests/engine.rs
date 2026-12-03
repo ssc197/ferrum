@@ -759,6 +759,37 @@ fn policy_hooks() {
     assert_eq!(Target::new("a/b", "https://x", Auth::None).reads, ReadPolicy::Ask);
 }
 
+/// A clock that sets a cancel flag at its first sleep: a Stop (or Vault turned off) that arrives
+/// while a worker waits for Retry-After.
+struct CancelAtSleep {
+    inner: FakeClock,
+    flag: Arc<AtomicBool>,
+}
+
+impl ferrum_vault::engine::Clock for CancelAtSleep {
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+    fn sleep(&self, d: Duration) {
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.sleep(d);
+    }
+}
+
+#[test]
+fn a_cancel_ends_the_retry_after_wait_at_the_next_second() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let clock = Arc::new(CancelAtSleep { inner: FakeClock::new(), flag: flag.clone() });
+    let r = rig_with(faults(), bearer(), clock.clone());
+    let plan = CallContext { retry_rate_limited: true, cancel: Some(flag), ..ctx() };
+    // "busy" answers 503 with Retry-After: 2 for ever: the wait is cut after one second, and the
+    // call ends as cancelled instead of sleeping the whole wait and retrying.
+    let e = r.engine.call(&r.target, &AgentRequest::get("/p/busy/x"), &plan, &AllowAll).unwrap_err();
+    assert_eq!(e.code, Code::Cancelled);
+    assert_eq!(clock.inner.slept(), vec![Duration::from_secs(1)]);
+    assert_eq!(r.server.requests().len(), 1, "no second request");
+}
+
 #[test]
 fn cancel_before_sending() {
     let r = rig(bearer());

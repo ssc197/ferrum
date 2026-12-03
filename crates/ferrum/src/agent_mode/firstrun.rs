@@ -153,6 +153,12 @@ impl FeatureStep {
         self.on.on(f) || (f == Feature::Agents && self.agents_forced())
     }
 
+    /// What Continue writes for a box: what is shown, except Vault, whose own tick is kept while
+    /// Agents is unticked (the box is disabled then, and the user never unticked it).
+    fn stored(&self, f: Feature) -> bool {
+        if f == Feature::Vault { self.on.on(f) } else { self.checked(f) }
+    }
+
     /// What a disabled box says in place of the feature's description.
     fn note(&self, f: Feature) -> &'static str {
         if self.needs_agents(f) { VAULT_NEEDS_AGENTS } else { AGENTS_FORCED }
@@ -461,10 +467,10 @@ fn features_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
 fn continue_features(wb: &mut Workbench, cx: &mut Cx) {
     let Some(st) = wb.am.first_run.as_ref().and_then(|f| f.features.clone()) else { return };
     for f in &st.offered {
-        if let Err(e) = wb.settings.set_user(f.setting(), Value::Bool(st.checked(*f))) {
+        if let Err(e) = wb.settings.set_user(f.setting(), Value::Bool(st.stored(*f))) {
             wb.notify(crate::notify::Level::Warning, &format!("Could not save {}: {e:#}", f.title()));
             // The choice still stands for this session.
-            let chosen = st.offered.iter().fold(wb.features, |acc, g| acc.with(*g, st.checked(*g)));
+            let chosen = st.offered.iter().fold(wb.features, |acc, g| acc.with(*g, st.stored(*g)));
             crate::features::keep_unsaved_choice(chosen);
             break;
         }

@@ -568,7 +568,14 @@ impl Engine {
             match wait {
                 Some(s) if s <= 60 && retries < 3 => {
                     retries += 1;
-                    self.clock.sleep(Duration::from_secs(s));
+                    // In slices of a second, so that a cancel (Vault turned off, Stop) ends the
+                    // wait at the next slice, not after up to a minute.
+                    for _ in 0..s {
+                        if ctx.cancelled() {
+                            break;
+                        }
+                        self.clock.sleep(Duration::from_secs(1));
+                    }
                 }
                 Some(_) => {
                     break Err(CallError {

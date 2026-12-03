@@ -417,3 +417,38 @@ fn a_new_base_url_clears_the_last_test() {
     assert_eq!(i["last_test"], json!(null), "the last test was of the old URL: {i}");
     assert_eq!(server.requests().len(), 1);
 }
+
+/// A Save and Test whose test is in flight is in use: turning Vault off asks first and names it, and
+/// the typed keys are not saved. The fake endpoint holds the test (its answer is a minute away, the
+/// run is over long before), so nothing here waits on a clock.
+#[test]
+fn turning_vault_off_during_save_and_test_asks_and_saves_nothing() {
+    let mut script = Script::catalogs(CSV).0;
+    script.faults.insert("catalog".into(), ferrum_vault::fake_http::Fault { delay_ms: 60_000, ..Default::default() });
+    let server = FakeServer::start(script).expect("the fake server");
+    let e = env();
+    seed(&e, &[catalogs_template(&server.origin())], &[]);
+    let press = "wait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\n";
+    let s = format!(
+        "{SHOWN}{}{}{}{}wait-for 15000 /vault/saveTests == 1\n{}wait-for 5000 /modal != null\n{}{press}wait-state 10000 /features/vault/on false\nsettle\nwait-for 10000 /vault/stopping == 0\n{}",
+        unlock(),
+        add_to_stage(),
+        keys(SK),
+        pick("Save and Test"),
+        cmd("ferrum.features.disable", json!({"id": "vault"})),
+        dump(&e, "asked.json"),
+        dump(&e, "after.json"),
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let asked = state(&e, "asked.json");
+    let detail = asked["modal"]["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("The key test in progress stops; the keys are not saved."), "{}", asked["modal"]);
+    assert_eq!(asked["features"]["vault"]["on"], true, "nothing changed before the answer");
+    let after = state(&e, "after.json");
+    assert_eq!(after["features"]["vault"]["on"], false);
+    assert_eq!(after["vault"]["saveTests"], 0);
+    assert_eq!(connections_json(&e)["instances"].as_array().map_or(0, Vec::len), 0, "the instance was not saved");
+    assert_eq!(vault_ids(&e).len(), 0, "nor its keys");
+    no_file_holds_a_value(&e, &out);
+}

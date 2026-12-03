@@ -118,7 +118,8 @@ fn first_run_offers_features_with_collaboration_unchecked() {
 }
 
 /// Vault needs Agents: with Agents unticked on the page its box is disabled and unticked, with the
-/// note; ticking Agents again gives the box back. Continue writes what the boxes show.
+/// note; ticking Agents again gives the box back. Continue writes what the boxes show, except that
+/// Vault's own tick is kept while Agents is unticked.
 #[test]
 fn the_vault_box_needs_agents_on_the_features_step() {
     let e = env(true, "generic", json!([]));
@@ -143,8 +144,8 @@ fn the_vault_box_needs_agents_on_the_features_step() {
 }
 
 /// With Agents off at the page's start (no mode question) the page lists the features as the
-/// install chose them; unticking Agents there disables and unticks the Vault box, and Continue writes
-/// it as unticked.
+/// install chose them; unticking Agents there disables and unticks the Vault box, and Continue still
+/// writes the user's own Vault tick.
 #[test]
 fn the_vault_box_follows_agents_when_the_mode_question_is_skipped() {
     let e = env_with(true, "generic", json!([]), json!({"ferrum.features.agents": false}));
@@ -154,7 +155,23 @@ fn the_vault_box_follows_agents_when_the_mode_question_is_skipped() {
     assert_eq!(list[0]["checked"], false, "Agents was unticked: {list}");
     let v = list.as_array().unwrap().iter().find(|f| f["id"] == "vault").unwrap();
     assert_eq!((v["checked"].clone(), v["enabled"].clone(), v["note"].clone()), (json!(false), json!(false), json!("Vault needs Agents.")), "{v}");
+    assert_eq!(feature_keys(&e)["ferrum.features.vault"], true, "Continue writes the user's own tick, not the disabled display");
+}
+
+/// Vault unticked first, then Agents: Continue writes `vault: false`; Vault left ticked, Agents
+/// unticked: `vault: true`.
+#[test]
+fn continue_writes_the_users_own_vault_tick() {
+    let e = env(true, "generic", json!([]));
+    let s = format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}{}{}{SETTLE}{}{SETTLE}", click("/firstRun/features/2/rect"), click("/firstRun/features/0/rect"), click("/firstRun/continue/rect"));
+    ok(&e, &s, &[]);
     assert_eq!(feature_keys(&e)["ferrum.features.vault"], false);
+    assert_eq!(feature_keys(&e)["ferrum.features.agents"], false);
+    let e = env(true, "generic", json!([]));
+    let s = format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}{}{SETTLE}{}{SETTLE}", click("/firstRun/features/0/rect"), click("/firstRun/continue/rect"));
+    ok(&e, &s, &[]);
+    assert_eq!(feature_keys(&e)["ferrum.features.vault"], true);
+    assert_eq!(feature_keys(&e)["ferrum.features.agents"], false);
 }
 
 /// A box can be ticked; with Agent mode chosen, Agents is on and cannot be unticked.

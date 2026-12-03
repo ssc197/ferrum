@@ -79,6 +79,12 @@ pub struct VaultUi {
     pending: HashMap<u64, Pending>,
     /// [`STOPPED`] was shown for the service that ended last.
     stop_shown: bool,
+    /// Save and Test requests sent and not answered: the typed keys wait in the service until the
+    /// test ends, so turning Vault off then loses them.
+    pub save_tests: usize,
+    /// Vault is being switched off and its open prompts are being closed: their cancel hooks say
+    /// nothing (the user asked for no prompt to be cancelled).
+    pub closing: bool,
 }
 
 /// The threads that end stopped services. Its `Drop` (the window going away) joins them.
@@ -95,6 +101,13 @@ impl Stoppers {
         if let Ok(h) = std::thread::Builder::new().name("ferrum-vault-stop".into()).spawn(move || drop(svc)) {
             self.0.push(h);
         }
+    }
+}
+
+impl Stoppers {
+    /// How many stop threads are still running (the dump's `/vault/stopping`).
+    fn unfinished(&self) -> usize {
+        self.0.iter().filter(|h| !h.is_finished()).count()
     }
 }
 
@@ -270,6 +283,7 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     let waiting = stop(c);
     c.stop_shown = true;
     c.started = false;
+    c.save_tests = 0;
     c.error = None;
     c.tree.forget();
     c.import.last_path = None;
@@ -337,11 +351,13 @@ pub struct InUse {
     pub import: bool,
     /// A test run is in flight.
     pub tests: bool,
+    /// A Save and Test is in flight (its keys are not saved yet).
+    pub save_test: bool,
 }
 
 impl InUse {
     pub fn any(self) -> bool {
-        self.prompt || self.form || self.import || self.tests
+        self.prompt || self.form || self.import || self.tests || self.save_test
     }
 }
 
@@ -355,6 +371,7 @@ pub fn in_use(wb: &Workbench) -> InUse {
         form: c.form.as_ref().is_some_and(|f| f.changed()),
         import: c.import.stage == import::Stage::Applying,
         tests: testing::running(wb),
+        save_test: c.save_tests > 0,
     }
 }
 
@@ -364,6 +381,7 @@ pub fn in_use(wb: &Workbench) -> InUse {
 /// step, so it goes round until nothing of Vault is open (a bounded number of times). The
 /// template form goes too (its unsaved changes with it; the user was asked first).
 pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
+    st(wb).closing = true;
     for _ in 0..16 {
         let mut any = false;
         if wb.quick.as_ref().is_some_and(vault_quick) {
@@ -401,6 +419,7 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
         form_view::blur(wb);
         st(wb).form = None;
     }
+    st(wb).closing = false;
     cx.request_redraw();
 }
 
@@ -502,6 +521,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "testSecretLen": c.test_secret_len,
+        "saveTests": c.save_tests,
+        "stopping": c.stoppers.unfinished(),
     });
     // the files without a key of their own appear only once they dump something
     for (key, v) in [("view", view::dump(wb)), ("actions", actions::dump(wb)), ("formView", form_view::dump(wb)), ("instances", instances::dump(wb))] {

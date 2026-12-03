@@ -432,11 +432,21 @@ fn save(wb: &mut Workbench, snap: &Snapshot, d: Draft, r: &Reference, test_first
         send(wb, Command::SaveInstance { instance, secrets, keep_previous, test_first }, shown);
         return;
     }
-    send(wb, Command::SaveInstance { instance, secrets, keep_previous, test_first }, move |wb, _cx, r| match r {
-        Ok(Outcome::TestFailed { pending, test }) => test_failed(wb, pending, &test, again),
-        Ok(_) => {}
-        Err(f) => fail(wb, &f),
+    // The keys wait in the service while the test runs: turning Vault off now would lose them.
+    super::st(wb).save_tests += 1;
+    let sent = send(wb, Command::SaveInstance { instance, secrets, keep_previous, test_first }, move |wb, _cx, r| {
+        let c = super::st(wb);
+        c.save_tests = c.save_tests.saturating_sub(1);
+        match r {
+            Ok(Outcome::TestFailed { pending, test }) => test_failed(wb, pending, &test, again),
+            Ok(_) => {}
+            Err(f) => fail(wb, &f),
+        }
     });
+    if sent == 0 {
+        // refused (Vault is off): no callback will come
+        super::st(wb).save_tests = 0;
+    }
 }
 
 /// What a failed test says: its status, else its error.

@@ -1498,7 +1498,7 @@ fn vault_off_and_on_live_changes_only_vault() {
     let scratch = tempfile::tempdir().unwrap();
     let (on, offp, again) = (scratch.path().join("on.json"), scratch.path().join("off.json"), scratch.path().join("again.json"));
     let script = format!(
-        "settle\ncmd vault.refresh\nwait-for 10000 /vault/loaded == true\n{}{}settle\n{}{}settle\n{}",
+        "settle\ncmd vault.refresh\nwait-for 10000 /vault/loaded == true\n{}{}settle\nwait-for 10000 /vault/stopping == 0\n{}{}settle\n{}",
         dump_to(&on),
         disable("vault"),
         dump_to(&offp),
@@ -1573,7 +1573,7 @@ fn turning_vault_off_with_an_unlock_prompt_open_asks_then_closes_it() {
     use vault_env as v;
     let e = vault_seeded();
     let script = format!(
-        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{PRESS_PRIMARY}wait-state 10000 /features/vault/on false\nsettle\n{}",
+        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{PRESS_PRIMARY}wait-state 10000 /features/vault/on false\nsettle\nwait-for 10000 /vault/stopping == 0\n{}",
         v::SHOWN,
         disable("vault"),
         v::dump(&e, "after.json"),
@@ -1584,6 +1584,7 @@ fn turning_vault_off_with_an_unlock_prompt_open_asks_then_closes_it() {
     assert!(st["quickInput"].is_null(), "the prompt is closed: {}", st["quickInput"]);
     assert!(st["modal"].is_null());
     assert_eq!(st["vault"]["unlock"]["testAborted"], 1, "the waiting action was aborted");
+    assert!(!st["notifications"].to_string().contains("The vault is locked."), "closing the prompt says nothing: {}", st["notifications"]);
     assert_eq!(st["vault"]["unlock"]["testOk"], 0, "and never ran");
     assert_eq!(st["features"]["vault"]["commands"], 0);
     assert_eq!(st["features"]["agents"]["on"], true);
@@ -1601,7 +1602,7 @@ fn a_settings_edit_turning_vault_off_closes_the_prompt_and_says_so() {
     use vault_env as v;
     let e = vault_seeded();
     let script = format!(
-        "{}{PROMPT_OPEN}write-file {} {}\nwait-state 10000 /features/vault/on false\nsettle\n{}",
+        "{}{PROMPT_OPEN}write-file {} {}\nwait-state 10000 /features/vault/on false\nsettle\nwait-for 10000 /vault/stopping == 0\n{}",
         v::SHOWN,
         e.cfg.join("settings.json").display(),
         r#"{"ferrum.features.vault": false}"#,
@@ -1616,6 +1617,7 @@ fn a_settings_edit_turning_vault_off_closes_the_prompt_and_says_so() {
     assert_eq!(said.len(), 1, "one notice: {}", st["notifications"]);
     assert!(said[0].contains("The open Vault prompt was closed."), "{}", said[0]);
     assert_eq!(st["vault"]["unlock"]["testAborted"], 1);
+    assert!(!st["notifications"].to_string().contains("The vault is locked."), "{}", st["notifications"]);
     assert!(!names(&st).contains("vault-service"));
     assert!(!st.to_string().contains("zq7canary"), "no secret in the dump");
 }
@@ -1678,7 +1680,7 @@ fn agents_off_hides_vault_and_agents_on_brings_it_back() {
     let scratch = tempfile::tempdir().unwrap();
     let (on, offp, again) = (scratch.path().join("on.json"), scratch.path().join("off.json"), scratch.path().join("again.json"));
     let script = format!(
-        "settle\ncmd vault.refresh\nwait-for 10000 /vault/loaded == true\n{}{}settle\n{}{}settle\n{}",
+        "settle\ncmd vault.refresh\nwait-for 10000 /vault/loaded == true\n{}{}settle\nwait-for 10000 /vault/stopping == 0\n{}{}settle\n{}",
         dump_to(&on),
         disable("agents"),
         dump_to(&offp),
@@ -1727,6 +1729,7 @@ fn vault_switch_commands_work_on_its_own_key_while_agents_is_off() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(file_says(&file, "vault"), Some(true), "{file}");
     assert_eq!(st["features"]["vault"]["on"], false, "still not in effect: Agents is off");
+    assert!(st["notifications"].to_string().contains("Vault needs Agents. It turns on with Agents."), "{}", st["notifications"]);
 }
 
 /// A window with Agents on and Vault off shows no Vault section in the Agent Customizations view.
@@ -1742,4 +1745,94 @@ fn the_customize_view_has_no_vault_rows_with_vault_off() {
     assert_eq!(st["vault"]["started"], false);
     assert_eq!(st["vault"]["tree"]["painted"], 0, "{}", st["vault"]["tree"]);
     assert_eq!(st["vault"]["tree"]["rows"], 0, "{}", st["vault"]["tree"]);
+}
+
+/// Turning Agents off while Vault has a prompt open: the one question names it (Vault stops with
+/// Agents). Cancel keeps both features, the prompt and the service; the answer turns both off and
+/// closes the prompt, silently.
+#[cfg(not(windows))]
+#[test]
+fn agents_off_with_an_unlock_prompt_open_asks_and_names_it() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{}{PRESS_CANCEL}{}",
+        v::SHOWN,
+        disable("agents"),
+        v::dump(&e, "asked.json"),
+        v::dump(&e, "kept.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let asked = v::state(&e, "asked.json");
+    assert_eq!(asked["modal"]["message"], "Close what Vault has open and stop its work?", "{}", asked["modal"]);
+    let detail = asked["modal"]["detail"].as_str().unwrap();
+    assert!(detail.starts_with("Agents is being turned off, and Vault needs Agents."), "{detail}");
+    assert!(detail.contains("The open Vault prompt closes."), "{detail}");
+    let kept = v::state(&e, "kept.json");
+    assert_eq!((kept["features"]["agents"]["on"].clone(), kept["features"]["vault"]["on"].clone()), (Value::Bool(true), Value::Bool(true)), "Cancel keeps both");
+    assert_eq!(kept["quickInput"]["mode"], "secret", "and the prompt");
+    assert!(names(&kept).contains("vault-service"));
+    // the answer
+    let script = format!(
+        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{PRESS_PRIMARY}wait-state 10000 /features/agents/on false\nsettle\nwait-for 10000 /vault/stopping == 0\n{}",
+        v::SHOWN,
+        disable("agents"),
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let st = v::state(&e, "after.json");
+    assert_eq!(st["features"]["vault"]["on"], false);
+    assert!(st["quickInput"].is_null());
+    assert_eq!(st["vault"]["unlock"]["testAborted"], 1);
+    assert!(!st["notifications"].to_string().contains("The vault is locked."), "{}", st["notifications"]);
+    assert!(!names(&st).contains("vault-service"));
+    assert_eq!(file_says(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap(), "vault"), None, "Vault's own key was not written");
+}
+
+/// Agents turned off by editing the settings file: no question, and the one Vault notice says why
+/// Vault stopped (not that Vault was turned off in the settings).
+#[cfg(not(windows))]
+#[test]
+fn a_settings_edit_turning_agents_off_says_why_vault_stopped() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}{PROMPT_OPEN}write-file {} {}\nwait-state 10000 /features/agents/on false\nsettle\nwait-for 10000 /vault/stopping == 0\n{}",
+        v::SHOWN,
+        e.cfg.join("settings.json").display(),
+        r#"{"ferrum.features.agents": false}"#,
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let st = v::state(&e, "after.json");
+    assert!(st["modal"].is_null() && st["quickInput"].is_null());
+    let all = st["notifications"].to_string();
+    assert!(all.contains("Vault stopped because Agents was turned off. The open Vault prompt was closed."), "{all}");
+    assert!(!all.contains("Vault was turned off in the settings"), "{all}");
+    assert!(!all.contains("The vault is locked."), "{all}");
+}
+
+/// A live switch-off leaves no Vault rows in the Agent Customizations view (and no section).
+#[cfg(not(windows))]
+#[test]
+fn a_live_switch_off_leaves_no_vault_rows() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}wait-for 15000 /vault/tree/rows > 0\nsettle\n{}{}settle\nwait-for 10000 /vault/stopping == 0\n{}",
+        v::SHOWN,
+        v::dump(&e, "before.json"),
+        disable("vault"),
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    assert!(v::state(&e, "before.json")["vault"]["tree"]["rows"].as_u64().unwrap() > 0, "control: the section had rows");
+    let st = v::state(&e, "after.json");
+    assert_eq!(st["vault"]["tree"]["rows"], 0, "{}", st["vault"]["tree"]);
+    assert_eq!(st["vault"]["tree"]["painted"], 0);
+    assert_eq!(st["vault"]["started"], false);
 }
