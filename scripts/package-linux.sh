@@ -40,6 +40,7 @@
 # The version comes from crates/ferrum/Cargo.toml. Nothing is installed and no root is needed
 # (the .deb is built with fakeroot when available so the files are owned by root:root inside).
 set -euo pipefail
+umask 022
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 OUT="$REPO/dist"
@@ -63,7 +64,7 @@ while [ $# -gt 0 ]; do
     --dev-no-components) DEV_NO_COMPONENTS=1; shift;;
     --allow-incomplete) ALLOW_INCOMPLETE=1; shift;;
     --check) CHECK=1; shift;;
-    -h|--help) sed -n '2,41p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1" >&2; exit 2;;
   esac
 done
@@ -99,19 +100,63 @@ if [ -z "$BIN" ]; then
   BIN="$TARGET_DIR/release/ferrum"
 fi
 [ -x "$BIN" ] || { echo "no ferrum binary at $BIN" >&2; exit 1; }
+# ferrum_dump BIN DIR: run BIN once in script mode with HOME, config, state and components
+# directories fresh inside DIR (and no XDG variables), so nothing of the user's is read or written;
+# DIR/state.json is the dump. A genuine first start writes the feature defaults into DIR/config.
+ferrum_dump() {
+  local bin="$1" dir="$2"
+  mkdir -p "$dir/home" "$dir/config" "$dir/state" "$dir/components"
+  printf 'dump-state %s\n' "$dir/state.json" > "$dir/script.txt"
+  env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u XDG_DATA_DIRS -u FERRUM_INSTALL_DIR -u FERRUM_TEST_COMPONENTS_MANIFEST \
+    HOME="$dir/home" FERRUM_CONFIG_DIR="$dir/config" FERRUM_STATE_DIR="$dir/state" FERRUM_COMPONENTS_DIR="$dir/components" \
+    timeout 120 "$bin" --no-render --script "$dir/script.txt" > "$dir/run.log" 2>&1 || { echo "$bin did not run cleanly:" >&2; tail -n 20 "$dir/run.log" >&2; return 1; }
+  [ -s "$dir/state.json" ] || { echo "$bin wrote no state dump" >&2; return 1; }
+}
+# jget FILE /json/pointer: the value as text (a boolean as true / false)
+jget() {
+  python3 -I -c '
+import json, sys
+v = json.load(open(sys.argv[1]))
+for k in sys.argv[2].strip("/").split("/"):
+    v = v[k]
+print(json.dumps(v) if not isinstance(v, str) else v)' "$1" "$2"
+}
+# The ferrum package carries no copy of the Nerd Font licence: a binary with the font inside would
+# be a licence breach.
+no_bundled_font() {
+  local d
+  d="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-font-check.XXXXXX")"
+  if ! ferrum_dump "$1" "$d"; then rm -rf "$d"; return 1; fi
+  local src; src="$(jget "$d/state.json" /fonts/symbols)"
+  rm -rf "$d"
+  if [ "$src" = bundled ]; then
+    echo "$1 has the symbols font compiled in (/fonts/symbols is \"bundled\"): build with --no-default-features --features gpu" >&2
+    return 1
+  fi
+}
 if [ -n "$MANIFEST" ]; then
   echo "==> checking the component list the binary carries"
   bash "$REPO/scripts/check-built-manifest.sh" "$BIN" "$MANIFEST"
 else
   echo "WARNING: --dev-no-components: this binary has no component list, so these packages have no downloads (no symbols font, no server download). Development only; do not release them." >&2
 fi
+echo "==> checking the binary has no bundled symbols font"
+no_bundled_font "$BIN" || exit 1
 if [ "$HAVE_COMPONENTS" = 1 ] && [ -f "$COMPONENTS/.incomplete" ]; then
   echo "WARNING: --allow-incomplete: the component list is incomplete; do not release these packages." >&2
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ferrum-pkg.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+FINAL_OUT="$OUT"
+mkdir -p "$FINAL_OUT"
+# Everything is written into the work directory and moved to the output directory only when the
+# run (and --check) succeeded: a failed run leaves no half set of packages there.
+OUT="$WORK/out"
 mkdir -p "$OUT"
+# A development package is named so it cannot be mistaken for a release.
+SUF=""
+[ "$DEV_NO_COMPONENTS" = 1 ] && SUF="-dev"
 
 # ---- shared pieces: stripped binary, desktop entry, icons -------------------------------------
 STAGE="$WORK/stage"
@@ -206,7 +251,9 @@ EOF
 # The marker file names are the ids of crates/ferrum/src/features.rs (Feature::id), read from there so
 # they cannot drift. Every package that carries the binary carries features/installed and a marker for
 # every feature except Collaboration (it is chosen later), as the MSI and the portable zip do.
-mapfile -t ALL_FEATURE_IDS < <(sed -n '/pub fn id(self)/,/^    }/p' "$REPO/crates/ferrum/src/features.rs" | grep -o '=> "[A-Za-z]*"' | sed 's/=> "\(.*\)"/\1/')
+ID_FN="$(sed -n '/pub fn id(self)/,/^    }/p' "$REPO/crates/ferrum/src/features.rs")"
+mapfile -t ALL_FEATURE_IDS < <(printf '%s\n' "$ID_FN" | grep -o '=> "[A-Za-z0-9-]*"' | sed 's/=> "\(.*\)"/\1/')
+[ "${#ALL_FEATURE_IDS[@]}" = "$(printf '%s\n' "$ID_FN" | grep -c 'Feature::')" ] || { echo "the feature ids read from crates/ferrum/src/features.rs (${ALL_FEATURE_IDS[*]}) are not all of Feature::id's arms" >&2; exit 1; }
 FEATURE_IDS=()
 SAW_COLLAB=0
 for id in "${ALL_FEATURE_IDS[@]}"; do
@@ -253,14 +300,28 @@ cp "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$REPO"/crates/ferrum-gfx/fonts/Sym
 cat > "$T/install.sh" <<'EOF'
 #!/bin/sh
 # Per-user install of Ferrum (no root). Usage: ./install.sh [--without LIST] | --uninstall
-#   Ferrum goes to PREFIX/lib/ferrum (the binary, features/ and components/ together: Ferrum reads
-#   both next to itself) and PREFIX/bin/ferrum is a symlink to it. PREFIX defaults to ~/.local.
+#   Ferrum goes to PREFIX/lib/ferrum (the binary, features/, components/ and licenses/ together:
+#   Ferrum reads them next to itself) and PREFIX/bin/ferrum is a symlink to it. PREFIX defaults
+#   to ~/.local.
 #   --without LIST   leave components out; LIST is comma separated: symbols-font, server
-#   --uninstall      remove Ferrum from PREFIX (both the symlink layout and an older plain-file one)
-# FERRUM_NO_DESKTOP_REGISTER=1 skips the desktop-database, icon-cache and xdg-mime calls.
+#   --uninstall      remove what this installer put in PREFIX (the symlink layout and an older
+#                    plain-file one); components Ferrum downloaded and settings stay
+# FERRUM_NO_DESKTOP_REGISTER=1 skips the desktop-database and icon-cache calls.
 set -eu
-HERE="$(cd "$(dirname "$0")" && pwd -P)"
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
 PREFIX="${PREFIX:-${HOME:?HOME is not set}/.local}"
+# an absolute PREFIX: a relative one would make the symlink and the menu entries point nowhere
+case "$PREFIX" in
+  /*) ;;
+  *) PREFIX="$(pwd -P)/$PREFIX";;
+esac
+# The generated files (menu entries, uninstall.sh) cannot carry these characters.
+case "$PREFIX" in
+  *'"'*|*'$'*|*'`'*|*'|'*|*'&'*|*'\'*|*'%'*|*'
+'*)
+    echo "PREFIX contains a character the generated files cannot carry (newline, \" \$ \` | & \\ %): choose another PREFIX" >&2
+    exit 2;;
+esac
 BIN="$PREFIX/bin"
 LIB="$PREFIX/lib/ferrum"
 APPS="$PREFIX/share/applications"
@@ -269,32 +330,38 @@ SHARE="$PREFIX/share/ferrum"
 
 UNINSTALL=0
 WITHOUT=""
+WITHOUT_GIVEN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --uninstall) UNINSTALL=1; shift;;
     --without)
       [ $# -ge 2 ] || { echo "--without needs a list: symbols-font, server" >&2; exit 2; }
-      WITHOUT="$WITHOUT,$2"; shift 2;;
-    --without=*) WITHOUT="$WITHOUT,${1#--without=}"; shift;;
-    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+      WITHOUT="$WITHOUT,$2"; WITHOUT_GIVEN=1; shift 2;;
+    --without=*) WITHOUT="$WITHOUT,${1#--without=}"; WITHOUT_GIVEN=1; shift;;
+    -h|--help) sed -n '2,/^set -eu/{/^set -eu/!p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 2;;
   esac
 done
 
 # The component ids to leave out (server is the x86_64 server).
 SKIP=","
+NAMED=0
 set -f
 OLDIFS="$IFS"; IFS=","
 for w in $WITHOUT; do
   case "$w" in
     "") ;;
-    symbols-font) SKIP="${SKIP}symbols-font,";;
-    server|server-x86_64) SKIP="${SKIP}server-x86_64,";;
+    symbols-font) SKIP="${SKIP}symbols-font,"; NAMED=1;;
+    server|server-x86_64) SKIP="${SKIP}server-x86_64,"; NAMED=1;;
     *) IFS="$OLDIFS"; echo "--without: unknown component '$w' (symbols-font, server)" >&2; exit 2;;
   esac
 done
 IFS="$OLDIFS"
 set +f
+if [ "$WITHOUT_GIVEN" = 1 ] && [ "$NAMED" = 0 ]; then
+  echo "--without needs at least one component: symbols-font, server" >&2
+  exit 2
+fi
 
 register() {
   [ "${FERRUM_NO_DESKTOP_REGISTER:-}" = 1 ] && return 0
@@ -302,28 +369,55 @@ register() {
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$ICONS" 2>/dev/null || true
 }
 
+# Whether PREFIX/bin/ferrum is ours: a symlink to the binary in LIB, or (an older install) a plain
+# file next to the uninstall.sh that install wrote.
+bin_is_ours() {
+  if [ -L "$BIN/ferrum" ]; then
+    [ "$(readlink "$BIN/ferrum")" = "$LIB/ferrum" ]
+  elif [ -f "$BIN/ferrum" ]; then
+    [ -f "$SHARE/uninstall.sh" ]
+  else
+    return 1
+  fi
+}
+
 if [ "$UNINSTALL" = 1 ]; then
-  # the symlink (or an older install's plain file), the install directory, the menu entries, the icons
-  rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-agent.desktop" "$APPS/ferrum-url-handler.desktop"
+  if bin_is_ours; then rm -f "$BIN/ferrum"; fi
+  rm -f "$APPS/ferrum.desktop" "$APPS/ferrum-agent.desktop" "$APPS/ferrum-url-handler.desktop"
   rm -rf "$LIB"
   for d in "$HERE"/icons/*; do
     [ -d "$d" ] && rm -f "$ICONS/$(basename "$d")/apps/ferrum.png" "$ICONS/$(basename "$d")/apps/ferrum.svg"
   done
-  rm -rf "$SHARE"
+  # only what this installer wrote: PREFIX/share/ferrum is also where Ferrum keeps downloaded components
+  rm -f "$SHARE/uninstall.sh"
+  rmdir "$SHARE" 2>/dev/null || true
   register
-  echo "Ferrum removed from $PREFIX (settings in ~/.config/ferrum were left alone)."
+  echo "Ferrum removed from $PREFIX (settings in ~/.config/ferrum and downloaded components were left alone)."
   exit 0
 fi
 
+if [ -e "$BIN/ferrum" ] || [ -L "$BIN/ferrum" ]; then
+  if ! bin_is_ours; then
+    echo "$BIN/ferrum exists and was not put there by this installer (not a link to $LIB/ferrum): move it away or choose another PREFIX" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$BIN" "$APPS" "$SHARE" "$LIB"
-# A fresh copy of what this archive carries: features/ and components/ of an earlier install go, so
-# a component left out now is not left behind.
-rm -rf "$LIB/features" "$LIB/components"
+# A fresh copy of what this archive carries: features/, components/ and licenses/ of an earlier
+# install go, so a component left out now is not left behind.
+rm -rf "$LIB/features" "$LIB/components" "$LIB/licenses"
 install -m 755 "$HERE/ferrum" "$LIB/ferrum"
 if [ -d "$HERE/features" ]; then
   mkdir -p "$LIB/features"
   for f in "$HERE"/features/*; do
     [ -f "$f" ] && install -m 644 "$f" "$LIB/features/$(basename "$f")"
+  done
+fi
+if [ -d "$HERE/licenses" ]; then
+  mkdir -p "$LIB/licenses"
+  for f in "$HERE"/licenses/*; do
+    [ -f "$f" ] && install -m 644 "$f" "$LIB/licenses/$(basename "$f")"
   done
 fi
 if [ -d "$HERE/components" ]; then
@@ -338,7 +432,7 @@ if [ -d "$HERE/components" ]; then
   done
 fi
 # PREFIX/bin/ferrum -> the binary in the install directory; Ferrum finds features/ and components/
-# from where the link leads. (rm first: an older install left a plain file here.)
+# from where the link leads. (An older install left a plain file here: replaced.)
 rm -f "$BIN/ferrum"
 ln -s "$LIB/ferrum" "$BIN/ferrum"
 for d in "$HERE"/icons/*; do
@@ -348,28 +442,29 @@ for d in "$HERE"/icons/*; do
     [ -f "$f" ] && install -m 644 "$f" "$ICONS/$(basename "$d")/apps/$(basename "$f")"
   done
 done
-# The Exec line names the installed binary by absolute path, so the menu entry works even when
+# The Exec line names the installed binary by absolute path (quoted, as the desktop-entry
+# specification requires for a path with spaces), so the menu entry works even when
 # ~/.local/bin is not on PATH.
 # (every Exec line of an entry: the main one and the "Agent Mode" action)
-for f in ferrum.desktop ferrum-agent.desktop; do
-  sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/$f" > "$APPS/$f"
+for f in ferrum.desktop ferrum-agent.desktop ferrum-url-handler.desktop; do
+  sed "s|^Exec=ferrum|Exec=\"$BIN/ferrum\"|" "$HERE/$f" > "$APPS/$f"
   chmod 644 "$APPS/$f"
 done
-# ferrum:// links (collaboration invites) open Ferrum's join prompt.
-sed "s|^Exec=ferrum|Exec=$BIN/ferrum|" "$HERE/ferrum-url-handler.desktop" > "$APPS/ferrum-url-handler.desktop"
-chmod 644 "$APPS/ferrum-url-handler.desktop"
-if [ "${FERRUM_NO_DESKTOP_REGISTER:-}" != 1 ]; then
-  command -v xdg-mime >/dev/null 2>&1 && xdg-mime default ferrum-url-handler.desktop x-scheme-handler/ferrum 2>/dev/null || true
-fi
-# a small uninstaller that needs no unpacked archive
+# ferrum:// links (collaboration invites) open Ferrum's join prompt: the url-handler entry's
+# MimeType registers it (update-desktop-database below); no other application's choice is changed.
+# a small uninstaller that needs no unpacked archive; it removes only what this installer wrote
 cat > "$SHARE/uninstall.sh" <<UN
 #!/bin/sh
-rm -f "$BIN/ferrum" "$APPS/ferrum.desktop" "$APPS/ferrum-agent.desktop" "$APPS/ferrum-url-handler.desktop"
+if [ -L "$BIN/ferrum" ]; then
+  if [ "\$(readlink "$BIN/ferrum")" = "$LIB/ferrum" ]; then rm -f "$BIN/ferrum"; fi
+fi
+rm -f "$APPS/ferrum.desktop" "$APPS/ferrum-agent.desktop" "$APPS/ferrum-url-handler.desktop"
 rm -rf "$LIB"
 for s in 16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512; do rm -f "$ICONS/\$s/apps/ferrum.png"; done
 rm -f "$ICONS/scalable/apps/ferrum.svg"
-rm -rf "$SHARE"
-echo "Ferrum removed from $PREFIX (settings in ~/.config/ferrum were left alone)."
+rm -f "$SHARE/uninstall.sh"
+rmdir "$SHARE" 2>/dev/null || true
+echo "Ferrum removed from $PREFIX (settings in ~/.config/ferrum and downloaded components were left alone)."
 UN
 chmod 755 "$SHARE/uninstall.sh"
 register
@@ -381,9 +476,9 @@ esac
 EOF
 chmod 755 "$T/install.sh"
 sh -n "$T/install.sh" || { echo "install.sh has a syntax error" >&2; exit 1; }
-TAR="$OUT/$TARNAME.tar.gz"
+TAR="$OUT/$TARNAME$SUF.tar.gz"
 tar --owner=0 --group=0 --numeric-owner --sort=name -C "$WORK" -czf "$TAR" "$TARNAME"
-echo "tar.gz: $TAR"
+echo "tar.gz: $FINAL_OUT/$(basename "$TAR")"
 
 # ---- .deb packages ----------------------------------------------------------------------------
 # ferrum               the binary at /usr/lib/ferrum/ferrum, /usr/bin/ferrum -> it, the markers in
@@ -477,11 +572,21 @@ if [ "$1" = configure ]; then
 fi
 exit 0
 EOF
-cp "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
+cat > "$D/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+case "$1" in
+  remove|purge)
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    ;;
+esac
+exit 0
+EOF
 chmod 755 "$D/DEBIAN/postinst" "$D/DEBIAN/postrm"
-DEB="$OUT/ferrum_${VERSION}_amd64.deb"
+DEB="$OUT/ferrum_${VERSION}_amd64$SUF.deb"
 pack_deb "$D" "$DEB"
-echo "deb: $DEB  (Depends: $DEPENDS)"
+echo "deb: $FINAL_OUT/$(basename "$DEB")  (Depends: $DEPENDS)"
 DEBS=("$DEB")
 
 if [ "$HAVE_COMPONENTS" = 1 ]; then
@@ -506,6 +611,7 @@ Version: $VERSION
 Section: fonts
 Priority: optional
 Architecture: all
+Depends: ferrum (= $VERSION)
 Installed-Size: $(du -sk "$FD" | cut -f1)
 Maintainer: Ferrum contributors <noreply@invalid>
 Description: Nerd Font symbols for the Ferrum editor
@@ -514,7 +620,7 @@ Description: Nerd Font symbols for the Ferrum editor
 EOF
   FONT_DEB="$OUT/ferrum-symbols-font_${VERSION}_all.deb"
   pack_deb "$FD" "$FONT_DEB"
-  echo "deb: $FONT_DEB"
+  echo "deb: $FINAL_OUT/$(basename "$FONT_DEB")"
   DEBS+=("$FONT_DEB")
 
   # ferrum-server: the static remote server for x86_64 hosts
@@ -531,6 +637,7 @@ Version: $VERSION
 Section: editors
 Priority: optional
 Architecture: amd64
+Depends: ferrum (= $VERSION)
 Installed-Size: $(du -sk "$SD" | cut -f1)
 Maintainer: Ferrum contributors <noreply@invalid>
 Description: Remote server for the Ferrum editor
@@ -539,7 +646,7 @@ Description: Remote server for the Ferrum editor
 EOF
   SERVER_DEB="$OUT/ferrum-server_${VERSION}_amd64.deb"
   pack_deb "$SD" "$SERVER_DEB"
-  echo "deb: $SERVER_DEB"
+  echo "deb: $FINAL_OUT/$(basename "$SERVER_DEB")"
   DEBS+=("$SERVER_DEB")
 fi
 
@@ -550,7 +657,6 @@ else
   echo "rpm: skipped (rpmbuild not installed)"
 fi
 echo "AppImage: not built (needs appimagetool)"
-ls -l "$TAR" "${DEBS[@]}"
 
 # ---- --check ----------------------------------------------------------------------------------
 # Looks at what was just written; installs nothing outside a temporary directory (PREFIX and HOME
@@ -566,6 +672,15 @@ if [ "$CHECK" = 1 ]; then
   has() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
   want() { has "$1" "$2" || fail "$3 lacks $2"; }
   unwanted() { if has "$1" "$2"; then fail "$3 holds $2"; fi; }
+
+  # owners and modes: root/root inside, nothing group- or other-writable (symlinks excepted)
+  modes_ok() { # LISTING (dpkg-deb -c or tar -tv lines)
+    printf '%s\n' "$1" | awk '$1 !~ /^l/ && ($2 !~ /^(root\/root|0\/0)$/ || substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w") { bad = 1; print "  " $0 } END { exit bad }'
+  }
+  for pkg in "${DEBS[@]}"; do
+    modes_ok "$(dpkg-deb -c "$pkg")" || fail "$(basename "$pkg") holds a file not owned by root/root or writable by group or others"
+  done
+  modes_ok "$(tar -tvzf "$TAR")" || fail "the tar.gz holds a file not owned by root or writable by group or others"
 
   P="$(deb_paths "$DEB")"
   want "$P" usr/lib/ferrum/ferrum "ferrum.deb"
@@ -611,31 +726,84 @@ if [ "$CHECK" = 1 ]; then
     mkdir -p "$pfx.home"
     "${XDGLESS[@]}" HOME="$pfx.home" PREFIX="$pfx" FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" "$@" > "$pfx.log" 2>&1 || { cat "$pfx.log" >&2; fail "install.sh $* failed"; }
   }
+  # refuses_install PREFIX args...: install.sh exits non-zero (and writes nothing of its own)
+  refuses_install() {
+    local pfx="$1"; shift
+    mkdir -p "$CK/refuse.home"
+    if "${XDGLESS[@]}" HOME="$CK/refuse.home" PREFIX="$pfx" FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" "$@" >/dev/null 2>&1; then return 1; fi
+  }
+  run_install "$CK/p-run"
   if [ "$HAVE_COMPONENTS" = 1 ]; then
-    run_install "$CK/p-all"
-    [ -f "$CK/p-all/lib/ferrum/components/symbols-font/$FONT_FILE" ] || fail "install.sh left out the font without --without"
-    [ -f "$CK/p-all/lib/ferrum/components/server-x86_64/$SERVER_FILE" ] || fail "install.sh left out the server without --without"
+    [ -f "$CK/p-run/lib/ferrum/components/symbols-font/$FONT_FILE" ] || fail "install.sh left out the font without --without"
+    [ -f "$CK/p-run/lib/ferrum/components/server-x86_64/$SERVER_FILE" ] || fail "install.sh left out the server without --without"
     run_install "$CK/p-nofont" --without symbols-font
     [ ! -e "$CK/p-nofont/lib/ferrum/components/symbols-font" ] || fail "install.sh --without symbols-font left the font"
     [ -f "$CK/p-nofont/lib/ferrum/components/server-x86_64/$SERVER_FILE" ] || fail "install.sh --without symbols-font removed the server"
     run_install "$CK/p-none" --without symbols-font,server
     [ -z "$(ls -A "$CK/p-none/lib/ferrum/components" 2>/dev/null)" ] || fail "install.sh --without symbols-font,server left components"
-    # an upgrade over a full install honours --without
-    run_install "$CK/p-all" --without=symbols-font
-    [ ! -e "$CK/p-all/lib/ferrum/components/symbols-font" ] || fail "install.sh --without over an earlier install left the font"
-  else
-    run_install "$CK/p-all"
   fi
-  { [ -f "$CK/p-all/lib/ferrum/features/installed" ] && [ ! -e "$CK/p-all/lib/ferrum/features/collaboration" ]; } || fail "install.sh: the markers are wrong"
-  { [ -L "$CK/p-all/bin/ferrum" ] && [ "$(readlink -f "$CK/p-all/bin/ferrum")" = "$(readlink -f "$CK/p-all/lib/ferrum/ferrum")" ]; } || fail "install.sh: bin/ferrum is not a symlink to lib/ferrum/ferrum"
-  if "${XDGLESS[@]}" HOME="$CK/p-bad.home" PREFIX="$CK/p-bad" sh "$CK/$TARNAME/install.sh" --without nonsense >/dev/null 2>&1; then fail "install.sh accepted an unknown --without name"; fi
-  [ ! -e "$CK/p-bad" ] || fail "install.sh wrote files before it refused an unknown --without name"
-  # --uninstall removes both layouts: this one and an older plain-file install
-  mkdir -p "$CK/p-old/bin"; printf 'old' > "$CK/p-old/bin/ferrum"
+  [ -f "$CK/p-run/lib/ferrum/licenses/SymbolsNerdFont-NOTICE.txt" ] || fail "install.sh did not install licenses/"
+  { [ -f "$CK/p-run/lib/ferrum/features/installed" ] && [ ! -e "$CK/p-run/lib/ferrum/features/collaboration" ]; } || fail "install.sh: the markers are wrong"
+  { [ -L "$CK/p-run/bin/ferrum" ] && [ "$(readlink -f "$CK/p-run/bin/ferrum")" = "$(readlink -f "$CK/p-run/lib/ferrum/ferrum")" ]; } || fail "install.sh: bin/ferrum is not a symlink to lib/ferrum/ferrum"
+  grep -q '^Exec="'"$CK"'/p-run/bin/ferrum"' "$CK/p-run/share/applications/ferrum.desktop" || fail "install.sh: the Exec line is not the quoted absolute path"
+
+  # The packaged binary, installed under the temporary prefix and started through
+  # the symlink as a fresh profile, finds its markers and components next to itself.
+  ferrum_dump "$CK/p-run/bin/ferrum" "$CK/run3" || fail "the installed binary did not run"
+  [ "$(jget "$CK/run3/state.json" /features/collaboration/on)" = false ] || fail "installed: Collaboration is not off at a first start"
+  for id in "${FEATURE_IDS[@]}"; do
+    [ "$(jget "$CK/run3/state.json" "/features/$id/on")" = true ] || fail "installed: feature $id is not on at a first start"
+  done
+  if [ "$HAVE_COMPONENTS" = 1 ]; then
+    [ "$(jget "$CK/run3/state.json" /fonts/symbols)" = component ] || fail "installed: /fonts/symbols is not \"component\" ($(jget "$CK/run3/state.json" /fonts/symbols))"
+  fi
+  [ "$(jget "$CK/run3/state.json" /fonts/symbols)" != bundled ] || fail "the installed binary bundles the symbols font"
+
+  # a re-install over a full install honours --without; what Ferrum downloaded into PREFIX/share/ferrum survives
+  mkdir -p "$CK/p-run/share/ferrum/components/x"
+  printf 'downloaded' > "$CK/p-run/share/ferrum/components/x/y"
+  if [ "$HAVE_COMPONENTS" = 1 ]; then
+    run_install "$CK/p-run" --without=symbols-font
+    [ ! -e "$CK/p-run/lib/ferrum/components/symbols-font" ] || fail "install.sh --without over an earlier install left the font"
+  else
+    run_install "$CK/p-run"
+  fi
+  [ -f "$CK/p-run/share/ferrum/components/x/y" ] || fail "a reinstall removed a downloaded component"
+
+  # refusals, each before anything is written
+  refuses_install "$CK/p-bad" --without nonsense || fail "install.sh accepted an unknown --without name"
+  refuses_install "$CK/p-bad" --without , || fail "install.sh accepted an empty --without list"
+  refuses_install "$CK/p-bad" --without= || fail "install.sh accepted an empty --without= list"
+  refuses_install "$CK/we\$ird" || fail "install.sh accepted a PREFIX with a dollar sign"
+  refuses_install "$CK/we\"ird" || fail "install.sh accepted a PREFIX with a double quote"
+  { [ ! -e "$CK/p-bad" ] && [ ! -e "$CK/we\$ird" ] && [ ! -e "$CK/we\"ird" ]; } || fail "install.sh wrote files before it refused"
+  if sh "$CK/$TARNAME/install.sh" --help | grep -q '^set -eu'; then fail "install.sh --help prints the script"; fi
+  # a bin/ferrum that is not ours is refused on install and survives an uninstall
+  mkdir -p "$CK/p-foreign/bin"; ln -s "$CK/elsewhere" "$CK/p-foreign/bin/ferrum"
+  refuses_install "$CK/p-foreign" || fail "install.sh replaced a bin/ferrum link that points elsewhere"
+  [ ! -e "$CK/p-foreign/lib" ] || fail "install.sh wrote files before it refused a foreign bin/ferrum"
+  run_install "$CK/p-foreign" --uninstall
+  [ "$(readlink "$CK/p-foreign/bin/ferrum")" = "$CK/elsewhere" ] || fail "install.sh --uninstall removed a bin/ferrum link that points elsewhere"
+  # a relative PREFIX and a PREFIX with a space
+  mkdir -p "$CK/rel.home"
+  (cd "$CK" && "${XDGLESS[@]}" HOME="$CK/rel.home" PREFIX=p-rel FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" >/dev/null 2>&1) || fail "install.sh with a relative PREFIX failed"
+  [ -x "$CK/p-rel/bin/ferrum" ] || fail "a relative PREFIX gave a bin/ferrum that does not resolve"
+  run_install "$CK/p space"
+  grep -q '^Exec="'"$CK"'/p space/bin/ferrum"' "$CK/p space/share/applications/ferrum.desktop" || fail "a PREFIX with a space: the Exec path is not quoted"
+  # --uninstall removes both layouts: this one and an older plain-file install (with its uninstall.sh)
+  mkdir -p "$CK/p-old/bin" "$CK/p-old/share/ferrum"; printf 'old' > "$CK/p-old/bin/ferrum"; printf '#!/bin/sh\n' > "$CK/p-old/share/ferrum/uninstall.sh"
   run_install "$CK/p-old" --uninstall
   [ ! -e "$CK/p-old/bin/ferrum" ] || fail "install.sh --uninstall left an older plain-file install"
-  run_install "$CK/p-all" --uninstall
-  { [ ! -e "$CK/p-all/bin/ferrum" ] && [ ! -L "$CK/p-all/bin/ferrum" ] && [ ! -e "$CK/p-all/lib/ferrum" ]; } || fail "install.sh --uninstall left files"
+  # the uninstall.sh install wrote does the same as --uninstall (run in a copy of the layout: both ways)
+  "${XDGLESS[@]}" HOME="$CK/p-run.home" PREFIX="$CK/p-run" sh "$CK/p-run/share/ferrum/uninstall.sh" > /dev/null || fail "the generated uninstall.sh failed"
+  { [ ! -e "$CK/p-run/bin/ferrum" ] && [ ! -L "$CK/p-run/bin/ferrum" ] && [ ! -e "$CK/p-run/lib/ferrum" ] && [ ! -e "$CK/p-run/share/ferrum/uninstall.sh" ]; } || fail "the generated uninstall.sh left files"
+  [ -f "$CK/p-run/share/ferrum/components/x/y" ] || fail "the generated uninstall.sh removed a downloaded component"
+  run_install "$CK/p-run"
+  [ -f "$CK/p-run/share/ferrum/components/x/y" ] || fail "a reinstall removed a downloaded component"
+  run_install "$CK/p-run" --uninstall
+  { [ ! -e "$CK/p-run/bin/ferrum" ] && [ ! -L "$CK/p-run/bin/ferrum" ] && [ ! -e "$CK/p-run/lib/ferrum" ]; } || fail "install.sh --uninstall left files"
+  [ -f "$CK/p-run/share/ferrum/components/x/y" ] || fail "install.sh --uninstall removed a downloaded component"
+  [ -z "$(ls -A "$CK/p-old/share" 2>/dev/null)" ] || fail "install.sh --uninstall left share/ferrum of an older install"
 
   # the packaged binaries carry the component list they were built with
   if [ -n "$MANIFEST" ]; then
@@ -649,3 +817,13 @@ if [ "$CHECK" = 1 ]; then
   cmp -s "$CK/$TARNAME/ferrum" "$STAGE/ferrum" || fail "the tar.gz binary is not the staged binary"
   echo "check: ok"
 fi
+
+# ---- into place -------------------------------------------------------------------------------
+# Only now (the run, and --check when asked, succeeded) do the packages reach the output directory.
+if [ "$DEV_NO_COMPONENTS" = 1 ]; then
+  # a development run must not leave a release's component packages beside it
+  rm -f "$FINAL_OUT/ferrum-symbols-font_${VERSION}_all.deb" "$FINAL_OUT/ferrum-server_${VERSION}_amd64.deb"
+fi
+mv -f "$TAR" "${DEBS[@]}" "$FINAL_OUT/"
+echo "written to $FINAL_OUT:"
+for f in "$TAR" "${DEBS[@]}"; do ls -l "$FINAL_OUT/$(basename "$f")"; done
