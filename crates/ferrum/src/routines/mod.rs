@@ -470,6 +470,35 @@ fn os_job(wb: &mut Workbench, id: String, routine: Option<Routine>) {
     }));
 }
 
+/// Called at window start with Agents off: Agents may have been turned off while Ferrum was closed
+/// (a settings edit), which leaves the routines that run while Ferrum is closed registered with the
+/// system scheduler, each firing refused. They are taken out once per process, on the scheduler
+/// queue's own thread (it reads the store; nothing waits for it and nothing is polled). Turning
+/// Agents on registers them again, as after a switch in a window.
+pub fn leave_os_scheduler_at_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let s = store();
+    os_queue::run(Box::new(move || {
+        let Ok(list) = s.load() else { return };
+        let ids: Vec<String> = list.iter().filter(|r| r.enabled && r.when_closed && r.host.is_none()).map(|r| r.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let runner = os_runner();
+        let backend = if std::env::var_os("FERRUM_ROUTINES_OS_LOG").is_some() && !cfg!(windows) { Backend::Systemd } else { ossched::detect(&*runner) };
+        let reg = ossched::Registrar { backend, exe: headless::exe(), unit_dir: unit_dir(), temp_dir: s.dir.clone(), runner: &*runner };
+        for id in ids {
+            if let Err(e) = reg.unregister(&id) {
+                log::warn!("routine {id}: could not be removed from the system scheduler: {e}");
+            }
+        }
+    }));
+}
+
 /// OS-scheduler jobs run one after another, in the order they were asked, on one `ferrum-routine-os`
 /// thread that exists only while jobs are queued (it ends when the queue is empty: no timer, no idle
 /// thread). A quick unregister then register of one routine (Agents off and on) can therefore never

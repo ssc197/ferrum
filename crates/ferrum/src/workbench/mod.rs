@@ -1148,6 +1148,11 @@ impl Workbench {
         crate::features::install(self, crate::features::Feature::Agents);
         crate::features::install(self, crate::features::Feature::Collaboration);
         crate::features::install(self, crate::features::Feature::Vault);
+        // Agents may have been turned off while Ferrum was closed (a settings edit): its routines leave
+        // the system scheduler, as they do when the switch is turned off in a window.
+        if !self.features.on(crate::features::Feature::Agents) {
+            crate::routines::leave_os_scheduler_at_start();
+        }
     }
 
     /// A view in the Secondary Side Bar (Chat).

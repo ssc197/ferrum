@@ -34,6 +34,9 @@ fn run_cfg(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str], tr
     }
     std::fs::write(cfg.join("settings.json"), settings).unwrap();
     for (name, text) in files {
+        if let Some(dir) = cfg.join(name).parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         std::fs::write(cfg.join(name), text).unwrap();
     }
     // Restricted Mode for a folder argument (a folder with no decision gets the trust prompt).
@@ -934,6 +937,47 @@ fn a_registered_routine_never_reaches_the_real_scheduler() {
     assert_eq!(code, Some(0), "{err}");
     let got = std::fs::read_to_string(&calls).unwrap_or_default();
     assert_eq!(got, "", "the test ran the scheduler commands on PATH");
+}
+
+/// Agents turned off while Ferrum was closed (a settings edit): at the next start the stored routines
+/// that run while Ferrum is closed leave the OS scheduler, once, off the UI thread. Only the fake
+/// scheduler log is used (and fake `systemctl` / `crontab` first on `PATH` prove nothing real ran).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_with_agents_off_takes_the_routines_out_of_the_scheduler() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let rdir = scratch.path().join("store");
+    let r = ferrum_agent::routines::Routine::from_json(&routine_json(None)).unwrap();
+    ferrum_agent::routines::store::Store::at_config(&rdir).save(&[r]).unwrap();
+    let rel = std::path::Path::new("routines").join("routines.json");
+    let text = std::fs::read_to_string(rdir.join(&rel)).unwrap();
+    let log = scratch.path().join("os.log");
+    let calls = scratch.path().join("calls.log");
+    let bin = scratch.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["systemctl", "crontab"] {
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n", calls.display())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let envs = [("FERRUM_ROUTINES_OS_LOG", log.to_str().unwrap()), ("PATH", path.as_str())];
+    let settings = agent_settings(scratch.path(), r#""ferrum.features.agents": false,"#);
+    let ((code, err), _) = run_x(&settings, &[(rel.to_str().unwrap(), &text)], "settle\nwait 1500", &[w], true, &envs);
+    assert_eq!(code, Some(0), "{err}");
+    let got = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(got.contains("\"disable\"") && got.contains("ferrum-routine-r0000000000f3.timer"), "the routine stayed in the scheduler: {got:?}");
+    assert_eq!(got.matches("\"disable\"").count(), 1, "once: {got}");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap_or_default(), "", "a real scheduler command ran");
+    // control: with Agents on nothing is taken out at start
+    std::fs::remove_file(&log).unwrap();
+    let settings = agent_settings(scratch.path(), "");
+    let ((code, err), _) = run_x(&settings, &[(rel.to_str().unwrap(), &text)], "settle\nwait 1500", &[w], true, &envs);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!std::fs::read_to_string(&log).unwrap_or_default().contains("\"disable\""), "control");
 }
 
 /// Collaboration: `copy_link_ssh`, `begin`, `retry`, `start_join_via` and `start` each refuse by name.
