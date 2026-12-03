@@ -8,7 +8,11 @@
 #                                       #   Ferrum-<version>-x64.msi (per-user installer, needs WiX)
 #                                       #   Ferrum-<version>-x64.zip (portable: ferrum.exe, features\installed and a
 #                                       #     marker per feature but Collaboration, components\symbols-font\ with the
-#                                       #     font and its licences)
+#                                       #     font and its licences, components\grammars-<group>\ with the four grammar
+#                                       #     DLLs, THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt and LICENSE)
+#   .\build-windows.ps1 -Package -AllowNoLicense   # a LOCAL TEST run without the project's LICENSE file at the repository
+#                                       # root (a release stops without it: "Add the project's LICENSE file before
+#                                       # packaging a release."); prints a loud warning, the result is not to be released
 #                                       # <version> is read from crates\ferrum\Cargo.toml.
 #
 # Prerequisites (see docs\WINDOWS.md): rustup with the stable-x86_64-pc-windows-msvc
@@ -35,10 +39,22 @@
 param(
     [switch]$Test,
     [switch]$Package,
+    [switch]$AllowNoLicense,
     [string]$Version = ""
 )
 $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
+
+# THE SWITCH: are the tree-sitter grammars components on Windows, as they are on Linux?
+#   $false (today): the package's ferrum.exe is built with `--features gpu,bundled-grammars`: the grammars are inside the
+#     exe and the app never consults the grammar loader (nothing registers a grammar source, no install prompt). The
+#     four DLLs are still built, checked, hashed, written into components.tsv and the components zip, and staged in the
+#     MSI and the portable zip (components\grammars-<group>\), so the layout is ready, but nothing reads them.
+#   $true: ferrum.exe is built with `--features gpu` only (about 11.5 MB smaller) and loads the grammars from those DLLs.
+# Flip it only when the owed Windows loader run has passed: see "Windows grammars: the switch, and everything owed on Windows" in
+# docs\WINDOWS.md. The Windows grammar loader has never run on a real Windows machine.
+$GrammarsAsComponents = $false
+$ferrumFeatures = if ($GrammarsAsComponents) { "gpu" } else { "gpu,bundled-grammars" }
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
@@ -137,6 +153,19 @@ if ($Test) {
 }
 
 if ($Package) {
+    # A release carries the project's licence. The file needs the copyright holder's name and the year, which only the
+    # maintainer can give: until it exists a release is refused. -AllowNoLicense is for local test runs only.
+    $licenseFile = Join-Path $PSScriptRoot "LICENSE"
+    if (-not (Test-Path -LiteralPath $licenseFile)) {
+        if ($AllowNoLicense) {
+            Write-Warning "-AllowNoLicense: the repository has no LICENSE file. These packages are for LOCAL TESTING ONLY; do not release them."
+        } else {
+            throw "$licenseFile does not exist. Add the project's LICENSE file before packaging a release. (-AllowNoLicense lets a local test run go on without it; the result must not be released.)"
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "THIRD-PARTY-NOTICES.txt"))) {
+        throw "THIRD-PARTY-NOTICES.txt is missing: run scripts/third-party-notices.sh --out THIRD-PARTY-NOTICES.txt in WSL"
+    }
     # The Linux server is not embedded in ferrum.exe: it is a component, downloaded on demand and
     # checked against the size and SHA-256 compiled into the exe. So the package first builds the
     # components and their manifest, in WSL with scripts/release-components.sh (the static servers
@@ -158,6 +187,12 @@ if ($Package) {
     if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
     if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
     if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
+    # The licence notices of the grammar crates and the Rust standard library, beside the DLLs and in the components zip
+    # (release-components.sh writes them only when it builds the grammars itself, which it does not here).
+    $grammarNotices = Join-Path $PSScriptRoot "dist\components\ferrum-grammars-NOTICES.txt"
+    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/third-party-notices.sh --grammars --out dist/components/ferrum-grammars-NOTICES.txt
+    if ($LASTEXITCODE -ne 0) { throw "scripts/third-party-notices.sh --grammars failed in WSL (see its output above)" }
+    if (-not (Test-Path -LiteralPath $grammarNotices) -or (Get-Item -LiteralPath $grammarNotices).Length -eq 0) { throw "no $grammarNotices" }
     # ---- the grammar groups: four DLLs, built here (Linux builds the .so in release-components.sh) ----------
     # the user-writable store directory (a planted VCRUNTIME140.dll beside a verified grammar would load with no hash
     # check). A Rust cdylib for MSVC imports VCRUNTIME140.dll unless the CRT is static: hence +crt-static, set for these
@@ -243,24 +278,29 @@ if ($Package) {
         foreach ($f in $compFiles) { Copy-Item -LiteralPath (Join-Path $compDir $f) -Destination $zipStage }
         # The font's licences travel with it (the Linux script does the same in its zip) and sit beside it in dist\components.
         foreach ($l in $nerdLicences) { Copy-Item -LiteralPath $l.FullName -Destination $zipStage }
+        Copy-Item -LiteralPath $grammarNotices -Destination $zipStage
         Write-ZipFromDirectory $zipStage $compZip
     } finally { Remove-Item -Recurse -Force $zipStage -ErrorAction SilentlyContinue }
     $cza = [System.IO.Compression.ZipFile]::OpenRead($compZip)
     try { $czEntries = @($cza.Entries | ForEach-Object { $_.FullName }) } finally { $cza.Dispose() }
     if (@($czEntries | Where-Object { $_.Contains('\') -or $_.Contains('/') }).Count -ne 0) { throw "the components zip has an entry that is not at its root" }
-    foreach ($f in ($compFiles + @($nerdLicences | ForEach-Object { $_.Name }))) { if (-not ($czEntries -ccontains $f)) { throw "the components zip lacks $f" } }
+    foreach ($f in ($compFiles + @($nerdLicences | ForEach-Object { $_.Name }) + @("ferrum-grammars-NOTICES.txt"))) { if (-not ($czEntries -ccontains $f)) { throw "the components zip lacks $f" } }
 
     # The licences, per component: the font in dist\components is the font whose five licence files go beside it, the
     # server's and the grammars' crates pass the licence check (WSL: it needs cargo).
     Step "checking the licences of the components (scripts/check-licenses.sh --components)"
     wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/check-licenses.sh --components dist/components
     if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh --components dist/components failed in WSL (see its output above)" }
+    # ... and THIRD-PARTY-NOTICES.txt (committed, copied into the zip and the MSI) is what the script writes today.
+    Step "checking the licences of every crate and THIRD-PARTY-NOTICES.txt (scripts/check-licenses.sh)"
+    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/check-licenses.sh
+    if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh failed in WSL (see its output above)" }
     try {
         $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
         # No bundled symbols font: it is the component `symbols-font`, installed beside the exe by the
-        # MSI.
-        Step "cargo build --release -p ferrum --no-default-features --features gpu,bundled-grammars (components: $env:FERRUM_COMPONENTS_MANIFEST)"
-        cargo build --release -p ferrum --no-default-features --features gpu,bundled-grammars
+        # MSI. The grammars are inside the exe unless $GrammarsAsComponents (the switch at the top of this file).
+        Step "cargo build --release -p ferrum --no-default-features --features $ferrumFeatures (components: $env:FERRUM_COMPONENTS_MANIFEST)"
+        cargo build --release -p ferrum --no-default-features --features $ferrumFeatures
         if ($LASTEXITCODE -ne 0) { throw "release build failed" }
     } finally {
         Remove-Item Env:FERRUM_COMPONENTS_MANIFEST -ErrorAction SilentlyContinue
@@ -369,6 +409,31 @@ if ($Package) {
     $fontDir = Join-Path $bin "components\symbols-font"
     New-Item -ItemType Directory -Force -Path $fontDir | Out-Null
     Copy-Item $fontSrc (Join-Path $fontDir $fc[1])
+    # The grammar libraries for the MSI and the zip: components\grammars-<group>\<file> under $bin, each the file
+    # dist\components holds (the one the manifest compiled into the exe describes; size and SHA-256 proven here, as for the
+    # font). The MSI names them ferrum-grammars-<group>-<version>-windows-x86_64.dll (packaging\windows\ferrum.wxs).
+    # With the switch off (bundled grammars) the app does not read them.
+    $grammarStaged = @{}
+    foreach ($g in $grammarGroups) {
+        $gl = Get-Content -LiteralPath $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } |
+            Where-Object { $_.StartsWith("grammars-$g`t") } | Select-Object -First 1
+        if (-not $gl) { throw "no grammars-$g line in $manifest" }
+        $gc = $gl -split "`t"
+        $gsrc = Join-Path $PSScriptRoot ("dist\components\" + $gc[1])
+        if (-not (Test-Path -LiteralPath $gsrc)) { throw "the grammar library is missing: $gsrc" }
+        if ((Get-Item -LiteralPath $gsrc).Length -ne [int64]$gc[2]) { throw "$gsrc has not the size components.tsv lists ($($gc[2]))" }
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $gsrc).Hash.ToLowerInvariant() -ne $gc[3].Trim().ToLowerInvariant()) { throw "$gsrc has not the SHA-256 components.tsv lists" }
+        if ($gc[1] -cne "ferrum-grammars-$g-$Version-windows-x86_64.dll") { throw "ferrum.wxs installs ferrum-grammars-$g-$Version-windows-x86_64.dll but components.tsv names $($gc[1])" }
+        $gdir = Join-Path $bin "components\grammars-$g"
+        New-Item -ItemType Directory -Force -Path $gdir | Out-Null
+        Copy-Item -LiteralPath $gsrc -Destination (Join-Path $gdir $gc[1])
+        $grammarStaged[$g] = $gc[1]
+    }
+    # The licence notices (zip root and MSI install folder): the third-party notices of the exe (committed, checked
+    # current above), the grammar libraries' own, and the project's LICENSE when there is one.
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "THIRD-PARTY-NOTICES.txt") -Destination $bin
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dist\components\ferrum-grammars-NOTICES.txt") -Destination $bin
+    if (Test-Path -LiteralPath $licenseFile) { Copy-Item -LiteralPath $licenseFile -Destination $bin }
     # The empty feature marker the MSI installs under each name (packaging\windows\feature-marker.txt).
     $marker = Join-Path $PSScriptRoot "packaging\windows\feature-marker.txt"
     if (-not (Test-Path $marker) -or (Get-Item $marker).Length -ne 0) { throw "$marker must exist and be empty" }
@@ -403,6 +468,14 @@ if ($Package) {
     New-Item -ItemType Directory -Force -Path $zipFont | Out-Null
     Copy-Item (Join-Path $fontDir $fc[1]) (Join-Path $zipFont $fc[1])
     Copy-Item (Join-Path $bin "SymbolsNerdFont-*.txt") $zipFont
+    # The grammar libraries (components\grammars-<group>\, the layout the MSI installs) and the notices.
+    foreach ($g in $grammarGroups) {
+        $zg = Join-Path $stage "components\grammars-$g"
+        New-Item -ItemType Directory -Force -Path $zg | Out-Null
+        Copy-Item -LiteralPath (Join-Path $bin "components\grammars-$g\$($grammarStaged[$g])") -Destination $zg
+    }
+    Copy-Item -LiteralPath (Join-Path $bin "THIRD-PARTY-NOTICES.txt"), (Join-Path $bin "ferrum-grammars-NOTICES.txt") -Destination $stage
+    if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { Copy-Item -LiteralPath (Join-Path $bin "LICENSE") -Destination $stage }
     Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
     $zip = Join-Path $dist "Ferrum-$Version-x64.zip"
@@ -416,6 +489,9 @@ if ($Package) {
     $need = @("ferrum.exe", "features/installed", "components/symbols-font/$($fc[1])")
     $need += @($featureIds | ForEach-Object { "features/$_" })
     $need += @($fontLicences | ForEach-Object { "components/symbols-font/$_" })
+    $need += @($grammarGroups | ForEach-Object { "components/grammars-$_/$($grammarStaged[$_])" })
+    $need += @("THIRD-PARTY-NOTICES.txt", "ferrum-grammars-NOTICES.txt")
+    if (Test-Path -LiteralPath $licenseFile) { $need += "LICENSE" }
     foreach ($e in $need) { if (-not ($entries -ccontains $e)) { throw "the zip lacks $e" } }
     if ($entries -ccontains "features/collaboration") { throw "the zip holds features/collaboration: Collaboration is off at install" }
     if (@($entries | Where-Object { $_.StartsWith("features/") }).Count -ne ($featureIds.Count + 1)) { throw "the zip holds other files under features/ than installed and $($featureIds -join ', ')" }
@@ -427,7 +503,9 @@ if ($Package) {
         Step "MSI (WiX)"
         $msi = Join-Path $dist "Ferrum-$Version-x64.msi"
         Remove-Item -Force $msi -ErrorAction SilentlyContinue
-        wix build packaging\windows\ferrum.wxs -arch x64 -d "BinDir=$bin" -d "Version=$Version" -o $msi
+        $wixArgs = @("-d", "BinDir=$bin", "-d", "Version=$Version")
+        if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { $wixArgs += @("-d", "LicenseFile=$(Join-Path $bin 'LICENSE')") }
+        wix build packaging\windows\ferrum.wxs -arch x64 @wixArgs -o $msi
         if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
         Sign-File $msi
         Remove-Item -Force (Join-Path $dist "Ferrum-$Version-x64.wixpdb") -ErrorAction SilentlyContinue

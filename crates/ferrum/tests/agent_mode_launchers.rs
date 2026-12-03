@@ -336,6 +336,101 @@ fn the_windows_script_builds_the_grammar_dlls_the_safe_way() {
     assert!(at("scripts/check-licenses.sh --components dist/components") > at("Write-ZipFromDirectory $zipStage $compZip"));
 }
 
+/// The MSI's `SyntaxHighlighting` feature: four child features, one component and one DLL each,
+/// under `components\grammars-<group>\`, all Level 1, with new stable GUIDs; the components that existed keep
+/// theirs; WiX v4/v5 syntax only (a `Condition` is an attribute, never a child element).
+#[test]
+fn the_msi_has_the_syntax_highlighting_feature_with_four_child_features() {
+    let wxs = wxs_text();
+    xml_well_formed(&wxs).unwrap_or_else(|e| panic!("ferrum.wxs is not well-formed XML: {e}"));
+    let parent_at = wxs.find("<Feature Id=\"SyntaxHighlighting\" Title=\"Syntax highlighting\" Level=\"1\">").expect("the SyntaxHighlighting feature, Level 1");
+    let parent = &wxs[parent_at..];
+    // the parent ends at the </Feature> that follows the last child feature
+    let parent = &parent[..parent.find("<!-- Collaboration").expect("Collaboration follows")];
+    assert_eq!(parent.matches("<Feature Id=").count(), 5, "the parent and four children");
+    let groups = [("Web", "web", "0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0e"), ("Systems", "systems", "0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0f"), ("Scripting", "scripting", "0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a10"), ("Data", "data", "0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a11")];
+    for (cap, g, guid) in groups {
+        let start = parent.find(&format!("<Feature Id=\"Grammars{cap}\"")).unwrap_or_else(|| panic!("no feature Grammars{cap}"));
+        let feat = &parent[start..];
+        let feat = &feat[..feat.find("</Feature>").expect("closed")];
+        assert!(feat.lines().next().unwrap().contains("Level=\"1\""), "Grammars{cap} is Level 1: {feat}");
+        let c = component(&wxs, &format!("Grammars{cap}C"));
+        assert!(c.contains(&format!("Guid=\"{guid}\"")) && c.contains(&format!("Directory=\"Grammars{cap}Dir\"")), "{c}");
+        assert!(
+            c.contains(&format!("Source=\"$(var.BinDir)\\components\\grammars-{g}\\ferrum-grammars-{g}-$(var.Version)-windows-x86_64.dll\"")),
+            "the file the app reads, components/grammars-{g}/ferrum-grammars-{g}-<version>-windows-x86_64.dll\n{c}"
+        );
+        // per-user rule: the key path is an HKCU registry value, never a file; the folders go on uninstall
+        assert!(c.contains("Root=\"HKCU\"") && c.contains("KeyPath=\"yes\"") && c.contains(&format!("<RemoveFolder Id=\"RemoveGrammars{cap}Dir\"")), "{c}");
+        assert!(c.contains(&format!("<RemoveFolder Id=\"RemoveComponentsDir{cap}\" Directory=\"ComponentsDir\"")), "{c}");
+        assert!(feat.contains(&format!("<Component Id=\"Grammars{cap}C\"")), "the component sits in its own feature");
+        assert!(wxs.contains(&format!("<Directory Id=\"Grammars{cap}Dir\" Name=\"grammars-{g}\" />")));
+    }
+    // the notices of the grammar libraries: a component of the parent feature, outside the children
+    assert!(parent.contains("<Component Id=\"GrammarNotices\"") && component(&wxs, "GrammarNotices").contains("ferrum-grammars-NOTICES.txt"));
+    // the third-party notices and the LICENSE (when the build passes it) are a new component of Main
+    let notices = component(&wxs, "ThirdPartyNotices");
+    assert!(wxs_feature(&wxs, "Main").contains("<Component Id=\"ThirdPartyNotices\""));
+    assert!(notices.contains("THIRD-PARTY-NOTICES.txt") && notices.contains("<?ifdef LicenseFile?>") && notices.contains("$(var.LicenseFile)") && notices.contains("KeyPath=\"yes\""));
+    // WiX v4/v5: no <Condition> element anywhere, Condition only as an attribute
+    assert!(!wxs.contains("<Condition"), "WiX v4/v5: Condition is an attribute of Component, never a child element");
+    // GUIDs: unique; every one that existed before this task is still on its component
+    let mut guids: Vec<&str> = wxs.split("Guid=\"").skip(1).map(|r| &r[..36]).collect();
+    let n = guids.len();
+    guids.sort();
+    guids.dedup();
+    assert_eq!(guids.len(), n, "component GUIDs are unique");
+    for (id, guid) in [
+        ("FerrumExe", "a01"), ("StartMenu", "a02"), ("DesktopShortcutC", "a05"), ("UserPath", "a03"), ("ContextMenuReg", "a04"), ("UrlHandler", "a06"),
+        ("FeatureInstalled", "a07"), ("FeatureAgents", "a08"), ("FeatureCollaboration", "a09"), ("FeatureVault", "a0a"), ("FeatureRemote", "a0b"),
+        ("FeatureLanguageServers", "a0c"), ("SymbolsFont", "a0d"),
+    ] {
+        assert!(component(&wxs, id).contains(&format!("Guid=\"0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7{guid}\"")), "the GUID of {id} changed");
+    }
+    // the existing components got no new file: FerrumExe keeps its eight files
+    assert_eq!(component(&wxs, "FerrumExe").matches("<File ").count(), 8);
+    assert!(component_ids(&wxs).contains(&"SymbolsFont".to_string()));
+    // the header says the app does not read the DLLs while the exe has the grammars inside
+    assert!(wxs.contains("$GrammarsAsComponents") && wxs.contains("the app never"));
+}
+
+/// The Windows package: the switch near the top decides whether the exe has the
+/// grammars inside (today) or loads them; either way the DLLs are built, hashed and staged; a release needs a
+/// LICENSE file; the notices are staged and checked.
+#[test]
+fn the_windows_script_has_the_grammar_switch_the_licence_gate_and_stages_the_layout() {
+    let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap().replace("\r\n", "\n");
+    let at = |needle: &str| ps.find(needle).unwrap_or_else(|| panic!("build-windows.ps1 lacks {needle}"));
+    // the switch: one variable near the top, off, with its comment and its condition
+    assert!(ps.contains("$GrammarsAsComponents = $false"), "the switch is off today");
+    assert_eq!(ps.matches("$GrammarsAsComponents = ").count(), 1);
+    assert!(at("$GrammarsAsComponents = $false") < at("function Step"), "the switch sits at the top of the script");
+    assert!(ps.contains("THE SWITCH") && ps.contains("docs\\WINDOWS.md") && ps.contains("has never run on a real Windows machine"));
+    assert!(ps.contains("$ferrumFeatures = if ($GrammarsAsComponents) { \"gpu\" } else { \"gpu,bundled-grammars\" }"));
+    assert!(ps.contains("cargo build --release -p ferrum --no-default-features --features $ferrumFeatures"));
+    // the DLLs are still built, hashed into the manifest and in the components zip, whatever the switch says
+    assert!(at("cargo build --release --locked -p ferrum-grammar-pack") < at("cargo build --release -p ferrum --no-default-features"));
+    // the LICENSE gate: before anything is built, with the message and the explicit escape
+    assert!(ps.contains("[switch]$AllowNoLicense"));
+    assert!(ps.contains("Add the project's LICENSE file before packaging a release."));
+    assert!(at("Add the project's LICENSE file before packaging a release.") < at("building the components and their manifest in WSL"));
+    assert!(ps.contains("-AllowNoLicense: the repository has no LICENSE file") && ps.contains("LOCAL TESTING ONLY"));
+    // the notices: the grammar notice written in WSL beside the DLLs and into the zip, both checked current by the licence script
+    assert!(ps.contains("scripts/third-party-notices.sh --grammars --out dist/components/ferrum-grammars-NOTICES.txt"));
+    assert!(ps.contains("Copy-Item -LiteralPath $grammarNotices -Destination $zipStage"));
+    assert!(ps.contains("@(\"ferrum-grammars-NOTICES.txt\")") && ps.contains("the components zip lacks"));
+    assert!(ps.contains("wsl.exe --cd \"$PSScriptRoot\" -e bash -l scripts/check-licenses.sh\n"), "the default licence check (THIRD-PARTY-NOTICES.txt is current) runs in WSL");
+    // staged for the MSI and the zip: the four DLLs by the manifest line (size and hash proven), the notices, the LICENSE
+    assert!(ps.contains("Join-Path $bin \"components\\grammars-$g\"") && ps.contains("Join-Path $stage \"components\\grammars-$g\""));
+    assert!(ps.contains("ferrum.wxs installs ferrum-grammars-$g-$Version-windows-x86_64.dll but components.tsv names"));
+    assert!(ps.contains("has not the SHA-256 components.tsv lists"));
+    assert!(ps.contains("THIRD-PARTY-NOTICES.txt") && ps.contains("$need += @($grammarGroups | ForEach-Object { \"components/grammars-$_/$($grammarStaged[$_])\" })"));
+    assert!(ps.contains("$need += @(\"THIRD-PARTY-NOTICES.txt\", \"ferrum-grammars-NOTICES.txt\")"));
+    assert!(ps.contains("-d\", \"LicenseFile=") && ps.contains("@wixArgs"));
+    // the DLLs are staged after their hash was proven, and before the MSI is built
+    assert!(at("has not the SHA-256 components.tsv lists") < at("wix build packaging\\windows\\ferrum.wxs"));
+}
+
 #[test]
 fn the_xml_check_finds_broken_documents() {
     assert!(xml_well_formed("<a><b x=\"1>2\"/></a>").is_ok());

@@ -30,6 +30,14 @@
     it when turned off; an uninstall removes a key Ferrum wrote (RemoveRegistryKey below).
   * The symbols font is a component of Ferrum (components\symbols-font\ in the install folder,
     checked against the size and SHA-256 compiled into ferrum.exe), not part of the exe.
+  * Syntax highlighting (feature SyntaxHighlighting, four child features GrammarsWeb, GrammarsSystems,
+    GrammarsScripting and GrammarsData, all Level 1): the tree-sitter grammar libraries are components
+    too, components\grammars-<group>\ferrum-grammars-<group>-<version>-windows-x86_64.dll in the install
+    folder, each checked against the size and SHA-256 compiled into ferrum.exe. While build-windows.ps1
+    builds ferrum.exe with the grammars inside (its $GrammarsAsComponents switch is off) the app never
+    reads these files: they are installed so the layout is ready. The licence notices
+    (THIRD-PARTY-NOTICES.txt, ferrum-grammars-NOTICES.txt and, when the build passes -d LicenseFile=...,
+    LICENSE) are installed beside ferrum.exe.
   * No services, no auto-start, no telemetry; nothing is written outside HKCU and the
     install folder. User settings (%APPDATA%\Ferrum or similar) are NOT touched by uninstall.
   * Signing: done by build-windows.ps1 after `wix build` when FERRUM_SIGN is set.
@@ -58,6 +66,10 @@
           <Directory Id="FeaturesDir" Name="features" />
           <Directory Id="ComponentsDir" Name="components">
             <Directory Id="SymbolsFontDir" Name="symbols-font" />
+            <Directory Id="GrammarsWebDir" Name="grammars-web" />
+            <Directory Id="GrammarsSystemsDir" Name="grammars-systems" />
+            <Directory Id="GrammarsScriptingDir" Name="grammars-scripting" />
+            <Directory Id="GrammarsDataDir" Name="grammars-data" />
           </Directory>
         </Directory>
       </Directory>
@@ -116,11 +128,61 @@
         <RemoveFolder Id="RemoveSymbolsFontDir" Directory="SymbolsFontDir" On="uninstall" />
         <RemoveFolder Id="RemoveComponentsDir" Directory="ComponentsDir" On="uninstall" />
       </Component>
+      <!-- The licence notices of the third-party software in Ferrum (scripts/third-party-notices.sh),
+           and the project's LICENSE when the build has one. -->
+      <Component Id="ThirdPartyNotices" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a12" Directory="INSTALLFOLDER">
+        <File Id="THIRD_PARTY_NOTICES.txt" Source="$(var.BinDir)\THIRD-PARTY-NOTICES.txt" KeyPath="no" />
+        <?ifdef LicenseFile?>
+        <File Id="LICENSE" Source="$(var.LicenseFile)" KeyPath="no" />
+        <?endif?>
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="ThirdPartyNotices" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
       <Component Id="StartMenu" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a02" Directory="ProgramMenuFolder">
         <Shortcut Id="FerrumShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
         <Shortcut Id="FerrumAgentShortcut" Name="Ferrum Agent" Description="Ferrum in Agent Mode" Target="[INSTALLFOLDER]ferrum.exe" Arguments="--agent" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
+    </Feature>
+
+    <!-- Syntax highlighting: the grammar libraries, four groups. All Level 1: a
+         default install has them. The files are named for the version of this MSI (-d Version). -->
+    <Feature Id="SyntaxHighlighting" Title="Syntax highlighting" Level="1">
+      <Component Id="GrammarNotices" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a13" Directory="INSTALLFOLDER">
+        <File Id="ferrum_grammars_NOTICES.txt" Source="$(var.BinDir)\ferrum-grammars-NOTICES.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarNotices" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Feature Id="GrammarsWeb" Title="Web languages" Level="1">
+        <Component Id="GrammarsWebC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0e" Directory="GrammarsWebDir">
+          <File Id="ferrum_grammars_web.dll" Source="$(var.BinDir)\components\grammars-web\ferrum-grammars-web-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsWeb" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsWebDir" Directory="GrammarsWebDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirWeb" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
+      <Feature Id="GrammarsSystems" Title="Systems languages" Level="1">
+        <Component Id="GrammarsSystemsC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0f" Directory="GrammarsSystemsDir">
+          <File Id="ferrum_grammars_systems.dll" Source="$(var.BinDir)\components\grammars-systems\ferrum-grammars-systems-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsSystems" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsSystemsDir" Directory="GrammarsSystemsDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirSystems" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
+      <Feature Id="GrammarsScripting" Title="Scripting languages" Level="1">
+        <Component Id="GrammarsScriptingC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a10" Directory="GrammarsScriptingDir">
+          <File Id="ferrum_grammars_scripting.dll" Source="$(var.BinDir)\components\grammars-scripting\ferrum-grammars-scripting-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsScripting" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsScriptingDir" Directory="GrammarsScriptingDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirScripting" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
+      <Feature Id="GrammarsData" Title="Data and markup formats" Level="1">
+        <Component Id="GrammarsDataC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a11" Directory="GrammarsDataDir">
+          <File Id="ferrum_grammars_data.dll" Source="$(var.BinDir)\components\grammars-data\ferrum-grammars-data-$(var.Version)-windows-x86_64.dll" KeyPath="no" />
+          <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="GrammarsData" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveGrammarsDataDir" Directory="GrammarsDataDir" On="uninstall" />
+          <RemoveFolder Id="RemoveComponentsDirData" Directory="ComponentsDir" On="uninstall" />
+        </Component>
+      </Feature>
     </Feature>
 
     <!-- Collaboration: no UI, public property COLLABORATION (default 0). A fresh default install has no

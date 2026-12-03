@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # Linux packages for Ferrum, written to <repo>/dist:
 #   ferrum-<version>-x86_64.tar.gz   binary + features/ (markers) + components/<id>/<file> + desktop files + icons +
-#                                    README + licenses/ + install.sh (per-user, ~/.local/lib/ferrum, symlink in
-#                                    ~/.local/bin; install.sh --without symbols-font,server leaves components out)
+#                                    README + licenses/ (with THIRD-PARTY-NOTICES.txt) + install.sh (per-user,
+#                                    ~/.local/lib/ferrum, symlink in ~/.local/bin;
+#                                    install.sh --without symbols-font,server,grammars leaves components out)
 #   ferrum_<version>_amd64.deb       the binary at /usr/lib/ferrum/ferrum, the markers in /usr/lib/ferrum/features/;
-#                                    Recommends ferrum-symbols-font, Suggests ferrum-server
+#                                    Recommends ferrum-symbols-font and ferrum-grammars, Suggests ferrum-server
 #   ferrum-symbols-font_<version>_all.deb    /usr/lib/ferrum/components/symbols-font/<file> and its licences
 #   ferrum-server_<version>_amd64.deb        /usr/lib/ferrum/components/server-x86_64/<file>
+#   ferrum-grammars_<version>_amd64.deb      /usr/lib/ferrum/components/grammars-<group>/<file> for web, systems,
+#                                    scripting and data (x86_64 only), their notices; Depends on the glibc
+#                                    version the libraries need
 #                                    (the .debs are built with dpkg-deb: nothing else needed on Ubuntu / Debian)
 #   .rpm                             only when `rpmbuild` exists (it is skipped with a note otherwise)
 #   AppImage                         never built here: needs `appimagetool`
 #
 # Usage: scripts/package-linux.sh (--components DIR | --dev-no-components) [--allow-incomplete]
-#                                 [--check] [--bin PATH] [--no-build] [--out DIR] [--target-dir DIR]
+#                                 [--allow-no-license] [--check] [--bin PATH] [--no-build] [--out DIR]
+#                                 [--target-dir DIR]
 #   --components DIR      DIR holds components.tsv, written by scripts/release-components.sh. It is
 #                         the component list compiled into the binary (FERRUM_COMPONENTS_MANIFEST).
 #                         The package fails without that file; after the build,
@@ -23,17 +28,25 @@
 #                         without a list is never produced by accident.
 #   --allow-incomplete    accept a --components directory marked .incomplete (made with
 #                         release-components.sh --no-aarch64): development packages only
+#   --allow-no-license    a release (--components) needs the project's LICENSE file at the repository root and
+#                         fails without it ("Add the project's LICENSE file before packaging a release.").
+#                         This flag lets a LOCAL TEST RUN (--check) go on without it; it prints a loud warning
+#                         and the packages must not be released. Never the default.
 #   --check               after writing, verify the packages: dpkg-deb -c of each lists the expected paths (markers
 #                         included, no features/collaboration), the tar.gz lists features/ and components/,
-#                         install.sh into a temporary PREFIX (--without leaves no font) and the packaged binary
-#                         carries the component list. Exit non-zero on the first failure. Touches nothing outside
-#                         temporary directories.
+#                         install.sh into a temporary PREFIX (--without leaves no font, no grammar library) and
+#                         the packaged binary carries the component list; then every packaged grammar group is
+#                         loaded by the INSTALLED binary (script mode, fresh isolated profile): a file of the group
+#                         is opened, /components/grammars/<id> must become "loaded" and the document get tokens.
+#                         Exit non-zero on the first failure. Touches nothing outside temporary directories.
 #   --bin PATH            use this ferrum binary instead of building target/release/ferrum
 #   --no-build            do not run cargo (the binary must already exist)
 #   --out DIR             output directory (default <repo>/dist)
 #   --target-dir DIR      cargo target directory (default <repo>/target)
-# The server and the symbols font are never embedded in the editor: they are components (see
-# release-components.sh); the binary is built with --no-default-features --features gpu,bundled-grammars until the grammars are components.
+# The server, the symbols font and the grammars are never embedded in the editor: they are components
+# (see release-components.sh); the binary is built with --no-default-features --features gpu.
+# THIRD-PARTY-NOTICES.txt (scripts/third-party-notices.sh) is the committed file at the repository root;
+# the packages carry it, and the grammar packages the notice beside the libraries.
 # With --dev-no-components only the ferrum .deb and the tar.gz (without components/) are written.
 # Every package that carries the binary carries features/installed and a marker per feature except
 # Collaboration (the ids of crates/ferrum/src/features.rs).
@@ -51,6 +64,7 @@ COMPONENTS=""
 HAVE_COMPONENTS=0
 DEV_NO_COMPONENTS=0
 ALLOW_INCOMPLETE=0
+ALLOW_NO_LICENSE=0
 CHECK=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -63,6 +77,7 @@ while [ $# -gt 0 ]; do
       COMPONENTS="$2"; HAVE_COMPONENTS=1; shift 2;;
     --dev-no-components) DEV_NO_COMPONENTS=1; shift;;
     --allow-incomplete) ALLOW_INCOMPLETE=1; shift;;
+    --allow-no-license) ALLOW_NO_LICENSE=1; shift;;
     --check) CHECK=1; shift;;
     -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "unknown argument: $1" >&2; exit 2;;
@@ -92,10 +107,24 @@ if [ "$HAVE_COMPONENTS" = 1 ]; then
   MANIFEST="$(cd "$COMPONENTS" && pwd -P)/components.tsv"
 fi
 
+# A release carries the project's licence. The file needs the copyright holder's name and year, which only
+# the maintainer can give: until it exists a release is refused (a development package is not).
+LICENSE_FILE=""
+if [ "$HAVE_COMPONENTS" = 1 ]; then
+  if [ -f "$REPO/LICENSE" ]; then
+    LICENSE_FILE="$REPO/LICENSE"
+  elif [ "$ALLOW_NO_LICENSE" = 1 ]; then
+    echo "WARNING: --allow-no-license: the repository has no LICENSE file. These packages are for LOCAL TESTING ONLY; do not release them." >&2
+  else
+    echo "$REPO/LICENSE does not exist. Add the project's LICENSE file before packaging a release. (--allow-no-license lets a local test run go on without it; the result must not be released.)" >&2
+    exit 1
+  fi
+fi
+
 if [ -z "$BIN" ]; then
   if [ "$BUILD" = 1 ]; then
-    echo "==> cargo build --release -p ferrum --locked --no-default-features --features gpu,bundled-grammars"
-    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" FERRUM_COMPONENTS_MANIFEST="$MANIFEST" cargo build --release -p ferrum --locked --no-default-features --features gpu,bundled-grammars)
+    echo "==> cargo build --release -p ferrum --locked --no-default-features --features gpu"
+    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" FERRUM_COMPONENTS_MANIFEST="$MANIFEST" cargo build --release -p ferrum --locked --no-default-features --features gpu)
   fi
   BIN="$TARGET_DIR/release/ferrum"
 fi
@@ -118,7 +147,7 @@ jget() {
 import json, sys
 v = json.load(open(sys.argv[1]))
 for k in sys.argv[2].strip("/").split("/"):
-    v = v[k]
+    v = v[int(k)] if isinstance(v, list) else v[k]
 print(json.dumps(v) if not isinstance(v, str) else v)' "$1" "$2"
 }
 # The ferrum package carries no copy of the Nerd Font licence: a binary with the font inside would
@@ -134,7 +163,7 @@ no_bundled_font() {
   case "$src" in
     component|none) ;;
     *)
-      echo "$1 reports /fonts/symbols \"$src\" (want \"component\" or \"none\"; \"bundled\" means the font is compiled in): build with --no-default-features --features gpu,bundled-grammars" >&2
+      echo "$1 reports /fonts/symbols \"$src\" (want \"component\" or \"none\"; \"bundled\" means the font is compiled in): build with --no-default-features --features gpu" >&2
       return 1;;
   esac
 }
@@ -149,6 +178,8 @@ no_bundled_font "$BIN" || exit 1
 if [ "$HAVE_COMPONENTS" = 1 ]; then
   echo "==> checking the licences of the components"
   LIC_OUT="$(bash "$REPO/scripts/check-licenses.sh" --components "$COMPONENTS" 2>&1)" || { printf '%s\n' "$LIC_OUT" >&2; echo "scripts/check-licenses.sh --components $COMPONENTS failed (see above)" >&2; exit 1; }
+  # ... and THIRD-PARTY-NOTICES.txt, which every package carries, is what scripts/third-party-notices.sh writes today
+  LIC_OUT="$(bash "$REPO/scripts/check-licenses.sh" 2>&1)" || { printf '%s\n' "$LIC_OUT" >&2; echo "scripts/check-licenses.sh failed (see above)" >&2; exit 1; }
 fi
 if [ "$HAVE_COMPONENTS" = 1 ] && [ -f "$COMPONENTS/.incomplete" ]; then
   echo "WARNING: --allow-incomplete: the component list is incomplete; do not release these packages." >&2
@@ -248,13 +279,15 @@ A native, lightweight code editor.
 
 Install for your user (no root):   ./install.sh          (into ~/.local/lib/ferrum, with ~/.local/bin/ferrum linking to it;
                                                          make sure ~/.local/bin is on PATH)
-Leave components out:              ./install.sh --without symbols-font,server
+Leave components out:              ./install.sh --without symbols-font,server,grammars   (grammars: the four syntax-
+                                                         highlighting libraries; Ferrum offers to download them)
 Uninstall:                         ~/.local/share/ferrum/uninstall.sh   (or ./install.sh --uninstall)
 Run without installing:            ./ferrum [FOLDER-OR-FILE...]
 Agent Mode (chat-first window):    ./ferrum --agent   (the "Ferrum Agent" menu entry after install)
 
 features/ holds the choices of this package (Ferrum reads them at its first start); components/ holds the
-optional components (the symbols font, the remote server). Both sit next to the ferrum binary.
+optional components (the symbols font, the remote server, the syntax-highlighting grammars for x86_64). Both sit
+next to the ferrum binary. licenses/THIRD-PARTY-NOTICES.txt lists the licences of the software inside.
 Settings live in ~/.config/ferrum; nothing is removed from there on uninstall.
 Full instructions: INSTALL.md (shipped beside this file).
 EOF
@@ -293,7 +326,19 @@ put_component() {
   install -D -m 644 "$src" "$root/$id/$file"
 }
 COMPONENT_IDS=()
-[ "$HAVE_COMPONENTS" = 1 ] && COMPONENT_IDS=(symbols-font server-x86_64)
+GRAMMAR_GROUPS=(web systems scripting data)
+GRAMMAR_IDS=()
+for g in "${GRAMMAR_GROUPS[@]}"; do GRAMMAR_IDS+=("grammars-$g"); done
+[ "$HAVE_COMPONENTS" = 1 ] && COMPONENT_IDS=(symbols-font server-x86_64 "${GRAMMAR_IDS[@]}")
+# The notices: THIRD-PARTY-NOTICES.txt is committed and checked current (scripts/check-licenses.sh); the grammar
+# libraries' own notice is beside them in the --components directory (release-components.sh writes it).
+NOTICES="$REPO/THIRD-PARTY-NOTICES.txt"
+[ -s "$NOTICES" ] || { echo "no $NOTICES: run scripts/third-party-notices.sh --out THIRD-PARTY-NOTICES.txt" >&2; exit 1; }
+GRAMMAR_NOTICES=""
+if [ "$HAVE_COMPONENTS" = 1 ]; then
+  GRAMMAR_NOTICES="$COMPONENTS/ferrum-grammars-NOTICES.txt"
+  [ -s "$GRAMMAR_NOTICES" ] || { echo "no $GRAMMAR_NOTICES (release-components.sh writes it beside the grammar libraries)" >&2; exit 1; }
+fi
 
 # ---- tar.gz -----------------------------------------------------------------------------------
 TARNAME="ferrum-$VERSION-x86_64"
@@ -309,13 +354,21 @@ for id in "${COMPONENT_IDS[@]+"${COMPONENT_IDS[@]}"}"; do put_component "$id" "$
 # archive because the archive carries the font as a component.
 mkdir -p "$T/licenses"
 cp "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$T/licenses/"
+cp "$NOTICES" "$T/licenses/THIRD-PARTY-NOTICES.txt"
+[ -z "$GRAMMAR_NOTICES" ] || cp "$GRAMMAR_NOTICES" "$T/licenses/ferrum-grammars-NOTICES.txt"
+[ -z "$LICENSE_FILE" ] || cp "$LICENSE_FILE" "$T/licenses/LICENSE"
+chmod 644 "$T"/licenses/*
 cat > "$T/install.sh" <<'EOF'
 #!/bin/sh
 # Per-user install of Ferrum (no root). Usage: ./install.sh [--without LIST] | --uninstall
 #   Ferrum goes to PREFIX/lib/ferrum (the binary, features/, components/ and licenses/ together:
 #   Ferrum reads them next to itself) and PREFIX/bin/ferrum is a symlink to it. PREFIX defaults
 #   to ~/.local.
-#   --without LIST   leave components out; LIST is comma separated: symbols-font, server
+#   --without LIST   leave components out; LIST is comma separated: symbols-font, server, grammars
+#                    (grammars: all four syntax-highlighting libraries; grammars-web, grammars-systems,
+#                    grammars-scripting and grammars-data name one group). Only what this installer puts
+#                    in PREFIX/lib/ferrum is affected: the components Ferrum downloaded (PREFIX/share/ferrum)
+#                    are never touched.
 #   --uninstall      remove what this installer put in PREFIX (the symlink layout and an older
 #                    plain-file one); components Ferrum downloaded and settings stay
 # FERRUM_NO_DESKTOP_REGISTER=1 skips the desktop-database and icon-cache calls.
@@ -355,7 +408,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --uninstall) UNINSTALL=1; shift;;
     --without)
-      [ $# -ge 2 ] || { echo "--without needs a list: symbols-font, server" >&2; exit 2; }
+      [ $# -ge 2 ] || { echo "--without needs a list: symbols-font, server, grammars" >&2; exit 2; }
       WITHOUT="$WITHOUT,$2"; WITHOUT_GIVEN=1; shift 2;;
     --without=*) WITHOUT="$WITHOUT,${1#--without=}"; WITHOUT_GIVEN=1; shift;;
     -h|--help) sed -n '2,/^set -eu/{/^set -eu/!p;}' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
@@ -373,13 +426,15 @@ for w in $WITHOUT; do
     "") ;;
     symbols-font) SKIP="${SKIP}symbols-font,"; NAMED=1;;
     server|server-x86_64) SKIP="${SKIP}server-x86_64,"; NAMED=1;;
-    *) IFS="$OLDIFS"; echo "--without: unknown component '$w' (symbols-font, server)" >&2; exit 2;;
+    grammars) SKIP="${SKIP}grammars-web,grammars-systems,grammars-scripting,grammars-data,"; NAMED=1;;
+    grammars-web|grammars-systems|grammars-scripting|grammars-data) SKIP="${SKIP}${w},"; NAMED=1;;
+    *) IFS="$OLDIFS"; echo "--without: unknown component '$w' (symbols-font, server, grammars)" >&2; exit 2;;
   esac
 done
 IFS="$OLDIFS"
 set +f
 if [ "$WITHOUT_GIVEN" = 1 ] && [ "$NAMED" = 0 ]; then
-  echo "--without needs at least one component: symbols-font, server" >&2
+  echo "--without needs at least one component: symbols-font, server, grammars" >&2
   exit 2
 fi
 
@@ -506,6 +561,8 @@ echo "tar.gz: $FINAL_OUT/$(basename "$TAR")"
 #                      /usr/lib/ferrum/features/; Recommends ferrum-symbols-font, Suggests ferrum-server
 # ferrum-symbols-font  /usr/lib/ferrum/components/symbols-font/<file> and its licences
 # ferrum-server        /usr/lib/ferrum/components/server-x86_64/<file>
+# ferrum-grammars      /usr/lib/ferrum/components/grammars-<group>/<file> (four), x86_64 only (the libraries are
+#                      built for x86_64 only), Depends: libc6 (>= the newest GLIBC_x.y the four libraries use)
 # Components exist only with --components (the split packages need the list that names their files).
 # Depends: the shared libraries the binary is linked against (objdump NEEDED) -> glibc and libgcc.
 # glibc floor: the newest GLIBC_x.y symbol version the binary references (so it follows the
@@ -545,6 +602,8 @@ for s in "$ICONS"/*; do
   done
 done
 install -m 644 "$STAGE/README.txt" "$D/usr/share/doc/ferrum/README"
+install -m 644 "$NOTICES" "$D/usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt"
+[ -z "$LICENSE_FILE" ] || install -m 644 "$LICENSE_FILE" "$D/usr/share/doc/ferrum/LICENSE"
 install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INSTALL.md"
 install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$D/usr/share/doc/ferrum/"
 cat > "$D/usr/share/doc/ferrum/copyright" <<EOF
@@ -558,9 +617,12 @@ Bundled fonts (compiled into the binary), SIL Open Font License 1.1:
 
 The Symbols Nerd Font (the terminal's symbol fallback) is not part of this package: it is the
 ferrum-symbols-font package, with its own licences.
+
+The licences of the third-party software inside this package (Rust crates and the Rust standard
+library): /usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt
 EOF
 RECOMMENDS="libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1"
-[ "$HAVE_COMPONENTS" = 1 ] && RECOMMENDS="ferrum-symbols-font, $RECOMMENDS"
+[ "$HAVE_COMPONENTS" = 1 ] && RECOMMENDS="ferrum-symbols-font, ferrum-grammars, $RECOMMENDS"
 SUGGESTS_LINE=""
 [ "$HAVE_COMPONENTS" = 1 ] && SUGGESTS_LINE="Suggests: ferrum-server"
 SIZE_KB="$(du -sk "$D" | cut -f1)"
@@ -580,8 +642,9 @@ Installed-Size: $SIZE_KB
 Maintainer: Ferrum contributors <noreply@invalid>
 Description: Native, lightweight code editor
  Ferrum is a native code editor with VS Code's layout and keybindings, built for
- low idle CPU and energy use. Settings are in ~/.config/ferrum. The symbols font and
- the remote server are separate packages (ferrum-symbols-font, ferrum-server).
+ low idle CPU and energy use. Settings are in ~/.config/ferrum. The symbols font, the
+ syntax-highlighting grammars and the remote server are separate packages
+ (ferrum-symbols-font, ferrum-grammars, ferrum-server).
 EOF
 } > "$D/DEBIAN/control"
 cat > "$D/DEBIAN/postinst" <<'EOF'
@@ -650,8 +713,10 @@ EOF
   put_component server-x86_64 "$SD/usr/lib/ferrum/components"
   cat > "$SD/usr/share/doc/ferrum-server/copyright" <<EOF
 ferrum-server $VERSION. MIT licence (see the source repository).
+The licences of the third-party software inside it: /usr/share/doc/ferrum-server/THIRD-PARTY-NOTICES.txt
 EOF
   chmod 644 "$SD/usr/share/doc/ferrum-server/copyright"
+  install -m 644 "$NOTICES" "$SD/usr/share/doc/ferrum-server/THIRD-PARTY-NOTICES.txt"
   cat > "$SD/DEBIAN/control" <<EOF
 Package: ferrum-server
 Version: $VERSION
@@ -669,6 +734,48 @@ EOF
   pack_deb "$SD" "$SERVER_DEB"
   echo "deb: $FINAL_OUT/$(basename "$SERVER_DEB")"
   DEBS+=("$SERVER_DEB")
+
+  # ferrum-grammars: the four syntax-highlighting libraries (x86_64 only). They need glibc >= the newest
+  # GLIBC_x.y symbol version any of them references (as built on this machine), and libgcc_s.
+  GD="$WORK/deb-grammars"
+  mkdir -p "$GD/DEBIAN" "$GD/usr/share/doc/ferrum-grammars"
+  for gid in "${GRAMMAR_IDS[@]}"; do put_component "$gid" "$GD/usr/lib/ferrum/components"; done
+  GRAMMAR_GLIBC=""
+  for so in "$GD"/usr/lib/ferrum/components/grammars-*/*.so; do
+    gl="$(objdump -T "$so" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)"
+    GRAMMAR_GLIBC="$(printf '%s\n%s\n' "$GRAMMAR_GLIBC" "$gl" | sort -Vu | tail -1)"
+    if objdump -p "$so" | awk '$1 == "NEEDED" {print $2}' | grep -v -E '^(libc\.so|libm\.so|libgcc_s\.so|libdl\.so|libpthread\.so|ld-linux)' | grep -q .; then
+      echo "$so needs a library the ferrum-grammars package does not declare" >&2; exit 1
+    fi
+  done
+  [ -n "$GRAMMAR_GLIBC" ] || { echo "could not read the glibc version the grammar libraries need" >&2; exit 1; }
+  install -m 644 "$GRAMMAR_NOTICES" "$GD/usr/share/doc/ferrum-grammars/ferrum-grammars-NOTICES.txt"
+  cat > "$GD/usr/share/doc/ferrum-grammars/copyright" <<EOF
+ferrum-grammars $VERSION: the tree-sitter grammars of Ferrum's syntax highlighting, as four
+libraries (web, systems, scripting, data), x86_64 only. Ferrum is MIT licensed (see the source
+repository); the grammars are MIT licensed crates. The licences of everything inside the
+libraries (the grammar crates and the Rust standard library):
+  /usr/share/doc/ferrum-grammars/ferrum-grammars-NOTICES.txt
+EOF
+  chmod 644 "$GD/usr/share/doc/ferrum-grammars/copyright"
+  cat > "$GD/DEBIAN/control" <<EOF
+Package: ferrum-grammars
+Version: $VERSION
+Section: editors
+Priority: optional
+Architecture: amd64
+Depends: ferrum (= $VERSION), libc6 (>= $GRAMMAR_GLIBC), libgcc-s1
+Installed-Size: $(du -sk "$GD" | cut -f1)
+Maintainer: Ferrum contributors <noreply@invalid>
+Description: Syntax-highlighting grammars for the Ferrum editor
+ The tree-sitter grammars Ferrum uses to highlight code (web, systems, scripting and
+ data languages) as four libraries. Without them Ferrum shows plain text and offers
+ to download them. Available for x86_64 only.
+EOF
+  GRAMMARS_DEB="$OUT/ferrum-grammars_${VERSION}_amd64.deb"
+  pack_deb "$GD" "$GRAMMARS_DEB"
+  echo "deb: $FINAL_OUT/$(basename "$GRAMMARS_DEB")  (Depends: libc6 (>= $GRAMMAR_GLIBC))"
+  DEBS+=("$GRAMMARS_DEB")
 fi
 
 # ---- .rpm / AppImage --------------------------------------------------------------------------
@@ -709,9 +816,11 @@ if [ "$CHECK" = 1 ]; then
   want "$P" usr/lib/ferrum/features/installed "ferrum.deb"
   for id in "${FEATURE_IDS[@]}"; do want "$P" "usr/lib/ferrum/features/$id" "ferrum.deb"; done
   unwanted "$P" usr/lib/ferrum/features/collaboration "ferrum.deb"
+  want "$P" usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt "ferrum.deb"
   [ "$(printf '%s\n' "$P" | grep -c '^usr/lib/ferrum/features/')" = "$(( ${#FEATURE_IDS[@]} + 1 ))" ] || fail "ferrum.deb holds other files under features/ than installed and ${FEATURE_IDS[*]}"
   if [ "$HAVE_COMPONENTS" = 1 ]; then
     dpkg-deb -f "$DEB" Recommends | grep -q 'ferrum-symbols-font' || fail "ferrum.deb does not Recommend ferrum-symbols-font"
+    dpkg-deb -f "$DEB" Recommends | grep -q 'ferrum-grammars' || fail "ferrum.deb does not Recommend ferrum-grammars"
     dpkg-deb -f "$DEB" Suggests | grep -q 'ferrum-server' || fail "ferrum.deb does not Suggest ferrum-server"
     unwanted "$P" usr/lib/ferrum/components "ferrum.deb"
     FONT_FILE="$(awk -F'\t' '$1 == "symbols-font" { print $2; exit }' "$MANIFEST")"
@@ -723,7 +832,21 @@ if [ "$CHECK" = 1 ]; then
     unwanted "$FP" usr/lib/ferrum/ferrum "ferrum-symbols-font.deb"
     SP="$(deb_paths "$SERVER_DEB")"
     want "$SP" "usr/lib/ferrum/components/server-x86_64/$SERVER_FILE" "ferrum-server.deb"
+    want "$SP" usr/share/doc/ferrum-server/THIRD-PARTY-NOTICES.txt "ferrum-server.deb"
     unwanted "$SP" usr/lib/ferrum/ferrum "ferrum-server.deb"
+    # the grammars package: four libraries, their notice, x86_64 only, a glibc floor
+    GP="$(deb_paths "$GRAMMARS_DEB")"
+    for g in "${GRAMMAR_GROUPS[@]}"; do
+      gfile="$(awk -F'\t' -v id="grammars-$g" '$1 == id { print $2; exit }' "$MANIFEST")"
+      want "$GP" "usr/lib/ferrum/components/grammars-$g/$gfile" "ferrum-grammars.deb"
+    done
+    [ "$(printf '%s\n' "$GP" | grep -c '^usr/lib/ferrum/components/grammars-[a-z]*/.')" = 4 ] || fail "ferrum-grammars.deb does not hold exactly four libraries"
+    want "$GP" usr/share/doc/ferrum-grammars/ferrum-grammars-NOTICES.txt "ferrum-grammars.deb"
+    want "$GP" usr/share/doc/ferrum-grammars/copyright "ferrum-grammars.deb"
+    unwanted "$GP" usr/lib/ferrum/ferrum "ferrum-grammars.deb"
+    [ "$(dpkg-deb -f "$GRAMMARS_DEB" Architecture)" = amd64 ] || fail "ferrum-grammars.deb is not Architecture: amd64"
+    dpkg-deb -f "$GRAMMARS_DEB" Depends | grep -qE 'libc6 \(>= [0-9.]+\)' || fail "ferrum-grammars.deb has no libc6 (>= ...) dependency"
+    dpkg-deb -f "$GRAMMARS_DEB" Depends | grep -q "ferrum (= $VERSION)" || fail "ferrum-grammars.deb does not depend on ferrum (= $VERSION)"
   fi
 
   TP="$(tar -tzf "$TAR" | sed 's|/$||')"
@@ -737,7 +860,13 @@ if [ "$CHECK" = 1 ]; then
     want "$TP" "$TARNAME/components" "the tar.gz"
     want "$TP" "$TARNAME/components/symbols-font/$FONT_FILE" "the tar.gz"
     want "$TP" "$TARNAME/components/server-x86_64/$SERVER_FILE" "the tar.gz"
+    for g in "${GRAMMAR_GROUPS[@]}"; do
+      gfile="$(awk -F'\t' -v id="grammars-$g" '$1 == id { print $2; exit }' "$MANIFEST")"
+      want "$TP" "$TARNAME/components/grammars-$g/$gfile" "the tar.gz"
+    done
+    want "$TP" "$TARNAME/licenses/ferrum-grammars-NOTICES.txt" "the tar.gz"
   fi
+  want "$TP" "$TARNAME/licenses/THIRD-PARTY-NOTICES.txt" "the tar.gz"
 
   # install.sh into a temporary PREFIX and HOME (never the real ones)
   tar -xzf "$TAR" -C "$CK"
@@ -761,9 +890,27 @@ if [ "$CHECK" = 1 ]; then
     run_install "$CK/p-nofont" --without symbols-font
     [ ! -e "$CK/p-nofont/lib/ferrum/components/symbols-font" ] || fail "install.sh --without symbols-font left the font"
     [ -f "$CK/p-nofont/lib/ferrum/components/server-x86_64/$SERVER_FILE" ] || fail "install.sh --without symbols-font removed the server"
-    run_install "$CK/p-none" --without symbols-font,server
-    [ -z "$(ls -A "$CK/p-none/lib/ferrum/components" 2>/dev/null)" ] || fail "install.sh --without symbols-font,server left components"
+    for g in "${GRAMMAR_GROUPS[@]}"; do
+      gfile="$(awk -F'\t' -v id="grammars-$g" '$1 == id { print $2; exit }' "$MANIFEST")"
+      [ -f "$CK/p-run/lib/ferrum/components/grammars-$g/$gfile" ] || fail "install.sh left out grammars-$g without --without"
+    done
+    run_install "$CK/p-none" --without symbols-font,server,grammars
+    [ -z "$(ls -A "$CK/p-none/lib/ferrum/components" 2>/dev/null)" ] || fail "install.sh --without symbols-font,server,grammars left components"
+    # --without grammars: no grammar library of this installer is left (the others stay), and what Ferrum
+    # downloaded into PREFIX/share/ferrum/components (the user's component store) is never touched
+    mkdir -p "$CK/p-nogram/share/ferrum/components/grammars-web/$VERSION"
+    printf 'downloaded' > "$CK/p-nogram/share/ferrum/components/grammars-web/$VERSION/stored.so"
+    run_install "$CK/p-nogram" --without grammars
+    [ -z "$(find "$CK/p-nogram/lib/ferrum" -name 'ferrum-grammars-*.so' 2>/dev/null)" ] || fail "install.sh --without grammars left a grammar library"
+    [ ! -e "$CK/p-nogram/lib/ferrum/components/grammars-web" ] || fail "install.sh --without grammars left a grammar folder"
+    { [ -f "$CK/p-nogram/lib/ferrum/components/symbols-font/$FONT_FILE" ] && [ -f "$CK/p-nogram/lib/ferrum/components/server-x86_64/$SERVER_FILE" ]; } || fail "install.sh --without grammars removed the font or the server"
+    [ "$(cat "$CK/p-nogram/share/ferrum/components/grammars-web/$VERSION/stored.so")" = downloaded ] || fail "install.sh --without grammars touched the component store"
+    run_install "$CK/p-nogram" --uninstall
+    [ "$(cat "$CK/p-nogram/share/ferrum/components/grammars-web/$VERSION/stored.so" 2>/dev/null)" = downloaded ] || fail "install.sh --uninstall touched the component store"
+    run_install "$CK/p-one" --without grammars-data
+    { [ ! -e "$CK/p-one/lib/ferrum/components/grammars-data" ] && [ -d "$CK/p-one/lib/ferrum/components/grammars-web" ]; } || fail "install.sh --without grammars-data did not leave exactly that group out"
   fi
+  [ -f "$CK/p-run/lib/ferrum/licenses/THIRD-PARTY-NOTICES.txt" ] || fail "install.sh did not install the third-party notices"
   [ -f "$CK/p-run/lib/ferrum/licenses/SymbolsNerdFont-NOTICE.txt" ] || fail "install.sh did not install licenses/"
   { [ -f "$CK/p-run/lib/ferrum/features/installed" ] && [ ! -e "$CK/p-run/lib/ferrum/features/collaboration" ]; } || fail "install.sh: the markers are wrong"
   { [ -L "$CK/p-run/bin/ferrum" ] && [ "$(readlink -f "$CK/p-run/bin/ferrum")" = "$(readlink -f "$CK/p-run/lib/ferrum/ferrum")" ]; } || fail "install.sh: bin/ferrum is not a symlink to lib/ferrum/ferrum"
@@ -781,6 +928,51 @@ if [ "$CHECK" = 1 ]; then
   fi
   [ "$(jget "$CK/run3/state.json" /fonts/symbols)" != bundled ] || fail "the installed binary bundles the symbols font"
 
+  # The release smoke test: every packaged grammar group is loaded by the INSTALLED binary (through the
+  # symlink, from the install directory's components/, the store empty) in script mode. Each run has a
+  # fresh HOME, config, state and components directory and no XDG variables, like ferrum_dump. A file of
+  # the group is opened; the group must become "loaded", be mapped from the install directory, and the
+  # document must get syntax tokens. A binary with the grammars inside would leave the group "untried":
+  # the check fails for it, so it also proves the release binary was built without bundled-grammars.
+  if [ "$HAVE_COMPONENTS" = 1 ]; then
+    smoke_group() { # GROUP FILE CONTENT
+      local g="$1" file="$2" body="$3" d="$CK/smoke-$1"
+      mkdir -p "$d/home" "$d/config" "$d/state" "$d/components" "$d/ws"
+      printf '%s' "$body" > "$d/ws/$file"
+      {
+        printf 'cmd workbench.test.open {"path": "%s"}\n' "$d/ws/$file"
+        printf 'wait-for 15000 /active/loaded == true\n'
+        printf 'wait-state 15000 /components/grammars/grammars-%s "loaded"\n' "$g"
+        printf 'wait-for 15000 /docs/0/syntax/tokens > 0\n'
+        printf 'dump-state %s\n' "$d/state.json"
+      } > "$d/script.txt"
+      env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u XDG_DATA_DIRS -u FERRUM_INSTALL_DIR -u FERRUM_TEST_COMPONENTS_MANIFEST \
+        HOME="$d/home" FERRUM_CONFIG_DIR="$d/config" FERRUM_STATE_DIR="$d/state" FERRUM_COMPONENTS_DIR="$d/components" \
+        timeout 120 "$CK/p-run/bin/ferrum" --no-render --size 1440x900 --script "$d/script.txt" > "$d/run.log" 2>&1 \
+        || { tail -n 20 "$d/run.log" >&2; fail "smoke test: the installed binary did not load grammars-$g and highlight $file"; }
+      [ "$(jget "$d/state.json" "/components/grammars/grammars-$g")" = loaded ] || fail "smoke test: grammars-$g is not loaded"
+      [ "$(jget "$d/state.json" "/components/grammarDiscards/grammars-$g")" = 0 ] || fail "smoke test: a copy of grammars-$g was discarded"
+      python3 -I -c '
+import json, sys
+st = json.load(open(sys.argv[1]))
+want = sys.argv[2]
+maps = [m[1] for m in st["components"]["grammarMappings"]]
+sys.exit(0 if maps and all(m.startswith(want) for m in maps) else 1)' "$d/state.json" "$(readlink -f "$CK/p-run/lib/ferrum/components/grammars-$g")/" \
+        || fail "smoke test: grammars-$g was not mapped from the install directory"
+      [ "$(jget "$d/state.json" /docs/0/syntax/tokens)" -gt 0 ] || fail "smoke test: $file has no syntax tokens"
+      echo "check: smoke test: grammars-$g loaded from the installed layout, $file highlighted ($(jget "$d/state.json" /docs/0/syntax/tokens) tokens)"
+    }
+    smoke_group web a.html '<!doctype html><html><body><p class="a">hi</p></body></html>
+'
+    smoke_group systems a.rs 'fn main() { let x: u32 = 1; println!("{x}"); }
+'
+    smoke_group scripting a.py 'def f(x):
+    return x + 1
+'
+    smoke_group data a.json '{"a": [1, 2, true], "b": null}
+'
+  fi
+
   # a re-install over a full install honours --without; what Ferrum downloaded into PREFIX/share/ferrum survives
   mkdir -p "$CK/p-run/share/ferrum/components/x"
   printf 'downloaded' > "$CK/p-run/share/ferrum/components/x/y"
@@ -794,6 +986,7 @@ if [ "$CHECK" = 1 ]; then
 
   # refusals, each before anything is written
   refuses_install "$CK/p-bad" --without nonsense || fail "install.sh accepted an unknown --without name"
+  refuses_install "$CK/p-bad" --without grammars-nope || fail "install.sh accepted an unknown grammar group"
   refuses_install "$CK/p-bad" --without , || fail "install.sh accepted an empty --without list"
   refuses_install "$CK/p-bad" --without= || fail "install.sh accepted an empty --without= list"
   refuses_install "$CK/we\$ird" || fail "install.sh accepted a PREFIX with a dollar sign"

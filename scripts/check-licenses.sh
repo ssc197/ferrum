@@ -29,6 +29,11 @@
 # when a licence file is not the text of a licence it names, when the expression needs a
 # licence that neither the crate list nor [asset-licenses] allows, or when a font file in a
 # listed directory is not listed.
+# Third-party notices (scripts/third-party-notices.sh): without -p and --components, the file
+# THIRD-PARTY-NOTICES.txt at the root must be what the script writes now (regenerate and commit it when
+# Cargo.lock changes). With --components DIR holding grammar libraries, ferrum-grammars-NOTICES.txt must
+# be beside them and in every ferrum-components-*.zip of DIR, and be what the script writes with
+# --grammars. The allow-list check is unchanged: a crate with a licence outside it still fails.
 # A crate with no licence field (only a licence file) fails until it is listed. Prints the
 # failing crates and exits 1 if there is any; never changes a crate. Needs cargo and
 # python3; reads Cargo.lock as is (--locked). FERRUM_LICENSES_ALLOWED names another allow-list file.
@@ -55,10 +60,11 @@ if [ -n "$COMPONENTS" ]; then
   COMPONENTS="$(cd "$COMPONENTS" && pwd -P)"
 fi
 META="$(mktemp)"
-trap 'rm -f "$META"' EXIT
+trap 'rm -f "$META" "$META.notices"' EXIT
 cargo metadata --manifest-path "$REPO/Cargo.toml" --format-version 1 --locked > "$META"
 
-python3 -I - "$META" "$ALLOWED" "$LIST" "$COMPONENTS" "${ROOTS[@]}" <<'PY'
+RC=0
+python3 -I - "$META" "$ALLOWED" "$LIST" "$COMPONENTS" "${ROOTS[@]}" <<'PY' || RC=$?
 import hashlib, json, os, re, sys
 
 meta_path, allowed_path, list_all, comp_dir, roots = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4], sys.argv[5:]
@@ -358,3 +364,59 @@ if asset_failed:
     sys.exit(1)
 print("all allowed")
 PY
+
+# ---- the third-party notices (scripts/third-party-notices.sh) -------------------------------------
+# Default mode (every crate, no -p): THIRD-PARTY-NOTICES.txt at the root is what the script writes now.
+# --components DIR holding grammar libraries: ferrum-grammars-NOTICES.txt beside them and in each offline
+# zip, and it is what the script writes now. (Not checked with -p: that is a partial run.)
+NOTICE_PROBLEMS=()
+if [ -z "$COMPONENTS" ] && [ "${#ROOTS[@]}" = 0 ]; then
+  if [ ! -f "$REPO/THIRD-PARTY-NOTICES.txt" ]; then
+    NOTICE_PROBLEMS+=("THIRD-PARTY-NOTICES.txt is missing: run scripts/third-party-notices.sh --out THIRD-PARTY-NOTICES.txt")
+  else
+    bash "$REPO/scripts/third-party-notices.sh" --out "$META.notices" || NOTICE_PROBLEMS+=("scripts/third-party-notices.sh failed (see above)")
+    if [ -f "$META.notices" ] && ! cmp -s "$META.notices" "$REPO/THIRD-PARTY-NOTICES.txt"; then
+      NOTICE_PROBLEMS+=("THIRD-PARTY-NOTICES.txt is out of date (a dependency changed): run scripts/third-party-notices.sh --out THIRD-PARTY-NOTICES.txt and commit it")
+    fi
+  fi
+elif [ -n "$COMPONENTS" ] && grep -q '^grammars-' "$COMPONENTS/components.tsv"; then
+  NOTE="ferrum-grammars-NOTICES.txt"
+  bash "$REPO/scripts/third-party-notices.sh" --grammars --out "$META.notices" || NOTICE_PROBLEMS+=("scripts/third-party-notices.sh --grammars failed (see above)")
+  if [ -f "$META.notices" ]; then
+    if [ ! -s "$COMPONENTS/$NOTE" ]; then
+      NOTICE_PROBLEMS+=("$NOTE is not beside the grammar libraries in $COMPONENTS (release-components.sh writes it)")
+    elif ! cmp -s "$META.notices" "$COMPONENTS/$NOTE"; then
+      NOTICE_PROBLEMS+=("$NOTE in $COMPONENTS is not what scripts/third-party-notices.sh --grammars writes now")
+    fi
+    for zp in "$COMPONENTS"/ferrum-components-*.zip; do
+      [ -f "$zp" ] || continue
+      ZR="$(python3 -I -c '
+import sys, zipfile
+try:
+    with zipfile.ZipFile(sys.argv[1]) as z:
+        try:
+            data = z.read(sys.argv[2])
+        except KeyError:
+            print("missing"); sys.exit(0)
+    print("same" if data == open(sys.argv[3], "rb").read() else "different")
+except zipfile.BadZipFile:
+    print("unreadable")' "$zp" "$NOTE" "$META.notices")"
+      case "$ZR" in
+        same) ;;
+        missing) NOTICE_PROBLEMS+=("$(basename "$zp"): $NOTE is not in the zip");;
+        different) NOTICE_PROBLEMS+=("$(basename "$zp"): $NOTE in the zip is not what scripts/third-party-notices.sh --grammars writes now");;
+        *) NOTICE_PROBLEMS+=("$(basename "$zp") is not a readable zip");;
+      esac
+    done
+  fi
+fi
+if [ "${#NOTICE_PROBLEMS[@]}" -gt 0 ]; then
+  echo "${#NOTICE_PROBLEMS[@]} notice problem(s):"
+  printf '  %s\n' "${NOTICE_PROBLEMS[@]}"
+  exit 1
+elif [ -z "$COMPONENTS" ] && [ "${#ROOTS[@]}" = 0 ]; then
+  echo "THIRD-PARTY-NOTICES.txt is current"
+elif [ -n "$COMPONENTS" ] && grep -q '^grammars-' "$COMPONENTS/components.tsv"; then
+  echo "ferrum-grammars-NOTICES.txt is beside the grammar libraries and in every zip, and current"
+fi
+exit "$RC"

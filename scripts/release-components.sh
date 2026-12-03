@@ -28,10 +28,14 @@
 #   SymbolsNerdFont-*.txt                                             its five licence files (not components)
 #   ferrum-grammars-<group>-<version>-<target>.so                     web, systems, scripting, data:
 #                                                                     scripts/build-grammars.sh builds them
+#   ferrum-grammars-NOTICES.txt                                       the licence notices of the grammar crates and
+#                                                                     the Rust standard library (not a component;
+#                                                                     scripts/third-party-notices.sh --grammars),
+#                                                                     beside the libraries and in the zip
 #   components.tsv                                                    the manifest (the one place it lives)
 #   ferrum-components-<version>-<target>.zip                          the component files and the font's
 #                                                                     licences at the zip's root (no components.tsv);
-#                                                                     the grammar libraries are in it too
+#                                                                     the grammar libraries and their notices are in it too
 # The manifest is computed after the last write to every file, so its hashes are those of the files
 # in DIR; those files are the ones to upload to the release. Then it prints "server lines:" and the
 # server lines of the manifest: the Windows and the Linux release are two runs of this script, and
@@ -139,13 +143,17 @@ if [ "$GRAMMARS" = 1 ]; then
     [ -f "$BUILD/grammars/ferrum-grammars-$g-$VERSION-$ZIP_TARGET.so" ] || die "build-grammars.sh wrote no file for grammars-$g"
     cp -f "$BUILD/grammars/ferrum-grammars-$g-$VERSION-$ZIP_TARGET.so" "$NEW/"
   done
+  # The libraries contain the grammar crates and the Rust standard library: their notices travel with them.
+  echo "==> grammar notices (scripts/third-party-notices.sh --grammars)"
+  bash "$REPO/scripts/third-party-notices.sh" --grammars --out "$NEW/ferrum-grammars-NOTICES.txt" || die "could not write the grammar notices"
+  [ -s "$NEW/ferrum-grammars-NOTICES.txt" ] || die "the grammar notices are empty"
 fi
 cp -f "$FONT" "$NEW/SymbolsNerdFontMono-Regular.ttf"
 # The font's licences travel with it: in this directory and in the offline zip (they are not
 # components: the manifest ignores them, and Install from Folder looks only for manifest files).
 cp -f "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$NEW/"
 chmod 644 "$NEW"/ferrum-server-* "$NEW/SymbolsNerdFontMono-Regular.ttf" "$NEW"/SymbolsNerdFont-*.txt
-[ "$GRAMMARS" = 0 ] || chmod 644 "$NEW"/ferrum-grammars-*.so
+[ "$GRAMMARS" = 0 ] || chmod 644 "$NEW"/ferrum-grammars-*.so "$NEW/ferrum-grammars-NOTICES.txt"
 
 # ---- the offline zip, then the manifest (the zip is not a component and holds no hash) --------------
 # Reproducible: fixed order, no extra attributes (-X), best compression, no directory entries (-j),
@@ -157,6 +165,7 @@ for f in "$NEW/ferrum-server-$VERSION-x86_64" "$NEW/ferrum-server-$VERSION-aarch
   [ -f "$f" ] && FILES+=("$f")
 done
 for f in "$NEW"/SymbolsNerdFont-*.txt; do FILES+=("$f"); done
+[ "$GRAMMARS" = 0 ] || FILES+=("$NEW/ferrum-grammars-NOTICES.txt")
 ZIP_SUFFIX=""
 [ "$AARCH64" = 1 ] || ZIP_SUFFIX="-incomplete"
 ZIP_FILE="$NEW/ferrum-components-$VERSION-$ZIP_TARGET$ZIP_SUFFIX.zip"
@@ -188,7 +197,7 @@ echo "components written to $OUT:"
 ls -l "$OUT"
 echo
 if [ "$AARCH64" = 1 ]; then
-  echo "upload exactly these files to the release: $(cd "$OUT" && ls ferrum-server-* SymbolsNerdFontMono-Regular.ttf ferrum-grammars-*.so ferrum-components-*.zip 2>/dev/null | tr '\n' ' ')"
+  echo "upload exactly these files to the release: $(cd "$OUT" && ls ferrum-server-* SymbolsNerdFontMono-Regular.ttf ferrum-grammars-*.so ferrum-grammars-NOTICES.txt ferrum-components-*.zip 2>/dev/null | tr '\n' ' ')"
   echo "build the editor with: FERRUM_COMPONENTS_MANIFEST=$OUT/components.tsv"
 else
   echo "WARNING: --no-aarch64: this is a DEVELOPMENT output (server-aarch64 is missing). Do not upload or release it; see $OUT/.incomplete" >&2

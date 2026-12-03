@@ -97,7 +97,21 @@ expect_fail "SymbolsNerdFont-LICENSE.txt is not in the zip" "${LIC[@]}" "$T/lic"
 rm -f "$T/lic"/*.zip
 for g in web systems scripting data; do printf 'lib %s' "$g" > "$T/lic/ferrum-grammars-$g-1.2.3-linux-x86_64.so"; done
 bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/lic" > "$T/lic/components.tsv"
+# the grammar libraries need their notice beside them (and in a zip, when there is one)
+expect_fail "ferrum-grammars-NOTICES.txt is not beside the grammar libraries" "${LIC[@]}" "$T/lic"
+bash "$REPO/scripts/third-party-notices.sh" --grammars --out "$T/lic/ferrum-grammars-NOTICES.txt"
 "${LIC[@]}" "$T/lic" > "$T/lic.out" 2>&1 || { cat "$T/lic.out" >&2; fail "check-licenses.sh --components with the four grammar groups"; }
+echo "stale" > "$T/lic/ferrum-grammars-NOTICES.txt"
+expect_fail "is not what scripts/third-party-notices.sh --grammars writes now" "${LIC[@]}" "$T/lic"
+bash "$REPO/scripts/third-party-notices.sh" --grammars --out "$T/lic/ferrum-grammars-NOTICES.txt"
+python3 -I - "$T/lic" <<'PYZ'
+import os, sys, zipfile
+d = sys.argv[1]
+with zipfile.ZipFile(os.path.join(d, "ferrum-components-1.2.3-linux-x86_64.zip"), "w") as z:
+    z.write(os.path.join(d, "SymbolsNerdFontMono-Regular.ttf"), "SymbolsNerdFontMono-Regular.ttf")
+PYZ
+expect_fail "ferrum-grammars-NOTICES.txt is not in the zip" "${LIC[@]}" "$T/lic"
+rm -f "$T/lic"/*.zip
 grep -q "tree-sitter-rust" "$T/lic.out" && grep -q "tree-sitter-md" "$T/lic.out" || fail "the grammar crates were not checked"
 printf 'grammars-nope\tf.so\t1\t%s\n' "$(printf 'a%.0s' $(seq 64))" >> "$T/lic/components.tsv"
 printf x > "$T/lic/f.so"
@@ -105,6 +119,18 @@ expect_fail "no feature nope" "${LIC[@]}" "$T/lic"
 bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/lic" > "$T/lic/components.tsv"
 expect_fail "--components needs a directory" bash "$REPO/scripts/check-licenses.sh" --components ""
 pass "check-licenses.sh --components: licences beside the font and in the zip; the grammar groups by their crates"
+# the allow-list check stays: with a list that lacks MIT, the grammar crates are refused (and the notices check does not hide it)
+printf 'Apache-2.0\n' > "$T/only-apache.txt"
+FERRUM_LICENSES_ALLOWED="$T/only-apache.txt" expect_fail "crate(s) outside the allowed licences" bash "$REPO/scripts/check-licenses.sh" -p ferrum-syntax
+grep -q "tree-sitter-rust" "$T/xout" || fail "the refused crates are not listed"
+pass "check-licenses.sh still fails a crate whose licence is not on the allow-list"
+# the notices: a stale THIRD-PARTY-NOTICES.txt content is what the default check compares (the generator is deterministic)
+bash "$REPO/scripts/third-party-notices.sh" --out "$T/n1.txt"; bash "$REPO/scripts/third-party-notices.sh" --out "$T/n2.txt"
+cmp -s "$T/n1.txt" "$T/n2.txt" || fail "third-party-notices.sh is not deterministic"
+cmp -s "$T/n1.txt" "$REPO/THIRD-PARTY-NOTICES.txt" || fail "THIRD-PARTY-NOTICES.txt is not what third-party-notices.sh writes"
+grep -q "^tree-sitter-md 0.5.4" "$T/n1.txt" && grep -q "ships no licence file" "$T/n1.txt" && grep -q "^The Rust standard library" "$T/n1.txt" || fail "the notices lack the fallback or the Rust standard library"
+if grep -q "$HOME\|$REPO" "$T/n1.txt"; then fail "the notices name a path of this machine"; fi
+pass "third-party-notices.sh is deterministic, current, with fallbacks and std, and holds no local path"
 
 # 3. check-built-manifest.sh against stub binaries. A stub writes the dump the real binary writes;
 #    like the real binary it carries the manifest text (here in a comment), as build.rs embeds it.
@@ -166,12 +192,20 @@ pass "package-linux.sh --components without components.tsv fails with 'no compon
 expect_fail "exclude each other" "${PACK[@]}" --components "$T/nocomp" --dev-no-components --out "$T/pkg" --no-build
 mkdir "$T/comp"; cp "$T/files.tsv" "$T/comp/components.tsv"
 printf '#!/bin/sh\nexit 1\n' > "$T/failing"; chmod +x "$T/failing"
-expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp" --bin "$T/failing" --out "$T/pkg"
+# a release needs the project's LICENSE file: without it the run stops before any build, naming what to add
+if [ ! -f "$REPO/LICENSE" ]; then
+  expect_fail "Add the project's LICENSE file before packaging a release" "${PACK[@]}" --components "$T/comp" --bin "$T/failing" --out "$T/pkg"
+  [ ! -e "$T/pkg" ] || fail "a package directory was written although the LICENSE is missing"
+  pass "package-linux.sh refuses a release without a LICENSE file"
+else
+  echo "skip: the repository has a LICENSE file; the missing-LICENSE refusal is not tested"
+fi
+expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp" --allow-no-license --bin "$T/failing" --out "$T/pkg"
 [ ! -e "$T/pkg" ] || fail "a package directory was written although the check failed"
 pass "package-linux.sh with a good TSV and a failing check stops before packaging"
 mkdir "$T/comp_inc"; cp "$T/files.tsv" "$T/comp_inc/components.tsv"; echo "server-aarch64: not built" > "$T/comp_inc/.incomplete"
 expect_fail ".incomplete" "${PACK[@]}" --components "$T/comp_inc" --bin "$T/failing" --out "$T/pkg"
-expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp_inc" --allow-incomplete --bin "$T/failing" --out "$T/pkg"
+expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp_inc" --allow-incomplete --allow-no-license --bin "$T/failing" --out "$T/pkg"
 pass "package-linux.sh refuses an .incomplete directory unless --allow-incomplete"
 
 # 5. release-components.sh refuses output directories that are not its own (before any build)
@@ -207,8 +241,9 @@ for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf "${GFILES[@]}
   [ "$(printf '%s' "$line" | cut -f3)" = "$(wc -c < "$R/$f" | tr -d ' ')" ] || fail "size of $f"
 done
 grep -q '^server lines:' "$T/release.log" && grep -q "^server-x86_64	" "$T/release.log" || fail "the server lines are not printed"
-WANT_ZIP="$( { echo "ferrum-server-$V-x86_64"; echo SymbolsNerdFontMono-Regular.ttf; printf '%s\n' "${GFILES[@]}"; (cd "$REPO/crates/ferrum-gfx/fonts" && ls SymbolsNerdFont-*.txt); } | LC_ALL=C sort | tr '\n' ' ')"
-[ "$(unzip -Z1 "$R/$ZIPN" | LC_ALL=C sort | tr '\n' ' ')" = "$WANT_ZIP" ] || fail "the zip does not hold exactly the server, the font, its five licence files and the four grammar libraries at its root"
+WANT_ZIP="$( { echo "ferrum-server-$V-x86_64"; echo SymbolsNerdFontMono-Regular.ttf; echo ferrum-grammars-NOTICES.txt; printf '%s\n' "${GFILES[@]}"; (cd "$REPO/crates/ferrum-gfx/fonts" && ls SymbolsNerdFont-*.txt); } | LC_ALL=C sort | tr '\n' ' ')"
+[ "$(unzip -Z1 "$R/$ZIPN" | LC_ALL=C sort | tr '\n' ' ')" = "$WANT_ZIP" ] || fail "the zip does not hold exactly the server, the font, its five licence files, the four grammar libraries and their notices at its root"
+cmp -s "$R/ferrum-grammars-NOTICES.txt" <(bash "$REPO/scripts/third-party-notices.sh" --grammars) || fail "ferrum-grammars-NOTICES.txt is not the grammar notice"
 for f in "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt; do cmp -s "$f" "$R/$(basename "$f")" || fail "$(basename "$f") beside the font differs from the repository's"; done
 bash "$REPO/scripts/check-licenses.sh" --components "$R" > "$T/lic-real.out" 2>&1 || { cat "$T/lic-real.out" >&2; fail "check-licenses.sh --components on the real output"; }
 pass "real build: files, manifest hashes and sizes, server lines, zip"
