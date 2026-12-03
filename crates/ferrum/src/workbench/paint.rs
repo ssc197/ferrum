@@ -547,14 +547,16 @@ impl Workbench {
         out.reverse();
         // The "Agent mode" button: the leftmost of the right controls,
         // 8 px from the avatars, Share or Chat; dropped while it would leave the command centre
-        // under its 220 px (until the menus have been painted once there is no measure: dropped).
+        // under its 220 px, Back / Forward included (until the menus have been painted once there is no measure: dropped).
         // Last in the list, so the other controls keep their places in it.
         if agents && let Some(menus_end) = self.title_paint.menus_end {
             let lw = self.title_paint.agent_label_w.unwrap_or(self.m.px(70.0));
             let w = (m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0)).round();
             let left = out.iter().map(|(r, _)| r.x).fold(right - cw, f32::min);
             let x = (left - m.px(8.0) - w).round();
-            if x - m.px(12.0) - (menus_end + m.px(12.0)) >= m.px(220.0) {
+            // (the command centre gives 54 px of its room to Back / Forward while they are shown)
+            let nav = if self.title_nav_shown() { m.px(22.0) * 2.0 + m.px(4.0) + m.px(6.0) } else { 0.0 };
+            if x - m.px(12.0) - (menus_end + m.px(12.0)) - nav >= m.px(220.0) {
                 out.push((Rect::new(x, (t.y + (t.h - ch) * 0.5).round(), w, ch), Hit::TitleAgentMode));
             }
         }

@@ -1035,12 +1035,14 @@ impl Workbench {
                         cx.request_redraw();
                         return;
                     }
-                    Some(Hit::TitleAgentMode) => {
+                    Some(Hit::TitleAgentMode) if *button == MouseButton::Left => {
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, crate::agent_mode::SWITCH_TO_AGENT, &Value::Null);
                         cx.request_redraw();
                         return;
                     }
+                    // a right or middle click on it does nothing
+                    Some(Hit::TitleAgentMode) => return,
                     Some(Hit::TitleChat) if *button == MouseButton::Right => {
                         self.tooltip_hide(cx, true);
                         self.open_context_menu(pos, vec![MenuEntry::item("Switch to Agent Mode", crate::agent_mode::SWITCH_TO_AGENT)]);

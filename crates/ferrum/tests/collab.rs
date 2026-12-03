@@ -468,6 +468,18 @@ fn reject_and_full() {
     check(&hr, "host");
 }
 
+/// The IDE title bar's "Agent mode" button (like the command) refuses while this window hosts a
+/// session: the window stays the IDE and says why.
+#[test]
+fn the_agent_mode_button_is_refused_while_hosting() {
+    let e = env();
+    let h = host(&e, "wait-for 30000 /collab/role == \"host\"\nsettle\nclick-at /titleBar/agentMode\nsettle\n");
+    let r = h.finish();
+    check(&r, "host");
+    assert_eq!(r.state["mode"], "ide");
+    assert!(r.state["notifications"].to_string().contains("End the session before switching to Agent Mode"), "{}", r.state["notifications"]);
+}
+
 #[test]
 fn host_ends_session() {
     let e = env();

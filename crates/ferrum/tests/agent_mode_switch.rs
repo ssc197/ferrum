@@ -147,7 +147,7 @@ fn switching_agents_on_and_off_adds_and_removes_the_entry_points_live() {
 fn the_button_never_overlaps_its_neighbours_and_goes_when_the_bar_is_narrow() {
     let e = env(true, "fake", json!([]));
     let ws = p(&e.ws);
-    let widths = [1600, 1200, 1000, 900, 800, 700, 600, 480];
+    let widths = [1600, 1200, 1100, 1050, 1000, 900, 800, 700, 600, 480];
     let mut s = String::from("settle\n");
     for w in widths {
         s += &format!("resize {w} 700\nsettle\n{}", dump(&e, &format!("w{w}.json")));
@@ -166,14 +166,20 @@ fn the_button_never_overlaps_its_neighbours_and_goes_when_the_bar_is_narrow() {
         shown.push(mine.is_some());
         if let Some(r) = mine {
             let cc = &st["titleBar"]["commandCenter"];
-            if cc["visible"] == true {
+            // the command centre keeps its 220 px (the layout's minimum) whenever the button is there
+            assert_eq!(cc["visible"], true, "{w}: the command centre is shown with the button");
+            {
                 let c = rect(&cc["rect"]);
+                assert!(c[2] >= 220.0, "{w}: the command centre is {} px wide", c[2]);
                 assert!(r[0] >= c[0] + c[2] + 12.0 - 0.5, "{w}: the button {r:?} is {:.0} px from the command centre {c:?}", r[0] - c[0] - c[2]);
             }
             assert!(r[0] + r[2] <= w as f64, "{w}: inside the window");
         }
     }
     eprintln!("shown at {widths:?}: {shown:?}");
+    // the contract: in a folder window (Share shown) the button is there at 1050 px and gone at 1000
+    // px, where it would leave the command centre under 220 px
+    assert!(shown[3] && !shown[4], "shown at 1050, hidden at 1000: {shown:?}");
     assert!(shown[0], "shown at 1600 wide: {shown:?}");
     assert!(!shown[widths.len() - 1], "hidden at 480 wide: {shown:?}");
     // once it is gone it stays gone as the bar gets narrower
@@ -189,4 +195,13 @@ fn the_buttons_tooltip_names_the_shortcut() {
     run_in(&e, &format!("settle\nmove-to {ptr}\nwait 700\n{}", dump(&e, "tip.json")), &[&ws]);
     let tip = state(&e, "tip.json")["tooltip"].to_string();
     assert!(tip.contains("Switch to Agent Mode (Ctrl+Alt+E)"), "{tip}");
+}
+
+#[test]
+fn only_a_left_click_switches() {
+    let e = env(true, "fake", json!([]));
+    let ws = p(&e.ws);
+    let s = format!("settle\nrclick-at /titleBar/agentMode\nsettle\n{}", dump(&e, "a.json"));
+    run_in(&e, &s, &[&ws]);
+    assert_eq!(state(&e, "a.json")["mode"], "ide", "a right click on the button does nothing");
 }

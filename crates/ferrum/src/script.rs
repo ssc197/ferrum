@@ -1648,6 +1648,7 @@ impl Workbench {
                 "rect": [r.x, r.y, r.w, r.h],
                 "hover": self.hover == Some(*h),
             })).collect::<Vec<_>>(),
+            "agentMode": self.title_controls().iter().find(|(_, h)| *h == Hit::TitleAgentMode).map(|(r, _)| json!([r.x, r.y, r.w, r.h])),
             "chatBadge": crate::agent::attention_count(self),
         });
         out["chromeFocus"] = crate::workbench::chrome_focus::dump(self);
