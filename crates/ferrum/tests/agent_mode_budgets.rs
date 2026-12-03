@@ -21,7 +21,7 @@ const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"go\"}\n";
 const FAKE_LSP: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
 
 /// Thread name prefixes of the IDE's services.
-const IDE_THREADS: &[&str] = &["ferrum-finder", "ferrum-git", "ferrum-tree-loader", "ferrum-syntax", "lsp-", "ferrum-term", "ferrum-folding", "ferrum-gutter"];
+const IDE_THREADS: &[&str] = &["ferrum-finder", "ferrum-git", "ferrum-tree-loader", "ferrum-syntax", "lsp-", "ferrum-term", "ferrum-folding", "ferrum-gutter", "ferrum-grammar"];
 
 fn n(v: &Value, ptr: &str) -> u64 {
     v.pointer(ptr).and_then(Value::as_u64).unwrap_or_else(|| panic!("{ptr} missing in {}", v["process"]))
@@ -256,6 +256,7 @@ fn reference_turn(mode: &str) -> Turn {
         turn_done(0),
         dump(&e, "after.json")
     );
+    let s = if mode == "--ide" { s + &highlight_probe(&e) } else { s };
     let (code, out) = run_project(&e, &s, &[mode, &p(&e.ws)]);
     assert_eq!(code, 0, "{mode}: {out}");
     let (a, b) = (state(&e, "before.json"), state(&e, "after.json"));
@@ -282,6 +283,7 @@ fn reference_turn(mode: &str) -> Turn {
         assert_eq!(b["agentMode"]["services"]["syntaxThreads"], 0);
     } else {
         assert!(git_runs(&e) > 0 && lsp_messages(&e) > 0, "the IDE ran git and the language server (the comparison is meaningful)");
+        assert_ide_highlighted(&e);
     }
     Turn { cpu_ms, children_cpu_ms, rss_kb }
 }
@@ -292,9 +294,15 @@ fn reference_turn(mode: &str) -> Turn {
 #[test]
 fn the_reference_turn_costs_less_cpu_and_starts_no_ide_process_in_agent_mode() {
     let (mut ide, mut agent) = (Vec::new(), Vec::new());
-    for _ in 0..5 {
-        ide.push(reference_turn("--ide"));
-        agent.push(reference_turn("--agent"));
+    // alternating the order inside each pair: first-run costs do not always fall on the IDE
+    for i in 0..5 {
+        if i % 2 == 0 {
+            ide.push(reference_turn("--ide"));
+            agent.push(reference_turn("--agent"));
+        } else {
+            agent.push(reference_turn("--agent"));
+            ide.push(reference_turn("--ide"));
+        }
     }
     let med = |v: &[Turn], f: fn(&Turn) -> u64| median(&mut v.iter().map(f).collect::<Vec<_>>());
     let (ide_cpu, agent_cpu) = (med(&ide, |t| t.cpu_ms), med(&agent, |t| t.cpu_ms));

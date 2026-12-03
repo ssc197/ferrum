@@ -105,6 +105,7 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
             turn_done(0),
             dump(&e, "after.json")
         );
+        let s = if mode == "--ide" { s + &highlight_probe(&e) } else { s };
         let grammars = grammars_env(&e.root);
         let grammars: Vec<(&str, &str)> = grammars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let (code, out) = run_local_env(&e, &s, &[mode, &p(&e.ws)], &grammars);
@@ -130,6 +131,9 @@ fn the_reference_turn_costs_less_cpu_and_memory_in_agent_mode() {
             .map(|o| o.iter().map(|(k, v)| format!("{k}={}ms", (v.as_u64().unwrap_or(0) - a["process"]["uiPhasesUs"][k].as_u64().unwrap_or(0)) / 1000)).collect())
             .unwrap_or_default();
         eprintln!("{mode}: UI phases during the turn {}", phases.join(" "));
+        if mode == "--ide" {
+            assert_ide_highlighted(&e);
+        }
         results.push((cpu, rss, b));
     }
     let (ide_cpu, ide_rss, _) = results[0];

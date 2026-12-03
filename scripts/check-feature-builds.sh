@@ -4,8 +4,10 @@
 # The grammars section proves the no-grammars build and that nothing enables them by unification.
 # The last section runs every integration test of the app in the configuration that ships on Linux
 # (--no-default-features --features gpu: the symbols font and the grammars are components), one test
-# binary per cargo command. A test that needs the font or the grammars inside the binary is gated on
-# that feature; a test that needs them as components is gated on its absence.
+# binary per cargo command. A test that needs the font inside the binary is gated on that feature; a
+# test that needs real grammars either gates on `bundled-grammars` or loads the pack through
+# `grammars_env` (tests/agent_env) with FERRUM_TEST_GRAMMAR_PACK; a test that needs them as components
+# is gated on `bundled-grammars` being absent.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
