@@ -201,18 +201,27 @@ fn warn_invalid(user: &Map<String, Value>) {
 /// fails when the guard is removed.
 static REFUSED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
-/// Is `f` off? Records `site` when it is. The one check every entry point makes before it starts
-/// anything (in-memory only).
+/// Is `f` off? The one check every entry point makes before it starts anything: one in-memory
+/// read in a normal run (no lock, no allocation: some guards sit on per-keystroke paths while
+/// Agents is off). Only in script mode is `site` also recorded, for the tests.
+#[inline]
 pub fn refused(wb: &Workbench, f: Feature, site: &'static str) -> bool {
     if wb.features.on(f) {
         return false;
     }
+    if wb.start.test_mode {
+        record_refusal(site);
+    }
+    true
+}
+
+#[cold]
+fn record_refusal(site: &'static str) {
     if let Ok(mut v) = REFUSED.lock()
         && v.len() < 256
     {
         v.push(site);
     }
-    true
 }
 
 pub fn refused_sites() -> Vec<&'static str> {
@@ -253,7 +262,7 @@ pub fn install(wb: &mut Workbench, f: Feature) {
 /// agents `detect`, `start`, `probe` (the guard's starters, history, `@` search, customize),
 /// `spawnWindow`, `routine:<register|unregister|run|timer|cloud>` (`"id"`, `"routine"`);
 /// remote `reconnect`, `taskExited` (a finished ssh sign-in), `taskExitedOther` (an unrelated
-/// task), `resume`, `startSignIn`, `listing`, `distroList`, `listDistros`; languageServers
+/// task), `menu` (the remote menu), `failedNotice`, `resume`, `startSignIn`, `listing`, `distroList`, `listDistros`; languageServers
 /// `install`, `stopAll`. The refusals are listed in `/featuresRefused` of the dump.
 pub fn register_test_entry(wb: &mut Workbench) {
     use crate::commands::Command;
@@ -311,6 +320,8 @@ pub fn register_test_entry(wb: &mut Workbench) {
                     crate::components::server::resume(wb, id);
                 }
                 (Feature::Remote, "startSignIn") => crate::host::connect::start_sign_in(wb, cx, "test", "true".into(), Vec::new(), "test"),
+                (Feature::Remote, "menu") => crate::host::ui::show_menu(wb),
+                (Feature::Remote, "failedNotice") => crate::host::ui::show_failed(wb, "test", "refused"),
                 (Feature::Remote, "listing") => crate::host::hosts::spawn_listing(wb, "ferrum-test-listing", || crate::host::hosts::Listing::Hosts(Vec::new())),
                 (Feature::Remote, "distroList") => crate::host::ui::start_distro_list(wb),
                 (Feature::Remote, "listDistros") => {

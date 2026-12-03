@@ -1079,3 +1079,29 @@ fn remote_off_starts_no_launcher_after_an_ssh_sign_in() {
 fn remote_off_starts_no_launcher_when_a_server_download_ends() {
     remote_off_refuses("resume");
 }
+
+/// A remote window whose Remote switch is off, however it got there, offers no Reconnect (it would
+/// only refuse again) in the remote menu or in the failed-connection notice, and keeps both ways out.
+#[test]
+fn remote_off_offers_no_reconnect_but_keeps_the_two_ways_out() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let script = "cmd workbench.test.remote.kill\nwait-for 20000 /remote/state == \"disconnected\"\ncmd workbench.test.featureEntry {\"feature\": \"remote\", \"entry\": \"menu\", \"switchOff\": true}\nwait-for 5000 /quickInput/items contains \"Close Remote Connection\"\nsettle";
+    let r = run(&e, Launcher::Ssh, script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let items = r.state["quickInput"]["items"].to_string();
+    assert!(!items.contains("Reconnect"), "{items}");
+    assert!(items.contains("Close Remote Connection") && items.contains("Reopen Folder Locally"), "{items}");
+    let script = "cmd workbench.test.featureEntry {\"feature\": \"remote\", \"entry\": \"failedNotice\", \"switchOff\": true}\nsettle";
+    let r = run(&e, Launcher::Ssh, script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let toasts = r.state["toasts"].to_string();
+    assert!(toasts.contains("Could not connect to test"), "{toasts}");
+    assert!(!toasts.contains("Reconnect") && !toasts.contains("Retry"), "{toasts}");
+    assert!(toasts.contains("Close Remote"), "{toasts}");
+    // control: with Remote on the menu does offer Reconnect when the window is not connected
+    let script = "cmd workbench.test.remote.kill\nwait-for 20000 /remote/state == \"disconnected\"\ncmd workbench.test.featureEntry {\"feature\": \"remote\", \"entry\": \"menu\"}\nwait-for 5000 /quickInput/items contains \"Close Remote Connection\"\nsettle";
+    let r = run(&e, Launcher::Ssh, script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert!(r.state["quickInput"]["items"].to_string().contains("Reconnect"), "{}", r.state["quickInput"]);
+}

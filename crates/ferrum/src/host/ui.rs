@@ -104,6 +104,13 @@ pub fn window_title(folder: Option<&str>, host: &Host) -> String {
     }
 }
 
+/// Does a "Reconnect" belong in the menu or notice of this window? Not while Remote is off (a
+/// reconnect would only refuse again); a collaboration guest window is exempt, as it is from the
+/// refusal itself (`host::refused_off`).
+pub fn reconnect_offered(wb: &Workbench) -> bool {
+    wb.features.on(crate::features::Feature::Remote) || wb.host.is_collab()
+}
+
 /// The non-modal "Disconnected" banner (VS Code: a notification with Reconnect / Close).
 pub const TOAST_SAVE_OFFLINE: &str = "remote.saveOffline";
 pub const TOAST_SAVE_INCOMPLETE: &str = "remote.saveIncomplete";
@@ -112,37 +119,33 @@ pub const TOAST_SAVE_INCOMPLETE: &str = "remote.saveIncomplete";
 pub fn save_offline(wb: &mut Workbench, title: &str, label: &str) {
     let msg = format!("Not connected to {label}: '{title}' was not saved. Your changes are kept (and protected by the recovery journal).");
     log::warn!("{msg}");
-    wb.toasts.push_keyed(TOAST_SAVE_OFFLINE, Level::Warning, &msg, vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)], true);
+    let actions = if reconnect_offered(wb) { vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)] } else { Vec::new() };
+    wb.toasts.push_keyed(TOAST_SAVE_OFFLINE, Level::Warning, &msg, actions, true);
 }
 
 /// A remote save that timed out / lost the link (non-blocking: typing goes on).
 pub fn save_incomplete(wb: &mut Workbench, msg: &str) {
-    let actions = if wb.host.conn().is_none() { vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)] } else { Vec::new() };
+    let actions = if wb.host.conn().is_none() && reconnect_offered(wb) { vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null)] } else { Vec::new() };
     wb.toasts.push_keyed(TOAST_SAVE_INCOMPLETE, Level::Error, msg, actions, true);
 }
 
 pub fn show_disconnected(wb: &mut Workbench, label: &str) {
-    wb.toasts.push_keyed(
-        TOAST_DISCONNECTED,
-        Level::Warning,
-        &format!("Disconnected from {label}"),
-        vec![ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null), ToastAction::new("Close Remote", "workbench.action.remote.close", Value::Null)],
-        true,
-    );
+    let mut actions = Vec::new();
+    if reconnect_offered(wb) {
+        actions.push(ToastAction::new("Reconnect", "ferrum.remote.reconnect", Value::Null));
+    }
+    actions.push(ToastAction::new("Close Remote", "workbench.action.remote.close", Value::Null));
+    wb.toasts.push_keyed(TOAST_DISCONNECTED, Level::Warning, &format!("Disconnected from {label}"), actions, true);
 }
 
 pub fn show_failed(wb: &mut Workbench, label: &str, why: &str) {
-    wb.toasts.push_keyed(
-        TOAST_FAILED,
-        Level::Error,
-        &format!("Could not connect to {label}: {why}"),
-        vec![
-            ToastAction::new("Retry", "ferrum.remote.reconnect", Value::Null),
-            ToastAction::new("Show Log", "remote-wsl.showLog", Value::Null),
-            ToastAction::new("Close Remote", "workbench.action.remote.close", Value::Null),
-        ],
-        true,
-    );
+    let mut actions = Vec::new();
+    if reconnect_offered(wb) {
+        actions.push(ToastAction::new("Retry", "ferrum.remote.reconnect", Value::Null));
+    }
+    actions.push(ToastAction::new("Show Log", "remote-wsl.showLog", Value::Null));
+    actions.push(ToastAction::new("Close Remote", "workbench.action.remote.close", Value::Null));
+    wb.toasts.push_keyed(TOAST_FAILED, Level::Error, &format!("Could not connect to {label}: {why}"), actions, true);
 }
 
 /// The `/mnt/<drive>` warning, once per folder open unless "Don't Show Again".
@@ -215,6 +218,7 @@ pub fn local_folder_in_wsl(wb: &Workbench) -> Option<(String, RemotePath)> {
 
 /// The remote menu (click on the indicator), VS Code's order.
 pub fn show_menu(wb: &mut Workbench) {
+    let reconnect = reconnect_offered(wb);
     let mut items = Vec::new();
     let mut add = |label: &str, id: &str, description: &str| {
         items.push(QuickItem { label: label.into(), id: id.into(), description: description.into(), ..Default::default() })
@@ -225,7 +229,7 @@ pub fn show_menu(wb: &mut Workbench) {
             if matches!(r.phase, Phase::NeedsServer(_)) {
                 add("Download Ferrum server", "ferrum.remote.downloadServer", &r.label());
             }
-            if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_) | Phase::NeedsServer(_)) {
+            if reconnect && matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_) | Phase::NeedsServer(_)) {
                 add("Reconnect", "ferrum.remote.reconnect", &r.label());
             }
             add("Close Remote Connection", "workbench.action.remote.close", "Remote");
@@ -242,7 +246,7 @@ pub fn show_menu(wb: &mut Workbench) {
             if matches!(r.phase, Phase::NeedsServer(_)) {
                 add("Download Ferrum server", "ferrum.remote.downloadServer", &r.label());
             }
-            if matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_) | Phase::NeedsServer(_)) {
+            if reconnect && matches!(r.phase, Phase::Disconnected(_) | Phase::Failed(_) | Phase::NeedsServer(_)) {
                 add("Reconnect", "ferrum.remote.reconnect", &r.label());
             }
             if r.folder.is_some() && matches!(r.authority, Authority::Wsl(_)) {

@@ -511,7 +511,7 @@ impl SidebarView for Explorer {
             scene.push_clip(body);
             scene.draw_text_line(&l, Point::new(body.x + m.px(16.0), body.y + m.px(8.0)), m.px(22.0));
             scene.pop_clip();
-            let reconnect = wb.host.remote().is_some_and(|r| matches!(r.phase, crate::host::Phase::Disconnected(_) | crate::host::Phase::Failed(_)));
+            let reconnect = crate::host::ui::reconnect_offered(wb) && wb.host.remote().is_some_and(|r| matches!(r.phase, crate::host::Phase::Disconnected(_) | crate::host::Phase::Failed(_)));
             if reconnect {
                 let b = Rect::new(body.x + m.px(16.0), body.y + m.px(38.0), (body.w - m.px(32.0)).max(m.px(80.0)), m.px(30.0));
                 scene.fill_rounded(b, m.px(8.0), th.button_bg);
