@@ -480,3 +480,24 @@ fn a_panicking_before_hook_still_ends_the_job() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert!(matches!(&events[0], Event::Failed { .. }), "{events:?}");
 }
+
+/// A refused redirect names the scheme and host only: never the user name, the password, the path,
+/// the query or the fragment of the address the server sent.
+#[test]
+fn a_refused_redirect_shows_only_scheme_and_host() {
+    use ferrum_components::fetch::redirect_target;
+    let gh = "https://github.com/a";
+    for loc in [
+        "https://zq7canary:zq7canary@evil.example/zq7canary?k=zq7canary",
+        "https://zq7canary@github.com/zq7canary",
+        "https://evil.example:8443/zq7canary/x?zq7canary=1#zq7canary",
+        "http://evil.example/zq7canary?q=zq7canary",
+        "https://[zq7canary/x",
+    ] {
+        let err = redirect_target(gh, loc, 0).unwrap_err();
+        let (msg, dbg) = (err.message(), format!("{err:?}"));
+        assert!(!msg.contains("zq7canary") && !dbg.contains("zq7canary"), "{loc}: {msg} / {dbg}");
+    }
+    let msg = redirect_target(gh, "https://evil.example:8443/zq7canary?k=1", 0).unwrap_err().message();
+    assert!(msg.contains("to https://evil.example:8443)"), "{msg}");
+}

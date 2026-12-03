@@ -62,6 +62,11 @@ fn run_with(e: &Env, script: &str, with_manifest: bool) -> (i32, String, Value) 
 
 /// As [`run_with`], on the trusted folder `ws`.
 fn run_in(e: &Env, script: &str, with_manifest: bool, ws: Option<&std::path::Path>) -> (i32, String, Value) {
+    run_env(e, script, with_manifest, ws, &[])
+}
+
+/// As [`run_in`], with extra environment variables.
+fn run_env(e: &Env, script: &str, with_manifest: bool, ws: Option<&std::path::Path>, envs: &[(&str, &str)]) -> (i32, String, Value) {
     let sp = e.root.join("script.txt");
     let state = e.root.join("state-dump.json");
     let _ = std::fs::remove_file(&state);
@@ -84,6 +89,9 @@ fn run_in(e: &Env, script: &str, with_manifest: bool, ws: Option<&std::path::Pat
         cmd.env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest);
     } else {
         cmd.env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
     let out = common::output(&mut cmd);
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -369,4 +377,25 @@ fn symlinked_store_root_is_refused() {
     assert!(msg.contains("is not a plain directory"), "{msg}");
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "something was written through the link");
     assert!(std::fs::symlink_metadata(&e.comps).unwrap().file_type().is_symlink(), "the link was replaced");
+}
+
+/// A refused redirect shows the scheme and host of its target only: the user name, password, path and
+/// query the server sent appear in no toast, log line (at debug level) or state dump.
+#[test]
+fn a_refused_redirect_leaks_nothing_of_its_address() {
+    let e = env();
+    let leak = "https://zq7canary:zq7canary@evil.example/zq7canary/x?token=zq7canary";
+    e.server.set_fault(URL_PATH, Some(Fault::Redirect(leak.into())));
+    let (code, out, st) = run_env(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 10000 /components/lastError/0 == \"server-x86_64\"\nsettle",
+        true,
+        None,
+        &[("FERRUM_LOG", "debug")],
+    );
+    assert_eq!(code, 0, "{out}");
+    let msg = st["components"]["lastError"][1].as_str().unwrap_or_default().to_string();
+    assert!(msg.contains("redirected somewhere Ferrum does not download from"), "{msg}");
+    assert!(!out.contains("zq7canary"), "the log names the address");
+    assert!(!st.to_string().contains("zq7canary"), "the state dump names the address");
 }

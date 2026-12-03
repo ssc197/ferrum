@@ -175,9 +175,11 @@ pub fn redirect_target(from: &str, location: &str, hops: u32) -> Result<String, 
         return Err(refuse("too many redirects".into()));
     }
     let base = url::Url::parse(from).map_err(|e| refuse(format!("bad address: {e}")))?;
-    let target = base.join(location).map_err(|_| refuse(format!("not an address: {location}")))?;
+    // The address comes from the server: only its scheme and host are ever shown or logged, never a
+    // user name, a password, a path or a query.
+    let target = base.join(location).map_err(|_| refuse("not an address".into()))?;
     if !target.username().is_empty() || target.password().is_some() {
-        return Err(refuse(format!("an address with a user name: {target}")));
+        return Err(refuse(format!("an address with a user name at {}", scheme_and_host(&target))));
     }
     let same_origin = base.origin() == target.origin();
     let ok = match (base.scheme(), target.scheme()) {
@@ -187,7 +189,16 @@ pub fn redirect_target(from: &str, location: &str, hops: u32) -> Result<String, 
         ("http", "http") => same_origin,
         _ => false,
     };
-    if ok { Ok(target.to_string()) } else { Err(refuse(format!("to {target}"))) }
+    if ok { Ok(target.to_string()) } else { Err(refuse(format!("to {}", scheme_and_host(&target)))) }
+}
+
+/// `scheme://host[:port]` of `u` (the port only when it is not the scheme's default).
+fn scheme_and_host(u: &url::Url) -> String {
+    match (u.host_str(), u.port()) {
+        (Some(h), Some(p)) => format!("{}://{h}:{p}", u.scheme()),
+        (Some(h), None) => format!("{}://{h}", u.scheme()),
+        (None, _) => format!("{}:", u.scheme()),
+    }
 }
 
 fn run(req: &Request, sh: &Shared) -> Result<PathBuf, FetchError> {
