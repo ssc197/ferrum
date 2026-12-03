@@ -618,6 +618,8 @@ install -m 644 "$NOTICES" "$D/usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt"
 [ -z "$LICENSE_FILE" ] || install -m 644 "$LICENSE_FILE" "$D/usr/share/doc/ferrum/LICENSE"
 install -m 644 "$REPO/packaging/guides/INSTALL.md" "$D/usr/share/doc/ferrum/INSTALL.md"
 install -m 644 "$REPO"/crates/ferrum-gfx/fonts/OFL-*.txt "$D/usr/share/doc/ferrum/"
+# Ferrum can download the symbols font into an install that has only this package: its licences travel with it.
+install -m 644 "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt "$D/usr/share/doc/ferrum/"
 cat > "$D/usr/share/doc/ferrum/copyright" <<EOF
 Ferrum $VERSION. MIT licence (see the source repository).
 
@@ -628,7 +630,11 @@ Bundled fonts (compiled into the binary), SIL Open Font License 1.1:
     Project Authors; licence: /usr/share/doc/ferrum/OFL-JetBrainsMono.txt
 
 The Symbols Nerd Font (the terminal's symbol fallback) is not part of this package: it is the
-ferrum-symbols-font package, with its own licences.
+ferrum-symbols-font package, or a download from inside Ferrum. Its licences are here too, because
+Ferrum can download the font into an install that has only this package:
+  /usr/share/doc/ferrum/SymbolsNerdFont-LICENSE.txt (MIT, Nerd Fonts), SymbolsNerdFont-NOTICE.txt
+  (every icon set and its licence), SymbolsNerdFont-OFL-1.1.txt, SymbolsNerdFont-Apache-2.0.txt
+  and SymbolsNerdFont-CC-BY-4.0.txt.
 
 The licences of the third-party software inside this package (Rust crates and the Rust standard
 library): /usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt
@@ -835,6 +841,8 @@ if [ "$CHECK" = 1 ]; then
   for id in "${FEATURE_IDS[@]}"; do want "$P" "usr/lib/ferrum/features/$id" "ferrum.deb"; done
   unwanted "$P" usr/lib/ferrum/features/collaboration "ferrum.deb"
   want "$P" usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt "ferrum.deb"
+  # Ferrum can download the symbols font into an install that has only this package: its licences are here too
+  for f in LICENSE NOTICE OFL-1.1 Apache-2.0 CC-BY-4.0; do want "$P" "usr/share/doc/ferrum/SymbolsNerdFont-$f.txt" "ferrum.deb"; done
   [ "$(printf '%s\n' "$P" | grep -c '^usr/lib/ferrum/features/')" = "$(( ${#FEATURE_IDS[@]} + 1 ))" ] || fail "ferrum.deb holds other files under features/ than installed and ${FEATURE_IDS[*]}"
   if [ "$HAVE_COMPONENTS" = 1 ]; then
     dpkg-deb -f "$DEB" Recommends | grep -q 'ferrum-symbols-font' || fail "ferrum.deb does not Recommend ferrum-symbols-font"
