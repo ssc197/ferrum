@@ -8,7 +8,7 @@ use crate::language::Language;
 use crate::scope::{ScopeId, capture_is_highlight};
 
 /// Which tree-sitter grammar a language uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GrammarKind {
     None,
     Rust,
@@ -273,8 +273,11 @@ pub fn grammar_symbol(kind: GrammarKind) -> &'static str {
 /// Supplies grammars loaded at run time (used when `bundled-grammars` is off).
 ///
 /// `language` runs on every parse of a document whose grammar is still missing (the miss
-/// is not cached here), on the thread of each document: an implementation must answer a
-/// repeated miss from memory, without touching a file.
+/// is not cached here), on the syntax thread of each document, while this crate holds a
+/// read lock on the registered source. So an implementation must:
+/// - not block, and not do file IO for a repeated miss (answer it from memory);
+/// - not panic (release builds abort on panic);
+/// - not call [`set_grammar_source`] (that would deadlock).
 pub trait GrammarSource: Send + Sync {
     fn language(&self, group: GrammarGroup, symbol: &str) -> Option<TsLanguage>;
 }
@@ -302,12 +305,25 @@ fn language_for(lang: &Language) -> Option<TsLanguage> {
     let abi = ts.abi_version();
     if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION).contains(&abi)
     {
-        log::warn!(
-            "grammar for {} has ABI {abi}; supported {}..={}",
-            lang.id,
-            tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION,
-            tree_sitter::LANGUAGE_VERSION
-        );
+        // `grammar()` runs on every parse: say it once per language (again only if a
+        // different wrong ABI shows up). The refusal itself is not remembered.
+        static WARNED: std::sync::Mutex<Vec<(&'static str, usize)>> = std::sync::Mutex::new(Vec::new());
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        match warned.iter_mut().find(|(id, _)| *id == lang.id) {
+            Some((_, seen)) if *seen == abi => {}
+            slot => {
+                match slot {
+                    Some((_, seen)) => *seen = abi,
+                    None => warned.push((lang.id, abi)),
+                }
+                log::warn!(
+                    "grammar for {} has ABI {abi}; supported {}..={}",
+                    lang.id,
+                    tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION,
+                    tree_sitter::LANGUAGE_VERSION
+                );
+            }
+        }
         return None;
     }
     Some(ts)

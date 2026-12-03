@@ -814,14 +814,17 @@ mod tests {
         Mem(files.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect())
     }
 
+    #[cfg(feature = "bundled-grammars")]
     fn lang(id: &str) -> &'static Language {
         ferrum_syntax::LanguageRegistry::builtin().by_id(id).unwrap()
     }
 
+    #[cfg(feature = "bundled-grammars")]
     fn at(text: &str, needle: &str) -> usize {
         text.find(needle).unwrap() + 1
     }
 
+    #[cfg(feature = "bundled-grammars")] // parses real code: needs the grammars in the binary
     #[test]
     fn js_specifiers_are_found_in_imports_requires_and_exports() {
         let ts = lang("typescript");
@@ -865,6 +868,7 @@ mod tests {
         assert_eq!(r("kit/button").as_deref(), Some("/w/packages/kit/button.js"));
     }
 
+    #[cfg(feature = "bundled-grammars")] // parses real code: needs the grammars in the binary
     #[test]
     fn python_imports_are_found_and_resolved() {
         let py = lang("python");
@@ -887,6 +891,7 @@ mod tests {
         assert_eq!(r(Target::Py { level: 0, module: "pkg.mod".into(), name: None }).as_deref(), Some("/w/pkg/mod.py"));
     }
 
+    #[cfg(feature = "bundled-grammars")] // parses real code: needs the grammars in the binary
     #[test]
     fn rust_mod_and_use_are_found_and_resolved() {
         let rs = lang("rust");
@@ -903,6 +908,7 @@ mod tests {
         assert_eq!(r(u(&["crate", "Thing"]), "/w/src/x.rs").as_deref(), Some("/w/src/lib.rs"));
     }
 
+    #[cfg(feature = "bundled-grammars")] // parses real code: needs the grammars in the binary
     #[test]
     fn urls_and_paths_in_json_markdown_and_comments() {
         let md = lang("markdown");
@@ -920,6 +926,7 @@ mod tests {
         assert_eq!(resolve(&fs, &Target::Path("src/net.rs".into(), Some(12)), "/w/src/lib.rs", "/w"), Some(("/w/src/net.rs".into(), Some(12))));
     }
 
+    #[cfg(feature = "bundled-grammars")] // parses real code: needs the grammars in the binary
     #[test]
     fn definitions_are_found_by_name() {
         let ts = lang("typescript");
@@ -932,6 +939,7 @@ mod tests {
         assert_eq!(definitions_in(py, t, "run", 10).len(), 2);
     }
 
+    #[cfg(feature = "bundled-grammars")] // parses real code: needs the grammars in the binary
     #[test]
     fn the_folder_search_finds_definitions_and_skips_dependencies() {
         let fs = mem(&[

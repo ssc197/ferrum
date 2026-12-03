@@ -10,7 +10,9 @@ mod scope;
 mod state;
 mod theme;
 
-pub use grammar::{Grammar, GrammarGroup, GrammarKind, GrammarSource, grammar_symbol, set_grammar_source};
+pub use grammar::{
+    Grammar, GrammarGroup, GrammarKind, GrammarSource, grammar_symbol, set_grammar_source,
+};
 pub use language::{AutoClosePair, IndentConfig, Language, LanguageRegistry, LspCommand};
 pub use scope::{ScopeId, textmate_scopes};
 pub use state::{Edit, HighlightSpan, ParseStatus, SyntaxState};

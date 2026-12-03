@@ -31,6 +31,10 @@ run cargo clippy -p ferrum --no-default-features --features gpu --all-targets --
 run cargo test -p ferrum-syntax --no-default-features --test source
 run cargo test -p ferrum-syntax --no-default-features --test no_grammar
 run cargo test -p ferrum-syntax --test source
+# every test that needs a real grammar is gated on bundled-grammars: the rest must pass without
+run cargo test -p ferrum-syntax --no-default-features
+run cargo test -p ferrum-agent --no-default-features --features syntax --lib
+run cargo test -p ferrum --no-default-features --features gpu --lib
 # no ferrum-syntax / ferrum-agent edge may switch bundled-grammars back on
 tree="$(cargo tree -p ferrum --no-default-features --features gpu -e features -i ferrum-syntax)"
 if grep -q bundled-grammars <<<"$tree"; then

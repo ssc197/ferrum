@@ -102,7 +102,9 @@ fn documents_not_shown_release_their_syntax_tree_and_get_it_back_when_shown() {
     }
     s.push_str(&dump(&e, "a.json"));
     let first = files[0].display();
-    s.push_str(&format!("cmd workbench.test.open {{\"path\": \"{first}\"}}\nwait-for 15000 /active/path == \"{first}\"\nsettle\nwait-for 15000 /active/hl/lines >= 3\n"));
+    // Colours only exist when the grammars are in the binary.
+    let wait_lines = if cfg!(feature = "bundled-grammars") { "wait-for 15000 /active/hl/lines >= 3\n" } else { "" };
+    s.push_str(&format!("cmd workbench.test.open {{\"path\": \"{first}\"}}\nwait-for 15000 /active/path == \"{first}\"\nsettle\n{wait_lines}"));
     s.push_str(&dump(&e, "b.json"));
     let (code, out) = run_local(&e, &s, &[&p(&e.ws)]);
     assert_eq!(code, 0, "{out}");
@@ -113,6 +115,8 @@ fn documents_not_shown_release_their_syntax_tree_and_get_it_back_when_shown() {
     assert_eq!(a["active"]["hl"]["live"], true);
     assert_eq!(b["active"]["hl"]["live"], true, "shown again: parsed again: {}", b["active"]["hl"]);
     assert_eq!(b["active"]["hl"]["parked"], false);
-    assert!(b["active"]["hl"]["lines"].as_u64().unwrap() >= 3, "its colours are back: {}", b["active"]["hl"]);
+    if cfg!(feature = "bundled-grammars") {
+        assert!(b["active"]["hl"]["lines"].as_u64().unwrap() >= 3, "its colours are back: {}", b["active"]["hl"]);
+    }
     assert_eq!(svc(&b, "syntaxThreads"), 5);
 }

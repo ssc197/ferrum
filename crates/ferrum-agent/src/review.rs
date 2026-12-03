@@ -890,7 +890,8 @@ mod tests {
         FileChange { path: PathBuf::from("/w").join(rel), rel: rel.into(), before: Some(before.into()), after: Some(after.into()), ..Default::default() }
     }
 
-    #[cfg(feature = "syntax")]
+    // Parses real code: needs the grammars in the binary.
+    #[cfg(all(feature = "syntax", feature = "bundled-grammars"))]
     #[test]
     fn provable_classes() {
         // formatting only
