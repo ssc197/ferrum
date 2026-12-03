@@ -106,6 +106,7 @@ pub fn default_settings() -> Value {
         "git.rebaseWhenSync": false,
         "git.autofetch": false,
         "git.autofetchPeriod": 180,
+        "git.agentWorktrees.sizeReminder": 20,
         "git.showActionButton": { "commit": true, "publish": true, "sync": true },
         "editor.fontFamily": "'JetBrains Mono', monospace",
         "editor.fontWeight": "normal",

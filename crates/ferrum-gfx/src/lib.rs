@@ -26,7 +26,7 @@ pub use app::{AppHandler, Cx, FrameCheck, FrameTimings, NativeWindow, PresentPla
 pub use backend::Backend;
 pub use geometry::{Color, Point, Rect, Size};
 pub use headless::{Headless, RgbaImage, render_to_png};
-pub use input::{CursorIcon, Event, Key, Keystroke, KeystrokeParseError, Modifiers, MouseButton};
+pub use input::{CursorIcon, Event, Key, Keystroke, KeystrokeParseError, Modifiers, MouseButton, key_press_text};
 pub use renderer::{GpuInfo, RenderStats};
 pub use scene::{Image, Painted, RectStyle, Scene, ring_strips};
 pub use software::{PixelRect, SoftwareRenderer, SoftwareStats};

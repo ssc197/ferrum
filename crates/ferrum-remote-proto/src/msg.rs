@@ -772,6 +772,13 @@ record! {
 }
 record! { pub struct AgentHistoryDone { id: u64, json: String } }
 record! {
+    /// Protocol 16 (`git-worktrees`): one request of the Source Control Worktrees section, as the JSON of
+    /// `ferrum_workspace::git::worktrees::ops::Request`. The server runs it on a thread of its own in the
+    /// channel's repository, with its own folder protected.
+    pub struct GitWorktrees { id: u64, json: String }
+}
+record! { pub struct GitWorktreesDone { id: u64, json: String } }
+record! {
     /// Protocol 15 (`agent-paths`): the regular files of the channel's folder whose path
     /// (relative to it) matches `query` with Quick Open's fuzzy matcher, best first, at most
     /// `limit` (the server caps it at 400). Answered from the server's snapshot tracker of
@@ -1138,12 +1145,14 @@ messages! {
     0x0706 => GitFsEvents,
     0x0707 => GitNetReq,
     0x0708 => GitNetCancel,
+    0x8709 => GitWorktrees,
     0x0710 => GitRepo,
     0x0711 => GitState,
     0x0712 => GitBranches,
     0x0713 => GitHeadContent,
     0x0714 => GitOpDone,
     0x0715 => GitNetDone,
+    0x0716 => GitWorktreesDone,
 
     0x0801 => LspSetConfigs,
     0x0802 => LspSetSettings,

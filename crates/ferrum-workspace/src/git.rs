@@ -23,6 +23,12 @@
 //!   `SSH_ASKPASS` to `false`, `GIT_PAGER=cat`, `GIT_EDITOR=true`, and removes
 //!   `GIT_EXTERNAL_DIFF`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_DIR`,
 //!   `GIT_WORK_TREE`, `GIT_INDEX_FILE` from the environment;
+//! * sets `GIT_NO_LAZY_FETCH=1` (git 2.44 and later) for every process except a network
+//!   operation and a user operation of a TRUSTED workspace: a partial clone never fetches a
+//!   missing object behind the user's back, through the repository's own `core.sshCommand` or
+//!   `remote.<name>.uploadpack`. This covers the untrusted user operations too: in Restricted
+//!   Mode a checkout (or any other user operation) of a partial clone that needs a missing
+//!   object fails instead of fetching it;
 //! * enforces a timeout and kills a hung process.
 //!
 //! Network operations (fetch / pull / push, [`net`]) of a TRUSTED workspace are the one
@@ -62,6 +68,7 @@
 //! filters.
 
 pub mod net;
+pub mod worktrees;
 
 use crate::watcher::{FsEvent, Watcher};
 use crate::Waker;
@@ -579,6 +586,14 @@ fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -
         // The user set no SSH command of their own: ssh never asks on a terminal.
         c.env("GIT_SSH_COMMAND", ssh);
     }
+    // A partial clone fetches missing objects on demand ("lazy fetch") from any command that
+    // reads them (`git cherry`, `git log -p`, ...), through the repository's own
+    // `core.sshCommand`, `remote.<name>.uploadpack`, proxies. Only a network operation or a
+    // user operation of a trusted workspace may do that (git >= 2.44; older git ignores the
+    // variable, see `worktrees`).
+    if !mode.net && !(mode.trusted && mode.user_op) {
+        c.env("GIT_NO_LAZY_FETCH", "1");
+    }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     Ok(c)
 }
@@ -631,15 +646,33 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process:
 
 /// The one place git is spawned. See the module docs for the security model.
 fn exec(cwd: &Path, args: &[OsString], mode: Mode) -> Result<Vec<u8>, String> {
+    exec_output(cwd, args, mode).map(|o| o.stdout)
+}
+
+/// [`exec`], returning stdout and stderr of a successful run.
+fn exec_output(cwd: &Path, args: &[OsString], mode: Mode) -> Result<std::process::Output, String> {
     let sub = args.first().and_then(|a| a.to_str()).unwrap_or("");
     let extra = if !mode.trusted && FILTERING.contains(&sub) { neutralizers(cwd) } else { Vec::new() };
     let out = run_with_timeout(base_command(cwd, &extra, mode, args)?, mode.timeout())?;
     if out.status.success() {
-        Ok(out.stdout)
+        Ok(out)
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() { format!("git exited with {}", out.status) } else { err })
     }
+}
+
+/// A destructive worktree action (`worktree remove`, `update-ref -d`, `config
+/// --remove-section`): a user operation that runs no hook and no repository filter, also in a
+/// trusted workspace (`git update-ref` would run `reference-transaction`), and never fetches
+/// lazily. `OsString` arguments: a worktree path need not be UTF-8.
+pub(crate) fn exec_no_hooks(cwd: &Path, args: &[OsString]) -> Result<Vec<u8>, String> {
+    exec(cwd, args, Mode { trusted: false, user_op: true, net: false })
+}
+
+/// [`exec_no_hooks`], returning stderr too (`git worktree prune --verbose` reports there).
+pub(crate) fn exec_no_hooks_output(cwd: &Path, args: &[OsString]) -> Result<std::process::Output, String> {
+    exec_output(cwd, args, Mode { trusted: false, user_op: true, net: false })
 }
 
 /// `-c` overrides that stop repository-local (hostile) config from running
@@ -739,10 +772,21 @@ pub fn read_state(root: &Path, include_ignored: bool) -> Result<RepoState, Strin
 /// Like [`read_state`]; `trusted` allows the repository's own filter drivers
 /// to run (and includes submodule dirtiness).
 pub fn read_state_with(root: &Path, include_ignored: bool, trusted: bool) -> Result<RepoState, String> {
+    read_state_submodules(root, include_ignored, trusted, if trusted { None } else { Some("dirty") })
+}
+
+/// [`read_state_with`] with an explicit `--ignore-submodules=<when>` (None: the repository's
+/// own `submodule.<name>.ignore` / `diff.ignoreSubmodules` settings apply).
+fn read_state_submodules(
+    root: &Path,
+    include_ignored: bool,
+    trusted: bool,
+    ignore_submodules: Option<&str>,
+) -> Result<RepoState, String> {
     let mut args: Vec<OsString> =
         ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=normal"].iter().map(|s| os(s)).collect();
-    if !trusted {
-        args.push(os("--ignore-submodules=dirty"));
+    if let Some(when) = ignore_submodules {
+        args.push(os(&format!("--ignore-submodules={when}")));
     }
     if include_ignored {
         args.push(os("--ignored=traditional"));
@@ -1361,6 +1405,27 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use std::fs;
+
+    /// The variable as the command sets it: None = not mentioned, Some(None) = removed.
+    fn env_of(c: &Command, key: &str) -> Option<Option<String>> {
+        c.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn lazy_fetch_and_ssh_environment_per_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let auto = base_command(dir.path(), &[], Mode::AUTO, &[]).unwrap();
+        assert_eq!(env_of(&auto, "GIT_NO_LAZY_FETCH"), Some(Some("1".into())));
+        assert_eq!(env_of(&auto, "GIT_SSH_COMMAND"), Some(None));
+        let untrusted_op = base_command(dir.path(), &[], Mode::op(false), &[]).unwrap();
+        assert_eq!(env_of(&untrusted_op, "GIT_NO_LAZY_FETCH"), Some(Some("1".into())));
+        assert_eq!(env_of(&untrusted_op, "GIT_SSH_COMMAND"), Some(None));
+        // A trusted user operation may lazily fetch and keeps the user's SSH setup; it never
+        // asks git for an SSH command of its own (that is for network operations).
+        let trusted_op = base_command(dir.path(), &[], Mode::op(true), &[]).unwrap();
+        assert_eq!(env_of(&trusted_op, "GIT_NO_LAZY_FETCH"), None);
+        assert_eq!(env_of(&trusted_op, "GIT_SSH_COMMAND"), Some(None));
+    }
 
     fn git(dir: &Path, args: &[&str]) {
 

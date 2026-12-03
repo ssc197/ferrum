@@ -15,6 +15,7 @@
 //!   native test run produced exactly that, so it is not done.)
 //!   Unix: a no-op value (process groups are handled where they were before).
 
+use std::path::Path;
 use std::process::{Child, Command};
 
 mod usage;
@@ -50,6 +51,83 @@ pub fn trim_heap() {
         unsafe {
             malloc_trim(0);
         }
+    }
+}
+
+/// Some(true) running, Some(false) gone (Linux: a zombie counts as gone), None when the pid
+/// cannot name a process (0, above i32::MAX).
+pub fn pid_alive(pid: u32) -> Option<bool> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks that the pid exists and may be signalled.
+        let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if r != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            return Some(errno == Some(libc::EPERM));
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // "pid (comm) S ...": comm may hold spaces and parentheses, so cut after the last ')'.
+            if let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r)
+                && rest.trim_start().starts_with('Z')
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: plain value arguments; the returned handle is closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            let code = std::io::Error::last_os_error().raw_os_error().map(|c| c as u32);
+            return match code {
+                Some(ERROR_INVALID_PARAMETER) => Some(false),
+                Some(ERROR_ACCESS_DENIED) => Some(true),
+                _ => None,
+            };
+        }
+        let mut exit: u32 = 0;
+        // SAFETY: `h` is an open process handle; `exit` is a valid out pointer.
+        let ok = unsafe { GetExitCodeProcess(h, &mut exit) };
+        // SAFETY: `h` was opened above and is not used afterwards.
+        unsafe {
+            CloseHandle(h);
+        }
+        (ok != 0).then_some(exit == STILL_ACTIVE as u32)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Linux: pids whose `/proc/<pid>/cwd` is `dir` or below it (`dir` is canonicalised first;
+/// unreadable entries skipped), examining at most `limit` pids. Other systems: empty.
+pub fn pids_with_cwd_under(dir: &Path, limit: usize) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(dir) = crate::paths::canonicalize(dir) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let pids = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+        pids.take(limit)
+            .filter(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd.starts_with(&dir)))
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, limit);
+        Vec::new()
     }
 }
 

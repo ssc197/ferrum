@@ -7,6 +7,9 @@
 
 mod common;
 
+#[path = "../../ferrum-workspace/tests/worktrees_fixture/mod.rs"]
+mod worktrees_fixture;
+
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1404,4 +1407,93 @@ fn ctrl_click_on_an_older_server_says_no_definition() {
     let script = format!("{OPEN_APP}\nctrlclick {ix} {iy}\nwait-for 10000 /status contains \"No definition found for 'util'\"");
     let r = run_full(&e, &script, &[], None, &[("FERRUM_SERVER_WITHOUT_CAPS", "path-probe")], true);
     assert_eq!(r.code, 0, "{}\n{}", tail(&r.err), r.state["status"]);
+}
+
+/// A remote window on the worktrees fixture's main checkout: the app's folders beside the
+/// fixture, the repository-open sizing scan off, the server's git isolated by `git_env`.
+fn worktrees_env(fx: &worktrees_fixture::Fixture) -> Env {
+    let root = fx.root().join("app");
+    let (cfg, home) = (root.join("cfg"), root.join("home"));
+    for d in [&cfg, &home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(cfg.join("settings.json"), r#"{ "git.agentWorktrees.sizeReminder": 0 }"#).unwrap();
+    // The fixture's directory is owned by its own TempDir, so `Env` gets a throwaway one.
+    Env { _dir: tempfile::tempdir().unwrap(), root, ws: fx.main.clone(), cfg, home }
+}
+
+fn git_env_strs(fx: &worktrees_fixture::Fixture) -> Vec<(String, String)> {
+    fx.git_env().into_iter().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect()
+}
+
+fn painted_texts(e: &Env, name: &str) -> Vec<String> {
+    let t = std::fs::read_to_string(e.root.join(name)).expect("painted written");
+    let v: Vec<Value> = serde_json::from_str(&t).unwrap();
+    v.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str().map(str::to_string)).collect()
+}
+
+fn worktrees_run(e: &Env, fx: &worktrees_fixture::Fixture, script: &str, caps: &[(&str, &str)]) -> Run {
+    let mut env = git_env_strs(fx);
+    env.extend(caps.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    run_full(e, script, &[], None, &pairs, true)
+}
+
+fn trust_fixture(e: &Env) {
+    record_remote_trust(e, false);
+}
+
+#[test]
+fn worktrees_in_a_remote_window() {
+    let fx = worktrees_fixture::repo();
+    let merged = fx.merged("m");
+    fx.with_target(&merged);
+    let unmerged = fx.unmerged("u");
+    let e = worktrees_env(&fx);
+    trust_fixture(&e);
+    let wait = "wait-state 30000 /scm/worktrees/busy false\n";
+    let script = format!(
+        "cmd git.worktrees.show\n{wait}settle\nassert-state /scm/worktrees/unsupported false\n\
+         assert-state /scm/worktrees/scans 1\ndump-painted {}\n\
+         cmd git.worktrees.cleanSafe\nassert-state /modal/message \"Clean up 1 worktree?\"\nkey Tab\nkey Enter\n\
+         wait-for 30000 /notifications contains \"Removed 1 worktree, freed \"\n{wait}",
+        e.root.join("painted.json").display()
+    );
+    let r = worktrees_run(&e, &fx, &script, &[]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let rows = r.state["scm"]["worktrees"]["rows"].as_array().expect("rows");
+    let by = |p: &Path| -> Value {
+        let want = ferrum_platform::paths::canonicalize(p).unwrap();
+        rows.iter().find(|x| ferrum_platform::paths::canonicalize(Path::new(x["path"].as_str().unwrap())).is_ok_and(|q| ferrum_platform::paths::eq(&q, &want))).cloned().unwrap_or_else(|| panic!("no row for {}: {rows:?}", p.display()))
+    };
+    // After the clean-up: main and the unmerged one remain.
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(by(&fx.main)["protected"], true);
+    assert_eq!(by(&fx.main)["creator"], "main");
+    assert_eq!(by(&unmerged)["badge"], "hasWork");
+    assert!(!merged.exists(), "the merged folder is gone on the server side");
+    assert!(unmerged.exists());
+    assert!(fx.git(&fx.main, &["branch", "--list", "claude/m"]).trim().is_empty());
+    let texts = painted_texts(&e, "painted.json");
+    assert!(texts.iter().any(|t| t.starts_with("Worktrees")), "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.contains("Safe to delete")).count(), 1, "one safe badge, the merged row: {texts:?}");
+    assert!(texts.iter().any(|t| t.contains("Main worktree")) && texts.iter().any(|t| t.contains("Has work")), "{texts:?}");
+}
+
+#[test]
+fn an_older_server_asks_to_reconnect() {
+    let fx = worktrees_fixture::repo();
+    fx.merged("m");
+    let e = worktrees_env(&fx);
+    trust_fixture(&e);
+    let script = format!(
+        "cmd git.worktrees.show\nwait-state 30000 /scm/worktrees/unsupported true\nsettle\ndump-painted {}\n",
+        e.root.join("painted.json").display()
+    );
+    let r = worktrees_run(&e, &fx, &script, &[("FERRUM_SERVER_WITHOUT_CAPS", "git-worktrees")]);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["scm"]["worktrees"]["unsupported"], true);
+    assert_eq!(r.state["scm"]["worktrees"]["rows"].as_array().map_or(0, Vec::len), 0);
+    let texts = painted_texts(&e, "painted.json");
+    assert!(texts.iter().any(|t| t.contains("Reconnect to update")), "{texts:?}");
 }

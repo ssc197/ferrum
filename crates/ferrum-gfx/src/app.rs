@@ -1234,17 +1234,15 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
                     None
                 } else {
                     let key = map_key(&event);
-                    let mods = cx.mods;
                     match event.state {
                         ElementState::Pressed => {
-                            let text =
-                                if mods.has_command_mods() {
-                                    None
-                                } else {
-                                    event.text.as_ref().map(|t| t.to_string()).filter(|t| {
-                                        !t.is_empty() && t.chars().all(|c| !c.is_control())
-                                    })
-                                };
+                            // Windows reports AltGr as Ctrl+Alt; there a Ctrl+Alt chord
+                            // that produced text is typing (see `key_press_text`).
+                            let (mods, text) = crate::input::key_press_text(
+                                cx.mods,
+                                event.text.as_deref(),
+                                cfg!(windows),
+                            );
                             Some(Event::KeyDown {
                                 key,
                                 mods,
@@ -1252,7 +1250,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
                                 repeat: event.repeat,
                             })
                         }
-                        ElementState::Released => Some(Event::KeyUp { key, mods }),
+                        ElementState::Released => Some(Event::KeyUp { key, mods: cx.mods }),
                     }
                 }
             }

@@ -26,6 +26,8 @@ pub enum Icon {
     Dot,
     SplitRight,
     Ellipsis,
+    /// Codicon `lock` (a worktree that is locked or in use).
+    Lock,
     Branch,
     Bell,
     Error,
@@ -274,6 +276,11 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
                 c,
             );
             scene.line(p(0.0, -0.3), p(0.0, 0.3), lw, c);
+        }
+        Icon::Lock => {
+            // The body, and the shackle above it.
+            scene.border(Rect::new(cx - 0.3 * s, cy - 0.04 * s, 0.6 * s, 0.4 * s), lw, 1.5, c);
+            scene.border(Rect::new(cx - 0.18 * s, cy - 0.38 * s, 0.36 * s, 0.34 * s), lw, 0.18 * s, c);
         }
         Icon::Ellipsis => {
             let rr = 0.06 * s;

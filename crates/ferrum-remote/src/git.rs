@@ -78,6 +78,9 @@ pub enum RemoteGitEvent {
     InitDone { result: Result<(), String> },
     /// A network operation ended (protocol 7, [`RemoteGit::net`]).
     NetDone { id: u64, outcome: NetOutcome },
+    /// A worktree request ended (protocol 16, [`RemoteGit::worktrees`]): `json` is the
+    /// server's `ferrum_workspace::git::worktrees::ops::Response`.
+    WorktreesDone { id: u64, json: String },
 }
 
 /// The wire form of a network operation.
@@ -254,6 +257,7 @@ impl RemoteGit {
                     let (id, outcome) = net_done_in(d);
                     v.push(RemoteGitEvent::NetDone { id, outcome });
                 }
+                Msg::GitWorktreesDone(d) => v.push(RemoteGitEvent::WorktreesDone { id: d.id, json: d.json }),
                 Msg::GitOpDone(d) => {
                     let result = d.error.map_or(Ok(()), Err);
                     v.push(match op_in(d.op) {
@@ -314,6 +318,15 @@ impl RemoteGit {
     /// Cancel network operation `id` (the server kills its git process tree).
     pub fn cancel_net(&self, id: u64) {
         self.chan.send(msg::GitNetCancel { id });
+    }
+    /// Run a worktree request (`ferrum_workspace::git::worktrees::ops::Request` as JSON) on
+    /// the server, with the channel's folder protected (needs the `git-worktrees`
+    /// capability). Requests run one at a time, in order. Result:
+    /// [`RemoteGitEvent::WorktreesDone`] with `id`. A request refused at once (`Busy`: 16 are
+    /// already waiting; the worker could not start) is answered immediately, possibly ahead of
+    /// earlier requests' answers: match answers by `id`.
+    pub fn worktrees(&self, id: u64, json: String) {
+        self.chan.send(msg::GitWorktrees { id, json });
     }
     pub fn list_branches(&self) {
         self.chan.send(msg::GitListBranches {});

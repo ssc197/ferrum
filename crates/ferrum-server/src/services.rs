@@ -348,6 +348,94 @@ pub struct GitSvc {
     net: std::collections::HashMap<u64, ferrum_workspace::git::net::Cancel>,
     net_tx: crossbeam_channel::Sender<(u64, ferrum_workspace::git::net::NetOutcome)>,
     net_rx: Receiver<(u64, ferrum_workspace::git::net::NetOutcome)>,
+    /// The worktree requests' worker (protocol 16), started by the first request.
+    wt: Option<Worktrees>,
+}
+
+/// Most worktree requests waiting behind the running one; a further one is answered `Busy`.
+const WT_WAITING_MAX: usize = 16;
+
+/// One worktree request as the channel received it.
+struct WtJob {
+    id: u64,
+    json: String,
+    /// The channel's trust when the request arrived.
+    trusted: bool,
+}
+
+/// The channel's worktree worker: thread `ferrum-git-worktrees` runs the requests one at a
+/// time in arrival order, blocking on `tx`'s channel in between (no polling); it ends when
+/// the channel closes or `cancel` is set.
+struct Worktrees {
+    tx: crossbeam_channel::Sender<WtJob>,
+    /// (id, the `Response` as JSON, whether it acted on the repository).
+    rx: Receiver<(u64, String, bool)>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Sent to the worker and not answered yet (the running request included).
+    outstanding: usize,
+}
+
+impl Worktrees {
+    fn start(dir: PathBuf, waker: crate::host::Waker) -> std::io::Result<Worktrees> {
+        let (tx, jobs) = crossbeam_channel::unbounded::<WtJob>();
+        let (done, rx) = crossbeam_channel::unbounded();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = cancel.clone();
+        std::thread::Builder::new().name("ferrum-git-worktrees".into()).spawn(move || {
+            for job in jobs.iter() {
+                if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let (json, acted) = guarded(|| run_worktrees(&dir, &job, &c));
+                if done.send((job.id, json, acted)).is_err() {
+                    break;
+                }
+                waker();
+            }
+        })?;
+        Ok(Worktrees { tx, rx, cancel, outstanding: 0 })
+    }
+}
+
+/// One request through `ops::handle`, the channel's folder always protected.
+fn run_worktrees(dir: &std::path::Path, job: &WtJob, cancel: &std::sync::atomic::AtomicBool) -> (String, bool) {
+    use ferrum_workspace::git::worktrees::{self, ops};
+    match ops::Request::from_json(&job.json) {
+        Ok(req) => {
+            let acted = !req.is_scan();
+            let env = ops::Env {
+                repo: dir.to_path_buf(),
+                trusted: job.trusted,
+                own_folder: Some(dir.to_path_buf()),
+                codex_home: worktrees::codex_home(),
+                limits: ferrum_workspace::disk_usage::Limits::default(),
+            };
+            let resp = ferrum_workspace::git::with_env(crate::loginenv::git_env(), || ops::handle(&env, req, cancel));
+            (resp.to_json(), acted)
+        }
+        Err(e) => (ops::Response::Failed { message: format!("Bad request: {e}") }.to_json(), false),
+    }
+}
+
+/// A new request may queue while `outstanding` (the running request plus the waiting ones)
+/// leaves room for it among the [`WT_WAITING_MAX`] waiting.
+fn wt_admits(outstanding: usize) -> bool {
+    outstanding <= WT_WAITING_MAX
+}
+
+/// `run` (one worktree request), a panic in it answered `Failed` so the worker still answers
+/// and lives on for the next request.
+fn guarded(run: impl FnOnce() -> (String, bool)) -> (String, bool) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        let failed = ferrum_workspace::git::worktrees::ops::Response::Failed {
+            message: "Git: the worktree request failed unexpectedly.".into(),
+        };
+        (failed.to_json(), false)
+    })
+}
+
+fn wt_failed(id: u64, message: String) -> msg::GitWorktreesDone {
+    msg::GitWorktreesDone { id, json: ferrum_workspace::git::worktrees::ops::Response::Failed { message }.to_json() }
 }
 
 impl GitSvc {
@@ -376,15 +464,19 @@ impl GitSvc {
         }
         let subs = o.server_events.then(|| cx.host.subscribe_fs(cx.chan, cx.waker.clone()));
         let (net_tx, net_rx) = crossbeam_channel::unbounded();
-        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending, dir: np(&o.dir), init: None, net: Default::default(), net_tx, net_rx }
+        GitSvc { g, w, out: Outbox::default(), state: None, subs, env_pending, dir: np(&o.dir), init: None, net: Default::default(), net_tx, net_rx, wt: None }
     }
 }
 
 impl Drop for GitSvc {
-    /// The channel closed (window closed, connection gone): its network operations stop.
+    /// The channel closed (window closed, connection gone): its network operations stop, the
+    /// running worktree request is cancelled and the waiting ones are dropped.
     fn drop(&mut self) {
         for c in self.net.values() {
             c.cancel();
+        }
+        if let Some(w) = &self.wt {
+            w.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -398,6 +490,28 @@ fn untracked(u: msg::UntrackedW) -> UntrackedPolicy {
 }
 
 impl GitSvc {
+    /// Queue a worktree request (protocol 16) on the channel's worker, starting it first.
+    fn worktrees(&mut self, cx: &Cx, r: msg::GitWorktrees) {
+        if self.wt.as_ref().is_some_and(|w| !wt_admits(w.outstanding)) {
+            self.out.push(wt_failed(r.id, "Busy: too many worktree operations are waiting.".into()));
+            return;
+        }
+        if self.wt.is_none() {
+            match Worktrees::start(self.dir.clone(), cx.waker.clone()) {
+                Ok(w) => self.wt = Some(w),
+                Err(e) => {
+                    self.out.push(wt_failed(r.id, format!("Git: {e}")));
+                    return;
+                }
+            }
+        }
+        let Some(w) = self.wt.as_mut() else { return };
+        match w.tx.send(WtJob { id: r.id, json: r.json, trusted: self.g.is_trusted() }) {
+            Ok(()) => w.outstanding += 1,
+            Err(_) => self.out.push(wt_failed(r.id, "Git: the worktree worker stopped.".into())),
+        }
+    }
+
     /// Switch to the login environment once its capture is done (checked before every
     /// message and wake, so whatever the client sends after the capture finished uses it).
     fn apply_login_env(&mut self) {
@@ -446,6 +560,7 @@ impl Service for GitSvc {
                     }
                 }
             }
+            Msg::GitWorktrees(r) => self.worktrees(cx, r),
             Msg::GitNetCancel(c) => {
                 if let Some(h) = self.net.get(&c.id) {
                     h.cancel();
@@ -494,6 +609,17 @@ impl Service for GitSvc {
             self.out.push(conv::net_done(id, &out));
             self.g.refresh();
         }
+        if let Some(w) = self.wt.as_mut() {
+            let mut acted = false;
+            while let Ok((id, json, a)) = w.rx.try_recv() {
+                w.outstanding = w.outstanding.saturating_sub(1);
+                acted |= a;
+                self.out.push(msg::GitWorktreesDone { id, json });
+            }
+            if acted {
+                self.g.refresh();
+            }
+        }
         if let Some(w) = &self.w {
             let evs = w.poll();
             if !evs.is_empty() {
@@ -524,3 +650,29 @@ impl Service for GitSvc {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_workspace::git::worktrees::ops::Response;
+
+    #[test]
+    fn a_panicking_worktree_request_is_answered_failed() {
+        let (json, acted) = guarded(|| panic!("boom"));
+        assert!(!acted);
+        assert_eq!(
+            Response::from_json(&json).unwrap(),
+            Response::Failed { message: "Git: the worktree request failed unexpectedly.".into() }
+        );
+        assert_eq!(guarded(|| ("x".into(), true)), ("x".into(), true));
+    }
+
+    #[test]
+    fn sixteen_requests_wait_behind_the_running_one() {
+        assert!(wt_admits(0));
+        // 1 running + 15 waiting: the new one becomes the 16th waiting.
+        assert!(wt_admits(16));
+        // 1 running + 16 waiting: Busy.
+        assert!(!wt_admits(17));
+    }
+}

@@ -2045,6 +2045,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.decor_dirty = true;
             }
             RuntimeEvent::TurnEnded { session, turn, stop, error } => {
+                crate::scm::worktrees::on_agent_turn_end(wb);
                 let inline_turn = wb.agent.rt(id).is_some_and(|rt| !is_chat_turn(rt, turn));
                 if inline_turn {
                     inline::turn_ended(wb, id, &session, turn, error);
