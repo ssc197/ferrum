@@ -216,7 +216,8 @@ fn run(req: &Request, sh: &Shared) -> Result<PathBuf, FetchError> {
     let mut progress = Progress::new(req.entry.size);
     match req.source.locate(&req.version, &req.entry.file) {
         Location::Path(p) => {
-            let f = std::fs::File::open(&p).map_err(|e| match e.kind() {
+            // The same careful open as Install from File: no link followed, a regular file only.
+            let f = crate::install::open_untrusted(&p).map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => FetchError::NotInFolder(p.clone()),
                 _ => FetchError::Store(format!("{}: {e}", p.display())),
             })?;

@@ -414,6 +414,32 @@ fn stale_cleanup_does_not_follow_a_symlinked_store_root() {
     assert!(old2.exists());
 }
 
+/// The folder source opens the file as Install from File does: a link is refused, never followed,
+/// and a FIFO in place of the file is refused at once instead of blocking the download for ever.
+#[cfg(unix)]
+#[test]
+fn folder_source_refuses_a_link_and_a_fifo() {
+    let r = Rig::new(5000);
+    let dir = r.tmp.path().join("share");
+    std::fs::create_dir_all(&dir).unwrap();
+    let real = r.tmp.path().join("real.bin");
+    std::fs::write(&real, &r.bytes).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("font.bin")).unwrap();
+    let (_, last) = run(Request { source: Source::Folder(dir.clone()), ..r.req() });
+    assert!(matches!(&last, Event::Failed { error: FetchError::Store(m), .. } if m.contains("not a regular file")), "a link was followed: {last:?}");
+    assert_eq!(entries(&r.partial()), 0);
+    std::fs::remove_file(dir.join("font.bin")).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(dir.join("font.bin")).status().unwrap().success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let req = Request { source: Source::Folder(dir), ..r.req() };
+    std::thread::spawn(move || {
+        let _ = tx.send(run(req).1);
+    });
+    let last = rx.recv_timeout(Duration::from_secs(10));
+    assert!(last.is_ok(), "the download blocked on a FIFO");
+    assert!(matches!(&last, Ok(Event::Failed { error: FetchError::Store(m), .. }) if m.contains("not a regular file")), "{last:?}");
+}
+
 #[test]
 fn folder_with_a_directory_in_place_of_the_file_is_a_store_error() {
     let r = Rig::new(5000);

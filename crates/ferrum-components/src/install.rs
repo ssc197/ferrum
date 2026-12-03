@@ -77,13 +77,20 @@ fn not_regular(shown: &str) -> InstallError {
     InstallError::Io(format!("{shown} is not a regular file"))
 }
 
-/// Open an untrusted source file: a link or a non-regular file is refused, never followed.
-fn open_source(path: &Path, shown: &str) -> Result<File, InstallError> {
+/// Open an untrusted source file (Install from File or Folder, the folder source of a download): a
+/// link or a non-regular file is refused with `InvalidInput`, never followed, and a FIFO is never
+/// waited on.
+pub(crate) fn open_untrusted(path: &Path) -> io::Result<File> {
     let is_link = || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
     if is_link() {
-        return Err(not_regular(shown));
+        return Err(not_regular());
     }
-    open_private_read(path).map_err(|e| if e.kind() == io::ErrorKind::InvalidInput || is_link() { not_regular(shown) } else { io_err(e) })
+    open_private_read(path).map_err(|e| if e.kind() == io::ErrorKind::InvalidInput || is_link() { not_regular() } else { e })
+}
+
+fn open_source(path: &Path, shown: &str) -> Result<File, InstallError> {
+    open_untrusted(path).map_err(|e| if e.kind() == io::ErrorKind::InvalidInput { not_regular(shown) } else { io_err(e) })
 }
 
 fn shown_name(path: &Path) -> String {
