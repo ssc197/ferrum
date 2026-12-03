@@ -447,12 +447,23 @@ fn the_service_is_silent_when_idle() {
     let (s, rx) = Service::start(config(&d.path().join("config"), Arc::new(MemoryKeyStore::new())), waker);
     let mut last = None;
     wait(&rx, s.send(Command::Load), &mut last).unwrap();
-    assert_eq!(*names.lock().unwrap(), [Some("vault-service".to_string())]);
+    // The service sends a command's events and only then calls the waker: `Finished` can be
+    // read here before Load's wake is recorded. Wait for that one wake, then count.
+    let t = std::time::Instant::now();
+    while names.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(5) {
+        std::thread::yield_now();
+    }
+    // (a copy: a failed assertion must not poison the lock the waker takes)
+    let seen = names.lock().unwrap().clone();
+    assert_eq!(seen, [Some("vault-service".to_string())], "one wake for Load, on the service thread");
     assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no event while idle");
-    assert_eq!(names.lock().unwrap().len(), 1, "no waker call while idle");
-    // The thread ends with the handle.
+    let seen = names.lock().unwrap().len();
+    assert_eq!(seen, 1, "no waker call while idle");
+    // The thread ends with the handle, without a wake.
     drop(s);
     assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
+    let seen = names.lock().unwrap().len();
+    assert_eq!(seen, 1, "no waker call at shutdown");
 }
 
 #[test]
