@@ -91,7 +91,7 @@ fn a_switched_off_feature_reads_disabled_with_enable() {
 
 #[test]
 fn disable_button_turns_collaboration_off() {
-    let st = run_ok("cmd workbench.view.extensions\nsettle\ndump-state $ROOT_DUMP\nclick-at /extensions/rows/1/buttonRects/0\nsettle");
+    let st = run_ok("cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/1/buttonRects/0\nsettle");
     assert_eq!(st["features"]["collaboration"]["on"], false, "{}", st["features"]);
     let r = &rows(&st)[1];
     assert_eq!(r["id"], "collaboration");
@@ -144,7 +144,8 @@ fn disable_asks_first_when_the_feature_is_in_use() {
 
 #[test]
 fn showing_the_view_arms_no_timer() {
-    let st = run_ok("cmd workbench.view.extensions\nsettle\nwait 400\nsettle");
+    // No timing step: the scan answered (`scans` is 1) and the window settled.
+    let st = run_ok("cmd workbench.view.extensions\nwait-state 10000 /components/scans 1\nsettle");
     assert_eq!(st["timers"], serde_json::json!([]), "{}", st["timers"]);
 }
 
@@ -522,4 +523,68 @@ fn the_list_scrolls_and_the_focused_row_stays_visible() {
     let r = &rows(&st)[sel];
     let (ry, rh) = (r["rect"][1].as_f64().unwrap(), r["rect"][3].as_f64().unwrap());
     assert!(ry >= view[1] - 0.5 && ry + rh <= bottom + 0.5, "the focused row is visible: {r} in {view:?}");
+}
+
+#[test]
+fn the_view_with_component_rows_arms_no_timer_and_scans_once() {
+    let e = cenv(false);
+    put(&stored_file(&e, "symbols-font", "0.1.0", FONT), &font_bytes());
+    let st = cok(&e, OPEN);
+    assert_eq!(st["timers"], serde_json::json!([]), "{}", st["timers"]);
+    assert_eq!(st["components"]["scans"], 1, "a scan that follows a scan would be a loop");
+    assert_eq!(component(&st, "symbols-font")["state"], "Installed");
+}
+
+#[test]
+fn a_removal_that_fails_for_another_reason_is_an_error_and_no_record() {
+    let e = cenv(false);
+    put(&stored_file(&e, "grammars-web", "0.1.0", GRAMMAR), &grammar_bytes());
+    let i = n_features() + 1;
+    let body = format!("{OPEN}\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-for 10000 /notifications contains \"Could not remove\"\nsettle");
+    let ((code, err), st) = crun(&e, &body, "1440x900", true, &[("FERRUM_TEST_REMOVE_DENY", "grammars-web")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(has_toast(&st, "Could not remove Syntax highlighting: Web: permission denied (test)."), "{}", st["notifications"]);
+    assert!(!e.comps.join(".pending-removal").exists(), "nothing to retry for a failure that is not an in-use one");
+    assert_eq!(component(&st, "grammars-web")["state"], "Installed", "no note: it was not removed");
+}
+
+#[test]
+fn a_retry_that_fails_for_another_reason_clears_the_record_and_says_so() {
+    let e = cenv(false);
+    put(&stored_file(&e, "grammars-web", "0.0.9", GRAMMAR), b"old");
+    std::fs::write(e.comps.join(".pending-removal"), "grammars-web\t0.0.9\n").unwrap();
+    let body = "wait-state 10000 /components/pendingRetry true\ncmd workbench.view.extensions\nwait-state 10000 /components/scans 1\nsettle";
+    let ((code, err), st) = crun(&e, body, "1440x900", true, &[("FERRUM_TEST_REMOVE_DENY", "grammars-web")]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!e.comps.join(".pending-removal").exists(), "the record is dropped");
+    assert!(stored_file(&e, "grammars-web", "0.0.9", GRAMMAR).exists());
+    assert!(has_toast(&st, "Ferrum could not remove Syntax highlighting: Web (0.0.9): permission denied (test)."), "{}", st["notifications"]);
+}
+
+#[test]
+fn removing_the_store_copy_of_a_component_that_is_also_installed_promises_no_restart_removal() {
+    let e = cenv(false);
+    put(&e.install.join("components").join("symbols-font").join(FONT), &font_bytes());
+    put(&stored_file(&e, "symbols-font", "0.1.0", FONT), &font_bytes());
+    let i = n_features();
+    let body = format!("{OPEN}\nclick-at /extensions/rows/{i}/buttonRects/0\nwait-state 10000 /components/scans 2\nsettle");
+    let st = cok(&e, &body);
+    assert!(!stored_file(&e, "symbols-font", "0.1.0", FONT).exists());
+    assert!(has_toast(&st, "Use the installer to remove it."), "{}", st["notifications"]);
+    assert_eq!(component(&st, "symbols-font")["state"], "Installed", "still installed from the install directory");
+}
+
+#[test]
+fn install_from_file_points_a_folder_to_install_from_folder_and_reports_a_missing_file() {
+    let e = cenv(false);
+    let folder = e.root.join("bundle");
+    std::fs::create_dir_all(&folder).unwrap();
+    let body = format!("{OPEN}\ncmd ferrum.components.installFromFile\ndialog pick {}\nwait-for 10000 /notifications contains \"is a folder\"\nsettle", folder.display());
+    let st = cok(&e, &body);
+    assert!(has_toast(&st, "Use Install Components from Folder... instead."), "{}", st["notifications"]);
+    assert!(!has_toast(&st, "Open Folder"), "{}", st["notifications"]);
+    let missing = e.root.join("nothing-here");
+    let body = format!("{OPEN}\ncmd ferrum.components.installFromFolder\ndialog pick {}\nwait-for 10000 /notifications contains \"nothing-here\"\nsettle", missing.display());
+    let st = cok(&e, &body);
+    assert!(has_toast(&st, "nothing-here"), "{}", st["notifications"]);
 }

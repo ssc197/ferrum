@@ -187,7 +187,7 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Pa
         Purpose::OpenFolder => "Open Folder".into(),
         Purpose::OpenFile => "Open File".into(),
         Purpose::SaveAs(_) => "Save As".into(),
-        Purpose::InstallComponent => "Install Component from File".into(),
+        Purpose::InstallComponent => "Install Components from File".into(),
         Purpose::InstallComponentFolder => "Install Components from Folder".into(),
     };
     if let Some(r) = select {
@@ -232,7 +232,6 @@ fn open_remote(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
     q.title = match purpose {
         Purpose::OpenFolder => format!("Open Folder ({})", wb.host.label()),
         Purpose::SaveAs(_) => format!("Save As ({})", wb.host.label()),
-        Purpose::InstallComponent | Purpose::InstallComponentFolder => "Install Components".into(),
         _ => format!("Open File ({})", wb.host.label()),
     };
     if let Some(r) = select {
@@ -431,9 +430,8 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
             (Some(p), Purpose::OpenFile) if p.is_dir() => Next::Goto(format!("{}{}", text, if text.ends_with(['/', '\\']) { "" } else { std::path::MAIN_SEPARATOR_STR })),
             (Some(p), Purpose::SaveAs(_)) if !seg.is_empty() && !p.is_dir() => Next::Pick(p.clone()),
             (Some(_), Purpose::SaveAs(_)) => Next::Stay("Type a file name."),
-            (Some(_), Purpose::OpenFile) => Next::Stay("That file does not exist."),
+            (Some(_), Purpose::OpenFile | Purpose::InstallComponent) => Next::Stay("That file does not exist."),
             (Some(_), Purpose::OpenFolder | Purpose::InstallComponentFolder) => Next::Stay("That is not an existing folder."),
-            (Some(_), Purpose::InstallComponent) => Next::Stay("That file does not exist."),
             (None, _) => Next::Stay("Type an absolute path."),
         },
     };

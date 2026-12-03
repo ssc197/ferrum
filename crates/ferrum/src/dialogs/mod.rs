@@ -326,7 +326,7 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         Purpose::OpenFolder => (DialogKind::OpenFolder, "Open Folder"),
         Purpose::OpenFile => (DialogKind::OpenFile { multiple: true }, "Open File"),
         Purpose::SaveAs(d) => (DialogKind::SaveFile { suggested_name: suggested_name(wb, d) }, "Save As"),
-        Purpose::InstallComponent => (DialogKind::OpenFile { multiple: false }, "Install Component from File"),
+        Purpose::InstallComponent => (DialogKind::OpenFile { multiple: false }, "Install Components from File"),
         Purpose::InstallComponentFolder => (DialogKind::OpenFolder, "Install Components from Folder"),
     };
     let req = DialogRequest {
@@ -455,11 +455,9 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
             }
         }
         Purpose::InstallComponent | Purpose::InstallComponentFolder => {
+            // Nothing is looked at here: the install thread checks what was picked.
             let Some(p) = paths.into_iter().next() else { return };
-            match if purpose.is_folder() { validate_folder(&p) } else { validate_open_file(&p) } {
-                Ok(p) => crate::components::install_from(wb, p),
-                Err(e) => wb.notify(Level::Error, &e),
-            }
+            crate::components::install_from(wb, p, purpose.is_folder());
         }
         Purpose::SaveAs(doc) => {
             if wb.docs.get(doc).is_none() {

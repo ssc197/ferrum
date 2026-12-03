@@ -25,8 +25,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 pub mod font;
 pub mod server;
@@ -264,8 +263,8 @@ struct Scanning {
 }
 
 struct Installs {
-    tx: Sender<Result<Outcome, InstallError>>,
-    rx: Receiver<Result<Outcome, InstallError>>,
+    tx: Sender<Result<Outcome, String>>,
+    rx: Receiver<Result<Outcome, String>>,
     pending: usize,
 }
 
@@ -286,6 +285,8 @@ pub struct State {
     installs: Option<Installs>,
     /// A note that replaces a row's state ("Uninstalled. Takes effect after a restart.").
     notes: HashMap<String, String>,
+    /// "Remove components of older versions" is running (a second click does nothing).
+    old_running: bool,
     /// The font bytes being read for the live add (a short-lived thread answers once).
     font: Option<Receiver<Option<Vec<u8>>>>,
     pub last_error: Option<(String, String)>,
@@ -382,8 +383,8 @@ pub fn cancel(wb: &mut Workbench, id: &str) {
 }
 
 /// Remove this version's copy of `id` (a thread: `remove_dir_all`), or with `None` the stored
-/// versions other than this one's. A grammar group that cannot be deleted is recorded for the next
-/// start instead of failing.
+/// versions other than this one's. A grammar group that is in use (Windows: a loaded library, error 32
+/// or 5) is recorded for the next start; every other failure is reported with its message.
 fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
     let Some(store) = store() else { return fail(wb, id.unwrap_or(OLD_VERSIONS), Level::Error, NO_STORE) };
     let removals = wb.components.removals.get_or_insert_with(|| {
@@ -400,7 +401,7 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
         let (key, result) = match &id {
             Some(id) => match remove_one(&store, id, VERSION, injected) {
                 Ok(()) => (id.clone(), Removed::Done(1)),
-                Err(_) if id.starts_with("grammars-") => match append_pending(store.root(), id, VERSION) {
+                Err(e) if id.starts_with("grammars-") && in_use(&e) => match append_pending(store.root(), id, VERSION) {
                     Ok(()) => (id.clone(), Removed::Deferred),
                     Err(e) => (id.clone(), Removed::Failed(e.to_string())),
                 },
@@ -429,11 +430,33 @@ fn remove_on_thread(wb: &mut Workbench, id: Option<&str>) {
 /// One version of one component removed from the store. `injected`: a scripted test run may name
 /// components (`FERRUM_TEST_REMOVE_FAIL`, comma separated ids) whose removal fails, the way a loaded
 /// library fails on Windows, so the deferred removal is testable on every platform.
+/// `FERRUM_TEST_REMOVE_DENY` does the same with an error that is not an in-use one.
 fn remove_one(store: &Store, id: &str, version: &str, injected: bool) -> std::io::Result<()> {
-    if injected && std::env::var("FERRUM_TEST_REMOVE_FAIL").is_ok_and(|l| l.split(',').any(|x| x == id)) {
-        return Err(std::io::Error::other("the file is in use (test)"));
+    let listed = |var: &str| std::env::var(var).is_ok_and(|l| l.split(',').any(|x| x == id));
+    if injected && listed("FERRUM_TEST_REMOVE_FAIL") {
+        return Err(injected_in_use());
+    }
+    if injected && listed("FERRUM_TEST_REMOVE_DENY") {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied (test)"));
     }
     store.remove(id, version)
+}
+
+const INJECTED_IN_USE: &str = "the file is in use (test)";
+
+fn injected_in_use() -> std::io::Error {
+    std::io::Error::other(INJECTED_IN_USE)
+}
+
+/// Is this the error of a file that is open elsewhere, which a restart cures? Only on Windows
+/// (sharing violation 32, access denied 5: a loaded library); everywhere else a failed removal is a
+/// failure to report. The test hook's own error counts too (it has no OS code, so a real error never
+/// matches it).
+fn in_use(e: &std::io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(code) => cfg!(windows) && matches!(code, 32 | 5),
+        None => e.to_string() == INJECTED_IN_USE,
+    }
 }
 
 pub fn remove(wb: &mut Workbench, id: &str) {
@@ -444,7 +467,23 @@ pub fn remove(wb: &mut Workbench, id: &str) {
     if wb.components.jobs.iter().any(|j| j.id == id) {
         return fail(wb, id, Level::Warning, &format!("{} is being downloaded. Cancel the download first.", title(id)));
     }
+    // Nor the commit of an Install from File or Folder.
+    if wb.components.installs.is_some() {
+        return fail(wb, id, Level::Warning, "Components are being installed. Try again when that is done.");
+    }
     remove_on_thread(wb, Some(id));
+}
+
+/// "Remove components of older versions": a second request while one runs does nothing.
+pub fn remove_old(wb: &mut Workbench) {
+    if wb.components.old_running {
+        return;
+    }
+    wb.components.old_running = true;
+    remove_on_thread(wb, None);
+    if wb.components.removals.is_none() {
+        wb.components.old_running = false;
+    }
 }
 
 /// The Uninstall button: the store's copy goes; a file in the install directory belongs to the
@@ -583,6 +622,9 @@ fn drain_removals(wb: &mut Workbench) -> bool {
     }
     let changed = !answers.is_empty();
     for (id, result) in answers {
+        if id == OLD_VERSIONS {
+            wb.components.old_running = false;
+        }
         match result {
             Removed::Failed(e) if id == OLD_VERSIONS => wb.notify(Level::Error, &format!("Could not remove the components of older versions: {e}.")),
             Removed::Failed(e) => wb.notify(Level::Error, &format!("Could not remove {}: {e}.", title(&id))),
@@ -590,7 +632,9 @@ fn drain_removals(wb: &mut Workbench) -> bool {
             Removed::Done(_) if id == OLD_VERSIONS => wb.notify(Level::Info, "Removed the components of older versions."),
             // What is loaded stays loaded: the font and the grammars go at the next start.
             Removed::Done(_) => {
-                if id == "symbols-font" || id.starts_with("grammars-") {
+                // A copy in the install directory keeps the component installed after a restart.
+                let also_installed = wb.components.rows.iter().any(|r| r.id == id && r.in_install);
+                if (id == "symbols-font" || id.starts_with("grammars-")) && !also_installed {
                     wb.components.notes.insert(id, NOTE_RESTART.to_string());
                 }
             }
@@ -636,6 +680,8 @@ pub fn rescan(wb: &mut Workbench) {
     let (tx, rx) = crossbeam_channel::bounded(1);
     let waker = wb.waker.clone();
     let spawned = std::thread::Builder::new().name("ferrum-components-scan".into()).spawn(move || {
+        // No row, so no Install button, exists while the start-up removals run.
+        RETRY.wait();
         let _ = tx.send(scan(entries, root));
         waker();
     });
@@ -692,6 +738,11 @@ fn drain_scan(wb: &mut Workbench) -> bool {
     };
     let again = s.again;
     wb.components.scan = None;
+    // What the start-up retry could not remove is said once, here: the first scan answers only after
+    // it ended.
+    for text in take_retry_errors() {
+        wb.notify(Level::Error, &text);
+    }
     if let Some(r) = got {
         wb.components.rows = r.rows;
         wb.components.old_versions_bytes = r.old_versions_bytes;
@@ -756,7 +807,7 @@ fn download_percent(wb: &Workbench, id: &str) -> Option<u8> {
 
 /// Install the component file at `path`, or the component files in the folder at `path`, on a
 /// short-lived thread (`ferrum-components-install`); the answer is one notification.
-pub fn install_from(wb: &mut Workbench, path: PathBuf) {
+pub fn install_from(wb: &mut Workbench, path: PathBuf, folder: bool) {
     if manifest().is_empty() {
         return wb.notify(Level::Error, NO_LIST);
     }
@@ -768,7 +819,7 @@ pub fn install_from(wb: &mut Workbench, path: PathBuf) {
     let tx = installs.tx.clone();
     let waker = wb.waker.clone();
     let spawned = std::thread::Builder::new().name("ferrum-components-install".into()).spawn(move || {
-        let _ = tx.send(install::install_from_path(&path, manifest(), VERSION, &store));
+        let _ = tx.send(install_checked(&path, folder, &store));
         waker();
     });
     match spawned {
@@ -782,10 +833,26 @@ pub fn install_from(wb: &mut Workbench, path: PathBuf) {
     }
 }
 
+/// On the install thread: what was picked must be what the command asks for; the file system is
+/// first touched here.
+fn install_checked(path: &Path, folder: bool, store: &Store) -> Result<Outcome, String> {
+    let shown = crate::pathfmt::escape(&path.to_string_lossy());
+    if let Some(why) = crate::dialogs::path_text_refusal(&path.to_string_lossy(), cfg!(windows)) {
+        return Err(format!("'{shown}' cannot be used: {why}."));
+    }
+    match std::fs::metadata(path) {
+        Err(e) => return Err(format!("'{shown}': {e}.")),
+        Ok(m) if m.is_dir() && !folder => return Err(format!("'{shown}' is a folder. Use Install Components from Folder... instead.")),
+        Ok(m) if !m.is_dir() && folder => return Err(format!("'{shown}' is not a folder. Use Install Components from File... instead.")),
+        Ok(_) => {}
+    }
+    install::install_from_path(path, manifest(), VERSION, store).map_err(|e: InstallError| e.message(VERSION))
+}
+
 /// The text of the notification for an answer: `(level, text)`.
-fn install_report(r: &Result<Outcome, InstallError>) -> (Level, String) {
+fn install_report(r: &Result<Outcome, String>) -> (Level, String) {
     match r {
-        Err(e) => (Level::Error, e.message(VERSION)),
+        Err(e) => (Level::Error, e.clone()),
         Ok(o) => {
             let mut lines = Vec::new();
             if !o.installed.is_empty() {
@@ -837,32 +904,86 @@ fn drain_installs(wb: &mut Workbench, cx: &mut Cx) -> bool {
 /// other versions skips it. Only ever read or written off the UI thread.
 const PENDING: &str = ".pending-removal";
 
-/// Set when the retry at the start has ended (the test dump).
-static RETRY_DONE: AtomicBool = AtomicBool::new(false);
+/// The start-up retry's progress: the first scan waits for it, so no Install button exists while it
+/// removes files.
+struct Gate {
+    /// 0 not started, 1 running, 2 done.
+    state: Mutex<u8>,
+    cv: Condvar,
+}
 
-/// Only lines naming a component of this store and a version of the shape of one are kept.
+impl Gate {
+    const fn new() -> Gate {
+        Gate { state: Mutex::new(0), cv: Condvar::new() }
+    }
+    fn set(&self, v: u8) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        self.cv.notify_all();
+    }
+    fn wait(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *g == 1 {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    fn done(&self) -> bool {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) == 2
+    }
+}
+
+static RETRY: Gate = Gate::new();
+
+/// What the retry could not do and gave up on, for a notification the first time the view is shown.
+static RETRY_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn take_retry_errors() -> Vec<String> {
+    std::mem::take(&mut *RETRY_ERRORS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// One lock for every read-modify-write of the record in this process; the start-up retry holds it
+/// across its removals.
+static PENDING_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_pending() -> std::sync::MutexGuard<'static, ()> {
+    PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Only grammar groups are ever deferred, so only they are kept: a planted line can never make the
+/// start delete the font or the server. Lines are `id`, a tab, and a version of the shape of one.
 fn parse_pending(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let Some((id, v)) = line.split_once('\t') else { continue };
-        if manifest::IDS.contains(&id) && ferrum_components::store::is_version(v) && !out.iter().any(|(i, x)| i == id && x == v) {
+        let ours = manifest::IDS.contains(&id) && id.starts_with("grammars-");
+        if ours && ferrum_components::store::is_version(v) && !out.iter().any(|(i, x)| i == id && x == v) {
             out.push((id.to_string(), v.to_string()));
         }
     }
     out
 }
 
-/// `None` when there is no readable record (a link is never followed).
+/// The store root must be a plain directory: a link could lead anywhere.
+fn plain_root(root: &Path) -> bool {
+    std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+/// `None` when there is no readable record (a link is never followed, nor a linked root).
 fn read_pending(root: &Path) -> Option<Vec<(String, String)>> {
+    if !plain_root(root) {
+        return None;
+    }
     let f = ferrum_platform::private::open_private_read(&root.join(PENDING)).ok()?;
     let mut text = String::new();
     f.take(64 * 1024).read_to_string(&mut text).ok()?;
     Some(parse_pending(&text))
 }
 
-/// Replace the record by `list` (an empty list deletes it).
+/// Replace the record by `list` (an empty list deletes it). The caller holds [`lock_pending`].
 fn write_pending(root: &Path, list: &[(String, String)]) -> std::io::Result<()> {
     use std::io::Write;
+    if !plain_root(root) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a plain directory", root.display())));
+    }
     let path = root.join(PENDING);
     if list.is_empty() {
         return match std::fs::remove_file(&path) {
@@ -882,6 +1003,7 @@ fn write_pending(root: &Path, list: &[(String, String)]) -> std::io::Result<()> 
 }
 
 fn append_pending(root: &Path, id: &str, version: &str) -> std::io::Result<()> {
+    let _g = lock_pending();
     ferrum_platform::private::ensure_private_dir(root)?;
     let mut list = read_pending(root).unwrap_or_default();
     if !list.iter().any(|(i, v)| i == id && v == version) {
@@ -890,15 +1012,34 @@ fn append_pending(root: &Path, id: &str, version: &str) -> std::io::Result<()> {
     write_pending(root, &list)
 }
 
-/// Try each recorded removal with `remove`, then keep only what still fails (or delete the record).
-fn retry_pending(root: &Path, remove: &dyn Fn(&Store, &str, &str) -> std::io::Result<()>) -> Vec<(String, String)> {
-    let Some(list) = read_pending(root) else { return Vec::new() };
+/// What the retry did with what is left over.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Retried {
+    /// Still in use: kept in the record for the next start.
+    kept: Vec<(String, String)>,
+    /// Failed for another reason: dropped from the record, with the error text.
+    dropped: Vec<(String, String, String)>,
+}
+
+/// Try each recorded removal with `remove`. A failure that is an in-use one stays in the record; any
+/// other is dropped from it (it would fail at every start, and `pending_removal()` must not hide the
+/// group for good) and reported. The record is rewritten, or deleted when nothing stays.
+fn retry_pending(root: &Path, remove: &dyn Fn(&Store, &str, &str) -> std::io::Result<()>) -> Retried {
+    let _g = lock_pending();
+    let mut out = Retried::default();
+    let Some(list) = read_pending(root) else { return out };
     let store = Store::new(root.to_path_buf());
-    let left: Vec<(String, String)> = list.into_iter().filter(|(i, v)| remove(&store, i, v).is_err()).collect();
-    if let Err(e) = write_pending(root, &left) {
+    for (i, v) in list {
+        match remove(&store, &i, &v) {
+            Ok(()) => {}
+            Err(e) if in_use(&e) => out.kept.push((i, v)),
+            Err(e) => out.dropped.push((i, v, e.to_string())),
+        }
+    }
+    if let Err(e) = write_pending(root, &out.kept) {
         log::warn!("components: could not rewrite {PENDING}: {e}");
     }
-    left
+    out
 }
 
 /// The removals recorded as pending: a grammar group listed here is treated as absent by whoever
@@ -908,19 +1049,22 @@ pub fn pending_removal() -> Vec<(String, String)> {
 }
 
 /// Called by `main` right after [`init`]: retries the recorded removals on a short-lived thread.
+/// The first scan waits for it.
 pub fn start_pending_removal() {
     let injected = script_mode();
+    RETRY.set(1);
     let spawned = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
         if let Some(store) = store() {
-            let left = retry_pending(store.root(), &|s, i, v| remove_one(s, i, v, injected));
-            if !left.is_empty() {
-                log::info!("components: {} removal(s) still wait for a restart", left.len());
+            let r = retry_pending(store.root(), &|s, i, v| remove_one(s, i, v, injected));
+            let mut errors = RETRY_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, v, e) in r.dropped {
+                errors.push(format!("Ferrum could not remove {} ({v}): {e}. It was dropped from the list of removals to retry.", title(&i)));
             }
         }
-        RETRY_DONE.store(true, Ordering::SeqCst);
+        RETRY.set(2);
     });
     if spawned.is_err() {
-        RETRY_DONE.store(true, Ordering::SeqCst);
+        RETRY.set(2);
     }
 }
 
@@ -930,14 +1074,17 @@ fn forget_pending(ids: &[String]) {
     let (Some(store), false) = (store(), ids.is_empty()) else { return };
     let ids = ids.to_vec();
     let root = store.root().to_path_buf();
-    let _ = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || {
-        if let Some(list) = read_pending(&root) {
-            let keep: Vec<_> = list.iter().filter(|(i, v)| !(ids.contains(i) && v == VERSION)).cloned().collect();
-            if keep.len() != list.len() {
-                let _ = write_pending(&root, &keep);
-            }
+    let _ = std::thread::Builder::new().name("ferrum-components-remove".into()).spawn(move || forget_in(&root, &ids));
+}
+
+fn forget_in(root: &Path, ids: &[String]) {
+    let _g = lock_pending();
+    if let Some(list) = read_pending(root) {
+        let keep: Vec<_> = list.iter().filter(|(i, v)| !(ids.contains(i) && v == VERSION)).cloned().collect();
+        if keep.len() != list.len() {
+            let _ = write_pending(root, &keep);
         }
-    });
+    }
 }
 
 // ---------------------------------------------------------------- the dump
@@ -975,7 +1122,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "jobs": jobs,
         "installed": installed,
         "scans": wb.components.scans,
-        "pendingRetry": RETRY_DONE.load(Ordering::SeqCst),
+        "pendingRetry": RETRY.done(),
         "lastError": wb.components.last_error.as_ref().map(|(i, t)| json!([i, t])),
         "storeRoot": store.as_ref().map(|s| s.root().display().to_string()),
     })
@@ -1038,7 +1185,7 @@ pub fn register(wb: &mut Workbench) {
     );
     wb.commands.register(
         Command::new("ferrum.components.removeOld", "Remove Components of Older Versions", |wb, cx, _| {
-            remove_on_thread(wb, None);
+            remove_old(wb);
             cx.request_redraw();
         })
         .category("Ferrum"),
@@ -1103,20 +1250,26 @@ mod tests {
     }
 
     #[test]
-    fn pending_lines_name_only_components_of_this_store() {
-        let got = parse_pending("symbols-font\t0.1.0\n../x\t0.1.0\ngrammars-web\t../..\ngrammars-web\t0.0.9\nsymbols-font\t0.1.0\nno tab\n");
-        assert_eq!(got, vec![("symbols-font".to_string(), "0.1.0".to_string()), ("grammars-web".to_string(), "0.0.9".to_string())]);
+    fn pending_lines_name_only_grammar_groups_of_this_store() {
+        let got = parse_pending(
+            "grammars-systems\t0.1.0\nsymbols-font\t0.1.0\nserver-x86_64\t0.1.0\n../x\t0.1.0\ngrammars-web\t../..\ngrammars-web\t0.0.9\ngrammars-systems\t0.1.0\nno tab\n",
+        );
+        assert_eq!(got, vec![("grammars-systems".to_string(), "0.1.0".to_string()), ("grammars-web".to_string(), "0.0.9".to_string())], "a planted font or server line is ignored");
+    }
+
+    fn put_version(root: &Path, id: &str, v: &str) {
+        let f = root.join(id).join(v).join("x.so");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"x").unwrap();
     }
 
     #[test]
-    fn a_removal_that_fails_is_kept_for_the_next_start_and_a_good_one_is_dropped() {
+    fn an_in_use_removal_is_kept_for_the_next_start_and_a_good_one_is_dropped() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("c");
         let store = Store::new(root.clone());
         for v in ["0.0.8", "0.0.9"] {
-            let f = root.join("grammars-web").join(v).join("x.so");
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, b"x").unwrap();
+            put_version(&root, "grammars-web", v);
         }
         append_pending(&root, "grammars-web", "0.0.8").unwrap();
         append_pending(&root, "grammars-web", "0.0.9").unwrap();
@@ -1127,12 +1280,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(root.join(PENDING)).unwrap().permissions().mode() & 0o777, 0o600, "owner only");
         }
-        let left = retry_pending(&root, &|s, i, v| if v == "0.0.8" { Err(std::io::Error::other("in use")) } else { s.remove(i, v) });
-        assert_eq!(left, vec![("grammars-web".to_string(), "0.0.8".to_string())]);
+        let r = retry_pending(&root, &|s, i, v| if v == "0.0.8" { Err(injected_in_use()) } else { s.remove(i, v) });
+        assert_eq!(r, Retried { kept: vec![("grammars-web".to_string(), "0.0.8".to_string())], dropped: vec![] });
         assert_eq!(std::fs::read_to_string(root.join(PENDING)).unwrap(), "grammars-web\t0.0.8\n");
         assert!(root.join("grammars-web/0.0.8").exists() && !root.join("grammars-web/0.0.9").exists());
-        // Nothing fails now: the folder and the record are gone.
-        assert!(retry_pending(&root, &|s, i, v| s.remove(i, v)).is_empty());
+        let r = retry_pending(&root, &|s, i, v| s.remove(i, v));
+        assert_eq!(r, Retried::default());
         assert!(!root.join(PENDING).exists() && !root.join("grammars-web").exists());
         // The record is skipped by the listing of other versions.
         append_pending(&root, "grammars-web", "0.0.7").unwrap();
@@ -1140,7 +1293,77 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_is_a_link_is_not_read() {
+    fn a_retry_that_fails_for_another_reason_drops_the_record_and_reports() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        put_version(&root, "grammars-web", "0.0.9");
+        append_pending(&root, "grammars-web", "0.0.9").unwrap();
+        let denied = |_: &Store, _: &str, _: &str| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"));
+        let r = retry_pending(&root, &denied);
+        assert_eq!(r.dropped, vec![("grammars-web".to_string(), "0.0.9".to_string(), "denied".to_string())]);
+        assert!(r.kept.is_empty());
+        assert!(!root.join(PENDING).exists(), "it would fail at every start otherwise");
+        assert!(pending_in(&root).is_empty());
+    }
+
+    fn pending_in(root: &Path) -> Vec<(String, String)> {
+        read_pending(root).unwrap_or_default()
+    }
+
+    #[test]
+    fn only_a_windows_in_use_error_is_deferred() {
+        assert!(in_use(&injected_in_use()));
+        assert!(!in_use(&std::io::Error::other("something else")));
+        assert!(!in_use(&std::io::Error::from_raw_os_error(13)), "permission denied on Linux is a failure");
+        assert!(!in_use(&std::io::Error::from_raw_os_error(2)));
+        // Sharing violation and access denied: the Windows codes, which mean "in use" only there.
+        assert_eq!(in_use(&std::io::Error::from_raw_os_error(32)), cfg!(windows));
+        assert_eq!(in_use(&std::io::Error::from_raw_os_error(5)), cfg!(windows));
+    }
+
+    #[test]
+    fn a_forget_and_the_retry_that_overlap_leave_the_fresh_copy_and_an_empty_record() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        put_version(&root, "grammars-web", VERSION);
+        append_pending(&root, "grammars-web", VERSION).unwrap();
+        let ids = vec!["grammars-web".to_string()];
+        let forgetter = std::sync::Mutex::new(None);
+        // The retry's removal is in use; while it holds the record, the download's forget starts. The
+        // forget waits for the lock, so the retry cannot write the old record back over it.
+        let r = retry_pending(&root, &|_, _, _| {
+            let (r2, ids2) = (root.clone(), ids.clone());
+            *forgetter.lock().unwrap() = Some(std::thread::spawn(move || forget_in(&r2, &ids2)));
+            Err(injected_in_use())
+        });
+        assert_eq!(r.kept.len(), 1);
+        forgetter.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(pending_in(&root).is_empty(), "the forget is not undone");
+        assert!(!root.join(PENDING).exists());
+        assert!(root.join("grammars-web").join(VERSION).join("x.so").exists(), "the fresh copy survives");
+    }
+
+    #[test]
+    fn the_first_scan_waits_for_the_retry() {
+        let gate = std::sync::Arc::new(Gate::new());
+        gate.set(1);
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (g2, o2) = (gate.clone(), order.clone());
+        let scan = std::thread::spawn(move || {
+            g2.wait();
+            o2.lock().unwrap().push("scan answers");
+        });
+        order.lock().unwrap().push("retry ends");
+        gate.set(2);
+        scan.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["retry ends", "scan answers"]);
+        assert!(gate.done());
+        // Never started: nothing waits.
+        Gate::new().wait();
+    }
+
+    #[test]
+    fn the_record_is_neither_read_nor_written_through_a_link() {
         #[cfg(unix)]
         {
             let d = tempfile::tempdir().unwrap();
@@ -1149,7 +1372,22 @@ mod tests {
             let other = d.path().join("other");
             std::fs::write(&other, "grammars-web\t0.0.9\n").unwrap();
             std::os::unix::fs::symlink(&other, root.join(PENDING)).unwrap();
-            assert_eq!(read_pending(&root), None);
+            assert_eq!(read_pending(&root), None, "a linked record");
+            // A linked root with a record in its target.
+            let target = d.path().join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join(PENDING), "grammars-web\t0.0.9\n").unwrap();
+            let link = d.path().join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(read_pending(&link), None);
+            assert!(write_pending(&link, &[("grammars-web".into(), "0.0.8".into())]).is_err());
+            assert!(write_pending(&link, &[]).is_err());
+            assert_eq!(std::fs::read_to_string(target.join(PENDING)).unwrap(), "grammars-web\t0.0.9\n", "the target is untouched");
+            assert!(!target.join(".pending-removal.new").exists());
+            forget_in(&link, &["grammars-web".to_string()]);
+            let r = retry_pending(&link, &|_, _, _| Ok(()));
+            assert_eq!(r, Retried::default());
+            assert_eq!(std::fs::read_to_string(target.join(PENDING)).unwrap(), "grammars-web\t0.0.9\n");
         }
     }
 
