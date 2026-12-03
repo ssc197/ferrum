@@ -138,7 +138,8 @@ fn agent_mode_forces_agents_on_in_the_features_step() {
 }
 
 /// Escape on the features step goes back to the mode question when it was asked: choosing IDE
-/// there makes the Agents checkbox usable again. A second Escape leaves the page and writes nothing.
+/// there makes the Agents checkbox usable again. Escape on the mode question leaves the page and
+/// writes nothing.
 #[test]
 fn escape_on_the_features_step_goes_back_to_the_mode_question() {
     let e = env(true, "generic", json!([]));
@@ -147,7 +148,7 @@ fn escape_on_the_features_step_goes_back_to_the_mode_question() {
         dump(&e, "agent-step.json"),
         dump(&e, "back.json"),
         dump(&e, "ide-step.json"),
-        dump(&e, "gone.json"),
+        dump(&e, "mode-again.json"),
     );
     ok(&e, &s, &[]);
     let st = state(&e, "agent-step.json");
@@ -155,12 +156,49 @@ fn escape_on_the_features_step_goes_back_to_the_mode_question() {
     assert_eq!(state(&e, "back.json")["firstRun"]["step"], "mode");
     let st = state(&e, "ide-step.json");
     assert_eq!((st["firstRun"]["step"].clone(), st["firstRun"]["features"][0]["enabled"].clone()), (json!("features"), json!(true)), "IDE: Agents can be unticked again");
-    // Escape on the features step again goes back; the page is left from the mode question.
-    assert_eq!(state(&e, "gone.json")["firstRun"]["step"], "mode");
+    // The second Escape went back to the mode question again. Now leave the page from there:
+    // Escape on the mode question closes it as the IDE (here a fresh run, the question is asked).
+    assert_eq!(state(&e, "mode-again.json")["firstRun"]["step"], "mode");
     ok(&e, &format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key escape\n{SETTLE}{}", dump(&e, "left.json")), &[]);
     assert!(state(&e, "left.json")["firstRun"].is_null());
     assert!(feature_keys(&e).is_empty(), "{:?}", feature_keys(&e));
     assert!(user_settings(&e).get("ferrum.startupMode").is_none());
+}
+
+/// With Agents off the mode question was never asked: Escape on the features step leaves the page
+/// and the defaults already written stand.
+#[test]
+fn escape_on_the_features_step_without_the_mode_question_leaves_the_page() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.features.agents": false}));
+    ok(&e, &format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key escape\n{SETTLE}{}", dump(&e, "after.json")), &[]);
+    let st = state(&e, "after.json");
+    assert!(st["firstRun"].is_null(), "the page is left: {}", st["firstRun"]);
+    assert_eq!(st["mode"], "ide");
+    let want: std::collections::BTreeMap<String, Value> = [("ferrum.features.agents".to_string(), json!(false))].into();
+    assert_eq!(feature_keys(&e), want, "the choice standing before the page is unchanged");
+    assert!(user_settings(&e).get("ferrum.startupMode").is_none());
+}
+
+/// Agent mode forces the Agents checkbox on; going back and choosing IDE restores the value it
+/// had (unticked here).
+#[test]
+fn agent_mode_then_back_then_ide_restores_the_agents_checkbox() {
+    let e = env(true, "generic", json!([]));
+    let s = format!(
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}{}{SETTLE}{}key escape\n{SETTLE}key right\nkey enter\n{SETTLE}{}key escape\n{SETTLE}key left\nkey enter\n{SETTLE}{}",
+        click("/firstRun/features/0/rect"),
+        dump(&e, "unticked.json"),
+        dump(&e, "agent.json"),
+        dump(&e, "ide-again.json"),
+    );
+    ok(&e, &s, &[]);
+    let agents = |f: &str| {
+        let a = state(&e, f)["firstRun"]["features"][0].clone();
+        (a["checked"].clone(), a["enabled"].clone())
+    };
+    assert_eq!(agents("unticked.json"), (json!(false), json!(true)));
+    assert_eq!(agents("agent.json"), (json!(true), json!(false)), "Agent mode forces it on");
+    assert_eq!(agents("ide-again.json"), (json!(false), json!(true)), "IDE restores the unticked value");
 }
 
 /// Tab goes round the checkboxes and Continue; Space toggles a checkbox and runs Continue.

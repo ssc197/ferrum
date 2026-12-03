@@ -159,13 +159,8 @@ pub fn at_process_start() -> Features {
     let install = if first { crate::components::install_dir() } else { None };
     let defaults = install.as_deref().map_or_else(default_choice, first_run_defaults);
     let _ = FIRST_RUN.set((needs_first_run_choice(&settings, first), defaults));
-    if first {
-        // (Before the write: `needs_first_run_choice` above saw the settings as they were.)
-        if write_defaults(&mut settings, defaults) {
-            log::info!("the first-run feature defaults were written into the user settings");
-        }
-    }
-    Features::from_user(&settings)
+    // (After `needs_first_run_choice` above, which saw the settings as they were.)
+    start_features(&mut settings, first, defaults)
 }
 
 
@@ -186,46 +181,47 @@ fn has_feature_key(user: &Map<String, Value>) -> bool {
     ferrum_workspace::settings::flatten_layer(user).iter().any(|(k, _)| k.starts_with("ferrum.features."))
 }
 
-/// The first-run defaults written into the user settings on a genuine first start: what the
-/// installer chose (its markers, when `installed` exists), otherwise every offered feature on except
-/// Collaboration. Only when `first_start` and the user layer has no `ferrum.features.` key (an
-/// upgrade never writes). Writes the key of every offered feature (no Vault key while
-/// [`VAULT_SWITCH_BUILT`] is false). True if it wrote. (`ferrum.agent.enabled: false` is still read
-/// after these keys, so it keeps Agents off.)
-pub fn import_install_choices(settings: &mut Settings, install_dir: &std::path::Path, first_start: bool) -> bool {
-    if !first_start {
-        return false;
+/// The first-run defaults written into the user settings on a genuine first start: `defaults` is
+/// what the installer chose ([`first_run_defaults`]: its markers, when `installed` exists),
+/// otherwise every offered feature on except Collaboration. Only when `first_start` and the user
+/// layer has no `ferrum.features.` key (an upgrade never writes). Writes the key of every offered
+/// feature (no Vault key while [`VAULT_SWITCH_BUILT`] is false). `Ok(true)` if it wrote, `Err` when
+/// the write failed. (`ferrum.agent.enabled: false` is still read after these keys, so it keeps
+/// Agents off.)
+fn write_defaults(settings: &mut Settings, first_start: bool, defaults: Features) -> anyhow::Result<bool> {
+    if !first_start || has_feature_key(settings.user_layer()) {
+        return Ok(false);
     }
-    write_defaults(settings, first_run_defaults(install_dir))
-}
-
-/// [`import_install_choices`] for a start that has no install directory.
-fn write_defaults(settings: &mut Settings, defaults: Features) -> bool {
-    if has_feature_key(settings.user_layer()) {
-        return false;
-    }
-    let result = if settings.user_path().exists() {
-        offered().try_for_each(|f| settings.set_user(f.setting(), Value::Bool(defaults.on(f))))
+    if settings.user_path().exists() {
+        offered().try_for_each(|f| settings.set_user(f.setting(), Value::Bool(defaults.on(f))))?;
     } else {
-        // No file yet: all the keys in one write.
+        // No file yet: all the keys in one atomic write.
         let obj: Map<String, Value> = offered().map(|f| (f.setting().to_string(), Value::Bool(defaults.on(f)))).collect();
         let path = settings.user_path().to_path_buf();
-        let r = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default() + "\n"))
-            .map_err(anyhow::Error::from);
+        let text = serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default() + "\n";
+        let r = ferrum_workspace::util::write_atomic(&path, text.as_bytes());
         settings.reload_from_disk();
-        r
-    };
-    match result {
-        Ok(()) => true,
+        r?;
+    }
+    Ok(true)
+}
+
+/// The switches for this session after the first-start write. When the write fails (a read-only
+/// config dir) the defaults are overlaid in memory, so the session matches what the first-run
+/// page shows, and the error is kept for the window ([`take_import_error`]).
+pub fn start_features(settings: &mut Settings, first_start: bool, defaults: Features) -> Features {
+    match write_defaults(settings, first_start, defaults) {
+        Ok(true) => log::info!("the first-run feature defaults were written into the user settings"),
+        Ok(false) => {}
         Err(e) => {
             // Ferrum keeps no log file: the window says so once it exists.
             *IMPORT_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
-            false
+            let overlaid = offered().fold(Features::from_user(settings), |acc, f| acc.with(f, defaults.on(f)));
+            let agents_off = lookup(settings.user_layer(), "ferrum.agent.enabled") == Some(Value::Bool(false));
+            return if agents_off { overlaid.with(Feature::Agents, false) } else { overlaid };
         }
     }
+    Features::from_user(settings)
 }
 
 static IMPORT_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -946,7 +942,7 @@ mod tests {
     fn markers_are_copied_on_first_start_only() {
         let inst = install_with(&["agents", "remote"]);
         let (_d, mut s) = settings_with("{}");
-        assert!(import_install_choices(&mut s, inst.path(), true));
+        assert!(write_defaults(&mut s, true, first_run_defaults(inst.path())).unwrap());
         assert_eq!(written(&s, Feature::Agents), Some(json!(true)));
         assert_eq!(written(&s, Feature::Remote), Some(json!(true)));
         assert_eq!(written(&s, Feature::Collaboration), Some(json!(false)));
@@ -957,7 +953,7 @@ mod tests {
         assert_eq!(written(&again, Feature::Collaboration), Some(json!(false)));
         // the upgrade case: the same call on a later start writes nothing
         let (_d2, mut up) = settings_with("{}");
-        assert!(!import_install_choices(&mut up, inst.path(), false));
+        assert!(!write_defaults(&mut up, false, first_run_defaults(inst.path())).unwrap());
         assert!(Feature::ALL.into_iter().all(|f| written(&up, f).is_none()));
         assert_eq!(std::fs::read_to_string(up.user_path()).unwrap(), "{}");
     }
@@ -967,21 +963,21 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "features/agents", "");
         let (_s, mut s) = settings_with("{}");
-        assert!(import_install_choices(&mut s, d.path(), true));
+        assert!(write_defaults(&mut s, true, first_run_defaults(d.path())).unwrap());
         for f in offered() {
             assert_eq!(written(&s, f), Some(json!(f != Feature::Collaboration)), "{f:?}");
         }
         assert_eq!(written(&s, Feature::Vault).is_some(), VAULT_SWITCH_BUILT);
         // not a first start: nothing
         let (_s, mut up) = settings_with("{}");
-        assert!(!import_install_choices(&mut up, d.path(), false));
+        assert!(!write_defaults(&mut up, false, first_run_defaults(d.path())).unwrap());
     }
 
     #[test]
     fn a_first_start_without_a_settings_file_writes_all_keys_in_one_file() {
         let d = tempfile::tempdir().unwrap();
         let mut s = Settings::load(d.path().join("cfg/settings.json"), None);
-        assert!(import_install_choices(&mut s, d.path(), true));
+        assert!(write_defaults(&mut s, true, first_run_defaults(d.path())).unwrap());
         let on_disk = std::fs::read_to_string(d.path().join("cfg/settings.json")).unwrap();
         let v: Value = serde_json::from_str(&on_disk).unwrap();
         assert_eq!(v.as_object().unwrap().len(), offered().count(), "{on_disk}");
@@ -993,11 +989,11 @@ mod tests {
     fn existing_user_key_wins() {
         let inst = install_with(&["agents"]);
         let (_d, mut s) = settings_with(r#"{"ferrum.features.collaboration": true}"#);
-        assert!(!import_install_choices(&mut s, inst.path(), true));
+        assert!(!write_defaults(&mut s, true, first_run_defaults(inst.path())).unwrap());
         assert_eq!(written(&s, Feature::Collaboration), Some(json!(true)));
         assert_eq!(written(&s, Feature::Agents), None, "nothing else was written");
         let (_d, mut nested) = settings_with(r#"{"ferrum": {"features": {"remote": false}}}"#);
-        assert!(!import_install_choices(&mut nested, inst.path(), true), "a nested key counts too");
+        assert!(!write_defaults(&mut nested, true, first_run_defaults(inst.path())).unwrap(), "a nested key counts too");
     }
 
     #[test]
@@ -1005,7 +1001,7 @@ mod tests {
         let inst = install_with(&["agents", "remote", "languageServers"]);
         let (_d, mut s) = settings_with(r#"{"editor.fontSize": 15}"#);
         // an upgrade: the settings file existed, so this is not a first start
-        assert!(!import_install_choices(&mut s, inst.path(), false));
+        assert!(!write_defaults(&mut s, false, first_run_defaults(inst.path())).unwrap());
         assert!(Feature::ALL.into_iter().all(|f| written(&s, f).is_none()));
         assert!(Features::from_user(&s).on(Feature::Collaboration));
     }
@@ -1014,7 +1010,7 @@ mod tests {
     fn vault_key_is_written_only_when_its_switch_is_built() {
         let inst = install_with(&["agents", "collaboration", "vault", "remote", "languageServers"]);
         let (_d, mut s) = settings_with("{}");
-        assert!(import_install_choices(&mut s, inst.path(), true));
+        assert!(write_defaults(&mut s, true, first_run_defaults(inst.path())).unwrap());
         assert_eq!(written(&s, Feature::Vault).is_some(), VAULT_SWITCH_BUILT);
         for f in [Feature::Agents, Feature::Collaboration, Feature::Remote, Feature::LanguageServers] {
             assert_eq!(written(&s, f), Some(json!(true)), "{f:?}");
@@ -1025,9 +1021,42 @@ mod tests {
     fn the_old_agents_key_still_wins_over_an_imported_choice() {
         let inst = install_with(&["agents"]);
         let (_d, mut s) = settings_with(r#"{"ferrum.agent.enabled": false}"#);
-        assert!(import_install_choices(&mut s, inst.path(), true));
+        assert!(write_defaults(&mut s, true, first_run_defaults(inst.path())).unwrap());
         assert_eq!(written(&s, Feature::Agents), Some(json!(true)));
         assert!(!Features::from_user(&s).on(Feature::Agents), "ferrum.agent.enabled: false is read after the new keys");
+    }
+
+    #[test]
+    fn a_failed_first_start_write_leaves_the_session_with_what_the_page_shows() {
+        let d = tempfile::tempdir().unwrap();
+        // the config dir is a file: the settings path cannot be written
+        write(d.path(), "cfg", "not a directory");
+        let mut s = Settings::load(d.path().join("cfg/settings.json"), None);
+        let defaults = default_choice();
+        assert!(write_defaults(&mut s, true, defaults).is_err());
+        assert!(take_import_error().is_none(), "write_defaults leaves the recording to its caller");
+        let f = start_features(&mut s, true, defaults);
+        assert!(!f.on(Feature::Collaboration), "the session matches the page: Collaboration off");
+        assert!(f.on(Feature::Agents) && f.on(Feature::Remote) && f.on(Feature::LanguageServers));
+        assert!(take_import_error().is_some(), "the window still says the write failed");
+        // markers that chose only Remote: the overlay follows them
+        let marked = install_with(&["remote"]);
+        let f = start_features(&mut s, true, first_run_defaults(marked.path()));
+        assert!(f.on(Feature::Remote) && !f.on(Feature::Agents) && !f.on(Feature::Collaboration));
+        let _ = take_import_error();
+        // not a first start: nothing overlaid, nothing recorded
+        let f = start_features(&mut s, false, Features::none());
+        assert_eq!(f, Features::from_user(&s));
+        assert!(take_import_error().is_none());
+    }
+
+    #[test]
+    fn a_successful_first_start_returns_what_it_wrote() {
+        let inst = install_with(&["agents"]);
+        let (_d, mut s) = settings_with("{}");
+        let f = start_features(&mut s, true, first_run_defaults(inst.path()));
+        assert!(f.on(Feature::Agents) && !f.on(Feature::Remote) && !f.on(Feature::Collaboration));
+        assert_eq!(f, Features::from_user(&s));
     }
 
     #[test]
