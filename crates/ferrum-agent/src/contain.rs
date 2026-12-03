@@ -8,14 +8,13 @@
 //!   Detected, never required (no systemd at build time); [`cgroup_status`] says why not.
 //! * **Sampled tree** (always): every time the agent writes to Ferrum (its stdout is read),
 //!   one shared background thread samples the reaper's descendants (at most every
-//!   [`SAMPLE_EVERY`]; the thread blocks while nothing is written: no idle wakeup). When
+//!   [`SAMPLE_EVERY`]; the thread exists only while something is queued: none at idle). When
 //!   the reaper dies — also by SIGKILL from a descendant — the exit waiter (`waitid`, no
 //!   polling) wakes and Ferrum kills every sampled process that is still the same process
 //!   (pid + start time, pidfd), and their descendants.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -66,9 +65,7 @@ impl Sampled {
         if self.pending.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(tx) = sampler() {
-            let _ = lock(tx).send(Arc::downgrade(self));
-        } else {
+        if !enqueue(Arc::downgrade(self)) {
             self.pending.store(false, Ordering::SeqCst);
         }
     }
@@ -91,28 +88,53 @@ impl Sampled {
     }
 }
 
-fn sampler() -> Option<&'static Mutex<Sender<Weak<Sampled>>>> {
-    static S: OnceLock<Option<Mutex<Sender<Weak<Sampled>>>>> = OnceLock::new();
-    S.get_or_init(|| {
-        let (tx, rx) = channel::<Weak<Sampled>>();
-        std::thread::Builder::new()
-            .name("ferrum-agent-sample".into())
-            .spawn(move || {
-                // blocks in recv while no agent writes anything
-                while let Ok(w) = rx.recv() {
-                    let Some(s) = w.upgrade() else { continue };
-                    let wait = lock(&s.last).map(|l| SAMPLE_EVERY.saturating_sub(l.elapsed())).unwrap_or_default();
-                    if !wait.is_zero() {
-                        std::thread::sleep(wait);
-                    }
-                    s.pending.store(false, Ordering::SeqCst);
-                    s.sample_now();
+/// Trees waiting to be sampled, and whether the sampler thread exists. The thread is started when
+/// the first tree is queued and ends when the queue is empty, so it exists only while agents write
+/// (and not at all after the last agent is gone): nothing is left behind and nothing blocks forever.
+struct Queue {
+    waiting: std::collections::VecDeque<Weak<Sampled>>,
+    running: bool,
+}
+
+static QUEUE: Mutex<Queue> = Mutex::new(Queue { waiting: std::collections::VecDeque::new(), running: false });
+
+/// Queue `w` and make sure a sampler thread runs. False if no thread could be started.
+fn enqueue(w: Weak<Sampled>) -> bool {
+    let mut q = lock(&QUEUE);
+    q.waiting.push_back(w);
+    if q.running {
+        return true;
+    }
+    q.running = true;
+    let spawned = std::thread::Builder::new().name("ferrum-agent-sample".into()).spawn(sampler_loop);
+    if spawned.is_err() {
+        q.running = false;
+        q.waiting.clear();
+        return false;
+    }
+    true
+}
+
+fn sampler_loop() {
+    loop {
+        let next = {
+            let mut q = lock(&QUEUE);
+            match q.waiting.pop_front() {
+                Some(w) => w,
+                None => {
+                    q.running = false;
+                    return;
                 }
-            })
-            .ok()?;
-        Some(Mutex::new(tx))
-    })
-    .as_ref()
+            }
+        };
+        let Some(s) = next.upgrade() else { continue };
+        let wait = lock(&s.last).map(|l| SAMPLE_EVERY.saturating_sub(l.elapsed())).unwrap_or_default();
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        s.pending.store(false, Ordering::SeqCst);
+        s.sample_now();
+    }
 }
 
 /// A cgroup v2 directory for one agent tree.
@@ -217,6 +239,27 @@ mod tests {
                 assert!(Cgroup::create().is_none());
                 eprintln!("no cgroup: {why}");
             }
+        }
+    }
+
+    fn sampler_threads() -> usize {
+        std::fs::read_dir("/proc/self/task").map(|d| d.flatten().filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "ferrum-agent-sa")).count()).unwrap_or(0)
+    }
+
+    /// The sampler thread exists only while a tree is queued: it ends when the queue is empty and is
+    /// started again on the next activity.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sampler_thread_ends_when_nothing_is_queued_and_comes_back() {
+        let s = Sampled::new(std::process::id());
+        for round in 1..=2u64 {
+            s.note_activity();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (s.samples.load(Ordering::Relaxed) < round || sampler_threads() > 0) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(s.samples.load(Ordering::Relaxed), round, "sampled once per activity");
+            assert_eq!(sampler_threads(), 0, "the thread ended");
         }
     }
 

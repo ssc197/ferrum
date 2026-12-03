@@ -489,7 +489,22 @@ pub fn unregister(wb: &mut Workbench, id: &str) {
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let msgs: Vec<Msg> = st(wb).rx.try_iter().collect();
     let mut any = !msgs.is_empty();
+    let agents_off = !wb.features.on(crate::features::Feature::Agents);
     for m in msgs {
+        // Agents is off: a run that was in flight just ends (its own process wrote its record), and
+        // nothing is announced (its buttons are Agents' commands) or planned again.
+        if agents_off {
+            match m {
+                Msg::RunEnded { id } => {
+                    st(wb).running.remove(&id);
+                    log::info!("routine {id}: its run ended while Agents is off");
+                }
+                // (A removal that failed is still told: the routine would go on starting.)
+                Msg::Os { result: Err(e), .. } => wb.notify(Level::Error, &format!("Routine OS registration: {e}")),
+                Msg::Os { .. } | Msg::Fired | Msg::ClockChanged | Msg::Cloud(_) => {}
+            }
+            continue;
+        }
         match m {
             Msg::Fired => {
                 st(wb).fires += 1;
@@ -768,6 +783,11 @@ pub(crate) fn entry_probe(wb: &mut Workbench, what: &str, a: &Value) {
             }
         }
         "unregister" => unregister(wb, &id),
+        // A run's end, as its watcher thread reports it.
+        "endRun" => {
+            let _ = st(wb).tx.send(Msg::RunEnded { id });
+            (wb.waker)();
+        }
         "run" => start_run(wb, &id, Trigger::Manual, None),
         "timer" => {
             let _ = ensure_timer(wb);

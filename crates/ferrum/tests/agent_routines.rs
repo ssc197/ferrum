@@ -747,8 +747,8 @@ fn routines_are_unregistered_after_asking() {
     assert_eq!(before["agent"]["customize"]["routines"]["timers"], 1, "{}", before["agent"]["customize"]["routines"]);
     assert!(thread_names(&before).contains("ferrum-routines"), "{}", thread_names(&before));
     // the question
-    assert_eq!(ask["modal"]["message"], "1 scheduled routines will stop.", "{}", ask["modal"]);
-    assert_eq!(ask["modal"]["detail"], "They are removed from the system scheduler. Turning Agents on again does not restore them.");
+    assert_eq!(ask["modal"]["message"], "1 scheduled routine will stop.", "{}", ask["modal"]);
+    assert_eq!(ask["modal"]["detail"], "It is removed from the system scheduler. Turning Agents on again registers them again.");
     assert_eq!(ask["modal"]["buttons"], json!(["Turn off", "Cancel"]));
     assert_eq!(cancelled["features"]["agents"]["on"], true);
     assert_eq!(cancelled["agent"]["customize"]["routines"]["timers"], 1);
@@ -788,7 +788,7 @@ fn hand_edit_turning_agents_off_unregisters_routines() {
     assert!(st["modal"].is_null(), "{}", st["modal"]);
     let log = os_log(&e);
     assert!(log.contains(r#""disable","--now","ferrum-routine-r0000000000a2.timer""#), "{log}");
-    assert!(st["toasts"].to_string().contains("Agents was turned off in the settings. 1 scheduled routines were removed from the system scheduler."), "{}", st["toasts"]);
+    assert!(st["toasts"].to_string().contains("Agents was turned off in the settings. 1 scheduled routine was removed from the system scheduler."), "{}", st["toasts"]);
     assert_eq!(st["agent"]["customize"]["routines"]["timers"], 0);
     // with no enabled routine the same edit says nothing
     let e = setup(json!([]));
@@ -819,7 +819,7 @@ fn a_running_agent_turn_is_asked_about_then_stopped() {
     assert_eq!(code, 0, "{out}");
     let (ask, cancelled, after) = (state(&e, "ask.json"), state(&e, "cancelled.json"), state(&e, "after.json"));
     assert_eq!(ask["modal"]["message"], "Stop the running agent turn?", "{}", ask["modal"]);
-    assert_eq!(ask["modal"]["detail"], "Agents are being turned off.");
+    assert_eq!(ask["modal"]["detail"], "Agents is being turned off.");
     assert_eq!(ask["modal"]["buttons"], json!(["Stop and turn off", "Cancel"]));
     // Cancel: the turn goes on, the switch is on
     assert_eq!(cancelled["features"]["agents"]["on"], true);
@@ -828,10 +828,56 @@ fn a_running_agent_turn_is_asked_about_then_stopped() {
     assert_eq!(after["features"]["agents"]["on"], false);
     assert_eq!(after["agent"]["conns"].as_array().map_or(0, Vec::len), 0, "{}", after["agent"]["conns"]);
     assert_eq!(after["process"]["children"].as_array().map_or(0, Vec::len), 0, "{}", after["process"]["children"]);
-    // (`ferrum-agent-sample` is the process-wide sampler of `ferrum-agent`: one thread, blocked in a
-    // `recv`, started by the first agent output of the process and shared by every window; Agents
-    // turning off cannot end it. It is the only agent thread left.)
+    // the sampler thread of `ferrum-agent` ends when nothing is queued: no agent thread is left
     let left: Vec<String> = after["process"]["threadNames"].as_array().unwrap().iter().filter_map(|v| v.as_str()).filter(|n| n.starts_with("ferrum-agent") || n.starts_with("acp-")).map(str::to_string).collect();
-    assert!(left.iter().all(|n| n == "ferrum-agent-sa"), "{left:?}");
+    assert!(left.is_empty(), "{left:?}");
     assert!(after["auxViews"].as_array().unwrap().is_empty());
+}
+
+/// A run that ends after Agents was turned off is not announced (its buttons are Agents' commands),
+/// and nothing is planned again; with Agents on the same end is announced.
+#[test]
+fn a_run_that_ends_after_agents_is_off_is_not_announced() {
+    let go = |off: bool| {
+        let e = setup(json!([[{"text": "done"}]]));
+        let mut r = routine(&e, "r0000000000b1", Schedule::Daily { hh: 9, mm: 0 }, now());
+        r.notify_success = true;
+        store(&e).save(std::slice::from_ref(&r)).unwrap();
+        let (code, err) = run_routine(&e, &r.id);
+        assert_eq!(code, 0, "{err}");
+        let mut s: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+        s["ferrum.features.agents"] = json!(false);
+        let off_step = if off { format!("write-file {} {}\nwait-state 10000 /features/agents/on false\nwait 500\n", e.cfg.join("settings.json").display(), s) } else { String::new() };
+        let entry = cmd("workbench.test.featureEntry", json!({"feature": "agents", "entry": "routine:endRun", "id": r.id}));
+        let script = format!("settle\nwait 500\n{off_step}{entry}wait 1500\n{}", dump(&e, "a.json"));
+        let (code, out) = window(&e, &script, Some(now()));
+        assert_eq!(code, 0, "{out}");
+        state(&e, "a.json")
+    };
+    let st = go(true);
+    assert!(!st["toasts"].to_string().contains("completed"), "announced with Agents off: {}", st["toasts"]);
+    assert_eq!(st["agent"]["customize"]["routines"]["timers"], 0, "{}", st["agent"]["customize"]["routines"]);
+    assert!(st["agent"]["customize"]["routines"]["armed"].is_null());
+    let st = go(false);
+    assert!(st["toasts"].to_string().contains("completed"), "control: {}", st["toasts"]);
+}
+
+/// Agents off ends the history writer thread; the history is on disk.
+#[test]
+fn agents_off_ends_the_history_writer() {
+    let e = setup(json!([[{"text": "done"}]]));
+    let open = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n";
+    let s = format!(
+        "{open}cmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 30000 /agent/conns/0/turns/0/running == false\nwait 800\n{}{}wait-state 10000 /features/agents/on false\nwait 1500\n{}",
+        dump(&e, "before.json"),
+        disable_agents(),
+        dump(&e, "after.json"),
+    );
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let (before, after) = (state(&e, "before.json"), state(&e, "after.json"));
+    assert!(thread_names(&before).contains("ferrum-agent-hi"), "a writer ran: {}", thread_names(&before));
+    assert!(!thread_names(&after).contains("ferrum-agent-hi") && !thread_names(&after).contains("ferrum-agent-sa"), "{}", thread_names(&after));
+    let history = std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap_or_default();
+    assert!(history.contains("go"), "the history is on disk: {history}");
 }

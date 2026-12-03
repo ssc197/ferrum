@@ -1123,7 +1123,7 @@ fn a_workspace_value_changes_no_switch_live() {
     let script = format!(
         "settle\nwrite-file {} {}\nwait 1500\n",
         wsfile.display(),
-        r#"{"ferrum.features.collaboration": false, "ferrum.features.agents": false, "ferrum.features.languageServers": false, "ferrum.features.remote": false}"#
+        r#"{"window.zoomLevel": 2, "ferrum.features.collaboration": false, "ferrum.features.agents": false, "ferrum.features.languageServers": false, "ferrum.features.remote": false}"#
     );
     let ((code, err), st, file) = run_cfg("{}", &[], &script, &[w], true, &[]);
     assert_eq!(code, Some(0), "{err}");
@@ -1132,6 +1132,8 @@ fn a_workspace_value_changes_no_switch_live() {
     }
     assert!(st["modal"].is_null());
     assert_eq!(file_says(&file, "agents"), None);
+    // control: the workspace file was read and applied (another key of it took effect)
+    assert_eq!(st["zoom"], 2.0, "the reload did not happen: {}", st["zoom"]);
     // and a workspace `true` cannot turn back on what the user turned off
     let script = format!("settle\nwrite-file {} {}\nwait 1500\n", wsfile.display(), r#"{"ferrum.features.collaboration": true}"#);
     let ((code, err), st, _) = run_cfg(&off("collaboration"), &[], &script, &[w], true, &[]);
@@ -1177,7 +1179,13 @@ fn collaboration_on_at_startup_registers_once() {
 #[cfg(target_os = "linux")]
 #[test]
 fn turn_on_in_a_notice_changes_only_the_setting() {
-    let script = format!("settle\n{}wait-state 10000 /features/collaboration/on true\nwait 500", enable("collaboration"));
+    // where the notice's first button (Turn on) is
+    let ((code, err), st, _) = run_cfg(&off("collaboration"), &[], "settle", &["--open-url", LINK], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let r = st.pointer("/toasts/0/buttonRects/0").and_then(Value::as_array).cloned().unwrap_or_else(|| panic!("{}", st["toasts"]));
+    let (x, y) = (r[0].as_f64().unwrap() + r[2].as_f64().unwrap() / 2.0, r[1].as_f64().unwrap() + r[3].as_f64().unwrap() / 2.0);
+    // press it
+    let script = format!("settle\nclick {x} {y}\nwait-state 10000 /features/collaboration/on true\nwait 500");
     let ((code, err), st, file) = run_cfg(&off("collaboration"), &[], &script, &["--open-url", LINK], false, &[]);
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(file_says(&file, "collaboration"), Some(true));
@@ -1186,6 +1194,30 @@ fn turn_on_in_a_notice_changes_only_the_setting() {
     assert_eq!(st["collab"]["role"], "none", "{}", st["collab"]);
     assert!(!names(&st).contains("collab-"), "{}", names(&st));
     assert!(!st.to_string().contains("192.168.1.20"), "the link is not kept");
+    // and the command the button runs does the same
+    let script = format!("settle\n{}wait-state 10000 /features/collaboration/on true\nwait 500", enable("collaboration"));
+    let ((code, err), st, file) = run_cfg(&off("collaboration"), &[], &script, &["--open-url", LINK], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(file_says(&file, "collaboration"), Some(true));
+    assert!(st["quickInput"].is_null());
+}
+
+/// A change from the settings file asks nothing, but says what it ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn hand_edit_while_hosting_ends_the_session_and_says_so() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let script = format!(
+        "settle\n{}wait-state 10000 /collab/role \"host\"\nwrite-file $CFG/settings.json {}\nwait-state 10000 /features/collaboration/on false\nwait 800",
+        entry("collaboration", ""),
+        r#"{"ferrum.collab.listen": "loopback", "ferrum.features.collaboration": false}"#
+    );
+    let ((code, err), st, _) = run_cfg(r#"{"ferrum.collab.listen": "loopback"}"#, &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(st["modal"].is_null(), "{}", st["modal"]);
+    assert_eq!(st["collab"]["role"], "none", "{}", st["collab"]);
+    assert!(has_toast(&st, "Collaboration was turned off in the settings. The collaboration session ended."), "{}", st["toasts"]);
 }
 
 /// What a window shows of its features: views, tabs, status items, title-bar controls, commands.
@@ -1223,13 +1255,16 @@ fn every_feature_on_live_is_the_window_of_a_start_with_it_on() {
     assert_eq!(std::fs::read_to_string(&cmds_a).unwrap(), std::fs::read_to_string(&cmds_b).unwrap());
     assert_eq!(std::fs::read_to_string(&cmds_a).unwrap(), std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap());
     // off and on again, with everything idle: the same, and no thread of any feature, no child, no new socket
-    let off_on: String = ids.iter().map(|i| format!("{}settle\n{}settle\n", disable(i), enable(i))).collect();
+    let off_on: String = ids.iter().map(|i| format!("{}settle\n{}settle\n{}settle\n{}settle\n", disable(i), enable(i), disable(i), enable(i))).collect();
     let after = scratch.path().join("after.json");
     let ((code, err), cycled, _) = run_cfg("{}", &[], &format!("settle\nwait 800\n{off_on}wait 1500\n{}", dump_to(&after)), &[w], true, &[]);
     assert_eq!(code, Some(0), "{err}");
     assert!(!err.contains("registered twice"), "{err}");
     assert_eq!(shape(&cycled), shape(&start));
     assert_eq!(children(&cycled), 0, "{}", cycled["process"]["children"]);
+    assert_eq!(cycled["timers"], serde_json::json!([]), "a timer is armed");
+    assert_eq!(cycled["agent"]["customize"]["routines"]["timers"], start["agent"]["customize"]["routines"]["timers"]);
+    assert!(cycled["agent"]["customize"]["routines"]["armed"].is_null(), "{}", cycled["agent"]["customize"]["routines"]);
     assert_eq!(sockets(&cycled), sockets(&start));
     for gone in ["ferrum-routines", "ferrum-agent", "acp-", "collab", "ferrum-url-handl", "ferrum-remote-bo"] {
         assert!(!names(&cycled).contains(gone), "{gone} left behind: {}", names(&cycled));

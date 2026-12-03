@@ -391,3 +391,34 @@ fn screenshots() {
     shot("settings-editor", "settle\nkey ctrl+,\nsettle\nclick-at /settingsEditor/nav/editor\nsettle");
     shot("settings-workspace", "settle\nkey ctrl+,\nclick-at /settingsEditor/scopes/workspace\nsettle");
 }
+
+/// A click on a built-in feature's switch in the Settings editor asks first when the feature is in use.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_feature_switch_in_the_editor_asks_before_ending_a_session() {
+    let e = env(Some(r#"{"ferrum.collab.listen": "loopback"}"#));
+    let set = |v: bool| format!("cmd settings.action.setValue {{\"key\": \"ferrum.features.collaboration\", \"value\": {v}}}\n");
+    let host = "cmd workbench.test.featureEntry {\"feature\": \"collaboration\"}\nwait-state 10000 /collab/role \"host\"\n";
+    // Cancel: the session goes on and the file does not say off
+    let script = format!("settle\n{host}{}wait-for 5000 /modal != null\nadvance 500\nkey enter\nwait 500", set(false));
+    let (code, out, st) = run_args(&e, &[&e.ws], &script, None);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(st["collab"]["role"], "host", "{}", st["collab"]);
+    assert_eq!(st["features"]["collaboration"]["on"], true);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    assert_ne!(file["ferrum.features.collaboration"], json!(false), "{file}");
+    // the question, and its primary button
+    let modal = e.root.join("modal.json");
+    let script = format!(
+        "settle\n{host}{}wait-for 5000 /modal != null\ndump-state {}\nadvance 500\nkey left\nkey enter\nwait-state 10000 /collab/role \"none\"\nwait 500",
+        set(false),
+        modal.display()
+    );
+    let (code, out, st) = run_args(&e, &[&e.ws], &script, None);
+    assert_eq!(code, 0, "{out}");
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(&modal).unwrap()).unwrap();
+    assert_eq!(m["modal"]["message"], "End the collaboration session to turn Collaboration off?", "{}", m["modal"]);
+    assert_eq!(st["features"]["collaboration"]["on"], false);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(file["ferrum.features.collaboration"], false);
+}

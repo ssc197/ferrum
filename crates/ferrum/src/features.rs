@@ -278,32 +278,41 @@ pub struct Stashed {
     pub id: &'static str,
     /// Where it sat in its host, so that it comes back in the same place.
     pub index: usize,
+    /// It was the host's active view, and the host (the Secondary Side Bar) was shown.
+    pub was_active: bool,
+    pub host_was_visible: bool,
     pub view: StashedView,
 }
 
-fn take_from<V: ?Sized>(host: &mut crate::workbench::views::ViewHost<V>, id: &'static str) -> Option<(usize, Box<V>)> {
+fn take_from<V: ?Sized>(host: &mut crate::workbench::views::ViewHost<V>, id: &'static str) -> Option<(usize, Box<V>, bool)> {
     let i = host.index_of(id)?;
     // (A view that is out of its slot, running, is left where it is.)
     let v = host.views.get_mut(i)?.take()?;
     host.views.remove(i);
     host.ids.remove(i);
+    let was_active = host.active == i;
     if host.active > i {
         host.active -= 1;
     } else if host.active == i {
         host.active = 0;
     }
-    Some((i, v))
+    Some((i, v, was_active))
 }
 
-fn put_back<V: ?Sized>(host: &mut crate::workbench::views::ViewHost<V>, id: &'static str, index: usize, v: Box<V>) {
+fn put_back<V: ?Sized>(host: &mut crate::workbench::views::ViewHost<V>, id: &'static str, index: usize, v: Box<V>, was_active: bool, was_visible: bool) {
     if host.index_of(id).is_some() {
         return;
     }
     let at = index.min(host.ids.len());
     host.ids.insert(at, id);
     host.views.insert(at, Some(v));
-    if host.active >= at && host.ids.len() > 1 {
+    if was_active {
+        host.active = at;
+    } else if host.active >= at && host.ids.len() > 1 {
         host.active += 1;
+    }
+    if was_visible {
+        host.visible = true;
     }
 }
 
@@ -312,15 +321,16 @@ fn stash_views(wb: &mut Workbench, f: Feature) {
     // Last registered first: each view's index is then the one it had when all were there.
     let ids: Vec<&'static str> = wb.feature_views.iter().rev().filter(|(g, _)| *g == f).map(|(_, id)| *id).collect();
     let mut found: Vec<Stashed> = Vec::new();
+    let (side_vis, aux_vis, panel_vis) = (wb.sidebar.visible, wb.aux.visible, wb.panel.visible);
     for id in ids {
-        if let Some((index, v)) = take_from(&mut wb.sidebar, id) {
-            found.push(Stashed { feature: f, id, index, view: StashedView::Sidebar(v) });
+        if let Some((index, v, was_active)) = take_from(&mut wb.sidebar, id) {
+            found.push(Stashed { feature: f, id, index, was_active, host_was_visible: side_vis, view: StashedView::Sidebar(v) });
         }
-        if let Some((index, v)) = take_from(&mut wb.aux, id) {
-            found.push(Stashed { feature: f, id, index, view: StashedView::Aux(v) });
+        if let Some((index, v, was_active)) = take_from(&mut wb.aux, id) {
+            found.push(Stashed { feature: f, id, index, was_active, host_was_visible: aux_vis, view: StashedView::Aux(v) });
         }
-        if let Some((index, v)) = take_from(&mut wb.panel, id) {
-            found.push(Stashed { feature: f, id, index, view: StashedView::Panel(v) });
+        if let Some((index, v, was_active)) = take_from(&mut wb.panel, id) {
+            found.push(Stashed { feature: f, id, index, was_active, host_was_visible: panel_vis, view: StashedView::Panel(v) });
         }
     }
     wb.feature_stash.extend(found);
@@ -342,9 +352,10 @@ fn unstash_views(wb: &mut Workbench, f: Feature) {
     mine.sort_by_key(|s| s.index);
     for s in mine {
         match s.view {
-            StashedView::Sidebar(v) => put_back(&mut wb.sidebar, s.id, s.index, v),
-            StashedView::Aux(v) => put_back(&mut wb.aux, s.id, s.index, v),
-            StashedView::Panel(v) => put_back(&mut wb.panel, s.id, s.index, v),
+            // (Only the Secondary Side Bar is hidden when it empties; the others keep their own state.)
+            StashedView::Sidebar(v) => put_back(&mut wb.sidebar, s.id, s.index, v, s.was_active, false),
+            StashedView::Aux(v) => put_back(&mut wb.aux, s.id, s.index, v, s.was_active, s.host_was_visible),
+            StashedView::Panel(v) => put_back(&mut wb.panel, s.id, s.index, v, s.was_active, false),
         }
     }
 }
@@ -369,31 +380,68 @@ fn remote_window(wb: &Workbench) -> bool {
     wb.host.is_remote() && !wb.host.is_collab()
 }
 
+fn turn_running(wb: &Workbench) -> bool {
+    wb.agent.conns.keys().any(|a| crate::agent::send::turn_running(wb, a))
+}
+
+/// What turning `f` off ends in this window: (as a sentence of the question, as a sentence of the
+/// notice after the fact).
+fn ends(wb: &Workbench, f: Feature) -> Vec<(&'static str, &'static str)> {
+    const SESSION: (&str, &str) = ("The collaboration session ends.", "The collaboration session ended.");
+    const TURN: (&str, &str) = ("The running agent turn stops.", "The running agent turn was stopped.");
+    let mut out = Vec::new();
+    match f {
+        Feature::Collaboration if wb.collab.host.is_some() || wb.collab.guest.is_some() => out.push(SESSION),
+        Feature::Agents if turn_running(wb) => out.push(TURN),
+        Feature::Remote if remote_window(wb) => {
+            out.push(("The remote folder is closed.", "The remote folder was closed."));
+            // Closing the folder also ends what this window hosts and runs.
+            if wb.collab.host.is_some() {
+                out.push(SESSION);
+            }
+            if turn_running(wb) {
+                out.push(TURN);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn routines_stop(n: usize) -> String {
+    format!("{n} scheduled {} will stop.", if n == 1 { "routine" } else { "routines" })
+}
+
+fn routines_removed(n: usize) -> String {
+    if n == 1 { "1 scheduled routine was removed from the system scheduler.".into() } else { format!("{n} scheduled routines were removed from the system scheduler.") }
+}
+
 /// The questions to ask before `f` is turned off, in the order they are asked.
 pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
     let mut out = Vec::new();
     match f {
         Feature::Collaboration => {
-            if wb.collab.host.is_some() || wb.collab.guest.is_some() {
+            if !ends(wb, f).is_empty() {
                 out.push(Ask { message: "End the collaboration session to turn Collaboration off?".into(), detail: String::new(), button: "End session and turn off" });
             }
         }
         Feature::Agents => {
-            if wb.agent.conns.keys().any(|a| crate::agent::send::turn_running(wb, a)) {
-                out.push(Ask { message: "Stop the running agent turn?".into(), detail: "Agents are being turned off.".into(), button: "Stop and turn off" });
+            if turn_running(wb) {
+                out.push(Ask { message: "Stop the running agent turn?".into(), detail: "Agents is being turned off.".into(), button: "Stop and turn off" });
             }
             let n = enabled_routines(wb);
             if n > 0 {
                 out.push(Ask {
-                    message: format!("{n} scheduled routines will stop."),
-                    detail: "They are removed from the system scheduler. Turning Agents on again does not restore them.".into(),
+                    message: routines_stop(n),
+                    detail: format!("{} Turning Agents on again registers them again.", if n == 1 { "It is removed from the system scheduler." } else { "They are removed from the system scheduler." }),
                     button: "Turn off",
                 });
             }
         }
         Feature::Remote => {
             if remote_window(wb) {
-                out.push(Ask { message: "Turning Remote development off closes the remote folder of this window.".into(), detail: String::new(), button: "Close folder and turn off" });
+                let more: Vec<&str> = ends(wb, f).into_iter().skip(1).map(|e| e.0).collect();
+                out.push(Ask { message: "Turning Remote development off closes the remote folder of this window.".into(), detail: more.join(" "), button: "Close folder and turn off" });
             }
         }
         Feature::LanguageServers | Feature::Vault => {}
@@ -487,12 +535,24 @@ fn change(wb: &mut Workbench, cx: &mut Cx, new: Features, announce: bool) {
 
 fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
     log::info!("{} turned off", f.title());
+    // What this ends, found before it is stopped: a change from the settings asks nothing, so it says.
+    let mut said: Vec<String> = if announce { ends(wb, f).into_iter().map(|e| e.1.to_string()).collect() } else { Vec::new() };
+    // Reconnect and Retry notices that are already on screen would only refuse now.
+    if f == Feature::Remote {
+        for k in [crate::host::ui::TOAST_DISCONNECTED, crate::host::ui::TOAST_FAILED, crate::host::ui::TOAST_SAVE_OFFLINE, crate::host::ui::TOAST_SAVE_INCOMPLETE] {
+            wb.toasts.dismiss_key(k);
+        }
+    }
+    if f == Feature::Collaboration {
+        wb.toasts.dismiss_key("collab.failed");
+        wb.toasts.dismiss_key(crate::collab::guest::TOAST_FAILED);
+    }
     match f {
         Feature::Agents => {
             // Before the switch changes: afterwards these paths are refused. The routines leave the
             // OS scheduler (on its own thread), and the history writer gets its last write.
-            let n = enabled_routines(wb);
             let ids: Vec<String> = wb.agent.custom.routines.list.iter().filter(|r| r.enabled && r.when_closed).map(|r| r.id.clone()).collect();
+            let n = ids.len();
             for id in ids {
                 crate::routines::unregister(wb, &id);
             }
@@ -506,7 +566,7 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             crate::routines::stop(wb);
             stash_views(wb, f);
             if announce && n > 0 {
-                wb.notify(crate::notify::Level::Info, &format!("Agents was turned off in the settings. {n} scheduled routines were removed from the system scheduler."));
+                said.push(routines_removed(n));
             }
         }
         Feature::Collaboration => {
@@ -538,6 +598,9 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             stash_views(wb, f);
         }
     }
+    if announce && !said.is_empty() {
+        wb.notify(crate::notify::Level::Info, &format!("{} was turned off in the settings. {}", f.title(), said.join(" ")));
+    }
 }
 
 fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
@@ -552,6 +615,11 @@ fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
         Feature::Agents => {
             crate::agent::reload_settings(wb);
             wb.agent.chat_dirty = true;
+            // What turning Agents off took out of the OS scheduler goes back in.
+            let again: Vec<ferrum_agent::routines::Routine> = wb.agent.custom.routines.list.iter().filter(|r| r.enabled && r.when_closed).cloned().collect();
+            for r in &again {
+                crate::routines::register(wb, r);
+            }
             crate::routines::resume(wb);
         }
         Feature::Collaboration => sync_url_handler(wb, true),

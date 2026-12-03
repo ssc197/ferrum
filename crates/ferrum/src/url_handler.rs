@@ -83,12 +83,25 @@ pub fn apply(reg: &dyn Registry, on: bool, exe: &Path) -> std::io::Result<bool> 
     }
 }
 
+/// Calls of [`sync`] run one at a time, and each applies the LATEST wanted state, so that a quick off
+/// then on (or the start-up call followed by an edit) cannot finish in the wrong order and leave the
+/// key opposite to the setting.
+static GATE: Mutex<()> = Mutex::new(());
+/// 0: nothing asked, 1: on, 2: off.
+static WANTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// [`apply`] on a short-lived thread (`ferrum-url-handler`): the registry can be slow or blocked and
 /// the UI thread never waits for it. An error is logged at warn. Nothing is sent and nothing woken.
 pub fn sync(reg: Arc<dyn Registry>, on: bool, exe: PathBuf) {
-    let spawned = std::thread::Builder::new().name("ferrum-url-handler".into()).spawn(move || match apply(&*reg, on, &exe) {
-        Ok(wrote) => log::info!("url handler: {} ({})", if on { "registered" } else { "removed" }, if wrote { "changed" } else { "nothing to do" }),
-        Err(e) => log::warn!("url handler: the registry could not be {}: {e}", if on { "written" } else { "cleaned" }),
+    use std::sync::atomic::Ordering;
+    WANTED.store(if on { 1 } else { 2 }, Ordering::SeqCst);
+    let spawned = std::thread::Builder::new().name("ferrum-url-handler".into()).spawn(move || {
+        let _one_at_a_time = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let on = WANTED.load(Ordering::SeqCst) != 2;
+        match apply(&*reg, on, &exe) {
+            Ok(wrote) => log::info!("url handler: {} ({})", if on { "registered" } else { "removed" }, if wrote { "changed" } else { "nothing to do" }),
+            Err(e) => log::warn!("url handler: the registry could not be {}: {e}", if on { "written" } else { "cleaned" }),
+        }
     });
     if let Err(e) = spawned {
         log::warn!("url handler: no thread: {e}");
@@ -357,9 +370,26 @@ mod tests {
         }
     }
 
+    /// A quick on then off ends with the key off, never the other way round.
+    #[test]
+    fn a_quick_on_then_off_ends_off() {
+        let reg = Arc::new(FakeRegistry::default());
+        for _ in 0..20 {
+            sync(reg.clone(), true, exe());
+            sync(reg.clone(), false, exe());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline && Arc::strong_count(&reg) > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(reg.command().unwrap(), None, "{:?}", reg.calls());
+        }
+    }
+
     #[test]
     fn the_registry_of_a_scripted_run_is_the_fake_on_every_platform() {
         let reg = for_process(true).expect("a fake");
         assert!(reg.command().unwrap().is_none());
+        assert!(reg.recorded().is_some(), "it records: a real registry would not");
+        assert!(FakeRegistry::default().recorded().is_some());
     }
 }
