@@ -464,6 +464,12 @@ bin_is_ours() {
 }
 
 if [ "$UNINSTALL" = 1 ]; then
+  # Only a prefix this installer wrote: its uninstall.sh, or bin/ferrum as its link. A .deb install
+  # (or anything else) in the same prefix is never touched.
+  if [ ! -f "$SHARE/uninstall.sh" ] && ! bin_is_ours; then
+    echo "nothing installed by this installer in $PREFIX (no $SHARE/uninstall.sh, and $BIN/ferrum is not its link to $LIB/ferrum): nothing was removed" >&2
+    exit 1
+  fi
   if bin_is_ours; then rm -f "$BIN/ferrum"; fi
   rm -f "$APPS/ferrum.desktop" "$APPS/ferrum-agent.desktop" "$APPS/ferrum-url-handler.desktop"
   rm -rf "$LIB"
@@ -1009,8 +1015,20 @@ sys.exit(0 if maps and all(m.startswith(want) for m in maps) else 1)' "$d/state.
   mkdir -p "$CK/p-foreign/bin"; ln -s "$CK/elsewhere" "$CK/p-foreign/bin/ferrum"
   refuses_install "$CK/p-foreign" || fail "install.sh replaced a bin/ferrum link that points elsewhere"
   [ ! -e "$CK/p-foreign/lib" ] || fail "install.sh wrote files before it refused a foreign bin/ferrum"
-  run_install "$CK/p-foreign" --uninstall
+  refuses_install "$CK/p-foreign" --uninstall || fail "install.sh --uninstall went ahead in a prefix it did not install"
   [ "$(readlink "$CK/p-foreign/bin/ferrum")" = "$CK/elsewhere" ] || fail "install.sh --uninstall removed a bin/ferrum link that points elsewhere"
+  # a prefix laid out by the deb (bin/ferrum -> ../lib/ferrum/ferrum, no share/ferrum/uninstall.sh):
+  # --uninstall refuses with a message and removes nothing
+  mkdir -p "$CK/p-deb/bin" "$CK/p-deb/lib/ferrum/features" "$CK/p-deb/share/applications" "$CK/p-deb/share/icons/hicolor/48x48/apps" "$CK/p-deb/share/ferrum"
+  printf 'deb' > "$CK/p-deb/lib/ferrum/ferrum"; printf 'on' > "$CK/p-deb/lib/ferrum/features/agents"
+  ln -s ../lib/ferrum/ferrum "$CK/p-deb/bin/ferrum"
+  for f in ferrum.desktop ferrum-agent.desktop ferrum-url-handler.desktop; do printf 'deb' > "$CK/p-deb/share/applications/$f"; done
+  printf 'deb' > "$CK/p-deb/share/icons/hicolor/48x48/apps/ferrum.png"
+  DEB_BEFORE="$(cd "$CK/p-deb" && find . | LC_ALL=C sort)"
+  mkdir -p "$CK/p-deb.home"
+  DEB_OUT="$("${XDGLESS[@]}" HOME="$CK/p-deb.home" PREFIX="$CK/p-deb" FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" --uninstall 2>&1)" && fail "install.sh --uninstall went ahead in a deb-style prefix"
+  [ "$(cd "$CK/p-deb" && find . | LC_ALL=C sort)" = "$DEB_BEFORE" ] || fail "install.sh --uninstall removed files from a deb-style prefix"
+  printf '%s' "$DEB_OUT" | grep -q "nothing installed by this installer in $CK/p-deb" || fail "install.sh --uninstall in a deb-style prefix did not say why it refused: $DEB_OUT"
   # a plain file at bin/ferrum is an older install's only with its uninstall.sh and no lib/ferrum: a user's own file
   # next to a current install (lib/ferrum, uninstall.sh) is refused on install and survives --uninstall
   run_install "$CK/p-own"
