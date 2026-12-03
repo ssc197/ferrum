@@ -291,6 +291,46 @@ fn the_portable_zip_takes_its_markers_from_the_feature_ids() {
     assert!(ps.contains("features/collaboration") && ps.contains("scripts/check-licenses.sh --components dist/components"));
 }
 
+/// The grammar DLLs (`build-windows.ps1 -Package`): built here with a static CRT, scoped to these four
+/// builds; the Linux script runs with `--no-grammars --no-zip`; no id may be in the manifest twice; the
+/// imports are checked; a DLL is signed before it is hashed; the zip is written with forward slashes.
+#[test]
+fn the_windows_script_builds_the_grammar_dlls_the_safe_way() {
+    let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap();
+    let at = |needle: &str| ps.find(needle).unwrap_or_else(|| panic!("build-windows.ps1 lacks {needle}"));
+    // the Linux script writes neither grammar lines nor a zip
+    assert!(ps.contains("release-components.sh --out dist/components --target windows-x86_64 --no-grammars --no-zip"));
+    // +crt-static only around the four grammar builds, restored in finally, with their own target dir
+    assert_eq!(ps.matches("$env:RUSTFLAGS = \"").count(), 1, "RUSTFLAGS is set once");
+    let set = at("$env:RUSTFLAGS = \"-C target-feature=+crt-static\"");
+    let build = at("cargo build --release -p ferrum-grammar-pack --no-default-features --features $g --target-dir $grammarTarget");
+    let restore = at("$env:RUSTFLAGS = $savedRustflags");
+    assert!(at("$savedRustflags = $env:RUSTFLAGS") < at("try {\n        $env:RUSTFLAGS"));
+    assert!(set < build && build < restore && at("} finally {\n        if ($null -eq $savedRustflags)") < restore);
+    assert!(ps.contains("target\\grammars") && ps.contains("$LASTEXITCODE -ne 0) { throw \"cargo build of the grammar DLL"));
+    // everything before the cargo build of ferrum
+    let ferrum_build = at("cargo build --release -p ferrum --no-default-features");
+    for later in ["Get-DllImports $dll", "Get-FileHash -Algorithm SHA256 -LiteralPath $dll", "grammars-{0}`t{1}`t{2}`t{3}`n", "ferrum-components-$Version-windows-x86_64.zip"] {
+        assert!(at(later) < ferrum_build, "{later} must come before the build of ferrum");
+    }
+    // the import check: dumpbin or llvm-objdump (throw when neither), the forbidden names
+    assert!(ps.contains("dumpbin.exe") && ps.contains("llvm-objdump.exe") && ps.contains("neither dumpbin.exe nor llvm-objdump.exe"));
+    assert!(ps.contains("^(VCRUNTIME|MSVCP)") && ps.contains("ucrtbase.dll") && ps.contains("^api-ms-win-crt-") && ps.contains("^api-ms-win-core-"));
+    assert!(ps.contains("Join-Path $env:SystemRoot \"System32\""));
+    // a duplicate id stops the build with the id's name
+    assert!(ps.contains("throw \"components.tsv lists an id twice:"));
+    // signing rule: the comment sits at the hash, and Sign-File comes first
+    assert!(ps.contains("Sign-File each DLL\n        # FIRST and hash it AFTER"));
+    assert!(at("Sign-File $dll") < at("Get-FileHash -Algorithm SHA256 -LiteralPath $dll"));
+    // the offline zip: written by the shared function (forward slashes), with the font's five licences
+    assert!(ps.contains("function Write-ZipFromDirectory") && ps.contains("Write-ZipFromDirectory $zipStage $compZip") && ps.contains("Write-ZipFromDirectory $stage $zip"));
+    assert_eq!(ps.matches("[System.IO.Compression.ZipFile]::Open(").count(), 1, "one zip-writing path");
+    assert!(ps.contains("SymbolsNerdFont-*.txt\") -Filter") || ps.contains("-Filter \"SymbolsNerdFont-*.txt\""));
+    assert!(!ps.contains("Compress-Archive -"));
+    // the licence check runs after the grammar lines exist
+    assert!(at("scripts/check-licenses.sh --components dist/components") > at("Write-ZipFromDirectory $zipStage $compZip"));
+}
+
 #[test]
 fn the_xml_check_finds_broken_documents() {
     assert!(xml_well_formed("<a><b x=\"1>2\"/></a>").is_ok());

@@ -52,6 +52,17 @@ mkdir "$T/empty"
 expect_fail "no component file" bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/empty"
 pass "a directory without component files fails, and says why"
 
+# 2a. grammar libraries: one line per group after the font; a second file for a group is refused
+mkdir "$T/gram"
+cp "$T/files/ferrum-server-1.2.3-x86_64" "$T/files/SymbolsNerdFontMono-Regular.ttf" "$T/gram/"
+for g in data web systems scripting; do printf 'lib %s' "$g" > "$T/gram/ferrum-grammars-$g-1.2.3-linux-x86_64.so"; done
+bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/gram" > "$T/gram.tsv"
+[ "$(cut -f1 "$T/gram.tsv" | tr '\n' ' ')" = "server-x86_64 symbols-font grammars-web grammars-systems grammars-scripting grammars-data " ] || fail "grammar ids or their order"
+[ "$(awk -F'\t' '$1 == "grammars-web" {print $2 " " $3}' "$T/gram.tsv")" = "ferrum-grammars-web-1.2.3-linux-x86_64.so 7" ] || fail "grammars-web line"
+cp "$T/gram/ferrum-grammars-web-1.2.3-linux-x86_64.so" "$T/gram/ferrum-grammars-web-1.2.3-windows-x86_64.dll"
+expect_fail "more than one file for grammars-web" bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/gram"
+pass "manifest lines for the four grammar groups, and a doubled group is refused"
+
 # 2b. check-licenses.sh --components: the font's five licence files must be beside the font, and in
 #     an offline zip; a file that is not a manifest file is no component (stand-ins, no build)
 FD="$REPO/crates/ferrum-gfx/fonts"
@@ -82,8 +93,18 @@ with zipfile.ZipFile(src) as zi, zipfile.ZipFile(src + ".new", "w") as zo:
 os.replace(src + ".new", src)
 PYZ
 expect_fail "SymbolsNerdFont-LICENSE.txt is not in the zip" "${LIC[@]}" "$T/lic"
+# the four grammar groups are checked against their grammar crates; an unknown id has no rule
+rm -f "$T/lic"/*.zip
+for g in web systems scripting data; do printf 'lib %s' "$g" > "$T/lic/ferrum-grammars-$g-1.2.3-linux-x86_64.so"; done
+bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/lic" > "$T/lic/components.tsv"
+"${LIC[@]}" "$T/lic" > "$T/lic.out" 2>&1 || { cat "$T/lic.out" >&2; fail "check-licenses.sh --components with the four grammar groups"; }
+grep -q "tree-sitter-rust" "$T/lic.out" && grep -q "tree-sitter-md" "$T/lic.out" || fail "the grammar crates were not checked"
+printf 'grammars-nope\tf.so\t1\t%s\n' "$(printf 'a%.0s' $(seq 64))" >> "$T/lic/components.tsv"
+printf x > "$T/lic/f.so"
+expect_fail "no feature nope" "${LIC[@]}" "$T/lic"
+bash "$REPO/scripts/components-manifest.sh" 1.2.3 "$T/lic" > "$T/lic/components.tsv"
 expect_fail "--components needs a directory" bash "$REPO/scripts/check-licenses.sh" --components ""
-pass "check-licenses.sh --components: licences beside the font and in the zip"
+pass "check-licenses.sh --components: licences beside the font and in the zip; the grammar groups by their crates"
 
 # 3. check-built-manifest.sh against stub binaries. A stub writes the dump the real binary writes;
 #    like the real binary it carries the manifest text (here in a comment), as build.rs embeds it.
@@ -164,6 +185,10 @@ expect_fail "refusing to use" "${REL[@]}" --out "$REPO"
 expect_fail "refusing to use" "${REL[@]}" --out "$REPO/dist"
 expect_fail "refusing to use" "${REL[@]}" --out /
 pass "release-components.sh refuses the home directory, the repository root, dist and /"
+# the new flags are accepted (the run stops at the output-directory check, before any build)
+expect_fail "was not written by this script" "${REL[@]}" --no-grammars --no-zip --out "$T/foreign"
+expect_fail "unknown argument: --no-grammar" "${REL[@]}" --no-grammar --out "$T/foreign"
+pass "release-components.sh accepts --no-grammars and --no-zip and refuses a misspelt flag"
 
 [ "$QUICK" = 0 ] || { echo "all quick checks passed (the real build was skipped; pass --full to run it)"; exit 0; }
 
@@ -173,15 +198,17 @@ R="$T/real"
 bash "$REPO/scripts/release-components.sh" --no-aarch64 --out "$R" > "$T/release.log" 2>&1 || { tail -30 "$T/release.log" >&2; fail "release-components.sh --no-aarch64"; }
 V="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$REPO/crates/ferrum/Cargo.toml" | head -1)"
 ZIPN="ferrum-components-$V-linux-x86_64-incomplete.zip"
-[ "$(wc -l < "$R/components.tsv")" = 2 ] || fail "components.tsv should have 2 lines"
-for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf; do
+[ "$(wc -l < "$R/components.tsv")" = 6 ] || fail "components.tsv should have 6 lines (the server, the font, four grammar groups)"
+[ "$(cut -f1 "$R/components.tsv" | LC_ALL=C sort | uniq -d | wc -l)" = 0 ] || fail "an id appears twice"
+GFILES=(); for g in web systems scripting data; do GFILES+=("ferrum-grammars-$g-$V-linux-x86_64.so"); done
+for f in "ferrum-server-$V-x86_64" SymbolsNerdFontMono-Regular.ttf "${GFILES[@]}"; do
   line="$(awk -F'\t' -v f="$f" '$2 == f' "$R/components.tsv")"
   [ "$(printf '%s' "$line" | cut -f4)" = "$(sha256sum "$R/$f" | cut -d' ' -f1)" ] || fail "hash of $f"
   [ "$(printf '%s' "$line" | cut -f3)" = "$(wc -c < "$R/$f" | tr -d ' ')" ] || fail "size of $f"
 done
 grep -q '^server lines:' "$T/release.log" && grep -q "^server-x86_64	" "$T/release.log" || fail "the server lines are not printed"
-WANT_ZIP="$( { echo "ferrum-server-$V-x86_64"; echo SymbolsNerdFontMono-Regular.ttf; (cd "$REPO/crates/ferrum-gfx/fonts" && ls SymbolsNerdFont-*.txt); } | LC_ALL=C sort | tr '\n' ' ')"
-[ "$(unzip -Z1 "$R/$ZIPN" | LC_ALL=C sort | tr '\n' ' ')" = "$WANT_ZIP" ] || fail "the zip does not hold exactly the server, the font and its five licence files at its root"
+WANT_ZIP="$( { echo "ferrum-server-$V-x86_64"; echo SymbolsNerdFontMono-Regular.ttf; printf '%s\n' "${GFILES[@]}"; (cd "$REPO/crates/ferrum-gfx/fonts" && ls SymbolsNerdFont-*.txt); } | LC_ALL=C sort | tr '\n' ' ')"
+[ "$(unzip -Z1 "$R/$ZIPN" | LC_ALL=C sort | tr '\n' ' ')" = "$WANT_ZIP" ] || fail "the zip does not hold exactly the server, the font, its five licence files and the four grammar libraries at its root"
 for f in "$REPO"/crates/ferrum-gfx/fonts/SymbolsNerdFont-*.txt; do cmp -s "$f" "$R/$(basename "$f")" || fail "$(basename "$f") beside the font differs from the repository's"; done
 bash "$REPO/scripts/check-licenses.sh" --components "$R" > "$T/lic-real.out" 2>&1 || { cat "$T/lic-real.out" >&2; fail "check-licenses.sh --components on the real output"; }
 pass "real build: files, manifest hashes and sizes, server lines, zip"
@@ -196,6 +223,13 @@ bash "$REPO/scripts/release-components.sh" --no-aarch64 --out "$R" > "$T/release
 cmp -s "$T/first.tsv" "$R/components.tsv" || fail "the manifest changed between two runs"
 [ "$Z1" = "$(sha256sum "$R/$ZIPN" | cut -d' ' -f1)" ] || fail "the zip is not reproducible"
 pass "a second run reproduces the manifest and the zip"
+# --no-grammars --no-zip (what build-windows.ps1 uses): the server and the font only, no grammar line, no zip
+R2="$T/real2"
+bash "$REPO/scripts/release-components.sh" --no-aarch64 --no-grammars --no-zip --out "$R2" > "$T/release3.log" 2>&1 || { tail -30 "$T/release3.log" >&2; fail "release-components.sh --no-grammars --no-zip"; }
+[ "$(wc -l < "$R2/components.tsv")" = 2 ] || fail "--no-grammars: components.tsv should have 2 lines"
+grep -q '^grammars-' "$R2/components.tsv" && fail "--no-grammars left a grammars- line"
+ls "$R2"/ferrum-grammars-* "$R2"/*.zip >/dev/null 2>&1 && fail "--no-grammars --no-zip left a grammar file or a zip"
+pass "--no-grammars --no-zip: two lines, no grammar line, no grammar file, no zip"
 
 TD="${FERRUM_TEST_TARGET_DIR:-$T/target}"
 BIN="$TD/debug/ferrum"

@@ -2,8 +2,9 @@
 #
 #   .\build-windows.ps1                 # release build (target\release\ferrum.exe)
 #   .\build-windows.ps1 -Test           # cargo test --workspace (twice), then build
-#   .\build-windows.ps1 -Package        # build the components in WSL (dist\components), then the exe that
-#                                       # carries their manifest, then dist\:
+#   .\build-windows.ps1 -Package        # build the components (the server and the font in WSL, the four grammar
+#                                       # DLLs here; all in dist\components), then the exe that carries their
+#                                       # manifest, then dist\:
 #                                       #   Ferrum-<version>-x64.msi (per-user installer, needs WiX)
 #                                       #   Ferrum-<version>-x64.zip (portable: ferrum.exe, features\installed and a
 #                                       #     marker per feature but Collaboration, components\symbols-font\ with the
@@ -40,6 +41,39 @@ $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
+
+# Every file under $srcDir into a new zip, with forward-slash entry names relative to $srcDir. Written with
+# System.IO.Compression: Windows PowerShell 5.1's Compress-Archive writes backslashes, which Python's zipfile and
+# bsdtar on Linux keep as part of the name. Used for the portable zip and the offline components zip.
+function Write-ZipFromDirectory([string]$srcDir, [string]$zipPath) {
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+    $zroot = (Resolve-Path -LiteralPath $srcDir).ProviderPath.TrimEnd('\')
+    $zw = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        Get-ChildItem -LiteralPath $zroot -Recurse -File | ForEach-Object {
+            $zname = $_.FullName.Substring($zroot.Length + 1).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zw, $_.FullName, $zname, [System.IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally { $zw.Dispose() }
+}
+
+# The imports of a DLL, by dumpbin /dependents, or llvm-objdump -p when dumpbin is not on PATH.
+function Get-DllImports([string]$dll) {
+    $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if ($dumpbin) {
+        $text = & $dumpbin.Source /dependents $dll
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed for $dll" }
+        return @($text | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } })
+    }
+    $objdump = Get-Command llvm-objdump.exe -ErrorAction SilentlyContinue
+    if ($objdump) {
+        $text = & $objdump.Source -p $dll
+        if ($LASTEXITCODE -ne 0) { throw "llvm-objdump -p failed for $dll" }
+        return @($text | ForEach-Object { if ($_ -match 'DLL Name:\s*(\S+)') { $Matches[1] } })
+    }
+    throw "neither dumpbin.exe nor llvm-objdump.exe is on PATH: cannot check the imports of $dll (use a Developer PowerShell for VS, or rustup component add llvm-tools)"
+}
 
 if (-not $Version) {
     $m = Select-String -Path (Join-Path $PSScriptRoot "crates\ferrum\Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -117,12 +151,102 @@ if ($Package) {
     # No `bash -c '...'` string and no embedded quotes: --cd takes the Windows checkout path as one
     # argument (spaces are fine on Windows PowerShell 5.1), and `bash -l` is a login shell, so
     # cargo and rustup are on PATH as in the user's terminal.
-    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/release-components.sh --out dist/components --target windows-x86_64
+    # --no-grammars --no-zip: the Linux script writes no grammar line and no zip; the four grammar .dll, their
+    # lines and the offline zip are made below, so no id is in the manifest twice and the zip holds the DLLs.
+    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/release-components.sh --out dist/components --target windows-x86_64 --no-grammars --no-zip
     if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
     if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
     if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
-    # The licences, per component: the font in dist\components is the font whose five licence files go beside
-    # it in the zip, and the server's crates pass the licence check (WSL: it needs cargo).
+    # ---- the grammar groups: four DLLs, built here (Linux builds the .so in release-components.sh) ----------
+    # the user-writable store directory (a planted VCRUNTIME140.dll beside a verified grammar would load with no hash
+    # check). A Rust cdylib for MSVC imports VCRUNTIME140.dll unless the CRT is static: hence +crt-static, set for these
+    # four builds only (restored in finally, also when a build fails) and with their own --target-dir, so the build
+    # cache of ferrum is untouched and ferrum itself is not built with it.
+    $compDir = Join-Path $PSScriptRoot "dist\components"
+    $grammarGroups = "web", "systems", "scripting", "data"
+    $grammarTarget = Join-Path $PSScriptRoot "target\grammars"
+    $grammarDlls = @{}
+    Step "building the grammar DLLs (cargo build -p ferrum-grammar-pack, +crt-static)"
+    $savedRustflags = $env:RUSTFLAGS
+    try {
+        $env:RUSTFLAGS = "-C target-feature=+crt-static"
+        foreach ($g in $grammarGroups) {
+            Write-Host "  grammars-$g"
+            cargo build --release -p ferrum-grammar-pack --no-default-features --features $g --target-dir $grammarTarget
+            if ($LASTEXITCODE -ne 0) { throw "cargo build of the grammar DLL '$g' failed" }
+            $built = Join-Path $grammarTarget "release\ferrum_grammar_pack.dll"
+            if (-not (Test-Path -LiteralPath $built)) { throw "no $built after the build of '$g'" }
+            $dest = Join-Path $compDir "ferrum-grammars-$g-$Version-windows-x86_64.dll"
+            Copy-Item -LiteralPath $built -Destination $dest -Force
+            $grammarDlls[$g] = $dest
+        }
+    } finally {
+        if ($null -eq $savedRustflags) { Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue } else { $env:RUSTFLAGS = $savedRustflags }
+    }
+    # The imports: none of the C runtime (it is linked in), every one an API set of the core or a file of System32.
+    $system32 = Join-Path $env:SystemRoot "System32"
+    foreach ($g in $grammarGroups) {
+        $dll = $grammarDlls[$g]
+        $imports = @(Get-DllImports $dll)
+        if ($imports.Count -eq 0) { throw "found no import in $dll (the import listing could not be read)" }
+        foreach ($i in $imports) {
+            if ($i -match '^(VCRUNTIME|MSVCP)' -or $i -ieq "ucrtbase.dll" -or $i -match '^api-ms-win-crt-') {
+                throw "$dll imports the C runtime ($i): build with -C target-feature=+crt-static"
+            }
+            if ($i -notmatch '^api-ms-win-core-' -and -not (Test-Path -LiteralPath (Join-Path $system32 $i))) {
+                throw "$dll imports $i, which is neither an api-ms-win-core-* API set nor a file in $system32"
+            }
+        }
+        Write-Host ("  {0} imports: {1}" -f (Split-Path -Leaf $dll), ($imports -join ", "))
+    }
+    # The manifest lines: <id> TAB <file> TAB <size> TAB <sha256>, LF, no byte-order mark, appended to the file
+    # the Linux script wrote (which has the server and the font lines).
+    $manifestText = [System.IO.File]::ReadAllText($manifest)
+    $newLines = New-Object System.Text.StringBuilder
+    if ($manifestText.Length -gt 0 -and -not $manifestText.EndsWith("`n")) { [void]$newLines.Append("`n") }
+    foreach ($g in $grammarGroups) {
+        $dll = $grammarDlls[$g]
+        # SIGNING RULE: when the DLLs are signed as the exe is, Sign-File each DLL
+        # FIRST and hash it AFTER. Signing rewrites the file, so a DLL signed after its hash was compiled into ferrum.exe
+        # is refused by every signed release build and by no test build. The signed DLL is the file staged in the MSI
+        # and the zip and uploaded. (Builds are not signed today: Sign-File below only prints its notice.)
+        Sign-File $dll
+        $size = (Get-Item -LiteralPath $dll).Length
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash.ToLowerInvariant()
+        [void]$newLines.Append(("grammars-{0}`t{1}`t{2}`t{3}`n" -f $g, (Split-Path -Leaf $dll), $size, $hash))
+    }
+    [System.IO.File]::AppendAllText($manifest, $newLines.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    # No id twice (parse_tsv and build.rs refuse a duplicate; better to stop here with the name), and all four present.
+    $manifestIds = @(Get-Content -LiteralPath $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } |
+        Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") } | ForEach-Object { ($_ -split "`t")[0].Trim() })
+    $dups = @($manifestIds | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+    if ($dups.Count -gt 0) { throw "components.tsv lists an id twice: $($dups -join ', ')" }
+    foreach ($g in $grammarGroups) { if (-not ($manifestIds -ccontains "grammars-$g")) { throw "components.tsv has no grammars-$g line" } }
+
+    # The offline zip (the component files and the font's five licence files at its root; Ferrum never reads a zip, the
+    # user extracts it): made here because the Linux script ran with --no-zip and has no .dll.
+    Step "the offline components zip"
+    $zipStage = Join-Path $compDir ".zip-stage"
+    Remove-Item -Recurse -Force $zipStage -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
+    $compZip = Join-Path $compDir "ferrum-components-$Version-windows-x86_64.zip"
+    $compFiles = @(Get-Content -LiteralPath $manifest | ForEach-Object { ([string]$_).TrimEnd("`r") } |
+        Where-Object { $_.Trim() -ne "" -and -not $_.StartsWith("#") } | ForEach-Object { ($_ -split "`t")[1].Trim() })
+    $nerdLicences = @(Get-ChildItem -Path (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts") -Filter "SymbolsNerdFont-*.txt")
+    if ($nerdLicences.Count -ne 5) { throw "expected the five SymbolsNerdFont-*.txt licence files, found $($nerdLicences.Count)" }
+    try {
+        foreach ($f in $compFiles) { Copy-Item -LiteralPath (Join-Path $compDir $f) -Destination $zipStage }
+        # The font's licences travel with it (the Linux script does the same in its zip) and sit beside it in dist\components.
+        foreach ($l in $nerdLicences) { Copy-Item -LiteralPath $l.FullName -Destination $zipStage }
+        Write-ZipFromDirectory $zipStage $compZip
+    } finally { Remove-Item -Recurse -Force $zipStage -ErrorAction SilentlyContinue }
+    $cza = [System.IO.Compression.ZipFile]::OpenRead($compZip)
+    try { $czEntries = @($cza.Entries | ForEach-Object { $_.FullName }) } finally { $cza.Dispose() }
+    if (@($czEntries | Where-Object { $_.Contains('\') -or $_.Contains('/') }).Count -ne 0) { throw "the components zip has an entry that is not at its root" }
+    foreach ($f in ($compFiles + @($nerdLicences | ForEach-Object { $_.Name }))) { if (-not ($czEntries -ccontains $f)) { throw "the components zip lacks $f" } }
+
+    # The licences, per component: the font in dist\components is the font whose five licence files go beside it, the
+    # server's and the grammars' crates pass the licence check (WSL: it needs cargo).
     Step "checking the licences of the components (scripts/check-licenses.sh --components)"
     wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/check-licenses.sh --components dist/components
     if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh --components dist/components failed in WSL (see its output above)" }
@@ -277,17 +401,8 @@ if ($Package) {
     Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
     $zip = Join-Path $dist "Ferrum-$Version-x64.zip"
-    Remove-Item -Force $zip -ErrorAction SilentlyContinue
-    # Compress-Archive writes backslashes, which Python's zipfile and bsdtar on Linux keep as part of the name.
-    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-    $zroot = (Resolve-Path -LiteralPath $stage).ProviderPath.TrimEnd('\')
-    $zw = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
-    try {
-        Get-ChildItem -LiteralPath $zroot -Recurse -File | ForEach-Object {
-            $zname = $_.FullName.Substring($zroot.Length + 1).Replace('\', '/')
-            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zw, $_.FullName, $zname, [System.IO.Compression.CompressionLevel]::Optimal)
-        }
-    } finally { $zw.Dispose() }
+    # Forward-slash entry names (Write-ZipFromDirectory, above).
+    Write-ZipFromDirectory $stage $zip
     Remove-Item -Recurse -Force $stage
     # Look inside the finished zip: every entry name uses / and none is a folder.
     $za = [System.IO.Compression.ZipFile]::OpenRead($zip)

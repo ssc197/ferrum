@@ -233,7 +233,8 @@ impl GrammarGroup {
 }
 
 impl GrammarKind {
-    pub(crate) fn group(self) -> Option<GrammarGroup> {
+    /// The download group of this grammar (`None` for plain text).
+    pub fn group(self) -> Option<GrammarGroup> {
         use GrammarKind as K;
         match self {
             K::None => None,

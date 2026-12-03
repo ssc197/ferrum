@@ -16,7 +16,10 @@
 #                 /usr/share/doc/ferrum-symbols-font/, the tar.gz in licenses/, the portable zip in
 #                 components\symbols-font\, the MSI in its install folder). In DIR they must be
 #                 beside the font, and in a ferrum-components-*.zip there. server-*: the crates the
-#                 server (package ferrum-server) is built from pass the crate check. A component
+#                 server (package ferrum-server) is built from pass the crate check. grammars-<group>:
+#                 the grammar crates of that group pass the crate check; the group's crates are the
+#                 `dep:` entries of the feature <group> of package ferrum-grammar-pack (read from
+#                 cargo metadata, so no list is kept here). A component
 #                 with no rule here fails: a new component needs its rule before it is released.
 #
 # A crate passes when its SPDX expression can be satisfied with the allowed licences ("A
@@ -83,6 +86,7 @@ pkgs = {p["id"]: p for p in meta["packages"]}
 
 # --components: which components the directory holds (components.tsv: id, file, size, sha256).
 comp_failed = []
+grammar_crates = set()  # crate names of the grammar groups in the directory
 comp_files = {}  # id -> file name
 if comp_dir:
     for n, line in enumerate(open(os.path.join(comp_dir, "components.tsv"), encoding="utf-8"), 1):
@@ -99,7 +103,13 @@ if comp_dir:
     if any(i.startswith("server-") for i in comp_files):
         roots = sorted(set(roots) | {"ferrum-server"})
     for i in comp_files:
-        if i != "symbols-font" and not i.startswith("server-"):
+        if i.startswith("grammars-"):
+            pack = [p for p in meta["packages"] if p["name"] == "ferrum-grammar-pack" and p["source"] is None]
+            deps = [f[4:] for f in pack[0]["features"].get(i[len("grammars-"):], []) if f.startswith("dep:")] if pack else []
+            if not deps:
+                comp_failed.append("%s: package ferrum-grammar-pack has no feature %s naming grammar crates" % (i, i[len("grammars-"):]))
+            grammar_crates.update(deps)
+        elif i != "symbols-font" and not i.startswith("server-"):
             comp_failed.append("%s: no licence rule for this component (add one to scripts/check-licenses.sh --components)" % i)
     for i, f in comp_files.items():
         if not os.path.isfile(os.path.join(comp_dir, f)):
@@ -168,7 +178,7 @@ def satisfy(e):
     return a + b if a is not None and b is not None else None
 
 # Which packages to check.
-if roots:
+if roots or grammar_crates:
     by_name = {}
     for p in meta["packages"]:
         if p["source"] is None:
@@ -183,6 +193,11 @@ if roots:
         for n in meta["resolve"]["nodes"]
     }
     seen, todo = set(), [by_name[r] for r in roots]
+    for name in sorted(grammar_crates):
+        found = [p["id"] for p in meta["packages"] if p["name"] == name]
+        if not found:
+            comp_failed.append("grammar crate %s is not in Cargo.lock" % name)
+        todo.extend(found)
     while todo:
         i = todo.pop()
         if i in seen:
@@ -219,7 +234,7 @@ for i in sorted(ids, key=lambda i: (pkgs[i]["name"], pkgs[i]["version"])):
     if list_all:
         print("ok  %-40s %-50s -> %s" % (who, lic, " + ".join(got)))
 
-scope = ("crates reachable from " + ", ".join(roots)) if roots else "crates of Cargo.lock"
+scope = ("crates reachable from " + ", ".join(roots + sorted(grammar_crates))) if roots or grammar_crates else "crates of Cargo.lock"
 print("%d third-party %s checked against %s" % (checked, scope, allowed_path))
 for g in sorted(used):
     names = sorted(set(used[g]))

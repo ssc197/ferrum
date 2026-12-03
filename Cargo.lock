@@ -1037,6 +1037,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrum-grammar-pack"
+version = "0.1.0"
+dependencies = [
+ "ferrum-syntax",
+ "libloading",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-c",
+ "tree-sitter-cpp",
+ "tree-sitter-css",
+ "tree-sitter-go",
+ "tree-sitter-html",
+ "tree-sitter-javascript",
+ "tree-sitter-json",
+ "tree-sitter-language",
+ "tree-sitter-md",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-toml-ng",
+ "tree-sitter-typescript",
+ "tree-sitter-yaml",
+]
+
+[[package]]
 name = "ferrum-lsp"
 version = "0.1.0"
 dependencies = [

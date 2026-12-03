@@ -9,6 +9,8 @@
 #   server-x86_64        ferrum-server-<version>-x86_64
 #   server-aarch64       ferrum-server-<version>-aarch64
 #   symbols-font         SymbolsNerdFontMono-Regular.ttf
+#   grammars-<group>     ferrum-grammars-<group>-<version>-<target>.so (or .dll), group = web, systems,
+#                        scripting, data: found by that pattern; two matches for one group fail
 # The size and the hash are those of the file as it is now, so run this after the last write to
 # every file. The lines come out in the order above. A known file that is absent is skipped here:
 # the caller (release-components.sh) asserts the id set it expects. Fails (exit 1, reason on
@@ -44,6 +46,15 @@ manifest() {
   done
   f="SymbolsNerdFontMono-Regular.ttf"
   [ -f "$dir/$f" ] && add symbols-font "$f"
+  local g m matches
+  for g in web systems scripting data; do
+    matches=()
+    for m in "$dir"/ferrum-grammars-"$g"-"$version"-*.so "$dir"/ferrum-grammars-"$g"-"$version"-*.dll; do
+      [ -f "$m" ] && matches+=("$(basename "$m")")
+    done
+    [ "${#matches[@]}" -le 1 ] || die "more than one file for grammars-$g in $dir: ${matches[*]}"
+    [ "${#matches[@]}" -eq 0 ] || add "grammars-$g" "${matches[0]}"
+  done
   [ "${#ids[@]}" -gt 0 ] || die "no component file for version $version in $dir"
   local n size sha
   for n in "${!ids[@]}"; do
@@ -78,11 +89,18 @@ self_test() {
   : > "$d/ferrum-server-9.9.9-aarch64"
   (manifest 9.9.9 "$d") >/dev/null 2>&1 && die "self-test: an empty file was accepted"
   rm "$d/ferrum-server-9.9.9-aarch64"
+  # grammar groups: one file each, after the font; a second file for a group is refused
+  printf 'web' > "$d/ferrum-grammars-web-9.9.9-linux-x86_64.so"
+  printf 'data' > "$d/ferrum-grammars-data-9.9.9-linux-x86_64.so"
+  out="$(manifest 9.9.9 "$d")"
+  [ "$(printf '%s\n' "$out" | cut -f1 | tr '\n' ' ')" = "server-x86_64 symbols-font grammars-web grammars-data " ] || die "self-test: wrong ids with grammars"
+  printf 'web2' > "$d/ferrum-grammars-web-9.9.9-windows-x86_64.dll"
+  (manifest 9.9.9 "$d") >/dev/null 2>&1 && die "self-test: two files for one group were accepted"
   echo ok
 }
 
 case "${1:-}" in
   --self-test) [ $# -eq 1 ] || die "usage: components-manifest.sh --self-test"; self_test;;
-  -h|--help) sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
+  -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//';;
   *) [ $# -eq 2 ] || die "usage: components-manifest.sh <version> <dir> | --self-test"; manifest "$1" "$2";;
 esac

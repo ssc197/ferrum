@@ -42,4 +42,11 @@ if grep -q bundled-grammars <<<"$tree"; then
     echo "$tree" >&2
     exit 1
 fi
+echo "== the grammar libraries (ferrum-grammar-pack): empty without a feature, one group per feature =="
+run cargo build -p ferrum-grammar-pack
+run cargo clippy -p ferrum-grammar-pack --all-targets -- -D warnings
+for group in web systems scripting data; do
+    run cargo clippy -p ferrum-grammar-pack --features "$group" --all-targets -- -D warnings
+    run cargo test -p ferrum-grammar-pack --features "$group" --test load
+done
 echo "all feature builds OK"
