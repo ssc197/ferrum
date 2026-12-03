@@ -13,8 +13,26 @@ use tree_sitter::{
     TextProvider, Tree,
 };
 
+use crate::grammar::GrammarGroup;
 use crate::language::{Language, LanguageRegistry};
 use crate::scope::ScopeId;
+
+const GROUP_BITS: [GrammarGroup; 4] = [
+    GrammarGroup::Web,
+    GrammarGroup::Systems,
+    GrammarGroup::Scripting,
+    GrammarGroup::Data,
+];
+
+fn group_bit(g: GrammarGroup) -> u8 {
+    1 << GROUP_BITS.iter().position(|x| *x == g).unwrap_or(0)
+}
+
+thread_local! {
+    /// While a `parse` discovers injections on this thread: the groups of the blocks whose
+    /// language had no grammar (bits of `GROUP_BITS`).
+    static MISSED_FENCES: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
 
 /// A text edit, in the same shape as tree-sitter's `InputEdit`. Points are
 /// `(row, byte_col)`. Multiple edits must be given in application order.
@@ -103,6 +121,9 @@ pub struct SyntaxState {
     pending_edits: Vec<Edit>,
     changed: OnceLock<Vec<Range<usize>>>,
     inner: Mutex<Inner>,
+    /// The grammar groups of the injected blocks (a Markdown fence, an HTML script) whose
+    /// language had no grammar when the host was parsed (bits of `GROUP_BITS`).
+    missed_fences: u8,
 }
 
 struct Prov<'a, 't>(&'a mut dyn FnMut(usize) -> &'t [u8]);
@@ -172,6 +193,7 @@ impl SyntaxState {
             pending_edits: Vec::new(),
             changed: OnceLock::new(),
             inner: Mutex::new(Inner::default()),
+            missed_fences: 0,
         }
     }
 
@@ -189,6 +211,22 @@ impl SyntaxState {
         self.pending_edits.clear();
         self.changed = OnceLock::new();
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Inner::default();
+        self.missed_fences = 0;
+    }
+
+    /// Did the last parse find an injected block (a Markdown fence, an HTML script) of `group`
+    /// whose language had no grammar? An incremental parse looks again only where the text
+    /// changed, so an answer of an earlier parse is kept until the next full one.
+    pub fn missed_injection(&self, group: GrammarGroup) -> bool {
+        self.missed_fences & group_bit(group) != 0
+    }
+
+    /// [`missed_injection`](Self::missed_injection) for every group.
+    pub fn missed_injections(&self) -> Vec<GrammarGroup> {
+        GROUP_BITS
+            .into_iter()
+            .filter(|g| self.missed_injection(*g))
+            .collect()
     }
 
     /// Per-`parse` time budget (default 2 s). `None` disables the timeout.
@@ -341,9 +379,13 @@ impl SyntaxState {
         if let Some(tree) = self.tree.as_ref() {
             if !has_injections {
                 inner.layers.clear();
+                self.missed_fences = 0;
             } else if self.prev_tree.is_none() {
+                MISSED_FENCES.with(|m| m.set(Some(0)));
                 inner.layers = discover(tree, self.lang, 1, text, None);
+                self.missed_fences = MISSED_FENCES.with(|m| m.take()).unwrap_or(0);
             } else if !pending.is_empty() {
+                MISSED_FENCES.with(|m| m.set(Some(self.missed_fences)));
                 // Rediscover only where the host tree changed; keep (and edit) the rest.
                 let changed = compute_changed(self.prev_tree.as_ref(), tree, &self.edit_ranges);
                 let old = std::mem::take(&mut inner.layers);
@@ -356,6 +398,7 @@ impl SyntaxState {
                     &pending,
                     &self.edit_ranges,
                 );
+                self.missed_fences = MISSED_FENCES.with(|m| m.take()).unwrap_or(0);
                 let _ = self.changed.set(changed);
             }
         }
@@ -898,7 +941,17 @@ fn discover<'t>(
         let Some(target) = registry.by_alias(&key) else {
             continue;
         };
-        if !target.has_grammar() || target.grammar().is_none() {
+        if !target.has_grammar() {
+            continue;
+        }
+        if target.grammar().is_none() {
+            if let Some(g) = target.group() {
+                MISSED_FENCES.with(|m| {
+                    if let Some(bits) = m.get() {
+                        m.set(Some(bits | group_bit(g)));
+                    }
+                });
+            }
             continue;
         }
         let ranges = node_ranges(content, include_children);

@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use ferrum_syntax::{Edit, HighlightSpan, Language, ParseStatus, SyntaxState};
 use ferrum_text::{Rope, TextEdit};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,6 +68,13 @@ pub struct SyntaxHandle {
     cancel: Arc<AtomicBool>,
     /// The last completed parse found no grammar (components: the group was not loaded then).
     missed: Arc<AtomicBool>,
+    /// The grammar groups of injected blocks the last parse found without a grammar (bits in the
+    /// order of `components::grammars::GROUPS`).
+    missed_fences: Arc<AtomicU8>,
+}
+
+fn fence_bit(g: ferrum_syntax::GrammarGroup) -> u8 {
+    1 << crate::components::grammars::GROUPS.iter().position(|x| *x == g).unwrap_or(0)
 }
 
 pub fn to_edit(e: &TextEdit) -> Edit {
@@ -106,11 +113,13 @@ impl SyntaxHandle {
         let generation = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(true));
         let missed = Arc::new(AtomicBool::new(false));
+        let missed_fences = Arc::new(AtomicU8::new(0));
         {
             let (shared, generation, busy, missed) = (shared.clone(), generation.clone(), busy.clone(), missed.clone());
+            let fences = missed_fences.clone();
             let spawned = std::thread::Builder::new()
                 .name("ferrum-syntax".into())
-                .spawn(move || worker(rx, shared, generation, busy, missed, waker));
+                .spawn(move || worker(rx, shared, generation, busy, Missed { grammar: missed, fences }, waker));
             if let Err(e) = spawned {
                 log::error!("cannot spawn syntax thread: {e}");
             }
@@ -127,6 +136,7 @@ impl SyntaxHandle {
             busy,
             cancel,
             missed,
+            missed_fences,
         }
     }
 
@@ -156,6 +166,17 @@ impl SyntaxHandle {
     /// The last completed parse found no grammar.
     pub fn missed_grammar(&self) -> bool {
         self.missed.load(Ordering::Acquire)
+    }
+
+    /// The last completed parse found an injected block (a Markdown fence, an HTML script) of
+    /// `group` without a grammar.
+    pub fn missed_fence(&self, group: ferrum_syntax::GrammarGroup) -> bool {
+        self.missed_fences.load(Ordering::Acquire) & fence_bit(group) != 0
+    }
+
+    /// [`missed_fence`](Self::missed_fence) for every group.
+    pub fn missed_fences(&self) -> Vec<ferrum_syntax::GrammarGroup> {
+        crate::components::grammars::GROUPS.into_iter().filter(|g| self.missed_fence(*g)).collect()
     }
 
     pub fn generation(&self) -> u64 {
@@ -192,14 +213,13 @@ impl Drop for SyntaxHandle {
     }
 }
 
-fn worker(
-    rx: Receiver<Job>,
-    shared: Arc<Mutex<Shared>>,
-    generation: Arc<AtomicU64>,
-    busy: Arc<AtomicBool>,
-    missed: Arc<AtomicBool>,
-    waker: Waker,
-) {
+/// What the worker tells the handle about grammars it did not find.
+struct Missed {
+    grammar: Arc<AtomicBool>,
+    fences: Arc<AtomicU8>,
+}
+
+fn worker(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>, generation: Arc<AtomicU64>, busy: Arc<AtomicBool>, missed: Missed, waker: Waker) {
     // Only a marked thread may load a grammar library (components::grammars).
     crate::components::grammars::mark_worker_thread();
     while let Ok(first) = rx.recv() {
@@ -252,8 +272,10 @@ fn worker(
         }
         g.rope = rope;
         g.version = version;
+        let fences = g.state.missed_injections().into_iter().fold(0u8, |b, x| b | fence_bit(x));
         drop(g);
-        missed.store(status == ParseStatus::NoGrammar, Ordering::Release);
+        missed.grammar.store(status == ParseStatus::NoGrammar, Ordering::Release);
+        missed.fences.store(fences, Ordering::Release);
         if status == ParseStatus::Complete {
             log::debug!("syntax parse v{version} in {:?}", t0.elapsed());
         }

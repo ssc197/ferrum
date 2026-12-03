@@ -267,15 +267,21 @@ fn expected_symbol(g: GrammarGroup) -> &'static str {
     })
 }
 
-/// Scripted test mode only (`FERRUM_TEST_GRAMMAR_IO_FAIL=<n>`): the first `n` opens of the loader
-/// fail with an IO error. Compiled in, reachable only with `--script` (as `test_swap`).
-fn injected_io_failure() -> bool {
+/// Scripted test mode only (`FERRUM_TEST_GRAMMAR_IO_FAIL=<n>`, or `<id>:<n>` for one group): the
+/// first `n` opens of the loader fail with an IO error. Compiled in, reachable only with `--script`
+/// (as `test_swap`).
+fn injected_io_failure(g: GrammarGroup) -> bool {
     static USED: AtomicU64 = AtomicU64::new(0);
     if !super::script_mode() {
         return false;
     }
-    let n = std::env::var("FERRUM_TEST_GRAMMAR_IO_FAIL").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    n > 0 && USED.fetch_add(1, Ordering::AcqRel) < n
+    let v = std::env::var("FERRUM_TEST_GRAMMAR_IO_FAIL").unwrap_or_default();
+    let (only, n) = match v.split_once(':') {
+        Some((id, n)) => (Some(id.to_string()), n),
+        None => (None, v.as_str()),
+    };
+    let n = n.parse::<u64>().unwrap_or(0);
+    only.is_none_or(|id| id == g.id()) && n > 0 && USED.fetch_add(1, Ordering::AcqRel) < n
 }
 
 /// Look at the candidates of `g` and load the first that verifies. Runs on a marked thread only,
@@ -317,7 +323,7 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
                 continue;
             }
         }
-        let opened = if injected_io_failure() { Err(VerifyError::Io("injected failure (test)".into())) } else { open_verified(&path, e) };
+        let opened = if injected_io_failure(g) { Err(VerifyError::Io("injected failure (test)".into())) } else { open_verified(&path, e) };
         if matches!(opened, Ok(_) | Err(VerifyError::Mismatch)) {
             s.hashes.fetch_add(1, Ordering::AcqRel);
         }
@@ -531,6 +537,16 @@ pub fn retry(group: GrammarGroup) {
     }
     s.attempt.fetch_add(1, Ordering::AcqRel);
     spawn_loader(group);
+}
+
+/// The component list has a library of `group` for this platform: installing it can help.
+pub fn installable(group: GrammarGroup) -> bool {
+    usable_entry(group).is_ok()
+}
+
+/// Why the last answer was `Missing`, `Refused` or a failure (`None` when there is no reason).
+pub fn reason(group: GrammarGroup) -> Option<String> {
+    lock(&slot(group).why).clone()
 }
 
 /// Why the last try of the group failed with an error that may pass (`None` unless it did): the

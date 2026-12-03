@@ -1664,20 +1664,21 @@ impl DocStore {
     /// injection host (Markdown, HTML), is parsed again from scratch (`SyntaxState::set_language`,
     /// then a full parse: an edit-less parse would keep the old injection layers). Otherwise (the
     /// group was loaded by some thread): only the group's documents whose last parse found no
-    /// grammar; a document whose own worker loaded it already has its tree, and a host's worker
-    /// loads a fence's group itself (it misses one only on a kept answer, which only an install
-    /// clears). The cached spans keep painting until the new tree replaces them. Returns how many
-    /// documents were sent.
+    /// grammar, and the injection hosts whose last parse found a block of the group without one
+    /// (a fence whose group failed to load then; the worker records it at parse time). The cached
+    /// spans keep painting until the new tree replaces them. Returns how many documents were sent.
     pub fn reload_grammars(&mut self, group: ferrum_syntax::GrammarGroup, installed: bool) -> usize {
         use ferrum_syntax::GrammarKind;
         let mut n = 0;
         for d in self.docs.values_mut() {
-            let host = installed && matches!(d.language.grammar_kind(), GrammarKind::Markdown | GrammarKind::Html);
-            if d.language.group() != Some(group) && !host {
+            let is_host = matches!(d.language.grammar_kind(), GrammarKind::Markdown | GrammarKind::Html);
+            let own = d.language.group() == Some(group);
+            if !own && !is_host {
                 continue;
             }
             if let Some(s) = &d.syntax {
-                if !installed && !s.missed_grammar() {
+                let wanted = installed || (own && s.missed_grammar()) || (is_host && s.missed_fence(group));
+                if !wanted {
                     continue;
                 }
                 s.set_language(d.language, d.buffer.rope().clone(), d.buffer.version());

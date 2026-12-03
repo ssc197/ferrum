@@ -531,6 +531,8 @@ impl Workbench {
             v.goto_on_load = Some(pos);
         }
         self.apply_pending_view_state(doc_id);
+        // A loaded document given a tab (the load itself asks otherwise): its grammar group.
+        crate::components::grammar_prompt::document_shown(self, doc_id);
         self.active_group = gi;
         if opts.focus {
             self.focus = Focus::Editor;

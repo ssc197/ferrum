@@ -249,6 +249,8 @@ ferrum.collab.test.resync collaboration
 ferrum.collab.test.signal collaboration
 ferrum.collab.toggleGuestsCanEdit collaboration
 ferrum.components.cancel core
+ferrum.components.grammarsDontAsk core
+ferrum.components.grammarsNotNow core
 ferrum.components.install core
 ferrum.components.installFromFile core
 ferrum.components.installFromFolder core

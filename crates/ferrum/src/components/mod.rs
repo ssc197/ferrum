@@ -29,6 +29,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 pub mod font;
 mod grammar_native;
+pub mod grammar_prompt;
 pub mod grammars;
 pub mod server;
 
@@ -296,6 +297,8 @@ pub struct State {
     pub grammar_from_ui: Option<bool>,
     /// The grammar loader's wake count last seen (a finished load repaints the rows).
     grammar_wakes: u64,
+    /// The install prompts and notices of grammar groups.
+    pub prompts: grammar_prompt::Prompts,
 }
 
 fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
@@ -540,16 +543,17 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     // thread that may not load): only documents whose last parse missed their grammar parse again.
     let loaded = grammars::take_loaded();
     for g in &loaded {
-        let n = wb.docs.reload_grammars(*g, false);
-        log::debug!("{}: {n} open documents parsed again", g.id());
+        grammars_arrived(wb, *g, false);
     }
+    // A loader answer that a shown document's prompt waited for.
+    let prompted = grammar_prompt::decide(wb);
     // A load that ended without loading (an error that may pass) changes what a row says.
     let wakes = grammars::wakes();
     let loaded = if wakes != wb.components.grammar_wakes {
         wb.components.grammar_wakes = wakes;
         true
     } else {
-        !loaded.is_empty()
+        !loaded.is_empty() || prompted
     };
     let c = &wb.components;
     if c.jobs.is_empty() && c.removals.is_none() && c.font.is_none() && c.scan.is_none() && c.installs.is_none() {
@@ -623,18 +627,28 @@ fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
         }
         After::ReloadGrammars => {
             if let Some(g) = grammars::group_of(id) {
-                reload_grammars(wb, g);
+                grammars_arrived(wb, g, true);
             }
         }
     }
 }
 
-/// Grammars of `group` may be there now: every open document of the group, and every injection
-/// host (Markdown, HTML), is parsed again from scratch (an edit-less parse would keep the old
-/// injection layers). On its syntax worker, which loads the library if it may.
-fn reload_grammars(wb: &mut Workbench, group: ferrum_syntax::GrammarGroup) {
-    let n = wb.docs.reload_grammars(group, true);
+/// Grammars of `group` are there now: `installed` (a download, Install from File or Folder; the
+/// library is loaded by the next request) or loaded by some thread (a syntax worker, or the one-shot
+/// loader thread for the UI thread). One path for both:
+/// - the open documents are parsed again on their syntax workers (installed: every document of
+///   the group and every injection host, from scratch, since an edit-less parse keeps the old
+///   injection layers; loaded: those whose last parse missed the group, as a document or as a
+///   fenced block);
+/// - the agents' review, if it holds a file of the group, is computed again with the function
+///   that built it (a review computed without the grammar classified it as plain text). With
+///   Agents off there is no review: nothing of it runs.
+fn grammars_arrived(wb: &mut Workbench, group: ferrum_syntax::GrammarGroup, installed: bool) {
+    let n = wb.docs.reload_grammars(group, installed);
     log::debug!("{}: {n} open documents parsed again", group.id());
+    if wb.features.on(crate::features::Feature::Agents) {
+        crate::agent::review::grammar_arrived(wb, group);
+    }
 }
 
 /// The font bytes of the live add, read and verified off the UI thread. Only the text system is
@@ -1233,6 +1247,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "grammarHashes": g["grammarHashes"],
         "grammarIoFailures": g["grammarIoFailures"],
         "grammarFailed": g["grammarFailed"],
+        "grammarPrompts": grammar_prompt::dump(wb),
         "grammarWakes": g["grammarWakes"],
         "grammarFromUi": wb.components.grammar_from_ui,
         "grammarMappings": mappings,
@@ -1284,6 +1299,9 @@ pub fn register(wb: &mut Workbench) {
         .category("Ferrum")
         .hidden(),
     );
+    // The buttons of the prompt for a grammar group that is not installed.
+    wb.commands.register(Command::new("ferrum.components.grammarsNotNow", "Not Now", |wb, _cx, a| grammar_prompt::not_now(wb, a)).category("Ferrum").hidden());
+    wb.commands.register(Command::new("ferrum.components.grammarsDontAsk", "Don't Ask Again", |wb, _cx, a| grammar_prompt::dont_ask(wb, a)).category("Ferrum").hidden());
     wb.commands.register(
         Command::new("ferrum.components.cancel", "Cancel Component Download", |wb, cx, a| {
             if let Some(id) = id_arg(a) {

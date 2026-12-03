@@ -68,6 +68,9 @@ pub struct ReviewState {
     /// Changes from elsewhere under review (a routine's run, a Codex Cloud task):
     /// `crate::routines::review_ext`.
     pub external: Option<crate::routines::review_ext::External>,
+    /// Bumped when a grammar arrived for a file of the review: the hunks' syntax colours,
+    /// computed without it, are computed again.
+    pub colours: u64,
 }
 
 impl ReviewState {
@@ -200,6 +203,23 @@ pub fn compute(wb: &mut Workbench) -> Option<Computed> {
         }
     }
     Some(c)
+}
+
+/// The grammars of `group` arrived (loaded by any thread, or installed: components). A review
+/// computed while the group was not loaded classified its files as plain text and is remembered as
+/// such: when the turn under review holds a file of the group, it is computed again, with
+/// [`compute`]. Only the selected chat's turn has a computed review (another chat's is computed
+/// when it is shown).
+pub fn grammar_arrived(wb: &mut Workbench, group: ferrum_syntax::GrammarGroup) {
+    let Some(c) = &wb.agent.review.cache else { return };
+    let holds = c.review.files.iter().any(|f| wb.docs.registry.by_path(&f.path).and_then(|l| l.group()) == Some(group));
+    if !holds {
+        return;
+    }
+    log::debug!("review: {} arrived; computed again", group.id());
+    wb.agent.review.invalidate();
+    wb.agent.review.colours += 1;
+    let _ = compute(wb);
 }
 
 pub fn open_last(wb: &mut Workbench, cx: &mut Cx) {
@@ -651,6 +671,8 @@ pub struct ReviewView {
     /// Syntax colours per hunk side (hunk key, new side), computed within the chat frame's
     /// layout budget; a hunk not highlighted yet is painted plain and repainted once.
     hl: std::collections::HashMap<(u64, bool), HunkColours>,
+    /// `ReviewState::colours` the colours were computed at (a grammar that arrived since clears them).
+    hl_colours: u64,
     /// The last paint: hunks painted, of them highlighted, waiting for colours.
     pub painted_hunks: usize,
     pub painted_highlighted: usize,
@@ -1146,6 +1168,10 @@ impl ReviewView {
             return box_r.bottom() + m.px(8.0);
         }
         // syntax colours of both sides, within the budget
+        if self.hl_colours != wb.agent.review.colours {
+            self.hl_colours = wb.agent.review.colours;
+            self.hl.clear();
+        }
         let lang = wb.docs.registry.detect(Some(path), None);
         let mut ready = true;
         for (side, text) in [(false, &h.old_text), (true, &h.new_text)] {

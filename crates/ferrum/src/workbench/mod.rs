@@ -2136,6 +2136,9 @@ impl Workbench {
                 self.journal.loaded(&mut self.docs, id);
                 if self.docs.get(id).is_some() {
                     self.publish(DocEvent::Opened(id));
+                    // A document with a tab whose grammar group is not installed asks once
+                    // (`dont_show` key `components.grammars.<group>`).
+                    crate::components::grammar_prompt::document_shown(self, id);
                 }
             }
             StoreEvent::Recovered { doc, info } => crate::journal::ui::recovered(self, cx, doc, *info),

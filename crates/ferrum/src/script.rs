@@ -41,7 +41,8 @@ pub fn rect_json(r: Rect) -> Value {
 fn doc_syntax_json(d: &crate::docs::Document) -> Value {
     let len = d.buffer.len_bytes().min(65536);
     let tokens = d.syntax.as_ref().and_then(|s| s.highlights(0..len, d.buffer.version())).map_or(0, |v| v.len());
-    json!({ "language": d.language.id, "tokens": tokens, "parses": d.syntax.as_ref().map(|s| s.generation()) })
+    let fences = d.syntax.as_ref().map(|s| s.missed_fences().into_iter().map(|g| g.id()).collect::<Vec<_>>());
+    json!({ "language": d.language.id, "tokens": tokens, "parses": d.syntax.as_ref().map(|s| s.generation()), "missedFences": fences })
 }
 
 pub struct ScriptOptions {
