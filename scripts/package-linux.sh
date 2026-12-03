@@ -114,6 +114,10 @@ if [ "$HAVE_COMPONENTS" = 1 ]; then
   if [ -f "$REPO/LICENSE" ]; then
     LICENSE_FILE="$REPO/LICENSE"
   elif [ "$ALLOW_NO_LICENSE" = 1 ]; then
+    if [ "$CHECK" = 0 ]; then
+      echo "--allow-no-license is for a local test run: it needs --check (the packages are named ...-nolicense and must not be released)" >&2
+      exit 2
+    fi
     echo "WARNING: --allow-no-license: the repository has no LICENSE file. These packages are for LOCAL TESTING ONLY; do not release them." >&2
   else
     echo "$REPO/LICENSE does not exist. Add the project's LICENSE file before packaging a release. (--allow-no-license lets a local test run go on without it; the result must not be released.)" >&2
@@ -200,6 +204,8 @@ mkdir -p "$OUT"
 # A development package is named so it cannot be mistaken for a release.
 SUF=""
 [ "$DEV_NO_COMPONENTS" = 1 ] && SUF="-dev"
+# A release-shaped run without the project's LICENSE (--allow-no-license, --check only) is named so it cannot pass for one.
+[ "$HAVE_COMPONENTS" = 1 ] && [ -z "$LICENSE_FILE" ] && SUF="-nolicense"
 
 # ---- shared pieces: stripped binary, desktop entry, icons -------------------------------------
 STAGE="$WORK/stage"
@@ -558,7 +564,7 @@ echo "tar.gz: $FINAL_OUT/$(basename "$TAR")"
 
 # ---- .deb packages ----------------------------------------------------------------------------
 # ferrum               the binary at /usr/lib/ferrum/ferrum, /usr/bin/ferrum -> it, the markers in
-#                      /usr/lib/ferrum/features/; Recommends ferrum-symbols-font, Suggests ferrum-server
+#                      /usr/lib/ferrum/features/; Recommends ferrum-symbols-font and ferrum-grammars, Suggests ferrum-server
 # ferrum-symbols-font  /usr/lib/ferrum/components/symbols-font/<file> and its licences
 # ferrum-server        /usr/lib/ferrum/components/server-x86_64/<file>
 # ferrum-grammars      /usr/lib/ferrum/components/grammars-<group>/<file> (four), x86_64 only (the libraries are
@@ -702,7 +708,7 @@ Description: Nerd Font symbols for the Ferrum editor
  The icon font Ferrum's terminal and file icons use as a symbol fallback. Without it
  Ferrum still runs; those icons are missing until the font is installed or downloaded.
 EOF
-  FONT_DEB="$OUT/ferrum-symbols-font_${VERSION}_all.deb"
+  FONT_DEB="$OUT/ferrum-symbols-font_${VERSION}_all$SUF.deb"
   pack_deb "$FD" "$FONT_DEB"
   echo "deb: $FINAL_OUT/$(basename "$FONT_DEB")"
   DEBS+=("$FONT_DEB")
@@ -730,7 +736,7 @@ Description: Remote server for the Ferrum editor
  The static ferrum-server Ferrum starts on remote machines, WSL distributions and in
  containers. Ferrum otherwise downloads it the first time it is needed.
 EOF
-  SERVER_DEB="$OUT/ferrum-server_${VERSION}_amd64.deb"
+  SERVER_DEB="$OUT/ferrum-server_${VERSION}_amd64$SUF.deb"
   pack_deb "$SD" "$SERVER_DEB"
   echo "deb: $FINAL_OUT/$(basename "$SERVER_DEB")"
   DEBS+=("$SERVER_DEB")
@@ -772,7 +778,7 @@ Description: Syntax-highlighting grammars for the Ferrum editor
  data languages) as four libraries. Without them Ferrum shows plain text and offers
  to download them. Available for x86_64 only.
 EOF
-  GRAMMARS_DEB="$OUT/ferrum-grammars_${VERSION}_amd64.deb"
+  GRAMMARS_DEB="$OUT/ferrum-grammars_${VERSION}_amd64$SUF.deb"
   pack_deb "$GD" "$GRAMMARS_DEB"
   echo "deb: $FINAL_OUT/$(basename "$GRAMMARS_DEB")  (Depends: libc6 (>= $GRAMMAR_GLIBC))"
   DEBS+=("$GRAMMARS_DEB")
@@ -794,6 +800,12 @@ if [ "$CHECK" = 1 ]; then
   fail() { echo "CHECK FAILED: $*" >&2; exit 1; }
   CK="$WORK/check"
   mkdir -p "$CK"
+  # a run without the project's LICENSE is named so it cannot pass for a release
+  if [ "$HAVE_COMPONENTS" = 1 ] && [ -z "$LICENSE_FILE" ]; then
+    for pkg in "$TAR" "${DEBS[@]}"; do
+      case "$(basename "$pkg")" in *-nolicense.tar.gz|*-nolicense.deb) ;; *) fail "$(basename "$pkg") has no -nolicense suffix although there is no LICENSE";; esac
+    done
+  fi
 
   # deb_paths FILE: the paths the package holds, one per line, without "./" and a trailing "/".
   deb_paths() { dpkg-deb -c "$1" | awk '{ $1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); sub(/ -> .*/, ""); print }' | sed -e 's|^\./||' -e 's|/$||'; }

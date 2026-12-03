@@ -402,9 +402,10 @@ fn the_windows_script_has_the_grammar_switch_the_licence_gate_and_stages_the_lay
     let ps = std::fs::read_to_string(repo().join("build-windows.ps1")).unwrap().replace("\r\n", "\n");
     let at = |needle: &str| ps.find(needle).unwrap_or_else(|| panic!("build-windows.ps1 lacks {needle}"));
     // the switch: one variable near the top, off, with its comment and its condition
-    assert!(ps.contains("$GrammarsAsComponents = $false"), "the switch is off today");
-    assert_eq!(ps.matches("$GrammarsAsComponents = ").count(), 1);
-    assert!(at("$GrammarsAsComponents = $false") < at("function Step"), "the switch sits at the top of the script");
+    // exactly one switch line, either value (flipping it must not break this test)
+    assert_eq!(ps.matches("\n$GrammarsAsComponents = ").count(), 1, "exactly one switch line");
+    assert!(ps.contains("\n$GrammarsAsComponents = $false\n") || ps.contains("\n$GrammarsAsComponents = $true\n"));
+    assert!(at("\n$GrammarsAsComponents = ") < at("function Step"), "the switch sits at the top of the script");
     assert!(ps.contains("THE SWITCH") && ps.contains("docs\\WINDOWS.md") && ps.contains("has never run on a real Windows machine"));
     assert!(ps.contains("$ferrumFeatures = if ($GrammarsAsComponents) { \"gpu\" } else { \"gpu,bundled-grammars\" }"));
     assert!(ps.contains("cargo build --release -p ferrum --no-default-features --features $ferrumFeatures"));
@@ -413,6 +414,11 @@ fn the_windows_script_has_the_grammar_switch_the_licence_gate_and_stages_the_lay
     // the LICENSE gate: before anything is built, with the message and the explicit escape
     assert!(ps.contains("[switch]$AllowNoLicense"));
     assert!(ps.contains("Add the project's LICENSE file before packaging a release."));
+    // a package made without the LICENSE is named so
+    assert!(ps.contains("$nameSuffix = if (Test-Path -LiteralPath $licenseFile) { \"\" } else { \"-nolicense\" }"));
+    for f in ["x64$nameSuffix.zip", "x64$nameSuffix.msi"] {
+        assert!(ps.contains(f), "{f}");
+    }
     assert!(at("Add the project's LICENSE file before packaging a release.") < at("building the components and their manifest in WSL"));
     assert!(ps.contains("-AllowNoLicense: the repository has no LICENSE file") && ps.contains("LOCAL TESTING ONLY"));
     // the notices: the grammar notice written in WSL beside the DLLs and into the zip, both checked current by the licence script
@@ -559,4 +565,15 @@ fn package_linux_installs_the_agent_launcher() {
     assert!(apps.join("ferrum-agent.desktop").exists());
     install(&["--uninstall"]);
     assert!(!apps.join("ferrum.desktop").exists() && !apps.join("ferrum-agent.desktop").exists(), "install.sh --uninstall removed both entries");
+}
+
+/// The generated notices are compared byte for byte by the licence check, so a Windows checkout must not turn
+/// their line ends into CRLF (`core.autocrlf`): the attribute pins them.
+#[test]
+fn the_files_the_licence_check_compares_keep_lf_line_ends() {
+    for f in ["THIRD-PARTY-NOTICES.txt", "packaging/licenses/SOURCES.txt", "packaging/licenses/musl-1.2.5-COPYRIGHT.txt"] {
+        let o = Command::new("git").current_dir(repo()).args(["check-attr", "text", "eol", "--", f]).output().expect("git");
+        let t = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(t.contains("text: set") && t.contains("eol: lf"), "{f} needs `text eol=lf` in .gitattributes: {t}");
+    }
 }

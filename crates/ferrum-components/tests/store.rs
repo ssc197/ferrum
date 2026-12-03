@@ -175,11 +175,12 @@ fn an_unsearchable_folder_is_denied() {
     let t = dir.join("t");
     std::fs::write(&t, GOOD).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-    // Root searches any folder: nothing to check.
     let err = if std::fs::symlink_metadata(&t).is_ok() { None } else { Some(read_verified(&t, &e).unwrap_err()) };
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    if let Some(err) = err {
-        assert!(matches!(err, VerifyError::Denied), "{err:?}");
+    match err {
+        Some(err) => assert!(matches!(err, VerifyError::Denied), "{err:?}"),
+        // Root searches any folder: nothing to check, said out loud.
+        None => eprintln!("an_unsearchable_folder_is_denied: the folder is searchable (running as root); not checked"),
     }
 }
 

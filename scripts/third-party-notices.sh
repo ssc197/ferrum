@@ -48,10 +48,10 @@ trap 'rm -rf "$TMP"' EXIT
 ( cd "$REPO" && cargo metadata --format-version 1 --locked --offline > "$TMP/meta.json" ) \
   || { echo "third-party-notices: cargo metadata failed (offline, --locked): are the dependencies downloaded (cargo fetch) and Cargo.lock current?" >&2; exit 1; }
 
-python3 -I - "$TMP/meta.json" "$GRAMMARS" "$REPO/crates/ferrum-gfx/fonts/SymbolsNerdFont-Apache-2.0.txt" > "$TMP/out.txt" <<'PY'
+python3 -I - "$TMP/meta.json" "$GRAMMARS" "$REPO/crates/ferrum-gfx/fonts/SymbolsNerdFont-Apache-2.0.txt" "$REPO/packaging/licenses" > "$TMP/out.txt" <<'PY'
 import json, os, re, sys
 
-meta_path, grammars, apache_path = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+meta_path, grammars, apache_path, lic_dir = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4]
 meta = json.load(open(meta_path, encoding="utf-8"))
 pkgs = {p["id"]: p for p in meta["packages"]}
 
@@ -271,8 +271,8 @@ else:
       "It contains, or (the remote server and the grammar libraries, which are components) is delivered\n"
       "with, the third-party software below. Each crate is used under the licence named in its section;\n"
       "the licence texts follow. The fonts have their own notices (OFL-*.txt, SymbolsNerdFont-*.txt).\n")
-w("%d crates, then the Rust standard library. A licence text over 4 KB that repeats an earlier one is\n"
-  "not printed again; its section says where it is.\n" % len(crates))
+w(("%d crates, then " % len(crates)) + ("" if grammars else "musl libc and ") + "the Rust standard library. A licence text over 4 KB that repeats an earlier one is\n"
+  "not printed again; its section says where it is.\n")
 printed = {}
 for p in crates:
     lic = p.get("license")
@@ -286,7 +286,15 @@ for p in crates:
     if p.get("repository"):
         w("Repository: %s\n" % p["repository"])
     w(BAR + "\n")
+    if not files and os.path.isfile(os.path.join(lic_dir, "%s-%s-LICENSE.txt" % (p["name"], p["version"]))):
+        # the upstream licence text of exactly this version, committed under packaging/licenses
+        w("\nThis crate ships no licence file. The licence text of its upstream repository at this version follows.\n")
+        w("\n--- LICENSE (upstream) ---\n\n")
+        w(norm(open(os.path.join(lic_dir, "%s-%s-LICENSE.txt" % (p["name"], p["version"])), encoding="utf-8").read()))
+        continue
     if not files:
+        if re.search(r"\bAND\b", lic):
+            die("%s %s ships no licence file and its licence %s needs every part: add its text to packaging/licenses" % (p["name"], p["version"], lic))
         # the first of the preferred licences the expression offers
         alts = alternatives(lic)
         for alt in ("MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "BSL-1.0"):
@@ -309,6 +317,18 @@ for p in crates:
             if len(text) > 4096:
                 printed[text] = (name, "%s %s" % (p["name"], p["version"]))
             w(text)
+# musl libc: the static ferrum-server (and its aarch64 twin) is linked against it (build-server.sh); the full
+# notices only. The text is committed (packaging/licenses/SOURCES.txt names its source and version).
+if not grammars:
+    musl = os.path.join(lic_dir, "musl-1.2.5-COPYRIGHT.txt")
+    if not os.path.isfile(musl):
+        die("packaging/licenses/musl-1.2.5-COPYRIGHT.txt is missing")
+    w("\n" + BAR + "\n")
+    w("musl libc 1.2.5 (linked statically into the ferrum-server component)\n")
+    w("Licence: MIT (with the notices of the parts that differ, below)\n")
+    w("Source: https://musl.libc.org/\n")
+    w(BAR + "\n")
+    w("\n--- COPYRIGHT ---\n\n" + norm(open(musl, encoding="utf-8").read()))
 # The Rust standard library.
 w("\n" + BAR + "\n")
 w("The Rust standard library (std, core and alloc, with the crates it is built from)\n")

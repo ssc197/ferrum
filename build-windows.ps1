@@ -163,6 +163,8 @@ if ($Package) {
             throw "$licenseFile does not exist. Add the project's LICENSE file before packaging a release. (-AllowNoLicense lets a local test run go on without it; the result must not be released.)"
         }
     }
+    # A package made without the LICENSE (-AllowNoLicense) is named so it cannot pass for a release.
+    $nameSuffix = if (Test-Path -LiteralPath $licenseFile) { "" } else { "-nolicense" }
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "THIRD-PARTY-NOTICES.txt"))) {
         throw "THIRD-PARTY-NOTICES.txt is missing: run scripts/third-party-notices.sh --out THIRD-PARTY-NOTICES.txt in WSL"
     }
@@ -478,7 +480,7 @@ if ($Package) {
     if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { Copy-Item -LiteralPath (Join-Path $bin "LICENSE") -Destination $stage }
     Copy-Item (Join-Path $PSScriptRoot "docs\INSTALL.md") (Join-Path $stage "INSTALL.md")
     Copy-Item (Join-Path $PSScriptRoot "docs\WINDOWS.md") (Join-Path $stage "README-WINDOWS.md")
-    $zip = Join-Path $dist "Ferrum-$Version-x64.zip"
+    $zip = Join-Path $dist "Ferrum-$Version-x64$nameSuffix.zip"
     # Forward-slash entry names (Write-ZipFromDirectory, above).
     Write-ZipFromDirectory $stage $zip
     Remove-Item -Recurse -Force $stage
@@ -501,14 +503,14 @@ if ($Package) {
     $wix = Get-Command wix -ErrorAction SilentlyContinue
     if ($wix) {
         Step "MSI (WiX)"
-        $msi = Join-Path $dist "Ferrum-$Version-x64.msi"
+        $msi = Join-Path $dist "Ferrum-$Version-x64$nameSuffix.msi"
         Remove-Item -Force $msi -ErrorAction SilentlyContinue
         $wixArgs = @("-d", "BinDir=$bin", "-d", "Version=$Version")
         if (Test-Path -LiteralPath (Join-Path $bin "LICENSE")) { $wixArgs += @("-d", "LicenseFile=$(Join-Path $bin 'LICENSE')") }
         wix build packaging\windows\ferrum.wxs -arch x64 @wixArgs -o $msi
         if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
         Sign-File $msi
-        Remove-Item -Force (Join-Path $dist "Ferrum-$Version-x64.wixpdb") -ErrorAction SilentlyContinue
+        Remove-Item -Force (Join-Path $dist "Ferrum-$Version-x64$nameSuffix.wixpdb") -ErrorAction SilentlyContinue
         Write-Host ("msi: {0} ({1:N1} MB)" -f $msi, ((Get-Item $msi).Length / 1MB))
     } else {
         Write-Warning "WiX not found: skipping the MSI. User-level install: dotnet tool install --global wix --version 5.0.2"

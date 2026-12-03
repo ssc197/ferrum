@@ -197,15 +197,18 @@ if [ ! -f "$REPO/LICENSE" ]; then
   expect_fail "Add the project's LICENSE file before packaging a release" "${PACK[@]}" --components "$T/comp" --bin "$T/failing" --out "$T/pkg"
   [ ! -e "$T/pkg" ] || fail "a package directory was written although the LICENSE is missing"
   pass "package-linux.sh refuses a release without a LICENSE file"
+expect_fail "needs --check" "${PACK[@]}" --components "$T/comp" --allow-no-license --bin "$T/failing" --out "$T/pkg"
+[ ! -e "$T/pkg" ] || fail "--allow-no-license without --check wrote packages"
+pass "package-linux.sh refuses --allow-no-license without --check"
 else
   echo "skip: the repository has a LICENSE file; the missing-LICENSE refusal is not tested"
 fi
-expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp" --allow-no-license --bin "$T/failing" --out "$T/pkg"
+expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp" --allow-no-license --check --bin "$T/failing" --out "$T/pkg"
 [ ! -e "$T/pkg" ] || fail "a package directory was written although the check failed"
 pass "package-linux.sh with a good TSV and a failing check stops before packaging"
 mkdir "$T/comp_inc"; cp "$T/files.tsv" "$T/comp_inc/components.tsv"; echo "server-aarch64: not built" > "$T/comp_inc/.incomplete"
 expect_fail ".incomplete" "${PACK[@]}" --components "$T/comp_inc" --bin "$T/failing" --out "$T/pkg"
-expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp_inc" --allow-incomplete --allow-no-license --bin "$T/failing" --out "$T/pkg"
+expect_fail "did not run cleanly" "${PACK[@]}" --components "$T/comp_inc" --allow-incomplete --allow-no-license --check --bin "$T/failing" --out "$T/pkg"
 pass "package-linux.sh refuses an .incomplete directory unless --allow-incomplete"
 
 # 5. release-components.sh refuses output directories that are not its own (before any build)
