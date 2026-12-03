@@ -959,7 +959,7 @@ fn after_retry(gate: &Gate, job: impl FnOnce()) {
 
 /// The same, for the start-up retry of this process.
 fn wait_for_retry() {
-    RETRY.wait();
+    after_retry(&RETRY, || {});
 }
 
 /// What the retry could not do and gave up on, for a notification the first time the view is shown.
