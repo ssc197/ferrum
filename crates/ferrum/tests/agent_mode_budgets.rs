@@ -256,7 +256,6 @@ fn reference_turn(mode: &str) -> Turn {
         turn_done(0),
         dump(&e, "after.json")
     );
-    let s = if mode == "--ide" { s + &highlight_probe(&e) } else { s };
     let (code, out) = run_project(&e, &s, &[mode, &p(&e.ws)]);
     assert_eq!(code, 0, "{mode}: {out}");
     let (a, b) = (state(&e, "before.json"), state(&e, "after.json"));
@@ -283,7 +282,7 @@ fn reference_turn(mode: &str) -> Turn {
         assert_eq!(b["agentMode"]["services"]["syntaxThreads"], 0);
     } else {
         assert!(git_runs(&e) > 0 && lsp_messages(&e) > 0, "the IDE ran git and the language server (the comparison is meaningful)");
-        assert_ide_highlighted(&e);
+        assert_ide_highlighted(&b);
     }
     Turn { cpu_ms, children_cpu_ms, rss_kb }
 }

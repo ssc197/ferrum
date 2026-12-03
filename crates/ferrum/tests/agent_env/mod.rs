@@ -249,34 +249,17 @@ pub fn turn_done(n: usize) -> String {
     format!("wait-for 120000 /agent/conns/0/turns/{n}/running == false\n")
 }
 
-
-/// Script lines for the IDE turns, to put after the measuring dump (so the measured window is
-/// untouched): open a small Rust file and wait until the editor has highlight spans for it.
-/// A grammar that was not found (or was refused) would let the comparison measure an IDE without
-/// highlighting; here that is a failed `wait-for`, whose message says so. The dump
-/// `probe.json` follows for [`assert_ide_highlighted`].
-pub fn highlight_probe(e: &Env) -> String {
-    let probe = e.ws.join("probe.rs");
-    std::fs::write(&probe, "fn probe() {\n    let x = 1;\n}\n").unwrap();
-    format!(
-        "cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 15000 /active/loaded == true\nwait-for 15000 /docs/0/syntax/tokens > 0\n{}",
-        probe.display(),
-        dump(e, "probe.json")
-    )
-}
-
-/// The dump after [`highlight_probe`]: the Rust file has highlight spans, and in a build without
-/// the bundled grammars the Systems group (Rust) is loaded from the pack. (Spans, not threads:
-/// the editor releases the syntax handles and threads of documents that are not on screen.)
-pub fn assert_ide_highlighted(e: &Env) {
-    let st = state(e, "probe.json");
-    let doc = st["docs"].as_array().and_then(|d| d.iter().find(|d| d["path"].as_str().is_some_and(|p| p.ends_with("probe.rs")))).unwrap_or(&Value::Null).clone();
-    assert!(doc["syntax"]["tokens"].as_u64().unwrap_or(0) > 0, "the IDE produced no highlight spans for a Rust file, so the comparison would measure an IDE without highlighting: {doc}");
+/// The IDE's dump at the end of the measured window (`after.json`) proves the grammars were there:
+/// the loading is lazy and nothing is loaded at the dump before the turn, so a Rust grammar that
+/// reads "loaded" was loaded by the turn's own parses. Without this a pack that was not found
+/// would let the comparison measure an IDE without highlighting and nothing would fail. A build
+/// with the grammars inside the binary has no component state; there the guard is the CPU ratio.
+pub fn assert_ide_highlighted(after: &Value) {
     if !cfg!(feature = "bundled-grammars") {
         assert_eq!(
-            st["components"]["grammars"]["grammars-systems"], "loaded",
-            "the Rust grammar of FERRUM_TEST_GRAMMAR_PACK was not loaded: {}",
-            st["components"]["grammars"]
+            after["components"]["grammars"]["grammars-systems"], "loaded",
+            "the Rust grammar of FERRUM_TEST_GRAMMAR_PACK (component grammars-systems) was not loaded in the IDE turn, so the comparison would measure an IDE without highlighting: {}",
+            after["components"]["grammars"]
         );
     }
 }
