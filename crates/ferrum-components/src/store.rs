@@ -392,7 +392,9 @@ fn open_for_verify(path: &Path) -> io::Result<File> {
 
 fn open_checked(path: &Path) -> Result<File, VerifyError> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => return Err(VerifyError::NotAFile),
+        // A folder, a link (never followed) or any other non-regular file is a refusal, never an
+        // error that may pass.
+        Ok(m) if !m.is_file() => return Err(VerifyError::NotAFile),
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VerifyError::Missing),
         // The folder holding the file cannot be searched: the same refusal as for the file.

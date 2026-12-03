@@ -139,7 +139,9 @@ fn read_verified_refuses_tampered_short_long_and_symlink() {
     {
         let l = d.path().join("link");
         std::os::unix::fs::symlink(&path, &l).unwrap();
-        assert!(matches!(read_verified(&l, &e).unwrap_err(), VerifyError::Io(_)));
+        // a link is a refusal like a folder, never an error that may pass
+        assert_eq!(read_verified(&l, &e).unwrap_err(), VerifyError::NotAFile);
+        assert_eq!(open_verified(&l, &e).unwrap_err(), VerifyError::NotAFile);
     }
 }
 
