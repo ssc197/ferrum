@@ -319,6 +319,8 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
     // never be tried again by a later open (each try would keep another descriptor).
     let mut discarded = false;
     let mut reasons: Vec<String> = Vec::new();
+    // Why a library was discarded: shown before any other copy's read error.
+    let mut discard_reasons: Vec<String> = Vec::new();
     for (place, path) in located(id) {
         if place == STORE && skip_store {
             log::info!("{id}: the copy in the store is being removed; it is not loaded");
@@ -368,7 +370,7 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
             lib.discard();
             s.discards.fetch_add(1, Ordering::AcqRel);
             discarded = true;
-            reasons.push(format!("the copy in the {place}: the loader returned another library"));
+            discard_reasons.push(format!("the copy in the {place}: the loader returned another library"));
             continue;
         }
         // Windows opens by path: the folders are checked again while the verified handle is still
@@ -378,15 +380,18 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
             lib.discard();
             s.discards.fetch_add(1, Ordering::AcqRel);
             discarded = true;
-            reasons.push(format!("the copy in the {place}: a folder on its path changed during the load"));
+            discard_reasons.push(format!("the copy in the {place}: a folder on its path changed during the load"));
             continue;
         }
-        for r in &reasons {
+        for r in discard_reasons.iter().chain(&reasons) {
             log::warn!("{id}: {r}");
         }
         log::info!("{id}: loaded from the {place}");
         return (GroupState::Loaded(lib), None);
     }
+    // A discard is final and is the reason that matters: it comes first.
+    discard_reasons.append(&mut reasons);
+    let reasons = discard_reasons;
     if !existed {
         log::info!("{id}: not installed");
         return (GroupState::Missing(gen_now), None);

@@ -781,6 +781,32 @@ fn a_discarded_copy_makes_the_refusal_final() {
     assert_eq!(st["components"]["grammarDiscards"][ID], 1, "{}", st["components"]);
 }
 
+/// The copy that read fine but was discarded is the refusal's reason, not the text of
+/// the other copy's read error (which comes first in the list of candidates).
+#[test]
+fn a_discarded_copy_gives_the_reason_shown() {
+    let e = env();
+    let web = library_of("grammars-web");
+    let mut tsv = std::fs::read_to_string(&e.manifest).unwrap();
+    let mut h = Sha256::new();
+    h.update(&web);
+    let line = tsv.lines().find(|l| l.starts_with(&format!("{ID}\t"))).unwrap().to_string();
+    tsv = tsv.replace(&line, &format!("{ID}\t{}\t{}\t{}", file_of(ID), web.len(), to_hex(&h.finish())));
+    std::fs::write(&e.manifest, tsv).unwrap();
+    put(&e.in_install(), &web);
+    put(&e.stored(), &web);
+    let st = run(
+        &e,
+        &format!("settle\n{}wait-state 15000 /components/grammars/grammars-systems \"refused\"\n{PROMPTED}\nsettle", e.open("main.rs")),
+        &[("FERRUM_TEST_GRAMMAR_IO_FAIL", Path::new("grammars-systems@install:100"))],
+    );
+    assert_eq!(st["components"]["grammarDiscards"][ID], 1, "{}", st["components"]);
+    let t = grammar_toasts(&st);
+    assert_eq!(t.len(), 1, "{:?}", toasts(&st));
+    assert!(t[0].1.contains("the loader returned another library"), "{}", t[0].1);
+    assert!(!t[0].1.contains("injected"), "{}", t[0].1);
+}
+
 /// A library this user cannot read is refused (kept), and the notice says why.
 #[cfg(unix)]
 #[test]

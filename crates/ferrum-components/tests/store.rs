@@ -162,6 +162,27 @@ fn an_unreadable_file_is_denied() {
     assert_eq!(err.message(), "The file cannot be read: permission denied.");
 }
 
+/// A folder this user may not search is a refusal like an unreadable file, not a read error that
+/// may pass.
+#[cfg(unix)]
+#[test]
+fn an_unsearchable_folder_is_denied() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let e = entry("server", GOOD);
+    let dir = d.path().join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    let t = dir.join("t");
+    std::fs::write(&t, GOOD).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root searches any folder: nothing to check.
+    let err = if std::fs::symlink_metadata(&t).is_ok() { None } else { Some(read_verified(&t, &e).unwrap_err()) };
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if let Some(err) = err {
+        assert!(matches!(err, VerifyError::Denied), "{err:?}");
+    }
+}
+
 #[test]
 fn open_verified_returns_a_handle_at_offset_zero() {
     let d = tempfile::tempdir().unwrap();

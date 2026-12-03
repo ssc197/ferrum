@@ -395,6 +395,8 @@ fn open_checked(path: &Path) -> Result<File, VerifyError> {
         Ok(m) if m.is_dir() => return Err(VerifyError::NotAFile),
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(VerifyError::Missing),
+        // The folder holding the file cannot be searched: the same refusal as for the file.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !(cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => return Err(VerifyError::Denied),
         Err(e) => return Err(VerifyError::Io(e.to_string())),
     }
     open_for_verify(path).map_err(|e| match e.kind() {
