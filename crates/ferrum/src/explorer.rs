@@ -42,6 +42,9 @@ pub struct Explorer {
     pending_reveal: Option<HostPath>,
     scrollbar: Scrollbar,
     focused: bool,
+    /// The row that taking the focus selected (the first one) while nothing was: not a choice
+    /// of the user, so a header click's New File / New Folder still goes to the root.
+    auto_selected: Option<HostPath>,
     header_rect: Rect,
     action_rects: Vec<(Rect, &'static str)>,
     collapsed: bool,
@@ -88,6 +91,7 @@ impl Explorer {
             focused: false,
             header_rect: Rect::ZERO,
             action_rects: Vec::new(),
+            auto_selected: None,
             collapsed: false,
             geom: Vec::new(),
         }
@@ -423,6 +427,7 @@ impl SidebarView for Explorer {
         self.focused = focused;
         if focused && self.selected.is_none() {
             self.focus_edge(wb, false);
+            self.auto_selected = self.selected.clone();
         }
         if !focused && self.edit.is_some() {
             self.edit = None;
@@ -488,6 +493,7 @@ impl SidebarView for Explorer {
                 "rect": [g.rect.x, g.rect.y, g.rect.w, g.rect.h],
                 "mark": g.mark,
             })).collect::<Vec<_>>(),
+            "headerActions": self.action_rects.iter().map(|(r, c)| json!({"command": c, "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "openFolderButton": self.open_folder_button.map(|r| json!([r.x, r.y, r.w, r.h])),
         })
     }
@@ -825,7 +831,18 @@ impl SidebarView for Explorer {
                 if self.header_rect.contains(*pos) {
                     if let Some((_, cmd)) = self.action_rects.iter().find(|(r, _)| r.contains(*pos)) {
                         let cmd = *cmd;
-                        wb.run_command(cx, cmd, &Value::Null);
+                        match cmd {
+                            // This view is taken out of the workbench while it handles the click, so the
+                            // commands (which look the Explorer up) would find nothing: do it here.
+                            "explorer.newFile" | "explorer.newFolder" => {
+                                wb.focus_sidebar(cx);
+                                let root = (self.selected.is_some() && self.selected == self.auto_selected).then(|| wb.workspace.as_ref().map(|w| w.root.clone())).flatten();
+                                self.start_new(wb, cmd == "explorer.newFolder", root.as_ref());
+                            }
+                            _ => {
+                                wb.run_command(cx, cmd, &Value::Null);
+                            }
+                        }
                     } else {
                         self.collapsed = !self.collapsed;
                     }
@@ -835,6 +852,7 @@ impl SidebarView for Explorer {
                 if !self.rows_rect.contains(*pos) {
                     return false;
                 }
+                self.auto_selected = None;
                 let vi = ((pos.y - self.rows_rect.y + self.scroll) / row_h) as usize;
                 if *button == MouseButton::Left
                     && let Some(dir) = Self::more_row_dir(wb, vi)
