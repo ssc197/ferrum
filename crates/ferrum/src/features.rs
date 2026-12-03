@@ -11,7 +11,7 @@ use ferrum_gfx::Cx;
 use ferrum_workspace::Settings;
 use ferrum_workspace::settings::lookup;
 use serde_json::{Map, Value, json};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 
 /// Whether the Vault switch exists in the app yet. The Vault feature lives on the
 /// connections-c3 branch, which is not merged here. While this is `false`, the Extensions view
@@ -154,14 +154,16 @@ pub fn at_process_start() -> Features {
     let first = first_start_in(&ferrum_workspace::settings::config_dir());
     let _ = FIRST_START.set(first);
     let mut settings = Settings::load_default(None);
-    // The marker files are read here, before the window exists (a handful of `exists` calls).
-    let install = crate::components::install_dir();
+    // The marker files are read only on a first start, here, before the window exists (a handful of
+    // `exists` calls).
+    let install = if first { crate::components::install_dir() } else { None };
     let defaults = install.as_deref().map_or_else(default_choice, first_run_defaults);
     let _ = FIRST_RUN.set((needs_first_run_choice(&settings, first), defaults));
-    if let Some(dir) = install
-        && import_install_choices(&mut settings, &dir, first)
-    {
-        log::info!("the installer's feature choices were copied into the user settings");
+    if first {
+        // (Before the write: `needs_first_run_choice` above saw the settings as they were.)
+        if write_defaults(&mut settings, defaults) {
+            log::info!("the first-run feature defaults were written into the user settings");
+        }
     }
     Features::from_user(&settings)
 }
@@ -184,24 +186,53 @@ fn has_feature_key(user: &Map<String, Value>) -> bool {
     ferrum_workspace::settings::flatten_layer(user).iter().any(|(k, _)| k.starts_with("ferrum.features."))
 }
 
-/// What the installer chose, copied into the user settings on a genuine first start only: the
-/// installer ran (`installed` exists), the user layer has no `ferrum.features.` key, and this is
-/// `first_start` (an upgrade never imports). Writes the key of every feature whose switch is built:
-/// `true` iff its marker exists; the Vault marker is ignored while [`VAULT_SWITCH_BUILT`] is false.
-/// True if it wrote. (`ferrum.agent.enabled: false` is still read after these keys, so it keeps
-/// Agents off.)
+/// The first-run defaults written into the user settings on a genuine first start: what the
+/// installer chose (its markers, when `installed` exists), otherwise every offered feature on except
+/// Collaboration. Only when `first_start` and the user layer has no `ferrum.features.` key (an
+/// upgrade never writes). Writes the key of every offered feature (no Vault key while
+/// [`VAULT_SWITCH_BUILT`] is false). True if it wrote. (`ferrum.agent.enabled: false` is still read
+/// after these keys, so it keeps Agents off.)
 pub fn import_install_choices(settings: &mut Settings, install_dir: &std::path::Path, first_start: bool) -> bool {
-    if !first_start || !marker(install_dir, "installed") || has_feature_key(settings.user_layer()) {
+    if !first_start {
         return false;
     }
-    let mut wrote = false;
-    for f in offered() {
-        match settings.set_user(f.setting(), Value::Bool(marker(install_dir, f.id()))) {
-            Ok(()) => wrote = true,
-            Err(e) => log::warn!("could not save {}: {e:#}", f.setting()),
+    write_defaults(settings, first_run_defaults(install_dir))
+}
+
+/// [`import_install_choices`] for a start that has no install directory.
+fn write_defaults(settings: &mut Settings, defaults: Features) -> bool {
+    if has_feature_key(settings.user_layer()) {
+        return false;
+    }
+    let result = if settings.user_path().exists() {
+        offered().try_for_each(|f| settings.set_user(f.setting(), Value::Bool(defaults.on(f))))
+    } else {
+        // No file yet: all the keys in one write.
+        let obj: Map<String, Value> = offered().map(|f| (f.setting().to_string(), Value::Bool(defaults.on(f)))).collect();
+        let path = settings.user_path().to_path_buf();
+        let r = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default() + "\n"))
+            .map_err(anyhow::Error::from);
+        settings.reload_from_disk();
+        r
+    };
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            // Ferrum keeps no log file: the window says so once it exists.
+            *IMPORT_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
+            false
         }
     }
-    wrote
+}
+
+static IMPORT_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// The error of the write at start, once (the window shows it).
+pub fn take_import_error() -> Option<String> {
+    IMPORT_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// What the first-run step starts from when nothing is known: everything but Collaboration.
@@ -932,12 +963,30 @@ mod tests {
     }
 
     #[test]
-    fn no_installed_marker_imports_nothing() {
+    fn no_installed_marker_writes_the_defaults_with_collaboration_off() {
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "features/agents", "");
         let (_s, mut s) = settings_with("{}");
-        assert!(!import_install_choices(&mut s, d.path(), true));
-        assert!(Feature::ALL.into_iter().all(|f| written(&s, f).is_none()));
+        assert!(import_install_choices(&mut s, d.path(), true));
+        for f in offered() {
+            assert_eq!(written(&s, f), Some(json!(f != Feature::Collaboration)), "{f:?}");
+        }
+        assert_eq!(written(&s, Feature::Vault).is_some(), VAULT_SWITCH_BUILT);
+        // not a first start: nothing
+        let (_s, mut up) = settings_with("{}");
+        assert!(!import_install_choices(&mut up, d.path(), false));
+    }
+
+    #[test]
+    fn a_first_start_without_a_settings_file_writes_all_keys_in_one_file() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::load(d.path().join("cfg/settings.json"), None);
+        assert!(import_install_choices(&mut s, d.path(), true));
+        let on_disk = std::fs::read_to_string(d.path().join("cfg/settings.json")).unwrap();
+        let v: Value = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), offered().count(), "{on_disk}");
+        assert_eq!(v["ferrum.features.collaboration"], json!(false));
+        assert_eq!(written(&s, Feature::Agents), Some(json!(true)), "the in-memory layer follows");
     }
 
     #[test]

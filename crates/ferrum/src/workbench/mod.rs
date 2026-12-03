@@ -1006,8 +1006,6 @@ impl Workbench {
         }
         wb.register_builtin_views();
         crate::agent_mode::register(&mut wb);
-        // The `ferrum://` handler: written only when it is missing or names another program.
-        crate::features::url_handler_at_start(&wb);
         wb.apply_settings(cx);
         wb.load_ui_state_global();
         if startup == crate::agent_mode::firstrun::Startup::Ask {
@@ -1017,6 +1015,15 @@ impl Workbench {
             crate::agent_mode::start(&mut wb, cx);
         } else {
             wb.open_start_paths(cx);
+        }
+        // The `ferrum://` handler: written only when it is missing or names another program. The
+        // first-run page waits for its answer (`firstrun::choose` does it then).
+        if wb.am.first_run.is_none() {
+            crate::features::url_handler_at_start(&wb);
+        }
+        // A failed write of the first-run defaults is told once the window exists.
+        if let Some(e) = crate::features::take_import_error() {
+            wb.notify(crate::notify::Level::Warning, &format!("Could not save the chosen features to your settings: {e}"));
         }
         // Leftover journals of an earlier session (a crash): found off the UI thread. In
         // Agent Mode deferred to the first Open in Editor (nothing is deleted by not

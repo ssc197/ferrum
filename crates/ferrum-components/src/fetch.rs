@@ -134,10 +134,16 @@ pub fn start_after(
     let shared = Arc::new(Shared { id: req.entry.id.clone(), state: AtomicU8::new(RUNNING), tx, wake });
     let worker = shared.clone();
     std::thread::Builder::new().name("ferrum-download".into()).spawn(move || {
-        before();
         // The shipped editor builds with `panic = "abort"`, so there a panic ends the process and
         // this catch only takes effect in unwind builds (dev, test and the server profile).
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &worker)))
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            before();
+            // Cancelled while it waited: the store is not touched (the cancel already told the UI).
+            if worker.cancelled() {
+                return Err(FetchError::Cancelled);
+            }
+            run(&req, &worker)
+        }))
             .unwrap_or_else(|_| Err(FetchError::Network("internal error".into())));
         match result {
             Ok(path) => worker.send(Event::Done { id: worker.id.clone(), path }),

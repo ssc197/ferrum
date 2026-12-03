@@ -658,11 +658,12 @@ fn the_first_start_is_recorded_before_anything_writes_settings_or_state() {
     std::fs::create_dir_all(&cfg).unwrap();
     let (_, st) = run_on(&root, &cfg, "settle");
     assert_eq!(st["firstStart"], true, "an empty config directory is a first start");
-    // What the first run itself writes (the window layout) does not turn the next start into an
-    // ordinary one: only a settings file or a state store file does.
+    // The window layout alone would not turn the next start into an ordinary one, but the first
+    // start writes the feature defaults into settings.json, which does.
     assert!(cfg.join("ui-state.json").exists(), "the first run wrote its layout");
+    assert!(cfg.join("settings.json").exists(), "the first run wrote the feature defaults");
     let (_, st) = run_on(&root, &cfg, "settle");
-    assert_eq!(st["firstStart"], true, "the layout file is not a settings or state file");
+    assert_eq!(st["firstStart"], false, "the next start is an ordinary one");
     // control: a user settings file alone, and a state file alone, are not first starts
     for file in ["settings.json", "state.json"] {
         let dir = tempfile::tempdir().unwrap();

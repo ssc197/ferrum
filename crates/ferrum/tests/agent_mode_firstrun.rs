@@ -137,14 +137,110 @@ fn agent_mode_forces_agents_on_in_the_features_step() {
     assert_eq!(list[1]["checked"], true, "Collaboration was ticked");
 }
 
-/// Escape skips on both steps: no feature key and no startup mode is written.
+/// Escape on the features step goes back to the mode question when it was asked: choosing IDE
+/// there makes the Agents checkbox usable again. A second Escape leaves the page and writes nothing.
 #[test]
-fn escape_on_the_features_step_writes_nothing() {
+fn escape_on_the_features_step_goes_back_to_the_mode_question() {
     let e = env(true, "generic", json!([]));
-    ok(&e, &format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key right\nkey enter\n{SETTLE}key escape\n{SETTLE}{}", dump(&e, "esc.json")), &[]);
-    assert!(state(&e, "esc.json")["firstRun"].is_null());
+    let s = format!(
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key right\nkey enter\n{SETTLE}{}key escape\n{SETTLE}{}key left\nkey enter\n{SETTLE}{}key escape\n{SETTLE}{}",
+        dump(&e, "agent-step.json"),
+        dump(&e, "back.json"),
+        dump(&e, "ide-step.json"),
+        dump(&e, "gone.json"),
+    );
+    ok(&e, &s, &[]);
+    let st = state(&e, "agent-step.json");
+    assert_eq!((st["firstRun"]["step"].clone(), st["firstRun"]["features"][0]["enabled"].clone()), (json!("features"), json!(false)));
+    assert_eq!(state(&e, "back.json")["firstRun"]["step"], "mode");
+    let st = state(&e, "ide-step.json");
+    assert_eq!((st["firstRun"]["step"].clone(), st["firstRun"]["features"][0]["enabled"].clone()), (json!("features"), json!(true)), "IDE: Agents can be unticked again");
+    // Escape on the features step again goes back; the page is left from the mode question.
+    assert_eq!(state(&e, "gone.json")["firstRun"]["step"], "mode");
+    ok(&e, &format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key escape\n{SETTLE}{}", dump(&e, "left.json")), &[]);
+    assert!(state(&e, "left.json")["firstRun"].is_null());
     assert!(feature_keys(&e).is_empty(), "{:?}", feature_keys(&e));
     assert!(user_settings(&e).get("ferrum.startupMode").is_none());
+}
+
+/// Tab goes round the checkboxes and Continue; Space toggles a checkbox and runs Continue.
+#[test]
+fn the_features_step_is_driven_by_tab_and_space() {
+    let e = env(true, "generic", json!([]));
+    // IDE; focus starts on Agents: Tab to Collaboration, Space ticks it; Tab x (n-1) to Continue; Space.
+    let n = offered().len();
+    let tabs = "key tab\n".repeat(n - 1);
+    let s = format!(
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}key tab\nkey space\n{SETTLE}{}{tabs}key space\n{SETTLE}{}",
+        dump(&e, "ticked.json"),
+        dump(&e, "done.json"),
+    );
+    ok(&e, &s, &[]);
+    assert_eq!(state(&e, "ticked.json")["firstRun"]["features"][1]["checked"], true);
+    assert!(state(&e, "done.json")["firstRun"].is_null());
+    assert_eq!(feature_keys(&e)["ferrum.features.collaboration"], true);
+}
+
+// ---------------------------------------------------------------- what is written at start
+
+/// A scripted run with `FERRUM_INSTALL_DIR` set and the given `settings.json` (none when `None`).
+fn start_with(install: &Path, settings: Option<&str>) -> Env {
+    let e = env(true, "generic", json!([]));
+    match settings {
+        Some(t) => std::fs::write(e.cfg.join("settings.json"), t).unwrap(),
+        None => std::fs::remove_file(e.cfg.join("settings.json")).unwrap(),
+    }
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, "settle\n").unwrap();
+    std::fs::create_dir_all(home(&e)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render")
+        .arg("--script")
+        .arg(&script_path)
+        .env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_SCRATCH_DIR", e.root.join("scratch"))
+        .env("FERRUM_INSTALL_DIR", install)
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", home(&e))
+        .env("SHELL", "/bin/sh")
+        .env("XDG_DATA_HOME", e.root.join("xdg"))
+        .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()));
+    let out = agent_env::common::output(&mut cmd);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    e
+}
+
+fn install_dir_with(markers: &[&str]) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("features")).unwrap();
+    for m in markers {
+        std::fs::write(d.path().join("features").join(m), "").unwrap();
+    }
+    d
+}
+
+#[test]
+fn a_first_start_copies_the_markers_into_the_user_settings() {
+    let inst = install_dir_with(&["installed", "agents"]);
+    let e = start_with(inst.path(), None);
+    let want: std::collections::BTreeMap<String, Value> = offered().into_iter().map(|id| (format!("ferrum.features.{id}"), json!(id == "agents"))).collect();
+    assert_eq!(feature_keys(&e), want);
+}
+
+#[test]
+fn a_start_with_a_settings_file_adds_no_feature_key() {
+    let inst = install_dir_with(&["installed", "agents"]);
+    let e = start_with(inst.path(), Some("{\"editor.fontSize\": 15}"));
+    assert!(feature_keys(&e).is_empty(), "{:?}", feature_keys(&e));
+}
+
+#[test]
+fn a_first_start_without_markers_writes_the_defaults_with_collaboration_off() {
+    let inst = install_dir_with(&[]);
+    let e = start_with(inst.path(), None);
+    let want: std::collections::BTreeMap<String, Value> = offered().into_iter().map(|id| (format!("ferrum.features.{id}"), json!(id != "collaboration"))).collect();
+    assert_eq!(feature_keys(&e), want);
 }
 
 /// With Agents off there is no mode question: the page opens on the features step.
@@ -425,6 +521,10 @@ fn screenshots() {
     let e = env(true, "generic", json!([]));
     render(&e, &format!("cmd ferrum.test.firstRun\nsettle\n{}key right\nsettle\n{}", shot("first-run"), shot("first-run-agent-focused")), "1440x900", false);
     render(&e, &format!("cmd ferrum.test.firstRun\nsettle\n{}", shot("first-run-narrow")), "700x900", false);
+    let e = env(true, "generic", json!([]));
+    render(&e, &format!("cmd ferrum.test.firstRunFeatures\nsettle\nkey enter\nsettle\n{}", shot("first-run-features")), "1440x900", false);
+    let e = env_with(true, "generic", json!([]), json!({"workbench.colorTheme": "Default Light Modern"}));
+    render(&e, &format!("cmd ferrum.test.firstRunFeatures\nsettle\nkey enter\nsettle\n{}", shot("first-run-features-light")), "1440x900", false);
     let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
     w(&e.ws.join(".mcp.json"), "{\"mcpServers\": {\"github\": {\"command\": \"/usr/bin/true\", \"args\": []}}}\n");
     w(&home(&e).join(".claude/skills/pdf/SKILL.md"), "---\nname: pdf\ndescription: Fill PDF forms\n---\nBody\n");

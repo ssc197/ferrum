@@ -446,3 +446,37 @@ fn the_before_hook_runs_on_the_download_thread_before_the_store_is_touched() {
     assert!(ran.load(Ordering::SeqCst), "the hook ran");
     assert_eq!(*seen.lock().unwrap(), Some((true, false)), "on the worker, before the store exists");
 }
+
+/// A job cancelled while its `before` hook waits is reported cancelled at once and never touches
+/// the store once the hook returns.
+#[test]
+fn a_download_cancelled_while_it_waits_never_starts() {
+    let r = Rig::new(30_000);
+    let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let job = ferrum_components::fetch::start_after(r.req(), tx, Arc::new(|| {}), move || {
+        go_rx.recv().unwrap();
+    })
+    .unwrap();
+    job.cancel();
+    drop(job);
+    go_tx.send(()).unwrap();
+    // The channel closes when the worker thread ends.
+    let events: Vec<Event> = rx.iter().collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(&events[0], Event::Failed { error: FetchError::Cancelled, .. }), "{events:?}");
+    assert!(!r.store().exists(), "the store was not touched");
+    assert_eq!(r.server.hits(PATH), 0);
+}
+
+/// A `before` hook that panics still ends the job with one terminal event.
+#[test]
+fn a_panicking_before_hook_still_ends_the_job() {
+    let r = Rig::new(30_000);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let job = ferrum_components::fetch::start_after(r.req(), tx, Arc::new(|| {}), || panic!("hook failed")).unwrap();
+    drop(job);
+    let events: Vec<Event> = rx.iter().collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(matches!(&events[0], Event::Failed { .. }), "{events:?}");
+}

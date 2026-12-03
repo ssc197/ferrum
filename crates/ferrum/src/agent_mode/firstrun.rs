@@ -120,7 +120,7 @@ impl FeatureStep {
             active: !agents_on,
             asked: agents_on,
             mode: (WindowMode::Ide, false),
-            focused: n,
+            focused: 0,
             hover: None,
             rows: vec![Rect::default(); n],
             button: Rect::default(),
@@ -255,7 +255,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                     let mode = if fr.focused == 0 { WindowMode::Ide } else { WindowMode::Agent };
                     pick(wb, cx, mode, true);
                 }
-                Key::Escape => pick(wb, cx, WindowMode::Ide, false),
+                Key::Escape => choose(wb, cx, WindowMode::Ide, false),
                 _ => {}
             }
             cx.request_redraw();
@@ -290,7 +290,7 @@ fn pick(wb: &mut Workbench, cx: &mut Cx, mode: WindowMode, remember: bool) {
     {
         st.mode = (mode, remember);
         st.active = true;
-        st.focused = st.offered.len();
+        st.focused = st.offered.iter().position(|f| st.enabled(*f)).unwrap_or(st.offered.len());
         cx.request_redraw();
         return;
     }
@@ -381,18 +381,30 @@ fn features_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             match key {
                 Key::Up => st.focused = st.focused.saturating_sub(1),
                 Key::Down => st.focused = (st.focused + 1).min(n),
-                Key::Tab => st.focused = if mods.shift { st.focused.saturating_sub(1) } else { (st.focused + 1).min(n) },
+                // Tab and Shift+Tab go round the checkboxes and Continue, skipping a disabled one.
+                Key::Tab => {
+                    for _ in 0..=n {
+                        st.focused = if mods.shift { (st.focused + n) % (n + 1) } else { (st.focused + 1) % (n + 1) };
+                        if st.focused == n || st.enabled(st.offered[st.focused]) {
+                            break;
+                        }
+                    }
+                }
                 Key::Space if st.focused < n => toggle(st, st.focused),
-                Key::Enter => {
+                Key::Space | Key::Enter => {
                     continue_features(wb, cx);
                     return true;
                 }
-                // As on the first step: Escape skips. Nothing is written for the features (the
-                // installer's choices, or all on, stand) and the mode answer is this time only.
+                // Back to the mode question when it was asked (choosing IDE there enables Agents
+                // again); otherwise the page is left and the defaults written at start stand.
                 Key::Escape => {
-                    let mode = st.mode.0;
-                    choose(wb, cx, mode, false);
-                    return true;
+                    if st.asked {
+                        st.active = false;
+                        st.mode = (WindowMode::Ide, false);
+                    } else {
+                        choose(wb, cx, WindowMode::Ide, false);
+                        return true;
+                    }
                 }
                 _ => {}
             }
@@ -447,6 +459,10 @@ pub fn choose(wb: &mut Workbench, cx: &mut Cx, mode: WindowMode, remember: bool)
     let Some(fr) = wb.am.first_run.take() else { return };
     if remember && let Err(e) = wb.settings.set_user(SETTING, Value::from(mode.name())) {
         wb.notify(crate::notify::Level::Warning, &format!("Could not save how Ferrum starts: {e:#}"));
+    }
+    // The `ferrum://` handler follows the final Collaboration state; it waited for the answer.
+    if fr.deferred {
+        crate::features::url_handler_at_start(wb);
     }
     log::info!("first run: {} ({})", mode.name(), if remember { "remembered" } else { "this time only" });
     if fr.deferred {
@@ -584,6 +600,34 @@ mod tests {
         assert_eq!(resolve(&o, None, on), Startup::Mode(Agent));
         o.mode = None;
         assert_eq!(resolve(&o, Some("agent"), on), Startup::Mode(Agent));
+    }
+
+    /// With Agents off the page is still shown on a genuine first start (the features step), but
+    /// never for a start that names something to open.
+    #[test]
+    fn resolve_choosing_asks_without_agents_only_for_a_plain_first_start() {
+        use WindowMode::*;
+        let off = crate::features::Features::all().with(crate::features::Feature::Agents, false);
+        let on = crate::features::Features::all();
+        let remote = crate::host::launch::RemoteArg { authority: crate::host::Authority::Wsl(Some("Ubuntu".into())), folder: None };
+        type Edit = fn(&mut StartOptions);
+        let cases: &[(&str, Edit, crate::features::Features, bool, Startup)] = &[
+            ("agents off, choice, interactive", |_| {}, off, true, Startup::Ask),
+            ("agents off, choice, a path", |o| o.paths = vec!["/tmp".into()], off, true, Startup::Mode(Ide)),
+            ("agents off, choice, a link", |o| o.join = Some("x".into()), off, true, Startup::Mode(Ide)),
+            ("agents off, choice, --agent", |o| o.mode = Some(Agent), off, true, Startup::Mode(Ide)),
+            ("agents off, no choice", |_| {}, off, false, Startup::Mode(Ide)),
+            ("agents on, choice, interactive", |_| {}, on, true, Startup::Ask),
+            ("agents on, choice, a path", |o| o.paths = vec!["/tmp".into()], on, true, Startup::Mode(Ide)),
+        ];
+        for (name, edit, feats, choice, want) in cases {
+            let mut o = opts();
+            edit(&mut o);
+            assert_eq!(resolve_choosing(&o, None, *feats, *choice), *want, "{name}");
+        }
+        let mut o = opts();
+        o.remote = Some(remote);
+        assert_eq!(resolve_choosing(&o, None, off, true), Startup::Mode(Ide), "--remote");
     }
 
     #[test]
