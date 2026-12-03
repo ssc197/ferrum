@@ -254,6 +254,7 @@ ferrum.components.remove core
 ferrum.components.removeOld core
 ferrum.features.disable core
 ferrum.features.enable core
+ferrum.features.show core
 ferrum.journal.checkRecoverable core
 ferrum.journal.compare core
 ferrum.journal.deleteRecoveryData core
@@ -514,6 +515,7 @@ workbench.action.zoomIn core
 workbench.action.zoomOut core
 workbench.action.zoomReset core
 workbench.actions.view.problems languageServers
+workbench.extensions.action.showBuiltinExtensions core
 workbench.files.action.collapseExplorerFolders core
 workbench.files.action.compareWithSaved core
 workbench.files.action.refreshFilesExplorer core
@@ -545,5 +547,6 @@ workbench.trust.set core
 workbench.trust.trustFileFolder core
 workbench.view.agentCustomizations agents
 workbench.view.explorer core
+workbench.view.extensions core
 workbench.view.scm core
 workbench.view.search core

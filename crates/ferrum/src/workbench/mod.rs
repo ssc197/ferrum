@@ -1033,6 +1033,7 @@ impl Workbench {
         self.register_sidebar_view(Box::new(crate::explorer::Explorer::new()));
         crate::search_view::install(self);
         crate::scm::install(self);
+        crate::extensions_view::install(self);
         crate::trust::register_commands(self);
         crate::dialogs::register(self);
         crate::components::register(self);

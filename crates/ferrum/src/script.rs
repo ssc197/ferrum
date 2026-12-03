@@ -1583,6 +1583,7 @@ impl Workbench {
         out["remote"] = crate::host::ui::dump(self);
         out["components"] = crate::components::dump(self);
         out["features"] = crate::features::dump(self);
+        out["extensions"] = crate::extensions_view::dump(self);
         out["featuresRefused"] = json!(crate::features::refused_sites());
         out["urlHandler"] = self.url_handler.as_ref().and_then(|r| r.recorded()).map_or(Value::Null, |calls| json!({"calls": calls}));
         out["firstStart"] = Value::Bool(crate::features::first_start());

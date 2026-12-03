@@ -34,6 +34,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("ctrl+shift+e", "workbench.view.explorer", ""),
     ("ctrl+shift+f", "workbench.view.search", ""),
     ("ctrl+shift+g", "workbench.view.scm", ""),
+    ("ctrl+shift+x", "workbench.view.extensions", ""),
     ("ctrl+shift+m", "workbench.actions.view.problems", ""),
     ("ctrl+shift+u", "workbench.action.output.toggleOutput", ""),
     ("ctrl+k ctrl+h", "workbench.action.output.toggleOutput", ""),

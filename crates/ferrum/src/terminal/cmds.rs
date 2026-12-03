@@ -204,6 +204,7 @@ pub const DEFAULT_COMMANDS_TO_SKIP_SHELL: &[&str] = &[
     "workbench.view.explorer",
     "workbench.view.search",
     "workbench.view.scm",
+    "workbench.view.extensions",
     "workbench.actions.view.problems",
     "workbench.action.output.toggleOutput",
     "workbench.action.focusSideBar",

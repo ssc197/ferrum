@@ -141,6 +141,7 @@ pub fn menubar() -> Vec<MenuDef> {
                 it("Explorer", "workbench.view.explorer"),
                 it("Search", "workbench.view.search"),
                 it("Source Control", "workbench.view.scm"),
+                it("Extensions", "workbench.view.extensions"),
                 SEP,
                 it("Output", "workbench.action.output.toggleOutput"),
                 it("Terminal", "workbench.action.terminal.toggleTerminal"),
