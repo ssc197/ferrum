@@ -130,8 +130,8 @@ if ($Package) {
         $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
         # No bundled symbols font: it is the component `symbols-font`, installed beside the exe by the
         # MSI.
-        Step "cargo build --release -p ferrum --no-default-features --features gpu (components: $env:FERRUM_COMPONENTS_MANIFEST)"
-        cargo build --release -p ferrum --no-default-features --features gpu
+        Step "cargo build --release -p ferrum --no-default-features --features gpu,bundled-grammars (components: $env:FERRUM_COMPONENTS_MANIFEST)"
+        cargo build --release -p ferrum --no-default-features --features gpu,bundled-grammars
         if ($LASTEXITCODE -ne 0) { throw "release build failed" }
     } finally {
         Remove-Item Env:FERRUM_COMPONENTS_MANIFEST -ErrorAction SilentlyContinue

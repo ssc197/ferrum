@@ -1,3 +1,4 @@
+#![cfg(feature = "bundled-grammars")] // these parse real code: they need the grammars in the binary
 use std::collections::BTreeSet;
 use std::path::Path;
 

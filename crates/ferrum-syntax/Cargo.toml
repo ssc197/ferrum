@@ -3,6 +3,12 @@ name = "ferrum-syntax"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["bundled-grammars"]
+# The tree-sitter grammars (C code) inside the binary. Without it they come from a
+# `GrammarSource` at run time; the grammar crates stay dependencies for their queries only.
+bundled-grammars = []
+
 [dependencies]
 tree-sitter = "0.27"
 tree-sitter-language = "0.1"

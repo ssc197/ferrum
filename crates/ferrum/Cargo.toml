@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 ferrum-gfx = { path = "../ferrum-gfx", default-features = false }
 ferrum-text = { path = "../ferrum-text" }
-ferrum-syntax = { path = "../ferrum-syntax" }
+ferrum-syntax = { path = "../ferrum-syntax", default-features = false }
 ferrum-workspace = { path = "../ferrum-workspace" }
 ferrum-term = { path = "../ferrum-term" }
 ferrum-lsp = { path = "../ferrum-lsp" }
@@ -25,7 +25,7 @@ serde_json = "1"
 dirs = "7"
 ferrum-platform = { path = "../ferrum-platform" }
 ferrum-remote = { path = "../ferrum-remote" }
-ferrum-agent = { path = "../ferrum-agent" }
+ferrum-agent = { path = "../ferrum-agent", default-features = false, features = ["syntax"] }
 # Vault: the vault file, the request engine and the log.
 ferrum-vault = { path = "../ferrum-vault" }
 zeroize = "1"
@@ -39,11 +39,14 @@ ferrum-components = { path = "../ferrum-components" }
 winreg = "0.56"
 
 [features]
-default = ["gpu", "bundled-symbols-font"]
+default = ["gpu", "bundled-symbols-font", "bundled-grammars"]
 # The wgpu renderer; without it the GPU backend falls back to the CPU renderer.
 gpu = ["ferrum-gfx/gpu"]
 # The symbols (icon) font inside the binary; without it the font is a downloadable component.
 bundled-symbols-font = ["ferrum-gfx/bundled-symbols-font"]
+# The tree-sitter grammars inside the binary; without it they are downloadable components
+# (supplied through ferrum-syntax's GrammarSource).
+bundled-grammars = ["ferrum-syntax/bundled-grammars", "ferrum-agent/bundled-grammars"]
 # Embed the static Linux `ferrum-server` (built by scripts/build-server.sh) so the Windows
 # build can install it into WSL distributions (see build.rs).
 embed-server = []

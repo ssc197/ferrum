@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks the GPU and no-GPU builds of the renderer and the app: clippy (no warnings) and
 # the ferrum-gfx unit tests, without and with default features.
+# The grammars section proves the no-grammars build and that nothing enables them by unification.
 # Later tasks append their feature combinations here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,4 +23,19 @@ run cargo clippy -p ferrum-gfx --no-default-features --features gpu --all-target
 run cargo test -p ferrum-gfx --no-default-features --features gpu --lib
 echo "== the symbols font as a component =="
 run cargo test -p ferrum --no-default-features --features gpu --test components_font
+echo "== the grammars as run-time components (bundled-grammars off) =="
+run cargo clippy -p ferrum-syntax --no-default-features --all-targets -- -D warnings
+run cargo clippy -p ferrum-syntax --all-targets -- -D warnings
+run cargo clippy -p ferrum-agent --no-default-features --features syntax --all-targets -- -D warnings
+run cargo clippy -p ferrum --no-default-features --features gpu --all-targets -- -D warnings
+run cargo test -p ferrum-syntax --no-default-features --test source
+run cargo test -p ferrum-syntax --no-default-features --test no_grammar
+run cargo test -p ferrum-syntax --test source
+# no ferrum-syntax / ferrum-agent edge may switch bundled-grammars back on
+tree="$(cargo tree -p ferrum --no-default-features --features gpu -e features -i ferrum-syntax)"
+if grep -q bundled-grammars <<<"$tree"; then
+    echo "bundled-grammars is enabled without being asked for:" >&2
+    echo "$tree" >&2
+    exit 1
+fi
 echo "all feature builds OK"

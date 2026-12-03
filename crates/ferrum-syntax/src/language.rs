@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::grammar::{Grammar, GrammarKind};
+use crate::grammar::{Grammar, GrammarGroup, GrammarKind};
 
 /// An auto-closing pair, e.g. `(`/`)` or `"`/`"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub struct Language {
     pub indent: IndentConfig,
     pub lsp: Option<LspCommand>,
     pub(crate) kind: GrammarKind,
-    cell: OnceLock<Option<Grammar>>,
+    cell: OnceLock<Grammar>,
 }
 
 impl std::fmt::Debug for Language {
@@ -69,14 +69,31 @@ impl PartialEq for Language {
 
 impl Language {
     /// The tree-sitter grammar, queries and capture table. Built on first call.
-    /// `None` for plain text or if the grammar failed to initialise.
+    /// `None` for plain text, or if the grammar is missing or failed to initialise (a miss is
+    /// not cached).
     pub fn grammar(&self) -> Option<&Grammar> {
-        self.cell.get_or_init(|| Grammar::build(self)).as_ref()
+        if let Some(g) = self.cell.get() {
+            return Some(g);
+        }
+        // Only a built grammar is cached: a miss (no source yet, or the group not installed
+        // yet) is asked again on the next call. This crate never touches a file for it.
+        let built = Grammar::build(self)?;
+        Some(self.cell.get_or_init(|| built))
     }
 
     /// Whether the grammar has been initialised yet (for tests / diagnostics).
     pub fn grammar_loaded(&self) -> bool {
         self.cell.get().is_some()
+    }
+
+    /// The grammar kind (for `grammar_symbol`).
+    pub fn grammar_kind(&self) -> GrammarKind {
+        self.kind
+    }
+
+    /// The download group of this language's grammar (`None` for plain text).
+    pub fn group(&self) -> Option<GrammarGroup> {
+        self.kind.group()
     }
 
     /// Whether this language has a tree-sitter grammar at all.

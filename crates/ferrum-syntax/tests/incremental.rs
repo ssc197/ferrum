@@ -1,4 +1,5 @@
 //! Incremental injection layers, interrupted parses and stale-tree robustness.
+#![cfg(feature = "bundled-grammars")] // these parse real code: they need the grammars in the binary
 
 use std::ops::Range;
 use std::sync::atomic::Ordering;

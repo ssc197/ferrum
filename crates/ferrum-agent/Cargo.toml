@@ -5,10 +5,12 @@ edition = "2024"
 description = "Ferrum AI agent integration (headless): Agent Client Protocol client, agent registry, mediated client capabilities and policy, activity / follow / audit / replay data, deterministic review data"
 
 [features]
-default = ["syntax"]
+default = ["syntax", "bundled-grammars"]
 # tree-sitter based change classification (formatting-only / rename-only proofs). Off for
 # cross-target type checks: the grammars are C code built by `cc`.
 syntax = ["dep:ferrum-syntax", "dep:tree-sitter"]
+# The tree-sitter grammars inside the binary (ferrum-syntax's feature of the same name).
+bundled-grammars = ["syntax", "ferrum-syntax/bundled-grammars"]
 
 [dependencies]
 anyhow = "1"
@@ -20,7 +22,7 @@ similar = "3"
 unicode-normalization = "0.1"
 ferrum-platform = { path = "../ferrum-platform" }
 ferrum-text = { path = "../ferrum-text" }
-ferrum-syntax = { path = "../ferrum-syntax", optional = true }
+ferrum-syntax = { path = "../ferrum-syntax", optional = true, default-features = false }
 tree-sitter = { version = "0.27", optional = true }
 
 [target.'cfg(unix)'.dependencies]

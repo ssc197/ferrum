@@ -33,7 +33,7 @@
 #   --out DIR             output directory (default <repo>/dist)
 #   --target-dir DIR      cargo target directory (default <repo>/target)
 # The server and the symbols font are never embedded in the editor: they are components (see
-# release-components.sh); the binary is built with --no-default-features --features gpu.
+# release-components.sh); the binary is built with --no-default-features --features gpu,bundled-grammars until the grammars are components.
 # With --dev-no-components only the ferrum .deb and the tar.gz (without components/) are written.
 # Every package that carries the binary carries features/installed and a marker per feature except
 # Collaboration (the ids of crates/ferrum/src/features.rs).
@@ -94,8 +94,8 @@ fi
 
 if [ -z "$BIN" ]; then
   if [ "$BUILD" = 1 ]; then
-    echo "==> cargo build --release -p ferrum --locked --no-default-features --features gpu"
-    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" FERRUM_COMPONENTS_MANIFEST="$MANIFEST" cargo build --release -p ferrum --locked --no-default-features --features gpu)
+    echo "==> cargo build --release -p ferrum --locked --no-default-features --features gpu,bundled-grammars"
+    (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" FERRUM_COMPONENTS_MANIFEST="$MANIFEST" cargo build --release -p ferrum --locked --no-default-features --features gpu,bundled-grammars)
   fi
   BIN="$TARGET_DIR/release/ferrum"
 fi
@@ -134,7 +134,7 @@ no_bundled_font() {
   case "$src" in
     component|none) ;;
     *)
-      echo "$1 reports /fonts/symbols \"$src\" (want \"component\" or \"none\"; \"bundled\" means the font is compiled in): build with --no-default-features --features gpu" >&2
+      echo "$1 reports /fonts/symbols \"$src\" (want \"component\" or \"none\"; \"bundled\" means the font is compiled in): build with --no-default-features --features gpu,bundled-grammars" >&2
       return 1;;
   esac
 }
