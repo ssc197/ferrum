@@ -203,7 +203,11 @@ OUT="$WORK/out"
 mkdir -p "$OUT"
 # A development package is named so it cannot be mistaken for a release.
 SUF=""
+DEB_VERSION="$VERSION"
 [ "$DEV_NO_COMPONENTS" = 1 ] && SUF="-dev"
+# and its Version sorts before the release of the same version (dpkg orders ~ first): apt never
+# prefers a development deb over a release
+[ "$DEV_NO_COMPONENTS" = 1 ] && DEB_VERSION="$VERSION~dev"
 # A release-shaped run without the project's LICENSE (--allow-no-license, --check only) is named so it cannot pass for one.
 [ "$HAVE_COMPONENTS" = 1 ] && [ -z "$LICENSE_FILE" ] && SUF="-nolicense"
 
@@ -647,7 +651,7 @@ SIZE_KB="$(du -sk "$D" | cut -f1)"
 {
   cat <<EOF
 Package: ferrum
-Version: $VERSION
+Version: $DEB_VERSION
 Section: editors
 Priority: optional
 Architecture: amd64
@@ -835,6 +839,7 @@ if [ "$CHECK" = 1 ]; then
   modes_ok "$(tar -tvzf "$TAR")" || fail "the tar.gz holds a file not owned by root or writable by group or others"
 
   P="$(deb_paths "$DEB")"
+  [ "$(dpkg-deb -f "$DEB" Version)" = "$DEB_VERSION" ] || fail "ferrum.deb has Version $(dpkg-deb -f "$DEB" Version), not $DEB_VERSION"
   want "$P" usr/lib/ferrum/ferrum "ferrum.deb"
   want "$P" usr/bin/ferrum "ferrum.deb"
   want "$P" usr/lib/ferrum/features/installed "ferrum.deb"
@@ -1106,6 +1111,8 @@ sys.exit(0 if maps and all(m.startswith(want) for m in maps) else 1)' "$d/state.
     bash "$REPO/scripts/package-linux.sh" --dev-no-components --bin "$BIN" --out "$CK/devout" > "$CK/devout.log" 2>&1 || { cat "$CK/devout.log" >&2; fail "the nested --dev-no-components run failed"; }
     { [ "$(cat "$CK/devout/ferrum-symbols-font_${VERSION}_all.deb")" = release ] && [ "$(cat "$CK/devout/ferrum-server_${VERSION}_amd64.deb")" = release ]; } || fail "--dev-no-components deleted or replaced a release's component package"
     [ -f "$CK/devout/ferrum_${VERSION}_amd64-dev.deb" ] || fail "the --dev-no-components run wrote no -dev package"
+    # apt orders ~dev before the release of the same version: a development deb never replaces a release
+    [ "$(dpkg-deb -f "$CK/devout/ferrum_${VERSION}_amd64-dev.deb" Version)" = "${VERSION}~dev" ] || fail "the -dev package's Version is not ${VERSION}~dev"
     [ -z "$(ls -A "$CK/devout" | grep '^\.ferrum-pkg\.')" ] || fail "a staging directory was left in --out"
   fi
 
