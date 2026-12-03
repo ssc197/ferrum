@@ -32,16 +32,27 @@ fn pack() -> PathBuf {
     }
 }
 
-/// The file name of the Systems library for this platform, as the release names it.
-fn file_name() -> String {
+const GROUPS: [&str; 4] = ["grammars-web", ID, "grammars-scripting", "grammars-data"];
+
+/// The file name of a group's library for this platform, as the release names it.
+fn file_of(id: &str) -> String {
     let (os, ext) = if cfg!(windows) { ("windows", "dll") } else { ("linux", "so") };
-    format!("ferrum-{ID}-{VERSION}-{os}-{}.{ext}", std::env::consts::ARCH)
+    format!("ferrum-{id}-{VERSION}-{os}-{}.{ext}", std::env::consts::ARCH)
 }
 
-/// The good library's bytes.
-fn library() -> Vec<u8> {
-    let p = pack().join(file_name());
+fn file_name() -> String {
+    file_of(ID)
+}
+
+/// A group's good library bytes.
+fn library_of(id: &str) -> Vec<u8> {
+    let p = pack().join(file_of(id));
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e} (is {VAR} the --out directory of scripts/build-grammars.sh?)", p.display()))
+}
+
+/// The Systems library's bytes.
+fn library() -> Vec<u8> {
+    library_of(ID)
 }
 
 fn flipped(mut d: Vec<u8>) -> Vec<u8> {
@@ -61,26 +72,36 @@ struct Env {
 }
 
 fn env() -> Env {
-    let good = library();
+    let _ = library();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let (cfg, comps, install, ws) = (root.join("cfg"), root.join("components"), root.join("install"), root.join("ws"));
     for d in [&cfg, &install, &ws, &root.join("home")] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mut h = Sha256::new();
-    h.update(&good);
     let manifest = root.join("components.tsv");
-    std::fs::write(&manifest, format!("{ID}\t{}\t{}\t{}\n", file_name(), good.len(), to_hex(&h.finish()))).unwrap();
+    let mut tsv = String::new();
+    for id in GROUPS {
+        let good = library_of(id);
+        let mut h = Sha256::new();
+        h.update(&good);
+        tsv.push_str(&format!("{id}\t{}\t{}\t{}\n", file_of(id), good.len(), to_hex(&h.finish())));
+    }
+    std::fs::write(&manifest, tsv).unwrap();
     std::fs::write(cfg.join("settings.json"), "{}").unwrap();
     std::fs::write(ws.join("main.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
     std::fs::write(ws.join("lib.rs"), "pub struct S { a: u32 }\n").unwrap();
+    std::fs::write(ws.join("data.json"), "{\"a\": [1, true, \"x\"]}\n").unwrap();
+    std::fs::write(ws.join("README.md"), "# Title\n\n```rust\nfn main() { let x = 1; }\n```\n").unwrap();
     Env { _dir: dir, root, cfg, comps, install, manifest, ws }
 }
 
 impl Env {
     fn stored(&self) -> PathBuf {
-        self.comps.join(ID).join(VERSION).join(file_name())
+        self.stored_of(ID)
+    }
+    fn stored_of(&self, id: &str) -> PathBuf {
+        self.comps.join(id).join(VERSION).join(file_of(id))
     }
     fn in_install(&self) -> PathBuf {
         self.install.join("components").join(ID).join(file_name())
@@ -103,6 +124,12 @@ fn put(path: &Path, data: &[u8]) {
 
 /// Runs `script` headlessly with the test component list; returns the final state dump.
 fn run(e: &Env, script: &str, extra_env: &[(&str, &Path)]) -> Value {
+    let (code, text, st) = run_status(e, script, extra_env);
+    assert_eq!(code, Some(0), "ferrum failed: {text}");
+    st
+}
+
+fn run_status(e: &Env, script: &str, extra_env: &[(&str, &Path)]) -> (Option<i32>, String, Value) {
     let sp = e.root.join("script.txt");
     let state = e.root.join("state-dump.json");
     let _ = std::fs::remove_file(&state);
@@ -116,14 +143,16 @@ fn run(e: &Env, script: &str, extra_env: &[(&str, &Path)]) -> Value {
         .env("HOME", e.root.join("home"))
         .env("FERRUM_LOG", "warn")
         .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
-        .env_remove("FERRUM_TEST_GRAMMAR_SWAP");
+        .env_remove("FERRUM_TEST_GRAMMAR_SWAP")
+        .env_remove("FERRUM_TEST_GRAMMAR_IO_FAIL")
+        .env_remove("FERRUM_TEST_REMOVE_FAIL");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
     let out = common::output(&mut cmd);
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert_eq!(out.status.code(), Some(0), "ferrum failed: {text}");
-    std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+    let st = std::fs::read_to_string(&state).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    (out.status.code(), text, st)
 }
 
 fn group_state(st: &Value) -> &Value {
@@ -194,10 +223,12 @@ fn tampered_library_is_refused_and_never_loaded() {
 }
 
 /// A test hook (`FERRUM_TEST_GRAMMAR_SWAP`, scripted mode only) renames a damaged file over the
-/// store's copy between the check and the load: what is loaded is the inode that was hashed.
+/// store's copy between the check and the load: what is loaded is the inode that was hashed, not
+/// the file now at the path. (A change of the verified inode in place is not covered: only the
+/// same user could make it, which is outside the model.)
 #[cfg(target_os = "linux")]
 #[test]
-fn library_swapped_after_the_check_is_not_loaded() {
+fn file_replaced_by_rename_after_the_check_is_not_the_one_loaded() {
     let e = env();
     put(&e.stored(), &library());
     let original = inode(&e.stored());
@@ -312,4 +343,117 @@ fn writable_library_is_refused() {
     assert_eq!(group_state(&st), "refused", "{}", st["components"]);
     assert_eq!(tokens(&st, 0), 0);
     assert_eq!(mappings(&st), Vec::<(u64, String)>::new());
+}
+
+const DATA_LOADED: &str = "wait-state 15000 /components/grammars/grammars-data \"loaded\"";
+
+/// Two groups loaded one after the other in one process: each gets its own library (the second
+/// must not be handed the first one's, as `dlopen` of a reused `/proc/self/fd/N` name would).
+#[test]
+fn two_groups_load_one_after_the_other() {
+    let e = env();
+    put(&e.stored(), &library());
+    put(&e.stored_of("grammars-data"), &library_of("grammars-data"));
+    let st = run(
+        &e,
+        &format!("settle\n{}{LOADED}\n{HIGHLIGHTED}\nsettle\n{}{DATA_LOADED}\nwait-for 15000 /docs/1/syntax/tokens > 0\nsettle", e.open("main.rs"), e.open("data.json")),
+        &[],
+    );
+    assert!(tokens(&st, 0) > 0 && tokens(&st, 1) > 0, "{}", st["docs"]);
+    assert_eq!(st["components"]["grammars"]["grammars-data"], "loaded");
+    assert_eq!(group_state(&st), "loaded");
+    #[cfg(target_os = "linux")]
+    {
+        let m = mappings(&st);
+        let inodes: std::collections::BTreeSet<u64> = m.iter().map(|(i, _)| *i).collect();
+        assert_eq!(inodes, [inode(&e.stored()), inode(&e.stored_of("grammars-data"))].into_iter().collect(), "{m:?}");
+    }
+}
+
+/// A Markdown document with a Rust fence loads Data, then Systems, in one parse on one worker.
+#[test]
+fn markdown_fence_loads_a_second_group() {
+    let e = env();
+    put(&e.stored(), &library());
+    put(&e.stored_of("grammars-data"), &library_of("grammars-data"));
+    let st = run(
+        &e,
+        &format!(
+            "settle\n{}{DATA_LOADED}\n{LOADED}\n{HIGHLIGHTED}\nsettle\ncmd workbench.test.grammarFromUi {{\"language\": \"rust\"}}\nassert-state /components/grammarFromUi true\nsettle",
+            e.open("README.md")
+        ),
+        &[],
+    );
+    assert_eq!(st["components"]["grammarFromUi"], true, "Rust's grammar comes from the Systems library");
+    #[cfg(target_os = "linux")]
+    {
+        let m = mappings(&st);
+        let inodes: std::collections::BTreeSet<u64> = m.iter().map(|(i, _)| *i).collect();
+        assert_eq!(inodes, [inode(&e.stored()), inode(&e.stored_of("grammars-data"))].into_iter().collect(), "{m:?}");
+    }
+}
+
+/// A store copy whose removal was deferred (`.pending-removal`) is not loaded; installing the
+/// group again makes it loadable at once.
+#[test]
+fn store_copy_pending_removal_is_skipped_until_installed_again() {
+    let e = env();
+    put(&e.stored(), &library());
+    std::fs::write(e.comps.join(".pending-removal"), format!("{ID}\t{VERSION}\n")).unwrap();
+    let good = e.root.join("picked.so");
+    put(&good, &library());
+    let script = format!(
+        "settle\n{}wait-state 15000 /components/grammars/grammars-systems \"missing\"\nsettle\nassert-state /components/grammarHashes/grammars-systems 0\n\
+         cmd ferrum.components.installFromFile\ndialog pick {}\nwait-for 10000 /notifications contains \"Installed: \"\n{LOADED}\n{HIGHLIGHTED}\nsettle",
+        e.open("main.rs"),
+        good.display()
+    );
+    // The start-up retry cannot remove it (as when Windows has the library loaded): the record stays.
+    let st = run(&e, &script, &[("FERRUM_TEST_REMOVE_FAIL", Path::new(ID))]);
+    assert_eq!(group_state(&st), "loaded", "{}", st["components"]);
+    assert!(tokens(&st, 0) > 0);
+}
+
+/// An open or read error that may pass (`VerifyError::Io`) is not kept: the next request of a
+/// syntax worker tries again.
+#[test]
+fn transient_io_failure_is_tried_again() {
+    let e = env();
+    put(&e.stored(), &library());
+    let st = run(
+        &e,
+        &format!(
+            "settle\n{}settle\nassert-state /components/grammars/grammars-systems \"untried\"\nassert-state /components/grammarIoFailures/grammars-systems 1\nkey ctrl+end\ntype x\n{LOADED}\n{HIGHLIGHTED}\nsettle",
+            e.open("main.rs")
+        ),
+        &[("FERRUM_TEST_GRAMMAR_IO_FAIL", Path::new("1"))],
+    );
+    assert_eq!(group_state(&st), "loaded", "{}", st["components"]);
+    assert_eq!(hashes(&st), 1, "the failed open hashed nothing");
+}
+
+/// ... but not forever: after three such failures in one generation the answer is kept.
+#[test]
+fn io_failures_are_bounded() {
+    let e = env();
+    put(&e.stored(), &library());
+    let mut script = format!("settle\n{}settle\nkey ctrl+end\n", e.open("main.rs"));
+    for _ in 0..6 {
+        script.push_str("type x\nsettle\n");
+    }
+    let st = run(&e, &script, &[("FERRUM_TEST_GRAMMAR_IO_FAIL", Path::new("100"))]);
+    assert_eq!(group_state(&st), "refused", "{}", st["components"]);
+    assert_eq!(st["components"]["grammarIoFailures"][ID], 3, "{}", st["components"]);
+    assert_eq!(hashes(&st), 0);
+}
+
+/// A load done by a syntax worker is signalled once, and the document that caused
+/// it is not parsed a second time by the reload.
+#[test]
+fn worker_load_wakes_once_and_parses_once() {
+    let e = env();
+    put(&e.stored(), &library());
+    let st = run(&e, &format!("settle\n{}{LOADED}\n{HIGHLIGHTED}\nsettle", e.open("main.rs")), &[]);
+    assert_eq!(st["components"]["grammarWakes"], 1, "{}", st["components"]);
+    assert_eq!(st["docs"][0]["syntax"]["parses"], 1, "{}", st["docs"][0]["syntax"]);
 }

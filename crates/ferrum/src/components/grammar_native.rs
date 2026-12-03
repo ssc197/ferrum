@@ -18,7 +18,14 @@
 //! - Elsewhere: nothing is ever loaded.
 //!
 //! A library is never unloaded: a `tree_sitter::Language` points into it. The caller keeps every
-//! [`Lib`] for the life of the process.
+//! [`Lib`] for the life of the process, and a `Lib` keeps its verified `File` open as long: on Linux
+//! glibc records the object under its name `/proc/self/fd/<n>` and, given that name again, returns
+//! the object already loaded without opening anything, so the number must never be reused for
+//! another group's file (four descriptors at most). A refused load gives its descriptor back.
+//!
+//! Scope: the guarantee covers a file replaced (renamed or deleted and recreated) between the check
+//! and the load, and other users. A process running as the same user can change the verified file
+//! in place or the editor itself (`LD_PRELOAD`, ptrace) and is outside the model.
 
 use std::fs::File;
 use std::path::Path;
@@ -33,8 +40,18 @@ type Inner = libloading::os::windows::Library;
 #[cfg(not(any(target_os = "linux", windows)))]
 type Inner = std::convert::Infallible;
 
-/// A loaded grammar library.
-pub struct Lib(#[allow(dead_code)] Inner);
+/// A loaded grammar library, with the verified handle it was loaded through (kept open for life).
+pub struct Lib(std::mem::ManuallyDrop<Inner>, #[allow(dead_code)] File);
+
+impl Lib {
+    /// Give up a library that must not be used (the caller refused it): its descriptor is closed,
+    /// the object is not unloaded (never unloaded: it may be shared with a library in use).
+    pub fn discard(self) {
+        let Lib(inner, file) = self;
+        drop(file);
+        let _ = inner; // `ManuallyDrop`: no dlclose / FreeLibrary
+    }
+}
 
 impl Lib {
     /// The language function `name` exports, if it does.
@@ -51,13 +68,13 @@ impl Lib {
 
     #[cfg(not(any(target_os = "linux", windows)))]
     pub fn symbol(&self, _name: &str) -> Option<LanguageFn> {
-        match self.0 {}
+        match *self.0 {}
     }
 }
 
-/// Unix: a file someone else may write is never loaded: group- or world-writable, or owned by
-/// another user than this one or root. The hash was taken through the
-/// handle, but a writable inode could change between the hash and the load.
+/// Unix: a file another user may write is never loaded: group- or world-writable, or owned by a
+/// user other than this one or root (an owner can always write). This stops other users only; the
+/// same user is outside the model (see the module docs).
 #[cfg(unix)]
 pub fn check_file(f: &File) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
@@ -77,10 +94,10 @@ pub fn check_file(_f: &File) -> Result<(), String> {
     Ok(())
 }
 
-/// Load the library whose verified handle is `f` (`path` is where it was opened). `f` must stay
-/// open until this returns; it may be closed afterwards.
+/// Load the library whose verified handle is `f` (`path` is where it was opened). On success the
+/// returned [`Lib`] keeps `f` open; on failure `f` is closed.
 #[cfg(target_os = "linux")]
-pub fn load_verified(f: &File, _path: &Path) -> Result<Lib, String> {
+pub fn load_verified(f: File, _path: &Path) -> Result<Lib, String> {
     use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
@@ -93,22 +110,28 @@ pub fn load_verified(f: &File, _path: &Path) -> Result<Lib, String> {
     // SAFETY: loading runs the library's initialisers. The file is the inode whose bytes matched
     // the SHA-256 compiled into this executable (checked through this handle, which is open), and
     // it cannot be written by another user (`check_file`).
-    unsafe { Library::open(Some(&via), RTLD_NOW | RTLD_LOCAL) }.map(Lib).map_err(|e| e.to_string())
+    let lib = unsafe { Library::open(Some(&via), RTLD_NOW | RTLD_LOCAL) }.map_err(|e| e.to_string())?;
+    Ok(Lib(std::mem::ManuallyDrop::new(lib), f))
 }
 
 #[cfg(windows)]
-pub fn load_verified(f: &File, path: &Path) -> Result<Lib, String> {
+pub fn load_verified(f: File, path: &Path) -> Result<Lib, String> {
     use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library};
     if !path.is_absolute() {
         return Err("the path is not absolute".into());
     }
-    // `f` (shared for reading only) is held across the load: the file cannot change under it.
-    let _held = f;
+    // Backslashes only (a `C:/x` store root from the environment): forward slashes are not
+    // converted for every form of path the loader accepts. Long paths are not handled here.
+    let Some(text) = path.as_os_str().to_str() else { return Err("the path is not valid Unicode".into()) };
+    let native = text.replace('/', "\\");
+    // `f` (shared for reading only) is open across the load and kept by the returned `Lib`: the
+    // file cannot be written, renamed or deleted under it.
     // SAFETY: as on Linux; the file is locked against writes, renames and deletion while `f` lives.
-    unsafe { Library::load_with_flags(path, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map(Lib).map_err(|e| e.to_string())
+    let lib = unsafe { Library::load_with_flags(&native, LOAD_LIBRARY_SEARCH_SYSTEM32) }.map_err(|e| e.to_string())?;
+    Ok(Lib(std::mem::ManuallyDrop::new(lib), f))
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub fn load_verified(_f: &File, _path: &Path) -> Result<Lib, String> {
+pub fn load_verified(_f: File, _path: &Path) -> Result<Lib, String> {
     Err("grammar libraries are not loaded on this platform".into())
 }

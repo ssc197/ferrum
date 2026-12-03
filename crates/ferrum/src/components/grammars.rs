@@ -58,8 +58,11 @@ struct Slot {
     generation: AtomicU64,
     /// The state as the dump and the rows read it (never locks the mutex).
     shown: AtomicU8,
-    /// How many times a file of this group was opened and hashed by the loader.
+    /// How many times the loader hashed a file of this group to the end (a match or a mismatch; a
+    /// size mismatch, a non-file or an IO error hashes nothing and is not counted).
     hashes: AtomicU64,
+    /// `(generation, n)`: open or read errors that may pass, in a row, in that generation.
+    io_failures: Mutex<(u64, u32)>,
     /// `generation + 1` of the last loader thread started for this group (0: none).
     spawned: AtomicU64,
     /// Why the last answer was `Missing` or `Refused` (for the row).
@@ -73,6 +76,7 @@ impl Slot {
             generation: AtomicU64::new(0),
             shown: AtomicU8::new(SHOWN_UNTRIED),
             hashes: AtomicU64::new(0),
+            io_failures: Mutex::new((0, 0)),
             spawned: AtomicU64::new(0),
             why: Mutex::new(None),
         }
@@ -221,6 +225,8 @@ fn plain_folders(place: &str, path: &Path) -> Result<bool, String> {
 
 /// Scripted test mode only (`FERRUM_TEST_GRAMMAR_SWAP`): rename the named file over `path`
 /// between the check and the load, to prove that what is loaded is the inode that was hashed.
+/// Compiled into every build, like the component-list override, and reachable only in scripted
+/// test mode (`--script`): in a normal run `script_mode()` is false and this returns at once.
 fn test_swap(path: &Path) {
     if !super::script_mode() {
         return;
@@ -232,8 +238,38 @@ fn test_swap(path: &Path) {
     }
 }
 
+/// Open or read errors that may pass (`VerifyError::Io`: too many open files, an IO error, a
+/// Windows sharing violation) are tried again at the next request of a marked thread, at most this
+/// many times in a row in one generation; then the answer is kept as `Refused` (no timer: the
+/// bound is a count).
+pub const IO_RETRIES: u32 = 3;
+
+/// The symbol every library of the group exports: checked after a load, so a library that is not
+/// the group's is never kept as its answer.
+fn expected_symbol(g: GrammarGroup) -> &'static str {
+    use ferrum_syntax::{GrammarKind as K, grammar_symbol};
+    grammar_symbol(match g {
+        GrammarGroup::Web => K::JavaScript,
+        GrammarGroup::Systems => K::Rust,
+        GrammarGroup::Scripting => K::Python,
+        GrammarGroup::Data => K::Json,
+    })
+}
+
+/// Scripted test mode only (`FERRUM_TEST_GRAMMAR_IO_FAIL=<n>`): the first `n` opens of the loader
+/// fail with an IO error. Compiled in, reachable only with `--script` (as `test_swap`).
+fn injected_io_failure() -> bool {
+    static USED: AtomicU64 = AtomicU64::new(0);
+    if !super::script_mode() {
+        return false;
+    }
+    let n = std::env::var("FERRUM_TEST_GRAMMAR_IO_FAIL").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    n > 0 && USED.fetch_add(1, Ordering::AcqRel) < n
+}
+
 /// Look at the candidates of `g` and load the first that verifies. Runs on a marked thread only,
-/// with the group's mutex held. Logs once per call, that is once per group and generation.
+/// with the group's mutex held. Logs once per group and generation: a kept answer is not looked
+/// at again, and a transient failure logs only the first of its retries.
 fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
     debug_assert!(marked(), "a grammar library is loaded on a marked thread only");
     debug_assert!(
@@ -252,6 +288,7 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
     };
     let skip_store = store_copy_pending_removal(g);
     let mut existed = false;
+    let mut transient = false;
     let mut reasons: Vec<String> = Vec::new();
     for (place, path) in located(id) {
         if place == STORE && skip_store {
@@ -267,43 +304,79 @@ fn load_group(g: GrammarGroup, s: &Slot) -> (GroupState, Option<String>) {
                 continue;
             }
         }
-        let opened = open_verified(&path, e);
-        if matches!(opened, Err(VerifyError::Missing)) {
-            continue;
+        let opened = if injected_io_failure() { Err(VerifyError::Io("injected failure (test)".into())) } else { open_verified(&path, e) };
+        if matches!(opened, Ok(_) | Err(VerifyError::Mismatch)) {
+            s.hashes.fetch_add(1, Ordering::AcqRel);
         }
-        s.hashes.fetch_add(1, Ordering::AcqRel);
-        existed = true;
         let f = match opened {
             Ok(f) => f,
+            Err(VerifyError::Missing) => continue,
             Err(err) => {
+                existed = true;
+                transient |= matches!(err, VerifyError::Io(_));
                 reasons.push(format!("the copy in the {place}: {}", err.message()));
                 continue;
             }
         };
+        existed = true;
         if let Err(why) = grammar_native::check_file(&f) {
             reasons.push(format!("the copy in the {place}: {why}"));
             continue;
         }
         test_swap(&path);
-        let loaded = grammar_native::load_verified(&f, &path);
-        drop(f);
-        match loaded {
-            Ok(lib) => {
-                for r in &reasons {
-                    log::warn!("{id}: {r}");
-                }
-                log::info!("{id}: loaded from the {place}");
-                return (GroupState::Loaded(lib), None);
+        // The `File` moves into the library and stays open for life (or is closed on a failure).
+        let lib = match grammar_native::load_verified(f, &path) {
+            Ok(lib) => lib,
+            Err(why) => {
+                reasons.push(format!("the copy in the {place} could not be loaded: {why}"));
+                continue;
             }
-            Err(why) => reasons.push(format!("the copy in the {place} could not be loaded: {why}")),
+        };
+        if lib.symbol(expected_symbol(g)).is_none() {
+            lib.discard();
+            reasons.push(format!("the copy in the {place}: the loader returned another library"));
+            continue;
         }
+        // Windows opens by path: the folders are checked again while the verified handle is still
+        // held (narrows the case of a folder replaced by a junction between the check and the load).
+        #[cfg(windows)]
+        if !matches!(plain_folders(place, &path), Ok(true)) {
+            lib.discard();
+            reasons.push(format!("the copy in the {place}: a folder on its path changed during the load"));
+            continue;
+        }
+        for r in &reasons {
+            log::warn!("{id}: {r}");
+        }
+        log::info!("{id}: loaded from the {place}");
+        return (GroupState::Loaded(lib), None);
     }
     if !existed {
         log::info!("{id}: not installed");
         return (GroupState::Missing(gen_now), None);
     }
-    for r in &reasons {
-        log::warn!("{id}: {r}");
+    if transient {
+        let n = {
+            let mut io = lock(&s.io_failures);
+            if io.0 != gen_now {
+                *io = (gen_now, 0);
+            }
+            io.1 += 1;
+            io.1
+        };
+        if n < IO_RETRIES {
+            if n == 1 {
+                for r in &reasons {
+                    log::warn!("{id}: {r} (tried again at the next request)");
+                }
+            }
+            return (GroupState::Untried, reasons.into_iter().next());
+        }
+        log::warn!("{id}: {IO_RETRIES} open or read errors in a row; not tried again until it is installed again");
+    } else {
+        for r in &reasons {
+            log::warn!("{id}: {r}");
+        }
     }
     (GroupState::Refused(gen_now), reasons.into_iter().next())
 }
@@ -342,17 +415,27 @@ fn spawn_loader(g: GrammarGroup) {
             publish(s, &state, why);
         }
         drop(state);
-        if did {
-            lock(&LOADED).push(g);
-            ANY_LOADED.store(true, Ordering::Release);
-        }
-        let wake = lock(&WAKE).clone();
-        if let Some(w) = wake {
-            w();
-        }
+        // One wake per finished load, whatever it found.
+        announce(did.then_some(g));
     });
     if let Err(e) = spawned {
+        // A later request may try again.
+        s.spawned.store(0, Ordering::Release);
         log::warn!("{}: could not start the thread that loads it: {e}", g.id());
+    }
+}
+
+/// A load ended: `Some(g)` when it loaded `g` (any thread: a syntax worker or the loader thread),
+/// which `take_loaded()` then reports; the wake hook is called once.
+fn announce(loaded: Option<GrammarGroup>) {
+    if let Some(g) = loaded {
+        lock(&LOADED).push(g);
+        ANY_LOADED.store(true, Ordering::Release);
+    }
+    WAKES.fetch_add(1, Ordering::AcqRel);
+    let wake = lock(&WAKE).clone();
+    if let Some(w) = wake {
+        w();
     }
 }
 
@@ -368,8 +451,14 @@ impl GrammarSource for Source {
             let mut state = lock(&s.state);
             if needs_load(&state, s) {
                 let (next, why) = load_group(group, s);
+                let did = matches!(next, GroupState::Loaded(_));
                 *state = next;
                 publish(s, &state, why);
+                if did {
+                    // The one signal of "a group became loaded". This document parses
+                    // with it now; the reload skips documents that did not miss their grammar.
+                    announce(Some(group));
+                }
             }
             return language_of(&state, symbol);
         }
@@ -426,13 +515,15 @@ pub fn installed(group: GrammarGroup) {
 static WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static LOADED: Mutex<Vec<GrammarGroup>> = Mutex::new(Vec::new());
 static ANY_LOADED: AtomicBool = AtomicBool::new(false);
+/// How many times the wake hook was called (`/components/grammarWakes`).
+static WAKES: AtomicU64 = AtomicU64::new(0);
 
 /// The hook the loader thread calls once when it ends.
 pub fn set_wake(f: Arc<dyn Fn() + Send + Sync>) {
     *lock(&WAKE) = Some(f);
 }
 
-/// The groups a loader thread loaded since the last call (UI thread; no lock when there are none).
+/// The groups loaded (by a syntax worker or the loader thread) since the last call (UI thread; no lock when there are none).
 pub fn take_loaded() -> Vec<GrammarGroup> {
     if !ANY_LOADED.swap(false, Ordering::AcqRel) {
         return Vec::new();
@@ -466,11 +557,20 @@ pub fn load_problem(id: &str) -> Option<String> {
     })
 }
 
-/// `/components/grammars` and `/components/grammarHashes`.
-pub fn dump() -> (Value, Value) {
-    let states: serde_json::Map<String, Value> = GROUPS.iter().map(|g| (g.id().to_string(), json!(state_name(*g)))).collect();
-    let hashes: serde_json::Map<String, Value> = GROUPS.iter().map(|g| (g.id().to_string(), json!(slot(*g).hashes.load(Ordering::Acquire)))).collect();
-    (Value::Object(states), Value::Object(hashes))
+/// `/components/grammars`, `/components/grammarHashes`, `/components/grammarIoFailures` (in the
+/// current generation) and `/components/grammarWakes`.
+pub fn dump() -> Value {
+    let per = |f: &dyn Fn(GrammarGroup) -> Value| -> Value { Value::Object(GROUPS.iter().map(|g| (g.id().to_string(), f(*g))).collect()) };
+    json!({
+        "grammars": per(&|g| json!(state_name(g))),
+        "grammarHashes": per(&|g| json!(slot(g).hashes.load(Ordering::Acquire))),
+        "grammarIoFailures": per(&|g| {
+            let s = slot(g);
+            let io = *lock(&s.io_failures);
+            json!(if io.0 == generation(s) { io.1 } else { 0 })
+        }),
+        "grammarWakes": WAKES.load(Ordering::Acquire),
+    })
 }
 
 /// Scripted test mode, Linux: `[inode, path]` of every mapping of a grammar library in this

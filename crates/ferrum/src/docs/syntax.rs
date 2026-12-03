@@ -66,6 +66,8 @@ pub struct SyntaxHandle {
     generation: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    /// The last completed parse found no grammar (components: the group was not loaded then).
+    missed: Arc<AtomicBool>,
 }
 
 pub fn to_edit(e: &TextEdit) -> Edit {
@@ -103,11 +105,12 @@ impl SyntaxHandle {
         let (tx, rx) = unbounded();
         let generation = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(true));
+        let missed = Arc::new(AtomicBool::new(false));
         {
-            let (shared, generation, busy) = (shared.clone(), generation.clone(), busy.clone());
+            let (shared, generation, busy, missed) = (shared.clone(), generation.clone(), busy.clone(), missed.clone());
             let spawned = std::thread::Builder::new()
                 .name("ferrum-syntax".into())
-                .spawn(move || worker(rx, shared, generation, busy, waker));
+                .spawn(move || worker(rx, shared, generation, busy, missed, waker));
             if let Err(e) = spawned {
                 log::error!("cannot spawn syntax thread: {e}");
             }
@@ -123,6 +126,7 @@ impl SyntaxHandle {
             generation,
             busy,
             cancel,
+            missed,
         }
     }
 
@@ -147,6 +151,11 @@ impl SyntaxHandle {
                 version,
             });
         }
+    }
+
+    /// The last completed parse found no grammar.
+    pub fn missed_grammar(&self) -> bool {
+        self.missed.load(Ordering::Acquire)
     }
 
     pub fn generation(&self) -> u64 {
@@ -188,6 +197,7 @@ fn worker(
     shared: Arc<Mutex<Shared>>,
     generation: Arc<AtomicU64>,
     busy: Arc<AtomicBool>,
+    missed: Arc<AtomicBool>,
     waker: Waker,
 ) {
     // Only a marked thread may load a grammar library (components::grammars).
@@ -243,6 +253,7 @@ fn worker(
         g.rope = rope;
         g.version = version;
         drop(g);
+        missed.store(status == ParseStatus::NoGrammar, Ordering::Release);
         if status == ParseStatus::Complete {
             log::debug!("syntax parse v{version} in {:?}", t0.elapsed());
         }

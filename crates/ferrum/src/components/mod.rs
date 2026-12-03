@@ -527,10 +527,12 @@ fn refresh_status(wb: &mut Workbench) {
 
 /// Drain the download and removal channels. Returns whether something visible changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
-    // A grammar group a one-shot loader thread loaded (asked for by a thread that may not load).
+    // A grammar group some thread loaded (a syntax worker, or the one-shot loader thread for a
+    // thread that may not load): only documents whose last parse missed their grammar parse again.
     let loaded = grammars::take_loaded();
     for g in &loaded {
-        reload_grammars(wb, *g);
+        let n = wb.docs.reload_grammars(*g, false);
+        log::debug!("{}: {n} open documents parsed again", g.id());
     }
     let c = &wb.components;
     if c.jobs.is_empty() && c.removals.is_none() && c.font.is_none() && c.scan.is_none() && c.installs.is_none() {
@@ -614,7 +616,7 @@ fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
 /// host (Markdown, HTML), is parsed again from scratch (an edit-less parse would keep the old
 /// injection layers). On its syntax worker, which loads the library if it may.
 fn reload_grammars(wb: &mut Workbench, group: ferrum_syntax::GrammarGroup) {
-    let n = wb.docs.reload_grammars(group);
+    let n = wb.docs.reload_grammars(group, true);
     log::debug!("{}: {n} open documents parsed again", group.id());
 }
 
@@ -1196,14 +1198,16 @@ pub fn dump(wb: &Workbench) -> Value {
             (a.id.clone(), json!({ "done": done, "total": total }))
         })
         .collect();
-    let (grammar_states, grammar_hashes) = grammars::dump();
+    let g = grammars::dump();
     #[cfg(target_os = "linux")]
     let mappings = if script_mode() { grammars::mappings() } else { Value::Null };
     #[cfg(not(target_os = "linux"))]
     let mappings = Value::Null;
     json!({
-        "grammars": grammar_states,
-        "grammarHashes": grammar_hashes,
+        "grammars": g["grammars"],
+        "grammarHashes": g["grammarHashes"],
+        "grammarIoFailures": g["grammarIoFailures"],
+        "grammarWakes": g["grammarWakes"],
         "grammarFromUi": wb.components.grammar_from_ui,
         "grammarMappings": mappings,
         "manifest": manifest().iter().map(|e| e.id.clone()).collect::<Vec<_>>(),

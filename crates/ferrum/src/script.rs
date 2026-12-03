@@ -35,12 +35,13 @@ pub fn rect_json(r: Rect) -> Value {
     json!([r.x, r.y, r.w, r.h])
 }
 
-/// `/docs/<i>/syntax`: the language, and how many highlight spans the current tree gives for the
-/// first 64 KiB (0 with no tree, no grammar, or a tree of an older text; `try_lock`, never waits).
+/// `/docs/<i>/syntax`: the language, how many highlight spans the current tree gives for the first
+/// 64 KiB (0 with no tree, no grammar, or a tree of an older text; `try_lock`, never waits), and
+/// how many parses its worker completed.
 fn doc_syntax_json(d: &crate::docs::Document) -> Value {
     let len = d.buffer.len_bytes().min(65536);
     let tokens = d.syntax.as_ref().and_then(|s| s.highlights(0..len, d.buffer.version())).map_or(0, |v| v.len());
-    json!({ "language": d.language.id, "tokens": tokens })
+    json!({ "language": d.language.id, "tokens": tokens, "parses": d.syntax.as_ref().map(|s| s.generation()) })
 }
 
 pub struct ScriptOptions {
