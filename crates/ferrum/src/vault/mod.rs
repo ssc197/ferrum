@@ -9,8 +9,11 @@
 //!   the service calls the window's waker after each batch; [`on_wake`] drains them with
 //!   `try_recv`, so the UI thread never waits on the service and an idle service costs no
 //!   wakeup.
-//! * The handle lives in [`VaultUi`] for the window's life: its `Drop` joins the thread, which
-//!   happens only when the window (the workbench) goes away.
+//! * The handle lives in [`VaultUi`] until the section is switched off or the window (the
+//!   workbench) goes away. A switch-off hands the handle to a short-lived `ferrum-vault-stop`
+//!   thread (the service's own `Drop` waits for the command it is running, and that wait is never
+//!   on the UI thread); [`VaultUi`] keeps that thread's `JoinHandle` and joins it when the window
+//!   goes away, so quitting right after a switch-off cannot cut a multi-step operation.
 //! * Every other file of this module owns its own state struct and hooks, so later work
 //!   never edits this file: `tree` (the rows; dump `/vault/tree`), `view` (painting),
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
@@ -70,10 +73,37 @@ pub struct VaultUi {
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
+    /// The `ferrum-vault-stop` threads still ending a service; joined when the window goes away.
+    stoppers: Stoppers,
     rx: Option<Receiver<Event>>,
     pending: HashMap<u64, Pending>,
     /// [`STOPPED`] was shown for the service that ended last.
     stop_shown: bool,
+}
+
+/// The threads that end stopped services. Its `Drop` (the window going away) joins them.
+#[derive(Default)]
+struct Stoppers(Vec<std::thread::JoinHandle<()>>);
+
+impl Stoppers {
+    /// End `svc` on a thread of its own and keep the thread's handle. When the thread cannot be
+    /// started the service is dropped here, as it was before the handle was kept (the service's
+    /// `Drop` waits for the command it runs): nothing is added, and no handle is joined on the
+    /// UI thread.
+    fn end(&mut self, svc: Service) {
+        self.0.retain(|h| !h.is_finished());
+        if let Ok(h) = std::thread::Builder::new().name("ferrum-vault-stop".into()).spawn(move || drop(svc)) {
+            self.0.push(h);
+        }
+    }
+}
+
+impl Drop for Stoppers {
+    fn drop(&mut self) {
+        for h in self.0.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 pub fn st(wb: &mut Workbench) -> &mut VaultUi {
@@ -233,7 +263,7 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     let waiting = stop(c);
     c.stop_shown = true;
     if let Some(svc) = svc {
-        let _ = std::thread::Builder::new().name("ferrum-vault-stop".into()).spawn(move || drop(svc));
+        c.stoppers.end(svc);
     }
     for then in waiting {
         then(wb, cx, Err(stopped()));
@@ -257,6 +287,9 @@ fn stopped() -> Failure {
 fn stop(c: &mut VaultUi) -> Vec<Pending> {
     c.rx = None;
     c.svc = None;
+    // The next service starts from what its own `Load` says: an old `Open` must not let a
+    // command skip the unlock prompt.
+    c.snap = None;
     c.loaded = false;
     c.stop_shown = false;
     let mut waiting: Vec<(u64, Pending)> = c.pending.drain().collect();
@@ -364,6 +397,29 @@ mod tests {
         assert!(c.pending.is_empty());
         assert!(!c.loaded);
         assert!(c.svc.is_none() && c.rx.is_none());
+    }
+
+    #[test]
+    fn a_stopped_service_forgets_its_snapshot() {
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, previous: Default::default(), dir: None, notices: Vec::new() })), ..Default::default() };
+        let _ = stop(&mut c);
+        assert!(c.snap.is_none());
+    }
+
+    #[test]
+    fn dropping_the_stoppers_joins_their_threads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let d = done.clone();
+        let h = std::thread::spawn(move || {
+            let _ = rx.recv();
+            d.store(true, Ordering::SeqCst);
+        });
+        let s = Stoppers(vec![h]);
+        tx.send(()).unwrap();
+        drop(s);
+        assert!(done.load(Ordering::SeqCst), "the drop waited for the thread");
     }
 
     #[test]

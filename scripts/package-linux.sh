@@ -825,6 +825,11 @@ if [ "$CHECK" = 1 ]; then
   { [ -L "$CK/p-dbl/bin/ferrum" ] && [ -x "$CK/p-dbl/lib/ferrum/ferrum" ]; } || fail "a PREFIX with a doubled slash did not install"
   run_install "$CK//p-dbl" --uninstall
   { [ ! -e "$CK/p-dbl/bin/ferrum" ] && [ ! -L "$CK/p-dbl/bin/ferrum" ] && [ ! -e "$CK/p-dbl/lib/ferrum" ]; } || fail "a PREFIX with a doubled slash left files after --uninstall"
+  # a doubled slash at the very start of the prefix (//tmp/x) is the same prefix too
+  run_install "/$CK//p-dbl2"
+  { [ -L "$CK/p-dbl2/bin/ferrum" ] && [ -x "$CK/p-dbl2/lib/ferrum/ferrum" ]; } || fail "a PREFIX with a leading doubled slash did not install"
+  run_install "/$CK/p-dbl2" --uninstall
+  { [ ! -e "$CK/p-dbl2/bin/ferrum" ] && [ ! -L "$CK/p-dbl2/bin/ferrum" ] && [ ! -e "$CK/p-dbl2/lib/ferrum" ]; } || fail "a PREFIX with a leading doubled slash left files after --uninstall"
   # a relative PREFIX and a PREFIX with a space
   mkdir -p "$CK/rel.home"
   (cd "$CK" && "${XDGLESS[@]}" HOME="$CK/rel.home" PREFIX=p-rel FERRUM_NO_DESKTOP_REGISTER=1 sh "$CK/$TARNAME/install.sh" >/dev/null 2>&1) || fail "install.sh with a relative PREFIX failed"

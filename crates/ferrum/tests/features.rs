@@ -2,6 +2,7 @@
 //! real `ferrum` binary in scripted headless mode, with every directory a temporary one.
 
 mod common;
+mod vault_env;
 
 use serde_json::Value;
 use std::process::Command;
@@ -1408,4 +1409,35 @@ fn a_failed_first_start_write_leaves_the_window_with_the_defaults_the_page_shows
     assert!(url_calls(&st).is_empty(), "no handler is registered: {:?}", url_calls(&st));
     let shown = st["notifications"].to_string();
     assert_eq!(shown.matches("Could not save the chosen features").count(), 1, "the warning is shown once: {shown}");
+}
+
+
+// ---- Vault: a stopped service forgets what it knew
+
+/// A vault that was open when the feature went off and on again is locked again: the new service's
+/// `Load` says so, and a command that needs an open vault asks for the passphrase (it never reads the
+/// old snapshot's `Open`). Not on Windows, where the key store opens the vault silently.
+#[cfg(not(windows))]
+#[test]
+fn a_service_started_again_does_not_trust_the_old_snapshot() {
+    use vault_env as v;
+    let e = v::env();
+    v::seed(&e, &[v::catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-zq7canary"), ("secret_key", "sk-zq7canary")])]);
+    let script = format!(
+        "{}{}{}{}{}cmd vault.test.needOpen\nwait-for 5000 /quickInput/mode == \"secret\"\n{}key escape\nsettle\n{}",
+        v::SHOWN,
+        v::unlock(),
+        v::dump(&e, "open.json"),
+        disable("agents"),
+        enable("agents"),
+        v::dump(&e, "prompt.json"),
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(v::state(&e, "open.json")["vault"]["file"]["state"], "open", "control: it was open");
+    let p = v::state(&e, "prompt.json");
+    assert_eq!(p["vault"]["unlock"]["asking"], "unlock", "{}", p["vault"]["unlock"]);
+    assert_eq!(p["vault"]["unlock"]["testOk"], 0, "the action did not run on the old Open");
+    assert_eq!(v::state(&e, "after.json")["vault"]["unlock"]["testAborted"], 1, "Escape aborted it");
 }
