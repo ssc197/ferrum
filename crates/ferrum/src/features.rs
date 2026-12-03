@@ -120,7 +120,7 @@ impl Features {
     /// state (on) and one warning per key per process is logged. Agents is also off while
     /// `ferrum.agent.enabled` is `false`.
     pub fn from_user(s: &Settings) -> Features {
-        Features::from_user_with(s, FIRST_START_OVERLAY.get().copied())
+        Features::from_user_with(s, *FIRST_START_OVERLAY.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// [`Features::from_user`] with `overlay`: the defaults a failed first-start write could not
@@ -148,10 +148,17 @@ impl Features {
     }
 }
 
-/// Set once, at start, when the first-start write of the defaults failed (a read-only config
-/// dir): the defaults the first-run page shows, which [`Features::from_user`] then applies to every
-/// feature the settings say nothing about, so the process, the window and the page agree.
-static FIRST_START_OVERLAY: std::sync::OnceLock<Features> = std::sync::OnceLock::new();
+/// Set at start when the first-start write of the defaults failed (a read-only config dir): the
+/// defaults the first-run page shows, which [`Features::from_user`] then applies to every feature
+/// the settings say nothing about, so the process, the window and the page agree. A later choice
+/// that cannot be saved either replaces it ([`keep_unsaved_choice`]).
+static FIRST_START_OVERLAY: Mutex<Option<Features>> = Mutex::new(None);
+
+/// The first-run page's Continue could not save the user's choice: the session follows that choice,
+/// not the defaults the first failed write left.
+pub fn keep_unsaved_choice(choice: Features) {
+    *FIRST_START_OVERLAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(choice);
+}
 
 /// Whether this process started with neither a user `settings.json` nor a state store file
 static FIRST_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -179,7 +186,7 @@ pub fn at_process_start() -> Features {
     let _ = FIRST_RUN.set((needs_first_run_choice(&settings, first), defaults));
     // (After `needs_first_run_choice` above, which saw the settings as they were.)
     if let Some(overlay) = write_first_start(&mut settings, first, defaults) {
-        let _ = FIRST_START_OVERLAY.set(overlay);
+        keep_unsaved_choice(overlay);
     }
     Features::from_user(&settings)
 }

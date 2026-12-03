@@ -124,7 +124,7 @@
     </Feature>
 
     <!-- Collaboration: no UI, public property COLLABORATION (default 0). A fresh default install has no
-         ferrum:// handler and no marker; an upgrade (WIX_UPGRADE_DETECTED) keeps the handler. Moving
+         ferrum:// handler and no marker; an upgrade (WIX_UPGRADE_DETECTED) keeps the handler, through feature-state migration (MigrateFeatureStates). Moving
          UrlHandler here from Main did not change its component GUID. -->
     <Feature Id="Collaboration" Title="Collaboration" Level="1">
       <Level Value="0" Condition="COLLABORATION &lt;&gt; 1 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />

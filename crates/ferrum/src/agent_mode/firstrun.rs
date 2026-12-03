@@ -443,6 +443,9 @@ fn continue_features(wb: &mut Workbench, cx: &mut Cx) {
     for f in &st.offered {
         if let Err(e) = wb.settings.set_user(f.setting(), Value::Bool(st.checked(*f))) {
             wb.notify(crate::notify::Level::Warning, &format!("Could not save {}: {e:#}", f.title()));
+            // The choice still stands for this session.
+            let chosen = st.offered.iter().fold(wb.features, |acc, g| acc.with(*g, st.checked(*g)));
+            crate::features::keep_unsaved_choice(chosen);
             break;
         }
     }

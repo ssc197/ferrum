@@ -281,6 +281,26 @@ fn a_first_start_without_markers_writes_the_defaults_with_collaboration_off() {
     assert_eq!(feature_keys(&e), want);
 }
 
+/// The config folder is a plain file, so the first-start write and Continue's writes both fail: the
+/// window follows the user's last choice (Collaboration ticked on the page), not the first defaults.
+#[test]
+fn a_choice_that_cannot_be_saved_stands_in_memory() {
+    let e = env(true, "generic", json!([]));
+    std::fs::remove_dir_all(&e.cfg).unwrap();
+    std::fs::write(&e.cfg, "not a directory").unwrap();
+    let n = offered().len();
+    let tabs = "key tab\n".repeat(n - 1);
+    let s = format!(
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}key tab\nkey space\n{SETTLE}{tabs}key space\n{SETTLE}{}",
+        dump(&e, "done.json"),
+    );
+    ok(&e, &s, &[]);
+    let done = state(&e, "done.json");
+    assert!(done["firstRun"].is_null(), "{}", done["firstRun"]);
+    assert_eq!(done["features"]["collaboration"]["on"], true, "the ticked box stands: {}", done["features"]);
+    assert_eq!(done["features"]["agents"]["on"], true);
+}
+
 /// With Agents off there is no mode question: the page opens on the features step.
 #[test]
 fn first_run_with_agents_off_skips_the_mode_question() {
