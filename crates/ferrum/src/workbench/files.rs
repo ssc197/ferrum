@@ -320,20 +320,30 @@ impl Workbench {
     /// Switch the window to another host (through the unsaved-changes prompt): connect to a
     /// WSL distribution, reopen a folder there, or go back to the local host.
     pub fn switch_host(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget) {
+        self.switch_host_noted(cx, target, false);
+    }
+
+    /// [`Workbench::switch_host`]; `from_settings`: the settings turned Remote off, and the window
+    /// says so when the switch completes (never if the prompt is cancelled).
+    pub(crate) fn switch_host_noted(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget, from_settings: bool) {
         if self.remote_refused(&target) {
             return;
         }
-        self.close_all_then(cx, AfterCloseAll::SwitchHost(target));
+        self.close_all_then(cx, AfterCloseAll::SwitchHost(target, from_settings));
     }
 
     /// [`Workbench::switch_host`] once nothing unsaved would be lost.
     pub(crate) fn switch_host_now(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget) {
+        self.switch_host_now_noted(cx, target, false);
+    }
+
+    fn switch_host_now_noted(&mut self, cx: &mut Cx, target: crate::host::ui::HostTarget, from_settings: bool) {
         use crate::host::ui::HostTarget;
         if self.remote_refused(&target) {
             return;
         }
         if self.docs.iter().any(|d| d.is_dirty()) {
-            self.close_all_then(cx, AfterCloseAll::SwitchHost(target));
+            self.close_all_then(cx, AfterCloseAll::SwitchHost(target, from_settings));
             return;
         }
         if self.workspace.is_some() {
@@ -824,10 +834,13 @@ impl Workbench {
         match then {
             AfterCloseAll::Nothing => {}
             AfterCloseAll::OpenFolder(root, restore) => self.open_folder_now(cx, &root, restore),
-            AfterCloseAll::SwitchHost(t) => {
+            AfterCloseAll::SwitchHost(t, from_settings) => {
                 let local = matches!(t, crate::host::ui::HostTarget::Local(None));
-                self.switch_host_now(cx, t);
-                if local && !self.host.is_remote() && let Some(note) = self.switch_note.take() {
+                // What this switch ends is read now, while it is still running.
+                // (Turned on again meanwhile: nothing was turned off.)
+                let note = (from_settings && local && !self.features.on(crate::features::Feature::Remote)).then(|| crate::features::remote_off_notice(self)).flatten();
+                self.switch_host_now_noted(cx, t, from_settings);
+                if !self.host.is_remote() && let Some(note) = note {
                     self.notify(Level::Info, &note);
                 }
             }

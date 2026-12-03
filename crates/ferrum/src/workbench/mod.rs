@@ -573,8 +573,10 @@ pub enum AfterSave {
 pub enum AfterCloseAll {
     Nothing,
     OpenFolder(PathBuf, bool),
-    /// Switch the window to another host (connect to / leave WSL).
-    SwitchHost(crate::host::ui::HostTarget),
+    /// Switch the window to another host (connect to / leave WSL). The flag: this switch is the one
+    /// the settings turning Remote off started, so it posts that notice when it completes. The
+    /// notice lives and dies with the prompt that carries it.
+    SwitchHost(crate::host::ui::HostTarget, bool),
 }
 
 /// Startup options from the command line.
@@ -775,7 +777,6 @@ pub struct Workbench {
     pub pending_close_all: Option<AfterCloseAll>,
     /// What to say when a switch to the local host that is waiting on the unsaved-changes prompt
     /// completes (a change of the Remote switch from the settings): said only if it does.
-    pub switch_note: Option<String>,
     /// Saves at the HEAD of their document's lane waiting for their `will_save` participant
     /// (format on save): the lane operation and its request.
     pub save_requests: std::collections::HashMap<DocId, (crate::docs::lane::Token, crate::docs::lane::SaveReq)>,
@@ -957,7 +958,6 @@ impl Workbench {
             bus: DocBus::default(),
             trust: Default::default(),
             pending_close_all: None,
-            switch_note: None,
             save_requests: Default::default(),
             moves: Default::default(),
             quit_decided: false,
@@ -1100,6 +1100,14 @@ impl Workbench {
                 if let Some(id) = a.get("id").and_then(Value::as_str) {
                     crate::commands::workbench_cmds::open_recent(wb, cx, id);
                 }
+            })
+            .test_only(),
+        );
+        // Scripted tests only: the switch to a local window that Close Remote Connection makes, as a
+        // core command (that one is hidden while Remote is off).
+        self.commands.register(
+            crate::commands::Command::new("workbench.test.switchLocal", "Switch to Local Window (test)", |wb, cx, _| {
+                wb.switch_host(cx, crate::host::ui::HostTarget::Local(None));
             })
             .test_only(),
         );

@@ -538,6 +538,7 @@ workbench.test.resumeSaves core
 workbench.test.revertGroup core
 workbench.test.setUndoBudget core
 workbench.test.statusItem core
+workbench.test.switchLocal core
 workbench.trust.manage core
 workbench.trust.manageFolders core
 workbench.trust.set core

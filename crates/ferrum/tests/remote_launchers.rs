@@ -1214,3 +1214,21 @@ fn a_hand_edit_with_an_unsaved_remote_file_says_it_after_dont_save() {
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert!(r.state["toasts"].to_string().contains("Remote development was turned off in the settings. The remote folder was closed."), "{}", r.state["toasts"]);
 }
+
+/// The notice belongs to the prompt it was made for: after Cancel, a later switch to the local window
+/// (Close Remote Connection, which is hidden while Remote is off, so a test command stands for it) does not post "turned off in the settings".
+#[test]
+fn a_cancelled_hand_edit_prompt_leaves_no_notice_for_a_later_switch() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype X\nwrite-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /modal != null\nkey escape\nwait 800\ncmd workbench.test.switchLocal\nwait-for 20000 /modal != null\nkey right\nkey enter\nwait-for 20000 /remote/host == \"local\"\nwait 500\nsettle",
+        open_cmd(&f),
+        e.cfg.display()
+    );
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["host"], "local", "{}", r.state["remote"]);
+    assert!(!r.state["toasts"].to_string().contains("turned off in the settings"), "{}", r.state["toasts"]);
+}

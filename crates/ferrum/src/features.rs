@@ -410,6 +410,13 @@ fn ends(wb: &Workbench, f: Feature) -> Vec<(&'static str, &'static str)> {
     out
 }
 
+/// The notice for the settings turning Remote off in a remote window, from what is running now
+/// (what the switch is about to end); `None` when nothing is remote.
+pub fn remote_off_notice(wb: &Workbench) -> Option<String> {
+    let said: Vec<&str> = ends(wb, Feature::Remote).into_iter().map(|e| e.1).collect();
+    (!said.is_empty()).then(|| format!("{} was turned off in the settings. {}", Feature::Remote.title(), said.join(" ")))
+}
+
 fn routines_stop(n: usize) -> String {
     format!("{n} scheduled {} will stop.", if n == 1 { "routine" } else { "routines" })
 }
@@ -594,13 +601,9 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             set_state(wb, wb.features.with(f, false));
             if remote_window(wb) {
                 // Through the unsaved-changes prompt: if the user keeps the window, it stays what it
-                wb.switch_host(cx, crate::host::ui::HostTarget::Local(None));
-                // Still remote: the unsaved-changes prompt is open and nothing has ended yet. Say
-                // nothing now (the user answers that prompt themselves).
-                if remote_window(wb) {
-                    wb.switch_note = (!said.is_empty()).then(|| format!("{} was turned off in the settings. {}", f.title(), said.join(" ")));
-                    said.clear();
-                }
+                // `announce`: the notice is posted when the switch completes, here or after the prompt.
+                wb.switch_host_noted(cx, crate::host::ui::HostTarget::Local(None), announce);
+                said.clear();
             }
             stash_views(wb, f);
         }
@@ -622,9 +625,6 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
 fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
     log::info!("{} turned on", f.title());
     set_state(wb, wb.features.with(f, true));
-    if f == Feature::Remote {
-        wb.switch_note = None;
-    }
     if wb.features_installed.on(f) {
         unstash_views(wb, f);
     } else {
