@@ -212,9 +212,11 @@ fn cycles_the_parts_and_the_command_centre_takes_enter() {
     // Space too
     let st = run(&e, &format!("{TO_TITLE}\nkey space\nsettle"), None);
     assert!(!st["quickInput"].is_null(), "Quick Open is open: {}", st["quickInput"]);
-    // Right moves along the title bar to the Share button; Left from the command centre to
-    // the last menu title
+    // Right moves along the title bar to the Agent mode button, then the Share button; Left
+    // from the command centre to the last menu title
     let st = run(&e, &format!("{TO_TITLE}\nkey right\nsettle"), None);
+    assert_eq!(st["chromeFocus"]["item"], "agentMode", "{}", st["chromeFocus"]);
+    let st = run(&e, &format!("{TO_TITLE}\nkey right\nkey right\nsettle"), None);
     assert_eq!(st["chromeFocus"]["item"], "share", "{}", st["chromeFocus"]);
     let st = run(&e, &format!("{TO_TITLE}\nkey left\nsettle"), None);
     assert_eq!(st["chromeFocus"]["item"], "menu:Help", "{}", st["chromeFocus"]);
