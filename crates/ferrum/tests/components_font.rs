@@ -130,8 +130,50 @@ fn damaged_install_copy_does_not_hide_the_store_copy() {
 }
 
 
+/// The font is nowhere (not in the store, not in the install folder), every switch is on and a
+/// folder is open: for two seconds there is no socket, no download, install or font thread, no
+/// request to the release, and the symbols font stays absent (the editor draws without it until
+/// the user asks for the download).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_font_is_not_fetched_or_loaded_at_startup() {
+    let e = env();
+    let ws = e.root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &ws, true).unwrap();
+    let sp = e.root.join("script.txt");
+    let state = e.root.join("state-dump.json");
+    std::fs::write(&sp, format!("settle\nwait 2000\ndump-state {}\n", state.display())).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--size").arg("1440x900").arg("--script").arg(&sp).arg(&ws);
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.cfg.join("state"))
+        .env("FERRUM_COMPONENTS_DIR", &e.comps)
+        .env("FERRUM_INSTALL_DIR", &e.install)
+        .env("HOME", e.root.join("home"))
+        .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
+        .env("FERRUM_LOG", "warn");
+    let out = common::output(&mut cmd);
+    assert_eq!(out.status.code(), Some(0), "ferrum failed: {}", String::from_utf8_lossy(&out.stderr));
+    let st: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    for id in ["agents", "collaboration", "vault", "remote", "languageServers"] {
+        assert_eq!(st["features"][id]["on"], Value::Bool(true), "{id}");
+    }
+    assert_eq!(st["components"]["manifest"], serde_json::json!(["symbols-font"]), "the component list reached the app");
+    assert_eq!(st["fonts"]["symbols"], "none");
+    assert_eq!(st["process"]["sockets"].as_u64(), Some(0), "a socket is open at startup");
+    let names = st["process"]["threadNames"].to_string();
+    for t in ["ferrum-download", "ferrum-components-font", "ferrum-components-install"] {
+        assert!(!names.contains(t), "{t} runs at startup: {names}");
+    }
+    assert_eq!(e.server.hits(&format!("/v{VERSION}/{FILE}")), 0, "the release was asked for the missing font at startup");
+    assert!(!store_file(&e).exists());
+}
+
+
 /// The store's font file is a link to a valid font elsewhere: it is not loaded (a link could lead
-/// anywhere), and the log says so without the file's contents.
+/// anywhere); the same bytes as a plain file are used (the control).
 #[cfg(unix)]
 #[test]
 fn symlinked_component_file_is_not_loaded() {
@@ -150,21 +192,25 @@ fn symlinked_component_file_is_not_loaded() {
     assert_eq!(st["fonts"]["symbols"], "component");
 }
 
-/// The font is installed, then the file in the store is replaced while Ferrum runs. Asking for the
-/// install again does not trust the earlier answer: the file is verified, found wrong, and
-/// downloaded again. The bad file is replaced; the release is asked twice, not once.
+/// The font is installed, then the file in the store is replaced while Ferrum runs. The app does not
+/// notice by itself; the first time the Extensions view looks (a scan hashes every file) the row says
+/// "Damaged". Installing again then replaces the bad file by a fresh download: the row ends
+/// "Installed", the bytes are good, and the release was asked twice.
 #[test]
 fn component_replaced_while_running_is_rechecked() {
     let e = env();
-    let (a, store, bad) = (e.root.join("first.json"), store_file(&e), flipped());
+    let (a, b, store, bad) = (e.root.join("first.json"), e.root.join("second.json"), store_file(&e), flipped());
     let release = format!("/v{VERSION}/{FILE}");
     let sp = e.root.join("script.txt");
     let state = e.root.join("state-dump.json");
     // The script dumps once the font is in, then idles for a while; the test swaps the file inside
-    // that window as soon as the dump appears, and the script then asks for the install again.
+    // that window as soon as the dump appears. The script then opens the Extensions view (the scan
+    // looks at the file again), dumps, asks for the install again and waits for the second scan,
+    // which the end of the download starts.
     let script = format!(
-        "settle\ncmd ferrum.components.install {{\"id\": \"symbols-font\", \"then\": \"addSymbolsFont\"}}\nwait-state 20000 /fonts/symbols \"component\"\nwait-state 5000 /components/jobs {{}}\ncmd notifications.clearAll\ndump-state {}\nwait 2500\ncmd ferrum.components.install {{\"id\": \"symbols-font\", \"then\": \"addSymbolsFont\"}}\nwait-for 20000 /components/installed/symbols-font == \"downloaded\"\nwait-state 5000 /components/jobs {{}}\nsettle\ndump-state {}\n",
+        "settle\ncmd ferrum.components.install {{\"id\": \"symbols-font\", \"then\": \"addSymbolsFont\"}}\nwait-state 20000 /fonts/symbols \"component\"\nwait-state 5000 /components/jobs {{}}\ncmd notifications.clearAll\ndump-state {}\nwait 2500\ncmd workbench.view.extensions\nwait-state 10000 /components/scans 1\nsettle\ndump-state {}\ncmd ferrum.components.install {{\"id\": \"symbols-font\", \"then\": \"addSymbolsFont\"}}\nwait-state 20000 /components/scans 2\nwait-state 5000 /components/jobs {{}}\nsettle\ndump-state {}\n",
         a.display(),
+        b.display(),
         state.display()
     );
     std::fs::write(&sp, script).unwrap();
@@ -199,8 +245,11 @@ fn component_replaced_while_running_is_rechecked() {
     assert!(swapped.join().unwrap(), "the first install never finished");
     let first: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
     assert_eq!(first["fonts"]["symbols"], "component");
+    let row = |st: &Value| st["extensions"]["rows"].as_array().unwrap().iter().find(|r| r["id"] == "symbols-font").cloned().unwrap_or_else(|| panic!("no row: {}", st["extensions"]));
+    let second: Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
+    assert_eq!(row(&second)["state"], "Damaged", "the replaced file is still trusted: {}", row(&second));
     let last: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
-    assert_eq!(last["components"]["installed"]["symbols-font"], "downloaded");
-    assert_eq!(e.server.hits(&release), 2, "the replaced file was trusted: no second download");
+    assert_eq!(row(&last)["state"], "Installed", "{}", row(&last));
+    assert_eq!(e.server.hits(&release), 2, "the install did not download again");
     assert_eq!(std::fs::read(&store).unwrap(), font(), "the bad file is still there");
 }

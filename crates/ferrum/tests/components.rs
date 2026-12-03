@@ -298,7 +298,7 @@ fn remove_old_removes_only_old_component_versions() {
 /// The energy.rs pattern: after the download is over and its toast is cleared, one dump, a quiet
 /// window of three seconds, a second dump. Nothing may have woken the process or painted a frame,
 /// and no timer may be armed (the stalled worker is parked on its read; it must cost nothing).
-fn idle_after(e: &Env, script: &str) {
+fn idle_after(e: &Env, script: &str) -> Value {
     let (a, b) = (e.root.join("idle-a.json"), e.root.join("idle-b.json"));
     let s = format!(
         "{script}\ncmd notifications.clearAll\nblur\nsettle\ndump-state {}\nwait 3000\ndump-state {}",
@@ -314,18 +314,23 @@ fn idle_after(e: &Env, script: &str) {
     assert_eq!(a["redraws"], b["redraws"], "redraws while idle: {} -> {}", a["redraws"], b["redraws"]);
     assert_eq!(b["timers"], serde_json::json!([]), "a timer is armed: {}", b["timers"]);
     assert_eq!(b["components"]["jobs"], serde_json::json!({}));
+    b
 }
 
 #[test]
 fn zero_idle_wakes_after_a_cancelled_download() {
     let e = env();
     e.server.set_fault(URL_PATH, Some(Fault::Stall));
-    idle_after(
+    let b = idle_after(
         &e,
         "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\ncmd ferrum.components.cancel {\"id\": \"symbols-font\"}\nwait-for 5000 /notifications contains \"The download was cancelled.\"\nwait-state 5000 /components/jobs {}",
     );
     assert!(!stored(&e).exists());
     assert!(e.server.hits(URL_PATH) >= 1, "the download did start");
+    // The worker is still parked on its stalled read (it ends at the stall timeout, minutes away), and
+    // for the whole quiet window it caused no wake, no timer and no redraw.
+    let names = b["process"]["threadNames"].to_string();
+    assert!(names.contains("ferrum-download"), "the parked download thread: {names}");
 }
 
 #[test]

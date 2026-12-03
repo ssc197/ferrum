@@ -1838,9 +1838,11 @@ fn a_live_switch_off_leaves_no_vault_rows() {
 }
 
 
-/// Every feature is on (the defaults), a folder is open and the window sits for two seconds: no
-/// socket is open, no component is asked for (the fake release gets no request), and none of
-/// the component threads exists. The names are the ones the code gives its threads.
+/// Every switch is on (the defaults), a folder is open and the window sits for two seconds, in the
+/// default build, which bundles the font and the grammars (nothing is missing here): no socket is
+/// open, the fake release gets no request, and no component thread exists. The names are the ones
+/// the code gives its threads. A missing component is proved in `components_font.rs` and
+/// `components_grammars.rs`, whose builds leave it out.
 #[cfg(target_os = "linux")]
 #[test]
 fn no_socket_at_startup() {
