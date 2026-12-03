@@ -900,3 +900,28 @@ fn no_prompt_without_a_store() {
     assert!(toasts(&st).is_empty(), "{:?}", toasts(&st));
     assert!(!text.contains("panicked"), "{text}");
 }
+
+
+/// A folder is open, no grammar group is installed and none is needed by any open document: for two
+/// seconds there is no socket, no loader thread and no request to the release. (A document that
+/// needs a group is what starts the one-shot loader; nothing else does.)
+#[cfg(target_os = "linux")]
+#[test]
+fn no_socket_or_loader_thread_before_a_document_needs_a_grammar() {
+    let e = env();
+    let server = serve(&e, &GROUPS);
+    let w = e.ws.to_str().unwrap().to_string();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, true).unwrap();
+    let (code, text, st) = run_args(&e, "settle\nwait 2000", &[], &[&w]);
+    assert_eq!(code, Some(0), "ferrum failed: {text}");
+    assert_eq!(st["components"]["manifest"].as_array().map(Vec::len), Some(4), "the component list reached the app: {}", st["components"]["manifest"]);
+    assert_eq!(st["process"]["sockets"].as_u64(), Some(0), "a socket is open at startup");
+    let names = st["process"]["threadNames"].to_string();
+    for t in [ferrum::components::grammars::LOADER_THREAD, "ferrum-download", "ferrum-components-scan"] {
+        assert!(!names.contains(t), "{t} runs at startup: {names}");
+    }
+    for id in GROUPS {
+        assert_eq!(server.hits(&format!("/v{VERSION}/{}", file_of(id))), 0, "{id} was asked for at startup");
+    }
+    assert!(!e.comps.exists() || std::fs::read_dir(&e.comps).unwrap().next().is_none(), "the store was written at startup");
+}

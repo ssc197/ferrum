@@ -293,3 +293,79 @@ fn remove_old_removes_only_old_component_versions() {
     );
     assert!(!notified(&st, "Removed the components of older versions."));
 }
+
+
+/// The energy.rs pattern: after the download is over and its toast is cleared, one dump, a quiet
+/// window of three seconds, a second dump. Nothing may have woken the process or painted a frame,
+/// and no timer may be armed (the stalled worker is parked on its read; it must cost nothing).
+fn idle_after(e: &Env, script: &str) {
+    let (a, b) = (e.root.join("idle-a.json"), e.root.join("idle-b.json"));
+    let s = format!(
+        "{script}\ncmd notifications.clearAll\nblur\nsettle\ndump-state {}\nwait 3000\ndump-state {}",
+        a.display(),
+        b.display()
+    );
+    let (code, out, _) = run_with(e, &s, true);
+    assert_eq!(code, 0, "ferrum failed: {out}");
+    let read = |p: &PathBuf| -> Value { serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap() };
+    let (a, b) = (read(&a), read(&b));
+    assert!(a["wakes"].as_u64().is_some() && a["redraws"].as_u64().is_some(), "{a}");
+    assert_eq!(a["wakes"], b["wakes"], "wakes while idle: {} -> {}", a["wakes"], b["wakes"]);
+    assert_eq!(a["redraws"], b["redraws"], "redraws while idle: {} -> {}", a["redraws"], b["redraws"]);
+    assert_eq!(b["timers"], serde_json::json!([]), "a timer is armed: {}", b["timers"]);
+    assert_eq!(b["components"]["jobs"], serde_json::json!({}));
+}
+
+#[test]
+fn zero_idle_wakes_after_a_cancelled_download() {
+    let e = env();
+    e.server.set_fault(URL_PATH, Some(Fault::Stall));
+    idle_after(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\ncmd ferrum.components.cancel {\"id\": \"symbols-font\"}\nwait-for 5000 /notifications contains \"The download was cancelled.\"\nwait-state 5000 /components/jobs {}",
+    );
+    assert!(!stored(&e).exists());
+    assert!(e.server.hits(URL_PATH) >= 1, "the download did start");
+}
+
+#[test]
+fn zero_idle_wakes_after_a_download_finished() {
+    let e = env();
+    idle_after(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state 10000 /components/installed/symbols-font \"downloaded\"\nwait-state 5000 /components/jobs {}",
+    );
+    assert_eq!(std::fs::read(stored(&e)).unwrap(), bytes());
+}
+
+#[test]
+fn zero_idle_wakes_after_a_download_failed() {
+    let e = env();
+    e.server.set_fault(URL_PATH, Some(Fault::Tamper));
+    idle_after(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 10000 /notifications contains \"The download did not match the expected checksum. Nothing was installed.\"\nwait-state 5000 /components/jobs {}",
+    );
+    assert!(!stored(&e).exists());
+}
+
+/// `FERRUM_COMPONENTS_DIR` is a link to a folder: the install is refused with a store message
+/// and nothing is written through the link.
+#[cfg(unix)]
+#[test]
+fn symlinked_store_root_is_refused() {
+    let e = env();
+    let target = e.root.join("elsewhere");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &e.comps).unwrap();
+    let st = run(
+        &e,
+        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 10000 /components/lastError/0 == \"symbols-font\"\nsettle",
+    );
+    assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
+    let msg = st["components"]["lastError"][1].as_str().unwrap_or_default().to_string();
+    assert!(!msg.is_empty(), "{}", st["components"]["lastError"]);
+    assert!(msg.contains("is not a plain directory"), "{msg}");
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0, "something was written through the link");
+    assert!(std::fs::symlink_metadata(&e.comps).unwrap().file_type().is_symlink(), "the link was replaced");
+}

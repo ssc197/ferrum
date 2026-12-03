@@ -1836,3 +1836,40 @@ fn a_live_switch_off_leaves_no_vault_rows() {
     assert_eq!(st["vault"]["tree"]["painted"], 0);
     assert_eq!(st["vault"]["started"], false);
 }
+
+
+/// Every feature is on (the defaults), a folder is open and the window sits for two seconds: no
+/// socket is open, no component is asked for (the fake release gets no request), and none of
+/// the component threads exists. The names are the ones the code gives its threads.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_socket_at_startup() {
+    const { assert!(ferrum::features::VAULT_SWITCH_BUILT, "five switches are proved, not four") };
+    use ferrum_components::fake_release::FakeRelease;
+    use ferrum_components::hash::{Sha256, to_hex};
+    let (file, path) = ("SymbolsNerdFontMono-Regular.ttf", "/v0.1.0/SymbolsNerdFontMono-Regular.ttf");
+    let data = b"x".repeat(1000);
+    let mut h = Sha256::new();
+    h.update(&data);
+    let server = FakeRelease::start(vec![(path.to_string(), data.clone())]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+    let mdir = tempfile::tempdir().unwrap();
+    let manifest = mdir.path().join("components.tsv");
+    std::fs::write(&manifest, format!("symbols-font\t{file}\t{}\t{}\n", data.len(), to_hex(&h.finish()))).unwrap();
+    let settings = format!("{{\"ferrum.components.source\": \"{}\"}}", server.origin());
+    let w = ws.to_str().unwrap();
+    let ((code, err), st) = run_x(&settings, &[], "settle\nwait 2000", &[w], true, &[("FERRUM_TEST_COMPONENTS_MANIFEST", manifest.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{err}");
+    for id in ["agents", "collaboration", "vault", "remote", "languageServers"] {
+        assert_eq!(st["features"][id]["on"], Value::Bool(true), "{id}");
+    }
+    assert_eq!(st["components"]["manifest"], serde_json::json!(["symbols-font"]), "the component list reached the app");
+    assert_eq!(sockets(&st), 0, "a socket is open at startup");
+    let names = names(&st);
+    for t in ["ferrum-download", "ferrum-components-scan", "ferrum-grammar-load", "ferrum-components-install", "ferrum-components-remove", "ferrum-components-font"] {
+        assert!(!names.contains(t), "{t} runs at startup: {names}");
+    }
+    assert_eq!(server.hits(path), 0, "the release was asked for something at startup");
+}

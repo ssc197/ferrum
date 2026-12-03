@@ -128,3 +128,79 @@ fn damaged_install_copy_does_not_hide_the_store_copy() {
     assert_eq!(st["fonts"]["symbols"], "component");
     assert_eq!(text.matches(WARNING).count(), 1, "{text}");
 }
+
+
+/// The store's font file is a link to a valid font elsewhere: it is not loaded (a link could lead
+/// anywhere), and the log says so without the file's contents.
+#[cfg(unix)]
+#[test]
+fn symlinked_component_file_is_not_loaded() {
+    let e = env();
+    let real = e.root.join("real-font.ttf");
+    put(&real, &font());
+    let link = store_file(&e);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (_, st) = run(&e, "settle");
+    assert_eq!(st["fonts"]["symbols"], "none", "a linked font file was loaded");
+    // control: the same bytes as a plain file are used
+    std::fs::remove_file(&link).unwrap();
+    put(&link, &font());
+    let (_, st) = run(&e, "settle");
+    assert_eq!(st["fonts"]["symbols"], "component");
+}
+
+/// The font is installed, then the file in the store is replaced while Ferrum runs. Asking for the
+/// install again does not trust the earlier answer: the file is verified, found wrong, and
+/// downloaded again. The bad file is replaced; the release is asked twice, not once.
+#[test]
+fn component_replaced_while_running_is_rechecked() {
+    let e = env();
+    let (a, store, bad) = (e.root.join("first.json"), store_file(&e), flipped());
+    let release = format!("/v{VERSION}/{FILE}");
+    let sp = e.root.join("script.txt");
+    let state = e.root.join("state-dump.json");
+    // The script dumps once the font is in, then idles for a while; the test swaps the file inside
+    // that window as soon as the dump appears, and the script then asks for the install again.
+    let script = format!(
+        "settle\ncmd ferrum.components.install {{\"id\": \"symbols-font\", \"then\": \"addSymbolsFont\"}}\nwait-state 20000 /fonts/symbols \"component\"\nwait-state 5000 /components/jobs {{}}\ncmd notifications.clearAll\ndump-state {}\nwait 2500\ncmd ferrum.components.install {{\"id\": \"symbols-font\", \"then\": \"addSymbolsFont\"}}\nwait-for 20000 /components/installed/symbols-font == \"downloaded\"\nwait-state 5000 /components/jobs {{}}\nsettle\ndump-state {}\n",
+        a.display(),
+        state.display()
+    );
+    std::fs::write(&sp, script).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--size").arg("1440x900").arg("--script").arg(&sp);
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.cfg.join("state"))
+        .env("FERRUM_COMPONENTS_DIR", &e.comps)
+        .env("FERRUM_INSTALL_DIR", &e.install)
+        .env("HOME", e.root.join("home"))
+        .env("FERRUM_TEST_COMPONENTS_MANIFEST", &e.manifest)
+        .env("FERRUM_LOG", "warn");
+    let swapped = {
+        let (a, store) = (a.clone(), store.clone());
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !a.exists() {
+                if std::time::Instant::now() > until {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // The store keeps its files read-only: replace the entry, as another program could.
+            std::fs::remove_file(&store).unwrap();
+            std::fs::write(&store, &bad).unwrap();
+            true
+        })
+    };
+    let out = common::output(&mut cmd);
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "ferrum failed: {text}");
+    assert!(swapped.join().unwrap(), "the first install never finished");
+    let first: Value = serde_json::from_str(&std::fs::read_to_string(&a).unwrap()).unwrap();
+    assert_eq!(first["fonts"]["symbols"], "component");
+    let last: Value = serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(last["components"]["installed"]["symbols-font"], "downloaded");
+    assert_eq!(e.server.hits(&release), 2, "the replaced file was trusted: no second download");
+    assert_eq!(std::fs::read(&store).unwrap(), font(), "the bad file is still there");
+}
