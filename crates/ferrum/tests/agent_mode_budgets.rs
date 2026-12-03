@@ -75,7 +75,43 @@ fn copy_tree(from: &Path, to: &Path) {
 
 fn run_project(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
     let cfg = e.root.join("lsp.json");
-    run_local_env(e, script, args, &[("FERRUM_FAKE_LSP", cfg.to_str().unwrap())])
+    let mut env = vec![("FERRUM_FAKE_LSP".to_string(), cfg.to_string_lossy().into_owned())];
+    env.extend(grammars_env(e));
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    run_local_env(e, script, args, &env)
+}
+
+/// Without the bundled grammars the IDE highlights nothing until the libraries are found, and
+/// the comparison would be between an IDE that skips its highlighting work and Agent Mode. So
+/// the libraries of `FERRUM_TEST_GRAMMAR_PACK` (`scripts/build-grammars.sh --out DIR`, as in
+/// `components_grammars.rs`) go into an install directory, with a component list that names
+/// their hashes. Empty when the grammars are inside the binary.
+fn grammars_env(e: &Env) -> Vec<(String, String)> {
+    if cfg!(feature = "bundled-grammars") {
+        return Vec::new();
+    }
+    let pack = std::env::var_os("FERRUM_TEST_GRAMMAR_PACK").filter(|v| !v.is_empty()).expect(
+        "FERRUM_TEST_GRAMMAR_PACK is not set: build the grammar libraries with `scripts/build-grammars.sh --out DIR` and run this test with it set to DIR",
+    );
+    let (os, ext) = ("linux", "so");
+    let mut tsv = String::new();
+    for id in ["grammars-web", "grammars-systems", "grammars-scripting", "grammars-data"] {
+        let file = format!("ferrum-{id}-{}-{os}-{}.{ext}", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH);
+        let bytes = std::fs::read(Path::new(&pack).join(&file)).unwrap_or_else(|err| panic!("{file} in {}: {err}", Path::new(&pack).display()));
+        let dir = e.root.join("install").join("components").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&file), &bytes).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join(&file), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut h = ferrum_components::hash::Sha256::new();
+        h.update(&bytes);
+        tsv.push_str(&format!("{id}\t{file}\t{}\t{}\n", bytes.len(), ferrum_components::hash::to_hex(&h.finish())));
+    }
+    std::fs::write(e.root.join("components.tsv"), tsv).unwrap();
+    vec![
+        ("FERRUM_INSTALL_DIR".into(), e.root.join("install").to_string_lossy().into_owned()),
+        ("FERRUM_TEST_COMPONENTS_MANIFEST".into(), e.root.join("components.tsv").to_string_lossy().into_owned()),
+    ]
 }
 
 fn git_runs(e: &Env) -> usize {
@@ -289,7 +325,7 @@ fn reference_turn(mode: &str) -> Turn {
 #[test]
 fn the_reference_turn_costs_less_cpu_and_starts_no_ide_process_in_agent_mode() {
     let (mut ide, mut agent) = (Vec::new(), Vec::new());
-    for _ in 0..2 {
+    for _ in 0..5 {
         ide.push(reference_turn("--ide"));
         agent.push(reference_turn("--agent"));
     }
