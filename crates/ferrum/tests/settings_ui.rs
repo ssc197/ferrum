@@ -54,6 +54,8 @@ fn run_args(e: &Env, args: &[&Path], script: &str, shot: Option<&Path>) -> (i32,
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.cfg.join("state"))
         .env("HOME", e.root.join("home"))
+        .env("FERRUM_ROUTINES_OS_LOG", e.root.join("os.log"))
+        .env("XDG_CONFIG_HOME", e.root.join("xdg-config"))
         .env("FERRUM_LOG", "warn");
     let out = common::output(&mut cmd);
     let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -460,4 +462,44 @@ fn the_agents_switch_in_the_editor_clears_the_old_agent_enabled_key() {
             assert!(file.get("ferrum.features.agents").is_none(), "{file}");
         }
     }
+}
+
+/// The older key `ferrum.agent.enabled` set to false in the editor is the Agents switch: with a
+/// scheduled routine enabled it asks the same question first, and Cancel leaves Agents on and writes
+/// nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_old_agent_enabled_key_set_to_false_asks_like_the_switch() {
+    use ferrum_agent::routines::{AgentKind, Routine, Schedule, Where};
+    let e = env(None);
+    let r = Routine {
+        id: "r0000000000a1".into(),
+        name: "Tidy".into(),
+        folder: e.ws.display().to_string(),
+        host: None,
+        agent: AgentKind::Claude,
+        prompt: "x".into(),
+        mode: "acceptEdits".into(),
+        schedule: Schedule::Weekdays { hh: 9, mm: 0 },
+        enabled: true,
+        run_if_missed: false,
+        notify_success: false,
+        when_closed: false,
+        place: Where::Local,
+        since: 0,
+        created: 0,
+    };
+    ferrum_agent::routines::store::Store::at_config(&e.cfg).save(&[r]).unwrap();
+    let set = "cmd settings.action.setValue {\"key\": \"ferrum.agent.enabled\", \"value\": false}\n";
+    let (code, out, st) = run_args(&e, &[&e.ws], &format!("settle\n{set}wait 800"), None);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(st["modal"]["message"], "1 scheduled routine will stop.", "no question: {}", st["modal"]);
+    assert_eq!(st["features"]["agents"]["on"], true, "Agents went off before the answer");
+    // Cancel: Agents stays on and the file does not turn it off
+    let (code, out, st) = run_args(&e, &[&e.ws], &format!("settle\n{set}wait-for 5000 /modal != null\nadvance 500\nkey enter\nwait 500"), None);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(st["features"]["agents"]["on"], true);
+    let file: Value = serde_json::from_str(&user_file(&e)).unwrap();
+    assert!(file.get("ferrum.agent.enabled").is_none(), "{file}");
+    assert_ne!(file["ferrum.features.agents"], json!(false), "{file}");
 }

@@ -774,6 +774,13 @@ pub fn write_setting(wb: &mut Workbench, cx: &mut Cx, scope: Scope, key: &str, v
             _ => {}
         }
     }
+    // The older key turning Agents off is the Agents switch: the same question first when Agents is
+    // in use (a running turn, scheduled routines), and Cancel writes nothing. On the answer the new
+    // key is written; `ferrum.agent.enabled` is left as it was.
+    if scope == Scope::User && key == "ferrum.agent.enabled" && value == Some(Value::Bool(false)) && wb.features.on(crate::features::Feature::Agents) {
+        crate::features::set(wb, cx, crate::features::Feature::Agents, false);
+        return;
+    }
     let r = match (scope, value) {
         (Scope::User, Some(v)) => wb.settings.set_user(key, v),
         (Scope::User, None) => wb.settings.remove_user(key),
