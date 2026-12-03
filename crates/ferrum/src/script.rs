@@ -1625,6 +1625,7 @@ impl Workbench {
         out["agentMode"]["project"] = project;
         out["agentMode"]["scratch"] = scratch;
         out["chat"] = crate::agent::chat::dump_chat(self);
+        out["dropdown"] = self.dropdown.as_ref().map_or(Value::Null, |d| d.dump());
         out["process"] = crate::agent_mode::dump_process(self);
         if self.mode == crate::agent_mode::WindowMode::Agent {
             let col = crate::agent_mode::layout::column(self, self.layout.aux_content);

@@ -180,6 +180,11 @@ pub fn main() {
                 if a.profile == "claude" || a.profile == "codex" || script.get("config_options").and_then(Value::as_bool) == Some(true) {
                     r["configOptions"] = json!([{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "default",
                         "options": [{"value": "default", "name": "Default"}, {"value": "fast", "name": "Fast"}]}]);
+                    // a reasoning-effort select, for the tests of the anchored dropdowns
+                    if script.get("effort_option").and_then(Value::as_bool) == Some(true) {
+                        r["configOptions"].as_array_mut().unwrap().insert(0, json!({"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": "medium",
+                            "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]}));
+                    }
                 }
                 a.send(&json!({"jsonrpc":"2.0","id": id, "result": r}));
             }

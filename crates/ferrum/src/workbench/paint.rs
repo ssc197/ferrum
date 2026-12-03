@@ -435,6 +435,9 @@ impl Workbench {
         if let Some(menu) = self.context_menu.as_mut() {
             menu.paint(scene, cx, full, &th, &m);
         }
+        if let Some(d) = self.dropdown.as_mut() {
+            d.paint(scene, cx, full, &th, &m);
+        }
         crate::collab::ui::paint_popover(self, scene, cx);
         if let Some(q) = self.quick.as_mut() {
             // Top y = 6: the box covers the command centre.

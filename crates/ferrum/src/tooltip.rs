@@ -136,6 +136,7 @@ impl Workbench {
             || self.modal.is_some()
             || self.menu_open.is_some()
             || self.context_menu.is_some()
+            || self.dropdown.is_some()
             || self.quick.is_some()
             || !self.window_focused
             || self.drag.is_some();

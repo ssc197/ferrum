@@ -21,6 +21,7 @@ pub mod editor;
 pub mod explorer;
 pub mod filemark;
 pub mod host;
+pub mod dropdown;
 pub mod fuzzy;
 pub mod icons;
 pub mod journal;

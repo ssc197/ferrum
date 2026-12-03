@@ -670,6 +670,8 @@ pub struct Workbench {
     /// Open menu-bar dropdown: (menu index, popup).
     pub menu_open: Option<(usize, PopupMenu)>,
     pub context_menu: Option<PopupMenu>,
+    /// The anchored dropdown with a filter (`dropdown.rs`): the chat composer's controls.
+    pub dropdown: Option<crate::dropdown::Dropdown>,
     pub focus: Focus,
     pub workspace: Option<Workspace>,
     pub watcher: Option<Watcher>,
@@ -891,6 +893,7 @@ impl Workbench {
             in_user_input: false,
             menu_open: None,
             context_menu: None,
+            dropdown: None,
             focus: Focus::Editor,
             workspace: None,
             watcher: None,

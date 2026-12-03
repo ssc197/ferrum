@@ -392,6 +392,11 @@ impl Workbench {
             cx.request_redraw();
             return;
         }
+        // 2b. The anchored dropdown of a composer control.
+        if self.dropdown.is_some() && crate::dropdown::event(self, ev, cx) {
+            cx.request_redraw();
+            return;
+        }
         // 3. Quick input.
         if self.quick.is_some() && self.handle_quick(ev, cx) {
             return;

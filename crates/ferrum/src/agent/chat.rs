@@ -1859,7 +1859,10 @@ impl ChatView {
             Act::Pause => super::run_control(wb, "pause"),
             Act::Step => super::run_control(wb, "step"),
             Act::Resume => super::run_control(wb, "resume"),
-            Act::PickOption(id) => pick_option(wb, cx, &id),
+            Act::PickOption(_) | Act::PickMode | Act::PickModel => {
+                let at = self.acts.iter().find(|(_, a)| *a == act).map(|(r, _)| *r).unwrap_or(Rect::ZERO);
+                open_dropdown(wb, &act, at);
+            }
             Act::ChooseAgent(id) => {
                 super::choose_agent(wb, cx, &id);
                 // back to the input: the next keys type the message
@@ -1867,8 +1870,6 @@ impl ChatView {
             }
             Act::CancelChoice => wb.agent.choice = None,
             Act::AddAgent => super::added::show_add(wb),
-            Act::PickMode => pick_mode(wb, cx),
-            Act::PickModel => pick_model(wb, cx),
             Act::Attach => attach_file(wb, cx),
             Act::RemoveAttachment(i) => {
                 if i < self.attachments.len() {
@@ -3747,25 +3748,40 @@ pub fn pending_status(wb: &Workbench) -> Option<String> {
     })
 }
 
+/// What a composer control offers: the pick's title, its items (the one in use has the
+/// detail "current") and what a choice does. The command palette opens it as a Quick Pick;
+/// a click on the control opens it as a dropdown anchored to the control (`dropdown.rs`).
+type Choice3 = (String, Vec<QuickItem>, crate::quick_input::PickCallback);
+
 /// A select config option of the chat's session other than mode and model (effort and the
 /// like): pick a value; the bridge sets it (`session/set_config_option`).
-pub fn pick_option(wb: &mut Workbench, _cx: &mut Cx, oid: &str) {
-    let Some((_, rt, sid)) = wb.agent.current() else { return };
-    let Some(o) = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == oid).cloned()) else { return };
+fn option_choice(wb: &Workbench, oid: &str) -> Option<Choice3> {
+    let (_, rt, sid) = wb.agent.current()?;
+    let o = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == oid).cloned())?;
     let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
     let sid = sid.to_string();
     let title = format!("Select {}", ferrum_agent::policy::reveal(&o.name));
-    crate::quick_input::open_pick(wb, &title, items, move |wb, _cx, it| {
-        let id = wb.agent.selected.clone();
-        let v = it.id.clone();
-        super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &o.id, &v));
-    });
+    Some((
+        title,
+        items,
+        Box::new(move |wb, _cx, it| {
+            let id = wb.agent.selected.clone();
+            let v = it.id.clone();
+            super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &o.id, &v));
+        }),
+    ))
 }
 
-pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
+pub fn pick_option(wb: &mut Workbench, _cx: &mut Cx, oid: &str) {
+    if let Some((title, items, cb)) = option_choice(wb, oid) {
+        crate::quick_input::open_pick(wb, &title, items, cb);
+    }
+}
+
+fn mode_choice(wb: &Workbench) -> Option<Choice3> {
     let sel = wb.agent.selected.clone();
-    let Some((_, rt, sid)) = wb.agent.current() else { return };
-    let Some(s) = rt.session(sid) else { return };
+    let (_, rt, sid) = wb.agent.current()?;
+    let s = rt.session(sid)?;
     let unattended = wb.agent.entry(&sel).map(|e| e.quirks.unattended_modes.clone()).unwrap_or_default();
     let items: Vec<QuickItem> = s
         .mode_names
@@ -3785,29 +3801,63 @@ pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
         .collect();
     let sid = sid.to_string();
     let title = if super::modes::description(&sel, "default").is_some() || super::modes::description(&sel, "ask").is_some() { "Select a mode" } else { "Select the agent's mode (the agent's own modes)" };
-    crate::quick_input::open_pick(wb, title, items, move |wb, cx, it| {
-        let id = wb.agent.selected.clone();
-        // a held prompt is released once the agent confirms; Auto asks once first
-        super::modes::choose(wb, cx, &id, &sid, &it.id);
-    });
+    Some((
+        title.to_string(),
+        items,
+        Box::new(move |wb, cx, it| {
+            let id = wb.agent.selected.clone();
+            // a held prompt is released once the agent confirms; Auto asks once first
+            super::modes::choose(wb, cx, &id, &sid, &it.id);
+        }),
+    ))
+}
+
+pub fn pick_mode(wb: &mut Workbench, _cx: &mut Cx) {
+    if let Some((title, items, cb)) = mode_choice(wb) {
+        crate::quick_input::open_pick(wb, &title, items, cb);
+    }
 }
 
 pub fn pick_model(wb: &mut Workbench, _cx: &mut Cx) {
     open_model_pick(wb);
 }
 
-/// The chat's model picker (also `/model`).
-pub fn open_model_pick(wb: &mut Workbench) {
-    let Some((_, rt, sid)) = wb.agent.current() else { return };
-    let Some(o) = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned()) else { return };
+fn model_choice(wb: &Workbench) -> Option<Choice3> {
+    let (_, rt, sid) = wb.agent.current()?;
+    let o = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == "model" || o.category.as_deref() == Some("model")).cloned())?;
     let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
     let sid = sid.to_string();
     let oid = o.id.clone();
-    crate::quick_input::open_pick(wb, "Select a model", items, move |wb, _cx, it| {
-        let id = wb.agent.selected.clone();
-        let v = it.id.clone();
-        super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &oid, &v));
-    });
+    Some((
+        "Select a model".to_string(),
+        items,
+        Box::new(move |wb, _cx, it| {
+            let id = wb.agent.selected.clone();
+            let v = it.id.clone();
+            super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &oid, &v));
+        }),
+    ))
+}
+
+/// The chat's model picker (also `/model`).
+pub fn open_model_pick(wb: &mut Workbench) {
+    if let Some((title, items, cb)) = model_choice(wb) {
+        crate::quick_input::open_pick(wb, &title, items, cb);
+    }
+}
+
+/// A click on the model, mode or option control: the same choice as a dropdown directly
+/// above the control (`anchor`), with a filter field.
+fn open_dropdown(wb: &mut Workbench, act: &Act, anchor: Rect) {
+    let choice = match act {
+        Act::PickMode => mode_choice(wb),
+        Act::PickModel => model_choice(wb),
+        Act::PickOption(id) => option_choice(wb, id),
+        _ => None,
+    };
+    if let Some((_, items, cb)) = choice {
+        crate::dropdown::open(wb, anchor, items, cb);
+    }
 }
 
 /// `@` / Attach: pick a workspace file (open documents, recent files, the Explorer's

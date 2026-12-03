@@ -231,3 +231,170 @@ fn the_history_command_still_opens_the_quick_pick() {
     assert!(q["quickInput"] != Value::Null);
     assert_eq!(q["chat"]["historyTab"], Value::Null);
 }
+
+// ------------------------------------------------------------------ the dropdowns
+
+fn submit(text: &str) -> String {
+    format!("cmd workbench.action.chat.submit {{\"text\": \"{text}\"}}\n")
+}
+
+/// A chat with a session (the fake agent offers modes and a model).
+fn env_fake() -> Env {
+    env(true, "claude", json!([[{"text": "hello"}]]))
+}
+
+fn started() -> String {
+    format!("{OPEN}{}{}settle\n", submit("hi"), turn_done(0))
+}
+
+fn chip(st: &Value, act: &str) -> usize {
+    st["chat"]["composer"]["chips"].as_array().and_then(|c| c.iter().position(|x| x["act"] == act)).unwrap_or_else(|| panic!("no {act} chip: {}", st["chat"]["composer"]))
+}
+
+fn rect(v: &Value) -> [f64; 4] {
+    [v[0].as_f64().unwrap(), v[1].as_f64().unwrap(), v[2].as_f64().unwrap(), v[3].as_f64().unwrap()]
+}
+
+/// The chip indices the composer has with a session: Attach, mode, model.
+const MODE: usize = 1;
+const MODEL: usize = 2;
+
+fn plain_run(e: &Env, s: &str) {
+    let (code, out) = run(e, s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn the_model_control_opens_a_dropdown_right_above_it() {
+    let e = env_fake();
+    let s = format!("{}{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\n{}", started(), dump(&e, "c.json"), dump(&e, "d.json"));
+    plain_run(&e, &s);
+    let c = state(&e, "c.json");
+    assert_eq!(chip(&c, "PickModel"), MODEL);
+    let d = state(&e, "d.json");
+    assert_eq!(d["quickInput"], Value::Null, "no Quick Pick");
+    let dd = &d["dropdown"];
+    assert!(dd.is_object(), "{d}");
+    let (a, r) = (rect(&c["chat"]["composer"]["chips"][MODEL]["rect"]), rect(&dd["rect"]));
+    assert!(r[1] + r[3] <= a[1] && a[1] - (r[1] + r[3]) <= 12.0, "directly above the control: popup {r:?} control {a:?}");
+    let win = d["layout"]["status"].clone();
+    let right_edge = rect(&win)[2];
+    assert!((r[0] - a[0]).abs() < 1.0 || r[0] + r[2] >= right_edge - 12.0, "left edges aligned (or shifted left at the window's edge): {r:?} {a:?}");
+    assert_eq!(dd["input"]["focused"], true);
+    assert_eq!(dd["input"]["placeholder"], "Select an option\u{2026}");
+    let rows = dd["rows"].as_array().unwrap();
+    let labels: Vec<&str> = rows.iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Default", "Fast"]);
+    assert_eq!(rows[0]["checked"], true, "the current option is checked: {dd}");
+    assert_eq!(rows[1]["checked"], false);
+    assert_eq!(rows[1]["description"], "fast", "the Quick Pick's secondary text");
+}
+
+#[test]
+fn choosing_a_model_applies_it_closes_the_popup_and_focuses_the_composer() {
+    let e = env_fake();
+    let s = format!(
+        "{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\nclick-at /dropdown/rows/1/rect\nsettle\nwait-for 15000 /agent/conns/0/configOptions/0/current == \"fast\"\n{}",
+        started(),
+        dump(&e, "after.json")
+    );
+    plain_run(&e, &s);
+    let a = state(&e, "after.json");
+    assert_eq!(a["dropdown"], Value::Null);
+    assert_eq!(a["agent"]["conns"][0]["configOptions"][0]["current"], "fast");
+    assert_eq!(a["agent"]["view"]["focus"], Value::Null, "the composer has the focus: {}", a["agent"]["view"]["focus"]);
+    assert_eq!(a["focus"], "aux");
+}
+
+#[test]
+fn typing_filters_enter_chooses_escape_changes_nothing() {
+    let e = env_fake();
+    let s = format!(
+        "{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\ntype fas\nsettle\n{}key escape\nsettle\n{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\ntype fas\nkey enter\nwait-for 15000 /agent/conns/0/configOptions/0/current == \"fast\"\nsettle\n{}",
+        started(),
+        dump(&e, "filtered.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "enter.json")
+    );
+    plain_run(&e, &s);
+    let f = state(&e, "filtered.json");
+    assert_eq!(f["dropdown"]["rows"].as_array().unwrap().len(), 1, "{}", f["dropdown"]);
+    let esc = state(&e, "esc.json");
+    assert_eq!(esc["dropdown"], Value::Null);
+    assert_eq!(esc["agent"]["conns"][0]["configOptions"][0]["current"], "default", "Escape changes nothing");
+    assert_eq!(state(&e, "enter.json")["dropdown"], Value::Null);
+}
+
+#[test]
+fn a_click_outside_closes_without_a_change() {
+    let e = env_fake();
+    let s = format!("{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\nclick 40 300\nsettle\n{}", started(), dump(&e, "o.json"));
+    plain_run(&e, &s);
+    let o = state(&e, "o.json");
+    assert_eq!(o["dropdown"], Value::Null);
+    assert_eq!(o["agent"]["conns"][0]["configOptions"][0]["current"], "default");
+}
+
+#[test]
+fn the_mode_control_opens_its_own_dropdown_aligned_with_it() {
+    let e = env_fake();
+    let s = format!("{}click-at /chat/composer/chips/{MODE}/rect\nsettle\n{}", started(), dump(&e, "m.json"));
+    plain_run(&e, &s);
+    let m = state(&e, "m.json");
+    assert_eq!(chip(&m, "PickMode"), MODE);
+    assert_eq!(m["quickInput"], Value::Null);
+    let dd = &m["dropdown"];
+    let (a, r) = (rect(&m["chat"]["composer"]["chips"][MODE]["rect"]), rect(&dd["rect"]));
+    assert!(r[1] + r[3] <= a[1] && a[1] - (r[1] + r[3]) <= 12.0, "{r:?} {a:?}");
+    let labels: Vec<&str> = dd["rows"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Manual", "Accept edits", "Plan", "Auto"]);
+    let checked: Vec<&str> = dd["rows"].as_array().unwrap().iter().filter(|x| x["checked"] == true).map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(checked, [m["agent"]["conns"][0]["mode"].as_str().unwrap()], "exactly the current mode is checked: {dd}");
+    assert!(dd["rows"][0]["description"].as_str().unwrap().len() > 3, "the mode's one-line description: {dd}");
+}
+
+#[test]
+fn a_small_window_keeps_the_popup_inside_it() {
+    // (the mode control: in a very narrow panel the model chip is painted under Send, which
+    // takes its clicks; that overlap is the composer's own and not part of this test)
+    for (i, (w, h)) in [(520, 420), (1100, 320)].into_iter().enumerate() {
+        let e = env_fake();
+        let s = format!("{}resize {w} {h}\nsettle\nwait 200\nsettle\n{}click-at /chat/composer/chips/{MODE}/rect\nsettle\n{}", started(), dump(&e, &format!("pre{i}.json")), dump(&e, &format!("s{i}.json")));
+        plain_run(&e, &s);
+        let d = state(&e, &format!("s{i}.json"));
+        assert!(d["dropdown"].is_object(), "{w}x{h}: chips {}", d["chat"]["composer"]["chips"]);
+        let r = rect(&d["dropdown"]["rect"]);
+        assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= w as f64 + 0.5 && r[1] + r[3] <= h as f64 + 0.5, "inside {w}x{h}: {r:?}");
+    }
+}
+
+#[test]
+fn the_palette_routes_still_open_the_quick_pick() {
+    let e = env_fake();
+    let s = format!("{}cmd workbench.action.chat.selectModel\nwait-for 5000 /quickInput != null\n{}key escape\ncmd workbench.action.chat.selectMode\nwait-for 5000 /quickInput != null\n{}", started(), dump(&e, "model.json"), dump(&e, "mode.json"));
+    plain_run(&e, &s);
+    for n in ["model.json", "mode.json"] {
+        let d = state(&e, n);
+        assert!(d["quickInput"] != Value::Null, "{n}");
+        assert_eq!(d["dropdown"], Value::Null);
+    }
+}
+
+#[test]
+fn an_effort_option_the_agent_offers_gets_the_same_dropdown() {
+    let e = env_fake();
+    let f = e.root.join("fake.json");
+    let mut script: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    script["effort_option"] = json!(true);
+    std::fs::write(&f, script.to_string()).unwrap();
+    let s = format!("{}{}click-at /chat/composer/chips/2/rect\nsettle\n{}click-at /dropdown/rows/2/rect\nwait-for 15000 /agent/conns/0/configOptions/0/current == \"high\"\nsettle\n{}", started(), dump(&e, "pre.json"), dump(&e, "open.json"), dump(&e, "done.json"));
+    plain_run(&e, &s);
+    let pre = state(&e, "pre.json");
+    assert_eq!(pre["chat"]["composer"]["chips"][2]["act"], "PickOption(\"effort\")", "{}", pre["chat"]["composer"]["chips"]);
+    let o = state(&e, "open.json");
+    assert_eq!(o["quickInput"], Value::Null);
+    let labels: Vec<&str> = o["dropdown"]["rows"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Low", "Medium", "High"]);
+    assert_eq!(o["dropdown"]["rows"][1]["checked"], true);
+    assert_eq!(state(&e, "done.json")["dropdown"], Value::Null);
+}
