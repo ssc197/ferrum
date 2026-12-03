@@ -44,6 +44,9 @@ pub fn tail(wb: &Workbench, key: &str) -> Vec<String> {
 /// The selected row changed (None: nothing selected), or a test run ended: ask for the last
 /// lines of an environment row.
 pub fn selection_changed(wb: &mut Workbench, key: Option<&str>) {
+    if super::unlock::guest(wb) {
+        return;
+    }
     let log = &mut st(wb).log;
     log.asked += 1;
     let asked = log.asked;

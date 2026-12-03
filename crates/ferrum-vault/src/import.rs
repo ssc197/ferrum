@@ -1135,7 +1135,7 @@ fn key_in_names(row: &Row) -> Option<String> {
             return Some(format!("{what} looks like a key"));
         }
     }
-    row.plain.iter().find(|(_, v)| is_key(v)).map(|(f, _)| format!("{f} looks like a key"))
+    row.plain.iter().chain(row.vars.iter()).find(|(_, v)| is_key(v)).map(|(f, _)| format!("{f} looks like a key"))
 }
 
 /// Check `rows` against the model and the current secrets (see the module docs).
@@ -1203,6 +1203,10 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
                 Ok(())
             })()
             .err();
+        }
+        // An error row shows no plain value either: it may be a key in the wrong column.
+        if err.is_some() {
+            fields.retain(|f| !matches!(f, FieldShown::Plain { .. }));
         }
         // An error row is shown by its line: its names may be cells of a column mapped by
         // mistake (a secret as the project), so neither they nor its label are shown.

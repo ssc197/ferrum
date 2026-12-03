@@ -133,7 +133,7 @@ fn failed_text(why: &str) -> String {
 }
 
 /// A collaboration guest window (no Vault actions there).
-fn guest(wb: &Workbench) -> bool {
+pub(super) fn guest(wb: &Workbench) -> bool {
     wb.collab.guest.is_some() || wb.host.is_collab()
 }
 

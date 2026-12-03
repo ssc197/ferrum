@@ -2181,7 +2181,7 @@ impl State {
         };
         let root = self.dir()?.root().to_path_buf();
         if inside_dir(&parent, &root) {
-            return Err(invalid("choose a folder outside the connections directory"));
+            return Err(invalid("choose a folder outside the vault folder."));
         }
         let instances: Vec<String> = self.conns.instances.iter().map(|i| i.reference().to_string()).collect();
         let v = serde_json::json!({

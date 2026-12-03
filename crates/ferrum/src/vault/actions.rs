@@ -247,7 +247,7 @@ fn with_existing_vault(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut W
 }
 
 /// The model's message as a sentence: its first letter capitalised.
-fn sentence(m: &str) -> String {
+pub(super) fn sentence(m: &str) -> String {
     let mut c = m.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }

@@ -100,6 +100,10 @@ fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &s
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.root.join("state"))
         .env("FERRUM_LOG", "warn");
+    // Never the real home: the view scans the agent inventory from there.
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
     for (k, v) in vars {
         cmd.env(k, v);
     }

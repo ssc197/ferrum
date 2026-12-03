@@ -1,8 +1,8 @@
 //! The Vault section of the Agent Customizations view: the UI
 //! on top of `ferrum-vault`. Nothing here runs, reads or creates anything until the
-//! section is first used (a `vault.*` command; showing the section will start it too
-//! once the view exists, later work): then [`ensure_started`] starts the service thread and
-//! sends `Load`.
+//! section is first used (a `vault.*` command, or showing the section, which starts it
+//! on paint in the view's `prepare`; never in a guest window): then [`ensure_started`]
+//! starts the service thread and sends `Load`.
 //!
 //! * The service thread owns the files, the vault and the engine; this side only sends
 //!   commands and keeps the last secret-free [`Snapshot`]. Events come back on a channel and
@@ -258,7 +258,7 @@ pub fn fail(wb: &mut Workbench, f: &Failure) {
     let c = st(wb);
     c.error = Some(f.message.clone());
     if toast_once(c, f) {
-        wb.notify(Level::Error, &f.message);
+        wb.notify(Level::Error, &actions::sentence(&f.message));
     }
 }
 

@@ -514,3 +514,40 @@ fn a_json_error_row_is_shown_by_its_item() {
     let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
     assert_eq!(p.rows()[0].display, "item 1");
 }
+
+/// A plain field holding a key (swapped columns) is an error row, and its
+/// value is in no field of the preview, nor in its `Debug`.
+#[test]
+fn an_error_row_carries_no_plain_value() {
+    let mut t = loremapi();
+    t.name = "jira".into();
+    t.auth = Auth::Basic { username: "email".into(), password: "api_token".into(), username_is_secret: false };
+    let mut c = Connections::default();
+    c.add_template(t.clone()).unwrap();
+    let key = "sk-ex-zq7canary-1b2c3d4e-5f60-7182-93a4-b5c6d7e8f901";
+    let text = format!("project,env,email,api_token\nops,stage,{key},tok-12345678\n");
+    let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "jira", csv_rows(&t, &text)).unwrap();
+    assert_eq!(p.rows()[0].status, Status::Error("email looks like a key".into()));
+    let shown = format!("{p:?} {:?} {}", p.rows(), p.rows()[0].fields_text());
+    assert!(!shown.contains("zq7canary"), "{shown}");
+    assert!(p.rows()[0].fields.iter().all(|f| !matches!(f, FieldShown::Plain { .. })));
+}
+
+/// A key mapped to a `var.<name>` column is an error row too.
+#[test]
+fn a_key_in_a_var_column_is_an_error_row() {
+    let c = model();
+    let t = loremapi();
+    let key = "sk-ex-zq7canary-1b2c3d4e-5f60-7182-93a4-b5c6d7e8f901";
+    let text = format!("project,env,public_key,secret_key,region\ncatalog,stage,pk-12345678,sk-12345678,{key}\n");
+    let table = parse_delimited(&src(&text), b',').unwrap();
+    let mut m = propose_mapping(&t, &table.headers);
+    m.columns[4] = Column::Var("region".into());
+    let rows = rows_from_table(&t, &table, &m);
+    assert_eq!(rows[0].vars.len(), 1);
+    let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    assert_eq!(p.rows()[0].status, Status::Error("region looks like a key".into()));
+    assert!(p.importable().is_empty());
+    let shown = format!("{p:?} {:?}", p.rows());
+    assert!(!shown.contains("zq7canary"), "{shown}");
+}

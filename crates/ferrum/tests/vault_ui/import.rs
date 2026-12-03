@@ -447,6 +447,9 @@ fn run_own_trash(e: &Env, script: &str) -> (i32, String) {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--no-render").arg("--script").arg(&script_path).arg(&e.ws);
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn").env("XDG_DATA_HOME", e.root.join("xdg"));
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
     let out = crate::vault_env::common::output(&mut cmd);
     (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
@@ -714,7 +717,7 @@ fn export_into_the_connections_directory_is_refused() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "a call log\n", "the call log was overwritten");
     let n = notifications(&e, "a.json");
-    assert!(n.iter().any(|m| m.contains("outside the connections directory")), "{n:?}");
+    assert!(n.iter().any(|m| m == "Choose a folder outside the vault folder."), "{n:?}");
 }
 
 #[test]

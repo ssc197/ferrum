@@ -522,7 +522,7 @@ fn export_never_writes_into_the_connections_directory() {
     std::fs::write(&call_log, "a call log\n").unwrap();
     for target in [root.join("export.json"), call_log.clone(), log.join("new.json"), root.join("new").join("x.json"), log.join("..").join("x.json")] {
         match f.run(Command::ExportTemplates { path: target.clone() }) {
-            Err(e) => assert!(e.message.contains("outside the connections directory"), "{target:?}: {e:?}"),
+            Err(e) => assert!(e.message.contains("outside the vault folder"), "{target:?}: {e:?}"),
             o => panic!("{target:?} was written: {o:?}"),
         }
         if target != call_log {

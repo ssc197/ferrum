@@ -672,6 +672,33 @@ fn guest_window_is_restricted() {
     assert!(hits.is_empty(), "session text persisted by the guest: {hits:?}");
 }
 
+/// Showing the Vault view in a guest window starts nothing and creates
+/// nothing: no service thread, no vault folder in the guest's config.
+#[test]
+fn guest_window_view_starts_no_vault() {
+    let e = env();
+    let mut h = host(&e, &format!("{ACCEPT}{GUEST_GONE}"));
+    let l = link(&e, &mut h);
+    let g = guest(
+        &e,
+        &l,
+        &format!(
+            "{JOINED}cmd workbench.view.agentCustomizations\nwait 2500\n\
+             dump-state {}\nwait 300",
+            e.root.join("guest-view.json").display()
+        ),
+    );
+    let gr = g.finish();
+    let hr = h.finish();
+    check(&gr, "guest");
+    check(&hr, "host");
+    let s: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("guest-view.json")).unwrap()).unwrap();
+    assert_eq!(s["vault"]["started"], false, "the view started the service: {}", s["vault"]);
+    assert_eq!(s["vault"]["loaded"], false);
+    // (the guest leaves only by exiting: a window that left the session is a plain window)
+    assert!(!e.guest_cfg.join("vault").exists(), "the guest made a vault folder");
+}
+
 fn walk(d: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(d) {
