@@ -1088,6 +1088,30 @@ fn turning_agents_on_live_installs_once() {
     assert_eq!(got, want);
 }
 
+/// off ends the vault service thread, its commands are gone, and the service does not start again.
+#[cfg(target_os = "linux")]
+#[test]
+fn agents_off_ends_the_vault_service() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (on, offp) = (scratch.path().join("on.json"), scratch.path().join("off.json"));
+    let start = "cmd workbench.test.featureEntry {\"feature\": \"agents\", \"entry\": \"vaultStart\"}\n";
+    let script = format!(
+        "settle\ncmd vault.refresh\nwait-for 10000 /vault/loaded == true\n{}{}settle\nwait 800\n{start}wait 300\n{}",
+        dump_to(&on),
+        disable("agents"),
+        dump_to(&offp),
+    );
+    let ((code, err), _, _) = run_cfg("{}", &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let (on, off_st) = (read(&on), read(&offp));
+    let threads = |st: &Value| st["process"]["threadNames"].to_string();
+    assert!(threads(&on).contains("vault-service"), "control: the service ran: {}", threads(&on));
+    assert_eq!(off_st["features"]["agents"]["on"], false);
+    assert!(!threads(&off_st).contains("vault-service"), "the vault service outlived Agents: {}", threads(&off_st));
+    assert!(off_st["featuresRefused"].to_string().contains("vault_service"), "{}", off_st["featuresRefused"]);
+    assert!(!off_st["toasts"].to_string().contains("vault service stopped"), "{}", off_st["toasts"]);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn hand_edit_turns_collaboration_off_live() {

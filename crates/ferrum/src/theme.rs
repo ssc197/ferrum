@@ -648,6 +648,8 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     // chip's label
     ("sideBar.foreground", "list.activeSelectionBackground", 4.5),
     ("sideBar.foreground", "ferrum.surface.chip", 4.5),
+    // the Vault section's error lines: text contrast
+    ("errorForeground", "sideBar.background", 4.5),
     // icons, marks, focus rings
     ("editorCursor.foreground", "editor.background", 3.0),
     ("ferrum.accent.mark", "editor.background", 3.0),
@@ -660,6 +662,9 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     ("ferrum.switch.offKnob", "ferrum.switch.offBackground", 3.0),
     ("ferrum.agent.readMark", "editor.background", 3.0),
     ("ferrum.agent.writeMark", "editor.background", 3.0),
+    // the Vault section's state marks: mark contrast
+    ("ferrum.state.success", "sideBar.background", 3.0),
+    ("ferrum.state.warning", "sideBar.background", 3.0),
 ];
 
 #[cfg(test)]

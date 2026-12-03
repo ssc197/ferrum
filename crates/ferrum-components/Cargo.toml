@@ -6,7 +6,7 @@ description = "Ferrum optional components, headless: the compiled-in manifest (T
 
 # Every dependency below is already in Cargo.lock at a compatible version, so no new crate is
 # pulled. HTTPS is ureq on rustls with the ring
-# provider and the OS trust store, exactly as `ferrum-connections` (no `rustls` feature of
+# provider and the OS trust store, exactly as `ferrum-vault` (no `rustls` feature of
 # ureq: it pulls `webpki-roots`, which scripts/check-licenses.sh rejects).
 [dependencies]
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider"] }
@@ -19,7 +19,7 @@ getrandom = "0.3"
 log = "0.4"
 ferrum-platform = { path = "../ferrum-platform" }
 
-# The Windows system proxy (Internet Options), as `ferrum-connections`.
+# The Windows system proxy (Internet Options), as `ferrum-vault`.
 [target.'cfg(windows)'.dependencies]
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "win-system-proxy"] }
 

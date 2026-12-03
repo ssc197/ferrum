@@ -475,10 +475,11 @@ pub fn edit_mcp(wb: &mut Workbench, cx: &mut Cx, it: &Item) {
         return;
     }
     match Form::edit(it) {
-        Some(f) => {
+        // one form at a time: the template form closes first (asking if it changed)
+        Some(f) => crate::vault::forms::close_then(wb, cx, move |wb, cx| {
             wb.agent.custom.form = Some(f);
             show_view(wb, cx);
-        }
+        }),
         None => wb.notify(Level::Warning, &format!("{} has no definition to edit.", it.name)),
     }
 }
@@ -491,8 +492,10 @@ pub fn pin(wb: &mut Workbench, cx: &mut Cx, it: &Item, version: Option<&str>) {
     let Some(mut f) = Form::edit(it) else { return };
     f.def = def;
     out(OUTPUT, &format!("{} `{}`: {}", if version.is_some() { "Pinning" } else { "Using the latest version of" }, it.name, f.args_text()));
-    wb.agent.custom.form = Some(f);
-    save_form(wb, cx, &json!({}));
+    crate::vault::forms::close_then(wb, cx, move |wb, cx| {
+        wb.agent.custom.form = Some(f);
+        save_form(wb, cx, &json!({}));
+    });
 }
 
 fn ask(wb: &mut Workbench, args: Value, fields: Vec<(&'static str, String, String)>, then: fn(&mut Workbench, &Value)) {

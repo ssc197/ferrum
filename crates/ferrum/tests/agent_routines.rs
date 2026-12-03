@@ -956,3 +956,46 @@ fn the_question_words_two_routines_and_a_mix() {
     assert_eq!(m["message"], "2 scheduled routines will stop.");
     assert_eq!(m["detail"], "1 of them is removed from the system scheduler; the others run only while Ferrum is open. Turning Agents on again registers it again.");
 }
+
+#[test]
+fn hovering_the_routines_header_shows_its_actions() {
+    let e = setup(json!([]));
+    let a = e.root.join("a.json");
+    let b = e.root.join("b.json");
+    // run 1: where the ROUTINES header is (its row hit)
+    let (code, out) = window(&e, &format!("{VIEW}dump-state {}\n", a.display()), None);
+    assert_eq!(code, 0, "{out}");
+    let header = |p: &std::path::Path| -> Vec<Value> {
+        let st: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let v = st["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.agentCustomizations").expect("the view").clone();
+        v["state"]["routineHits"].as_array().unwrap().clone()
+    };
+    let hits = header(&a);
+    let r = hits.iter().find(|h| h["hit"] == "Header(Routines)").expect("the ROUTINES header is painted")["rect"].clone();
+    assert!(!hits.iter().any(|h| h["hit"].as_str().unwrap().starts_with("HeaderAct")), "no actions without the hover");
+    let (x, y) = (r[0].as_f64().unwrap() + r[2].as_f64().unwrap() * 0.3, r[1].as_f64().unwrap() + r[3].as_f64().unwrap() * 0.5);
+    // run 2: hover it
+    let (code, out) = window(&e, &format!("{VIEW}move {x} {y}\ndump-state {}\n", b.display()), None);
+    assert_eq!(code, 0, "{out}");
+    let mut acts: Vec<String> = header(&b).iter().map(|h| h["hit"].as_str().unwrap().to_string()).filter(|h| h.starts_with("HeaderAct")).collect();
+    acts.sort();
+    assert_eq!(acts, ["HeaderAct(\"routines.new\")", "HeaderAct(\"routines.sectionMenu\")"], "the hovered header shows New and More");
+}
+
+/// A real Enter on a selected routine row edits it (the view's own key, not `list.select`).
+#[test]
+fn enter_on_a_routine_row_edits_it() {
+    let e = setup(json!([]));
+    let r = routine(&e, "r0000000000e1", Schedule::Daily { hh: 9, mm: 0 }, now());
+    store(&e).save(std::slice::from_ref(&r)).unwrap();
+    let s = format!(
+        "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nsettle\n{}wait 300\ncmd workbench.action.focusSideBar\nkey enter\nwait 300\n{}",
+        cmd("agentCustomizations.test.select", json!({"key": "routine:r0000000000e1"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let q = state(&e, "a.json")["quickInput"].clone();
+    let items: Vec<&str> = q["items"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(items.contains(&"Name: Tidy README"), "the routine's edit form: {q}");
+}

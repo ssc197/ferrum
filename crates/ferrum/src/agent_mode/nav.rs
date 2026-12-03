@@ -652,8 +652,8 @@ fn nav_row(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, th: &UiTheme, r: Rect
     }
 }
 
-/// A routine waits for approval or a Connections card waits: the
-/// routines keep no "waits for approval" state yet and Connections has not shipped, so no
+/// A routine waits for approval or a Vault card waits (the Customize dot): the
+/// routines keep no "waits for approval" state yet and Vault has not shipped, so no
 /// dot is shown.
 fn customize_waiting(wb: &Workbench) -> bool {
     let _ = wb;

@@ -329,17 +329,23 @@ pub fn focus_ring(scene: &mut Scene, th: &UiTheme, m: &Metrics, control: Rect, r
 /// knob at the right; off: a dark track with an outline and the knob at the left. The knob's
 /// place is the state cue (colour is not the only one). `r` is the 40 × 22 track.
 pub fn paint_switch(scene: &mut Scene, th: &UiTheme, m: &Metrics, r: Rect, on: bool) {
+    paint_switch_enabled(scene, th, m, r, on, true);
+}
+
+/// [`paint_switch`]; `enabled` false paints it dimmed (it does nothing when clicked).
+pub fn paint_switch_enabled(scene: &mut Scene, th: &UiTheme, m: &Metrics, r: Rect, on: bool, enabled: bool) {
+    let f = if enabled { 1.0 } else { 0.45 };
     let rad = r.h * 0.5;
     let knob = m.px(16.0);
     let inset = ((r.h - knob) * 0.5).round();
     if on {
-        scene.fill_rounded(r, rad, th.switch_on_bg);
+        scene.fill_rounded(r, rad, th.switch_on_bg.fade(f));
         let k = Rect::new(r.right() - inset - knob, r.y + inset, knob, knob);
-        scene.fill_rounded(k, knob * 0.5, th.switch_on_knob);
+        scene.fill_rounded(k, knob * 0.5, th.switch_on_knob.fade(f));
     } else {
-        scene.rect(r, RectStyle { fill: th.switch_off_bg, border_color: th.switch_off_border, border_width: 1.0, radius: rad });
+        scene.rect(r, RectStyle { fill: th.switch_off_bg.fade(f), border_color: th.switch_off_border.fade(f), border_width: 1.0, radius: rad });
         let k = Rect::new(r.x + inset, r.y + inset, knob, knob);
-        scene.fill_rounded(k, knob * 0.5, th.switch_off_knob);
+        scene.fill_rounded(k, knob * 0.5, th.switch_off_knob.fade(f));
     }
 }
 

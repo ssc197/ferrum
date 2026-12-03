@@ -285,6 +285,8 @@ pub struct Custom {
     pub live_sent: u64,
     /// The Routines sections (`crate::routines`).
     pub routines: crate::routines::Routines,
+    /// The Vault section (`crate::vault`).
+    pub vault: crate::vault::VaultUi,
     /// Feedback of running actions (`progress`).
     pub progress: progress::Progress,
 }
@@ -331,6 +333,7 @@ impl Default for Custom {
             started: None,
             live_sent: 0,
             routines: Default::default(),
+            vault: Default::default(),
             progress: Default::default(),
         }
     }
@@ -1435,8 +1438,12 @@ fn start_form(wb: &mut Workbench, cx: &mut Cx, text: &str) {
     match mcp::parse_paste(text) {
         Ok(mut v) if !v.is_empty() => {
             let first = v.remove(0);
-            wb.agent.custom.form = Some(Form::from_draft(first, v));
-            show_view(wb, cx);
+            let f = Form::from_draft(first, v);
+            // one form at a time: the template form closes first (asking if it changed)
+            crate::vault::forms::close_then(wb, cx, move |wb, cx| {
+                wb.agent.custom.form = Some(f);
+                show_view(wb, cx);
+            });
         }
         Ok(_) => {}
         Err(e) => wb.notify(Level::Warning, &format!("Could not read that as an MCP server: {e}")),

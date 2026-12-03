@@ -378,7 +378,8 @@ pub fn install(wb: &mut Workbench, f: Feature) {
         }
         // The Collaboration commands are registered, tagged, with the built-in ones.
         Feature::Collaboration => {}
-        // Not built in this tree yet.
+        // The switch is not built yet: Vault's commands are registered by
+        // `agent::install` (`vault::install`), so they belong to Agents until then.
         Feature::Vault => {}
         Feature::Remote => crate::host::ui::register(wb),
         Feature::LanguageServers => crate::lsp::install(wb),
@@ -710,6 +711,7 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             set_state(wb, wb.features.with(f, false));
             crate::agent::stop_all(wb, "Agents turned off");
             crate::routines::stop(wb);
+            crate::vault::stop_service(wb, cx);
             stash_views(wb, f);
             if announce && n > 0 {
                 said.push(routines_removed(n));
@@ -834,7 +836,7 @@ fn pick(wb: &mut Workbench, on: bool) {
 /// leaves (a connected remote window with Remote off), to prove the guards that stand behind it. Entries, per feature:
 /// collaboration `start` (default), `join` (`"link"`), `copyLinkSsh`, `begin`, `retry`;
 /// agents `detect`, `start`, `probe` (the guard's starters, history, `@` search, customize),
-/// `spawnWindow`, `routine:<register|unregister|run|timer|cloud>` (`"id"`, `"routine"`);
+/// `spawnWindow`, `vaultStart`, `routine:<register|unregister|run|timer|cloud>` (`"id"`, `"routine"`);
 /// remote `reconnect`, `taskExited` (a finished ssh sign-in), `taskExitedOther` (an unrelated
 /// task), `menu` (the remote menu), `failedNotice`, `resume`, `startSignIn`, `listing`, `distroList`, `listDistros`; languageServers
 /// `install`, `stopAll`. The refusals are listed in `/featuresRefused` of the dump.
@@ -874,6 +876,8 @@ pub fn register_test_entry(wb: &mut Workbench) {
                             crate::agent::customize::entry_probe(wb);
                         }
                         "spawnWindow" => crate::agent_mode::nav::spawn_window(wb, vec!["--ide".into()]),
+                        // The Vault section's service.
+                        "vaultStart" => crate::vault::ensure_started(wb),
                         r if r.starts_with("routine:") => crate::routines::entry_probe(wb, &r["routine:".len()..], a),
                         _ => crate::agent::ensure_detect(wb, true),
                     }

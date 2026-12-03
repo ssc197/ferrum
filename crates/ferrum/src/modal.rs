@@ -109,6 +109,17 @@ pub struct Modal {
     more_rect: Rect,
     learn_rect: Rect,
     rect: Rect,
+    /// A check box row above the buttons (the import preview's "Replace existing").
+    check: Option<CheckRow>,
+}
+
+/// The optional check row of a dialog: its label, the state its owner reads, whether it
+/// answers, and where it was painted.
+struct CheckRow {
+    label: String,
+    state: std::rc::Rc<std::cell::Cell<bool>>,
+    enabled: bool,
+    rect: Rect,
 }
 
 /// How a line of a structured dialog body is coloured.
@@ -273,7 +284,57 @@ impl Modal {
             more_rect: Rect::ZERO,
             learn_rect: Rect::ZERO,
             rect: Rect::ZERO,
+            check: None,
         }
+    }
+
+    /// A check box row above the buttons. `state` is read by the dialog's owner in its
+    /// callback. The row is in the Tab order after the "Show Details" disclosure and before
+    /// the buttons; Enter or a click toggles it (and re-arms the input guard, like
+    /// `toggle_details`); Space and printable keys do nothing; it never chooses a button.
+    pub fn with_check(mut self, label: &str, state: std::rc::Rc<std::cell::Cell<bool>>) -> Modal {
+        self.check = Some(CheckRow { label: label.to_string(), state, enabled: true, rect: Rect::ZERO });
+        self
+    }
+
+    /// A disabled check row is painted with `th.desc_fg`, is not in the Tab order and does
+    /// not toggle.
+    pub fn check_enabled(mut self, enabled: bool) -> Modal {
+        if let Some(c) = self.check.as_mut() {
+            c.enabled = enabled;
+        }
+        self
+    }
+
+    /// The focus slot of the check row (two past the last button; the disclosure is one past).
+    pub fn check_slot(&self) -> Option<usize> {
+        self.check.as_ref().map(|_| self.buttons.len() + 1)
+    }
+
+    fn check_live(&self) -> bool {
+        self.check.as_ref().is_some_and(|c| c.enabled)
+    }
+
+    /// `/modal/check` for the dump: label, state, enabled, rect.
+    pub fn dump_check(&self) -> serde_json::Value {
+        match &self.check {
+            Some(c) => serde_json::json!({"label": c.label, "on": c.state.get(), "enabled": c.enabled, "rect": [c.rect.x, c.rect.y, c.rect.w, c.rect.h]}),
+            None => serde_json::Value::Null,
+        }
+    }
+
+    fn toggle_check(&mut self, now: Duration) {
+        if let Some(c) = self.check.as_ref().filter(|c| c.enabled) {
+            c.state.set(!c.state.get());
+            self.became_front(now);
+            // The user was navigating: an Enter inside the new guard is not "the default".
+            self.guard_swallowed = true;
+        }
+    }
+
+    /// Height the check row adds above the buttons.
+    fn check_h(&self, m: &Metrics) -> f32 {
+        if self.check.is_some() { m.px(12.0) + m.px(20.0) } else { 0.0 }
     }
 
     /// Replace what runs with the chosen button (a dialog built by a pure function gets its
@@ -343,6 +404,11 @@ impl Modal {
         if let Some(t) = self.toggle_slot() {
             let at = seq.iter().position(|i| *i == self.cancel).unwrap_or(seq.len());
             seq.insert(at, t);
+        }
+        if let Some(c) = self.check_slot().filter(|_| self.check_live()) {
+            // right after the disclosure, else before every button
+            let at = self.toggle_slot().and_then(|t| seq.iter().position(|i| *i == t)).map_or(0, |p| p + 1);
+            seq.insert(at, c);
         }
         seq
     }
@@ -482,6 +548,10 @@ impl Modal {
                         self.toggle_details(now);
                         return ModalOutcome::None;
                     }
+                    if Some(self.selected) == self.check_slot() {
+                        self.toggle_check(now);
+                        return ModalOutcome::None;
+                    }
                     // A dangerous button is never what Enter hits first: it needs a
                     // deliberate focus move (the default is always safe). That holds for
                     // background dialogs too: Enter on a SAFE button (the default, or one
@@ -554,6 +624,10 @@ impl Modal {
                         self.toggle_details(now);
                         return ModalOutcome::None;
                     }
+                    if Some(i) == self.check_slot() {
+                        self.toggle_check(now);
+                        return ModalOutcome::None;
+                    }
                     return ModalOutcome::Chosen(i);
                 }
             }
@@ -622,7 +696,7 @@ impl Modal {
         let bullets_h: f32 = bullets.iter().map(|b| lh * b.0.len().max(1) as f32).sum::<f32>() + if bullets.is_empty() { 0.0 } else { m.px(4.0) };
         let footer_h = if footer.is_empty() { 0.0 } else { m.px(6.0) + lh * footer.len() as f32 };
         let bh = m.px(34.0);
-        let buttons_h = pad + bh + pad;
+        let buttons_h = pad + bh + pad + self.check_h(m);
         let fixed = head_h + bullets_h + footer_h + buttons_h;
         let total_lines = sum.wrapped.as_ref().map_or(0, |c| c.1.len());
         let visible = if sum.expanded {
@@ -720,6 +794,31 @@ impl Modal {
         self.paint_buttons(scene, cx, r, th, m);
     }
 
+    /// The check row, 12 px above the buttons: a 16 px box (radius 4) with the label after it.
+    /// Keyboard focus is a 1 px `focus_border` ring; the mark is the dialog's text colour.
+    fn paint_check(&mut self, scene: &mut Scene, cx: &mut Cx, r: Rect, buttons_y: f32, th: &UiTheme, m: &Metrics) {
+        let slot = self.buttons.len() + 1;
+        let (focused, hot) = (self.selected == slot, self.hover == Some(slot));
+        let Some(c) = self.check.as_mut() else { return };
+        let (rh, bx) = (m.px(20.0), m.px(16.0));
+        let fg = if c.enabled { th.fg } else { th.desc_fg };
+        let l = cx.text().shape(&c.label, FontId::UI, m.ui, fg);
+        let row = Rect::new(r.x + m.px(20.0), buttons_y - m.px(12.0) - rh, (bx + m.px(8.0) + l.width()).ceil(), rh);
+        let b = Rect::new(row.x, row.y + (rh - bx) * 0.5, bx, bx);
+        scene.rect(b, RectStyle { fill: th.surface_raised, border_color: if hot && c.enabled { th.fg } else { th.popup_border }, border_width: 1.0, radius: m.px(4.0) });
+        if c.state.get() {
+            crate::view_kit::draw_glyph(scene, crate::view_kit::Glyph::Check, b, fg);
+        }
+        if focused && c.enabled {
+            scene.border(b.inset(-m.px(2.0)), 1.0, m.px(6.0), th.focus_border);
+        }
+        scene.draw_text_line(&l, Point::new(b.right() + m.px(8.0), row.y), rh);
+        c.rect = row;
+        if c.enabled {
+            self.hits.push((row, slot));
+        }
+    }
+
     /// The buttons: right-aligned 20 px in, 20 px above the box's
     /// bottom, 8 px apart, 34 high, radius 8, padding 0 16, at least 80 wide. The FOCUSED
     /// button carries the primary fill and the focus ring; every other one is secondary, so
@@ -728,6 +827,7 @@ impl Modal {
         let bh = m.px(34.0);
         let mut bx = r.right() - m.px(20.0);
         let by = r.bottom() - bh - m.px(20.0);
+        self.paint_check(scene, cx, r, by, th, m);
         for i in (0..self.buttons.len()).rev() {
             let focused = i == self.selected;
             let (bg, hover_bg, fg) = if focused {
@@ -797,7 +897,7 @@ impl Modal {
                 h += m.px(8.0) + more_lh * self.more_visible as f32 + more_pad * 2.0;
             }
         }
-        h += m.px(20.0) + m.px(34.0) + pad;
+        h += m.px(20.0) + m.px(34.0) + pad + self.check_h(m);
         // Top at 30 % of the height (centred there), never above 40 px.
         let y = area.y + (area.h * 0.3 - h * 0.5).max(m.px(40.0));
         let r = Rect::new((area.x + (area.w - w) * 0.5).round(), y.round(), w, h);
@@ -1237,5 +1337,82 @@ mod tests {
         let mut m = shown(Modal::new("q", "", &["Reload", "Keep Mine"], 1, |_, _, _| {}));
         m.background = true;
         assert_eq!(chosen(&mut m, key(Key::Escape)), Some(1));
+    }
+
+    fn checked_modal() -> (Modal, std::rc::Rc<std::cell::Cell<bool>>) {
+        let st = std::rc::Rc::new(std::cell::Cell::new(false));
+        let m = shown(Modal::new("Import?", "", &["Import", "Cancel"], 1, |_, _, _| {}).with_check("Replace existing", st.clone()));
+        (m, st)
+    }
+
+    /// Tab (from the default Cancel the order wraps to the row), Enter toggles, decides
+    /// nothing and re-arms the guard.
+    #[test]
+    fn the_check_row_toggles_with_enter_and_rearms_the_guard() {
+        let (mut m, st) = checked_modal();
+        assert_eq!(chosen(&mut m, key(Key::Tab)), None);
+        assert_eq!(m.selected, m.check_slot().unwrap());
+        assert_eq!(chosen(&mut m, key(Key::Enter)), None);
+        assert!(st.get());
+        assert_eq!(m.selected, 1, "focus is back on the safe default");
+        // an Enter right after is swallowed by the guard (it would take Cancel otherwise)
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), LATER + Duration::from_millis(100)), None);
+        assert!(st.get());
+        // Tab order: row before the buttons, after the disclosure when there is one
+        let m2 = shown(Modal::new("q", "", &["A", "B"], 1, |_, _, _| {}).with_summary(Summary::new(vec![], "", vec![])).with_check("x", st.clone()));
+        let seq = m2.tab_order();
+        let (d, c) = (m2.toggle_slot().unwrap(), m2.check_slot().unwrap());
+        assert_eq!(seq.iter().position(|i| *i == c), seq.iter().position(|i| *i == d).map(|p| p + 1));
+    }
+
+    #[test]
+    fn the_check_row_never_chooses_a_button() {
+        let (mut m, st) = checked_modal();
+        chosen(&mut m, key(Key::Tab));
+        let slot = m.check_slot().unwrap();
+        assert_eq!(chosen(&mut m, key(Key::Space)), None);
+        assert_eq!(chosen(&mut m, key(Key::Char('y'))), None);
+        assert_eq!(chosen(&mut m, Event::TextInput("yes".into())), None);
+        assert_eq!(m.selected, slot);
+        assert!(!st.get());
+        assert_eq!(chosen(&mut m, key(Key::Enter)), None, "Enter on the row never picks a button");
+    }
+
+    #[test]
+    fn a_click_on_the_check_row_toggles_it() {
+        let (mut m, st) = checked_modal();
+        let slot = m.check_slot().unwrap();
+        let r = Rect::new(10.0, 10.0, 200.0, 20.0);
+        let at = Point::new(20.0, 20.0);
+        let down = Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE };
+        let up = Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE };
+        m.hits = vec![(r, slot)];
+        chosen_at(&mut m, down, LATER);
+        assert_eq!(chosen_at(&mut m, up.clone(), LATER), None);
+        assert!(st.get());
+        // a release without a press on the row does nothing; the guard restarted
+        m.hits = vec![(r, slot)];
+        assert_eq!(chosen_at(&mut m, up, LATER + Duration::from_millis(10)), None);
+        assert!(st.get());
+        assert!(m.guarded(LATER + Duration::from_millis(399)));
+    }
+
+    #[test]
+    fn a_disabled_check_row_is_skipped_by_tab_and_does_not_toggle() {
+        let (m, st) = checked_modal();
+        let mut m = m.check_enabled(false);
+        assert!(!m.tab_order().contains(&m.check_slot().unwrap()));
+        chosen(&mut m, key(Key::Tab));
+        assert_eq!(m.selected, 0);
+        let slot = m.check_slot().unwrap();
+        m.selected = slot;
+        assert_eq!(chosen(&mut m, key(Key::Enter)), None);
+        assert!(!st.get());
+        let r = Rect::new(10.0, 10.0, 200.0, 20.0);
+        let at = Point::new(20.0, 20.0);
+        m.hits = vec![(r, slot)];
+        chosen(&mut m, Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE });
+        chosen(&mut m, Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE });
+        assert!(!st.get());
     }
 }

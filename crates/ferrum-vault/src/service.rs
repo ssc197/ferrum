@@ -1,0 +1,2541 @@
+//! The vault service: one background thread that owns the
+//! JSON files, the vault and the request engine. The app sends [`Command`]s and
+//! receives [`Event`]s: secret-free [`Snapshot`]s and one `Finished` per command, each batch
+//! followed by one call of the waker.
+//!
+//! * The thread (`vault-service`) blocks in `recv` while idle: no timer, no polling.
+//! * Before every command it compares the size and modification time of
+//!   `connections.json`, `folders.json` and `vault.bin` with what it loaded and reloads on a
+//!   difference, so another Ferrum window's changes are seen and never written over.
+//! * The vault opens on first need. A key-store vault opens (and, when there is none and
+//!   the store answers, is created) silently; a passphrase vault waits for
+//!   [`Command::Unlock`]. A vault that does not open is never written: its state is
+//!   [`VaultState::Failed`] until [`Command::StartOver`] moves it aside.
+//! * No secret value reaches a snapshot, an event, an error message or a `Debug` output:
+//!   values travel as [`SecretValue`] only, inbound.
+//! * Tests run on the engine's workers (`Engine::submit`); each result comes back
+//!   to this thread through its own channel, so the thread still only blocks in `recv`.
+//!   A run sends `TestProgress` at most every 100 ms and saves `connections.json` (with a
+//!   snapshot) at most once a second, both again at its end; then its `Finished`. The
+//!   workers end with the queue: no thread is left after a run.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::engine::{
+    AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, RateSpec, ReadPolicy, Response,
+    SharedSecrets, Target,
+};
+use crate::import::{self, ApplyReport, Format, ImportError, MAX_IMPORT, Mapping, PreviewRow, Source, Summary};
+use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
+use crate::log::{CallLog, format_line};
+use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
+use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
+use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
+use crate::vault_file::{Change, KdfParams, KeyKind, LegacyKey, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
+
+/// Called by the service thread after it pushed events.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+pub struct ServiceConfig {
+    /// The config directory; the files live in `<config_dir>/vault/`.
+    pub config_dir: PathBuf,
+    /// The store of the vault key (account [`key_account`]).
+    pub keystore: Arc<dyn KeyStore>,
+    pub clock: Arc<dyn Clock>,
+    /// The cost of a new passphrase's key derivation.
+    pub kdf: KdfParams,
+    /// For the engine: trust the OS certificate store.
+    pub os_roots: bool,
+    /// For the engine's `User-Agent`.
+    pub version: String,
+}
+
+/// The OS key item's account: `vault-key-v1`, or `vault-key-v1:<16 hex of FNV-1a 64 of the
+/// path's bytes>` for an overridden config directory (`FERRUM_CONFIG_DIR`), so a test or a
+/// development build never replaces the real vault's key. Hash the path as given (not
+/// canonicalised): the app and the harness must agree on the bytes.
+pub fn key_account(overridden_config_dir: Option<&Path>) -> String {
+    match overridden_config_dir {
+        None => ACCOUNT.to_string(),
+        Some(p) => format!("{ACCOUNT}:{:016x}", fnv1a64(p.as_os_str().as_encoded_bytes())),
+    }
+}
+
+fn fnv1a64(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// The lock state of the vault, as the user sees it; it follows the vault file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultState {
+    /// There is no vault; `setup` says which form a new one takes.
+    None { setup: Setup },
+    /// There is one and it is not open (a passphrase vault before Unlock, or any vault
+    /// before its first need).
+    Locked,
+    Open,
+    /// The vault does not open (damaged, or its key is gone). It is never written.
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    /// Goes up by one with every snapshot.
+    pub rev: u64,
+    pub connections: Connections,
+    pub folders: Folders,
+    pub vault: VaultState,
+    pub kind: Option<KeyKind>,
+    /// References (as text) that have a previous value to restore. Empty while the vault is not open.
+    pub previous: BTreeSet<String>,
+    /// The vault directory in use (`<config>/vault`, or the legacy one for a run whose
+    /// move failed). None until it was opened.
+    pub dir: Option<PathBuf>,
+    /// Messages for the user, each once per run, in the order they arose
+    /// The list only grows: show
+    /// the ones after those already shown. Never key material.
+    pub notices: Vec<String>,
+}
+
+// A command is sent once and moved: the size of `SaveTemplate` does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum Command {
+    /// Read the files and probe the vault (the first command). Always sends a snapshot.
+    Load,
+    /// Create a passphrase vault (there is none).
+    SetPassphrase { new: SecretValue },
+    Unlock { passphrase: SecretValue },
+    Lock,
+    ChangePassphrase { old: SecretValue, new: SecretValue },
+    /// Move `vault.bin` aside as `vault.bin.damaged-<date>`; every field becomes "not set".
+    StartOver,
+    /// Add a template (`replaces: None`) or replace the one of that name.
+    SaveTemplate { template: Template, replaces: Option<String> },
+    DeleteTemplate { name: String },
+    /// Add or replace an instance and set the given secret fields in one vault write.
+    /// The instance's `fields_set` is the service's to keep: the one passed is ignored.
+    /// With `test_first` (Save and Test), the template's test runs with the new values
+    /// before anything is written: when it passes the instance is saved with its
+    /// `last_test`; when it fails the result is `Outcome::TestFailed` and the values wait
+    /// inside the service for [`Command::ResolvePending`].
+    SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, test_first: bool },
+    RemoveKeys { reference: Reference },
+    DeleteInstance { reference: Reference },
+    /// [`Command::RemoveKeys`] of several instances at once: every reference is checked
+    /// first (one that is gone changes nothing), then one `connections.json` write and one
+    /// vault write.
+    RemoveKeysOf { references: Vec<Reference> },
+    /// [`Command::DeleteInstance`] of several instances at once, all or nothing the same way.
+    DeleteInstances { references: Vec<Reference> },
+    /// Test these instances. `Finished` comes when the run ends, with `Outcome::Tests`;
+    /// `TestProgress` events (with `run` = this command's id) come before it.
+    Test { refs: Vec<Reference> },
+    /// Stop a run (`run` is the id `send(Command::Test)` returned): its queued tests end as
+    /// cancelled and change nothing.
+    CancelTests { run: u64 },
+    /// After a failed Save and Test: write the kept values (Save Anyway, one vault write,
+    /// with the failing `last_test`), or wipe them.
+    ResolvePending { pending: u64, save: bool },
+    /// Read a key file (or take its bytes) and preview it against `template`. The bytes
+    /// and the values stay inside the service under the import's id (this command's id)
+    /// until `ImportApply` or `ImportDiscard`; a new parse discards the one before.
+    /// `format`, `mapping` and `env_pattern` default to the detected and proposed ones.
+    ImportParse { template: String, source: ImportSource, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String> },
+    /// Preview the kept import again with another format, mapping or `.env` pattern.
+    ImportRemap { import: u64, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String> },
+    /// Write the import's New and Replaces rows in ONE vault write. The rows are checked
+    /// again against the model as it is now (a row whose template or environment went is
+    /// an error row). With `test_first` each of them is tested first with its new values
+    /// (`TestProgress` with `run` = this command's id; `CancelTests` stops it and nothing
+    /// is written: `Outcome::Tests { cancelled: true, .. }`) and only the passing ones
+    /// are written.
+    ImportApply { import: u64, test_first: bool },
+    /// Drop the import and wipe its values.
+    ImportDiscard { import: u64 },
+    /// Swap back the previous keys of a template, one project of it, or one environment.
+    RestorePrevious { template: String, project: Option<String>, environment: Option<String> },
+    /// Drop the previous keys (same scope as `RestorePrevious`).
+    ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
+    /// Turn a template on or off for a folder (`folders.json`).
+    SetFolder { folder: String, template: String, on: bool },
+    /// The last `last` entries of a template's call log (filtered by project and
+    /// environment), oldest first.
+    ReadLog { template: String, project: Option<String>, environment: Option<String>, last: usize },
+    ClearLog { template: String },
+    /// Write every template and the instances' names (never a key) to `path`.
+    ExportTemplates { path: PathBuf },
+    /// Rename a template: its instances and their keys move with it (one vault write).
+    RenameTemplate { from: String, to: String },
+    /// Copy a template (not its instances) under a new name.
+    DuplicateTemplate { from: String, to: String },
+    /// Rename a project of a template: its instances and their keys move (one vault write).
+    RenameProject { template: String, from: String, to: String },
+    /// Remove every connection key from the vault (one write); every field becomes not set.
+    ForgetAllKeys,
+    Shutdown,
+}
+
+/// Where `ImportParse` reads from.
+#[derive(Debug)]
+pub enum ImportSource {
+    /// Read once on the service thread (at most 8 MiB) and closed; never copied to disk.
+    File(PathBuf),
+    Bytes(Source),
+}
+
+/// An import's preview as the app shows it: names and lengths, never a value.
+#[derive(Clone, Debug)]
+pub struct ImportPreview {
+    /// The id for `ImportRemap`, `ImportApply` and `ImportDiscard`.
+    pub import: u64,
+    pub template: String,
+    pub format: Format,
+    /// The header row (CSV / TSV) or the member keys (JSON). Empty for `.env`, and when
+    /// none of them names a column: then the "header" is most likely a row of data, and is
+    /// never handed out (the columns are known by number, see `mapping`).
+    pub headers: Vec<String>,
+    /// The column mapping (CSV / TSV / JSON), one entry per column.
+    pub mapping: Option<Mapping>,
+    /// The columns the mapping still lacks (`import::missing_columns`): a secret field,
+    /// `project`, `env`. The app opens its mapping step when there are any.
+    pub missing: Vec<String>,
+    /// The `.env` name pattern; None when none was given and none could be guessed.
+    pub env_pattern: Option<String>,
+    pub rows: Vec<PreviewRow>,
+    pub summary: Summary,
+    /// The template has a test request ("Test new keys first" is offered).
+    pub can_test: bool,
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureCode {
+    /// The vault is not set up yet (set a passphrase first).
+    NoVault,
+    VaultLocked,
+    WrongPassphrase,
+    /// The vault does not open; see [`VaultState::Failed`].
+    VaultFailed,
+    /// A name, a value or a template that is not allowed; the message says why.
+    Invalid,
+    /// The template or instance no longer exists.
+    Gone,
+    Io,
+}
+
+/// Why a command failed. The message names fields and references, never a value.
+#[derive(Clone, Debug)]
+pub struct Failure {
+    pub code: FailureCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
+    Failure { code, message: message.into() }
+}
+
+fn invalid(e: impl std::fmt::Display) -> Failure {
+    fail(FailureCode::Invalid, e.to_string())
+}
+
+fn no_keyring(why: &str) -> Failure {
+    fail(FailureCode::NoVault, format!("No system keyring was found ({why}). Protect the vault with a passphrase."))
+}
+
+/// The secrets of a save: fields of the template, each once, each a value that can be kept.
+fn check_secrets(t: &Template, r: &Reference, secrets: &[(String, SecretValue)]) -> Result<(), Failure> {
+    let fields = t.secret_fields();
+    let mut seen = BTreeSet::new();
+    for (f, v) in secrets {
+        if !fields.contains(&f.as_str()) {
+            return Err(invalid(format!("{r}: the template {} has no secret field '{f}'", t.name)));
+        }
+        if !seen.insert(f.as_str()) {
+            return Err(invalid(format!("{r}: the field {f} is given twice")));
+        }
+        check_secret_value(v.expose()).map_err(|e| invalid(format!("{r}: {f} is {e}")))?;
+    }
+    Ok(())
+}
+
+const LOCKED: &str = "the vault is locked";
+const NO_TEST: &str = "This template has no test request.";
+
+#[derive(Debug)]
+pub enum Outcome {
+    Done,
+    /// A test run ended: `done` tests finished (`failed` of them failing); a cancelled run
+    /// has `cancelled` and fewer.
+    Tests { done: usize, failed: usize, cancelled: bool },
+    /// `SaveInstance` with `test_first`: the test failed and nothing was saved. The service
+    /// keeps the instance and its values under `pending` until `ResolvePending`.
+    TestFailed { pending: u64, test: LastTest },
+    Preview(Box<ImportPreview>),
+    /// `ImportApply` wrote its rows: `failed_tests` rows were left out because their test
+    /// failed; `vault_writes` is the number of vault writes it took (1, or 0).
+    Imported { report: ApplyReport, failed_tests: usize, vault_writes: u64, path: Option<PathBuf> },
+    /// `RestorePrevious`: the number of fields restored.
+    Restored(usize),
+    /// `ReadLog`: `log::format_line` of each entry, oldest first.
+    Log(Vec<String>),
+    Exported(PathBuf),
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Snapshot(Arc<Snapshot>),
+    Finished { id: u64, result: Result<Outcome, Failure> },
+    /// A test run's progress: at most every 100 ms, and once at its end.
+    TestProgress { run: u64, done: usize, total: usize, failed: usize },
+}
+
+/// The engine's view of an instance (the effective base URL, the auth scheme, limits, the
+/// CA file).
+pub fn target_of(t: &Template, i: &Instance) -> Result<Target, String> {
+    let r = i.reference();
+    let base_url = t.effective_base_url(i).map_err(|e| format!("{r}: {e}"))?;
+    let auth = match &t.auth {
+        model::Auth::None => Auth::None,
+        model::Auth::Bearer { token } => Auth::Bearer { field: token.clone() },
+        model::Auth::Basic { username, password, username_is_secret } => {
+            let user = if *username_is_secret {
+                BasicUser::Secret(username.clone())
+            } else {
+                BasicUser::Plain(i.plain.get(username).cloned().ok_or_else(|| format!("{r} has no value for {username}"))?)
+            };
+            Auth::Basic { user, password_field: password.clone() }
+        }
+        model::Auth::Header { header, prefix, value } => {
+            Auth::Header { header: header.clone(), prefix: prefix.clone().unwrap_or_default(), field: value.clone() }
+        }
+        model::Auth::Query { param, value } => Auth::Query { param: param.clone(), field: value.clone() },
+    };
+    let env = t.environment(&i.environment);
+    let mut target = Target::new(&r.to_string(), &base_url, auth);
+    target.template = t.name.clone();
+    target.extra_secret_headers = t.extra_secret_headers.iter().map(|h| (h.header.clone(), h.field.clone())).collect();
+    target.methods = t.methods.clone();
+    target.read_posts = t.read_posts.clone();
+    target.fixed_headers = t.fixed_headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    target.agent_headers = t.agent_headers.clone();
+    target.allow_http = t.allow_http;
+    target.allow_encoded_slash = t.allow_encoded_slash;
+    target.ca_file = t.ca_file.as_ref().map(PathBuf::from);
+    target.limits = RateSpec { per_second: t.limits.per_second, concurrent: t.limits.concurrent };
+    target.timeout_secs = u64::from(t.limits.timeout_secs);
+    target.reads = match env.map(|e| e.reads) {
+        Some(Reads::Allow) => ReadPolicy::Allow,
+        _ => ReadPolicy::Ask,
+    };
+    target.protected = env.is_some_and(|e| e.protected);
+    target.log_query_values = t.log_query_values;
+    Ok(target)
+}
+
+/// A test's result as the instance keeps it; None when it was cancelled.
+fn last_test(test: &TestRequest, r: Result<Response, CallError>) -> Option<LastTest> {
+    let at = crate::log::now_utc();
+    match r {
+        Ok(resp) => Some(LastTest { at, status: Some(resp.status), ms: Some(resp.elapsed_ms), ok: test.expects(resp.status), error: None }),
+        Err(e) if e.code == Code::Cancelled => None,
+        Err(e) => {
+            let error = match e.code {
+                Code::ConnectFailed => "could not connect".to_string(),
+                Code::TlsFailed => "certificate not trusted".to_string(),
+                Code::Timeout => "timed out".to_string(),
+                _ => e.message,
+            };
+            Some(LastTest { at, status: e.status, ms: None, ok: false, error: Some(error) })
+        }
+    }
+}
+
+/// What the thread receives: the app's commands, and the workers' test results. Moved
+/// once: the size of `Command` does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Msg {
+    Command(u64, Command),
+    /// One test of run (or pending save) `run` ended; None: cancelled.
+    Tested { run: u64, reference: Reference, result: Option<LastTest> },
+}
+
+/// The handle the app keeps. Dropping it stops the thread (and wipes the open vault).
+pub struct Service {
+    tx: Sender<Msg>,
+    thread: Option<JoinHandle<()>>,
+    next: AtomicU64,
+}
+
+impl Service {
+    pub fn start(cfg: ServiceConfig, waker: Waker) -> (Service, Receiver<Event>) {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let (etx, erx) = mpsc::channel();
+        let me = tx.clone();
+        let thread = std::thread::Builder::new()
+            .name("vault-service".into())
+            .spawn(move || {
+                let mut st = State::new(cfg, etx, waker, me);
+                while let Ok(m) = rx.recv() {
+                    match m {
+                        Msg::Command(_, Command::Shutdown) => break,
+                        Msg::Command(id, c) => st.handle(id, c),
+                        Msg::Tested { run, reference, result } => st.tested(run, reference, result),
+                    }
+                }
+                st.shutdown();
+            })
+            .expect("spawn the vault service thread");
+        (Service { tx, thread: Some(thread), next: AtomicU64::new(1) }, erx)
+    }
+
+    /// Queue a command; the id comes back in `Event::Finished`.
+    pub fn send(&self, c: Command) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(Msg::Command(id, c));
+        id
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Command(0, Command::Shutdown));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The vault slot
+
+/// The open vault, shared with the engine as its [`SecretSource`]: empty while
+/// locked. The generation changes on every vault change and on lock and unlock.
+#[derive(Default)]
+struct Slot {
+    vault: Option<VaultFile>,
+    epoch: u64,
+}
+
+impl Slot {
+    fn set(&mut self, v: Option<VaultFile>) {
+        self.vault = v;
+        self.epoch += 1;
+    }
+}
+
+impl SecretSource for Slot {
+    fn generation(&self) -> u64 {
+        (self.epoch << 32) ^ self.vault.as_ref().map_or(0, |v| v.generation())
+    }
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.vault.as_ref()?.get(id).cloned()
+    }
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        if let Some(v) = &self.vault {
+            v.for_each_secret(f);
+        }
+    }
+}
+
+/// Save and Test's secrets: the new values first, then the vault.
+struct Overlay {
+    values: Vec<(SecretId, SecretValue)>,
+    base: Arc<RwLock<Slot>>,
+}
+
+impl SecretSource for Overlay {
+    fn generation(&self) -> u64 {
+        // The values never change: the vault's generation is the overlay's.
+        self.base.generation()
+    }
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.values.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone()).or_else(|| self.base.secret(id))
+    }
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        for (i, v) in &self.values {
+            f(i, v);
+        }
+        self.base.for_each_secret(f);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+
+/// A bulk test in progress, under the id of its `Test` command.
+struct Run {
+    cancel: Arc<AtomicBool>,
+    total: usize,
+    /// Tests not back yet.
+    left: usize,
+    done: usize,
+    failed: usize,
+    /// Results not yet saved.
+    results: Vec<(Reference, LastTest, Option<Version>)>,
+    /// Each tested instance's version when its test was submitted.
+    versions: BTreeMap<String, Version>,
+    last_progress: Option<Instant>,
+    last_save: Instant,
+}
+
+/// A Save and Test under the id of its `SaveInstance`: the test runs (`failed: None`) or
+/// failed and the values wait for `ResolvePending`. No `Debug`: it holds values.
+struct Pending {
+    id: u64,
+    instance: Instance,
+    secrets: Vec<(String, SecretValue)>,
+    keep_previous: bool,
+    cancel: Arc<AtomicBool>,
+    failed: Option<LastTest>,
+}
+
+/// See `State::version`.
+type Version = (u64, BTreeMap<String, FieldInfo>);
+
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+
+/// Queue the template's test of `target` on `engine`; the result comes back as `Msg::Tested`.
+fn submit_test(engine: &Arc<Engine>, me: &Sender<Msg>, run: u64, target: Target, test: &TestRequest, cancel: &Arc<AtomicBool>) {
+    let reference = Reference::parse(&target.reference).expect("a target's reference is an instance's");
+    let req = AgentRequest::new(&test.method, &test.path);
+    let ctx = CallContext { who: "test".into(), why: "test".into(), retry_rate_limited: true, cancel: Some(cancel.clone()), ..CallContext::default() };
+    let test = test.clone();
+    let me = me.clone();
+    engine.submit(target, req, ctx, Arc::new(AllowAll), move |r| {
+        let _ = me.send(Msg::Tested { run, reference, result: last_test(&test, r) });
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// The thread
+
+/// Size and modification time of a file; `None` when it does not exist.
+type Stamp = Option<(u64, Option<SystemTime>)>;
+
+fn stamp(p: &Path) -> Stamp {
+    std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+struct State {
+    cfg: ServiceConfig,
+    events: Sender<Event>,
+    waker: Waker,
+    dir: Option<VaultDir>,
+    conns: Connections,
+    folders: Folders,
+    /// `connections.json` did not read: it is shown as empty and not written over.
+    conns_error: Option<String>,
+    /// The stamps of `connections.json`, `folders.json` and `vault.bin` as last read or
+    /// written by this thread.
+    stamps: [Stamp; 3],
+    slot: Arc<RwLock<Slot>>,
+    kind: Option<KeyKind>,
+    /// How a new vault would be protected (known while there is no vault).
+    setup: Option<Setup>,
+    failed: Option<String>,
+    rev: u64,
+    /// Something a snapshot shows changed during this command.
+    dirty: bool,
+    /// `Load` ran (or was run implicitly): until then `conns` is not the file's content.
+    loaded: bool,
+    /// Tests: make the next writes of `connections.json` fail.
+    #[cfg(test)]
+    fail_json: bool,
+    /// Tests: how many times `connections.json` was written.
+    #[cfg(test)]
+    json_writes: u64,
+    /// This thread's own channel, for the workers' results.
+    me: Sender<Msg>,
+    /// The engine over the vault slot, made on the first test.
+    engine: Option<Arc<Engine>>,
+    runs: BTreeMap<u64, Run>,
+    pending: Option<Pending>,
+    /// Events to send after this step's snapshot (progress, other ids' `Finished`).
+    out: Vec<Event>,
+    /// Per reference: the sequence number of its last change through this service.
+    edits: BTreeMap<String, u64>,
+    edit_seq: u64,
+    /// The open import (at most one).
+    import: Option<Import>,
+    /// What the user is told once per run: sentences, no key material.
+    notices: Vec<String>,
+    /// The load's open to settle the key failed in this run: not tried again.
+    settle_failed: bool,
+    /// A move by another Ferrum was followed in this run (its warning is logged once).
+    followed: bool,
+    /// A followed move ended in a folder with no vault file: say so once the folder is
+    /// open again ([`Service::dir`]).
+    tell_folder: bool,
+}
+
+impl State {
+    fn new(cfg: ServiceConfig, events: Sender<Event>, waker: Waker, me: Sender<Msg>) -> State {
+        State {
+            cfg,
+            events,
+            waker,
+            dir: None,
+            conns: Connections::default(),
+            folders: Folders::default(),
+            conns_error: None,
+            stamps: [None, None, None],
+            slot: Arc::default(),
+            kind: None,
+            setup: None,
+            failed: None,
+            rev: 0,
+            dirty: false,
+            loaded: false,
+            #[cfg(test)]
+            fail_json: false,
+            #[cfg(test)]
+            json_writes: 0,
+            me,
+            engine: None,
+            runs: BTreeMap::new(),
+            pending: None,
+            out: Vec::new(),
+            edits: BTreeMap::new(),
+            edit_seq: 0,
+            import: None,
+            notices: Vec::new(),
+            settle_failed: false,
+            followed: false,
+            tell_folder: false,
+        }
+    }
+
+    fn handle(&mut self, id: u64, c: Command) {
+        let before = (self.vault_state(), self.kind);
+        self.follow_a_move();
+        if !matches!(c, Command::Load) {
+            if self.loaded {
+                self.refresh();
+            } else {
+                // Never act on (or write) the empty model `State::new` starts with.
+                let _ = self.load();
+            }
+        }
+        // None: the command finishes later (a test run, a Save and Test).
+        let result = self.run(id, c);
+        if self.kind.is_none() && self.setup.is_none() {
+            self.setup = Some(setup(&*self.cfg.keystore));
+        }
+        if let Some(result) = result {
+            self.out.push(Event::Finished { id, result });
+        }
+        self.emit(before);
+        (self.waker)();
+    }
+
+    /// Send a snapshot when something it shows changed, then the queued events. True when
+    /// anything was sent.
+    fn emit(&mut self, before: (VaultState, Option<KeyKind>)) -> bool {
+        let mut sent = false;
+        if self.dirty || before != (self.vault_state(), self.kind) {
+            self.dirty = false;
+            self.rev += 1;
+            let _ = self.events.send(Event::Snapshot(Arc::new(self.snapshot())));
+            sent = true;
+        }
+        for e in std::mem::take(&mut self.out) {
+            let _ = self.events.send(e);
+            sent = true;
+        }
+        sent
+    }
+
+    fn run(&mut self, id: u64, c: Command) -> Option<Result<Outcome, Failure>> {
+        let done = |r: Result<(), Failure>| Some(r.map(|()| Outcome::Done));
+        match c {
+            Command::Load => done(self.load()),
+            Command::SetPassphrase { new } => done(self.set_passphrase(&new)),
+            Command::Unlock { passphrase } => done(self.unlock(&passphrase)),
+            Command::Lock => {
+                // Tests would read an empty vault; pending values go with the key.
+                self.cancel_runs();
+                self.wipe_pending();
+                self.drop_import();
+                self.close_vault();
+                done(Ok(()))
+            }
+            Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
+            Command::StartOver => done(self.start_over()),
+            Command::SaveTemplate { template, replaces } => done(self.save_template(template, replaces)),
+            Command::DeleteTemplate { name } => done(self.delete_template(&name)),
+            Command::SaveInstance { instance, secrets, keep_previous, test_first: false } => done(self.save_instance(instance, secrets, keep_previous)),
+            Command::SaveInstance { instance, secrets, keep_previous, test_first: true } => {
+                self.save_and_test(id, instance, secrets, keep_previous).err().map(Err)
+            }
+            Command::RemoveKeys { reference } => done(self.remove_keys(std::slice::from_ref(&reference))),
+            Command::DeleteInstance { reference } => done(self.delete_instances(std::slice::from_ref(&reference))),
+            Command::RemoveKeysOf { references } => done(self.remove_keys(&references)),
+            Command::DeleteInstances { references } => done(self.delete_instances(&references)),
+            Command::Test { refs } => self.start_tests(id, refs).transpose(),
+            Command::CancelTests { run } => {
+                if let Some(r) = self.runs.get(&run) {
+                    r.cancel.store(true, Ordering::SeqCst);
+                }
+                if let Some(t) = self.import.as_ref().and_then(|i| i.test.as_ref()).filter(|t| t.id == run) {
+                    t.cancel.store(true, Ordering::SeqCst);
+                }
+                done(Ok(()))
+            }
+            Command::ResolvePending { pending, save } => done(self.resolve_pending(pending, save)),
+            Command::ImportParse { template, source, format, mapping, env_pattern } => Some(self.import_parse(id, template, source, format, mapping, env_pattern)),
+            Command::ImportRemap { import, format, mapping, env_pattern } => Some(self.import_remap(import, format, mapping, env_pattern)),
+            Command::ImportApply { import, test_first } => self.import_apply(id, import, test_first).transpose(),
+            Command::ImportDiscard { import } => {
+                if self.import.as_ref().is_some_and(|i| i.id == import) {
+                    self.drop_import();
+                }
+                done(Ok(()))
+            }
+            Command::RestorePrevious { template, project, environment } => {
+                Some(self.restore_previous(&template, project.as_deref(), environment.as_deref()).map(Outcome::Restored))
+            }
+            Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
+            Command::SetFolder { folder, template, on } => done(self.set_folder(&folder, &template, on)),
+            Command::ReadLog { template, project, environment, last } => Some(self.read_log(&template, project.as_deref(), environment.as_deref(), last).map(Outcome::Log)),
+            Command::ClearLog { template } => done(self.call_log().and_then(|l| l.clear(&template).map_err(log_failure))),
+            Command::ExportTemplates { path } => Some(self.export_templates(path).map(Outcome::Exported)),
+            Command::RenameTemplate { from, to } => done(self.rename_template(&from, &to)),
+            Command::DuplicateTemplate { from, to } => done(self.duplicate_template(&from, &to)),
+            Command::RenameProject { template, from, to } => done(self.rename_project(&template, &from, &to)),
+            Command::ForgetAllKeys => done(self.forget_all_keys()),
+            Command::Shutdown => done(Ok(())),
+        }
+    }
+
+    /// The thread ends: stop the tests, wipe pending values and the open vault.
+    fn shutdown(&mut self) {
+        self.cancel_runs();
+        self.wipe_pending();
+        self.drop_import();
+        self.close_vault();
+    }
+
+    // --- tests -------------------------------------------------------------------------
+
+    fn engine(&mut self) -> Result<Arc<Engine>, Failure> {
+        if let Some(e) = &self.engine {
+            return Ok(e.clone());
+        }
+        let secrets: SharedSecrets = self.slot.clone();
+        let e = self.new_engine(secrets)?;
+        self.engine = Some(e.clone());
+        Ok(e)
+    }
+
+    fn new_engine(&mut self, secrets: SharedSecrets) -> Result<Arc<Engine>, Failure> {
+        let log_dir = self.dir()?.root().join("log");
+        let config = EngineConfig { os_roots: self.cfg.os_roots, log_dir: Some(log_dir), version: self.cfg.version.clone(), workers: 8 };
+        Ok(Engine::new(secrets, self.cfg.clock.clone(), config))
+    }
+
+    /// An instance's keys as a test sees them: this service's last change of the reference
+    /// (same-length keys saved the same day differ here) and its `fields_set` (another
+    /// window's change).
+    fn version(&self, r: &Reference) -> Version {
+        let fields = self.conns.instance(r).map(|i| i.fields_set.clone()).unwrap_or_default();
+        (self.edits.get(&r.to_string()).copied().unwrap_or(0), fields)
+    }
+
+    /// Note a change of `r`'s keys or existence: results of tests begun before it are stale.
+    fn touch(&mut self, r: &Reference) {
+        self.edit_seq += 1;
+        self.edits.insert(r.to_string(), self.edit_seq);
+    }
+
+    fn cancel_runs(&mut self) {
+        for r in self.runs.values() {
+            r.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(t) = self.import.as_ref().and_then(|i| i.test.as_ref()) {
+            t.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Drop a pending Save and Test (its values are wiped with it). One still testing
+    /// finishes now as `Gone`; its result is ignored when it comes.
+    fn wipe_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            p.cancel.store(true, Ordering::SeqCst);
+            if p.failed.is_none() {
+                let why = fail(FailureCode::Gone, "the save was replaced, or the vault locked, before its test ended");
+                self.out.push(Event::Finished { id: p.id, result: Err(why) });
+            }
+        }
+    }
+
+    /// `Test`: Ok(None) when the run started (it finishes later), Ok(Some) when there is
+    /// nothing to test. Every reference is checked before any request is sent; a locked
+    /// vault fails the whole run once.
+    fn start_tests(&mut self, id: u64, refs: Vec<Reference>) -> Result<Option<Outcome>, Failure> {
+        let mut jobs = Vec::with_capacity(refs.len());
+        let mut versions = BTreeMap::new();
+        for r in &refs {
+            let Some(i) = self.conns.instance(r) else {
+                return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
+            };
+            let Some(t) = self.conns.template(&r.template) else {
+                return Err(fail(FailureCode::Gone, format!("the template '{}' no longer exists", r.template)));
+            };
+            let Some(test) = t.test.clone() else {
+                return Err(invalid(NO_TEST));
+            };
+            jobs.push((r.clone(), target_of(t, i), test, !i.fields_set.is_empty()));
+            versions.insert(r.to_string(), self.version(r));
+        }
+        if jobs.is_empty() {
+            return Ok(Some(Outcome::Tests { done: 0, failed: 0, cancelled: false }));
+        }
+        if jobs.iter().any(|j| j.3) {
+            self.need_vault(false)?;
+        }
+        let engine = self.engine()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (r, target, test, _) in jobs.iter() {
+            match target {
+                Ok(target) => submit_test(&engine, &self.me, id, target.clone(), test, &cancel),
+                // Not a request at all (a missing variable): a failing result, through the
+                // same channel as the others.
+                Err(why) => {
+                    let lt = LastTest { at: crate::log::now_utc(), status: None, ms: None, ok: false, error: Some(why.clone()) };
+                    let _ = self.me.send(Msg::Tested { run: id, reference: r.clone(), result: Some(lt) });
+                }
+            }
+        }
+        let n = jobs.len();
+        let run = Run { cancel, total: n, left: n, done: 0, failed: 0, results: Vec::new(), versions, last_progress: None, last_save: Instant::now() };
+        self.runs.insert(id, run);
+        Ok(None)
+    }
+
+    /// A worker's result (or a cancelled test's).
+    fn tested(&mut self, run: u64, reference: Reference, result: Option<LastTest>) {
+        let before = (self.vault_state(), self.kind);
+        if self.pending.as_ref().is_some_and(|p| p.id == run) {
+            self.pending_tested(result);
+        } else if self.runs.contains_key(&run) {
+            self.run_tested(run, reference, result);
+        } else if self.import.as_ref().and_then(|i| i.test.as_ref()).is_some_and(|t| t.id == run) {
+            self.import_tested(reference, result);
+        }
+        if self.emit(before) {
+            (self.waker)();
+        }
+    }
+
+    fn run_tested(&mut self, id: u64, reference: Reference, result: Option<LastTest>) {
+        let now = Instant::now();
+        let Some(run) = self.runs.get_mut(&id) else { return };
+        run.left -= 1;
+        if let Some(lt) = result {
+            run.done += 1;
+            run.failed += usize::from(!lt.ok);
+            let v = run.versions.get(&reference.to_string()).cloned();
+            run.results.push((reference, lt, v));
+        }
+        let end = run.left == 0;
+        let results = if end || now.duration_since(run.last_save) >= SAVE_EVERY {
+            run.last_save = now;
+            std::mem::take(&mut run.results)
+        } else {
+            Vec::new()
+        };
+        if end || run.last_progress.is_none_or(|t| now.duration_since(t) >= PROGRESS_EVERY) {
+            run.last_progress = Some(now);
+            self.out.push(Event::TestProgress { run: id, done: run.done, total: run.total, failed: run.failed });
+        }
+        let finished = end.then(|| Outcome::Tests { done: run.done, failed: run.failed, cancelled: run.cancel.load(Ordering::SeqCst) });
+        // `emit` sends the snapshot `apply_results` causes first, then the progress, then Finished.
+        self.apply_results(results);
+        if let Some(o) = finished {
+            self.runs.remove(&id);
+            self.out.push(Event::Finished { id, result: Ok(o) });
+        }
+    }
+
+    /// Record test results on the instances that still exist and save `connections.json`.
+    /// A result for an instance that was deleted (or whose template was) is dropped.
+    /// Also dropped: a result for keys that changed while it ran (a save, a removal, a
+    /// delete and re-create of the same reference, or another window's new keys).
+    fn apply_results(&mut self, results: Vec<(Reference, LastTest, Option<Version>)>) {
+        if results.is_empty() {
+            return;
+        }
+        self.refresh();
+        let mut next = self.conns.clone();
+        let mut any = false;
+        for (r, lt, v) in results {
+            if v.is_none_or(|v| v != self.version(&r)) {
+                continue;
+            }
+            if let Some(i) = next.instance_mut(&r) {
+                i.last_test = Some(lt);
+                any = true;
+            }
+        }
+        if any && let Err(e) = self.save_connections(next) {
+            log::warn!("vault: the test results could not be saved: {e}");
+        }
+    }
+
+    /// `SaveInstance { test_first: true }`: check everything a save checks, then test with
+    /// the new values over the vault (an engine of its own) before anything is written.
+    fn save_and_test(&mut self, id: u64, inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
+        let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
+        let t = self.conns.check_reference(&r).map_err(invalid)?.clone();
+        check_secrets(&t, &r, &secrets)?;
+        let Some(test) = t.test.clone() else {
+            return Err(invalid(NO_TEST));
+        };
+        self.writable()?;
+        let mut probe = inst.clone();
+        probe.fields_set = self.conns.instance(&r).map(|i| i.fields_set.clone()).unwrap_or_default();
+        let mut next = self.conns.clone();
+        next.upsert_instance(probe.clone()).map_err(invalid)?;
+        next.validate().map_err(invalid)?;
+        // An existing vault must open (the save writes it; fields not given come from it).
+        // Without one, a key-store vault is created only by the save itself.
+        if self.kind.is_some() || self.failed.is_some() {
+            self.need_vault(false)?;
+        } else if !secrets.is_empty()
+            && let Setup::Passphrase { why } = self.setup.get_or_insert_with(|| setup(&*self.cfg.keystore))
+        {
+            return Err(no_keyring(why));
+        }
+        let target = target_of(&t, &probe).map_err(invalid)?;
+        self.wipe_pending();
+        let overlay = Overlay { values: secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect(), base: self.slot.clone() };
+        let engine = self.new_engine(Arc::new(overlay))?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        submit_test(&engine, &self.me, id, target, &test, &cancel);
+        self.pending = Some(Pending { id, instance: inst, secrets, keep_previous, cancel, failed: None });
+        Ok(())
+    }
+
+    fn pending_tested(&mut self, result: Option<LastTest>) {
+        // A cancelled pending test was wiped (and finished) already.
+        let Some(lt) = result else { return };
+        let Some(p) = self.pending.as_mut() else { return };
+        let id = p.id;
+        if lt.ok {
+            let p = self.pending.take().expect("checked above");
+            let mut inst = p.instance;
+            inst.last_test = Some(lt);
+            self.refresh();
+            let r = self.save_instance(inst, p.secrets, p.keep_previous);
+            self.out.push(Event::Finished { id, result: r.map(|()| Outcome::Done) });
+        } else {
+            p.failed = Some(lt.clone());
+            self.out.push(Event::Finished { id, result: Ok(Outcome::TestFailed { pending: id, test: lt }) });
+        }
+    }
+
+    fn resolve_pending(&mut self, id: u64, save: bool) -> Result<(), Failure> {
+        if !self.pending.as_ref().is_some_and(|p| p.id == id && p.failed.is_some()) {
+            return Err(fail(FailureCode::Gone, "those values are no longer kept"));
+        }
+        let p = self.pending.take().expect("checked above");
+        if !save {
+            return Ok(());
+        }
+        let mut inst = p.instance;
+        inst.last_test = p.failed;
+        self.save_instance(inst, p.secrets, p.keep_previous)
+    }
+
+    // --- state -------------------------------------------------------------------------
+
+    fn is_open(&self) -> bool {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.is_some()
+    }
+
+    fn vault_state(&self) -> VaultState {
+        if let Some(why) = &self.failed {
+            return VaultState::Failed(why.clone());
+        }
+        if self.is_open() {
+            return VaultState::Open;
+        }
+        match (self.kind, &self.setup) {
+            (Some(_), _) => VaultState::Locked,
+            (None, Some(s)) => VaultState::None { setup: s.clone() },
+            (None, None) => VaultState::Locked,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut previous = BTreeSet::new();
+        if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
+            for id in v.ids() {
+                if let (Some(_), Some((r, _))) = (v.previous(&id), id.conn_parts()) {
+                    previous.insert(r.to_string());
+                }
+            }
+        }
+        Snapshot {
+            rev: self.rev,
+            connections: self.conns.clone(),
+            folders: self.folders.clone(),
+            vault: self.vault_state(),
+            kind: self.kind,
+            previous,
+            dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
+            notices: self.notices.clone(),
+        }
+    }
+
+    fn close_vault(&mut self) {
+        let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());
+        if g.vault.is_some() {
+            g.set(None);
+        }
+    }
+
+    /// This run uses the legacy directory (its move failed) and another Ferrum moved it
+    /// since: drop everything read from the old path and load from the
+    /// new one. Waits while tests run (their log is in the directory).
+    fn follow_a_move(&mut self) {
+        if self.runs.is_empty() && self.dir.as_ref().is_some_and(VaultDir::moved_away) {
+            let new = self.cfg.config_dir.join(crate::store::DIR_NAME);
+            if std::fs::symlink_metadata(new.join(VAULT_FILE)).is_err() {
+                // Told after the reload, from the folder that run ends up in (`dir`).
+                self.tell_folder = true;
+            } else if !self.followed {
+                self.followed = true;
+                log::warn!("vault: another Ferrum moved the vault directory; reading it from its new place");
+            }
+            self.close_vault();
+            self.dir = None;
+            self.engine = None;
+            self.loaded = false;
+            self.kind = None;
+            self.failed = None;
+            self.setup = None;
+            self.dirty = true;
+        }
+    }
+
+    fn dir(&mut self) -> Result<&VaultDir, Failure> {
+        if self.dir.is_none() {
+            let d = match VaultDir::open(&self.cfg.config_dir, &*self.cfg.keystore) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.notice(format!("The vault folder could not be opened: {e}"));
+                    return Err(fail(FailureCode::Io, e.to_string()));
+                }
+            };
+            if let Some(n) = d.notice() {
+                self.notice(n.to_string());
+            }
+            if std::mem::take(&mut self.tell_folder) && std::fs::symlink_metadata(d.root().join(VAULT_FILE)).is_err() {
+                self.notice(format!("The vault folder in use is now {}, which holds no vault file.", d.root().display()));
+            }
+            self.dir = Some(d);
+        }
+        Ok(self.dir.as_ref().expect("opened above"))
+    }
+
+    fn path(&self, file: &str) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.root().join(file))
+    }
+
+    // --- reading -----------------------------------------------------------------------
+
+    /// Tell the user `n` (once per run).
+    fn notice(&mut self, n: String) {
+        if !self.notices.contains(&n) {
+            self.notices.push(n);
+            self.dirty = true;
+        }
+    }
+
+    /// A key-store vault whose key may still be under the legacy service: open it once and
+    /// drop it, so the move of the key ends in the same command as the move of the folder
+    /// (the legacy item is deleted only after a key opened the vault).
+    /// The vault stays locked as it was; a failure here changes nothing and is reported by
+    /// the vault's first use.
+    fn settle_legacy_key(&mut self) {
+        if self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() || self.keep_legacy() || self.settle_failed {
+            return;
+        }
+        let ks = self.cfg.keystore.clone();
+        let Some(legacy) = ks.legacy() else { return };
+        let Ok(Some(old)) = legacy.load() else { return };
+        // Only while a key is being moved: no new item yet, or the same value (a copy whose
+        // legacy item is still to be deleted). A differing pair is a lasting state, left to
+        // the vault's first real use (no read of the vault, no keyring prompt, per start).
+        match ks.load() {
+            Ok(None) => {}
+            Ok(Some(cur)) if cur[..] == old[..] => {}
+            _ => return,
+        }
+        let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) else { return };
+        match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), false) {
+            Ok(v) => self.note_legacy(&v),
+            Err(e) => {
+                // One attempt per run, whether the failure lasts (no item opens the vault)
+                // or passes (a keyring that did not answer this time).
+                self.settle_failed = true;
+                log::warn!("vault: the vault did not open to settle its key: {e}");
+            }
+        }
+        self.stamps[2] = stamp(&root.join(VAULT_FILE));
+    }
+
+    /// The folder in use is still the one of before the rename: the legacy key item is kept
+    /// (an old build that finds its vault there needs it).
+    fn keep_legacy(&self) -> bool {
+        self.dir.as_ref().is_some_and(VaultDir::is_legacy)
+    }
+
+    /// Tell the user when the vault opened only with the key of before the rename.
+    fn note_legacy(&mut self, v: &VaultFile) {
+        use crate::keystore::{LEGACY_SERVICE, SERVICE};
+        match v.legacy_key() {
+            Some(LegacyKey::Mismatch) => self.notice(crate::keystore::mismatch_notice()),
+            Some(LegacyKey::NotCopied) => self.notice(format!(
+                "The vault opened with its key stored under the old name \"{LEGACY_SERVICE}\". It could not be copied to \"{SERVICE}\" yet; Ferrum tries again next time."
+            )),
+            Some(LegacyKey::Moved | LegacyKey::Copied) | None => {}
+        }
+    }
+
+    /// No new vault while the folder in use was moved by another Ferrum, or while the
+    /// vault file of before the rename is beside it.
+    fn may_create(&self) -> Result<(), Failure> {
+        let Some(d) = &self.dir else { return Ok(()) };
+        if d.moved_away() {
+            let new = self.cfg.config_dir.join(crate::store::DIR_NAME);
+            return Err(fail(FailureCode::Io, format!("Another Ferrum moved the vault folder to {}; nothing was saved. Try again", new.display())));
+        }
+        if let Some(beside) = d.new_vault_beside() {
+            let folder = beside.parent().unwrap_or(&beside);
+            let linked = std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink());
+            let way = if linked {
+                format!("{} is a link, and Ferrum does not use a linked vault folder: replace the link with the folder itself, then restart Ferrum", folder.display())
+            } else {
+                format!("Restart Ferrum to use the vault in {}", folder.display())
+            };
+            return Err(invalid(format!(
+                "A vault file is in {} while this window uses {}: Ferrum does not make a new vault here. {way}",
+                folder.display(),
+                d.root().display()
+            )));
+        }
+        if let Some(beside) = d.legacy_vault_beside() {
+            let (old, new) = (beside.parent().unwrap_or(&beside).display().to_string(), d.root().display().to_string());
+            let way = if crate::store::clearable(d.root()) {
+                format!("Restart Ferrum to finish moving the vault to {new}")
+            } else {
+                "Move one of the two folders away, and keep the system keyring entries \"Ferrum Vault\" and \"Ferrum Connections\" as they are".to_string()
+            };
+            return Err(invalid(format!("A vault file is still in {old} beside {new}: Ferrum does not make a new vault while it is there. {way}")));
+        }
+        Ok(())
+    }
+
+    fn load(&mut self) -> Result<(), Failure> {
+        self.dir()?;
+        self.loaded = true;
+        self.dirty = true;
+        let c = self.reload_connections();
+        let f = self.reload_folders();
+        self.reprobe();
+        self.settle_legacy_key();
+        self.setup = if self.kind.is_none() { Some(setup(&*self.cfg.keystore)) } else { None };
+        c.and(f)
+    }
+
+    fn reload_connections(&mut self) -> Result<(), Failure> {
+        let dir = self.dir()?.clone();
+        self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+        self.dirty = true;
+        match dir.load_connections() {
+            Ok(c) => {
+                self.conns = c;
+                self.conns_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                let why = format!("{CONNECTIONS_FILE}: {e}");
+                self.conns_error = Some(why.clone());
+                Err(fail(FailureCode::Io, why))
+            }
+        }
+    }
+
+    fn reload_folders(&mut self) -> Result<(), Failure> {
+        let dir = self.dir()?.clone();
+        self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
+        self.dirty = true;
+        match dir.load_folders() {
+            Ok(f) => {
+                self.folders = f;
+                Ok(())
+            }
+            Err(e) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}"))),
+        }
+    }
+
+    /// Read `vault.bin` again after it changed on disk: its kind, and the open vault's
+    /// contents. A file that no longer opens with the open handle's key closes it.
+    fn reprobe(&mut self) {
+        let Some(path) = self.path(VAULT_FILE) else { return };
+        self.stamps[2] = stamp(&path);
+        self.failed = None;
+        self.dirty = true;
+        let root = path.parent().expect("vault.bin has a directory").to_path_buf();
+        match VaultFile::probe(&root) {
+            Ok(k) => self.kind = k,
+            Err(e) => {
+                self.close_vault();
+                self.failed = Some(e.to_string());
+                return;
+            }
+        }
+        if self.kind.is_none() {
+            self.close_vault();
+            self.setup = None;
+            return;
+        }
+        let r = match self.slot.write().unwrap_or_else(|e| e.into_inner()).vault.as_mut() {
+            Some(v) => v.reload_if_changed().map(|_| ()),
+            None => Ok(()),
+        };
+        if let Err(e) = r {
+            let _ = self.fail_use(e);
+        }
+    }
+
+    /// Reload what another window changed (size or modification time differ).
+    fn refresh(&mut self) {
+        let (Some(c), Some(f), Some(v)) = (self.path(CONNECTIONS_FILE), self.path(FOLDERS_FILE), self.path(VAULT_FILE)) else {
+            return;
+        };
+        if stamp(&c) != self.stamps[0] {
+            let _ = self.reload_connections();
+        }
+        if stamp(&f) != self.stamps[1] {
+            let _ = self.reload_folders();
+        }
+        if stamp(&v) != self.stamps[2] {
+            self.reprobe();
+        }
+    }
+
+    // --- the vault ---------------------------------------------------------------------
+
+    /// Open the vault if it is not open. With `create`, a missing vault is created when
+    /// the key store answers.
+    fn need_vault(&mut self, create: bool) -> Result<(), Failure> {
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        if self.is_open() {
+            return Ok(());
+        }
+        let root = self.dir()?.root().to_path_buf();
+        let ks = self.cfg.keystore.clone();
+        let keep = self.keep_legacy();
+        match self.kind {
+            None if !create => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            None => match self.may_create().map(|()| self.setup.get_or_insert_with(|| setup(&*ks)))? {
+                Setup::Passphrase { why } => Err(no_keyring(why)),
+                // In the folder of before the rename, the key goes under both names, so an old
+                // build opens this vault too.
+                Setup::KeyStore => match if keep { VaultFile::create(&root, NewKey::KeyStore(&crate::keystore::BothItems::new(&*ks))) } else { VaultFile::create(&root, NewKey::KeyStore(&*ks)) } {
+                    Ok(v) => {
+                        self.put_vault(v);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.setup = None;
+                        Err(match e {
+                            VaultFileError::Refused(m) => invalid(m),
+                            e => fail(FailureCode::Io, e.to_string()),
+                        })
+                    }
+                },
+            },
+            Some(KeyKind::KeyStore) => match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), self.keep_legacy()) {
+                Ok(v) => {
+                    self.put_vault(v);
+                    Ok(())
+                }
+                Err(e) => Err(self.fail_open(e)),
+            },
+            Some(KeyKind::Passphrase) => Err(fail(FailureCode::VaultLocked, LOCKED)),
+        }
+    }
+
+    fn put_vault(&mut self, v: VaultFile) {
+        self.note_legacy(&v);
+        self.kind = Some(v.kind());
+        self.setup = None;
+        self.failed = None;
+        self.slot.write().unwrap_or_else(|e| e.into_inner()).set(Some(v));
+        self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
+        self.dirty = true;
+    }
+
+    /// A vault that did not open.
+    fn fail_open(&mut self, e: VaultFileError) -> Failure {
+        match e {
+            VaultFileError::Io(e) => fail(FailureCode::Io, e.to_string()),
+            VaultFileError::Refused(_) => {
+                self.kind = None;
+                fail(FailureCode::NoVault, "the vault is not set up yet")
+            }
+            e => {
+                let why = e.to_string();
+                self.failed = Some(why.clone());
+                fail(FailureCode::VaultFailed, why)
+            }
+        }
+    }
+
+    /// An open vault's change failed.
+    fn fail_use(&mut self, e: VaultFileError) -> Failure {
+        match e {
+            VaultFileError::Refused(m) => invalid(m),
+            VaultFileError::Io(e) => fail(FailureCode::Io, e.to_string()),
+            VaultFileError::WrongKey | VaultFileError::WrongKind => {
+                // Another window changed the key: this handle is stale. Open it again.
+                self.close_vault();
+                fail(FailureCode::VaultLocked, "the vault was changed in another window; open it again")
+            }
+            e => {
+                self.close_vault();
+                let why = e.to_string();
+                self.failed = Some(why.clone());
+                fail(FailureCode::VaultFailed, why)
+            }
+        }
+    }
+
+    /// Run `f` on the open vault (one write), then note the file's new stamp.
+    fn with_vault(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
+        let slot = self.slot.clone();
+        let r = {
+            let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
+            let Some(v) = g.vault.as_mut() else {
+                return Err(fail(FailureCode::VaultLocked, LOCKED));
+            };
+            let r = f(v);
+            if r.is_ok() {
+                g.epoch += 1;
+            }
+            r
+        };
+        match r {
+            Ok(()) => {
+                self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
+                self.dirty = true;
+                Ok(())
+            }
+            Err(e) => Err(self.fail_use(e)),
+        }
+    }
+
+    fn set_passphrase(&mut self, new: &SecretValue) -> Result<(), Failure> {
+        check_secret_value(new.expose()).map_err(|e| invalid(format!("the passphrase is {e}")))?;
+        if self.kind.is_some() {
+            return Err(invalid("the vault is set up already; use Change Passphrase"));
+        }
+        let root = self.dir()?.root().to_path_buf();
+        self.may_create()?;
+        match VaultFile::create(&root, NewKey::Passphrase(new, self.cfg.kdf)) {
+            Ok(v) => {
+                self.put_vault(v);
+                Ok(())
+            }
+            Err(VaultFileError::Refused(m)) => Err(invalid(m)),
+            Err(e) => Err(fail(FailureCode::Io, e.to_string())),
+        }
+    }
+
+    fn unlock(&mut self, pass: &SecretValue) -> Result<(), Failure> {
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        if self.is_open() {
+            return Ok(());
+        }
+        match self.kind {
+            None => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::KeyStore) => self.need_vault(false),
+            Some(KeyKind::Passphrase) => {
+                let root = self.dir()?.root().to_path_buf();
+                match VaultFile::open(&root, Unlock::Passphrase(pass)) {
+                    Ok(v) => {
+                        self.put_vault(v);
+                        Ok(())
+                    }
+                    Err(VaultFileError::WrongKey) => Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+                    Err(e) => Err(self.fail_open(e)),
+                }
+            }
+        }
+    }
+
+    fn change_passphrase(&mut self, old: &SecretValue, new: &SecretValue) -> Result<(), Failure> {
+        check_secret_value(new.expose()).map_err(|e| invalid(format!("the new passphrase is {e}")))?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::KeyStore) => return Err(invalid("the vault is kept by the system keyring, not a passphrase")),
+            Some(KeyKind::Passphrase) => {}
+        }
+        let root = self.dir()?.root().to_path_buf();
+        let mut v = match VaultFile::open(&root, Unlock::Passphrase(old)) {
+            Ok(v) => v,
+            Err(VaultFileError::WrongKey) => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+            Err(e) => return Err(self.fail_open(e)),
+        };
+        v.rekey(NewKey::Passphrase(new, self.cfg.kdf)).map_err(|e| self.fail_use(e))?;
+        self.put_vault(v);
+        Ok(())
+    }
+
+    fn start_over(&mut self) -> Result<(), Failure> {
+        let root = self.dir()?.root().to_path_buf();
+        if self.kind.is_none() && self.failed.is_none() {
+            return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
+        }
+        self.close_vault();
+        VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+        self.kind = None;
+        self.failed = None;
+        self.setup = Some(setup(&*self.cfg.keystore));
+        self.stamps[2] = stamp(&root.join(VAULT_FILE));
+        self.dirty = true;
+        // The keys went with the old vault.
+        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) {
+            let mut next = self.conns.clone();
+            for i in &mut next.instances {
+                i.fields_set.clear();
+            }
+            self.save_connections(next)?;
+        }
+        Ok(())
+    }
+
+    /// Before a removal: open the vault when any of `refs` has a field set (a locked vault
+    /// refuses the removal before anything is written).
+    fn prepare_removal(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        if refs.iter().any(|r| self.conns.instance(r).is_some_and(|i| !i.fields_set.is_empty())) {
+            self.need_vault(false)?;
+        }
+        Ok(())
+    }
+
+    /// Remove every secret of `refs` (one vault write) when the vault is open. Removals
+    /// save `connections.json` FIRST and call this after: a failure in between leaves
+    /// secrets no instance shows (still masked), never a field shown as set without its
+    /// value.
+    fn remove_secrets(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        if !self.is_open() {
+            return Ok(());
+        }
+        let names: BTreeSet<String> = refs.iter().map(Reference::to_string).collect();
+        let ids: Vec<SecretId> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            g.vault.as_ref().map(|v| v.ids().filter(|id| id.conn_parts().is_some_and(|(r, _)| names.contains(r))).collect()).unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(ids.into_iter().map(Change::Remove).collect()))
+    }
+
+    // --- connections.json --------------------------------------------------------------
+
+    fn writable(&self) -> Result<(), Failure> {
+        match &self.conns_error {
+            Some(why) => Err(fail(FailureCode::Io, format!("{why}; it is left as it is"))),
+            None => Ok(()),
+        }
+    }
+
+    fn save_connections(&mut self, next: Connections) -> Result<(), Failure> {
+        self.writable()?;
+        #[cfg(test)]
+        if self.fail_json {
+            return Err(fail(FailureCode::Io, "connections.json: refused by the test"));
+        }
+        let dir = self.dir()?.clone();
+        dir.save_connections(&next).map_err(|e| match e {
+            StoreError::Invalid(e) => invalid(e),
+            e => fail(FailureCode::Io, e.to_string()),
+        })?;
+        self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+        #[cfg(test)]
+        {
+            self.json_writes += 1;
+        }
+        self.conns = next;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn save_template(&mut self, t: Template, replaces: Option<String>) -> Result<(), Failure> {
+        let mut next = self.conns.clone();
+        match replaces {
+            None => next.add_template(t).map_err(invalid)?,
+            Some(name) => {
+                if next.template(&name).is_none() {
+                    return Err(fail(FailureCode::Gone, format!("the template '{name}' no longer exists")));
+                }
+                if name != t.name {
+                    return Err(invalid(format!("'{name}' cannot be renamed by saving it; use Rename")));
+                }
+                next.replace_template(t).map_err(invalid)?;
+            }
+        }
+        self.save_connections(next)
+    }
+
+    fn delete_template(&mut self, name: &str) -> Result<(), Failure> {
+        if self.conns.template(name).is_none() {
+            return Err(fail(FailureCode::Gone, format!("the template '{name}' no longer exists")));
+        }
+        self.writable()?;
+        let refs: Vec<Reference> = self.conns.instances_of(name).map(Instance::reference).collect();
+        for r in &refs {
+            self.touch(r);
+        }
+        self.prepare_removal(&refs)?;
+        let mut next = self.conns.clone();
+        next.remove_template(name);
+        self.save_connections(next)?;
+        self.remove_secrets(&refs)
+    }
+
+    fn save_instance(&mut self, mut inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
+        let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
+        self.touch(&r);
+        let t = self.conns.check_reference(&r).map_err(invalid)?;
+        check_secrets(t, &r, &secrets)?;
+        self.writable()?;
+        let today = crate::today_utc();
+        inst.fields_set = self.conns.instance(&r).map(|i| i.fields_set.clone()).unwrap_or_default();
+        for (f, v) in &secrets {
+            inst.fields_set.insert(f.clone(), FieldInfo { len: v.len(), changed: today.clone() });
+        }
+        let mut next = self.conns.clone();
+        next.upsert_instance(inst).map_err(invalid)?;
+        next.validate().map_err(invalid)?;
+        if !secrets.is_empty() {
+            self.need_vault(true)?;
+            let changes = secrets.into_iter().map(|(f, value)| Change::Set { id: SecretId::conn(&r, &f), value, keep_previous, changed: today.clone() }).collect();
+            self.with_vault(|v| v.apply(changes))?;
+        }
+        self.save_connections(next)
+    }
+
+    /// Every reference names an instance; else nothing changes (the first gone one is named).
+    fn all_there(&self, refs: &[Reference]) -> Result<(), Failure> {
+        match refs.iter().find(|r| self.conns.instance(r).is_none()) {
+            Some(r) => Err(fail(FailureCode::Gone, format!("{r} no longer exists"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The keys of `refs` go (one `connections.json` write, one vault write); the
+    /// instances stay.
+    fn remove_keys(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        for r in refs {
+            self.touch(r);
+        }
+        self.all_there(refs)?;
+        let had = refs.iter().any(|r| self.conns.instance(r).is_some_and(|i| !i.fields_set.is_empty()));
+        self.writable()?;
+        self.prepare_removal(refs)?;
+        if had {
+            let mut next = self.conns.clone();
+            for r in refs {
+                if let Some(i) = next.instance_mut(r) {
+                    i.fields_set.clear();
+                }
+            }
+            self.save_connections(next)?;
+        }
+        self.remove_secrets(refs)
+    }
+
+    /// The instances `refs` and their keys go (one `connections.json` write, one vault write).
+    fn delete_instances(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        for r in refs {
+            self.touch(r);
+        }
+        self.all_there(refs)?;
+        if refs.is_empty() {
+            return Ok(());
+        }
+        self.writable()?;
+        self.prepare_removal(refs)?;
+        let mut next = self.conns.clone();
+        for r in refs {
+            next.remove_instance(r);
+        }
+        self.save_connections(next)?;
+        self.remove_secrets(refs)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Import, previous keys, folders, the log, export, rename
+
+const NO_ROWS: &str = "The file has no rows.";
+const TOO_LARGE: &str = "The file is larger than 8 MiB.";
+
+/// An `ImportError` as a sentence. It names lines and fields, never a value.
+fn import_failure(e: ImportError) -> Failure {
+    match e {
+        ImportError::TooLarge => invalid(TOO_LARGE),
+        ImportError::NoHeader => invalid(NO_ROWS),
+        ImportError::UnknownTemplate(t) => fail(FailureCode::Gone, format!("the template '{t}' no longer exists")),
+        ImportError::VaultFile(e) => fail(FailureCode::Io, e.to_string()),
+        e => invalid(sentence(&e.to_string())),
+    }
+}
+
+/// Why the import file cannot be read, without its path (a notification, the log and
+/// dump-state show it).
+fn read_failure(e: std::io::Error) -> Failure {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::InvalidData => invalid(TOO_LARGE),
+        ErrorKind::IsADirectory => invalid("That is a folder, not a file."),
+        ErrorKind::InvalidInput => invalid("That is not a regular file."),
+        ErrorKind::NotFound => fail(FailureCode::Io, "The file does not exist."),
+        ErrorKind::PermissionDenied => fail(FailureCode::Io, "The file cannot be read: permission denied."),
+        k => fail(FailureCode::Io, format!("The file cannot be read ({k}).")),
+    }
+}
+
+/// `the file is not UTF-8 text` → `The file is not UTF-8 text.`
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    let mut out: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
+}
+
+fn log_failure(e: std::io::Error) -> Failure {
+    match e.kind() {
+        std::io::ErrorKind::InvalidInput => invalid(format!("the log: {e}")),
+        _ => fail(FailureCode::Io, format!("the log: {e}")),
+    }
+}
+
+/// The rows of a source under a format and a mapping (or pattern), and what was used.
+struct Parsed {
+    format: Format,
+    headers: Vec<String>,
+    mapping: Option<Mapping>,
+    missing: Vec<String>,
+    env_pattern: Option<String>,
+    rows: Vec<import::Row>,
+}
+
+fn parse_source(t: &Template, src: &Source, name: Option<&str>, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<Parsed, Failure> {
+    if src.len() as u64 > MAX_IMPORT {
+        return Err(invalid(TOO_LARGE));
+    }
+    if src.is_empty() {
+        return Err(invalid(NO_ROWS));
+    }
+    let format = format.unwrap_or_else(|| import::detect(name, src));
+    let mut p = Parsed { format, headers: Vec::new(), mapping: None, missing: Vec::new(), env_pattern: None, rows: Vec::new() };
+    // headers that name no column are a row of data: never handed out
+    let shown = |headers: &[String]| if import::headers_are_names(t, headers) { headers.to_vec() } else { Vec::new() };
+    match format {
+        Format::Csv | Format::Tsv => {
+            let mut table = import::parse_delimited(src, if format == Format::Tsv { b'\t' } else { b',' }).map_err(import_failure)?;
+            // no header row: its first record is a row of data (and is never handed out)
+            if !import::headers_are_names(t, &table.headers) {
+                table = table.header_as_row();
+            }
+            if table.is_empty() {
+                return Err(invalid(NO_ROWS));
+            }
+            let m = mapping.unwrap_or_else(|| import::propose_mapping(t, &table.headers));
+            p.rows = import::rows_from_table(t, &table, &m);
+            p.headers = shown(&table.headers);
+            p.missing = import::missing_columns(t, &m, false);
+            p.mapping = Some(m);
+        }
+        Format::Json => {
+            let (shape, m, rows) = import::json_rows(t, src, mapping.as_ref()).map_err(import_failure)?;
+            p.rows = rows;
+            p.headers = shown(&shape.keys);
+            p.missing = import::missing_columns(t, &m, shape.nested);
+            p.mapping = Some(m);
+        }
+        Format::Env => {
+            let entries = import::env_entries(src).map_err(import_failure)?;
+            if entries.is_empty() {
+                return Err(invalid(NO_ROWS));
+            }
+            p.env_pattern = env_pattern.or_else(|| {
+                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                import::propose_env_pattern(t, &names)
+            });
+            if let Some(pat) = &p.env_pattern {
+                p.rows = import::rows_from_env(t, &entries, pat).map_err(import_failure)?;
+            }
+        }
+    }
+    if p.rows.is_empty() && format != Format::Env {
+        return Err(invalid(NO_ROWS));
+    }
+    Ok(p)
+}
+
+/// The open import. No `Debug`: it holds the file's bytes and values.
+struct Import {
+    /// The id of its `ImportParse`.
+    id: u64,
+    template: String,
+    source: Source,
+    path: Option<PathBuf>,
+    format: Format,
+    headers: Vec<String>,
+    mapping: Option<Mapping>,
+    missing: Vec<String>,
+    env_pattern: Option<String>,
+    preview: import::Preview,
+    /// "Test new keys first" in progress.
+    test: Option<ImportTest>,
+}
+
+/// The tests of an `ImportApply { test_first: true }`, under that command's id.
+struct ImportTest {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    total: usize,
+    left: usize,
+    done: usize,
+    failed: usize,
+    /// The references (as text) whose test passed, with the result.
+    passed: BTreeMap<String, LastTest>,
+    last_progress: Option<Instant>,
+}
+
+/// Is `p` the directory `root` or anywhere under it? Both are compared as given (`..`
+/// resolved) and through their longest existing ancestor's real path, so neither a folder
+/// that does not exist yet nor a symbolic link gets past it.
+fn inside_dir(p: &Path, root: &Path) -> bool {
+    fn lexical(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    fn real(p: &Path) -> PathBuf {
+        let p = lexical(p);
+        let mut rest = Vec::new();
+        let mut at = p.as_path();
+        loop {
+            if let Ok(c) = std::fs::canonicalize(at) {
+                return rest.iter().rev().fold(c, |acc: PathBuf, n| acc.join(n));
+            }
+            match (at.parent(), at.file_name()) {
+                (Some(up), Some(n)) => {
+                    rest.push(n.to_os_string());
+                    at = up;
+                }
+                _ => return p,
+            }
+        }
+    }
+    let (lp, lr) = (lexical(p), lexical(root));
+    lp.starts_with(&lr) || real(p).starts_with(real(root))
+}
+
+/// Move `from/...` (or `template/from/...`) in a folder grant pattern.
+fn renamed_pattern(pat: &str, template: &str, project: Option<(&str, &str)>, to_template: &str) -> Option<String> {
+    let mut segs: Vec<&str> = pat.split('/').collect();
+    if segs.first() != Some(&template) {
+        return None;
+    }
+    match project {
+        None => segs[0] = to_template,
+        Some((from, to)) => {
+            if segs.get(1) != Some(&from) {
+                return None;
+            }
+            segs[1] = to;
+        }
+    }
+    Some(segs.join("/"))
+}
+
+impl State {
+    /// A vault that exists must be open (a locked one refuses with `VaultLocked` before
+    /// anything is written); without a vault there are no keys to read or move.
+    fn need_existing_vault(&mut self) -> Result<(), Failure> {
+        if self.kind.is_some() || self.failed.is_some() { self.need_vault(false) } else { Ok(()) }
+    }
+
+    fn vault_writes(&self) -> u64 {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map_or(0, VaultFile::writes)
+    }
+
+    // --- import ------------------------------------------------------------------------
+
+    /// Drop the open import (its bytes and values are wiped). An `ImportApply` still
+    /// testing finishes now as `Gone`.
+    fn drop_import(&mut self) {
+        if let Some(i) = self.import.take()
+            && let Some(t) = i.test
+        {
+            t.cancel.store(true, Ordering::SeqCst);
+            let why = fail(FailureCode::Gone, "the import was discarded, or the vault locked, before its tests ended");
+            self.out.push(Event::Finished { id: t.id, result: Err(why) });
+        }
+    }
+
+    /// Parse the import's source again (with its options) and preview it against the
+    /// model and the vault as they are now.
+    fn preview_of(&self, t: &Template, src: &Source, name: Option<&str>, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<(Parsed, import::Preview), Failure> {
+        let mut parsed = parse_source(t, src, name, format, mapping, env_pattern)?;
+        let rows = std::mem::take(&mut parsed.rows);
+        let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        let preview = import::preview(&self.conns, &*g, &t.name, rows).map_err(import_failure)?;
+        Ok((parsed, preview))
+    }
+
+    fn template_or_gone(&self, name: &str) -> Result<Template, Failure> {
+        self.conns.template(name).cloned().ok_or_else(|| fail(FailureCode::Gone, format!("the template '{name}' no longer exists")))
+    }
+
+    fn import_parse(&mut self, id: u64, template: String, source: ImportSource, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<Outcome, Failure> {
+        self.drop_import();
+        let t = self.template_or_gone(&template)?;
+        // Replaces and Unchanged are told apart by the current values.
+        self.need_existing_vault()?;
+        let (source, path) = match source {
+            ImportSource::File(p) => {
+                let src = Source::read_file(&p).map_err(read_failure)?;
+                (src, Some(p))
+            }
+            ImportSource::Bytes(s) => (s, None),
+        };
+        let name = path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+        let (parsed, preview) = self.preview_of(&t, &source, name.as_deref(), format, mapping, env_pattern)?;
+        let import = Import {
+            id,
+            template,
+            source,
+            path,
+            format: parsed.format,
+            headers: parsed.headers,
+            mapping: parsed.mapping,
+            missing: parsed.missing,
+            env_pattern: parsed.env_pattern,
+            preview,
+            test: None,
+        };
+        let out = Outcome::Preview(Box::new(self.shown(&import, &t)));
+        self.import = Some(import);
+        Ok(out)
+    }
+
+    fn shown(&self, i: &Import, t: &Template) -> ImportPreview {
+        ImportPreview {
+            import: i.id,
+            template: i.template.clone(),
+            format: i.format,
+            headers: i.headers.clone(),
+            mapping: i.mapping.clone(),
+            missing: i.missing.clone(),
+            env_pattern: i.env_pattern.clone(),
+            rows: i.preview.rows().to_vec(),
+            summary: i.preview.summary(),
+            can_test: t.test.is_some(),
+            path: i.path.clone(),
+        }
+    }
+
+    /// The open import with this id, not being tested.
+    fn import_ready(&self, id: u64) -> Result<(), Failure> {
+        match &self.import {
+            Some(i) if i.id == id && i.test.is_some() => Err(invalid("these keys are being tested")),
+            Some(i) if i.id == id => Ok(()),
+            _ => Err(fail(FailureCode::Gone, "that import is no longer open")),
+        }
+    }
+
+    fn import_remap(&mut self, id: u64, format: Option<Format>, mapping: Option<Mapping>, env_pattern: Option<String>) -> Result<Outcome, Failure> {
+        self.import_ready(id)?;
+        let mut i = self.import.take().expect("checked above");
+        let r = (|| {
+            let t = self.template_or_gone(&i.template)?;
+            self.need_existing_vault()?;
+            let name = i.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+            let (parsed, preview) = self.preview_of(&t, &i.source, name.as_deref(), Some(format.unwrap_or(i.format)), mapping, env_pattern)?;
+            i.format = parsed.format;
+            i.headers = parsed.headers;
+            i.mapping = parsed.mapping;
+            i.missing = parsed.missing;
+            i.env_pattern = parsed.env_pattern;
+            i.preview = preview;
+            Ok(Outcome::Preview(Box::new(self.shown(&i, &t))))
+        })();
+        // A failed remap keeps the import as it was (another mapping may work).
+        self.import = Some(i);
+        r
+    }
+
+    /// Re-check the open import against the model as it is now.
+    fn recheck_import(&mut self) -> Result<Template, Failure> {
+        let i = self.import.as_ref().expect("an open import");
+        let t = match self.conns.template(&i.template) {
+            Some(t) => t.clone(),
+            None => {
+                let why = fail(FailureCode::Gone, format!("the template '{}' no longer exists", i.template));
+                self.import = None;
+                return Err(why);
+            }
+        };
+        self.need_existing_vault()?;
+        let i = self.import.as_ref().expect("an open import");
+        let name = i.path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+        let (_, preview) = self.preview_of(&t, &i.source, name.as_deref(), Some(i.format), i.mapping.clone(), i.env_pattern.clone())?;
+        self.import.as_mut().expect("an open import").preview = preview;
+        Ok(t)
+    }
+
+    /// `ImportApply`: Ok(None) when its tests started (it finishes later).
+    fn import_apply(&mut self, id: u64, import: u64, test_first: bool) -> Result<Option<Outcome>, Failure> {
+        self.import_ready(import)?;
+        let t = self.recheck_import()?;
+        let i = self.import.as_ref().expect("an open import");
+        let refs = i.preview.importable();
+        if refs.is_empty() {
+            return Err(invalid("Nothing in this file can be imported."));
+        }
+        if !test_first {
+            return self.finish_import(None).map(Some);
+        }
+        let Some(test) = t.test.clone() else {
+            return Err(invalid(NO_TEST));
+        };
+        self.writable()?;
+        let mut values = Vec::new();
+        let mut jobs = Vec::with_capacity(refs.len());
+        for r in &refs {
+            for f in t.secret_fields() {
+                if let Some(v) = i.preview.secret(r, f) {
+                    values.push((SecretId::conn(r, f), v.clone()));
+                }
+            }
+            let inst = i.preview.planned(r, self.conns.instance(r)).unwrap_or_else(|| Instance::new(r));
+            jobs.push((r.clone(), target_of(&t, &inst)));
+        }
+        let engine = self.new_engine(Arc::new(Overlay { values, base: self.slot.clone() }))?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (r, target) in jobs {
+            match target {
+                Ok(target) => submit_test(&engine, &self.me, id, target, &test, &cancel),
+                Err(why) => {
+                    let lt = LastTest { at: crate::log::now_utc(), status: None, ms: None, ok: false, error: Some(why) };
+                    let _ = self.me.send(Msg::Tested { run: id, reference: r, result: Some(lt) });
+                }
+            }
+        }
+        let n = refs.len();
+        let it = ImportTest { id, cancel, total: n, left: n, done: 0, failed: 0, passed: BTreeMap::new(), last_progress: None };
+        self.import.as_mut().expect("an open import").test = Some(it);
+        Ok(None)
+    }
+
+    fn import_tested(&mut self, reference: Reference, result: Option<LastTest>) {
+        let now = Instant::now();
+        let Some(t) = self.import.as_mut().and_then(|i| i.test.as_mut()) else { return };
+        t.left -= 1;
+        if let Some(lt) = result {
+            t.done += 1;
+            if lt.ok {
+                t.passed.insert(reference.to_string(), lt);
+            } else {
+                t.failed += 1;
+            }
+        }
+        let end = t.left == 0;
+        if end || t.last_progress.is_none_or(|p| now.duration_since(p) >= PROGRESS_EVERY) {
+            t.last_progress = Some(now);
+            self.out.push(Event::TestProgress { run: t.id, done: t.done, total: t.total, failed: t.failed });
+        }
+        if !end {
+            return;
+        }
+        let t = self.import.as_mut().and_then(|i| i.test.take()).expect("checked above");
+        let result = if t.cancel.load(Ordering::SeqCst) {
+            // Cancelled: nothing is written; the import stays open.
+            Ok(Outcome::Tests { done: t.done, failed: t.failed, cancelled: true })
+        } else {
+            self.refresh();
+            match self.recheck_import() {
+                Ok(_) => self.finish_import(Some((t.passed, t.failed))),
+                Err(e) => Err(e),
+            }
+        };
+        self.out.push(Event::Finished { id: t.id, result });
+    }
+
+    /// Write the open import's importable rows (only the ones that passed, after a test):
+    /// ONE vault write, then `connections.json`. The import is closed after.
+    fn finish_import(&mut self, tested: Option<(BTreeMap<String, LastTest>, usize)>) -> Result<Outcome, Failure> {
+        let failed_tests = tested.as_ref().map_or(0, |t| t.1);
+        let i = self.import.as_mut().expect("an open import");
+        if let Some((passed, _)) = &tested {
+            i.preview.retain(|r| passed.contains_key(&r.to_string()));
+        }
+        let refs = i.preview.importable();
+        let path = i.path.clone();
+        if refs.is_empty() {
+            let s = i.preview.summary();
+            self.import = None;
+            let report = ApplyReport { new: 0, replaced: 0, unchanged: s.unchanged, errors: s.errors };
+            return Ok(Outcome::Imported { report, failed_tests, vault_writes: 0, path });
+        }
+        self.writable()?;
+        for r in &refs {
+            self.touch(r);
+        }
+        self.need_vault(true)?;
+        let preview = self.import.take().expect("an open import").preview;
+        let before = self.vault_writes();
+        let mut next = self.conns.clone();
+        let today = crate::today_utc();
+        let (mut report, mut other) = (None, None);
+        self.with_vault(|v| match import::apply(preview, &mut next, v, &today) {
+            Ok(r) => {
+                report = Some(r);
+                Ok(())
+            }
+            Err(ImportError::VaultFile(e)) => Err(e),
+            Err(e) => {
+                other = Some(e);
+                Ok(())
+            }
+        })?;
+        let vault_writes = self.vault_writes() - before;
+        if let Some(e) = other {
+            return Err(import_failure(e));
+        }
+        if let Some((passed, _)) = tested {
+            for (r, lt) in passed {
+                if let Some(inst) = Reference::parse(&r).ok().and_then(|r| next.instance_mut(&r)) {
+                    inst.last_test = Some(lt);
+                }
+            }
+        }
+        self.save_connections(next)?;
+        Ok(Outcome::Imported { report: report.expect("set by apply"), failed_tests, vault_writes, path })
+    }
+
+    // --- previous keys -----------------------------------------------------------------
+
+    /// The instances of a template, of one project, or of one environment.
+    fn scope(&self, template: &str, project: Option<&str>, environment: Option<&str>) -> Vec<Reference> {
+        self.conns
+            .instances_of(template)
+            .filter(|i| project.is_none_or(|p| i.project.as_deref() == Some(p)) && environment.is_none_or(|e| i.environment == e))
+            .map(Instance::reference)
+            .collect()
+    }
+
+    fn restore_previous(&mut self, template: &str, project: Option<&str>, environment: Option<&str>) -> Result<usize, Failure> {
+        self.template_or_gone(template)?;
+        self.writable()?;
+        self.need_vault(false)?;
+        for r in self.scope(template, project, environment) {
+            self.touch(&r);
+        }
+        let mut next = self.conns.clone();
+        let today = crate::today_utc();
+        let (mut n, mut other) = (0, None);
+        self.with_vault(|v| match import::restore_previous(&mut next, v, template, project, environment, &today) {
+            Ok(k) => {
+                n = k;
+                Ok(())
+            }
+            Err(ImportError::VaultFile(e)) => Err(e),
+            Err(e) => {
+                other = Some(e);
+                Ok(())
+            }
+        })?;
+        if let Some(e) = other {
+            return Err(import_failure(e));
+        }
+        if n > 0 {
+            self.save_connections(next)?;
+        }
+        Ok(n)
+    }
+
+    fn forget_previous(&mut self, template: &str, project: Option<&str>, environment: Option<&str>) -> Result<(), Failure> {
+        let t = self.template_or_gone(template)?;
+        self.need_vault(false)?;
+        let refs = self.scope(template, project, environment);
+        let changes: Vec<Change> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let v = g.vault.as_ref().expect("opened above");
+            refs.iter()
+                .flat_map(|r| t.secret_fields().into_iter().map(move |f| SecretId::conn(r, f)))
+                .filter(|id| v.previous(id).is_some())
+                .map(Change::ForgetPrevious)
+                .collect()
+        };
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(changes))
+    }
+
+    // --- folders and the log -----------------------------------------------------------
+
+    fn save_folders(&mut self, next: Folders) -> Result<(), Failure> {
+        let dir = self.dir()?.clone();
+        dir.save_folders(&next).map_err(|e| fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}")))?;
+        self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
+        self.folders = next;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn set_folder(&mut self, folder: &str, template: &str, on: bool) -> Result<(), Failure> {
+        if folder.is_empty() {
+            return Err(invalid("no folder"));
+        }
+        if on {
+            self.template_or_gone(template)?;
+        }
+        if self.folders.is_on(folder, template) == on {
+            return Ok(());
+        }
+        let mut next = self.folders.clone();
+        next.set_on(folder, template, on);
+        self.save_folders(next)
+    }
+
+    fn call_log(&mut self) -> Result<CallLog, Failure> {
+        Ok(CallLog::new(self.dir()?.root().join("log")))
+    }
+
+    fn read_log(&mut self, template: &str, project: Option<&str>, environment: Option<&str>, last: usize) -> Result<Vec<String>, Failure> {
+        let entries = self.call_log()?.read(template).map_err(log_failure)?;
+        let lines: Vec<String> = entries
+            .iter()
+            .filter(|e| match Reference::parse(&e.connection) {
+                Ok(r) => r.template == template && project.is_none_or(|p| r.project.as_deref() == Some(p)) && environment.is_none_or(|x| r.environment == x),
+                Err(_) => project.is_none() && environment.is_none(),
+            })
+            .map(format_line)
+            .collect();
+        let skip = lines.len().saturating_sub(last);
+        Ok(lines.into_iter().skip(skip).collect())
+    }
+
+    // --- export ------------------------------------------------------------------------
+
+    fn export_templates(&mut self, path: PathBuf) -> Result<PathBuf, Failure> {
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| invalid("not a file name"))?.to_string();
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let root = self.dir()?.root().to_path_buf();
+        if inside_dir(&parent, &root) {
+            return Err(invalid("choose a folder outside the vault folder."));
+        }
+        let instances: Vec<String> = self.conns.instances.iter().map(|i| i.reference().to_string()).collect();
+        let v = serde_json::json!({
+            "ferrum_connections_export": 1,
+            "contains_no_keys": true,
+            "templates": self.conns.templates,
+            "instances": instances,
+        });
+        let mut b = serde_json::to_vec_pretty(&v).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+        b.push(b'\n');
+        crate::vault_file::write_atomic(&parent, &name, &b).map_err(|e| fail(FailureCode::Io, format!("{}: {e}", path.display())))?;
+        Ok(path)
+    }
+
+    // --- rename ------------------------------------------------------------------------
+
+    /// Move the keys of each `(old, new)` instance to the new name in ONE vault write,
+    /// with their previous values and dates. Nothing to do without an open vault.
+    fn move_secrets(&mut self, moves: &[(Reference, Reference)]) -> Result<(), Failure> {
+        if !self.is_open() {
+            return Ok(());
+        }
+        let map: BTreeMap<String, &Reference> = moves.iter().map(|(a, b)| (a.to_string(), b)).collect();
+        let today = crate::today_utc();
+        let changes: Vec<Change> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let v = g.vault.as_ref().expect("checked above");
+            let mut changes = Vec::new();
+            for id in v.ids() {
+                let Some((r, f)) = id.conn_parts() else { continue };
+                let Some(to) = map.get(r) else { continue };
+                let new = SecretId::conn(to, f);
+                let changed = v.changed(&id).unwrap_or(&today).to_string();
+                let value = v.get(&id).expect("listed by ids").clone();
+                if let Some(prev) = v.previous(&id) {
+                    changes.push(Change::Set { id: new.clone(), value: prev.clone(), keep_previous: false, changed: changed.clone() });
+                    changes.push(Change::Set { id: new, value, keep_previous: true, changed });
+                } else {
+                    changes.push(Change::Set { id: new, value, keep_previous: false, changed });
+                }
+                changes.push(Change::Remove(id));
+            }
+            changes
+        };
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(changes))
+    }
+
+    /// Rename instances (`next` holds them renamed): their keys move first, then
+    /// `connections.json` is saved; when that fails the keys move back, so a field shown
+    /// as set always has its value.
+    fn rename_instances(&mut self, next: Connections, moves: Vec<(Reference, Reference)>) -> Result<(), Failure> {
+        next.validate().map_err(invalid)?;
+        // Results of tests begun before the rename are stale under both names.
+        for (a, b) in &moves {
+            self.touch(a);
+            self.touch(b);
+        }
+        self.move_secrets(&moves)?;
+        if let Err(e) = self.save_connections(next) {
+            let back: Vec<(Reference, Reference)> = moves.into_iter().map(|(a, b)| (b, a)).collect();
+            if let Err(e2) = self.move_secrets(&back) {
+                log::warn!("vault: the keys of a failed rename could not be moved back: {e2}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn rename_folders(&mut self, template: &str, project: Option<(&str, &str)>, to_template: &str) {
+        let mut next = self.folders.clone();
+        for f in next.0.values_mut() {
+            if project.is_none() {
+                for t in f.on.iter_mut().filter(|t| *t == template) {
+                    *t = to_template.to_string();
+                }
+            }
+            f.reads = std::mem::take(&mut f.reads)
+                .into_iter()
+                .map(|(pat, r)| (renamed_pattern(&pat, template, project, to_template).unwrap_or(pat), r))
+                .collect();
+        }
+        if next != self.folders
+            && let Err(e) = self.save_folders(next)
+        {
+            log::warn!("vault: {FOLDERS_FILE} could not follow a rename: {e}");
+        }
+    }
+
+    fn rename_template(&mut self, from: &str, to: &str) -> Result<(), Failure> {
+        self.template_or_gone(from)?;
+        if from == to {
+            return Ok(());
+        }
+        check_template_name(to).map_err(invalid)?;
+        if self.conns.template(to).is_some() {
+            return Err(invalid(format!("a template named '{to}' exists")));
+        }
+        self.writable()?;
+        self.need_existing_vault()?;
+        let mut next = self.conns.clone();
+        next.template_mut(from).expect("checked above").name = to.to_string();
+        let mut moves = Vec::new();
+        for i in next.instances.iter_mut().filter(|i| i.template == from) {
+            let old = i.reference();
+            i.template = to.to_string();
+            moves.push((old, i.reference()));
+        }
+        self.rename_instances(next, moves)?;
+        self.rename_folders(from, None, to);
+        // The call log follows (best effort: it is a record, not a setting).
+        if let Ok(log) = self.call_log() {
+            for (a, b) in [(format!("{from}.jsonl"), format!("{to}.jsonl")), (format!("{from}.old.jsonl"), format!("{to}.old.jsonl"))] {
+                let (a, b) = (log.dir().join(a), log.dir().join(b));
+                if a.exists() && !b.exists() {
+                    let _ = std::fs::rename(a, b);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate_template(&mut self, from: &str, to: &str) -> Result<(), Failure> {
+        let mut t = self.template_or_gone(from)?;
+        t.name = to.to_string();
+        let mut next = self.conns.clone();
+        next.add_template(t).map_err(invalid)?;
+        self.save_connections(next)
+    }
+
+    fn rename_project(&mut self, template: &str, from: &str, to: &str) -> Result<(), Failure> {
+        let t = self.template_or_gone(template)?;
+        if !t.has_projects {
+            return Err(invalid(format!("the template {template} has no projects")));
+        }
+        if !self.conns.instances_of(template).any(|i| i.project.as_deref() == Some(from)) {
+            return Err(fail(FailureCode::Gone, format!("{template} has no project '{from}'")));
+        }
+        if from == to {
+            return Ok(());
+        }
+        check_project_name(to).map_err(invalid)?;
+        if self.conns.instances_of(template).any(|i| i.project.as_deref() == Some(to)) {
+            return Err(invalid(format!("{template} has a project '{to}' already")));
+        }
+        self.writable()?;
+        self.need_existing_vault()?;
+        let mut next = self.conns.clone();
+        let mut moves = Vec::new();
+        for i in next.instances.iter_mut().filter(|i| i.template == template && i.project.as_deref() == Some(from)) {
+            let old = i.reference();
+            i.project = Some(to.to_string());
+            moves.push((old, i.reference()));
+        }
+        self.rename_instances(next, moves)?;
+        self.rename_folders(template, Some((from, to)), template);
+        Ok(())
+    }
+
+    // --- Forget All Keys ---------------------------------------------------------------
+
+    /// Every field becomes not set (`connections.json` first, as every removal), then
+    /// every connection key leaves the vault in one write.
+    fn forget_all_keys(&mut self) -> Result<(), Failure> {
+        self.writable()?;
+        self.need_existing_vault()?;
+        let refs: Vec<Reference> = self.conns.instances.iter().map(Instance::reference).collect();
+        for r in &refs {
+            self.touch(r);
+        }
+        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) {
+            let mut next = self.conns.clone();
+            for i in &mut next.instances {
+                i.fields_set.clear();
+            }
+            self.save_connections(next)?;
+        }
+        if !self.is_open() {
+            return Ok(());
+        }
+        let ids: Vec<SecretId> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            g.vault.as_ref().map(|v| v.ids().filter(|id| id.conn_parts().is_some()).collect()).unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.with_vault(|v| v.apply(ids.into_iter().map(Change::Remove).collect()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystore::MemoryKeyStore;
+
+    fn state() -> (tempfile::TempDir, State, Receiver<Event>) {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = ServiceConfig {
+            config_dir: d.path().join("config"),
+            keystore: Arc::new(MemoryKeyStore::new()),
+            clock: Arc::new(crate::engine::SystemClock::new()),
+            kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
+            os_roots: false,
+            version: "test".into(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let (me, _) = mpsc::channel();
+        (d, State::new(cfg, tx, Arc::new(|| {}), me), rx)
+    }
+
+    fn run(st: &mut State, rx: &Receiver<Event>, c: Command) -> Result<Outcome, Failure> {
+        st.handle(7, c);
+        rx.try_iter().find_map(|e| match e {
+            Event::Finished { result, .. } => Some(result),
+            _ => None,
+        })
+        .expect("Finished")
+    }
+
+    fn template(name: &str) -> Template {
+        serde_json::from_value(serde_json::json!({
+            "name": name, "base_url": "https://example.invalid/p/{project}/{env}", "has_projects": true,
+            "environments": [{"name": "stage"}], "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"}
+        }))
+        .unwrap()
+    }
+
+    fn save(st: &mut State, rx: &Receiver<Event>, r: &str) {
+        let secrets = vec![("public_key".to_string(), SecretValue::from_str_copy("pk-public-0001")), ("secret_key".to_string(), SecretValue::from_str_copy("sk-canary-0001"))];
+        let instance = Instance::new(&Reference::parse(r).unwrap());
+        run(st, rx, Command::SaveInstance { instance, secrets, keep_previous: false, test_first: false }).unwrap();
+    }
+
+    /// Every field shown as set has its value in the vault.
+    fn consistent(st: &State) {
+        let g = st.slot.read().unwrap();
+        let v = g.vault.as_ref().expect("open");
+        for i in &st.conns.instances {
+            for f in i.fields_set.keys() {
+                assert!(v.get(&SecretId::conn(&i.reference(), f)).is_some(), "{} #{f} is shown as set without its value", i.reference());
+            }
+        }
+    }
+
+    /// Handle `c`: its result and the number of snapshots it sent.
+    fn run_counted(st: &mut State, rx: &Receiver<Event>, c: Command) -> (Result<Outcome, Failure>, usize) {
+        st.handle(7, c);
+        let mut snaps = 0;
+        let mut result = None;
+        for e in rx.try_iter() {
+            match e {
+                Event::Snapshot(_) => snaps += 1,
+                Event::Finished { result: r, .. } => result = Some(r),
+                _ => {}
+            }
+        }
+        (result.expect("Finished"), snaps)
+    }
+
+    #[test]
+    fn batched_removals_write_once_and_a_gone_reference_changes_nothing() {
+        let (_d, mut st, rx) = state();
+        run(&mut st, &rx, Command::Load).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        for p in ["a", "b", "c", "d"] {
+            save(&mut st, &rx, &format!("catalogs/{p}/stage"));
+        }
+        let r = |p: &str| Reference::parse(&format!("catalogs/{p}/stage")).unwrap();
+        let ids = |st: &State| -> Vec<String> { st.slot.read().unwrap().vault.as_ref().unwrap().ids().map(|i| i.as_str().to_string()).collect() };
+        let counts = |st: &State| (st.json_writes, st.vault_writes());
+
+        // one reference is gone: nothing changes
+        let before = counts(&st);
+        let (res, _) = run_counted(&mut st, &rx, Command::RemoveKeysOf { references: vec![r("a"), r("b"), r("zz")] });
+        assert_eq!(res.unwrap_err().code, FailureCode::Gone);
+        let (res, _) = run_counted(&mut st, &rx, Command::DeleteInstances { references: vec![r("a"), r("zz")] });
+        assert_eq!(res.unwrap_err().code, FailureCode::Gone);
+        assert_eq!(counts(&st), before);
+        assert_eq!(st.conns.instances.len(), 4);
+        assert_eq!(ids(&st).len(), 8);
+
+        // the keys of two: one json write, one vault write, one snapshot
+        let (res, snaps) = run_counted(&mut st, &rx, Command::RemoveKeysOf { references: vec![r("a"), r("b")] });
+        res.unwrap();
+        assert_eq!(snaps, 1);
+        assert_eq!(counts(&st), (before.0 + 1, before.1 + 1));
+        assert!(st.conns.instance(&r("a")).unwrap().fields_set.is_empty() && st.conns.instance(&r("b")).unwrap().fields_set.is_empty());
+        assert_eq!(st.conns.instances.len(), 4, "the instances stay");
+        assert!(ids(&st).iter().all(|i| i.starts_with("conn:catalogs/c/") || i.starts_with("conn:catalogs/d/")), "{:?}", ids(&st));
+        consistent(&st);
+
+        // two instances deleted: the same
+        let before = counts(&st);
+        let (res, snaps) = run_counted(&mut st, &rx, Command::DeleteInstances { references: vec![r("a"), r("c")] });
+        res.unwrap();
+        assert_eq!(snaps, 1);
+        assert_eq!(counts(&st), (before.0 + 1, before.1 + 1));
+        let left: Vec<String> = st.conns.instances.iter().map(|i| i.reference().to_string()).collect();
+        assert_eq!(left, ["catalogs/b/stage", "catalogs/d/stage"]);
+        assert!(ids(&st).iter().all(|i| i.starts_with("conn:catalogs/d/")), "{:?}", ids(&st));
+        consistent(&st);
+    }
+
+    #[test]
+    fn a_failed_json_save_never_leaves_a_field_set_without_its_value() {
+        let (_d, mut st, rx) = state();
+        run(&mut st, &rx, Command::Load).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        save(&mut st, &rx, "catalogs/a/stage");
+        save(&mut st, &rx, "catalogs/b/stage");
+        let a = Reference::parse("catalogs/a/stage").unwrap();
+        st.fail_json = true;
+        for c in [Command::RemoveKeys { reference: a.clone() }, Command::DeleteInstance { reference: a.clone() }, Command::DeleteTemplate { name: "catalogs".into() }] {
+            assert_eq!(run(&mut st, &rx, c).unwrap_err().code, FailureCode::Io);
+            assert_eq!(st.conns.instances.len(), 2);
+            assert_eq!(st.conns.instance(&a).unwrap().fields_set.len(), 2);
+            consistent(&st);
+        }
+        st.fail_json = false;
+        run(&mut st, &rx, Command::RemoveKeys { reference: a.clone() }).unwrap();
+        consistent(&st);
+        run(&mut st, &rx, Command::DeleteTemplate { name: "catalogs".into() }).unwrap();
+        assert!(st.slot.read().unwrap().vault.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_json_save_moves_renamed_keys_back() {
+        let (_d, mut st, rx) = state();
+        run(&mut st, &rx, Command::Load).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        save(&mut st, &rx, "catalogs/a/stage");
+        save(&mut st, &rx, "catalogs/b/stage");
+        st.fail_json = true;
+        let renames = [
+            Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() },
+            Command::RenameProject { template: "catalogs".into(), from: "a".into(), to: "c".into() },
+        ];
+        for c in renames {
+            assert_eq!(run(&mut st, &rx, c).unwrap_err().code, FailureCode::Io);
+            assert!(st.conns.template("catalogs").is_some());
+            assert!(st.conns.instance(&Reference::parse("catalogs/a/stage").unwrap()).is_some());
+            consistent(&st);
+            assert_eq!(st.slot.read().unwrap().vault.as_ref().unwrap().len(), 4);
+        }
+        st.fail_json = false;
+        run(&mut st, &rx, Command::RenameProject { template: "catalogs".into(), from: "a".into(), to: "c".into() }).unwrap();
+        run(&mut st, &rx, Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() }).unwrap();
+        consistent(&st);
+        let g = st.slot.read().unwrap();
+        let ids: Vec<String> = g.vault.as_ref().unwrap().ids().map(|i| i.as_str().to_string()).collect();
+        assert_eq!(ids.len(), 4);
+        assert!(ids.iter().all(|i| i.starts_with("conn:towns/c/") || i.starts_with("conn:towns/b/")), "{ids:?}");
+    }
+}

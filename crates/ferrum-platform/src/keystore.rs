@@ -1,5 +1,7 @@
 //! The one item Ferrum keeps in the OS credential store: the key
-//! of the Connections vault. Feature `keystore`.
+//! of the vault file, service `Ferrum Vault`. Feature `keystore`. (A development build of
+//! before the rename to Vault kept it under the service `Ferrum Connections`; the vault
+//! moves it. This module only reads, writes and deletes by name.)
 //!
 //! * Windows: Credential Manager, `CredReadW` / `CredWriteW` / `CredDeleteW`, type
 //!   `CRED_TYPE_GENERIC`, persist `CRED_PERSIST_LOCAL_MACHINE`, target name
@@ -108,7 +110,7 @@ mod imp {
     pub fn write(service: &str, account: &str, secret: &[u8]) -> Result<(), Error> {
         let name = target(service, account);
         let user = wide(account);
-        let comment = wide("Key of Ferrum's Connections vault");
+        let comment = wide("Key of Ferrum's vault");
         let mut blob = secret.to_vec();
         let cred = CREDENTIALW {
             Flags: 0,
@@ -198,6 +200,7 @@ mod imp {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    /// The Secret Service gets 5 s to answer.
     const LIMIT: Duration = Duration::from_secs(5);
 
     fn map(e: SsError) -> Error {
@@ -282,9 +285,9 @@ mod tests {
     #[test]
     fn linux_without_secret_service_is_unavailable() {
         const { assert!(!HAS_BACKEND) };
-        assert!(matches!(read("Ferrum Connections test", "a"), Err(Error::Unavailable(_))));
-        assert!(matches!(write("Ferrum Connections test", "a", b"x"), Err(Error::Unavailable(_))));
-        assert!(matches!(delete("Ferrum Connections test", "a"), Err(Error::Unavailable(_))));
+        assert!(matches!(read("Ferrum Vault test", "a"), Err(Error::Unavailable(_))));
+        assert!(matches!(write("Ferrum Vault test", "a", b"x"), Err(Error::Unavailable(_))));
+        assert!(matches!(delete("Ferrum Vault test", "a"), Err(Error::Unavailable(_))));
     }
 
     /// The real store of this OS: write, read back, replace, delete. Touches the user's
@@ -293,7 +296,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_store_round_trip() {
-        let (svc, acc) = ("Ferrum Connections test", "round-trip-v1");
+        let (svc, acc) = ("Ferrum Vault test", "round-trip-v1");
         let _ = delete(svc, acc);
         assert_eq!(read(svc, acc).unwrap(), None);
         write(svc, acc, b"first value").unwrap();

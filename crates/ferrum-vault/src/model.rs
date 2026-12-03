@@ -1,0 +1,901 @@
+//! The connection model: templates × projects × environments,
+//! instances and their names, the per-folder switches. Plain data with `serde`; members a
+//! newer Ferrum wrote and this one does not know are kept on rewrite (`extra`). Nothing
+//! here holds a secret: the values are in the vault, an instance only records which fields
+//! are set, their lengths and dates.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const MAX_TEMPLATES: usize = 64;
+pub const MAX_INSTANCES_PER_TEMPLATE: usize = 2000;
+pub const MAX_INSTANCES: usize = 10_000;
+pub const MAX_ENVIRONMENTS: usize = 16;
+pub const MAX_NOTES: usize = 32 * 1024;
+pub const MAX_EXTRA_SECRET_HEADERS: usize = 3;
+pub const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+pub const RESERVED_TEMPLATE_NAMES: [&str; 2] = ["ferrum", "mcp"];
+
+/// A refused name, reference, template or instance; the message is one sentence for the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelError(pub String);
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+fn err<T>(s: impl Into<String>) -> Result<T, ModelError> {
+    Err(ModelError(s.into()))
+}
+
+fn lower_alnum(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit()
+}
+
+/// `[a-z][a-z0-9-]{0,31}`, not `ferrum` or `mcp`.
+pub fn check_template_name(s: &str) -> Result<(), ModelError> {
+    check_env_like(s, "template")?;
+    if RESERVED_TEMPLATE_NAMES.contains(&s) {
+        return err(format!("the name '{s}' is reserved"));
+    }
+    Ok(())
+}
+
+/// `[a-z][a-z0-9-]{0,31}`.
+pub fn check_environment_name(s: &str) -> Result<(), ModelError> {
+    check_env_like(s, "environment")
+}
+
+fn check_env_like(s: &str, what: &str) -> Result<(), ModelError> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() || !b.iter().all(|&c| lower_alnum(c) || c == b'-') {
+        return err(format!("'{s}' is not a valid {what} name (a-z, 0-9 and -, starting with a letter, at most 32)"));
+    }
+    Ok(())
+}
+
+/// `[a-z0-9][a-z0-9._-]{0,63}` (so never `.` or `..`).
+pub fn check_project_name(s: &str) -> Result<(), ModelError> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 64 || !lower_alnum(b[0]) || !b.iter().all(|&c| lower_alnum(c) || matches!(c, b'.' | b'_' | b'-')) {
+        return err(format!("'{s}' is not a valid project name (a-z, 0-9, '.', '_' and -, starting with a letter or digit, at most 64)"));
+    }
+    Ok(())
+}
+
+/// A secret or plain auth field name, and a variable name: `[a-z][a-z0-9_]{0,31}`.
+pub fn check_field_name(s: &str) -> Result<(), ModelError> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() || !b.iter().all(|&c| lower_alnum(c) || c == b'_') {
+        return err(format!("'{s}' is not a valid field name (a-z, 0-9 and _, starting with a letter, at most 32)"));
+    }
+    Ok(())
+}
+
+/// A project or environment name as imported ("Big Catalog_2") → its normal form
+/// ("big-catalog-2"): trimmed, lower case, spaces and `_` to `-`.
+pub fn normalise_name(s: &str) -> String {
+    s.trim().chars().map(|c| if c == ' ' || c == '_' { '-' } else { c.to_ascii_lowercase() }).collect()
+}
+
+/// Header names a template may never set.
+fn header_forbidden_for_template(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "host" | "content-length" | "transfer-encoding" | "connection" | "cookie") || n.starts_with("proxy-")
+}
+
+/// Header names the agent may never set, so a template may not
+/// list them in `agent_headers` either.
+fn header_forbidden_for_agent(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    header_forbidden_for_template(&n) || n == "authorization" || n == "forwarded" || n.starts_with("x-forwarded-")
+}
+
+/// `[A-Za-z0-9-]{1,64}`.
+pub fn check_header_name(s: &str) -> Result<(), ModelError> {
+    if s.is_empty() || s.len() > 64 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return err(format!("'{s}' is not a valid header name"));
+    }
+    Ok(())
+}
+
+fn check_header_value(name: &str, v: &str) -> Result<(), ModelError> {
+    if v.len() > 1024 || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return err(format!("the value of header {name} must be visible ASCII, at most 1024 bytes"));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// References
+
+/// The name of one instance: `template/project/environment`, or `template/environment` for
+/// a template without projects. Compared exactly.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Reference {
+    pub template: String,
+    pub project: Option<String>,
+    pub environment: String,
+}
+
+impl Reference {
+    pub fn new(template: &str, project: Option<&str>, environment: &str) -> Result<Self, ModelError> {
+        check_env_like(template, "template")?;
+        if let Some(p) = project {
+            check_project_name(p)?;
+        }
+        check_environment_name(environment)?;
+        Ok(Reference { template: template.into(), project: project.map(Into::into), environment: environment.into() })
+    }
+
+    pub fn parse(s: &str) -> Result<Self, ModelError> {
+        let parts: Vec<&str> = s.split('/').collect();
+        match parts.as_slice() {
+            [t, e] => Reference::new(t, None, e),
+            [t, p, e] => Reference::new(t, Some(p), e),
+            _ => err(format!("'{s}' is not a connection name (template/project/environment)")),
+        }
+    }
+}
+
+impl fmt::Display for Reference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.project {
+            Some(p) => write!(f, "{}/{}/{}", self.template, p, self.environment),
+            None => write!(f, "{}/{}", self.template, self.environment),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Templates
+
+/// Whether reads in an environment run without a card. Default `ask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reads {
+    #[default]
+    Ask,
+    Allow,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Environment {
+    pub name: String,
+    #[serde(default)]
+    pub protected: bool,
+    #[serde(default)]
+    pub reads: Reads,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Environment {
+    pub fn new(name: &str) -> Self {
+        Environment { name: name.into(), protected: false, reads: Reads::Ask, base_url: None, extra: Map::new() }
+    }
+}
+
+fn d_token() -> String {
+    "token".into()
+}
+fn d_username() -> String {
+    "username".into()
+}
+fn d_password() -> String {
+    "password".into()
+}
+fn d_value() -> String {
+    "value".into()
+}
+fn d_true() -> bool {
+    true
+}
+
+/// The auth scheme and the names of its fields. The field names
+/// are the template's own; the defaults are `token`, `username` / `password`, `value`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "scheme", rename_all = "lowercase")]
+pub enum Auth {
+    /// `Authorization: Bearer <token>`.
+    Bearer {
+        #[serde(default = "d_token")]
+        token: String,
+    },
+    /// `Authorization: Basic <base64(username ":" password)>`. With `username_is_secret:
+    /// false` the user name is a plain per-instance value ([`Instance::plain`]).
+    Basic {
+        #[serde(default = "d_username")]
+        username: String,
+        #[serde(default = "d_password")]
+        password: String,
+        #[serde(default = "d_true")]
+        username_is_secret: bool,
+    },
+    /// `<header>: <prefix><value>`.
+    Header {
+        header: String,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default = "d_value")]
+        value: String,
+    },
+    /// `<param>=<value>` appended to the query.
+    Query {
+        param: String,
+        #[serde(default = "d_value")]
+        value: String,
+    },
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtraSecretHeader {
+    pub header: String,
+    pub field: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestRequest {
+    pub method: String,
+    pub path: String,
+    #[serde(default = "d_expect")]
+    pub expect: String,
+}
+
+fn d_expect() -> String {
+    "200-299".into()
+}
+
+impl TestRequest {
+    /// The expected statuses: `"200-299"`, `"200"`, `"200,204,300-399"`.
+    pub fn expects(&self, status: u16) -> bool {
+        parse_expect(&self.expect).is_ok_and(|r| r.iter().any(|&(a, b)| (a..=b).contains(&status)))
+    }
+}
+
+fn parse_expect(s: &str) -> Result<Vec<(u16, u16)>, ModelError> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let part = part.trim();
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let p = |x: &str| x.trim().parse::<u16>().ok().filter(|v| (100..=599).contains(v));
+        match (p(a), p(b)) {
+            (Some(a), Some(b)) if a <= b => out.push((a, b)),
+            _ => return err(format!("'{s}' is not a list of statuses (like 200-299)")),
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    #[serde(default = "d_rate")]
+    pub per_second: u32,
+    #[serde(default = "d_concurrent")]
+    pub concurrent: u32,
+    #[serde(default = "d_timeout")]
+    pub timeout_secs: u32,
+}
+
+fn d_rate() -> u32 {
+    5
+}
+fn d_concurrent() -> u32 {
+    4
+}
+fn d_timeout() -> u32 {
+    30
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { per_second: 5, concurrent: 4, timeout_secs: 30 }
+    }
+}
+
+/// The stored OpenAPI document's source (the document itself is).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenApiRef {
+    pub source: String,
+    #[serde(default)]
+    pub fetched: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub operations: Option<u64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+fn d_methods() -> Vec<String> {
+    ["GET", "HEAD", "POST", "PUT", "PATCH"].iter().map(|s| s.to_string()).collect()
+}
+
+/// A connection type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Template {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub has_projects: bool,
+    pub environments: Vec<Environment>,
+    pub auth: Auth,
+    #[serde(default)]
+    pub extra_secret_headers: Vec<ExtraSecretHeader>,
+    /// GET, HEAD, POST, PUT, PATCH by default; DELETE off.
+    #[serde(default = "d_methods")]
+    pub methods: Vec<String>,
+    /// `POST` path patterns that are reads (path-pattern syntax, `*` = one segment).
+    #[serde(default)]
+    pub read_posts: Vec<String>,
+    #[serde(default)]
+    pub fixed_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub agent_headers: Vec<String>,
+    #[serde(default)]
+    pub test: Option<TestRequest>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub openapi: Option<OpenApiRef>,
+    #[serde(default)]
+    pub allow_http: bool,
+    #[serde(default)]
+    pub allow_encoded_slash: bool,
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    #[serde(default)]
+    pub log_bodies: bool,
+    #[serde(default)]
+    pub log_query_values: bool,
+    #[serde(default)]
+    pub allow_in_routines: bool,
+    /// Non-secret per-instance variables usable as `{name}` in base URLs.
+    #[serde(default)]
+    pub vars: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The light structural check of a base URL done here: scheme, a host, no whitespace or
+/// control characters, placeholders only from `allowed`. The exact rule of
+///  (no user info, query, fragment, dot segments; IDNA; loopback for
+/// `http`) belongs to the request engine (`engine::url`), which checks it at
+/// save and again before every request.
+fn check_base_url_shape(url: &str, allowed: &[&str]) -> Result<(), ModelError> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return err(format!("the base URL '{url}' must start with https://"));
+    };
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return err("the base URL contains spaces or control characters");
+    }
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return err(format!("the base URL '{url}' has no host"));
+    }
+    let mut s = url;
+    while let Some(i) = s.find('{') {
+        let Some(j) = s[i..].find('}') else {
+            return err(format!("the base URL '{url}' has an unclosed {{"));
+        };
+        let name = &s[i + 1..i + j];
+        if !allowed.contains(&name) {
+            return err(format!("the base URL uses {{{name}}}, which is not a placeholder of this template"));
+        }
+        s = &s[i + j + 1..];
+    }
+    if s.contains('}') {
+        return err(format!("the base URL '{url}' has a stray }}"));
+    }
+    Ok(())
+}
+
+/// A `read_posts` pattern: a path starting with `/`, segments of path characters or `*`.
+fn check_path_pattern(p: &str) -> Result<(), ModelError> {
+    let ok = p.starts_with('/')
+        && p.len() <= 2048
+        && p[1..].split('/').all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\')));
+    if ok { Ok(()) } else { err(format!("'{p}' is not a path pattern (like /api/search or /api/*/search)")) }
+}
+
+impl Template {
+    /// The names of the secret fields an instance holds in the vault, in order.
+    pub fn secret_fields(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = match &self.auth {
+            Auth::Bearer { token } => vec![token],
+            Auth::Basic { username, password, username_is_secret } => {
+                if *username_is_secret {
+                    vec![username, password]
+                } else {
+                    vec![password]
+                }
+            }
+            Auth::Header { value, .. } | Auth::Query { value, .. } => vec![value],
+            Auth::None => vec![],
+        };
+        v.extend(self.extra_secret_headers.iter().map(|h| h.field.as_str()));
+        v
+    }
+
+    /// Auth fields that are plain per-instance values (the Basic user name with
+    /// `username_is_secret: false`).
+    pub fn plain_fields(&self) -> Vec<&str> {
+        match &self.auth {
+            Auth::Basic { username, username_is_secret: false, .. } => vec![username],
+            _ => vec![],
+        }
+    }
+
+    /// Every auth field, secret or plain, in the scheme's order (user name before password).
+    pub fn auth_fields(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = match &self.auth {
+            Auth::Basic { username, password, .. } => vec![username, password],
+            _ => return self.secret_fields(),
+        };
+        v.extend(self.extra_secret_headers.iter().map(|h| h.field.as_str()));
+        v
+    }
+
+    pub fn environment(&self, name: &str) -> Option<&Environment> {
+        self.environments.iter().find(|e| e.name == name)
+    }
+
+    /// The shape check of an instance's base URL override (placeholders of this template).
+    pub fn check_instance_base_url(&self, url: &str) -> Result<(), ModelError> {
+        check_base_url_shape(url, &self.placeholders())
+    }
+
+    fn placeholders(&self) -> Vec<&str> {
+        let mut v = vec!["env"];
+        if self.has_projects {
+            v.push("project");
+        }
+        v.extend(self.vars.iter().map(String::as_str));
+        v
+    }
+
+    /// Every rule that does not need the network.
+    pub fn validate(&self) -> Result<(), ModelError> {
+        check_template_name(&self.name)?;
+        if self.description.chars().count() > 200 || self.description.contains(['\n', '\r']) {
+            return err("the description must be one line of at most 200 characters");
+        }
+        for v in &self.vars {
+            check_field_name(v).map_err(|e| ModelError(format!("variable: {e}")))?;
+            if v == "env" || v == "project" {
+                return err(format!("'{v}' is a reserved placeholder name"));
+            }
+        }
+        let ph = self.placeholders();
+        check_base_url_shape(&self.base_url, &ph)?;
+        if self.environments.is_empty() {
+            return err("a template needs at least one environment");
+        }
+        if self.environments.len() > MAX_ENVIRONMENTS {
+            return err(format!("at most {MAX_ENVIRONMENTS} environments"));
+        }
+        for (i, e) in self.environments.iter().enumerate() {
+            check_environment_name(&e.name)?;
+            if self.environments[..i].iter().any(|o| o.name == e.name) {
+                return err(format!("the environment '{}' is listed twice", e.name));
+            }
+            if let Some(u) = &e.base_url {
+                check_base_url_shape(u, &ph)?;
+            }
+        }
+        // Auth fields: valid, distinct; header names allowed.
+        let mut fields: Vec<&str> = self.secret_fields();
+        fields.extend(self.plain_fields());
+        for (i, f) in fields.iter().enumerate() {
+            check_field_name(f)?;
+            if fields[..i].contains(f) {
+                return err(format!("the field '{f}' is used twice"));
+            }
+        }
+        if self.extra_secret_headers.len() > MAX_EXTRA_SECRET_HEADERS {
+            return err(format!("at most {MAX_EXTRA_SECRET_HEADERS} extra secret headers"));
+        }
+        let mut secret_headers: Vec<&str> = self.extra_secret_headers.iter().map(|h| h.header.as_str()).collect();
+        match &self.auth {
+            Auth::Header { header, prefix, .. } => {
+                secret_headers.push(header);
+                if let Some(p) = prefix {
+                    check_header_value(header, p)?;
+                }
+            }
+            Auth::Query { param, .. } if param.is_empty() || param.len() > 64 || !param.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) => {
+                return err(format!("'{param}' is not a valid query parameter name"));
+            }
+            _ => {}
+        }
+        for h in &secret_headers {
+            check_header_name(h)?;
+            if header_forbidden_for_template(h) {
+                return err(format!("the header {h} cannot carry a key"));
+            }
+        }
+        for (i, m) in self.methods.iter().enumerate() {
+            if !METHODS.contains(&m.as_str()) {
+                return err(format!("'{m}' is not a method Ferrum sends (GET, HEAD, POST, PUT, PATCH, DELETE)"));
+            }
+            if self.methods[..i].contains(m) {
+                return err(format!("the method {m} is listed twice"));
+            }
+        }
+        for p in &self.read_posts {
+            check_path_pattern(p)?;
+        }
+        for (k, v) in &self.fixed_headers {
+            check_header_name(k)?;
+            if header_forbidden_for_template(k) || k.eq_ignore_ascii_case("authorization") {
+                return err(format!("the header {k} cannot be a fixed header"));
+            }
+            check_header_value(k, v)?;
+        }
+        for h in &self.agent_headers {
+            check_header_name(h)?;
+            if header_forbidden_for_agent(h) || secret_headers.iter().any(|s| s.eq_ignore_ascii_case(h)) {
+                return err(format!("the agent may not set the header {h}"));
+            }
+        }
+        if let Some(t) = &self.test {
+            if t.method != "GET" && t.method != "HEAD" {
+                return err("the test request's method must be GET or HEAD");
+            }
+            if !t.path.starts_with('/') || t.path.len() > 2048 || t.path.contains(['?', '#', ' ']) {
+                return err("the test request's path must start with / and have no query");
+            }
+            parse_expect(&t.expect)?;
+        }
+        let l = &self.limits;
+        if !(1..=100).contains(&l.per_second) {
+            return err("requests per second must be 1 to 100");
+        }
+        if !(1..=8).contains(&l.concurrent) {
+            return err("requests at once must be 1 to 8");
+        }
+        if !(1..=120).contains(&l.timeout_secs) {
+            return err("the timeout must be 1 to 120 seconds");
+        }
+        if self.notes.len() > MAX_NOTES {
+            return err("the notes are longer than 32 KiB");
+        }
+        Ok(())
+    }
+
+    /// The instance's base URL with its placeholders replaced:
+    /// the instance's, else the environment's, else the template's. A value must match
+    /// `[a-z0-9][a-z0-9.-]{0,62}`. The engine applies the full rule to the result.
+    pub fn effective_base_url(&self, inst: &Instance) -> Result<String, ModelError> {
+        let raw = inst
+            .base_url
+            .as_deref()
+            .or_else(|| self.environment(&inst.environment).and_then(|e| e.base_url.as_deref()))
+            .unwrap_or(&self.base_url);
+        let mut out = String::with_capacity(raw.len() + 32);
+        let mut s = raw;
+        while let Some(i) = s.find('{') {
+            out.push_str(&s[..i]);
+            let j = s[i..].find('}').ok_or_else(|| ModelError("unclosed placeholder".into()))?;
+            let name = &s[i + 1..i + j];
+            let value = match name {
+                "env" => Some(inst.environment.as_str()),
+                "project" => inst.project.as_deref(),
+                v if self.vars.iter().any(|x| x == v) => inst.vars.get(v).map(String::as_str),
+                _ => None,
+            };
+            let Some(value) = value else {
+                return err(format!("the base URL needs a value for {{{name}}}"));
+            };
+            let b = value.as_bytes();
+            let ok = !b.is_empty() && b.len() <= 63 && lower_alnum(b[0]) && b.iter().all(|&c| lower_alnum(c) || c == b'.' || c == b'-');
+            if !ok || value.contains("..") {
+                return err(format!("the value '{value}' for {{{name}}} cannot go into a URL (a-z, 0-9, '.' and -)"));
+            }
+            out.push_str(value);
+            s = &s[i + j + 1..];
+        }
+        out.push_str(s);
+        check_base_url_shape(&out, &[])?;
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Instances
+
+/// Which secret field is set, its length and the date it changed. Never the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldInfo {
+    pub len: usize,
+    pub changed: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LastTest {
+    pub at: String,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One template × project × environment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Instance {
+    pub template: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub environment: String,
+    /// The display name as imported ("Catalog").
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// NOT secret: shown in the UI and given to the agent.
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    /// Plain (non-secret) auth values, e.g. the Basic user name of a template with
+    /// `username_is_secret: false`. Shown and not masked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plain: BTreeMap<String, String>,
+    #[serde(default)]
+    pub fields_set: BTreeMap<String, FieldInfo>,
+    #[serde(default)]
+    pub last_test: Option<LastTest>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Instance {
+    pub fn new(r: &Reference) -> Self {
+        Instance {
+            template: r.template.clone(),
+            project: r.project.clone(),
+            environment: r.environment.clone(),
+            label: None,
+            base_url: None,
+            vars: BTreeMap::new(),
+            plain: BTreeMap::new(),
+            fields_set: BTreeMap::new(),
+            last_test: None,
+            extra: Map::new(),
+        }
+    }
+
+    pub fn reference(&self) -> Reference {
+        Reference { template: self.template.clone(), project: self.project.clone(), environment: self.environment.clone() }
+    }
+
+    fn is(&self, r: &Reference) -> bool {
+        self.template == r.template && self.project == r.project && self.environment == r.environment
+    }
+}
+
+/// `connections.json`: every template and instance, no secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Connections {
+    #[serde(default = "d_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub templates: Vec<Template>,
+    #[serde(default)]
+    pub instances: Vec<Instance>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+fn d_version() -> u32 {
+    1
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Connections { version: 1, templates: Vec::new(), instances: Vec::new(), extra: Map::new() }
+    }
+}
+
+impl Connections {
+    pub fn template(&self, name: &str) -> Option<&Template> {
+        self.templates.iter().find(|t| t.name == name)
+    }
+
+    pub fn template_mut(&mut self, name: &str) -> Option<&mut Template> {
+        self.templates.iter_mut().find(|t| t.name == name)
+    }
+
+    pub fn add_template(&mut self, t: Template) -> Result<(), ModelError> {
+        t.validate()?;
+        if self.template(&t.name).is_some() {
+            return err(format!("a template named '{}' exists", t.name));
+        }
+        if self.templates.len() >= MAX_TEMPLATES {
+            return err(format!("at most {MAX_TEMPLATES} templates"));
+        }
+        self.templates.push(t);
+        Ok(())
+    }
+
+    /// Replace a template's definition (same name). Instances whose environment it no
+    /// longer lists are refused: remove them first.
+    pub fn replace_template(&mut self, t: Template) -> Result<(), ModelError> {
+        t.validate()?;
+        for i in self.instances_of(&t.name) {
+            if t.environment(&i.environment).is_none() || i.project.is_some() != t.has_projects {
+                return err(format!("the instance {} does not fit the changed template", i.reference()));
+            }
+        }
+        match self.template_mut(&t.name) {
+            Some(slot) => {
+                *slot = t;
+                Ok(())
+            }
+            None => err(format!("no template named '{}'", t.name)),
+        }
+    }
+
+    /// Remove a template and all its instances; returns the removed instances' references
+    /// (the caller removes their vault entries).
+    pub fn remove_template(&mut self, name: &str) -> Vec<Reference> {
+        let gone: Vec<Reference> = self.instances_of(name).map(Instance::reference).collect();
+        self.instances.retain(|i| i.template != name);
+        self.templates.retain(|t| t.name != name);
+        gone
+    }
+
+    pub fn instances_of<'a>(&'a self, template: &'a str) -> impl Iterator<Item = &'a Instance> + 'a {
+        self.instances.iter().filter(move |i| i.template == template)
+    }
+
+    pub fn instance(&self, r: &Reference) -> Option<&Instance> {
+        self.instances.iter().find(|i| i.is(r))
+    }
+
+    pub fn instance_mut(&mut self, r: &Reference) -> Option<&mut Instance> {
+        self.instances.iter_mut().find(|i| i.is(r))
+    }
+
+    /// Does `r` name a possible instance of an existing template (right shape, listed
+    /// environment)?
+    pub fn check_reference(&self, r: &Reference) -> Result<&Template, ModelError> {
+        let Some(t) = self.template(&r.template) else {
+            return err(format!("no template named '{}'", r.template));
+        };
+        if t.has_projects != r.project.is_some() {
+            return err(if t.has_projects {
+                format!("{r}: the template {} has projects (template/project/environment)", t.name)
+            } else {
+                format!("{r}: the template {} has no projects (template/environment)", t.name)
+            });
+        }
+        if t.environment(&r.environment).is_none() {
+            return err(format!("{r}: the template {} has no environment '{}'", t.name, r.environment));
+        }
+        Ok(t)
+    }
+
+    /// Add or replace an instance.
+    pub fn upsert_instance(&mut self, inst: Instance) -> Result<(), ModelError> {
+        let r = inst.reference();
+        let t = self.check_reference(&r)?;
+        for k in inst.vars.keys() {
+            if !t.vars.contains(k) {
+                return err(format!("{r}: the template has no variable '{k}'"));
+            }
+        }
+        if let Some(u) = &inst.base_url {
+            check_base_url_shape(u, &t.placeholders())?;
+        }
+        if let Some(slot) = self.instance_mut(&r) {
+            *slot = inst;
+            return Ok(());
+        }
+        if self.instances_of(&r.template).count() >= MAX_INSTANCES_PER_TEMPLATE {
+            return err(format!("at most {MAX_INSTANCES_PER_TEMPLATE} instances per template"));
+        }
+        if self.instances.len() >= MAX_INSTANCES {
+            return err(format!("at most {MAX_INSTANCES} instances in all"));
+        }
+        self.instances.push(inst);
+        Ok(())
+    }
+
+    pub fn remove_instance(&mut self, r: &Reference) -> Option<Instance> {
+        let i = self.instances.iter().position(|i| i.is(r))?;
+        Some(self.instances.remove(i))
+    }
+
+    /// Every template valid, every instance fits its template, the limits hold.
+    pub fn validate(&self) -> Result<(), ModelError> {
+        if self.templates.len() > MAX_TEMPLATES {
+            return err(format!("at most {MAX_TEMPLATES} templates"));
+        }
+        if self.instances.len() > MAX_INSTANCES {
+            return err(format!("at most {MAX_INSTANCES} instances in all"));
+        }
+        for (i, t) in self.templates.iter().enumerate() {
+            t.validate()?;
+            if self.templates[..i].iter().any(|o| o.name == t.name) {
+                return err(format!("the template '{}' is listed twice", t.name));
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut per: BTreeMap<&str, usize> = BTreeMap::new();
+        for i in &self.instances {
+            let r = Reference::new(&i.template, i.project.as_deref(), &i.environment)?;
+            self.check_reference(&r)?;
+            if !seen.insert(r.clone()) {
+                return err(format!("the instance {r} is listed twice"));
+            }
+            let n = per.entry(i.template.as_str()).or_default();
+            *n += 1;
+            if *n > MAX_INSTANCES_PER_TEMPLATE {
+                return err(format!("at most {MAX_INSTANCES_PER_TEMPLATE} instances per template"));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Folders
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FolderState {
+    /// Templates turned on for this folder.
+    #[serde(default)]
+    pub on: Vec<String>,
+    /// "Always allow reads" grants: a reference pattern (`*` = one segment) → `allow`.
+    #[serde(default)]
+    pub reads: BTreeMap<String, Reads>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `folders.json`: folder key (as `agent-modes.json` keys it) → state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Folders(pub BTreeMap<String, FolderState>);
+
+impl Folders {
+    pub fn is_on(&self, folder: &str, template: &str) -> bool {
+        self.0.get(folder).is_some_and(|f| f.on.iter().any(|t| t == template))
+    }
+
+    pub fn set_on(&mut self, folder: &str, template: &str, on: bool) {
+        let f = self.0.entry(folder.to_string()).or_default();
+        f.on.retain(|t| t != template);
+        if on {
+            f.on.push(template.to_string());
+        }
+    }
+
+    /// The read grant that covers `r` in `folder`, if any.
+    pub fn read_grant(&self, folder: &str, r: &Reference) -> Option<Reads> {
+        let f = self.0.get(folder)?;
+        let name = r.to_string();
+        let segs: Vec<&str> = name.split('/').collect();
+        f.reads.iter().find_map(|(pat, reads)| {
+            let p: Vec<&str> = pat.split('/').collect();
+            (p.len() == segs.len() && p.iter().zip(&segs).all(|(a, b)| *a == "*" || a == b)).then_some(*reads)
+        })
+    }
+}

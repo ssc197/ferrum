@@ -949,11 +949,13 @@ dependencies = [
  "ferrum-syntax",
  "ferrum-term",
  "ferrum-text",
+ "ferrum-vault",
  "ferrum-workspace",
  "log",
  "serde_json",
  "tempfile",
  "winreg",
+ "zeroize",
 ]
 
 [[package]]
@@ -1009,29 +1011,6 @@ dependencies = [
  "tempfile",
  "ureq",
  "url",
-]
-
-[[package]]
-name = "ferrum-connections"
-version = "0.1.0"
-dependencies = [
- "aho-corasick",
- "argon2",
- "base64 0.22.1",
- "chacha20poly1305",
- "ferrum-platform",
- "getrandom 0.3.4",
- "libc",
- "log",
- "percent-encoding",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "tempfile",
- "ureq",
- "url",
- "zeroize",
 ]
 
 [[package]]
@@ -1178,6 +1157,29 @@ dependencies = [
  "regex",
  "ropey",
  "tempfile",
+]
+
+[[package]]
+name = "ferrum-vault"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "argon2",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "ferrum-platform",
+ "getrandom 0.3.4",
+ "libc",
+ "log",
+ "percent-encoding",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

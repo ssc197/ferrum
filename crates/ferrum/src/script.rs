@@ -801,6 +801,9 @@ impl Runner {
                             "borderWidth": style.border_width, "radius": style.radius, "clip": rj(clip),
                         }),
                         ferrum_gfx::Painted::Shadow { layer, rect, blur, clip } => json!({"kind": "shadow", "layer": layer, "rect": rj(rect), "blur": blur, "clip": rj(clip)}),
+                        ferrum_gfx::Painted::Line { layer, p0, p1, width, color, clip } => {
+                            json!({"kind": "line", "layer": layer, "from": [p0.x, p0.y], "to": [p1.x, p1.y], "width": width, "color": hex(color), "clip": rj(clip)})
+                        }
                     })
                     .collect();
                 std::fs::write(rest.trim(), serde_json::to_string(&items)?).with_context(|| format!("write {rest}"))?;
@@ -1415,6 +1418,18 @@ impl Workbench {
             })
             .collect();
         let quick = self.quick.as_ref().map(|q| {
+            // The secret step: its length only, never the value (`text` is always "").
+            if let Some(secret) = &q.secret {
+                return json!({
+                    "mode": q.mode.name(),
+                    "secret": true,
+                    "len": secret.len(),
+                    "text": "",
+                    "message": q.message,
+                    "rect": q.dump_rects()["rect"],
+                    "input": q.dump_rects()["input"],
+                });
+            }
             json!({
                 "mode": q.mode.name(),
                 // An invite link in the box (the join prompt) is a secret.
@@ -1488,6 +1503,7 @@ impl Workbench {
                 "learnMore": m.learn_more.is_some(),
                 "expanded": m.expanded,
                 "notes": m.notes,
+                "check": m.dump_check(),
                 "focusOnLearnMore": m.learn_more.is_some() && m.toggle_slot() == Some(m.selected),
                 "rect": m.dump_layout()["rect"],
                 "learnMoreRect": m.dump_layout()["learnMoreRect"],
@@ -1590,6 +1606,7 @@ impl Workbench {
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());
         out["agent"] = crate::agent::dump(self);
+        out["vault"] = crate::vault::dump(self);
         // Agent Mode
         out["mode"] = Value::from(self.mode.name());
         out["firstRun"] = crate::agent_mode::firstrun::dump(self);

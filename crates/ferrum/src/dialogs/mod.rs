@@ -42,6 +42,9 @@ pub enum Purpose {
     InstallComponent,
     /// Install Components from Folder.
     InstallComponentFolder,
+    /// Vault: Import Connection Keys (one key file; always the local dialog, also in a remote
+    /// window, so keys never go to a remote host; the file goes to the vault service).
+    ImportKeys,
 }
 
 impl Purpose {
@@ -52,6 +55,7 @@ impl Purpose {
             Purpose::SaveAs(_) => "saveAs",
             Purpose::InstallComponent => "installComponent",
             Purpose::InstallComponentFolder => "installComponentFolder",
+            Purpose::ImportKeys => "importKeys",
         }
     }
 
@@ -62,12 +66,13 @@ impl Purpose {
 
     /// Picks an existing file.
     pub fn is_file(&self) -> bool {
-        matches!(self, Purpose::OpenFile | Purpose::InstallComponent)
+        matches!(self, Purpose::OpenFile | Purpose::InstallComponent | Purpose::ImportKeys)
     }
 
-    /// Components are installed on this computer, whatever host the window is connected to.
+    /// Always the local dialog, whatever host the window is connected to: components are installed
+    /// on this computer, and a key file never goes to a remote host.
     fn local_only(&self) -> bool {
-        matches!(self, Purpose::InstallComponent | Purpose::InstallComponentFolder)
+        matches!(self, Purpose::InstallComponent | Purpose::InstallComponentFolder | Purpose::ImportKeys)
     }
 }
 
@@ -251,7 +256,7 @@ fn default_start(wb: &Workbench, doc: Option<DocId>) -> Option<PathBuf> {
 }
 
 /// The dialog browses the window's remote host (everything on a remote host but the Save
-/// As of a LOCAL file document).
+/// As of a LOCAL file document and Import Keys: keys never go to a remote host).
 pub(crate) fn remote_dialog(wb: &Workbench, purpose: Purpose) -> bool {
     wb.host.is_remote()
         && match purpose {
@@ -294,6 +299,11 @@ pub fn install_component(wb: &mut Workbench, cx: &mut Cx, folder: bool) {
     start(wb, cx, if folder { Purpose::InstallComponentFolder } else { Purpose::InstallComponent });
 }
 
+/// Vault: the key file of an import (its answer goes to `vault::import::file_chosen`).
+pub fn import_keys(wb: &mut Workbench, cx: &mut Cx) {
+    start(wb, cx, Purpose::ImportKeys);
+}
+
 /// Save As (and the first save of an untitled document).
 pub fn save_as(wb: &mut Workbench, cx: &mut Cx, doc: DocId) {
     start(wb, cx, Purpose::SaveAs(doc));
@@ -328,6 +338,7 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         Purpose::SaveAs(d) => (DialogKind::SaveFile { suggested_name: suggested_name(wb, d) }, "Save As"),
         Purpose::InstallComponent => (DialogKind::OpenFile { multiple: false }, "Install Components from File"),
         Purpose::InstallComponentFolder => (DialogKind::OpenFolder, "Install Components from Folder"),
+        Purpose::ImportKeys => (DialogKind::OpenFile { multiple: false }, "Import Keys"),
     };
     let req = DialogRequest {
         kind,
@@ -398,6 +409,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 
 fn route(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, a: BackendAnswer) {
     let res = match &a.result {
+        // the path of a key file is not kept, also not here
+        DialogResult::Picked(p) if purpose == Purpose::ImportKeys => json!({ "picked": p.len() }),
         DialogResult::Picked(p) => json!({ "picked": p.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>() }),
         DialogResult::Cancelled => json!("cancelled"),
         DialogResult::Unavailable(w) => json!({ "unavailable": w }),
@@ -423,7 +436,8 @@ fn route(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, a: BackendAnswer) {
             simple::open(wb, cx, purpose, start.as_deref());
         }
         DialogResult::Picked(paths) => {
-            if let Some(first) = paths.first() {
+            // the folder of a key file is not remembered
+            if let Some(first) = paths.first().filter(|_| purpose != Purpose::ImportKeys) {
                 let dir = if purpose.is_folder() { Some(first.as_path()) } else { first.parent() };
                 if let Some(d) = dir.filter(|d| d.is_dir()) {
                     wb.store.state.last_dialog_dir = Some(d.to_path_buf());
@@ -473,6 +487,13 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
                     wb.notify(Level::Error, &e);
                     wb.save_cancelled(doc);
                 }
+            }
+        }
+        Purpose::ImportKeys => {
+            // checked and read once by the vault service (no file IO here; its answers
+            // name no path); never opened, never a recent file
+            if let Some(p) = paths.into_iter().next() {
+                crate::vault::import::file_chosen(wb, cx, p);
             }
         }
     }

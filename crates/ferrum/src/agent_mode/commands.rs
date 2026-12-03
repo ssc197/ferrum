@@ -55,7 +55,7 @@ const PREFIXES: &[&str] = &[
     "agentCustomizations.",
     "routines.",
     "codexCloud.",
-    "connections.",
+    "vault.",
     "workbench.action.openSettings",
     "ferrum.mode.",
     "ferrum.agentMode.",

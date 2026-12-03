@@ -1,6 +1,8 @@
 //! Item providers and accept/cancel behaviour for each quick input mode.
 
-use super::{PickCallback, PromptCallback, QuickInput, QuickItem, QuickMode};
+use super::{PickCallback, PromptCallback, QuickInput, QuickItem, QuickMode, SecretCallback, SecretCheck};
+use crate::secret_input::SecretInput;
+use ferrum_vault::secret::SecretValue;
 use crate::fuzzy::fuzzy_match;
 use crate::icons::Icon;
 use crate::workbench::{OpenOptions, Workbench};
@@ -10,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 pub fn open_commands(wb: &mut Workbench) {
     let q = QuickInput::new(QuickMode::Commands, "Type the name of a command to run.", ">");
-    wb.quick = Some(q);
+    show(wb, q);
     refresh(wb);
 }
 
@@ -20,13 +22,13 @@ pub fn open_files(wb: &mut Workbench, initial: &str) {
         "Search files by name (append : to go to line)",
         initial,
     );
-    wb.quick = Some(q);
+    show(wb, q);
     refresh(wb);
 }
 
 pub fn open_goto_line(wb: &mut Workbench) {
     let q = QuickInput::new(QuickMode::GotoLine, "", ":");
-    wb.quick = Some(q);
+    show(wb, q);
     refresh(wb);
 }
 
@@ -38,7 +40,7 @@ pub fn open_themes(wb: &mut Workbench) {
         "",
     );
     q.computed_for = None;
-    wb.quick = Some(q);
+    show(wb, q);
     refresh(wb);
     if let Some(q) = wb.quick.as_mut()
         && let Some(i) = q.items.iter().position(|it| it.id == original)
@@ -50,7 +52,7 @@ pub fn open_themes(wb: &mut Workbench) {
 
 pub fn open_languages(wb: &mut Workbench) {
     let q = QuickInput::new(QuickMode::Languages, "Select Language Mode", "");
-    wb.quick = Some(q);
+    show(wb, q);
     refresh(wb);
 }
 
@@ -70,7 +72,7 @@ pub fn open_pick(
         placeholder,
         "",
     );
-    wb.quick = Some(q);
+    show(wb, q);
     refresh(wb);
 }
 
@@ -88,7 +90,41 @@ pub fn open_prompt(
     if let Some(r) = select {
         q.input.set_selection(r.start, r.end);
     }
-    wb.quick = Some(q);
+    show(wb, q);
+}
+
+/// A secret step (a passphrase, a key): `message` is shown under the input, which paints one
+/// "•" per character. Enter runs `check` on the value: an error replaces the message and keeps
+/// the prompt; otherwise the prompt closes and `on_accept` gets the value. Escape, or closing
+/// any other way, wipes it.
+pub fn open_secret_prompt(
+    wb: &mut Workbench,
+    message: &str,
+    check: Option<SecretCheck>,
+    on_accept: impl FnOnce(&mut Workbench, &mut Cx, SecretValue) + 'static,
+) {
+    let cb: SecretCallback = Box::new(on_accept);
+    let mut q = QuickInput::new(QuickMode::Secret { check, on_accept: Some(cb) }, "", "");
+    q.message = message.to_string();
+    q.input.set_focused(false);
+    let mut secret = SecretInput::new();
+    secret.set_focused(true);
+    q.secret = Some(secret);
+    show(wb, q);
+}
+
+/// Put `q` up in place of the quick input that is open. A secret step it replaces is
+/// cancelled, never dropped unseen: its value is wiped and its `on_cancel` hook runs (so an
+/// action waiting on a vault prompt says it did not run).
+pub fn show(wb: &mut Workbench, q: QuickInput) {
+    let Some(mut old) = wb.quick.replace(q) else { return };
+    let Some(secret) = old.secret.as_mut() else { return };
+    secret.wipe();
+    let hook = old.hooks.on_cancel.take();
+    drop(old);
+    if let Some(h) = hook {
+        h(wb);
+    }
 }
 
 /// Split `file.rs:12:3` into (`file.rs`, Some((12, 3))).
@@ -448,6 +484,19 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx) {
         crate::dialogs::simple::accept(wb, cx, q);
         return;
     }
+    if let QuickMode::Secret { check, on_accept } = &mut q.mode {
+        let Some(secret) = q.secret.as_mut() else { return };
+        if let Some(Err(reason)) = check.map(|f| secret.check(f)) {
+            q.message = reason;
+            wb.quick = Some(q);
+        } else if let Some(cb) = on_accept.take() {
+            let value = secret.take();
+            drop(q);
+            cb(wb, cx, value);
+        }
+        cx.request_redraw();
+        return;
+    }
     let item = q.selected_item().cloned();
     let text = q.text().to_string();
     match &mut q.mode {
@@ -509,7 +558,7 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx) {
                 cb(wb, cx, text);
             }
         }
-        QuickMode::Path(_) => {}
+        QuickMode::Path(_) | QuickMode::Secret { .. } => {}
     }
     cx.request_redraw();
 }
@@ -519,10 +568,14 @@ pub fn cancel(wb: &mut Workbench, cx: &mut Cx) {
     if let Some(h) = wb.quick.as_ref().and_then(|q| q.hooks.on_cancel.clone()) {
         h(wb);
     }
-    if let Some(q) = wb.quick.take()
-        && let QuickMode::Themes { original } = &q.mode
-    {
-        wb.set_theme(original, false);
+    if let Some(mut q) = wb.quick.take() {
+        if let QuickMode::Themes { original } = &q.mode {
+            wb.set_theme(original, false);
+        }
+        // (dropping it wipes it too)
+        if let Some(s) = q.secret.as_mut() {
+            s.wipe();
+        }
     }
     cx.request_redraw();
 }

@@ -1,0 +1,383 @@
+//! The Vault section of the Agent Customizations view: the UI
+//! on top of `ferrum-vault`. Nothing here runs, reads or creates anything until the
+//! section is first used (a `vault.*` command, or showing the section, which starts it
+//! on paint in the view's `prepare`; never in a guest window): then [`ensure_started`]
+//! starts the service thread and sends `Load`.
+//!
+//! * The service thread owns the files, the vault and the engine; this side only sends
+//!   commands and keeps the last secret-free [`Snapshot`]. Events come back on a channel and
+//!   the service calls the window's waker after each batch; [`on_wake`] drains them with
+//!   `try_recv`, so the UI thread never waits on the service and an idle service costs no
+//!   wakeup.
+//! * The handle lives in [`VaultUi`] for the window's life: its `Drop` joins the thread, which
+//!   happens only when the window (the workbench) goes away.
+//! * Every other file of this module owns its own state struct and hooks, so later work
+//!   never edits this file: `tree` (the rows; dump `/vault/tree`), `view` (painting),
+//!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
+//!   template form's model; dump `/vault/form`), `form_view` (its painting),
+//!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
+//!   `log` (the call log).
+
+pub mod actions;
+pub mod form_view;
+pub mod forms;
+pub mod import;
+pub mod instances;
+pub mod log;
+pub mod testing;
+pub mod tree;
+pub mod unlock;
+pub mod view;
+
+use crate::notify::Level;
+use crate::workbench::Workbench;
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::keystore::{MigratingKeyStore, Setup};
+use ferrum_vault::service::{Command, Event, Failure, FailureCode, Outcome, Service, ServiceConfig, Snapshot, VaultState, key_account};
+use ferrum_vault::vault_file::{KdfParams, KeyKind};
+use ferrum_gfx::Cx;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// What runs when a command's `Finished` arrives (on the UI thread, from [`on_wake`]).
+pub type Pending = Box<dyn FnOnce(&mut Workbench, &mut Cx, Result<Outcome, Failure>)>;
+
+/// The section's state.
+#[derive(Default)]
+pub struct VaultUi {
+    /// The service was started in this window (the section was used).
+    pub started: bool,
+    /// The last `Load` finished (a snapshot is here unless it failed).
+    pub loaded: bool,
+    /// The service's last snapshot: names, fields set, tests; never a value.
+    pub snap: Option<Arc<Snapshot>>,
+    /// The last failure shown (Load, or a command's).
+    pub error: Option<String>,
+    /// How many of the running service's `Snapshot::notices` were shown.
+    notices_shown: usize,
+    /// Events received from the service (tests, diagnostics: an idle service sends none).
+    pub events: u64,
+    /// `vault.test.secretPrompt`: the length of the accepted value (tests).
+    pub test_secret_len: Option<usize>,
+    pub tree: tree::Tree,
+    pub form: Option<forms::TemplateForm>,
+    pub form_view: form_view::FormView,
+    pub tests: testing::Tests,
+    pub import: import::ImportUi,
+    pub log: log::LogUi,
+    pub unlock: unlock::UnlockUi,
+    svc: Option<Service>,
+    rx: Option<Receiver<Event>>,
+    pending: HashMap<u64, Pending>,
+    /// [`STOPPED`] was shown for the service that ended last.
+    stop_shown: bool,
+}
+
+pub fn st(wb: &mut Workbench) -> &mut VaultUi {
+    &mut wb.agent.custom.vault
+}
+
+fn ui(wb: &Workbench) -> &VaultUi {
+    &wb.agent.custom.vault
+}
+
+/// The service's configuration for this window: the config directory, and its OS key item
+/// (service `Ferrum Vault`, account `vault-key-v1`, or a per-directory account when
+/// `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's bytes as given so tests and
+/// development builds never touch the real vault's key). The item the builds before the
+/// rename kept under `Ferrum Connections` is moved to it when it opens the vault
+fn config() -> ServiceConfig {
+    let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
+    ServiceConfig {
+        config_dir: ferrum_workspace::settings::config_dir(),
+        keystore: Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
+        clock: Arc::new(SystemClock::new()),
+        kdf: KdfParams::DEFAULT,
+        os_roots: true,
+        version: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
+/// Start the service (once per window) and send `Load`. Spawning the thread is the only
+/// work done here; the files are read on the service thread.
+pub fn ensure_started(wb: &mut Workbench) {
+    if ui(wb).svc.is_some() {
+        return;
+    }
+    // The section lives in an Agents view: with Agents off nothing of it starts (a command
+    if crate::features::refused(wb, crate::features::Feature::Agents, "vault_service") {
+        return;
+    }
+    let (svc, rx) = Service::start(config(), wb.waker.clone());
+    let c = st(wb);
+    c.svc = Some(svc);
+    c.rx = Some(rx);
+    c.notices_shown = 0;
+    c.started = true;
+    load(wb);
+}
+
+/// Send `Load`; `loaded` turns true when it finishes.
+fn load(wb: &mut Workbench) {
+    st(wb).loaded = false;
+    send(wb, Command::Load, |wb, _cx, r| {
+        st(wb).loaded = true;
+        match r {
+            Ok(_) => st(wb).error = None,
+            Err(f) => fail(wb, &f),
+        }
+    });
+}
+
+/// Queue a command (starting the service first if needed); `then` runs on the UI thread when
+/// its `Finished` arrives. Returns the command's id.
+pub fn send(wb: &mut Workbench, c: Command, then: impl FnOnce(&mut Workbench, &mut Cx, Result<Outcome, Failure>) + 'static) -> u64 {
+    ensure_started(wb);
+    let st = st(wb);
+    let Some(svc) = st.svc.as_ref() else { return 0 };
+    let id = svc.send(c);
+    st.pending.insert(id, Box::new(then));
+    id
+}
+
+/// Drain the service's events (never blocks). A snapshot replaces the last one; `Finished`
+/// runs its [`Pending`]; test progress goes to [`testing::on_progress`]. True when anything
+/// arrived.
+pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let mut any = false;
+    while let Some(rx) = ui(wb).rx.as_ref() {
+        let ev = match rx.try_recv() {
+            Ok(ev) => ev,
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                // the thread ended (it panicked): forget it (the next use starts a new
+                // one), show it once, and end every command in flight with that failure so
+                // no run, import or prompt stays in progress
+                let waiting = stop(st(wb));
+                fail(wb, &stopped());
+                for then in waiting {
+                    then(wb, cx, Err(stopped()));
+                }
+                any = true;
+                break;
+            }
+        };
+        any = true;
+        st(wb).events += 1;
+        match ev {
+            Event::Snapshot(s) => {
+                // Each notice once per run (the service's list only grows).
+                let new: Vec<String> = s.notices.iter().skip(st(wb).notices_shown).cloned().collect();
+                st(wb).notices_shown = s.notices.len();
+                st(wb).snap = Some(s);
+                for n in new {
+                    wb.notify(Level::Warning, &n);
+                }
+            }
+            Event::Finished { id, result } => {
+                if let Some(then) = st(wb).pending.remove(&id) {
+                    then(wb, cx, result);
+                }
+            }
+            Event::TestProgress { run, done, total, failed } => testing::on_progress(wb, run, done, total, failed),
+        }
+    }
+    any
+}
+
+/// Register the section's commands (cheap: nothing starts).
+pub fn install(wb: &mut Workbench) {
+    use crate::commands::Command as Cmd;
+    wb.commands.register(
+        Cmd::new("vault.refresh", "Refresh", |wb, _cx, _| {
+            if ui(wb).svc.is_some() {
+                load(wb);
+            } else {
+                ensure_started(wb);
+            }
+        })
+        .category("Vault"),
+    );
+    // scripted tests: the Quick Input's secret step; the accepted length lands in
+    // `test_secret_len` (`/vault/testSecretLen`)
+    wb.commands.register(
+        Cmd::new("vault.test.secretPrompt", "Test Secret Prompt", |wb, _cx, _| {
+            crate::quick_input::open_secret_prompt(wb, "Type a test secret", Some(ferrum_vault::secret::check_secret_value), |wb, _cx, v| {
+                st(wb).test_secret_len = Some(v.len());
+            });
+        })
+        .test_only(),
+    );
+    tree::register(wb);
+    view::register(wb);
+    actions::register(wb);
+    unlock::register(wb);
+    forms::register(wb);
+    form_view::register(wb);
+    instances::register(wb);
+    testing::register(wb);
+    import::register(wb);
+    log::register(wb);
+}
+
+/// Agents was turned off: end the service thread (its handle is dropped on a thread of its own,
+/// because the drop waits for the command the service is running) and end every command in
+/// flight with [`STOPPED`], without a toast: the user turned the feature off. Called after the
+/// switch changed, so no callback can start the service again ([`ensure_started`] refuses).
+pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
+    let c = st(wb);
+    let svc = c.svc.take();
+    let waiting = stop(c);
+    c.stop_shown = true;
+    if let Some(svc) = svc {
+        let _ = std::thread::Builder::new().name("ferrum-vault-stop".into()).spawn(move || drop(svc));
+    }
+    for then in waiting {
+        then(wb, cx, Err(stopped()));
+    }
+}
+
+/// The open folder as `folders.json` keys it (the agent layer's folder key).
+pub fn folder_key(wb: &Workbench) -> Option<String> {
+    crate::agent::customize::root_key(wb)
+}
+
+/// The failure every command in flight gets when the service thread ends.
+pub const STOPPED: &str = "The vault service stopped.";
+
+fn stopped() -> Failure {
+    Failure { code: FailureCode::Io, message: STOPPED.into() }
+}
+
+/// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
+/// the order they were sent. From now on [`fail`] shows [`STOPPED`] once.
+fn stop(c: &mut VaultUi) -> Vec<Pending> {
+    c.rx = None;
+    c.svc = None;
+    c.loaded = false;
+    c.stop_shown = false;
+    let mut waiting: Vec<(u64, Pending)> = c.pending.drain().collect();
+    waiting.sort_by_key(|(id, _)| *id);
+    waiting.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Does `f` get a toast? Everything does, except [`STOPPED`] after its first one (each
+/// command in flight fails with it at once).
+fn toast_once(c: &mut VaultUi, f: &Failure) -> bool {
+    if f.code == FailureCode::Io && f.message == STOPPED {
+        return !std::mem::replace(&mut c.stop_shown, true);
+    }
+    true
+}
+
+/// Record a failure and show it (an error toast with the message; messages never hold a
+/// value). The service stopping is shown once, however many commands were in flight.
+pub fn fail(wb: &mut Workbench, f: &Failure) {
+    let c = st(wb);
+    c.error = Some(f.message.clone());
+    if toast_once(c, f) {
+        wb.notify(Level::Error, &actions::sentence(&f.message));
+    }
+}
+
+/// `/vault/file`. Before the first snapshot (not started, or `Load` not answered yet)
+/// every key is null, `state` included.
+fn file_json(snap: Option<&Snapshot>) -> Value {
+    let Some(s) = snap else { return json!({"state": Value::Null, "kind": Value::Null, "setup": Value::Null, "reason": Value::Null}) };
+    let kind = |k: Option<KeyKind>| match k {
+        Some(KeyKind::KeyStore) => json!("keystore"),
+        Some(KeyKind::Passphrase) => json!("passphrase"),
+        None => Value::Null,
+    };
+    let (state, setup, reason) = match &s.vault {
+        VaultState::None { setup: Setup::KeyStore } => ("none", json!("keystore"), Value::Null),
+        VaultState::None { setup: Setup::Passphrase { why } } => ("none", json!("passphrase"), json!(why)),
+        VaultState::Locked => ("locked", Value::Null, Value::Null),
+        VaultState::Open => ("open", Value::Null, Value::Null),
+        VaultState::Failed(why) => ("failed", Value::Null, json!(why)),
+    };
+    json!({"state": state, "kind": kind(s.kind), "setup": setup, "reason": reason})
+}
+
+fn counts_json(snap: Option<&Snapshot>) -> Value {
+    let Some(s) = snap else { return json!({"templates": 0, "instances": 0, "noKeys": 0, "failed": 0}) };
+    let c = &s.connections;
+    let no_keys = c
+        .instances
+        .iter()
+        .filter(|i| c.template(&i.template).is_some_and(|t| t.secret_fields().iter().any(|f| !i.fields_set.contains_key(*f))))
+        .count();
+    let failed = c.instances.iter().filter(|i| i.last_test.as_ref().is_some_and(|t| !t.ok)).count();
+    json!({"templates": c.templates.len(), "instances": c.instances.len(), "noKeys": no_keys, "failed": failed})
+}
+
+/// The section's part of dump-state (`/vault`). Names, counts and states only: no
+/// key of it ever holds a value, a passphrase or a part of one.
+pub fn dump(wb: &Workbench) -> Value {
+    let c = ui(wb);
+    let snap = c.snap.as_deref();
+    let mut out = json!({
+        "started": c.started,
+        "loaded": c.loaded,
+        "rev": snap.map(|s| s.rev),
+        "events": c.events,
+        "file": file_json(snap),
+        "counts": counts_json(snap),
+        "folder": actions::dump_folder(wb),
+        "error": c.error,
+        "tree": tree::dump(wb),
+        "form": forms::dump(wb),
+        "tests": testing::dump(wb),
+        "import": import::dump(wb),
+        "log": log::dump(wb),
+        "unlock": unlock::dump(wb),
+        "testSecretLen": c.test_secret_len,
+    });
+    // the files without a key of their own appear only once they dump something
+    for (key, v) in [("view", view::dump(wb)), ("actions", actions::dump(wb)), ("formView", form_view::dump(wb)), ("instances", instances::dump(wb))] {
+        if !v.is_null() {
+            out[key] = v;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop() -> Pending {
+        Box::new(|_, _, _| {})
+    }
+
+    #[test]
+    fn a_stopped_service_hands_back_every_callback_in_order() {
+        let mut c = VaultUi { started: true, loaded: true, ..Default::default() };
+        for id in [3, 1, 2] {
+            c.pending.insert(id, noop());
+        }
+        let waiting = stop(&mut c);
+        assert_eq!(waiting.len(), 3, "every command in flight gets its failure");
+        assert!(c.pending.is_empty());
+        assert!(!c.loaded);
+        assert!(c.svc.is_none() && c.rx.is_none());
+    }
+
+    #[test]
+    fn the_stop_is_toasted_once_and_other_failures_always() {
+        let mut c = VaultUi::default();
+        let _ = stop(&mut c);
+        assert!(toast_once(&mut c, &stopped()));
+        assert!(!toast_once(&mut c, &stopped()), "the callbacks' failures add no toast");
+        assert!(!toast_once(&mut c, &stopped()));
+        let other = Failure { code: FailureCode::Io, message: "connections.json: bad".into() };
+        assert!(toast_once(&mut c, &other));
+        assert!(toast_once(&mut c, &other));
+        // the next service that ends is shown again
+        let _ = stop(&mut c);
+        assert!(toast_once(&mut c, &stopped()));
+    }
+}

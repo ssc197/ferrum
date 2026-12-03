@@ -1,0 +1,330 @@
+//! Shared by the Vault UI tests: a trusted workspace, an empty user settings file
+//! and the scripted-mode runners. Portable: no symlinks, no `/bin/sh`.
+#![allow(dead_code)]
+
+// agent_shots loads this file and agent_env too: the one file is compiled in both places
+#[allow(clippy::duplicate_mod)]
+#[path = "../common/mod.rs"]
+pub mod common;
+
+use ferrum_vault::fake_http::{CatalogKey, Script};
+use ferrum_vault::model::{Connections, FieldInfo, Instance, Reference, Template};
+use ferrum_vault::secret::{SecretId, SecretValue};
+#[cfg(windows)]
+use ferrum_vault::service::key_account;
+use ferrum_vault::store::VaultDir;
+use ferrum_vault::vault_file::{Change, KdfParams, NewKey, Unlock, VaultFile};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::Command;
+
+/// The passphrase of the vaults [`seed`] writes (outside Windows).
+pub const PASS: &str = "correct horse battery staple";
+
+/// Starts the service and waits for its first snapshot.
+pub const REFRESH: &str = "cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n";
+
+/// Shows the Agent Customizations view (which starts the service) and waits for its first
+/// snapshot.
+pub const SHOWN: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /vault/loaded == true\n";
+
+const CATALOGS_CSV: &str = include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv");
+
+pub struct Env {
+    _dir: tempfile::TempDir,
+    pub root: PathBuf,
+    pub ws: PathBuf,
+    pub cfg: PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // the key-store vault of this config directory has its own OS item: remove it
+        #[cfg(windows)]
+        for service in [ferrum_vault::keystore::SERVICE, ferrum_vault::keystore::LEGACY_SERVICE] {
+            let _ = ferrum_platform::keystore::delete(service, &key_account(Some(&self.cfg)));
+        }
+    }
+}
+
+/// A trusted folder `ws` and an empty `settings.json`.
+pub fn env() -> Env {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = ferrum_platform::paths::canonicalize(dir.path()).expect("canonical tempdir");
+    let (ws, cfg) = (root.join("ws"), root.join("cfg"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("settings.json"), "{}").unwrap();
+    ferrum::trust::record_to(&cfg.join("workspace-trust.json"), &ws, true).unwrap();
+    Env { _dir: dir, root, ws, cfg }
+}
+
+/// Replace the user `settings.json` [`env`] wrote with `json`.
+pub fn settings(e: &Env, json: Value) {
+    std::fs::write(e.cfg.join("settings.json"), serde_json::to_vec_pretty(&json).unwrap()).expect("settings.json");
+}
+
+/// [`env`] with the workspace recorded as not trusted (Restricted Mode).
+pub fn env_untrusted() -> Env {
+    let e = env();
+    ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, false).unwrap();
+    e
+}
+
+/// `ferrum --no-render --script` with no folder argument.
+pub fn run_no_folder(e: &Env, script: &str) -> (i32, String) {
+    run_in(e, script, false, false, &[])
+}
+
+fn run_with(e: &Env, script: &str, rendered: bool) -> (i32, String) {
+    run_in(e, script, rendered, true, &[])
+}
+
+/// [`run_rendered`] with more environment variables, set after the harness's own (so
+/// `("FERRUM_LOG", "debug")` replaces its `warn`).
+pub fn run_rendered_with_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, String) {
+    run_in(e, script, true, true, vars)
+}
+
+fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &str)]) -> (i32, String) {
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    if !rendered {
+        cmd.arg("--no-render");
+    }
+    cmd.arg("--script").arg(&script_path);
+    if folder {
+        cmd.arg(&e.ws);
+    }
+    cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn");
+    // Never the real home: the view scans the agent inventory from there.
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    cmd.env("HOME", &home).env("USERPROFILE", &home);
+    for (k, v) in vars {
+        cmd.env(k, v);
+    }
+    if rendered {
+        cmd.env("FERRUM_RENDERER", "software").env("FERRUM_RASTER_THREADS", "1");
+    }
+    let out = common::output(&mut cmd);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// [`run`] with `HOME` and `USERPROFILE` in an empty directory under the test's root: the
+/// Agent Customizations view lists the user's own MCP servers and skills from there, and a
+/// painted dump or a screenshot must not hold the real one's.
+pub fn run_isolated(e: &Env, script: &str) -> (i32, String) {
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let h = home.to_string_lossy().to_string();
+    run_in(e, script, false, true, &[("HOME", &h), ("USERPROFILE", &h)])
+}
+
+/// `ferrum --no-render --script` on the workspace.
+pub fn run(e: &Env, script: &str) -> (i32, String) {
+    run_with(e, script, false)
+}
+
+/// [`run`] with rendering on (software renderer, one raster thread).
+pub fn run_rendered(e: &Env, script: &str) -> (i32, String) {
+    run_with(e, script, true)
+}
+
+/// The JSON a `dump-state <root>/<name>` of an earlier run wrote.
+pub fn state(e: &Env, name: &str) -> Value {
+    let t = std::fs::read_to_string(e.root.join(name)).unwrap_or_default();
+    serde_json::from_str(&t).unwrap_or(Value::Null)
+}
+
+/// The script line that writes the dump `name`.
+pub fn dump(e: &Env, name: &str) -> String {
+    format!("dump-state {}\n", e.root.join(name).display())
+}
+
+/// `cmd <id> <args>` script line.
+pub fn cmd(id: &str, args: Value) -> String {
+    format!("cmd {id} {args}\n")
+}
+
+/// The user-scope vault directory (`<config>/vault/`).
+pub fn vault_dir(e: &Env) -> PathBuf {
+    e.cfg.join(ferrum_vault::store::DIR_NAME)
+}
+
+/// The `catalogs` template: Basic `public_key` / `secret_key`, projects, `stage`, `tst`,
+/// `prod` (protected), base URL `<origin>/p/{project}/{env}`, test `GET /echo` 200-299,
+/// limits 100 / s, 8 at a time, 30 s.
+pub fn catalogs_template(origin: &str) -> Template {
+    serde_json::from_value(json!({
+        "name": "catalogs",
+        "description": "Catalog services",
+        "base_url": format!("{origin}/p/{{project}}/{{env}}"),
+        "has_projects": true,
+        "environments": [{"name": "stage"}, {"name": "tst"}, {"name": "prod", "protected": true}],
+        "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"},
+        "test": {"method": "GET", "path": "/echo", "expect": "200-299"},
+        "limits": {"per_second": 100, "concurrent": 8, "timeout_secs": 30}
+    }))
+    .expect("the catalogs template")
+}
+
+/// Write `connections.json` (these templates, one instance per `keys` entry) and the vault
+/// (the entries' values) with the library, as the app would have. Windows: a key-store
+/// vault under this config directory's own OS item. Elsewhere: a passphrase vault ([`PASS`]).
+pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
+    let mut conns = Connections::default();
+    for t in templates {
+        conns.add_template(t.clone()).expect("a valid template");
+    }
+    let today = ferrum_vault::today_utc();
+    let mut changes = Vec::new();
+    for (reference, fields) in keys {
+        let r = Reference::parse(reference).expect("a reference");
+        let mut inst = Instance::new(&r);
+        for (f, v) in fields.iter() {
+            inst.fields_set.insert(f.to_string(), FieldInfo { len: v.len(), changed: today.clone() });
+            changes.push(Change::Set { id: SecretId::conn(&r, f), value: SecretValue::from_str_copy(v), keep_previous: false, changed: today.clone() });
+        }
+        conns.upsert_instance(inst).expect("a valid instance");
+    }
+    dir.save_connections(&conns).expect("connections.json");
+    let mut vault = open_or_create_vault(e, &dir);
+    vault.apply(changes).expect("the vault write");
+}
+
+#[cfg(windows)]
+fn open_or_create_vault(e: &Env, dir: &VaultDir) -> VaultFile {
+    let ks = ferrum_vault::keystore::OsKeyStore { service: ferrum_vault::keystore::SERVICE.into(), account: key_account(Some(&e.cfg)) };
+    match VaultFile::probe(dir.root()).expect("probe") {
+        Some(_) => VaultFile::open(dir.root(), Unlock::KeyStore(&ks)).expect("open the vault"),
+        None => VaultFile::create(dir.root(), NewKey::KeyStore(&ks)).expect("create the vault"),
+    }
+}
+
+#[cfg(not(windows))]
+fn open_or_create_vault(_e: &Env, dir: &VaultDir) -> VaultFile {
+    let pass = SecretValue::from_str_copy(PASS);
+    match VaultFile::probe(dir.root()).expect("probe") {
+        Some(_) => VaultFile::open(dir.root(), Unlock::Passphrase(&pass)).expect("open the vault"),
+        None => VaultFile::create(dir.root(), NewKey::Passphrase(&pass, KdfParams { m_kib: 64, t: 1, p: 1 })).expect("create the vault"),
+    }
+}
+
+/// `connections.json` only (no vault): `templates` templates `t<n>` (the catalogs shape:
+/// `stage`, `tst`, `prod`), each with `projects` projects `p<n>-abcdefghijklmnopqrstuvwxyz`
+/// in the three environments, every `fields_set` filled. Returns the instance count.
+pub fn seed_many(e: &Env, templates: usize, projects: usize) -> usize {
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
+    let mut conns = Connections::default();
+    let today = ferrum_vault::today_utc();
+    for t in 0..templates {
+        let mut tpl = catalogs_template("http://127.0.0.1:9");
+        tpl.name = format!("t{t}");
+        conns.add_template(tpl).expect("a valid template");
+    }
+    // pushed, not upserted (an upsert looks every earlier instance up); the save validates
+    for t in 0..templates {
+        for p in 0..projects {
+            for env in ["stage", "tst", "prod"] {
+                let r = Reference::new(&format!("t{t}"), Some(&format!("p{p}-abcdefghijklmnopqrstuvwxyz")), env).expect("a reference");
+                let mut inst = Instance::new(&r);
+                for f in ["public_key", "secret_key"] {
+                    inst.fields_set.insert(f.to_string(), FieldInfo { len: 24, changed: today.clone() });
+                }
+                conns.instances.push(inst);
+            }
+        }
+    }
+    dir.save_connections(&conns).expect("connections.json");
+    conns.instances.len()
+}
+
+/// [`seed`] with the catalogs template and the fixture's 150 key pairs (the import file).
+pub fn seed_catalogs(e: &Env, origin: &str) -> Vec<CatalogKey> {
+    let (_, keys) = Script::catalogs(CATALOGS_CSV);
+    let refs: Vec<String> = keys.iter().map(|k| format!("catalogs/{}/{}", k.project, k.env)).collect();
+    let pairs: Vec<[(&str, &str); 2]> = keys.iter().map(|k| [("public_key", k.public_key.as_str()), ("secret_key", k.secret_key.as_str())]).collect();
+    let entries: Vec<(&str, &[(&str, &str)])> = refs.iter().zip(&pairs).map(|(r, p)| (r.as_str(), &p[..])).collect();
+    seed(e, &[catalogs_template(origin)], &entries);
+    keys
+}
+
+/// The state-showing fixture: `catalog` stage (tested ok, once run), tst (tested, 401: it
+/// holds stage's pair), prod (no secret key: "no keys") and another project's protected prod
+/// (both keys, not tested: the ●). `keys` are the catalogs fixture's pairs, `origin` the fake
+/// server's. Returns the other project's name.
+pub fn seed_states(e: &Env, keys: &[CatalogKey], origin: &str) -> String {
+    let key = |p: &str, env: &str| keys.iter().find(|k| k.project == p && k.env == env).unwrap_or_else(|| panic!("{p}/{env}")).clone();
+    let (stage, prod) = (key("catalog", "stage"), key("catalog", "prod"));
+    let other = keys.iter().find(|k| k.project != "catalog" && k.env == "prod").expect("another project").clone();
+    seed(
+        e,
+        &[catalogs_template(origin)],
+        &[
+            ("catalogs/catalog/stage", &[("public_key", &stage.public_key), ("secret_key", &stage.secret_key)]),
+            ("catalogs/catalog/tst", &[("public_key", &stage.public_key), ("secret_key", &stage.secret_key)]),
+            ("catalogs/catalog/prod", &[("public_key", &prod.public_key)]),
+            (&format!("catalogs/{}/prod", other.project), &[("public_key", &other.public_key), ("secret_key", &other.secret_key)]),
+        ],
+    );
+    other.project
+}
+
+/// The script lines that show [`seed_states`]'s tree: the vault open, both projects
+/// expanded, stage and tst tested (✓, ✕), stage selected with its details. Ends painted.
+pub fn show_states(other: &str) -> String {
+    let ended = "wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n";
+    format!(
+        "{SHOWN}{}wait-for 15000 /vault/tree/painted > 0\n{}{}{}{ended}{}{ended}{}wait 200\nsettle\n",
+        unlock(),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test.toggle", json!({"key": format!("p:catalogs/{other}")})),
+        cmd("vault.test", json!({"key": "i:catalogs/catalog/stage"})),
+        cmd("vault.test", json!({"key": "i:catalogs/catalog/tst"})),
+        cmd("vault.test.select", json!({"key": "i:catalogs/catalog/stage"})),
+    )
+}
+
+/// The script lines that open the vault [`seed`] wrote: nothing on Windows (the key store
+/// opens it); elsewhere the passphrase prompt.
+pub fn unlock() -> String {
+    if cfg!(windows) {
+        String::new()
+    } else {
+        format!("cmd vault.unlock\nwait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\nwait-for 15000 /vault/file/state == \"open\"\n")
+    }
+}
+
+/// The ids of the secrets in the vault [`seed`] wrote (opened with the library).
+pub fn vault_ids(e: &Env) -> Vec<String> {
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
+    let vault = open_or_create_vault(e, &dir);
+    vault.ids().map(|i| i.as_str().to_string()).collect()
+}
+
+/// `connections.json` as JSON.
+pub fn connections_json(e: &Env) -> Value {
+    let t = std::fs::read_to_string(vault_dir(e).join("connections.json")).expect("connections.json");
+    serde_json::from_str(&t).expect("connections.json is JSON")
+}
+
+/// Rewrite `connections.json` (after [`seed`]: keys the model does not know land in the
+/// `extra` maps).
+pub fn write_connections_json(e: &Env, v: &Value) {
+    std::fs::write(vault_dir(e).join("connections.json"), serde_json::to_vec_pretty(v).unwrap()).expect("connections.json");
+}
+
+/// The script lines that answer the vault prompt an action opened (nothing on Windows:
+/// the key store opens the vault).
+pub fn answer_unlock() -> String {
+    if cfg!(windows) {
+        String::new()
+    } else {
+        format!("wait-for 5000 /quickInput/mode == \"secret\"\ntext {PASS}\nkey enter\n")
+    }
+}

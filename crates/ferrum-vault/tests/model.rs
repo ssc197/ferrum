@@ -1,0 +1,323 @@
+//! Names, references, template validation, instances, folders.
+
+use ferrum_vault::model::*;
+
+fn loremapi() -> Template {
+    serde_json::from_str(
+        r#"{
+  "name": "loremapi",
+  "description": "Prompt management",
+  "base_url": "https://cloud.loremapi.com",
+  "has_projects": true,
+  "environments": [
+    {"name": "stage", "protected": false, "reads": "allow", "base_url": null},
+    {"name": "tst",   "protected": false, "reads": "allow", "base_url": null},
+    {"name": "prod",  "protected": true,  "reads": "ask",   "base_url": null}
+  ],
+  "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key",
+           "username_is_secret": true},
+  "methods": ["GET", "HEAD", "POST", "PATCH"],
+  "read_posts": [],
+  "fixed_headers": {},
+  "agent_headers": [],
+  "test": {"method": "GET", "path": "/api/public/projects", "expect": "200-299"},
+  "limits": {"per_second": 5, "concurrent": 4, "timeout_secs": 30},
+  "notes": "Never delete.",
+  "openapi": {"source": "https://x/openapi.yml", "fetched": "2026-12-01T10:00:00Z",
+              "sha256": "ab", "operations": 212},
+  "allow_http": false,
+  "allow_encoded_slash": false,
+  "ca_file": null,
+  "log_bodies": false,
+  "log_query_values": false,
+  "allow_in_routines": false,
+  "vars": ["region"],
+  "future_member": {"kept": true}
+}"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn name_grammar_table() {
+    let template = [
+        ("loremapi", true),
+        ("a", true),
+        ("orders-api", true),
+        ("a1", true),
+        ("1a", false),
+        ("-a", false),
+        ("A", false),
+        ("a_b", false),
+        ("", false),
+        (&"a".repeat(32), true),
+        (&"a".repeat(33), false),
+        ("é", false),
+    ];
+    for (n, ok) in template {
+        assert_eq!(check_template_name(n).is_ok(), ok, "template {n:?}");
+    }
+    let project = [
+        ("catalog", true),
+        ("0day", true),
+        ("a.b_c-d", true),
+        (".", false),
+        ("..", false),
+        (".hidden", false),
+        ("_x", false),
+        ("Catalog", false),
+        ("a/b", false),
+        ("a b", false),
+        (&"a".repeat(64), true),
+        (&"a".repeat(65), false),
+        ("", false),
+    ];
+    for (n, ok) in project {
+        assert_eq!(check_project_name(n).is_ok(), ok, "project {n:?}");
+    }
+    let env = [("stage", true), ("prod-2", true), ("2prod", false), ("Prod", false), ("pr.od", false), ("", false)];
+    for (n, ok) in env {
+        assert_eq!(check_environment_name(n).is_ok(), ok, "env {n:?}");
+    }
+}
+
+#[test]
+fn reference_grammar_table() {
+    type Parts<'a> = Option<(&'a str, Option<&'a str>, &'a str)>;
+    let table: &[(&str, Parts)] = &[
+        ("loremapi/catalog/stage", Some(("loremapi", Some("catalog"), "stage"))),
+        ("stripe/live", Some(("stripe", None, "live"))),
+        ("loremapi/catalog.v2/stage", Some(("loremapi", Some("catalog.v2"), "stage"))),
+        ("loremapi/Catalog/stage", None),
+        ("loremapi/catalog/stage/x", None),
+        ("loremapi", None),
+        ("loremapi//stage", None),
+        ("loremapi/../stage", None),
+        ("loremapi/./stage", None),
+        ("/catalog/stage", None),
+        ("loremapi/catalog/", None),
+        ("loremapi/catalog/stage ", None),
+        ("LOREMAPI/catalog/stage", None),
+        ("loremapi/catalog/2stage", None),
+    ];
+    for (s, want) in table {
+        let got = Reference::parse(s);
+        match want {
+            None => assert!(got.is_err(), "{s:?} parsed as {got:?}"),
+            Some((t, p, e)) => {
+                let r = got.unwrap_or_else(|err| panic!("{s:?}: {err}"));
+                assert_eq!(r.template, *t);
+                assert_eq!(r.project.as_deref(), *p);
+                assert_eq!(r.environment, *e);
+                assert_eq!(r.to_string(), *s);
+            }
+        }
+    }
+}
+
+#[test]
+fn normalisation() {
+    assert_eq!(normalise_name("Catalog"), "catalog");
+    assert_eq!(normalise_name("Big Catalog_2"), "big-catalog-2");
+    assert_eq!(normalise_name("  TST "), "tst");
+}
+
+#[test]
+fn template_validates_and_keeps_unknown_members() {
+    let t = loremapi();
+    t.validate().unwrap();
+    assert_eq!(t.secret_fields(), vec!["public_key", "secret_key"]);
+    assert!(t.plain_fields().is_empty());
+    assert!(t.environment("prod").unwrap().protected);
+    let back = serde_json::to_value(&t).unwrap();
+    assert_eq!(back["future_member"]["kept"], true);
+    assert_eq!(back["auth"]["scheme"], "basic");
+    assert_eq!(back["auth"]["username"], "public_key");
+}
+
+#[test]
+fn template_defaults() {
+    let t: Template = serde_json::from_str(
+        r#"{"name": "stripe", "base_url": "https://api.stripe.com", "environments": [{"name": "test"}, {"name": "live", "protected": true}], "auth": {"scheme": "bearer"}}"#,
+    )
+    .unwrap();
+    t.validate().unwrap();
+    // Reads default to ask.
+    assert!(t.environments.iter().all(|e| e.reads == Reads::Ask));
+    assert_eq!(t.methods, vec!["GET", "HEAD", "POST", "PUT", "PATCH"]);
+    assert!(!t.has_projects);
+    assert_eq!(t.secret_fields(), vec!["token"]);
+    assert_eq!(t.limits, Limits { per_second: 5, concurrent: 4, timeout_secs: 30 });
+}
+
+#[test]
+fn template_validation_refusals() {
+    type Mutation = Box<dyn Fn(&mut Template)>;
+    let cases: Vec<(&str, Mutation)> = vec![
+        ("reserved name", Box::new(|t| t.name = "ferrum".into())),
+        ("reserved name mcp", Box::new(|t| t.name = "mcp".into())),
+        ("bad name", Box::new(|t| t.name = "Lang".into())),
+        ("long description", Box::new(|t| t.description = "x".repeat(201))),
+        ("multi-line description", Box::new(|t| t.description = "a\nb".into())),
+        ("no environments", Box::new(|t| t.environments.clear())),
+        ("duplicate environment", Box::new(|t| t.environments[1].name = "stage".into())),
+        ("bad environment", Box::new(|t| t.environments[1].name = "TST".into())),
+        (
+            "17 environments",
+            Box::new(|t| {
+                t.environments = (0..17).map(|i| Environment::new(&format!("e{i}"))).collect();
+            }),
+        ),
+        ("unknown method", Box::new(|t| t.methods.push("TRACE".into()))),
+        ("lower-case method", Box::new(|t| t.methods = vec!["get".into()])),
+        ("no base url", Box::new(|t| t.base_url = String::new())),
+        ("ftp base url", Box::new(|t| t.base_url = "ftp://x".into())),
+        ("forbidden fixed header", Box::new(|t| {
+            t.fixed_headers.insert("Host".into(), "x".into());
+        })),
+        ("forbidden fixed header proxy", Box::new(|t| {
+            t.fixed_headers.insert("Proxy-Authorization".into(), "x".into());
+        })),
+        ("bad header name", Box::new(|t| {
+            t.fixed_headers.insert("X Bad".into(), "x".into());
+        })),
+        ("header value control", Box::new(|t| {
+            t.fixed_headers.insert("X-A".into(), "a\r\nb".into());
+        })),
+        ("agent header forbidden", Box::new(|t| t.agent_headers.push("Cookie".into()))),
+        ("notes too long", Box::new(|t| t.notes = "x".repeat(32 * 1024 + 1))),
+        ("test method", Box::new(|t| t.test.as_mut().unwrap().method = "POST".into())),
+        ("test path", Box::new(|t| t.test.as_mut().unwrap().path = "api".into())),
+        ("test expect", Box::new(|t| t.test.as_mut().unwrap().expect = "2xx".into())),
+        ("timeout", Box::new(|t| t.limits.timeout_secs = 121)),
+        ("concurrent", Box::new(|t| t.limits.concurrent = 9)),
+        ("rate", Box::new(|t| t.limits.per_second = 0)),
+        ("bad var", Box::new(|t| t.vars.push("Region".into()))),
+        ("read_posts", Box::new(|t| t.read_posts.push("search".into()))),
+        (
+            "same field twice",
+            Box::new(|t| {
+                t.auth = Auth::Basic { username: "k".into(), password: "k".into(), username_is_secret: true };
+            }),
+        ),
+        (
+            "auth header forbidden",
+            Box::new(|t| {
+                t.auth = Auth::Header { header: "Authorization2 x".into(), prefix: None, value: "value".into() };
+            }),
+        ),
+        (
+            "four extra headers",
+            Box::new(|t| {
+                t.extra_secret_headers = (0..4).map(|i| ExtraSecretHeader { header: format!("X-K{i}"), field: format!("k{i}") }).collect();
+            }),
+        ),
+    ];
+    for (what, f) in cases {
+        let mut t = loremapi();
+        f(&mut t);
+        assert!(t.validate().is_err(), "{what} was accepted");
+    }
+}
+
+#[test]
+fn auth_schemes_and_fields() {
+    let mut t = loremapi();
+    t.auth = Auth::Basic { username: "user".into(), password: "pass".into(), username_is_secret: false };
+    assert_eq!(t.secret_fields(), vec!["pass"]);
+    assert_eq!(t.plain_fields(), vec!["user"]);
+    t.auth = Auth::Header { header: "X-Api-Key".into(), prefix: Some("Key ".into()), value: "api_key".into() };
+    t.extra_secret_headers = vec![ExtraSecretHeader { header: "X-Org-Key".into(), field: "org_key".into() }];
+    t.validate().unwrap();
+    assert_eq!(t.secret_fields(), vec!["api_key", "org_key"]);
+    t.auth = Auth::Query { param: "key".into(), value: "value".into() };
+    t.extra_secret_headers.clear();
+    assert_eq!(t.secret_fields(), vec!["value"]);
+    t.auth = Auth::None;
+    assert!(t.secret_fields().is_empty());
+    t.validate().unwrap();
+}
+
+#[test]
+fn instances_and_limits() {
+    let mut c = Connections::default();
+    c.add_template(loremapi()).unwrap();
+    assert!(c.add_template(loremapi()).is_err(), "duplicate template");
+    let r = Reference::parse("loremapi/catalog/stage").unwrap();
+    c.upsert_instance(Instance::new(&r)).unwrap();
+    assert!(c.instance(&r).is_some());
+    // Environment the template does not list.
+    assert!(c.upsert_instance(Instance::new(&Reference::parse("loremapi/catalog/dev").unwrap())).is_err());
+    // A template with projects needs one; without, none.
+    assert!(c.upsert_instance(Instance::new(&Reference::parse("loremapi/stage").unwrap())).is_err());
+    // Unknown template.
+    assert!(c.upsert_instance(Instance::new(&Reference::parse("other/stage").unwrap())).is_err());
+    assert_eq!(c.instances_of("loremapi").count(), 1);
+    c.remove_instance(&r);
+    assert!(c.instance(&r).is_none());
+
+    // 2 000 instances per template.
+    let mut t = loremapi();
+    t.name = "big".into();
+    t.environments = vec![Environment::new("e")];
+    c.add_template(t).unwrap();
+    for i in 0..2000 {
+        c.upsert_instance(Instance::new(&Reference::parse(&format!("big/p{i}/e")).unwrap())).unwrap();
+    }
+    assert!(c.upsert_instance(Instance::new(&Reference::parse("big/p2000/e").unwrap())).is_err());
+    // Replacing an existing one is not a new one.
+    c.upsert_instance(Instance::new(&Reference::parse("big/p5/e").unwrap())).unwrap();
+}
+
+#[test]
+fn effective_base_url_placeholders() {
+    let mut t = loremapi();
+    t.base_url = "https://{env}.orders.example/{project}/api".into();
+    t.vars = vec!["region".into()];
+    t.validate().unwrap();
+    let mut i = Instance::new(&Reference::parse("loremapi/catalog/stage").unwrap());
+    assert_eq!(t.effective_base_url(&i).unwrap(), "https://stage.orders.example/catalog/api");
+    i.base_url = Some("https://{region}.x.example".into());
+    i.vars.insert("region".into(), "eu".into());
+    assert_eq!(t.effective_base_url(&i).unwrap(), "https://eu.x.example");
+    i.vars.insert("region".into(), "EU/../x".into());
+    assert!(t.effective_base_url(&i).is_err());
+    i.vars.clear();
+    assert!(t.effective_base_url(&i).is_err(), "missing variable");
+    // The environment's override is used before the template's.
+    let mut t2 = loremapi();
+    t2.environments[2].base_url = Some("https://prod.example".into());
+    let i2 = Instance::new(&Reference::parse("loremapi/catalog/prod").unwrap());
+    assert_eq!(t2.effective_base_url(&i2).unwrap(), "https://prod.example");
+}
+
+#[test]
+fn connections_round_trip_keeps_unknown_members() {
+    let mut c = Connections::default();
+    c.add_template(loremapi()).unwrap();
+    let mut i = Instance::new(&Reference::parse("loremapi/catalog/stage").unwrap());
+    i.label = Some("Catalog".into());
+    c.upsert_instance(i).unwrap();
+    let mut v = serde_json::to_value(&c).unwrap();
+    v["something_new"] = serde_json::json!(1);
+    v["instances"][0]["also_new"] = serde_json::json!("x");
+    let c2: Connections = serde_json::from_value(v).unwrap();
+    let v2 = serde_json::to_value(&c2).unwrap();
+    assert_eq!(v2["something_new"], 1);
+    assert_eq!(v2["instances"][0]["also_new"], "x");
+    c2.validate().unwrap();
+}
+
+#[test]
+fn folders_grants() {
+    let mut f = Folders::default();
+    f.set_on("/home/u/p", "loremapi", true);
+    assert!(f.is_on("/home/u/p", "loremapi"));
+    assert!(!f.is_on("/home/u/q", "loremapi"));
+    f.set_on("/home/u/p", "loremapi", false);
+    assert!(!f.is_on("/home/u/p", "loremapi"));
+    let v: Folders = serde_json::from_str(r#"{"k": {"on": ["loremapi"], "reads": {"loremapi/*/stage": "allow"}}}"#).unwrap();
+    assert!(v.is_on("k", "loremapi"));
+    assert_eq!(v.read_grant("k", &Reference::parse("loremapi/catalog/stage").unwrap()), Some(Reads::Allow));
+    assert_eq!(v.read_grant("k", &Reference::parse("loremapi/catalog/tst").unwrap()), None);
+}
