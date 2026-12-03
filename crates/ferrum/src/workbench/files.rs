@@ -824,7 +824,13 @@ impl Workbench {
         match then {
             AfterCloseAll::Nothing => {}
             AfterCloseAll::OpenFolder(root, restore) => self.open_folder_now(cx, &root, restore),
-            AfterCloseAll::SwitchHost(t) => self.switch_host_now(cx, t),
+            AfterCloseAll::SwitchHost(t) => {
+                let local = matches!(t, crate::host::ui::HostTarget::Local(None));
+                self.switch_host_now(cx, t);
+                if local && !self.host.is_remote() && let Some(note) = self.switch_note.take() {
+                    self.notify(Level::Info, &note);
+                }
+            }
         }
     }
 

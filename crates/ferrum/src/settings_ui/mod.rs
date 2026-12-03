@@ -748,14 +748,31 @@ impl EditorPane for SettingsEditor {
 /// Write (`Some`) or reset (`None`) `key` in `scope`'s file, then apply the settings as an
 /// edit of the file would be. A refused write is a toast with "Open settings.json".
 pub fn write_setting(wb: &mut Workbench, cx: &mut Cx, scope: Scope, key: &str, value: Option<Value>) {
-    // Turning a built-in feature's switch off asks first when the feature is in use. A reset or an
-    // explicit `true` only ever turns one on: it is written (or removed) like any setting.
+    // Turning a built-in feature's switch off asks first when the feature is in use. Turning one on
+    // (`true`, or a reset) goes through `features::set` too while it is off, which also clears the
+    // older `ferrum.agent.enabled: false` that would keep Agents off; a reset then removes the key.
     if scope == Scope::User
-        && value == Some(Value::Bool(false))
         && let Some(f) = crate::features::Feature::ALL.into_iter().find(|f| f.setting() == key)
     {
-        crate::features::set(wb, cx, f, false);
-        return;
+        match value {
+            Some(Value::Bool(false)) => {
+                crate::features::set(wb, cx, f, false);
+                return;
+            }
+            Some(Value::Bool(true)) if !wb.features.on(f) => {
+                crate::features::set(wb, cx, f, true);
+                return;
+            }
+            None if !wb.features.on(f) => {
+                crate::features::set(wb, cx, f, true);
+                // (`set` wrote `true`; a reset leaves no key.)
+                if wb.settings.remove_user(key).is_ok() {
+                    wb.apply_settings(cx);
+                }
+                return;
+            }
+            _ => {}
+        }
     }
     let r = match (scope, value) {
         (Scope::User, Some(v)) => wb.settings.set_user(key, v),

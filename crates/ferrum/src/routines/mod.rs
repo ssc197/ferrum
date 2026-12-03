@@ -504,7 +504,19 @@ mod os_queue {
         }
     }
 
+    /// If a job panics, the queue must not stay "running" for the rest of the process: later jobs
+    /// start a new thread.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                lock().running = false;
+            }
+        }
+    }
+
     fn worker() {
+        let _reset = Reset;
         loop {
             let job = {
                 let mut q = lock();
@@ -547,6 +559,23 @@ mod os_queue {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             assert!(!lock().running, "the thread ends when the queue is empty");
+        }
+
+        #[test]
+        fn a_job_that_panics_does_not_stall_the_queue() {
+            let (tx, rx) = mpsc::channel();
+            run(Box::new(|| panic!("a job failed (expected in this test)")));
+            // jobs asked after the panic still run, whether or not the old thread is gone yet
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut ran = false;
+            while !ran && std::time::Instant::now() < deadline {
+                let tx = tx.clone();
+                run(Box::new(move || {
+                    let _ = tx.send(());
+                }));
+                ran = rx.recv_timeout(std::time::Duration::from_millis(500)).is_ok();
+            }
+            assert!(ran, "the queue stalled after a panic");
         }
     }
 }

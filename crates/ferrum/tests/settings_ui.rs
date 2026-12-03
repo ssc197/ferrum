@@ -439,3 +439,25 @@ fn reset_on_a_feature_switch_removes_the_key() {
         assert!(st["modal"].is_null());
     }
 }
+
+/// The older switch `ferrum.agent.enabled: false` keeps Agents off: ticking the Agents switch (or
+/// resetting it) in the editor turns Agents on and clears the old key.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_agents_switch_in_the_editor_clears_the_old_agent_enabled_key() {
+    let steps = [
+        "cmd settings.action.setValue {\"key\": \"ferrum.features.agents\", \"value\": true}\n",
+        "cmd settings.action.resetSetting {\"key\": \"ferrum.features.agents\"}\n",
+    ];
+    for step in steps {
+        let e = env(Some(r#"{"ferrum.agent.enabled": false}"#));
+        let (code, out, st) = run_args(&e, &[&e.ws], &format!("settle\n{step}wait 800"), None);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(st["features"]["agents"]["on"], true, "{step}: Agents stayed off");
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+        assert!(file.get("ferrum.agent.enabled").is_none(), "{step}: {file}");
+        if step.contains("reset") {
+            assert!(file.get("ferrum.features.agents").is_none(), "{file}");
+        }
+    }
+}

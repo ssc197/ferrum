@@ -934,3 +934,25 @@ fn agents_off_writes_a_pending_history_change() {
     let history = std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap_or_default();
     assert!(history.contains("pending-flush-marker"), "the pending change was lost: {history}");
 }
+
+/// The plural and the mixed wording of the routines question.
+#[test]
+fn the_question_words_two_routines_and_a_mix() {
+    let e = setup(json!([]));
+    let (mut a, mut b) = (enabled_routine(&e, "r0000000000e1"), enabled_routine(&e, "r0000000000e2"));
+    store(&e).save(&[a.clone(), b.clone()]).unwrap();
+    let s = format!("settle\nwait 500\n{}wait-for 5000 /modal != null\n{}", disable_agents(), dump(&e, "two.json"));
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let m = &state(&e, "two.json")["modal"];
+    assert_eq!(m["message"], "2 scheduled routines will stop.");
+    assert_eq!(m["detail"], "They are removed from the system scheduler. Turning Agents on again registers them again.");
+    b.when_closed = false;
+    a.name = "Other".into();
+    store(&e).save(&[a, b]).unwrap();
+    let (code, out) = window(&e, &s.replace("two.json", "mix.json"), Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let m = &state(&e, "mix.json")["modal"];
+    assert_eq!(m["message"], "2 scheduled routines will stop.");
+    assert_eq!(m["detail"], "1 of them is removed from the system scheduler; the others run only while Ferrum is open. Turning Agents on again registers it again.");
+}

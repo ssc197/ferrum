@@ -773,6 +773,9 @@ pub struct Workbench {
     pub trust: crate::trust::TrustState,
     /// A "close every editor" flow waiting for saves / answers.
     pub pending_close_all: Option<AfterCloseAll>,
+    /// What to say when a switch to the local host that is waiting on the unsaved-changes prompt
+    /// completes (a change of the Remote switch from the settings): said only if it does.
+    pub switch_note: Option<String>,
     /// Saves at the HEAD of their document's lane waiting for their `will_save` participant
     /// (format on save): the lane operation and its request.
     pub save_requests: std::collections::HashMap<DocId, (crate::docs::lane::Token, crate::docs::lane::SaveReq)>,
@@ -954,6 +957,7 @@ impl Workbench {
             bus: DocBus::default(),
             trust: Default::default(),
             pending_close_all: None,
+            switch_note: None,
             save_requests: Default::default(),
             moves: Default::default(),
             quit_decided: false,

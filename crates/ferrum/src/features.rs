@@ -504,8 +504,12 @@ fn commit(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
         return;
     }
     // The older switch of Agents also keeps them off: turning them on clears it.
-    if f == Feature::Agents && on && lookup(wb.settings.user_layer(), "ferrum.agent.enabled") == Some(Value::Bool(false)) && !write(wb, "ferrum.agent.enabled") {
-        return;
+    if f == Feature::Agents && on && lookup(wb.settings.user_layer(), "ferrum.agent.enabled") == Some(Value::Bool(false)) {
+        // (Removed, not set to true: the old key is gone.)
+        if let Err(e) = wb.settings.remove_user("ferrum.agent.enabled") {
+            wb.notify(crate::notify::Level::Error, &format!("Could not save settings: {e:#}"));
+            return;
+        }
     }
     let new = Features::from_user(&wb.settings);
     change(wb, cx, new, false);
@@ -594,6 +598,7 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
                 // Still remote: the unsaved-changes prompt is open and nothing has ended yet. Say
                 // nothing now (the user answers that prompt themselves).
                 if remote_window(wb) {
+                    wb.switch_note = (!said.is_empty()).then(|| format!("{} was turned off in the settings. {}", f.title(), said.join(" ")));
                     said.clear();
                 }
             }
@@ -617,6 +622,9 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
 fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
     log::info!("{} turned on", f.title());
     set_state(wb, wb.features.with(f, true));
+    if f == Feature::Remote {
+        wb.switch_note = None;
+    }
     if wb.features_installed.on(f) {
         unstash_views(wb, f);
     } else {
