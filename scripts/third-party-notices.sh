@@ -24,6 +24,12 @@
 # machine, no date. It works offline from the registry sources cargo already downloaded and fails,
 # naming the crate, when a crate's source is not there (run `cargo fetch`) or when a crate with no
 # licence file has a licence this script has no standard text for. Needs cargo and python3.
+# The texts committed under packaging/licenses must be for the versions in use: a crate's
+# <crate>-<version>-LICENSE.txt for the version in Cargo.lock, musl-<version>-COPYRIGHT.txt for the
+# musl of the toolchain's x86_64-unknown-linux-musl target (its self-contained libc.a); any other
+# version fails the script, naming the file. Without that target installed the musl version is not
+# compared (a note says so). For this script's own tests only: FERRUM_TEST_NOTICES_LICENSES (another
+# folder of licence texts) and FERRUM_TEST_NOTICES_MUSL_LIBC (another libc.a).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -48,17 +54,54 @@ trap 'rm -rf "$TMP"' EXIT
 ( cd "$REPO" && cargo metadata --format-version 1 --locked --offline > "$TMP/meta.json" ) \
   || { echo "third-party-notices: cargo metadata failed (offline, --locked): are the dependencies downloaded (cargo fetch) and Cargo.lock current?" >&2; exit 1; }
 
-python3 -I - "$TMP/meta.json" "$GRAMMARS" "$REPO/crates/ferrum-gfx/fonts/SymbolsNerdFont-Apache-2.0.txt" "$REPO/packaging/licenses" > "$TMP/out.txt" <<'PY'
+LICENSE_TEXTS="${FERRUM_TEST_NOTICES_LICENSES:-$REPO/packaging/licenses}"
+MUSL_LIBC="${FERRUM_TEST_NOTICES_MUSL_LIBC:-}"
+if [ -z "$MUSL_LIBC" ]; then
+  MUSL_LIBC="$( (cd "$REPO" && rustc --print sysroot) 2>/dev/null || true)/lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained/libc.a"
+fi
+
+python3 -I - "$TMP/meta.json" "$GRAMMARS" "$REPO/crates/ferrum-gfx/fonts/SymbolsNerdFont-Apache-2.0.txt" "$LICENSE_TEXTS" "$MUSL_LIBC" > "$TMP/out.txt" <<'PY'
 import json, os, re, sys
 
-meta_path, grammars, apache_path, lic_dir = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4]
+meta_path, grammars, apache_path, lic_dir, musl_libc = sys.argv[1], sys.argv[2] == "1", sys.argv[3], sys.argv[4], sys.argv[5]
 meta = json.load(open(meta_path, encoding="utf-8"))
 pkgs = {p["id"]: p for p in meta["packages"]}
+# the musl whose COPYRIGHT is committed and printed (the static ferrum-server links it)
+MUSL = "1.2.5"
 
 
 def die(msg):
     print("third-party-notices: " + msg, file=sys.stderr)
     sys.exit(1)
+
+
+# ---- the committed licence texts are for the versions in use -------------------------------------
+locked = {}
+for p in meta["packages"]:
+    locked.setdefault(p["name"], set()).add(p["version"])
+for fn in sorted(os.listdir(lic_dir)):
+    if fn == "SOURCES.txt":
+        continue
+    m = re.match(r"^musl-(.+)-COPYRIGHT\.txt$", fn)
+    if m:
+        if m.group(1) != MUSL:
+            die("packaging/licenses/%s is for musl %s, but this script prints musl %s: update the text and MUSL together" % (fn, m.group(1), MUSL))
+        continue
+    m = re.match(r"^(.+?)-(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]*)?)-LICENSE\.txt$", fn)
+    if not m:
+        die("packaging/licenses/%s is not named <crate>-<version>-LICENSE.txt or musl-<version>-COPYRIGHT.txt" % fn)
+    name, version = m.group(1), m.group(2)
+    if name not in locked:
+        die("packaging/licenses/%s is for %s, which is not in Cargo.lock: remove it (and its line in SOURCES.txt)" % (fn, name))
+    if version not in locked[name]:
+        die("packaging/licenses/%s is for %s %s, but Cargo.lock has %s: commit the text of that version (and update SOURCES.txt)" % (fn, name, version, ", ".join(sorted(locked[name]))))
+if not grammars:
+    if os.path.isfile(musl_libc):
+        found = sorted(set(v.decode() for v in re.findall(rb"\x00(\d+\.\d+\.\d+)\x00", open(musl_libc, "rb").read())))
+        if MUSL not in found:
+            die("musl-%s-COPYRIGHT.txt is for musl %s, but the toolchain's musl is %s: commit that version's COPYRIGHT and update MUSL" % (MUSL, MUSL, ", ".join(found) or "unknown"))
+    else:
+        print("third-party-notices: note: the x86_64-unknown-linux-musl target is not installed, so the musl version (%s) was not compared with the toolchain's" % MUSL, file=sys.stderr)
 
 
 # ---- which crates ------------------------------------------------------------------------------
@@ -320,11 +363,11 @@ for p in crates:
 # musl libc: the static ferrum-server (and its aarch64 twin) is linked against it (build-server.sh); the full
 # notices only. The text is committed (packaging/licenses/SOURCES.txt names its source and version).
 if not grammars:
-    musl = os.path.join(lic_dir, "musl-1.2.5-COPYRIGHT.txt")
+    musl = os.path.join(lic_dir, "musl-%s-COPYRIGHT.txt" % MUSL)
     if not os.path.isfile(musl):
-        die("packaging/licenses/musl-1.2.5-COPYRIGHT.txt is missing")
+        die("packaging/licenses/musl-%s-COPYRIGHT.txt is missing" % MUSL)
     w("\n" + BAR + "\n")
-    w("musl libc 1.2.5 (linked statically into the ferrum-server component)\n")
+    w("musl libc %s (linked statically into the ferrum-server component)\n" % MUSL)
     w("Licence: MIT (with the notices of the parts that differ, below)\n")
     w("Source: https://musl.libc.org/\n")
     w(BAR + "\n")

@@ -131,6 +131,18 @@ cmp -s "$T/n1.txt" "$REPO/THIRD-PARTY-NOTICES.txt" || fail "THIRD-PARTY-NOTICES.
 grep -q "^tree-sitter-md 0.5.4" "$T/n1.txt" && grep -q "ships no licence file" "$T/n1.txt" && grep -q "^The Rust standard library" "$T/n1.txt" || fail "the notices lack the fallback or the Rust standard library"
 if grep -q "$HOME\|$REPO" "$T/n1.txt"; then fail "the notices name a path of this machine"; fi
 pass "third-party-notices.sh is deterministic, current, with fallbacks and std, and holds no local path"
+# a committed licence text for another version than Cargo.lock's (or the toolchain's musl) fails the generator
+mkdir "$T/lics"
+cp "$REPO"/packaging/licenses/* "$T/lics/"
+mv "$T/lics/tree-sitter-md-0.5.4-LICENSE.txt" "$T/lics/tree-sitter-md-0.5.3-LICENSE.txt"
+FERRUM_TEST_NOTICES_LICENSES="$T/lics" expect_fail "tree-sitter-md-0.5.3-LICENSE.txt is for tree-sitter-md 0.5.3, but Cargo.lock has 0.5.4" bash "$REPO/scripts/third-party-notices.sh" --out "$T/n3.txt"
+mv "$T/lics/tree-sitter-md-0.5.3-LICENSE.txt" "$T/lics/tree-sitter-md-0.5.4-LICENSE.txt"
+printf 'stand-in\0001.2.4\000end' > "$T/libc.a"
+FERRUM_TEST_NOTICES_LICENSES="$T/lics" FERRUM_TEST_NOTICES_MUSL_LIBC="$T/libc.a" expect_fail "musl-1.2.5-COPYRIGHT.txt is for musl 1.2.5, but the toolchain's musl is 1.2.4" bash "$REPO/scripts/third-party-notices.sh" --out "$T/n3.txt"
+printf 'stand-in\0001.2.5\000end' > "$T/libc.a"
+FERRUM_TEST_NOTICES_LICENSES="$T/lics" FERRUM_TEST_NOTICES_MUSL_LIBC="$T/libc.a" bash "$REPO/scripts/third-party-notices.sh" --out "$T/n3.txt"
+cmp -s "$T/n3.txt" "$T/n1.txt" || fail "the notices from a copy of the licence texts differ"
+pass "third-party-notices.sh fails on a licence text for a version Cargo.lock or the toolchain does not have"
 
 # 3. check-built-manifest.sh against stub binaries. A stub writes the dump the real binary writes;
 #    like the real binary it carries the manifest text (here in a comment), as build.rs embeds it.
