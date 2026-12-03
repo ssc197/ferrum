@@ -450,7 +450,7 @@ fn os_job(wb: &mut Workbench, id: String, routine: Option<Routine>) {
     }
     let (tx, waker, zone) = (st(wb).tx.clone(), wb.waker.clone(), st(wb).zone.clone());
     let temp = store().dir;
-    let _ = std::thread::Builder::new().name("ferrum-routine-os".into()).spawn(move || {
+    os_queue::run(Box::new(move || {
         let runner = os_runner();
         let backend = if std::env::var_os("FERRUM_ROUTINES_OS_LOG").is_some() && !cfg!(windows) { Backend::Systemd } else { ossched::detect(&*runner) };
         let reg = ossched::Registrar { backend, exe: headless::exe(), unit_dir: unit_dir(), temp_dir: temp, runner: &*runner };
@@ -467,7 +467,88 @@ fn os_job(wb: &mut Workbench, id: String, routine: Option<Routine>) {
         };
         let _ = tx.send(Msg::Os { id, result, registering });
         waker();
-    });
+    }));
+}
+
+/// OS-scheduler jobs run one after another, in the order they were asked, on one `ferrum-routine-os`
+/// thread that exists only while jobs are queued (it ends when the queue is empty: no timer, no idle
+/// thread). A quick unregister then register of one routine (Agents off and on) can therefore never
+/// finish in the opposite order.
+mod os_queue {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    pub type Job = Box<dyn FnOnce() + Send>;
+
+    struct Queue {
+        jobs: VecDeque<Job>,
+        running: bool,
+    }
+
+    static QUEUE: Mutex<Queue> = Mutex::new(Queue { jobs: VecDeque::new(), running: false });
+
+    fn lock() -> std::sync::MutexGuard<'static, Queue> {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn run(job: Job) {
+        let mut q = lock();
+        q.jobs.push_back(job);
+        if q.running {
+            return;
+        }
+        q.running = true;
+        if std::thread::Builder::new().name("ferrum-routine-os".into()).spawn(worker).is_err() {
+            q.running = false;
+            q.jobs.clear();
+        }
+    }
+
+    fn worker() {
+        loop {
+            let job = {
+                let mut q = lock();
+                match q.jobs.pop_front() {
+                    Some(j) => j,
+                    None => {
+                        q.running = false;
+                        return;
+                    }
+                }
+            };
+            job();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::{Arc, mpsc};
+
+        #[test]
+        fn jobs_run_in_the_order_they_were_asked_and_the_thread_ends() {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (tx, rx) = mpsc::channel();
+            for i in 0..40u64 {
+                let (seen, tx) = (seen.clone(), tx.clone());
+                run(Box::new(move || {
+                    // the earlier jobs are the slow ones: a parallel run would finish them last
+                    std::thread::sleep(std::time::Duration::from_millis(40u64.saturating_sub(i)));
+                    seen.lock().unwrap().push(i);
+                    let _ = tx.send(());
+                }));
+            }
+            for _ in 0..40 {
+                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            }
+            assert_eq!(*seen.lock().unwrap(), (0..40).collect::<Vec<_>>());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while lock().running && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(!lock().running, "the thread ends when the queue is empty");
+        }
+    }
 }
 
 pub fn register(wb: &mut Workbench, r: &Routine) {
@@ -763,7 +844,8 @@ pub fn stop(wb: &mut Workbench) {
 }
 
 /// Agents is switched on again: the scheduler starts as it does with the window (what is due runs, the
-/// one timer is armed for the next time). Nothing is registered with the OS scheduler.
+/// one timer is armed for the next time). The OS registrations that turning Agents off took out are
+/// made again by `features::turn_on`, which asks `register` for each enabled routine.
 pub fn resume(wb: &mut Workbench) {
     if store().file().exists() {
         replan(wb);

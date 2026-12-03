@@ -422,3 +422,20 @@ fn the_feature_switch_in_the_editor_asks_before_ending_a_session() {
     let file: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
     assert_eq!(file["ferrum.features.collaboration"], false);
 }
+
+/// Reset on a feature switch removes the key (also when the feature is already on) and turns an off
+/// feature on, with no question.
+#[cfg(target_os = "linux")]
+#[test]
+fn reset_on_a_feature_switch_removes_the_key() {
+    let reset = "cmd settings.action.resetSetting {\"key\": \"ferrum.features.collaboration\"}\nwait 500\n";
+    for (user, on_before) in [(r#"{"ferrum.features.collaboration": false}"#, false), (r#"{"ferrum.features.collaboration": true}"#, true)] {
+        let e = env(Some(user));
+        let (code, out, st) = run_args(&e, &[&e.ws], &format!("settle\n{reset}"), None);
+        assert_eq!(code, 0, "{out}");
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+        assert!(file.get("ferrum.features.collaboration").is_none(), "{on_before}: {file}");
+        assert_eq!(st["features"]["collaboration"]["on"], true, "{on_before}");
+        assert!(st["modal"].is_null());
+    }
+}

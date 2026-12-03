@@ -748,13 +748,13 @@ impl EditorPane for SettingsEditor {
 /// Write (`Some`) or reset (`None`) `key` in `scope`'s file, then apply the settings as an
 /// edit of the file would be. A refused write is a toast with "Open settings.json".
 pub fn write_setting(wb: &mut Workbench, cx: &mut Cx, scope: Scope, key: &str, value: Option<Value>) {
-    // A click on a built-in feature's switch asks first when the feature is in use (a reset is "on").
+    // Turning a built-in feature's switch off asks first when the feature is in use. A reset or an
+    // explicit `true` only ever turns one on: it is written (or removed) like any setting.
     if scope == Scope::User
+        && value == Some(Value::Bool(false))
         && let Some(f) = crate::features::Feature::ALL.into_iter().find(|f| f.setting() == key)
-        && value.as_ref().is_none_or(Value::is_boolean)
     {
-        let on = value.as_ref().and_then(Value::as_bool).unwrap_or(true);
-        crate::features::set(wb, cx, f, on);
+        crate::features::set(wb, cx, f, false);
         return;
     }
     let r = match (scope, value) {

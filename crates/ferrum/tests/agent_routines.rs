@@ -748,7 +748,7 @@ fn routines_are_unregistered_after_asking() {
     assert!(thread_names(&before).contains("ferrum-routines"), "{}", thread_names(&before));
     // the question
     assert_eq!(ask["modal"]["message"], "1 scheduled routine will stop.", "{}", ask["modal"]);
-    assert_eq!(ask["modal"]["detail"], "It is removed from the system scheduler. Turning Agents on again registers them again.");
+    assert_eq!(ask["modal"]["detail"], "It is removed from the system scheduler. Turning Agents on again registers it again.");
     assert_eq!(ask["modal"]["buttons"], json!(["Turn off", "Cancel"]));
     assert_eq!(cancelled["features"]["agents"]["on"], true);
     assert_eq!(cancelled["agent"]["customize"]["routines"]["timers"], 1);
@@ -880,4 +880,57 @@ fn agents_off_ends_the_history_writer() {
     assert!(!thread_names(&after).contains("ferrum-agent-hi") && !thread_names(&after).contains("ferrum-agent-sa"), "{}", thread_names(&after));
     let history = std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap_or_default();
     assert!(history.contains("go"), "the history is on disk: {history}");
+}
+
+/// Turning Agents off and on again in quick succession leaves the routine registered: the scheduler jobs
+/// of one routine run in the order they were asked.
+#[test]
+fn off_then_on_quickly_leaves_the_routine_registered() {
+    let e = setup(json!([]));
+    let r = enabled_routine(&e, "r0000000000c1");
+    let entry = |what: &str| cmd("workbench.test.featureEntry", json!({"feature": "agents", "entry": format!("routine:{what}"), "id": r.id, "routine": r.to_json()}));
+    let mut s = String::from("settle\n");
+    for _ in 0..8 {
+        s.push_str(&entry("unregister"));
+        s.push_str(&entry("register"));
+    }
+    s.push_str("wait 2500\n");
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let log = os_log(&e);
+    let kinds: Vec<&str> = log.lines().filter(|l| l.contains("ferrum-routine-r0000000000c1.timer")).map(|l| if l.contains(r#""disable""#) { "off" } else if l.contains(r#""enable""#) { "on" } else { "?" }).collect();
+    assert_eq!(kinds, ["off", "on"].repeat(8), "{log}");
+}
+
+/// A routine that only runs while Ferrum is open is described as stopping, not as leaving the scheduler.
+#[test]
+fn the_question_counts_only_what_is_in_the_system_scheduler() {
+    let e = setup(json!([]));
+    let mut a = enabled_routine(&e, "r0000000000d1");
+    a.when_closed = false;
+    store(&e).save(std::slice::from_ref(&a)).unwrap();
+    let s = format!("settle\nwait 500\n{}wait-for 5000 /modal != null\n{}", disable_agents(), dump(&e, "ask.json"));
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let ask = state(&e, "ask.json");
+    assert_eq!(ask["modal"]["message"], "1 scheduled routine will stop.");
+    assert_eq!(ask["modal"]["detail"], "It runs only while Ferrum is open.");
+    // and nothing is taken out of the scheduler when it is turned off
+    let s = format!("settle\nwait 500\n{}{PRIMARY}wait-state 10000 /features/agents/on false\nwait 800\n", disable_agents());
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    assert!(!os_log(&e).contains("disable"), "{}", os_log(&e));
+}
+
+/// A history change that was not written yet reaches the disk when Agents is turned off: the flush runs
+/// before the switch changes (after it, saving is refused).
+#[test]
+fn agents_off_writes_a_pending_history_change() {
+    let e = setup(json!([]));
+    let dirty = cmd("workbench.test.featureEntry", json!({"feature": "agents", "entry": "historyDirty"}));
+    let s = format!("settle\n{dirty}wait 500\n{}wait-state 10000 /features/agents/on false\nwait 1500\n", disable_agents());
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let history = std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap_or_default();
+    assert!(history.contains("pending-flush-marker"), "the pending change was lost: {history}");
 }

@@ -369,9 +369,11 @@ pub struct Ask {
     pub button: &'static str,
 }
 
-/// The routines that are enabled (they run on a schedule).
-fn enabled_routines(wb: &Workbench) -> usize {
-    wb.agent.custom.routines.list.iter().filter(|r| r.enabled).count()
+/// (enabled routines, of them those that also run while Ferrum is closed: they are in the system
+/// scheduler).
+fn enabled_routines(wb: &Workbench) -> (usize, usize) {
+    let on = wb.agent.custom.routines.list.iter().filter(|r| r.enabled);
+    (on.clone().count(), on.filter(|r| r.when_closed).count())
 }
 
 /// A remote window of this process that Remote development owns (a collaboration guest window is
@@ -429,13 +431,17 @@ pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
             if turn_running(wb) {
                 out.push(Ask { message: "Stop the running agent turn?".into(), detail: "Agents is being turned off.".into(), button: "Stop and turn off" });
             }
-            let n = enabled_routines(wb);
+            let (n, k) = enabled_routines(wb);
             if n > 0 {
-                out.push(Ask {
-                    message: routines_stop(n),
-                    detail: format!("{} Turning Agents on again registers them again.", if n == 1 { "It is removed from the system scheduler." } else { "They are removed from the system scheduler." }),
-                    button: "Turn off",
-                });
+                let (it, them) = if n == 1 { ("It", "it") } else { ("They", "them") };
+                let detail = if k == 0 {
+                    format!("{it} run{} only while Ferrum is open.", if n == 1 { "s" } else { "" })
+                } else if k == n {
+                    format!("{it} {} removed from the system scheduler. Turning Agents on again registers {them} again.", if n == 1 { "is" } else { "are" })
+                } else {
+                    format!("{k} of them {} removed from the system scheduler; the others run only while Ferrum is open. Turning Agents on again registers {} again.", if k == 1 { "is" } else { "are" }, if k == 1 { "it" } else { "them" })
+                };
+                out.push(Ask { message: routines_stop(n), detail, button: "Turn off" });
             }
         }
         Feature::Remote => {
@@ -585,6 +591,11 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             if remote_window(wb) {
                 // Through the unsaved-changes prompt: if the user keeps the window, it stays what it
                 wb.switch_host(cx, crate::host::ui::HostTarget::Local(None));
+                // Still remote: the unsaved-changes prompt is open and nothing has ended yet. Say
+                // nothing now (the user answers that prompt themselves).
+                if remote_window(wb) {
+                    said.clear();
+                }
             }
             stash_views(wb, f);
         }
@@ -715,6 +726,8 @@ pub fn register_test_entry(wb: &mut Workbench) {
                                 wb.notify(crate::notify::Level::Info, &why);
                             }
                         }
+                        // A change to the chat history that has not been written yet.
+                        "historyDirty" => crate::agent::history::entry_dirty(wb),
                         "probe" => {
                             crate::agent::guard::entry_probe(wb);
                             crate::agent::history::entry_probe(wb);

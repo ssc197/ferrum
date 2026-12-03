@@ -1175,3 +1175,26 @@ fn a_hand_edit_turning_remote_off_returns_the_window_to_local_without_a_question
     assert_eq!(r.state["remote"]["host"], "local");
     assert_eq!(user_says(&e, "remote"), Some(false));
 }
+
+/// A change of the setting with an unsaved remote document: the save prompt opens, nothing has ended, and
+/// the notice does not say the folder was closed; on Cancel the window stays connected.
+#[test]
+fn a_hand_edit_with_an_unsaved_remote_file_does_not_say_the_folder_was_closed() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let f = e.ws.join("notes.txt");
+    let script = format!(
+        "{}key ctrl+end\ntype X\nwrite-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /modal != null\ndump-state {}\nkey escape\nwait 800\nsettle",
+        open_cmd(&f),
+        e.cfg.display(),
+        e.root.join("prompt.json").display()
+    );
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let p: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("prompt.json")).unwrap()).unwrap();
+    assert!(!p["toasts"].to_string().contains("was closed"), "{}", p["toasts"]);
+    assert_eq!(p["remote"]["state"], "connected", "{}", p["remote"]);
+    // cancelled: still connected, and nothing says it was closed
+    assert_eq!(r.state["remote"]["state"], "connected", "{}", r.state["remote"]);
+    assert!(!r.state["toasts"].to_string().contains("was closed"), "{}", r.state["toasts"]);
+}

@@ -1042,6 +1042,16 @@ pub fn dump(wb: &Workbench) -> Value {
     })
 }
 
+/// Test entry: the history has a writer (one write was made) and then changes in memory without a
+/// `save`: only a flush before Agents turns off can put the change on disk.
+pub(crate) fn entry_dirty(wb: &mut Workbench) {
+    let _ = index(wb);
+    save(wb);
+    if let Some(ix) = wb.agent.history.index.as_mut() {
+        ix.cleared.insert("pending-flush-marker".into(), 1);
+    }
+}
+
 /// Test entry (`workbench.test.featureEntry`): the guarded starters, called directly.
 pub(crate) fn entry_probe(wb: &mut Workbench) {
     save(wb);
