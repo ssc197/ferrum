@@ -223,7 +223,15 @@ use ferrum_components::hash::{Sha256, to_hex};
 use std::path::{Path, PathBuf};
 
 const FONT: &str = "SymbolsNerdFontMono-Regular.ttf";
-const GRAMMAR: &str = "ferrum-grammars-web-0.1.0-x86_64.so";
+// A grammar file of this platform (any other is never offered: components::grammars).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+const GRAMMAR: &str = "ferrum-grammars-web-0.1.0-linux-x86_64.so";
+#[cfg(all(not(windows), target_arch = "aarch64"))]
+const GRAMMAR: &str = "ferrum-grammars-web-0.1.0-linux-aarch64.so";
+#[cfg(all(windows, target_arch = "x86_64"))]
+const GRAMMAR: &str = "ferrum-grammars-web-0.1.0-windows-x86_64.dll";
+#[cfg(all(windows, target_arch = "aarch64"))]
+const GRAMMAR: &str = "ferrum-grammars-web-0.1.0-windows-aarch64.dll";
 const FONT_URL: &str = "/v0.1.0/SymbolsNerdFontMono-Regular.ttf";
 
 fn font_bytes() -> Vec<u8> {

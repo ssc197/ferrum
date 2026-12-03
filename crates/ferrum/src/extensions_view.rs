@@ -84,6 +84,8 @@ fn items(wb: &Workbench) -> Vec<Item> {
 pub(crate) fn blocked(wb: &Workbench, item: &Item) -> Option<&'static str> {
     match item {
         Item::Feature(Feature::Vault) if !wb.features.on(Feature::Agents) => Some("Vault needs Agents."),
+        // A grammar library of another platform is never offered.
+        Item::Component(id) if !components::available_here(id) => Some("This component is not available for this platform."),
         _ => None,
     }
 }
@@ -183,6 +185,9 @@ impl ExtensionsView {
                 }
             }
             Item::Component(id) => {
+                if blocked(wb, item).is_some() {
+                    return;
+                }
                 let Some(r) = wb.components.rows.iter().find(|r| r.id == *id).cloned() else { return };
                 match components::button_label(wb, &r) {
                     "Cancel" => components::cancel(wb, id),

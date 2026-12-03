@@ -190,6 +190,8 @@ fn worker(
     busy: Arc<AtomicBool>,
     waker: Waker,
 ) {
+    // Only a marked thread may load a grammar library (components::grammars).
+    crate::components::grammars::mark_worker_thread();
     while let Ok(first) = rx.recv() {
         // Coalesce everything queued: concatenate edits, keep the newest rope.
         let mut jobs = vec![first];

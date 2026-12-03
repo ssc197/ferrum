@@ -951,9 +951,11 @@ dependencies = [
  "ferrum-text",
  "ferrum-vault",
  "ferrum-workspace",
+ "libloading",
  "log",
  "serde_json",
  "tempfile",
+ "tree-sitter",
  "winreg",
  "zeroize",
 ]

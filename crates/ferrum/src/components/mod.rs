@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 pub mod font;
+mod grammar_native;
+pub mod grammars;
 pub mod server;
 
 // `MANIFEST_TSV` and `BUILD_IDS`, written by `build.rs` (`embed_manifest`).
@@ -290,6 +292,8 @@ pub struct State {
     /// The font bytes being read for the live add (a short-lived thread answers once).
     font: Option<Receiver<Option<Vec<u8>>>>,
     pub last_error: Option<(String, String)>,
+    /// What the last `workbench.test.grammarFromUi` found (`/components/grammarFromUi`).
+    pub grammar_from_ui: Option<bool>,
 }
 
 fn fail(wb: &mut Workbench, id: &str, level: Level, text: &str) {
@@ -328,6 +332,10 @@ fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String>
     let Some(e) = entry(id) else {
         return Err(if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) });
     };
+    // A grammar library built for another platform is never fetched: it could not be loaded.
+    if !grammars::for_this_platform(e) {
+        return Err(format!("{} is not available for this platform. Nothing was downloaded.", title(id)));
+    }
     // Already running: nothing starts, but a follow-up asked for now is not lost.
     if let Some(a) = wb.components.jobs.iter_mut().find(|j| j.id == id) {
         a.after = merged_after(a.after, then);
@@ -519,11 +527,16 @@ fn refresh_status(wb: &mut Workbench) {
 
 /// Drain the download and removal channels. Returns whether something visible changed.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    // A grammar group a one-shot loader thread loaded (asked for by a thread that may not load).
+    let loaded = grammars::take_loaded();
+    for g in &loaded {
+        reload_grammars(wb, *g);
+    }
     let c = &wb.components;
     if c.jobs.is_empty() && c.removals.is_none() && c.font.is_none() && c.scan.is_none() && c.installs.is_none() {
-        return false;
+        return !loaded.is_empty();
     }
-    let mut changed = drain_font(wb, cx);
+    let mut changed = drain_font(wb, cx) | !loaded.is_empty();
     let ids: Vec<String> = wb.components.jobs.iter().map(|j| j.id.clone()).collect();
     for id in ids {
         let Some(i) = wb.components.jobs.iter().position(|j| j.id == id) else { continue };
@@ -542,6 +555,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                         r.in_store = true;
                     }
                     forget_pending(std::slice::from_ref(&a.id));
+                    if let Some(g) = grammars::group_of(&a.id) {
+                        grammars::installed(g);
+                    }
                     then(wb, cx, a.after, &a.id);
                     rescan(wb);
                     break;
@@ -586,8 +602,20 @@ fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
                 wb.components.font = font::spawn_live_read(wb.waker.clone());
             }
         }
-        After::ReloadGrammars => log::debug!("component {id}: {after:?} is not wired yet"),
+        After::ReloadGrammars => {
+            if let Some(g) = grammars::group_of(id) {
+                reload_grammars(wb, g);
+            }
+        }
     }
+}
+
+/// Grammars of `group` may be there now: every open document of the group, and every injection
+/// host (Markdown, HTML), is parsed again from scratch (an edit-less parse would keep the old
+/// injection layers). On its syntax worker, which loads the library if it may.
+fn reload_grammars(wb: &mut Workbench, group: ferrum_syntax::GrammarGroup) {
+    let n = wb.docs.reload_grammars(group);
+    log::debug!("{}: {n} open documents parsed again", group.id());
 }
 
 /// The font bytes of the live add, read and verified off the UI thread. Only the text system is
@@ -633,6 +661,9 @@ fn drain_removals(wb: &mut Workbench) -> bool {
             Removed::Done(_) if id == OLD_VERSIONS => wb.notify(Level::Info, "Removed the components of older versions."),
             // What is loaded stays loaded: the font and the grammars go at the next start.
             Removed::Done(_) => {
+                if let Some(g) = grammars::group_of(&id) {
+                    grammars::invalidate(g);
+                }
                 // A copy in the install directory keeps the component installed after a restart.
                 let also_installed = wb.components.rows.iter().any(|r| r.id == id && r.in_install);
                 if (id == "symbols-font" || id.starts_with("grammars-")) && !also_installed {
@@ -780,11 +811,24 @@ pub fn state_text(wb: &Workbench, r: &RowState) -> String {
     if let Some(n) = wb.components.notes.get(&r.id) {
         return n.clone();
     }
+    if !available_here(&r.id) {
+        return grammars::NOT_FOR_THIS_PLATFORM.to_string();
+    }
+    if r.state == CompState::Installed
+        && let Some(p) = grammars::load_problem(&r.id)
+    {
+        return p;
+    }
     match r.state {
         CompState::Installed | CompState::Downloading(_) => "Installed".into(),
         CompState::Damaged => "Damaged".into(),
         CompState::NotInstalled => format!("Not installed ({} download)", megabytes(r.bytes)),
     }
+}
+
+/// False for a grammar group whose file in the component list is for another platform.
+pub fn available_here(id: &str) -> bool {
+    entry(id).is_none_or(grammars::for_this_platform)
 }
 
 /// The button a row offers.
@@ -848,7 +892,9 @@ fn install_checked(path: &Path, folder: bool, store: &Store) -> Result<Outcome, 
         Ok(m) if !m.is_dir() && folder => return Err(format!("'{shown}' is not a folder. Use Install Components from File... instead.")),
         Ok(_) => {}
     }
-    install::install_from_path(path, manifest(), VERSION, store).map_err(|e: InstallError| e.message(VERSION))
+    // A grammar library for another platform is not offered: it could not be loaded.
+    let usable: Vec<Entry> = manifest().iter().filter(|e| grammars::for_this_platform(e)).cloned().collect();
+    install::install_from_path(path, &usable, VERSION, store).map_err(|e: InstallError| e.message(VERSION))
 }
 
 /// The text of the notification for an answer: `(level, text)`.
@@ -890,6 +936,9 @@ fn drain_installs(wb: &mut Workbench, cx: &mut Cx) -> bool {
         if let Ok(o) = a {
             forget_pending(&o.installed);
             for id in &o.installed {
+                if let Some(g) = grammars::group_of(id) {
+                    grammars::installed(g);
+                }
                 wb.components.notes.remove(id);
                 then(wb, cx, after_for(id), id);
             }
@@ -1147,7 +1196,16 @@ pub fn dump(wb: &Workbench) -> Value {
             (a.id.clone(), json!({ "done": done, "total": total }))
         })
         .collect();
+    let (grammar_states, grammar_hashes) = grammars::dump();
+    #[cfg(target_os = "linux")]
+    let mappings = if script_mode() { grammars::mappings() } else { Value::Null };
+    #[cfg(not(target_os = "linux"))]
+    let mappings = Value::Null;
     json!({
+        "grammars": grammar_states,
+        "grammarHashes": grammar_hashes,
+        "grammarFromUi": wb.components.grammar_from_ui,
+        "grammarMappings": mappings,
         "manifest": manifest().iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
         "jobs": jobs,
         "installed": installed,
@@ -1166,6 +1224,16 @@ fn id_arg(a: &Value) -> Option<&str> {
 
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command;
+    grammars::set_wake(wb.waker.clone());
+    // Scripted tests only: `{"language": "<id>"}` asks for that language's grammar on the UI thread
+    // (as the agent's review does) and records whether it came (`/components/grammarFromUi`).
+    wb.commands.register(
+        Command::new("workbench.test.grammarFromUi", "Grammar from the UI Thread (test)", |wb, _cx, a| {
+            let lang = a.get("language").and_then(Value::as_str).and_then(|id| wb.docs.registry.by_id(id));
+            wb.components.grammar_from_ui = Some(lang.is_some_and(|l| l.grammar().is_some()));
+        })
+        .test_only(),
+    );
     wb.commands.register(
         Command::new("ferrum.components.install", "Install Component", |wb, cx, a| {
             let then = match a.get("then").and_then(Value::as_str) {

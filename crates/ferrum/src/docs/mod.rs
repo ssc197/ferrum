@@ -1656,6 +1656,28 @@ impl DocStore {
         }
     }
 
+    /// The grammars of `group` may have arrived: every document of the group
+    /// with a live syntax worker, and every injection host (Markdown, HTML), is parsed again from
+    /// scratch (`SyntaxState::set_language`, then a full parse: an edit-less parse would keep the
+    /// old injection layers). The cached spans keep painting until the new tree replaces them.
+    /// Returns how many documents were sent.
+    pub fn reload_grammars(&mut self, group: ferrum_syntax::GrammarGroup) -> usize {
+        use ferrum_syntax::GrammarKind;
+        let mut n = 0;
+        for d in self.docs.values_mut() {
+            let host = matches!(d.language.grammar_kind(), GrammarKind::Markdown | GrammarKind::Html);
+            if d.language.group() != Some(group) && !host {
+                continue;
+            }
+            if let Some(s) = &d.syntax {
+                s.set_language(d.language, d.buffer.rope().clone(), d.buffer.version());
+                d.hl.generation = u64::MAX;
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn syntax_enabled(&self) -> bool {
         self.syntax_enabled
     }

@@ -55,4 +55,8 @@ if [ -n "$dups" ]; then
     echo "Cargo.lock holds two versions of: $dups (the pack and ferrum-syntax must use the same grammars)" >&2
     exit 1
 fi
+echo "== the grammar libraries loaded at run time, verified through the open handle =="
+# compiled out of a default build: nothing else runs the tamper and swap tests
+run scripts/build-grammars.sh --out "$CARGO_TARGET_DIR/grammar-pack"
+run env FERRUM_TEST_GRAMMAR_PACK="$CARGO_TARGET_DIR/grammar-pack" cargo test -p ferrum --no-default-features --features gpu,bundled-symbols-font --test components_grammars
 echo "all feature builds OK"

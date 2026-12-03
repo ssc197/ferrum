@@ -134,6 +134,8 @@ fn main() {
     ferrum::components::start_pending_removal();
     // Before `ferrum_gfx::run` and `script::run`: a loader set after the first font load has no effect.
     ferrum::components::font::install_loader();
+    // Before any document is opened: the grammars' source (a no-op when they are in the binary).
+    ferrum::components::grammars::install_source();
     applog::init(true);
     log::info!("ferrum {} starting", env!("CARGO_PKG_VERSION"));
     let feats = ferrum::features::at_process_start();

@@ -12,8 +12,15 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const FILE: &str = "SymbolsNerdFontMono-Regular.ttf";
-const FILE2: &str = "ferrum-grammars-web-0.1.0-x86_64.so";
-const URL_PATH2: &str = "/v0.1.0/ferrum-grammars-web-0.1.0-x86_64.so";
+// A grammar file of this platform (any other is never offered: components::grammars).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+const FILE2: &str = "ferrum-grammars-web-0.1.0-linux-x86_64.so";
+#[cfg(all(not(windows), target_arch = "aarch64"))]
+const FILE2: &str = "ferrum-grammars-web-0.1.0-linux-aarch64.so";
+#[cfg(all(windows, target_arch = "x86_64"))]
+const FILE2: &str = "ferrum-grammars-web-0.1.0-windows-x86_64.dll";
+#[cfg(all(windows, target_arch = "aarch64"))]
+const FILE2: &str = "ferrum-grammars-web-0.1.0-windows-aarch64.dll";
 const URL_PATH: &str = "/v0.1.0/SymbolsNerdFontMono-Regular.ttf";
 
 fn bytes() -> Vec<u8> {
@@ -49,7 +56,7 @@ fn env() -> Env {
         format!("symbols-font\t{FILE}\t{}\t{}\ngrammars-web\t{FILE2}\t{}\t{}\n", data.len(), to_hex(&h.finish()), data2.len(), to_hex(&h2.finish())),
     )
     .unwrap();
-    let server = FakeRelease::start(vec![(URL_PATH.to_string(), data), (URL_PATH2.to_string(), data2)]).unwrap();
+    let server = FakeRelease::start(vec![(URL_PATH.to_string(), data), (format!("/v0.1.0/{FILE2}"), data2)]).unwrap();
     std::fs::write(cfg.join("settings.json"), format!("{{\"ferrum.components.source\": \"{}\"}}", server.origin())).unwrap();
     Env { _dir: dir, root, cfg, comps, install, manifest, server }
 }
@@ -212,7 +219,7 @@ fn no_manifest_means_no_download() {
 fn two_jobs_show_the_first_and_a_count() {
     let e = env();
     e.server.set_fault(URL_PATH, Some(Fault::Stall));
-    e.server.set_fault(URL_PATH2, Some(Fault::Stall));
+    e.server.set_fault(&format!("/v0.1.0/{FILE2}"), Some(Fault::Stall));
     let st = run(
         &e,
         "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\ncmd ferrum.components.install {\"id\": \"grammars-web\"}\nwait-for 5000 /components/jobs/grammars-web/done > 0\nwait-for 5000 /components/jobs/symbols-font/done > 0\nwait-for 5000 /statusById/status.components contains \"(+1 more)\"\nsettle",

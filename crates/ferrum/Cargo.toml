@@ -34,6 +34,13 @@ ferrum-collab = { path = "../ferrum-collab" }
 ferrum-remote-proto = { path = "../ferrum-remote-proto" }
 # Optional components: the manifest, the store and the download thread.
 ferrum-components = { path = "../ferrum-components" }
+# The grammars as components: a `tree_sitter::Language` from a loaded library's export.
+# The same version as ferrum-syntax's (one Cargo.lock entry).
+tree-sitter = "0.27"
+
+# Loading a verified grammar library (components/grammar_native.rs): only where one is ever loaded.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+libloading = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

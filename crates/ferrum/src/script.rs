@@ -35,6 +35,14 @@ pub fn rect_json(r: Rect) -> Value {
     json!([r.x, r.y, r.w, r.h])
 }
 
+/// `/docs/<i>/syntax`: the language, and how many highlight spans the current tree gives for the
+/// first 64 KiB (0 with no tree, no grammar, or a tree of an older text; `try_lock`, never waits).
+fn doc_syntax_json(d: &crate::docs::Document) -> Value {
+    let len = d.buffer.len_bytes().min(65536);
+    let tokens = d.syntax.as_ref().and_then(|s| s.highlights(0..len, d.buffer.version())).map_or(0, |v| v.len());
+    json!({ "language": d.language.id, "tokens": tokens })
+}
+
 pub struct ScriptOptions {
     pub screenshot: Option<PathBuf>,
     pub size: Size,
@@ -1513,7 +1521,7 @@ impl Workbench {
             "trust": { "trusted": self.is_trusted(), "decided": self.trust.decided },
             "pendingQuit": self.pending_quit,
             "docCount": self.docs.iter().count(),
-            "docs": self.docs.ids().into_iter().filter_map(|i| self.docs.get(i)).map(|d| json!({ "title": d.title(), "path": d.host_path().map(|p| p.display()), "remote": d.is_remote(), "dirty": d.is_dirty(), "virtual": d.is_virtual(), "deleted": d.deleted_on_disk, "text": (d.buffer.len_bytes() <= 65536).then(|| d.buffer.text()), "undo": d.buffer.undo_depth(), "redo": d.buffer.redo_depth(), "version": d.buffer.version(), "oplog": crate::workbench::history::log_stats_json(&d.buffer) })).collect::<Vec<_>>(),
+            "docs": self.docs.ids().into_iter().filter_map(|i| self.docs.get(i)).map(|d| json!({ "title": d.title(), "path": d.host_path().map(|p| p.display()), "remote": d.is_remote(), "dirty": d.is_dirty(), "virtual": d.is_virtual(), "deleted": d.deleted_on_disk, "text": (d.buffer.len_bytes() <= 65536).then(|| d.buffer.text()), "undo": d.buffer.undo_depth(), "redo": d.buffer.redo_depth(), "version": d.buffer.version(), "oplog": crate::workbench::history::log_stats_json(&d.buffer), "syntax": doc_syntax_json(d) })).collect::<Vec<_>>(),
             "history": history,
             "docEvents": self.bus.log.iter().cloned().collect::<Vec<_>>(),
             "contextMenu": self.context_menu.as_ref().map(|m| m.entries.iter().filter_map(|e| match e {
