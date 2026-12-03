@@ -759,6 +759,7 @@ impl SidebarView for ChatView {
         // on screen: what waited for the user while it was hidden is seen now
         super::clear_attention(wb);
         wb.agent.chat_paints += 1;
+        wb.agent.chat_frame = wb.frame_count;
         if std::mem::take(&mut wb.agent.chat_layout_due) {
             self.layout_due = true;
         }
@@ -3760,14 +3761,14 @@ fn option_choice(wb: &Workbench, oid: &str) -> Option<Choice3> {
     let o = rt.session(sid).and_then(|s| s.config_options.iter().find(|o| o.id == oid).cloned())?;
     let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
     let sid = sid.to_string();
+    let agent = wb.agent.selected.clone();
     let title = format!("Select {}", ferrum_agent::policy::reveal(&o.name));
     Some((
         title,
         items,
         Box::new(move |wb, _cx, it| {
-            let id = wb.agent.selected.clone();
             let v = it.id.clone();
-            super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &o.id, &v));
+            set_option_of(wb, &agent, &sid, &o.id, &v);
         }),
     ))
 }
@@ -3776,6 +3777,19 @@ pub fn pick_option(wb: &mut Workbench, _cx: &mut Cx, oid: &str) {
     if let Some((title, items, cb)) = option_choice(wb, oid) {
         crate::quick_input::open_pick(wb, &title, items, cb);
     }
+}
+
+/// The session `sid` of `agent` still exists (a pick made for it may be applied).
+fn session_alive(wb: &Workbench, agent: &str, sid: &str) -> bool {
+    wb.agent.rt(agent).is_some_and(|rt| rt.session(sid).is_some())
+}
+
+/// Set a select option of the session the control belonged to; dropped when that chat is gone.
+fn set_option_of(wb: &mut Workbench, agent: &str, sid: &str, oid: &str, v: &str) {
+    if !session_alive(wb, agent, sid) {
+        return;
+    }
+    super::with_rt(wb, agent, |rt, _| rt.set_config_option(sid, oid, v));
 }
 
 fn mode_choice(wb: &Workbench) -> Option<Choice3> {
@@ -3800,14 +3814,18 @@ fn mode_choice(wb: &Workbench) -> Option<Choice3> {
         })
         .collect();
     let sid = sid.to_string();
+    let agent = sel.clone();
     let title = if super::modes::description(&sel, "default").is_some() || super::modes::description(&sel, "ask").is_some() { "Select a mode" } else { "Select the agent's mode (the agent's own modes)" };
     Some((
         title.to_string(),
         items,
         Box::new(move |wb, cx, it| {
-            let id = wb.agent.selected.clone();
+            // the chat the control belonged to when it was opened, never another one
+            if !session_alive(wb, &agent, &sid) {
+                return;
+            }
             // a held prompt is released once the agent confirms; Auto asks once first
-            super::modes::choose(wb, cx, &id, &sid, &it.id);
+            super::modes::choose(wb, cx, &agent, &sid, &it.id);
         }),
     ))
 }
@@ -3828,13 +3846,13 @@ fn model_choice(wb: &Workbench) -> Option<Choice3> {
     let items: Vec<QuickItem> = o.values.iter().map(|(v, n)| QuickItem { label: ferrum_agent::policy::reveal(n), description: ferrum_agent::policy::reveal(v), id: v.clone(), detail: if o.current.as_ref() == Some(v) { "current".into() } else { String::new() }, ..Default::default() }).collect();
     let sid = sid.to_string();
     let oid = o.id.clone();
+    let agent = wb.agent.selected.clone();
     Some((
         "Select a model".to_string(),
         items,
         Box::new(move |wb, _cx, it| {
-            let id = wb.agent.selected.clone();
             let v = it.id.clone();
-            super::with_rt(wb, &id, |rt, _| rt.set_config_option(&sid, &oid, &v));
+            set_option_of(wb, &agent, &sid, &oid, &v);
         }),
     ))
 }
@@ -3856,7 +3874,8 @@ fn open_dropdown(wb: &mut Workbench, act: &Act, anchor: Rect) {
         _ => None,
     };
     if let Some((_, items, cb)) = choice {
-        crate::dropdown::open(wb, anchor, items, cb);
+        let owner = wb.agent.current().map(|(c, _, s)| crate::dropdown::Owner { agent: c.id.clone(), sid: s.to_string(), act: act.label() });
+        crate::dropdown::open(wb, anchor, owner, items, cb);
     }
 }
 

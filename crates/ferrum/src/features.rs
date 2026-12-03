@@ -774,6 +774,9 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
                 crate::routines::unregister(wb, &id);
             }
             crate::agent::history::flush_and_stop(wb);
+            // what the chat view shows on top of the chat goes with it
+            wb.dropdown = None;
+            wb.agent.history.tab = None;
             // A window in Agent Mode is only a chat: it becomes the IDE before the chat goes.
             if wb.mode == crate::agent_mode::WindowMode::Agent {
                 crate::agent_mode::open_in_editor(wb, cx, None);

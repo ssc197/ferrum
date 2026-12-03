@@ -673,6 +673,13 @@ impl Runner {
                     precise: true,
                 });
             }
+            "scroll-at" => {
+                // scroll-at <json-pointer> <dy>: the wheel over the centre of that rect.
+                let (ptr, dy) = rest.rsplit_once(char::is_whitespace).context("scroll-at <json-pointer> <dy>")?;
+                let r = self.rect_at(ptr.trim())?;
+                let dy: f32 = dy.trim().parse().context("scroll-at <json-pointer> <dy>")?;
+                self.event(Event::Scroll { delta: Point::new(0.0, dy), pos: Point::new(r.x + r.w * 0.5, r.y + r.h * 0.5), mods: Modifiers::NONE, precise: true });
+            }
             "cmd" => {
                 let (id, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 let args: Value = if args.trim().is_empty() {

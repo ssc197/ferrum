@@ -398,3 +398,152 @@ fn an_effort_option_the_agent_offers_gets_the_same_dropdown() {
     assert_eq!(o["dropdown"]["rows"][1]["checked"], true);
     assert_eq!(state(&e, "done.json")["dropdown"], Value::Null);
 }
+
+// ---- the dropdown's scrolling, lifecycle and overlay rules ----
+
+/// The fake agent offers fourteen models (more than the dropdown shows at once).
+fn many_models(e: &Env) {
+    let f = e.root.join("fake.json");
+    let mut script: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    script["many_models"] = json!(true);
+    std::fs::write(&f, script.to_string()).unwrap();
+}
+
+const OPEN_MODEL: &str = "click-at /chat/composer/chips/2/rect\nsettle\n";
+
+#[test]
+fn the_wheel_scrolls_a_long_list_to_its_last_row_and_it_stays_there() {
+    let e = env_fake();
+    many_models(&e);
+    let wheel = "scroll-at /dropdown/rows/0/rect 1\nsettle\n".repeat(9);
+    let s = format!("{}{OPEN_MODEL}{}{wheel}{}wait 200\nsettle\n{}", started(), dump(&e, "top.json"), dump(&e, "end.json"), dump(&e, "later.json"));
+    plain_run(&e, &s);
+    let t = state(&e, "top.json");
+    assert_eq!(t["dropdown"]["count"], 14);
+    assert_eq!(t["dropdown"]["scroll"], 0);
+    let vis = t["dropdown"]["visible"].as_u64().unwrap();
+    assert!(vis < 14, "a long list shows a window of it: {}", t["dropdown"]);
+    for n in ["end.json", "later.json"] {
+        let d = state(&e, n);
+        assert_eq!(d["dropdown"]["scroll"].as_u64().unwrap(), 14 - vis, "{n}: scrolled to the end and not snapped back: {}", d["dropdown"]);
+        let rows = d["dropdown"]["rows"].as_array().unwrap();
+        assert_eq!(rows.last().unwrap()["label"], "Model 14", "{n}: the last row is reachable");
+    }
+}
+
+#[test]
+fn in_a_short_window_the_wheel_still_reaches_the_last_row() {
+    let e = env_fake();
+    many_models(&e);
+    let wheel = "scroll-at /dropdown/rows/0/rect 1\nsettle\n".repeat(14);
+    let s = format!("{}resize 1100 300\nsettle\nwait 200\nsettle\n{OPEN_MODEL}{}{wheel}{}", started(), dump(&e, "top.json"), dump(&e, "end.json"));
+    plain_run(&e, &s);
+    let t = state(&e, "top.json");
+    let vis = t["dropdown"]["visible"].as_u64().unwrap();
+    assert!(vis < 8, "fewer than eight rows fit under a 300 px window: {}", t["dropdown"]);
+    let d = state(&e, "end.json");
+    assert_eq!(d["dropdown"]["scroll"].as_u64().unwrap(), 14 - vis, "{}", d["dropdown"]);
+    let rows = d["dropdown"]["rows"].as_array().unwrap();
+    assert_eq!(rows.last().unwrap()["label"], "Model 14");
+    let r = rect(&rows.last().unwrap()["rect"]);
+    assert!(r[1] + r[3] <= 300.5, "the last row is inside the window: {r:?}");
+}
+
+#[test]
+fn page_keys_move_by_a_page_and_home_end_need_an_empty_filter() {
+    let e = env_fake();
+    many_models(&e);
+    let s = format!(
+        "{}{OPEN_MODEL}key pagedown\nsettle\n{}key end\nsettle\n{}key home\ntype 1\nkey end\nsettle\n{}",
+        started(),
+        dump(&e, "pd.json"),
+        dump(&e, "end.json"),
+        dump(&e, "filtered.json")
+    );
+    plain_run(&e, &s);
+    let pd = state(&e, "pd.json");
+    assert!(pd["dropdown"]["selected"].as_u64().unwrap() >= 7, "PageDown moves a page: {}", pd["dropdown"]);
+    assert_eq!(state(&e, "end.json")["dropdown"]["selected"], 13, "End goes to the last row");
+    let f = state(&e, "filtered.json");
+    assert_eq!(f["dropdown"]["input"]["text"], "1", "with a filter, Home and End edit the filter: {}", f["dropdown"]);
+    assert_eq!(f["dropdown"]["selected"], 0);
+}
+
+#[test]
+fn a_resize_moves_the_dropdown_with_its_control() {
+    let e = env_fake();
+    let s = format!("{}{OPEN_MODEL}{}resize 900 520\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "a.json"), dump(&e, "b.json"));
+    plain_run(&e, &s);
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert!(b["dropdown"].is_object(), "still open and following its control: {b}");
+    let (ca, cb) = (rect(&a["chat"]["composer"]["chips"][MODEL]["rect"]), rect(&b["chat"]["composer"]["chips"][MODEL]["rect"]));
+    assert!(ca != cb, "the control moved with the window: {ca:?} {cb:?}");
+    let r = rect(&b["dropdown"]["rect"]);
+    assert!(r[1] + r[3] <= cb[1] && cb[1] - (r[1] + r[3]) <= 12.0, "directly above the control at its new place: popup {r:?} control {cb:?}");
+    assert!(r[0] >= 0.0 && r[0] + r[2] <= 900.5, "{r:?}");
+}
+
+#[test]
+fn another_chat_by_command_closes_the_dropdown_and_applies_nothing() {
+    let e = env_fake();
+    let s = format!("{}{OPEN_MODEL}cmd workbench.action.chat.newChat\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "n.json"));
+    plain_run(&e, &s);
+    let n = state(&e, "n.json");
+    assert_eq!(n["dropdown"], Value::Null, "{n}");
+    assert!(n["agent"]["conns"][0]["configOptions"][0]["current"] != "fast");
+}
+
+#[test]
+fn switching_the_agent_off_closes_the_dropdown_and_forgets_the_history_tab() {
+    let e = env_fake();
+    let off = "cmd ferrum.features.disable {\"id\": \"agents\"}\nsettle\n";
+    let on = "cmd ferrum.features.enable {\"id\": \"agents\"}\nsettle\n";
+    // 1: the dropdown open when Agents go off
+    let s = format!("{}{OPEN_MODEL}{off}{}", started(), dump(&e, "off.json"));
+    plain_run(&e, &s);
+    let o = state(&e, "off.json");
+    assert_eq!(o["dropdown"], Value::Null, "{o}");
+    // 2: the History tab open when Agents go off, then on again: the chat opens on its Chat tab
+    let e = env_fake();
+    let s = format!("{}{TAB}{off}{}{on}{OPEN}settle\n{}", started(), dump(&e, "off.json"), dump(&e, "on.json"));
+    plain_run(&e, &s);
+    assert_eq!(state(&e, "off.json")["dropdown"], Value::Null);
+    let n = state(&e, "on.json");
+    assert_eq!(n["chat"]["historyTab"], Value::Null, "no History tab after switching Agents back on: {}", n["chat"]);
+    assert_eq!(n["chat"]["header"]["tabs"][0]["active"], true, "{}", n["chat"]["header"]);
+}
+
+#[test]
+fn a_palette_command_while_the_dropdown_is_open_cancels_it() {
+    let e = env_fake();
+    let s = format!("{}{OPEN_MODEL}cmd workbench.action.chat.selectMode\nwait-for 5000 /quickInput != null\nsettle\n{}", started(), dump(&e, "q.json"));
+    plain_run(&e, &s);
+    let q = state(&e, "q.json");
+    assert_eq!(q["dropdown"], Value::Null, "the Quick Pick took over: {q}");
+    assert!(q["quickInput"] != Value::Null);
+}
+
+#[test]
+fn a_click_outside_closes_and_acts_on_what_is_underneath_but_not_on_its_own_anchor() {
+    let e = env_fake();
+    // underneath: the chat's History tab
+    let s = format!("{}{OPEN_MODEL}click-at /chat/header/tabs/2/rect\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "under.json"));
+    plain_run(&e, &s);
+    let u = state(&e, "under.json");
+    assert_eq!(u["dropdown"], Value::Null);
+    assert_eq!(u["chat"]["header"]["tabs"][2]["active"], true, "the click reached the History tab: {}", u["chat"]["header"]);
+    // on the anchor: closes, does not reopen
+    let s = format!("{}{OPEN_MODEL}{OPEN_MODEL}{}", started(), dump(&e, "anchor.json"));
+    plain_run(&e, &s);
+    assert_eq!(state(&e, "anchor.json")["dropdown"], Value::Null, "the second click on the control closes it");
+}
+
+#[test]
+fn the_wheel_and_the_mouse_outside_are_swallowed() {
+    let e = env_fake();
+    let s = format!("{}{OPEN_MODEL}scroll 40 200 3\nsettle\nmove 40 200\nsettle\n{}", started(), dump(&e, "w.json"));
+    plain_run(&e, &s);
+    let w = state(&e, "w.json");
+    assert!(w["dropdown"].is_object(), "a wheel or a move outside does not close it: {w}");
+    assert_eq!(w["dropdown"]["scroll"], 0);
+}

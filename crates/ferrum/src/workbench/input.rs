@@ -320,7 +320,7 @@ impl Workbench {
     /// A dialog / menu / quick input took input: it gets the mouse-up that would end a drag,
     /// so forget the drag now (also when the dialog appeared during a background wake).
     fn clear_drag_if_blocked(&mut self, cx: &mut Cx) {
-        if (self.modal.is_some() || self.menu_open.is_some() || self.context_menu.is_some() || self.quick.is_some()) && self.any_drag() {
+        if (self.modal.is_some() || self.menu_open.is_some() || self.context_menu.is_some() || self.dropdown.is_some() || self.quick.is_some()) && self.any_drag() {
             self.clear_drag(cx);
         }
     }
@@ -392,7 +392,10 @@ impl Workbench {
             cx.request_redraw();
             return;
         }
-        // 2b. The anchored dropdown of a composer control.
+        // 2b. The anchored dropdown of a composer control (it gives way to any other overlay).
+        if self.dropdown.is_some() && (self.modal.is_some() || self.menu_open.is_some() || self.context_menu.is_some() || self.quick.is_some()) {
+            self.dropdown = None;
+        }
         if self.dropdown.is_some() && crate::dropdown::event(self, ev, cx) {
             cx.request_redraw();
             return;

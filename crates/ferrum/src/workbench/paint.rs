@@ -435,6 +435,7 @@ impl Workbench {
         if let Some(menu) = self.context_menu.as_mut() {
             menu.paint(scene, cx, full, &th, &m);
         }
+        crate::dropdown::sync(self);
         if let Some(d) = self.dropdown.as_mut() {
             d.paint(scene, cx, full, &th, &m);
         }

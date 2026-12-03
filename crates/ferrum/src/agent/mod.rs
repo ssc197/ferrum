@@ -208,6 +208,9 @@ pub struct AgentService {
     pub attention: BTreeMap<String, Option<CardId>>,
     /// Paints of the chat view (tests: none while it is hidden).
     pub chat_paints: u64,
+    /// `Workbench::frame_count` of the last paint of the chat view (an anchored dropdown
+    /// closes when its chat is not on screen).
+    pub chat_frame: u64,
     last_chat_frame_ms: u64,
     repaint_armed: bool,
     /// The next paint may lay out new chat text (its throttled frame is due and no key was
@@ -399,6 +402,7 @@ impl Default for AgentService {
             chat_dirty: false,
             attention: BTreeMap::new(),
             chat_paints: 0,
+            chat_frame: 0,
             last_chat_frame_ms: 0,
             repaint_armed: false,
             chat_layout_due: false,

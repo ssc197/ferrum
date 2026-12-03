@@ -21,7 +21,21 @@ pub type Pick = Box<dyn FnOnce(&mut Workbench, &mut Cx, &QuickItem)>;
 const MAX_ROWS: usize = 8;
 const RADIUS: f32 = 10.0;
 
+/// The chat control a dropdown belongs to: its chat (agent and session) and the label of its
+/// action in the chat's `acts` (the anchor is read again from there at every paint).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Owner {
+    pub agent: String,
+    pub sid: String,
+    pub act: String,
+}
+
 pub struct Dropdown {
+    pub owner: Option<Owner>,
+    /// Rows shown by the last paint, and whether the next paint scrolls the selection into view
+    /// (after a key or a filter change, never after the wheel).
+    visible: usize,
+    reveal_pending: bool,
     pub input: TextInput,
     items: Vec<QuickItem>,
     /// Indices into `items` that match the filter.
@@ -32,13 +46,19 @@ pub struct Dropdown {
     pub anchor: Rect,
     pub rect: Rect,
     input_rect: Rect,
-    rows: Vec<(Rect, usize)>,
+    /// (rect, position in `shown`, item index) of the rows the last paint drew.
+    rows: Vec<(Rect, usize, usize)>,
     on_pick: Option<Pick>,
 }
 
 impl Dropdown {
     fn checked(it: &QuickItem) -> bool {
         it.detail == "current"
+    }
+
+    /// The item of a painted row, if the list still is what the paint drew.
+    fn row_item(&self, pos: usize, i: usize) -> Option<&QuickItem> {
+        (self.shown.get(pos) == Some(&i)).then(|| self.items.get(i)).flatten()
     }
 
     fn refilter(&mut self) {
@@ -48,6 +68,7 @@ impl Dropdown {
             .collect();
         self.selected = 0;
         self.scroll = 0;
+        self.reveal_pending = true;
     }
 
     fn reveal(&mut self, visible: usize) {
@@ -82,7 +103,11 @@ impl Dropdown {
         let room = above.max(below) - pad * 2.0 - in_h - m.px(4.0);
         let fit = ((room / row_h).floor() as usize).max(1);
         let visible = self.shown.len().clamp(1, MAX_ROWS).min(fit);
-        self.reveal(visible);
+        self.visible = visible;
+        self.scroll = self.scroll.min(self.shown.len().saturating_sub(visible));
+        if std::mem::take(&mut self.reveal_pending) {
+            self.reveal(visible);
+        }
         let list_h = visible as f32 * row_h;
         let h = pad * 2.0 + in_h + m.px(4.0) + list_h;
         let mut x = self.anchor.x;
@@ -138,7 +163,7 @@ impl Dropdown {
                 scene.line(Point::new(c.x + s * 0.1, c.y + s * 0.55), Point::new(c.x + s * 0.4, c.y + s * 0.82), 1.5, fg);
                 scene.line(Point::new(c.x + s * 0.4, c.y + s * 0.82), Point::new(c.x + s * 0.92, c.y + s * 0.2), 1.5, fg);
             }
-            self.rows.push((rr, pos));
+            self.rows.push((rr, pos, i));
             yy += row_h;
         }
         scene.pop_layer();
@@ -152,9 +177,11 @@ impl Dropdown {
             "anchor": j(self.anchor),
             "input": {"rect": j(self.input_rect), "text": self.input.text(), "focused": self.input.is_focused(), "placeholder": "Select an option\u{2026}"},
             "selected": self.selected,
-            "rows": self.rows.iter().map(|(r, pos)| {
-                let it = &self.items[self.shown[*pos]];
-                json!({"label": it.label, "description": it.description, "checked": Self::checked(it), "id": it.id, "rect": j(*r)})
+            "visible": self.visible,
+            "scroll": self.scroll,
+            "rows": self.rows.iter().filter_map(|(r, pos, i)| {
+                let it = self.row_item(*pos, *i)?;
+                Some(json!({"label": it.label, "description": it.description, "checked": Self::checked(it), "id": it.id, "rect": j(*r)}))
             }).collect::<Vec<_>>(),
             "count": self.shown.len(),
         })
@@ -163,8 +190,11 @@ impl Dropdown {
 
 /// Open a dropdown under `anchor` (the control's rect) with `items` (an item whose `detail`
 /// is "current" is checked and selected first); `on_pick` runs with the chosen item.
-pub fn open(wb: &mut Workbench, anchor: Rect, items: Vec<QuickItem>, on_pick: Pick) {
+pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<QuickItem>, on_pick: Pick) {
     let mut d = Dropdown {
+        owner,
+        visible: MAX_ROWS,
+        reveal_pending: true,
         input: TextInput::new().with_placeholder("Select an option\u{2026}"),
         items,
         shown: Vec::new(),
@@ -208,20 +238,26 @@ fn choose(wb: &mut Workbench, cx: &mut Cx, pos: usize) {
     }
 }
 
-/// An event while a dropdown is open. Returns: consumed.
+/// An event while a dropdown is open. Returns: consumed. Like a menu, it swallows the mouse
+/// moving and the wheel outside it; a click outside closes it and also acts on what is under it
+/// (except on the anchor, which only closes).
 pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let Some(d) = wb.dropdown.as_mut() else { return false };
     match ev {
         Event::KeyDown { key, .. } => {
+            let last = d.shown.len().saturating_sub(1);
+            let page = d.visible.saturating_sub(1).max(1);
             match key {
                 Key::Escape => {
                     cancel(wb, cx);
                     return true;
                 }
-                Key::Down => d.selected = (d.selected + 1).min(d.shown.len().saturating_sub(1)),
+                Key::Down => d.selected = (d.selected + 1).min(last),
                 Key::Up => d.selected = d.selected.saturating_sub(1),
+                Key::PageDown => d.selected = (d.selected + page).min(last),
+                Key::PageUp => d.selected = d.selected.saturating_sub(page),
                 Key::Home if d.input.text().is_empty() => d.selected = 0,
-                Key::End if d.input.text().is_empty() => d.selected = d.shown.len().saturating_sub(1),
+                Key::End if d.input.text().is_empty() => d.selected = last,
                 Key::Enter => {
                     let at = d.selected;
                     choose(wb, cx, at);
@@ -236,6 +272,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                     }
                 }
             }
+            d.reveal_pending = true;
             cx.request_redraw();
             true
         }
@@ -249,15 +286,20 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             true
         }
         Event::MouseMove { pos, .. } => {
-            if let Some((_, p)) = d.rows.iter().find(|(r, _)| r.contains(*pos)) {
-                d.selected = *p;
+            if let Some((_, p, i)) = d.rows.iter().find(|(r, ..)| r.contains(*pos)).copied()
+                && d.row_item(p, i).is_some()
+            {
+                d.selected = p;
                 cx.request_redraw();
             }
-            d.rect.contains(*pos)
+            true
         }
         Event::MouseDown { button, pos, .. } => {
-            if let Some(p) = d.rows.iter().find(|(r, _)| r.contains(*pos)).map(|(_, p)| *p) {
-                choose(wb, cx, p);
+            if let Some((_, p, i)) = d.rows.iter().find(|(r, ..)| r.contains(*pos)).copied() {
+                // a row the list no longer has under it (it changed since the paint): nothing
+                if d.row_item(p, i).is_some() {
+                    choose(wb, cx, p);
+                }
                 return true;
             }
             if d.rect.contains(*pos) {
@@ -273,21 +315,41 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         }
         Event::MouseUp { .. } => {
             d.input.event(ev, cx);
-            d.rect.contains(ev_pos(ev))
+            true
         }
-        Event::Scroll { delta, pos, .. } if d.rect.contains(*pos) => {
-            let max = d.shown.len().saturating_sub(MAX_ROWS);
-            d.scroll = if delta.y > 0.0 { (d.scroll + 1).min(max) } else { d.scroll.saturating_sub(1) };
-            cx.request_redraw();
+        Event::Scroll { delta, pos, .. } => {
+            if d.rect.contains(*pos) {
+                let max = d.shown.len().saturating_sub(d.visible);
+                d.scroll = if delta.y > 0.0 { (d.scroll + 1).min(max) } else { d.scroll.saturating_sub(1) };
+                cx.request_redraw();
+            }
             true
         }
         _ => false,
     }
 }
 
-fn ev_pos(ev: &Event) -> Point {
-    match ev {
-        Event::MouseUp { pos, .. } => *pos,
-        _ => Point::new(-1.0, -1.0),
+/// Before each paint: the dropdown closes (nothing applied) when another overlay is up, or when
+/// its control is gone: the chat is not on screen, shows another chat or tab, another mode, or the
+/// control moved away; else it follows the control's rect (a resize moves it).
+pub fn sync(wb: &mut Workbench) {
+    let Some(d) = wb.dropdown.as_ref() else { return };
+    let overlay = wb.modal.is_some() || wb.menu_open.is_some() || wb.context_menu.is_some() || wb.quick.is_some();
+    if overlay {
+        wb.dropdown = None;
+        return;
+    }
+    let Some(o) = d.owner.clone() else { return };
+    let same_chat = wb.agent.chat_frame == wb.frame_count && wb.agent.current().is_some_and(|(c, _, s)| c.id == o.agent && s == o.sid);
+    let at = same_chat
+        .then(|| wb.agent.view_state["acts"].as_array().and_then(|a| a.iter().find(|x| x["act"] == o.act.as_str())).map(|x| Rect::new(x["rect"][0].as_f64().unwrap_or(0.0) as f32, x["rect"][1].as_f64().unwrap_or(0.0) as f32, x["rect"][2].as_f64().unwrap_or(0.0) as f32, x["rect"][3].as_f64().unwrap_or(0.0) as f32)))
+        .flatten();
+    match at {
+        Some(r) => {
+            if let Some(d) = wb.dropdown.as_mut() {
+                d.anchor = r;
+            }
+        }
+        None => wb.dropdown = None,
     }
 }

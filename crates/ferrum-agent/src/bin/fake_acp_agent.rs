@@ -180,6 +180,13 @@ pub fn main() {
                 if a.profile == "claude" || a.profile == "codex" || script.get("config_options").and_then(Value::as_bool) == Some(true) {
                     r["configOptions"] = json!([{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "default",
                         "options": [{"value": "default", "name": "Default"}, {"value": "fast", "name": "Fast"}]}]);
+                    // many models, for the tests of the dropdown's scrolling
+                    if script.get("many_models").and_then(Value::as_bool) == Some(true) {
+                        let opts: Vec<Value> = (1..=14).map(|i| json!({"value": format!("m{i:02}"), "name": format!("Model {i:02}")})).collect();
+                        let o = r["configOptions"].as_array_mut().unwrap().iter_mut().find(|o| o["id"] == "model").unwrap();
+                        o["options"] = Value::Array(opts);
+                        o["currentValue"] = json!("m01");
+                    }
                     // a reasoning-effort select, for the tests of the anchored dropdowns
                     if script.get("effort_option").and_then(Value::as_bool) == Some(true) {
                         r["configOptions"].as_array_mut().unwrap().insert(0, json!({"id": "effort", "name": "Effort", "category": "thought_level", "type": "select", "currentValue": "medium",
