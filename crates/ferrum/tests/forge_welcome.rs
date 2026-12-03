@@ -94,12 +94,12 @@ fn an_empty_window_shows_the_full_page_with_start_rows_and_recent_folders() {
     // "Clone a repository…" is hidden: `git.clone` is not a command.
     assert_eq!(
         labels,
-        ["Open folder\u{2026}", "New file", "Connect to WSL, SSH or a container\u{2026}", "Join a collaboration session\u{2026}"],
+        ["Open folder\u{2026}", "Switch to Agent Mode", "New file", "Connect to WSL, SSH or a container\u{2026}", "Join a collaboration session\u{2026}"],
         "{w}"
     );
     assert_eq!(
         cmds,
-        ["workbench.action.files.openFolder", "workbench.action.files.newUntitledFile", "workbench.action.remote.showMenu", "ferrum.collab.join"],
+        ["workbench.action.files.openFolder", "ferrum.mode.agent", "workbench.action.files.newUntitledFile", "workbench.action.remote.showMenu", "ferrum.collab.join"],
         "{w}"
     );
     let rec = w["recent"].as_array().unwrap();
@@ -120,8 +120,8 @@ fn an_empty_window_shows_the_full_page_with_start_rows_and_recent_folders() {
 #[test]
 fn enter_on_a_start_row_runs_its_command() {
     let e = env(None);
-    // Tab enters the page on the first Start row; Down moves to "New File".
-    let st = run_empty(&e, "settle\nkey tab\nkey down\nsettle\nassert-state /welcome/focused \"New file\"\nkey enter\nsettle");
+    // Tab enters the page on the first Start row; Down twice moves to "New file".
+    let st = run_empty(&e, "settle\nkey tab\nkey down\nkey down\nsettle\nassert-state /welcome/focused \"New file\"\nkey enter\nsettle");
     let tabs = st["tabs"].as_array().unwrap();
     assert_eq!(tabs.len(), 1, "{st}");
     assert_eq!(tabs[0]["title"], "Untitled-1", "{}", tabs[0]);
@@ -130,7 +130,7 @@ fn enter_on_a_start_row_runs_its_command() {
 #[test]
 fn clicking_a_start_row_runs_its_command() {
     let e = env(None);
-    let st = run_empty(&e, "settle\nclick-at /welcome/start/1/rect\nsettle");
+    let st = run_empty(&e, "settle\nclick-at /welcome/start/2/rect\nsettle");
     assert_eq!(st["tabs"].as_array().unwrap().len(), 1, "{st}");
 }
 

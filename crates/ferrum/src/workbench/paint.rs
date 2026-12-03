@@ -544,9 +544,11 @@ impl Workbench {
             let ah = m.px(24.0);
             out.push((Rect::new((left - m.px(8.0) - aw).round(), (t.y + (t.h - ah) * 0.5).round(), aw.round(), ah), Hit::TitleAvatars));
         }
+        out.reverse();
         // The "Agent mode" button: the leftmost of the right controls,
         // 8 px from the avatars, Share or Chat; dropped while it would leave the command centre
         // under its 220 px (until the menus have been painted once there is no measure: dropped).
+        // Last in the list, so the other controls keep their places in it.
         if agents && let Some(menus_end) = self.title_paint.menus_end {
             let lw = self.title_paint.agent_label_w.unwrap_or(self.m.px(70.0));
             let w = (m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0)).round();
@@ -556,7 +558,6 @@ impl Workbench {
                 out.push((Rect::new(x, (t.y + (t.h - ch) * 0.5).round(), w, ch), Hit::TitleAgentMode));
             }
         }
-        out.reverse();
         out
     }
 
@@ -642,7 +643,7 @@ impl Workbench {
         self.title_paint.agent_label_w = Some(label.width().ceil());
         self.title_paint.menus_end = Some(menus_end);
         let controls = self.title_controls();
-        let controls_x = controls.first().map_or(t.right(), |(r, _)| r.x);
+        let controls_x = controls.iter().map(|(r, _)| r.x).fold(t.right(), f32::min);
         let subtle = th.text_subtle;
         for (r, hit) in &controls {
             let hovered = self.hover == Some(*hit);

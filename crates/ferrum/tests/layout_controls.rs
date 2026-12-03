@@ -83,7 +83,7 @@ fn first_start_hides_the_chat_and_the_controls_toggle_each_part() {
     assert_eq!(start["rects"]["aux"][2], 0.0, "no layout for the hidden chat");
     let c = controls(&start);
     let ids: Vec<&str> = c.iter().map(|x| x.0.as_str()).collect();
-    assert_eq!(ids, ["share", "chat", "sidebar", "panel", "auxiliaryBar"]);
+    assert_eq!(ids, ["share", "chat", "sidebar", "panel", "auxiliaryBar", "agentMode"]);
     // The layout controls are 22 px squares 10 px apart, 12 px from the
     // right edge, centred in the 38 px title bar; the Chat button (26 high) 12 px left of them
     let title = start["layout"]["title"].clone();
