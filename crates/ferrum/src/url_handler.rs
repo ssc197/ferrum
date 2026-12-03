@@ -1,5 +1,4 @@
-//! The per-user `ferrum://` URL handler
-//! Ferrum registers it when Collaboration is turned on and removes it when it is turned off, so
+//! The per-user `ferrum://` URL handler: Ferrum registers it when Collaboration is turned on and removes it when it is turned off, so
 //! that invitation links are clickable although a default install registers nothing.
 //!
 //! All the logic (what is written, when it is written, what may be removed) is here, on every
@@ -193,6 +192,7 @@ impl Registry for FakeRegistry {
 }
 
 /// The real registry: `HKEY_CURRENT_USER\Software\Classes\ferrum`. Only on Windows. Cannot be built
+/// or run on another platform; the Windows checklist covers it.
 #[cfg(windows)]
 pub struct WindowsRegistry;
 

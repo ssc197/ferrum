@@ -984,6 +984,7 @@ fn attach_to_running_container_pick() {
     assert!(remote_fakes::log_lines(&e.log).iter().any(|x| x.starts_with("docker [ps]")));
 }
 
+// ---- the entry points that start a connection refuse with Remote off
 
 /// Server channels the fake ssh was asked to open.
 fn stdio_runs(e: &Env) -> usize {
@@ -1106,6 +1107,7 @@ fn remote_off_offers_no_reconnect_but_keeps_the_two_ways_out() {
     assert!(r.state["quickInput"]["items"].to_string().contains("Reconnect"), "{}", r.state["quickInput"]);
 }
 
+// ---- Remote turned off or on in a running window
 
 const ASK_PRIMARY: &str = "wait-for 5000 /modal != null\nkey left\nkey enter\n";
 

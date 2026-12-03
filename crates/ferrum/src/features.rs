@@ -1,10 +1,11 @@
-//! The five built-in features that can be switched off
+//! The five built-in features that can be switched off:
 //! Agents, Collaboration, Vault, Remote development and Language servers.
 //!
 //! The switches are user settings (`ferrum.features.<id>`), read from the user layer only: a
 //! workspace or folder setting can never turn a feature on or off. [`Features::from_user`]
-//! reads the settings already in memory; it never touches the disk. This module only holds the
-//! switches and reads them: the places that obey them come in later tasks.
+//! reads the settings already in memory; it never touches the disk. This module holds the
+//! switches, reads them, and turns a feature on or off in a running window ([`set`]); each place
+//! that obeys a switch asks [`Features::on`] or refuses through [`refused`].
 
 use crate::workbench::Workbench;
 use ferrum_gfx::Cx;
@@ -178,6 +179,7 @@ pub fn keep_unsaved_choice(choice: Features) {
 }
 
 /// Whether this process started with neither a user `settings.json` nor a state store file
+/// (recorded once, before anything writes either; install choices are imported only then).
 static FIRST_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub fn first_start() -> bool {

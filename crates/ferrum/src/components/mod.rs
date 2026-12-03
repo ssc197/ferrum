@@ -48,7 +48,8 @@ const NO_LIST: &str = "This build of Ferrum has no component list: nothing can b
 /// The id a "remove older versions" answer carries on the removals channel.
 const OLD_VERSIONS: &str = "*old";
 
-/// What to do when a download is done (the tasks that use it fill these in).
+/// What to do when a download is done: nothing more, resume a waiting connection, add the symbols
+/// font, or load the grammar group again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     Nothing,
@@ -297,7 +298,7 @@ pub struct State {
     pub grammar_from_ui: Option<bool>,
     /// The grammar loader's wake count last seen (a finished load repaints the rows).
     grammar_wakes: u64,
-    /// The install prompts and notices of grammar groups.
+    /// The install prompts and notices of grammar groups (`grammar_prompt`).
     pub prompts: grammar_prompt::Prompts,
 }
 
@@ -616,13 +617,12 @@ fn failed(wb: &mut Workbench, id: &str, error: &FetchError, after: After) {
     wb.update_builtin_status();
 }
 
-/// What the finished download was for. The tasks that need it replace these arms.
+/// What the finished download was for: resume a connection, add the font, load the grammars.
 fn then(wb: &mut Workbench, cx: &mut Cx, after: After, id: &str) {
     match after {
         // A download started from Extensions, or by the connection that has since asked for the
         // same file, may end with a connection waiting for it: `resume` does nothing otherwise.
-        After::Nothing => server::resume(wb, id),
-        After::ResumeRemote => server::resume(wb, id),
+        After::Nothing | After::ResumeRemote => server::resume(wb, id),
         After::AddSymbolsFont => {
             if wb.components.font.is_none() && cx.text().symbols_source() == "none" {
                 wb.components.font = font::spawn_live_read(wb.waker.clone());
@@ -1187,7 +1187,7 @@ fn retry_pending(root: &Path, remove: &dyn Fn(&Store, &str, &str) -> std::io::Re
 }
 
 /// The removals recorded as pending: a grammar group listed here is treated as absent by whoever
-/// loads one, because it is about to be deleted. Reads a file: call it on a worker.
+/// loads one (`grammars`), because it is about to be deleted. Reads a file: call it on a worker.
 pub fn pending_removal() -> Vec<(String, String)> {
     store().and_then(|s| read_pending(s.root()).ok()).unwrap_or_default()
 }

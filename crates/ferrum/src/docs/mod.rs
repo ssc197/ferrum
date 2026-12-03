@@ -1659,7 +1659,7 @@ impl DocStore {
         }
     }
 
-    /// The grammars of `group` may have arrived. `installed` (an install or
+    /// The grammars of `group` may have arrived (components). `installed` (an install or
     /// a download of the group): every document of the group with a live syntax worker, and every
     /// injection host (Markdown, HTML), is parsed again from scratch (`SyntaxState::set_language`,
     /// then a full parse: an edit-less parse would keep the old injection layers). Otherwise (the

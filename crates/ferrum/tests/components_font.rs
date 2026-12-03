@@ -131,6 +131,7 @@ fn damaged_install_copy_does_not_hide_the_store_copy() {
     assert_eq!(text.matches(WARNING).count(), 1, "{text}");
 }
 
+// ---- nothing is fetched or loaded for a missing font at startup
 
 /// The font is nowhere (not in the store, not in the install folder), every switch is on and a
 /// folder is open: for two seconds there is no socket, no download, install or font thread, no
@@ -175,6 +176,7 @@ fn a_missing_font_is_not_fetched_or_loaded_at_startup() {
     assert!(!store_file(&e).exists());
 }
 
+// ---- a link in the store is never followed, and a replaced file is checked again
 
 /// The store's font file is a link to a valid font elsewhere: it is not loaded (a link could lead
 /// anywhere); the same bytes as a plain file are used (the control).

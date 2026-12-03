@@ -54,7 +54,7 @@ pub fn resolve(start: &StartOptions, setting: Option<&str>, feats: crate::featur
 /// start): with Agents off the page is still shown for them, without the mode question.
 pub fn resolve_choosing(start: &StartOptions, setting: Option<&str>, feats: crate::features::Features, choice: bool) -> Startup {
     let agents = feats.on(crate::features::Feature::Agents);
-    // No Agent Mode and no question about it with Agents off.
+    // No Agent Mode and no question about it with Agents off (`--agent` is told why at start).
     if !agents && !choice {
         return Startup::Mode(WindowMode::Ide);
     }

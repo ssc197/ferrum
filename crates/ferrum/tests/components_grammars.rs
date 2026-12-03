@@ -510,7 +510,7 @@ fn a_library_refused_after_loading_keeps_its_descriptor() {
     assert!(tokens(&st, 1) > 0, "{}", st["docs"]);
 }
 
-/// A load done by a syntax worker is signalled once, and the document that caused
+/// A load done by a syntax worker is signalled once (for the grammar prompt), and the document that caused
 /// it is not parsed a second time by the reload.
 #[test]
 fn worker_load_wakes_once_and_parses_once() {
@@ -521,6 +521,7 @@ fn worker_load_wakes_once_and_parses_once() {
     assert_eq!(st["docs"][0]["syntax"]["parses"], 1, "{}", st["docs"][0]["syntax"]);
 }
 
+// ---------------------------------------------------------------- the prompt and the review
 
 /// The release serving the libraries of `ids`; the user settings point at it.
 fn serve(e: &Env, ids: &[&str]) -> FakeRelease {
@@ -736,6 +737,7 @@ fn agent_review_with_the_group_installed_and_no_document_open_classifies_as_code
     assert!(parsed.is_empty(), "no document has a syntax worker: {parsed:?}");
 }
 
+// ---------------------------------------------------------------- the prompt: more cases
 
 const JOB_URL: &str = "/components/jobs/grammars-systems";
 
@@ -903,6 +905,7 @@ fn no_prompt_without_a_store() {
     assert!(!text.contains("panicked"), "{text}");
 }
 
+// ---------------------------------------------------------------- the startup promise
 
 /// A folder is open, no grammar group is installed and none is needed by any open document: for two
 /// seconds there is no socket, no loader thread and no request to the release. (A document that

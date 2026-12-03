@@ -303,7 +303,7 @@ fn remote_off_starts_no_connection_from_any_start_argument() {
     let (_d, ws, _a, _b) = two_files();
     let w = ws.to_str().unwrap();
     for args in [vec!["--remote", "test+direct:Ubuntu", w], vec!["--agent", "--remote", "test+direct:Ubuntu", w]] {
-        // The flag is refused, no window starts
+        // the flag is refused, no window starts
         let ((code, err), st) = run(&off("remote"), &[], "settle", &args);
         assert_eq!(code, Some(2), "{err}");
         assert!(err.contains(ferrum::features::Feature::Remote.off_text()), "{err}");
@@ -490,7 +490,7 @@ fn a_join_link_is_dropped_with_collaboration_off() {
     let on = remote_run("{}", &[], "settle", &["--join", bad]);
     let shown = on["toasts"].to_string() + &on["notifications"].to_string();
     assert!(shown.to_lowercase().contains("link"), "control: the link is looked at and refused: {shown}");
-    // With Collaboration off the flag is refused with exit code 2 (the window never starts)
+    // with Collaboration off the flag is refused with exit code 2 (the window never starts)
     let ((code, err), st) = run(&off("collaboration"), &[], "settle", &["--join", bad]);
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains(ferrum::features::Feature::Collaboration.off_text()), "{err}");
@@ -633,6 +633,7 @@ fn open_url_with_collaboration_off_offers_turn_on() {
     assert!(!on["quickInput"].is_null(), "control: {}", on["toasts"]);
 }
 
+// ---- the first-start flag and the warning for a switch that is not a boolean
 
 /// The real binary on the config directory `cfg` as it is (nothing is written into it first).
 fn run_on(root: &std::path::Path, cfg: &std::path::Path, body: &str) -> (String, Value) {
@@ -702,6 +703,7 @@ fn a_switch_that_is_not_a_boolean_puts_one_warning_in_the_log() {
     assert!(!err.contains("must be true or false"), "{err}");
 }
 
+// ---- the entry points of a switched-off feature refuse before they start anything
 
 const FAKE_ACP: &str = env!("CARGO_BIN_EXE_ferrum-fake-acp-agent");
 const FAKE_LSP: &str = env!("CARGO_BIN_EXE_ferrum-fake-lsp");
@@ -839,6 +841,7 @@ fn workspace_cannot_reenable_language_servers() {
     assert!(!started, "a workspace value started the server");
 }
 
+// ---- every starter refuses by name, and the controls do not
 
 fn refused_list(st: &Value) -> Vec<String> {
     st["featuresRefused"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
@@ -1037,6 +1040,7 @@ fn language_servers_off_makes_no_manager_on_any_path() {
 }
 
 
+// ---- a switch takes effect in the running window
 
 /// The modal's primary button (first; the default is Cancel): after the input guard, Left then Enter.
 const PRESS_PRIMARY: &str = "wait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\n";
@@ -1167,6 +1171,7 @@ fn turning_agents_on_live_installs_once() {
     assert_eq!(got, want);
 }
 
+/// Vault needs Agents (its section is part of an Agents view): turning Agents
 /// off ends the vault service thread, its commands are gone, and the service does not start again.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1522,6 +1527,7 @@ fn a_service_started_again_does_not_trust_the_old_snapshot() {
     assert_eq!(v::state(&e, "after.json")["vault"]["unlock"]["testAborted"], 1, "Escape aborted it");
 }
 
+// ---- the Vault switch
 
 /// Vault off at start: no `vault.*` command in the registry or the dump, no service thread and no
 /// connection however the entry point is reached, the Agent Customizations view has no section; the
@@ -1918,6 +1924,7 @@ fn a_live_switch_off_leaves_no_vault_rows() {
     assert_eq!(st["vault"]["started"], false);
 }
 
+// ---- the startup promise with every feature on
 
 /// Every switch is on (the defaults), a folder is open and the window sits for two seconds, in the
 /// default build, which bundles the font and the grammars (nothing is missing here): no socket is

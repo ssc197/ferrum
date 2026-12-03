@@ -490,7 +490,7 @@ impl GrammarSource for Source {
                 *state = next;
                 publish(s, &state, why);
                 if did {
-                    // The one signal of "a group became loaded". This document parses
+                    // The one signal of "a group became loaded" (for the grammar prompt). This document parses
                     // with it now; the reload skips documents that did not miss their grammar.
                     announce(Some(group));
                 }

@@ -14,7 +14,7 @@
 //!   deleted while it lives; `LoadLibraryExW(<absolute path>, LOAD_LIBRARY_SEARCH_SYSTEM32)` runs
 //!   while it is held. Not `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`: that would look for the library's
 //!   own imports in its directory (the user-writable store) first; the pack is built with a static
-//!   CRT and imports nothing outside System32.
+//!   CRT and imports nothing outside System32 (build-windows.ps1 checks it).
 //! - Elsewhere: nothing is ever loaded.
 //!
 //! A library is never unloaded: a `tree_sitter::Language` points into it. The caller keeps every
@@ -90,6 +90,7 @@ impl Lib {
         z.extend_from_slice(name.as_bytes());
         z.push(0);
         // SAFETY: every `ferrum_grammar_<lang>` export of the pack has exactly this signature
+        // (the grammar pack builds them; the bytes were hash-checked against the list built into this
         // executable). The pointer is copied out of the `Symbol`, and stays valid because the
         // library is never unloaded.
         unsafe { self.0.get::<LanguageFn>(&z).ok().map(|s| *s) }

@@ -710,6 +710,7 @@ fn with_agents_off_unregistering_works_and_registering_is_refused() {
     assert!(log.contains(r#""enable","--now","ferrum-routine-r0000000000f2.timer""#), "control: {log}");
 }
 
+// ---- Agents turned off or on in a running window
 
 /// The modal's primary button (the first; Cancel is the default): after the input guard, Left then Enter.
 const PRIMARY: &str = "wait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\n";

@@ -196,6 +196,7 @@ if ($Package) {
     if ($LASTEXITCODE -ne 0) { throw "scripts/third-party-notices.sh --grammars failed in WSL (see its output above)" }
     if (-not (Test-Path -LiteralPath $grammarNotices) -or (Get-Item -LiteralPath $grammarNotices).Length -eq 0) { throw "no $grammarNotices" }
     # ---- the grammar groups: four DLLs, built here (Linux builds the .so in release-components.sh) ----------
+    # Ferrum loads each DLL with LOAD_LIBRARY_SEARCH_SYSTEM32 only, so a DLL's own imports are never looked for in
     # the user-writable store directory (a planted VCRUNTIME140.dll beside a verified grammar would load with no hash
     # check). A Rust cdylib for MSVC imports VCRUNTIME140.dll unless the CRT is static: hence +crt-static, set for these
     # four builds only (restored in finally, also when a build fails) and with their own --target-dir, so the build
@@ -248,7 +249,7 @@ if ($Package) {
     if ($manifestText.Length -gt 0 -and -not $manifestText.EndsWith("`n")) { [void]$newLines.Append("`n") }
     foreach ($g in $grammarGroups) {
         $dll = $grammarDlls[$g]
-        # SIGNING RULE: when the DLLs are signed as the exe is, Sign-File each DLL
+        # SIGNING RULE (provisional): when the DLLs are signed as the exe is, Sign-File each DLL
         # FIRST and hash it AFTER. Signing rewrites the file, so a DLL signed after its hash was compiled into ferrum.exe
         # is refused by every signed release build and by no test build. The signed DLL is the file staged in the MSI
         # and the zip and uploaded. (Builds are not signed today: Sign-File below only prints its notice.)
@@ -388,8 +389,9 @@ if ($Package) {
     Remove-Item -Recurse -Force $bin -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $bin | Out-Null
     Copy-Item $exe $bin
-    # The licences of the fonts compiled into the exe travel with it (zip and MSI): OFL-1.1
-    # (Inter, JetBrains Mono) and the Symbols Nerd Font's licences with its attribution NOTICE.
+    # The font licences travel with the exe (zip and MSI): OFL-1.1 of the fonts compiled into it
+    # (Inter, JetBrains Mono), and the licences and attribution NOTICE of the Symbols Nerd Font,
+    # which the package installs as a component and Ferrum can download.
     Copy-Item (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts\OFL-*.txt") $bin
     Copy-Item (Join-Path $PSScriptRoot "crates\ferrum-gfx\fonts\SymbolsNerdFont-*.txt") $bin
     $pexe = Join-Path $bin "ferrum.exe"

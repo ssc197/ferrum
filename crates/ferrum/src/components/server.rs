@@ -1,4 +1,4 @@
-//! The Ferrum server as a component, from the connection's side
+//! The Ferrum server as a component, from the connection's side:
 //! the prompt shown when a host needs a server this computer does not have, and the
 //! restart of the bootstrap when its download ends.
 //!

@@ -298,6 +298,7 @@ fn remove_old_removes_only_old_component_versions() {
     assert!(!notified(&st, "Removed the components of older versions."));
 }
 
+// ---- what a download leaves behind, and what a link in the store may not do
 
 /// The energy.rs pattern: after the download is over and its toast is cleared, one dump, a quiet
 /// window of three seconds, a second dump. Nothing may have woken the process or painted a frame,
