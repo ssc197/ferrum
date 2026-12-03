@@ -16,7 +16,7 @@ use super::{fail, send, st};
 use crate::agent::customize::progress;
 use crate::modal::Modal;
 use crate::notify::Level;
-use crate::quick_input::{self, QuickItem};
+use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
 use ferrum_vault::model::{Instance, LastTest, Reference, Template, check_project_name, normalise_name};
 use ferrum_vault::secret::{SecretValue, check_secret_value};
@@ -189,7 +189,7 @@ fn pick_template(wb: &mut Workbench, snap: &Snapshot, project: Option<String>, e
         wb.notify(Level::Info, "There are no connection templates. Add one first.");
         return;
     }
-    quick_input::open_pick(wb, "Add an instance of", items, move |wb, _cx, it| {
+    super::pick(wb, "Add an instance of", items, move |wb, _cx, it| {
         let Some(snap) = st(wb).snap.clone() else { return };
         let mut d = Draft::new(Mode::Add, &it.id);
         d.environment = environment;
@@ -250,7 +250,7 @@ fn step(wb: &mut Workbench, mut d: Draft) {
     }
     let secret_fields = t.secret_fields();
     if let Some(f) = secret_fields.get(d.secrets.len()).map(|f| f.to_string()) {
-        quick_input::open_secret_prompt(wb, &format!("{f} for {r}"), Some(check_secret_value), move |wb, _cx, v| {
+        super::secret_prompt(wb, &format!("{f} for {r}"), Some(check_secret_value), move |wb, _cx, v| {
             d.secrets.push((f, v));
             step(wb, d);
         });
@@ -268,7 +268,7 @@ fn step(wb: &mut Workbench, mut d: Draft) {
     let plain_fields = t.plain_fields();
     if let Some(f) = plain_fields.get(d.plain_asked).map(|f| f.to_string()) {
         let initial = d.plain.get(&f).cloned().unwrap_or_default();
-        quick_input::open_prompt(wb, &format!("{f} for {r}"), &initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
+        super::prompt(wb, &format!("{f} for {r}"), &initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
             let text = text.trim();
             if text.is_empty() {
                 d.plain.remove(&f);
@@ -282,7 +282,7 @@ fn step(wb: &mut Workbench, mut d: Draft) {
     }
     if let Some(v) = t.vars.get(d.vars_asked).cloned() {
         let initial = d.vars.get(&v).cloned().unwrap_or_default();
-        quick_input::open_prompt(wb, &var_message(&v), &initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
+        super::prompt(wb, &var_message(&v), &initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
             set_var(&mut d.vars, v, &text);
             d.vars_asked += 1;
             step(wb, d);
@@ -295,7 +295,7 @@ fn step(wb: &mut Workbench, mut d: Draft) {
     }
     items.push(item(SAVE, SAVE));
     items.push(item(CANCEL, CANCEL));
-    quick_input::open_pick(wb, &format!("Save {r}"), items, move |wb, _cx, it| {
+    super::pick(wb, &format!("Save {r}"), items, move |wb, _cx, it| {
         let Some(snap) = st(wb).snap.clone() else { return };
         match it.id.as_str() {
             SAVE_AND_TEST => save(wb, &snap, d, &r, true),
@@ -338,7 +338,7 @@ fn pick_project(wb: &mut Workbench, snap: &Snapshot, d: Draft) {
         })
         .collect();
     items.push(item(NEW_PROJECT, ""));
-    quick_input::open_pick(wb, "Project", items, move |wb, _cx, it| {
+    super::pick(wb, "Project", items, move |wb, _cx, it| {
         let Some(snap) = st(wb).snap.clone() else { return };
         let mut d = d;
         match it.id.strip_prefix("p:") {
@@ -355,7 +355,7 @@ fn pick_project(wb: &mut Workbench, snap: &Snapshot, d: Draft) {
 /// "Project name": the typed text is the label, its normal form the name. A refused name
 /// asks again with the reason.
 fn ask_project_name(wb: &mut Workbench, d: Draft, message: &str, initial: &str) {
-    quick_input::open_prompt(wb, message, initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
+    super::prompt(wb, message, initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
         let Some(snap) = st(wb).snap.clone() else { return };
         let mut d = d;
         let name = normalise_name(&text);
@@ -391,7 +391,7 @@ fn pick_environment(
     if done {
         items.push(item(DONE, ""));
     }
-    quick_input::open_pick(wb, placeholder, items, move |wb, _cx, it| {
+    super::pick(wb, placeholder, items, move |wb, _cx, it| {
         if !it.id.is_empty() {
             then(wb, &it.id);
         }
@@ -459,7 +459,7 @@ fn test_failed(wb: &mut Workbench, pending: u64, test: &LastTest, again: Draft) 
         }
     })
     .safe(1);
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 // --- Edit -----------------------------------------------------------------------------------
@@ -498,21 +498,21 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
     }
     items.push(item(DONE, DONE));
     let title = format!("Edit {}", inst.reference());
-    quick_input::open_pick(wb, &title, items, move |wb, _cx, it| {
+    super::pick(wb, &title, items, move |wb, _cx, it| {
         let mut inst = inst;
         let initial = |s: &Option<String>| s.clone().unwrap_or_default();
         let range = |s: &str| Some(0..s.chars().count());
         match it.id.as_str() {
             "label" => {
                 let init = initial(&inst.label);
-                quick_input::open_prompt(wb, "Label", &init, range(&init), move |wb, _cx, text| {
+                super::prompt(wb, "Label", &init, range(&init), move |wb, _cx, text| {
                     inst.label = Some(text.trim().to_string()).filter(|s| !s.is_empty());
                     edit_pick(wb, inst);
                 });
             }
             "base_url" => {
                 let init = initial(&inst.base_url);
-                quick_input::open_prompt(wb, "Base URL for this instance (empty: the template's)", &init, range(&init), move |wb, _cx, text| {
+                super::prompt(wb, "Base URL for this instance (empty: the template's)", &init, range(&init), move |wb, _cx, text| {
                     let text = text.trim();
                     if !text.is_empty()
                         && let Err(e) = t.check_instance_base_url(text)
@@ -538,7 +538,7 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
             id => {
                 let Some(v) = id.strip_prefix("var:").map(str::to_string) else { return };
                 let init = inst.vars.get(&v).cloned().unwrap_or_default();
-                quick_input::open_prompt(wb, &var_message(&v), &init, range(&init), move |wb, _cx, text| {
+                super::prompt(wb, &var_message(&v), &init, range(&init), move |wb, _cx, text| {
                     set_var(&mut inst.vars, v, &text);
                     edit_pick(wb, inst);
                 });

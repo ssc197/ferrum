@@ -183,6 +183,17 @@ impl Tree {
         &self.rows
     }
 
+    /// Forget the rows and what they were built from (the service that made them is gone; a new
+    /// one counts its revisions from the start, so a build key could match by chance). What the
+    /// user chose to expand stays.
+    pub fn forget(&mut self) {
+        self.rows.clear();
+        self.built_for = None;
+        self.painted.clear();
+        self.shown = 0;
+        self.total = 0;
+    }
+
     /// The row a key sits under: an environment's project (or template), a project's template.
     pub fn parent(&self, key: &str) -> Option<String> {
         if let Some(rest) = key.strip_prefix("i:") {

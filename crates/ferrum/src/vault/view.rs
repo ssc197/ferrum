@@ -82,8 +82,10 @@ pub fn is_row_key(k: &str) -> bool {
 /// Once per paint, before the view builds its rows: starts the service on first sight,
 /// mirrors the view's selection, builds or reuses the tree. Returns the row count.
 pub fn prepare(wb: &mut Workbench, selected: Option<&str>) -> usize {
-    // A guest window has no Vault of its own: nothing starts, nothing is listed.
-    if super::unlock::guest(wb) {
+    // A guest window has no Vault of its own, and a window with Vault off (or Agents off, which
+    // Vault needs) shows no section: nothing starts, nothing is listed.
+    if super::unlock::guest(wb) || !wb.features.on(crate::features::Feature::Vault) {
+        super::st(wb).tree.painted.clear();
         return 0;
     }
     if !super::st(wb).started {

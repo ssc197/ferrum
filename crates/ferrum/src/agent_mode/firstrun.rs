@@ -132,12 +132,30 @@ impl FeatureStep {
         self.mode.0 == WindowMode::Agent
     }
 
+    /// Agents is ticked (or forced on by Agent Mode).
+    fn agents_ticked(&self) -> bool {
+        self.on.on(Feature::Agents) || self.agents_forced()
+    }
+
+    /// Vault needs Agents: with Agents unticked its box is disabled and unticked.
+    fn needs_agents(&self, f: Feature) -> bool {
+        f == Feature::Vault && !self.agents_ticked()
+    }
+
     fn enabled(&self, f: Feature) -> bool {
-        !(f == Feature::Agents && self.agents_forced())
+        !(f == Feature::Agents && self.agents_forced()) && !self.needs_agents(f)
     }
 
     fn checked(&self, f: Feature) -> bool {
-        self.on.on(f) || !self.enabled(f)
+        if self.needs_agents(f) {
+            return false;
+        }
+        self.on.on(f) || (f == Feature::Agents && self.agents_forced())
+    }
+
+    /// What a disabled box says in place of the feature's description.
+    fn note(&self, f: Feature) -> &'static str {
+        if self.needs_agents(f) { VAULT_NEEDS_AGENTS } else { AGENTS_FORCED }
     }
 }
 
@@ -349,7 +367,7 @@ fn paint_features(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiThe
         let tx = boxr.right() + m.px(12.0);
         let title = cx.text().shape(f.title(), UI_SEMIBOLD, m.px(14.0), if enabled { th.text_strong } else { th.text_strong.fade(0.6) });
         scene.draw_text_line(&title, Point::new(tx, r.y + m.px(8.0)), m.px(20.0));
-        let text = if enabled { crate::extensions_view::description(f) } else { AGENTS_FORCED };
+        let text = if enabled { crate::extensions_view::description(f) } else { st.note(f) };
         let room = r.right() - m.px(12.0) - tx;
         let lines = crate::view_kit::wrap_detail(text, room, |s| cx.text().shape(s, FontId::UI, m.ui, th.desc_fg).width());
         for (k, l) in lines.iter().take(2).enumerate() {
@@ -366,6 +384,8 @@ fn paint_features(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiThe
 
 /// Shown in place of Agents' description while Agent mode forces it on.
 const AGENTS_FORCED: &str = "Agent Mode needs Agents.";
+/// Shown in place of Vault's description while Agents is unticked.
+const VAULT_NEEDS_AGENTS: &str = "Vault needs Agents.";
 
 fn features_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let Some(st) = wb.am.first_run.as_mut().and_then(|f| f.features.as_mut()) else { return false };
@@ -558,7 +578,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "features": fr.features.as_ref().map(|st| st.offered.iter().enumerate().map(|(i, f)| {
             let mut o = json!({ "id": f.id(), "title": f.title(), "checked": st.checked(*f), "enabled": st.enabled(*f), "rect": rect(st.rows[i]) });
             if !st.enabled(*f) {
-                o["note"] = json!(AGENTS_FORCED);
+                o["note"] = json!(st.note(*f));
             }
             o
         }).collect::<Vec<_>>()),

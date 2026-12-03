@@ -104,6 +104,9 @@ pub struct QuickInput {
     pub(crate) finder_version: u64,
     pub hover: Option<usize>,
     pub hooks: QuickHooks,
+    /// The feature that opened it, when switching that feature off has to close it
+    /// (`vault::OWNER`).
+    pub owner: Option<&'static str>,
 }
 
 pub const MAX_ROWS: usize = 12;
@@ -139,6 +142,7 @@ impl QuickInput {
             finder_version: u64::MAX,
             hover: None,
             hooks: QuickHooks::default(),
+            owner: None,
         }
     }
 

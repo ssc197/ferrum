@@ -495,7 +495,8 @@ pub fn install(wb: &mut Workbench) {
     handoff::register(wb);
     history::register(wb);
     customize::install(wb);
-    crate::vault::install(wb);
+    // Vault is its own feature, installed inside Agents' scope: its commands are tagged `vault`.
+    crate::features::install(wb, crate::features::Feature::Vault);
     crate::agent_mode::scratch::register_commands(wb);
 }
 

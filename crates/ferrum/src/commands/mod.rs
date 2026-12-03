@@ -131,8 +131,9 @@ pub struct CommandRegistry {
     by_id: HashMap<String, usize>,
     /// Scripted test mode: test-only commands are accepted.
     pub test_mode: bool,
-    /// The feature whose install function is running: what `register` tags commands with.
-    scope: Option<Feature>,
+    /// The features whose install functions are running, innermost last: what `register` tags
+    /// commands with is the last (Vault's install runs inside Agents').
+    scopes: Vec<Feature>,
     /// Which features are on. `get`, `iter` and `len` skip the commands of one that is off.
     features: Features,
     /// How many commands each feature registered (an in-memory count: `len` and `counts` never
@@ -142,7 +143,7 @@ pub struct CommandRegistry {
 
 impl Default for CommandRegistry {
     fn default() -> Self {
-        CommandRegistry { cmds: Vec::new(), by_id: HashMap::new(), test_mode: false, scope: None, features: Features::all(), tagged: [0; Feature::ALL.len()] }
+        CommandRegistry { cmds: Vec::new(), by_id: HashMap::new(), test_mode: false, scopes: Vec::new(), features: Features::all(), tagged: [0; Feature::ALL.len()] }
     }
 }
 
@@ -188,7 +189,7 @@ impl CommandRegistry {
 
     fn insert(&mut self, mut c: Command) {
         c.agent_mode |= crate::agent_mode::commands::flagged_by_default(&c.id);
-        c.feature = self.scope;
+        c.feature = self.scopes.last().copied();
         if let Some(&i) = self.by_id.get(&c.id) {
             if let Some(f) = self.cmds[i].feature {
                 self.tagged[f as usize] -= 1;
@@ -206,13 +207,14 @@ impl CommandRegistry {
         }
     }
 
-    /// Commands registered from here to [`CommandRegistry::end_feature`] belong to `f`.
+    /// Commands registered from here to [`CommandRegistry::end_feature`] belong to `f`. A scope
+    /// can open inside another one: the innermost wins until it ends.
     pub fn begin_feature(&mut self, f: Feature) {
-        self.scope = Some(f);
+        self.scopes.push(f);
     }
 
     pub fn end_feature(&mut self) {
-        self.scope = None;
+        self.scopes.pop();
     }
 
     /// Set which features are on (at start-up, and by `features::set_state` when a switch changes).
@@ -288,6 +290,24 @@ mod tests {
         assert_eq!(r.len(), 3);
         r.set_features(Features::all());
         assert!(r.get("a.b").is_some());
+    }
+
+    #[test]
+    fn the_innermost_scope_tags_and_the_outer_one_comes_back() {
+        use crate::features::Feature;
+        let mut r = CommandRegistry::default();
+        r.begin_feature(Feature::Agents);
+        r.register(cmd("a.one", "One"));
+        r.begin_feature(Feature::Vault);
+        r.register(cmd("v.one", "Vault"));
+        r.end_feature();
+        r.register(cmd("a.two", "Two"));
+        r.end_feature();
+        r.register(cmd("core.z", "Core"));
+        assert_eq!(r.get("v.one").map(|c| c.feature), Some(Some(Feature::Vault)));
+        assert_eq!(r.get("a.two").map(|c| c.feature), Some(Some(Feature::Agents)));
+        assert_eq!(r.get("core.z").map(|c| c.feature), Some(None));
+        assert_eq!((r.counts(Feature::Agents).0, r.counts(Feature::Vault).0), (2, 1));
     }
 
     #[test]

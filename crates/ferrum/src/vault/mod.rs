@@ -137,8 +137,9 @@ pub fn ensure_started(wb: &mut Workbench) {
     if ui(wb).svc.is_some() {
         return;
     }
-    // The section lives in an Agents view: with Agents off nothing of it starts (a command
-    if crate::features::refused(wb, crate::features::Feature::Agents, "vault_service") {
+    // With Vault off (or Agents off, which Vault needs) nothing of it starts: a command still in
+    // flight then fails as if the service had stopped.
+    if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
     let (svc, rx) = Service::start(config(), wb.waker.clone());
@@ -177,6 +178,10 @@ pub fn send(wb: &mut Workbench, c: Command, then: impl FnOnce(&mut Workbench, &m
 /// runs its [`Pending`]; test progress goes to [`testing::on_progress`]. True when anything
 /// arrived.
 pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    // Switched off: the service is gone (its channel was dropped with it), nothing to drain.
+    if !wb.features.on(crate::features::Feature::Vault) {
+        return false;
+    }
     let mut any = false;
     while let Some(rx) = ui(wb).rx.as_ref() {
         let ev = match rx.try_recv() {
@@ -235,7 +240,7 @@ pub fn install(wb: &mut Workbench) {
     // `test_secret_len` (`/vault/testSecretLen`)
     wb.commands.register(
         Cmd::new("vault.test.secretPrompt", "Test Secret Prompt", |wb, _cx, _| {
-            crate::quick_input::open_secret_prompt(wb, "Type a test secret", Some(ferrum_vault::secret::check_secret_value), |wb, _cx, v| {
+            secret_prompt(wb, "Type a test secret", Some(ferrum_vault::secret::check_secret_value), |wb, _cx, v| {
                 st(wb).test_secret_len = Some(v.len());
             });
         })
@@ -253,21 +258,150 @@ pub fn install(wb: &mut Workbench) {
     log::register(wb);
 }
 
-/// Agents was turned off: end the service thread (its handle is dropped on a thread of its own,
-/// because the drop waits for the command the service is running) and end every command in
+/// Vault was turned off (alone, or because Agents was): end the service thread (its handle is
+/// dropped on a thread of its own, because the drop waits for the command the service is running;
+/// a request already sent finishes first, the service drains its queue) and end every command in
 /// flight with [`STOPPED`], without a toast: the user turned the feature off. Called after the
 /// switch changed, so no callback can start the service again ([`ensure_started`] refuses).
+/// The section forgets what it showed: rows, error, the path of the last import.
 pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     let c = st(wb);
     let svc = c.svc.take();
     let waiting = stop(c);
     c.stop_shown = true;
+    c.started = false;
+    c.error = None;
+    c.tree.forget();
+    c.import.last_path = None;
+    wb.toasts.dismiss_key(import::TOAST_KEY);
+    let c = st(wb);
     if let Some(svc) = svc {
         c.stoppers.end(svc);
     }
     for then in waiting {
         then(wb, cx, Err(stopped()));
     }
+}
+
+/// Who a quick input or a modal belongs to, so that switching Vault off can close them.
+pub const OWNER: &str = "vault";
+
+/// Show a Vault modal (tagged, so that [`close_open`] finds it).
+pub fn show_modal(wb: &mut Workbench, m: crate::modal::Modal) {
+    wb.show_modal(m.with_tag(OWNER));
+}
+
+/// The quick input just opened is Vault's.
+fn mark_quick(wb: &mut Workbench) {
+    if let Some(q) = wb.quick.as_mut() {
+        q.owner = Some(OWNER);
+    }
+}
+
+/// `quick_input::open_pick`, marked as Vault's.
+pub fn pick(wb: &mut Workbench, placeholder: &str, items: Vec<crate::quick_input::QuickItem>, on_pick: impl FnOnce(&mut Workbench, &mut Cx, &crate::quick_input::QuickItem) + 'static) {
+    crate::quick_input::open_pick(wb, placeholder, items, on_pick);
+    mark_quick(wb);
+}
+
+/// `quick_input::open_prompt`, marked as Vault's.
+pub fn prompt(wb: &mut Workbench, message: &str, initial: &str, select: Option<std::ops::Range<usize>>, on_accept: impl FnOnce(&mut Workbench, &mut Cx, String) + 'static) {
+    crate::quick_input::open_prompt(wb, message, initial, select, on_accept);
+    mark_quick(wb);
+}
+
+/// `quick_input::open_secret_prompt`, marked as Vault's.
+pub fn secret_prompt(wb: &mut Workbench, message: &str, check: Option<crate::quick_input::SecretCheck>, on_accept: impl FnOnce(&mut Workbench, &mut Cx, ferrum_vault::secret::SecretValue) + 'static) {
+    crate::quick_input::open_secret_prompt(wb, message, check, on_accept);
+    mark_quick(wb);
+}
+
+fn vault_quick(q: &crate::quick_input::QuickInput) -> bool {
+    use crate::quick_input::QuickMode;
+    q.owner == Some(OWNER) || matches!(&q.mode, QuickMode::Path(d) if d.purpose == crate::dialogs::Purpose::ImportKeys)
+}
+
+fn vault_modal(m: &crate::modal::Modal) -> bool {
+    m.tag == Some(OWNER)
+}
+
+/// What is open or running in Vault: what turning it off would end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InUse {
+    /// A prompt (the unlock or set-passphrase one, a pick, the import's file chooser) or a
+    /// dialog (the import preview, a confirmation) of Vault is open.
+    pub prompt: bool,
+    /// The template form is open with changes not saved.
+    pub form: bool,
+    /// An import is being applied.
+    pub import: bool,
+    /// A test run is in flight.
+    pub tests: bool,
+}
+
+impl InUse {
+    pub fn any(self) -> bool {
+        self.prompt || self.form || self.import || self.tests
+    }
+}
+
+pub fn in_use(wb: &Workbench) -> InUse {
+    let c = ui(wb);
+    InUse {
+        prompt: wb.quick.as_ref().is_some_and(vault_quick)
+            || wb.modal.as_ref().is_some_and(vault_modal)
+            || wb.modal_queue.iter().any(vault_modal)
+            || wb.dialogs.pending_purpose() == Some(crate::dialogs::Purpose::ImportKeys),
+        form: c.form.as_ref().is_some_and(|f| f.changed()),
+        import: c.import.stage == import::Stage::Applying,
+        tests: testing::running(wb),
+    }
+}
+
+/// Close what Vault has open, each through its own cancel path: the quick input's cancel hook (a
+/// waiting action is aborted, an import discarded), a modal's callback with its cancel choice, the
+/// import's system file dialog. Nothing is applied by this step. A callback may open the next
+/// step, so it goes round until nothing of Vault is open (a bounded number of times). The
+/// template form goes too (its unsaved changes with it; the user was asked first).
+pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
+    for _ in 0..16 {
+        let mut any = false;
+        if wb.quick.as_ref().is_some_and(vault_quick) {
+            crate::quick_input::cancel(wb, cx);
+            any = true;
+        }
+        if wb.dialogs.pending_purpose() == Some(crate::dialogs::Purpose::ImportKeys) {
+            crate::dialogs::cancel_open(wb);
+            any = true;
+        }
+        let mut mine = Vec::new();
+        for m in std::mem::take(&mut wb.modal_queue) {
+            if vault_modal(&m) {
+                mine.push(m);
+            } else {
+                wb.modal_queue.push_back(m);
+            }
+        }
+        if let Some(m) = wb.modal.take_if(|m| vault_modal(m)) {
+            mine.insert(0, m);
+            wb.next_modal(cx);
+        }
+        for mut m in mine {
+            any = true;
+            let cancel = m.cancel;
+            if let Some(cb) = m.take_callback() {
+                cb(wb, cx, cancel);
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    if st(wb).form.is_some() {
+        form_view::blur(wb);
+        st(wb).form = None;
+    }
+    cx.request_redraw();
 }
 
 /// The open folder as `folders.json` keys it (the agent layer's folder key).

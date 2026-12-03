@@ -159,14 +159,13 @@ fn language_servers_off_has_no_lsp_commands_or_problems_panel() {
 #[test]
 fn all_on_registers_each_feature() {
     let st = dump("{}");
-    for id in ["agents", "collaboration", "remote", "languageServers"] {
+    for id in ["agents", "collaboration", "vault", "remote", "languageServers"] {
         let f = &st["features"][id];
         assert!(f["registered"].as_u64().unwrap() > 0, "{id}: {f}");
         assert_eq!(f["registered"], f["commands"], "{id}");
     }
-    assert_eq!(st["features"]["vault"]["registered"], 0, "Vault registers nothing yet");
     let ctx = st["context"].as_array().unwrap();
-    for id in ["agents", "collaboration", "remote", "languageServers"] {
+    for id in ["agents", "collaboration", "vault", "remote", "languageServers"] {
         assert!(ctx.iter().any(|k| *k == format!("ferrum.feature.{id}")), "{id}: {ctx:?}");
     }
 }
@@ -1440,4 +1439,307 @@ fn a_service_started_again_does_not_trust_the_old_snapshot() {
     assert_eq!(p["vault"]["unlock"]["asking"], "unlock", "{}", p["vault"]["unlock"]);
     assert_eq!(p["vault"]["unlock"]["testOk"], 0, "the action did not run on the old Open");
     assert_eq!(v::state(&e, "after.json")["vault"]["unlock"]["testAborted"], 1, "Escape aborted it");
+}
+
+
+/// Vault off at start: no `vault.*` command in the registry or the dump, no service thread and no
+/// connection however the entry point is reached, the Agent Customizations view has no section; the
+/// rest of Agents is there.
+#[cfg(target_os = "linux")]
+#[test]
+fn vault_off_has_no_commands_and_no_https() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (before, after, cmds) = (scratch.path().join("before.json"), scratch.path().join("after.json"), scratch.path().join("commands.txt"));
+    let script = format!(
+        "settle\n{}try-cmd vault.refresh\ntry-cmd vault.unlock\ncmd workbench.view.agentCustomizations\nsettle\n{}{}settle\ndump-commands {}\n{}",
+        dump_to(&before),
+        entry("agents", r#", "entry": "vaultStart""#),
+        "try-cmd vault.test.needOpen\n",
+        cmds.display(),
+        dump_to(&after),
+    );
+    let ((code, err), _, _) = run_cfg(&off("vault"), &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let (b, a) = (read(&before), read(&after));
+    assert_eq!(a["features"]["vault"]["on"], false);
+    assert_eq!(a["features"]["vault"]["commands"], 0);
+    assert_eq!(a["features"]["agents"]["on"], true);
+    assert!(a["features"]["agents"]["commands"].as_u64().unwrap() > 0, "Agents is untouched");
+    let listed = std::fs::read_to_string(&cmds).unwrap();
+    assert!(!listed.lines().any(|l| l.starts_with("vault.")), "no vault command: {listed}");
+    let toasts = a["toasts"].to_string();
+    assert!(toasts.contains("command 'vault.refresh' not found"), "{toasts}");
+    assert!(!names(&a).contains("vault-service"), "{}", names(&a));
+    assert_eq!(a["vault"]["started"], false);
+    assert!(a["featuresRefused"].to_string().contains("vault_service"), "the entry point refused: {}", a["featuresRefused"]);
+    assert_eq!(sockets(&a), sockets(&b), "no socket was opened");
+    assert_eq!(children(&a), children(&b));
+}
+
+/// Vault on (the default): its commands are registered, all of them tagged `vault`, and the rest of
+/// Agents does not count them.
+#[test]
+fn vault_on_registers_its_commands() {
+    let st = dump("{}");
+    assert_eq!(st["features"]["vault"]["on"], true);
+    let registered = st["features"]["vault"]["registered"].as_u64().unwrap();
+    assert!(registered >= 35, "the 35 vault commands (and the test-only ones): {registered}");
+    assert_eq!(st["features"]["vault"]["commands"], registered);
+    let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
+    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 35);
+    assert!(!pinned.lines().any(|l| l.starts_with("vault.") && !l.ends_with(" vault")), "every vault command is tagged vault");
+}
+
+/// Turning Vault off live: the commands go (the others stay), the service thread ends, the key says
+/// false, and Vault on again brings the commands back; Agents is not touched either way.
+#[cfg(target_os = "linux")]
+#[test]
+fn vault_off_and_on_live_changes_only_vault() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (on, offp, again) = (scratch.path().join("on.json"), scratch.path().join("off.json"), scratch.path().join("again.json"));
+    let script = format!(
+        "settle\ncmd vault.refresh\nwait-for 10000 /vault/loaded == true\n{}{}settle\n{}{}settle\n{}",
+        dump_to(&on),
+        disable("vault"),
+        dump_to(&offp),
+        enable("vault"),
+        dump_to(&again),
+    );
+    let ((code, err), _, file) = run_cfg("{}", &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let (on, off_st, again) = (read(&on), read(&offp), read(&again));
+    assert!(names(&on).contains("vault-service"), "control: {}", names(&on));
+    assert_eq!(off_st["features"]["vault"]["on"], false);
+    assert_eq!(off_st["features"]["vault"]["commands"], 0);
+    assert!(off_st["features"]["vault"]["registered"].as_u64().unwrap() > 0, "registered but filtered");
+    assert_eq!(off_st["features"]["agents"]["on"], true);
+    assert_eq!(off_st["features"]["agents"]["commands"], on["features"]["agents"]["commands"], "Agents is untouched");
+    assert!(!names(&off_st).contains("vault-service"), "{}", names(&off_st));
+    assert_eq!(off_st["vault"]["started"], false);
+    assert!(off_st["modal"].is_null(), "nothing was in use: no question");
+    assert_eq!(again["features"]["vault"]["on"], true);
+    assert_eq!(again["features"]["vault"]["commands"], on["features"]["vault"]["commands"]);
+    assert_eq!(file_says(&file, "vault"), Some(true));
+    assert!(!again["toasts"].to_string().contains("vault service stopped"), "{}", again["toasts"]);
+}
+
+#[cfg(not(windows))]
+fn vault_seeded() -> vault_env::Env {
+    use vault_env as v;
+    let e = v::env();
+    v::seed(&e, &[v::catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-zq7canary"), ("secret_key", "sk-zq7canary")])]);
+    e
+}
+
+/// The script lines that leave a passphrase prompt open for an action that needs the vault.
+#[cfg(not(windows))]
+const PROMPT_OPEN: &str = "cmd vault.test.needOpen\nwait-for 5000 /quickInput/mode == \"secret\"\n";
+
+/// Turning Vault off with an unlock prompt open asks first; Cancel changes nothing at all (the
+/// prompt is still open, the setting is not written, the service runs).
+#[cfg(not(windows))]
+#[test]
+fn cancel_keeps_the_vault_and_its_prompt() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{}{PRESS_CANCEL}{}",
+        v::SHOWN,
+        disable("vault"),
+        v::dump(&e, "asked.json"),
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let asked = v::state(&e, "asked.json");
+    assert_eq!(asked["modal"]["message"], "Close what Vault has open and stop its work?", "{}", asked["modal"]);
+    assert_eq!(asked["modal"]["buttons"], serde_json::json!(["Stop and turn off", "Cancel"]));
+    assert!(asked["modal"]["detail"].as_str().unwrap().starts_with("Vault is being turned off."), "{}", asked["modal"]);
+    assert_eq!(asked["features"]["vault"]["on"], true, "nothing changed before the answer");
+    let st = v::state(&e, "after.json");
+    assert_eq!(st["features"]["vault"]["on"], true);
+    assert_eq!(st["quickInput"]["mode"], "secret", "the prompt is still open");
+    assert_eq!(st["vault"]["unlock"]["asking"], "unlock");
+    assert_eq!(st["vault"]["unlock"]["testAborted"], 0);
+    assert!(names(&st).contains("vault-service"), "{}", names(&st));
+    assert_ne!(file_says(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap(), "vault"), Some(false));
+}
+
+/// The same question, answered "Stop and turn off": the prompt closes through its cancel path (the
+/// waiting action is aborted, nothing runs), the service ends, the key says false.
+#[cfg(not(windows))]
+#[test]
+fn turning_vault_off_with_an_unlock_prompt_open_asks_then_closes_it() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{PRESS_PRIMARY}wait-state 10000 /features/vault/on false\nsettle\n{}",
+        v::SHOWN,
+        disable("vault"),
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let st = v::state(&e, "after.json");
+    assert!(st["quickInput"].is_null(), "the prompt is closed: {}", st["quickInput"]);
+    assert!(st["modal"].is_null());
+    assert_eq!(st["vault"]["unlock"]["testAborted"], 1, "the waiting action was aborted");
+    assert_eq!(st["vault"]["unlock"]["testOk"], 0, "and never ran");
+    assert_eq!(st["features"]["vault"]["commands"], 0);
+    assert_eq!(st["features"]["agents"]["on"], true);
+    assert!(!names(&st).contains("vault-service"), "{}", names(&st));
+    assert_eq!(file_says(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap(), "vault"), Some(false));
+    // the vault on disk is untouched: its keys are all still there
+    assert_eq!(v::vault_ids(&e).len(), 2);
+}
+
+/// A change made by editing the settings file asks nothing, closes the prompt and says so in one
+/// notice that names what was stopped.
+#[cfg(not(windows))]
+#[test]
+fn a_settings_edit_turning_vault_off_closes_the_prompt_and_says_so() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}{PROMPT_OPEN}write-file {} {}\nwait-state 10000 /features/vault/on false\nsettle\n{}",
+        v::SHOWN,
+        e.cfg.join("settings.json").display(),
+        r#"{"ferrum.features.vault": false}"#,
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let st = v::state(&e, "after.json");
+    assert!(st["modal"].is_null(), "nobody clicked: {}", st["modal"]);
+    assert!(st["quickInput"].is_null());
+    let said: Vec<String> = st["notifications"].as_array().unwrap().iter().filter_map(|n| n.as_str().map(str::to_string)).filter(|n| n.contains("Vault was turned off in the settings.")).collect();
+    assert_eq!(said.len(), 1, "one notice: {}", st["notifications"]);
+    assert!(said[0].contains("The open Vault prompt was closed."), "{}", said[0]);
+    assert_eq!(st["vault"]["unlock"]["testAborted"], 1);
+    assert!(!names(&st).contains("vault-service"));
+    assert!(!st.to_string().contains("zq7canary"), "no secret in the dump");
+}
+
+/// A confirmation dialog of Vault is closed with its cancel choice: nothing is forgotten.
+#[cfg(not(windows))]
+#[test]
+fn a_vault_dialog_is_closed_through_its_cancel_choice() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}{}cmd vault.forgetAllKeys\nwait-for 5000 /modal != null\nwrite-file {} {}\nwait-state 10000 /features/vault/on false\nsettle\n{}",
+        v::SHOWN,
+        v::unlock(),
+        e.cfg.join("settings.json").display(),
+        r#"{"ferrum.features.vault": false}"#,
+        v::dump(&e, "after.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let st = v::state(&e, "after.json");
+    assert!(st["modal"].is_null(), "the dialog is closed: {}", st["modal"]);
+    assert_eq!(v::vault_ids(&e).len(), 2, "Cancel was its answer: no key was forgotten");
+}
+
+/// Vault off then on again shows the true current state: a passphrase vault that was open is
+/// locked (the new service's `Load` says so; the old snapshot is gone).
+#[cfg(not(windows))]
+#[test]
+fn vault_off_then_on_shows_the_current_state() {
+    use vault_env as v;
+    let e = vault_seeded();
+    let script = format!(
+        "{}{}{}{}{}{}{}cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n{}",
+        v::SHOWN,
+        v::unlock(),
+        v::dump(&e, "open.json"),
+        disable("vault"),
+        v::dump(&e, "off.json"),
+        enable("vault"),
+        v::dump(&e, "on.json"),
+        v::dump(&e, "again.json"),
+    );
+    let (code, out) = v::run(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(v::state(&e, "open.json")["vault"]["file"]["state"], "open");
+    let off_st = v::state(&e, "off.json");
+    assert_eq!(off_st["vault"]["file"]["state"], Value::Null, "no snapshot while off");
+    assert_eq!(off_st["vault"]["counts"]["instances"], 0);
+    let again = v::state(&e, "again.json");
+    assert_eq!(again["vault"]["file"]["state"], "locked", "{}", again["vault"]["file"]);
+    assert_eq!(again["vault"]["counts"]["instances"], 1);
+}
+
+/// Vault needs Agents: Agents off hides Vault (commands, service) with Vault's own key untouched;
+/// Agents on again brings it back; with Vault's own key false it stays off.
+#[cfg(target_os = "linux")]
+#[test]
+fn agents_off_hides_vault_and_agents_on_brings_it_back() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (on, offp, again) = (scratch.path().join("on.json"), scratch.path().join("off.json"), scratch.path().join("again.json"));
+    let script = format!(
+        "settle\ncmd vault.refresh\nwait-for 10000 /vault/loaded == true\n{}{}settle\n{}{}settle\n{}",
+        dump_to(&on),
+        disable("agents"),
+        dump_to(&offp),
+        enable("agents"),
+        dump_to(&again),
+    );
+    let ((code, err), _, file) = run_cfg(r#"{"ferrum.features.vault": true}"#, &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let (on, off_st, again) = (read(&on), read(&offp), read(&again));
+    assert!(names(&on).contains("vault-service"));
+    assert_eq!(off_st["features"]["agents"]["on"], false);
+    assert_eq!(off_st["features"]["vault"]["on"], false, "Vault needs Agents");
+    assert_eq!(off_st["features"]["vault"]["commands"], 0);
+    assert!(!names(&off_st).contains("vault-service"), "{}", names(&off_st));
+    assert_eq!(again["features"]["agents"]["on"], true);
+    assert_eq!(again["features"]["vault"]["on"], true, "its own switch is on: it is back");
+    assert_eq!(again["features"]["vault"]["commands"], on["features"]["vault"]["commands"]);
+    assert_eq!(file_says(&file, "vault"), Some(true), "the stored key was never changed: {file}");
+    // its own switch off: Agents on again does not bring it back
+    let script = format!("settle\n{}{}settle\n{}", disable("agents"), enable("agents"), dump_to(&again_path(scratch.path())));
+    let ((code, err), _, file) = run_cfg(&off("vault"), &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let st = read(&again_path(scratch.path()));
+    assert_eq!(st["features"]["agents"]["on"], true);
+    assert_eq!(st["features"]["vault"]["on"], false);
+    assert_eq!(file_says(&file, "vault"), Some(false), "{file}");
+}
+
+fn again_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("second.json")
+}
+
+/// With Agents off the switch commands still tell the truth about Vault's own key: turning Vault off
+/// then writes it (nothing is running to ask about), and Vault on writes it back; neither starts
+/// anything.
+#[test]
+fn vault_switch_commands_work_on_its_own_key_while_agents_is_off() {
+    let script = format!("settle\n{}settle", disable("vault"));
+    let ((code, err), st, file) = run_cfg(r#"{"ferrum.features.agents": false}"#, &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(file_says(&file, "vault"), Some(false), "{file}");
+    assert_eq!(st["features"]["vault"]["on"], false);
+    assert!(st["modal"].is_null());
+    let script = format!("settle\n{}settle", enable("vault"));
+    let ((code, err), st, file) = run_cfg(r#"{"ferrum.features.agents": false, "ferrum.features.vault": false}"#, &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(file_says(&file, "vault"), Some(true), "{file}");
+    assert_eq!(st["features"]["vault"]["on"], false, "still not in effect: Agents is off");
+}
+
+/// A window with Agents on and Vault off shows no Vault section in the Agent Customizations view.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_customize_view_has_no_vault_rows_with_vault_off() {
+    let scratch = tempfile::tempdir().unwrap();
+    let out = scratch.path().join("v.json");
+    let script = format!("settle\ncmd workbench.view.agentCustomizations\nsettle\n{}", dump_to(&out));
+    let ((code, err), _, _) = run_cfg(&off("vault"), &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let st = read(&out);
+    assert_eq!(st["vault"]["started"], false);
+    assert_eq!(st["vault"]["tree"]["painted"], 0, "{}", st["vault"]["tree"]);
+    assert_eq!(st["vault"]["tree"]["rows"], 0, "{}", st["vault"]["tree"]);
 }

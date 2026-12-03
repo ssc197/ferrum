@@ -65,7 +65,7 @@ fn component_description(id: &str) -> &'static str {
 
 /// A row of the list.
 #[derive(Clone, Debug, PartialEq)]
-enum Item {
+pub(crate) enum Item {
     Feature(Feature),
     /// A component of the manifest, by id.
     Component(String),
@@ -77,6 +77,15 @@ fn items(wb: &Workbench) -> Vec<Item> {
     let mut v: Vec<Item> = listed().map(Item::Feature).collect();
     v.extend(wb.components.rows.iter().map(|r| Item::Component(r.id.clone())));
     v
+}
+
+/// Why a feature row cannot be switched now: Vault needs Agents (its section is part of an Agents
+/// view), so while Agents is off its row says so and its button does nothing.
+pub(crate) fn blocked(wb: &Workbench, item: &Item) -> Option<&'static str> {
+    match item {
+        Item::Feature(Feature::Vault) if !wb.features.on(Feature::Agents) => Some("Vault needs Agents."),
+        _ => None,
+    }
 }
 
 /// `(title, state, size, button)` of a row, read from the window's cached state.
@@ -159,7 +168,7 @@ impl ExtensionsView {
     /// (`features::set` runs while this view's slot is taken out of the side bar; features install
     /// their own views after the built-in ones, so no index below this one shifts.)
     fn toggle(wb: &mut Workbench, cx: &mut Cx, f: Feature) {
-        let on = wb.features.on(f);
+        let on = features::shown_on(wb, f);
         features::set(wb, cx, f, !on);
         cx.request_redraw();
     }
@@ -168,7 +177,11 @@ impl ExtensionsView {
     fn act(wb: &mut Workbench, cx: &mut Cx, item: &Item) {
         match item {
             // Feature switching goes only through `features::set`.
-            Item::Feature(f) => Self::toggle(wb, cx, *f),
+            Item::Feature(f) => {
+                if blocked(wb, item).is_none() {
+                    Self::toggle(wb, cx, *f);
+                }
+            }
             Item::Component(id) => {
                 let Some(r) = wb.components.rows.iter().find(|r| r.id == *id).cloned() else { return };
                 match components::button_label(wb, &r) {
@@ -237,6 +250,7 @@ impl SidebarView for ExtensionsView {
             h: f32,
             desc: Vec<String>,
             texts: (String, String, String, &'static str),
+            note: Option<&'static str>,
         }
         let mut laid: Vec<Laid> = Vec::new();
         let mut y = hh;
@@ -249,8 +263,9 @@ impl SidebarView for ExtensionsView {
                 };
                 // The description wraps (a clipped description would hide what the item does).
                 let desc = view_kit::wrap_detail(text, w, |t| cx.text().shape(t, FontId::UI, m.ui_small, th.desc_fg).width());
-                let h = pad + title_h + (desc.len() as f32 + 1.0) * line_h + pad;
-                laid.push(Laid { top: y, h, desc, texts });
+                let note = blocked(wb, item);
+                let h = pad + title_h + (desc.len() as f32 + 1.0 + f32::from(u8::from(note.is_some()))) * line_h + pad;
+                laid.push(Laid { top: y, h, desc, texts, note });
                 y += h;
             }
         }
@@ -311,7 +326,12 @@ impl SidebarView for ExtensionsView {
                 scene.fill_rect(rr, th.list_active_bg);
                 scene.stroke_rect(rr, 1.0, th.list_focus_outline);
             }
-            view_kit::paint_secondary_button(scene, cx, &th, &m, button, label, self.hover == Some(Hit::Button(i)));
+            let usable = l.note.is_none();
+            view_kit::paint_secondary_button(scene, cx, &th, &m, button, label, usable && self.hover == Some(Hit::Button(i)));
+            if !usable {
+                // A button that does nothing is dimmed (no accent colour in the side bar).
+                scene.fill_rounded(button, m.px(8.0), th.sidebar_bg.fade(0.5));
+            }
             let t = view_kit::ellipsize(cx, title, crate::workbench::UI_SEMIBOLD, m.ui, button.x - m.px(8.0) - x_in, th.fg);
             scene.draw_text_line(&t, Point::new(x_in, rr.y + pad), title_h);
             let mut ly = rr.y + pad + title_h;
@@ -328,6 +348,10 @@ impl SidebarView for ExtensionsView {
             };
             let s = view_kit::ellipsize(cx, &line, FontId::UI, m.ui_small, w, th.desc_fg);
             scene.draw_text_line(&s, Point::new(x_in, ly), line_h);
+            if let Some(note) = l.note {
+                let n = cx.text().shape(note, FontId::UI, m.ui_small, th.desc_fg);
+                scene.draw_text_line(&n, Point::new(x_in, ly + line_h), line_h);
+            }
             self.hits.push((rr, Hit::Row(i)));
             self.hits.push((button, Hit::Button(i)));
         }
@@ -446,6 +470,8 @@ pub fn dump(wb: &mut Workbench) -> Value {
                 Some(json!({
                     "id": id, "kind": kind, "title": title, "state": state, "size": size,
                     "buttons": [label],
+                    "note": blocked(wb, item),
+                    "buttonEnabled": blocked(wb, item).is_none(),
                     "buttonRects": [crate::script::rect_json(*button)],
                     "rect": crate::script::rect_json(*rect),
                 }))

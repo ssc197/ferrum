@@ -9,7 +9,7 @@ use super::{send, st};
 use crate::docs::DocId;
 use crate::modal::Modal;
 use crate::notify::Level;
-use crate::quick_input::{self, QuickItem};
+use crate::quick_input::QuickItem;
 use crate::workbench::{OpenOptions, Workbench};
 use ferrum_vault::model::Reference;
 use ferrum_vault::service::{Command, Outcome};
@@ -145,7 +145,7 @@ fn pick_template(wb: &mut Workbench, title: &str, then: impl Fn(&mut Workbench, 
         wb.notify(Level::Info, "There are no templates yet.");
         return;
     }
-    quick_input::open_pick(wb, title, items, move |wb, _cx, item| then(wb, item.id.clone()));
+    super::pick(wb, title, items, move |wb, _cx, item| then(wb, item.id.clone()));
 }
 
 fn show_log(wb: &mut Workbench, a: &Value) {
@@ -175,7 +175,7 @@ fn ask_clear(wb: &mut Workbench, template: String, confirmed: bool) {
             clear(wb, template.clone());
         }
     });
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 fn clear(wb: &mut Workbench, template: String) {

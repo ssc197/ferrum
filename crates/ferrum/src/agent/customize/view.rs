@@ -202,7 +202,9 @@ impl CustomView {
         let th = &wb.theme;
         let mut out = Vec::new();
         // the Vault section sits after MCP Servers
-        let connections = |out: &mut Vec<Row>| out.extend((0..wb.agent.custom.vault.tree.cached().len() as u32).map(Row::C));
+        // (and only with Vault on: with it off the section is absent)
+        let vault_rows = if wb.features.on(crate::features::Feature::Vault) { wb.agent.custom.vault.tree.cached().len() as u32 } else { 0 };
+        let connections = |out: &mut Vec<Row>| out.extend((0..vault_rows).map(Row::C));
         for sec in Section::ALL {
             let items: Vec<&(Item, State)> = all.iter().filter(|(i, _)| i.section == sec).collect();
             out.push(Row::Header(sec, items.len()));

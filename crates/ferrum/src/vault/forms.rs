@@ -722,7 +722,7 @@ fn open(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
             replace(wb, cx, form);
         }
     });
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 /// Close the open template form, then run `then`. A form with changes asks first
@@ -741,7 +741,7 @@ pub fn close_then(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut Workbe
             then(wb, cx);
         }
     });
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 /// Put `form` in place (closing the Add MCP Server form) and show the view.
@@ -822,7 +822,7 @@ fn form_set(wb: &mut Workbench, a: &Value) {
             }
         })
         .irreversible(0);
-        wb.show_modal(m);
+        super::show_modal(wb, m);
         return;
     }
     set_field(wb, &field, &value);

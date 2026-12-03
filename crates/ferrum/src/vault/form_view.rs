@@ -14,7 +14,7 @@
 use super::forms::{self, FieldKind, FormRow, TemplateForm};
 use super::st;
 use crate::icons::{self, Icon};
-use crate::quick_input::{self, QuickItem};
+use crate::quick_input::QuickItem;
 use crate::view_kit::{self, Glyph, TextArea};
 use crate::workbench::{Metrics, Workbench};
 use ferrum_gfx::ui::TextInput;
@@ -689,7 +689,7 @@ fn act(wb: &mut Workbench, cx: &mut Cx, r: &FormRow) {
         FieldKind::Pick(options) => {
             let items = options.iter().map(|o| QuickItem { label: o.clone(), id: o.clone(), ..Default::default() }).collect();
             let field = r.id.clone();
-            quick_input::open_pick(wb, &r.label, items, move |wb, cx, it| set(wb, cx, &field, json!(it.id)));
+            super::pick(wb, &r.label, items, move |wb, cx, it| set(wb, cx, &field, json!(it.id)));
         }
         _ => {}
     }

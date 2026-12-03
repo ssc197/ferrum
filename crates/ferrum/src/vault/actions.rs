@@ -12,7 +12,7 @@
 use super::{fail, send, st};
 use crate::modal::Modal;
 use crate::notify::Level;
-use crate::quick_input::{self, QuickItem};
+use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
 use ferrum_vault::model::{Instance, Reference, check_project_name, check_template_name};
 use ferrum_vault::service::{Command, Failure, Outcome, Snapshot, VaultState};
@@ -233,7 +233,7 @@ fn ask_and_remove(wb: &mut Workbench, cx: &mut Cx, a: &Value, button: &'static s
         }
     })
     .irreversible(0);
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 /// Run `then` now, or once the vault is open when one exists (a rename moves keys).
@@ -261,7 +261,7 @@ fn rename(wb: &mut Workbench, a: &Value) {
     let Some(key) = key_arg(wb, a) else { return };
     if let Some(from) = key.strip_prefix("t:").map(str::to_string) {
         let initial = from.clone();
-        quick_input::open_prompt(wb, &format!("New name for the template '{from}'"), &initial, all(&initial), move |wb, cx, to| {
+        super::prompt(wb, &format!("New name for the template '{from}'"), &initial, all(&initial), move |wb, cx, to| {
             let to = to.trim().to_string();
             if to == from {
                 return;
@@ -276,7 +276,7 @@ fn rename(wb: &mut Workbench, a: &Value) {
         });
     } else if let Some((template, from)) = key.strip_prefix("p:").and_then(|k| k.split_once('/')).map(|(t, p)| (t.to_string(), p.to_string())) {
         let initial = from.clone();
-        quick_input::open_prompt(wb, &format!("New name for the project '{template}/{from}'"), &initial, all(&initial), move |wb, cx, to| {
+        super::prompt(wb, &format!("New name for the project '{template}/{from}'"), &initial, all(&initial), move |wb, cx, to| {
             let to = to.trim().to_string();
             if to == from {
                 return;
@@ -295,7 +295,7 @@ fn rename(wb: &mut Workbench, a: &Value) {
 fn duplicate(wb: &mut Workbench, a: &Value) {
     let Some(from) = key_arg(wb, a).and_then(|k| k.strip_prefix("t:").map(str::to_string)) else { return };
     let initial = format!("{from}-copy");
-    quick_input::open_prompt(wb, &format!("Name of the copy of the template '{from}'"), &initial, all(&initial), move |wb, _cx, to| {
+    super::prompt(wb, &format!("Name of the copy of the template '{from}'"), &initial, all(&initial), move |wb, _cx, to| {
         let to = to.trim().to_string();
         if let Err(e) = check_template_name(&to) {
             wb.notify(Level::Error, &sentence(&e.0));
@@ -347,7 +347,7 @@ fn set_folder(wb: &mut Workbench, template: String, on: Option<bool>, confirmed:
             send_it(wb, folder, template);
         }
     });
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 /// `vault.turnOnForFolder`: a template from `template` or the row `key` (else the
@@ -381,7 +381,7 @@ fn turn_on_for_folder(wb: &mut Workbench, a: &Value) {
             ..QuickItem::default()
         })
         .collect();
-    quick_input::open_pick(wb, "Turn on connections for this folder", items, move |wb, _cx, item| set_folder(wb, item.id.clone(), on, confirmed));
+    super::pick(wb, "Turn on connections for this folder", items, move |wb, _cx, item| set_folder(wb, item.id.clone(), on, confirmed));
 }
 
 /// Register this part's commands (row actions: hidden from the palette, they act on a row).

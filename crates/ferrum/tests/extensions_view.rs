@@ -14,6 +14,12 @@ fn run(settings: &str, body: &str, render: Option<&std::path::Path>) -> ((Option
 
 /// [`run`], optionally with a trusted folder as the argument (`$WS` in the script is not needed).
 fn run_in(settings: &str, body: &str, render: Option<&std::path::Path>, folder: bool) -> ((Option<i32>, String), Value) {
+    let (status, st, _) = run_full(settings, body, render, folder);
+    (status, st)
+}
+
+/// [`run_in`] that also returns the user `settings.json` as the run left it.
+fn run_full(settings: &str, body: &str, render: Option<&std::path::Path>, folder: bool) -> ((Option<i32>, String), Value, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let (cfg, install) = (root.join("cfg"), root.join("install"));
@@ -47,7 +53,8 @@ fn run_in(settings: &str, body: &str, render: Option<&std::path::Path>, folder: 
     let out = common::output(&mut cmd);
     let status = (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned());
     let st = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    (status, st)
+    let file = std::fs::read_to_string(cfg.join("settings.json")).unwrap_or_default();
+    (status, st, file)
 }
 
 fn run_ok(body: &str) -> Value {
@@ -87,6 +94,44 @@ fn a_switched_off_feature_reads_disabled_with_enable() {
     let r = rows(&st).iter().find(|r| r["id"] == "remote").unwrap();
     assert_eq!(r["state"], "Disabled", "{r}");
     assert_eq!(r["buttons"], serde_json::json!(["Enable"]), "{r}");
+}
+
+/// Vault needs Agents: while Agents is off its row reads Disabled with the note, its button does
+/// nothing (no modal, nothing written); with Agents on the row is an ordinary one.
+#[test]
+fn the_vault_row_needs_agents() {
+    let click = "cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nsettle";
+    let ((code, err), st, file) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": false}"#, click, None, false);
+    assert_eq!(code, Some(0), "{err}");
+    let r = &rows(&st)[2];
+    assert_eq!(r["id"], "vault", "{r}");
+    assert_eq!(r["state"], "Disabled", "{r}");
+    assert_eq!(r["note"], "Vault needs Agents.", "{r}");
+    assert_eq!(r["buttonEnabled"], false, "{r}");
+    assert!(st["modal"].is_null());
+    let written: Value = serde_json::from_str(&file).unwrap();
+    assert_eq!(written["ferrum.features.vault"], false, "the click wrote nothing: {file}");
+    // Vault's own key on, Agents off: still Disabled with the note, the key is not touched
+    let ((code, err), st, file) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": true}"#, click, None, false);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(rows(&st)[2]["state"], "Disabled");
+    assert_eq!(serde_json::from_str::<Value>(&file).unwrap()["ferrum.features.vault"], true, "{file}");
+    // Agents on: an ordinary row
+    let st = run_ok("cmd workbench.view.extensions\nsettle");
+    let r = &rows(&st)[2];
+    assert_eq!((r["state"].clone(), r["note"].clone(), r["buttonEnabled"].clone()), (serde_json::json!("Enabled"), Value::Null, serde_json::json!(true)), "{r}");
+    assert_eq!(r["buttons"], serde_json::json!(["Disable"]));
+}
+
+/// The Vault button turns Vault off and on again (Agents untouched).
+#[test]
+fn the_vault_button_switches_vault_only() {
+    let st = run_ok("cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nsettle");
+    assert_eq!(st["features"]["vault"]["on"], false, "{}", st["features"]);
+    assert_eq!(st["features"]["agents"]["on"], true);
+    assert_eq!(rows(&st)[2]["state"], "Disabled");
+    assert_eq!(rows(&st)[2]["note"], Value::Null, "Agents is on: no note");
+    assert_eq!(rows(&st)[2]["buttons"], serde_json::json!(["Enable"]));
 }
 
 #[test]

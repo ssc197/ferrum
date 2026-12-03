@@ -19,7 +19,7 @@ use super::tree::{CKind, CRow, CState};
 use super::{fail, send, st};
 use crate::modal::Modal;
 use crate::notify::Level;
-use crate::quick_input::{QuickMode, open_secret_prompt};
+use crate::quick_input::QuickMode;
 use crate::workbench::Workbench;
 use ferrum_vault::keystore::Setup;
 use ferrum_vault::secret::{SecretValue, check_secret_value};
@@ -255,7 +255,7 @@ fn prompt(
     job: Option<Job>,
     on_accept: impl FnOnce(&mut Workbench, &mut Cx, SecretValue) + 'static,
 ) {
-    open_secret_prompt(wb, message, check, move |wb, cx, v| {
+    super::secret_prompt(wb, message, check, move |wb, cx, v| {
         st(wb).unlock.asking = None;
         on_accept(wb, cx, v);
     });
@@ -425,7 +425,7 @@ fn start_over(wb: &mut Workbench, _cx: &mut Cx) {
         }
     })
     .irreversible(0);
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 fn open_folder(wb: &mut Workbench) {

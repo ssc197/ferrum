@@ -13,10 +13,10 @@ use ferrum_workspace::settings::lookup;
 use serde_json::{Map, Value, json};
 use std::sync::{Mutex, Once};
 
-/// Whether the Vault switch exists in the app yet. The Vault feature lives on the
-/// connections-c3 branch, which is not merged here. While this is `false`, the Extensions view
-/// shows no Vault row, the first-run step no Vault checkbox, and no `ferrum.features.vault`
-pub const VAULT_SWITCH_BUILT: bool = false;
+/// Whether the Vault switch exists in the app. While this is `false`, the Extensions view shows
+/// no Vault row, the first-run step no Vault checkbox, and no `ferrum.features.vault` key is
+/// written. [`Feature::ALL`] keeps five entries either way.
+pub const VAULT_SWITCH_BUILT: bool = true;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Feature {
@@ -118,15 +118,32 @@ impl Features {
     /// Read the switches from the user layer of `s` (never the workspace layer; nothing is read
     /// from disk). A value that is not a boolean is invalid: the feature keeps its default
     /// state (on) and one warning per key per process is logged. Agents is also off while
-    /// `ferrum.agent.enabled` is `false`.
+    /// `ferrum.agent.enabled` is `false`. Vault is in effect only while Agents is on (its UI is
+    /// part of an Agents view): the bit says what is in effect, the stored key is never changed.
     pub fn from_user(s: &Settings) -> Features {
         Features::from_user_with(s, *FIRST_START_OVERLAY.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// What each switch says on its own, with no feature needing another ([`Features::from_user`]
+    /// without the Agents rule for Vault): the state the Extensions view and the switch commands
+    /// compare a request against.
+    pub fn own(s: &Settings) -> Features {
+        Features::own_with(s, *FIRST_START_OVERLAY.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Vault needs Agents: without it Vault is not in effect.
+    fn needing_agents(self) -> Features {
+        if self.on(Feature::Agents) { self } else { self.with(Feature::Vault, false) }
     }
 
     /// [`Features::from_user`] with `overlay`: the defaults a failed first-start write could not
     /// save. They stand for each offered feature whose key is absent from the user layer, so a key
     /// the user's own later write puts there wins.
     fn from_user_with(s: &Settings, overlay: Option<Features>) -> Features {
+        Features::own_with(s, overlay).needing_agents()
+    }
+
+    fn own_with(s: &Settings, overlay: Option<Features>) -> Features {
         let user = s.user_layer();
         let mut out = Features::all();
         for f in Feature::ALL {
@@ -369,7 +386,8 @@ pub fn install(wb: &mut Workbench, f: Feature) {
     }
     wb.features_installed = wb.features_installed.with(f, true);
     wb.commands.begin_feature(f);
-    wb.installing = Some(f);
+    // (Vault's install runs inside Agents': what was being installed is put back after it.)
+    let outer = wb.installing.replace(f);
     match f {
         Feature::Agents => {
             crate::agent::install(wb);
@@ -378,13 +396,13 @@ pub fn install(wb: &mut Workbench, f: Feature) {
         }
         // The Collaboration commands are registered, tagged, with the built-in ones.
         Feature::Collaboration => {}
-        // The switch is not built yet: Vault's commands are registered by
-        // `agent::install` (`vault::install`), so they belong to Agents until then.
-        Feature::Vault => {}
+        // `agent::install` installs Vault inside Agents' scope (the innermost scope wins), so
+        // that its 35 commands are tagged `vault`; with Vault switched on later it comes here.
+        Feature::Vault => crate::vault::install(wb),
         Feature::Remote => crate::host::ui::register(wb),
         Feature::LanguageServers => crate::lsp::install(wb),
     }
-    wb.installing = None;
+    wb.installing = outer;
     wb.commands.end_feature();
 }
 
@@ -523,6 +541,21 @@ fn ends(wb: &Workbench, f: Feature) -> Vec<(&'static str, &'static str)> {
     const TURN: (&str, &str) = ("The running agent turn stops.", "The running agent turn was stopped.");
     let mut out = Vec::new();
     match f {
+        Feature::Vault => {
+            let u = crate::vault::in_use(wb);
+            if u.prompt {
+                out.push(("The open Vault prompt closes.", "The open Vault prompt was closed."));
+            }
+            if u.form {
+                out.push(("The template form with unsaved changes closes.", "The template form with unsaved changes was closed."));
+            }
+            if u.import {
+                out.push(("The key import in progress is no longer followed; a request already sent still finishes.", "The key import in progress is no longer followed; a request already sent still finishes."));
+            }
+            if u.tests {
+                out.push(("The running key test stops.", "The running key test was stopped."));
+            }
+        }
         Feature::Collaboration if wb.collab.host.is_some() || wb.collab.guest.is_some() => out.push(SESSION),
         Feature::Agents if turn_running(wb) => out.push(TURN),
         Feature::Remote if remote_window(wb) => {
@@ -587,7 +620,13 @@ pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
                 out.push(Ask { message: "Turning Remote development off closes the remote folder of this window.".into(), detail: more.join(" "), button: "Close folder and turn off" });
             }
         }
-        Feature::LanguageServers | Feature::Vault => {}
+        Feature::Vault => {
+            let said: Vec<&str> = ends(wb, f).into_iter().map(|e| e.0).collect();
+            if !said.is_empty() {
+                out.push(Ask { message: "Close what Vault has open and stop its work?".into(), detail: format!("Vault is being turned off. {}", said.join(" ")), button: "Stop and turn off" });
+            }
+        }
+        Feature::LanguageServers => {}
     }
     out
 }
@@ -601,7 +640,7 @@ pub fn set(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
         wb.notify(crate::notify::Level::Info, "Vault cannot be switched in this build.");
         return;
     }
-    if wb.features.on(f) == on {
+    if shown_on(wb, f) == on {
         return;
     }
     let asks = if on { Vec::new() } else { in_use(wb, f) };
@@ -610,6 +649,13 @@ pub fn set(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
     } else {
         ask_then_commit(wb, f, asks);
     }
+}
+
+/// What a switch shows and compares a request against: its own setting for Vault (which stays on
+/// in the settings while Agents is off and Vault is not in effect), the state in effect for the
+/// others.
+pub fn shown_on(wb: &Workbench, f: Feature) -> bool {
+    if f == Feature::Vault { Features::own(&wb.settings).on(f) } else { wb.features.on(f) }
 }
 
 /// Ask the first of `asks` (never empty); the answer to the last one commits.
@@ -711,7 +757,8 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             set_state(wb, wb.features.with(f, false));
             crate::agent::stop_all(wb, "Agents turned off");
             crate::routines::stop(wb);
-            crate::vault::stop_service(wb, cx);
+            // (Vault needs Agents: the same change turns it off next, `change` goes through every
+            // feature, and its own step stops its service.)
             stash_views(wb, f);
             if announce && n > 0 {
                 said.push(routines_removed(n));
@@ -746,7 +793,14 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             stash_views(wb, f);
         }
         Feature::Vault => {
+            // Open prompts and dialogs go through their own cancel paths while the switch is still
+            // on, so that the work waiting on them is aborted and what they send (a discard) reaches
+            // the service before it is stopped.
+            crate::vault::close_open(wb, cx);
             set_state(wb, wb.features.with(f, false));
+            crate::vault::stop_service(wb, cx);
+            // What the callbacks of the stopped requests opened, in their turn.
+            crate::vault::close_open(wb, cx);
             stash_views(wb, f);
         }
     }
@@ -815,7 +869,7 @@ fn pick(wb: &mut Workbench, on: bool) {
     let items: Vec<QuickItem> = Feature::ALL
         .into_iter()
         .filter(|f| *f != Feature::Vault || VAULT_SWITCH_BUILT)
-        .filter(|f| wb.features.on(*f) != on)
+        .filter(|f| shown_on(wb, *f) != on)
         .map(|f| QuickItem { label: f.title().to_string(), id: f.id().to_string(), ..Default::default() })
         .collect();
     if items.is_empty() {
@@ -876,7 +930,7 @@ pub fn register_test_entry(wb: &mut Workbench) {
                             crate::agent::customize::entry_probe(wb);
                         }
                         "spawnWindow" => crate::agent_mode::nav::spawn_window(wb, vec!["--ide".into()]),
-                        // The Vault section's service.
+                        // The Vault section's service (Vault needs Agents).
                         "vaultStart" => crate::vault::ensure_started(wb),
                         r if r.starts_with("routine:") => crate::routines::entry_probe(wb, &r["routine:".len()..], a),
                         _ => crate::agent::ensure_detect(wb, true),

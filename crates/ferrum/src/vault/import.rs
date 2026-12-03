@@ -22,7 +22,7 @@ use super::unlock::{with_vault, with_vault_or};
 use super::{fail, send, st};
 use crate::modal::{DetailRow, Modal, Summary, Tone};
 use crate::notify::{Level, ToastAction};
-use crate::quick_input::{self, QuickItem};
+use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
 use ferrum_vault::import::{Column, Format, Mapping, PreviewRow, Source, Status};
 use ferrum_vault::model::{Reference, Template};
@@ -45,7 +45,7 @@ pub const TEST_FIRST: &str = "Test new keys first and import only the ones that 
 const FROM_FILE: &str = "Ferrum reads the file once and does not keep it.";
 const FROM_CLIPBOARD: &str = "Ferrum reads the clipboard once and does not keep it.";
 /// The key of the notification an import ends with (a new import's replaces it).
-const TOAST_KEY: &str = "vault.import";
+pub const TOAST_KEY: &str = "vault.import";
 const MOVE_TO_TRASH: &str = "Move File to Trash";
 /// `vault.moveFileToTrash` with another path than the last import's.
 const NOT_THE_IMPORT: &str = "Only the file of the last import can be moved to the trash.";
@@ -134,13 +134,13 @@ fn item(label: &str, id: &str) -> QuickItem {
 
 /// A step of the open import: a pick whose question is `message`. Escape discards the import.
 fn step_pick(wb: &mut Workbench, message: &str, items: Vec<QuickItem>, on_pick: impl FnOnce(&mut Workbench, &mut Cx, &QuickItem) + 'static) {
-    quick_input::open_pick(wb, "", items, on_pick);
+    super::pick(wb, "", items, on_pick);
     escape_discards(wb, message);
 }
 
 /// A step of the open import: a prompt. Escape discards the import.
 fn step_prompt(wb: &mut Workbench, message: &str, initial: &str, on_accept: impl FnOnce(&mut Workbench, &mut Cx, String) + 'static) {
-    quick_input::open_prompt(wb, message, initial, Some(0..initial.len()), on_accept);
+    super::prompt(wb, message, initial, Some(0..initial.len()), on_accept);
     escape_discards(wb, message);
 }
 
@@ -219,7 +219,7 @@ fn begin(wb: &mut Workbench, cx: &mut Cx, template: Option<String>, from: Src) {
                 wb.notify(Level::Info, "There are no connection templates. Add one first.");
                 return;
             }
-            quick_input::open_pick(wb, "Import keys into", items, move |wb, cx, it| {
+            super::pick(wb, "Import keys into", items, move |wb, cx, it| {
                 let t = it.id.clone();
                 with_vault(wb, cx, move |wb, cx| source(wb, cx, t, from));
             });
@@ -238,7 +238,7 @@ fn source(wb: &mut Workbench, cx: &mut Cx, template: String, from: Src) {
         Src::Clipboard => paste(wb, cx),
         Src::Ask => {
             let items = vec![item(CHOOSE_FILE, "file"), item(PASTE, "clipboard")];
-            quick_input::open_pick(wb, "Import keys from", items, |wb, cx, it| match it.id.as_str() {
+            super::pick(wb, "Import keys from", items, |wb, cx, it| match it.id.as_str() {
                 // the local system dialog, also in a remote window (`Purpose::ImportKeys`)
                 "file" => crate::dialogs::import_keys(wb, cx),
                 _ => paste(wb, cx),
@@ -562,7 +562,7 @@ fn show_preview(wb: &mut Workbench) {
     .with_summary(summary)
     .with_check(TEST_FIRST, test_first)
     .check_enabled(p.can_test);
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 /// Import (the preview's first button): `ImportApply`; with the check row on, through a test
@@ -721,6 +721,11 @@ fn trash_file(p: &Path) -> (Level, String) {
 
 /// The trash thread's answer (never blocks). True when it arrived.
 pub fn on_wake(wb: &mut Workbench, _cx: &mut Cx) -> bool {
+    // Switched off: no notification, and the thread's answer is not waited for (its sender fails).
+    if !wb.features.on(crate::features::Feature::Vault) {
+        ui(wb).trash = None;
+        return false;
+    }
     let Some(rx) = ui(wb).trash.as_ref() else { return false };
     match rx.try_recv() {
         Ok((level, text)) => {
@@ -756,7 +761,7 @@ fn export_templates(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
     // the name is selected, without its extension
     let end = initial.len() - ".json".len();
     let start = initial.len() - EXPORT_NAME.len();
-    quick_input::open_prompt(wb, EXPORT_PROMPT, &initial, Some(start..end), |wb, _cx, text| export_to(wb, &text));
+    super::prompt(wb, EXPORT_PROMPT, &initial, Some(start..end), |wb, _cx, text| export_to(wb, &text));
 }
 
 fn export_to(wb: &mut Workbench, text: &str) {
@@ -788,7 +793,7 @@ fn forget_all_keys(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
         }
     })
     .irreversible(0);
-    wb.show_modal(m);
+    super::show_modal(wb, m);
 }
 
 fn forget_all_now(wb: &mut Workbench, cx: &mut Cx) {
