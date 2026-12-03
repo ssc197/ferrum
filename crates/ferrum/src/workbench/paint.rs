@@ -544,6 +544,18 @@ impl Workbench {
             let ah = m.px(24.0);
             out.push((Rect::new((left - m.px(8.0) - aw).round(), (t.y + (t.h - ah) * 0.5).round(), aw.round(), ah), Hit::TitleAvatars));
         }
+        // The "Agent mode" button: the leftmost of the right controls,
+        // 8 px from the avatars, Share or Chat; dropped while it would leave the command centre
+        // under its 220 px (until the menus have been painted once there is no measure: dropped).
+        if agents && let Some(menus_end) = self.title_paint.menus_end {
+            let lw = self.title_paint.agent_label_w.unwrap_or(self.m.px(70.0));
+            let w = (m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0)).round();
+            let left = out.iter().map(|(r, _)| r.x).fold(right - cw, f32::min);
+            let x = (left - m.px(8.0) - w).round();
+            if x - m.px(12.0) - (menus_end + m.px(12.0)) >= m.px(220.0) {
+                out.push((Rect::new(x, (t.y + (t.h - ch) * 0.5).round(), w, ch), Hit::TitleAgentMode));
+            }
+        }
         out.reverse();
         out
     }
@@ -626,6 +638,9 @@ impl Workbench {
         // ---- right controls: Chat, then the layout controls
         let label = cx.text().shape("Chat", FontId::UI, m.px(12.0), th.fg);
         self.title_paint.chat_label_w = Some(label.width().ceil());
+        let label = cx.text().shape("Agent mode", FontId::UI, m.px(12.0), th.fg);
+        self.title_paint.agent_label_w = Some(label.width().ceil());
+        self.title_paint.menus_end = Some(menus_end);
         let controls = self.title_controls();
         let controls_x = controls.first().map_or(t.right(), |(r, _)| r.x);
         let subtle = th.text_subtle;
@@ -635,6 +650,16 @@ impl Workbench {
                 crate::collab::ui::paint_share(self, scene, cx, *r, hovered);
             } else if *hit == Hit::TitleAvatars {
                 crate::collab::ui::paint_avatars(self, scene, cx, *r);
+            } else if *hit == Hit::TitleAgentMode {
+                if hovered {
+                    scene.fill_rounded(*r, m.px(8.0), hover_bg);
+                }
+                let fg = if hovered { th.fg } else { th.desc_fg };
+                let isz = m.px(14.0);
+                let ix = r.x + m.px(10.0);
+                icons::draw(scene, Icon::Chat, Rect::new(ix, r.y + ((r.h - isz) * 0.5).round(), isz, isz), fg);
+                let l = cx.text().shape("Agent mode", FontId::UI, m.px(12.0), fg);
+                scene.draw_text_line(&l, Point::new(ix + isz + m.px(6.0), r.y), r.h);
             } else if *hit == Hit::TitleChat {
                 let shown = self.aux.visible;
                 if shown {

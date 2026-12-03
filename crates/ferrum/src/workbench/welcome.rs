@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 /// shown (`git.clone` does not exist, so "Clone a repository…" is hidden).
 pub const START: &[(&str, &str, Icon)] = &[
     ("Open folder\u{2026}", "workbench.action.files.openFolder", Icon::FolderOpen),
+    // The Agents feature's: the row is there while `ferrum.mode.agent` is.
+    ("Switch to Agent Mode", "ferrum.mode.agent", Icon::Chat),
     ("New file", "workbench.action.files.newUntitledFile", Icon::NewFile),
     ("Clone a repository\u{2026}", "git.clone", Icon::Branch),
     // What the status bar's remote item runs.
@@ -52,6 +54,8 @@ pub enum Item {
     More,
     Agent,
     Checkbox,
+    /// A segment of "Start in" (0 IDE, 1 Agent mode).
+    StartIn(usize),
 }
 
 impl Item {
@@ -460,6 +464,32 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     }
     items.push((Item::Checkbox, check_r));
     y += row;
+
+    // 5. "Start in": IDE · Agent mode, 12 px below; writes the user
+    // setting `ferrum.startupMode`. With Agents off only IDE is offered. "ask" selects neither.
+    y += m.px(12.0);
+    let start_in = start_in_labels(wb);
+    let sl = cx.text().shape("Start in", FontId::UI, m.px(12.0), th.text_subtle);
+    let seg_h = m.px(28.0);
+    scene.draw_text_line(&sl, Point::new(left, y), seg_h);
+    let seg_r = Rect::new((left + sl.width().ceil() + m.px(12.0)).round(), y, crate::view_kit::segmented_width(cx, &m, &start_in), seg_h);
+    let current = crate::agent_mode::firstrun::user_setting(&wb.settings);
+    let selected = match current.as_deref() {
+        Some("ide") => 0,
+        Some("agent") if start_in.len() > 1 => 1,
+        _ => usize::MAX,
+    };
+    let segs = crate::view_kit::paint_segmented(scene, cx, &th, &m, seg_r, &start_in, selected, &[]);
+    for (i, sr) in segs.into_iter().enumerate() {
+        let n = items.len();
+        if is_focus(n) {
+            ring(scene, sr, m.px(6.0));
+        } else if is_hover(n) && i != selected {
+            scene.fill_rounded(sr, m.px(6.0), th.list_active_bg.fade(0.4));
+        }
+        items.push((Item::StartIn(i), sr));
+    }
+    y += seg_h;
     scene.pop_clip();
 
     let content_h = y + wb.welcome.scroll - (r.y + top_margin) + m.px(32.0);
@@ -477,6 +507,11 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     if wb.welcome.focused.is_some_and(|f| f >= wb.welcome.items.len()) {
         wb.welcome.focused = None;
     }
+}
+
+/// The segments of "Start in": Agent mode is offered while Agents is on.
+fn start_in_labels(wb: &Workbench) -> Vec<&'static str> {
+    if wb.features.on(crate::features::Feature::Agents) { vec!["IDE", "Agent mode"] } else { vec!["IDE"] }
 }
 
 /// Run item `n` of the page as last painted.
@@ -497,6 +532,9 @@ pub fn activate(wb: &mut Workbench, cx: &mut Cx, n: usize) {
         }
         Item::Agent => {
             wb.run_command(cx, "workbench.action.chat.open", &Value::Null);
+        }
+        Item::StartIn(i) => {
+            crate::agent_mode::firstrun::write_setting(wb, cx, if i == 0 { "ide" } else { "agent" });
         }
         Item::Checkbox => {
             let on = wb.settings.value("workbench.startupEditor").as_str() != Some("none");
@@ -618,6 +656,14 @@ pub fn dump(wb: &Workbench) -> Value {
                 "agentLine": if wb.features.on(crate::features::Feature::Agents) { Value::from(agent_line(wb)) } else { Value::Null },
                 "agents": agents,
                 "checkbox": find(Item::Checkbox),
+                "startIn": w
+                    .items
+                    .iter()
+                    .filter_map(|(it, r)| match it {
+                        Item::StartIn(i) => Some(json!({ "label": start_in_labels(wb).get(*i).copied().unwrap_or(""), "rect": rect(*r), "selected": crate::agent_mode::firstrun::user_setting(&wb.settings).as_deref() == Some(if *i == 0 { "ide" } else { "agent" }) })),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
                 "showOnStartup": wb.settings.value("workbench.startupEditor").as_str() != Some("none"),
                 "startColumn": rect(w.start_col),
                 "recentColumn": rect(w.recent_col),
@@ -627,6 +673,7 @@ pub fn dump(wb: &Workbench) -> Value {
                     Item::More => "More".into(),
                     Item::Agent => "Agent".into(),
                     Item::Checkbox => "Show on startup".into(),
+                    Item::StartIn(i) => format!("Start in {}", start_in_labels(wb).get(*i).copied().unwrap_or("")),
                 }),
                 "scroll": w.scroll,
             })

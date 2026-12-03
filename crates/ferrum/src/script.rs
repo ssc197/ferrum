@@ -1644,7 +1644,7 @@ impl Workbench {
             "back": self.nav_button_dump(0),
             "forward": self.nav_button_dump(1),
             "controls": self.title_controls().iter().map(|(r, h)| json!({
-                "id": match h { Hit::TitleOpenInEditor => "openInEditor", Hit::TitleNavToggle => "navToggle", Hit::TitleNewChat => "newChat", Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
+                "id": match h { Hit::TitleOpenInEditor => "openInEditor", Hit::TitleNavToggle => "navToggle", Hit::TitleNewChat => "newChat", Hit::TitleShare => "share", Hit::TitleAvatars => "avatars", Hit::TitleChat => "chat", Hit::TitleAgentMode => "agentMode", Hit::TitleLayout(0) => "sidebar", Hit::TitleLayout(1) => "panel", _ => "auxiliaryBar" },
                 "rect": [r.x, r.y, r.w, r.h],
                 "hover": self.hover == Some(*h),
             })).collect::<Vec<_>>(),

@@ -1035,6 +1035,18 @@ impl Workbench {
                         cx.request_redraw();
                         return;
                     }
+                    Some(Hit::TitleAgentMode) => {
+                        self.tooltip_hide(cx, true);
+                        self.run_command(cx, crate::agent_mode::SWITCH_TO_AGENT, &Value::Null);
+                        cx.request_redraw();
+                        return;
+                    }
+                    Some(Hit::TitleChat) if *button == MouseButton::Right => {
+                        self.tooltip_hide(cx, true);
+                        self.open_context_menu(pos, vec![MenuEntry::item("Switch to Agent Mode", crate::agent_mode::SWITCH_TO_AGENT)]);
+                        cx.request_redraw();
+                        return;
+                    }
                     Some(Hit::TitleChat) => {
                         self.tooltip_hide(cx, true);
                         self.run_command(cx, "workbench.action.chat.toggle", &Value::Null);

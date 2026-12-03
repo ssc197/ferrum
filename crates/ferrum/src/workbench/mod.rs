@@ -250,6 +250,10 @@ pub struct TitlePaint {
     pub command_center_text: String,
     pub title_text: bool,
     pub chat_label_w: Option<f32>,
+    /// The width of the "Agent mode" button's label, and where the menu titles end (the room
+    /// the button must leave the command centre is measured from there).
+    pub agent_label_w: Option<f32>,
+    pub menus_end: Option<f32>,
     /// Back and Forward as painted: (rect, enabled); `None` when they are not shown.
     pub nav: Option<[(Rect, bool); 2]>,
 }
@@ -474,6 +478,8 @@ pub enum Hit {
     CommandCenter,
     /// The title bar's Chat button (toggles the chat).
     TitleChat,
+    /// The IDE title bar's "Agent mode" button (runs `ferrum.mode.agent`).
+    TitleAgentMode,
     /// Agent Mode's title bar: "Open in editor".
     TitleOpenInEditor,
     /// Agent Mode's title bar: the nav toggle and New chat (shown while the nav is hidden).

@@ -292,6 +292,7 @@ impl Workbench {
                     }
                     return Some(Target::new(r, t, Place::Below));
                 }
+                Hit::TitleAgentMode => return Some(Target::new(r, self.tip_with_key("Switch to Agent Mode", crate::agent_mode::SWITCH_TO_AGENT), Place::Below)),
                 Hit::TitleChat => {
                     let n = crate::agent::attention_count(self);
                     let mut t = self.tip_with_key("Toggle Chat", "workbench.action.chat.open");
