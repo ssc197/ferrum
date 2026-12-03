@@ -120,11 +120,24 @@ impl Features {
     /// state (on) and one warning per key per process is logged. Agents is also off while
     /// `ferrum.agent.enabled` is `false`.
     pub fn from_user(s: &Settings) -> Features {
+        Features::from_user_with(s, FIRST_START_OVERLAY.get().copied())
+    }
+
+    /// [`Features::from_user`] with `overlay`: the defaults a failed first-start write could not
+    /// save. They stand for each offered feature whose key is absent from the user layer, so a key
+    /// the user's own later write puts there wins.
+    fn from_user_with(s: &Settings, overlay: Option<Features>) -> Features {
         let user = s.user_layer();
         let mut out = Features::all();
         for f in Feature::ALL {
-            if let Some(Value::Bool(b)) = lookup(user, f.setting()) {
-                out = out.with(f, b);
+            match lookup(user, f.setting()) {
+                Some(Value::Bool(b)) => out = out.with(f, b),
+                None if f != Feature::Vault || VAULT_SWITCH_BUILT => {
+                    if let Some(o) = overlay {
+                        out = out.with(f, o.on(f));
+                    }
+                }
+                _ => {}
             }
         }
         if lookup(user, "ferrum.agent.enabled") == Some(Value::Bool(false)) {
@@ -134,6 +147,11 @@ impl Features {
         out
     }
 }
+
+/// Set once, at start, when the first-start write of the defaults failed (a read-only config
+/// dir): the defaults the first-run page shows, which [`Features::from_user`] then applies to every
+/// feature the settings say nothing about, so the process, the window and the page agree.
+static FIRST_START_OVERLAY: std::sync::OnceLock<Features> = std::sync::OnceLock::new();
 
 /// Whether this process started with neither a user `settings.json` nor a state store file
 static FIRST_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -160,7 +178,10 @@ pub fn at_process_start() -> Features {
     let defaults = install.as_deref().map_or_else(default_choice, first_run_defaults);
     let _ = FIRST_RUN.set((needs_first_run_choice(&settings, first), defaults));
     // (After `needs_first_run_choice` above, which saw the settings as they were.)
-    start_features(&mut settings, first, defaults)
+    if let Some(overlay) = write_first_start(&mut settings, first, defaults) {
+        let _ = FIRST_START_OVERLAY.set(overlay);
+    }
+    Features::from_user(&settings)
 }
 
 
@@ -206,22 +227,22 @@ fn write_defaults(settings: &mut Settings, first_start: bool, defaults: Features
     Ok(true)
 }
 
-/// The switches for this session after the first-start write. When the write fails (a read-only
-/// config dir) the defaults are overlaid in memory, so the session matches what the first-run
-/// page shows, and the error is kept for the window ([`take_import_error`]).
-pub fn start_features(settings: &mut Settings, first_start: bool, defaults: Features) -> Features {
+/// The first-start write. When it fails (a read-only config dir) the defaults are returned, to stand
+/// in memory for the session ([`FIRST_START_OVERLAY`]), and the error is kept for the window
+/// ([`take_import_error`]).
+fn write_first_start(settings: &mut Settings, first_start: bool, defaults: Features) -> Option<Features> {
     match write_defaults(settings, first_start, defaults) {
-        Ok(true) => log::info!("the first-run feature defaults were written into the user settings"),
-        Ok(false) => {}
+        Ok(true) => {
+            log::info!("the first-run feature defaults were written into the user settings");
+            None
+        }
+        Ok(false) => None,
         Err(e) => {
             // Ferrum keeps no log file: the window says so once it exists.
             *IMPORT_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
-            let overlaid = offered().fold(Features::from_user(settings), |acc, f| acc.with(f, defaults.on(f)));
-            let agents_off = lookup(settings.user_layer(), "ferrum.agent.enabled") == Some(Value::Bool(false));
-            return if agents_off { overlaid.with(Feature::Agents, false) } else { overlaid };
+            Some(defaults)
         }
     }
-    Features::from_user(settings)
 }
 
 static IMPORT_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -1027,36 +1048,43 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_first_start_write_leaves_the_session_with_what_the_page_shows() {
+    fn a_failed_first_start_write_gives_the_defaults_to_stand_in_memory() {
         let d = tempfile::tempdir().unwrap();
         // the config dir is a file: the settings path cannot be written
         write(d.path(), "cfg", "not a directory");
         let mut s = Settings::load(d.path().join("cfg/settings.json"), None);
         let defaults = default_choice();
         assert!(write_defaults(&mut s, true, defaults).is_err());
-        assert!(take_import_error().is_none(), "write_defaults leaves the recording to its caller");
-        let f = start_features(&mut s, true, defaults);
-        assert!(!f.on(Feature::Collaboration), "the session matches the page: Collaboration off");
-        assert!(f.on(Feature::Agents) && f.on(Feature::Remote) && f.on(Feature::LanguageServers));
+        let overlay = write_first_start(&mut s, true, defaults);
+        assert_eq!(overlay, Some(defaults));
         assert!(take_import_error().is_some(), "the window still says the write failed");
-        // markers that chose only Remote: the overlay follows them
+        // without the overlay the built-in default (all on) shows; with it the session matches the page
+        assert!(Features::from_user_with(&s, None).on(Feature::Collaboration));
+        let f = Features::from_user_with(&s, overlay);
+        assert!(!f.on(Feature::Collaboration));
+        assert!(f.on(Feature::Agents) && f.on(Feature::Remote) && f.on(Feature::LanguageServers));
+        // markers that chose only Remote
         let marked = install_with(&["remote"]);
-        let f = start_features(&mut s, true, first_run_defaults(marked.path()));
+        let f = Features::from_user_with(&s, Some(first_run_defaults(marked.path())));
         assert!(f.on(Feature::Remote) && !f.on(Feature::Agents) && !f.on(Feature::Collaboration));
-        let _ = take_import_error();
-        // not a first start: nothing overlaid, nothing recorded
-        let f = start_features(&mut s, false, Features::none());
-        assert_eq!(f, Features::from_user(&s));
-        assert!(take_import_error().is_none());
+        // the user's own key wins over the overlay, the others still follow it
+        let (_d2, keyed) = settings_with(r#"{"ferrum.features.collaboration": true}"#);
+        let f = Features::from_user_with(&keyed, Some(default_choice().with(Feature::Remote, false)));
+        assert!(f.on(Feature::Collaboration) && !f.on(Feature::Remote));
+        // the old Agents key still wins
+        let (_d3, old) = settings_with(r#"{"ferrum.agent.enabled": false}"#);
+        assert!(!Features::from_user_with(&old, Some(Features::all())).on(Feature::Agents));
+        // not a first start, or a write that worked: no overlay
+        assert_eq!(write_first_start(&mut s, false, Features::none()), None);
     }
 
     #[test]
-    fn a_successful_first_start_returns_what_it_wrote() {
+    fn a_successful_first_start_has_no_overlay() {
         let inst = install_with(&["agents"]);
         let (_d, mut s) = settings_with("{}");
-        let f = start_features(&mut s, true, first_run_defaults(inst.path()));
+        assert_eq!(write_first_start(&mut s, true, first_run_defaults(inst.path())), None);
+        let f = Features::from_user_with(&s, None);
         assert!(f.on(Feature::Agents) && !f.on(Feature::Remote) && !f.on(Feature::Collaboration));
-        assert_eq!(f, Features::from_user(&s));
     }
 
     #[test]

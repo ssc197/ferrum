@@ -125,6 +125,8 @@ fn the_msi_has_the_ferrum_agent_shortcuts() {
     let feature = &wxs[wxs.find("<Feature Id=\"DesktopIcon\"").unwrap()..];
     let feature = &feature[..feature.find("</Feature>").unwrap()];
     assert!(feature.contains("DESKTOPSHORTCUT = 0") && feature.contains("FerrumAgentDesktopShortcut"), "{feature}");
+    // an upgrade keeps the choice (the level condition does not fire again), as for Collaboration
+    assert!(feature.contains("Condition=\"DESKTOPSHORTCUT = 0 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED\""), "{feature}");
 }
 
 fn wxs_text() -> String {
@@ -172,11 +174,15 @@ fn the_msi_installs_a_marker_for_each_feature_id_and_installed() {
     // the markers an administrator can drop follow their property; "installed" and Collaboration's do not
     for (comp, prop) in [("FeatureAgents", "AGENTS"), ("FeatureVault", "VAULT"), ("FeatureRemote", "REMOTE"), ("FeatureLanguageServers", "LANGUAGESERVERS")] {
         let c = component(&wxs, comp);
-        assert!(c.contains(&format!("<Condition>{prop} &lt;&gt; 0</Condition>")), "{comp}: {c}");
+        // WiX 4/5: Condition is an attribute of Component (a child element is a build error), and an
+        // uninstall that passes the property still removes the marker
+        assert!(!c.contains("<Condition"), "{comp}: no Condition child element");
+        let open = &c[..c.find('>').unwrap()];
+        assert!(open.contains(&format!("Condition=\"{prop} &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;\"")), "{comp}: {open}");
         assert!(c.contains("KeyPath=\"yes\""), "{comp}");
         assert!(wxs.contains(&format!("<Property Id=\"{prop}\" Value=\"1\" />")), "{prop} defaults to 1");
     }
-    assert!(!component(&wxs, "FeatureInstalled").contains("<Condition>"));
+    assert!(!wxs.contains("<Condition>") && !component(&wxs, "FeatureInstalled").contains("Condition"));
     assert!(wxs.contains("<Property Id=\"COLLABORATION\" Value=\"0\" />"));
     // the properties are documented in the header
     let header = &wxs[..wxs.find("<Wix ").unwrap()];

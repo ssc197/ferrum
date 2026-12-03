@@ -1350,3 +1350,38 @@ fn a_local_window_with_remote_off_lists_none_of_the_ways_out() {
     let (listed, _) = run_with("{}");
     assert!(listed[0].iter().any(|x| x == ids[0]), "{:?}", listed[0]);
 }
+
+/// A genuine first start whose configuration folder cannot be written (its parent is a file): the
+/// first-run defaults cannot be saved, so the window must run with what the first-run page shows
+/// (Collaboration off), not with the built-in default, and say so once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_first_start_write_leaves_the_window_with_the_defaults_the_page_shows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let install = root.join("install");
+    for d in [&install, &root.join("home"), &root.join("state")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(root.join("blocker"), "a file, not a folder").unwrap();
+    let state = root.join("state-dump.json");
+    let script = root.join("script.txt");
+    std::fs::write(&script, format!("settle\nwait 700\n{}", dump_to(&state))).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    cmd.arg("--no-render").arg("--size").arg("1440x900").arg("--script").arg(&script);
+    cmd.env("FERRUM_CONFIG_DIR", root.join("blocker/cfg"))
+        .env("FERRUM_STATE_DIR", root.join("state"))
+        .env("FERRUM_COMPONENTS_DIR", root.join("components"))
+        .env("FERRUM_INSTALL_DIR", &install)
+        .env("HOME", root.join("home"))
+        .env("FERRUM_LOG", "warn")
+        .env_remove("FERRUM_TEST_COMPONENTS_MANIFEST");
+    let out = common::output(&mut cmd);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let st = read(&state);
+    assert_eq!(st["features"]["collaboration"]["on"], false, "the window matches the page: {}", st["features"]);
+    assert_eq!(st["features"]["agents"]["on"], true);
+    assert!(url_calls(&st).is_empty(), "no handler is registered: {:?}", url_calls(&st));
+    let shown = st["notifications"].to_string();
+    assert_eq!(shown.matches("Could not save the chosen features").count(), 1, "the warning is shown once: {shown}");
+}

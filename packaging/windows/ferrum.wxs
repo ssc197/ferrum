@@ -17,12 +17,15 @@
     no state file) Ferrum copies them into the user settings and never reads them again; an
     upgrade changes no feature. Properties for administrators:
       COLLABORATION=1   install the ferrum:// URL handler and the collaboration marker (default 0;
-                        a default install has neither, and an upgrade keeps the handler)
+                        a default install has neither)
       AGENTS=0          no "agents" marker                                  (default 1)
       VAULT=0           no "vault" marker                                   (default 1)
       REMOTE=0          no "remote" marker                                  (default 1)
       LANGUAGESERVERS=0 no "languageServers" marker                         (default 1)
     e.g. msiexec /i Ferrum-0.1.0-x64.msi COLLABORATION=1 AGENTS=0
+    These apply to a first install. On an upgrade pass the same marker properties again (a marker
+    left out earlier would otherwise come back); the previous Collaboration choice is kept, and
+    COLLABORATION=1 is ignored (add it later with msiexec /i ... ADDLOCAL=Collaboration).
   * Ferrum itself writes HKCU\Software\Classes\ferrum when Collaboration is turned on and removes
     it when turned off; an uninstall removes a key Ferrum wrote (RemoveRegistryKey below).
   * The symbols font is a component of Ferrum (components\symbols-font\ in the install folder,
@@ -89,23 +92,19 @@
              must not leave a key that names a deleted exe. -->
         <RemoveRegistryKey Id="RemoveFerrumUrlKey" Root="HKCU" Key="Software\Classes\ferrum" Action="removeOnUninstall" />
       </Component>
-      <Component Id="FeatureAgents" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a08" Directory="FeaturesDir">
-        <Condition>AGENTS &lt;&gt; 0</Condition>
+      <Component Id="FeatureAgents" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a08" Directory="FeaturesDir" Condition="AGENTS &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
         <File Id="marker_agents" Name="agents" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureAgents" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="FeatureVault" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0a" Directory="FeaturesDir">
-        <Condition>VAULT &lt;&gt; 0</Condition>
+      <Component Id="FeatureVault" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0a" Directory="FeaturesDir" Condition="VAULT &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
         <File Id="marker_vault" Name="vault" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureVault" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="FeatureRemote" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0b" Directory="FeaturesDir">
-        <Condition>REMOTE &lt;&gt; 0</Condition>
+      <Component Id="FeatureRemote" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0b" Directory="FeaturesDir" Condition="REMOTE &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
         <File Id="marker_remote" Name="remote" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureRemote" Type="integer" Value="1" KeyPath="yes" />
       </Component>
-      <Component Id="FeatureLanguageServers" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0c" Directory="FeaturesDir">
-        <Condition>LANGUAGESERVERS &lt;&gt; 0</Condition>
+      <Component Id="FeatureLanguageServers" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0c" Directory="FeaturesDir" Condition="LANGUAGESERVERS &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
         <File Id="marker_languageServers" Name="languageServers" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureLanguageServers" Type="integer" Value="1" KeyPath="yes" />
       </Component>
@@ -146,7 +145,7 @@
     </Feature>
 
     <Feature Id="DesktopIcon" Title="Desktop shortcut" Level="1">
-      <Level Value="0" Condition="DESKTOPSHORTCUT = 0 AND NOT Installed" />
+      <Level Value="0" Condition="DESKTOPSHORTCUT = 0 AND NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
       <Component Id="DesktopShortcutC" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a05" Directory="DesktopFolder">
         <Shortcut Id="FerrumDesktopShortcut" Name="Ferrum" Target="[INSTALLFOLDER]ferrum.exe" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
         <Shortcut Id="FerrumAgentDesktopShortcut" Name="Ferrum Agent" Description="Ferrum in Agent Mode" Target="[INSTALLFOLDER]ferrum.exe" Arguments="--agent" WorkingDirectory="INSTALLFOLDER" Icon="FerrumIcon" />
