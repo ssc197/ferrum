@@ -989,6 +989,11 @@ impl SidebarView for CustomView {
     }
 
     fn event(&mut self, wb: &mut Workbench, ev: &Event, cx: &mut Cx, rect: Rect) -> bool {
+        // the user acts in the view: a `vault.open` reveal still waiting for the first
+        // snapshot must not take the focus and the scroll from them
+        if matches!(ev, Event::KeyDown { .. } | Event::TextInput(_) | Event::MouseDown { .. } | Event::Scroll { .. }) {
+            crate::vault::st(wb).reveal = false;
+        }
         // the template form's rows and buttons
         if self.focus.is_none() && form_view::has_focus(wb) && matches!(ev, Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. }) {
             let used = form_view::event(wb, ev, cx);

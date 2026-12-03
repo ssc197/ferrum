@@ -673,6 +673,7 @@ fn guest_window_is_restricted() {
     // anything starts)
     // (identical toasts coalesce: one refusal shown for the three commands)
     assert_eq!(s["notifications"], serde_json::json!(["The vault is only available to the host."]), "{}", s["notifications"]);
+    assert!(s["statusById"].get("status.vault").is_none(), "no Vault item in a guest window: {}", s["statusById"]);
     assert_eq!(s["vault"]["started"], false, "Refresh did not start the service");
     assert!(s["quickInput"].is_null(), "Unlock asked nothing");
     assert_eq!(s["vault"]["unlock"]["testOk"], 0, "the action did not run");

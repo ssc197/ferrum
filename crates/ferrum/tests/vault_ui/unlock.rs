@@ -263,7 +263,7 @@ fn change_passphrase_needs_the_old_one_and_the_new_one_opens_the_next_run() {
 
 /// Flip one byte of `vault.bin` at `at` (negative: from the end).
 #[cfg(not(windows))]
-fn flip(e: &Env, at: isize) {
+pub(crate) fn flip(e: &Env, at: isize) {
     let p = vault_dir(e).join("vault.bin");
     let mut b = std::fs::read(&p).unwrap();
     let i = if at < 0 { (b.len() as isize + at) as usize } else { at as usize };

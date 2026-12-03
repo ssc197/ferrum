@@ -557,8 +557,8 @@ impl Workbench {
             let w = (m.px(10.0) + m.px(14.0) + m.px(6.0) + lw + m.px(10.0)).round();
             let left = out.iter().map(|(r, _)| r.x).fold(right - cw, f32::min);
             let x = (left - m.px(8.0) - w).round();
-            // (the command centre gives 54 px of its room to Back / Forward while they are shown)
-            let nav = if self.title_nav_shown() { m.px(22.0) * 2.0 + m.px(4.0) + m.px(6.0) } else { 0.0 };
+            // (the command centre gives the Back / Forward width of its room to them while they are shown)
+            let nav = if self.title_nav_shown() { title_nav_w(&m) } else { 0.0 };
             if x - m.px(12.0) - (menus_end + m.px(12.0)) - nav >= m.px(220.0) {
                 out.push((Rect::new(x, (t.y + (t.h - ch) * 0.5).round(), w, ch), Hit::TitleAgentMode));
             }
@@ -713,8 +713,8 @@ impl Workbench {
         self.title_paint.nav = None;
         if enabled && free >= m.px(220.0) {
             // Back / Forward left of the centre whenever the centre is shown: they keep their
-            // 54 px and the centre shrinks (its text is ellipsized).
-            let nav_w = m.px(22.0) * 2.0 + m.px(4.0) + m.px(6.0);
+            // width ([`title_nav_w`]) and the centre shrinks (its text is ellipsized).
+            let nav_w = title_nav_w(&m);
             let nav = self.title_nav_shown();
             let reserve = if nav { nav_w } else { 0.0 };
             let w = (free - reserve).min(m.px(420.0)).round();
@@ -954,4 +954,11 @@ impl Workbench {
             scene.pop_layer();
         }
     }
+}
+
+/// The width the title bar's Back / Forward buttons take from the command centre's room: two
+/// 22 px buttons, 4 px apart, 6 px from the centre (the hide rule of the Agent mode button
+/// and the command centre's layout both use it).
+fn title_nav_w(m: &super::Metrics) -> f32 {
+    m.px(22.0) * 2.0 + m.px(4.0) + m.px(6.0)
 }

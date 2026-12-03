@@ -139,3 +139,26 @@ fn in_agent_mode_vault_open_shows_the_customize_page() {
     assert_eq!(a["mode"], "agent");
     assert_eq!(a["agentMode"]["page"], "customize", "{}", a["agentMode"]["page"]);
 }
+
+/// A vault file that cannot be opened: the item says it needs attention, with a fixed
+/// tooltip, and neither the reason nor anything of what the vault held reaches the status bar.
+#[cfg(not(windows))]
+#[test]
+fn a_damaged_vault_makes_the_item_say_it_needs_attention_without_the_reason() {
+    let e = env();
+    let mut t = catalogs_template("http://127.0.0.1:9");
+    t.name = "zq7canary".into();
+    seed(&e, &[t], &[("zq7canary/catalog/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-0123456789")])]);
+    crate::unlock::flip(&e, 0);
+    let (code, out) = run_isolated(&e, &format!("{REFRESH}settle\n{}", dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["vault"]["file"]["state"], "failed", "{}", a["vault"]["file"]);
+    let (t, tip) = status(&e, "a.json");
+    assert_eq!((t.as_str(), tip.as_str()), (Some("Vault needs attention"), Some("The vault could not be opened. Click to open the Vault.")));
+    let why = a["vault"]["file"]["reason"].as_str().unwrap().to_string();
+    for k in ["statusById", "statusTooltips", "statusRects", "status"] {
+        let s = a[k].to_string();
+        assert!(!s.contains("zq7canary") && !s.contains(&why), "/{k} holds the reason or a name: {s}");
+    }
+}

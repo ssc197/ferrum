@@ -252,11 +252,15 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx) {
 /// only when the snapshot does; absent while Vault is off.
 pub fn decorate_status(wb: &mut Workbench) {
     use crate::statusbar::StatusItem;
-    if !wb.features.on(crate::features::Feature::Vault) {
+    // (a collaboration guest window has no Vault actions: the item would do nothing)
+    if !wb.features.on(crate::features::Feature::Vault) || unlock::guest(wb) {
         wb.status.remove(STATUS_ID);
         return;
     }
+    // a load that failed before any snapshot: the vault does not open (the reason stays out of the item)
+    let load_failed = st(wb).loaded && st(wb).error.is_some();
     let (text, tip) = match wb.agent.custom.vault.snap.as_deref().map(|s| &s.vault) {
+        None if load_failed => ("Vault needs attention", "The vault could not be opened. Click to open the Vault."),
         None => ("Vault", "Open the Vault."),
         Some(VaultState::None { .. }) => ("Vault", "There is no vault yet. Click to open the Vault."),
         Some(VaultState::Locked) => ("Vault locked", "The vault is locked. Click to open the Vault."),

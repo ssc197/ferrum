@@ -399,7 +399,7 @@ pub fn install(wb: &mut Workbench, f: Feature) {
         // The Collaboration commands are registered, tagged, with the built-in ones.
         Feature::Collaboration => {}
         // `agent::install` installs Vault inside Agents' scope (the innermost scope wins), so
-        // that its 35 commands are tagged `vault`; with Vault switched on later it comes here.
+        // that its 36 commands are tagged `vault`; with Vault switched on later it comes here.
         Feature::Vault => crate::vault::install(wb),
         Feature::Remote => crate::host::ui::register(wb),
         Feature::LanguageServers => crate::lsp::install(wb),
