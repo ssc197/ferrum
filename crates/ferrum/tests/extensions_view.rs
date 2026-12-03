@@ -1,5 +1,8 @@
 //! The Extensions side bar view and its Built-in section,
 //! on the real `ferrum` binary in scripted headless mode, with every directory a temporary one.
+//! A test that needs a row for the symbols font or a grammar group runs only in a build that does not
+//! carry it inside (scripts/check-feature-builds.sh runs this file in the shipped Linux configuration).
+#![cfg_attr(any(feature = "bundled-symbols-font", feature = "bundled-grammars"), allow(dead_code, unused_imports))]
 
 mod common;
 
@@ -344,6 +347,8 @@ fn has_toast(st: &Value, needle: &str) -> bool {
     st["notifications"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|s| s.contains(needle)))
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(any(feature = "bundled-symbols-font", feature = "bundled-grammars")))]
 #[test]
 fn rows_are_computed_off_the_ui_thread() {
     let e = cenv(false);
@@ -363,6 +368,8 @@ fn rows_are_computed_off_the_ui_thread() {
     assert_eq!(rows(&st)[n_features() + 1]["id"], "grammars-web");
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-symbols-font"))]
 #[test]
 fn damaged_install_copy_with_a_good_store_copy_is_installed() {
     let e = cenv(false);
@@ -378,6 +385,8 @@ fn damaged_install_copy_with_a_good_store_copy_is_installed() {
     assert_eq!(component(&cok(&e, OPEN), "symbols-font")["state"], "Damaged");
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-symbols-font"))]
 #[test]
 fn component_row_installs_with_progress() {
     let e = cenv(true);
@@ -400,6 +409,8 @@ fn component_row_installs_with_progress() {
     assert_eq!(std::fs::read(stored_file(&e, "symbols-font", "0.1.0", FONT)).unwrap(), font_bytes());
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-symbols-font"))]
 #[test]
 fn cancel_button_stops_the_download() {
     let e = cenv(true);
@@ -412,6 +423,8 @@ fn cancel_button_stops_the_download() {
     assert!(!stored_file(&e, "symbols-font", "0.1.0", FONT).exists());
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(any(feature = "bundled-symbols-font", feature = "bundled-grammars")))]
 #[test]
 fn install_from_folder_installs_two_components() {
     let e = cenv(false);
@@ -426,6 +439,8 @@ fn install_from_folder_installs_two_components() {
     assert_eq!(component(&st, "grammars-web")["state"], "Installed");
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(any(feature = "bundled-symbols-font", feature = "bundled-grammars")))]
 #[test]
 fn install_from_file_installs_one_component() {
     let e = cenv(false);
@@ -440,6 +455,8 @@ fn install_from_file_installs_one_component() {
     assert_eq!(std::fs::read(stored_file(&e, "grammars-web", "0.1.0", GRAMMAR)).unwrap(), grammar_bytes());
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(any(feature = "bundled-symbols-font", feature = "bundled-grammars")))]
 #[test]
 fn install_from_folder_reports_a_bad_file_and_installs_the_other() {
     let e = cenv(false);
@@ -466,6 +483,8 @@ fn install_from_file_refuses_a_stranger() {
     assert!(!e.comps.join("symbols-font").exists());
 }
 
+// the footer shows only beside a component row
+#[cfg(not(all(feature = "bundled-symbols-font", feature = "bundled-grammars")))]
 #[test]
 fn old_versions_link_removes_them() {
     let e = cenv(false);
@@ -499,6 +518,8 @@ fn pending_removal_is_retried_at_the_next_start() {
     assert!(!e.comps.join(".pending-removal").exists());
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-grammars"))]
 #[test]
 fn a_removal_that_fails_is_recorded_and_retried() {
     let e = cenv(false);
@@ -517,6 +538,8 @@ fn a_removal_that_fails_is_recorded_and_retried() {
     assert!(!e.comps.join(".pending-removal").exists());
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-symbols-font"))]
 #[test]
 fn uninstall_removes_the_store_copy_and_says_restart() {
     let e = cenv(false);
@@ -529,6 +552,8 @@ fn uninstall_removes_the_store_copy_and_says_restart() {
     assert!(st["modal"].is_null(), "removing a component in use asks nothing");
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-symbols-font"))]
 #[test]
 fn uninstall_of_an_installer_file_explains() {
     let e = cenv(false);
@@ -550,6 +575,8 @@ fn no_manifest_hides_component_rows() {
     assert_eq!(st["extensions"]["footer"], serde_json::json!([]), "no component, nothing to install from a file");
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(any(feature = "bundled-symbols-font", feature = "bundled-grammars")))]
 #[test]
 fn the_list_scrolls_and_the_focused_row_stays_visible() {
     let e = cenv(false);
@@ -582,6 +609,8 @@ fn the_list_scrolls_and_the_focused_row_stays_visible() {
     assert!(ry >= view[1] - 0.5 && ry + rh <= bottom + 0.5, "the focused row is visible: {r} in {view:?}");
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-symbols-font"))]
 #[test]
 fn the_view_with_component_rows_arms_no_timer_and_scans_once() {
     let e = cenv(false);
@@ -592,6 +621,8 @@ fn the_view_with_component_rows_arms_no_timer_and_scans_once() {
     assert_eq!(component(&st, "symbols-font")["state"], "Installed");
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-grammars"))]
 #[test]
 fn a_removal_that_fails_for_another_reason_is_an_error_and_no_record() {
     let e = cenv(false);
@@ -618,6 +649,8 @@ fn a_retry_that_fails_for_another_reason_clears_the_record_and_says_so() {
     assert!(has_toast(&st, "Ferrum could not remove Syntax highlighting: Web (0.0.9): permission denied (test)."), "{}", st["notifications"]);
 }
 
+// needs a row for a component this build would carry inside
+#[cfg(not(feature = "bundled-symbols-font"))]
 #[test]
 fn removing_the_store_copy_of_a_component_that_is_also_installed_promises_no_restart_removal() {
     let e = cenv(false);
@@ -644,4 +677,38 @@ fn install_from_file_points_a_folder_to_install_from_folder_and_reports_a_missin
     let body = format!("{OPEN}\ncmd ferrum.components.installFromFolder\ndialog pick {}\nwait-for 10000 /notifications contains \"nothing-here\"\nsettle", missing.display());
     let st = cok(&e, &body);
     assert!(has_toast(&st, "nothing-here"), "{}", st["notifications"]);
+}
+
+/// What this build carries inside is never offered: no row, no download, and Install from Folder
+/// leaves it out.
+#[cfg(any(feature = "bundled-symbols-font", feature = "bundled-grammars"))]
+#[test]
+fn a_built_in_component_is_not_offered() {
+    let e = cenv(true);
+    let built: Vec<(&str, &str)> = [("symbols-font", "Nerd Font symbols", cfg!(feature = "bundled-symbols-font")), ("grammars-web", "Syntax highlighting: Web", cfg!(feature = "bundled-grammars"))]
+        .into_iter()
+        .filter(|x| x.2)
+        .map(|x| (x.0, x.1))
+        .collect();
+    let mut body = OPEN.to_string();
+    for (id, _) in &built {
+        body += &format!("\ncmd ferrum.components.install {{\"id\": \"{id}\"}}");
+    }
+    let st = cok(&e, &format!("{body}\nsettle"));
+    for (id, title) in &built {
+        assert!(rows(&st).iter().all(|r| r["id"] != *id), "{id} has a row: {}", st["extensions"]);
+        assert!(has_toast(&st, &format!("{title} is built into this copy of Ferrum. Nothing was downloaded.")), "{id}: {}", st["notifications"]);
+    }
+    assert_eq!(e.server.as_ref().unwrap().hits(FONT_URL), 0, "a built-in component was downloaded");
+    let folder = e.root.join("bundle");
+    put(&folder.join(FONT), &font_bytes());
+    put(&folder.join(GRAMMAR), &grammar_bytes());
+    // both inside: the folder holds nothing this build takes; the font only: the grammar is installed
+    let answer = if built.len() == 2 { "This folder holds no component of Ferrum 0.1.0." } else { "Installed: " };
+    let body = format!("{OPEN}\ncmd ferrum.components.installFromFolder\ndialog pick {}\nwait-for 10000 /notifications contains \"{answer}\"\nsettle", folder.display());
+    let st = cok(&e, &body);
+    for (id, title) in &built {
+        assert!(!e.comps.join(id).exists(), "{id} was installed from a folder");
+        assert!(!has_toast(&st, title), "{id}: {}", st["notifications"]);
+    }
 }

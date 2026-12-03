@@ -334,6 +334,9 @@ fn try_download(wb: &mut Workbench, id: &str, then: After) -> Result<(), String>
     if id.starts_with("server-") && !wb.features.on(crate::features::Feature::Remote) {
         return Err("Remote development is turned off. Nothing was downloaded.".to_string());
     }
+    if built_in(id) {
+        return Err(format!("{} is built into this copy of Ferrum. Nothing was downloaded.", title(id)));
+    }
     let Some(e) = entry(id) else {
         return Err(if manifest().is_empty() { NO_LIST.to_string() } else { format!("This build of Ferrum has no download for {}.", title(id)) });
     };
@@ -744,7 +747,7 @@ pub fn rescan(wb: &mut Workbench) {
         return;
     }
     let entries: Vec<(Entry, Vec<(bool, PathBuf)>)> =
-        manifest().iter().map(|e| (e.clone(), located(&e.id).into_iter().map(|(w, p)| (w == INSTALL_DIR, p)).collect())).collect();
+        manifest().iter().filter(|e| !built_in(&e.id)).map(|e| (e.clone(), located(&e.id).into_iter().map(|(w, p)| (w == INSTALL_DIR, p)).collect())).collect();
     let root = store().map(|s| s.root().to_path_buf());
     let (tx, rx) = crossbeam_channel::bounded(1);
     let waker = wb.waker.clone();
@@ -873,6 +876,18 @@ pub fn available_here(id: &str) -> bool {
     entry(id).is_none_or(grammars::for_this_platform)
 }
 
+/// Is `id` carried inside this executable: the grammar groups with `bundled-grammars`, the symbols
+/// font with `bundled-symbols-font`? Nothing would ever read a downloaded copy of it.
+pub fn built_in(id: &str) -> bool {
+    (cfg!(feature = "bundled-grammars") && id.starts_with("grammars-")) || (cfg!(feature = "bundled-symbols-font") && id == "symbols-font")
+}
+
+/// Does this build offer `e` (a row, a download, an install from a file): a component it would use,
+/// so not one it carries inside, and no grammar library of another platform.
+pub fn offered(e: &Entry) -> bool {
+    !built_in(&e.id) && grammars::for_this_platform(e)
+}
+
 /// The button a row offers.
 pub fn button_label(wb: &Workbench, r: &RowState) -> &'static str {
     if is_downloading(wb, &r.id) {
@@ -937,8 +952,9 @@ fn install_checked(path: &Path, folder: bool, store: &Store) -> Result<Outcome, 
         Ok(m) if !m.is_dir() && folder => return Err(format!("'{shown}' is not a folder. Use Install Components from File... instead.")),
         Ok(_) => {}
     }
-    // A grammar library for another platform is not offered: it could not be loaded.
-    let usable: Vec<Entry> = manifest().iter().filter(|e| grammars::for_this_platform(e)).cloned().collect();
+    // A grammar library for another platform is not offered (it could not be loaded), nor what this
+    // executable carries inside (nothing would read it).
+    let usable: Vec<Entry> = manifest().iter().filter(|e| offered(e)).cloned().collect();
     install::install_from_path(path, &usable, VERSION, store).map_err(|e: InstallError| e.message(VERSION))
 }
 
@@ -1349,6 +1365,23 @@ mod tests {
 
     fn entry_of(id: &str, file: &str) -> Entry {
         Entry { id: id.into(), file: file.into(), size: 1, sha256: [0; 32] }
+    }
+
+    /// What the executable carries inside is never offered; the same id is offered by a build
+    /// that leaves it out.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn what_the_executable_carries_is_not_offered() {
+        let font = entry_of("symbols-font", "SymbolsNerdFontMono-Regular.ttf");
+        assert_eq!(offered(&font), !cfg!(feature = "bundled-symbols-font"));
+        assert_eq!(built_in("symbols-font"), cfg!(feature = "bundled-symbols-font"));
+        for g in ["web", "systems", "scripting", "data"] {
+            let e = entry_of(&format!("grammars-{g}"), &format!("ferrum-grammars-{g}-0.1.0-linux-x86_64.so"));
+            assert_eq!(offered(&e), !cfg!(feature = "bundled-grammars"), "{g}");
+        }
+        // the server is never inside
+        assert!(offered(&entry_of("server-x86_64", "ferrum-server-0.1.0-x86_64")));
+        assert!(!built_in("server-aarch64"));
     }
 
     #[test]

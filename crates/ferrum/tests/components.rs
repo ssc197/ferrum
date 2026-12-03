@@ -11,17 +11,11 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Command;
 
-const FILE: &str = "SymbolsNerdFontMono-Regular.ttf";
-// A grammar file of this platform (any other is never offered: components::grammars).
-#[cfg(all(not(windows), target_arch = "x86_64"))]
-const FILE2: &str = "ferrum-grammars-web-0.1.0-linux-x86_64.so";
-#[cfg(all(not(windows), target_arch = "aarch64"))]
-const FILE2: &str = "ferrum-grammars-web-0.1.0-linux-aarch64.so";
-#[cfg(all(windows, target_arch = "x86_64"))]
-const FILE2: &str = "ferrum-grammars-web-0.1.0-windows-x86_64.dll";
-#[cfg(all(windows, target_arch = "aarch64"))]
-const FILE2: &str = "ferrum-grammars-web-0.1.0-windows-aarch64.dll";
-const URL_PATH: &str = "/v0.1.0/SymbolsNerdFontMono-Regular.ttf";
+// The download machinery is the same for every component: the two servers are offered by every build
+// (the symbols font and the grammar groups are not offered by a build that carries them inside).
+const FILE: &str = "ferrum-server-0.1.0-x86_64";
+const FILE2: &str = "ferrum-server-0.1.0-aarch64";
+const URL_PATH: &str = "/v0.1.0/ferrum-server-0.1.0-x86_64";
 
 fn bytes() -> Vec<u8> {
     b"x".repeat(300_000)
@@ -53,7 +47,7 @@ fn env() -> Env {
     h2.update(&data2);
     std::fs::write(
         &manifest,
-        format!("symbols-font\t{FILE}\t{}\t{}\ngrammars-web\t{FILE2}\t{}\t{}\n", data.len(), to_hex(&h.finish()), data2.len(), to_hex(&h2.finish())),
+        format!("server-x86_64\t{FILE}\t{}\t{}\nserver-aarch64\t{FILE2}\t{}\t{}\n", data.len(), to_hex(&h.finish()), data2.len(), to_hex(&h2.finish())),
     )
     .unwrap();
     let server = FakeRelease::start(vec![(URL_PATH.to_string(), data), (format!("/v0.1.0/{FILE2}"), data2)]).unwrap();
@@ -104,7 +98,7 @@ fn run(e: &Env, script: &str) -> Value {
 }
 
 fn stored(e: &Env) -> PathBuf {
-    e.comps.join("symbols-font").join("0.1.0").join(FILE)
+    e.comps.join("server-x86_64").join("0.1.0").join(FILE)
 }
 
 /// A toast's expiry is the one timer a finished or failed download may leave armed.
@@ -122,12 +116,12 @@ fn install_downloads_and_dumps_installed() {
     let e = env();
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state /components/installed/symbols-font \"downloaded\"\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-state /components/installed/server-x86_64 \"downloaded\"\nsettle",
     );
     assert_eq!(std::fs::read(stored(&e)).unwrap(), bytes());
     assert_eq!(st["timers"], serde_json::json!([]), "{}", st["timers"]);
     assert_eq!(st["components"]["jobs"], serde_json::json!({}));
-    assert_eq!(st["components"]["manifest"], serde_json::json!(["symbols-font", "grammars-web"]));
+    assert_eq!(st["components"]["manifest"], serde_json::json!(["server-x86_64", "server-aarch64"]));
     assert_eq!(st["components"]["storeRoot"], e.comps.display().to_string());
 }
 
@@ -137,11 +131,11 @@ fn tampered_download_shows_the_exact_message() {
     e.server.set_fault(URL_PATH, Some(Fault::Tamper));
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 10000 /notifications contains \"The download did not match the expected checksum. Nothing was installed.\"\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 10000 /notifications contains \"The download did not match the expected checksum. Nothing was installed.\"\nsettle",
     );
     assert!(notified(&st, "The download did not match the expected checksum. Nothing was installed."), "{}", st["notifications"]);
-    assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
-    assert_eq!(st["components"]["lastError"][0], "symbols-font");
+    assert_eq!(st["components"]["installed"]["server-x86_64"], Value::Null);
+    assert_eq!(st["components"]["lastError"][0], "server-x86_64");
     assert!(!stored(&e).exists());
     only_the_toast_timer(&st);
 }
@@ -153,11 +147,11 @@ fn cancel_stops_the_download() {
     // The toast comes from `Job::cancel` at once: the 5 s caps never wait for the 120 s stall timeout.
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\ncmd ferrum.components.cancel {\"id\": \"symbols-font\"}\nwait-for 5000 /notifications contains \"The download was cancelled.\"\nwait-state 5000 /components/jobs {}",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 5000 /components/jobs/server-x86_64/done > 0\ncmd ferrum.components.cancel {\"id\": \"server-x86_64\"}\nwait-for 5000 /notifications contains \"The download was cancelled.\"\nwait-state 5000 /components/jobs {}",
     );
     assert!(notified(&st, "The download was cancelled."), "{}", st["notifications"]);
     assert_eq!(st["components"]["jobs"], serde_json::json!({}));
-    assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
+    assert_eq!(st["components"]["installed"]["server-x86_64"], Value::Null);
     only_the_toast_timer(&st);
 }
 
@@ -167,7 +161,7 @@ fn status_item_shows_progress_and_goes_away() {
     e.server.set_fault(URL_PATH, Some(Fault::Stall));
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\nwait-for 5000 /statusById/status.components contains \"Downloading Nerd Font symbols\"\ncmd ferrum.components.cancel {\"id\": \"symbols-font\"}\nwait-state 5000 /components/jobs {}\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 5000 /components/jobs/server-x86_64/done > 0\nwait-for 5000 /statusById/status.components contains \"Downloading Ferrum server (x86_64)\"\ncmd ferrum.components.cancel {\"id\": \"server-x86_64\"}\nwait-state 5000 /components/jobs {}\nsettle",
     );
     assert!(st["statusRects"].get("status.components").is_none(), "{}", st["statusRects"]);
     assert!(st["statusById"].get("status.components").is_none());
@@ -179,7 +173,7 @@ fn status_item_is_in_the_status_rects_while_stalled() {
     e.server.set_fault(URL_PATH, Some(Fault::Stall));
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 5000 /components/jobs/server-x86_64/done > 0\nsettle",
     );
     assert!(st["statusRects"].get("status.components").is_some(), "{}", st["statusRects"]);
     assert_eq!(st["statusTooltips"]["status.components"], "Click to cancel");
@@ -190,10 +184,10 @@ fn remove_deletes_the_component() {
     let e = env();
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state /components/installed/symbols-font \"downloaded\"\n# The file is committed before the job's Done is handled; a removal is refused until then.\nwait-state /components/jobs {}\ncmd ferrum.components.remove {\"id\": \"symbols-font\"}\nwait-state 10000 /components/installed/symbols-font null\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-state /components/installed/server-x86_64 \"downloaded\"\n# The file is committed before the job's Done is handled; a removal is refused until then.\nwait-state /components/jobs {}\ncmd ferrum.components.remove {\"id\": \"server-x86_64\"}\nwait-state 10000 /components/installed/server-x86_64 null\nsettle",
     );
-    assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
-    assert!(!e.comps.join("symbols-font").exists(), "the component's directory is gone");
+    assert_eq!(st["components"]["installed"]["server-x86_64"], Value::Null);
+    assert!(!e.comps.join("server-x86_64").exists(), "the component's directory is gone");
     assert_eq!(st["timers"], serde_json::json!([]));
 }
 
@@ -208,7 +202,7 @@ fn no_manifest_means_no_download() {
     let e = env();
     let (code, out, st) = run_with(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /notifications contains \"This build of Ferrum has no component list: nothing can be downloaded.\"",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 5000 /notifications contains \"This build of Ferrum has no component list: nothing can be downloaded.\"",
         false,
     );
     assert_eq!(code, 0, "{out}");
@@ -224,21 +218,21 @@ fn two_jobs_show_the_first_and_a_count() {
     e.server.set_fault(&format!("/v0.1.0/{FILE2}"), Some(Fault::Stall));
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\ncmd ferrum.components.install {\"id\": \"grammars-web\"}\nwait-for 5000 /components/jobs/grammars-web/done > 0\nwait-for 5000 /components/jobs/symbols-font/done > 0\nwait-for 5000 /statusById/status.components contains \"(+1 more)\"\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\ncmd ferrum.components.install {\"id\": \"server-aarch64\"}\nwait-for 5000 /components/jobs/server-aarch64/done > 0\nwait-for 5000 /components/jobs/server-x86_64/done > 0\nwait-for 5000 /statusById/status.components contains \"(+1 more)\"\nsettle",
     );
     let text = st["statusById"]["status.components"].as_str().unwrap();
-    assert!(text.starts_with("Downloading Nerd Font symbols ") && text.ends_with("% (+1 more)"), "{text}");
+    assert!(text.starts_with("Downloading Ferrum server (x86_64) ") && text.ends_with("% (+1 more)"), "{text}");
 }
 
 #[test]
 fn a_copy_in_the_install_directory_is_reported_as_install() {
     let e = env();
-    let dir = e.install.join("components").join("symbols-font");
+    let dir = e.install.join("components").join("server-x86_64");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(FILE), bytes()).unwrap();
     let st = run(&e, "settle");
-    assert_eq!(st["components"]["installed"]["symbols-font"], "install");
-    assert_eq!(st["components"]["installed"]["grammars-web"], Value::Null);
+    assert_eq!(st["components"]["installed"]["server-x86_64"], "install");
+    assert_eq!(st["components"]["installed"]["server-aarch64"], Value::Null);
 }
 
 #[test]
@@ -250,12 +244,12 @@ fn a_workspace_cannot_choose_the_source() {
     std::fs::write(ws.join(".vscode/settings.json"), format!("{{\"ferrum.components.source\": \"{}\"}}", other.origin())).unwrap();
     let (code, out, st) = run_in(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state /components/installed/symbols-font \"downloaded\"\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-state /components/installed/server-x86_64 \"downloaded\"\nsettle",
         true,
         Some(&ws),
     );
     assert_eq!(code, 0, "{out}");
-    assert_eq!(st["components"]["installed"]["symbols-font"], "downloaded");
+    assert_eq!(st["components"]["installed"]["server-x86_64"], "downloaded");
     assert_eq!(other.hits(URL_PATH), 0, "the workspace's source got a request");
     assert!(e.server.hits(URL_PATH) >= 1);
 }
@@ -266,15 +260,15 @@ fn remove_is_refused_while_the_component_downloads() {
     e.server.set_fault(URL_PATH, Some(Fault::Stall));
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\ncmd ferrum.components.remove {\"id\": \"symbols-font\"}\nwait-for 5000 /notifications contains \"Cancel the download first.\"",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 5000 /components/jobs/server-x86_64/done > 0\ncmd ferrum.components.remove {\"id\": \"server-x86_64\"}\nwait-for 5000 /notifications contains \"Cancel the download first.\"",
     );
-    assert!(st["components"]["jobs"]["symbols-font"].is_object(), "{}", st["components"]);
+    assert!(st["components"]["jobs"]["server-x86_64"].is_object(), "{}", st["components"]);
 }
 
 #[test]
 fn remove_old_removes_only_old_component_versions() {
     let e = env();
-    for (dir, name) in [("notes/2024", "file.txt"), ("symbols-font/not-a-version", "file"), ("symbols-font/0.0.1", FILE), ("grammars-web/0.0.2-rc.1", FILE2)] {
+    for (dir, name) in [("notes/2024", "file.txt"), ("server-x86_64/not-a-version", "file"), ("server-x86_64/0.0.1", FILE), ("server-aarch64/0.0.2-rc.1", FILE2)] {
         let p = e.comps.join(dir);
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join(name), b"data").unwrap();
@@ -284,10 +278,10 @@ fn remove_old_removes_only_old_component_versions() {
         "settle\ncmd ferrum.components.removeOld\nwait-for 10000 /notifications contains \"Removed the components of older versions.\"\nsettle",
     );
     assert!(notified(&st, "Removed the components of older versions."), "{}", st["notifications"]);
-    assert!(!e.comps.join("symbols-font/0.0.1").exists());
-    assert!(!e.comps.join("grammars-web/0.0.2-rc.1").exists());
+    assert!(!e.comps.join("server-x86_64/0.0.1").exists());
+    assert!(!e.comps.join("server-aarch64/0.0.2-rc.1").exists());
     assert!(e.comps.join("notes/2024/file.txt").exists(), "a folder that is not a component was removed");
-    assert!(e.comps.join("symbols-font/not-a-version/file").exists(), "a folder that is not a version was removed");
+    assert!(e.comps.join("server-x86_64/not-a-version/file").exists(), "a folder that is not a version was removed");
     // Nothing left to remove: it says so.
     let st = run(
         &e,
@@ -325,7 +319,7 @@ fn zero_idle_wakes_after_a_cancelled_download() {
     e.server.set_fault(URL_PATH, Some(Fault::Stall));
     let b = idle_after(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 5000 /components/jobs/symbols-font/done > 0\ncmd ferrum.components.cancel {\"id\": \"symbols-font\"}\nwait-for 5000 /notifications contains \"The download was cancelled.\"\nwait-state 5000 /components/jobs {}",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 5000 /components/jobs/server-x86_64/done > 0\ncmd ferrum.components.cancel {\"id\": \"server-x86_64\"}\nwait-for 5000 /notifications contains \"The download was cancelled.\"\nwait-state 5000 /components/jobs {}",
     );
     assert!(!stored(&e).exists());
     assert!(e.server.hits(URL_PATH) >= 1, "the download did start");
@@ -340,7 +334,7 @@ fn zero_idle_wakes_after_a_download_finished() {
     let e = env();
     idle_after(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-state 10000 /components/installed/symbols-font \"downloaded\"\nwait-state 5000 /components/jobs {}",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-state 10000 /components/installed/server-x86_64 \"downloaded\"\nwait-state 5000 /components/jobs {}",
     );
     assert_eq!(std::fs::read(stored(&e)).unwrap(), bytes());
 }
@@ -351,7 +345,7 @@ fn zero_idle_wakes_after_a_download_failed() {
     e.server.set_fault(URL_PATH, Some(Fault::Tamper));
     idle_after(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 10000 /notifications contains \"The download did not match the expected checksum. Nothing was installed.\"\nwait-state 5000 /components/jobs {}",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 10000 /notifications contains \"The download did not match the expected checksum. Nothing was installed.\"\nwait-state 5000 /components/jobs {}",
     );
     assert!(!stored(&e).exists());
 }
@@ -367,9 +361,9 @@ fn symlinked_store_root_is_refused() {
     std::os::unix::fs::symlink(&target, &e.comps).unwrap();
     let st = run(
         &e,
-        "settle\ncmd ferrum.components.install {\"id\": \"symbols-font\"}\nwait-for 10000 /components/lastError/0 == \"symbols-font\"\nsettle",
+        "settle\ncmd ferrum.components.install {\"id\": \"server-x86_64\"}\nwait-for 10000 /components/lastError/0 == \"server-x86_64\"\nsettle",
     );
-    assert_eq!(st["components"]["installed"]["symbols-font"], Value::Null);
+    assert_eq!(st["components"]["installed"]["server-x86_64"], Value::Null);
     let msg = st["components"]["lastError"][1].as_str().unwrap_or_default().to_string();
     assert!(!msg.is_empty(), "{}", st["components"]["lastError"]);
     assert!(msg.contains("is not a plain directory"), "{msg}");
