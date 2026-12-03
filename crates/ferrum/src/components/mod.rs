@@ -1106,15 +1106,20 @@ fn plain_root(root: &Path) -> bool {
     std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
-/// `None` when there is no readable record (a link is never followed, nor a linked root).
-fn read_pending(root: &Path) -> Option<Vec<(String, String)>> {
+/// The recorded removals: empty when there is no record. A record that cannot be read (a linked
+/// root or record, which is never followed, or one this user may not read) is an error, never an
+/// empty list, so it is never replaced by a new one.
+fn read_pending(root: &Path) -> std::io::Result<Vec<(String, String)>> {
     if !plain_root(root) {
-        return None;
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a plain directory", root.display())));
     }
-    let f = ferrum_platform::private::open_private_read(&root.join(PENDING)).ok()?;
+    let f = match ferrum_platform::private::open_private_read(&root.join(PENDING)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r?,
+    };
     let mut text = String::new();
-    f.take(64 * 1024).read_to_string(&mut text).ok()?;
-    Some(parse_pending(&text))
+    f.take(64 * 1024).read_to_string(&mut text)?;
+    Ok(parse_pending(&text))
 }
 
 /// Replace the record by `list` (an empty list deletes it). The caller holds [`lock_pending`].
@@ -1144,7 +1149,7 @@ fn write_pending(root: &Path, list: &[(String, String)]) -> std::io::Result<()> 
 fn append_pending(root: &Path, id: &str, version: &str) -> std::io::Result<()> {
     let _g = lock_pending();
     ferrum_platform::private::ensure_private_dir(root)?;
-    let mut list = read_pending(root).unwrap_or_default();
+    let mut list = read_pending(root)?;
     if !list.iter().any(|(i, v)| i == id && v == version) {
         list.push((id.to_string(), version.to_string()));
     }
@@ -1166,7 +1171,7 @@ struct Retried {
 fn retry_pending(root: &Path, remove: &dyn Fn(&Store, &str, &str) -> std::io::Result<()>) -> Retried {
     let _g = lock_pending();
     let mut out = Retried::default();
-    let Some(list) = read_pending(root) else { return out };
+    let Ok(list) = read_pending(root) else { return out };
     let store = Store::new(root.to_path_buf());
     for (i, v) in list {
         match remove(&store, &i, &v) {
@@ -1184,7 +1189,7 @@ fn retry_pending(root: &Path, remove: &dyn Fn(&Store, &str, &str) -> std::io::Re
 /// The removals recorded as pending: a grammar group listed here is treated as absent by whoever
 /// loads one, because it is about to be deleted. Reads a file: call it on a worker.
 pub fn pending_removal() -> Vec<(String, String)> {
-    store().and_then(|s| read_pending(s.root())).unwrap_or_default()
+    store().and_then(|s| read_pending(s.root()).ok()).unwrap_or_default()
 }
 
 /// Called by `main` right after [`init`]: retries the recorded removals on a short-lived thread.
@@ -1219,7 +1224,7 @@ fn forget_pending(ids: &[String]) {
 
 fn forget_in(root: &Path, ids: &[String]) {
     let _g = lock_pending();
-    if let Some(list) = read_pending(root) {
+    if let Ok(list) = read_pending(root) {
         let keep: Vec<_> = list.iter().filter(|(i, v)| !(ids.contains(i) && v == VERSION)).cloned().collect();
         if keep.len() != list.len() {
             let _ = write_pending(root, &keep);
@@ -1576,6 +1581,26 @@ mod tests {
         after_retry(&Gate::new(), || {});
     }
 
+    /// A record this user cannot read is a refusal: it is not taken for an empty one and replaced.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_record_is_not_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("c");
+        put_version(&root, "grammars-web", "0.0.9");
+        append_pending(&root, "grammars-web", "0.0.9").unwrap();
+        std::fs::set_permissions(root.join(PENDING), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(root.join(PENDING)).is_ok() {
+            eprintln!("skipped: this user reads a file of mode 000 (root)");
+            return;
+        }
+        let r = append_pending(&root, "grammars-web", "0.0.8");
+        std::fs::set_permissions(root.join(PENDING), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(r.is_err(), "an unreadable record was replaced");
+        assert_eq!(std::fs::read_to_string(root.join(PENDING)).unwrap(), "grammars-web\t0.0.9\n");
+    }
+
     #[test]
     fn the_record_is_neither_read_nor_written_through_a_link() {
         #[cfg(unix)]
@@ -1586,14 +1611,14 @@ mod tests {
             let other = d.path().join("other");
             std::fs::write(&other, "grammars-web\t0.0.9\n").unwrap();
             std::os::unix::fs::symlink(&other, root.join(PENDING)).unwrap();
-            assert_eq!(read_pending(&root), None, "a linked record");
+            assert!(read_pending(&root).is_err(), "a linked record");
             // A linked root with a record in its target.
             let target = d.path().join("target");
             std::fs::create_dir_all(&target).unwrap();
             std::fs::write(target.join(PENDING), "grammars-web\t0.0.9\n").unwrap();
             let link = d.path().join("link");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert_eq!(read_pending(&link), None);
+            assert!(read_pending(&link).is_err());
             assert!(write_pending(&link, &[("grammars-web".into(), "0.0.8".into())]).is_err());
             assert!(write_pending(&link, &[]).is_err());
             assert_eq!(std::fs::read_to_string(target.join(PENDING)).unwrap(), "grammars-web\t0.0.9\n", "the target is untouched");
