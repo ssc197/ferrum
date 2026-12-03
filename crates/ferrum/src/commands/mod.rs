@@ -156,6 +156,7 @@ impl CommandRegistry {
         r.begin_feature(Feature::Collaboration);
         crate::collab::commands::register(&mut r);
         r.end_feature();
+        crate::features::register_commands(&mut r);
         r
     }
 
@@ -214,7 +215,7 @@ impl CommandRegistry {
         self.scope = None;
     }
 
-    /// Set which features are on (read once at start-up).
+    /// Set which features are on (at start-up, and by `features::set_state` when a switch changes).
     pub fn set_features(&mut self, f: Features) {
         self.features = f;
     }

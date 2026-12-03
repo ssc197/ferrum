@@ -252,6 +252,8 @@ ferrum.components.cancel core
 ferrum.components.install core
 ferrum.components.remove core
 ferrum.components.removeOld core
+ferrum.features.disable core
+ferrum.features.enable core
 ferrum.journal.checkRecoverable core
 ferrum.journal.compare core
 ferrum.journal.deleteRecoveryData core

@@ -32,6 +32,9 @@ ferrum-remote-proto = { path = "../ferrum-remote-proto" }
 # Optional components: the manifest, the store and the download thread.
 ferrum-components = { path = "../ferrum-components" }
 
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [features]
 default = ["gpu", "bundled-symbols-font"]
 # The wgpu renderer; without it the GPU backend falls back to the CPU renderer.

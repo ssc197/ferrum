@@ -1105,3 +1105,73 @@ fn remote_off_offers_no_reconnect_but_keeps_the_two_ways_out() {
     assert_eq!(r.code, 0, "{}", tail(&r.err));
     assert!(r.state["quickInput"]["items"].to_string().contains("Reconnect"), "{}", r.state["quickInput"]);
 }
+
+
+const ASK_PRIMARY: &str = "wait-for 5000 /modal != null\nkey left\nkey enter\n";
+
+fn user_says(e: &Env, id: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(e.cfg.join("settings.json")).ok()?;
+    serde_json::from_str::<Value>(&text).ok()?.get(format!("ferrum.features.{id}")).and_then(Value::as_bool)
+}
+
+#[test]
+fn turning_remote_off_in_a_remote_window_asks_then_closes_the_remote_folder() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let modal = e.root.join("modal.json");
+    let script = format!(
+        "cmd ferrum.features.disable {{\"id\": \"remote\"}}\nwait-for 5000 /modal != null\ndump-state {}\n{ASK_PRIMARY}wait-for 20000 /remote/host == \"local\"\nwait 800\nsettle",
+        modal.display()
+    );
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let m: Value = serde_json::from_str(&std::fs::read_to_string(&modal).unwrap()).unwrap();
+    assert_eq!(m["modal"]["message"], "Turning Remote development off closes the remote folder of this window.", "{}", m["modal"]);
+    assert_eq!(m["modal"]["buttons"], serde_json::json!(["Close folder and turn off", "Cancel"]));
+    assert_eq!(m["remote"]["state"], "connected", "nothing changes before the answer");
+    assert_eq!(m["features"]["remote"]["on"], true);
+    // after: a local window, the switch off, no connection, no stuck state
+    assert_eq!(r.state["remote"]["host"], "local", "{}", r.state["remote"]);
+    assert_eq!(r.state["features"]["remote"]["on"], false);
+    assert_eq!(r.state["features"]["remote"]["commands"], 0);
+    assert_eq!(user_says(&e, "remote"), Some(false));
+    assert!(r.state["modal"].is_null());
+    let names = r.state["process"]["threadNames"].to_string();
+    assert!(!names.contains("ferrum-remote-bo"), "{names}");
+    assert_eq!(r.state["process"]["children"].as_array().map_or(0, Vec::len), 0, "{}", r.state["process"]["children"]);
+    assert!(!r.state["statusById"].as_object().unwrap().keys().any(|k| k.contains("remote")), "{}", r.state["statusById"]);
+    // and on again: the commands and the indicator are back, nothing connects by itself
+    let script = "cmd ferrum.features.enable {\"id\": \"remote\"}\nwait 800\nsettle";
+    let r = run_full(&e, None, script, &[], false);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["features"]["remote"]["on"], true);
+    assert!(r.state["features"]["remote"]["commands"].as_u64().unwrap() > 0);
+    assert!(r.state["statusById"].as_object().unwrap().keys().any(|k| k.contains("remote")), "{}", r.state["statusById"]);
+    assert_eq!(r.state["remote"]["host"], "local");
+}
+
+#[test]
+fn cancel_leaves_the_remote_window_as_it_was() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let script = "cmd ferrum.features.disable {\"id\": \"remote\"}\nwait-for 5000 /modal != null\nkey enter\nwait 800\nsettle";
+    let r = run(&e, Launcher::Ssh, script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["remote"]["state"], "connected", "{}", r.state["remote"]);
+    assert_eq!(r.state["features"]["remote"]["on"], true);
+    assert_ne!(user_says(&e, "remote"), Some(false));
+    assert!(r.state["modal"].is_null());
+}
+
+#[test]
+fn a_hand_edit_turning_remote_off_returns_the_window_to_local_without_a_question() {
+    let e = env();
+    record_trust(&e, Launcher::Ssh, false);
+    let script = format!("write-file {}/settings.json {{\"ferrum.features.remote\": false}}\nwait-for 20000 /remote/host == \"local\"\nwait 500\nsettle", e.cfg.display());
+    let r = run(&e, Launcher::Ssh, &script);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["features"]["remote"]["on"], false);
+    assert!(r.state["modal"].is_null(), "{}", r.state["modal"]);
+    assert_eq!(r.state["remote"]["host"], "local");
+    assert_eq!(user_says(&e, "remote"), Some(false));
+}

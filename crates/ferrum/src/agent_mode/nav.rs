@@ -148,6 +148,8 @@ struct BuiltFor {
     query: String,
     collapsed: BTreeSet<String>,
     day: i64,
+    /// Remote development: the list leaves out remote projects while it is off.
+    remote: bool,
 }
 
 pub struct Nav {
@@ -323,7 +325,7 @@ fn rebuild(wb: &mut Workbench) {
         let _ = crate::agent::history::index(wb);
         wb.agent.history.version
     };
-    let want = BuiltFor { version, group_by: wb.am.nav.group_by, query: wb.am.nav.search.text().to_string(), collapsed: wb.am.nav.collapsed.clone(), day: day_now(wb) };
+    let want = BuiltFor { version, group_by: wb.am.nav.group_by, query: wb.am.nav.search.text().to_string(), collapsed: wb.am.nav.collapsed.clone(), day: day_now(wb), remote: wb.features.on(crate::features::Feature::Remote) };
     if wb.am.nav.built.as_ref() == Some(&want) {
         return;
     }

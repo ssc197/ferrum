@@ -187,10 +187,20 @@ pub fn agents_used(wb: &mut Workbench) -> Vec<String> {
     out
 }
 
+/// The switch of Agents is about to turn off (called BEFORE the switch changes: afterwards `save` is
+/// refused): hand the writer thread its last write and let it end. The thread drains what is queued
+/// and exits when the sender is gone; none is left behind.
+pub fn flush_and_stop(wb: &mut Workbench) {
+    if wb.agent.history.writer.is_some() {
+        save(wb);
+    }
+    wb.agent.history.writer = None;
+}
+
 /// Write the index on the writer thread (blocked on its queue when idle).
 pub(crate) fn save(wb: &mut Workbench) {
-    // NOTE for the live switch: with Agents off this returns before it bumps the history
-    // version, so a pending history write is not flushed. Flush the history BEFORE Agents is stopped.
+    // NOTE: with Agents off this returns before it bumps the history version, so a pending history write
+    // is not flushed. The live switch flushes the history BEFORE Agents is stopped ([`flush_and_stop`]).
     if crate::features::refused(wb, crate::features::Feature::Agents, "save") {
         return;
     }

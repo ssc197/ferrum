@@ -95,6 +95,8 @@ pub fn install(wb: &mut Workbench) {
         s.colors = diagnostics::Colors::from_theme(&wb.theme);
         // One watcher for the whole app: the LSP only adds directories to the workbench's.
         s.fs_watcher = wb.watcher.as_ref().map(ferrum_workspace::Watcher::scoped);
+        // (Installed live, with documents already open: they are looked at on the next wake.)
+        s.reconcile_needed = true;
     }
     wb.add_extension(Box::new(sync::LspExtension { lsp: rc.clone() }));
     wb.subscribe(Rc::new(sync::LspSync { lsp: rc.clone() }));
@@ -249,14 +251,17 @@ pub fn settings_changed(wb: &mut Workbench) {
     s.colors = diagnostics::Colors::from_theme(&wb.theme);
     if enabled != s.enabled {
         s.enabled = enabled;
+        let settings_json = s.settings_json.clone();
         if !enabled {
             // Dropping the manager stops every server on detached threads.
-            let settings_json = s.settings_json.clone();
             s.manager = new_manager(wb, &tables, &settings_json);
             s.docs.clear();
             s.servers.clear();
             s.files.clear();
             s.problems_version += 1;
+        } else if s.manager.is_none() {
+            // Switched on again (Language servers was off: there was no manager).
+            s.manager = new_manager(wb, &tables, &settings);
         }
         s.reconcile_needed = true;
     }

@@ -740,6 +740,21 @@ pub fn shutdown(wb: &mut Workbench) {
     }
 }
 
+/// Agents is switched off: the wall-clock timer and its thread end and nothing stays armed. Runs that
+/// are running go on (they are their own processes, as at shutdown). The routines stay in the store.
+pub fn stop(wb: &mut Workbench) {
+    shutdown(wb);
+    st(wb).armed = None;
+}
+
+/// Agents is switched on again: the scheduler starts as it does with the window (what is due runs, the
+/// one timer is armed for the next time). Nothing is registered with the OS scheduler.
+pub fn resume(wb: &mut Workbench) {
+    if store().file().exists() {
+        replan(wb);
+    }
+}
+
 pub fn local_routine_folder_matches(wb: &Workbench, r: &Routine) -> bool {
     matches!(r.place, Where::Local | Where::CodexCloud { .. }) && crate::agent::hostfs::root(wb).is_some_and(|p| ferrum_platform::paths::eq(&p, std::path::Path::new(&r.folder)))
 }

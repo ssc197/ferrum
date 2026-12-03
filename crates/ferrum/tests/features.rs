@@ -18,6 +18,13 @@ fn run(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str]) -> ((O
 
 /// [`run`] with the folder arguments trusted (or not) and extra environment variables.
 fn run_x(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str], trusted: bool, envs: &[(&str, &str)]) -> ((Option<i32>, String), Value) {
+    let (status, st, _) = run_cfg(settings, files, body, args, trusted, envs);
+    (status, st)
+}
+
+/// [`run_x`] that also returns the user `settings.json` as the run left it, and gets the path of the
+/// configuration directory in the script as `$CFG` (so that a step can rewrite the file).
+fn run_cfg(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str], trusted: bool, envs: &[(&str, &str)]) -> ((Option<i32>, String), Value, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
     let (cfg, install) = (root.join("cfg"), root.join("install"));
@@ -34,6 +41,7 @@ fn run_x(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str], trus
     }
     let state = root.join("state-dump.json");
     let script = root.join("script.txt");
+    let body = body.replace("$CFG", &cfg.display().to_string()).replace("$ROOT", &root.display().to_string());
     std::fs::write(&script, format!("{body}\ndump-state {}\n", state.display())).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
     cmd.arg("--no-render").arg("--size").arg("1440x900").arg("--script").arg(&script).args(args);
@@ -50,7 +58,8 @@ fn run_x(settings: &str, files: &[(&str, &str)], body: &str, args: &[&str], trus
     let out = common::output(&mut cmd);
     let status = (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned());
     let st = std::fs::read_to_string(&state).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    (status, st)
+    let settings_now = std::fs::read_to_string(cfg.join("settings.json")).unwrap_or_default();
+    (status, st, settings_now)
 }
 
 /// `run` that must succeed.
@@ -589,8 +598,7 @@ fn run_routine_is_refused_when_agents_are_off() {
 fn agent_flag_with_agents_off_opens_the_ide_with_a_notice() {
     let st = remote_run(&off("agents"), &[], "settle", &["--agent"]);
     assert_eq!(st.pointer("/toasts/0/message").and_then(Value::as_str), Some("Agents is turned off."), "{}", st["toasts"]);
-    // interim rule
-    assert_eq!(st.pointer("/toasts/0/buttons").cloned().unwrap_or(Value::Null), serde_json::json!(["Cancel"]), "{}", st["toasts"]);
+    assert_eq!(st.pointer("/toasts/0/buttons").cloned().unwrap_or(Value::Null), serde_json::json!(["Turn on", "Cancel"]), "{}", st["toasts"]);
     assert_eq!(st["mode"], "ide");
     assert!(st["auxViews"].as_array().is_none_or(Vec::is_empty), "{}", st["auxViews"]);
     assert_eq!(st["firstRun"], Value::Null);
@@ -605,7 +613,7 @@ fn agent_flag_with_agents_off_opens_the_ide_with_a_notice() {
 fn open_url_with_collaboration_off_offers_turn_on() {
     let st = remote_run(&off("collaboration"), &[], "settle", &["--open-url", LINK]);
     assert_eq!(st.pointer("/toasts/0/message").and_then(Value::as_str), Some("Collaboration is turned off."), "{}", st["toasts"]);
-    assert_eq!(st.pointer("/toasts/0/buttons").cloned().unwrap_or(Value::Null), serde_json::json!(["Cancel"]), "{}", st["toasts"]);
+    assert_eq!(st.pointer("/toasts/0/buttons").cloned().unwrap_or(Value::Null), serde_json::json!(["Turn on", "Cancel"]), "{}", st["toasts"]);
     assert_eq!(st["quickInput"], Value::Null);
     let names = st["process"]["threadNames"].to_string().to_lowercase();
     assert!(!names.contains("collab"), "{names}");
@@ -946,4 +954,331 @@ fn language_servers_off_makes_no_manager_on_any_path() {
     let on = run_ok_args("{}", &script, &[w]);
     assert_eq!(on["lsp"]["manager"], true, "control: {}", on["lsp"]);
     assert_eq!(on["lsp"]["enabled"], true);
+}
+
+
+
+/// The modal's primary button (first; the default is Cancel): after the input guard, Left then Enter.
+const PRESS_PRIMARY: &str = "wait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\n";
+/// Cancel: the default button.
+const PRESS_CANCEL: &str = "wait-for 5000 /modal != null\nadvance 500\nkey enter\n";
+
+fn disable(id: &str) -> String {
+    format!("cmd ferrum.features.disable {{\"id\": \"{id}\"}}\n")
+}
+
+fn enable(id: &str) -> String {
+    format!("cmd ferrum.features.enable {{\"id\": \"{id}\"}}\n")
+}
+
+/// What the settings file says about a switch: `Some(bool)`, or `None` when it names none.
+fn file_says(text: &str, id: &str) -> Option<bool> {
+    serde_json::from_str::<Value>(text).ok()?.get(format!("ferrum.features.{id}")).and_then(Value::as_bool)
+}
+
+fn dump_to(path: &std::path::Path) -> String {
+    format!("dump-state {}\n", path.display())
+}
+
+fn read(path: &std::path::Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+
+fn url_calls(st: &Value) -> Vec<String> {
+    st["urlHandler"]["calls"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_collaboration_off_while_hosting_asks_then_ends() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let (before, modal) = (scratch.path().join("before.json"), scratch.path().join("modal.json"));
+    let script = format!(
+        "settle\n{}{}wait-state 10000 /collab/role \"host\"\n{}wait-for 5000 /modal != null\n{}{PRESS_PRIMARY}wait-state 10000 /collab/role \"none\"\nwait 800",
+        dump_to(&before),
+        entry("collaboration", ""),
+        disable("collaboration"),
+        dump_to(&modal)
+    );
+    let ((code, err), st, file) = run_cfg(r#"{"ferrum.collab.listen": "loopback"}"#, &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let (before, m) = (read(&before), read(&modal));
+    assert_eq!(m["modal"]["message"], "End the collaboration session to turn Collaboration off?", "{}", m["modal"]);
+    assert_eq!(m["modal"]["buttons"], serde_json::json!(["End session and turn off", "Cancel"]));
+    assert_eq!(m["features"]["collaboration"]["on"], true, "nothing changed before the answer");
+    assert!(sockets(&m) > sockets(&before), "the session listens while the question is open");
+    // after the answer
+    assert!(st["collab"]["host"].is_null(), "{}", st["collab"]);
+    assert_eq!(sockets(&st), sockets(&before), "the listener is gone");
+    assert_eq!(file_says(&file, "collaboration"), Some(false), "{file}");
+    assert_eq!(st["features"]["collaboration"]["commands"], 0);
+    assert_eq!(st["features"]["collaboration"]["on"], false);
+    assert!(st["modal"].is_null());
+    assert!(!names(&st).contains("collab") && !names(&st).contains("ferrum-url-handl"), "{}", names(&st));
+    // the URL handler: registered at start-up, removed with the switch
+    let calls = url_calls(&st);
+    assert!(calls.first().is_some_and(|c| c.starts_with("register ")) && calls.last().map(String::as_str) == Some("unregister"), "{calls:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_keeps_everything() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let before = scratch.path().join("before.json");
+    let script = format!("settle\n{}{}wait-state 10000 /collab/role \"host\"\n{}{PRESS_CANCEL}wait 800", dump_to(&before), entry("collaboration", ""), disable("collaboration"));
+    let ((code, err), st, file) = run_cfg(r#"{"ferrum.collab.listen": "loopback"}"#, &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let before = read(&before);
+    assert_eq!(st["collab"]["role"], "host", "{}", st["collab"]);
+    assert!(sockets(&st) > sockets(&before), "the listener is still there");
+    assert_eq!(st["features"]["collaboration"]["on"], true);
+    assert!(st["features"]["collaboration"]["commands"].as_u64().unwrap() > 0);
+    assert_ne!(file_says(&file, "collaboration"), Some(false), "the file must not say off: {file}");
+    assert!(st["modal"].is_null());
+    assert_eq!(url_calls(&st).len(), 1, "{:?}", url_calls(&st));
+    // asking for the same thing again with nothing to ask about changes nothing either
+    let script = format!("settle\n{}wait 300", enable("collaboration"));
+    let ((code, err), st, file) = run_cfg("{}", &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st["features"]["collaboration"]["on"], true);
+    assert_eq!(file_says(&file, "collaboration"), None, "an already-on switch writes nothing: {file}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_agents_on_live_installs_once() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (first, offp, again, cmds) = (scratch.path().join("first.json"), scratch.path().join("off.json"), scratch.path().join("again.json"), scratch.path().join("commands.txt"));
+    let script = format!(
+        "settle\n{enable}settle\n{}{disable}settle\n{}{enable}settle\n{}dump-commands {}\n",
+        dump_to(&first),
+        dump_to(&offp),
+        dump_to(&again),
+        cmds.display(),
+        enable = enable("agents"),
+        disable = disable("agents")
+    );
+    let ((code, err), _, file) = run_cfg(&off("agents"), &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("registered twice"), "{err}");
+    let (first, off_st, again) = (read(&first), read(&offp), read(&again));
+    // enabled live: the chat view and the commands are there
+    assert!(!first["auxViews"].as_array().unwrap().is_empty(), "{}", first["auxViews"]);
+    let n = first["features"]["agents"]["registered"].as_u64().unwrap();
+    assert!(n > 0 && first["features"]["agents"]["commands"].as_u64() == Some(n), "{}", first["features"]["agents"]);
+    // disabled again: no view, no command, nothing registered twice later
+    assert!(off_st["auxViews"].as_array().unwrap().is_empty(), "{}", off_st["auxViews"]);
+    assert_eq!(off_st["features"]["agents"]["commands"], 0);
+    assert_eq!(off_st["features"]["agents"]["registered"], n);
+    assert_eq!(again["features"]["agents"]["registered"], n, "no duplicates");
+    assert_eq!(again["features"]["agents"]["commands"], n);
+    assert_eq!(again["auxViews"], first["auxViews"]);
+    assert_eq!(file_says(&file, "agents"), Some(true));
+    // the same commands as a start with Agents on (the pinned list)
+    let want = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
+    let mut got: Vec<&str> = std::fs::read_to_string(&cmds).unwrap().leak().lines().collect();
+    let mut want: Vec<&str> = want.leak().lines().collect();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hand_edit_turns_collaboration_off_live() {
+    let script = format!("settle\nwrite-file $CFG/settings.json {}\nwait-state 10000 /features/collaboration/on false\nwait 500", r#"{"ferrum.features.collaboration": false}"#);
+    let ((code, err), st, file) = run_cfg("{}", &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st["features"]["collaboration"]["on"], false);
+    assert_eq!(st["features"]["collaboration"]["commands"], 0);
+    assert!(st["modal"].is_null(), "nobody clicked: {}", st["modal"]);
+    assert_eq!(st["collab"]["role"], "none");
+    assert_eq!(file_says(&file, "collaboration"), Some(false));
+    assert_eq!(url_calls(&st).last().map(String::as_str), Some("unregister"), "{:?}", url_calls(&st));
+    let ctx = st["context"].as_array().unwrap();
+    assert!(!ctx.iter().any(|k| k == "ferrum.feature.collaboration"), "{ctx:?}");
+    // and back on by hand
+    let script = format!(
+        "settle\nwrite-file $CFG/settings.json {}\nwait-state 10000 /features/collaboration/on true\nwait 500",
+        r#"{"ferrum.features.collaboration": true}"#
+    );
+    let ((code, err), st, _) = run_cfg(&off("collaboration"), &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st["features"]["collaboration"]["on"], true);
+    assert!(st["features"]["collaboration"]["commands"].as_u64().unwrap() > 0);
+    assert!(url_calls(&st).last().is_some_and(|c| c.starts_with("register ")), "{:?}", url_calls(&st));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workspace_value_changes_no_switch_live() {
+    let (_d, ws, _a, _b) = two_files();
+    std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+    let w = ws.to_str().unwrap();
+    let wsfile = ws.join(".vscode/settings.json");
+    let script = format!(
+        "settle\nwrite-file {} {}\nwait 1500\n",
+        wsfile.display(),
+        r#"{"ferrum.features.collaboration": false, "ferrum.features.agents": false, "ferrum.features.languageServers": false, "ferrum.features.remote": false}"#
+    );
+    let ((code, err), st, file) = run_cfg("{}", &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    for id in ["agents", "collaboration", "remote", "languageServers"] {
+        assert_eq!(st["features"][id]["on"], true, "{id}");
+    }
+    assert!(st["modal"].is_null());
+    assert_eq!(file_says(&file, "agents"), None);
+    // and a workspace `true` cannot turn back on what the user turned off
+    let script = format!("settle\nwrite-file {} {}\nwait 1500\n", wsfile.display(), r#"{"ferrum.features.collaboration": true}"#);
+    let ((code, err), st, _) = run_cfg(&off("collaboration"), &[], &script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st["features"]["collaboration"]["on"], false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn turning_collaboration_on_registers_the_url_handler() {
+    let script = format!(
+        "settle\n{}wait-state 10000 /features/collaboration/on true\nwait-state 10000 /urlHandler/calls/0 {}\n{}wait-state 10000 /features/collaboration/on false\nwait 500",
+        enable("collaboration"),
+        "\"__REGISTER__\"",
+        disable("collaboration")
+    );
+    // the exact exe path is the test binary's: ask for the prefix through a pointer on the state instead
+    let script = script.replace("wait-state 10000 /urlHandler/calls/0 \"__REGISTER__\"\n", "wait-for 10000 /urlHandler/calls/0 contains \"register \"\n");
+    let ((code, err), st, _) = run_cfg(&off("collaboration"), &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let calls = url_calls(&st);
+    assert!(calls.len() == 2 && calls[0].starts_with("register ") && calls[1] == "unregister", "{calls:?}");
+    // nothing at start-up with it off: no call, no thread
+    let ((code, err), st, _) = run_cfg(&off("collaboration"), &[], "settle\nwait 500", &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(url_calls(&st).is_empty(), "{:?}", url_calls(&st));
+    assert!(!names(&st).contains("ferrum-url-handl"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn collaboration_on_at_startup_registers_once() {
+    let script = format!("settle\nwait-for 10000 /urlHandler/calls/0 contains \"register \"\n{}{}wait 500", enable("collaboration"), enable("collaboration"));
+    let ((code, err), st, _) = run_cfg("{}", &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    let calls = url_calls(&st);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls[0].starts_with("register "));
+    // not a fake in a window that is not scripted is covered by the unit tests; here it is a fake
+    assert!(st["urlHandler"].is_object());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn turn_on_in_a_notice_changes_only_the_setting() {
+    let script = format!("settle\n{}wait-state 10000 /features/collaboration/on true\nwait 500", enable("collaboration"));
+    let ((code, err), st, file) = run_cfg(&off("collaboration"), &[], &script, &["--open-url", LINK], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(file_says(&file, "collaboration"), Some(true));
+    // the link that was refused is not followed: no join prompt, no dial, no session
+    assert!(st["quickInput"].is_null(), "{}", st["quickInput"]);
+    assert_eq!(st["collab"]["role"], "none", "{}", st["collab"]);
+    assert!(!names(&st).contains("collab-"), "{}", names(&st));
+    assert!(!st.to_string().contains("192.168.1.20"), "the link is not kept");
+}
+
+/// What a window shows of its features: views, tabs, status items, title-bar controls, commands.
+fn shape(st: &Value) -> Value {
+    let ids = |v: &Value, k: &str| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x[k].as_str().map(str::to_string)).collect() };
+    let feats: Vec<Value> = ["agents", "collaboration", "vault", "remote", "languageServers"].iter().map(|f| serde_json::json!([st["features"][f]["on"], st["features"][f]["commands"], st["features"][f]["registered"]])).collect();
+    serde_json::json!({
+        "sidebar": st["sidebarViews"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str()).collect::<Vec<_>>(),
+        "aux": st["auxViews"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str()).collect::<Vec<_>>(),
+        "panel": st["panelViews"].as_array().into_iter().flatten().filter_map(|v| v["id"].as_str()).collect::<Vec<_>>(),
+        "status": st["statusById"].as_object().map(|o| { let mut k: Vec<_> = o.keys().cloned().collect(); k.sort(); k }),
+        "controls": ids(&st["titleBar"]["controls"], "id"),
+        "features": feats,
+    })
+}
+
+/// Every feature off at start, then each turned on live, is the window of a start with all on; and a
+/// feature switched off and on again leaves nothing behind (by name), with every feature idle.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_feature_on_live_is_the_window_of_a_start_with_it_on() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let (cmds_a, cmds_b) = (scratch.path().join("a.txt"), scratch.path().join("b.txt"));
+    let all_off = r#"{"ferrum.features.agents": false, "ferrum.features.collaboration": false, "ferrum.features.remote": false, "ferrum.features.languageServers": false}"#;
+    let ids = ["agents", "collaboration", "remote", "languageServers"];
+    let on_script: String = ids.iter().map(|i| enable(i)).collect();
+    let ((code, err), live, _) = run_cfg(all_off, &[], &format!("settle\n{on_script}settle\nwait 800\ndump-commands {}", cmds_a.display()), &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("registered twice"), "{err}");
+    let ((code, err), start, _) = run_cfg("{}", &[], &format!("settle\nwait 800\ndump-commands {}", cmds_b.display()), &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(shape(&live), shape(&start));
+    assert_eq!(std::fs::read_to_string(&cmds_a).unwrap(), std::fs::read_to_string(&cmds_b).unwrap());
+    assert_eq!(std::fs::read_to_string(&cmds_a).unwrap(), std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap());
+    // off and on again, with everything idle: the same, and no thread of any feature, no child, no new socket
+    let off_on: String = ids.iter().map(|i| format!("{}settle\n{}settle\n", disable(i), enable(i))).collect();
+    let after = scratch.path().join("after.json");
+    let ((code, err), cycled, _) = run_cfg("{}", &[], &format!("settle\nwait 800\n{off_on}wait 1500\n{}", dump_to(&after)), &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("registered twice"), "{err}");
+    assert_eq!(shape(&cycled), shape(&start));
+    assert_eq!(children(&cycled), 0, "{}", cycled["process"]["children"]);
+    assert_eq!(sockets(&cycled), sockets(&start));
+    for gone in ["ferrum-routines", "ferrum-agent", "acp-", "collab", "ferrum-url-handl", "ferrum-remote-bo"] {
+        assert!(!names(&cycled).contains(gone), "{gone} left behind: {}", names(&cycled));
+    }
+    // no thread by a name the window did not have at start-up
+    let set = |st: &Value| -> std::collections::BTreeSet<String> { st["process"]["threadNames"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect() };
+    let extra: Vec<_> = set(&cycled).difference(&set(&start)).cloned().collect();
+    assert!(extra.is_empty(), "threads left behind: {extra:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn language_servers_off_stops_the_server_and_on_starts_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = ferrum_platform::paths::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let (log, cfgf) = (root.join("fake.jsonl"), root.join("fake.json"));
+    std::fs::write(&cfgf, serde_json::json!({"doc_dir": root.join("docs").to_string_lossy(), "log": log.to_string_lossy()}).to_string()).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    let settings = serde_json::json!({"ferrum.lsp.servers": {"rust": {"command": FAKE_LSP, "args": []}}}).to_string();
+    let (a, b, c) = (root.join("a.json"), root.join("b.json"), root.join("c.json"));
+    let script = format!(
+        "settle\ncmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 15000 /process/children/0 == \"ferrum-fake-lsp\"\n{}{}wait-for 15000 /process/children == []\nwait 800\n{}{}wait-for 15000 /process/children/0 == \"ferrum-fake-lsp\"\nwait 500\n",
+        ws.join("src/main.rs").display(),
+        dump_to(&a),
+        disable("languageServers"),
+        dump_to(&b),
+        enable("languageServers"),
+    );
+    let script = format!("{script}{}", dump_to(&c));
+    let ((code, err), st, file) = run_cfg(&settings, &[], &script, &[ws.to_str().unwrap()], true, &[("FERRUM_FAKE_LSP", cfgf.to_str().unwrap())]);
+    assert_eq!(code, Some(0), "{err}");
+    let (a, b, c) = (read(&a), read(&b), read(&c));
+    assert_eq!(children(&a), 1, "{}", a["process"]["children"]);
+    assert!(names(&a).contains("lsp-supervisor"), "{}", names(&a));
+    // off: the server and its supervisor are gone, the commands and the Problems tab too
+    assert_eq!(children(&b), 0, "{}", b["process"]["children"]);
+    assert!(!names(&b).contains("lsp-"), "{}", names(&b));
+    assert_eq!(b["features"]["languageServers"]["commands"], 0);
+    assert_eq!(b["features"]["languageServers"]["on"], false);
+    assert!(!b["panelViews"].to_string().contains("workbench.panel.markers"), "{}", b["panelViews"]);
+    // on again: the same server for the open file, the tab and the commands back
+    assert_eq!(children(&c), 1, "{}", c["process"]["children"]);
+    assert!(a["features"]["languageServers"]["commands"].as_u64().unwrap() > 0);
+    assert_eq!(c["features"]["languageServers"]["commands"], a["features"]["languageServers"]["commands"]);
+    assert_eq!(c["features"]["languageServers"]["registered"], a["features"]["languageServers"]["registered"]);
+    assert!(c["panelViews"].to_string().contains("workbench.panel.markers"), "{}", c["panelViews"]);
+    assert_eq!(file_says(&file, "languageServers"), Some(true));
+    assert_eq!(st["features"]["languageServers"]["on"], true);
 }

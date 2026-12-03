@@ -1584,6 +1584,7 @@ impl Workbench {
         out["components"] = crate::components::dump(self);
         out["features"] = crate::features::dump(self);
         out["featuresRefused"] = json!(crate::features::refused_sites());
+        out["urlHandler"] = self.url_handler.as_ref().and_then(|r| r.recorded()).map_or(Value::Null, |calls| json!({"calls": calls}));
         out["firstStart"] = Value::Bool(crate::features::first_start());
         out["collab"] = crate::collab::dump(self);
         out["title"] = Value::from(self.window_title.clone());

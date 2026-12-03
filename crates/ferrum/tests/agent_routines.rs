@@ -709,3 +709,129 @@ fn with_agents_off_unregistering_works_and_registering_is_refused() {
     let log = std::fs::read_to_string(e.root.join("os.log")).unwrap_or_default();
     assert!(log.contains(r#""enable","--now","ferrum-routine-r0000000000f2.timer""#), "control: {log}");
 }
+
+
+/// The modal's primary button (the first; Cancel is the default): after the input guard, Left then Enter.
+const PRIMARY: &str = "wait-for 5000 /modal != null\nadvance 500\nkey left\nkey enter\n";
+const CANCEL: &str = "wait-for 5000 /modal != null\nadvance 500\nkey enter\n";
+
+fn disable_agents() -> String {
+    cmd("ferrum.features.disable", json!({"id": "agents"}))
+}
+
+fn os_log(e: &Env) -> String {
+    std::fs::read_to_string(e.root.join("os.log")).unwrap_or_default()
+}
+
+fn thread_names(st: &Value) -> String {
+    st["process"]["threadNames"].to_string().to_lowercase()
+}
+
+fn enabled_routine(e: &Env, id: &str) -> Routine {
+    let mut r = routine(e, id, Schedule::Weekdays { hh: 9, mm: 0 }, now());
+    r.when_closed = true;
+    r
+}
+
+#[test]
+fn routines_are_unregistered_after_asking() {
+    let e = setup(json!([]));
+    let r = enabled_routine(&e, "r0000000000a1");
+    store(&e).save(std::slice::from_ref(&r)).unwrap();
+    // Cancel first: nothing changes and the scheduler is not touched
+    let s = format!("settle\nwait 500\n{}{}{}{CANCEL}wait 800\n{}", dump(&e, "before.json"), disable_agents(), dump(&e, "ask.json"), dump(&e, "cancelled.json"));
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let (before, ask, cancelled) = (state(&e, "before.json"), state(&e, "ask.json"), state(&e, "cancelled.json"));
+    // a timer thread runs while a routine is enabled
+    assert_eq!(before["agent"]["customize"]["routines"]["timers"], 1, "{}", before["agent"]["customize"]["routines"]);
+    assert!(thread_names(&before).contains("ferrum-routines"), "{}", thread_names(&before));
+    // the question
+    assert_eq!(ask["modal"]["message"], "1 scheduled routines will stop.", "{}", ask["modal"]);
+    assert_eq!(ask["modal"]["detail"], "They are removed from the system scheduler. Turning Agents on again does not restore them.");
+    assert_eq!(ask["modal"]["buttons"], json!(["Turn off", "Cancel"]));
+    assert_eq!(cancelled["features"]["agents"]["on"], true);
+    assert_eq!(cancelled["agent"]["customize"]["routines"]["timers"], 1);
+    assert!(!os_log(&e).contains("disable"), "cancelled but the scheduler was touched: {}", os_log(&e));
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    assert_ne!(file["ferrum.features.agents"], json!(false), "the file must not say off");
+    // then Turn off: unregistered, the timer and its thread gone, the setting written
+    let s = format!("settle\nwait 500\n{}{PRIMARY}wait-state 10000 /features/agents/on false\nwait 1500\n{}", disable_agents(), dump(&e, "after.json"));
+    let (code, out) = window(&e, &s, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let after = state(&e, "after.json");
+    let log = os_log(&e);
+    assert!(log.contains(r#""disable","--now","ferrum-routine-r0000000000a1.timer""#), "the removal did not reach the scheduler: {log}");
+    assert_eq!(after["features"]["agents"]["on"], false);
+    assert_eq!(after["agent"]["customize"]["routines"]["timers"], 0, "{}", after["agent"]["customize"]["routines"]);
+    assert!(!thread_names(&after).contains("ferrum-routines") && !thread_names(&after).contains("ferrum-routine-os"), "{}", thread_names(&after));
+    assert_eq!(after["features"]["agents"]["commands"], 0);
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(file["ferrum.features.agents"], false);
+    // the routine itself stays in the store (turning Agents on does not delete it)
+    assert_eq!(store(&e).load().unwrap().len(), 1);
+    // the question the user answered is not announced again as a settings change
+    assert!(!after["toasts"].to_string().contains("was turned off in the settings"), "{}", after["toasts"]);
+}
+
+#[test]
+fn hand_edit_turning_agents_off_unregisters_routines() {
+    let e = setup(json!([]));
+    let r = enabled_routine(&e, "r0000000000a2");
+    store(&e).save(std::slice::from_ref(&r)).unwrap();
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    s["ferrum.features.agents"] = json!(false);
+    let script = format!("settle\nwait 500\nwrite-file {} {}\nwait-state 10000 /features/agents/on false\nwait 1500\n{}", e.cfg.join("settings.json").display(), s, dump(&e, "a.json"));
+    let (code, out) = window(&e, &script, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "a.json");
+    assert!(st["modal"].is_null(), "{}", st["modal"]);
+    let log = os_log(&e);
+    assert!(log.contains(r#""disable","--now","ferrum-routine-r0000000000a2.timer""#), "{log}");
+    assert!(st["toasts"].to_string().contains("Agents was turned off in the settings. 1 scheduled routines were removed from the system scheduler."), "{}", st["toasts"]);
+    assert_eq!(st["agent"]["customize"]["routines"]["timers"], 0);
+    // with no enabled routine the same edit says nothing
+    let e = setup(json!([]));
+    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    s["ferrum.features.agents"] = json!(false);
+    let script = format!("settle\nwrite-file {} {}\nwait-state 10000 /features/agents/on false\nwait 500\n{}", e.cfg.join("settings.json").display(), s, dump(&e, "a.json"));
+    let (code, out) = window(&e, &script, Some(now()));
+    assert_eq!(code, 0, "{out}");
+    assert!(!state(&e, "a.json")["toasts"].to_string().contains("turned off in the settings"));
+    assert!(!os_log(&e).contains("disable"));
+}
+
+#[test]
+fn a_running_agent_turn_is_asked_about_then_stopped() {
+    let ask = json!({"ask": {"subtype":"can_use_tool","tool_name":"Edit","tool_use_id":"te","input":{"file_path":"a.txt","old_string":"hello","new_string":"bye"}},
+        "id": "r1", "allow": [{"text": "done"}], "deny": [{"text": "refused"}]});
+    let e = setup(json!([[ask]]));
+    let open = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/claude-code == \"ready\"\n";
+    let s = format!(
+        "{open}cmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 15000 /agent/cards >= 1\n{}{}{CANCEL}wait 500\n{}{}{PRIMARY}wait-state 10000 /features/agents/on false\nwait 2500\n{}",
+        disable_agents(),
+        dump(&e, "ask.json"),
+        dump(&e, "cancelled.json"),
+        disable_agents(),
+        dump(&e, "after.json"),
+    );
+    let (code, out) = window(&e, &s, None);
+    assert_eq!(code, 0, "{out}");
+    let (ask, cancelled, after) = (state(&e, "ask.json"), state(&e, "cancelled.json"), state(&e, "after.json"));
+    assert_eq!(ask["modal"]["message"], "Stop the running agent turn?", "{}", ask["modal"]);
+    assert_eq!(ask["modal"]["detail"], "Agents are being turned off.");
+    assert_eq!(ask["modal"]["buttons"], json!(["Stop and turn off", "Cancel"]));
+    // Cancel: the turn goes on, the switch is on
+    assert_eq!(cancelled["features"]["agents"]["on"], true);
+    assert!(cancelled["agent"]["cards"].as_array().map_or(0, Vec::len) >= 1, "{}", cancelled["agent"]["cards"]);
+    // Stop and turn off: no agent, no child, no agent thread
+    assert_eq!(after["features"]["agents"]["on"], false);
+    assert_eq!(after["agent"]["conns"].as_array().map_or(0, Vec::len), 0, "{}", after["agent"]["conns"]);
+    assert_eq!(after["process"]["children"].as_array().map_or(0, Vec::len), 0, "{}", after["process"]["children"]);
+    // (`ferrum-agent-sample` is the process-wide sampler of `ferrum-agent`: one thread, blocked in a
+    // `recv`, started by the first agent output of the process and shared by every window; Agents
+    // turning off cannot end it. It is the only agent thread left.)
+    let left: Vec<String> = after["process"]["threadNames"].as_array().unwrap().iter().filter_map(|v| v.as_str()).filter(|n| n.starts_with("ferrum-agent") || n.starts_with("acp-")).map(str::to_string).collect();
+    assert!(left.iter().all(|n| n == "ferrum-agent-sa"), "{left:?}");
+    assert!(after["auxViews"].as_array().unwrap().is_empty());
+}

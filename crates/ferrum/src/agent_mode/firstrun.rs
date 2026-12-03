@@ -260,12 +260,12 @@ pub fn register(wb: &mut Workbench) {
     use crate::commands::Command;
     let c = &mut wb.commands;
     // With Agents off there is nothing to choose: the command stays (a script may run it) but
-    // is not in the palette.
-    let mut choose = Command::new(CHOOSE, "Choose How Ferrum Starts...", |wb, _cx, _| choose_startup_pick(wb)).category("Ferrum");
-    if !wb.features.on(crate::features::Feature::Agents) {
-        choose = choose.hidden();
-    }
-    c.register(choose);
+    // is not in the palette (it is again when Agents is switched on).
+    c.register(
+        Command::new(CHOOSE, "Choose How Ferrum Starts...", |wb, _cx, _| choose_startup_pick(wb))
+            .category("Ferrum")
+            .palette_when(|wb| wb.features.on(crate::features::Feature::Agents)),
+    );
     // Scripted tests: the first-run page over the started window (a scripted run never
     // asks).
     c.register(

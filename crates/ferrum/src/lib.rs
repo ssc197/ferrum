@@ -42,6 +42,7 @@ pub mod terminal;
 pub mod theme;
 pub mod tooltip;
 pub mod trust;
+pub mod url_handler;
 pub mod view_kit;
 pub mod wscript;
 pub mod workbench;

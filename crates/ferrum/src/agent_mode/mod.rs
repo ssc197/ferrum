@@ -95,33 +95,28 @@ pub fn is_agent(wb: &Workbench) -> bool {
     wb.mode == WindowMode::Agent
 }
 
+/// The commands of Agent Mode. Only the first-run commands are core: the
+/// rest belong to Agents ([`register_agents`], run by `features::install`).
 pub fn register(wb: &mut Workbench) {
-    use crate::commands::Command;
-    use crate::features::Feature;
-    // Only Agent Mode's own registrations belong to Agents. The first-run commands stay core:
-    // a fresh install with Agents off still reaches the end of its first run.
-    let agents = wb.features.on(Feature::Agents);
-    if agents {
-        wb.commands.begin_feature(Feature::Agents);
-        let c = &mut wb.commands;
-        c.register(
-            Command::new(OPEN_IN_EDITOR, "Open in Editor", |wb, cx, args| {
-                let file = args.get("file").and_then(Value::as_str).map(PathBuf::from);
-                open_in_editor(wb, cx, file);
-            })
-            .category("Ferrum"),
-        );
-        c.register(Command::new(SWITCH_TO_AGENT, "Switch to Agent Mode", |wb, cx, _| enter_agent(wb, cx)).category("Ferrum"));
-        nav::register(wb);
-        pane::register(wb);
-        wb.commands.end_feature();
-    }
     firstrun::register(wb);
-    if agents {
-        wb.commands.begin_feature(Feature::Agents);
-        projects::register(wb);
-        wb.commands.end_feature();
-    }
+}
+
+/// Agent Mode's own registrations: they belong to Agents, so they are made inside the feature's
+/// command scope (`features::install`), at start-up with Agents on or when it is switched on.
+pub fn register_agents(wb: &mut Workbench) {
+    use crate::commands::Command;
+    let c = &mut wb.commands;
+    c.register(
+        Command::new(OPEN_IN_EDITOR, "Open in Editor", |wb, cx, args| {
+            let file = args.get("file").and_then(Value::as_str).map(PathBuf::from);
+            open_in_editor(wb, cx, file);
+        })
+        .category("Ferrum"),
+    );
+    c.register(Command::new(SWITCH_TO_AGENT, "Switch to Agent Mode", |wb, cx, _| enter_agent(wb, cx)).category("Ferrum"));
+    nav::register(wb);
+    pane::register(wb);
+    projects::register(wb);
 }
 
 /// Agent Mode's start-up instead of `open_start_paths`: with a

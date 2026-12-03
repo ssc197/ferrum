@@ -7,6 +7,7 @@
 //! switches and reads them: the places that obey them come in later tasks.
 
 use crate::workbench::Workbench;
+use ferrum_gfx::Cx;
 use ferrum_workspace::Settings;
 use ferrum_workspace::settings::lookup;
 use serde_json::{Map, Value, json};
@@ -230,9 +231,9 @@ pub fn refused_sites() -> Vec<&'static str> {
 
 /// Install a feature: run its install function inside the feature's command scope, record the
 /// views it registers in `wb.feature_views`, once per process. A feature that is off is not
-/// installed at all: no view, extension, decoration, subscription or command. The switches
-/// are read once at start-up, so a feature that is off stays uninstalled until a later task
-/// installs it live.
+/// installed at all: no view, extension, decoration, subscription or command. A feature switched
+/// on later in the window is installed then ([`apply`]); one that was installed and switched off
+/// again keeps its commands (the registry hides them) and its views wait in `wb.feature_stash`.
 pub fn install(wb: &mut Workbench, f: Feature) {
     if !wb.features.on(f) || wb.features_installed.on(f) {
         return;
@@ -241,7 +242,11 @@ pub fn install(wb: &mut Workbench, f: Feature) {
     wb.commands.begin_feature(f);
     wb.installing = Some(f);
     match f {
-        Feature::Agents => crate::agent::install(wb),
+        Feature::Agents => {
+            crate::agent::install(wb);
+            // Agent Mode's own commands belong to Agents; its first-run commands stay core.
+            crate::agent_mode::register_agents(wb);
+        }
         // The Collaboration commands are registered, tagged, with the built-in ones.
         Feature::Collaboration => {}
         // Not built in this tree yet.
@@ -253,11 +258,362 @@ pub fn install(wb: &mut Workbench, f: Feature) {
     wb.commands.end_feature();
 }
 
+// ------------------------------------------------------------------------------------- live switch
+
+/// The one place the feature state changes: both copies, the window's and the command registry's.
+pub fn set_state(wb: &mut Workbench, new: Features) {
+    wb.features = new;
+    wb.commands.set_features(new);
+}
+
+/// A view a switched-off feature registered, kept (not dropped) until the feature is switched on.
+pub enum StashedView {
+    Sidebar(Box<dyn crate::workbench::views::SidebarView>),
+    Aux(Box<dyn crate::workbench::views::SidebarView>),
+    Panel(Box<dyn crate::workbench::views::PanelView>),
+}
+
+pub struct Stashed {
+    pub feature: Feature,
+    pub id: &'static str,
+    /// Where it sat in its host, so that it comes back in the same place.
+    pub index: usize,
+    pub view: StashedView,
+}
+
+fn take_from<V: ?Sized>(host: &mut crate::workbench::views::ViewHost<V>, id: &'static str) -> Option<(usize, Box<V>)> {
+    let i = host.index_of(id)?;
+    // (A view that is out of its slot, running, is left where it is.)
+    let v = host.views.get_mut(i)?.take()?;
+    host.views.remove(i);
+    host.ids.remove(i);
+    if host.active > i {
+        host.active -= 1;
+    } else if host.active == i {
+        host.active = 0;
+    }
+    Some((i, v))
+}
+
+fn put_back<V: ?Sized>(host: &mut crate::workbench::views::ViewHost<V>, id: &'static str, index: usize, v: Box<V>) {
+    if host.index_of(id).is_some() {
+        return;
+    }
+    let at = index.min(host.ids.len());
+    host.ids.insert(at, id);
+    host.views.insert(at, Some(v));
+    if host.active >= at && host.ids.len() > 1 {
+        host.active += 1;
+    }
+}
+
+/// Take the views `f` registered out of the side bars and the panel.
+fn stash_views(wb: &mut Workbench, f: Feature) {
+    // Last registered first: each view's index is then the one it had when all were there.
+    let ids: Vec<&'static str> = wb.feature_views.iter().rev().filter(|(g, _)| *g == f).map(|(_, id)| *id).collect();
+    let mut found: Vec<Stashed> = Vec::new();
+    for id in ids {
+        if let Some((index, v)) = take_from(&mut wb.sidebar, id) {
+            found.push(Stashed { feature: f, id, index, view: StashedView::Sidebar(v) });
+        }
+        if let Some((index, v)) = take_from(&mut wb.aux, id) {
+            found.push(Stashed { feature: f, id, index, view: StashedView::Aux(v) });
+        }
+        if let Some((index, v)) = take_from(&mut wb.panel, id) {
+            found.push(Stashed { feature: f, id, index, view: StashedView::Panel(v) });
+        }
+    }
+    wb.feature_stash.extend(found);
+    // A side bar with nothing in it is not shown.
+    if wb.aux.views.is_empty() {
+        wb.aux.visible = false;
+        if wb.focus == crate::workbench::Focus::Aux {
+            wb.focus = crate::workbench::Focus::Editor;
+        }
+    }
+}
+
+/// Put the views of `f` back where they were.
+fn unstash_views(wb: &mut Workbench, f: Feature) {
+    let (mine, rest): (Vec<Stashed>, Vec<Stashed>) = std::mem::take(&mut wb.feature_stash).into_iter().partition(|s| s.feature == f);
+    wb.feature_stash = rest;
+    let mut mine = mine;
+    // Lowest index first: each goes in at its own place.
+    mine.sort_by_key(|s| s.index);
+    for s in mine {
+        match s.view {
+            StashedView::Sidebar(v) => put_back(&mut wb.sidebar, s.id, s.index, v),
+            StashedView::Aux(v) => put_back(&mut wb.aux, s.id, s.index, v),
+            StashedView::Panel(v) => put_back(&mut wb.panel, s.id, s.index, v),
+        }
+    }
+}
+
+/// What is in use in the window that turning `f` off would stop: a question for each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ask {
+    pub message: String,
+    pub detail: String,
+    /// The first button; the second is always Cancel.
+    pub button: &'static str,
+}
+
+/// The routines that are enabled (they run on a schedule).
+fn enabled_routines(wb: &Workbench) -> usize {
+    wb.agent.custom.routines.list.iter().filter(|r| r.enabled).count()
+}
+
+/// A remote window of this process that Remote development owns (a collaboration guest window is
+/// Collaboration's).
+fn remote_window(wb: &Workbench) -> bool {
+    wb.host.is_remote() && !wb.host.is_collab()
+}
+
+/// The questions to ask before `f` is turned off, in the order they are asked.
+pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
+    let mut out = Vec::new();
+    match f {
+        Feature::Collaboration => {
+            if wb.collab.host.is_some() || wb.collab.guest.is_some() {
+                out.push(Ask { message: "End the collaboration session to turn Collaboration off?".into(), detail: String::new(), button: "End session and turn off" });
+            }
+        }
+        Feature::Agents => {
+            if wb.agent.conns.keys().any(|a| crate::agent::send::turn_running(wb, a)) {
+                out.push(Ask { message: "Stop the running agent turn?".into(), detail: "Agents are being turned off.".into(), button: "Stop and turn off" });
+            }
+            let n = enabled_routines(wb);
+            if n > 0 {
+                out.push(Ask {
+                    message: format!("{n} scheduled routines will stop."),
+                    detail: "They are removed from the system scheduler. Turning Agents on again does not restore them.".into(),
+                    button: "Turn off",
+                });
+            }
+        }
+        Feature::Remote => {
+            if remote_window(wb) {
+                out.push(Ask { message: "Turning Remote development off closes the remote folder of this window.".into(), detail: String::new(), button: "Close folder and turn off" });
+            }
+        }
+        Feature::LanguageServers | Feature::Vault => {}
+    }
+    out
+}
+
+/// Turn `f` on or off from the user's own action (a command, a button): when something is in use
+/// the user is asked first, one modal question at a time, and Cancel leaves everything as it was and
+/// writes nothing. Then the user setting is written and the change applied. Turning on only changes
+/// the setting.
+pub fn set(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
+    if f == Feature::Vault && !VAULT_SWITCH_BUILT {
+        wb.notify(crate::notify::Level::Info, "Vault cannot be switched in this build.");
+        return;
+    }
+    if wb.features.on(f) == on {
+        return;
+    }
+    let asks = if on { Vec::new() } else { in_use(wb, f) };
+    if asks.is_empty() {
+        commit(wb, cx, f, on);
+    } else {
+        ask_then_commit(wb, f, asks);
+    }
+}
+
+/// Ask the first of `asks` (never empty); the answer to the last one commits.
+fn ask_then_commit(wb: &mut Workbench, f: Feature, mut asks: Vec<Ask>) {
+    let ask = asks.remove(0);
+    let m = crate::modal::Modal::new(&ask.message, &ask.detail, &[ask.button, "Cancel"], 1, move |wb, cx, i| {
+        if i != 0 {
+            return;
+        }
+        if asks.is_empty() {
+            commit(wb, cx, f, false);
+        } else {
+            ask_then_commit(wb, f, asks);
+        }
+    });
+    wb.show_modal(m);
+}
+
+/// Write the user setting and apply what it says now.
+fn commit(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
+    let write = |wb: &mut Workbench, key: &str| match wb.settings.set_user(key, Value::Bool(on)) {
+        Ok(()) => true,
+        Err(e) => {
+            wb.notify(crate::notify::Level::Error, &format!("Could not save settings: {e:#}"));
+            false
+        }
+    };
+    if !write(wb, f.setting()) {
+        return;
+    }
+    // The older switch of Agents also keeps them off: turning them on clears it.
+    if f == Feature::Agents && on && lookup(wb.settings.user_layer(), "ferrum.agent.enabled") == Some(Value::Bool(false)) && !write(wb, "ferrum.agent.enabled") {
+        return;
+    }
+    let new = Features::from_user(&wb.settings);
+    change(wb, cx, new, false);
+    wb.apply_settings(cx);
+}
+
+/// The settings were reloaded (a hand edit, the Settings editor, a folder opened): bring the window
+/// to the switches they say. No question is asked: nobody clicked. What is in use is stopped.
+pub fn apply(wb: &mut Workbench, cx: &mut Cx, new: Features) {
+    change(wb, cx, new, true);
+}
+
+/// `announce`: the change came from the settings, not from an answer: say what was done to the
+/// routines.
+fn change(wb: &mut Workbench, cx: &mut Cx, new: Features, announce: bool) {
+    let old = wb.features;
+    if new == old {
+        return;
+    }
+    for f in Feature::ALL {
+        if old.on(f) && !new.on(f) {
+            turn_off(wb, cx, f, announce);
+        }
+    }
+    for f in Feature::ALL {
+        if !old.on(f) && new.on(f) {
+            turn_on(wb, cx, f);
+        }
+    }
+    wb.update_builtin_status();
+    cx.request_redraw();
+}
+
+fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
+    log::info!("{} turned off", f.title());
+    match f {
+        Feature::Agents => {
+            // Before the switch changes: afterwards these paths are refused. The routines leave the
+            // OS scheduler (on its own thread), and the history writer gets its last write.
+            let n = enabled_routines(wb);
+            let ids: Vec<String> = wb.agent.custom.routines.list.iter().filter(|r| r.enabled && r.when_closed).map(|r| r.id.clone()).collect();
+            for id in ids {
+                crate::routines::unregister(wb, &id);
+            }
+            crate::agent::history::flush_and_stop(wb);
+            // A window in Agent Mode is only a chat: it becomes the IDE before the chat goes.
+            if wb.mode == crate::agent_mode::WindowMode::Agent {
+                crate::agent_mode::open_in_editor(wb, cx, None);
+            }
+            set_state(wb, wb.features.with(f, false));
+            crate::agent::stop_all(wb, "Agents turned off");
+            crate::routines::stop(wb);
+            stash_views(wb, f);
+            if announce && n > 0 {
+                wb.notify(crate::notify::Level::Info, &format!("Agents was turned off in the settings. {n} scheduled routines were removed from the system scheduler."));
+            }
+        }
+        Feature::Collaboration => {
+            set_state(wb, wb.features.with(f, false));
+            if wb.collab.host.is_some() {
+                crate::collab::session::end(wb, 1);
+            }
+            if wb.collab.guest.is_some() {
+                crate::collab::guest::leave(wb, cx);
+            }
+            sync_url_handler(wb, false);
+            stash_views(wb, f);
+        }
+        Feature::Remote => {
+            set_state(wb, wb.features.with(f, false));
+            if remote_window(wb) {
+                // Through the unsaved-changes prompt: if the user keeps the window, it stays what it
+                wb.switch_host(cx, crate::host::ui::HostTarget::Local(None));
+            }
+            stash_views(wb, f);
+        }
+        Feature::LanguageServers => {
+            set_state(wb, wb.features.with(f, false));
+            crate::lsp::stop_all(wb, "Language servers turned off");
+            stash_views(wb, f);
+        }
+        Feature::Vault => {
+            set_state(wb, wb.features.with(f, false));
+            stash_views(wb, f);
+        }
+    }
+}
+
+fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
+    log::info!("{} turned on", f.title());
+    set_state(wb, wb.features.with(f, true));
+    if wb.features_installed.on(f) {
+        unstash_views(wb, f);
+    } else {
+        install(wb, f);
+    }
+    match f {
+        Feature::Agents => {
+            crate::agent::reload_settings(wb);
+            wb.agent.chat_dirty = true;
+            crate::routines::resume(wb);
+        }
+        Feature::Collaboration => sync_url_handler(wb, true),
+        Feature::LanguageServers => crate::lsp::settings_changed(wb),
+        Feature::Remote | Feature::Vault => {}
+    }
+}
+
+/// Collaboration was switched: register or remove the `ferrum://` handler, on its own thread.
+fn sync_url_handler(wb: &Workbench, on: bool) {
+    if let (Some(reg), Ok(exe)) = (wb.url_handler.clone(), std::env::current_exe()) {
+        crate::url_handler::sync(reg, on, exe);
+    }
+}
+
+/// At start-up with Collaboration on: the key may have been removed (an MSI uninstall, also during an
+/// upgrade) or name a copy that moved. The thread writes only when the command is missing or wrong.
+pub fn url_handler_at_start(wb: &Workbench) {
+    if wb.features.on(Feature::Collaboration) {
+        sync_url_handler(wb, true);
+    }
+}
+
+/// `ferrum.features.enable` / `ferrum.features.disable` (core commands, category "Extensions").
+pub fn register_commands(r: &mut crate::commands::CommandRegistry) {
+    use crate::commands::Command;
+    for (id, title, on) in [("ferrum.features.enable", "Enable Built-in Feature...", true), ("ferrum.features.disable", "Disable Built-in Feature...", false)] {
+        r.register(
+            Command::new(id, title, move |wb, cx, a| match a.get("id").and_then(Value::as_str).and_then(Feature::from_id) {
+                Some(f) => set(wb, cx, f, on),
+                None => pick(wb, on),
+            })
+            .category("Extensions"),
+        );
+    }
+}
+
+/// Without an argument: a quick pick of the features that can change.
+fn pick(wb: &mut Workbench, on: bool) {
+    use crate::quick_input::QuickItem;
+    let items: Vec<QuickItem> = Feature::ALL
+        .into_iter()
+        .filter(|f| *f != Feature::Vault || VAULT_SWITCH_BUILT)
+        .filter(|f| wb.features.on(*f) != on)
+        .map(|f| QuickItem { label: f.title().to_string(), id: f.id().to_string(), ..Default::default() })
+        .collect();
+    if items.is_empty() {
+        wb.notify(crate::notify::Level::Info, if on { "Every built-in feature is already on." } else { "Every built-in feature is already off." });
+        return;
+    }
+    crate::quick_input::open_pick(wb, if on { "Enable a built-in feature" } else { "Disable a built-in feature" }, items, move |wb, cx, it| {
+        if let Some(f) = Feature::from_id(&it.id) {
+            set(wb, cx, f, on);
+        }
+    });
+}
+
 /// Scripted tests only: `workbench.test.featureEntry {"feature": "<id>", "entry": "<name>"}` calls
 /// a feature's entry point directly, bypassing the command table (which hides a switched-off
 /// feature's commands), to prove that the entry point itself refuses. `"switchOff": true` first
-/// turns the feature off in this window, in `wb.features` and in the command table's copy (what a
-/// live switch will do to both; it installs or removes nothing). Entries, per feature:
+/// changes the state alone ([`set_state`]) and stops nothing: it makes the window a live switch never
+/// leaves (a connected remote window with Remote off), to prove the guards that stand behind it. Entries, per feature:
 /// collaboration `start` (default), `join` (`"link"`), `copyLinkSsh`, `begin`, `retry`;
 /// agents `detect`, `start`, `probe` (the guard's starters, history, `@` search, customize),
 /// `spawnWindow`, `routine:<register|unregister|run|timer|cloud>` (`"id"`, `"routine"`);
@@ -270,8 +626,7 @@ pub fn register_test_entry(wb: &mut Workbench) {
         Command::new("workbench.test.featureEntry", "Feature Entry Point (test)", |wb, cx, a| {
             let Some(f) = a.get("feature").and_then(Value::as_str).and_then(Feature::from_id) else { return };
             if a.get("switchOff").and_then(Value::as_bool).unwrap_or(false) {
-                wb.features = wb.features.with(f, false);
-                wb.commands.set_features(wb.features);
+                set_state(wb, wb.features.with(f, false));
             }
             let entry = a.get("entry").and_then(Value::as_str).unwrap_or("");
             let link = a.get("link").and_then(Value::as_str).unwrap_or("");

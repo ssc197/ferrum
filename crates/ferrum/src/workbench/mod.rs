@@ -666,7 +666,8 @@ pub struct Workbench {
     pub workspace: Option<Workspace>,
     pub watcher: Option<Watcher>,
     pub settings: Settings,
-    /// Which built-in features are on (read from the user settings at startup).
+    /// Which built-in features are on (read from the user settings at startup; `features::apply` follows a
+    /// change of the settings, and `features::set_state` is the one place both copies change).
     pub features: crate::features::Features,
     /// Which features [`crate::features::install`] has installed (a process installs each once).
     pub features_installed: crate::features::Features,
@@ -674,6 +675,12 @@ pub struct Workbench {
     pub installing: Option<crate::features::Feature>,
     /// The views each feature registered, by view id.
     pub feature_views: Vec<(crate::features::Feature, &'static str)>,
+    /// The views of a feature that is switched off, kept until it is switched on again.
+    pub feature_stash: Vec<crate::features::Stashed>,
+    /// Where the `ferrum://` handler is registered (Collaboration on: registered; off: removed): the
+    /// per-user registry key on Windows, a recording fake in every scripted or headless run, `None`
+    /// elsewhere.
+    pub url_handler: Option<std::sync::Arc<dyn crate::url_handler::Registry>>,
     pub store: StateStore,
     pub extensions: Vec<Box<dyn EditorExtension>>,
     pub overlays: Vec<Box<dyn EditorOverlay>>,
@@ -882,6 +889,8 @@ impl Workbench {
             features_installed: crate::features::Features::none(),
             installing: None,
             feature_views: Vec::new(),
+            feature_stash: Vec::new(),
+            url_handler: crate::url_handler::for_process(start.test_mode || start.headless || start.model.is_some()),
             store,
             extensions: Vec::new(),
             overlays: Vec::new(),
@@ -993,6 +1002,8 @@ impl Workbench {
         }
         wb.register_builtin_views();
         crate::agent_mode::register(&mut wb);
+        // The `ferrum://` handler: written only when it is missing or names another program.
+        crate::features::url_handler_at_start(&wb);
         wb.apply_settings(cx);
         wb.load_ui_state_global();
         if startup == crate::agent_mode::firstrun::Startup::Ask {
@@ -1232,6 +1243,11 @@ impl Workbench {
     // ------------------------------------------------------------------ settings
 
     pub fn apply_settings(&mut self, cx: &mut Cx) {
+        // A changed `ferrum.features.*` (a hand edit, the Settings editor) takes effect at once.
+        let switches = crate::features::Features::from_user(&self.settings);
+        if switches != self.features {
+            crate::features::apply(self, cx, switches);
+        }
         let s = &self.settings;
         let defaults = ferrum_workspace::settings::default_settings();
         let user_set = |k: &str| s.value(k) != defaults.get(k).cloned().unwrap_or(Value::Null);
@@ -1367,12 +1383,14 @@ impl Workbench {
         self.toasts.push(level, message);
     }
 
-    /// "<Feature> is turned off." for a start argument that named it: sticky, with [Cancel]
-    /// Writes nothing; keeps nothing of the argument.
+    /// "<Feature> is turned off." for a start argument that named it: sticky, with [Turn on] (which
+    /// only changes the user setting: it never follows the link or starts what was refused) and
+    /// [Cancel]. Writes nothing; keeps nothing of the argument.
     pub fn notify_feature_off(&mut self, f: crate::features::Feature) {
         let message = format!("{} is turned off.", f.title());
         log::info!("{message}");
-        self.toasts.push_keyed("ferrum.feature.off", Level::Info, &message, vec![crate::notify::ToastAction::new("Cancel", "", Value::Null)], true);
+        let turn_on = crate::notify::ToastAction::new("Turn on", "ferrum.features.enable", serde_json::json!({"id": f.id()}));
+        self.toasts.push_keyed("ferrum.feature.off", Level::Info, &message, vec![turn_on, crate::notify::ToastAction::new("Cancel", "", Value::Null)], true);
     }
 
     // ------------------------------------------------------------------ commands
