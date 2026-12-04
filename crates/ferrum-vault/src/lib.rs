@@ -15,11 +15,13 @@
 //! the vault and the engine, takes commands and sends secret-free snapshots).
 //!
 //! The agent side: [`openapi`] (the reduced OpenAPI document: JSON only, bounded, `$ref`s
-//! resolved within a byte budget, stored privately).
+//! resolved within a byte budget, stored privately), [`hub`] (the `ferrum` MCP server as a
+//! pure state machine: initialize, tools/list, strict argument checks).
 
 pub mod engine;
 pub mod fake_http;
 pub mod filter;
+pub mod hub;
 pub mod import;
 pub mod keystore;
 pub mod log;

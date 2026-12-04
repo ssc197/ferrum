@@ -1,0 +1,167 @@
+{
+ "tools": [
+  {
+   "name": "list_connections",
+   "description": "List the HTTP API connections the user turned on for this folder. Returns names, environments and rules, never credentials. Filter by template, project and environment; without filters you get a summary per template.",
+   "annotations": {
+    "readOnlyHint": true
+   },
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+     "template": {
+      "type": "string",
+      "maxLength": 32
+     },
+     "project": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Exact name, or a prefix ending in *"
+     },
+     "environment": {
+      "type": "string",
+      "maxLength": 32
+     },
+     "query": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Substring of a project name or label"
+     },
+     "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "default": 50
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 128
+     }
+    }
+   }
+  },
+  {
+   "name": "describe_connection",
+   "description": "What the user wrote about a connection and, when an OpenAPI document is attached, its operations. Call without 'operation' for the notes and the operation index; with 'search' to filter the index; with 'operation' for one operation's parameters and body schema.",
+   "annotations": {
+    "readOnlyHint": true
+   },
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "template"
+    ],
+    "properties": {
+     "template": {
+      "type": "string",
+      "maxLength": 32
+     },
+     "search": {
+      "type": "string",
+      "maxLength": 64
+     },
+     "operation": {
+      "type": "string",
+      "maxLength": 300,
+      "description": "\"METHOD /path/{template}\" exactly as listed"
+     },
+     "cursor": {
+      "type": "string",
+      "maxLength": 128
+     }
+    }
+   }
+  },
+  {
+   "name": "fetch",
+   "description": "Send one HTTP request to a connection. Ferrum adds the credentials and sends it only to that connection's base URL. GET and HEAD may run without asking; any other method is shown to the user for approval first. For several related changes use propose_plan instead.",
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "connection",
+     "method",
+     "path"
+    ],
+    "properties": {
+     "connection": {
+      "type": "string",
+      "maxLength": 140,
+      "description": "template/project/environment, exactly as list_connections returns it"
+     },
+     "method": {
+      "type": "string",
+      "enum": [
+       "GET",
+       "HEAD",
+       "POST",
+       "PUT",
+       "PATCH",
+       "DELETE"
+      ]
+     },
+     "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "Path under the base URL, starting with /. No query string here."
+     },
+     "query": {
+      "type": "object",
+      "maxProperties": 64,
+      "additionalProperties": {
+       "anyOf": [
+        {
+         "type": [
+          "string",
+          "number",
+          "boolean"
+         ]
+        },
+        {
+         "type": "array",
+         "maxItems": 64,
+         "items": {
+          "type": [
+           "string",
+           "number",
+           "boolean"
+          ]
+         }
+        }
+       ]
+      }
+     },
+     "headers": {
+      "type": "object",
+      "maxProperties": 8,
+      "additionalProperties": {
+       "type": "string",
+       "maxLength": 1024
+      }
+     },
+     "body": {
+      "description": "JSON value sent as the request body"
+     },
+     "body_text": {
+      "type": "string",
+      "description": "Raw body instead of 'body'; needs a Content-Type header"
+     },
+     "max_response_bytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 1048576,
+      "default": 262144
+     },
+     "reason": {
+      "type": "string",
+      "maxLength": 300,
+      "description": "One sentence shown to the user on the approval card"
+     }
+    }
+   }
+  }
+ ]
+}
