@@ -7,6 +7,7 @@
 //! [`MAX_OPERATION_BYTES`] and stops at [`REF_DEPTH`] levels. `servers` is dropped: the host
 //! of a request is the template's base URL and nothing in this document. JSON only
 
+use std::borrow::Cow;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,17 @@ pub const MAX_OPERATION_NAME: usize = 300;
 
 /// What is kept of the `components` object (nothing else is ever read).
 const COMPONENT_KEYS: [&str; 5] = ["schemas", "parameters", "requestBodies", "responses", "headers"];
+fn unescape(s: &str) -> Cow<'_, str> {
+    if s.contains('~') { Cow::Owned(s.replace("~1", "/").replace("~0", "~")) } else { Cow::Borrowed(s) }
+}
+
+/// A `$ref` longer than this is never looked up, and a kept one is cut to [`REF_NOTE_CHARS`].
+const MAX_REF_BYTES: usize = 1024;
+const REF_NOTE_CHARS: usize = 200;
+/// Component names longer than this are not kept (a `$ref` to one is "not resolved").
+const MAX_COMPONENT_NAME: usize = 256;
+/// The resolver's open containers; the output nests at most this deep plus the head.
+const MAX_NEST: usize = 64;
 const METHODS: [&str; 8] = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 /// The stored file is read up to this size and a larger reduced document is not saved.
 const MAX_STORED_BYTES: u64 = MAX_DOCUMENT_BYTES as u64;
@@ -41,6 +53,29 @@ pub struct Reduced {
     pub operations: Vec<Operation>,
     pub components: Map<String, Value>,
     pub dropped_long_names: usize,
+    /// Descriptions and summaries cut to [`MAX_DESCRIPTION_CHARS`] by `reduce`.
+    #[serde(default)]
+    pub descriptions_cut: usize,
+    /// Component names over 256 bytes that `reduce` did not keep.
+    #[serde(default)]
+    pub dropped_long_components: usize,
+}
+
+impl Reduced {
+    /// What `reduce` cut, in one sentence for the user, or `None` when nothing was cut.
+    pub fn cut_note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.dropped_long_names > 0 {
+            parts.push(format!("{} operations with names over {MAX_OPERATION_NAME} characters were left out", self.dropped_long_names));
+        }
+        if self.dropped_long_components > 0 {
+            parts.push(format!("{} components with names over {MAX_COMPONENT_NAME} characters were left out", self.dropped_long_components));
+        }
+        if self.descriptions_cut > 0 {
+            parts.push(format!("{} descriptions were cut to {MAX_DESCRIPTION_CHARS} characters", self.descriptions_cut));
+        }
+        (!parts.is_empty()).then(|| format!("{}.", parts.join("; ")))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,22 +109,36 @@ impl OpenApiError {
     }
 }
 
-/// Cut `s` to `max` characters, on a character boundary.
-fn cut(s: &mut String, max: usize) {
-    if let Some((i, _)) = s.char_indices().nth(max) {
-        s.truncate(i);
+/// Cut `s` to `max` characters, on a character boundary; whether it was cut.
+fn cut(s: &mut String, max: usize) -> bool {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => {
+            s.truncate(i);
+            true
+        }
+        None => false,
     }
 }
 
-/// Cut every string `description` and `summary` below `root`, with an explicit stack.
-fn cut_texts(root: &mut Value) {
+/// Clean everything below `root` with an explicit stack: every string `description` and
+/// `summary` is cut (counted in `cuts`), and `externalValue` is removed from the objects of
+/// an `examples` map (a URL the agent has no use for).
+fn clean(root: &mut Value, cuts: &mut usize) {
     let mut stack: Vec<&mut Value> = vec![root];
     while let Some(v) = stack.pop() {
         match v {
             Value::Object(m) => {
                 for (k, c) in m.iter_mut() {
                     match c {
-                        Value::String(s) if k == "description" || k == "summary" => cut(s, MAX_DESCRIPTION_CHARS),
+                        Value::String(s) if k == "description" || k == "summary" => *cuts += usize::from(cut(s, MAX_DESCRIPTION_CHARS)),
+                        Value::Object(ex) if k == "examples" => {
+                            for e in ex.values_mut() {
+                                if let Value::Object(e) = e {
+                                    e.remove("externalValue");
+                                }
+                            }
+                            stack.push(c);
+                        }
                         Value::Object(_) | Value::Array(_) => stack.push(c),
                         _ => {}
                     }
@@ -101,18 +150,60 @@ fn cut_texts(root: &mut Value) {
     }
 }
 
-fn text_of(v: Option<&Value>) -> String {
+/// A response object without its `links` (server URLs and operation references).
+fn clean_response(r: &mut Value, cuts: &mut usize) {
+    if let Value::Object(m) = r {
+        m.remove("links");
+    }
+    clean(r, cuts);
+}
+
+fn text_of(v: Option<&Value>, cuts: &mut usize) -> String {
     let mut s = v.and_then(Value::as_str).unwrap_or("").to_string();
-    cut(&mut s, MAX_DESCRIPTION_CHARS);
+    *cuts += usize::from(cut(&mut s, MAX_DESCRIPTION_CHARS));
     s
+}
+
+/// A writer that only counts: the serialized size of a value without building it.
+struct Counter(usize);
+
+impl io::Write for Counter {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0 += b.len();
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_len<T: Serialize + ?Sized>(v: &T) -> usize {
+    let mut c = Counter(0);
+    match serde_json::to_writer(&mut c, v) {
+        Ok(()) => c.0,
+        Err(_) => usize::MAX,
+    }
 }
 
 /// Reduce an OpenAPI 3.x JSON document. See the module docs for the bounds.
 pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
-    if bytes.len() > MAX_DOCUMENT_BYTES {
+    reduce_limited(bytes, MAX_DOCUMENT_BYTES)
+}
+
+/// [`reduce`] with the document limit as a parameter (the tests use a small one). Not part
+/// of the interface.
+#[doc(hidden)]
+pub fn reduce_limited(bytes: &[u8], limit: usize) -> Result<Reduced, OpenApiError> {
+    if bytes.len() > limit {
         return Err(OpenApiError::TooLarge);
     }
-    let doc: Value = serde_json::from_slice(bytes).map_err(|_| OpenApiError::NotJson)?;
+    let doc: Value = serde_json::from_slice(bytes).map_err(|e| {
+        if e.to_string().starts_with("recursion limit exceeded") {
+            OpenApiError::Invalid("The OpenAPI document is nested too deeply.".into())
+        } else {
+            OpenApiError::NotJson
+        }
+    })?;
     let Value::Object(mut doc) = doc else {
         return Err(OpenApiError::NotOpenApi3("This is not an OpenAPI 3 document: it is not a JSON object.".into()));
     };
@@ -120,10 +211,11 @@ pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
         Some(v) if v.starts_with("3.") => {}
         _ => return Err(OpenApiError::NotOpenApi3("This is not an OpenAPI 3 document: Ferrum reads OpenAPI 3.x.".into())),
     }
+    let mut cuts = 0usize;
     // `servers` is never read, anywhere: only the pieces below are taken from the document.
     let info = doc.get("info");
-    let title = text_of(info.and_then(|i| i.get("title")));
-    let version = text_of(info.and_then(|i| i.get("version")));
+    let title = text_of(info.and_then(|i| i.get("title")), &mut cuts);
+    let version = text_of(info.and_then(|i| i.get("version")), &mut cuts);
     let paths = match doc.remove("paths") {
         Some(Value::Object(p)) => p,
         Some(_) => return Err(OpenApiError::Invalid("The OpenAPI document's paths are not an object.".into())),
@@ -140,6 +232,10 @@ pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
     if count > MAX_OPERATIONS {
         return Err(OpenApiError::TooManyOperations(count));
     }
+    // Everything kept is moved out of the document except the path-level parameters, which
+    // are copied into each operation of their path: those copies are counted before they are
+    // made, on top of the size of the document.
+    let mut copied = 0usize;
     let mut operations = Vec::with_capacity(count);
     let mut dropped = 0usize;
     for (path, item) in paths {
@@ -151,6 +247,7 @@ pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
             Some(Value::Array(a)) => a,
             _ => Vec::new(),
         };
+        let shared_len = json_len(&shared);
         for m in METHODS {
             let Some(Value::Object(mut o)) = item.remove(m) else { continue };
             let op = format!("{} {}", m.to_ascii_uppercase(), path);
@@ -158,13 +255,17 @@ pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
                 dropped += 1;
                 continue;
             }
+            copied = copied.saturating_add(shared_len);
+            if bytes.len().saturating_add(copied) > limit {
+                return Err(OpenApiError::TooLarge);
+            }
             let mut parameters = shared.clone();
             if let Some(Value::Array(a)) = o.remove("parameters") {
                 parameters.extend(a);
             }
             let summary = match o.get("summary").and_then(Value::as_str) {
-                Some(s) if !s.is_empty() => text_of(o.get("summary")),
-                _ => text_of(o.get("description")),
+                Some(s) if !s.is_empty() => text_of(o.get("summary"), &mut cuts),
+                _ => text_of(o.get("description"), &mut cuts),
             };
             let request_body = o.remove("requestBody");
             let responses = match o.remove("responses") {
@@ -173,28 +274,47 @@ pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
             };
             let mut op = Operation { op, summary, parameters, request_body, responses };
             for p in &mut op.parameters {
-                cut_texts(p);
+                clean(p, &mut cuts);
             }
             if let Some(b) = &mut op.request_body {
-                cut_texts(b);
+                clean(b, &mut cuts);
             }
             for r in op.responses.values_mut() {
-                cut_texts(r);
+                clean_response(r, &mut cuts);
             }
             operations.push(op);
         }
     }
     let mut components = Map::new();
+    let mut long_components = 0usize;
     if let Some(Value::Object(c)) = doc.remove("components") {
         for (k, v) in c {
-            if COMPONENT_KEYS.contains(&k.as_str()) && v.is_object() {
-                let mut v = v;
-                cut_texts(&mut v);
-                components.insert(k, v);
+            if !COMPONENT_KEYS.contains(&k.as_str()) {
+                continue;
             }
+            let Value::Object(kind) = v else { continue };
+            let mut kept = Map::new();
+            for (name, mut def) in kind {
+                if name.len() > MAX_COMPONENT_NAME {
+                    long_components += 1;
+                    continue;
+                }
+                if k == "responses" {
+                    clean_response(&mut def, &mut cuts);
+                } else {
+                    clean(&mut def, &mut cuts);
+                }
+                kept.insert(name, def);
+            }
+            components.insert(k, Value::Object(kept));
         }
     }
-    Ok(Reduced { title, version, operations, components, dropped_long_names: dropped })
+    let r = Reduced { title, version, operations, components, dropped_long_names: dropped, descriptions_cut: cuts, dropped_long_components: long_components };
+    // What `save` would write must fit what `load` reads.
+    if json_len(&r) > limit {
+        return Err(OpenApiError::TooLarge);
+    }
+    Ok(r)
 }
 
 /// Lower-case hex SHA-256.
@@ -290,9 +410,6 @@ struct Resolver<'a> {
     truncated: bool,
 }
 
-fn ser_len(s: &str) -> usize {
-    serde_json::to_string(s).map(|t| t.len()).unwrap_or(usize::MAX)
-}
 
 impl<'a> Resolver<'a> {
     fn charge(&mut self, cost: usize) -> bool {
@@ -306,14 +423,18 @@ impl<'a> Resolver<'a> {
 
     /// `#/components/<kind>/<name>...` as a JSON pointer into the kept components; nothing
     /// else is followed.
-    fn lookup(&self, r: &str) -> Option<&'a Value> {
+    /// A ref over [`MAX_REF_BYTES`] is not looked up; every lookup is charged its length.
+    fn lookup(&mut self, r: &str) -> Option<&'a Value> {
+        if r.len() > MAX_REF_BYTES || !self.charge(r.len()) {
+            return None;
+        }
         let rest = r.strip_prefix("#/components/")?;
-        let mut segs = rest.split('/').map(|s| s.replace("~1", "/").replace("~0", "~"));
+        let mut segs = rest.split('/').map(unescape);
         let first = segs.next()?;
-        let mut cur: &'a Value = self.components.get(&first)?;
+        let mut cur: &'a Value = self.components.get(first.as_ref())?;
         for s in segs {
             cur = match cur {
-                Value::Object(m) => m.get(&s)?,
+                Value::Object(m) => m.get(s.as_ref())?,
                 Value::Array(a) => a.get(s.parse::<usize>().ok()?)?,
                 _ => return None,
             };
@@ -324,8 +445,7 @@ impl<'a> Resolver<'a> {
     fn leaf_cost(&self, v: &Value) -> Option<usize> {
         match v {
             Value::String(s) if s.len() > MAX_OPERATION_BYTES => None,
-            Value::String(s) => Some(ser_len(s)),
-            other => Some(other.to_string().len()),
+            other => Some(json_len(other)),
         }
     }
 
@@ -347,7 +467,7 @@ impl<'a> Resolver<'a> {
                     Frame::Arr { it, .. } => it.next().map(|v| (None, v)),
                 };
                 if let Some((key, child)) = next {
-                    let sep = key.map_or(1, |k| ser_len(k).saturating_add(2));
+                    let sep = key.map_or(1, |k| json_len(k).saturating_add(2));
                     if !self.charge(sep) {
                         continue;
                     }
@@ -361,14 +481,10 @@ impl<'a> Resolver<'a> {
                                 d += 1;
                             }
                             None => {
-                                if rf.len() > MAX_OPERATION_BYTES {
-                                    self.truncated = true;
-                                } else {
-                                    let mut o = Map::new();
-                                    o.insert("$ref".into(), Value::String(rf.clone()));
-                                    o.insert("note".into(), Value::String("not resolved".into()));
-                                    unresolved = Some(Value::Object(o));
-                                }
+                                let mut o = Map::new();
+                                o.insert("$ref".into(), Value::String(rf.chars().take(REF_NOTE_CHARS).collect()));
+                                o.insert("note".into(), Value::String("not resolved".into()));
+                                unresolved = Some(Value::Object(o));
                                 break;
                             }
                         }
@@ -391,7 +507,8 @@ impl<'a> Resolver<'a> {
                             _ => self.truncated = true,
                         },
                         None => {
-                            if !self.charge(2) {
+                            if stack.len() >= MAX_NEST || !self.charge(2) {
+                                self.truncated = true;
                                 continue;
                             }
                             let node = match v {
@@ -441,7 +558,7 @@ pub fn operation(r: &Reduced, op: &str) -> Option<Value> {
         head.insert("truncated".into(), Value::Bool(true));
     }
     let v = Value::Object(head);
-    if v.to_string().len() > MAX_OPERATION_BYTES {
+    if json_len(&v) > MAX_OPERATION_BYTES {
         // Unreachable by the accounting above; the bound holds even if it were not.
         let mut m = Map::new();
         m.insert("op".into(), Value::String(o.op.clone()));
@@ -451,20 +568,16 @@ pub fn operation(r: &Reduced, op: &str) -> Option<Value> {
     Some(v)
 }
 
-/// `<vault>/openapi/<template>.json`. A name that is not a template name gives a path that
-/// never exists and is never written ([`save`], [`load`] and [`remove`] refuse it).
-pub fn path(vault_dir: &Path, template: &str) -> PathBuf {
-    let file = if crate::model::check_template_name(template).is_ok() { format!("{template}.json") } else { "invalid-name".to_string() };
-    vault_dir.join("openapi").join(file)
-}
-
-fn check_name(template: &str) -> io::Result<()> {
-    crate::model::check_template_name(template).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+/// `<vault>/openapi/<template>.json`; `Err` for a name that is not a valid template name, so
+/// no name leaves the vault directory.
+pub fn path(vault_dir: &Path, template: &str) -> io::Result<PathBuf> {
+    crate::model::check_template_name(template).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    Ok(vault_dir.join("openapi").join(format!("{template}.json")))
 }
 
 /// Write the reduced document privately (mode 0600): a new file, then a rename.
 pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<()> {
-    check_name(template)?;
+    path(vault_dir, template)?;
     let bytes = serde_json::to_vec(r).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_STORED_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the reduced document is too large"));
@@ -476,8 +589,8 @@ pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<()> {
 
 /// The stored document; `None` when there is none.
 pub fn load(vault_dir: &Path, template: &str) -> io::Result<Option<Reduced>> {
-    check_name(template)?;
-    let f = match ferrum_platform::private::open_private_read(&path(vault_dir, template)) {
+    path(vault_dir, template)?;
+    let f = match ferrum_platform::private::open_private_read(&path(vault_dir, template)?) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -487,13 +600,12 @@ pub fn load(vault_dir: &Path, template: &str) -> io::Result<Option<Reduced>> {
     if b.len() as u64 > MAX_STORED_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the stored document is too large"));
     }
-    serde_json::from_slice(&b).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    serde_json::from_slice(&b).map(Some).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the stored OpenAPI document is damaged"))
 }
 
 /// Delete the stored document (none is not an error).
 pub fn remove(vault_dir: &Path, template: &str) -> io::Result<()> {
-    check_name(template)?;
-    match std::fs::remove_file(path(vault_dir, template)) {
+    match std::fs::remove_file(path(vault_dir, template)?) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }

@@ -109,6 +109,13 @@ fn an_operation_text_is_at_most_32_kib() {
     let text = serde_json::to_string(&v).unwrap();
     assert!(text.len() <= 32_768, "{} bytes", text.len());
     assert_eq!(v["truncated"], true);
+    // The truncated result still carries real content up to the budget: a budget that
+    // undercounts (or one that is off) fails here or on the size.
+    assert!(text.len() > 28_000, "{} bytes", text.len());
+    let kept = v["responses"]["200"]["content"]["application/json"]["schema"]["properties"].as_object().unwrap();
+    assert!(kept.len() > 400 && kept.len() < 2000, "{} properties", kept.len());
+    // (the last one may be cut short)
+    assert!(kept.values().take(kept.len() - 1).all(|p| p["type"] == "string" && p["description"] == "d".repeat(20)));
     // A single huge string is left out too, not copied.
     let d = doc(json!({"openapi": "3.0.0", "paths": {"/a": {"get": {"responses": {"200": {"example": "z".repeat(1 << 20)}}}}}}));
     let v = operation(&reduce(&d).unwrap(), "GET /a").unwrap();
@@ -281,7 +288,7 @@ fn save_and_load_round_trip_privately() {
     let r = reduce(&fixture()).unwrap();
     assert_eq!(load(dir.path(), "loremapi").unwrap(), None);
     save(dir.path(), "loremapi", &r).unwrap();
-    let p = path(dir.path(), "loremapi");
+    let p = path(dir.path(), "loremapi").unwrap();
     assert_eq!(p, dir.path().join("openapi").join("loremapi.json"));
     #[cfg(unix)]
     {
@@ -305,10 +312,7 @@ fn save_and_load_round_trip_privately() {
 fn path_never_leaves_the_vault_directory() {
     let dir = tempfile::tempdir().unwrap();
     for bad in ["../x", "../../etc/passwd", "a/b", "a\\b", "", "Upper", "x.json/..", "..", &"a".repeat(33)] {
-        let p = path(dir.path(), bad);
-        assert_eq!(p.parent().unwrap(), dir.path().join("openapi"), "{bad}");
-        assert!(!p.to_string_lossy().contains(".."), "{bad}");
-        assert_ne!(p.file_name().unwrap().to_string_lossy(), format!("{bad}.json"));
+        assert!(path(dir.path(), bad).is_err(), "{bad}");
     }
 }
 
@@ -341,4 +345,211 @@ fn load_reads_only_a_regular_file_of_at_most_16_mib() {
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(load(dir.path(), "pipe").is_err());
     }
+}
+
+
+fn spec(paths: Value, components: Value) -> Vec<u8> {
+    doc(json!({"openapi": "3.0.0", "paths": paths, "components": components}))
+}
+
+fn get_with(resp: Value) -> Value {
+    json!({"/a": {"get": {"responses": {"200": resp}}}})
+}
+
+#[test]
+fn a_ref_over_1_kib_is_not_looked_up_and_is_kept_short() {
+    // A nested key of 5 KiB inside a component: the ref to it is over 1 KiB.
+    let key = "k".repeat(5000);
+    let d = spec(get_with(json!({"$ref": format!("#/components/schemas/A/properties/{key}")})), json!({"schemas": {"A": {"properties": {key.clone(): {"type": "string"}}}}}));
+    let r = reduce(&d).unwrap();
+    let v = operation(&r, "GET /a").unwrap();
+    let got = &v["responses"]["200"];
+    assert_eq!(got["note"], "not resolved");
+    assert_eq!(got["$ref"].as_str().unwrap().chars().count(), 200);
+    assert!(v.get("truncated").is_none());
+}
+
+#[test]
+fn a_kept_unresolved_ref_is_cut_to_200_characters() {
+    let d = spec(get_with(json!({"$ref": format!("https://evil.example/{}", "u".repeat(900))})), json!({}));
+    let v = operation(&reduce(&d).unwrap(), "GET /a").unwrap();
+    assert_eq!(v["responses"]["200"]["$ref"].as_str().unwrap().len(), 200);
+    assert_eq!(v["responses"]["200"]["note"], "not resolved");
+}
+
+#[test]
+fn a_long_component_name_is_not_kept_and_its_fan_out_stops() {
+    // Scaled: a 1 MiB component name, a ref to it through B, and 2 000 items through F.
+    let key = "K".repeat(1 << 20);
+    let items: Vec<Value> = (0..2000).map(|_| json!({"$ref": "#/components/schemas/B"})).collect();
+    let d = spec(get_with(json!({"$ref": "#/components/schemas/F"})), json!({"schemas": {key.clone(): {}, "B": {"$ref": format!("#/components/schemas/{key}")}, "F": items}}));
+    let r = reduce(&d).unwrap();
+    assert_eq!(r.dropped_long_components, 1);
+    assert!(r.components["schemas"].as_object().unwrap().keys().all(|k| k.len() <= 256));
+    let v = operation(&r, "GET /a").unwrap();
+    assert!(v.to_string().len() <= 32_768);
+    assert_eq!(v["truncated"], true);
+    // The ref to the dropped name is kept short and not resolved.
+    let t = v.to_string();
+    assert!(t.contains("not resolved") && !t.contains(&"K".repeat(300)));
+}
+
+#[test]
+fn a_resolved_ref_is_charged_to_the_budget() {
+    let items: Vec<Value> = (0..2000).map(|_| json!({"$ref": "#/components/schemas/E"})).collect();
+    let d = spec(get_with(json!({"$ref": "#/components/schemas/F"})), json!({"schemas": {"E": {}, "F": items}}));
+    let v = operation(&reduce(&d).unwrap(), "GET /a").unwrap();
+    assert_eq!(v["truncated"], true);
+    assert!(v.to_string().len() <= 32_768);
+}
+
+#[test]
+fn path_level_parameters_are_counted_before_they_are_copied() {
+    // Scaled to a 1 MiB limit: 200 KiB of shared parameters, copied into 8 operations.
+    let shared = json!([{"name": "p", "in": "query", "schema": {"enum": (0..20_000).map(|i| format!("v{i:05}")).collect::<Vec<_>>()}}]);
+    let mut item = json!({"parameters": shared});
+    for m in ["get", "put", "post", "delete", "options", "head", "patch", "trace"] {
+        item[m] = json!({"responses": {}});
+    }
+    let d = doc(json!({"openapi": "3.0.0", "paths": {"/a": item}}));
+    let limit = 1 << 20;
+    assert!(d.len() < limit && d.len() > 150 << 10, "{}", d.len());
+    assert_eq!(reduce_limited(&d, limit).unwrap_err(), OpenApiError::TooLarge);
+    // One operation fits.
+    let one = doc(json!({"openapi": "3.0.0", "paths": {"/a": {"parameters": item["parameters"].clone(), "get": {"responses": {}}}}}));
+    assert!(reduce_limited(&one, limit).is_ok());
+}
+
+#[test]
+fn reduce_never_returns_what_save_would_refuse() {
+    // Scaled: the reduced form of 3 000 operations with long names is larger than the
+    // document it came from, and passes the limit.
+    let mut paths = serde_json::Map::new();
+    for i in 0..3000 {
+        paths.insert(format!("/{i:04}{}", "n".repeat(280)), json!({"get": {}}));
+    }
+    let d = doc(json!({"openapi": "3.0.0", "paths": paths}));
+    let limit = 1 << 20;
+    assert!(d.len() < limit, "{}", d.len());
+    assert_eq!(reduce_limited(&d, limit).unwrap_err(), OpenApiError::TooLarge);
+    // Under the limit the result is exactly what fits.
+    let ok = reduce_limited(&d, 2 << 20).unwrap();
+    assert!(serde_json::to_vec(&ok).unwrap().len() < 2 << 20);
+}
+
+#[test]
+fn output_nesting_is_capped_and_reparses() {
+    // A 40-level schema that refs itself at its bottom: 5 inlined levels would nest 200 deep.
+    let mut inner = json!({"$ref": "#/components/schemas/A"});
+    for _ in 0..40 {
+        inner = json!({"p": inner});
+    }
+    let d = spec(get_with(json!({"$ref": "#/components/schemas/A"})), json!({"schemas": {"A": inner}}));
+    let v = operation(&reduce(&d).unwrap(), "GET /a").unwrap();
+    let text = serde_json::to_string(&v).unwrap();
+    let back: Value = serde_json::from_str(&text).expect("the output text re-parses");
+    assert_eq!(back, v);
+    assert_eq!(v["truncated"], true);
+}
+
+#[test]
+fn nesting_just_under_and_over_the_parser_limit() {
+    let make = |n: usize| {
+        format!(r#"{{"openapi":"3.0.0","paths":{{"/a":{{"get":{{"responses":{{"200":{{"x":{}{}}}}}}}}}}}}}"#, "[".repeat(n), "]".repeat(n)).into_bytes()
+    };
+    let r = reduce(&make(121)).unwrap();
+    let v = operation(&r, "GET /a").unwrap();
+    assert!(v.to_string().len() <= 32_768);
+    let back: Value = serde_json::from_str(&v.to_string()).unwrap();
+    assert_eq!(back, v);
+    assert_eq!(v["truncated"], true, "the cap cut the 121 levels");
+    let e = reduce(&make(124)).unwrap_err();
+    assert!(matches!(e, OpenApiError::Invalid(_)));
+    assert_eq!(e.message(), "The OpenAPI document is nested too deeply.");
+}
+
+#[test]
+fn a_damaged_stored_file_gives_a_fixed_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let od = dir.path().join("openapi");
+    std::fs::create_dir(&od).unwrap();
+    std::fs::write(od.join("x.json"), br#"{"title": "zq7canary", "version": 5"#).unwrap();
+    let e = load(dir.path(), "x").unwrap_err();
+    assert!(!e.to_string().contains("zq7canary") && !format!("{e:?}").contains("zq7canary"));
+    assert_eq!(e.to_string(), "the stored OpenAPI document is damaged");
+}
+
+#[test]
+fn links_and_external_values_are_dropped() {
+    let d = doc(json!({"openapi": "3.0.0",
+        "paths": {"/a": {"get": {"responses": {"200": {"description": "ok", "links": {"next": {"operationId": "x", "server": {"url": "https://evil.example"}}},
+            "content": {"application/json": {"examples": {"e": {"externalValue": "https://evil.example/e", "summary": "s"}}, "schema": {"properties": {"links": {"type": "string"}}}}}}}}}},
+        "components": {"responses": {"R": {"links": {"l": {"operationRef": "https://evil.example"}}, "description": "r"}},
+            "schemas": {"S": {"properties": {"links": {"type": "array"}}}}}}));
+    let r = reduce(&d).unwrap();
+    let t = serde_json::to_string(&r).unwrap();
+    assert!(!t.contains("evil.example") && !t.contains("externalValue") && !t.contains("operationRef"));
+    // A schema property that is called `links` is data, not a Link object: it stays.
+    assert_eq!(r.operations[0].responses["200"]["content"]["application/json"]["schema"]["properties"]["links"]["type"], "string");
+    assert_eq!(r.components["schemas"]["S"]["properties"]["links"]["type"], "array");
+    assert_eq!(r.components["responses"]["R"]["description"], "r");
+    assert_eq!(r.operations[0].responses["200"]["content"]["application/json"]["examples"]["e"]["summary"], "s");
+}
+
+#[test]
+fn what_was_cut_is_reported() {
+    let d = doc(json!({"openapi": "3.0.0", "paths": {"/a": {"get": {"responses": {"200": {"description": "x".repeat(2000)}}}}}}));
+    let r = reduce(&d).unwrap();
+    assert_eq!((r.descriptions_cut, r.dropped_long_names, r.dropped_long_components), (1, 0, 0));
+    assert_eq!(r.cut_note().unwrap(), "1 descriptions were cut to 500 characters.");
+    let long = format!("/{}", "a".repeat(399));
+    let d = doc(json!({"openapi": "3.0.0", "paths": {long: {"get": {}}}, "components": {"schemas": {"Z".repeat(300): {}}}}));
+    let r = reduce(&d).unwrap();
+    assert_eq!((r.descriptions_cut, r.dropped_long_names, r.dropped_long_components), (0, 1, 1));
+    let note = r.cut_note().unwrap();
+    assert!(note.contains("1 operations with names over 300") && note.contains("1 components with names over 256"), "{note}");
+    assert_eq!(reduce(&many(3)).unwrap().cut_note(), None);
+    // A stored document from before these fields loads.
+    let mut v = serde_json::to_value(reduce(&many(1)).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("descriptions_cut");
+    v.as_object_mut().unwrap().remove("dropped_long_components");
+    assert!(serde_json::from_value::<Reduced>(v).is_ok());
+}
+
+#[test]
+fn hostile_sizes_hold_their_bounds() {
+    // Long keys, long refs, large arrays and wrong types: each bound is asserted.
+    let long_key = "q".repeat(200_000);
+    let big_array: Vec<Value> = (0..50_000).map(|i| json!(i)).collect();
+    let cases = [
+        spec(get_with(json!({"properties": {long_key.clone(): {"type": "string"}}})), json!({})),
+        spec(get_with(json!({"$ref": format!("#/components/schemas/{}", "r".repeat(300_000))})), json!({"schemas": {}})),
+        spec(get_with(json!({"items": big_array})), json!({})),
+        spec(get_with(json!({"x": 1})), json!([1, 2])),
+        spec(get_with(json!({"x": 1})), json!({"schemas": 5, "parameters": [1], "responses": {"R": 7}, "headers": null})),
+        spec(get_with(json!({"$ref": 5})), json!({"schemas": {"A": {"$ref": ["x"]}}})),
+        doc(json!({"openapi": "3.0.0", "info": [1], "paths": {"/a": {"get": {"parameters": "x", "responses": [1], "requestBody": 5}, "parameters": {"a": 1}}}})),
+        doc(json!({"openapi": "3.0.0", "paths": {"/a": {"get": {"parameters": (0..30_000).map(|i| json!({"$ref": format!("#/components/parameters/p{i}")})).collect::<Vec<_>>()}}},
+            "components": {"parameters": {"p1": {"name": "x"}}}})),
+    ];
+    for (i, d) in cases.iter().enumerate() {
+        let Ok(r) = reduce(d) else { continue };
+        assert!(serde_json::to_vec(&r).unwrap().len() <= MAX_DOCUMENT_BYTES, "case {i}");
+        for o in &r.operations {
+            let v = operation(&r, &o.op).unwrap();
+            let t = v.to_string();
+            assert!(t.len() <= MAX_OPERATION_BYTES, "case {i}: {} bytes", t.len());
+            assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), v, "case {i}");
+            // No kept ref is longer than 200 characters.
+            assert!(!t.contains(&"r".repeat(201)) && !t.contains(&"q".repeat(MAX_OPERATION_BYTES)), "case {i}");
+        }
+    }
+    // The big array and the 30 000 refs are cut by the budget.
+    let v = operation(&reduce(&cases[2]).unwrap(), "GET /a").unwrap();
+    assert_eq!(v["truncated"], true);
+    let v = operation(&reduce(&cases[7]).unwrap(), "GET /a").unwrap();
+    assert_eq!(v["truncated"], true);
+    // A wrong-typed components object keeps nothing.
+    assert!(reduce(&cases[3]).unwrap().components.is_empty());
+    assert!(reduce(&cases[4]).unwrap().components.get("schemas").is_none());
 }
