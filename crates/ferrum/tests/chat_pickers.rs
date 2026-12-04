@@ -794,6 +794,21 @@ fn escape_and_a_click_elsewhere_cancel_the_rename() {
     assert!(state(&e, "click.json")["chat"]["historyTab"].is_object(), "the click only ended the edit");
 }
 
+/// While a title is being renamed, the edit field is the only thing that looks focused: not
+/// the search field, not a row outline.
+#[test]
+fn while_renaming_only_the_edit_field_shows_focus() {
+    let e = env_claude();
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}{}key escape\nsettle\n{}", rename_row(1), dump(&e, "edit.json"), dump(&e, "after.json"));
+    ok(&e, &s);
+    let b = &state(&e, "edit.json")["chat"]["historyTab"]["focusBoxes"];
+    assert_eq!(b["rename"], true);
+    assert_eq!(b["search"], false, "the search field is not focused while renaming: {b}");
+    assert_eq!(b["rowOutlines"], 0, "no row outline while renaming: {b}");
+    let a = &state(&e, "after.json")["chat"]["historyTab"]["focusBoxes"];
+    assert_eq!(a["rename"], false);
+}
+
 #[test]
 fn an_untitled_chat_renames_from_an_empty_field_never_from_the_placeholder_text() {
     let e = env_claude();

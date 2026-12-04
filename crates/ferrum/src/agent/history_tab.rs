@@ -313,7 +313,9 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
     style.radius = m.px(8.0);
     style.padding = m.px(28.0);
     t.search.style = style;
-    t.search.set_focused(focused && t.zone == Zone::Search);
+    // While a title is being renamed only its edit field shows the focus (not the search field or a row).
+    let renaming = t.renaming.is_some();
+    t.search.set_focused(focused && t.zone == Zone::Search && !renaming);
     t.search.paint(scene, cx, search);
     let ssz = m.px(13.0);
     icons::draw(scene, Icon::Search, Rect::new(search.x + m.px(9.0), search.y + ((search.h - ssz) * 0.5).round(), ssz, ssz), th.icon_subtle);
@@ -352,6 +354,7 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
     let mut painted_rows = Vec::new();
     let mut painted_headers = Vec::new();
     let mut count = 0;
+    let mut row_outlines = 0;
     let empty_text = if t.items.is_empty() { Some(if t.search.text().trim().is_empty() { "No chats yet" } else { "No chats match" }) } else { None };
     if let Some(text) = empty_text {
         let l = crate::view_kit::ellipsize(cx, text, FontId::UI, m.ui, list.w - m.px(20.0), th.text_subtle);
@@ -396,8 +399,9 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
                 } else if hovered {
                     scene.fill_rounded(rr, m.px(6.0), th.list_hover_bg);
                 }
-                if selected && focused {
+                if selected && focused && !renaming {
                     scene.border(rr, 1.0, m.px(6.0), th.list_focus_outline);
+                    row_outlines += 1;
                 }
                 let sq = m.px(14.0);
                 scene.fill_rounded(Rect::new(rr.x + m.px(10.0), rr.y + ((h - sq) * 0.5).round(), sq, sq), m.px(4.0), nav::agent_colour(&th, &row.agent));
@@ -444,6 +448,8 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
     t.painted = json!({
         "rect": rj(rect),
         "search": {"rect": rj(search), "text": t.search.text(), "focused": t.search.is_focused(), "placeholder": "Search chats\u{2026}"},
+        // the boxes that look focused at once: the search field, a row outline, the rename field
+        "focusBoxes": {"search": t.search.is_focused(), "rowOutlines": row_outlines, "rename": t.renaming.is_some()},
         "groupBy": t.group_by.name(),
         "zone": if t.zone == Zone::Search { "search" } else { "list" },
         "rename": t.renaming.as_ref().map(|r| json!({"agent": r.agent, "id": r.id, "text": r.input.text(), "rect": rj(r.rect), "placeholder": "Chat title"})),
