@@ -13,6 +13,9 @@
 //!
 //! The service: [`service`] (the background thread the app talks to: it owns the files,
 //! the vault and the engine, takes commands and sends secret-free snapshots).
+//!
+//! The agent side: [`openapi`] (the reduced OpenAPI document: JSON only, bounded, `$ref`s
+//! resolved within a byte budget, stored privately).
 
 pub mod engine;
 pub mod fake_http;
@@ -21,6 +24,7 @@ pub mod import;
 pub mod keystore;
 pub mod log;
 pub mod model;
+pub mod openapi;
 pub mod secret;
 pub mod service;
 pub mod store;

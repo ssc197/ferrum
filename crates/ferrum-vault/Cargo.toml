@@ -33,6 +33,7 @@ rustls-native-certs = "0.8"
 url = "2.5"
 aho-corasick = "1"
 percent-encoding = "2"
+ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

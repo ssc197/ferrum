@@ -1198,6 +1198,7 @@ dependencies = [
  "libc",
  "log",
  "percent-encoding",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "serde",

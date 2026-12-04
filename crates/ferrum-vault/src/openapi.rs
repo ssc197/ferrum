@@ -1,0 +1,500 @@
+//! The reduced OpenAPI document.
+//!
+//! The input is a document from an untrusted server, so every step is bounded: the document
+//! is at most [`MAX_DOCUMENT_BYTES`], has at most [`MAX_OPERATIONS`] operations (more is
+//! refused, never cut), every description and summary is cut to [`MAX_DESCRIPTION_CHARS`],
+//! and [`operation`] resolves `$ref`s with an explicit loop that spends a byte budget of
+//! [`MAX_OPERATION_BYTES`] and stops at [`REF_DEPTH`] levels. `servers` is dropped: the host
+//! of a request is the template's base URL and nothing in this document. JSON only
+
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// The largest document read.
+pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
+/// Every description and summary is cut to this many characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 500;
+/// Operations per page of [`index`].
+pub const OPS_PER_PAGE: usize = 100;
+/// The JSON text of one [`operation`] is at most this many bytes.
+pub const MAX_OPERATION_BYTES: usize = 32 << 10;
+/// `$ref` levels inlined by [`operation`].
+pub const REF_DEPTH: usize = 4;
+/// More operations than this is refused.
+pub const MAX_OPERATIONS: usize = 5_000;
+/// The `operation` argument's maxLength in 8.2.
+pub const MAX_OPERATION_NAME: usize = 300;
+
+/// What is kept of the `components` object (nothing else is ever read).
+const COMPONENT_KEYS: [&str; 5] = ["schemas", "parameters", "requestBodies", "responses", "headers"];
+const METHODS: [&str; 8] = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
+/// The stored file is read up to this size and a larger reduced document is not saved.
+const MAX_STORED_BYTES: u64 = MAX_DOCUMENT_BYTES as u64;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reduced {
+    pub title: String,
+    pub version: String,
+    pub operations: Vec<Operation>,
+    pub components: Map<String, Value>,
+    pub dropped_long_names: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Operation {
+    /// `"GET /api/public/v2/prompts/{name}"`.
+    pub op: String,
+    pub summary: String,
+    pub parameters: Vec<Value>,
+    pub request_body: Option<Value>,
+    pub responses: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenApiError {
+    TooLarge,
+    TooManyOperations(usize),
+    NotJson,
+    NotOpenApi3(String),
+    Invalid(String),
+}
+
+impl OpenApiError {
+    /// One sentence for the user. It never repeats text of the document.
+    pub fn message(&self) -> String {
+        match self {
+            OpenApiError::TooLarge => "The OpenAPI document is larger than 16 MiB.".into(),
+            OpenApiError::TooManyOperations(n) => format!("The OpenAPI document has {n} operations; Ferrum reads at most {MAX_OPERATIONS}."),
+            OpenApiError::NotJson => "Ferrum reads OpenAPI documents in JSON. Convert this one to JSON first.".into(),
+            OpenApiError::NotOpenApi3(s) | OpenApiError::Invalid(s) => s.clone(),
+        }
+    }
+}
+
+/// Cut `s` to `max` characters, on a character boundary.
+fn cut(s: &mut String, max: usize) {
+    if let Some((i, _)) = s.char_indices().nth(max) {
+        s.truncate(i);
+    }
+}
+
+/// Cut every string `description` and `summary` below `root`, with an explicit stack.
+fn cut_texts(root: &mut Value) {
+    let mut stack: Vec<&mut Value> = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(m) => {
+                for (k, c) in m.iter_mut() {
+                    match c {
+                        Value::String(s) if k == "description" || k == "summary" => cut(s, MAX_DESCRIPTION_CHARS),
+                        Value::Object(_) | Value::Array(_) => stack.push(c),
+                        _ => {}
+                    }
+                }
+            }
+            Value::Array(a) => stack.extend(a.iter_mut()),
+            _ => {}
+        }
+    }
+}
+
+fn text_of(v: Option<&Value>) -> String {
+    let mut s = v.and_then(Value::as_str).unwrap_or("").to_string();
+    cut(&mut s, MAX_DESCRIPTION_CHARS);
+    s
+}
+
+/// Reduce an OpenAPI 3.x JSON document. See the module docs for the bounds.
+pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(OpenApiError::TooLarge);
+    }
+    let doc: Value = serde_json::from_slice(bytes).map_err(|_| OpenApiError::NotJson)?;
+    let Value::Object(mut doc) = doc else {
+        return Err(OpenApiError::NotOpenApi3("This is not an OpenAPI 3 document: it is not a JSON object.".into()));
+    };
+    match doc.get("openapi").and_then(Value::as_str) {
+        Some(v) if v.starts_with("3.") => {}
+        _ => return Err(OpenApiError::NotOpenApi3("This is not an OpenAPI 3 document: Ferrum reads OpenAPI 3.x.".into())),
+    }
+    // `servers` is never read, anywhere: only the pieces below are taken from the document.
+    let info = doc.get("info");
+    let title = text_of(info.and_then(|i| i.get("title")));
+    let version = text_of(info.and_then(|i| i.get("version")));
+    let paths = match doc.remove("paths") {
+        Some(Value::Object(p)) => p,
+        Some(_) => return Err(OpenApiError::Invalid("The OpenAPI document's paths are not an object.".into())),
+        None => Map::new(),
+    };
+    let mut count = 0usize;
+    for (p, item) in &paths {
+        if p.starts_with('/')
+            && let Value::Object(item) = item
+        {
+            count += METHODS.iter().filter(|m| item.get(**m).is_some_and(Value::is_object)).count();
+        }
+    }
+    if count > MAX_OPERATIONS {
+        return Err(OpenApiError::TooManyOperations(count));
+    }
+    let mut operations = Vec::with_capacity(count);
+    let mut dropped = 0usize;
+    for (path, item) in paths {
+        let Value::Object(mut item) = item else { continue };
+        if !path.starts_with('/') {
+            continue;
+        }
+        let shared: Vec<Value> = match item.remove("parameters") {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        for m in METHODS {
+            let Some(Value::Object(mut o)) = item.remove(m) else { continue };
+            let op = format!("{} {}", m.to_ascii_uppercase(), path);
+            if op.chars().count() > MAX_OPERATION_NAME {
+                dropped += 1;
+                continue;
+            }
+            let mut parameters = shared.clone();
+            if let Some(Value::Array(a)) = o.remove("parameters") {
+                parameters.extend(a);
+            }
+            let summary = match o.get("summary").and_then(Value::as_str) {
+                Some(s) if !s.is_empty() => text_of(o.get("summary")),
+                _ => text_of(o.get("description")),
+            };
+            let request_body = o.remove("requestBody");
+            let responses = match o.remove("responses") {
+                Some(Value::Object(r)) => r,
+                _ => Map::new(),
+            };
+            let mut op = Operation { op, summary, parameters, request_body, responses };
+            for p in &mut op.parameters {
+                cut_texts(p);
+            }
+            if let Some(b) = &mut op.request_body {
+                cut_texts(b);
+            }
+            for r in op.responses.values_mut() {
+                cut_texts(r);
+            }
+            operations.push(op);
+        }
+    }
+    let mut components = Map::new();
+    if let Some(Value::Object(c)) = doc.remove("components") {
+        for (k, v) in c {
+            if COMPONENT_KEYS.contains(&k.as_str()) && v.is_object() {
+                let mut v = v;
+                cut_texts(&mut v);
+                components.insert(k, v);
+            }
+        }
+    }
+    Ok(Reduced { title, version, operations, components, dropped_long_names: dropped })
+}
+
+/// Lower-case hex SHA-256.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let d = ring::digest::digest(&ring::digest::SHA256, bytes);
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn cursor_for(search: &str, offset: usize, total: usize) -> String {
+    let h = sha256_hex(format!("{search}\0{offset}\0{total}").as_bytes());
+    format!("{offset}-{}", &h[..16])
+}
+
+/// A page of `(op, summary)` and the cursor of the next page.
+pub type IndexPage = (Vec<(String, String)>, Option<String>);
+
+/// One page of the operations (`op`, `summary`), filtered by `search` (case-insensitive, on
+/// both), and the cursor of the next page. A cursor not made by this function for this
+/// `search` and this document is `Invalid`.
+pub fn index(r: &Reduced, search: Option<&str>, cursor: Option<&str>) -> Result<IndexPage, OpenApiError> {
+    let search = search.unwrap_or("");
+    let needle = search.to_lowercase();
+    let hits: Vec<&Operation> = r.operations.iter().filter(|o| needle.is_empty() || o.op.to_lowercase().contains(&needle) || o.summary.to_lowercase().contains(&needle)).collect();
+    let total = hits.len();
+    let start = match cursor {
+        None => 0,
+        Some(c) => {
+            let bad = || OpenApiError::Invalid("That cursor was not given by this list.".into());
+            let (n, _) = c.split_once('-').ok_or_else(bad)?;
+            let n: usize = n.parse().map_err(|_| bad())?;
+            if n == 0 || n >= total || cursor_for(search, n, total) != c {
+                return Err(bad());
+            }
+            n
+        }
+    };
+    let end = (start + OPS_PER_PAGE).min(total);
+    let page = hits[start..end].iter().map(|o| (o.op.clone(), o.summary.clone())).collect();
+    let next = (end < total).then(|| cursor_for(search, end, total));
+    Ok((page, next))
+}
+
+enum Node<'a> {
+    Obj(&'a Map<String, Value>),
+    Arr(&'a [Value]),
+}
+
+enum Frame<'a> {
+    Obj { it: serde_json::map::Iter<'a>, depth: usize, out: Map<String, Value>, key: Option<String> },
+    Arr { it: std::slice::Iter<'a, Value>, depth: usize, out: Vec<Value> },
+}
+
+impl<'a> Frame<'a> {
+    fn new(n: Node<'a>, depth: usize) -> Self {
+        match n {
+            Node::Obj(m) => Frame::Obj { it: m.iter(), depth, out: Map::new(), key: None },
+            Node::Arr(a) => Frame::Arr { it: a.iter(), depth, out: Vec::new() },
+        }
+    }
+    fn depth(&self) -> usize {
+        match self {
+            Frame::Obj { depth, .. } | Frame::Arr { depth, .. } => *depth,
+        }
+    }
+    fn set_key(&mut self, k: Option<&str>) {
+        if let Frame::Obj { key, .. } = self {
+            *key = k.map(str::to_string);
+        }
+    }
+    fn attach(&mut self, v: Value) {
+        match self {
+            Frame::Obj { out, key, .. } => {
+                if let Some(k) = key.take() {
+                    out.insert(k, v);
+                }
+            }
+            Frame::Arr { out, .. } => out.push(v),
+        }
+    }
+    fn into_value(self) -> Value {
+        match self {
+            Frame::Obj { out, .. } => Value::Object(out),
+            Frame::Arr { out, .. } => Value::Array(out),
+        }
+    }
+}
+
+/// The budgeted resolver. Every byte it may put in the output is charged first; when the
+/// budget would be passed it sets `truncated` and everything still open is closed as it is.
+struct Resolver<'a> {
+    components: &'a Map<String, Value>,
+    spent: usize,
+    truncated: bool,
+}
+
+fn ser_len(s: &str) -> usize {
+    serde_json::to_string(s).map(|t| t.len()).unwrap_or(usize::MAX)
+}
+
+impl<'a> Resolver<'a> {
+    fn charge(&mut self, cost: usize) -> bool {
+        if self.spent.saturating_add(cost) > MAX_OPERATION_BYTES {
+            self.truncated = true;
+            return false;
+        }
+        self.spent += cost;
+        true
+    }
+
+    /// `#/components/<kind>/<name>...` as a JSON pointer into the kept components; nothing
+    /// else is followed.
+    fn lookup(&self, r: &str) -> Option<&'a Value> {
+        let rest = r.strip_prefix("#/components/")?;
+        let mut segs = rest.split('/').map(|s| s.replace("~1", "/").replace("~0", "~"));
+        let first = segs.next()?;
+        let mut cur: &'a Value = self.components.get(&first)?;
+        for s in segs {
+            cur = match cur {
+                Value::Object(m) => m.get(&s)?,
+                Value::Array(a) => a.get(s.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+        Some(cur)
+    }
+
+    fn leaf_cost(&self, v: &Value) -> Option<usize> {
+        match v {
+            Value::String(s) if s.len() > MAX_OPERATION_BYTES => None,
+            Value::String(s) => Some(ser_len(s)),
+            other => Some(other.to_string().len()),
+        }
+    }
+
+    fn run(&mut self, root: Node<'a>) -> Value {
+        let empty = |n: &Node| match n {
+            Node::Obj(_) => Value::Object(Map::new()),
+            Node::Arr(_) => Value::Array(Vec::new()),
+        };
+        if self.truncated || !self.charge(2) {
+            return empty(&root);
+        }
+        let mut stack: Vec<Frame<'a>> = vec![Frame::new(root, 0)];
+        loop {
+            if !self.truncated {
+                let top = stack.last_mut().expect("the root frame is popped last");
+                let depth = top.depth();
+                let next: Option<(Option<&'a str>, &'a Value)> = match top {
+                    Frame::Obj { it, .. } => it.next().map(|(k, v)| (Some(k.as_str()), v)),
+                    Frame::Arr { it, .. } => it.next().map(|v| (None, v)),
+                };
+                if let Some((key, child)) = next {
+                    let sep = key.map_or(1, |k| ser_len(k).saturating_add(2));
+                    if !self.charge(sep) {
+                        continue;
+                    }
+                    let mut v = child;
+                    let mut d = depth;
+                    let mut unresolved: Option<Value> = None;
+                    while let Some(Value::String(rf)) = v.as_object().and_then(|o| o.get("$ref")) {
+                        match if d < REF_DEPTH { self.lookup(rf) } else { None } {
+                            Some(t) => {
+                                v = t;
+                                d += 1;
+                            }
+                            None => {
+                                if rf.len() > MAX_OPERATION_BYTES {
+                                    self.truncated = true;
+                                } else {
+                                    let mut o = Map::new();
+                                    o.insert("$ref".into(), Value::String(rf.clone()));
+                                    o.insert("note".into(), Value::String("not resolved".into()));
+                                    unresolved = Some(Value::Object(o));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if self.truncated {
+                        continue;
+                    }
+                    let leaf = match (unresolved, v) {
+                        (Some(u), _) => Some(u),
+                        (None, Value::Object(_) | Value::Array(_)) => None,
+                        (None, other) => Some(other.clone()),
+                    };
+                    match leaf {
+                        Some(l) => match self.leaf_cost(&l) {
+                            Some(c) if self.charge(c) => {
+                                let top = stack.last_mut().expect("open frame");
+                                top.set_key(key);
+                                top.attach(l);
+                            }
+                            _ => self.truncated = true,
+                        },
+                        None => {
+                            if !self.charge(2) {
+                                continue;
+                            }
+                            let node = match v {
+                                Value::Object(m) => Node::Obj(m),
+                                Value::Array(a) => Node::Arr(a),
+                                _ => unreachable!("only containers are left here"),
+                            };
+                            stack.last_mut().expect("open frame").set_key(key);
+                            stack.push(Frame::new(node, d));
+                        }
+                    }
+                    continue;
+                }
+            }
+            let f = stack.pop().expect("a frame to close");
+            let v = f.into_value();
+            match stack.last_mut() {
+                Some(p) => p.attach(v),
+                None => return v,
+            }
+        }
+    }
+}
+
+/// One operation, exactly as listed: parameters, request body and responses with `$ref`s
+/// resolved to depth 4 within a byte budget of [`MAX_OPERATION_BYTES`]; the JSON text is at
+/// most 32 KiB. When the budget runs out the rest is left out and `"truncated": true` is set.
+pub fn operation(r: &Reduced, op: &str) -> Option<Value> {
+    let o = r.operations.iter().find(|o| o.op == op)?;
+    let mut head = Map::new();
+    head.insert("op".into(), Value::String(o.op.clone()));
+    head.insert("summary".into(), Value::String(o.summary.clone()));
+    // The keys of the three parts and `"truncated":true` are charged with the head.
+    let head_len = Value::Object(head.clone()).to_string().len() + 96;
+    let mut res = Resolver { components: &r.components, spent: head_len, truncated: false };
+    let parameters = res.run(Node::Arr(&o.parameters));
+    let body = o.request_body.as_ref().map(|b| res.run(Node::Arr(std::slice::from_ref(b))));
+    let responses = res.run(Node::Obj(&o.responses));
+    head.insert("parameters".into(), parameters);
+    if let Some(Value::Array(mut a)) = body
+        && let Some(b) = a.pop()
+    {
+        head.insert("requestBody".into(), b);
+    }
+    head.insert("responses".into(), responses);
+    if res.truncated {
+        head.insert("truncated".into(), Value::Bool(true));
+    }
+    let v = Value::Object(head);
+    if v.to_string().len() > MAX_OPERATION_BYTES {
+        // Unreachable by the accounting above; the bound holds even if it were not.
+        let mut m = Map::new();
+        m.insert("op".into(), Value::String(o.op.clone()));
+        m.insert("truncated".into(), Value::Bool(true));
+        return Some(Value::Object(m));
+    }
+    Some(v)
+}
+
+/// `<vault>/openapi/<template>.json`. A name that is not a template name gives a path that
+/// never exists and is never written ([`save`], [`load`] and [`remove`] refuse it).
+pub fn path(vault_dir: &Path, template: &str) -> PathBuf {
+    let file = if crate::model::check_template_name(template).is_ok() { format!("{template}.json") } else { "invalid-name".to_string() };
+    vault_dir.join("openapi").join(file)
+}
+
+fn check_name(template: &str) -> io::Result<()> {
+    crate::model::check_template_name(template).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+}
+
+/// Write the reduced document privately (mode 0600): a new file, then a rename.
+pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<()> {
+    check_name(template)?;
+    let bytes = serde_json::to_vec(r).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_STORED_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the reduced document is too large"));
+    }
+    let dir = vault_dir.join("openapi");
+    ferrum_platform::private::ensure_private_dir(&dir)?;
+    crate::vault_file::write_atomic(&dir, &format!("{template}.json"), &bytes)
+}
+
+/// The stored document; `None` when there is none.
+pub fn load(vault_dir: &Path, template: &str) -> io::Result<Option<Reduced>> {
+    check_name(template)?;
+    let f = match ferrum_platform::private::open_private_read(&path(vault_dir, template)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut b = Vec::new();
+    f.take(MAX_STORED_BYTES + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > MAX_STORED_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the stored document is too large"));
+    }
+    serde_json::from_slice(&b).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// Delete the stored document (none is not an error).
+pub fn remove(vault_dir: &Path, template: &str) -> io::Result<()> {
+    check_name(template)?;
+    match std::fs::remove_file(path(vault_dir, template)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
