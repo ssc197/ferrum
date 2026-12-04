@@ -629,6 +629,8 @@ struct Runner<A: AppHandler> {
 /// GPU backend it may need to set `GALLIUM_DRIVER` (see the crate docs), which is only
 /// done while the process is single-threaded.
 pub fn run(config: WindowConfig, app: impl AppHandler + 'static) -> Result<()> {
+    // The same check `ferrum` makes at start: a missing window library is an error here, not winit's panic.
+    ferrum_platform::display::preflight().map_err(anyhow::Error::msg)?;
     let started = Instant::now();
     let backend = config.backend.resolve();
     // Must stay first: may set an environment variable, which is only sound before any

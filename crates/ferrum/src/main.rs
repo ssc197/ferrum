@@ -21,6 +21,35 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// `ferrum --help`: the flags a person uses (the scripted test mode is described in `script.rs`).
+const HELP: &str = "ferrum: a native code editor.
+
+usage: ferrum [options] [PATH[:LINE[:COL]]...]
+
+options:
+  -n, --new-window       open an empty window (no folder restored)
+      --agent | --ide    start this window in Agent mode or in the IDE (the setting is not changed)
+      --join <link>      join a collaboration session (a ferrum://collab/join?... link, or - for stdin)
+      --open-url <url>   handle a ferrum://collab/join?... link
+      --remote <target>  open a remote folder: wsl+<distro> | ssh-remote+<host> | attached-container+<hex> [/linux/path]
+      --folder-uri <uri> open vscode-remote://<authority>/linux/path
+  -V, --version          print the version and exit
+  -h, --help             print this help and exit";
+
+/// `--version` / `--help` (anywhere before a `--`): print and exit 0 before anything is read,
+/// written or opened (no window, no configuration, no display needed).
+fn info_flag(argv: &[std::ffi::OsString]) -> Option<String> {
+    for a in argv.iter().skip(1) {
+        match a.to_str() {
+            Some("--") => return None,
+            Some("-V") | Some("--version") => return Some(format!("ferrum {}", env!("CARGO_PKG_VERSION"))),
+            Some("-h") | Some("--help") => return Some(HELP.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn main() {
     // `ferrum --ferrum-agent-reaper <agent> <args>...`: the small supervisor every agent is
     // started through (Linux; `ferrum_agent::transport` module docs). Nothing else runs.
@@ -45,6 +74,15 @@ fn main() {
             }
             let args: Vec<String> = argv[2..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             std::process::exit(ferrum::routines::headless::main(&args));
+        }
+    }
+    {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if let Some(text) = info_flag(&argv) {
+            #[cfg(windows)]
+            ferrum_platform::console::attach_parent_console();
+            println!("{text}");
+            std::process::exit(0);
         }
     }
     let started = std::time::Instant::now();
@@ -111,7 +149,6 @@ fn main() {
             "--agent" => set_mode(ferrum::agent_mode::WindowMode::Agent),
             "--ide" => set_mode(ferrum::agent_mode::WindowMode::Ide),
             "--join" => join = ferrum::collab::url::join_value(args.next().unwrap_or_else(|| usage()), std::io::stdin()),
-            "-h" | "--help" => usage(),
             "--" => paths.extend(args.by_ref()),
             _ => paths.push(a),
         }
@@ -123,6 +160,14 @@ fn main() {
     // `--script FILE --windowed`: the script drives a REAL window (see `wscript.rs`).
     let windowed_script = windowed && script.is_some() && screenshot.is_none();
     let headless = !windowed_script && (screenshot.is_some() || script.is_some() || no_render);
+    // A real window needs a display and the window libraries (loaded at run time); say so in one
+    // line and exit, before anything is read or written (the dependency would panic instead).
+    if !headless {
+        if let Err(line) = ferrum_platform::display::preflight() {
+            eprintln!("ferrum: {line}");
+            std::process::exit(1);
+        }
+    }
     // A test host (a server started directly, no wsl.exe) exists only in scripted test mode.
     if remote.as_ref().is_some_and(|r| matches!(r.authority, ferrum::host::Authority::Test(_))) && script.is_none() {
         eprintln!("ferrum: test+ remotes are only available with --script");

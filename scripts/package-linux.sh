@@ -583,12 +583,16 @@ echo "tar.gz: $FINAL_OUT/$(basename "$TAR")"
 # Depends: the shared libraries the binary is linked against (objdump NEEDED) -> glibc and libgcc.
 # glibc floor: the newest GLIBC_x.y symbol version the binary references (so it follows the
 # machine that built it: build on the oldest distribution you want to support).
-# Recommends: the window-system libraries the binary loads at run time (dlopen, so they are not
-# in NEEDED): X11, XCB, Xcursor, Xi, xkbcommon, Wayland, EGL.
+# The window-system libraries are loaded at run time (dlopen, so they are not in NEEDED). The ones
+# no start can do without are Depends: xkbcommon, xkbcommon-x11 (winit PANICS on an X11 start without
+# it: Ferrum now stops with a clear line, but the package must not allow it) and, as an honest
+# alternative group, Wayland or X11 (`libwayland-client0 | libx11-6`). The rest are Recommends:
+# the other X11 libraries (XCB bridge, Xcursor, Xi), Wayland EGL and EGL.
 NEEDED="$(objdump -p "$BIN" | awk '/NEEDED/ {print $2}')"
 GLIBC="$(objdump -T "$BIN" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -Vu | tail -1)"
 DEPENDS="libc6 (>= ${GLIBC:-2.31})"
 echo "$NEEDED" | grep -q '^libgcc_s' && DEPENDS="$DEPENDS, libgcc-s1"
+DEPENDS="$DEPENDS, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0 | libx11-6"
 echo "$NEEDED" | grep -v -E '^(libc|libm|libgcc_s|libdl|libpthread|librt|ld-linux)' | grep -q . && \
   echo "warning: the binary needs more libraries than the .deb declares: $(echo "$NEEDED" | tr '\n' ' ')" >&2
 
@@ -643,7 +647,7 @@ Ferrum can download the font into an install that has only this package:
 The licences of the third-party software inside this package (Rust crates and the Rust standard
 library): /usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt
 EOF
-RECOMMENDS="libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libegl1"
+RECOMMENDS="libx11-6, libx11-xcb1, libxcursor1, libxi6, libwayland-client0, libwayland-egl1, libegl1"
 [ "$HAVE_COMPONENTS" = 1 ] && RECOMMENDS="ferrum-symbols-font, ferrum-grammars, $RECOMMENDS"
 SUGGESTS_LINE=""
 [ "$HAVE_COMPONENTS" = 1 ] && SUGGESTS_LINE="Suggests: ferrum-server"
@@ -848,6 +852,11 @@ if [ "$CHECK" = 1 ]; then
   want "$P" usr/share/doc/ferrum/THIRD-PARTY-NOTICES.txt "ferrum.deb"
   # Ferrum can download the symbols font into an install that has only this package: its licences are here too
   for f in LICENSE NOTICE OFL-1.1 Apache-2.0 CC-BY-4.0; do want "$P" "usr/share/doc/ferrum/SymbolsNerdFont-$f.txt" "ferrum.deb"; done
+  # the libraries a start cannot do without are Depends, not Recommends
+  for lib in libxkbcommon0 libxkbcommon-x11-0 'libwayland-client0 | libx11-6'; do
+    dpkg-deb -f "$DEB" Depends | grep -qF "$lib" || fail "ferrum.deb does not Depend on $lib"
+  done
+  ! dpkg-deb -f "$DEB" Recommends | grep -q 'libxkbcommon' || fail "ferrum.deb Recommends libxkbcommon (it is a Depends)"
   [ "$(printf '%s\n' "$P" | grep -c '^usr/lib/ferrum/features/')" = "$(( ${#FEATURE_IDS[@]} + 1 ))" ] || fail "ferrum.deb holds other files under features/ than installed and ${FEATURE_IDS[*]}"
   if [ "$HAVE_COMPONENTS" = 1 ]; then
     dpkg-deb -f "$DEB" Recommends | grep -q 'ferrum-symbols-font' || fail "ferrum.deb does not Recommend ferrum-symbols-font"

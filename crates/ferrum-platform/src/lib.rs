@@ -18,6 +18,7 @@
 //!   crates had before this layer existed.
 
 pub mod cli;
+pub mod display;
 pub mod dialog;
 pub mod fsid;
 pub mod fsx;
