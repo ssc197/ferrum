@@ -589,7 +589,7 @@ impl TextInput {
         let lh = inner.h;
         if self.text.is_empty() && self.preedit.is_empty() && !self.placeholder.is_empty() {
             // cut with an ellipsis where the field is too narrow for it (never a hard clip)
-            let ph = ellipsize(cx, &self.placeholder, st.font, st.font_size, (inner.w - 2.0).max(0.0), st.placeholder);
+            let ph = ellipsize(cx, &self.placeholder, st.font, st.font_size, inner.w.max(0.0), st.placeholder);
             scene.draw_text_line(&ph, Point::new(inner.x, inner.y), lh);
         } else {
             let sel = self.selection();

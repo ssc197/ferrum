@@ -280,6 +280,7 @@ fn choose(wb: &mut Workbench, cx: &mut Cx, pos: usize) {
 /// moving and the wheel outside it; a click outside closes it and also acts on what is under it
 /// (except on the anchor, which only closes).
 pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
+    let slop = wb.m.px(2.0);
     let Some(d) = wb.dropdown.as_mut() else { return false };
     match ev {
         Event::KeyDown { key, .. } => {
@@ -342,7 +343,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             }
             true
         }
-        Event::MouseDown { button: MouseButton::Left, pos, .. } if d.bar.is_some_and(|(t, _)| t.inset(-2.0).contains(*pos)) => {
+        Event::MouseDown { button: MouseButton::Left, pos, .. } if d.bar.is_some_and(|(t, _)| t.inset(-slop).contains(*pos)) => {
             if let Some((track, thumb)) = d.bar {
                 let max = d.shown.len().saturating_sub(d.visible);
                 if thumb.contains(*pos) {
