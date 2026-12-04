@@ -285,7 +285,7 @@ fn refuse(id: &Value, why: String) -> Route {
 
 /// Characters that change how text is displayed without being visible: bidi controls,
 /// zero-width characters and the byte order mark.
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 

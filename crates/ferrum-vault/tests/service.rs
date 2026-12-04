@@ -111,7 +111,7 @@ impl Fixture {
         let (s, rx, woke) = start(&cfg, ks.clone());
         let mut f = Fixture { _d: d, cfg, ks, s, rx, woke, last: None };
         f.run(Command::Load).unwrap();
-        f.run(Command::SaveTemplate { template: template(), ca_seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { template: template(), ca_seen: None, seen: None, replaces: None }).unwrap();
         f
     }
 
@@ -172,7 +172,7 @@ fn load_sends_a_snapshot_and_creates_nothing() {
 #[test]
 fn save_template_validates_and_writes_connections_json() {
     let mut f = Fixture::new(MemoryKeyStore::new());
-    let bad = f.run(Command::SaveTemplate { template: named("Ferrum"), ca_seen: None, replaces: None }).unwrap_err();
+    let bad = f.run(Command::SaveTemplate { template: named("Ferrum"), ca_seen: None, seen: None, replaces: None }).unwrap_err();
     assert_eq!(bad.code, FailureCode::Invalid, "{}", bad.message);
     assert_eq!(f.snap().connections.templates.len(), 1);
     assert_eq!(f.snap().connections.templates[0].name, "catalogs");
@@ -181,10 +181,10 @@ fn save_template_validates_and_writes_connections_json() {
     // Replacing keeps one template; replacing a missing one is Gone.
     let mut t = template();
     t.description = "Catalogs".into();
-    f.run(Command::SaveTemplate { template: t, ca_seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
     assert_eq!(f.snap().connections.templates[0].description, "Catalogs");
-    assert_eq!(f.code(Command::SaveTemplate { template: named("towns"), ca_seen: None, replaces: Some("towns".into()) }), FailureCode::Gone);
-    assert_eq!(f.code(Command::SaveTemplate { template: template(), ca_seen: None, replaces: None }), FailureCode::Invalid);
+    assert_eq!(f.code(Command::SaveTemplate { template: named("towns"), ca_seen: None, seen: None, replaces: Some("towns".into()) }), FailureCode::Gone);
+    assert_eq!(f.code(Command::SaveTemplate { template: template(), ca_seen: None, seen: None, replaces: None }), FailureCode::Invalid);
 }
 
 #[test]
@@ -357,7 +357,7 @@ fn another_windows_changes_are_seen_before_the_next_command() {
     let mut c = other.load_connections().unwrap();
     c.add_template(named("other")).unwrap();
     other.save_connections(&c).unwrap();
-    f.run(Command::SaveTemplate { template: named("third"), ca_seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { template: named("third"), ca_seen: None, seen: None, replaces: None }).unwrap();
     let names: Vec<&str> = f.snap().connections.templates.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["catalogs", "other", "third"]);
     let on_disk = other.load_connections().unwrap();
@@ -376,7 +376,7 @@ fn a_command_before_load_never_writes_over_the_file() {
     let (s, rx, _) = start(&cfg, Arc::new(MemoryKeyStore::new()));
     let mut last = None;
     // The first command is not Load.
-    wait(&rx, s.send(Command::SaveTemplate { template: named("third"), ca_seen: None, replaces: None }), &mut last).unwrap();
+    wait(&rx, s.send(Command::SaveTemplate { template: named("third"), ca_seen: None, seen: None, replaces: None }), &mut last).unwrap();
     let names: Vec<String> = other.load_connections().unwrap().templates.into_iter().map(|t| t.name).collect();
     assert_eq!(names, ["catalogs", "other", "third"]);
     assert_eq!(last.unwrap().connections.templates.len(), 3);
@@ -393,7 +393,7 @@ fn delete_template_removes_its_instances_and_secrets() {
     f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
     f.run(save("catalogs/catalog/stage", &PAIR)).unwrap();
     f.run(save("catalogs/borough/prod", &PAIR)).unwrap();
-    f.run(Command::SaveTemplate { template: named("towns"), ca_seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { template: named("towns"), ca_seen: None, seen: None, replaces: None }).unwrap();
     f.run(save("towns/hill/tst", &PAIR)).unwrap();
     f.run(Command::Lock).unwrap();
     assert_eq!(f.code(Command::DeleteTemplate { name: "catalogs".into() }), FailureCode::VaultLocked);
@@ -409,7 +409,7 @@ fn delete_template_removes_its_instances_and_secrets() {
     let ids: Vec<String> = v.ids().map(|i| i.as_str().to_string()).collect();
     assert_eq!(ids, ["conn:towns/hill/tst#public_key", "conn:towns/hill/tst#secret_key"]);
     // An instance without keys goes without the vault.
-    f.run(Command::SaveTemplate { template: template(), ca_seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { template: template(), ca_seen: None, seen: None, replaces: None }).unwrap();
     f.run(save("catalogs/catalog/stage", &[])).unwrap();
     f.run(Command::Lock).unwrap();
     f.run(Command::DeleteInstance { reference: reference("catalogs/catalog/stage") }).unwrap();

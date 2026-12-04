@@ -119,8 +119,9 @@ pub enum Command {
     StartOver,
     /// Add a template (`replaces: None`) or replace the one of that name. `ca_seen`: the
     /// SHA-256 of the CA file the form showed beside its path (None: none was shown); a
-    /// file that no longer has it refuses the save.
-    SaveTemplate { template: Template, ca_seen: Option<String>, replaces: Option<String> },
+    /// file that no longer has it refuses the save. `seen`: the digest of the `NeedsReview`
+    /// a replace of a template the copy does not hold answered (what will be sealed).
+    SaveTemplate { template: Template, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String> },
     DeleteTemplate { name: String },
     /// Add or replace an instance and set the given secret fields in one vault write.
     /// The instance's `fields_set` is the service's to keep: the one passed is ignored.
@@ -182,9 +183,9 @@ pub enum Command {
     /// Rename a project of a template: its instances and their keys move (one vault write).
     RenameProject { template: String, from: String, to: String },
     /// Tests: turn off the refusal of saves while an entry of the files is changed, to show
-    /// what a save writes when it is not refused. It exists only in debug builds (a release
-    /// build has no such command), and the app never sends it.
-    #[cfg(debug_assertions)]
+    /// what a save writes when it is not refused. It exists only with the `test-hooks`
+    /// feature, which only this crate's own tests enable: no build of the app has it.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     TestSkipChangedCheck { on: bool },
     /// Remove every connection key from the vault (one write); every field becomes not set.
@@ -621,14 +622,24 @@ struct State {
     /// Removals made while the vault was locked: applied to the copy when it opens in this
     /// run (each only if the files still lack the entry).
     deferred: Vec<Deferred>,
-    /// Tests: saves are not refused while an entry is changed (debug builds only).
-    #[cfg(debug_assertions)]
+    /// The highest generation of `vault.bin` this run opened or wrote: a lower one (an
+    /// older file put back) is never opened again in this run.
+    high_gen: u64,
+    /// An older `vault.bin` was put back: refused until Start Over, whatever the file does
+    /// next (a second touch of the same bytes included).
+    replaced: bool,
+    /// A vault was open in this run: its file disappearing is a failure, not "not set up".
+    had_vault: bool,
+    /// Tests: saves are not refused while an entry is changed (`test-hooks` only).
+    #[cfg(feature = "test-hooks")]
     skip_changed: bool,
 }
 
 /// A removal the copy has not seen yet (the vault was locked).
 enum Deferred {
     Template(String),
+    /// A folder's switch turned off (folder, template): off in the copy at the open.
+    SwitchOff(String, String),
     Instance(Reference),
 }
 
@@ -668,7 +679,10 @@ impl State {
             tell_folder: false,
             remembered: BTreeMap::new(),
             deferred: Vec::new(),
-            #[cfg(debug_assertions)]
+            high_gen: 0,
+            replaced: false,
+            had_vault: false,
+            #[cfg(feature = "test-hooks")]
             skip_changed: false,
         }
     }
@@ -730,7 +744,7 @@ impl State {
             }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
             Command::StartOver => done(self.start_over()),
-            Command::SaveTemplate { template, ca_seen, replaces } => done(self.save_template(template, ca_seen, replaces)),
+            Command::SaveTemplate { template, ca_seen, seen, replaces } => Some(self.save_template(template, ca_seen, seen, replaces).map(|o| o.unwrap_or(Outcome::Done))),
             Command::DeleteTemplate { name } => done(self.delete_template(&name)),
             Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: false } => Some(self.save_instance(instance, secrets, keep_previous, seen).map(|o| o.unwrap_or(Outcome::Done))),
             Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: true } => self.save_and_test(id, instance, secrets, keep_previous, seen).transpose(),
@@ -769,7 +783,7 @@ impl State {
             Command::RenameTemplate { from, seen, to } => Some(self.rename_template(&from, &to, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
             Command::DuplicateTemplate { from, seen, to } => Some(self.duplicate_template(&from, &to, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
             Command::RenameProject { template, from, to } => done(self.rename_project(&template, &from, &to)),
-            #[cfg(debug_assertions)]
+            #[cfg(feature = "test-hooks")]
             Command::TestSkipChangedCheck { on } => {
                 self.skip_changed = on;
                 done(Ok(()))
@@ -1275,10 +1289,20 @@ impl State {
     fn reprobe(&mut self) {
         let Some(path) = self.path(VAULT_FILE) else { return };
         self.stamps[2] = stamp(&path);
-        self.failed = None;
+        if !self.replaced {
+            self.failed = None;
+        }
         self.dirty = true;
         let root = path.parent().expect("vault.bin has a directory").to_path_buf();
         match VaultFile::probe(&root) {
+            Ok(None) if self.had_vault && !self.dir.as_ref().is_some_and(VaultDir::moved_away) => {
+                // Gone while this run had it: never "not set up", never a fresh vault over
+                // it without the user's Start Over. (A folder another Ferrum moved is not a
+                // removal: the move is followed, and no vault is made in the old one.)
+                self.close_vault();
+                self.failed = Some(REMOVED.into());
+                return;
+            }
             Ok(k) => {
                 self.kind = k;
                 if k.is_some() {
@@ -1301,8 +1325,18 @@ impl State {
             Some(v) => v.reload_if_changed().map(|_| ()),
             None => Ok(()),
         };
-        if let Err(e) = r {
-            let _ = self.fail_use(e);
+        match r {
+            Ok(()) => self.note_generation(),
+            Err(e) => {
+                let _ = self.fail_use(e);
+            }
+        }
+    }
+
+    /// Keep the open vault's generation as the lowest this run accepts.
+    fn note_generation(&mut self) {
+        if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
+            self.high_gen = self.high_gen.max(v.generation());
         }
     }
 
@@ -1347,10 +1381,7 @@ impl State {
                     let copy = self.remembered_copy();
                     let made = if keep { VaultFile::create_sealed(&root, NewKey::KeyStore(&crate::keystore::BothItems::new(&*ks)), copy) } else { VaultFile::create_sealed(&root, NewKey::KeyStore(&*ks), copy) };
                     match made {
-                        Ok(v) => {
-                            self.put_vault(v);
-                            Ok(())
-                        }
+                        Ok(v) => self.put_vault(v),
                         Err(e) => {
                             self.setup = None;
                             Err(match e {
@@ -1362,17 +1393,21 @@ impl State {
                 }
             },
             Some(KeyKind::KeyStore) => match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), self.keep_legacy()) {
-                Ok(v) => {
-                    self.put_vault(v);
-                    Ok(())
-                }
+                Ok(v) => self.put_vault(v),
                 Err(e) => Err(self.fail_open(e)),
             },
             Some(KeyKind::Passphrase) => Err(fail(FailureCode::VaultLocked, LOCKED)),
         }
     }
 
-    fn put_vault(&mut self, v: VaultFile) {
+    fn put_vault(&mut self, v: VaultFile) -> Result<(), Failure> {
+        if v.generation() < self.high_gen {
+            // An older vault.bin than this run saw: never opened (old switches, grants and
+            // removed keys would come back).
+            return Err(self.fail_use(VaultFileError::Replaced));
+        }
+        self.high_gen = v.generation();
+        self.had_vault = true;
         self.note_legacy(&v);
         self.kind = Some(v.kind());
         self.setup = None;
@@ -1382,6 +1417,7 @@ impl State {
         self.dirty = true;
         self.remembered.clear();
         self.apply_deferred();
+        Ok(())
     }
 
     /// A vault that did not open.
@@ -1412,8 +1448,12 @@ impl State {
             }
             e => {
                 self.close_vault();
+                if matches!(e, VaultFileError::Replaced) {
+                    self.replaced = true;
+                }
                 let why = e.to_string();
                 self.failed = Some(why.clone());
+                self.dirty = true;
                 fail(FailureCode::VaultFailed, why)
             }
         }
@@ -1437,6 +1477,7 @@ impl State {
             Ok(()) => {
                 self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
                 self.dirty = true;
+                self.note_generation();
                 Ok(())
             }
             Err(e) => Err(self.fail_use(e)),
@@ -1445,16 +1486,16 @@ impl State {
 
     fn set_passphrase(&mut self, new: &SecretValue) -> Result<(), Failure> {
         check_secret_value(new.expose()).map_err(|e| invalid(format!("the passphrase is {e}")))?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
         if self.kind.is_some() {
             return Err(invalid("the vault is set up already; use Change Passphrase"));
         }
         let root = self.dir()?.root().to_path_buf();
         self.may_create()?;
         match VaultFile::create_sealed(&root, NewKey::Passphrase(new, self.cfg.kdf), self.remembered_copy()) {
-            Ok(v) => {
-                self.put_vault(v);
-                Ok(())
-            }
+            Ok(v) => self.put_vault(v),
             Err(VaultFileError::Refused(m)) => Err(invalid(m)),
             Err(e) => Err(fail(FailureCode::Io, e.to_string())),
         }
@@ -1473,10 +1514,7 @@ impl State {
             Some(KeyKind::Passphrase) => {
                 let root = self.dir()?.root().to_path_buf();
                 match VaultFile::open(&root, Unlock::Passphrase(pass)) {
-                    Ok(v) => {
-                        self.put_vault(v);
-                        Ok(())
-                    }
+                    Ok(v) => self.put_vault(v),
                     Err(VaultFileError::WrongKey) => Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
                     Err(e) => Err(self.fail_open(e)),
                 }
@@ -1501,8 +1539,7 @@ impl State {
             Err(e) => return Err(self.fail_open(e)),
         };
         v.rekey(NewKey::Passphrase(new, self.cfg.kdf)).map_err(|e| self.fail_use(e))?;
-        self.put_vault(v);
-        Ok(())
+        self.put_vault(v)
     }
 
     fn start_over(&mut self) -> Result<(), Failure> {
@@ -1511,10 +1548,16 @@ impl State {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
         }
         self.close_vault();
-        VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
-        // The next vault starts with an empty copy.
+        // A vault.bin already gone (removed while open) has nothing to move aside.
+        if std::fs::symlink_metadata(root.join(VAULT_FILE)).is_ok() {
+            VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+        }
+        // The next vault starts with an empty copy, and at generation 0.
         self.remembered.clear();
         self.deferred.clear();
+        self.high_gen = 0;
+        self.replaced = false;
+        self.had_vault = false;
         self.kind = None;
         self.failed = None;
         self.setup = Some(setup(&*self.cfg.keystore));
@@ -1597,9 +1640,11 @@ impl State {
         Ok(())
     }
 
-    fn save_template(&mut self, t: Template, ca_seen: Option<String>, replaces: Option<String>) -> Result<(), Failure> {
+    /// Ok(Some): a `NeedsReview` (nothing written).
+    fn save_template(&mut self, t: Template, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String>) -> Result<Option<Outcome>, Failure> {
         let mut next = self.conns.clone();
         let carried = t.clone();
+        let replacing = replaces.is_some();
         match replaces {
             None => next.add_template(t).map_err(invalid)?,
             Some(name) => {
@@ -1616,7 +1661,8 @@ impl State {
         let name = t.name.clone();
         // The CA file: ONE read. Its digest is compared with the one the form showed and is
         // the one sealed (never a second read).
-        let ca = t.ca_file.as_ref().map(|p| (p.clone(), seal::ca_digest(Path::new(p))));
+        let ca_read = t.ca_file.as_ref().map(|p| (p.clone(), seal::read_ca(Path::new(p))));
+        let ca = ca_read.as_ref().map(|(p, b)| (p.clone(), b.as_ref().map(|b| crate::openapi::sha256_hex(b)).map_err(|e| std::io::Error::new(e.kind(), e.to_string()))));
         if let Some(seen) = &ca_seen {
             match &ca {
                 Some((_, Ok(d))) if d == seen => {}
@@ -1643,8 +1689,21 @@ impl State {
                     self.remembered.remove(&name);
                 }
             }
-            return Ok(());
+            return Ok(None);
         };
+        // A replace of a template the copy does not hold (only in the files: planted, of an
+        // earlier run, or a vault of before the sealed copy existed): the form's draft starts from the file, so
+        // what is sealed is reviewed first, every member shown (nothing behind "More").
+        if replacing && !copy.templates.contains_key(&name) {
+            let ca_bytes = |p: &str| ca_read.as_ref().filter(|(q, _)| q == p).and_then(|(_, b)| b.as_ref().ok().cloned());
+            let rows = seal::review(&next, &self.folders, Some(&copy), self.keyed().as_ref(), &ca_bytes, &name, &[]);
+            if !rows.is_empty() {
+                let digest = seal::drift_digest(&rows);
+                if seen.as_deref() != Some(digest.as_str()) {
+                    return Ok(Some(Outcome::NeedsReview { drift: rows, digest }));
+                }
+            }
+        }
         let ca = match ca {
             Some((p, Ok(d))) => Some((p, d)),
             Some((p, Err(e))) => return Err(invalid(format!("The CA file {p} cannot be read: {e}."))),
@@ -1674,7 +1733,7 @@ impl State {
         {
             self.save_folders(f)?;
         }
-        self.write_copy(copy)
+        self.write_copy(copy).map(|()| None)
     }
 
     fn delete_template(&mut self, name: &str) -> Result<(), Failure> {
@@ -1895,11 +1954,11 @@ impl State {
 
     /// Refused while an entry the copy holds differs in the files.
     fn unchanged(&self, copy: Option<&Sealed>) -> Result<(), Failure> {
-        #[cfg(debug_assertions)]
+        #[cfg(feature = "test-hooks")]
         if self.skip_changed {
             return Ok(());
         }
-        let drift = seal::drift(&self.conns, &self.folders, copy, &|p| seal::read_ca(Path::new(p)).ok());
+        let drift = seal::drift(&self.conns, &self.folders, copy, self.keyed().as_ref(), &|p| seal::read_ca(Path::new(p)).ok());
         if drift.iter().any(|d| d.changed) { Err(invalid(CHANGED)) } else { Ok(()) }
     }
 
@@ -1981,7 +2040,7 @@ impl State {
     fn reviewed(&self, copy: &mut Sealed, template: &str, instances: &[Reference], seen: Option<&str>) -> Option<Outcome> {
         let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
         let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
-        let rows = seal::review(&self.conns, &self.folders, Some(copy), &ca, template, instances);
+        let rows = seal::review(&self.conns, &self.folders, Some(copy), self.keyed().as_ref(), &ca, template, instances);
         if rows.is_empty() {
             return None;
         }
@@ -2026,25 +2085,57 @@ impl State {
         for (folder, f) in copy.folders.iter_mut() {
             f.on.retain(|t| self.folders.is_on(folder, t));
         }
-        copy.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+        // What the user removed while the vault was locked goes whatever the files say by
+        // now (an entry put back in them meanwhile is not the user's): the copy's entries,
+        // the switches, and the removed entries' keys, in ONE write.
+        let (mut names, mut refs) = (BTreeSet::new(), BTreeSet::new());
         for d in deferred {
             match d {
-                Deferred::Template(n) if self.conns.template(&n).is_none() => copy.remove_template(&n),
-                Deferred::Instance(r) if self.conns.instance(&r).is_none() => {
-                    copy.instances.remove(&r.to_string());
+                Deferred::Template(n) => {
+                    copy.remove_template(&n);
+                    names.insert(n);
                 }
-                _ => {}
+                Deferred::SwitchOff(folder, t) => {
+                    if let Some(f) = copy.folders.get_mut(&folder) {
+                        f.on.retain(|x| *x != t);
+                    }
+                }
+                Deferred::Instance(r) => {
+                    copy.instances.remove(&r.to_string());
+                    refs.insert(r.to_string());
+                }
             }
         }
-        if let Err(e) = self.write_copy(copy) {
-            log::warn!("vault: removals made while it was locked did not reach the sealed copy: {e}");
+        copy.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+        let ids: Vec<SecretId> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            g.vault
+                .as_ref()
+                .map(|v| v.ids().filter(|id| id.conn_parts().is_some_and(|(r, _)| refs.contains(r) || r.split('/').next().is_some_and(|t| names.contains(t)))).collect())
+                .unwrap_or_default()
+        };
+        let now = self.copy_now();
+        let copy = Some(copy).filter(|c| now.as_ref() != Some(c) && !(now.is_none() && *c == Sealed::default()));
+        if ids.is_empty() && copy.is_none() {
+            return;
         }
+        if let Err(e) = self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy)) {
+            log::warn!("vault: removals made while it was locked did not reach the vault: {e}");
+        }
+    }
+
+    /// The references with secrets in the open vault (None: not open, not known).
+    fn keyed(&self) -> Option<BTreeSet<String>> {
+        let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        g.vault.as_ref().map(|v| v.ids().filter_map(|id| id.conn_parts().map(|(r, _)| r.to_string())).collect())
     }
 }
 
 // ---------------------------------------------------------------------------------------
 // Import, previous keys, folders, the log, export, rename
 
+/// `vault.bin` disappeared while this run had it.
+const REMOVED: &str = "vault.bin was removed while Ferrum had it open. Start Over makes a new vault.";
 const NO_ROWS: &str = "The file has no rows.";
 const TOO_LARGE: &str = "The file is larger than 8 MiB.";
 
@@ -2623,6 +2714,10 @@ impl State {
         if folder.is_empty() {
             return Err(invalid("no folder"));
         }
+        // A folder key is a path: never text that could read as a row of another entry.
+        if !Path::new(folder).is_absolute() || folder.chars().any(|c| c.is_control() || crate::hub::is_format_char(c)) {
+            return Err(invalid("not a folder path"));
+        }
         if on {
             self.template_or_gone(template)?;
         }
@@ -2636,6 +2731,9 @@ impl State {
                     let mut next = self.folders.clone();
                     next.set_on(folder, template, false);
                     self.save_folders(next)?;
+                }
+                if !self.deferred.iter().any(|d| matches!(d, Deferred::SwitchOff(f, t) if f == folder && t == template)) {
+                    self.deferred.push(Deferred::SwitchOff(folder.to_string(), template.to_string()));
                 }
                 return Ok(None);
             }
@@ -3014,7 +3112,7 @@ mod tests {
     fn batched_removals_write_once_and_a_gone_reference_changes_nothing() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap();
         for p in ["a", "b", "c", "d"] {
             save(&mut st, &rx, &format!("catalogs/{p}/stage"));
         }
@@ -3058,7 +3156,7 @@ mod tests {
     fn a_failed_json_save_never_leaves_a_field_set_without_its_value() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap();
         save(&mut st, &rx, "catalogs/a/stage");
         save(&mut st, &rx, "catalogs/b/stage");
         let a = Reference::parse("catalogs/a/stage").unwrap();
@@ -3080,7 +3178,7 @@ mod tests {
     fn a_failed_json_save_moves_renamed_keys_back() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap();
         save(&mut st, &rx, "catalogs/a/stage");
         save(&mut st, &rx, "catalogs/b/stage");
         st.fail_json = true;

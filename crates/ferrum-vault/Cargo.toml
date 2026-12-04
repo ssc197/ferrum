@@ -42,5 +42,12 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "win-system-proxy"] }
 
+# `test-hooks`: commands that only tests send (a check turned off to show what a save writes
+# when it is not refused). Never on in a normal build of this crate or of the app: only this
+# crate's own tests enable it, through the dev-dependency on itself below.
+[features]
+test-hooks = []
+
 [dev-dependencies]
 tempfile = "3"
+ferrum-vault = { path = ".", features = ["test-hooks"] }

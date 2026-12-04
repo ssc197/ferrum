@@ -1309,7 +1309,7 @@ mod through_the_service {
             let seed = Arc::new(MemoryKeyStore::new());
             let mut r = Run::with(&cfg, seed.clone());
             r.run(Command::Load).unwrap();
-            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), ca_seen: None, replaces: None }).unwrap();
+            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), ca_seen: None, seen: None, replaces: None }).unwrap();
             r.run(save("catalogs/catalog/stage", &k.public_key, &k.secret_key)).unwrap();
             drop(r);
             std::fs::rename(cfg.join(DIR_NAME), cfg.join(LEGACY_DIR_NAME)).unwrap();
@@ -1332,7 +1332,7 @@ mod through_the_service {
         // While the test runs: a template save and a key save (a new vault would be made).
         let mut t2 = catalogs(&server.origin());
         t2.name = "second".into();
-        let _ = r.run(Command::SaveTemplate { template: t2, ca_seen: None, replaces: None });
+        let _ = r.run(Command::SaveTemplate { template: t2, ca_seen: None, seen: None, replaces: None });
         let _ = r.run(save("catalogs/other/stage", "pk-other-0001", "sk-other-0001"));
         let _ = r.wait(test);
         let _ = r.run(save("catalogs/third/stage", "pk-third-0001", "sk-third-0001"));
@@ -1442,7 +1442,7 @@ mod through_the_service {
             let seed = Arc::new(MemoryKeyStore::new());
             let mut r = Run::with(&cfg, seed.clone());
             r.run(Command::Load).unwrap();
-            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), ca_seen: None, replaces: None }).unwrap();
+            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), ca_seen: None, seen: None, replaces: None }).unwrap();
             r.run(save("catalogs/catalog/stage", &k.public_key, &k.secret_key)).unwrap();
             drop(r);
             std::fs::rename(cfg.join(DIR_NAME), cfg.join(LEGACY_DIR_NAME)).unwrap();
@@ -1480,7 +1480,7 @@ mod through_the_service {
         std::fs::write(new.join("connections.json"), b"{}\n").unwrap();
         let mut r = Run::start(t.path(), p.restart());
         r.run(Command::Load).unwrap();
-        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, seen: None, replaces: None }).unwrap();
         let e = r.run(save("catalogs/catalog/stage", "pk-0001-abcdef", "sk-0001-abcdef")).expect_err("refused");
         assert!(e.message.contains(&legacy.display().to_string()) && e.message.contains(&new.display().to_string()), "{}", e.message);
         assert!(!new.join(VAULT_FILE).exists());
@@ -1511,7 +1511,7 @@ mod through_the_service {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
         loaded.unwrap();
         assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
-        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, seen: None, replaces: None }).unwrap();
         let target = t.path().join("elsewhere");
         private_dir(&target);
         VaultFile::create(&target, NewKey::KeyStore(&MemoryKeyStore::new())).unwrap();
@@ -1547,7 +1547,7 @@ mod through_the_service {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
         loaded.unwrap();
         VaultDir::open(&cfg, &p.restart()).unwrap();
-        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, seen: None, replaces: None }).unwrap();
         let snap = r.snap();
         let in_use = snap.dir.clone().expect("a folder in use");
         assert_ne!(in_use, legacy, "the run followed the move");
@@ -1580,7 +1580,7 @@ mod through_the_service {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
         loaded.unwrap();
         assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
-        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, seen: None, replaces: None }).unwrap();
         r.run(save("catalogs/catalog/stage", "pk-0001-abcdef", "sk-0001-abcdef")).unwrap();
         drop(r);
         let key = p.cur.raw().expect("the new item");
@@ -1614,7 +1614,7 @@ mod through_the_service {
         let loaded = r.run(Command::Load);
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
         loaded.unwrap();
-        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, seen: None, replaces: None }).unwrap();
         assert!(r.run(save("catalogs/catalog/stage", "pk-0001-abcdef", "sk-0001-abcdef")).is_err(), "refused");
         drop(r);
         assert!(!legacy.join(VAULT_FILE).exists(), "no vault file");
@@ -1641,7 +1641,7 @@ mod through_the_service {
         loaded.unwrap();
         r.run(Command::Unlock { passphrase: SecretValue::from_str_copy("unused") }).unwrap();
         r.run(Command::StartOver).unwrap();
-        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, seen: None, replaces: None }).unwrap();
         r.run(save("catalogs/catalog/stage", "pk-0001-abcdef", "sk-0001-abcdef")).unwrap();
         drop(r);
         let key = p.cur.raw().unwrap();
@@ -1717,7 +1717,7 @@ mod through_the_service {
         for n in 0..3 {
             let mut tp = catalogs("http://127.0.0.1:9");
             tp.name = format!("t{n}");
-            r.run(Command::SaveTemplate { template: tp, ca_seen: None, replaces: None }).unwrap();
+            r.run(Command::SaveTemplate { template: tp, ca_seen: None, seen: None, replaces: None }).unwrap();
         }
         assert_eq!(r.snap().vault, VaultState::Open, "still open");
         assert_eq!(r.snap().dir.as_deref(), Some(&*legacy));
@@ -1733,7 +1733,7 @@ mod through_the_service {
         let items = (cur.inner.raw(), old.inner.raw());
         let mut tp = catalogs("http://127.0.0.1:9");
         tp.name = "after".into();
-        r.run(Command::SaveTemplate { template: tp, ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: tp, ca_seen: None, seen: None, replaces: None }).unwrap();
         assert_eq!(r.snap().dir.as_deref(), Some(&*new), "the move is followed");
         assert!((cur.inner.raw(), old.inner.raw()) == items, "both items unchanged");
     }
@@ -1757,7 +1757,7 @@ mod through_the_service {
             let seed = Arc::new(MemoryKeyStore::new());
             let mut r = Run::with(&cfg, seed.clone());
             r.run(Command::Load).unwrap();
-            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), ca_seen: None, replaces: None }).unwrap();
+            r.run(Command::SaveTemplate { template: catalogs(&server.origin()), ca_seen: None, seen: None, replaces: None }).unwrap();
             r.run(save("catalogs/catalog/stage", &k.public_key, &k.secret_key)).unwrap();
             drop(r);
             std::fs::rename(cfg.join(DIR_NAME), cfg.join(LEGACY_DIR_NAME)).unwrap();
@@ -1811,7 +1811,7 @@ mod through_the_service {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o700)).unwrap();
         loaded.unwrap();
         VaultDir::open(&cfg, &p.restart()).unwrap();
-        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, replaces: None }).unwrap();
+        r.run(Command::SaveTemplate { template: catalogs("http://127.0.0.1:9"), ca_seen: None, seen: None, replaces: None }).unwrap();
         let new = cfg.join(DIR_NAME);
         assert_eq!(r.snap().dir.as_deref(), Some(&*new));
         let told = r.snap().notices.iter().any(|n| n.contains(&new.display().to_string()) && n.contains("holds no vault file"));

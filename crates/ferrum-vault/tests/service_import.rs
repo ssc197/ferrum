@@ -103,7 +103,7 @@ impl Fixture {
         let mut f = Fixture { d, cfg, ks, server, keys, s, rx, last: None, progress: Vec::new(), early: Vec::new() };
         f.run(Command::Load).unwrap();
         let t = template(&f.server.origin());
-        f.run(Command::SaveTemplate { template: t, ca_seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
         f
     }
 
@@ -418,12 +418,12 @@ fn a_template_deleted_under_a_preview_imports_nothing() {
 
     // An environment removed under a preview: its rows are error rows.
     let t = template(&f.server.origin());
-    f.run(Command::SaveTemplate { template: t.clone(), ca_seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { template: t.clone(), ca_seen: None, seen: None, replaces: None }).unwrap();
     let p = f.parse_text("keys.csv", CSV);
     assert_eq!(p.summary.new, 150);
     let mut t2 = t;
     t2.environments.retain(|e| e.name != "tst");
-    f.run(Command::SaveTemplate { template: t2, ca_seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { template: t2, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
     let (report, _, _) = f.apply(p.import, false).unwrap();
     assert_eq!((report.new, report.errors), (100, 50));
     assert_eq!(f.count(), 100);

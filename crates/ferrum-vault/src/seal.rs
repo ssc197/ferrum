@@ -194,33 +194,53 @@ pub fn normalise_base(url: &str) -> Option<String> {
 /// One difference between the files and the copy. See [`drift`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drift {
-    /// The field: `catalogs: fixed headers`, `catalogs/catalog/tst: base URL`, `/w: catalogs switch`.
+    /// The field: `catalogs: fixed headers X-Api`, `catalogs/catalog/tst: base URL`,
+    /// `folder "/w": catalogs switch`. Escaped (control, bidi and zero-width characters
+    /// as `\u{..}`) and cut with the count past 200 characters.
     pub what: String,
     /// The copy's value ([`NOT_CONFIRMED`] when the copy does not have the entry).
     pub was: String,
     /// The files' value ([`NONE`] when the files do not have it).
     pub now: String,
+    /// SHA-256 (hex) of the canonical JSON of the field and its two whole values, whatever
+    /// the shown text leaves out (a cut, user info of a URL): the review's digest covers it.
+    pub hash: String,
     /// The copy has the entry (a missing file side included): saving is refused.
     pub changed: bool,
-    /// The instance has stored keys (as the files record them).
+    /// The instance may have stored keys: decided from the ids in `vault.bin` (never from
+    /// the files), and true when they cannot be read (the vault locked).
     pub has_keys: bool,
     /// Confirming this row deletes the instance's keys (it is missing from the files).
     pub removes_keys: bool,
 }
 
-/// Text cut at 200 characters, with the count when cut.
+/// `s` with control, bidi and zero-width characters written as `\u{..}`.
+fn escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() || crate::hub::is_format_char(c) {
+            o.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+/// Text escaped and cut at 200 characters, saying so with the whole count when cut.
 fn cut(s: &str) -> String {
     let n = s.chars().count();
     if n <= SHOWN_CHARS {
-        return s.to_string();
+        return escape(s);
     }
     let head: String = s.chars().take(SHOWN_CHARS).collect();
-    format!("{head}… ({n} characters)")
+    format!("{}… ({n} characters)", escape(&head))
 }
 
-/// A base URL as shown: no user info, no fragment, the host in ASCII form (placeholders kept).
+/// A base URL as shown, never cut: no user info, no fragment, the host in ASCII form
+/// (placeholders kept; a host that does not parse is shown escaped as it is).
 fn show_base(s: &str) -> String {
-    let Some(i) = s.find("://") else { return cut(s) };
+    let Some(i) = s.find("://") else { return escape(s) };
     let (scheme, rest) = (&s[..i + 3], &s[i + 3..]);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
@@ -231,7 +251,7 @@ fn show_base(s: &str) -> String {
     };
     let host = url::Host::parse(host).map(|h| h.to_string()).unwrap_or_else(|_| host.to_ascii_lowercase());
     let tail = tail.split('#').next().unwrap_or("");
-    cut(&format!("{scheme}{host}{port}{tail}"))
+    escape(&format!("{scheme}{host}{port}{tail}"))
 }
 
 fn label_of(member: &str) -> &str {
@@ -259,6 +279,13 @@ fn label_of(member: &str) -> &str {
     }
 }
 
+/// Members shown one row per item (an object's keys, a list's positions from 1), each
+/// item whole: what decides where a key goes or what an agent may send is never cut.
+const ITEMISED: [&str; 8] = ["auth", "extra_secret_headers", "methods", "read_posts", "fixed_headers", "agent_headers", "test", "vars"];
+
+/// Members whose text is only shown to people (cut past 200 characters, saying so).
+const PROSE: [&str; 2] = ["description", "notes"];
+
 /// A member's value as shown.
 fn show(member: &str, v: Option<&Value>) -> String {
     let Some(v) = v else { return NONE.into() };
@@ -266,12 +293,29 @@ fn show(member: &str, v: Option<&Value>) -> String {
         (_, Value::Null) => NONE.into(),
         ("base_url", Value::String(s)) => show_base(s),
         ("openapi", Value::Object(o)) => match o.get("sha256").and_then(Value::as_str) {
-            Some(h) => h.chars().take(16).collect(),
+            Some(h) => escape(h),
             None => NONE.into(),
         },
-        ("fixed_headers", Value::Object(o)) => cut(&o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", ")),
-        (_, Value::String(s)) => cut(s),
-        (_, v) => cut(&v.to_string()),
+        (m, Value::String(s)) if PROSE.contains(&m) => cut(s),
+        (_, v) => item(Some(v)),
+    }
+}
+
+/// One item, whole and escaped.
+fn item(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => NONE.into(),
+        Some(Value::String(s)) => escape(s),
+        Some(v) => escape(&v.to_string()),
+    }
+}
+
+/// The items of an itemised member: (name, value), objects by key, lists by position.
+fn items(v: Option<&Value>) -> Vec<(String, &Value)> {
+    match v {
+        Some(Value::Object(o)) => o.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        Some(Value::Array(a)) => a.iter().enumerate().map(|(i, v)| ((i + 1).to_string(), v)).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -288,8 +332,10 @@ const SKIPPED: [&str; 3] = ["name", "limits", "environments"];
 struct Out(Vec<Drift>);
 
 impl Out {
-    fn push(&mut self, what: String, was: String, now: String, changed: bool) {
-        self.0.push(Drift { what, was, now, changed, has_keys: false, removes_keys: false });
+    /// A row. `raw` is the field's two whole values (copy, files) for the row's hash.
+    fn push(&mut self, what: String, was: String, now: String, changed: bool, raw: Value) {
+        let hash = sha256_hex(&serde_json::to_vec(&serde_json::json!([what, raw])).unwrap_or_default());
+        self.0.push(Drift { what: cut(&what), was, now, hash, changed, has_keys: false, removes_keys: false });
     }
 }
 
@@ -297,9 +343,10 @@ fn env_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Te
     let names = |t: Option<&Template>| t.map(|t| t.environments.iter().map(|e| e.name.clone()).collect::<Vec<_>>());
     let (cn, fnames) = (names(copy), names(file));
     let changed = copy.is_some();
+    // names are a-z, 0-9 and -: the join is unambiguous (and the hash has the lists)
     let list = |n: &Option<Vec<String>>, missing: &str| n.as_ref().map_or(missing.to_string(), |v| v.join(", "));
     if cn != fnames {
-        out.push(format!("{name}: environments"), list(&cn, NOT_CONFIRMED), list(&fnames, NONE), changed);
+        out.push(format!("{name}: environments"), list(&cn, NOT_CONFIRMED), list(&fnames, NONE), changed, serde_json::json!([cn, fnames]));
     }
     let mut all: Vec<String> = cn.clone().unwrap_or_default();
     for e in fnames.unwrap_or_default() {
@@ -311,12 +358,17 @@ fn env_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Te
         let ce = copy.and_then(|t| t.environment(&e));
         let fe = file.and_then(|t| t.environment(&e));
         let was_missing = if copy.is_none() { NOT_CONFIRMED } else { NONE };
-        let fields: [(&str, Option<String>, Option<String>); 3] = [
-            ("protected", ce.map(|x| if x.protected { "yes" } else { "no" }.to_string()), fe.map(|x| if x.protected { "yes" } else { "no" }.to_string())),
-            ("reads", ce.map(|x| reads(x.reads)), fe.map(|x| reads(x.reads))),
-            ("base URL", ce.map(|x| x.base_url.as_deref().map_or(NONE.to_string(), show_base)), fe.map(|x| x.base_url.as_deref().map_or(NONE.to_string(), show_base))),
+        let fields: [(&str, Option<String>, Option<String>, Value); 3] = [
+            ("protected", ce.map(|x| if x.protected { "yes" } else { "no" }.to_string()), fe.map(|x| if x.protected { "yes" } else { "no" }.to_string()), serde_json::json!([ce.map(|x| x.protected), fe.map(|x| x.protected)])),
+            ("reads", ce.map(|x| reads(x.reads)), fe.map(|x| reads(x.reads)), serde_json::json!([ce.map(|x| reads(x.reads)), fe.map(|x| reads(x.reads))])),
+            (
+                "base URL",
+                ce.map(|x| x.base_url.as_deref().map_or(NONE.to_string(), show_base)),
+                fe.map(|x| x.base_url.as_deref().map_or(NONE.to_string(), show_base)),
+                serde_json::json!([ce.map(|x| &x.base_url), fe.map(|x| &x.base_url)]),
+            ),
         ];
-        for (field, c, f) in fields {
+        for (field, c, f, raw) in fields {
             let raw_differs = match (ce, fe) {
                 (Some(a), Some(b)) => match field {
                     "protected" => a.protected != b.protected,
@@ -328,7 +380,7 @@ fn env_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Te
             if raw_differs {
                 let was = c.unwrap_or_else(|| was_missing.to_string());
                 let now = f.unwrap_or_else(|| NONE.to_string());
-                out.push(format!("{name}: environment {e} {field}"), was, now, changed);
+                out.push(format!("{name}: environment {e} {field}"), was, now, changed, raw);
             }
         }
     }
@@ -343,8 +395,8 @@ fn reads(r: Reads) -> String {
 
 fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Template>, sealed: Option<&Sealed>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) {
     let Some(file) = file else {
-        if copy.is_some() {
-            out.push(format!("{name}: template"), "present".into(), NONE.into(), true);
+        if let Some(c) = copy {
+            out.push(format!("{name}: template"), "present".into(), NONE.into(), true, serde_json::json!([c, null]));
         }
         return;
     };
@@ -369,51 +421,79 @@ fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Optio
         if copy.is_some() && c == f {
             continue;
         }
+        let label = label_of(k);
+        if ITEMISED.contains(&k.as_str()) {
+            let (ci, fi) = (items(c), items(f));
+            if copy.is_none() && fi.is_empty() {
+                out.push(format!("{name}: {label}"), NOT_CONFIRMED.into(), NONE.into(), false, serde_json::json!([null, f]));
+                continue;
+            }
+            let mut subs: Vec<&String> = ci.iter().map(|(n, _)| n).collect();
+            for (n, _) in &fi {
+                if !subs.contains(&n) {
+                    subs.push(n);
+                }
+            }
+            for sub in subs {
+                let cv = ci.iter().find(|(n, _)| n == sub).map(|(_, v)| *v);
+                let fv = fi.iter().find(|(n, _)| n == sub).map(|(_, v)| *v);
+                if copy.is_some() && cv == fv {
+                    continue;
+                }
+                let was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { item(cv) };
+                out.push(format!("{name}: {label} {sub}"), was, item(fv), changed, serde_json::json!([cv, fv]));
+            }
+            continue;
+        }
         let was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { show(k, c) };
-        out.push(format!("{name}: {}", label_of(k)), was, show(k, f), changed);
+        out.push(format!("{name}: {label}"), was, show(k, f), changed, serde_json::json!([c, f]));
     }
     env_rows(out, name, copy, Some(file));
     if let Some(p) = &file.ca_file {
         let now = ca_bytes(p).map(|b| sha256_hex(&b));
         let was = sealed.filter(|_| copy.is_some()).and_then(|s| s.ca.get(p)).cloned();
         if copy.is_none() || was != now {
-            let short = |h: &Option<String>, missing: &str| h.as_ref().map_or(missing.to_string(), |h| format!("{p} {}", &h[..16.min(h.len())]));
-            let was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { short(&was, NONE) };
-            out.push(format!("{name}: CA file content"), was, short(&now, "(unreadable)"), changed);
+            let whole = |h: &Option<String>, missing: &str| h.as_ref().map_or(missing.to_string(), |h| format!("{} {}", escape(p), escape(h)));
+            let shown_was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { whole(&was, NONE) };
+            out.push(format!("{name}: CA file content"), shown_was, whole(&now, "(unreadable)"), changed, serde_json::json!([p, was, now]));
         }
     }
 }
 
-fn instance_rows(out: &mut Out, r: &str, copy: Option<&SealedInstance>, file: Option<&Instance>) {
-    let has_keys = file.is_some_and(|i| !i.fields_set.is_empty());
+fn instance_rows(out: &mut Out, r: &str, copy: Option<&SealedInstance>, file: Option<&Instance>, has_keys: bool) {
     let start = out.0.len();
     match (copy, file) {
-        (Some(_), None) => {
-            out.push(format!("{r}: instance"), "present".into(), NONE.into(), true);
+        (Some(c), None) => {
+            out.push(format!("{r}: instance"), "present".into(), NONE.into(), true, serde_json::json!([c, null]));
             out.0[start].removes_keys = true;
         }
         (c, Some(f)) => {
             let f = SealedInstance::of(f);
+            let changed = c.is_some();
+            let was = |s: String| if c.is_some() { s } else { NOT_CONFIRMED.to_string() };
+            let cs = c.cloned().unwrap_or_default();
             let opt = |v: &Option<String>, base: bool| match v {
                 Some(s) if base => show_base(s),
                 Some(s) => cut(s),
                 None => NONE.to_string(),
             };
-            let map = |m: &BTreeMap<String, String>| if m.is_empty() { NONE.to_string() } else { cut(&m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")) };
-            let changed = c.is_some();
-            let was = |s: String| if c.is_some() { s } else { NOT_CONFIRMED.to_string() };
-            let cs = c.cloned().unwrap_or_default();
             if (c.is_none() || cs.label != f.label) && (c.is_some() || f.label.is_some()) {
-                out.push(format!("{r}: label"), was(opt(&cs.label, false)), opt(&f.label, false), changed);
+                out.push(format!("{r}: label"), was(opt(&cs.label, false)), opt(&f.label, false), changed, serde_json::json!([cs.label, f.label]));
             }
             if c.is_none() || cs.base_url != f.base_url {
-                out.push(format!("{r}: base URL"), was(opt(&cs.base_url, true)), opt(&f.base_url, true), changed);
+                out.push(format!("{r}: base URL"), was(opt(&cs.base_url, true)), opt(&f.base_url, true), changed, serde_json::json!([cs.base_url, f.base_url]));
             }
-            if (c.is_none() && !f.vars.is_empty()) || (c.is_some() && cs.vars != f.vars) {
-                out.push(format!("{r}: variables"), was(map(&cs.vars)), map(&f.vars), changed);
-            }
-            if (c.is_none() && !f.plain.is_empty()) || (c.is_some() && cs.plain != f.plain) {
-                out.push(format!("{r}: user name"), was(map(&cs.plain)), map(&f.plain), changed);
+            // one row per variable and per plain value, each whole
+            for (field, cm, fm) in [("variable", &cs.vars, &f.vars), ("user name", &cs.plain, &f.plain)] {
+                let keys: BTreeSet<&String> = cm.keys().chain(fm.keys()).collect();
+                for k in keys {
+                    let (cv, fv) = (cm.get(k), fm.get(k));
+                    if c.is_some() && cv == fv {
+                        continue;
+                    }
+                    let show = |v: Option<&String>| v.map_or(NONE.to_string(), |s| escape(s));
+                    out.push(format!("{r}: {field} {k}"), was(show(cv)), show(fv), changed, serde_json::json!([cv, fv]));
+                }
             }
         }
         (None, None) => {}
@@ -421,6 +501,12 @@ fn instance_rows(out: &mut Out, r: &str, copy: Option<&SealedInstance>, file: Op
     for d in &mut out.0[start..] {
         d.has_keys = has_keys;
     }
+}
+
+/// A folder key as rows name it: quoted after `folder `, so no key passes as a template's
+/// or an instance's row (their names have no space or quote).
+fn folder_name(k: &str) -> String {
+    format!("folder \"{k}\"")
 }
 
 fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
@@ -434,19 +520,20 @@ fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
             None => Default::default(),
         };
         let con: BTreeSet<String> = c.on.iter().cloned().collect();
+        let f = folder_name(k);
         for t in con.union(&on) {
             match (con.contains(t), on.contains(t)) {
                 // Off in folders.json is off for agents (on needs both), so nothing to review.
                 (true, false) => {}
-                (false, true) => out.push(format!("{k}: {t} switch"), NOT_CONFIRMED.into(), "on".into(), false),
+                (false, true) => out.push(format!("{f}: {t} switch"), NOT_CONFIRMED.into(), "on".into(), false, serde_json::json!([k, t, false, true])),
                 _ => {}
             }
         }
         let cg: BTreeSet<String> = c.grants.iter().cloned().collect();
         for g in cg.union(&grants) {
             match (cg.contains(g), grants.contains(g)) {
-                (true, false) => out.push(format!("{k}: read grant {g}"), "allow".into(), NONE.into(), true),
-                (false, true) => out.push(format!("{k}: read grant {g}"), NOT_CONFIRMED.into(), "allow".into(), false),
+                (true, false) => out.push(format!("{f}: read grant {g}"), "allow".into(), NONE.into(), true, serde_json::json!([k, g, true, false])),
+                (false, true) => out.push(format!("{f}: read grant {g}"), NOT_CONFIRMED.into(), "allow".into(), false, serde_json::json!([k, g, false, true])),
                 _ => {}
             }
         }
@@ -454,9 +541,10 @@ fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
 }
 
 /// Every difference between the files and the copy, one row per field (see [`Drift`]).
-/// `sealed: None` is an empty copy here. `ca_bytes` reads a CA
-/// file once (None: unreadable).
-pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Drift> {
+/// `sealed: None` (a vault written before the sealed copy existed) is an empty copy here. `keyed`: the references
+/// with secrets in `vault.bin` (None: not known, every instance may have keys). `ca_bytes`
+/// reads a CA file once (None: unreadable).
+pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Drift> {
     let mut out = Out(Vec::new());
     let empty = Sealed::default();
     let s = sealed.unwrap_or(&empty);
@@ -478,7 +566,8 @@ pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ca
     }
     for r in refs {
         let file = Reference::parse(&r).ok().and_then(|x| files.instance(&x));
-        instance_rows(&mut out, &r, s.instances.get(&r), file);
+        let has_keys = keyed.is_none_or(|k| k.contains(&r));
+        instance_rows(&mut out, &r, s.instances.get(&r), file, has_keys);
     }
     folder_rows(&mut out, folders, sealed);
     out.0
@@ -487,7 +576,7 @@ pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ca
 /// The rows a save on the template `template` (and the instances `instances`) needs the user
 /// to have seen: the template's rows when the copy does not have it, and each instance's
 /// when the copy does not have it but the files do.
-pub fn review(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>, template: &str, instances: &[Reference]) -> Vec<Drift> {
+pub fn review(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>, template: &str, instances: &[Reference]) -> Vec<Drift> {
     let has_t = sealed.is_some_and(|s| s.templates.contains_key(template));
     let t_prefix = format!("{template}: ");
     let i_prefixes: Vec<String> = instances
@@ -495,13 +584,14 @@ pub fn review(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, c
         .filter(|r| !sealed.is_some_and(|s| s.instances.contains_key(&r.to_string())) && files.instance(r).is_some())
         .map(|r| format!("{r}: "))
         .collect();
-    drift(files, folders, sealed, ca_bytes)
+    drift(files, folders, sealed, keyed, ca_bytes)
         .into_iter()
         .filter(|d| !d.changed && ((!has_t && d.what.starts_with(&t_prefix)) || i_prefixes.iter().any(|p| d.what.starts_with(p.as_str()))))
         .collect()
 }
 
-/// SHA-256 (hex) of the canonical JSON of the list.
+/// SHA-256 (hex) of the canonical JSON of the list (each row's `hash` included: the whole
+/// values, not only the text shown).
 pub fn drift_digest(d: &[Drift]) -> String {
     sha256_hex(&serde_json::to_vec(d).unwrap_or_default())
 }

@@ -89,7 +89,7 @@ impl Fixture {
         let mut f = Fixture { _d: d, cfg, ks, server, keys, s, rx, woke, last: None, progress: Vec::new(), early: Vec::new() };
         f.run(Command::Load).unwrap();
         let t = template(&f.server.origin(), 100);
-        f.run(Command::SaveTemplate { template: t, ca_seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
         f
     }
 
@@ -202,7 +202,7 @@ fn a_wrong_key_is_401_and_a_dead_port_is_could_not_connect() {
     // A template without a test request.
     let mut t = template(&f.server.origin(), 100);
     t.test = None;
-    f.run(Command::SaveTemplate { template: t, ca_seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
     let e = f.run(Command::Test { refs: vec![reference_of(&a)] }).unwrap_err();
     assert_eq!(e.code, FailureCode::Invalid);
     assert_eq!(e.message, "This template has no test request.");
@@ -228,7 +228,7 @@ fn a_bulk_test_reports_progress_and_sends_one_request_each() {
 fn cancel_stops_a_bulk_test() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
     let t = template(&f.server.origin(), 5);
-    f.run(Command::SaveTemplate { template: t, ca_seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
     let refs = f.save_keys(60);
     let id = f.s.send(Command::Test { refs });
     // Wait for the first progress, then cancel.
