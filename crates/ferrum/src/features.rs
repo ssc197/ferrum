@@ -818,6 +818,7 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             // What the callbacks of the stopped requests opened, in their turn.
             crate::vault::close_open(wb, cx);
             stash_views(wb, f);
+            crate::vault::leave_page(wb);
         }
     }
     if announce && !said.is_empty() {

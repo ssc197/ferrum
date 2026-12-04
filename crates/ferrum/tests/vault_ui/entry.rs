@@ -294,6 +294,40 @@ fn in_agent_mode_vault_open_shows_the_vault_page() {
     assert_eq!(a["agentMode"]["page"], "vault", "{}", a["agentMode"]["page"]);
 }
 
+/// An Agent Mode window left on the Vault page when Vault is switched off live goes back to the chat
+/// page, and the window paints something. (`ferrum.features.disable` is refused in Agent Mode, so the
+/// way to switch off there is a settings edit.)
+#[test]
+fn in_agent_mode_switching_vault_off_live_leaves_the_vault_page_for_the_chat() {
+    for how in ["settings"] {
+        let e = env();
+        seed_one(&e);
+        let home = e.root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let off = match how {
+            "command" => "cmd ferrum.features.disable {\"id\": \"vault\"}\n".to_string(),
+            _ => format!("write-file {} {}\n", e.cfg.join("settings.json").display(), r#"{"ferrum.features.vault": false}"#),
+        };
+        let painted = e.root.join("painted.json");
+        let script = e.root.join("s.txt");
+        std::fs::write(
+            &script,
+            format!("settle\ncmd vault.open\nwait-for 15000 /vault/loaded == true\nsettle\n{}{off}wait-state 10000 /features/vault/on false\nsettle\n{}dump-painted {}\n", dump(&e, "on.json"), dump(&e, "off.json"), painted.display()),
+        )
+        .unwrap();
+        let out = crate::vault_env::common::output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_ferrum")).args(["--no-render", "--agent", "--script"]).arg(&script).arg(&e.ws).env("FERRUM_CONFIG_DIR", &e.cfg).env("FERRUM_STATE_DIR", e.root.join("state")).env("FERRUM_LOG", "warn").env("HOME", &home),
+        );
+        assert_eq!(out.status.code(), Some(0), "{how}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(state(&e, "on.json")["agentMode"]["page"], "vault", "{how}: control");
+        let off = state(&e, "off.json");
+        assert_eq!(off["agentMode"]["page"], "chat", "{how}: {}", off["agentMode"]["page"]);
+        let p: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&painted).unwrap()).unwrap();
+        let texts = p.as_array().unwrap().iter().filter(|i| i["kind"] == "text").count();
+        assert!(texts > 3, "{how}: the window paints something: {texts} texts");
+    }
+}
+
 /// A vault file that cannot be opened: the item says it needs attention, with a fixed
 /// tooltip, and neither the reason nor anything of what the vault held reaches the status bar.
 #[cfg(not(windows))]
