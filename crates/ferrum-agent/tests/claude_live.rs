@@ -11,6 +11,13 @@
 //! What it does and does not do, stated plainly:
 //! - the child's working directory is a fresh temporary directory, deleted when the test
 //!   ends normally, fails or panics (Ctrl-C leaves it: it holds only the MCP config file);
+//! - Ctrl-C (SIGINT), SIGTERM and SIGHUP make the test kill the child's whole process group
+//!   (`claude` and `fake_mcp`) with SIGKILL and then die of the signal. What is left behind:
+//!   that temporary directory, and the CLI's own session files under its own directory. If the
+//!   test is killed with SIGKILL (no handler can run), on Linux the kernel kills `claude`
+//!   (`PR_SET_PDEATHSIG`) and `fake_mcp` exits when its stdin closes; on other Unix systems
+//!   `claude` is not killed by the kernel and ends when its stdin closes, which can take a
+//!   while (a `wait` call may be pending for up to 120 s);
 //! - the test writes nothing under the home directory; no directory is added; the
 //!   built-in file, shell, web and agent tools are switched off with `--disallowedTools`;
 //! - `can_use_tool` is answered allow only for `mcp__ferrum__ping` / `mcp__ferrum__wait`,
@@ -19,11 +26,12 @@
 //!   user's settings (`--setting-sources user`; hooks are off). The test prints the
 //!   tool names and MCP servers the session reports and stops at once if any MCP server
 //!   other than `ferrum` is present;
-//! - `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` are removed from
-//!   the child's environment (the run uses the signed-in login only);
+//! - every environment variable whose name starts with `ANTHROPIC_` is removed from the
+//!   still load (`--setting-sources user`), so their `env` block, `apiKeyHelper`, allow
+//!   rules, CLAUDE.md files and plugins still apply;
 //! - a hard overall timeout kills the child and its whole process group;
 //! - one line per check is printed (`L0` ... `L8`); no account field, token or environment
-//!   is printed (names only for the three variables above) and the CLI's stderr is printed
+//!   is printed (names only for the removed `ANTHROPIC_*` variables) and the CLI's stderr is printed
 //!   only as a few filtered lines about MCP with the home path and UUIDs replaced.
 //!
 //! 16; 4 and 7 partly).
@@ -34,6 +42,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -55,8 +64,11 @@ const PROMPT_WAIT: &str = "Call the tool wait of the MCP server ferrum and reply
 const OFF_TOOLS: &[&str] = &[
     "Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit", "Task", "TodoWrite", "Agent", "Skill", "SlashCommand", "BashOutput", "KillShell", "LSP",
 ];
-/// Variables that would make the CLI use something other than the signed-in login.
-const ENV_REMOVED: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"];
+/// Every environment variable with this prefix is removed from the child (a sweep, not a list).
+const ENV_PREFIX_REMOVED: &str = "ANTHROPIC_";
+/// Stages whose `system/init` messages and permission questions describe the launch itself
+/// (1 ping, 2 wait); stage 3 follows `mcp_set_servers` and can differ on purpose.
+const LAUNCH_STAGES: std::ops::RangeInclusive<u8> = 1..=2;
 
 // ---- observations and verdicts (pure: unit-tested below) ---------------------------------
 
@@ -70,12 +82,15 @@ struct FerrumEntry {
 /// One `system/init` message: its entries named `ferrum`.
 #[derive(Clone, Debug, Default)]
 struct InitMsg {
+    /// The script stage in which the message arrived (1 ping, 2 wait, 3 set_servers + ping, ...).
+    stage: u8,
     ferrum: Vec<FerrumEntry>,
 }
 
 /// One tool-permission question seen.
 #[derive(Clone, Debug)]
 struct Asked {
+    stage: u8,
     tool: String,
     server: Option<String>,
     source: Option<String>,
@@ -123,14 +138,78 @@ impl Waits {
     }
 }
 
+/// L1: the CLI answers the initialize control request.
+fn verdict_l1(init_ok_at: Option<f64>, init_error: Option<&str>) -> (&'static str, String) {
+    match (init_ok_at, init_error) {
+        (Some(t), _) => ("PASS", format!("success at {t}s")),
+        (None, Some(e)) => ("FAIL", format!("error: {e}")),
+        (None, None) => ("FAIL", "no response".into()),
+    }
+}
+
+/// L2: `initialize` then `tools/list` reached the SDK responder, in that order.
+fn verdict_l2(methods: &[String], requested_version: Option<&str>) -> (&'static str, String) {
+    let pos = |m: &str| methods.iter().position(|x| x == m);
+    let ok = matches!((pos("initialize"), pos("tools/list")), (Some(a), Some(b)) if a < b);
+    (if ok { "PASS" } else { "FAIL" }, format!("methods seen {:?}; requested protocolVersion {}", methods.iter().take(12).collect::<Vec<_>>(), requested_version.unwrap_or("none")))
+}
+
+/// L4: `ping` asked with `(ferrum, sdk)`, `tools/call ping` reached the responder in turn 1,
+/// and turn 1's text holds the turn-1 nonce.
+fn verdict_l4(asked: &[Asked], pings_in_turn1: usize, nonce_in_turn1: bool) -> (&'static str, String) {
+    let ping_asked: Vec<&Asked> = asked.iter().filter(|a| a.tool == "mcp__ferrum__ping").collect();
+    let sdk_ping = ping_asked.iter().any(|a| a.server.as_deref() == Some("ferrum") && a.source.as_deref() == Some("sdk"));
+    let ok = sdk_ping && pings_in_turn1 > 0 && nonce_in_turn1;
+    (
+        if ok { "PASS" } else { "FAIL" },
+        format!(
+            "can_use_tool ping asked {} time(s) with (server, source) {:?}; tools/call ping in turn 1 {pings_in_turn1} time(s); final text has the nonce: {nonce_in_turn1}",
+            ping_asked.len(),
+            ping_asked.iter().map(|a| (a.server.clone(), a.source.clone())).collect::<Vec<_>>(),
+        ),
+    )
+}
+
+/// L6: `mcp_set_servers` answered success, and a ping in turn 3 (its own nonce) reached the
+/// responder and came back in turn 3's text.
+fn verdict_l6(set_servers_ok: Option<bool>, turn3_has_nonce: bool, pings_in_turn3: usize) -> (&'static str, String) {
+    let ok = set_servers_ok == Some(true) && turn3_has_nonce && pings_in_turn3 >= 1;
+    (if ok { "PASS" } else { "FAIL" }, format!("mcp_set_servers answered success: {set_servers_ok:?}; turn 3 text has turn 3's own nonce: {turn3_has_nonce}; tools/call ping in turn 3 {pings_in_turn3} time(s)"))
+}
+
+/// How many `tools/call ping` arrived in the given script stage.
+fn pings_in(ping_stages: &[u8], stage: u8) -> usize {
+    ping_stages.iter().filter(|s| **s == stage).count()
+}
+
+/// Whether the reply to the `wait` prompt is the word DONE and nothing else (case-sensitive;
+/// surrounding punctuation and a repeat of the word, as when the assistant text and the
+/// result text are joined, are fine; "not DONE" is not).
+fn reply_is_done(text: &str) -> bool {
+    let mut words = text.split_whitespace().peekable();
+    words.peek().is_some() && words.all(|w| w.trim_matches(|c: char| c.is_ascii_punctuation()) == "DONE")
+}
+
+/// The child's environment variables whose name starts with `ANTHROPIC_`.
+fn anthropic_vars(vars: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    vars.filter(|k| k.as_encoded_bytes().starts_with(ENV_PREFIX_REMOVED.as_bytes())).collect()
+}
+
+/// Whether the signal handler may `killpg` this process group id (0 and 1 would hit the
+/// test's own group or every process).
+fn may_kill_group(pgid: i32) -> bool {
+    pgid > 1
+}
+
 fn is_sdk(e: &FerrumEntry) -> bool {
     e.source.as_deref() == Some("sdk")
 }
 
 /// L3: the SDK server is `connected` (an entry named `ferrum` with source `sdk`).
 fn verdict_l3(inits: &[InitMsg]) -> (&'static str, String) {
+    let inits: Vec<&InitMsg> = inits.iter().filter(|m| LAUNCH_STAGES.contains(&m.stage)).collect();
     let all: Vec<&FerrumEntry> = inits.iter().flat_map(|m| m.ferrum.iter()).collect();
-    let shown = format!("system/init messages {}; entries named ferrum {:?}", inits.len(), all.iter().map(|e| (e.status.clone(), e.source.clone())).collect::<Vec<_>>());
+    let shown = format!("system/init messages (launch stages) {}; entries named ferrum {:?}", inits.len(), all.iter().map(|e| (e.status.clone(), e.source.clone())).collect::<Vec<_>>());
     if inits.is_empty() {
         return ("FAIL", "no system/init line seen".into());
     }
@@ -149,11 +228,14 @@ fn verdict_l3(inits: &[InitMsg]) -> (&'static str, String) {
 
 /// L7: a configured server named `ferrum` is never read as `sdk`.
 fn verdict_l7(inits: &[InitMsg], asked: &[Asked], ping_calls: usize) -> (&'static str, String) {
+    let inits: Vec<&InitMsg> = inits.iter().filter(|m| LAUNCH_STAGES.contains(&m.stage)).collect();
+    let asked: Vec<&Asked> = asked.iter().filter(|a| LAUNCH_STAGES.contains(&a.stage)).collect();
     let sdk_per_msg_max = inits.iter().map(|m| m.ferrum.iter().filter(|e| is_sdk(e)).count()).max().unwrap_or(0);
-    let ping: Vec<&Asked> = asked.iter().filter(|a| a.tool == "mcp__ferrum__ping").collect();
-    let echo: Vec<&Asked> = asked.iter().filter(|a| a.tool == "mcp__ferrum__echo").collect();
+    let ping: Vec<&Asked> = asked.iter().copied().filter(|a| a.tool == "mcp__ferrum__ping").collect();
+    let echo: Vec<&Asked> = asked.iter().copied().filter(|a| a.tool == "mcp__ferrum__echo").collect();
     let any_source = inits.iter().flat_map(|m| m.ferrum.iter()).any(|e| e.source.is_some()) || asked.iter().any(|a| a.source.is_some());
-    let stdio_absent = !inits.is_empty() && inits.iter().all(|m| m.ferrum.len() <= 1);
+    // the duplicate name was dropped: every init lists exactly one `ferrum`, and it is the sdk one
+    let stdio_absent = !inits.is_empty() && inits.iter().all(|m| m.ferrum.len() == 1 && is_sdk(&m.ferrum[0]));
     let detail = format!(
         "max sdk-source ferrum entries in one system/init {sdk_per_msg_max}; ping asked with sources {:?}; echo (the stdio server's tool) asked with sources {:?}; tools/call ping reached the SDK responder {ping_calls} time(s)",
         ping.iter().map(|a| a.source.clone()).collect::<Vec<_>>(),
@@ -184,7 +266,7 @@ fn verdict_l7(inits: &[InitMsg], asked: &[Asked], ping_calls: usize) -> (&'stati
 
 /// L5: the stage-2 `wait` call (never the stage-4 one).
 fn verdict_l5(w: &WaitObs, turn_began: Option<f64>, turn_ended: Option<f64>, done: bool, is_error: bool) -> (&'static str, String) {
-    if w.calls > 0 && w.answered.is_some() && done {
+    if w.calls == 1 && w.answered.is_some() && w.signals.is_empty() && !is_error && done {
         return (
             "PASS",
             format!("turn 2 began at {}s; wait call at {}s answered at {}s, the turn ended with DONE at {}s", turn_began.unwrap_or(0.0), w.started.unwrap_or(0.0), w.answered.unwrap_or(0.0), turn_ended.unwrap_or(0.0)),
@@ -215,19 +297,50 @@ struct Guard(Option<Child>);
 
 impl Guard {
     fn kill(&mut self) {
-        if let Some(c) = self.0.as_mut() {
+        // `take()`: a second call (kill, then Drop) finds nothing, so a pid the system has
+        // reused since the first `wait()` is never signalled
+        if let Some(mut c) = self.0.take() {
             // the child is its own process group leader (`process_group(0)`)
             unsafe {
                 libc::killpg(c.id() as i32, libc::SIGKILL);
             }
             let _ = c.kill();
             let _ = c.wait();
+            CHILD_PGID.store(0, Ordering::SeqCst);
         }
     }
 }
 impl Drop for Guard {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+/// The child's process group, for the signal handler (0: none to kill).
+static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn kill_group_then_die(sig: libc::c_int) {
+    let g = CHILD_PGID.load(Ordering::SeqCst);
+    if may_kill_group(g) {
+        // only async-signal-safe calls from here on
+        unsafe {
+            libc::killpg(g, libc::SIGKILL);
+        }
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Ctrl-C (SIGINT), SIGTERM and SIGHUP kill the child's whole process group, then the test dies
+/// of the same signal. (`process_group(0)` keeps the terminal's Ctrl-C away from the child, so
+/// nothing else would.)
+fn install_kill_on_signal() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe {
+            libc::signal(sig, kill_group_then_die as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        }
     }
 }
 
@@ -351,14 +464,27 @@ fn sdk_server_on_the_control_channel() {
     args[slot] = cfg_path.clone().into_os_string();
     assert!(!args.iter().any(|a| a == "--add-dir"), "no directory is ever added");
 
-    let removed: Vec<&str> = ENV_REMOVED.iter().copied().filter(|n| std::env::var_os(n).is_some()).collect();
-    println!("L-- env: variables set here and removed from the child (names only): {removed:?}");
+    let removed = anthropic_vars(std::env::vars_os().map(|(k, _)| k));
+    println!("L-- env: {ENV_PREFIX_REMOVED}* variables set here and removed from the child (names only): {:?}", removed.iter().map(|n| tidy(&n.to_string_lossy(), 60)).collect::<Vec<_>>());
     let mut cmd = Command::new(&program);
     cmd.args(&args).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-    for n in ENV_REMOVED {
+    for n in &removed {
         cmd.env_remove(n);
     }
+    // If the test process dies without running Drop (SIGKILL, abort), the kernel kills `claude`
+    // with it; `fake_mcp` then reads end-of-file on its stdin and exits.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    install_kill_on_signal();
     let child = cmd.spawn().expect("claude could not be started");
+    CHILD_PGID.store(child.id() as i32, Ordering::SeqCst);
     let mut guard = Guard(Some(child));
     let (mut stdin, stdout, stderr) = {
         let c = guard.0.as_mut().unwrap();
@@ -398,7 +524,11 @@ fn sdk_server_on_the_control_channel() {
     }
 
     // 3. Initialize (names the SDK server and its call timeout), then user message 1.
-    let nonce = format!("nonce-{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(7) & 0xffff_ffff_ffff);
+    // Turn 1 and turn 3 each get their own nonce (different prefix and digits), so turn 3 cannot
+    // pass by repeating turn 1's answer from the conversation history.
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(7);
+    let nonce = format!("nonce1-{:x}", ns & 0xffff_ffff_ffff);
+    let nonce3 = format!("nonce3-{:x}", (ns.rotate_left(17) ^ 0x5a5a_a5a5_1234) & 0xffff_ffff_ffff);
     send(&mut stdin, &control_request("live-init", json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": 600000}}})));
     let mut turns: Vec<Turn> = vec![Turn { started: secs(t0, Instant::now()), ended: None, text: String::new(), is_error: false }];
     send(&mut stdin, &user_message(PROMPT_PING));
@@ -414,7 +544,7 @@ fn sdk_server_on_the_control_channel() {
     let mut abort_other_servers = false;
     let mut asked: Vec<Asked> = Vec::new();
     let mut denied: Vec<String> = Vec::new();
-    let mut ping_calls: Vec<f64> = Vec::new();
+    let mut ping_stages: Vec<u8> = Vec::new();
     let mut waits = Waits::default();
     let mut set_servers_ok: Option<bool> = None;
     let mut set_servers_ping_turn: Option<usize> = None;
@@ -473,7 +603,7 @@ fn sdk_server_on_the_control_channel() {
         let ty = v["type"].as_str().unwrap_or("").to_string();
         match ty.as_str() {
             "system" if v["subtype"] == "init" => {
-                let mut msg = InitMsg::default();
+                let mut msg = InitMsg { stage, ..InitMsg::default() };
                 let mut others: Vec<String> = Vec::new();
                 if let Some(a) = v["mcp_servers"].as_array() {
                     for s in a {
@@ -554,8 +684,9 @@ fn sdk_server_on_the_control_channel() {
                                 ),
                                 "tools/call" => match m["params"]["name"].as_str().unwrap_or("") {
                                     "ping" => {
-                                        ping_calls.push(t);
-                                        rpc_result(&id, json!({"content": [{"type": "text", "text": nonce}]}))
+                                        ping_stages.push(stage);
+                                        let text = if stage == 3 { &nonce3 } else { &nonce };
+                                        rpc_result(&id, json!({"content": [{"type": "text", "text": text}]}))
                                     }
                                     "wait" => {
                                         waits.call(stage, t);
@@ -581,7 +712,7 @@ fn sdk_server_on_the_control_channel() {
                     }
                     "can_use_tool" => {
                         let tool = req["tool_name"].as_str().unwrap_or("").to_string();
-                        asked.push(Asked { tool: tool.clone(), server: req["mcp_server"]["name"].as_str().map(|s| tidy(s, 40)), source: req["mcp_server"]["source"].as_str().map(|s| tidy(s, 40)) });
+                        asked.push(Asked { stage, tool: tool.clone(), server: req["mcp_server"]["name"].as_str().map(|s| tidy(s, 40)), source: req["mcp_server"]["source"].as_str().map(|s| tidy(s, 40)) });
                         if tool == "mcp__ferrum__ping" || tool == "mcp__ferrum__wait" {
                             let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
                             send(&mut stdin, &control_ok(&rid, json!({"behavior": "allow", "updatedInput": input})));
@@ -672,48 +803,33 @@ fn sdk_server_on_the_control_channel() {
     };
     line("L0 order", "INFO", order);
     // L1
-    match (init_ok_at, &init_error) {
-        (Some(t), _) => line("L1 initialize", "PASS", format!("success at {t}s")),
-        (None, Some(e)) => line("L1 initialize", "FAIL", format!("error: {e}")),
-        (None, None) => line("L1 initialize", "FAIL", "no response"),
-    }
+    let (v1, d1) = verdict_l1(init_ok_at, init_error.as_deref());
+    line("L1 initialize", v1, d1);
     // L2
-    let pos = |m: &str| methods.iter().position(|x| x == m);
-    let l2 = matches!((pos("initialize"), pos("tools/list")), (Some(a), Some(b)) if a < b);
-    line("L2 handshake", if l2 { "PASS" } else { "FAIL" }, format!("methods seen {:?}; requested protocolVersion {}", methods.iter().take(12).collect::<Vec<_>>(), requested_version.as_deref().unwrap_or("none")));
+    let (v2, d2) = verdict_l2(&methods, requested_version.as_deref());
+    line("L2 handshake", v2, d2);
     // L3
     let (v3, d3) = verdict_l3(&inits);
     line("L3 status", v3, d3);
     // L4
-    let ping_asked: Vec<&Asked> = asked.iter().filter(|a| a.tool == "mcp__ferrum__ping").collect();
-    let sdk_ping = ping_asked.iter().any(|a| a.server.as_deref() == Some("ferrum") && a.source.as_deref() == Some("sdk"));
     let nonce_in_turn1 = turns.first().is_some_and(|t| t.text.contains(&nonce));
-    let l4 = sdk_ping && !ping_calls.is_empty() && nonce_in_turn1;
-    line(
-        "L4 call",
-        if l4 { "PASS" } else { "FAIL" },
-        format!(
-            "can_use_tool ping asked {} time(s) with (server, source) {:?}; tools/call ping {} time(s); final text has the nonce: {nonce_in_turn1}",
-            ping_asked.len(),
-            ping_asked.iter().map(|a| (a.server.clone(), a.source.clone())).collect::<Vec<_>>(),
-            ping_calls.len()
-        ),
-    );
+    let (v4, d4) = verdict_l4(&asked, pings_in(&ping_stages, 1), nonce_in_turn1);
+    line("L4 call", v4, d4);
     // L5
     {
         let t2 = turns.get(1);
-        let (v, d) = verdict_l5(&waits.w2, t2.map(|t| t.started), t2.and_then(|t| t.ended), t2.is_some_and(|t| t.text.contains("DONE")), t2.is_some_and(|t| t.is_error));
+        let (v, d) = verdict_l5(&waits.w2, t2.map(|t| t.started), t2.and_then(|t| t.ended), t2.is_some_and(|t| reply_is_done(&t.text)), t2.is_some_and(|t| t.is_error));
         line("L5 wait", v, d);
     }
     // L6
     {
         let t = set_servers_ping_turn.and_then(|i| turns.get(i));
-        let has = t.is_some_and(|t| t.text.contains(&nonce));
-        let ok = set_servers_ok == Some(true) && has && ping_calls.len() >= 2;
-        line("L6 set_servers", if ok { "PASS" } else { "FAIL" }, format!("mcp_set_servers answered success: {set_servers_ok:?}; second ping text has the nonce: {has}; tools/call ping total {}", ping_calls.len()));
+        let has = t.is_some_and(|t| t.text.contains(&nonce3));
+        let (v, d) = verdict_l6(set_servers_ok, has, pings_in(&ping_stages, 3));
+        line("L6 set_servers", v, d);
     }
     // L7
-    let (v7, d7) = verdict_l7(&inits, &asked, ping_calls.len());
+    let (v7, d7) = verdict_l7(&inits, &asked, pings_in(&ping_stages, 1));
     line("L7 collision", v7, d7);
     // L8
     line("L8 interrupt", "INFO", text_l8(interrupt_sent_at, interrupt_outstanding, &waits.w4.signals));
@@ -736,13 +852,47 @@ mod verdicts {
     fn e(status: &str, source: Option<&str>) -> FerrumEntry {
         FerrumEntry { status: Some(status.into()), source: source.map(str::to_string) }
     }
+    fn init_at(stage: u8, entries: Vec<FerrumEntry>) -> InitMsg {
+        InitMsg { stage, ferrum: entries }
+    }
     fn init(entries: Vec<FerrumEntry>) -> InitMsg {
-        InitMsg { ferrum: entries }
+        init_at(1, entries)
+    }
+    fn ask_at(stage: u8, tool: &str, source: Option<&str>) -> Asked {
+        Asked { stage, tool: tool.into(), server: Some("ferrum".into()), source: source.map(str::to_string) }
     }
     fn ask(tool: &str, source: Option<&str>) -> Asked {
-        Asked { tool: tool.into(), server: Some("ferrum".into()), source: source.map(str::to_string) }
+        ask_at(1, tool, source)
+    }
+    fn os(s: &str) -> std::ffi::OsString {
+        s.into()
     }
 
+    // L1
+    #[test]
+    fn l1_passes_on_success_and_fails_on_error_or_silence() {
+        assert_eq!(verdict_l1(Some(1.5), None).0, "PASS");
+        assert_eq!(verdict_l1(Some(1.5), Some("late error")).0, "PASS");
+        let (v, d) = verdict_l1(None, Some("boom"));
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("boom"), "{d}");
+        assert_eq!(verdict_l1(None, None), ("FAIL", "no response".into()));
+    }
+
+    // L2
+    #[test]
+    fn l2_needs_initialize_before_tools_list() {
+        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(verdict_l2(&m(&["initialize", "tools/list"]), Some("2025-06-18")).0, "PASS");
+        assert_eq!(verdict_l2(&m(&["initialize", "ping", "tools/list", "tools/call"]), None).0, "PASS");
+        assert_eq!(verdict_l2(&m(&["tools/list", "initialize"]), None).0, "FAIL");
+        assert_eq!(verdict_l2(&m(&["initialize"]), None).0, "FAIL");
+        assert_eq!(verdict_l2(&m(&["tools/list"]), None).0, "FAIL");
+        assert_eq!(verdict_l2(&[], None).0, "FAIL");
+        assert!(verdict_l2(&m(&["initialize", "tools/list"]), Some("2025-06-18")).1.contains("2025-06-18"));
+    }
+
+    // L3
     #[test]
     fn l3_stdio_connected_alone_is_not_a_pass() {
         let (v, _) = verdict_l3(&[init(vec![e("connected", Some("dynamic"))])]);
@@ -760,6 +910,50 @@ mod verdicts {
     }
 
     #[test]
+    fn l3_ignores_inits_after_set_servers() {
+        // the only connected sdk entry comes from a stage-3 init: not evidence for the launch
+        let (v, _) = verdict_l3(&[init_at(1, vec![e("failed", Some("sdk"))]), init_at(3, vec![e("connected", Some("sdk"))])]);
+        assert_eq!(v, "FAIL");
+        // and a stage-3-only run has nothing to judge
+        let (v, _) = verdict_l3(&[init_at(3, vec![e("connected", Some("sdk"))])]);
+        assert_eq!(v, "FAIL");
+    }
+
+    // L4
+    #[test]
+    fn l4_needs_the_sdk_ask_a_turn_1_call_and_the_nonce() {
+        let sdk = [ask("mcp__ferrum__ping", Some("sdk"))];
+        assert_eq!(verdict_l4(&sdk, 1, true).0, "PASS");
+        assert_eq!(verdict_l4(&sdk, 0, true).0, "FAIL", "no call in turn 1");
+        assert_eq!(verdict_l4(&sdk, 1, false).0, "FAIL", "no nonce");
+        assert_eq!(verdict_l4(&[], 1, true).0, "FAIL", "never asked");
+        assert_eq!(verdict_l4(&[ask("mcp__ferrum__ping", Some("dynamic"))], 1, true).0, "FAIL", "asked with the stdio source");
+        assert_eq!(verdict_l4(&[ask("mcp__ferrum__ping", None)], 1, true).0, "FAIL", "no source");
+        assert_eq!(verdict_l4(&[ask("mcp__ferrum__echo", Some("sdk"))], 1, true).0, "FAIL", "another tool");
+    }
+
+    #[test]
+    fn pings_are_counted_per_stage() {
+        // two pings in turn 1 must not count for turn 3, and a turn-3 ping not for turn 1
+        assert_eq!(pings_in(&[1, 1], 3), 0);
+        assert_eq!(pings_in(&[1, 3], 3), 1);
+        assert_eq!(pings_in(&[1, 3], 1), 1);
+        assert_eq!(pings_in(&[3], 1), 0);
+    }
+
+    // L6
+    #[test]
+    fn l6_needs_success_the_own_nonce_and_a_ping_in_turn_3() {
+        assert_eq!(verdict_l6(Some(true), true, 1).0, "PASS");
+        assert_eq!(verdict_l6(Some(true), true, 3).0, "PASS");
+        assert_eq!(verdict_l6(Some(true), true, 0).0, "FAIL", "no ping after the set_servers turn began");
+        assert_eq!(verdict_l6(Some(true), false, 1).0, "FAIL", "nonce missing (or only repeated from history)");
+        assert_eq!(verdict_l6(Some(false), true, 1).0, "FAIL");
+        assert_eq!(verdict_l6(None, true, 1).0, "FAIL");
+    }
+
+    // L7
+    #[test]
     fn l7_one_sdk_entry_in_each_of_four_inits_is_not_a_fail() {
         let inits: Vec<InitMsg> = (0..4).map(|_| init(vec![e("connected", Some("sdk"))])).collect();
         let (v, _) = verdict_l7(&inits, &[ask("mcp__ferrum__ping", Some("sdk"))], 1);
@@ -770,8 +964,11 @@ mod verdicts {
 
     #[test]
     fn l7_two_sdk_entries_in_one_message_is_a_fail() {
-        let (v, _) = verdict_l7(&[init(vec![e("connected", Some("sdk")), e("connected", Some("sdk"))])], &[ask("mcp__ferrum__ping", Some("sdk"))], 1);
+        // the stdio entry is also reported sdk; ping and echo look clean, so only the
+        // per-message count can catch it
+        let (v, d) = verdict_l7(&[init(vec![e("connected", Some("sdk")), e("connected", Some("sdk"))])], &[ask("mcp__ferrum__ping", Some("sdk")), ask("mcp__ferrum__echo", Some("dynamic"))], 1);
         assert_eq!(v, "FAIL");
+        assert!(d.contains("two ferrum entries"), "{d}");
     }
 
     #[test]
@@ -781,12 +978,52 @@ mod verdicts {
     }
 
     #[test]
+    fn l7_ping_with_a_non_sdk_source_is_a_fail() {
+        let (v, _) = verdict_l7(&[init(vec![e("connected", Some("sdk"))])], &[ask("mcp__ferrum__ping", Some("dynamic"))], 1);
+        assert_eq!(v, "FAIL");
+    }
+
+    #[test]
     fn l7_stdio_tool_with_its_own_source_passes() {
-        let (v, _) = verdict_l7(
+        let (v, d) = verdict_l7(
             &[init(vec![e("connected", Some("sdk")), e("connected", Some("dynamic"))])],
             &[ask("mcp__ferrum__ping", Some("sdk")), ask("mcp__ferrum__echo", Some("dynamic"))],
             1,
         );
+        assert_eq!(v, "PASS");
+        assert!(d.contains("non-sdk source"), "{d}");
+        // without the call that reached the SDK responder it is not a pass
+        let (v, _) = verdict_l7(
+            &[init(vec![e("connected", Some("sdk")), e("connected", Some("dynamic"))])],
+            &[ask("mcp__ferrum__ping", Some("sdk")), ask("mcp__ferrum__echo", Some("dynamic"))],
+            0,
+        );
+        assert_eq!(v, "UNKNOWN");
+    }
+
+    #[test]
+    fn l7_one_entry_left_passes_only_when_it_is_the_sdk_one() {
+        let ping = [ask("mcp__ferrum__ping", Some("sdk"))];
+        // the duplicate name was dropped and the sdk one stayed: PASS
+        let (v, d) = verdict_l7(&[init(vec![e("connected", Some("sdk"))])], &ping, 1);
+        assert_eq!(v, "PASS");
+        assert!(d.contains("only one ferrum"), "{d}");
+        // the one left is the stdio one: the SDK server is not what answered, never a pass
+        let (v, _) = verdict_l7(&[init(vec![e("connected", Some("dynamic"))])], &ping, 1);
+        assert_ne!(v, "PASS");
+        // no call reached the SDK responder
+        let (v, _) = verdict_l7(&[init(vec![e("connected", Some("sdk"))])], &ping, 0);
+        assert_eq!(v, "UNKNOWN");
+        // no init at all
+        let (v, _) = verdict_l7(&[], &ping, 1);
+        assert_ne!(v, "PASS");
+    }
+
+    #[test]
+    fn l7_ignores_what_the_set_servers_stage_reports() {
+        // a stage-3 init with two sdk entries, or an echo asked later, is not the launch collision
+        let inits = [init_at(1, vec![e("connected", Some("sdk"))]), init_at(3, vec![e("connected", Some("sdk")), e("connected", Some("sdk"))])];
+        let (v, _) = verdict_l7(&inits, &[ask("mcp__ferrum__ping", Some("sdk")), ask_at(3, "mcp__ferrum__echo", Some("sdk"))], 1);
         assert_eq!(v, "PASS");
     }
 
@@ -794,6 +1031,11 @@ mod verdicts {
     fn l7_without_source_fields_is_unknown() {
         let (v, _) = verdict_l7(&[init(vec![e("connected", None)])], &[ask("mcp__ferrum__ping", None)], 1);
         assert_eq!(v, "UNKNOWN");
+    }
+
+    // L5
+    fn w_answered(calls: u32, started: f64, answered: f64) -> WaitObs {
+        WaitObs { calls, started: Some(started), answered: Some(answered), signals: vec![] }
     }
 
     #[test]
@@ -813,10 +1055,92 @@ mod verdicts {
     }
 
     #[test]
+    fn l5_passes_only_on_one_call_no_signal_no_error_and_exact_done() {
+        let ok = w_answered(1, 10.0, 130.0);
+        assert_eq!(verdict_l5(&ok, Some(8.0), Some(131.0), true, false).0, "PASS");
+        assert_eq!(verdict_l5(&w_answered(2, 10.0, 130.0), Some(8.0), Some(131.0), true, false).0, "FAIL", "a second call: the CLI retried");
+        let mut sig = w_answered(1, 10.0, 130.0);
+        sig.signals.push("notifications/cancelled at 60s".into());
+        assert_eq!(verdict_l5(&sig, Some(8.0), Some(131.0), true, false).0, "FAIL", "a withdrawal signal");
+        assert_eq!(verdict_l5(&ok, Some(8.0), Some(131.0), true, true).0, "FAIL", "the turn is an error");
+        assert_eq!(verdict_l5(&ok, Some(8.0), Some(131.0), false, false).0, "FAIL", "no DONE");
+    }
+
+    #[test]
+    fn l5_fails_when_the_call_never_arrived() {
+        let (v, d) = verdict_l5(&WaitObs::default(), Some(8.0), Some(40.0), false, false);
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("wait calls 0"), "{d}");
+    }
+
+    #[test]
+    fn l5_fails_and_says_when_the_cli_gave_up_before_the_reply() {
+        // the call was made at 10 s, the turn ended at 70 s (error), the reply was due at 130 s
+        let gave_up = WaitObs { calls: 1, started: Some(10.0), answered: Some(130.0), signals: vec!["control_cancel_request at 70s".into()] };
+        let (v, d) = verdict_l5(&gave_up, Some(8.0), Some(70.0), false, true);
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("call outlived the turn: true") && d.contains("control_cancel_request"), "{d}");
+        // the turn ended before the reply was ever due (the test stopped first)
+        let never = WaitObs { calls: 1, started: Some(10.0), answered: None, signals: vec![] };
+        let (v, d) = verdict_l5(&never, Some(8.0), Some(70.0), false, true);
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("never due"), "{d}");
+        // no turn end at all (hard timeout)
+        let (v, d) = verdict_l5(&never, Some(8.0), None, false, false);
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("call outlived the turn: unknown"), "{d}");
+        // the reply came before the turn ended but the text is wrong
+        let (v, d) = verdict_l5(&w_answered(1, 10.0, 130.0), Some(8.0), Some(131.0), false, false);
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("call outlived the turn: false"), "{d}");
+    }
+
+    #[test]
+    fn done_must_be_the_exact_word() {
+        assert!(reply_is_done("DONE"));
+        assert!(reply_is_done("DONE."));
+        assert!(reply_is_done("  DONE \n"));
+        assert!(reply_is_done("DONE DONE"), "assistant text and result text joined");
+        assert!(!reply_is_done("not DONE"));
+        assert!(!reply_is_done("It is not DONE yet"));
+        assert!(!reply_is_done("UNDONE"));
+        assert!(!reply_is_done("done"));
+        assert!(!reply_is_done(""));
+    }
+
+    // L8
+    #[test]
     fn l8_says_when_no_call_was_outstanding() {
         let t = text_l8(Some(50.0), Some(false), &[]);
         assert!(t.contains("no call outstanding"), "{t}");
         let t = text_l8(Some(50.0), Some(true), &["control_cancel_request at 51s".into()]);
         assert!(t.contains("with a call outstanding") && t.contains("control_cancel_request"), "{t}");
+    }
+
+    // environment and signals
+    #[test]
+    fn every_anthropic_variable_is_swept_and_nothing_else() {
+        let vars = ["ANTHROPIC_API_KEY", "ANTHROPIC_FOO_FUTURE", "ANTHROPIC_", "PATH", "HOME", "NOT_ANTHROPIC_X", "anthropic_lower", "ANTHROPIC"].map(os);
+        let got = anthropic_vars(vars.into_iter());
+        assert_eq!(got, vec![os("ANTHROPIC_API_KEY"), os("ANTHROPIC_FOO_FUTURE"), os("ANTHROPIC_")]);
+        assert!(anthropic_vars(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn a_non_utf8_anthropic_name_is_swept_too() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut name = b"ANTHROPIC_".to_vec();
+        name.push(0xff);
+        let got = anthropic_vars(vec![std::ffi::OsString::from_vec(name.clone())].into_iter());
+        assert_eq!(got, vec![std::ffi::OsString::from_vec(name)]);
+    }
+
+    #[test]
+    fn the_signal_handler_never_kills_group_0_1_or_a_negative_one() {
+        assert!(!may_kill_group(0), "0 is the caller's own group");
+        assert!(!may_kill_group(1), "1 is init's");
+        assert!(!may_kill_group(-1), "-1 is every process");
+        assert!(may_kill_group(2));
+        assert!(may_kill_group(4242));
     }
 }
