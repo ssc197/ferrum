@@ -72,6 +72,17 @@ fn initialize_answers_with_the_instructions_and_a_known_version() {
     assert_eq!(reply(route(&rpc("ping", json!({}))))["result"], json!({}));
     assert!(INSTRUCTIONS.starts_with("These tools reach HTTP APIs") && INSTRUCTIONS.ends_with("paste keys into the chat."));
     assert_eq!(SERVER_NAME, "ferrum");
+    // The instructions without the sentence about `propose_plan`, extracted from the doc.
+    assert_eq!(INSTRUCTIONS, include_str!("fixtures/hub-instructions.txt"));
+}
+
+#[test]
+fn the_plan_tools_are_not_mentioned() {
+    let served = [initialize_result(None).to_string(), tools_list().to_string(), reply(route(&rpc("tools/list", json!({})))).to_string()];
+    for text in served {
+        assert!(!text.contains("propose_plan") && !text.contains("plan_status"), "{text}");
+    }
+    assert!(!INSTRUCTIONS.contains("propose_plan"));
 }
 
 #[test]
@@ -105,6 +116,13 @@ fn every_schema_refuses_unknown_members() {
     let long = format!("a\nb{}", "z".repeat(500));
     let (_, message) = refused(&call("fetch", with(fetch_ok(), &long, json!(1))));
     assert!(message.len() < 100 && !message.contains('\n'), "{message}");
+    // Control characters and display-changing characters never reach a message.
+    for c in ['\r', '\u{1b}', '\u{7f}', '\u{85}', '\0', '\t', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{200B}', '\u{200F}', '\u{FEFF}'] {
+        let (_, message) = refused(&call("fetch", with(fetch_ok(), &format!("a{c}b"), json!(1))));
+        assert!(message.starts_with("a?b: unknown member"), "{c:?}: {message:?}");
+    }
+    let (_, message) = refused(&call("list_connections", json!({"é\u{200E}": 1})));
+    assert!(message.starts_with("é?: unknown member"), "{message:?}");
     // The valid ones pass.
     assert!(matches!(accepted(&call("list_connections", json!({}))), ToolCall::List(_)));
     assert!(matches!(accepted(&call("fetch", fetch_ok())), ToolCall::Fetch(_)));
@@ -187,6 +205,10 @@ fn bounds_refuse_and_never_cut() {
     assert_bad(&fetch("headers", Value::Object(nine)), "headers");
     assert_bad(&fetch("headers", json!({"X-A": "h".repeat(1025)})), "headers.X-A");
     assert_bad(&fetch("headers", json!({"X-A": 1})), "headers.X-A");
+    // A header value is counted in bytes, the one exception: 600 two-byte characters are 1 200 bytes.
+    assert_bad(&fetch("headers", json!({"X-A": "é".repeat(600)})), "headers.X-A");
+    assert_bad(&fetch("headers", json!({"X-A": "é".repeat(513)})), "headers.X-A");
+    assert!(matches!(accepted(&fetch("headers", json!({"X-A": "é".repeat(512)}))), ToolCall::Fetch(_)));
     assert_bad(&fetch("headers", json!(["X-A: 1"])), "headers");
     let ToolCall::Fetch(f) = accepted(&fetch("headers", json!({"X-A": "h".repeat(1024)}))) else { panic!() };
     assert_eq!(f.request.headers[0].1.len(), 1024);
@@ -330,9 +352,45 @@ fn unknown_tools_and_methods_are_errors() {
     ] {
         assert_eq!(route(&resp), Route::Ignore);
     }
-    // String and fractional ids are answered under the same id.
-    let Route::Call { id, .. } = route(&json!({"jsonrpc": "2.0", "id": 1.5, "method": "tools/call", "params": {"name": "fetch", "arguments": fetch_ok()}})) else { panic!() };
-    assert_eq!(id, json!(1.5));
+    // String ids and integer ids are answered under the same id.
+    let Route::Call { id, .. } = route(&json!({"jsonrpc": "2.0", "id": "r-1", "method": "tools/call", "params": {"name": "fetch", "arguments": fetch_ok()}})) else { panic!() };
+    assert_eq!(id, json!("r-1"));
+    for ok in [json!(0), json!(-7), json!(i64::MIN), json!(i64::MAX), json!(u64::MAX), json!("a".repeat(128)), json!("é".repeat(64)), json!("")] {
+        let msg = json!({"jsonrpc": "2.0", "id": ok, "method": "ping"});
+        assert_eq!(reply(route(&msg))["id"], msg["id"]);
+    }
+}
+
+#[test]
+fn ids_that_cannot_be_answered_are_ignored() {
+    // A string id over 128 bytes, a fractional or exponent number, a number outside i64/u64:
+    // like null and containers, the message is ignored, never run, never echoed.
+    let texts = [
+        format!(r#"{{"jsonrpc":"2.0","id":"{}","method":"ping"}}"#, "a".repeat(129)),
+        format!(r#"{{"jsonrpc":"2.0","id":"{}","method":"ping"}}"#, "é".repeat(65)),
+        r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":1e3,"method":"ping"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":2.0,"method":"ping"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":18446744073709551616,"method":"ping"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":-9223372036854775809,"method":"ping"}"#.to_string(),
+        format!(r#"{{"jsonrpc":"2.0","id":"{}","method":"tools/call","params":{{"name":"fetch","arguments":{{"connection":"a/b/c","method":"GET","path":"/x"}}}}}}"#, "i".repeat(5000)),
+        format!(r#"{{"jsonrpc":"2.0","id":"{}","method":"nope"}}"#, "i".repeat(5000)),
+        format!(r#"{{"jsonrpc":"1.0","id":"{}","method":"ping"}}"#, "i".repeat(5000)),
+    ];
+    for t in texts {
+        let msg: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(route(&msg), Route::Ignore, "{}", &t[..t.len().min(80)]);
+    }
+    // The too-large reply never echoes a large id: with a 128-byte id it echoes at most that.
+    let big_text = "a".repeat(MAX_MESSAGE_BYTES);
+    let msg = json!({"jsonrpc": "2.0", "id": "i".repeat(5000), "method": "x", "params": big_text});
+    assert_eq!(route(&msg), Route::Ignore);
+    let msg = json!({"jsonrpc": "2.0", "id": "i".repeat(128), "method": "x", "params": big_text});
+    let v = reply(route(&msg));
+    assert!(v.to_string().len() < 400, "{}", v.to_string().len());
+    // The same for the depth refusal.
+    let msg = json!({"jsonrpc": "2.0", "id": "i".repeat(5000), "method": "x", "params": nested(MAX_DEPTH + 1)});
+    assert_eq!(route(&msg), Route::Ignore);
 }
 
 #[test]
@@ -398,6 +456,28 @@ fn oversized_and_deep_messages_are_refused() {
     // 64 levels inside a body is legal to carry: it is the agent's JSON value.
     let ok = json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "fetch", "arguments": with(fetch_ok(), "body", nested(MAX_DEPTH - 4))}});
     assert!(matches!(route(&ok), Route::Call { .. }));
+    // Objects count exactly as arrays do: 64 nested objects are accepted, 65 refused.
+    let obj = |d: usize| {
+        let mut v = json!(1);
+        for _ in 0..d {
+            v = json!({"k": v});
+        }
+        json!({"jsonrpc": "2.0", "id": 6, "method": "x", "params": v})
+    };
+    assert_eq!(reply(route(&obj(MAX_DEPTH - 1)))["error"]["code"], json!(-32601));
+    assert!(reply(route(&obj(MAX_DEPTH)))["error"]["message"].as_str().unwrap().contains("too deep"));
+    // Mixed object / array nesting, starting with either, at the same boundary.
+    let mixed = |d: usize, object_first: bool| {
+        let mut v = json!(1);
+        for i in 0..d {
+            v = if (i % 2 == 0) == object_first { json!({"k": v}) } else { json!([v]) };
+        }
+        json!({"jsonrpc": "2.0", "id": 6, "method": "x", "params": v})
+    };
+    for first in [true, false] {
+        assert_eq!(reply(route(&mixed(MAX_DEPTH - 1, first)))["error"]["code"], json!(-32601));
+        assert!(reply(route(&mixed(MAX_DEPTH, first)))["error"]["message"].as_str().unwrap().contains("too deep"));
+    }
     // A wide array of containers is not deep.
     let wide = json!({"jsonrpc": "2.0", "id": 6, "method": "x", "params": (0..5000).map(|_| json!([[]])).collect::<Vec<_>>()});
     assert_eq!(reply(route(&wide))["error"]["code"], json!(-32601));
@@ -435,7 +515,10 @@ fn random_value(r: &mut Rng, depth: usize) -> Value {
         3 => json!((r.next() % 100_000) as f64 / 8.0),
         4 => json!(u64::MAX - r.next() % 4),
         5 => json!(["", "GET", "x", "é", "a\nb", "POST", "/p"][r.below(7)]),
-        6 => json!("h".repeat([1, 31, 32, 33, 64, 65, 128, 129, 300, 301, 1024, 1025, 2048, 2049, 3000][r.below(15)])),
+        6 => {
+            let unit = if r.below(3) == 0 { "é" } else { "h" };
+            json!(unit.repeat([1, 31, 32, 33, 64, 65, 128, 129, 300, 301, 512, 513, 600, 1024, 1025, 2048, 2049, 3000][r.below(18)]))
+        }
         7 => Value::Array((0..r.below(70)).map(|_| random_value(r, depth + 1)).collect()),
         _ => Value::Object((0..r.below(70)).map(|i| (format!("k{i}"), random_value(r, depth + 1))).collect()),
     }
@@ -540,7 +623,8 @@ fn oracle(tools: &Value, msg: &Value) -> bool {
         return false;
     }
     match m.get("id") {
-        Some(Value::String(_)) | Some(Value::Number(_)) => {}
+        Some(Value::String(s)) if s.len() <= 128 => {}
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {}
         _ => return false,
     }
     let Some(p) = m.get("params").and_then(Value::as_object) else { return false };
@@ -551,7 +635,12 @@ fn oracle(tools: &Value, msg: &Value) -> bool {
     if !args.is_object() || !schema_ok(&tool["inputSchema"], args) {
         return false;
     }
-    !(name == "fetch" && args.get("body").is_some() && args.get("body_text").is_some())
+    if name == "fetch" && args.get("body").is_some() && args.get("body_text").is_some() {
+        return false;
+    }
+    // The one exception to "maxLength counts characters": a header value is counted in bytes.
+    let long_header = args.get("headers").and_then(Value::as_object).is_some_and(|h| h.values().any(|v| v.as_str().is_some_and(|x| x.len() > 1024)));
+    !long_header
 }
 
 #[test]

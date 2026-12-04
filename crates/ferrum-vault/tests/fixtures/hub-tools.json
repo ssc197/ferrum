@@ -76,7 +76,7 @@
   },
   {
    "name": "fetch",
-   "description": "Send one HTTP request to a connection. Ferrum adds the credentials and sends it only to that connection's base URL. GET and HEAD may run without asking; any other method is shown to the user for approval first. For several related changes use propose_plan instead.",
+   "description": "Send one HTTP request to a connection. Ferrum adds the credentials and sends it only to that connection's base URL. GET and HEAD may run without asking; any other method is shown to the user for approval first.",
    "inputSchema": {
     "type": "object",
     "additionalProperties": false,
