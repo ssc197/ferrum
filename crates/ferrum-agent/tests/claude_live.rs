@@ -26,7 +26,11 @@
 //!   user's settings (`--setting-sources user`; hooks are off). The test prints the
 //!   tool names and MCP servers the session reports and stops at once if any MCP server
 //!   other than `ferrum` is present;
-//! - every environment variable whose name starts with `ANTHROPIC_` is removed from the
+//! - every environment variable whose name starts with `ANTHROPIC_`, and also
+//!   `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` and
+//!   `AWS_BEARER_TOKEN_BEDROCK`, is removed from the child's environment. `CLAUDE_CODE_OAUTH_TOKEN`
+//!   is NOT removed (it is a login token): if set, its name (never its value) is printed and
+//!   the run uses it. This does NOT make the run "login only": the user's settings
 //!   still load (`--setting-sources user`), so their `env` block, `apiKeyHelper`, allow
 //!   rules, CLAUDE.md files and plugins still apply;
 //! - a hard overall timeout kills the child and its whole process group;
@@ -154,10 +158,10 @@ fn verdict_l2(methods: &[String], requested_version: Option<&str>) -> (&'static 
     (if ok { "PASS" } else { "FAIL" }, format!("methods seen {:?}; requested protocolVersion {}", methods.iter().take(12).collect::<Vec<_>>(), requested_version.unwrap_or("none")))
 }
 
-/// L4: `ping` asked with `(ferrum, sdk)`, `tools/call ping` reached the responder in turn 1,
+/// L4: `ping` asked in turn 1 with `(ferrum, sdk)`, `tools/call ping` reached the responder in turn 1,
 /// and turn 1's text holds the turn-1 nonce.
 fn verdict_l4(asked: &[Asked], pings_in_turn1: usize, nonce_in_turn1: bool) -> (&'static str, String) {
-    let ping_asked: Vec<&Asked> = asked.iter().filter(|a| a.tool == "mcp__ferrum__ping").collect();
+    let ping_asked: Vec<&Asked> = asked.iter().filter(|a| a.stage == 1 && a.tool == "mcp__ferrum__ping").collect();
     let sdk_ping = ping_asked.iter().any(|a| a.server.as_deref() == Some("ferrum") && a.source.as_deref() == Some("sdk"));
     let ok = sdk_ping && pings_in_turn1 > 0 && nonce_in_turn1;
     (
@@ -190,9 +194,26 @@ fn reply_is_done(text: &str) -> bool {
     words.peek().is_some() && words.all(|w| w.trim_matches(|c: char| c.is_ascii_punctuation()) == "DONE")
 }
 
-/// The child's environment variables whose name starts with `ANTHROPIC_`.
-fn anthropic_vars(vars: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
-    vars.filter(|k| k.as_encoded_bytes().starts_with(ENV_PREFIX_REMOVED.as_bytes())).collect()
+/// Other credential routes removed from the child by name (besides the `ANTHROPIC_` prefix).
+const ENV_NAMES_REMOVED: &[&str] = &["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "AWS_BEARER_TOKEN_BEDROCK"];
+/// A login token: NOT removed (it is the user's login), but its name is printed when set.
+const ENV_LOGIN_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// The environment variables to remove from the child: the `ANTHROPIC_` prefix sweep and the
+/// names in `ENV_NAMES_REMOVED`.
+fn removed_vars(vars: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    vars.filter(|k| k.as_encoded_bytes().starts_with(ENV_PREFIX_REMOVED.as_bytes()) || ENV_NAMES_REMOVED.iter().any(|n| k == n)).collect()
+}
+
+/// The names (never values) of set variables that carry a login token the run will use.
+fn login_token_names(vars: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    vars.filter(|k| k == ENV_LOGIN_TOKEN).collect()
+}
+
+/// Whether the turn's reply is DONE: the `result` string, or (only without a result) the LAST
+/// assistant text block. Lead-in text before the tool call does not count against it.
+fn turn_is_done(result: Option<&str>, last_assistant: &str) -> bool {
+    reply_is_done(result.unwrap_or(last_assistant))
 }
 
 /// Whether the signal handler may `killpg` this process group id (0 and 1 would hit the
@@ -277,7 +298,7 @@ fn verdict_l5(w: &WaitObs, turn_began: Option<f64>, turn_ended: Option<f64>, don
         (Some(_), None) => "unknown: the reply was never due before the stage moved on".into(),
         _ => "unknown".into(),
     };
-    ("FAIL", format!("wait calls {}; call at {:?}s; reply sent at {:?}s; turn 2 ended at {:?}s (error: {is_error}); CLI withdrawal signals: {:?}; call outlived the turn: {background}", w.calls, w.started, w.answered, turn_ended, w.signals))
+    ("FAIL", format!("wait calls {}; call at {:?}s; reply sent at {:?}s; turn 2 ended at {:?}s (error: {is_error}); CLI withdrawal signals: {:?}; reply is DONE: {done}; call outlived the turn: {background}", w.calls, w.started, w.answered, turn_ended, w.signals))
 }
 
 /// L8: what the CLI sent for the waiting call on interrupt.
@@ -300,13 +321,17 @@ impl Guard {
         // `take()`: a second call (kill, then Drop) finds nothing, so a pid the system has
         // reused since the first `wait()` is never signalled
         if let Some(mut c) = self.0.take() {
+            // zeroed BEFORE the kill and the wait: once the child is reaped its pid can be
+            // reused, and the signal handler must not see it any more
+            let g = CHILD_PGID.swap(0, Ordering::SeqCst);
             // the child is its own process group leader (`process_group(0)`)
-            unsafe {
-                libc::killpg(c.id() as i32, libc::SIGKILL);
+            if may_kill_group(g) {
+                unsafe {
+                    libc::killpg(g, libc::SIGKILL);
+                }
             }
             let _ = c.kill();
             let _ = c.wait();
-            CHILD_PGID.store(0, Ordering::SeqCst);
         }
     }
 }
@@ -344,6 +369,34 @@ fn install_kill_on_signal() {
     }
 }
 
+fn kill_signals_set() -> libc::sigset_t {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        set
+    }
+}
+
+/// Blocks SIGINT/SIGTERM/SIGHUP in this thread; returns whether it worked and the old mask.
+fn block_kill_signals() -> (bool, libc::sigset_t) {
+    unsafe {
+        let set = kill_signals_set();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut old);
+        let ok = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old) == 0;
+        (ok, old)
+    }
+}
+
+fn restore_mask(old: &libc::sigset_t) {
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut());
+    }
+}
+
 enum Ev {
     Line(Instant, String),
     Eof,
@@ -354,6 +407,10 @@ struct Turn {
     started: f64,
     ended: Option<f64>,
     text: String,
+    /// The `result` string of the turn, if the CLI sent one.
+    result: Option<String>,
+    /// The last assistant text block of the turn.
+    last_assistant: String,
     is_error: bool,
 }
 
@@ -464,18 +521,26 @@ fn sdk_server_on_the_control_channel() {
     args[slot] = cfg_path.clone().into_os_string();
     assert!(!args.iter().any(|a| a == "--add-dir"), "no directory is ever added");
 
-    let removed = anthropic_vars(std::env::vars_os().map(|(k, _)| k));
-    println!("L-- env: {ENV_PREFIX_REMOVED}* variables set here and removed from the child (names only): {:?}", removed.iter().map(|n| tidy(&n.to_string_lossy(), 60)).collect::<Vec<_>>());
+    let removed = removed_vars(std::env::vars_os().map(|(k, _)| k));
+    println!("L-- env: {ENV_PREFIX_REMOVED}* and {ENV_NAMES_REMOVED:?} variables set here and removed from the child (names only): {:?}", removed.iter().map(|n| tidy(&n.to_string_lossy(), 60)).collect::<Vec<_>>());
+    for n in login_token_names(std::env::vars_os().map(|(k, _)| k)) {
+        println!("L-- env: {} is set and is NOT removed: the run uses it (value never printed)", tidy(&n.to_string_lossy(), 60));
+    }
     let mut cmd = Command::new(&program);
     cmd.args(&args).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     for n in &removed {
         cmd.env_remove(n);
     }
-    // If the test process dies without running Drop (SIGKILL, abort), the kernel kills `claude`
-    // with it; `fake_mcp` then reads end-of-file on its stdin and exits.
-    #[cfg(target_os = "linux")]
+    // The three signals are blocked from before the spawn until the child's group id is stored,
+    // so a Ctrl-C in that window waits instead of finding no group to kill; the child gets the
+    // old mask back in `pre_exec`. If the test process dies without running Drop (SIGKILL,
+    // abort), on Linux the kernel kills `claude` with it (`PR_SET_PDEATHSIG`); `fake_mcp` then
+    // reads end-of-file on its stdin and exits.
+    let (blocked, old_mask) = block_kill_signals();
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            restore_mask(&old_mask);
+            #[cfg(target_os = "linux")]
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -483,8 +548,14 @@ fn sdk_server_on_the_control_channel() {
         });
     }
     install_kill_on_signal();
-    let child = cmd.spawn().expect("claude could not be started");
-    CHILD_PGID.store(child.id() as i32, Ordering::SeqCst);
+    let spawned = cmd.spawn();
+    if let Ok(c) = &spawned {
+        CHILD_PGID.store(c.id() as i32, Ordering::SeqCst);
+    }
+    if blocked {
+        restore_mask(&old_mask);
+    }
+    let child = spawned.expect("claude could not be started");
     let mut guard = Guard(Some(child));
     let (mut stdin, stdout, stderr) = {
         let c = guard.0.as_mut().unwrap();
@@ -530,7 +601,7 @@ fn sdk_server_on_the_control_channel() {
     let nonce = format!("nonce1-{:x}", ns & 0xffff_ffff_ffff);
     let nonce3 = format!("nonce3-{:x}", (ns.rotate_left(17) ^ 0x5a5a_a5a5_1234) & 0xffff_ffff_ffff);
     send(&mut stdin, &control_request("live-init", json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": 600000}}})));
-    let mut turns: Vec<Turn> = vec![Turn { started: secs(t0, Instant::now()), ended: None, text: String::new(), is_error: false }];
+    let mut turns: Vec<Turn> = vec![Turn { started: secs(t0, Instant::now()), ended: None, text: String::new(), result: None, last_assistant: String::new(), is_error: false }];
     send(&mut stdin, &user_message(PROMPT_PING));
 
     // Observations.
@@ -732,6 +803,7 @@ fn sdk_server_on_the_control_channel() {
                             && let (Some(txt), Some(turn)) = (c["text"].as_str(), turns.last_mut())
                         {
                             turn.text.push_str(txt);
+                            turn.last_assistant = txt.to_string();
                         }
                     }
                 }
@@ -743,6 +815,7 @@ fn sdk_server_on_the_control_channel() {
                     if let Some(r) = v["result"].as_str() {
                         turn.text.push(' ');
                         turn.text.push_str(r);
+                        turn.result = Some(r.to_string());
                     }
                 }
                 // Next step of the script.
@@ -750,20 +823,20 @@ fn sdk_server_on_the_control_channel() {
                 match stage {
                     1 => {
                         stage = 2;
-                        turns.push(Turn { started: secs(t0, next), ended: None, text: String::new(), is_error: false });
+                        turns.push(Turn { started: secs(t0, next), ended: None, text: String::new(), result: None, last_assistant: String::new(), is_error: false });
                         send(&mut stdin, &user_message(PROMPT_WAIT));
                     }
                     2 => {
                         stage = 3;
                         pending.retain(|p| p.stage != 2);
                         send(&mut stdin, &control_request("live-set-servers", json!({"subtype": "mcp_set_servers", "servers": {"ferrum": {"type": "sdk", "name": "ferrum"}}})));
-                        turns.push(Turn { started: secs(t0, next), ended: None, text: String::new(), is_error: false });
+                        turns.push(Turn { started: secs(t0, next), ended: None, text: String::new(), result: None, last_assistant: String::new(), is_error: false });
                         set_servers_ping_turn = Some(turns.len() - 1);
                         send(&mut stdin, &user_message(PROMPT_PING));
                     }
                     3 => {
                         stage = 4;
-                        turns.push(Turn { started: secs(t0, next), ended: None, text: String::new(), is_error: false });
+                        turns.push(Turn { started: secs(t0, next), ended: None, text: String::new(), result: None, last_assistant: String::new(), is_error: false });
                         send(&mut stdin, &user_message(PROMPT_WAIT));
                         // fallback if the wait call never arrives; moved to call + 5 s when it does
                         interrupt_due = Some(next + Duration::from_secs(40));
@@ -818,7 +891,7 @@ fn sdk_server_on_the_control_channel() {
     // L5
     {
         let t2 = turns.get(1);
-        let (v, d) = verdict_l5(&waits.w2, t2.map(|t| t.started), t2.and_then(|t| t.ended), t2.is_some_and(|t| reply_is_done(&t.text)), t2.is_some_and(|t| t.is_error));
+        let (v, d) = verdict_l5(&waits.w2, t2.map(|t| t.started), t2.and_then(|t| t.ended), t2.is_some_and(|t| turn_is_done(t.result.as_deref(), &t.last_assistant)), t2.is_some_and(|t| t.is_error));
         line("L5 wait", v, d);
     }
     // L6
@@ -1096,6 +1169,44 @@ mod verdicts {
     }
 
     #[test]
+    fn a_lead_in_before_the_tool_call_does_not_fail_l5() {
+        // "I will call the tool now." then the tool, then the result DONE
+        let ok = w_answered(1, 10.0, 130.0);
+        let done = turn_is_done(Some("DONE"), "I will call the tool now.");
+        assert!(done);
+        assert_eq!(verdict_l5(&ok, Some(8.0), Some(131.0), done, false).0, "PASS");
+        // no result: the last assistant block decides, not the lead-in
+        assert!(turn_is_done(None, "DONE"));
+        assert!(!turn_is_done(None, "Calling the tool."));
+        // a wrong result is not rescued by the last assistant block
+        assert!(!turn_is_done(Some("not DONE"), "DONE"));
+        assert!(!turn_is_done(None, ""));
+    }
+
+    #[test]
+    fn l5_fail_detail_shows_the_reply_check() {
+        let (_, d) = verdict_l5(&w_answered(1, 10.0, 130.0), Some(8.0), Some(131.0), false, false);
+        assert!(d.contains("reply is DONE: false"), "{d}");
+    }
+
+    #[test]
+    fn l4_counts_only_stage_1_asks() {
+        let late = [ask_at(3, "mcp__ferrum__ping", Some("sdk"))];
+        assert_eq!(verdict_l4(&late, 1, true).0, "FAIL");
+        let both = [ask_at(3, "mcp__ferrum__ping", Some("sdk")), ask("mcp__ferrum__ping", Some("sdk"))];
+        assert_eq!(verdict_l4(&both, 1, true).0, "PASS");
+    }
+
+    #[test]
+    fn other_credential_routes_are_removed_and_the_login_token_is_not() {
+        let vars = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "AWS_BEARER_TOKEN_BEDROCK", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_PROFILE", "CLAUDE_CODE_USE_BEDROCK_X", "PATH"].map(os);
+        let got = removed_vars(vars.clone().into_iter());
+        assert_eq!(got, vec![os("CLAUDE_CODE_USE_BEDROCK"), os("CLAUDE_CODE_USE_VERTEX"), os("CLAUDE_CODE_USE_FOUNDRY"), os("AWS_BEARER_TOKEN_BEDROCK")]);
+        assert_eq!(login_token_names(vars.into_iter()), vec![os("CLAUDE_CODE_OAUTH_TOKEN")]);
+        assert!(login_token_names([os("PATH")].into_iter()).is_empty());
+    }
+
+    #[test]
     fn done_must_be_the_exact_word() {
         assert!(reply_is_done("DONE"));
         assert!(reply_is_done("DONE."));
@@ -1121,9 +1232,9 @@ mod verdicts {
     #[test]
     fn every_anthropic_variable_is_swept_and_nothing_else() {
         let vars = ["ANTHROPIC_API_KEY", "ANTHROPIC_FOO_FUTURE", "ANTHROPIC_", "PATH", "HOME", "NOT_ANTHROPIC_X", "anthropic_lower", "ANTHROPIC"].map(os);
-        let got = anthropic_vars(vars.into_iter());
+        let got = removed_vars(vars.into_iter());
         assert_eq!(got, vec![os("ANTHROPIC_API_KEY"), os("ANTHROPIC_FOO_FUTURE"), os("ANTHROPIC_")]);
-        assert!(anthropic_vars(std::iter::empty()).is_empty());
+        assert!(removed_vars(std::iter::empty()).is_empty());
     }
 
     #[test]
@@ -1131,7 +1242,7 @@ mod verdicts {
         use std::os::unix::ffi::OsStringExt;
         let mut name = b"ANTHROPIC_".to_vec();
         name.push(0xff);
-        let got = anthropic_vars(vec![std::ffi::OsString::from_vec(name.clone())].into_iter());
+        let got = removed_vars(vec![std::ffi::OsString::from_vec(name.clone())].into_iter());
         assert_eq!(got, vec![std::ffi::OsString::from_vec(name)]);
     }
 
