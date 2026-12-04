@@ -108,6 +108,22 @@ fn idle_app_with_a_folder_open_never_redraws() {
     assert!(a["redraws"].as_u64().is_some());
 }
 
+/// A source file open with no language server installed costs nothing once the start is over:
+/// no wake and no frame (the server is looked for once; there is no retry timer).
+#[test]
+fn a_source_file_without_its_language_server_idles_at_zero() {
+    let e = env(true, json!({}));
+    std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.lsp.servers": { "rust": { "command": "/nonexistent/ferrum-no-such-server", "args": [] } } }).to_string()).unwrap();
+    std::fs::write(e.ws.join("src/main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    let s = format!("settle\nwait 1500\nsettle\n{}wait 3000\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, err) = run(&e, &s, &[&p(&e.ws), &p(&e.ws.join("src/main.rs"))]);
+    assert_eq!(code, 0, "{err}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["redraws"], b["redraws"], "an idle window repainted: {} -> {}", a["redraws"], b["redraws"]);
+    assert_eq!(a["wakes"], b["wakes"], "an idle window was woken: {} -> {}", a["wakes"], b["wakes"]);
+    assert!(a["wakes"].as_u64().is_some());
+}
+
 #[test]
 fn identical_git_states_and_unrelated_fs_events_do_not_redraw() {
     let e = env(false, json!({}));
