@@ -166,7 +166,12 @@ fn paint_compact(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, 
         }
         let rr = Rect::new(mid - m.px(170.0), y, m.px(340.0), row_h);
         wb.welcome.compact_rows.push(rr);
-        wb.hits.push(rr, Hit::WelcomeAction(i));
+        // only what is visible takes clicks: in a narrow window the rows are wider than the
+        // empty group and would otherwise sit over the chat beside it
+        let vis = rr.intersect(&r);
+        if !vis.is_empty() {
+            wb.hits.push(vis, Hit::WelcomeAction(i));
+        }
         y += row_h;
     }
     scene.pop_clip();

@@ -95,35 +95,13 @@ impl Dropdown {
             desc_w = desc_w.max(cx.text().shape(&it.description, FontId::UI, m.px(12.0), th.text_subtle).width());
         }
         let want = pad * 2.0 + row_pad * 2.0 + check_w + label_w + if desc_w > 0.0 { m.px(24.0) + desc_w } else { 0.0 };
-        let max_w = (area.w - margin * 2.0).max(m.px(80.0));
-        let w = want.ceil().max(self.anchor.w).max(m.px(220.0)).min(max_w);
-        // rows that fit on the roomier side
-        let above = self.anchor.y - gap - area.y - margin;
-        let below = area.bottom() - self.anchor.bottom() - gap - margin;
-        let room = above.max(below) - pad * 2.0 - in_h - m.px(4.0);
-        let fit = ((room / row_h).floor() as usize).max(1);
-        let visible = self.shown.len().clamp(1, MAX_ROWS).min(fit);
+        let u = Units { pad, row_h, in_h, gap, margin, min_w: m.px(220.0), floor_w: m.px(80.0), after_input: m.px(4.0) };
+        let (r, visible) = place(self.anchor, area, want.ceil(), self.shown.len(), &u);
         self.visible = visible;
         self.scroll = self.scroll.min(self.shown.len().saturating_sub(visible));
         if std::mem::take(&mut self.reveal_pending) {
             self.reveal(visible);
         }
-        let list_h = visible as f32 * row_h;
-        let h = pad * 2.0 + in_h + m.px(4.0) + list_h;
-        let mut x = self.anchor.x;
-        if x + w > area.right() - margin {
-            x = area.right() - margin - w;
-        }
-        x = x.max(area.x + margin);
-        let mut y = self.anchor.y - gap - h;
-        if y < area.y + margin && below >= above.min(h) || y < area.y + margin {
-            // no room above: below the control
-            y = self.anchor.bottom() + gap;
-        }
-        if y + h > area.bottom() - margin {
-            y = (area.bottom() - margin - h).max(area.y);
-        }
-        let r = Rect::new(x.round(), y.round(), w, h);
         self.rect = r;
         scene.push_layer();
         crate::view_kit::popup_box(scene, th, m, r, RADIUS * m.zoom, th.menu_bg, th.menu_border, 1);
@@ -186,6 +164,46 @@ impl Dropdown {
             "count": self.shown.len(),
         })
     }
+}
+
+/// The sizes of the popup's parts, already scaled.
+struct Units {
+    pad: f32,
+    row_h: f32,
+    in_h: f32,
+    gap: f32,
+    margin: f32,
+    min_w: f32,
+    floor_w: f32,
+    after_input: f32,
+}
+
+/// Where the popup goes: directly above `anchor` (left edges aligned), below it when there is
+/// more room there, shifted left at the window's edge, never wider than the window less a
+/// margin each side, and with as many rows as fit on the roomier side (at most `MAX_ROWS`).
+fn place(anchor: Rect, area: Rect, want_w: f32, n: usize, u: &Units) -> (Rect, usize) {
+    let max_w = (area.w - u.margin * 2.0).max(u.floor_w);
+    let w = want_w.max(anchor.w).max(u.min_w).min(max_w);
+    let above = anchor.y - u.gap - area.y - u.margin;
+    let below = area.bottom() - anchor.bottom() - u.gap - u.margin;
+    let room = above.max(below) - u.pad * 2.0 - u.in_h - u.after_input;
+    let fit = ((room / u.row_h).floor() as usize).max(1);
+    let visible = n.clamp(1, MAX_ROWS).min(fit);
+    let h = u.pad * 2.0 + u.in_h + u.after_input + visible as f32 * u.row_h;
+    let mut x = anchor.x;
+    if x + w > area.right() - u.margin {
+        x = area.right() - u.margin - w;
+    }
+    x = x.max(area.x + u.margin);
+    let mut y = anchor.y - u.gap - h;
+    if y < area.y + u.margin {
+        // no room above: below the control
+        y = anchor.bottom() + u.gap;
+    }
+    if y + h > area.bottom() - u.margin {
+        y = (area.bottom() - u.margin - h).max(area.y);
+    }
+    (Rect::new(x.round(), y.round(), w, h), visible)
 }
 
 /// Open a dropdown under `anchor` (the control's rect) with `items` (an item whose `detail`
@@ -351,5 +369,55 @@ pub fn sync(wb: &mut Workbench) {
             }
         }
         None => wb.dropdown = None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units() -> Units {
+        Units { pad: 6.0, row_h: 26.0, in_h: 30.0, gap: 4.0, margin: 8.0, min_w: 220.0, floor_w: 80.0, after_input: 4.0 }
+    }
+
+    const WIN: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 700.0 };
+
+    #[test]
+    fn above_the_control_with_the_left_edges_aligned() {
+        let a = Rect::new(300.0, 600.0, 60.0, 22.0);
+        let (r, v) = place(a, WIN, 240.0, 3, &units());
+        assert_eq!((r.x, v), (300.0, 3));
+        assert!((a.y - (r.y + r.h) - 4.0).abs() < 0.5, "4 px above the control: {r:?}");
+    }
+
+    #[test]
+    fn below_the_control_when_that_is_the_roomier_side() {
+        let a = Rect::new(300.0, 30.0, 60.0, 22.0);
+        let (r, v) = place(a, WIN, 240.0, 8, &units());
+        assert_eq!(v, 8);
+        assert!((r.y - (a.bottom() + 4.0)).abs() < 0.5, "under the control: {r:?}");
+        assert!(r.bottom() <= WIN.bottom() - 8.0);
+    }
+
+    #[test]
+    fn shifted_left_at_the_window_edge_and_never_wider_than_the_window() {
+        // a long option label at the right edge: the right edge stops 8 px inside the window
+        let a = Rect::new(960.0, 600.0, 30.0, 22.0);
+        let (r, _) = place(a, WIN, 400.0, 3, &units());
+        assert_eq!(r.x + r.w, 992.0, "{r:?}");
+        assert!(r.x < a.x);
+    }
+
+    #[test]
+    fn in_a_narrow_window_the_width_gives_way_to_the_window_less_the_margins() {
+        let narrow = Rect::new(0.0, 0.0, 200.0, 700.0);
+        let (r, _) = place(Rect::new(150.0, 600.0, 40.0, 22.0), narrow, 400.0, 3, &units());
+        assert_eq!((r.x, r.w), (8.0, 184.0), "{r:?}");
+    }
+
+    #[test]
+    fn fewer_rows_when_the_window_is_short() {
+        let (_, v) = place(Rect::new(300.0, 200.0, 60.0, 22.0), Rect::new(0.0, 0.0, 1000.0, 300.0), 240.0, 14, &units());
+        assert!(v < MAX_ROWS && v >= 1, "{v}");
     }
 }

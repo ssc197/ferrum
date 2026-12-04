@@ -161,18 +161,28 @@ fn typing_filters_and_escape_clears_then_returns_to_the_chat() {
     assert!(b["chat"]["composer"].is_object());
 }
 
+fn ui_state(e: &Env) -> Value {
+    let raw = std::fs::read_to_string(e.root.join("state/ui-state.json")).or_else(|_| std::fs::read_to_string(e.cfg.join("ui-state.json"))).unwrap_or_default();
+    serde_json::from_str(&raw).unwrap_or(Value::Null)
+}
+
 #[test]
 fn the_toggle_groups_by_day_and_back() {
     let e = env_claude();
-    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}click-at /chat/historyTab/toggle/1/rect\n{SETTLE}{}click-at /chat/historyTab/toggle/0/rect\n{SETTLE}{}", dump(&e, "day.json"), dump(&e, "proj.json"));
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}click-at /chat/historyTab/toggle/1/rect\n{SETTLE}{}", dump(&e, "day.json"));
     ok(&e, &s);
     let d = state(&e, "day.json");
     assert_eq!(headers(&d), ["Today", "Yesterday"]);
     assert_eq!(d["chat"]["historyTab"]["toggle"][1]["active"], true);
+    // remembered like Agent Mode's grouping: on disk after the first toggle
+    let ui = ui_state(&e);
+    assert_eq!(ui["agentMode"]["historyGroupBy"], "day", "{ui}");
+    // a new window starts grouped by day; the toggle goes back and is saved again
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}click-at /chat/historyTab/toggle/0/rect\n{SETTLE}{}", dump(&e, "again.json"), dump(&e, "proj.json"));
+    ok(&e, &s);
+    assert_eq!(headers(&state(&e, "again.json")), ["Today", "Yesterday"], "the saved grouping is used");
     assert_eq!(headers(&state(&e, "proj.json")).len(), 1);
-    // remembered like Agent Mode's grouping
-    let ui: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("state/ui-state.json")).or_else(|_| std::fs::read_to_string(e.cfg.join("ui-state.json"))).unwrap_or_default()).unwrap_or(Value::Null);
-    assert_eq!(ui["agentMode"]["historyGroupBy"], "project", "{ui}");
+    assert_eq!(ui_state(&e)["agentMode"]["historyGroupBy"], "project");
 }
 
 #[test]
@@ -197,6 +207,43 @@ fn right_click_offers_rename_and_delete() {
     let e = env_claude();
     ok(&e, &format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}rclick-at /chat/historyTab/rows/1/rect\nsettle\n{}", dump(&e, "m.json")));
     assert_eq!(state(&e, "m.json")["contextMenu"], json!(["Rename", "Delete"]));
+}
+
+/// The row of B (yesterday) is the second one; its context menu's Delete is the second entry.
+const DELETE_B: &str = "rclick-at /chat/historyTab/rows/1/rect\nsettle\nkey down\nkey down\nkey enter\nwait-for 5000 /modal != null\nadvance 700\n";
+
+fn index_has(e: &Env, id: &str) -> bool {
+    let idx: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap()).unwrap();
+    let hidden = idx["hidden"].as_array().map(|h| h.iter().any(|x| x.to_string().contains(id))).unwrap_or(false);
+    !hidden && idx["entries"].as_array().unwrap().iter().any(|x| x["id"] == id)
+}
+
+#[test]
+fn delete_from_the_row_menu_asks_first_and_cancel_keeps_the_row() {
+    let e = env_claude();
+    ok(&e, &format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{DELETE_B}{}key escape\n{SETTLE}{}", dump(&e, "ask.json"), dump(&e, "kept.json")));
+    let a = state(&e, "ask.json");
+    assert_eq!(a["modal"]["message"], "Delete this chat from the history?", "{}", a["modal"]);
+    assert_eq!(titles(&a).len(), 2, "nothing is removed before the answer");
+    let k = state(&e, "kept.json");
+    assert_eq!(k["modal"], Value::Null);
+    assert_eq!(titles(&k), ["fix the parser", "write the docs"], "Cancel keeps the row");
+    assert!(index_has(&e, B));
+}
+
+#[test]
+fn delete_from_the_row_menu_removes_the_row_when_confirmed() {
+    let e = env_claude();
+    // the first button removes the chat from the list (the default is Cancel, the last)
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{DELETE_B}{}", dump(&e, "ask.json"));
+    ok(&e, &s);
+    let buttons = state(&e, "ask.json")["modal"]["buttons"].as_array().unwrap().len();
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{DELETE_B}{}key enter\n{SETTLE}{}", "key left\n".repeat(buttons - 1), dump(&e, "gone.json"));
+    ok(&e, &s);
+    let g = state(&e, "gone.json");
+    assert_eq!(g["modal"], Value::Null);
+    assert_eq!(titles(&g), ["fix the parser"], "the row is gone: {}", g["chat"]["historyTab"]);
+    assert!(!index_has(&e, B), "and the index no longer lists it");
 }
 
 #[test]
@@ -257,6 +304,14 @@ fn rect(v: &Value) -> [f64; 4] {
 
 /// The chip indices the composer has with a session: Attach, mode, model.
 const MODE: usize = 1;
+
+/// The fake agent also offers a reasoning-effort select.
+fn effort(e: &Env) {
+    let f = e.root.join("fake.json");
+    let mut script: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    script["effort_option"] = json!(true);
+    std::fs::write(&f, script.to_string()).unwrap();
+}
 const MODEL: usize = 2;
 
 fn plain_run(e: &Env, s: &str) {
@@ -267,7 +322,7 @@ fn plain_run(e: &Env, s: &str) {
 #[test]
 fn the_model_control_opens_a_dropdown_right_above_it() {
     let e = env_fake();
-    let s = format!("{}{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\n{}", started(), dump(&e, "c.json"), dump(&e, "d.json"));
+    let s = format!("{}{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\n{}type fas\nsettle\n{}", started(), dump(&e, "c.json"), dump(&e, "d.json"), dump(&e, "typed.json"));
     plain_run(&e, &s);
     let c = state(&e, "c.json");
     assert_eq!(chip(&c, "PickModel"), MODEL);
@@ -277,10 +332,10 @@ fn the_model_control_opens_a_dropdown_right_above_it() {
     assert!(dd.is_object(), "{d}");
     let (a, r) = (rect(&c["chat"]["composer"]["chips"][MODEL]["rect"]), rect(&dd["rect"]));
     assert!(r[1] + r[3] <= a[1] && a[1] - (r[1] + r[3]) <= 12.0, "directly above the control: popup {r:?} control {a:?}");
-    let win = d["layout"]["status"].clone();
-    let right_edge = rect(&win)[2];
-    assert!((r[0] - a[0]).abs() < 1.0 || r[0] + r[2] >= right_edge - 12.0, "left edges aligned (or shifted left at the window's edge): {r:?} {a:?}");
-    assert_eq!(dd["input"]["focused"], true);
+    // the model control sits at the right edge: the popup is shifted left to end 8 px inside the window
+    let win_w = rect(&d["layout"]["status"])[2];
+    assert!((r[0] + r[2] - (win_w - 8.0)).abs() < 0.5, "shifted left to stay inside: {r:?} window {win_w}");
+    assert!(r[0] < a[0], "{r:?} {a:?}");
     assert_eq!(dd["input"]["placeholder"], "Select an option\u{2026}");
     let rows = dd["rows"].as_array().unwrap();
     let labels: Vec<&str> = rows.iter().map(|x| x["label"].as_str().unwrap()).collect();
@@ -288,18 +343,25 @@ fn the_model_control_opens_a_dropdown_right_above_it() {
     assert_eq!(rows[0]["checked"], true, "the current option is checked: {dd}");
     assert_eq!(rows[1]["checked"], false);
     assert_eq!(rows[1]["description"], "fast", "the Quick Pick's secondary text");
+    // the filter field takes the typing
+    let t = state(&e, "typed.json");
+    assert_eq!(t["dropdown"]["input"]["text"], "fas", "{}", t["dropdown"]);
+    assert_eq!(t["dropdown"]["count"], 1);
 }
 
 #[test]
 fn choosing_a_model_applies_it_closes_the_popup_and_focuses_the_composer() {
     let e = env_fake();
     let s = format!(
-        "{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\nclick-at /dropdown/rows/1/rect\nsettle\nwait-for 15000 /agent/conns/0/configOptions/0/current == \"fast\"\n{}",
+        "{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\n{}click-at /dropdown/rows/1/rect\nsettle\nwait-for 15000 /agent/conns/0/configOptions/0/current == \"fast\"\n{}",
         started(),
+        dump(&e, "open.json"),
         dump(&e, "after.json")
     );
     plain_run(&e, &s);
+    assert_eq!(state(&e, "open.json")["chat"]["composer"]["inputFocused"], false, "the composer input does not have the focus while the dropdown is open");
     let a = state(&e, "after.json");
+    assert_eq!(a["chat"]["composer"]["inputFocused"], true, "the composer INPUT has the focus after the choice: {}", a["chat"]["composer"]);
     assert_eq!(a["dropdown"], Value::Null);
     assert_eq!(a["agent"]["conns"][0]["configOptions"][0]["current"], "fast");
     assert_eq!(a["agent"]["view"]["focus"], Value::Null, "the composer has the focus: {}", a["agent"]["view"]["focus"]);
@@ -321,23 +383,16 @@ fn typing_filters_enter_chooses_escape_changes_nothing() {
     assert_eq!(f["dropdown"]["rows"].as_array().unwrap().len(), 1, "{}", f["dropdown"]);
     let esc = state(&e, "esc.json");
     assert_eq!(esc["dropdown"], Value::Null);
+    assert_eq!(esc["chat"]["composer"]["inputFocused"], true, "Escape also returns to the composer input: {}", esc["chat"]["composer"]);
     assert_eq!(esc["agent"]["conns"][0]["configOptions"][0]["current"], "default", "Escape changes nothing");
     assert_eq!(state(&e, "enter.json")["dropdown"], Value::Null);
 }
 
 #[test]
-fn a_click_outside_closes_without_a_change() {
-    let e = env_fake();
-    let s = format!("{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\nclick 40 300\nsettle\n{}", started(), dump(&e, "o.json"));
-    plain_run(&e, &s);
-    let o = state(&e, "o.json");
-    assert_eq!(o["dropdown"], Value::Null);
-    assert_eq!(o["agent"]["conns"][0]["configOptions"][0]["current"], "default");
-}
-
-#[test]
 fn the_mode_control_opens_its_own_dropdown_aligned_with_it() {
     let e = env_fake();
+    // (with an effort control too, the mode control is far enough from the window's edge to align)
+    effort(&e);
     let s = format!("{}click-at /chat/composer/chips/{MODE}/rect\nsettle\n{}", started(), dump(&e, "m.json"));
     plain_run(&e, &s);
     let m = state(&e, "m.json");
@@ -346,6 +401,7 @@ fn the_mode_control_opens_its_own_dropdown_aligned_with_it() {
     let dd = &m["dropdown"];
     let (a, r) = (rect(&m["chat"]["composer"]["chips"][MODE]["rect"]), rect(&dd["rect"]));
     assert!(r[1] + r[3] <= a[1] && a[1] - (r[1] + r[3]) <= 12.0, "{r:?} {a:?}");
+    assert!((r[0] - a[0]).abs() < 0.5, "left edges aligned: {r:?} {a:?}");
     let labels: Vec<&str> = dd["rows"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect();
     assert_eq!(labels, ["Manual", "Accept edits", "Plan", "Auto"]);
     let checked: Vec<&str> = dd["rows"].as_array().unwrap().iter().filter(|x| x["checked"] == true).map(|x| x["id"].as_str().unwrap()).collect();
@@ -354,18 +410,52 @@ fn the_mode_control_opens_its_own_dropdown_aligned_with_it() {
 }
 
 #[test]
-fn a_small_window_keeps_the_popup_inside_it() {
-    // (the mode control: in a very narrow panel the model chip is painted under Send, which
-    // takes its clicks; that overlap is the composer's own and not part of this test)
-    for (i, (w, h)) in [(520, 420), (1100, 320)].into_iter().enumerate() {
-        let e = env_fake();
-        let s = format!("{}resize {w} {h}\nsettle\nwait 200\nsettle\n{}click-at /chat/composer/chips/{MODE}/rect\nsettle\n{}", started(), dump(&e, &format!("pre{i}.json")), dump(&e, &format!("s{i}.json")));
-        plain_run(&e, &s);
-        let d = state(&e, &format!("s{i}.json"));
-        assert!(d["dropdown"].is_object(), "{w}x{h}: chips {}", d["chat"]["composer"]["chips"]);
-        let r = rect(&d["dropdown"]["rect"]);
-        assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= w as f64 + 0.5 && r[1] + r[3] <= h as f64 + 0.5, "inside {w}x{h}: {r:?}");
+fn in_a_short_window_the_popup_stays_inside_it() {
+    let e = env_fake();
+    let s = format!("{}resize 1100 320\nsettle\nwait 200\nsettle\n{OPEN_MODEL}{}", started(), dump(&e, "s.json"));
+    plain_run(&e, &s);
+    let d = state(&e, "s.json");
+    let r = rect(&d["dropdown"]["rect"]);
+    assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= 1100.5 && r[1] + r[3] <= 320.5, "inside 1100x320: {r:?}");
+}
+
+#[test]
+fn in_a_narrow_window_no_chip_reaches_under_send_and_the_one_left_opens_its_dropdown() {
+    // 420 x 300: the panel is ~140 px wide. The chips used to be laid out wider than the room
+    // (the model chip painted under Send), and the empty group's welcome rows, wider than the
+    // empty group itself, took the clicks over the composer.
+    let e = env_fake();
+    let s = format!("{}resize 420 300\nsettle\nwait 200\nsettle\n{}", started(), dump(&e, "pre.json"));
+    plain_run(&e, &s);
+    let c = state(&e, "pre.json");
+    let comp = &c["chat"]["composer"];
+    let send = rect(&comp["send"]["rect"]);
+    let chips = comp["chips"].as_array().unwrap();
+    assert!(chips.len() >= 2, "Attach and one control are left: {comp}");
+    for ch in chips.iter().filter(|x| x["act"] != "Attach") {
+        let r = rect(&ch["rect"]);
+        assert!(r[0] + r[2] <= send[0] + 0.5, "{} chip {r:?} is under Send {send:?}", ch["act"]);
     }
+    let last = chips.len() - 1;
+    let s = format!("{}resize 420 300\nsettle\nwait 200\nsettle\nclick-at /chat/composer/chips/{last}/rect\nsettle\n{}", started(), dump(&e, "post.json"));
+    plain_run(&e, &s);
+    let d = state(&e, "post.json");
+    assert!(d["dropdown"].is_object(), "the click reached the chat and opened the dropdown: {}", d["chat"]["composer"]);
+    let r = rect(&d["dropdown"]["rect"]);
+    assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= 420.5 && r[1] + r[3] <= 300.5, "inside 420x300: {r:?}");
+}
+
+#[test]
+fn a_chat_of_an_agent_without_a_history_is_not_reopened_with_a_notice() {
+    // The folder remembers the chat it had open. For an agent that cannot continue a past chat
+    // (a custom ACP agent) the reopening used to raise "Only Claude Code and Codex chats can be
+    // continued from the history." as a toast on every start, over the composer in a narrow window.
+    let e = env_fake();
+    plain_run(&e, &started());
+    let s = format!("{OPEN}settle\nwait 300\nsettle\n{}", dump(&e, "again.json"));
+    plain_run(&e, &s);
+    let a = state(&e, "again.json");
+    assert_eq!(a["toasts"], json!([]), "no toast: {}", a["toasts"]);
 }
 
 #[test]
@@ -383,10 +473,7 @@ fn the_palette_routes_still_open_the_quick_pick() {
 #[test]
 fn an_effort_option_the_agent_offers_gets_the_same_dropdown() {
     let e = env_fake();
-    let f = e.root.join("fake.json");
-    let mut script: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
-    script["effort_option"] = json!(true);
-    std::fs::write(&f, script.to_string()).unwrap();
+    effort(&e);
     let s = format!("{}{}click-at /chat/composer/chips/2/rect\nsettle\n{}click-at /dropdown/rows/2/rect\nwait-for 15000 /agent/conns/0/configOptions/0/current == \"high\"\nsettle\n{}", started(), dump(&e, "pre.json"), dump(&e, "open.json"), dump(&e, "done.json"));
     plain_run(&e, &s);
     let pre = state(&e, "pre.json");
@@ -532,6 +619,7 @@ fn a_click_outside_closes_and_acts_on_what_is_underneath_but_not_on_its_own_anch
     let u = state(&e, "under.json");
     assert_eq!(u["dropdown"], Value::Null);
     assert_eq!(u["chat"]["header"]["tabs"][2]["active"], true, "the click reached the History tab: {}", u["chat"]["header"]);
+    assert_eq!(u["agent"]["conns"][0]["configOptions"][0]["current"], "default", "nothing was chosen");
     // on the anchor: closes, does not reopen
     let s = format!("{}{OPEN_MODEL}{OPEN_MODEL}{}", started(), dump(&e, "anchor.json"));
     plain_run(&e, &s);
@@ -546,4 +634,30 @@ fn the_wheel_and_the_mouse_outside_are_swallowed() {
     let w = state(&e, "w.json");
     assert!(w["dropdown"].is_object(), "a wheel or a move outside does not close it: {w}");
     assert_eq!(w["dropdown"]["scroll"], 0);
+}
+
+#[test]
+fn agent_modes_composer_has_the_same_dropdowns() {
+    let e = env_fake();
+    let s = format!(
+        "{}click-at /chat/composer/chips/{MODEL}/rect\nsettle\n{}click-at /dropdown/rows/1/rect\nsettle\nwait-for 15000 /agent/conns/0/configOptions/0/current == \"fast\"\n{}",
+        started(),
+        dump(&e, "open.json"),
+        dump(&e, "done.json")
+    );
+    let (code, out) = run(&e, &s, &["--agent", &p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let o = state(&e, "open.json");
+    assert_eq!(o["mode"], "agent", "{}", o["mode"]);
+    assert_eq!(o["quickInput"], Value::Null, "no Quick Pick");
+    let dd = &o["dropdown"];
+    assert!(dd.is_object(), "{o}");
+    let labels: Vec<&str> = dd["rows"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Default", "Fast"]);
+    let (a, r) = (rect(&o["chat"]["composer"]["chips"][MODEL]["rect"]), rect(&dd["rect"]));
+    assert!(r[1] + r[3] <= a[1] && a[1] - (r[1] + r[3]) <= 12.0, "directly above the control: {r:?} {a:?}");
+    let d = state(&e, "done.json");
+    assert_eq!(d["dropdown"], Value::Null);
+    assert_eq!(d["agent"]["conns"][0]["configOptions"][0]["current"], "fast");
+    assert_eq!(d["chat"]["composer"]["inputFocused"], true);
 }

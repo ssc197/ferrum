@@ -640,7 +640,9 @@ pub fn maybe_reopen(wb: &mut Workbench) {
     wb.agent.history.reopen_checked = Some(raw);
     let Some((key, _)) = folder(wb) else { return };
     let Some((agent, id)) = index(wb).open.get(&key).cloned() else { return };
-    if wb.agent.entry(&agent).is_none() || wb.agent.conns.get(&agent).is_some_and(|c| c.session.is_some()) {
+    // only Claude Code and Codex keep a history to continue from: another agent's chat is not
+    // reopened (and does not raise a notice on every start)
+    if !matches!(agent.as_str(), h::CLAUDE | h::CODEX) || wb.agent.entry(&agent).is_none() || wb.agent.conns.get(&agent).is_some_and(|c| c.session.is_some()) {
         return;
     }
     let s = index(wb).merge(&key, &[]).into_iter().find(|s| s.agent == agent && s.id == id).unwrap_or(Summary { agent, id, ..Default::default() });

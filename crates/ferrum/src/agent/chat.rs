@@ -1098,6 +1098,23 @@ impl SidebarView for ChatView {
             *w -= cut;
             over -= cut;
         }
+        // still too wide (a very narrow panel): the leftmost chips are left out, then the last
+        // one is cut to what is left; a chip never reaches under Stop / Send
+        let gap_d = m.px(2.0);
+        let min_d = m.px(24.0);
+        let used = |ws: &[f32]| {
+            let shown: Vec<f32> = ws.iter().copied().filter(|w| *w >= min_d).collect();
+            shown.iter().sum::<f32>() + gap_d * shown.len().saturating_sub(1) as f32
+        };
+        for i in 0..widths.len().saturating_sub(1) {
+            if used(&widths) <= room {
+                break;
+            }
+            widths[i] = 0.0;
+        }
+        if let Some(w) = widths.iter_mut().rev().find(|w| **w >= min_d) {
+            *w = w.min(room);
+        }
         // paint left to right (the keyboard order): +, gauge, dropdowns, Stop, Send
         self.icon_act(scene, wb, plus, Act::Attach, false, |s, r, c| view_kit::draw_glyph(s, view_kit::Glyph::Plus, r, c));
         self.painted.chips.push((Act::Attach.label(), plus));
@@ -1127,7 +1144,7 @@ impl SidebarView for ChatView {
             scene.draw_text_line(&l, Point::new(gr.x + m.px(4.0) + ring + m.px(6.0), gr.y), gr.h);
             self.painted.gauge = Some((used, size, pct, warn, gr));
         }
-        let total: f32 = widths.iter().sum::<f32>() + m.px(2.0) * widths.len().saturating_sub(1) as f32;
+        let total = used(&widths);
         let mut dx = (right - total).max(tx);
         for ((act, text, l), w) in shaped.into_iter().zip(widths) {
             if w < m.px(24.0) {
@@ -1971,6 +1988,7 @@ impl ChatView {
             "composer": composer.then(|| json!({
                 "rect": rj(p.composer),
                 "placeholder": p.placeholder,
+                "inputFocused": self.input.is_focused(),
                 "chips": p.chips.iter().map(|(a, r)| json!({"act": a, "rect": rj(*r)})).collect::<Vec<_>>(),
                 "send": p.send.map(|(r, en)| json!({"rect": rj(r), "enabled": en})),
                 "stop": p.stop.map(|r| json!({"rect": rj(r)})),
