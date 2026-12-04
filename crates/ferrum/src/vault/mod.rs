@@ -288,10 +288,6 @@ pub fn reset_view(wb: &mut Workbench) {
     crate::workbench::views::with_sidebar_of::<sidebar::VaultView, _>(wb, sidebar::VIEW_ID, |v, _| v.reset());
 }
 
-/// The view is there exactly while Vault is on and the window is not a collaboration guest. A
-/// guest's view waits in the feature stash (as a switched-off feature's does) and comes back
-/// when the window is not a guest again. Called before each paint (it only looks), and when the
-/// switch changes.
 /// The page of an Agent Mode window that showed the Vault falls back to the chat (its view is gone).
 pub fn leave_page(wb: &mut Workbench) {
     if wb.am.pages.page == crate::agent_mode::pages::AgentPage::Vault {
@@ -299,6 +295,10 @@ pub fn leave_page(wb: &mut Workbench) {
     }
 }
 
+/// The view is there exactly while Vault is on and the window is not a collaboration guest. A
+/// guest's view waits in the feature stash (as a switched-off feature's does) and comes back
+/// when the window is not a guest again. Called before each paint (it only looks), and when the
+/// switch changes.
 pub fn sync_view(wb: &mut Workbench) {
     let wanted = wb.features.on(crate::features::Feature::Vault) && !unlock::guest(wb);
     let present = wb.sidebar.index_of(sidebar::VIEW_ID).is_some();
