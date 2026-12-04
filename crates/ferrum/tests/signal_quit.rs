@@ -36,31 +36,60 @@ fn command(e: &Env, script: &std::path::Path, file: &str) -> Command {
     c
 }
 
-/// Start an instance that types `typed` into the file and then waits; send it `sig` once it waits.
-/// Returns (exit code, seconds from the signal to the exit).
-fn typed_then_signalled(e: &Env, file: &str, typed: &str, sig: &str) -> (Option<i32>, f64) {
+/// Start an instance that types `typed` into the file and then waits; returns it once it waits.
+/// `ignore_hup`: it is started the way `nohup` does, with SIGHUP ignored.
+fn start_typing(e: &Env, file: &str, typed: &str, ignore_hup: bool) -> std::process::Child {
     let marker = e.root.join("waiting.json");
     let _ = std::fs::remove_file(&marker);
     let sp = e.root.join("typing.txt");
     std::fs::write(&sp, format!("settle\ntype {typed}\ndump-state {}\nwait 120000\n", marker.display())).unwrap();
-    let mut child = command(e, &sp, file).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut c = if ignore_hup {
+        // `trap '' HUP` sets SIG_IGN, which the exec'd program inherits
+        let mut c = Command::new("sh");
+        c.arg("-c").arg("trap '' HUP; exec \"$0\" \"$@\"").arg(env!("CARGO_BIN_EXE_ferrum")).arg("--no-render").arg("--script").arg(&sp).arg(file);
+        c.env("FERRUM_CONFIG_DIR", &e.cfg).env_remove("FERRUM_STATE_DIR").env("HOME", e.root.join("home")).env("FERRUM_LOG", "warn");
+        c
+    } else {
+        command(e, &sp, file)
+    };
+    let child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let t0 = Instant::now();
     while !marker.exists() {
         assert!(t0.elapsed() < Duration::from_secs(60), "the instance never reached its wait");
         std::thread::sleep(Duration::from_millis(50));
     }
+    child
+}
+
+fn send(child: &std::process::Child, sig: &str) {
     let status = Command::new("kill").args([&format!("-{sig}"), &child.id().to_string()]).status().unwrap();
     assert!(status.success());
+}
+
+/// Wait for the exit: (exit code, seconds), or `None` when it is still running after `secs`.
+fn wait_exit(child: &mut std::process::Child, secs: u64) -> Option<(Option<i32>, f64)> {
     let t1 = Instant::now();
     loop {
         if let Some(st) = child.try_wait().unwrap() {
-            return (st.code(), t1.elapsed().as_secs_f64());
+            return Some((st.code(), t1.elapsed().as_secs_f64()));
         }
-        if t1.elapsed() > Duration::from_secs(20) {
+        if t1.elapsed() > Duration::from_secs(secs) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Returns (exit code, seconds from the signal to the exit).
+fn typed_then_signalled(e: &Env, file: &str, typed: &str, sig: &str) -> (Option<i32>, f64) {
+    let mut child = start_typing(e, file, typed, false);
+    send(&child, sig);
+    match wait_exit(&mut child, 20) {
+        Some(r) => r,
+        None => {
             let _ = child.kill();
             panic!("{sig} did not end the instance within 20 s");
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -87,4 +116,60 @@ fn sigterm_keeps_unsaved_typing_that_no_flush_interval_had_saved() {
         assert_eq!(d["active"]["text"], "KEPThello\n", "{sig}: the typing came back");
         assert_eq!(d["active"]["dirty"], true, "{sig}");
     }
+}
+
+/// A program started with SIGHUP ignored (`nohup`) keeps ignoring it; SIGTERM still quits it.
+#[test]
+fn an_ignored_sighup_stays_ignored_and_sigterm_still_quits_cleanly() {
+    let e = env();
+    let file = e.ws.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let mut child = start_typing(&e, file.to_str().unwrap(), "KEPT", true);
+    send(&child, "HUP");
+    assert!(wait_exit(&mut child, 3).is_none(), "SIGHUP was ignored at start: the instance must still be running");
+    send(&child, "TERM");
+    let (code, _) = wait_exit(&mut child, 20).unwrap_or_else(|| {
+        let _ = child.kill();
+        panic!("SIGTERM did not end the instance")
+    });
+    assert_eq!(code, Some(0));
+    let d = restored_text(&e, file.to_str().unwrap());
+    assert_eq!(d["active"]["text"], "KEPThello\n");
+}
+
+/// Systemd and logind send SIGTERM and at once SIGHUP: the second signal must not cut the quit
+/// short (the flush is the point).
+#[test]
+fn sigterm_followed_at_once_by_sighup_or_sigint_still_flushes() {
+    for second in ["HUP", "INT"] {
+        let e = env();
+        let file = e.ws.join("a.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let mut child = start_typing(&e, file.to_str().unwrap(), "KEPT", false);
+        send(&child, "TERM");
+        send(&child, second);
+        let (code, _) = wait_exit(&mut child, 20).unwrap_or_else(|| {
+            let _ = child.kill();
+            panic!("TERM + {second}: no exit")
+        });
+        assert_eq!(code, Some(0), "TERM then {second}: a clean quit");
+        let d = restored_text(&e, file.to_str().unwrap());
+        assert_eq!(d["active"]["text"], "KEPThello\n", "TERM then {second}: the typing was flushed");
+    }
+}
+
+/// Two SIGINTs (Ctrl-C twice) end it promptly.
+#[test]
+fn two_sigints_end_it_promptly() {
+    let e = env();
+    let file = e.ws.join("a.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let mut child = start_typing(&e, file.to_str().unwrap(), "KEPT", false);
+    send(&child, "INT");
+    send(&child, "INT");
+    let r = wait_exit(&mut child, 10);
+    if r.is_none() {
+        let _ = child.kill();
+    }
+    assert!(r.is_some(), "two SIGINTs did not end the instance");
 }

@@ -4,8 +4,10 @@
 //! The handler does the one thing a signal handler may: `write` a byte to a pipe. A thread of
 //! ours blocks in `read` on the pipe (no timer, no polling: it costs nothing while idle), and
 //! on a byte sets a flag and calls the event loop's waker; the workbench then takes the flag
-//! ([`take`]) on its wake and quits. A SECOND signal while that quit is under way ends the
-//! process at once (`_exit`), so a stuck quit can always be cut short from the terminal.
+//! ([`take`]) on its wake and quits. A signal that was ignored when Ferrum started (`nohup`,
+//! a background job of a non-interactive shell) stays ignored. Only a repeated SIGINT (Ctrl-C twice)
+//! ends the process at once (`_exit`), so a stuck quit can be cut short from the terminal; a SIGTERM
+//! or SIGHUP arriving while the quit is under way (systemd sends both on shutdown) changes nothing.
 //!
 //! Nothing is installed unless the program asked for it ([`request`], called by `main`): test
 //! processes that build a workbench in-process keep the default dispositions.
@@ -20,21 +22,31 @@ mod imp {
     static REQUESTED: AtomicBool = AtomicBool::new(false);
     static PENDING: AtomicBool = AtomicBool::new(false);
     static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-    static COUNT: AtomicU32 = AtomicU32::new(0);
+    static SIGINTS: AtomicU32 = AtomicU32::new(0);
+    static WOKEN: AtomicBool = AtomicBool::new(false);
     static INSTALLED: std::sync::Once = std::sync::Once::new();
 
     extern "C" fn handler(sig: libc::c_int) {
-        // async-signal-safe only: atomics, write, _exit
-        if COUNT.fetch_add(1, Ordering::SeqCst) >= 1 {
+        // async-signal-safe only: atomics, write, _exit; errno is kept for the interrupted code
+        // SAFETY: __errno_location is the thread's errno, valid in a handler.
+        let saved = unsafe { *libc::__errno_location() };
+        if sig == libc::SIGINT && SIGINTS.fetch_add(1, Ordering::SeqCst) >= 1 {
+            // Ctrl-C twice: the person at the terminal wants out now
             // SAFETY: _exit is async-signal-safe.
             unsafe { libc::_exit(128 + sig) };
         }
-        let fd = WRITE_FD.load(Ordering::SeqCst);
-        if fd >= 0 {
-            let b = 1u8;
-            // SAFETY: write(2) on a pipe fd with a one-byte buffer.
-            unsafe { libc::write(fd, &b as *const u8 as *const libc::c_void, 1) };
+        // One wake byte for the whole quit: later signals (systemd sends TERM and at once HUP) are
+        // already being answered, and the pipe never holds more than one byte (the write cannot block).
+        if !WOKEN.swap(true, Ordering::SeqCst) {
+            let fd = WRITE_FD.load(Ordering::SeqCst);
+            if fd >= 0 {
+                let b = 1u8;
+                // SAFETY: write(2) on a pipe fd with a one-byte buffer.
+                unsafe { libc::write(fd, &b as *const u8 as *const libc::c_void, 1) };
+            }
         }
+        // SAFETY: as above.
+        unsafe { *libc::__errno_location() = saved };
     }
 
     pub fn request() {
@@ -76,6 +88,16 @@ mod imp {
                 return;
             }
             for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                // A signal that was ignored when Ferrum started (`nohup`, a background job of a
+                // non-interactive shell) stays ignored: that is the parent's decision.
+                // SAFETY: reading the current disposition into a zeroed sigaction.
+                let ignored = unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+                };
+                if ignored {
+                    continue;
+                }
                 // SAFETY: a zeroed sigaction with our handler, restart flag and an empty mask.
                 unsafe {
                     let mut sa: libc::sigaction = std::mem::zeroed();
