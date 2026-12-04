@@ -169,6 +169,10 @@ const SS: u32 = 4;
 /// the SVG renderers it is compared with).
 pub fn rasterize(mark: Mark, px: u32) -> Vec<u8> {
     let (canvas, layers) = layers(mark);
+    raster(canvas, &layers, px)
+}
+
+fn raster(canvas: f32, layers: &[Layer], px: u32) -> Vec<u8> {
     let px = px.max(1);
     let unit = canvas / px as f32;
     let mut out = vec![0u8; (px * px * 4) as usize];
@@ -181,7 +185,7 @@ pub fn rasterize(mark: Mark, px: u32) -> Vec<u8> {
                     let ux = (x as f32 + (sx as f32 + 0.5) / SS as f32) * unit;
                     let uy = (y as f32 + (sy as f32 + 0.5) / SS as f32) * unit;
                     let mut c = [0f32; 4];
-                    for l in &layers {
+                    for l in layers {
                         if covers(&l.shape, ux, uy) {
                             let a = l.alpha;
                             for i in 0..3 {
@@ -207,6 +211,23 @@ pub fn rasterize(mark: Mark, px: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The empty editor's watermark: the F in `ink` and the spark, `px` × `px` (the monochrome mark
+/// with a colour of the caller's choice, which a theme gives: the fixed ivory of
+/// [`Mark::Mono`] vanishes on a light editor).
+pub fn watermark(px: u32, ink: [u8; 3]) -> Arc<Image> {
+    type Cache = HashMap<(u32, [u8; 3]), Arc<Image>>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    let px = px.clamp(1, 1024);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new)
+        .entry((px, ink))
+        .or_insert_with(|| {
+            let layers = vec![Layer { shape: Shape::Polygon(&F), rgb: ink, alpha: 1.0 }, Layer { shape: Shape::Polygon(&SPARK), rgb: RUST, alpha: 1.0 }];
+            Image::from_rgba_exact(px, px, raster(200.0, &layers, px)).expect("mark image has px * px * 4 bytes")
+        })
+        .clone()
 }
 
 /// Built mark images by `(mark, px)`.

@@ -137,6 +137,48 @@ fn shown_start(wb: &Workbench) -> Vec<usize> {
     (0..START.len()).filter(|i| wb.commands.get(START[*i].1).is_some() && (remote || START[*i].1 != "workbench.action.remote.showMenu")).collect()
 }
 
+/// The watermark's ink and opacity: the theme's `editorWatermark.foreground` (else the editor's
+/// text colour), faint like the 8 % mark of the dark themes, and as strong as it takes for the
+/// blended mark to stand 1.3 : 1 off the editor background (a light editor needs more of a dark
+/// ink than a dark one needs of a light ink).
+pub fn watermark_ink(th: &crate::theme::UiTheme) -> ([u8; 3], f32) {
+    let ink = th.get("editorWatermark.foreground", th.fg);
+    let bg = th.editor_bg;
+    let mut opacity = 0.08f32;
+    while opacity < 0.3 {
+        let mix = |a: f32, b: f32| a * opacity + b * (1.0 - opacity);
+        let blended = ferrum_gfx::Color::new(mix(ink.r, bg.r), mix(ink.g, bg.g), mix(ink.b, bg.b), 1.0);
+        if crate::theme::contrast(blended, bg) >= 1.3 {
+            break;
+        }
+        opacity += 0.02;
+    }
+    let [r, g, b, _] = ink.to_u8();
+    ([r, g, b], opacity)
+}
+
+#[cfg(test)]
+mod watermark_tests {
+    use super::*;
+    use crate::theme::{UiTheme, contrast};
+    use ferrum_syntax::Theme;
+
+    /// The mark can be seen in every built-in theme (it was near-white on the light cream editor).
+    #[test]
+    fn the_watermark_stands_off_the_editor_in_every_builtin_theme() {
+        for name in Theme::BUILTIN_NAMES {
+            let th = UiTheme::new(Theme::builtin(name).expect("built in"));
+            let (ink, opacity) = watermark_ink(&th);
+            assert!(opacity <= 0.3, "{name}: {opacity}");
+            let ink = ferrum_gfx::Color::rgb(((ink[0] as u32) << 16) | ((ink[1] as u32) << 8) | ink[2] as u32);
+            assert!(contrast(ink, th.editor_bg) >= 4.5, "{name}: the ink must be the readable side: {}", contrast(ink, th.editor_bg));
+            let mix = |a: f32, b: f32| a * opacity + b * (1.0 - opacity);
+            let blended = ferrum_gfx::Color::new(mix(ink.r, th.editor_bg.r), mix(ink.g, th.editor_bg.g), mix(ink.b, th.editor_bg.b), 1.0);
+            assert!(contrast(blended, th.editor_bg) >= 1.25, "{name}: the watermark is invisible: {}", contrast(blended, th.editor_bg));
+        }
+    }
+}
+
 fn paint_compact(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: Rect) {
     let th = wb.theme.clone();
     let m = wb.m;
@@ -153,8 +195,9 @@ fn paint_compact(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, 
     scene.push_clip(r);
     let mr = Rect::new((r.x + (r.w - mark) * 0.5).round(), y, mark, mark);
     let px = (mark * cx.scale_factor()).round().max(1.0) as u32;
-    // The monochrome mark at #FFFFFF14 over the editor panel.
-    scene.image_with_opacity(mr, &crate::brand::image(crate::brand::Mark::Mono, px), 0.08);
+    // The monochrome mark over the editor panel, in the theme's own ink (not a fixed near-white).
+    let (ink, opacity) = watermark_ink(&th);
+    scene.image_with_opacity(mr, &crate::brand::watermark(px, ink), opacity);
     y += mark + m.px(28.0);
     let mid = r.x + r.w * 0.5;
     for (i, (label, cmd)) in COMPACT.iter().enumerate() {
