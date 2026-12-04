@@ -932,3 +932,151 @@ fn without_a_vault_a_template_that_gains_a_key_in_the_file_is_not_tested() {
     assert_eq!(f.test("open/catalog/stage").unwrap_err().message, SET_UP);
     assert!(a.requests().is_empty());
 }
+
+/// A moved base drops the template's read grants too, in the copy and in folders.json.
+#[test]
+fn confirming_a_moved_base_drops_its_read_grants_in_the_copy_and_folders_json() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let w = row(&d, "folder \"/w\": catalogs switch").clone();
+    let g = row(&d, "folder \"/w\": read grant catalogs/*/stage").clone();
+    f.confirm_ticked(&d, &[&w, &g]).unwrap();
+    assert_eq!(f.copy().folders["/w"].grants, ["catalogs/*/stage"], "the ticked grant is in the copy");
+    f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = base_of("https://moved.example"));
+    let d = f.drift();
+    f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(f.copy().folders.values().all(|x| x.grants.is_empty() && x.on.is_empty()), "{:?}", f.copy().folders);
+    assert!(f.folders().0.values().all(|x| x.reads.is_empty()), "{:?}", f.folders());
+    assert!(f.effective().1.read_grant("/w", &reference(STAGE)).is_none());
+}
+
+/// A locked vault refuses a Test, a keyless connection included (only no vault at all
+/// tests from the files).
+#[test]
+fn a_locked_vault_refuses_a_keyless_test() {
+    let a = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    let mut t = catalogs(&a.origin());
+    t.name = "open".into();
+    t.auth = ferrum_vault::model::Auth::None;
+    f.run(save_t(t)).unwrap();
+    f.run(save_i("open/catalog/stage", &[])).unwrap();
+    f.restart();
+    let e = f.test("open/catalog/stage").unwrap_err();
+    assert_eq!(e.code, FailureCode::VaultLocked, "{e:?}");
+    let save = Command::SaveInstance { instance: Instance::new(&reference("open/catalog/stage")), secrets: vec![], keep_previous: false, seen: None, test_first: true };
+    assert!(f.run(save).is_err());
+    assert!(a.requests().is_empty());
+}
+
+/// A folder key over the bound is never switched on (so the copy holds none).
+#[test]
+fn a_folder_key_over_the_bound_cannot_be_switched_on() {
+    let mut r = rig();
+    let long = format!("/{}", "k".repeat(ferrum_vault::model::MAX_FOLDER_TEXT));
+    let e = r.f.run(Command::SetFolder { folder: long.clone(), template: "catalogs".into(), seen: None, on: true }).unwrap_err();
+    assert_eq!(e.code, FailureCode::Invalid);
+    assert!(!r.f.copy().folders.contains_key(&long));
+    let ok = format!("/{}", "k".repeat(ferrum_vault::model::MAX_FOLDER_TEXT - 1));
+    r.f.run(Command::SetFolder { folder: ok.clone(), template: "catalogs".into(), seen: None, on: true }).unwrap();
+    assert!(r.f.copy().folders.contains_key(&ok));
+}
+
+/// A sealed folder whose folders.json entry is over a bound is off for agents (never expanded).
+#[test]
+fn a_sealed_folder_with_an_oversized_file_entry_is_off() {
+    let files = {
+        let mut c = Connections::default();
+        c.add_template(catalogs("https://api.example")).unwrap();
+        c
+    };
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    let mut folders = Folders::default();
+    folders.set_on("/w", "catalogs", true);
+    folders.0.get_mut("/w").unwrap().reads.insert("catalogs/*/stage".into(), Reads::Allow);
+    assert!(seal::effective(&copy, &files, &folders).1.is_on("/w", "catalogs"), "within the bounds: on");
+    for i in 0..ferrum_vault::model::MAX_FOLDER_ITEMS {
+        folders.0.get_mut("/w").unwrap().on.push(format!("t{i}"));
+    }
+    let (_, eff) = seal::effective(&copy, &files, &folders);
+    assert!(!eff.is_on("/w", "catalogs") && eff.0.get("/w").is_none_or(|x| x.reads.is_empty()), "{:?}", eff.0.get("/w").map(|x| x.on.len()));
+}
+
+/// A hostile folders.json near the 16 MiB limit (a 1 MiB key with 100 000 names, and
+/// 100 000 folders): the drift list is built fast and stays small, Confirm removes the
+/// entries, and nothing is on for agents.
+#[test]
+fn a_hostile_folders_json_gives_a_bounded_review() {
+    use ferrum_vault::model::{FolderState, MAX_FOLDERS};
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let big = format!("/{}", "b".repeat(1024 * 1024));
+    r.f.edit_folders(|f| {
+        f.0.insert(big.clone(), FolderState { on: (0..100_000).map(|i| format!("t{i}")).collect(), ..Default::default() });
+        for i in 0..100_000 {
+            f.0.insert(format!("/f/{i:06}"), FolderState { on: vec!["catalogs".into()], ..Default::default() });
+        }
+    });
+    let t0 = std::time::Instant::now();
+    let d = r.f.drift();
+    let drift_ms = t0.elapsed().as_millis();
+    assert!(d.len() <= MAX_FOLDERS + 4, "{} rows", d.len());
+    assert!(d.iter().all(|x| x.what.len() + x.was.len() + x.now.len() < 1024), "every row is small");
+    let entry = d.iter().find(|x| x.what.starts_with("a folder entry of ")).unwrap_or_else(|| panic!("no entry row"));
+    assert_eq!(entry.now, seal::OUTSIDE_REMOVED);
+    assert!(!entry.grants_access);
+    let more = d.iter().find(|x| x.what.ends_with(" more folders")).unwrap_or_else(|| panic!("no more-folders row"));
+    // the big entry and the 100 000 others, less the first MAX_FOLDERS (the big one among them)
+    assert_eq!(more.what, format!("{} more folders", 100_001 - MAX_FOLDERS));
+    let t1 = std::time::Instant::now();
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    let confirm_ms = t1.elapsed().as_millis();
+    println!("hostile folders.json: drift {drift_ms} ms, confirm {confirm_ms} ms");
+    let after = r.f.folders();
+    assert_eq!(after.0.len(), 1, "only the user's own folder stays: {} entries", after.0.len());
+    assert!(after.is_on("/w", "catalogs"));
+    let (_, eff) = r.f.effective();
+    assert_eq!(eff.0.keys().collect::<Vec<_>>(), ["/w"]);
+    assert!(r.f.drift().is_empty());
+    assert!(drift_ms < 20_000 && confirm_ms < 20_000, "drift {drift_ms} ms, confirm {confirm_ms} ms");
+}
+
+/// Past the list's bound the rest is one row; Confirm leaves what it did not show unconfirmed.
+#[test]
+fn rows_past_the_bound_are_summarised_and_not_confirmed() {
+    let mut files = Connections::default();
+    let mut t = catalogs("https://api.example");
+    t.vars = (0..seal::MAX_DRIFT_ROWS).map(|i| format!("v{i}")).collect();
+    files.templates.push(t);
+    let mut other = catalogs("https://other.example");
+    other.name = "other".into();
+    files.templates.push(other);
+    let mut folders = Folders::default();
+    folders.set_on("/w", "other", true);
+    let list = seal::drift_list(&files, &folders, None, None, &|_| None);
+    assert_eq!(list.rows.len(), seal::MAX_DRIFT_ROWS + 1);
+    let last = list.rows.last().unwrap();
+    assert!(last.what.ends_with(" more differences not shown"), "{last:?}");
+    assert_eq!(last.now, seal::NOT_SHOWN);
+    assert!(!list.rows.iter().any(|r| r.grants_access), "the switch row is past the bound");
+    let all: std::collections::BTreeSet<String> = list.rows.iter().map(|r| r.hash.clone()).collect();
+    let (copy, json) = seal::of_files(&files, &folders, None, &list, &all, &|_| None);
+    assert!(!copy.templates.contains_key("other"), "its rows were not shown");
+    assert!(copy.folders.is_empty() && !json.is_on("/w", "other"), "nothing past the bound is adopted");
+}
+
+/// The bytes bound: long values end the list before the row count does.
+#[test]
+fn the_list_has_a_bytes_bound() {
+    let mut files = Connections::default();
+    let mut t = catalogs("https://api.example");
+    t.fixed_headers = (0..40_000).map(|i| (format!("x-h{i}"), "v".repeat(1000))).collect();
+    files.templates.push(t);
+    let list = seal::drift_list(&files, &Folders::default(), None, None, &|_| None);
+    let bytes: usize = list.rows.iter().map(|r| r.what.len() + r.was.len() + r.now.len()).sum();
+    assert!(bytes <= seal::MAX_DRIFT_BYTES + 1024, "{bytes}");
+    assert!(list.rows.last().unwrap().what.ends_with(" more differences not shown"));
+    assert!(list.unshown.contains("catalogs"));
+}

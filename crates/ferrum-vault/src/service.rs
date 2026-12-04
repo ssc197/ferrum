@@ -2372,17 +2372,18 @@ impl State {
         // Each CA file is read ONCE: its digest is the one the list holds and the one sealed.
         let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
         let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
-        let rows = seal::drift(&self.conns, &self.folders, old.as_ref(), self.keyed().as_ref(), &ca);
-        if seal::drift_digest(&rows) != seen {
+        let list = seal::drift_list(&self.conns, &self.folders, old.as_ref(), self.keyed().as_ref(), &ca);
+        let rows = &list.rows;
+        if seal::drift_digest(rows) != seen {
             return Err(invalid(STALE_REVIEW));
         }
         if rows.is_empty() {
             return Ok(());
         }
         let read = |p: &str| reads.borrow().get(p).cloned().flatten();
-        // Only rows of this list that grant access can be ticked.
-        let allow: BTreeSet<String> = allow.iter().filter(|h| rows.iter().any(|d| d.grants_access && &d.hash == *h)).cloned().collect();
-        let (copy, folders) = seal::of_files(&self.conns, &self.folders, old.as_ref(), &allow, &read);
+        // Only rows of this list that grant access can be ticked (`list.access`).
+        let allow: BTreeSet<String> = allow.iter().cloned().collect();
+        let (copy, folders) = seal::of_files(&self.conns, &self.folders, old.as_ref(), &list, &allow, &read);
         let old = old.unwrap_or_default();
         // What left the copy takes its keys along: removed instances, and every key of a
         // removed template.
@@ -3008,7 +3009,7 @@ impl State {
         }
         // A folder key turned on is one of the app's own forms (`model::folder_key_ok`); a
         // switch that exists can always be turned off, whatever its key looks like.
-        if on && !model::folder_key_ok(folder) {
+        if on && (!model::folder_key_ok(folder) || folder.len() > model::MAX_FOLDER_TEXT) {
             return Err(invalid("not a folder path"));
         }
         if on {

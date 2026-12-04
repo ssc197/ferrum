@@ -24,12 +24,17 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::model::{Connections, FolderState, Folders, Instance, LastTest, Limits, OpenApiRef, Reads, Reference, Template};
+use crate::model::{Connections, FolderState, Folders, Instance, LastTest, Limits, MAX_FOLDERS, OpenApiRef, Reads, Reference, Template};
 use crate::openapi::sha256_hex;
 use crate::secret::Bound;
 
 /// The largest CA file read (larger is refused, never cut).
 pub const MAX_CA_FILE: u64 = 1024 * 1024;
+
+/// The drift list's bounds: past this many rows, or this many bytes of shown text
+/// (`what`, `was`, `now`), the rest is ONE row ([`NOT_SHOWN`]) that Confirm does not confirm.
+pub const MAX_DRIFT_ROWS: usize = 100_000;
+pub const MAX_DRIFT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Text values shown in a drift row are cut at this many characters (with the count).
 const SHOWN_CHARS: usize = 200;
@@ -42,6 +47,10 @@ pub const NONE: &str = "(none)";
 pub const CONFIRM_ONCE: &str = "Confirm your connections for agents";
 /// That row's text.
 pub const CONFIRM_ONCE_NOW: &str = "Ferrum now protects these settings. Review and confirm them once.";
+/// The `now` of the row that sums up the rows past the list's bounds.
+pub const NOT_SHOWN: &str = "not shown: Confirm leaves them unconfirmed and removes their switches and grants";
+/// The `now` of the one row of a `folders.json` entry over a bound (see `model::MAX_FOLDERS`).
+pub const OUTSIDE_REMOVED: &str = "added outside Ferrum; will be removed";
 
 /// The copy. See the module docs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -338,14 +347,113 @@ fn members(t: &Template) -> Map<String, Value> {
 /// Members compared with their own rows elsewhere, or never.
 const SKIPPED: [&str; 3] = ["name", "limits", "environments"];
 
-struct Out(Vec<Drift>);
+/// The rows being built, within [`MAX_DRIFT_ROWS`] and [`MAX_DRIFT_BYTES`].
+struct Out {
+    rows: Vec<Drift>,
+    bytes: usize,
+    /// Rows past the bounds: their count, whether one is changed, and the SHA-256 of their
+    /// canonical JSON in order (the summing row's hash).
+    more: usize,
+    more_changed: bool,
+    more_hash: ring::digest::Context,
+    /// The template or reference whose rows are being built (None: no owner).
+    owner: Option<String>,
+    unshown: BTreeSet<String>,
+    access: BTreeMap<String, (String, String, bool)>,
+}
+
+/// `io::Write` into a digest (a value hashed as its JSON, never held whole).
+struct HashW<'a>(&'a mut ring::digest::Context);
+
+impl io::Write for HashW<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hex(d: ring::digest::Digest) -> String {
+    d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// SHA-256 (hex) and length of the canonical JSON of `v`, streamed.
+fn json_digest(v: &impl Serialize) -> (usize, String) {
+    struct Counted<'a>(HashW<'a>, usize);
+    impl io::Write for Counted<'_> {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.1 += b.len();
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut w = Counted(HashW(&mut c), 0);
+    let _ = serde_json::to_writer(&mut w, v);
+    let n = w.1;
+    (n, hex(c.finish()))
+}
 
 impl Out {
-    /// A row. `raw` is the field's two whole values (copy, files) for the row's hash.
-    fn push(&mut self, what: String, was: String, now: String, changed: bool, raw: Value) {
-        let hash = row_hash(&what, &raw);
-        self.0.push(Drift { what: escape(&what), was, now, hash, changed, grants_access: false, has_keys: false, removes_keys: false });
+    fn new() -> Out {
+        Out { rows: Vec::new(), bytes: 0, more: 0, more_changed: false, more_hash: ring::digest::Context::new(&ring::digest::SHA256), owner: None, unshown: BTreeSet::new(), access: BTreeMap::new() }
     }
+
+    /// Past a bound: every later row is summed up too.
+    fn full(&self) -> bool {
+        self.more > 0 || self.rows.len() >= MAX_DRIFT_ROWS
+    }
+
+    /// A row. `raw` is the field's two whole values (copy, files) for the row's hash. None:
+    /// past the bounds, summed up (its owner is then not confirmed).
+    fn push(&mut self, what: String, was: String, now: String, changed: bool, raw: Value) -> Option<&mut Drift> {
+        let shown = escape(&what);
+        let size = shown.len() + was.len() + now.len();
+        if self.full() || self.bytes + size > MAX_DRIFT_BYTES {
+            self.past(&serde_json::json!([what, raw]), changed);
+            return None;
+        }
+        self.bytes += size;
+        let hash = row_hash(&what, &raw);
+        self.rows.push(Drift { what: shown, was, now, hash, changed, grants_access: false, has_keys: false, removes_keys: false });
+        self.rows.last_mut()
+    }
+
+    /// One thing past the bounds (`v`: its whole values).
+    fn past(&mut self, v: &impl Serialize, changed: bool) {
+        self.more += 1;
+        self.more_changed |= changed;
+        let _ = serde_json::to_writer(HashW(&mut self.more_hash), v);
+        if let Some(o) = &self.owner {
+            self.unshown.insert(o.clone());
+        }
+    }
+
+    fn finish(mut self) -> DriftList {
+        // The rows that would grant access come first (each is ticked on its own).
+        self.rows.sort_by_key(|d| !d.grants_access);
+        if self.more > 0 {
+            let what = format!("{} more differences not shown", self.more);
+            let hash = row_hash(&what, &serde_json::json!([hex(self.more_hash.finish())]));
+            self.rows.push(Drift { what, was: NOT_CONFIRMED.into(), now: NOT_SHOWN.into(), hash, changed: self.more_changed, grants_access: false, has_keys: false, removes_keys: false });
+        }
+        DriftList { rows: self.rows, unshown: self.unshown, access: self.access }
+    }
+}
+
+/// The drift list and what Confirm needs that its rows do not say.
+#[derive(Clone, Debug, Default)]
+pub struct DriftList {
+    pub rows: Vec<Drift>,
+    /// Templates and references with a row past the bounds: Confirm leaves them as the copy
+    /// has them.
+    pub unshown: BTreeSet<String>,
+    /// Each row that may grant access, by hash: (folder, switch or grant, is a grant).
+    pub access: BTreeMap<String, (String, String, bool)>,
 }
 
 /// A row's hash: SHA-256 of the canonical JSON of its field and its whole values.
@@ -410,11 +518,11 @@ fn reads(r: Reads) -> String {
 fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Template>, sealed: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) {
     let Some(file) = file else {
         if let Some(c) = copy {
-            out.push(format!("{name}: template"), "present".into(), NONE.into(), true, serde_json::json!([c, null]));
             // Confirming it deletes the keys of every instance of it in `vault.bin`.
-            let d = out.0.last_mut().expect("pushed above");
-            d.removes_keys = true;
-            d.has_keys = keyed.is_none_or(|k| k.iter().any(|r| r.split('/').next() == Some(name)));
+            if let Some(d) = out.push(format!("{name}: template"), "present".into(), NONE.into(), true, serde_json::json!([c, null])) {
+                d.removes_keys = true;
+                d.has_keys = keyed.is_none_or(|k| k.iter().any(|r| r.split('/').next() == Some(name)));
+            }
         }
         return;
     };
@@ -446,15 +554,17 @@ fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Optio
                 out.push(format!("{name}: {label}"), NOT_CONFIRMED.into(), NONE.into(), false, serde_json::json!([null, f]));
                 continue;
             }
+            // one lookup per item (a list of 100 000 is linear)
+            let (cmap, fmap): (BTreeMap<&String, &Value>, BTreeMap<&String, &Value>) = (ci.iter().map(|(n, v)| (n, *v)).collect(), fi.iter().map(|(n, v)| (n, *v)).collect());
             let mut subs: Vec<&String> = ci.iter().map(|(n, _)| n).collect();
             for (n, _) in &fi {
-                if !subs.contains(&n) {
+                if !cmap.contains_key(n) {
                     subs.push(n);
                 }
             }
             for sub in subs {
-                let cv = ci.iter().find(|(n, _)| n == sub).map(|(_, v)| *v);
-                let fv = fi.iter().find(|(n, _)| n == sub).map(|(_, v)| *v);
+                let cv = cmap.get(sub).copied();
+                let fv = fmap.get(sub).copied();
                 if copy.is_some() && cv == fv {
                     continue;
                 }
@@ -479,11 +589,12 @@ fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Optio
 }
 
 fn instance_rows(out: &mut Out, r: &str, copy: Option<&SealedInstance>, file: Option<&Instance>, has_keys: bool) {
-    let start = out.0.len();
+    let start = out.rows.len();
     match (copy, file) {
         (Some(c), None) => {
-            out.push(format!("{r}: instance"), "present".into(), NONE.into(), true, serde_json::json!([c, null]));
-            out.0[start].removes_keys = true;
+            if let Some(d) = out.push(format!("{r}: instance"), "present".into(), NONE.into(), true, serde_json::json!([c, null])) {
+                d.removes_keys = true;
+            }
         }
         (c, Some(f)) => {
             let f = SealedInstance::of(f);
@@ -516,7 +627,7 @@ fn instance_rows(out: &mut Out, r: &str, copy: Option<&SealedInstance>, file: Op
         }
         (None, None) => {}
     }
-    for d in &mut out.0[start..] {
+    for d in &mut out.rows[start..] {
         d.has_keys = has_keys;
     }
 }
@@ -542,41 +653,107 @@ fn access_row(k: &str, item: &str, grant: bool, copyless: bool) -> (String, Valu
     (what, raw)
 }
 
+/// How a `folders.json` entry is read (`folder_rows`, [`of_files`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Entry {
+    /// Within the bounds: a row per switch and grant only the file has.
+    Items,
+    /// Over a bound of `model::MAX_FOLDER_TEXT` or `MAX_FOLDER_ITEMS`: one row, never adopted.
+    Oversized,
+    /// Past the first `model::MAX_FOLDERS` entries the copy does not have: one row for them
+    /// all, never adopted.
+    Excess,
+}
+
+/// Each entry of `folders` by key (one pass; entries the copy has are never `Excess`).
+fn entries<'a>(folders: &'a Folders, copy: &BTreeMap<String, FolderSeal>) -> BTreeMap<&'a str, Entry> {
+    let mut outside = 0usize;
+    let mut m = BTreeMap::new();
+    for (k, f) in &folders.0 {
+        let in_copy = copy.contains_key(k);
+        if !in_copy {
+            outside += 1;
+        }
+        let e = if !in_copy && outside > MAX_FOLDERS {
+            Entry::Excess
+        } else if f.oversized(k) {
+            Entry::Oversized
+        } else {
+            Entry::Items
+        };
+        m.insert(k.as_str(), e);
+    }
+    m
+}
+
 fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
     let empty = BTreeMap::new();
     let copy = sealed.map_or(&empty, |s| &s.folders);
     let copyless = sealed.is_none();
+    let kinds = entries(folders, copy);
     let keys: BTreeSet<&String> = copy.keys().chain(folders.0.keys()).collect();
-    let only_in_files = |out: &mut Out, k: &str, item: &str, grant: bool| {
-        let (what, raw) = access_row(k, item, grant, copyless);
-        if copyless {
-            out.push(what, NOT_CONFIRMED.into(), if grant { "allow" } else { "on" }.into(), false, raw);
-            out.0.last_mut().expect("pushed above").grants_access = true;
-        } else {
-            out.push(what, NONE.into(), if grant { GRANT_ADDED_OUTSIDE } else { ADDED_OUTSIDE }.into(), false, raw);
-        }
-    };
+    let mut excess = (0usize, ring::digest::Context::new(&ring::digest::SHA256));
     for k in keys {
-        let c = copy.get(k).cloned().unwrap_or_default();
-        let (on, grants): (BTreeSet<String>, BTreeSet<String>) = match folders.0.get(k) {
-            Some(f) => (f.on.iter().cloned().collect(), f.reads.iter().filter(|(_, r)| **r == Reads::Allow).map(|(p, _)| p.clone()).collect()),
-            None => Default::default(),
-        };
-        let con: BTreeSet<String> = c.on.iter().cloned().collect();
-        for t in con.union(&on) {
-            // On in the copy and off in folders.json is off for agents (on needs both): no row.
-            if !con.contains(t) && on.contains(t) {
-                only_in_files(out, k, t, false);
+        let file = folders.0.get(k);
+        let kind = kinds.get(k.as_str()).copied().unwrap_or(Entry::Items);
+        if kind == Entry::Excess {
+            excess.0 += 1;
+            let _ = serde_json::to_writer(HashW(&mut excess.1), &(k, file));
+            continue;
+        }
+        // A grant the copy has and the file does not: off for agents (on needs both), and
+        // Confirm takes it out of the copy. (On in the copy and off in folders.json: no row.)
+        if let Some(c) = copy.get(k) {
+            for g in &c.grants {
+                if file.is_none_or(|f| f.reads.get(g) != Some(&Reads::Allow)) {
+                    out.push(format!("{}: read grant {g}", folder_name(k)), "allow".into(), NONE.into(), true, serde_json::json!([k, g, true, false]));
+                }
             }
         }
-        let cg: BTreeSet<String> = c.grants.iter().cloned().collect();
-        for g in cg.union(&grants) {
-            match (cg.contains(g), grants.contains(g)) {
-                (true, false) => out.push(format!("{}: read grant {g}", folder_name(k)), "allow".into(), NONE.into(), true, serde_json::json!([k, g, true, false])),
-                (false, true) => only_in_files(out, k, g, true),
-                _ => {}
+        let Some(f) = file else { continue };
+        if kind == Entry::Oversized {
+            // One fixed-size row; its hash covers the whole entry.
+            let (n, digest) = json_digest(&(k, f));
+            let what = if f.too_long(k) { format!("a folder entry of {n} bytes") } else { format!("a folder entry with {} items", f.on.len() + f.reads.len()) };
+            out.push(what, NONE.into(), OUTSIDE_REMOVED.into(), false, serde_json::json!([digest, "removed"]));
+            continue;
+        }
+        if out.full() {
+            // A row per item would only be summed up: the entry is, once.
+            out.past(&(k, f), false);
+            continue;
+        }
+        let con: BTreeSet<&String> = copy.get(k).map(|c| c.on.iter().collect()).unwrap_or_default();
+        let mut seen: BTreeSet<&String> = BTreeSet::new();
+        for t in &f.on {
+            if !con.contains(t) && seen.insert(t) {
+                access_rows(out, k, t, false, copyless);
             }
         }
+        let cg: BTreeSet<&String> = copy.get(k).map(|c| c.grants.iter().collect()).unwrap_or_default();
+        for (g, r) in &f.reads {
+            if *r == Reads::Allow && !cg.contains(g) {
+                access_rows(out, k, g, true, copyless);
+            }
+        }
+    }
+    if excess.0 > 0 {
+        let what = format!("{} more folders", excess.0);
+        out.push(what, NONE.into(), OUTSIDE_REMOVED.into(), false, serde_json::json!([hex(excess.1.finish()), "removed"]));
+    }
+}
+
+/// The row of a switch or grant only `folders.json` has.
+fn access_rows(out: &mut Out, k: &str, item: &str, grant: bool, copyless: bool) {
+    let (what, raw) = access_row(k, item, grant, copyless);
+    if copyless {
+        if let Some(d) = out.push(what, NOT_CONFIRMED.into(), if grant { "allow" } else { "on" }.into(), false, raw) {
+            d.grants_access = true;
+            let h = d.hash.clone();
+            out.access.insert(h, (k.to_string(), item.to_string(), grant));
+        }
+    } else {
+        out.push(what, NONE.into(), if grant { GRANT_ADDED_OUTSIDE } else { ADDED_OUTSIDE }.into(), false, raw);
     }
 }
 
@@ -595,17 +772,29 @@ pub fn moved_templates(old: &Sealed, files: &Connections) -> BTreeSet<String> {
     moved
 }
 
-/// Does `t` have a switch or read grant in `folders`?
-fn has_access(folders: &Folders, t: &str) -> bool {
-    folders.0.values().any(|f| f.on.iter().any(|x| x == t) || f.reads.keys().any(|g| g.split('/').next() == Some(t)))
+/// The templates with a switch or read grant in `folders` (one pass).
+fn templates_with_access(folders: &Folders) -> BTreeSet<&str> {
+    let mut m = BTreeSet::new();
+    for f in folders.0.values() {
+        m.extend(f.on.iter().map(String::as_str));
+        m.extend(f.reads.keys().filter_map(|g| g.split('/').next()));
+    }
+    m
 }
 
 /// Every difference between the files and the copy, one row per field (see [`Drift`]).
 /// `sealed: None` (a vault written before the sealed copy existed) is an empty copy here. `keyed`: the references
 /// with secrets in `vault.bin` (None: not known, every instance may have keys). `ca_bytes`
-/// reads a CA file once (None: unreadable).
+/// reads a CA file once (None: unreadable). Bounded: see [`drift_list`].
 pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Drift> {
-    let mut out = Out(Vec::new());
+    drift_list(files, folders, sealed, keyed, ca_bytes).rows
+}
+
+/// [`drift`] with what Confirm needs. At most [`MAX_DRIFT_ROWS`] rows and [`MAX_DRIFT_BYTES`]
+/// of text, then ONE row for the rest ([`NOT_SHOWN`]); a `folders.json` entry over a bound
+/// of `model` is one row. Linear in the size of the files.
+pub fn drift_list(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> DriftList {
+    let mut out = Out::new();
     if sealed.is_none() {
         // A vault written by an older version: nothing is confirmed until the user reviewed it once.
         out.push(CONFIRM_ONCE.into(), NOT_CONFIRMED.into(), CONFIRM_ONCE_NOW.into(), false, Value::Null);
@@ -619,6 +808,7 @@ pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ke
         }
     }
     for name in names {
+        out.owner = Some(name.to_string());
         template_rows(&mut out, name, s.templates.get(name), files.template(name), Some(s), keyed, ca_bytes);
     }
     let by_ref = file_instances(files);
@@ -630,19 +820,21 @@ pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ke
     }
     for r in refs {
         let has_keys = keyed.is_none_or(|k| k.contains(&r));
+        out.owner = Some(r.clone());
         instance_rows(&mut out, &r, s.instances.get(&r), by_ref.get(&r).copied(), has_keys);
     }
+    out.owner = None;
     if let Some(c) = sealed {
-        for t in moved_templates(c, files) {
-            if c.folders.values().any(|f| f.on.contains(&t) || f.grants.iter().any(|g| g.split('/').next() == Some(t.as_str()))) || has_access(folders, &t) {
+        let moved = moved_templates(c, files);
+        let in_files = if moved.is_empty() { BTreeSet::new() } else { templates_with_access(folders) };
+        for t in moved {
+            if c.folders.values().any(|f| f.on.contains(&t) || f.grants.iter().any(|g| g.split('/').next() == Some(t.as_str()))) || in_files.contains(t.as_str()) {
                 out.push(format!("{t}: folder switches"), "on".into(), format!("switches for {t} will be turned off"), true, serde_json::json!([t, "switches off"]));
             }
         }
     }
     folder_rows(&mut out, folders, sealed);
-    // The rows that would grant access come first (each is ticked on its own).
-    out.0.sort_by_key(|d| !d.grants_access);
-    out.0
+    out.finish()
 }
 
 /// The rows a save on the template `template` (and the instances `instances`) needs the user
@@ -708,6 +900,10 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
     let mut f = Folders::default();
     for (k, s) in &sealed.folders {
         let Some(file) = folders.0.get(k) else { continue };
+        // A file entry over a bound is off, never expanded (Confirm removes it).
+        if file.oversized(k) {
+            continue;
+        }
         let mut on: Vec<String> = Vec::new();
         for t in &s.on {
             if file.on.contains(t) && sealed.templates.contains_key(t) && !on.contains(t) {
@@ -726,14 +922,21 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
 /// written: every template through [`sealable`], the digest of each CA file from `ca_bytes`
 /// (the reads the confirmed list was built from; an unreadable one gets no digest, so
 /// key-bearing calls with it are refused), every instance of a template of the files.
+/// A template or reference in `list.unshown` (a row of it past the bounds) stays as `old`
+/// has it, or out of the copy.
 ///
 /// Folder switches and read grants: one in both the copy (`old`) and `folders.json` stays;
 /// one only in `folders.json` never enters a copy that exists and is removed from
-/// hash is in `allow` (the user ticked it); otherwise it is removed the same way. A template
-/// whose sealed bases move loses its switches and grants in both.
-pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, allow: &BTreeSet<String>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Sealed, Folders) {
+/// `folders.json`. A vault written before the sealed copy existed (`old: None`) adopts it only when its row of
+/// `list` is ticked (its hash in `allow`); otherwise it is removed the same way. An entry
+/// over a bound of `model` keeps only what the copy has. A template whose sealed bases move
+/// loses its switches and grants in both.
+pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, list: &DriftList, allow: &BTreeSet<String>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Sealed, Folders) {
     let mut s = Sealed::default();
     for t in &files.templates {
+        if list.unshown.contains(&t.name) {
+            continue;
+        }
         s.templates.insert(t.name.clone(), sealable(t));
         if let Some(p) = &t.ca_file
             && let Some(b) = ca_bytes(p)
@@ -741,55 +944,80 @@ pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, al
             s.ca.insert(p.clone(), sha256_hex(&b));
         }
     }
-    for i in &files.instances {
-        if s.templates.contains_key(&i.template) {
-            s.instances.insert(i.reference().to_string(), SealedInstance::of(i));
-        }
-    }
-    let kept = |k: &str, item: &str, grant: bool| match old {
-        Some(o) => o.folders.get(k).is_some_and(|f| if grant { f.grants.iter().any(|g| g == item) } else { f.on.iter().any(|t| t == item) }),
-        None => {
-            let (what, raw) = access_row(k, item, grant, true);
-            allow.contains(&row_hash(&what, &raw))
-        }
-    };
-    let mut json = folders.clone();
-    for (k, f) in &folders.0 {
-        let mut on: Vec<String> = Vec::new();
-        for t in &f.on {
-            if kept(k, t, false) {
-                if !on.contains(t) {
-                    on.push(t.clone());
-                }
-            } else if let Some(j) = json.0.get_mut(k) {
-                j.on.retain(|x| x != t);
+    if let Some(o) = old {
+        for (name, t) in o.templates.iter().filter(|(n, _)| list.unshown.contains(*n)) {
+            s.templates.insert(name.clone(), t.clone());
+            if let Some(p) = &t.ca_file
+                && let Some(h) = o.ca.get(p)
+            {
+                s.ca.entry(p.clone()).or_insert_with(|| h.clone());
             }
         }
+        for (r, i) in o.instances.iter().filter(|(r, _)| list.unshown.contains(*r)) {
+            s.instances.insert(r.clone(), i.clone());
+        }
+    }
+    for i in &files.instances {
+        let r = i.reference().to_string();
+        if s.templates.contains_key(&i.template) && !list.unshown.contains(&r) {
+            s.instances.insert(r, SealedInstance::of(i));
+        }
+    }
+    let empty = BTreeMap::new();
+    let copy = old.map_or(&empty, |o| &o.folders);
+    let kinds = entries(folders, copy);
+    let adopt: BTreeSet<(&str, &str, bool)> = allow.iter().filter_map(|h| list.access.get(h)).map(|(k, i, g)| (k.as_str(), i.as_str(), *g)).collect();
+    let mut json = Folders::default();
+    for (k, f) in &folders.0 {
+        let c = copy.get(k);
+        let items = kinds.get(k.as_str()) == Some(&Entry::Items);
+        // one in the copy stays; a ticked one of a pre-seal list (within the bounds) is adopted
+        let kept = |item: &str, grant: bool| match old {
+            Some(_) => c.is_some_and(|c| if grant { c.grants.iter().any(|g| g == item) } else { c.on.iter().any(|t| t == item) }),
+            None => items && adopt.contains(&(k.as_str(), item, grant)),
+        };
+        let mut on: Vec<String> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for t in &f.on {
+            if seen.insert(t) && kept(t, false) {
+                on.push(t.clone());
+            }
+        }
+        let mut reads: BTreeMap<String, Reads> = BTreeMap::new();
         let mut grants: Vec<String> = Vec::new();
         for (g, r) in &f.reads {
             if *r != Reads::Allow {
-                continue;
-            }
-            if kept(k, g, true) {
+                // "ask" is no access: kept, unless the entry is over a bound
+                if items {
+                    reads.insert(g.clone(), *r);
+                }
+            } else if kept(g, true) {
                 grants.push(g.clone());
-            } else if let Some(j) = json.0.get_mut(k) {
-                j.reads.remove(g);
+                reads.insert(g.clone(), Reads::Allow);
             }
+        }
+        // a folder left with nothing in it goes (the user's own empty entries stay)
+        let was_empty = f.on.is_empty() && f.reads.is_empty();
+        if !on.is_empty() || !reads.is_empty() || (items && (!f.extra.is_empty() || was_empty)) {
+            json.0.insert(k.clone(), FolderState { on: on.clone(), reads, extra: if items { f.extra.clone() } else { Map::new() } });
         }
         if !on.is_empty() || !grants.is_empty() {
             s.folders.insert(k.clone(), FolderSeal { on, grants });
         }
     }
     if let Some(o) = old {
-        for t in moved_templates(o, files) {
-            s.drop_switches(&t);
-            for f in json.0.values_mut() {
-                f.on.retain(|x| *x != t);
-                f.reads.retain(|g, _| g.split('/').next() != Some(t.as_str()));
+        let moved = moved_templates(o, files);
+        if !moved.is_empty() {
+            for t in &moved {
+                s.drop_switches(t);
             }
+            let first = |g: &str| g.split('/').next().is_some_and(|t| moved.contains(t));
+            for f in json.0.values_mut() {
+                f.on.retain(|x| !moved.contains(x));
+                f.reads.retain(|g, _| !first(g));
+            }
+            json.0.retain(|k, f| !(f.on.is_empty() && f.reads.is_empty() && f.extra.is_empty()) || folders.0.get(k).is_some_and(|o| o.on.is_empty() && o.reads.is_empty()));
         }
     }
-    // a folder left with nothing in it goes (the user's own empty entries stay)
-    json.0.retain(|k, f| !(f.on.is_empty() && f.reads.is_empty() && f.extra.is_empty()) || folders.0.get(k).is_some_and(|o| o.on.is_empty() && o.reads.is_empty()));
     (s, json)
 }

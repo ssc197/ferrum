@@ -16,6 +16,14 @@ pub const MAX_INSTANCES: usize = 10_000;
 pub const MAX_ENVIRONMENTS: usize = 16;
 pub const MAX_NOTES: usize = 32 * 1024;
 pub const MAX_EXTRA_SECRET_HEADERS: usize = 3;
+/// `folders.json` bounds: a folder key, a switch's name or a grant pattern longer
+/// than this many bytes...
+pub const MAX_FOLDER_TEXT: usize = 4096;
+/// ...a folder entry with more switches, or more `reads` entries, than this...
+pub const MAX_FOLDER_ITEMS: usize = 256;
+/// ...or a folder past this many that the sealed copy does not have, is never adopted and
+/// never expanded into a row per item: it is one row, and Confirm removes it.
+pub const MAX_FOLDERS: usize = 1024;
 pub const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 pub const RESERVED_TEMPLATE_NAMES: [&str; 2] = ["ferrum", "mcp"];
 
@@ -868,6 +876,18 @@ pub struct FolderState {
     pub reads: BTreeMap<String, Reads>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl FolderState {
+    /// Over a bound of [`MAX_FOLDER_TEXT`] or [`MAX_FOLDER_ITEMS`] (the entry of `key`).
+    pub fn oversized(&self, key: &str) -> bool {
+        self.on.len() > MAX_FOLDER_ITEMS || self.reads.len() > MAX_FOLDER_ITEMS || self.too_long(key)
+    }
+
+    /// A text of the entry is over [`MAX_FOLDER_TEXT`] (its key, a switch, a pattern).
+    pub fn too_long(&self, key: &str) -> bool {
+        key.len() > MAX_FOLDER_TEXT || self.on.iter().any(|t| t.len() > MAX_FOLDER_TEXT) || self.reads.keys().any(|g| g.len() > MAX_FOLDER_TEXT)
+    }
 }
 
 /// `folders.json`: folder key (as `agent-modes.json` keys it) → state.
