@@ -9,8 +9,10 @@
 //! * **Look.** A search field, a "By project / By day" toggle at its right, then the rows of
 //!   Agent Mode's list (30 px, headers 28 px): the agent's colour square, the one-line
 //!   title, the relative time at the right. Only the rows in view are laid out and painted.
-//! * **Keys.** The search field has the focus; Up / Down / Home / End / PageUp / PageDown
-//!   move the selected row, Enter opens it, Escape clears the text and then leaves.
+//! * **Keys.** The search field has the focus; Up / Down / PageUp / PageDown (and Home / End
+//!   when the field is empty or the list has the focus) move the selected row, Enter opens
+//!   it, Escape clears the text and then leaves. Tab and Shift+Tab go search field, list,
+//!   header buttons (the chat view's own focus ring), and round.
 //! * **Time.** "2 h ago" is computed at paint from the clock; no timer keeps it fresh.
 //!
 //! The command palette and the key binding of "Show Chats..." still open the Quick Pick.
@@ -58,8 +60,28 @@ struct Geo {
     lines: Vec<(Item, Rect)>,
 }
 
+/// Where the keyboard is inside the tab: the search field or the list (Tab moves on to the
+/// header buttons, which the chat view focuses).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Zone {
+    Search,
+    List,
+}
+
+/// A title being edited in its row (the row menu's Rename).
+struct Rename {
+    agent: String,
+    id: String,
+    input: TextInput,
+    rect: Rect,
+}
+
 pub struct Tab {
     pub search: TextInput,
+    zone: Zone,
+    renaming: Option<Rename>,
+    /// The chats whose title is empty (listed as "(untitled chat)"): Rename starts empty.
+    untitled: BTreeSet<(String, String)>,
     group_by: GroupBy,
     collapsed: BTreeSet<String>,
     sections: Vec<Section>,
@@ -85,6 +107,9 @@ impl Tab {
     fn new(group_by: GroupBy) -> Tab {
         Tab {
             search: TextInput::new().with_placeholder("Search chats\u{2026}"),
+            zone: Zone::Search,
+            renaming: None,
+            untitled: BTreeSet::new(),
             group_by,
             collapsed: BTreeSet::new(),
             sections: Vec::new(),
@@ -132,6 +157,30 @@ pub fn close(wb: &mut Workbench) {
     }
 }
 
+/// Tab / Shift+Tab inside the tab: search field to list and back. False when the key leaves
+/// the tab (the list's Tab, the search field's Shift+Tab): the chat view then focuses a header
+/// button.
+pub fn tab_move(wb: &mut Workbench, shift: bool) -> bool {
+    let Some(t) = wb.agent.history.tab.as_mut() else { return false };
+    if t.renaming.is_some() {
+        return true;
+    }
+    match (t.zone, shift) {
+        (Zone::Search, false) => t.zone = Zone::List,
+        (Zone::List, true) => t.zone = Zone::Search,
+        _ => return false,
+    }
+    true
+}
+
+/// Back from the header buttons: Tab past the last one lands in the search field, Shift+Tab
+/// before the first in the list.
+pub fn enter_from_buttons(wb: &mut Workbench, from_end: bool) {
+    if let Some(t) = wb.agent.history.tab.as_mut() {
+        t.zone = if from_end { Zone::Search } else { Zone::List };
+    }
+}
+
 pub fn is_open(wb: &Workbench) -> bool {
     wb.agent.history.tab.is_some()
 }
@@ -153,12 +202,19 @@ fn rebuild(wb: &mut Workbench, t: &mut Tab) {
         return;
     };
     let _ = super::history::index(wb);
+    // The agents' listings were gathered for one folder and `Index::merge` trusts them as the
+    // folder's own (it filters only Ferrum's entries): another folder's listings are dropped.
+    if t.built.as_ref().is_some_and(|b| b.key != key) {
+        t.sources.clear();
+        t.sources_version += 1;
+    }
     let want = Built { version: wb.agent.history.version, sources: t.sources_version, group_by: t.group_by, query: t.search.text().to_string(), collapsed: t.collapsed.clone(), day: nav::day_now(wb), key: key.clone() };
     if t.built.as_ref() == Some(&want) {
         return;
     }
-    let rows: Vec<Row> = super::history::index(wb)
-        .merge(&key, &t.sources)
+    let listed = super::history::index(wb).merge(&key, &t.sources);
+    t.untitled = listed.iter().filter(|s| s.title.is_empty()).map(|s| (s.agent.clone(), s.id.clone())).collect();
+    let rows: Vec<Row> = listed
         .into_iter()
         .map(|s| Row {
             folder: key.clone(),
@@ -257,7 +313,7 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
     style.radius = m.px(8.0);
     style.padding = m.px(28.0);
     t.search.style = style;
-    t.search.set_focused(focused);
+    t.search.set_focused(focused && t.zone == Zone::Search);
     t.search.paint(scene, cx, search);
     let ssz = m.px(13.0);
     icons::draw(scene, Icon::Search, Rect::new(search.x + m.px(9.0), search.y + ((search.h - ssz) * 0.5).round(), ssz, ssz), th.icon_subtle);
@@ -356,10 +412,22 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
                 } else {
                     crate::quick_input::shape_highlighted(cx, &row.title, &row.highlights, m.ui, fg, th.list_highlight_fg)
                 };
-                scene.push_clip(Rect::new(tx, rr.y, tw, h));
-                scene.draw_text_line(&title, Point::new(tx, rr.y), h);
-                scene.pop_clip();
-                scene.draw_text_line(&tl, Point::new(time_x, rr.y), h);
+                if let Some(rn) = t.renaming.as_mut().filter(|rn| rn.agent == row.agent && rn.id == row.id) {
+                    // the title is an edit field in its row (no time while editing)
+                    let er = Rect::new(tx - m.px(6.0), rr.y + m.px(3.0), (rr.right() - m.px(6.0) - (tx - m.px(6.0))).max(0.0), h - m.px(6.0));
+                    let mut st = crate::view_kit::input_style(&th, &m);
+                    st.radius = m.px(6.0);
+                    st.padding = m.px(6.0);
+                    rn.input.style = st;
+                    rn.input.set_focused(true);
+                    rn.input.paint(scene, cx, er);
+                    rn.rect = er;
+                } else {
+                    scene.push_clip(Rect::new(tx, rr.y, tw, h));
+                    scene.draw_text_line(&title, Point::new(tx, rr.y), h);
+                    scene.pop_clip();
+                    scene.draw_text_line(&tl, Point::new(time_x, rr.y), h);
+                }
                 painted_rows.push(json!({"title": row.title, "time": time, "agent": row.agent, "id": row.id, "rect": rj(rr), "current": on_screen, "selected": selected, "hover": hovered}));
                 t.geo.lines.push((it, rr));
             }
@@ -377,6 +445,8 @@ fn paint_tab(wb: &mut Workbench, t: &mut Tab, scene: &mut Scene, cx: &mut Cx, re
         "rect": rj(rect),
         "search": {"rect": rj(search), "text": t.search.text(), "focused": t.search.is_focused(), "placeholder": "Search chats\u{2026}"},
         "groupBy": t.group_by.name(),
+        "zone": if t.zone == Zone::Search { "search" } else { "list" },
+        "rename": t.renaming.as_ref().map(|r| json!({"agent": r.agent, "id": r.id, "text": r.input.text(), "rect": rj(r.rect), "placeholder": "Chat title"})),
         "toggle": [
             {"label": "By project", "rect": rj(t0), "active": t.group_by == GroupBy::Project},
             {"label": "By day", "rect": rj(t1), "active": t.group_by == GroupBy::Day},
@@ -429,7 +499,43 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     used
 }
 
+/// An edit field is open in a row: it takes the keys and the text; Enter saves, Escape or a
+/// click elsewhere cancels.
+fn rename_event(wb: &mut Workbench, t: &mut Tab, ev: &Event, cx: &mut Cx) -> Option<bool> {
+    t.renaming.as_ref()?;
+    match ev {
+        Event::KeyDown { key: Key::Enter, .. } => {
+            if let Some(r) = t.renaming.take() {
+                super::history::rename_to(wb, &r.agent, &r.id, r.input.text());
+            }
+        }
+        Event::KeyDown { key: Key::Escape, .. } => t.renaming = None,
+        Event::KeyDown { key: Key::Tab, .. } => {}
+        Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. } => {
+            if let Some(r) = t.renaming.as_mut() {
+                r.input.event(ev, cx);
+            }
+        }
+        Event::MouseDown { pos, .. } if t.rect.contains(*pos) => {
+            if t.renaming.as_ref().is_some_and(|r| r.rect.contains(*pos)) {
+                if let Some(r) = t.renaming.as_mut() {
+                    r.input.event(ev, cx);
+                }
+            } else {
+                t.renaming = None;
+            }
+        }
+        Event::MouseDown { .. } => t.renaming = None,
+        _ => return None,
+    }
+    cx.request_redraw();
+    Some(true)
+}
+
 fn handle(wb: &mut Workbench, t: &mut Tab, ev: &Event, cx: &mut Cx) -> bool {
+    if let Some(used) = rename_event(wb, t, ev, cx) {
+        return used;
+    }
     match ev {
         Event::MouseMove { pos, .. } => {
             let h = hit(t, *pos);
@@ -460,6 +566,7 @@ fn handle(wb: &mut Workbench, t: &mut Tab, ev: &Event, cx: &mut Cx) -> bool {
             t.hover = h;
             cx.request_redraw();
             if t.geo.search.contains(*pos) {
+                t.zone = Zone::Search;
                 if *button == MouseButton::Left {
                     t.search.event(ev, cx);
                 }
@@ -477,7 +584,8 @@ fn handle(wb: &mut Workbench, t: &mut Tab, ev: &Event, cx: &mut Cx) -> bool {
                 (Some(Hover::Row(si, ri)), MouseButton::Right) => {
                     select(t, si, ri);
                     if let Some(r) = t.sections.get(si).and_then(|s| s.rows.get(ri)).cloned() {
-                        row_menu(wb, *pos, &r);
+                        let untitled = t.untitled.contains(&(r.agent.clone(), r.id.clone()));
+                        row_menu(wb, *pos, &r, untitled);
                     }
                 }
                 _ => {}
@@ -490,6 +598,7 @@ fn handle(wb: &mut Workbench, t: &mut Tab, ev: &Event, cx: &mut Cx) -> bool {
             true
         }
         Event::TextInput(_) | Event::ImePreedit { .. } => {
+            t.zone = Zone::Search;
             let before = t.search.text().to_string();
             t.search.event(ev, cx);
             if t.search.text() != before {
@@ -543,8 +652,9 @@ fn key_down(wb: &mut Workbench, t: &mut Tab, key: Key, chord: bool, ev: &Event, 
         Key::Up => go(t, wb, pos.map_or(rows.first().copied(), |p| rows.get(p.saturating_sub(1)).copied())),
         Key::PageDown => go(t, wb, pos.map_or(rows.first().copied(), |p| rows.get((p + page).min(rows.len().saturating_sub(1))).copied())),
         Key::PageUp => go(t, wb, pos.map_or(rows.first().copied(), |p| rows.get(p.saturating_sub(page)).copied())),
-        Key::Home if !chord => go(t, wb, rows.first().copied()),
-        Key::End if !chord => go(t, wb, rows.last().copied()),
+        // Home / End are the list's when the field is empty or the list has the focus, else the field's
+        Key::Home if !chord && (t.zone == Zone::List || t.search.text().is_empty()) => go(t, wb, rows.first().copied()),
+        Key::End if !chord && (t.zone == Zone::List || t.search.text().is_empty()) => go(t, wb, rows.last().copied()),
         Key::Enter => {
             if let Some(r) = t.selected.and_then(|i| t.items.get(i)).and_then(|it| row_of(&t.sections, *it)).cloned() {
                 open_row(wb, t, cx, &r);
@@ -561,6 +671,7 @@ fn key_down(wb: &mut Workbench, t: &mut Tab, key: Key, chord: bool, ev: &Event, 
         }
         Key::Tab => {}
         _ => {
+            t.zone = Zone::Search;
             let before = t.search.text().to_string();
             t.search.event(ev, cx);
             if t.search.text() != before {
@@ -589,18 +700,29 @@ fn open_row(wb: &mut Workbench, t: &mut Tab, cx: &mut Cx, r: &Row) {
     super::history::open_past(wb, cx, summary(r));
 }
 
-fn row_menu(wb: &mut Workbench, pos: Point, r: &Row) {
-    let a = |what: &str| json!({"do": what, "folder": r.folder, "agent": r.agent, "id": r.id, "title": r.title, "updated": r.updated_ms});
+fn row_menu(wb: &mut Workbench, pos: Point, r: &Row, untitled: bool) {
+    // the real title: an untitled chat is listed as "(untitled chat)" but renames from empty
+    let title = if untitled { "" } else { r.title.as_str() };
+    let a = |what: &str| json!({"do": what, "folder": r.folder, "agent": r.agent, "id": r.id, "title": title, "updated": r.updated_ms});
     wb.open_context_menu(pos, vec![MenuEntry::with_args("Rename", ACTION, a("rename")), MenuEntry::with_args("Delete", ACTION, a("delete"))]);
 }
 
-/// The context menu's command: Rename and Delete are the history's own actions (the prompt,
-/// the confirmation of the delete dialog).
+/// The context menu's command: Rename edits the title in its row, Delete is the history's own
+/// action (the confirmation of the delete dialog).
 pub fn action(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
     let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let sum = Summary { agent: s("agent"), id: s("id"), title: s("title"), created_ms: 0, updated_ms: a.get("updated").and_then(Value::as_i64).unwrap_or(0), messages: None };
     match s("do").as_str() {
-        "rename" => super::history::rename(wb, sum),
+        "rename" => match wb.agent.history.tab.as_mut() {
+            // in the tab: an edit field in the row, prefilled with the real title
+            Some(t) => {
+                let mut input = TextInput::new().with_placeholder("Chat title");
+                input.set_text(sum.title.clone());
+                input.select_all();
+                t.renaming = Some(Rename { agent: sum.agent, id: sum.id, input, rect: Rect::ZERO });
+            }
+            None => super::history::rename(wb, sum),
+        },
         "delete" => super::history::delete(wb, sum),
         _ => {}
     }

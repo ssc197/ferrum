@@ -139,7 +139,7 @@ pub fn with_aux<R>(wb: &mut Workbench, i: usize, f: impl FnOnce(&mut dyn Sidebar
 pub fn with_aux_of<T: 'static, R>(wb: &mut Workbench, id: &str, f: impl FnOnce(&mut T, &mut Workbench) -> R) -> Option<R> {
     let i = wb.aux.index_of(id)?;
     let Some(mut v) = wb.aux.take(i) else {
-        log::warn!("aux view {id} is taken out of the workbench: the call is dropped");
+        log::debug!("aux view {id} is taken out of the workbench: the call is dropped");
         return None;
     };
     let r = v.as_any_mut().downcast_mut::<T>().map(|t| f(t, wb));
@@ -177,7 +177,7 @@ pub fn with_sidebar_of<T: 'static, R>(
     let i = wb.sidebar.index_of(id)?;
     let Some(mut v) = wb.sidebar.take(i) else {
         // a command run from inside this view's own event finds its slot empty
-        log::warn!("sidebar view {id} is taken out of the workbench: the call is dropped");
+        log::debug!("sidebar view {id} is taken out of the workbench: the call is dropped");
         return None;
     };
     let r = v.as_any_mut().downcast_mut::<T>().map(|t| f(t, wb));

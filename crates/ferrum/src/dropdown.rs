@@ -418,6 +418,6 @@ mod tests {
     #[test]
     fn fewer_rows_when_the_window_is_short() {
         let (_, v) = place(Rect::new(300.0, 200.0, 60.0, 22.0), Rect::new(0.0, 0.0, 1000.0, 300.0), 240.0, 14, &units());
-        assert!(v < MAX_ROWS && v >= 1, "{v}");
+        assert!((1..MAX_ROWS).contains(&v), "{v}");
     }
 }

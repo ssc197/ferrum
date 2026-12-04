@@ -661,3 +661,185 @@ fn agent_modes_composer_has_the_same_dropdowns() {
     assert_eq!(d["agent"]["conns"][0]["configOptions"][0]["current"], "fast");
     assert_eq!(d["chat"]["composer"]["inputFocused"], true);
 }
+
+fn focus_of(st: &Value) -> Value {
+    st["agent"]["view"]["focus"].clone()
+}
+
+fn selected_title(st: &Value) -> Option<String> {
+    st["chat"]["historyTab"]["rows"].as_array()?.iter().find(|r| r["selected"] == true).map(|r| r["title"].as_str().unwrap_or("").to_string())
+}
+
+#[test]
+fn tab_and_shift_tab_move_between_the_search_field_the_list_and_the_header_buttons() {
+    let e = env_claude();
+    let mut s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}", dump(&e, "z0.json"));
+    for i in 1..=7 {
+        s += &format!("key tab\nsettle\n{}", dump(&e, &format!("z{i}.json")));
+    }
+    s += &format!("key shift+tab\nsettle\n{}", dump(&e, "back.json"));
+    ok(&e, &s);
+    let z = |i: usize| state(&e, &format!("z{i}.json"));
+    assert_eq!(z(0)["chat"]["historyTab"]["zone"], "search");
+    assert_eq!(z(1)["chat"]["historyTab"]["zone"], "list", "Tab: search field to the list: {}", z(1)["chat"]["historyTab"]["zone"]);
+    assert_eq!(z(1)["chat"]["historyTab"]["search"]["focused"], false);
+    assert_eq!(focus_of(&z(1)), Value::Null);
+    // then the header buttons, in their order
+    for (i, act) in ["ChatTab", "ReviewTab", "History", "NewChat", "More"].iter().enumerate() {
+        assert_eq!(focus_of(&z(i + 2)), *act, "Tab {}: {}", i + 2, focus_of(&z(i + 2)));
+    }
+    // and round to the search field
+    assert_eq!(focus_of(&z(7)), Value::Null);
+    assert_eq!(z(7)["chat"]["historyTab"]["zone"], "search");
+    assert_eq!(z(7)["chat"]["historyTab"]["search"]["focused"], true);
+    // Shift+Tab goes back: from the search field to the last header button
+    assert_eq!(focus_of(&state(&e, "back.json")), "More");
+}
+
+#[test]
+fn enter_on_a_focused_header_button_activates_that_button() {
+    let e = env_claude();
+    // Tab, Tab: the first header button (the Chat tab); Enter: back to the chat
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}key tab\nkey tab\nsettle\n{}key enter\nsettle\n{}", dump(&e, "f.json"), dump(&e, "after.json"));
+    ok(&e, &s);
+    assert_eq!(focus_of(&state(&e, "f.json")), "ChatTab");
+    let a = state(&e, "after.json");
+    assert_eq!(a["chat"]["historyTab"], Value::Null, "Enter on the Chat tab button left the History tab: {}", a["chat"]);
+    assert_eq!(a["chat"]["header"]["tabs"][0]["active"], true);
+}
+
+#[test]
+fn home_and_end_go_to_the_list_only_when_the_filter_is_empty_or_the_list_has_the_focus() {
+    let e = env_claude();
+    // with a filter typed, End edits the field (the cursor), the selected row stays
+    let s = format!(
+        "{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}key end\nsettle\n{}type e\nsettle\n{}key end\nsettle\n{}key tab\nkey end\nsettle\n{}key home\nsettle\n{}",
+        dump(&e, "empty.json"),
+        dump(&e, "end.json"),
+        dump(&e, "typed.json"),
+        dump(&e, "typed-end.json"),
+        dump(&e, "list-end.json"),
+        dump(&e, "list-home.json"),
+    );
+    ok(&e, &s);
+    assert_eq!(selected_title(&state(&e, "empty.json")).as_deref(), Some("fix the parser"));
+    assert_eq!(selected_title(&state(&e, "end.json")).as_deref(), Some("write the docs"), "empty filter: End goes to the last row");
+    let t = state(&e, "typed.json");
+    assert_eq!(t["chat"]["historyTab"]["search"]["text"], "e");
+    assert_eq!(titles(&t).len(), 2);
+    let sel = selected_title(&t);
+    let te = state(&e, "typed-end.json");
+    assert_eq!(selected_title(&te), sel, "with a filter in the field, End is the field's: {}", te["chat"]["historyTab"]["rows"]);
+    assert_eq!(selected_title(&state(&e, "list-end.json")).as_deref(), Some("write the docs"), "the list has the focus: End goes to the last row");
+    assert_eq!(selected_title(&state(&e, "list-home.json")).as_deref(), Some("fix the parser"));
+}
+
+const C: &str = "44444444-4444-4444-8444-444444444444"; // a chat without a title
+
+/// Rename of row `n` from its context menu (Rename is the first entry).
+fn rename_row(n: usize) -> String {
+    format!("rclick-at /chat/historyTab/rows/{n}/rect\nsettle\nkey down\nkey enter\nsettle\n")
+}
+
+fn stored(e: &Env) -> String {
+    std::fs::read_to_string(e.root.join("state/chat-history.json")).unwrap()
+}
+
+#[test]
+fn rename_from_the_row_menu_edits_the_title_in_its_row() {
+    let e = env_claude();
+    let s = format!(
+        "{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}{}type Better docs\nkey enter\nsettle\n{}",
+        rename_row(1),
+        dump(&e, "edit.json"),
+        dump(&e, "done.json")
+    );
+    ok(&e, &s);
+    let ed = state(&e, "edit.json");
+    let r = &ed["chat"]["historyTab"]["rename"];
+    assert_eq!(r["text"], "write the docs", "prefilled with the real title: {r}");
+    assert_eq!(r["id"], B);
+    assert_eq!(ed["quickInput"], Value::Null, "no prompt at the top of the window");
+    // the field is inside the row
+    let (rr, row) = (rect(&r["rect"]), rect(&ed["chat"]["historyTab"]["rows"][1]["rect"]));
+    assert!(rr[1] >= row[1] && rr[1] + rr[3] <= row[1] + row[3] + 0.5 && rr[0] >= row[0], "{rr:?} in {row:?}");
+    let d = state(&e, "done.json");
+    assert_eq!(d["chat"]["historyTab"]["rename"], Value::Null);
+    assert_eq!(titles(&d), ["fix the parser", "Better docs"], "the title changed in the list");
+    assert!(stored(&e).contains("Better docs"), "and in the store: {}", stored(&e));
+}
+
+#[test]
+fn escape_and_a_click_elsewhere_cancel_the_rename() {
+    let e = env_claude();
+    let s = format!(
+        "{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}type Nope\nsettle\n{}key escape\nsettle\n{}{}type Nope\nclick-at /chat/historyTab/rows/0/rect\nsettle\n{}",
+        rename_row(1),
+        dump(&e, "typed.json"),
+        dump(&e, "esc.json"),
+        rename_row(1),
+        dump(&e, "click.json")
+    );
+    ok(&e, &s);
+    assert_eq!(state(&e, "typed.json")["chat"]["historyTab"]["rename"]["text"], "Nope", "the edit was open and took the typing");
+    for n in ["esc.json", "click.json"] {
+        let d = state(&e, n);
+        assert_eq!(d["chat"]["historyTab"]["rename"], Value::Null, "{n}");
+        assert_eq!(titles(&d), ["fix the parser", "write the docs"], "{n}: nothing renamed");
+        assert!(!stored(&e).contains("Nope"));
+    }
+    // Escape cancelled the edit only: the tab is still there
+    assert!(state(&e, "esc.json")["chat"]["historyTab"].is_object());
+    // and the click did not open the row it hit
+    assert!(state(&e, "click.json")["chat"]["historyTab"].is_object(), "the click only ended the edit");
+}
+
+#[test]
+fn an_untitled_chat_renames_from_an_empty_field_never_from_the_placeholder_text() {
+    let e = env_claude();
+    let ws = p(&e.ws);
+    write_index(&e, vec![entry(&ws, A, "Fix the parser", 60), entry(&ws, C, "", 120)]);
+    // (the list's order: newest first, so the untitled chat is the second row)
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}{}key enter\nsettle\n{}", rename_row(1), dump(&e, "edit.json"), dump(&e, "empty.json"));
+    ok(&e, &s);
+    let ed = state(&e, "edit.json");
+    assert_eq!(titles(&ed)[1], "(untitled chat)", "{:?}", titles(&ed));
+    assert_eq!(ed["chat"]["historyTab"]["rename"]["text"], "", "an empty field, not the placeholder text: {}", ed["chat"]["historyTab"]["rename"]);
+    // saving it empty leaves it untitled
+    assert_eq!(titles(&state(&e, "empty.json"))[1], "(untitled chat)");
+    assert!(!stored(&e).contains("(untitled chat)"), "{}", stored(&e));
+    // a real title sticks
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}type Named now\nkey enter\nsettle\n{}", rename_row(1), dump(&e, "named.json"));
+    ok(&e, &s);
+    assert_eq!(titles(&state(&e, "named.json"))[1], "Named now");
+}
+
+#[test]
+fn the_palette_route_of_rename_keeps_its_prompt() {
+    let e = env_claude();
+    let s = format!("{OPEN_CLAUDE}{SHOWN}{SETTLE}cmd workbench.action.chat.renameChat\nwait-for 15000 /quickInput != null\n{}", dump(&e, "q.json"));
+    ok(&e, &s);
+    assert!(state(&e, "q.json")["quickInput"] != Value::Null);
+}
+
+#[test]
+fn switching_the_folder_closes_the_history_tab_and_the_next_one_lists_the_new_folder() {
+    let e = env_claude();
+    let ws2 = e.root.join("ws2");
+    std::fs::create_dir_all(&ws2).unwrap();
+    record_trust(&e, &ws2, true);
+    let s = format!(
+        "{OPEN_CLAUDE}{SHOWN}{SETTLE}{TAB}{}cmd workbench.action.files.openFolder\nwait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /workspace == {}\nsettle\nwait 300\nsettle\n{}{OPEN_CLAUDE}{SETTLE}{TAB}{}",
+        dump(&e, "before.json"),
+        p(&ws2),
+        serde_json::to_string(&p(&ws2)).unwrap(),
+        dump(&e, "after.json"),
+        dump(&e, "again.json")
+    );
+    ok(&e, &s);
+    assert_eq!(titles(&state(&e, "before.json")).len(), 2);
+    let a = state(&e, "after.json");
+    assert_eq!(a["chat"]["historyTab"], Value::Null, "the tab of the old folder is closed: {}", a["chat"]);
+    let g = state(&e, "again.json");
+    assert!(titles(&g).is_empty(), "the old folder's chats are not listed under the new one: {:?}", titles(&g));
+}

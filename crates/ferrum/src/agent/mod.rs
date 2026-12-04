@@ -932,6 +932,9 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.send = Default::default();
     let w = &mut wb.agent.welcome;
     (w.step, w.note, w.proceed, w.signing_in) = (None, None, None, None);
+    // what the chat view shows on top of the chat belongs to the old folder / session
+    wb.dropdown = None;
+    history_tab::close(wb);
     wb.agent.chat_dirty = true;
 }
 

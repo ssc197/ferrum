@@ -868,7 +868,7 @@ impl SidebarView for ChatView {
             self.transcript_rect = Rect::ZERO;
             self.content_h = 0.0;
             scene.push_clip(rect);
-            super::history_tab::paint(wb, scene, cx, rect, focused);
+            super::history_tab::paint(wb, scene, cx, rect, focused && self.focus.is_none());
             scene.pop_clip();
             self.mirror(wb, None);
             wb.agent.view_state["inputShown"] = json!(false);
@@ -1346,8 +1346,33 @@ impl SidebarView for ChatView {
         let now = wb.clock.now();
         self.take_back(wb);
         // the History tab takes the keys, the text and the mouse in its area
-        if wb.agent.history.tab.is_some() && !centre::is_agent(wb) && super::history_tab::event(wb, ev, cx) {
-            return true;
+        if wb.agent.history.tab.is_some() && !centre::is_agent(wb) {
+            let keyish = matches!(ev, Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. });
+            if keyish && self.focus.is_some() {
+                // a header button has the focus: the chat's own keys (Enter, arrows, Escape);
+                // Tab past the last button (before the first) goes back into the tab
+                if let Event::KeyDown { key: Key::Tab, mods, .. } = ev {
+                    let order: Vec<usize> = (0..self.acts.len()).filter(|&i| self.acts[i].1.focusable()).collect();
+                    let pos = self.focus_index().and_then(|f| order.iter().position(|&o| o == f));
+                    if (!mods.shift && pos == order.len().checked_sub(1)) || (mods.shift && pos == Some(0)) {
+                        self.focus_at(None);
+                        super::history_tab::enter_from_buttons(wb, !mods.shift);
+                        cx.request_redraw();
+                        return true;
+                    }
+                }
+            } else if let Event::KeyDown { key: Key::Tab, mods, .. } = ev {
+                if !super::history_tab::tab_move(wb, mods.shift) {
+                    // out of the tab: the first (last) header button
+                    let mut order = (0..self.acts.len()).filter(|&i| self.acts[i].1.focusable());
+                    let to = if mods.shift { order.next_back() } else { order.next() };
+                    self.focus_at(to);
+                }
+                cx.request_redraw();
+                return true;
+            } else if super::history_tab::event(wb, ev, cx) {
+                return true;
+            }
         }
         match ev {
             Event::MouseMove { pos, .. } => {
