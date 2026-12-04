@@ -1210,6 +1210,115 @@ fn start_over_in_another_window_needs_the_users_unlock_key_store() {
 
 const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
 
+/// The vault a Start Over moved aside (`vault.bin.damaged-…`), renamed back by someone.
+fn rename_back(f: &Fx) -> Vec<u8> {
+    let aside = std::fs::read_dir(f.root()).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("vault.bin.damaged-")).expect("a vault moved aside");
+    std::fs::rename(&aside, f.root().join(VAULT_FILE)).unwrap();
+    let t = std::time::SystemTime::now() + Duration::from_secs(10);
+    std::fs::File::options().write(true).open(f.root().join(VAULT_FILE)).unwrap().set_modified(t).unwrap();
+    std::fs::read(f.root().join(VAULT_FILE)).unwrap()
+}
+
+/// A vault from before this window's Start Over (same passphrase), renamed back: it is
+/// older than the vault this window last had, so it is refused, not "a new vault".
+#[test]
+fn a_vault_from_before_a_start_over_renamed_back_is_refused() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(folder("catalogs", true, None)).unwrap();
+    f.run(Command::StartOver).unwrap();
+    f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    f.run(Command::Lock).unwrap();
+    let old = rename_back(&f);
+    vault_failed(f.run(Command::Unlock { passphrase: sv(PASS) }));
+    assert!(!f.notices().iter().any(|n| n == ELSEWHERE), "{:?}", f.notices());
+    assert_eq!(std::fs::read(f.root().join(VAULT_FILE)).unwrap(), old, "nothing written over it");
+    // the same through Change Passphrase, in a window that only started over
+    let mut g = Fx::sealed("https://api.example");
+    g.run(Command::StartOver).unwrap();
+    g.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    let old = rename_back(&g);
+    vault_failed(g.run(Command::ChangePassphrase { old: sv(PASS), new: sv("a different passphrase") }));
+    assert_eq!(std::fs::read(g.root().join(VAULT_FILE)).unwrap(), old, "nothing written over it");
+    // and in a window that started over and has made no vault since
+    let mut h = Fx::sealed("https://api.example");
+    h.run(Command::StartOver).unwrap();
+    let old = rename_back(&h);
+    vault_failed(h.run(Command::Unlock { passphrase: sv(PASS) }));
+    assert_eq!(std::fs::read(h.root().join(VAULT_FILE)).unwrap(), old);
+}
+
+/// A window whose vault is of before the sealed copy existed (no id, no record of when it was made) still
+/// opens the vault a Start Over in another window made: that one is newer.
+#[test]
+fn a_start_over_elsewhere_replaces_a_copyless_vault() {
+    let mut files = files_with(&[catalogs("https://api.example")]);
+    files.upsert_instance(Instance::new(&reference("catalogs/catalog/stage"))).unwrap();
+    let mut a = Fx::with(MemoryKeyStore::unavailable("no keyring"), Some(&files));
+    copyless_passphrase_vault(&a.root(), "{}");
+    a.run(Command::Load).unwrap();
+    a.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(a.vault().id(), None);
+    a.run(Command::Lock).unwrap();
+    let mut b = a.other();
+    b.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    b.run(Command::StartOver).unwrap();
+    b.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    a.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(a.state(), VaultState::Open);
+    assert!(a.notices().iter().any(|n| n == ELSEWHERE), "{:?}", a.notices());
+}
+
+/// A passphrase window learns of a Start Over elsewhere when the user unlocks the new vault
+/// (before that its reload only sees a vault its key does not open).
+#[test]
+fn the_passphrase_window_is_told_of_a_start_over_elsewhere() {
+    let mut a = Fx::sealed("https://api.example");
+    let mut b = a.other();
+    b.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    b.run(Command::StartOver).unwrap();
+    b.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    a.run(Command::Load).unwrap();
+    a.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(a.state(), VaultState::Open);
+    assert!(a.notices().iter().any(|n| n == ELSEWHERE), "{:?}", a.notices());
+}
+
+/// Turning off is never refused, not even while a vault made elsewhere waits for Unlock:
+/// the off reaches folders.json at once.
+#[test]
+fn turning_off_works_while_a_start_over_elsewhere_waits() {
+    let mut a = Fx::with(MemoryKeyStore::new(), None);
+    a.run(save_t(catalogs("https://api.example"))).unwrap();
+    a.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    a.run(save_i("catalogs/catalog/tst", &PAIR, None)).unwrap();
+    a.run(folder("catalogs", true, None)).unwrap();
+    let mut b = a.other();
+    b.run(Command::StartOver).unwrap();
+    b.run(save_t(named("towns"))).unwrap();
+    b.run(save_i("towns/hill/stage", &PAIR, None)).unwrap();
+    a.run(Command::Load).unwrap();
+    let e = a.run(save_i("catalogs/catalog/prod", &PAIR, None)).unwrap_err();
+    assert_eq!(e.message, ELSEWHERE);
+    a.run(folder("catalogs", false, None)).unwrap();
+    let on: Folders = VaultDir::open(&a.cfg, &MemoryKeyStore::new()).unwrap().load_folders().unwrap();
+    assert!(!on.is_on("/w", "catalogs"), "off in folders.json");
+    a.run(Command::DeleteInstance { reference: reference("catalogs/catalog/stage") }).unwrap();
+    assert!(a.files().instance(&reference("catalogs/catalog/stage")).is_none());
+}
+
+/// A folder key's quote and backslash are escaped in its rows: no key reads as two folders.
+#[test]
+fn a_folder_key_cannot_imitate_another_folders_row() {
+    let mut folders = Folders::default();
+    folders.set_on("/a\": catalogs switch, folder \"/b", "catalogs", true);
+    folders.set_on("C:\\w", "catalogs", true);
+    let d = seal::drift(&files_with(&[catalogs("https://api.example")]), &folders, None, None, &|_| None);
+    let rows: Vec<&str> = d.iter().map(|r| r.what.as_str()).filter(|w| w.starts_with("folder ")).collect();
+    assert!(rows.contains(&"folder \"/a\\\": catalogs switch, folder \\\"/b\": catalogs switch"), "{rows:?}");
+    assert!(rows.contains(&"folder \"C:\\\\w\": catalogs switch"), "{rows:?}");
+    assert!(!rows.iter().any(|w| w.starts_with("folder \"/a\":")), "{rows:?}");
+}
+
 #[test]
 fn remote_folder_keys_turn_on_and_off() {
     let mut f = Fx::sealed("https://api.example");

@@ -223,6 +223,11 @@ struct Plain {
     /// A window tells an older copy of its vault (same id) from a new vault (another id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+    /// When this vault was made (nanoseconds since the Unix epoch, the system clock): set
+    /// once by the create, kept by every write and rekey, never added later. Of two vaults
+    /// with other ids, the one made later is the newer; a vault without it is the oldest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<u64>,
     /// The copy of the security model; None: written before the sealed copy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<Sealed>,
@@ -600,7 +605,7 @@ impl VaultFile {
                 (derive(pass, &salt, p)?, Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) })
             }
         };
-        let plain = Plain { id: Some(new_id()?), sealed: Some(sealed), ..Plain::default() };
+        let plain = Plain { id: Some(new_id()?), created: Some(now_nanos()), sealed: Some(sealed), ..Plain::default() };
         let written = seal(&k, &header, &plain).and_then(|bytes| Ok(write_atomic(dir, VAULT_FILE, &bytes)?));
         if let Err(e) = written {
             // The key was stored for a file that does not exist: let the store put back what
@@ -862,6 +867,12 @@ impl VaultFile {
         self.plain.id.as_deref()
     }
 
+    /// When this vault was made (nanoseconds since the Unix epoch); None: made before the sealed copy existed
+    /// recorded it (the oldest).
+    pub fn created(&self) -> Option<u64> {
+        self.plain.created
+    }
+
     /// Replace the copy: written like [`VaultFile::apply`] (a new generation, the same AEAD).
     pub fn set_sealed(&mut self, s: Sealed) -> Result<(), VaultFileError> {
         self.apply_sealed(Vec::new(), Some(s))
@@ -967,6 +978,11 @@ impl VaultFile {
         self.writes += 1;
         Ok(())
     }
+}
+
+/// Now, in nanoseconds since the Unix epoch (0 before it).
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// A new vault id: 16 bytes from the OS RNG, as hex.

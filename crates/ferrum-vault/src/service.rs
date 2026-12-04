@@ -636,6 +636,10 @@ struct State {
     /// A vault with another id than this run's is there (Start Over in another window): it
     /// stays locked until the user's own Unlock opens it.
     elsewhere: bool,
+    /// When the vault this window last had open was made (`VaultFile::created`, 0: not
+    /// recorded, the oldest); None: no vault yet in this run. Kept across Start Over: a
+    /// vault with another id is newer only when it was made later than this one.
+    last_created: Option<u64>,
     /// The deferred list did not reach `vault.bin` (why): no other vault write until it did.
     deferred_failed: Option<String>,
     /// Tests: saves are not refused while an entry is changed (`test-hooks` only).
@@ -692,6 +696,7 @@ impl State {
             had_vault: false,
             vault_id: None,
             elsewhere: false,
+            last_created: None,
             deferred_failed: None,
             #[cfg(feature = "test-hooks")]
             skip_changed: false,
@@ -1333,12 +1338,12 @@ impl State {
             return;
         }
         let r = match self.slot.write().unwrap_or_else(|e| e.into_inner()).vault.as_mut() {
-            Some(v) => v.reload_if_changed().map(|_| Some((v.id().map(str::to_string), v.generation()))),
+            Some(v) => v.reload_if_changed().map(|_| Some((v.id().map(str::to_string), v.generation(), v.created()))),
             None => Ok(None),
         };
         match r {
-            Ok(Some((id, generation))) => {
-                if self.accept(id, generation, false).is_err() {
+            Ok(Some((id, generation, created))) => {
+                if self.accept(id, generation, created, false).is_err() {
                     self.close_vault();
                 } else if !self.deferred.is_empty() {
                     let _ = self.apply_deferred();
@@ -1357,26 +1362,40 @@ impl State {
     /// generation this run saw is an older copy put back, refused until Start Over; a vault
     /// with another id (Start Over in another window) is opened only by the user's own
     /// Unlock (`explicit`), never on the way to something else.
-    fn accept(&mut self, id: Option<String>, generation: u64, explicit: bool) -> Result<(), Failure> {
-        if self.had_vault {
-            // A file without an id is an older copy of this run's vault (ids came later).
-            let same = match (id.as_deref(), self.vault_id.as_deref()) {
+    fn accept(&mut self, id: Option<String>, generation: u64, created: Option<u64>, explicit: bool) -> Result<(), Failure> {
+        // A file without an id is an older copy of this run's vault (ids came later); a file
+        // with one, for a window whose vault had none, is that vault after its first sealed-copy
+        // write unless it records when it was made (only a create does).
+        let same = self.had_vault
+            && match (id.as_deref(), self.vault_id.as_deref()) {
                 (Some(a), Some(b)) => a == b,
-                _ => true,
+                (Some(_), None) => created.is_none(),
+                (None, _) => true,
             };
-            if same {
-                if generation < self.high_gen {
-                    return Err(self.fail_use(VaultFileError::Replaced));
-                }
-            } else if !explicit {
-                self.elsewhere = true;
+        if same {
+            if generation < self.high_gen {
+                return Err(self.fail_use(VaultFileError::Replaced));
+            }
+        } else if let Some(last) = self.last_created {
+            // Another vault than the one this window last had (before or after its own
+            // Start Over): newer only when made later; an earlier one (a vault moved aside
+            // by a Start Over, renamed back) is an older copy.
+            if created.unwrap_or(0) <= last {
+                return Err(self.fail_use(VaultFileError::Replaced));
+            }
+            if self.had_vault {
                 self.dirty = true;
                 self.notice(ELSEWHERE.into());
-                return Err(fail(FailureCode::VaultLocked, ELSEWHERE));
-            } else {
+                if !explicit {
+                    self.elsewhere = true;
+                    return Err(fail(FailureCode::VaultLocked, ELSEWHERE));
+                }
                 // A new vault, opened by the user: its own floor starts here.
                 self.high_gen = 0;
             }
+        }
+        if !same {
+            self.last_created = Some(created.unwrap_or(0));
         }
         self.elsewhere = false;
         if id.is_some() {
@@ -1397,7 +1416,7 @@ impl State {
             Err(VaultFileError::WrongKey) if pass => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
             Err(e) => return Err(self.fail_open(e)),
         };
-        self.accept(v.id().map(str::to_string), v.generation(), explicit)?;
+        self.accept(v.id().map(str::to_string), v.generation(), v.created(), explicit)?;
         Ok(v)
     }
 
@@ -1468,7 +1487,7 @@ impl State {
                     match made {
                         Ok(v) => {
                             // made by this run: its id and generation are the floor
-                            self.accept(v.id().map(str::to_string), v.generation(), true)?;
+                            self.accept(v.id().map(str::to_string), v.generation(), v.created(), true)?;
                             self.put_vault(v)
                         }
                         Err(e) => {
@@ -1589,7 +1608,7 @@ impl State {
         self.may_create()?;
         match VaultFile::create_sealed(&root, NewKey::Passphrase(new, self.cfg.kdf), self.remembered_copy()) {
             Ok(v) => {
-                self.accept(v.id().map(str::to_string), v.generation(), true)?;
+                self.accept(v.id().map(str::to_string), v.generation(), v.created(), true)?;
                 self.put_vault(v)
             }
             Err(VaultFileError::Refused(m)) => Err(invalid(m)),
@@ -2085,7 +2104,8 @@ impl State {
     fn copy_for_removal(&mut self) -> Result<Option<Option<Sealed>>, Failure> {
         match self.copy_to_change(true) {
             Ok(c) => Ok(c.map(Some)),
-            Err(f) if f.code == FailureCode::VaultLocked && f.message == UNLOCK_TO_CHANGE => Ok(Some(None)),
+            // locked, or a vault made elsewhere waiting for Unlock: a removal is never refused
+            Err(f) if f.code == FailureCode::VaultLocked && (f.message == UNLOCK_TO_CHANGE || f.message == ELSEWHERE) => Ok(Some(None)),
             Err(e) => Err(e),
         }
     }
@@ -2094,7 +2114,8 @@ impl State {
     fn copy_for_removal_unchecked(&mut self) -> Result<Option<Option<Sealed>>, Failure> {
         match self.copy_to_change(false) {
             Ok(c) => Ok(c.map(Some)),
-            Err(f) if f.code == FailureCode::VaultLocked && f.message == UNLOCK_TO_CHANGE => Ok(Some(None)),
+            // locked, or a vault made elsewhere waiting for Unlock: a removal is never refused
+            Err(f) if f.code == FailureCode::VaultLocked && (f.message == UNLOCK_TO_CHANGE || f.message == ELSEWHERE) => Ok(Some(None)),
             Err(e) => Err(e),
         }
     }

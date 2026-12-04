@@ -504,9 +504,10 @@ fn instance_rows(out: &mut Out, r: &str, copy: Option<&SealedInstance>, file: Op
 }
 
 /// A folder key as rows name it: quoted after `folder `, so no key passes as a template's
-/// or an instance's row (their names have no space or quote).
+/// or an instance's row (their names have no space or quote); its `\` and `"` are written
+/// `\\` and `\"`, so no key passes as another folder's row either.
 fn folder_name(k: &str) -> String {
-    format!("folder \"{k}\"")
+    format!("folder \"{}\"", k.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
