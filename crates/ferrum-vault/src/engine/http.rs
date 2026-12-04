@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(feature = "test-hooks")]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -20,8 +22,6 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 pub const MAX_READ: u64 = 8 << 20;
 /// Connect timeout.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// The most a CA file may be.
-const MAX_CA_FILE: u64 = 1 << 20;
 
 /// One request on the wire.
 pub struct Wire<'a> {
@@ -33,7 +33,8 @@ pub struct Wire<'a> {
     /// The whole call.
     pub timeout: Duration,
     pub https: bool,
-    pub ca_file: Option<&'a Path>,
+    /// The CA file's bytes, as [`read_ca_file`] read and checked them for this call.
+    pub ca: Option<&'a [u8]>,
 }
 
 /// A response read in full (at most [`MAX_READ`]).
@@ -58,6 +59,8 @@ pub enum SendError {
     Encoding { status: u16, headers: Vec<(String, String)>, encoding: String },
     /// The CA file could not be read.
     CaFile(String),
+    /// The CA file's bytes are not the ones sealed for it.
+    CaChanged(String),
     Other(String),
 }
 
@@ -97,8 +100,8 @@ impl Client {
     }
 
     fn agent(&self, w: &Wire<'_>) -> Result<ureq::Agent, SendError> {
-        let ca = match w.ca_file {
-            Some(p) if w.https => Some(read_ca_file(p)?),
+        let ca = match w.ca {
+            Some(b) if w.https => Some(b.to_vec()),
             _ => None,
         };
         let key = AgentKey { https: w.https, ca, timeout_ms: w.timeout.as_millis() };
@@ -183,13 +186,40 @@ impl Client {
     }
 }
 
-fn read_ca_file(p: &Path) -> Result<Vec<u8>, SendError> {
-    let fail = |e: std::io::Error| SendError::CaFile(format!("the CA file {} could not be read: {e}", p.display()));
-    let m = std::fs::metadata(p).map_err(fail)?;
-    if !m.is_file() || m.len() > MAX_CA_FILE {
-        return Err(SendError::CaFile(format!("the CA file {} is not a PEM file of at most 1 MiB", p.display())));
+/// The one read of a CA file on a call (`seal::read_ca`: a regular file, at most 1 MiB),
+/// refused (`CaChanged`) when the SHA-256 of those bytes is not `sealed`, the digest the
+/// sealed copy holds for it. The bytes returned are the bytes checked: the caller hands
+/// these to rustls and reads the file no second time.
+pub fn read_ca_file(p: &Path, sealed: &str, template: &str) -> Result<Vec<u8>, SendError> {
+    let b = crate::seal::read_ca(p).map_err(|e| SendError::CaFile(format!("the CA file {} could not be read: {e}", p.display())))?;
+    #[cfg(feature = "test-hooks")]
+    after_read(p);
+    if crate::openapi::sha256_hex(&b) != sealed {
+        return Err(SendError::CaChanged(format!("the CA file of {template} changed since you confirmed it")));
     }
-    std::fs::read(p).map_err(fail)
+    Ok(b)
+}
+
+/// Tests (`test-hooks` only): files to write over right after their next read by
+/// [`read_ca_file`], each once.
+#[cfg(feature = "test-hooks")]
+static REPLACE_AFTER_READ: std::sync::Mutex<Vec<(PathBuf, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): write `bytes` over `p` right after [`read_ca_file`]'s next read
+/// of it (a file replaced between the check and a second read).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn replace_after_read(p: &Path, bytes: Vec<u8>) {
+    REPLACE_AFTER_READ.lock().unwrap_or_else(|e| e.into_inner()).push((p.to_path_buf(), bytes));
+}
+
+#[cfg(feature = "test-hooks")]
+fn after_read(p: &Path) {
+    let mut g = REPLACE_AFTER_READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = g.iter().position(|(q, _)| q == p) {
+        let (_, bytes) = g.remove(i);
+        std::fs::write(p, bytes).expect("the test hook writes the CA file");
+    }
 }
 
 fn io_is_tls(e: &std::io::Error) -> bool {

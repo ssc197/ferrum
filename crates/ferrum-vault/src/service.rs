@@ -95,6 +95,11 @@ pub struct Snapshot {
     pub kind: Option<KeyKind>,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
+    /// Every difference between the files and the sealed copy (`seal::drift`), for the
+    /// "changed outside Ferrum" row and Review and confirm (`Command::ConfirmSettings` takes
+    /// `seal::drift_digest` of the list shown). Empty while the vault is not open: the copy
+    /// cannot be read (agents get `vault_locked` anyway).
+    pub drift: Vec<Drift>,
     /// The vault directory in use (`<config>/vault`, or the legacy one for a run whose
     /// move failed). None until it was opened.
     pub dir: Option<PathBuf>,
@@ -170,6 +175,11 @@ pub enum Command {
     ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
     /// Turn a template on or off for a folder (`folders.json`).
     SetFolder { folder: String, template: String, seen: Option<String>, on: bool },
+    /// Review and confirm: make the sealed copy equal the files for every row of the drift
+    /// list the user was shown (`seen`: its `seal::drift_digest`). Refused when the list is no
+    /// longer the same; an entry missing from the files leaves the copy and its keys leave
+    /// `vault.bin` in the same write. Needs the vault open.
+    ConfirmSettings { seen: String },
     /// The last `last` entries of a template's call log (filtered by project and
     /// environment), oldest first.
     ReadLog { template: String, project: Option<String>, environment: Option<String>, last: usize },
@@ -261,6 +271,12 @@ fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
 const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
 const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
 const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
+const STALE_REVIEW: &str = "The files changed again. Review them once more.";
+
+/// A reference the sealed copy does not hold: it does not exist for key-bearing calls.
+fn unknown_connection(r: &Reference) -> Failure {
+    fail(FailureCode::Gone, format!("unknown connection {r}: it is not confirmed in the vault; open Vault to review it"))
+}
 
 fn invalid(e: impl std::fmt::Display) -> Failure {
     fail(FailureCode::Invalid, e.to_string())
@@ -322,8 +338,10 @@ pub enum Event {
 }
 
 /// The engine's view of an instance (the effective base URL, the auth scheme, limits, the
-/// CA file).
-pub fn target_of(t: &Template, i: &Instance) -> Result<Target, String> {
+/// CA file with the digest `ca` holds for its path). Key-bearing calls pass the sealed
+/// copy's template and instance (`seal::effective`) and the copy's CA digests: a CA path the
+/// copy has no digest for gets none, and the engine refuses it.
+pub fn target_of(t: &Template, i: &Instance, ca: &BTreeMap<String, String>) -> Result<Target, String> {
     let r = i.reference();
     let base_url = t.effective_base_url(i).map_err(|e| format!("{r}: {e}"))?;
     let auth = match &t.auth {
@@ -352,7 +370,7 @@ pub fn target_of(t: &Template, i: &Instance) -> Result<Target, String> {
     target.agent_headers = t.agent_headers.clone();
     target.allow_http = t.allow_http;
     target.allow_encoded_slash = t.allow_encoded_slash;
-    target.ca_file = t.ca_file.as_ref().map(PathBuf::from);
+    target.ca = t.ca_file.as_ref().map(|p| (PathBuf::from(p), ca.get(p).cloned().unwrap_or_default()));
     target.limits = RateSpec { per_second: t.limits.per_second, concurrent: t.limits.concurrent };
     target.timeout_secs = u64::from(t.limits.timeout_secs);
     target.reads = match env.map(|e| e.reads) {
@@ -793,6 +811,7 @@ impl State {
             }
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::ConfirmSettings { seen } => done(self.confirm_settings(&seen)),
             Command::ReadLog { template, project, environment, last } => Some(self.read_log(&template, project.as_deref(), environment.as_deref(), last).map(Outcome::Log)),
             Command::ClearLog { template } => done(self.call_log().and_then(|l| l.clear(&template).map_err(log_failure))),
             Command::ExportTemplates { path } => Some(self.export_templates(path).map(Outcome::Exported)),
@@ -877,27 +896,31 @@ impl State {
         let mut jobs = Vec::with_capacity(refs.len());
         let mut versions = BTreeMap::new();
         for r in &refs {
-            let Some(i) = self.conns.instance(r) else {
+            if self.conns.instance(r).is_none() {
                 return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
-            };
-            let Some(t) = self.conns.template(&r.template) else {
+            }
+            if self.conns.template(&r.template).is_none() {
                 return Err(fail(FailureCode::Gone, format!("the template '{}' no longer exists", r.template)));
+            }
+        }
+        if refs.is_empty() {
+            return Ok(Some(Outcome::Tests { done: 0, failed: 0, cancelled: false }));
+        }
+        // Built from the sealed copy only: what is only in the files does not exist here.
+        let (model, copy) = self.sealed_model()?;
+        for r in &refs {
+            let (Some(i), Some(t)) = (model.instance(r), model.template(&r.template)) else {
+                return Err(unknown_connection(r));
             };
             let Some(test) = t.test.clone() else {
                 return Err(invalid(NO_TEST));
             };
-            jobs.push((r.clone(), target_of(t, i), test, !i.fields_set.is_empty()));
+            jobs.push((r.clone(), target_of(t, i, &copy.ca), test));
             versions.insert(r.to_string(), self.version(r));
-        }
-        if jobs.is_empty() {
-            return Ok(Some(Outcome::Tests { done: 0, failed: 0, cancelled: false }));
-        }
-        if jobs.iter().any(|j| j.3) {
-            self.need_vault(false)?;
         }
         let engine = self.engine()?;
         let cancel = Arc::new(AtomicBool::new(false));
-        for (r, target, test, _) in jobs.iter() {
+        for (r, target, test) in jobs.iter() {
             match target {
                 Ok(target) => submit_test(&engine, &self.me, id, target.clone(), test, &cancel),
                 // Not a request at all (a missing variable): a failing result, through the
@@ -990,9 +1013,9 @@ impl State {
         let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
         let t = self.conns.check_reference(&r).map_err(invalid)?.clone();
         check_secrets(&t, &r, &secrets)?;
-        let Some(test) = t.test.clone() else {
+        if t.test.is_none() {
             return Err(invalid(NO_TEST));
-        };
+        }
         self.writable()?;
         let mut probe = inst.clone();
         probe.fields_set = self.conns.instance(&r).map(|i| i.fields_set.clone()).unwrap_or_default();
@@ -1018,13 +1041,17 @@ impl State {
         {
             return Ok(Some(o));
         }
-        // The keys are bound to the instance as the command carries it merged onto the
-        // copy's, against the copy's template.
-        let bound = match copy.as_ref().and_then(|c| c.templates.get(&r.template).map(|ct| (c, ct))) {
-            Some((c, ct)) => seal::bound_of(ct, &merge_onto(c.instance(&r).unwrap_or_else(|| Instance::new(&r)), inst.clone())),
-            None => Bound::Unsealed,
+        // The test is built from, and the keys bound to, the instance as the command carries
+        // it merged onto the copy's, against the copy's template (never the files').
+        let Some((c, ct)) = copy.as_ref().and_then(|c| seal::template_for_calls(c, &self.conns, &r.template).map(|ct| (c, ct))) else {
+            return Err(unknown_connection(&r));
         };
-        let target = target_of(&t, &probe).map_err(invalid)?;
+        let Some(test) = ct.test.clone() else {
+            return Err(invalid(NO_TEST));
+        };
+        let merged = merge_onto(c.instance(&r).unwrap_or_else(|| Instance::new(&r)), inst.clone());
+        let bound = seal::bound_of(&ct, &merged);
+        let target = target_of(&ct, &merged, &c.ca).map_err(invalid)?;
         self.wipe_pending();
         let values = secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect();
         let overlay = Overlay { values, bound: BTreeMap::from([(r.to_string(), bound)]), base: self.slot.clone() };
@@ -1088,12 +1115,15 @@ impl State {
 
     fn snapshot(&self) -> Snapshot {
         let mut previous = BTreeSet::new();
+        let mut drift = Vec::new();
         if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
             for id in v.ids() {
                 if let (Some(_), Some((r, _))) = (v.previous(&id), id.conn_parts()) {
                     previous.insert(r.to_string());
                 }
             }
+            let keyed: BTreeSet<String> = v.ids().filter_map(|id| id.conn_parts().map(|(r, _)| r.to_string())).collect();
+            drift = seal::drift(&self.conns, &self.folders, v.sealed(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok());
         }
         Snapshot {
             rev: self.rev,
@@ -1102,6 +1132,7 @@ impl State {
             vault: self.vault_state(),
             kind: self.kind,
             previous,
+            drift,
             dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
             notices: self.notices.clone(),
         }
@@ -2261,6 +2292,77 @@ impl State {
         }
     }
 
+    /// The model key-bearing calls are built from (`seal::effective`) and the copy it came
+    /// from. The vault must open (a locked one refuses); a vault written before the sealed copy existed has an
+    /// empty copy (strict until the user confirmed once), and without a vault nothing is
+    /// confirmed.
+    fn sealed_model(&mut self) -> Result<(Connections, Sealed), Failure> {
+        if self.kind.is_none() && self.failed.is_none() {
+            return Ok((Connections::default(), Sealed::default()));
+        }
+        self.need_vault(false)?;
+        let copy = self.copy_now().unwrap_or_default();
+        let (model, _) = seal::effective(&copy, &self.conns, &self.folders);
+        Ok((model, copy))
+    }
+
+    /// `ConfirmSettings`: the copy becomes the files for every row of the drift list the
+    /// user saw, in ONE vault write with the removed entries' keys.
+    fn confirm_settings(&mut self, seen: &str) -> Result<(), Failure> {
+        self.writable()?;
+        if self.copy_to_change(false)?.is_none() {
+            return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
+        }
+        let old = self.copy_now();
+        // Each CA file is read ONCE: its digest is the one the list holds and the one sealed.
+        let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
+        let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
+        let rows = seal::drift(&self.conns, &self.folders, old.as_ref(), self.keyed().as_ref(), &ca);
+        if seal::drift_digest(&rows) != seen {
+            return Err(invalid(STALE_REVIEW));
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let read = |p: &str| reads.borrow().get(p).cloned().flatten();
+        let mut copy = seal::of_files(&self.conns, &self.folders, &read);
+        let old = old.unwrap_or_default();
+        // A template whose instances' sealed bases move loses its switches and
+        // read grants (in the copy and in folders.json).
+        let moved: BTreeSet<String> = old
+            .instances
+            .keys()
+            .filter(|r| copy.instances.contains_key(*r) && old.bound(r) != copy.bound(r))
+            .filter_map(|r| r.split('/').next().map(str::to_string))
+            .collect();
+        let mut folders = self.folders.clone();
+        for t in &moved {
+            copy.drop_switches(t);
+            folders = folders_without(&folders, t);
+        }
+        // What left the copy takes its keys along: removed instances, and every key of a
+        // removed template.
+        let gone_refs: BTreeSet<String> = old.instances.keys().filter(|r| !copy.instances.contains_key(*r)).cloned().collect();
+        let gone_names: BTreeSet<String> = old.templates.keys().filter(|t| !copy.templates.contains_key(*t)).cloned().collect();
+        let ids: Vec<SecretId> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            g.vault
+                .as_ref()
+                .map(|v| v.ids().filter(|id| id.conn_parts().is_some_and(|(r, _)| gone_refs.contains(r) || r.split('/').next().is_some_and(|t| gone_names.contains(t)))).collect())
+                .unwrap_or_default()
+        };
+        for r in gone_refs.iter().filter_map(|r| Reference::parse(r).ok()) {
+            self.touch(&r);
+        }
+        self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), Some(copy)))?;
+        if folders != self.folders {
+            self.save_folders(folders)?;
+        }
+        let names: Vec<&str> = rows.iter().map(|d| d.what.as_str()).collect();
+        log::info!("vault: Confirmed {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
+        Ok(())
+    }
+
     /// The references with secrets in the open vault (None: not open, not known).
     fn keyed(&self) -> Option<BTreeSet<String>> {
         let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
@@ -2621,9 +2723,9 @@ impl State {
         if !test_first {
             return self.finish_import(None, seen).map(Some);
         }
-        let Some(test) = t.test.clone() else {
+        if t.test.is_none() {
             return Err(invalid(NO_TEST));
-        };
+        }
         self.writable()?;
         let mut copy = match self.copy_to_change(true)? {
             Some(c) => c,
@@ -2635,6 +2737,10 @@ impl State {
         if let Some(o) = self.reviewed(&mut copy, &t.name, &refs, seen.as_deref()) {
             return Ok(Some(o));
         }
+        // The test request too is the copy's.
+        let Some(test) = seal::template_for_calls(&copy, &self.conns, &t.name).and_then(|ct| ct.test) else {
+            return Err(invalid(NO_TEST));
+        };
         let i = self.import.as_ref().expect("an open import");
         let mut values = Vec::new();
         let mut bound = BTreeMap::new();
@@ -2646,10 +2752,11 @@ impl State {
                 }
             }
             // Each row merged onto the copy's instance (or a new one), never the files'.
+            // The test is built from the copy's template, as the keys are bound.
             let inst = i.preview.planned(r, copy.instance(r).as_ref()).unwrap_or_else(|| Instance::new(r));
-            let b = copy.templates.get(&t.name).map_or(Bound::Unsealed, |ct| seal::bound_of(ct, &inst));
-            bound.insert(r.to_string(), b);
-            jobs.push((r.clone(), target_of(&t, &inst)));
+            let ct = seal::template_for_calls(&copy, &self.conns, &t.name);
+            bound.insert(r.to_string(), ct.as_ref().map_or(Bound::Unsealed, |ct| seal::bound_of(ct, &inst)));
+            jobs.push((r.clone(), ct.ok_or_else(|| unknown_connection(r).message).and_then(|ct| target_of(&ct, &inst, &copy.ca))));
         }
         let engine = self.new_engine(Arc::new(Overlay { values, bound, base: self.slot.clone() }))?;
         let cancel = Arc::new(AtomicBool::new(false));

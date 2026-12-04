@@ -24,7 +24,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::model::{Connections, Folders, Instance, Limits, OpenApiRef, Reads, Reference, Template};
+use crate::model::{Connections, FolderState, Folders, Instance, LastTest, Limits, OpenApiRef, Reads, Reference, Template};
 use crate::openapi::sha256_hex;
 use crate::secret::Bound;
 
@@ -38,6 +38,10 @@ const SHOWN_CHARS: usize = 200;
 pub const NOT_CONFIRMED: &str = "(not confirmed)";
 /// A side that has no value.
 pub const NONE: &str = "(none)";
+/// The first row of the drift of a vault written before the sealed copy existed (no copy): nothing is confirmed.
+pub const CONFIRM_ONCE: &str = "Confirm your connections for agents";
+/// That row's text.
+pub const CONFIRM_ONCE_NOW: &str = "Ferrum now protects these settings. Review and confirm them once.";
 
 /// The copy. See the module docs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -393,10 +397,14 @@ fn reads(r: Reads) -> String {
     }
 }
 
-fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Template>, sealed: Option<&Sealed>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) {
+fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Template>, sealed: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) {
     let Some(file) = file else {
         if let Some(c) = copy {
             out.push(format!("{name}: template"), "present".into(), NONE.into(), true, serde_json::json!([c, null]));
+            // Confirming it deletes the keys of every instance of it in `vault.bin`.
+            let d = out.0.last_mut().expect("pushed above");
+            d.removes_keys = true;
+            d.has_keys = keyed.is_none_or(|k| k.iter().any(|r| r.split('/').next() == Some(name)));
         }
         return;
     };
@@ -547,6 +555,10 @@ fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
 /// reads a CA file once (None: unreadable).
 pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Drift> {
     let mut out = Out(Vec::new());
+    if sealed.is_none() {
+        // A vault written by an older version: nothing is confirmed until the user reviewed it once.
+        out.push(CONFIRM_ONCE.into(), NOT_CONFIRMED.into(), CONFIRM_ONCE_NOW.into(), false, Value::Null);
+    }
     let empty = Sealed::default();
     let s = sealed.unwrap_or(&empty);
     let mut names: Vec<&str> = s.templates.keys().map(String::as_str).collect();
@@ -556,19 +568,18 @@ pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ke
         }
     }
     for name in names {
-        template_rows(&mut out, name, s.templates.get(name), files.template(name), Some(s), ca_bytes);
+        template_rows(&mut out, name, s.templates.get(name), files.template(name), Some(s), keyed, ca_bytes);
     }
+    let by_ref = file_instances(files);
     let mut refs: Vec<String> = s.instances.keys().cloned().collect();
-    for i in &files.instances {
-        let r = i.reference().to_string();
-        if !s.instances.contains_key(&r) {
-            refs.push(r);
+    for r in by_ref.keys() {
+        if !s.instances.contains_key(r) {
+            refs.push(r.clone());
         }
     }
     for r in refs {
-        let file = Reference::parse(&r).ok().and_then(|x| files.instance(&x));
         let has_keys = keyed.is_none_or(|k| k.contains(&r));
-        instance_rows(&mut out, &r, s.instances.get(&r), file, has_keys);
+        instance_rows(&mut out, &r, s.instances.get(&r), by_ref.get(&r).copied(), has_keys);
     }
     folder_rows(&mut out, folders, sealed);
     out.0
@@ -595,4 +606,92 @@ pub fn review(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, k
 /// values, not only the text shown).
 pub fn drift_digest(d: &[Drift]) -> String {
     sha256_hex(&serde_json::to_vec(d).unwrap_or_default())
+}
+
+/// The files' instances by reference (one lookup each, at 10 000 instances too).
+fn file_instances(files: &Connections) -> BTreeMap<String, &Instance> {
+    files.instances.iter().map(|i| (i.reference().to_string(), i)).collect()
+}
+
+/// The copy's template `name` as calls use it: the copy's members, and the files' `limits`
+/// (not sealed: the worst an edit does is more or fewer requests to the same sealed
+/// address; the defaults when the files lack the template).
+pub fn template_for_calls(sealed: &Sealed, files: &Connections, name: &str) -> Option<Template> {
+    let mut t = sealed.templates.get(name)?.clone();
+    t.name = name.to_string();
+    t.limits = files.template(name).map(|f| f.limits).unwrap_or_default();
+    Some(t)
+}
+
+/// The model agents and key-bearing calls are judged against: the copy's templates,
+/// instances, switches and grants only, with their labels, descriptions and notes from the
+/// copy. From the files it takes `limits` (see [`template_for_calls`]) and, of instances in
+/// both, `last_test` reduced to its outcome and status (the agent is told at most "last test
+/// failed (<status>)": the files' text and time are not passed on). A folder switch or read
+/// grant is ON only where BOTH the copy and `folders.json` say on: off in either is off.
+pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Connections, Folders) {
+    let mut c = Connections::default();
+    for name in sealed.templates.keys() {
+        c.templates.extend(template_for_calls(sealed, files, name));
+    }
+    let by_ref = file_instances(files);
+    for (r, s) in &sealed.instances {
+        let Ok(r) = Reference::parse(r) else { continue };
+        let Some(t) = sealed.templates.get(&r.template) else { continue };
+        if t.environment(&r.environment).is_none() || r.project.is_some() != t.has_projects {
+            continue;
+        }
+        let mut i = s.to_instance(&r);
+        i.last_test = by_ref.get(&r.to_string()).and_then(|f| f.last_test.as_ref()).map(|lt| LastTest { at: String::new(), status: lt.status, ms: None, ok: lt.ok, error: None });
+        c.instances.push(i);
+    }
+    let mut f = Folders::default();
+    for (k, s) in &sealed.folders {
+        let Some(file) = folders.0.get(k) else { continue };
+        let mut on: Vec<String> = Vec::new();
+        for t in &s.on {
+            if file.on.contains(t) && sealed.templates.contains_key(t) && !on.contains(t) {
+                on.push(t.clone());
+            }
+        }
+        let reads: BTreeMap<String, Reads> = s.grants.iter().filter(|g| file.reads.get(*g) == Some(&Reads::Allow)).map(|g| (g.clone(), Reads::Allow)).collect();
+        if !on.is_empty() || !reads.is_empty() {
+            f.0.insert(k.clone(), FolderState { on, reads, extra: Map::new() });
+        }
+    }
+    (c, f)
+}
+
+/// The copy equal to the files (Review and confirm): every template through [`sealable`],
+/// the digest of each CA file from `ca_bytes` (the reads the confirmed list was built from;
+/// an unreadable one gets no digest, so key-bearing calls with it are refused), every
+/// instance of a template of the files, and every switch and read grant of `folders.json`.
+pub fn of_files(files: &Connections, folders: &Folders, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> Sealed {
+    let mut s = Sealed::default();
+    for t in &files.templates {
+        s.templates.insert(t.name.clone(), sealable(t));
+        if let Some(p) = &t.ca_file
+            && let Some(b) = ca_bytes(p)
+        {
+            s.ca.insert(p.clone(), sha256_hex(&b));
+        }
+    }
+    for i in &files.instances {
+        if s.templates.contains_key(&i.template) {
+            s.instances.insert(i.reference().to_string(), SealedInstance::of(i));
+        }
+    }
+    for (k, f) in &folders.0 {
+        let mut on: Vec<String> = Vec::new();
+        for t in &f.on {
+            if !on.contains(t) {
+                on.push(t.clone());
+            }
+        }
+        let grants: Vec<String> = f.reads.iter().filter(|(_, r)| **r == Reads::Allow).map(|(p, _)| p.clone()).collect();
+        if !on.is_empty() || !grants.is_empty() {
+            s.folders.insert(k.clone(), FolderSeal { on, grants });
+        }
+    }
+    s
 }

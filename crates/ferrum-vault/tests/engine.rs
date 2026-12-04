@@ -3,7 +3,7 @@
 //! `secret_in_request`, encodings, size and time limits, faults, the gate, the log, the pool.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use ferrum_vault::engine::{
     FakeClock, Gate, Prepared, RateSpec, ReadPolicy, Response, SystemClock, Target, needs_approval,
 };
 use ferrum_vault::fake_http::{Fault, FakeServer, Script};
-use ferrum_vault::secret::{MemorySecrets, SecretId, SecretSource, SecretValue};
+use ferrum_vault::secret::{Bound, MemorySecrets, SecretId, SecretSource, SecretValue};
 use serde_json::json;
 
 const TOKEN: &str = "tok-0123456789abcdef/+=";
@@ -423,7 +423,8 @@ fn tls_rig(cert: &str, key: &str, ca: Option<&str>) -> (FakeServer, Arc<Engine>,
     let server = FakeServer::start_tls(Script::default(), &f.join(cert), &f.join(key)).unwrap();
     let engine = Engine::new(secrets(), Arc::new(SystemClock::new()), EngineConfig { os_roots: true, ..EngineConfig::default() });
     let mut target = Target::new("svc/app/stage", &server.origin(), bearer());
-    target.ca_file = ca.map(|c| f.join(c));
+    // A target carries its CA file with the digest sealed for it (`Target.ca`)
+    target.ca = ca.map(|c| (f.join(c), ferrum_vault::seal::ca_digest(&f.join(c)).unwrap()));
     (server, engine, target)
 }
 
@@ -448,9 +449,88 @@ fn tls_untrusted_fails_and_the_ca_file_makes_it_pass() {
 
     // A CA file that cannot be read fails the call; it does not fall back.
     let (_server, engine, mut target) = tls_rig("server.pem", "server.key", None);
-    target.ca_file = Some(fixtures().join("missing.pem"));
+    // `Target.ca` replaces `ca_file` (the digest of a file that is not there is none)
+    target.ca = Some((fixtures().join("missing.pem"), String::new()));
     let e = engine.call(&target, &AgentRequest::get("/echo"), &ctx(), &AllowAll).unwrap_err();
     assert_eq!(e.code, Code::TlsFailed, "{e:?}");
+}
+
+/// The CA bytes whose digest was checked are the bytes rustls gets: the file replaced right
+/// after the engine's one read (a test hook) changes nothing for this call, and the next
+/// call is refused on the digest; the replaced bytes are never used.
+#[test]
+fn the_ca_bytes_checked_are_the_bytes_used() {
+    let f = fixtures();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::copy(f.join("ca.pem"), &ca).unwrap();
+    let (server, engine, mut target) = tls_rig("server.pem", "server.key", None);
+    target.ca = Some((ca.clone(), ferrum_vault::seal::ca_digest(&ca).unwrap()));
+    // after the read, the file holds a CA that does not trust the server
+    ferrum_vault::engine::http::replace_after_read(&ca, std::fs::read(f.join("untrusted.pem")).unwrap());
+    let resp = engine.call(&target, &AgentRequest::get("/echo"), &ctx(), &AllowAll).unwrap();
+    assert_eq!(resp.status, 200, "the checked bytes were used");
+    assert_eq!(std::fs::read(&ca).unwrap(), std::fs::read(f.join("untrusted.pem")).unwrap(), "the hook replaced the file");
+    let e = engine.call(&target, &AgentRequest::get("/echo"), &ctx(), &AllowAll).unwrap_err();
+    assert_eq!(e.code, Code::BadBaseUrl, "{e:?}");
+    assert_eq!(e.message, "the CA file of svc changed since you confirmed it");
+    assert_eq!(server.requests().len(), 1, "the replaced bytes were never used");
+}
+
+// ----------------------------------------------------------------------------- the sealed binding
+
+/// A source that binds its keys as told and counts every read of a secret.
+struct Counting {
+    inner: MemorySecrets,
+    bound: Bound,
+    reads: AtomicUsize,
+}
+
+impl SecretSource for Counting {
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+    fn secret(&self, id: &SecretId) -> Option<SecretValue> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.secret(id)
+    }
+    fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
+        self.inner.for_each_secret(f)
+    }
+    fn bound(&self, _reference: &str) -> Bound {
+        self.bound.clone()
+    }
+}
+
+#[test]
+fn credentials_refuse_an_unsealed_or_moved_base() {
+    let server = FakeServer::start(Script::default()).unwrap();
+    let base = format!("{}/api", server.origin());
+    let basic = Auth::Basic { user: BasicUser::Secret("public_key".into()), password_field: "secret_key".into() };
+    let run = |bound: Bound| {
+        let src = Arc::new(Counting { inner: secrets().lock().unwrap().clone(), bound, reads: AtomicUsize::new(0) });
+        let engine = Engine::new(src.clone(), Arc::new(SystemClock::new()), EngineConfig { os_roots: false, ..EngineConfig::default() });
+        let target = Target::new("svc/app/stage", &base, basic.clone());
+        let r = engine.call(&target, &AgentRequest::get("/echo"), &ctx(), &AllowAll);
+        (r, src.reads.load(Ordering::SeqCst))
+    };
+    let moved = format!("{}/other/", server.origin());
+    for bound in [Bound::Unsealed, Bound::Sealed { base: moved }, Bound::Sealed { base: "http://127.0.0.2:1/api".into() }] {
+        let (r, reads) = run(bound.clone());
+        let e = r.unwrap_err();
+        assert_eq!(e.code, Code::BadBaseUrl, "{bound:?}: {e:?}");
+        assert_eq!(e.message, "svc/app/stage changed since you last confirmed it; open Vault to review it");
+        assert_eq!(reads, 0, "{bound:?}: no secret was read");
+    }
+    assert!(server.requests().is_empty(), "nothing was sent");
+    // the sealed base itself (normalised) is accepted
+    let sealed = ferrum_vault::seal::normalise_base(&base).unwrap();
+    let (r, reads) = run(Bound::Sealed { base: sealed });
+    assert_eq!(r.unwrap().status, 200);
+    assert!(reads > 0);
+    let (r, _) = run(Bound::NotBound);
+    assert_eq!(r.unwrap().status, 200, "a test source binds nothing");
+    assert_eq!(server.requests().len(), 2);
 }
 
 // ----------------------------------------------------------------------------- masking

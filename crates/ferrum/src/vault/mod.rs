@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, previous: Default::default(), dir: None, notices: vec![said.into()] };
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, previous: Default::default(), drift: Vec::new(), dir: None, notices: vec![said.into()] };
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -700,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, previous: Default::default(), dir: None, notices: Vec::new() })), ..Default::default() };
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, previous: Default::default(), drift: Vec::new(), dir: None, notices: Vec::new() })), ..Default::default() };
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }

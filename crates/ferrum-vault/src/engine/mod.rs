@@ -28,7 +28,7 @@ pub use request::{AgentRequest, Prepared};
 
 use crate::log::{CallLog, LogEntry};
 use crate::model::Reference;
-use crate::secret::{SecretId, SecretSource, SecretValue};
+use crate::secret::{Bound, SecretId, SecretSource, SecretValue};
 
 // ---------------------------------------------------------------------------------------
 // Secrets: the `SecretSource`, shared with the workers.
@@ -132,8 +132,10 @@ pub struct Target {
     pub agent_headers: Vec<String>,
     pub allow_http: bool,
     pub allow_encoded_slash: bool,
-    /// A PEM file of extra CA certificates trusted for this template.
-    pub ca_file: Option<PathBuf>,
+    /// A PEM file of extra CA certificates trusted for this template, and the SHA-256 (hex)
+    /// of its bytes as the sealed copy holds it: the file is read once per call, and those
+    /// bytes are used only when their digest is this one (`http::read_ca_file`).
+    pub ca: Option<(PathBuf, String)>,
     pub limits: RateSpec,
     /// The whole call, seconds (1-120).
     pub timeout_secs: u64,
@@ -160,7 +162,7 @@ impl Target {
             agent_headers: Vec::new(),
             allow_http: false,
             allow_encoded_slash: false,
-            ca_file: None,
+            ca: None,
             limits: RateSpec::default(),
             timeout_secs: 30,
             reads: ReadPolicy::Ask,
@@ -447,8 +449,17 @@ impl Engine {
     pub fn call(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, gate: &dyn Gate) -> Result<Response, CallError> {
         let started = std::time::Instant::now();
         let mut logged_path = None;
-        let masks = self.masks(target);
-        let mut result = self.call_inner(target, req, ctx, gate, &masks, &mut logged_path);
+        // The binding first: a target whose keys are not bound to its base reads none of
+        // them (not even the `basic` pair for the masks).
+        let bound = self.binding(target);
+        let masks = match bound {
+            Ok(()) => self.masks(target),
+            Err(_) => Masks { vault: self.masker(), pair: None },
+        };
+        let mut result = match bound {
+            Ok(()) => self.call_inner(target, req, ctx, gate, &masks, &mut logged_path),
+            Err(e) => Err(e),
+        };
         // Every text that leaves the engine is masked, errors included.
         let masker = Some(&masks);
         if let Err(e) = &mut result {
@@ -516,6 +527,11 @@ impl Engine {
                 format!("the request contains a stored secret ({label}); the agent never needs one"),
             ));
         }
+        // The CA file: ONE read, its digest checked against the copy's, and those bytes used.
+        let ca = match &target.ca {
+            Some((p, digest)) => Some(http::read_ca_file(p, digest, &target.template).map_err(send_error)?),
+            None => None,
+        };
         let creds = self.credentials(target)?;
         match gate.decide(&prepared) {
             Decision::Allow => {}
@@ -555,7 +571,7 @@ impl Engine {
             body: prepared.body.as_deref(),
             timeout: Duration::from_secs(target.timeout_secs.clamp(1, 120)),
             https: url.starts_with("https://"),
-            ca_file: target.ca_file.as_deref(),
+            ca: ca.as_deref(),
         };
         let mut retries = 0;
         let raw = loop {
@@ -605,7 +621,24 @@ impl Engine {
         Ok(self.response(masker, &prepared, raw, started.elapsed().as_millis() as u64))
     }
 
-    /// The credentials of a target, read from the vault.
+    /// Where the source binds the target's keys: refused,
+    /// before any secret is read, when they are bound to no base (`Unsealed`: not in the
+    /// sealed copy) or to another base than the target's (an edit outside Ferrum). The
+    /// service builds targets from the copy; this is the second line.
+    fn binding(&self, target: &Target) -> Result<(), CallError> {
+        let ok = match self.secrets.bound(&target.reference) {
+            Bound::NotBound => true,
+            Bound::Unsealed => false,
+            Bound::Sealed { base } => crate::seal::normalise_base(&target.base_url).is_some_and(|b| b == base),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(CallError::new(Code::BadBaseUrl, format!("{} changed since you last confirmed it; open Vault to review it", target.reference)))
+        }
+    }
+
+    /// The credentials of a target, read from the vault (after [`Engine::binding`]).
     fn credentials(&self, target: &Target) -> Result<Creds, CallError> {
         let reference = Reference::parse(&target.reference)
             .map_err(|e| CallError::new(Code::BadRequest, format!("{} is not a connection reference: {e}", target.reference)))?;
@@ -799,6 +832,7 @@ fn send_error(e: http::SendError) -> CallError {
         S::Lost(m) => CallError::new(Code::ConnectionLost, m),
         S::Tls(m) => CallError::new(Code::TlsFailed, m),
         S::CaFile(m) => CallError::new(Code::TlsFailed, m),
+        S::CaChanged(m) => CallError::new(Code::BadBaseUrl, m),
         S::Other(m) => CallError::new(Code::ConnectionLost, m),
         S::TooLarge { status, headers } => CallError {
             code: Code::TooLarge,
