@@ -278,7 +278,7 @@ fn rename(wb: &mut Workbench, a: &Value) {
                 return;
             }
             with_existing_vault(wb, cx, move |wb, _| {
-                send(wb, Command::RenameTemplate { from, to }, shown);
+                send(wb, Command::RenameTemplate { from, seen: None, to }, shown);
             });
         });
     } else if let Some((template, from)) = key.strip_prefix("p:").and_then(|k| k.split_once('/')).map(|(t, p)| (t.to_string(), p.to_string())) {
@@ -308,7 +308,7 @@ fn duplicate(wb: &mut Workbench, a: &Value) {
             wb.notify(Level::Error, &sentence(&e.0));
             return;
         }
-        send(wb, Command::DuplicateTemplate { from, to }, shown);
+        send(wb, Command::DuplicateTemplate { from, seen: None, to }, shown);
     });
 }
 
@@ -338,7 +338,7 @@ fn set_folder(wb: &mut Workbench, template: String, on: Option<bool>, confirmed:
     let on = on.unwrap_or_else(|| !snap.folders.is_on(&folder, &template));
     let first = on && !confirmed && !snap.folders.0.contains_key(&folder);
     let send_it = move |wb: &mut Workbench, folder: String, template: String| {
-        send(wb, Command::SetFolder { folder, template, on }, shown);
+        send(wb, Command::SetFolder { folder, template, seen: None, on }, shown);
     };
     if !first {
         send_it(wb, folder, template);

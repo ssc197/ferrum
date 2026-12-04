@@ -864,7 +864,7 @@ fn save(wb: &mut Workbench) {
     f.saving = true;
     f.error = None;
     let name = template.name.clone();
-    send(wb, Command::SaveTemplate { template, replaces }, move |wb, _cx, r| {
+    send(wb, Command::SaveTemplate { template, ca_seen: None, replaces }, move |wb, _cx, r| {
         let c = st(wb);
         let Some(f) = c.form.as_mut().filter(|f| f.saving) else { return };
         f.saving = false;

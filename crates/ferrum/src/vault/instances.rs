@@ -429,12 +429,12 @@ fn save(wb: &mut Workbench, snap: &Snapshot, d: Draft, r: &Reference, test_first
     // what Edit starts again from: names and plain values, no secret
     let again = Draft { mode, template, project, label, environment, secrets: Vec::new(), plain, plain_asked: 0, vars, vars_asked: 0, loaded: true };
     if !test_first {
-        send(wb, Command::SaveInstance { instance, secrets, keep_previous, test_first }, shown);
+        send(wb, Command::SaveInstance { instance, secrets, keep_previous, seen: None, test_first }, shown);
         return;
     }
     // The keys wait in the service while the test runs: turning Vault off now would lose them.
     super::st(wb).save_tests += 1;
-    let sent = send(wb, Command::SaveInstance { instance, secrets, keep_previous, test_first }, move |wb, _cx, r| {
+    let sent = send(wb, Command::SaveInstance { instance, secrets, keep_previous, seen: None, test_first }, move |wb, _cx, r| {
         let c = super::st(wb);
         c.save_tests = c.save_tests.saturating_sub(1);
         match r {
@@ -542,7 +542,7 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
             DONE => {
                 let unchanged = st(wb).snap.as_deref().and_then(|s| s.connections.instance(&inst.reference())) == Some(&inst);
                 if !unchanged {
-                    send(wb, Command::SaveInstance { instance: inst, secrets: Vec::new(), keep_previous: false, test_first: false }, shown);
+                    send(wb, Command::SaveInstance { instance: inst, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }, shown);
                 }
             }
             id => {

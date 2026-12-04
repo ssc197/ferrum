@@ -578,7 +578,7 @@ fn apply(wb: &mut Workbench, cx: &mut Cx) {
     if !(u.test_first.get() && p.can_test) {
         u.stage = Stage::Applying;
         let then = move |wb: &mut Workbench, _cx: &mut Cx| {
-            send(wb, Command::ImportApply { import, test_first: false }, move |wb, cx, r| applied(wb, cx, import, r));
+            send(wb, Command::ImportApply { import, seen: None, test_first: false }, move |wb, cx, r| applied(wb, cx, import, r));
         };
         return with_vault_or(wb, cx, then, abort);
     }

@@ -9,6 +9,7 @@ pub mod common;
 
 use ferrum_vault::fake_http::{CatalogKey, Script};
 use ferrum_vault::model::{Connections, FieldInfo, Instance, Reference, Template};
+use ferrum_vault::seal::{Sealed, SealedInstance, sealable};
 use ferrum_vault::secret::{SecretId, SecretValue};
 #[cfg(windows)]
 use ferrum_vault::service::key_account;
@@ -183,6 +184,11 @@ pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
     }
     let today = ferrum_vault::today_utc();
     let mut changes = Vec::new();
+    // What the app would have sealed: the seeded templates and instances are in the copy.
+    let mut sealed = Sealed::default();
+    for t in templates {
+        sealed.templates.insert(t.name.clone(), sealable(t));
+    }
     for (reference, fields) in keys {
         let r = Reference::parse(reference).expect("a reference");
         let mut inst = Instance::new(&r);
@@ -190,11 +196,15 @@ pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
             inst.fields_set.insert(f.to_string(), FieldInfo { len: v.len(), changed: today.clone() });
             changes.push(Change::Set { id: SecretId::conn(&r, f), value: SecretValue::from_str_copy(v), keep_previous: false, changed: today.clone() });
         }
+        sealed.instances.insert(r.to_string(), SealedInstance::of(&inst));
         conns.upsert_instance(inst).expect("a valid instance");
     }
     dir.save_connections(&conns).expect("connections.json");
     let mut vault = open_or_create_vault(e, &dir);
-    vault.apply(changes).expect("the vault write");
+    let mut copy = vault.sealed().cloned().unwrap_or_default();
+    copy.templates.extend(sealed.templates);
+    copy.instances.extend(sealed.instances);
+    vault.apply_sealed(changes, Some(copy)).expect("the vault write");
 }
 
 #[cfg(windows)]

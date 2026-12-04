@@ -59,7 +59,7 @@ fn save_as(k: &CatalogKey, pair: &CatalogKey) -> Command {
             ("secret_key".into(), SecretValue::from_str_copy(&pair.secret_key)),
         ],
         keep_previous: false,
-        test_first: false,
+        seen: None, test_first: false,
     }
 }
 
@@ -103,7 +103,7 @@ impl Fixture {
         let mut f = Fixture { d, cfg, ks, server, keys, s, rx, last: None, progress: Vec::new(), early: Vec::new() };
         f.run(Command::Load).unwrap();
         let t = template(&f.server.origin());
-        f.run(Command::SaveTemplate { template: t, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { template: t, ca_seen: None, replaces: None }).unwrap();
         f
     }
 
@@ -155,7 +155,7 @@ impl Fixture {
     }
 
     fn apply(&mut self, import: u64, test_first: bool) -> Result<(ApplyReportOf, usize, u64), Failure> {
-        match self.run(Command::ImportApply { import, test_first })? {
+        match self.run(Command::ImportApply { import, seen: None, test_first })? {
             Outcome::Imported { report, failed_tests, vault_writes, .. } => {
                 Ok((ApplyReportOf { new: report.new, replaced: report.replaced, unchanged: report.unchanged, errors: report.errors }, failed_tests, vault_writes))
             }
@@ -218,7 +218,7 @@ fn the_150_row_file_is_one_vault_write() {
     assert_eq!(writes, 1);
     assert_eq!(f.count(), 150);
     // The import is gone after it was applied.
-    assert_eq!(f.run(Command::ImportApply { import: p.import, test_first: false }).unwrap_err().code, FailureCode::Gone);
+    assert_eq!(f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap_err().code, FailureCode::Gone);
     // The keys work.
     let r = reference_of(&f.keys[7].clone());
     assert_eq!(f.test_one(&r), Some(200));
@@ -243,7 +243,7 @@ fn a_second_import_is_unchanged_and_a_changed_key_replaces() {
     assert_eq!((p.summary.unchanged, p.summary.new, p.summary.replace), (150, 0, 0));
     // Nothing can be imported: Import is unavailable and nothing is written.
     let before = f.vault_bytes();
-    assert_eq!(f.run(Command::ImportApply { import: p.import, test_first: false }).unwrap_err().code, FailureCode::Invalid);
+    assert_eq!(f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap_err().code, FailureCode::Invalid);
     assert_eq!(f.vault_bytes(), before);
     let changed = [0usize, 1, 2, 20, 40, 60, 80, 100, 120];
     let text = csv_with(|i, l| if changed.contains(&i) { rotated(l) } else { l.to_string() });
@@ -292,7 +292,7 @@ fn test_first_imports_only_the_keys_that_pass() {
     let wrong = [5usize, 70, 149];
     let text = csv_with(|i, l| if wrong.contains(&i) { rotated(l) } else { l.to_string() });
     let p = f.parse_text("keys.csv", &text);
-    let id = f.s.send(Command::ImportApply { import: p.import, test_first: true });
+    let id = f.s.send(Command::ImportApply { import: p.import, seen: None, test_first: true });
     let (report, failed, writes) = match f.wait(id).unwrap() {
         Outcome::Imported { report, failed_tests, vault_writes, .. } => (report, failed_tests, vault_writes),
         o => panic!("{o:?}"),
@@ -316,7 +316,7 @@ fn cancel_stops_a_test_first_import_and_writes_nothing() {
         sc.faults.insert("catalog".into(), Fault { delay_ms: 2000, ..Fault::default() });
     });
     let p = f.parse_text("keys.csv", CSV);
-    let id = f.s.send(Command::ImportApply { import: p.import, test_first: true });
+    let id = f.s.send(Command::ImportApply { import: p.import, seen: None, test_first: true });
     f.run(Command::CancelTests { run: id }).unwrap();
     match f.wait(id) {
         Ok(Outcome::Tests { cancelled: true, .. }) => {}
@@ -326,7 +326,7 @@ fn cancel_stops_a_test_first_import_and_writes_nothing() {
     assert!(f.vault_bytes().is_none());
     // The import is still there; it can be discarded.
     f.run(Command::ImportDiscard { import: p.import }).unwrap();
-    assert_eq!(f.run(Command::ImportApply { import: p.import, test_first: false }).unwrap_err().code, FailureCode::Gone);
+    assert_eq!(f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap_err().code, FailureCode::Gone);
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn odd_files_never_write_anything() {
         Err(e) => assert_eq!(e.code, FailureCode::Invalid, "{e:?}"),
         Ok(p) => {
             assert_eq!(p.summary.new + p.summary.replace, 0);
-            assert_eq!(f.run(Command::ImportApply { import: p.import, test_first: false }).unwrap_err().code, FailureCode::Invalid);
+            assert_eq!(f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap_err().code, FailureCode::Invalid);
         }
     }
 
@@ -398,7 +398,7 @@ fn odd_files_never_write_anything() {
     let bad = "project,env,public_key,secret_key\nx,nowhere,pk-ex-0000000001,sk-ex-canary-0000000001\n";
     let p = f.parse_text("bad.csv", bad);
     assert_eq!(p.summary.errors, 1);
-    let e = f.run(Command::ImportApply { import: p.import, test_first: false }).unwrap_err();
+    let e = f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap_err();
     assert_eq!(e.code, FailureCode::Invalid);
 
     assert_eq!(f.vault_bytes().as_deref(), Some(vault.as_slice()));
@@ -410,7 +410,7 @@ fn a_template_deleted_under_a_preview_imports_nothing() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
     let p = f.parse_text("keys.csv", CSV);
     f.run(Command::DeleteTemplate { name: "catalogs".into() }).unwrap();
-    let e = f.run(Command::ImportApply { import: p.import, test_first: false }).unwrap_err();
+    let e = f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap_err();
     assert_eq!(e.code, FailureCode::Gone);
     assert!(f.snap().connections.templates.is_empty());
     assert!(f.snap().connections.instances.is_empty());
@@ -418,12 +418,12 @@ fn a_template_deleted_under_a_preview_imports_nothing() {
 
     // An environment removed under a preview: its rows are error rows.
     let t = template(&f.server.origin());
-    f.run(Command::SaveTemplate { template: t.clone(), replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { template: t.clone(), ca_seen: None, replaces: None }).unwrap();
     let p = f.parse_text("keys.csv", CSV);
     assert_eq!(p.summary.new, 150);
     let mut t2 = t;
     t2.environments.retain(|e| e.name != "tst");
-    f.run(Command::SaveTemplate { template: t2, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { template: t2, ca_seen: None, replaces: Some("catalogs".into()) }).unwrap();
     let (report, _, _) = f.apply(p.import, false).unwrap();
     assert_eq!((report.new, report.errors), (100, 50));
     assert_eq!(f.count(), 100);
@@ -446,13 +446,13 @@ fn the_file_is_not_kept() {
 #[test]
 fn set_folder_writes_folders_json() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
-    f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), on: true }).unwrap();
+    f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), seen: None, on: true }).unwrap();
     assert!(f.snap().folders.is_on("/w", "catalogs"));
     let text = std::fs::read_to_string(f.root().join("folders.json")).unwrap();
     assert!(text.contains("catalogs"), "{text}");
-    f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), on: false }).unwrap();
+    f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), seen: None, on: false }).unwrap();
     assert!(!f.snap().folders.is_on("/w", "catalogs"));
-    assert_eq!(f.run(Command::SetFolder { folder: "/w".into(), template: "nothing".into(), on: true }).unwrap_err().code, FailureCode::Gone);
+    assert_eq!(f.run(Command::SetFolder { folder: "/w".into(), template: "nothing".into(), seen: None, on: true }).unwrap_err().code, FailureCode::Gone);
 }
 
 #[test]
@@ -539,8 +539,8 @@ fn rename_template_moves_the_secrets() {
     for k in &keys {
         f.run(save_as(k, k)).unwrap();
     }
-    f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), on: true }).unwrap();
-    f.run(Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() }).unwrap();
+    f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), seen: None, on: true }).unwrap();
+    f.run(Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() }).unwrap();
     assert!(f.snap().connections.template("catalogs").is_none());
     assert_eq!(f.snap().connections.instances_of("towns").count(), 3);
     assert!(f.snap().folders.is_on("/w", "towns"));
@@ -548,11 +548,11 @@ fn rename_template_moves_the_secrets() {
     let towns = reference("towns/catalog/stage");
     assert_eq!(f.test_one(&towns), Some(200));
     // Duplicate copies the template only.
-    f.run(Command::DuplicateTemplate { from: "towns".into(), to: "cities".into() }).unwrap();
+    f.run(Command::DuplicateTemplate { from: "towns".into(), seen: None, to: "cities".into() }).unwrap();
     assert!(f.snap().connections.template("cities").is_some());
     assert_eq!(f.snap().connections.instances_of("cities").count(), 0);
-    assert_eq!(f.run(Command::RenameTemplate { from: "towns".into(), to: "cities".into() }).unwrap_err().code, FailureCode::Invalid);
-    assert_eq!(f.run(Command::RenameTemplate { from: "gone".into(), to: "other".into() }).unwrap_err().code, FailureCode::Gone);
+    assert_eq!(f.run(Command::RenameTemplate { from: "towns".into(), seen: None, to: "cities".into() }).unwrap_err().code, FailureCode::Invalid);
+    assert_eq!(f.run(Command::RenameTemplate { from: "gone".into(), seen: None, to: "other".into() }).unwrap_err().code, FailureCode::Gone);
     // Rename a project.
     f.run(Command::RenameProject { template: "towns".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
     assert!(f.snap().connections.instance(&towns).is_none());
@@ -590,7 +590,7 @@ fn a_rename_drops_a_result_in_flight() {
     f.run(save_as(&k, &k)).unwrap();
     let old = reference_of(&k);
     let run = f.s.send(Command::Test { refs: vec![old.clone()] });
-    f.run(Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() }).unwrap();
+    f.run(Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() }).unwrap();
     assert!(matches!(f.wait(run), Ok(Outcome::Tests { done: 1, .. })));
     let new = reference("towns/catalog/stage");
     assert!(f.snap().connections.instance(&old).is_none(), "the old name is not recreated");
@@ -631,8 +631,8 @@ fn a_template_rename_round_trip_drops_a_result_in_flight() {
 
     let run = f.s.send(Command::Test { refs: vec![r.clone()] });
     sent(&f, 1);
-    f.run(Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() }).unwrap();
-    f.run(Command::RenameTemplate { from: "towns".into(), to: "catalogs".into() }).unwrap();
+    f.run(Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() }).unwrap();
+    f.run(Command::RenameTemplate { from: "towns".into(), seen: None, to: "catalogs".into() }).unwrap();
     assert_eq!(f.snap().connections.instance(&r).unwrap().fields_set, fields, "the round trip keeps the fields");
     assert!(matches!(f.wait(run), Ok(Outcome::Tests { done: 1, failed: 0, .. })), "the stale result is a pass");
     assert!(f.snap().connections.instance(&r).unwrap().last_test.is_none(), "template round trip: a stale result was written");
@@ -694,7 +694,7 @@ fn a_locked_vault_refuses_and_writes_nothing() {
     let files = |f: &Fixture| (f.vault_bytes(), std::fs::read(f.root().join("connections.json")).unwrap());
     let before = files(&f);
     let commands = [
-        Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() },
+        Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() },
         Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() },
         Command::RestorePrevious { template: "catalogs".into(), project: None, environment: None },
         Command::ForgetPrevious { template: "catalogs".into(), project: None, environment: None },

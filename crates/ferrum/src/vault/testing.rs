@@ -86,7 +86,7 @@ pub fn start_run(wb: &mut Workbench, cx: &mut Cx, scope: Scope, origin: Origin) 
     let total = scope.refs.len();
     let (command, then) = match origin {
         Origin::View => (Command::Test { refs: scope.refs }, None),
-        Origin::Import { import, then } => (Command::ImportApply { import, test_first: true }, Some(then)),
+        Origin::Import { import, then } => (Command::ImportApply { import, seen: None, test_first: true }, Some(then)),
     };
     // shared with the callback: when the command could not be sent, `then` still gets its
     // answer (the service stopped) instead of being dropped

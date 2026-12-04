@@ -1,0 +1,507 @@
+//! The sealed copy of the security model.
+//!
+//! `vault.bin`'s authenticated plaintext carries a copy of what decides where a key goes and
+//! what an agent may do: every template as the user last saved or confirmed it (through
+//! [`sealable`]), each instance's label, base URL, variables and plain values, the folder
+//! switches and read grants, and the SHA-256 of each CA file. The plain files
+//! (`connections.json`, `folders.json`) are for display and for the forms; agents and
+//! key-bearing calls are judged against the copy only.
+//!
+//! * The copy is written only by the vault service, on the user's own action, with the vault
+//!   open. A save applies its own change to the copy, never the files' model.
+//! * [`drift`] compares the files with the copy, one row per field, old and new values shown
+//!   (never a key: neither side holds one). A difference where the copy has the entry (an
+//!   entry missing from the files included) is **changed** and refuses saving; an entry only
+//!   in the files is **unconfirmed** and exists for nobody until the user reviewed it.
+//! * `limits` are not sealed (the worst an edit does is more or fewer requests to the same
+//!   sealed address); members this build does not know (`extra`) are not sealed by it, but
+//!   one a newer build sealed is compared.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::model::{Connections, Folders, Instance, Limits, OpenApiRef, Reads, Reference, Template};
+use crate::openapi::sha256_hex;
+use crate::secret::Bound;
+
+/// The largest CA file read (larger is refused, never cut).
+pub const MAX_CA_FILE: u64 = 1024 * 1024;
+
+/// Text values shown in a drift row are cut at this many characters (with the count).
+const SHOWN_CHARS: usize = 200;
+
+/// The value of the side of a row whose entry the copy does not hold.
+pub const NOT_CONFIRMED: &str = "(not confirmed)";
+/// A side that has no value.
+pub const NONE: &str = "(none)";
+
+/// The copy. See the module docs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sealed {
+    /// The whole Template as the user last saved or confirmed it, through [`sealable`]
+    /// (limits and unknown members cleared, `openapi` reduced to its `sha256`; every other
+    /// member kept, `description` included, so a member added later is sealed by default).
+    #[serde(default)]
+    pub templates: BTreeMap<String, Template>,
+    /// Reference (as text) → its sealed fields.
+    #[serde(default)]
+    pub instances: BTreeMap<String, SealedInstance>,
+    /// Folder key → its switches and read grants.
+    #[serde(default)]
+    pub folders: BTreeMap<String, FolderSeal>,
+    /// CA path → SHA-256 (hex) of its bytes when sealed.
+    #[serde(default)]
+    pub ca: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedInstance {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub plain: BTreeMap<String, String>,
+}
+
+impl SealedInstance {
+    pub fn of(i: &Instance) -> Self {
+        SealedInstance { label: i.label.clone(), base_url: i.base_url.clone(), vars: i.vars.clone(), plain: i.plain.clone() }
+    }
+
+    /// The instance `r` with these fields (nothing else set).
+    pub fn to_instance(&self, r: &Reference) -> Instance {
+        let mut i = Instance::new(r);
+        i.label = self.label.clone();
+        i.base_url = self.base_url.clone();
+        i.vars = self.vars.clone();
+        i.plain = self.plain.clone();
+        i
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSeal {
+    #[serde(default)]
+    pub on: Vec<String>,
+    /// Read grant patterns (`folders.json`'s `reads` entries set to `allow`).
+    #[serde(default)]
+    pub grants: Vec<String>,
+}
+
+impl Sealed {
+    /// The sealed instance `r` as an [`Instance`].
+    pub fn instance(&self, r: &Reference) -> Option<Instance> {
+        self.instances.get(&r.to_string()).map(|s| s.to_instance(r))
+    }
+
+    /// Where the keys of `reference` may go: the effective base URL of the sealed instance
+    /// against the sealed template, normalised. Unsealed when either is not in the copy or
+    /// the base does not parse.
+    pub fn bound(&self, reference: &str) -> Bound {
+        let Ok(r) = Reference::parse(reference) else { return Bound::Unsealed };
+        match (self.templates.get(&r.template), self.instance(&r)) {
+            (Some(t), Some(i)) => bound_of(t, &i),
+            _ => Bound::Unsealed,
+        }
+    }
+
+    /// Remove a template and everything of it: its instances, switches and grants.
+    pub fn remove_template(&mut self, name: &str) {
+        self.templates.remove(name);
+        self.instances.retain(|r, _| r.split('/').next() != Some(name));
+        self.drop_switches(name);
+    }
+
+    /// Drop the template's folder switches and read grants
+    /// Empty folders go.
+    pub fn drop_switches(&mut self, name: &str) {
+        for f in self.folders.values_mut() {
+            f.on.retain(|t| t != name);
+            f.grants.retain(|g| g.split('/').next() != Some(name));
+        }
+        self.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+    }
+}
+
+/// [`Sealed::bound`] of the instance `i` against the template `t`.
+pub fn bound_of(t: &Template, i: &Instance) -> Bound {
+    match t.effective_base_url(i).ok().and_then(|u| normalise_base(&u)) {
+        Some(base) => Bound::Sealed { base },
+        None => Bound::Unsealed,
+    }
+}
+
+/// A template as the copy holds it: `limits` and unknown members (`extra`, also of each
+/// environment) cleared, `openapi` reduced to its `sha256`; every other member kept.
+pub fn sealable(t: &Template) -> Template {
+    let mut s = t.clone();
+    s.limits = Limits::default();
+    s.extra = Map::new();
+    for e in &mut s.environments {
+        e.extra = Map::new();
+    }
+    s.openapi = t.openapi.as_ref().map(|o| OpenApiRef { source: String::new(), fetched: None, sha256: o.sha256.clone(), operations: None, extra: Map::new() });
+    s
+}
+
+/// One read of a CA file: a regular file of at most 1 MiB (larger or unreadable: Err).
+pub fn read_ca(path: &Path) -> io::Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // never wait on a FIFO swapped in after the check
+        o.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = o.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut b = Vec::new();
+    f.take(MAX_CA_FILE + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > MAX_CA_FILE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "larger than 1 MiB"));
+    }
+    Ok(b)
+}
+
+/// One read of a CA file ([`read_ca`]) and the SHA-256 (hex) of those bytes.
+pub fn ca_digest(path: &Path) -> io::Result<String> {
+    read_ca(path).map(|b| sha256_hex(&b))
+}
+
+/// A base URL as keys are bound to it: parsed (host lower case and in ASCII form, default
+/// port omitted); None for one with user info or a fragment, or one that does not parse.
+pub fn normalise_base(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() || u.host_str().is_none() {
+        return None;
+    }
+    Some(u.to_string())
+}
+
+/// One difference between the files and the copy. See [`drift`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drift {
+    /// The field: `catalogs: fixed headers`, `catalogs/catalog/tst: base URL`, `/w: catalogs switch`.
+    pub what: String,
+    /// The copy's value ([`NOT_CONFIRMED`] when the copy does not have the entry).
+    pub was: String,
+    /// The files' value ([`NONE`] when the files do not have it).
+    pub now: String,
+    /// The copy has the entry (a missing file side included): saving is refused.
+    pub changed: bool,
+    /// The instance has stored keys (as the files record them).
+    pub has_keys: bool,
+    /// Confirming this row deletes the instance's keys (it is missing from the files).
+    pub removes_keys: bool,
+}
+
+/// Text cut at 200 characters, with the count when cut.
+fn cut(s: &str) -> String {
+    let n = s.chars().count();
+    if n <= SHOWN_CHARS {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(SHOWN_CHARS).collect();
+    format!("{head}… ({n} characters)")
+}
+
+/// A base URL as shown: no user info, no fragment, the host in ASCII form (placeholders kept).
+fn show_base(s: &str) -> String {
+    let Some(i) = s.find("://") else { return cut(s) };
+    let (scheme, rest) = (&s[..i + 3], &s[i + 3..]);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if (h.ends_with(']') || !h.contains(':')) && p.bytes().all(|b| b.is_ascii_digit()) => (h, format!(":{p}")),
+        _ => (authority, String::new()),
+    };
+    let host = url::Host::parse(host).map(|h| h.to_string()).unwrap_or_else(|_| host.to_ascii_lowercase());
+    let tail = tail.split('#').next().unwrap_or("");
+    cut(&format!("{scheme}{host}{port}{tail}"))
+}
+
+fn label_of(member: &str) -> &str {
+    match member {
+        "description" => "description",
+        "base_url" => "base URL",
+        "has_projects" => "projects",
+        "auth" => "auth",
+        "extra_secret_headers" => "secret headers",
+        "methods" => "methods",
+        "read_posts" => "read POSTs",
+        "fixed_headers" => "fixed headers",
+        "agent_headers" => "agent headers",
+        "test" => "test request",
+        "notes" => "notes",
+        "openapi" => "OpenAPI document",
+        "allow_http" => "plain HTTP",
+        "allow_encoded_slash" => "encoded slashes",
+        "ca_file" => "CA file",
+        "log_bodies" => "log bodies",
+        "log_query_values" => "log query values",
+        "allow_in_routines" => "routines",
+        "vars" => "variables",
+        m => m,
+    }
+}
+
+/// A member's value as shown.
+fn show(member: &str, v: Option<&Value>) -> String {
+    let Some(v) = v else { return NONE.into() };
+    match (member, v) {
+        (_, Value::Null) => NONE.into(),
+        ("base_url", Value::String(s)) => show_base(s),
+        ("openapi", Value::Object(o)) => match o.get("sha256").and_then(Value::as_str) {
+            Some(h) => h.chars().take(16).collect(),
+            None => NONE.into(),
+        },
+        ("fixed_headers", Value::Object(o)) => cut(&o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", ")),
+        (_, Value::String(s)) => cut(s),
+        (_, v) => cut(&v.to_string()),
+    }
+}
+
+fn members(t: &Template) -> Map<String, Value> {
+    match serde_json::to_value(t) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    }
+}
+
+/// Members compared with their own rows elsewhere, or never.
+const SKIPPED: [&str; 3] = ["name", "limits", "environments"];
+
+struct Out(Vec<Drift>);
+
+impl Out {
+    fn push(&mut self, what: String, was: String, now: String, changed: bool) {
+        self.0.push(Drift { what, was, now, changed, has_keys: false, removes_keys: false });
+    }
+}
+
+fn env_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Template>) {
+    let names = |t: Option<&Template>| t.map(|t| t.environments.iter().map(|e| e.name.clone()).collect::<Vec<_>>());
+    let (cn, fnames) = (names(copy), names(file));
+    let changed = copy.is_some();
+    let list = |n: &Option<Vec<String>>, missing: &str| n.as_ref().map_or(missing.to_string(), |v| v.join(", "));
+    if cn != fnames {
+        out.push(format!("{name}: environments"), list(&cn, NOT_CONFIRMED), list(&fnames, NONE), changed);
+    }
+    let mut all: Vec<String> = cn.clone().unwrap_or_default();
+    for e in fnames.unwrap_or_default() {
+        if !all.contains(&e) {
+            all.push(e);
+        }
+    }
+    for e in all {
+        let ce = copy.and_then(|t| t.environment(&e));
+        let fe = file.and_then(|t| t.environment(&e));
+        let was_missing = if copy.is_none() { NOT_CONFIRMED } else { NONE };
+        let fields: [(&str, Option<String>, Option<String>); 3] = [
+            ("protected", ce.map(|x| if x.protected { "yes" } else { "no" }.to_string()), fe.map(|x| if x.protected { "yes" } else { "no" }.to_string())),
+            ("reads", ce.map(|x| reads(x.reads)), fe.map(|x| reads(x.reads))),
+            ("base URL", ce.map(|x| x.base_url.as_deref().map_or(NONE.to_string(), show_base)), fe.map(|x| x.base_url.as_deref().map_or(NONE.to_string(), show_base))),
+        ];
+        for (field, c, f) in fields {
+            let raw_differs = match (ce, fe) {
+                (Some(a), Some(b)) => match field {
+                    "protected" => a.protected != b.protected,
+                    "reads" => a.reads != b.reads,
+                    _ => a.base_url != b.base_url,
+                },
+                _ => true,
+            };
+            if raw_differs {
+                let was = c.unwrap_or_else(|| was_missing.to_string());
+                let now = f.unwrap_or_else(|| NONE.to_string());
+                out.push(format!("{name}: environment {e} {field}"), was, now, changed);
+            }
+        }
+    }
+}
+
+fn reads(r: Reads) -> String {
+    match r {
+        Reads::Ask => "ask".into(),
+        Reads::Allow => "allow".into(),
+    }
+}
+
+fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Template>, sealed: Option<&Sealed>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) {
+    let Some(file) = file else {
+        if copy.is_some() {
+            out.push(format!("{name}: template"), "present".into(), NONE.into(), true);
+        }
+        return;
+    };
+    let fm = members(&sealable(file));
+    let raw = members(file);
+    let cm = copy.map(members).unwrap_or_default();
+    let changed = copy.is_some();
+    // Every member of the copy (struct members and any a newer build sealed), and every
+    // struct member of the file; a member only in the file's unknown ones is not compared.
+    let mut keys: Vec<&String> = cm.keys().collect();
+    for k in fm.keys() {
+        if !cm.contains_key(k) {
+            keys.push(k);
+        }
+    }
+    for k in keys {
+        if SKIPPED.contains(&k.as_str()) {
+            continue;
+        }
+        let c = cm.get(k);
+        let f = fm.get(k).or_else(|| raw.get(k));
+        if copy.is_some() && c == f {
+            continue;
+        }
+        let was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { show(k, c) };
+        out.push(format!("{name}: {}", label_of(k)), was, show(k, f), changed);
+    }
+    env_rows(out, name, copy, Some(file));
+    if let Some(p) = &file.ca_file {
+        let now = ca_bytes(p).map(|b| sha256_hex(&b));
+        let was = sealed.filter(|_| copy.is_some()).and_then(|s| s.ca.get(p)).cloned();
+        if copy.is_none() || was != now {
+            let short = |h: &Option<String>, missing: &str| h.as_ref().map_or(missing.to_string(), |h| format!("{p} {}", &h[..16.min(h.len())]));
+            let was = if copy.is_none() { NOT_CONFIRMED.to_string() } else { short(&was, NONE) };
+            out.push(format!("{name}: CA file content"), was, short(&now, "(unreadable)"), changed);
+        }
+    }
+}
+
+fn instance_rows(out: &mut Out, r: &str, copy: Option<&SealedInstance>, file: Option<&Instance>) {
+    let has_keys = file.is_some_and(|i| !i.fields_set.is_empty());
+    let start = out.0.len();
+    match (copy, file) {
+        (Some(_), None) => {
+            out.push(format!("{r}: instance"), "present".into(), NONE.into(), true);
+            out.0[start].removes_keys = true;
+        }
+        (c, Some(f)) => {
+            let f = SealedInstance::of(f);
+            let opt = |v: &Option<String>, base: bool| match v {
+                Some(s) if base => show_base(s),
+                Some(s) => cut(s),
+                None => NONE.to_string(),
+            };
+            let map = |m: &BTreeMap<String, String>| if m.is_empty() { NONE.to_string() } else { cut(&m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")) };
+            let changed = c.is_some();
+            let was = |s: String| if c.is_some() { s } else { NOT_CONFIRMED.to_string() };
+            let cs = c.cloned().unwrap_or_default();
+            if (c.is_none() || cs.label != f.label) && (c.is_some() || f.label.is_some()) {
+                out.push(format!("{r}: label"), was(opt(&cs.label, false)), opt(&f.label, false), changed);
+            }
+            if c.is_none() || cs.base_url != f.base_url {
+                out.push(format!("{r}: base URL"), was(opt(&cs.base_url, true)), opt(&f.base_url, true), changed);
+            }
+            if (c.is_none() && !f.vars.is_empty()) || (c.is_some() && cs.vars != f.vars) {
+                out.push(format!("{r}: variables"), was(map(&cs.vars)), map(&f.vars), changed);
+            }
+            if (c.is_none() && !f.plain.is_empty()) || (c.is_some() && cs.plain != f.plain) {
+                out.push(format!("{r}: user name"), was(map(&cs.plain)), map(&f.plain), changed);
+            }
+        }
+        (None, None) => {}
+    }
+    for d in &mut out.0[start..] {
+        d.has_keys = has_keys;
+    }
+}
+
+fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
+    let empty = BTreeMap::new();
+    let copy = sealed.map_or(&empty, |s| &s.folders);
+    let keys: BTreeSet<&String> = copy.keys().chain(folders.0.keys()).collect();
+    for k in keys {
+        let c = copy.get(k).cloned().unwrap_or_default();
+        let (on, grants): (BTreeSet<String>, BTreeSet<String>) = match folders.0.get(k) {
+            Some(f) => (f.on.iter().cloned().collect(), f.reads.iter().filter(|(_, r)| **r == Reads::Allow).map(|(p, _)| p.clone()).collect()),
+            None => Default::default(),
+        };
+        let con: BTreeSet<String> = c.on.iter().cloned().collect();
+        for t in con.union(&on) {
+            match (con.contains(t), on.contains(t)) {
+                // Off in folders.json is off for agents (on needs both), so nothing to review.
+                (true, false) => {}
+                (false, true) => out.push(format!("{k}: {t} switch"), NOT_CONFIRMED.into(), "on".into(), false),
+                _ => {}
+            }
+        }
+        let cg: BTreeSet<String> = c.grants.iter().cloned().collect();
+        for g in cg.union(&grants) {
+            match (cg.contains(g), grants.contains(g)) {
+                (true, false) => out.push(format!("{k}: read grant {g}"), "allow".into(), NONE.into(), true),
+                (false, true) => out.push(format!("{k}: read grant {g}"), NOT_CONFIRMED.into(), "allow".into(), false),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Every difference between the files and the copy, one row per field (see [`Drift`]).
+/// `sealed: None` is an empty copy here. `ca_bytes` reads a CA
+/// file once (None: unreadable).
+pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec<Drift> {
+    let mut out = Out(Vec::new());
+    let empty = Sealed::default();
+    let s = sealed.unwrap_or(&empty);
+    let mut names: Vec<&str> = s.templates.keys().map(String::as_str).collect();
+    for t in &files.templates {
+        if !s.templates.contains_key(&t.name) {
+            names.push(&t.name);
+        }
+    }
+    for name in names {
+        template_rows(&mut out, name, s.templates.get(name), files.template(name), Some(s), ca_bytes);
+    }
+    let mut refs: Vec<String> = s.instances.keys().cloned().collect();
+    for i in &files.instances {
+        let r = i.reference().to_string();
+        if !s.instances.contains_key(&r) {
+            refs.push(r);
+        }
+    }
+    for r in refs {
+        let file = Reference::parse(&r).ok().and_then(|x| files.instance(&x));
+        instance_rows(&mut out, &r, s.instances.get(&r), file);
+    }
+    folder_rows(&mut out, folders, sealed);
+    out.0
+}
+
+/// The rows a save on the template `template` (and the instances `instances`) needs the user
+/// to have seen: the template's rows when the copy does not have it, and each instance's
+/// when the copy does not have it but the files do.
+pub fn review(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>, template: &str, instances: &[Reference]) -> Vec<Drift> {
+    let has_t = sealed.is_some_and(|s| s.templates.contains_key(template));
+    let t_prefix = format!("{template}: ");
+    let i_prefixes: Vec<String> = instances
+        .iter()
+        .filter(|r| !sealed.is_some_and(|s| s.instances.contains_key(&r.to_string())) && files.instance(r).is_some())
+        .map(|r| format!("{r}: "))
+        .collect();
+    drift(files, folders, sealed, ca_bytes)
+        .into_iter()
+        .filter(|d| !d.changed && ((!has_t && d.what.starts_with(&t_prefix)) || i_prefixes.iter().any(|p| d.what.starts_with(p.as_str()))))
+        .collect()
+}
+
+/// SHA-256 (hex) of the canonical JSON of the list.
+pub fn drift_digest(d: &[Drift]) -> String {
+    sha256_hex(&serde_json::to_vec(d).unwrap_or_default())
+}

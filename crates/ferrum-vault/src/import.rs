@@ -26,6 +26,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::model::{Connections, FieldInfo, Instance, ModelError, Reference, Template, check_environment_name, check_project_name, normalise_name};
+use crate::seal::{Sealed, SealedInstance};
 use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::vault_file::{Change, VaultFile, VaultFileError};
 
@@ -1262,6 +1263,16 @@ pub struct ApplyReport {
 /// whose value did not change keeps its date and gets no previous value. On any error
 /// nothing changes.
 pub fn apply(preview: Preview, conns: &mut Connections, vault: &mut VaultFile, today: &str) -> Result<ApplyReport, ImportError> {
+    apply_inner(preview, conns, vault, today, None)
+}
+
+/// [`apply`] that also records each written instance in the sealed copy `copy` and writes
+/// the copy in the same (ONE) vault write.
+pub fn apply_sealed(preview: Preview, conns: &mut Connections, vault: &mut VaultFile, today: &str, copy: &mut Sealed) -> Result<ApplyReport, ImportError> {
+    apply_inner(preview, conns, vault, today, Some(copy))
+}
+
+fn apply_inner(preview: Preview, conns: &mut Connections, vault: &mut VaultFile, today: &str, mut copy: Option<&mut Sealed>) -> Result<ApplyReport, ImportError> {
     let s = preview.summary();
     let report = ApplyReport { new: s.new, replaced: s.replace, unchanged: s.unchanged, errors: s.errors };
     let mut next = conns.clone();
@@ -1285,10 +1296,15 @@ pub fn apply(preview: Preview, conns: &mut Connections, vault: &mut VaultFile, t
             inst.base_url = p.base_url;
         }
         inst.vars.extend(p.vars);
+        if let Some(c) = copy.as_deref_mut() {
+            c.instances.insert(r.to_string(), SealedInstance::of(&inst));
+        }
         next.upsert_instance(inst).map_err(ImportError::Model)?;
     }
-    if !changes.is_empty() {
-        vault.apply(changes).map_err(ImportError::VaultFile)?;
+    match copy {
+        Some(c) => vault.apply_sealed(changes, Some(c.clone())).map_err(ImportError::VaultFile)?,
+        None if !changes.is_empty() => vault.apply(changes).map_err(ImportError::VaultFile)?,
+        None => {}
     }
     *conns = next;
     Ok(report)

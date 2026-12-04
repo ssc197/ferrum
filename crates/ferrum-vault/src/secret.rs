@@ -164,6 +164,22 @@ pub trait SecretSource {
     /// Every value the masker must catch: for each id its current value and, when kept, its
     /// previous one (a replaced key may still be valid at the service).
     fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue));
+
+    /// Where the keys of `reference` may be sent: no default,
+    /// every source decides.
+    fn bound(&self, reference: &str) -> Bound;
+}
+
+/// [`SecretSource::bound`]'s answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// The source does not bind keys to an address (a test source).
+    NotBound,
+    /// The keys go to this base URL only (normalised, `seal::normalise_base`): the sealed
+    /// instance's effective base against the sealed template.
+    Sealed { base: String },
+    /// The copy is not readable or does not hold the instance: no key may be sent.
+    Unsealed,
 }
 
 /// A [`SecretSource`] held in memory (tests, and the fakes).
@@ -191,6 +207,9 @@ impl SecretSource for MemorySecrets {
         for (k, v) in &self.values {
             f(k, v);
         }
+    }
+    fn bound(&self, _reference: &str) -> Bound {
+        Bound::NotBound
     }
 }
 

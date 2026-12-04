@@ -206,6 +206,9 @@ impl SecretSource for WithPrevious {
         self.0.for_each_secret(f);
         f(&self.1, &self.2);
     }
+    fn bound(&self, reference: &str) -> ferrum_vault::secret::Bound {
+        self.0.bound(reference)
+    }
 }
 
 #[test]

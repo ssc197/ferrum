@@ -675,7 +675,8 @@ fn a_second_template_in_the_same_folder_does_not_ask() {
     other.name = "second".into();
     seed(&e, &[catalogs_template("http://127.0.0.1:9"), other], &[("catalogs/a/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-zq7canary-0123456789")])]);
     let s = format!(
-        "{REFRESH}{}{TURN_ON}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}wait-for 15000 /vault/folder/on == [\"catalogs\",\"second\"]\n{}",
+        "{REFRESH}{}{}{TURN_ON}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}wait-for 15000 /vault/folder/on == [\"catalogs\",\"second\"]\n{}",
+        unlock(),
         cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
         cmd("vault.turnOnForFolder", serde_json::json!({"template": "second"})),
         dump(&e, "a.json")

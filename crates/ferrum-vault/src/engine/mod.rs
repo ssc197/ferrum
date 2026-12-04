@@ -48,6 +48,9 @@ impl<T: SecretSource> SecretSource for Mutex<T> {
     fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
         self.lock().unwrap_or_else(|p| p.into_inner()).for_each_secret(f)
     }
+    fn bound(&self, reference: &str) -> crate::secret::Bound {
+        self.lock().unwrap_or_else(|p| p.into_inner()).bound(reference)
+    }
 }
 
 impl<T: SecretSource> SecretSource for std::sync::RwLock<T> {
@@ -59,6 +62,9 @@ impl<T: SecretSource> SecretSource for std::sync::RwLock<T> {
     }
     fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
         self.read().unwrap_or_else(|p| p.into_inner()).for_each_secret(f)
+    }
+    fn bound(&self, reference: &str) -> crate::secret::Bound {
+        self.read().unwrap_or_else(|p| p.into_inner()).bound(reference)
     }
 }
 

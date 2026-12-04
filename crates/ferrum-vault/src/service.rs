@@ -35,7 +35,8 @@ use crate::import::{self, ApplyReport, Format, ImportError, MAX_IMPORT, Mapping,
 use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
 use crate::log::{CallLog, format_line};
 use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
-use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
+use crate::seal::{self, Drift, Sealed, SealedInstance, sealable};
+use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
 use crate::vault_file::{Change, KdfParams, KeyKind, LegacyKey, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
 
@@ -116,8 +117,10 @@ pub enum Command {
     ChangePassphrase { old: SecretValue, new: SecretValue },
     /// Move `vault.bin` aside as `vault.bin.damaged-<date>`; every field becomes "not set".
     StartOver,
-    /// Add a template (`replaces: None`) or replace the one of that name.
-    SaveTemplate { template: Template, replaces: Option<String> },
+    /// Add a template (`replaces: None`) or replace the one of that name. `ca_seen`: the
+    /// SHA-256 of the CA file the form showed beside its path (None: none was shown); a
+    /// file that no longer has it refuses the save.
+    SaveTemplate { template: Template, ca_seen: Option<String>, replaces: Option<String> },
     DeleteTemplate { name: String },
     /// Add or replace an instance and set the given secret fields in one vault write.
     /// The instance's `fields_set` is the service's to keep: the one passed is ignored.
@@ -125,7 +128,8 @@ pub enum Command {
     /// before anything is written: when it passes the instance is saved with its
     /// `last_test`; when it fails the result is `Outcome::TestFailed` and the values wait
     /// inside the service for [`Command::ResolvePending`].
-    SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, test_first: bool },
+    /// `seen`: the digest of a `NeedsReview` the user was shown (see [`Outcome::NeedsReview`]).
+    SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>, test_first: bool },
     RemoveKeys { reference: Reference },
     DeleteInstance { reference: Reference },
     /// [`Command::RemoveKeys`] of several instances at once: every reference is checked
@@ -156,7 +160,7 @@ pub enum Command {
     /// (`TestProgress` with `run` = this command's id; `CancelTests` stops it and nothing
     /// is written: `Outcome::Tests { cancelled: true, .. }`) and only the passing ones
     /// are written.
-    ImportApply { import: u64, test_first: bool },
+    ImportApply { import: u64, seen: Option<String>, test_first: bool },
     /// Drop the import and wipe its values.
     ImportDiscard { import: u64 },
     /// Swap back the previous keys of a template, one project of it, or one environment.
@@ -164,7 +168,7 @@ pub enum Command {
     /// Drop the previous keys (same scope as `RestorePrevious`).
     ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
     /// Turn a template on or off for a folder (`folders.json`).
-    SetFolder { folder: String, template: String, on: bool },
+    SetFolder { folder: String, template: String, seen: Option<String>, on: bool },
     /// The last `last` entries of a template's call log (filtered by project and
     /// environment), oldest first.
     ReadLog { template: String, project: Option<String>, environment: Option<String>, last: usize },
@@ -172,11 +176,17 @@ pub enum Command {
     /// Write every template and the instances' names (never a key) to `path`.
     ExportTemplates { path: PathBuf },
     /// Rename a template: its instances and their keys move with it (one vault write).
-    RenameTemplate { from: String, to: String },
+    RenameTemplate { from: String, seen: Option<String>, to: String },
     /// Copy a template (not its instances) under a new name.
-    DuplicateTemplate { from: String, to: String },
+    DuplicateTemplate { from: String, seen: Option<String>, to: String },
     /// Rename a project of a template: its instances and their keys move (one vault write).
     RenameProject { template: String, from: String, to: String },
+    /// Tests: turn off the refusal of saves while an entry of the files is changed, to show
+    /// what a save writes when it is not refused. It exists only in debug builds (a release
+    /// build has no such command), and the app never sends it.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    TestSkipChangedCheck { on: bool },
     /// Remove every connection key from the vault (one write); every field becomes not set.
     ForgetAllKeys,
     Shutdown,
@@ -247,6 +257,10 @@ fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
     Failure { code, message: message.into() }
 }
 
+const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
+
 fn invalid(e: impl std::fmt::Display) -> Failure {
     fail(FailureCode::Invalid, e.to_string())
 }
@@ -283,6 +297,10 @@ pub enum Outcome {
     /// `SaveInstance` with `test_first`: the test failed and nothing was saved. The service
     /// keeps the instance and its values under `pending` until `ResolvePending`.
     TestFailed { pending: u64, test: LastTest },
+    /// The save needs a template (or an instance) the sealed copy does not have: nothing was
+    /// written. `drift` holds its values as the files hold them; the command applies when
+    /// sent again with `seen: Some(digest)` and the files still show the same.
+    NeedsReview { drift: Vec<Drift>, digest: String },
     Preview(Box<ImportPreview>),
     /// `ImportApply` wrote its rows: `failed_tests` rows were left out because their test
     /// failed; `vault_writes` is the number of vault writes it took (1, or 0).
@@ -448,11 +466,20 @@ impl SecretSource for Slot {
             v.for_each_secret(f);
         }
     }
+    fn bound(&self, reference: &str) -> Bound {
+        match &self.vault {
+            Some(v) => v.bound(reference),
+            None => Bound::Unsealed,
+        }
+    }
 }
 
-/// Save and Test's secrets: the new values first, then the vault.
+/// Save and Test's secrets: the new values first, then the vault. `bound`: the instances
+/// being saved, as the command carries them merged onto the copy's, against the copy's
+/// template (never the files').
 struct Overlay {
     values: Vec<(SecretId, SecretValue)>,
+    bound: BTreeMap<String, Bound>,
     base: Arc<RwLock<Slot>>,
 }
 
@@ -469,6 +496,12 @@ impl SecretSource for Overlay {
             f(i, v);
         }
         self.base.for_each_secret(f);
+    }
+    fn bound(&self, reference: &str) -> Bound {
+        match self.bound.get(reference) {
+            Some(b) => b.clone(),
+            None => self.base.bound(reference),
+        }
     }
 }
 
@@ -498,6 +531,7 @@ struct Pending {
     instance: Instance,
     secrets: Vec<(String, SecretValue)>,
     keep_previous: bool,
+    seen: Option<String>,
     cancel: Arc<AtomicBool>,
     failed: Option<LastTest>,
 }
@@ -580,6 +614,22 @@ struct State {
     /// A followed move ended in a folder with no vault file: say so once the folder is
     /// open again ([`Service::dir`]).
     tell_folder: bool,
+    /// While no vault exists: the templates the user saved in this run, as the copy would
+    /// hold them (the command's own content, with the CA digest read at that save). Sealed
+    /// when this run creates the vault, each only if its file still matches. Memory only.
+    remembered: BTreeMap<String, (Template, Option<(String, String)>)>,
+    /// Removals made while the vault was locked: applied to the copy when it opens in this
+    /// run (each only if the files still lack the entry).
+    deferred: Vec<Deferred>,
+    /// Tests: saves are not refused while an entry is changed (debug builds only).
+    #[cfg(debug_assertions)]
+    skip_changed: bool,
+}
+
+/// A removal the copy has not seen yet (the vault was locked).
+enum Deferred {
+    Template(String),
+    Instance(Reference),
 }
 
 impl State {
@@ -616,6 +666,10 @@ impl State {
             settle_failed: false,
             followed: false,
             tell_folder: false,
+            remembered: BTreeMap::new(),
+            deferred: Vec::new(),
+            #[cfg(debug_assertions)]
+            skip_changed: false,
         }
     }
 
@@ -671,16 +725,15 @@ impl State {
                 self.wipe_pending();
                 self.drop_import();
                 self.close_vault();
+                self.remembered.clear();
                 done(Ok(()))
             }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
             Command::StartOver => done(self.start_over()),
-            Command::SaveTemplate { template, replaces } => done(self.save_template(template, replaces)),
+            Command::SaveTemplate { template, ca_seen, replaces } => done(self.save_template(template, ca_seen, replaces)),
             Command::DeleteTemplate { name } => done(self.delete_template(&name)),
-            Command::SaveInstance { instance, secrets, keep_previous, test_first: false } => done(self.save_instance(instance, secrets, keep_previous)),
-            Command::SaveInstance { instance, secrets, keep_previous, test_first: true } => {
-                self.save_and_test(id, instance, secrets, keep_previous).err().map(Err)
-            }
+            Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: false } => Some(self.save_instance(instance, secrets, keep_previous, seen).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: true } => self.save_and_test(id, instance, secrets, keep_previous, seen).transpose(),
             Command::RemoveKeys { reference } => done(self.remove_keys(std::slice::from_ref(&reference))),
             Command::DeleteInstance { reference } => done(self.delete_instances(std::slice::from_ref(&reference))),
             Command::RemoveKeysOf { references } => done(self.remove_keys(&references)),
@@ -695,10 +748,10 @@ impl State {
                 }
                 done(Ok(()))
             }
-            Command::ResolvePending { pending, save } => done(self.resolve_pending(pending, save)),
+            Command::ResolvePending { pending, save } => Some(self.resolve_pending(pending, save).map(|o| o.unwrap_or(Outcome::Done))),
             Command::ImportParse { template, source, format, mapping, env_pattern } => Some(self.import_parse(id, template, source, format, mapping, env_pattern)),
             Command::ImportRemap { import, format, mapping, env_pattern } => Some(self.import_remap(import, format, mapping, env_pattern)),
-            Command::ImportApply { import, test_first } => self.import_apply(id, import, test_first).transpose(),
+            Command::ImportApply { import, seen, test_first } => self.import_apply(id, import, test_first, seen).transpose(),
             Command::ImportDiscard { import } => {
                 if self.import.as_ref().is_some_and(|i| i.id == import) {
                     self.drop_import();
@@ -709,13 +762,18 @@ impl State {
                 Some(self.restore_previous(&template, project.as_deref(), environment.as_deref()).map(Outcome::Restored))
             }
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
-            Command::SetFolder { folder, template, on } => done(self.set_folder(&folder, &template, on)),
+            Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
             Command::ReadLog { template, project, environment, last } => Some(self.read_log(&template, project.as_deref(), environment.as_deref(), last).map(Outcome::Log)),
             Command::ClearLog { template } => done(self.call_log().and_then(|l| l.clear(&template).map_err(log_failure))),
             Command::ExportTemplates { path } => Some(self.export_templates(path).map(Outcome::Exported)),
-            Command::RenameTemplate { from, to } => done(self.rename_template(&from, &to)),
-            Command::DuplicateTemplate { from, to } => done(self.duplicate_template(&from, &to)),
+            Command::RenameTemplate { from, seen, to } => Some(self.rename_template(&from, &to, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::DuplicateTemplate { from, seen, to } => Some(self.duplicate_template(&from, &to, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
             Command::RenameProject { template, from, to } => done(self.rename_project(&template, &from, &to)),
+            #[cfg(debug_assertions)]
+            Command::TestSkipChangedCheck { on } => {
+                self.skip_changed = on;
+                done(Ok(()))
+            }
             Command::ForgetAllKeys => done(self.forget_all_keys()),
             Command::Shutdown => done(Ok(())),
         }
@@ -898,7 +956,7 @@ impl State {
 
     /// `SaveInstance { test_first: true }`: check everything a save checks, then test with
     /// the new values over the vault (an engine of its own) before anything is written.
-    fn save_and_test(&mut self, id: u64, inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
+    fn save_and_test(&mut self, id: u64, inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
         let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
         let t = self.conns.check_reference(&r).map_err(invalid)?.clone();
         check_secrets(&t, &r, &secrets)?;
@@ -920,14 +978,31 @@ impl State {
         {
             return Err(no_keyring(why));
         }
+        let mut copy = self.copy_to_change(true)?;
+        if copy.is_none() && !secrets.is_empty() {
+            self.can_create()?;
+            copy = Some(self.remembered_copy());
+        }
+        if let Some(c) = copy.as_mut()
+            && let Some(o) = self.reviewed(c, &r.template, std::slice::from_ref(&r), seen.as_deref())
+        {
+            return Ok(Some(o));
+        }
+        // The keys are bound to the instance as the command carries it merged onto the
+        // copy's, against the copy's template.
+        let bound = match copy.as_ref().and_then(|c| c.templates.get(&r.template).map(|ct| (c, ct))) {
+            Some((c, ct)) => seal::bound_of(ct, &merge_onto(c.instance(&r).unwrap_or_else(|| Instance::new(&r)), inst.clone())),
+            None => Bound::Unsealed,
+        };
         let target = target_of(&t, &probe).map_err(invalid)?;
         self.wipe_pending();
-        let overlay = Overlay { values: secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect(), base: self.slot.clone() };
+        let values = secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect();
+        let overlay = Overlay { values, bound: BTreeMap::from([(r.to_string(), bound)]), base: self.slot.clone() };
         let engine = self.new_engine(Arc::new(overlay))?;
         let cancel = Arc::new(AtomicBool::new(false));
         submit_test(&engine, &self.me, id, target, &test, &cancel);
-        self.pending = Some(Pending { id, instance: inst, secrets, keep_previous, cancel, failed: None });
-        Ok(())
+        self.pending = Some(Pending { id, instance: inst, secrets, keep_previous, seen, cancel, failed: None });
+        Ok(None)
     }
 
     fn pending_tested(&mut self, result: Option<LastTest>) {
@@ -940,25 +1015,25 @@ impl State {
             let mut inst = p.instance;
             inst.last_test = Some(lt);
             self.refresh();
-            let r = self.save_instance(inst, p.secrets, p.keep_previous);
-            self.out.push(Event::Finished { id, result: r.map(|()| Outcome::Done) });
+            let r = self.save_instance(inst, p.secrets, p.keep_previous, p.seen);
+            self.out.push(Event::Finished { id, result: r.map(|o| o.unwrap_or(Outcome::Done)) });
         } else {
             p.failed = Some(lt.clone());
             self.out.push(Event::Finished { id, result: Ok(Outcome::TestFailed { pending: id, test: lt }) });
         }
     }
 
-    fn resolve_pending(&mut self, id: u64, save: bool) -> Result<(), Failure> {
+    fn resolve_pending(&mut self, id: u64, save: bool) -> Result<Option<Outcome>, Failure> {
         if !self.pending.as_ref().is_some_and(|p| p.id == id && p.failed.is_some()) {
             return Err(fail(FailureCode::Gone, "those values are no longer kept"));
         }
         let p = self.pending.take().expect("checked above");
         if !save {
-            return Ok(());
+            return Ok(None);
         }
         let mut inst = p.instance;
         inst.last_test = p.failed;
-        self.save_instance(inst, p.secrets, p.keep_previous)
+        self.save_instance(inst, p.secrets, p.keep_previous, p.seen)
     }
 
     // --- state -------------------------------------------------------------------------
@@ -1204,7 +1279,13 @@ impl State {
         self.dirty = true;
         let root = path.parent().expect("vault.bin has a directory").to_path_buf();
         match VaultFile::probe(&root) {
-            Ok(k) => self.kind = k,
+            Ok(k) => {
+                self.kind = k;
+                if k.is_some() {
+                    // The vault this run did not create: it has a copy of its own.
+                    self.remembered.clear();
+                }
+            }
             Err(e) => {
                 self.close_vault();
                 self.failed = Some(e.to_string());
@@ -1261,19 +1342,24 @@ impl State {
                 Setup::Passphrase { why } => Err(no_keyring(why)),
                 // In the folder of before the rename, the key goes under both names, so an old
                 // build opens this vault too.
-                Setup::KeyStore => match if keep { VaultFile::create(&root, NewKey::KeyStore(&crate::keystore::BothItems::new(&*ks))) } else { VaultFile::create(&root, NewKey::KeyStore(&*ks)) } {
-                    Ok(v) => {
-                        self.put_vault(v);
-                        Ok(())
+                Setup::KeyStore => {
+                    // The copy starts with the templates the user saved in this run.
+                    let copy = self.remembered_copy();
+                    let made = if keep { VaultFile::create_sealed(&root, NewKey::KeyStore(&crate::keystore::BothItems::new(&*ks)), copy) } else { VaultFile::create_sealed(&root, NewKey::KeyStore(&*ks), copy) };
+                    match made {
+                        Ok(v) => {
+                            self.put_vault(v);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            self.setup = None;
+                            Err(match e {
+                                VaultFileError::Refused(m) => invalid(m),
+                                e => fail(FailureCode::Io, e.to_string()),
+                            })
+                        }
                     }
-                    Err(e) => {
-                        self.setup = None;
-                        Err(match e {
-                            VaultFileError::Refused(m) => invalid(m),
-                            e => fail(FailureCode::Io, e.to_string()),
-                        })
-                    }
-                },
+                }
             },
             Some(KeyKind::KeyStore) => match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), self.keep_legacy()) {
                 Ok(v) => {
@@ -1294,6 +1380,8 @@ impl State {
         self.slot.write().unwrap_or_else(|e| e.into_inner()).set(Some(v));
         self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
         self.dirty = true;
+        self.remembered.clear();
+        self.apply_deferred();
     }
 
     /// A vault that did not open.
@@ -1362,7 +1450,7 @@ impl State {
         }
         let root = self.dir()?.root().to_path_buf();
         self.may_create()?;
-        match VaultFile::create(&root, NewKey::Passphrase(new, self.cfg.kdf)) {
+        match VaultFile::create_sealed(&root, NewKey::Passphrase(new, self.cfg.kdf), self.remembered_copy()) {
             Ok(v) => {
                 self.put_vault(v);
                 Ok(())
@@ -1424,6 +1512,9 @@ impl State {
         }
         self.close_vault();
         VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
+        // The next vault starts with an empty copy.
+        self.remembered.clear();
+        self.deferred.clear();
         self.kind = None;
         self.failed = None;
         self.setup = Some(setup(&*self.cfg.keystore));
@@ -1454,18 +1545,26 @@ impl State {
     /// secrets no instance shows (still masked), never a field shown as set without its
     /// value.
     fn remove_secrets(&mut self, refs: &[Reference]) -> Result<(), Failure> {
+        self.remove_secrets_sealed(refs, None)
+    }
+
+    /// [`State::remove_secrets`] and, with `copy`, the new copy, in ONE vault write.
+    fn remove_secrets_sealed(&mut self, refs: &[Reference], copy: Option<Sealed>) -> Result<(), Failure> {
         if !self.is_open() {
             return Ok(());
         }
+        // an unchanged copy is not written (nor an empty one over a vault of before the sealed copy existed)
+        let now = self.copy_now();
+        let copy = copy.filter(|c| now.as_ref() != Some(c) && !(now.is_none() && *c == Sealed::default()));
         let names: BTreeSet<String> = refs.iter().map(Reference::to_string).collect();
         let ids: Vec<SecretId> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
             g.vault.as_ref().map(|v| v.ids().filter(|id| id.conn_parts().is_some_and(|(r, _)| names.contains(r))).collect()).unwrap_or_default()
         };
-        if ids.is_empty() {
+        if ids.is_empty() && copy.is_none() {
             return Ok(());
         }
-        self.with_vault(|v| v.apply(ids.into_iter().map(Change::Remove).collect()))
+        self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy))
     }
 
     // --- connections.json --------------------------------------------------------------
@@ -1498,8 +1597,9 @@ impl State {
         Ok(())
     }
 
-    fn save_template(&mut self, t: Template, replaces: Option<String>) -> Result<(), Failure> {
+    fn save_template(&mut self, t: Template, ca_seen: Option<String>, replaces: Option<String>) -> Result<(), Failure> {
         let mut next = self.conns.clone();
+        let carried = t.clone();
         match replaces {
             None => next.add_template(t).map_err(invalid)?,
             Some(name) => {
@@ -1512,7 +1612,69 @@ impl State {
                 next.replace_template(t).map_err(invalid)?;
             }
         }
-        self.save_connections(next)
+        let t = carried;
+        let name = t.name.clone();
+        // The CA file: ONE read. Its digest is compared with the one the form showed and is
+        // the one sealed (never a second read).
+        let ca = t.ca_file.as_ref().map(|p| (p.clone(), seal::ca_digest(Path::new(p))));
+        if let Some(seen) = &ca_seen {
+            match &ca {
+                Some((_, Ok(d))) if d == seen => {}
+                _ => return Err(invalid(CA_CHANGED)),
+            }
+        }
+        let Some(mut copy) = self.copy_to_change(true)? else {
+            // No vault: the files only. The template is remembered for the vault this run
+            // creates when it is the user's own: no file had it before this run's save, or
+            // this run saved it and the file still matches.
+            let fresh = self.conns.template(&name).is_none();
+            let ours = self.remembered.get(&name).is_some_and(|(r, _)| self.conns.template(&name).is_some_and(|f| sealable(f) == *r));
+            self.save_connections(next)?;
+            let ca = match ca {
+                None => Some(None),
+                Some((p, Ok(d))) => Some(Some((p, d))),
+                Some((_, Err(_))) => None,
+            };
+            match ca {
+                Some(ca) if (fresh || ours) && (self.remembered.contains_key(&name) || self.remembered.len() < model::MAX_TEMPLATES) => {
+                    self.remembered.insert(name, (sealable(&t), ca));
+                }
+                _ => {
+                    self.remembered.remove(&name);
+                }
+            }
+            return Ok(());
+        };
+        let ca = match ca {
+            Some((p, Ok(d))) => Some((p, d)),
+            Some((p, Err(e))) => return Err(invalid(format!("The CA file {p} cannot be read: {e}."))),
+            None => None,
+        };
+        let sealed_t = sealable(&t);
+        let moved = bases_moved(&copy, copy.templates.get(&name), &sealed_t);
+        copy.templates.insert(name.clone(), sealed_t.clone());
+        if let Some((p, d)) = ca {
+            copy.ca.insert(p, d);
+        }
+        // Instances the changed template no longer has leave the copy.
+        copy.instances.retain(|r, _| match Reference::parse(r) {
+            Ok(r) => r.template != name || (sealed_t.environment(&r.environment).is_some() && r.project.is_some() == sealed_t.has_projects),
+            Err(_) => true,
+        });
+        // A moved origin drops the template's switches and grants.
+        let folders = if moved {
+            copy.drop_switches(&name);
+            Some(folders_without(&self.folders, &name))
+        } else {
+            None
+        };
+        self.save_connections(next)?;
+        if let Some(f) = folders
+            && f != self.folders
+        {
+            self.save_folders(f)?;
+        }
+        self.write_copy(copy)
     }
 
     fn delete_template(&mut self, name: &str) -> Result<(), Failure> {
@@ -1525,22 +1687,51 @@ impl State {
             self.touch(r);
         }
         self.prepare_removal(&refs)?;
+        let copy = self.copy_for_removal()?;
         let mut next = self.conns.clone();
         next.remove_template(name);
         self.save_connections(next)?;
-        self.remove_secrets(&refs)
+        self.remembered.remove(name);
+        match copy {
+            Some(Some(mut c)) => {
+                c.remove_template(name);
+                self.remove_secrets_sealed(&refs, Some(c))
+            }
+            Some(None) => {
+                self.deferred.push(Deferred::Template(name.to_string()));
+                self.remove_secrets(&refs)
+            }
+            None => self.remove_secrets(&refs),
+        }
     }
 
-    fn save_instance(&mut self, mut inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool) -> Result<(), Failure> {
+    /// Ok(Some): a `NeedsReview` (nothing written).
+    fn save_instance(&mut self, inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
         let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
         self.touch(&r);
         let t = self.conns.check_reference(&r).map_err(invalid)?;
         check_secrets(t, &r, &secrets)?;
         self.writable()?;
+        let mut copy = self.copy_to_change(true)?;
+        if copy.is_none() && !secrets.is_empty() {
+            // The first keys create the vault; its copy starts with this run's templates.
+            self.can_create()?;
+            copy = Some(self.remembered_copy());
+        }
+        if let Some(c) = copy.as_mut()
+            && let Some(o) = self.reviewed(c, &r.template, std::slice::from_ref(&r), seen.as_deref())
+        {
+            return Ok(Some(o));
+        }
+        // The carried fields onto the copy's instance (or a new one): never the files'.
+        let mut inst = merge_onto(copy.as_ref().and_then(|c| c.instance(&r)).unwrap_or_else(|| Instance::new(&r)), inst);
         let today = crate::today_utc();
         inst.fields_set = self.conns.instance(&r).map(|i| i.fields_set.clone()).unwrap_or_default();
         for (f, v) in &secrets {
             inst.fields_set.insert(f.clone(), FieldInfo { len: v.len(), changed: today.clone() });
+        }
+        if let Some(c) = copy.as_mut() {
+            c.instances.insert(r.to_string(), SealedInstance::of(&inst));
         }
         let mut next = self.conns.clone();
         next.upsert_instance(inst).map_err(invalid)?;
@@ -1548,9 +1739,16 @@ impl State {
         if !secrets.is_empty() {
             self.need_vault(true)?;
             let changes = secrets.into_iter().map(|(f, value)| Change::Set { id: SecretId::conn(&r, &f), value, keep_previous, changed: today.clone() }).collect();
-            self.with_vault(|v| v.apply(changes))?;
+            // The keys and the copy in ONE write.
+            self.with_vault(|v| v.apply_sealed(changes, copy))?;
+            self.save_connections(next)?;
+        } else {
+            self.save_connections(next)?;
+            if let Some(c) = copy {
+                self.write_copy(c)?;
+            }
         }
-        self.save_connections(next)
+        Ok(None)
     }
 
     /// Every reference names an instance; else nothing changes (the first gone one is named).
@@ -1570,6 +1768,7 @@ impl State {
         self.all_there(refs)?;
         let had = refs.iter().any(|r| self.conns.instance(r).is_some_and(|i| !i.fields_set.is_empty()));
         self.writable()?;
+        self.check_unchanged()?;
         self.prepare_removal(refs)?;
         if had {
             let mut next = self.conns.clone();
@@ -1594,12 +1793,252 @@ impl State {
         }
         self.writable()?;
         self.prepare_removal(refs)?;
+        let copy = self.copy_for_removal()?;
         let mut next = self.conns.clone();
         for r in refs {
             next.remove_instance(r);
         }
         self.save_connections(next)?;
-        self.remove_secrets(refs)
+        match copy {
+            Some(Some(mut c)) => {
+                for r in refs {
+                    c.instances.remove(&r.to_string());
+                }
+                self.remove_secrets_sealed(refs, Some(c))
+            }
+            Some(None) => {
+                self.deferred.extend(refs.iter().cloned().map(Deferred::Instance));
+                self.remove_secrets(refs)
+            }
+            None => self.remove_secrets(refs),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The sealed copy
+
+/// The carried instance's fields applied onto `base` (the copy's instance, or a new one),
+/// never onto the files' instance.
+fn merge_onto(mut base: Instance, carried: Instance) -> Instance {
+    base.label = carried.label;
+    base.base_url = carried.base_url;
+    base.vars = carried.vars;
+    base.plain = carried.plain;
+    base.last_test = carried.last_test;
+    base.extra = carried.extra;
+    base
+}
+
+/// Does the template's effective base change for any of its sealed instances?
+fn bases_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
+    let Some(old) = old else { return false };
+    copy.instances.iter().filter(|(r, _)| r.split('/').next() == Some(new.name.as_str())).any(|(r, i)| {
+        let Ok(r) = Reference::parse(r) else { return true };
+        let i = i.to_instance(&r);
+        let base = |t: &Template| t.effective_base_url(&i).ok().and_then(|u| seal::normalise_base(&u));
+        base(old) != base(new)
+    })
+}
+
+/// `folders` without the template's switches and read grants.
+fn folders_without(folders: &Folders, name: &str) -> Folders {
+    let mut f = folders.clone();
+    for s in f.0.values_mut() {
+        s.on.retain(|t| t != name);
+        s.reads.retain(|p, _| p.split('/').next() != Some(name));
+    }
+    f
+}
+
+/// Move the copy's own entries of a renamed template (or project).
+fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>, to_template: &str) {
+    if project.is_none()
+        && let Some(mut t) = c.templates.remove(template)
+    {
+        t.name = to_template.to_string();
+        c.templates.insert(to_template.to_string(), t);
+    }
+    let instances = std::mem::take(&mut c.instances);
+    for (r, i) in instances {
+        let key = match Reference::parse(&r) {
+            Ok(mut x) if x.template == template && project.is_none_or(|(from, _)| x.project.as_deref() == Some(from)) => {
+                x.template = to_template.to_string();
+                if let Some((_, to)) = project {
+                    x.project = Some(to.to_string());
+                }
+                x.to_string()
+            }
+            _ => r,
+        };
+        c.instances.insert(key, i);
+    }
+    for f in c.folders.values_mut() {
+        if project.is_none() {
+            for t in f.on.iter_mut().filter(|t| *t == template) {
+                *t = to_template.to_string();
+            }
+        }
+        for g in &mut f.grants {
+            if let Some(n) = renamed_pattern(g, template, project, to_template) {
+                *g = n;
+            }
+        }
+    }
+}
+
+impl State {
+    /// The open vault's copy (None: a vault written before the sealed copy existed, or none open).
+    fn copy_now(&self) -> Option<Sealed> {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed().cloned())
+    }
+
+    /// Refused while an entry the copy holds differs in the files.
+    fn unchanged(&self, copy: Option<&Sealed>) -> Result<(), Failure> {
+        #[cfg(debug_assertions)]
+        if self.skip_changed {
+            return Ok(());
+        }
+        let drift = seal::drift(&self.conns, &self.folders, copy, &|p| seal::read_ca(Path::new(p)).ok());
+        if drift.iter().any(|d| d.changed) { Err(invalid(CHANGED)) } else { Ok(()) }
+    }
+
+    /// Before a saving command that does not change the copy: refused while the open
+    /// vault's entries are changed in the files.
+    fn check_unchanged(&self) -> Result<(), Failure> {
+        if self.is_open() { self.unchanged(self.copy_now().as_ref()) } else { Ok(()) }
+    }
+
+    /// The copy a save changes; None: no vault exists (the files only). An existing vault
+    /// must open (a locked one refuses: "Unlock the vault to change this setting."); with
+    /// `check`, refused while an entry is changed.
+    fn copy_to_change(&mut self, check: bool) -> Result<Option<Sealed>, Failure> {
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        if self.kind.is_none() {
+            return Ok(None);
+        }
+        self.need_vault(false).map_err(|f| if f.code == FailureCode::VaultLocked { fail(FailureCode::VaultLocked, UNLOCK_TO_CHANGE) } else { f })?;
+        let copy = self.copy_now();
+        if check {
+            self.unchanged(copy.as_ref())?;
+        }
+        Ok(Some(copy.unwrap_or_default()))
+    }
+
+    /// [`State::copy_to_change`] for a removal: a locked vault gives `Some(None)` (the
+    /// removal reaches the copy when it opens in this run).
+    fn copy_for_removal(&mut self) -> Result<Option<Option<Sealed>>, Failure> {
+        match self.copy_to_change(true) {
+            Ok(c) => Ok(c.map(Some)),
+            Err(f) if f.code == FailureCode::VaultLocked && f.message == UNLOCK_TO_CHANGE => Ok(Some(None)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`State::copy_for_removal`] without the changed check (a switch turning off).
+    fn copy_for_removal_unchecked(&mut self) -> Result<Option<Option<Sealed>>, Failure> {
+        match self.copy_to_change(false) {
+            Ok(c) => Ok(c.map(Some)),
+            Err(f) if f.code == FailureCode::VaultLocked && f.message == UNLOCK_TO_CHANGE => Ok(Some(None)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A save that would create the vault: refused now (before any review) when no vault
+    /// can be made here.
+    fn can_create(&mut self) -> Result<(), Failure> {
+        self.may_create()?;
+        let ks = self.cfg.keystore.clone();
+        match self.setup.get_or_insert_with(|| setup(&*ks)) {
+            Setup::Passphrase { why } => Err(no_keyring(why)),
+            Setup::KeyStore => Ok(()),
+        }
+    }
+
+    /// The copy a vault this run creates starts with: the templates the user saved in this
+    /// run while there was no vault, each only if its file still holds what was saved.
+    fn remembered_copy(&self) -> Sealed {
+        let mut s = Sealed::default();
+        for (name, (t, ca)) in &self.remembered {
+            if self.conns.template(name).is_some_and(|f| sealable(f) == *t) {
+                s.templates.insert(name.clone(), t.clone());
+                if let Some((p, d)) = ca
+                    && t.ca_file.as_deref() == Some(p.as_str())
+                {
+                    s.ca.insert(p.clone(), d.clone());
+                }
+            }
+        }
+        s
+    }
+
+    /// `template` (and each of `instances` the files have) must be in `copy`, or reviewed:
+    /// `seen` is the digest of the rows the user was shown and the files still show them.
+    /// Then the template is sealed from the model loaded now, its CA digest from the one
+    /// read those rows were built from. Some: the `NeedsReview` to answer (nothing written).
+    fn reviewed(&self, copy: &mut Sealed, template: &str, instances: &[Reference], seen: Option<&str>) -> Option<Outcome> {
+        let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
+        let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
+        let rows = seal::review(&self.conns, &self.folders, Some(copy), &ca, template, instances);
+        if rows.is_empty() {
+            return None;
+        }
+        let digest = seal::drift_digest(&rows);
+        if seen != Some(digest.as_str()) {
+            return Some(Outcome::NeedsReview { drift: rows, digest });
+        }
+        if !copy.templates.contains_key(template)
+            && let Some(t) = self.conns.template(template)
+        {
+            copy.templates.insert(template.to_string(), sealable(t));
+            if let Some(p) = &t.ca_file
+                && let Some(Some(b)) = reads.borrow().get(p)
+            {
+                copy.ca.insert(p.clone(), crate::openapi::sha256_hex(b));
+            }
+        }
+        None
+    }
+
+    /// Write the copy (one vault write) when it differs from the one in `vault.bin`. An
+    /// empty copy is not written over a vault of before the sealed copy existed (no silent seal).
+    fn write_copy(&mut self, copy: Sealed) -> Result<(), Failure> {
+        let now = self.copy_now();
+        if now.as_ref() == Some(&copy) || (now.is_none() && copy == Sealed::default()) {
+            return Ok(());
+        }
+        self.with_vault(|v| v.set_sealed(copy))
+    }
+
+    /// When the vault opens: the removals made while it was locked reach the copy (one
+    /// write), each only if the files still lack the entry, and so do switches off in
+    /// `folders.json`.
+    fn apply_deferred(&mut self) {
+        if !self.is_open() {
+            return;
+        }
+        let deferred = std::mem::take(&mut self.deferred);
+        let Some(mut copy) = self.copy_now() else { return };
+        // A switch off in folders.json (turned off while locked, in this run or an earlier
+        // one) leaves the copy too: a switch is on only where both say on.
+        for (folder, f) in copy.folders.iter_mut() {
+            f.on.retain(|t| self.folders.is_on(folder, t));
+        }
+        copy.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+        for d in deferred {
+            match d {
+                Deferred::Template(n) if self.conns.template(&n).is_none() => copy.remove_template(&n),
+                Deferred::Instance(r) if self.conns.instance(&r).is_none() => {
+                    copy.instances.remove(&r.to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Err(e) = self.write_copy(copy) {
+            log::warn!("vault: removals made while it was locked did not reach the sealed copy: {e}");
+        }
     }
 }
 
@@ -1743,6 +2182,8 @@ struct ImportTest {
     /// The references (as text) whose test passed, with the result.
     passed: BTreeMap<String, LastTest>,
     last_progress: Option<Instant>,
+    /// The `seen` of the `ImportApply`.
+    seen: Option<String>,
 }
 
 /// Is `p` the directory `root` or anywhere under it? Both are compared as given (`..`
@@ -1938,22 +2379,33 @@ impl State {
     }
 
     /// `ImportApply`: Ok(None) when its tests started (it finishes later).
-    fn import_apply(&mut self, id: u64, import: u64, test_first: bool) -> Result<Option<Outcome>, Failure> {
+    fn import_apply(&mut self, id: u64, import: u64, test_first: bool, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
         self.import_ready(import)?;
         let t = self.recheck_import()?;
-        let i = self.import.as_ref().expect("an open import");
-        let refs = i.preview.importable();
+        let refs = self.import.as_ref().expect("an open import").preview.importable();
         if refs.is_empty() {
             return Err(invalid("Nothing in this file can be imported."));
         }
         if !test_first {
-            return self.finish_import(None).map(Some);
+            return self.finish_import(None, seen).map(Some);
         }
         let Some(test) = t.test.clone() else {
             return Err(invalid(NO_TEST));
         };
         self.writable()?;
+        let mut copy = match self.copy_to_change(true)? {
+            Some(c) => c,
+            None => {
+                self.can_create()?;
+                self.remembered_copy()
+            }
+        };
+        if let Some(o) = self.reviewed(&mut copy, &t.name, &refs, seen.as_deref()) {
+            return Ok(Some(o));
+        }
+        let i = self.import.as_ref().expect("an open import");
         let mut values = Vec::new();
+        let mut bound = BTreeMap::new();
         let mut jobs = Vec::with_capacity(refs.len());
         for r in &refs {
             for f in t.secret_fields() {
@@ -1961,10 +2413,13 @@ impl State {
                     values.push((SecretId::conn(r, f), v.clone()));
                 }
             }
-            let inst = i.preview.planned(r, self.conns.instance(r)).unwrap_or_else(|| Instance::new(r));
+            // Each row merged onto the copy's instance (or a new one), never the files'.
+            let inst = i.preview.planned(r, copy.instance(r).as_ref()).unwrap_or_else(|| Instance::new(r));
+            let b = copy.templates.get(&t.name).map_or(Bound::Unsealed, |ct| seal::bound_of(ct, &inst));
+            bound.insert(r.to_string(), b);
             jobs.push((r.clone(), target_of(&t, &inst)));
         }
-        let engine = self.new_engine(Arc::new(Overlay { values, base: self.slot.clone() }))?;
+        let engine = self.new_engine(Arc::new(Overlay { values, bound, base: self.slot.clone() }))?;
         let cancel = Arc::new(AtomicBool::new(false));
         for (r, target) in jobs {
             match target {
@@ -1976,7 +2431,7 @@ impl State {
             }
         }
         let n = refs.len();
-        let it = ImportTest { id, cancel, total: n, left: n, done: 0, failed: 0, passed: BTreeMap::new(), last_progress: None };
+        let it = ImportTest { id, cancel, total: n, left: n, done: 0, failed: 0, passed: BTreeMap::new(), last_progress: None, seen };
         self.import.as_mut().expect("an open import").test = Some(it);
         Ok(None)
     }
@@ -2008,7 +2463,7 @@ impl State {
         } else {
             self.refresh();
             match self.recheck_import() {
-                Ok(_) => self.finish_import(Some((t.passed, t.failed))),
+                Ok(_) => self.finish_import(Some((t.passed, t.failed)), t.seen),
                 Err(e) => Err(e),
             }
         };
@@ -2017,7 +2472,7 @@ impl State {
 
     /// Write the open import's importable rows (only the ones that passed, after a test):
     /// ONE vault write, then `connections.json`. The import is closed after.
-    fn finish_import(&mut self, tested: Option<(BTreeMap<String, LastTest>, usize)>) -> Result<Outcome, Failure> {
+    fn finish_import(&mut self, tested: Option<(BTreeMap<String, LastTest>, usize)>, seen: Option<String>) -> Result<Outcome, Failure> {
         let failed_tests = tested.as_ref().map_or(0, |t| t.1);
         let i = self.import.as_mut().expect("an open import");
         if let Some((passed, _)) = &tested {
@@ -2032,6 +2487,17 @@ impl State {
             return Ok(Outcome::Imported { report, failed_tests, vault_writes: 0, path });
         }
         self.writable()?;
+        let template = self.import.as_ref().expect("an open import").template.clone();
+        let mut copy = match self.copy_to_change(true)? {
+            Some(c) => c,
+            None => {
+                self.can_create()?;
+                self.remembered_copy()
+            }
+        };
+        if let Some(o) = self.reviewed(&mut copy, &template, &refs, seen.as_deref()) {
+            return Ok(o);
+        }
         for r in &refs {
             self.touch(r);
         }
@@ -2039,9 +2505,19 @@ impl State {
         let preview = self.import.take().expect("an open import").preview;
         let before = self.vault_writes();
         let mut next = self.conns.clone();
+        // Every row starts from the copy's instance (or a new one), never the files': an
+        // instance only in the files is replaced by the import's row.
+        for r in &refs {
+            if let Some(cur) = next.instance_mut(r) {
+                let mut base = copy.instance(r).unwrap_or_else(|| Instance::new(r));
+                base.fields_set = std::mem::take(&mut cur.fields_set);
+                base.last_test = cur.last_test.take();
+                *cur = base;
+            }
+        }
         let today = crate::today_utc();
         let (mut report, mut other) = (None, None);
-        self.with_vault(|v| match import::apply(preview, &mut next, v, &today) {
+        self.with_vault(|v| match import::apply_sealed(preview, &mut next, v, &today, &mut copy) {
             Ok(r) => {
                 report = Some(r);
                 Ok(())
@@ -2082,6 +2558,7 @@ impl State {
         self.template_or_gone(template)?;
         self.writable()?;
         self.need_vault(false)?;
+        self.check_unchanged()?;
         for r in self.scope(template, project, environment) {
             self.touch(&r);
         }
@@ -2111,6 +2588,7 @@ impl State {
     fn forget_previous(&mut self, template: &str, project: Option<&str>, environment: Option<&str>) -> Result<(), Failure> {
         let t = self.template_or_gone(template)?;
         self.need_vault(false)?;
+        self.check_unchanged()?;
         let refs = self.scope(template, project, environment);
         let changes: Vec<Change> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
@@ -2138,19 +2616,56 @@ impl State {
         Ok(())
     }
 
-    fn set_folder(&mut self, folder: &str, template: &str, on: bool) -> Result<(), Failure> {
+    /// One switch, in the copy and in `folders.json`, and nothing else. Turning one off is
+    /// never refused for changed files; turning one on needs the template in the copy (or
+    /// reviewed). Without a vault: `folders.json` only (unconfirmed).
+    fn set_folder(&mut self, folder: &str, template: &str, on: bool, seen: Option<&str>) -> Result<Option<Outcome>, Failure> {
         if folder.is_empty() {
             return Err(invalid("no folder"));
         }
         if on {
             self.template_or_gone(template)?;
         }
-        if self.folders.is_on(folder, template) == on {
-            return Ok(());
+        // Off is a removal: a locked vault takes it in folders.json now, and the copy
+        // follows when the vault opens (`apply_deferred`).
+        let copy = if on { self.copy_to_change(true)?.map(Some) } else { self.copy_for_removal_unchecked()? };
+        let mut copy = match copy {
+            Some(Some(c)) => c,
+            Some(None) => {
+                if self.folders.is_on(folder, template) {
+                    let mut next = self.folders.clone();
+                    next.set_on(folder, template, false);
+                    self.save_folders(next)?;
+                }
+                return Ok(None);
+            }
+            None => {
+                if self.folders.is_on(folder, template) != on {
+                    let mut next = self.folders.clone();
+                    next.set_on(folder, template, on);
+                    self.save_folders(next)?;
+                }
+                return Ok(None);
+            }
+        };
+        if on && let Some(o) = self.reviewed(&mut copy, template, &[], seen) {
+            return Ok(Some(o));
         }
-        let mut next = self.folders.clone();
-        next.set_on(folder, template, on);
-        self.save_folders(next)
+        let f = copy.folders.entry(folder.to_string()).or_default();
+        f.on.retain(|t| t != template);
+        if on {
+            f.on.push(template.to_string());
+        }
+        if f.on.is_empty() && f.grants.is_empty() {
+            copy.folders.remove(folder);
+        }
+        if self.folders.is_on(folder, template) != on {
+            let mut next = self.folders.clone();
+            next.set_on(folder, template, on);
+            self.save_folders(next)?;
+        }
+        self.write_copy(copy)?;
+        Ok(None)
     }
 
     fn call_log(&mut self) -> Result<CallLog, Failure> {
@@ -2273,10 +2788,10 @@ impl State {
         }
     }
 
-    fn rename_template(&mut self, from: &str, to: &str) -> Result<(), Failure> {
+    fn rename_template(&mut self, from: &str, to: &str, seen: Option<&str>) -> Result<Option<Outcome>, Failure> {
         self.template_or_gone(from)?;
         if from == to {
-            return Ok(());
+            return Ok(None);
         }
         check_template_name(to).map_err(invalid)?;
         if self.conns.template(to).is_some() {
@@ -2284,6 +2799,12 @@ impl State {
         }
         self.writable()?;
         self.need_existing_vault()?;
+        let mut copy = self.copy_to_change(true)?;
+        if let Some(c) = copy.as_mut()
+            && let Some(o) = self.reviewed(c, from, &[], seen)
+        {
+            return Ok(Some(o));
+        }
         let mut next = self.conns.clone();
         next.template_mut(from).expect("checked above").name = to.to_string();
         let mut moves = Vec::new();
@@ -2294,6 +2815,18 @@ impl State {
         }
         self.rename_instances(next, moves)?;
         self.rename_folders(from, None, to);
+        match copy {
+            Some(mut c) => {
+                rename_in_copy(&mut c, from, None, to);
+                self.write_copy(c)?;
+            }
+            None => {
+                if let Some((mut t, ca)) = self.remembered.remove(from) {
+                    t.name = to.to_string();
+                    self.remembered.insert(to.to_string(), (t, ca));
+                }
+            }
+        }
         // The call log follows (best effort: it is a record, not a setting).
         if let Ok(log) = self.call_log() {
             for (a, b) in [(format!("{from}.jsonl"), format!("{to}.jsonl")), (format!("{from}.old.jsonl"), format!("{to}.old.jsonl"))] {
@@ -2303,15 +2836,42 @@ impl State {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn duplicate_template(&mut self, from: &str, to: &str) -> Result<(), Failure> {
+    /// Copies the files' template, and the copy's own template (never the files') into the
+    /// copy.
+    fn duplicate_template(&mut self, from: &str, to: &str, seen: Option<&str>) -> Result<Option<Outcome>, Failure> {
         let mut t = self.template_or_gone(from)?;
         t.name = to.to_string();
         let mut next = self.conns.clone();
         next.add_template(t).map_err(invalid)?;
-        self.save_connections(next)
+        let mut copy = self.copy_to_change(true)?;
+        if let Some(c) = copy.as_mut()
+            && let Some(o) = self.reviewed(c, from, &[], seen)
+        {
+            return Ok(Some(o));
+        }
+        let ours = self.remembered.get(from).filter(|(r, _)| self.conns.template(from).is_some_and(|f| sealable(f) == *r)).cloned();
+        self.save_connections(next)?;
+        match copy {
+            Some(mut c) => {
+                if let Some(mut st) = c.templates.get(from).cloned() {
+                    st.name = to.to_string();
+                    c.templates.insert(to.to_string(), st);
+                }
+                self.write_copy(c)?;
+            }
+            None => {
+                if let Some((mut st, ca)) = ours
+                    && self.remembered.len() < model::MAX_TEMPLATES
+                {
+                    st.name = to.to_string();
+                    self.remembered.insert(to.to_string(), (st, ca));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn rename_project(&mut self, template: &str, from: &str, to: &str) -> Result<(), Failure> {
@@ -2331,6 +2891,7 @@ impl State {
         }
         self.writable()?;
         self.need_existing_vault()?;
+        let copy = self.copy_to_change(true)?;
         let mut next = self.conns.clone();
         let mut moves = Vec::new();
         for i in next.instances.iter_mut().filter(|i| i.template == template && i.project.as_deref() == Some(from)) {
@@ -2340,6 +2901,10 @@ impl State {
         }
         self.rename_instances(next, moves)?;
         self.rename_folders(template, Some((from, to)), template);
+        if let Some(mut c) = copy {
+            rename_in_copy(&mut c, template, Some((from, to)), template);
+            self.write_copy(c)?;
+        }
         Ok(())
     }
 
@@ -2350,6 +2915,7 @@ impl State {
     fn forget_all_keys(&mut self) -> Result<(), Failure> {
         self.writable()?;
         self.need_existing_vault()?;
+        self.check_unchanged()?;
         let refs: Vec<Reference> = self.conns.instances.iter().map(Instance::reference).collect();
         for r in &refs {
             self.touch(r);
@@ -2415,7 +2981,7 @@ mod tests {
     fn save(st: &mut State, rx: &Receiver<Event>, r: &str) {
         let secrets = vec![("public_key".to_string(), SecretValue::from_str_copy("pk-public-0001")), ("secret_key".to_string(), SecretValue::from_str_copy("sk-canary-0001"))];
         let instance = Instance::new(&Reference::parse(r).unwrap());
-        run(st, rx, Command::SaveInstance { instance, secrets, keep_previous: false, test_first: false }).unwrap();
+        run(st, rx, Command::SaveInstance { instance, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
     }
 
     /// Every field shown as set has its value in the vault.
@@ -2448,7 +3014,7 @@ mod tests {
     fn batched_removals_write_once_and_a_gone_reference_changes_nothing() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, replaces: None }).unwrap();
         for p in ["a", "b", "c", "d"] {
             save(&mut st, &rx, &format!("catalogs/{p}/stage"));
         }
@@ -2492,7 +3058,7 @@ mod tests {
     fn a_failed_json_save_never_leaves_a_field_set_without_its_value() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, replaces: None }).unwrap();
         save(&mut st, &rx, "catalogs/a/stage");
         save(&mut st, &rx, "catalogs/b/stage");
         let a = Reference::parse("catalogs/a/stage").unwrap();
@@ -2514,12 +3080,12 @@ mod tests {
     fn a_failed_json_save_moves_renamed_keys_back() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, replaces: None }).unwrap();
         save(&mut st, &rx, "catalogs/a/stage");
         save(&mut st, &rx, "catalogs/b/stage");
         st.fail_json = true;
         let renames = [
-            Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() },
+            Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() },
             Command::RenameProject { template: "catalogs".into(), from: "a".into(), to: "c".into() },
         ];
         for c in renames {
@@ -2531,7 +3097,7 @@ mod tests {
         }
         st.fail_json = false;
         run(&mut st, &rx, Command::RenameProject { template: "catalogs".into(), from: "a".into(), to: "c".into() }).unwrap();
-        run(&mut st, &rx, Command::RenameTemplate { from: "catalogs".into(), to: "towns".into() }).unwrap();
+        run(&mut st, &rx, Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() }).unwrap();
         consistent(&st);
         let g = st.slot.read().unwrap();
         let ids: Vec<String> = g.vault.as_ref().unwrap().ids().map(|i| i.as_str().to_string()).collect();

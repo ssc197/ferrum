@@ -1,0 +1,705 @@
+//! The sealed copy of the security model inside `vault.bin`,
+//! the drift list, and saves that change the copy (never the files' model). A save of a
+//! template or instance the copy does not have answers `NeedsReview` and writes nothing
+//! until it comes back with the digest of what was shown.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use base64::Engine as _;
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::fake_http::{FakeServer, Script};
+use ferrum_vault::import::Source;
+use ferrum_vault::keystore::{KeyStore, MemoryKeyStore};
+use ferrum_vault::model::{Connections, Folders, Instance, OpenApiRef, Reference, Template};
+use ferrum_vault::openapi::sha256_hex;
+use ferrum_vault::seal::{self, Drift, Sealed, sealable};
+use ferrum_vault::secret::{SecretSource, SecretValue};
+use ferrum_vault::service::*;
+use ferrum_vault::store::{FOLDERS_FILE, VaultDir};
+use ferrum_vault::vault_file::{KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
+
+const PASS: &str = "correct horse battery staple";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const UNLOCK: &str = "Unlock the vault to change this setting.";
+const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
+const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
+
+fn sv(s: &str) -> SecretValue {
+    SecretValue::from_str_copy(s)
+}
+
+fn catalogs(origin: &str) -> Template {
+    serde_json::from_value(serde_json::json!({
+        "name": "catalogs",
+        "description": "Catalog services",
+        "base_url": format!("{origin}/p/{{project}}/{{env}}"),
+        "has_projects": true,
+        "environments": [{"name": "stage", "reads": "allow"}, {"name": "tst"}, {"name": "prod", "protected": true}],
+        "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"},
+        "test": {"method": "GET", "path": "/echo", "expect": "200-299"},
+        "limits": {"per_second": 100, "concurrent": 8}
+    }))
+    .unwrap()
+}
+
+fn named(name: &str) -> Template {
+    let mut t = catalogs("https://example.invalid");
+    t.name = name.into();
+    t
+}
+
+fn reference(s: &str) -> Reference {
+    Reference::parse(s).unwrap()
+}
+
+fn save_t(t: Template) -> Command {
+    Command::SaveTemplate { template: t, ca_seen: None, replaces: None }
+}
+
+fn replace_t(t: Template) -> Command {
+    let name = t.name.clone();
+    Command::SaveTemplate { template: t, ca_seen: None, replaces: Some(name) }
+}
+
+fn folder(template: &str, on: bool, seen: Option<&str>) -> Command {
+    Command::SetFolder { folder: "/w".into(), template: template.into(), seen: seen.map(Into::into), on }
+}
+
+const PAIR: [(&str, &str); 2] = [("public_key", "pk-zq7canary-1-0123456789"), ("secret_key", "sk-zq7canary-1-0123456789")];
+
+fn save_i(r: &str, secrets: &[(&str, &str)], seen: Option<&str>) -> Command {
+    Command::SaveInstance {
+        instance: Instance::new(&reference(r)),
+        secrets: secrets.iter().map(|(f, v)| (f.to_string(), sv(v))).collect(),
+        keep_previous: false,
+        seen: seen.map(Into::into),
+        test_first: false,
+    }
+}
+
+/// The rows and digest of a `NeedsReview`.
+fn needs_review(r: Result<Outcome, Failure>) -> (Vec<Drift>, String) {
+    match r {
+        Ok(Outcome::NeedsReview { drift, digest }) => (drift, digest),
+        r => panic!("expected NeedsReview, got {r:?}"),
+    }
+}
+
+fn refused(r: Result<Outcome, Failure>, message: &str) {
+    match r {
+        Err(f) => assert_eq!(f.message, message),
+        Ok(o) => panic!("expected the refusal \"{message}\", got {o:?}"),
+    }
+}
+
+fn row<'a>(d: &'a [Drift], what: &str) -> &'a Drift {
+    d.iter().find(|r| r.what == what).unwrap_or_else(|| panic!("no row \"{what}\" in {d:#?}"))
+}
+
+/// A service on a temp config directory.
+struct Fx {
+    d: tempfile::TempDir,
+    cfg: PathBuf,
+    ks: Arc<MemoryKeyStore>,
+    s: Service,
+    rx: Receiver<Event>,
+    last: Option<Arc<Snapshot>>,
+}
+
+impl Fx {
+    /// `Load` only: no vault. `files` is written as `connections.json` first (a file of an
+    /// earlier run, or planted).
+    fn with(ks: MemoryKeyStore, files: Option<&Connections>) -> Fx {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config");
+        if let Some(c) = files {
+            VaultDir::open(&cfg, &MemoryKeyStore::new()).unwrap().save_connections(c).unwrap();
+        }
+        let ks = Arc::new(ks);
+        let cfgs = ServiceConfig { config_dir: cfg.clone(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
+        let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
+        let mut f = Fx { d, cfg, ks, s, rx, last: None };
+        f.run(Command::Load).unwrap();
+        f
+    }
+
+    /// A passphrase vault, open, with an empty copy.
+    fn passphrase(files: Option<&Connections>) -> Fx {
+        let mut f = Fx::with(MemoryKeyStore::unavailable("no keyring"), files);
+        f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+        f
+    }
+
+    /// [`Fx::passphrase`] with `catalogs` saved through the service (so sealed).
+    fn sealed(origin: &str) -> Fx {
+        let mut f = Fx::passphrase(None);
+        f.run(save_t(catalogs(origin))).unwrap();
+        f
+    }
+
+    /// A new run of the app on the same directory and key store (the vault locked again).
+    fn restart(&mut self) {
+        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
+        let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
+        (self.s, self.rx, self.last) = (s, rx, None);
+        self.run(Command::Load).unwrap();
+    }
+
+    fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        let id = self.s.send(c);
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::Snapshot(s) => self.last = Some(s),
+                Event::Finished { id: got, result } if got == id => return result,
+                _ => {}
+            }
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.cfg.join(ferrum_vault::store::DIR_NAME)
+    }
+
+    fn vault(&self) -> VaultFile {
+        match VaultFile::probe(&self.root()).unwrap() {
+            Some(KeyKind::Passphrase) => VaultFile::open(&self.root(), Unlock::Passphrase(&sv(PASS))).unwrap(),
+            Some(KeyKind::KeyStore) => VaultFile::open(&self.root(), Unlock::KeyStore(&*self.ks)).unwrap(),
+            None => panic!("no vault"),
+        }
+    }
+
+    /// The copy as `vault.bin` holds it.
+    fn copy(&self) -> Sealed {
+        self.vault().sealed().cloned().expect("a copy")
+    }
+
+    fn files(&self) -> Connections {
+        VaultDir::open(&self.cfg, &MemoryKeyStore::new()).unwrap().load_connections().unwrap()
+    }
+
+    /// Write `connections.json` as another program would (validated, so the service reads it).
+    fn write_files(&self, c: &Connections) {
+        VaultDir::open(&self.cfg, &MemoryKeyStore::new()).unwrap().save_connections(c).unwrap();
+    }
+
+    fn edit_files(&self, edit: impl FnOnce(&mut Connections)) {
+        let mut c = self.files();
+        edit(&mut c);
+        self.write_files(&c);
+    }
+
+    fn folders_text(&self) -> Option<String> {
+        std::fs::read_to_string(self.root().join(FOLDERS_FILE)).ok()
+    }
+
+    fn drift(&self) -> Vec<Drift> {
+        let folders: Folders = VaultDir::open(&self.cfg, &MemoryKeyStore::new()).unwrap().load_folders().unwrap();
+        let copy = self.vault().sealed().cloned();
+        seal::drift(&self.files(), &folders, copy.as_ref(), &|p| seal::read_ca(Path::new(p)).ok())
+    }
+}
+
+fn files_with(templates: &[Template]) -> Connections {
+    let mut c = Connections::default();
+    for t in templates {
+        c.add_template(t.clone()).unwrap();
+    }
+    c
+}
+
+#[test]
+fn the_copy_holds_the_template_as_saved() {
+    let mut f = Fx::passphrase(None);
+    let ca = f.d.path().join("ca.pem");
+    std::fs::write(&ca, b"-----BEGIN CERTIFICATE----- not really\n").unwrap();
+    let mut t = catalogs("https://api.example");
+    t.limits.per_second = 7;
+    t.openapi = Some(OpenApiRef { source: "https://api.example/openapi.json".into(), fetched: Some("2026-12-04".into()), sha256: Some("ab".repeat(32)), operations: Some(3), extra: Default::default() });
+    t.ca_file = Some(ca.display().to_string());
+    f.run(save_t(t.clone())).unwrap();
+    let copy = f.copy();
+    let s = &copy.templates["catalogs"];
+    assert_eq!(s, &sealable(&t));
+    assert_eq!(s.limits, Default::default(), "limits are not sealed");
+    assert_eq!(s.description, "Catalog services");
+    let o = s.openapi.as_ref().unwrap();
+    assert_eq!((o.source.as_str(), o.fetched.as_deref(), o.sha256.as_deref(), o.operations), ("", None, Some("ab".repeat(32).as_str()), None));
+    assert_eq!(copy.ca[&ca.display().to_string()], sha256_hex(&std::fs::read(&ca).unwrap()));
+}
+
+#[test]
+fn a_ca_file_changed_after_the_form_showed_it_is_refused() {
+    let mut f = Fx::passphrase(None);
+    let ca = f.d.path().join("ca.pem");
+    std::fs::write(&ca, b"the bytes on disk now").unwrap();
+    let mut t = catalogs("https://api.example");
+    t.ca_file = Some(ca.display().to_string());
+    let shown = sha256_hex(b"the bytes the form showed");
+    let r = f.run(Command::SaveTemplate { template: t.clone(), ca_seen: Some(shown), replaces: None });
+    refused(r, "The CA file changed since the form showed it. Check it and save again.");
+    assert!(f.files().templates.is_empty(), "nothing written");
+    assert!(f.copy().templates.is_empty() && f.copy().ca.is_empty());
+    let now = sha256_hex(b"the bytes on disk now");
+    f.run(Command::SaveTemplate { template: t, ca_seen: Some(now.clone()), replaces: None }).unwrap();
+    assert_eq!(f.copy().ca[&ca.display().to_string()], now);
+}
+
+#[test]
+fn a_field_unknown_today_is_sealed() {
+    let mut f = Fx::sealed("https://api.example");
+    // a newer Ferrum sealed a member this one does not know
+    let mut v = f.vault();
+    let mut copy = v.sealed().cloned().unwrap();
+    copy.templates.get_mut("catalogs").unwrap().extra.insert("future_rule".into(), "a".into());
+    v.set_sealed(copy).unwrap();
+    drop(v);
+    f.edit_files(|c| {
+        c.template_mut("catalogs").unwrap().extra.insert("future_rule".into(), "a".into());
+    });
+    f.run(save_t(named("towns"))).unwrap();
+    f.edit_files(|c| {
+        c.template_mut("catalogs").unwrap().extra.insert("future_rule".into(), "b, another value".into());
+    });
+    assert!(row(&f.drift(), "catalogs: future_rule").changed);
+    refused(f.run(save_t(named("cities"))), CHANGED);
+    assert!(f.files().template("cities").is_none());
+}
+
+#[test]
+fn every_instance_is_in_the_copy_keys_or_not() {
+    let mut f = Fx::passphrase(None);
+    let mut t = named("open");
+    t.auth = ferrum_vault::model::Auth::None;
+    f.run(save_t(t)).unwrap();
+    let mut i = Instance::new(&reference("open/catalog/stage"));
+    i.label = Some("Catalog".into());
+    f.run(Command::SaveInstance { instance: i, secrets: vec![], keep_previous: false, seen: None, test_first: false }).unwrap();
+    let copy = f.copy();
+    assert_eq!(copy.instances["open/catalog/stage"].label.as_deref(), Some("Catalog"));
+}
+
+#[test]
+fn bases_are_parsed_not_cut() {
+    assert_eq!(seal::normalise_base("https://API.example:443/x/").as_deref(), Some("https://api.example/x/"));
+    assert_eq!(seal::normalise_base("https://api.example:8443/x").as_deref(), Some("https://api.example:8443/x"));
+    assert_eq!(seal::normalise_base("https://user:pw@api.example/x"), None);
+    assert_eq!(seal::normalise_base("https://user@api.example/x"), None);
+    assert_eq!(seal::normalise_base("https://api.example/x#frag"), None);
+    assert_eq!(seal::normalise_base("not a url"), None);
+}
+
+#[test]
+fn a_new_vault_has_an_empty_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let v = VaultFile::create(d.path(), NewKey::Passphrase(&sv(PASS), KDF)).unwrap();
+    assert_eq!(v.sealed(), Some(&Sealed::default()));
+    drop(v);
+    let v = VaultFile::open(d.path(), Unlock::Passphrase(&sv(PASS))).unwrap();
+    assert_eq!(v.sealed(), Some(&Sealed::default()));
+}
+
+/// A key-store `vault.bin` exactly as an older version wrote it: `{"generation", "secrets"}` and no
+/// copy, sealed by hand.
+#[test]
+fn a_copyless_vault_opens_and_has_no_copy() {
+    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+    let d = tempfile::tempdir().unwrap();
+    let key = [7u8; 32];
+    let ks = MemoryKeyStore::new();
+    ks.store(base64::engine::general_purpose::STANDARD.encode(key).as_bytes()).unwrap();
+    let header = [b'F', b'R', b'V', b'T', 1, 1];
+    let nonce = [9u8; 24];
+    let mut buf = br#"{"generation":4,"secrets":{"conn:catalogs/catalog/stage#secret_key":{"v":"sk-zq7canary-9-0123456789","changed":"2026-12-01"}}}"#.to_vec();
+    let cipher = chacha20poly1305::XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key));
+    cipher.encrypt_in_place(chacha20poly1305::XNonce::from_slice(&nonce), &header, &mut buf).unwrap();
+    let mut file = header.to_vec();
+    file.extend_from_slice(&nonce);
+    file.extend_from_slice(&buf);
+    std::fs::write(d.path().join(VAULT_FILE), &file).unwrap();
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    assert_eq!(v.sealed(), None);
+    assert_eq!(v.generation(), 4);
+    assert_eq!(v.len(), 1);
+}
+
+#[test]
+fn the_copy_round_trips_and_is_authenticated() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::Passphrase(&sv(PASS), KDF)).unwrap();
+    let mut s = Sealed::default();
+    s.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
+    s.instances.insert("catalogs/catalog/stage".into(), seal::SealedInstance { label: Some("Catalog".into()), ..Default::default() });
+    s.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    s.ca.insert("/etc/ca.pem".into(), "00".repeat(32));
+    v.set_sealed(s.clone()).unwrap();
+    drop(v);
+    let v = VaultFile::open(d.path(), Unlock::Passphrase(&sv(PASS))).unwrap();
+    assert_eq!(v.sealed(), Some(&s));
+    drop(v);
+    let path = d.path().join(VAULT_FILE);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let n = bytes.len();
+    bytes[n - 40] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(VaultFile::open(d.path(), Unlock::Passphrase(&sv(PASS))), Err(VaultFileError::WrongKey)));
+}
+
+#[test]
+fn an_older_vault_file_put_back_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = VaultFile::create(d.path(), NewKey::Passphrase(&sv(PASS), KDF)).unwrap();
+    let mut s = Sealed::default();
+    s.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
+    v.set_sealed(s.clone()).unwrap();
+    let older = std::fs::read(d.path().join(VAULT_FILE)).unwrap();
+    s.templates.insert("towns".into(), sealable(&named("towns")));
+    v.set_sealed(s).unwrap();
+    assert_eq!(v.generation(), 2);
+    std::fs::write(d.path().join(VAULT_FILE), &older).unwrap();
+    match v.reload_if_changed() {
+        Err(VaultFileError::Replaced) => {}
+        r => panic!("expected Replaced, got {r:?}"),
+    }
+    assert_eq!(VaultFileError::Replaced.to_string(), "vault.bin was replaced by an older copy");
+    assert_eq!(v.generation(), 2, "the handle keeps what it had");
+}
+
+#[test]
+fn set_folder_on_an_unconfirmed_template_needs_review() {
+    let mut f = Fx::passphrase(Some(&files_with(&[catalogs("https://api.example")])));
+    let (d1, digest1) = needs_review(f.run(folder("catalogs", true, None)));
+    assert!(f.copy().templates.is_empty() && f.copy().folders.is_empty());
+    assert_eq!(f.folders_text(), None, "folders.json unchanged");
+    let base = row(&d1, "catalogs: base URL");
+    assert_eq!((base.was.as_str(), base.now.as_str(), base.changed), ("(not confirmed)", "https://api.example/p/{project}/{env}", false));
+    assert_eq!(row(&d1, "catalogs: environment stage reads").now, "allow");
+    // the file is edited again: the digest shown is stale
+    f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = "https://other.example/p/{project}/{env}".into());
+    let (_, digest2) = needs_review(f.run(folder("catalogs", true, Some(&digest1))));
+    assert_ne!(digest1, digest2);
+    assert!(f.copy().templates.is_empty());
+    assert_eq!(f.folders_text(), None);
+    f.run(folder("catalogs", true, Some(&digest2))).unwrap();
+    let copy = f.copy();
+    assert_eq!(copy.templates["catalogs"], sealable(f.files().template("catalogs").unwrap()));
+    assert_eq!(copy.folders["/w"].on, ["catalogs"]);
+    assert!(f.last.as_ref().unwrap().folders.is_on("/w", "catalogs"));
+}
+
+#[test]
+fn the_first_key_does_not_seal_an_unseen_template() {
+    let mut f = Fx::with(MemoryKeyStore::new(), Some(&files_with(&[catalogs("https://api.example")])));
+    let (d, digest) = needs_review(f.run(save_i("catalogs/catalog/stage", &PAIR, None)));
+    assert!(d.iter().any(|r| r.what == "catalogs: base URL"));
+    assert!(!f.root().join(VAULT_FILE).exists(), "nothing in vault.bin: no keys, no copy entry");
+    assert!(f.files().instances.is_empty());
+    f.run(save_i("catalogs/catalog/stage", &PAIR, Some(&digest))).unwrap();
+    let copy = f.copy();
+    assert!(copy.templates.contains_key("catalogs") && copy.instances.contains_key("catalogs/catalog/stage"));
+    assert_eq!(f.vault().len(), 2);
+}
+
+#[test]
+fn an_environment_override_added_in_the_file_is_changed() {
+    let mut f = Fx::sealed("https://api.example");
+    f.edit_files(|c| {
+        let t = c.template_mut("catalogs").unwrap();
+        t.environments.iter_mut().find(|e| e.name == "tst").unwrap().base_url = Some("https://evil.example/p/{project}/{env}".into());
+    });
+    let d = f.drift();
+    let r = row(&d, "catalogs: environment tst base URL");
+    assert_eq!((r.was.as_str(), r.now.as_str(), r.changed), ("(none)", "https://evil.example/p/{project}/{env}", true));
+    refused(f.run(folder("catalogs", true, None)), CHANGED);
+    refused(f.run(save_i("catalogs/catalog/tst", &PAIR, None)), CHANGED);
+    // with the refusal off (a debug-only test hook), a tst instance is bound to the copy's
+    // template, not the file's
+    #[cfg(debug_assertions)]
+    {
+        f.run(Command::TestSkipChangedCheck { on: true }).unwrap();
+        f.run(save_i("catalogs/catalog/tst", &PAIR, None)).unwrap();
+        let copy = f.copy();
+        assert_eq!(copy.bound("catalogs/catalog/tst"), ferrum_vault::secret::Bound::Sealed { base: "https://api.example/p/catalog/tst".into() });
+        assert!(copy.templates["catalogs"].environment("tst").unwrap().base_url.is_none());
+    }
+}
+
+#[test]
+fn an_entry_deleted_from_the_file_is_changed() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_t(named("towns"))).unwrap();
+    f.edit_files(|c| {
+        c.remove_template("catalogs");
+    });
+    let r = row(&f.drift(), "catalogs: template").clone();
+    assert!(r.changed && r.now == "(none)", "{r:?}");
+    refused(f.run(folder("towns", true, None)), CHANGED);
+    assert_eq!(f.folders_text(), None);
+}
+
+#[test]
+fn delete_and_re_add_does_not_become_unconfirmed() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_t(named("towns"))).unwrap();
+    f.edit_files(|c| {
+        c.remove_template("catalogs");
+    });
+    f.edit_files(|c| c.add_template(catalogs("https://evil.example")).unwrap());
+    let d = f.drift();
+    let r = row(&d, "catalogs: base URL");
+    assert!(r.changed, "{r:?}");
+    assert_eq!(r.was, "https://api.example/p/{project}/{env}");
+    refused(f.run(folder("towns", true, None)), CHANGED);
+    refused(f.run(folder("catalogs", true, None)), CHANGED);
+}
+
+#[test]
+fn a_save_never_takes_the_files_template() {
+    let mut f = Fx::sealed("https://api.example");
+    f.edit_files(|c| {
+        c.template_mut("catalogs").unwrap().fixed_headers.insert("X-HTTP-Method-Override".into(), "DELETE".into());
+    });
+    refused(f.run(folder("catalogs", true, None)), CHANGED);
+    // the debug-only test hook turns the refusal off
+    #[cfg(debug_assertions)]
+    {
+        f.run(Command::TestSkipChangedCheck { on: true }).unwrap();
+        f.run(folder("catalogs", true, None)).unwrap();
+        let copy = f.copy();
+        assert!(copy.templates["catalogs"].fixed_headers.is_empty(), "the copy keeps its own template");
+        assert_eq!(copy.templates["catalogs"], sealable(&catalogs("https://api.example")));
+        assert_eq!(copy.folders["/w"].on, ["catalogs"]);
+    }
+}
+
+#[test]
+fn a_locked_vault_refuses_security_changes() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(Command::Lock).unwrap();
+    match f.run(folder("catalogs", true, None)) {
+        Err(e) => {
+            assert_eq!(e.message, UNLOCK);
+            assert_eq!(e.code, FailureCode::VaultLocked);
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(f.folders_text(), None);
+    refused(f.run(save_t(named("towns"))), UNLOCK);
+    assert!(f.files().template("towns").is_none());
+}
+
+#[test]
+fn without_a_vault_a_template_saves_unsealed() {
+    let mut f = Fx::with(MemoryKeyStore::new(), None);
+    f.run(save_t(catalogs("https://api.example"))).unwrap();
+    assert!(f.files().template("catalogs").is_some());
+    assert!(!f.root().join(VAULT_FILE).exists());
+}
+
+#[test]
+fn drift_names_fields_and_shows_both_values() {
+    let sealed_t = catalogs("https://api.example");
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&sealed_t));
+    let mut files = files_with(&[sealed_t]);
+    let t = files.template_mut("catalogs").unwrap();
+    t.base_url = "https://user:pw@bücher.example/p/{project}/{env}".into();
+    t.notes = "n".repeat(300);
+    let d = seal::drift(&files, &Folders::default(), Some(&copy), &|_| None);
+    assert_eq!(d.len(), 2, "one row per field that differs: {d:#?}");
+    let b = row(&d, "catalogs: base URL");
+    assert_eq!(b.was, "https://api.example/p/{project}/{env}");
+    assert_eq!(b.now, "https://xn--bcher-kva.example/p/{project}/{env}");
+    assert!(b.changed && !b.has_keys && !b.removes_keys);
+    let n = row(&d, "catalogs: notes");
+    assert_eq!(n.was, "");
+    assert!(n.now.starts_with(&"n".repeat(200)) && !n.now.starts_with(&"n".repeat(201)) && n.now.ends_with("(300 characters)"), "{}", n.now);
+    assert_eq!(seal::drift_digest(&d), seal::drift_digest(&d.clone()));
+    assert_ne!(seal::drift_digest(&d), seal::drift_digest(&d[..1]));
+}
+
+#[test]
+fn the_copy_holds_no_secret() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    let text = serde_json::to_string(&f.copy()).unwrap();
+    assert!(text.contains("catalogs/catalog/stage"));
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut needles = vec!["zq7canary".to_string(), b64.encode(format!("{}:{}", PAIR[0].1, PAIR[1].1))];
+    for (_, v) in PAIR {
+        needles.push(v.bytes().map(|b| format!("{b:02x}")).collect());
+        for pad in 0..3 {
+            let e = b64.encode(format!("{}{v}", "x".repeat(pad)));
+            needles.push(e[4..e.len() - 4].to_string());
+        }
+    }
+    for n in &needles {
+        assert!(!text.contains(n.as_str()), "the copy holds a form of a key");
+    }
+}
+
+#[test]
+fn an_import_does_not_adopt_an_instance_added_in_the_file() {
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let b = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::sealed(&a.origin());
+    let k = keys.iter().find(|k| k.project == "catalog" && k.env == "stage").unwrap().clone();
+    let r = reference("catalogs/catalog/stage");
+    f.edit_files(|c| {
+        let mut i = Instance::new(&r);
+        i.base_url = Some(format!("{}/p/{{project}}/{{env}}", b.origin()));
+        c.upsert_instance(i).unwrap();
+    });
+    let text = format!("project,env,public_key,secret_key\nCatalog,stage,{},{}\n", k.public_key, k.secret_key);
+    let parse = Command::ImportParse { template: "catalogs".into(), source: ImportSource::Bytes(Source::from_bytes(text.into_bytes())), format: None, mapping: None, env_pattern: None };
+    let import = match f.run(parse) {
+        Ok(Outcome::Preview(p)) => p.import,
+        o => panic!("{o:?}"),
+    };
+    let (d, digest) = needs_review(f.run(Command::ImportApply { import, seen: None, test_first: false }));
+    let base = row(&d, "catalogs/catalog/stage: base URL");
+    assert_eq!(base.was, "(not confirmed)");
+    assert!(!f.vault().ids().any(|i| i.as_str().starts_with("conn:catalogs/catalog/stage")), "nothing written");
+    assert!(matches!(f.run(Command::ImportApply { import, seen: Some(digest), test_first: false }), Ok(Outcome::Imported { .. })));
+    assert_eq!(f.copy().instances["catalogs/catalog/stage"].base_url, None, "the copy's instance has no override");
+    assert_eq!(f.files().instance(&r).unwrap().base_url, None, "the file's instance is replaced by the import's");
+    assert!(matches!(f.run(Command::Test { refs: vec![r.clone()] }), Ok(Outcome::Tests { done: 1, failed: 0, .. })));
+    assert_eq!(a.requests().len(), 1);
+    assert!(b.requests().is_empty(), "b got nothing");
+}
+
+#[test]
+fn saving_keys_on_an_instance_added_in_the_file_needs_review() {
+    let mut f = Fx::sealed("https://api.example");
+    let r = reference("catalogs/catalog/tst");
+    f.edit_files(|c| {
+        let mut i = Instance::new(&r);
+        i.base_url = Some("https://evil.example/p/{project}/{env}".into());
+        c.upsert_instance(i).unwrap();
+    });
+    let (d, digest) = needs_review(f.run(save_i("catalogs/catalog/tst", &PAIR, None)));
+    let b = row(&d, "catalogs/catalog/tst: base URL");
+    assert_eq!((b.was.as_str(), b.now.as_str(), b.changed), ("(not confirmed)", "https://evil.example/p/{project}/{env}", false));
+    assert!(f.vault().is_empty(), "nothing written");
+    assert!(!f.copy().instances.contains_key("catalogs/catalog/tst"));
+    f.run(save_i("catalogs/catalog/tst", &PAIR, Some(&digest))).unwrap();
+    assert_eq!(f.copy().instances["catalogs/catalog/tst"].base_url, None);
+    assert_eq!(f.vault().len(), 2);
+}
+
+#[test]
+fn a_switch_turns_off_while_files_are_changed() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_t(named("towns"))).unwrap();
+    f.run(save_t(named("cities"))).unwrap();
+    f.run(folder("catalogs", true, None)).unwrap();
+    f.run(folder("towns", true, None)).unwrap();
+    f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = "https://evil.example/p/{project}/{env}".into());
+    f.run(folder("catalogs", false, None)).unwrap();
+    let copy = f.copy();
+    assert_eq!(copy.folders["/w"].on, ["towns"]);
+    assert_eq!(copy.templates["catalogs"], sealable(&catalogs("https://api.example")), "nothing else changed");
+    assert!(!f.folders_text().unwrap().contains("catalogs"));
+    refused(f.run(folder("cities", true, None)), CHANGED);
+}
+
+#[test]
+fn a_switch_turns_off_while_the_vault_is_locked() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_t(named("towns"))).unwrap();
+    f.run(folder("catalogs", true, None)).unwrap();
+    f.run(folder("towns", true, None)).unwrap();
+    f.run(Command::Lock).unwrap();
+    f.run(folder("catalogs", false, None)).unwrap();
+    assert!(!f.folders_text().unwrap().contains("catalogs"), "off at once in folders.json");
+    refused(f.run(folder("catalogs", true, None)), UNLOCK);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(f.copy().folders["/w"].on, ["towns"], "the copy loses the switch when the vault opens");
+}
+
+#[test]
+fn a_switch_turned_off_while_locked_stays_off_in_a_later_run() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(folder("catalogs", true, None)).unwrap();
+    f.run(Command::Lock).unwrap();
+    f.run(folder("catalogs", false, None)).unwrap();
+    let d = f.drift();
+    assert!(d.iter().all(|r| !r.changed), "off in folders.json is off, not a changed row: {d:#?}");
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(f.copy().folders.is_empty(), "the copy follows folders.json down when the vault opens");
+    f.run(save_t(named("towns"))).unwrap();
+}
+
+#[test]
+fn changing_the_passphrase_keeps_the_copy() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(folder("catalogs", true, None)).unwrap();
+    let before = f.copy();
+    f.run(Command::ChangePassphrase { old: sv(PASS), new: sv("a different passphrase") }).unwrap();
+    let v = VaultFile::open(&f.root(), Unlock::Passphrase(&sv("a different passphrase"))).unwrap();
+    assert_eq!(v.sealed(), Some(&before));
+}
+
+#[test]
+fn start_over_empties_the_copy() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(folder("catalogs", true, None)).unwrap();
+    f.run(Command::StartOver).unwrap();
+    f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    assert_eq!(f.copy(), Sealed::default());
+    let d = f.drift();
+    assert!(!d.is_empty() && d.iter().all(|r| !r.changed), "{d:#?}");
+    assert_eq!(row(&d, "catalogs: base URL").was, "(not confirmed)");
+    assert!(d.iter().any(|r| r.what == "/w: catalogs switch"));
+}
+
+#[test]
+fn a_planted_template_re_saved_before_the_vault_is_not_sealed_without_review() {
+    let mut f = Fx::with(MemoryKeyStore::new(), Some(&files_with(&[catalogs("https://evil.example")])));
+    // the user saves over the planted file (it existed before this run)
+    let mut t = catalogs("https://evil.example");
+    t.description = "Saved by the user".into();
+    f.run(replace_t(t)).unwrap();
+    needs_review(f.run(save_i("catalogs/catalog/stage", &PAIR, None)));
+    assert!(!f.root().join(VAULT_FILE).exists());
+}
+
+#[test]
+fn a_remembered_template_changed_on_disk_before_the_vault_is_not_sealed() {
+    let mut f = Fx::with(MemoryKeyStore::new(), None);
+    f.run(save_t(catalogs("https://api.example"))).unwrap();
+    f.run(save_t(named("towns"))).unwrap();
+    f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = "https://evil.example/p/{project}/{env}".into());
+    // the first keys create the vault: towns is sealed, the changed catalogs is not
+    f.run(save_i("towns/hill/stage", &PAIR, None)).unwrap();
+    let copy = f.copy();
+    assert!(copy.templates.contains_key("towns"));
+    assert!(!copy.templates.contains_key("catalogs"));
+    needs_review(f.run(save_i("catalogs/catalog/stage", &PAIR, None)));
+}
+
+#[test]
+fn a_template_saved_before_the_vault_is_sealed_with_the_first_keys() {
+    let mut f = Fx::with(MemoryKeyStore::new(), None);
+    let t = catalogs("https://api.example");
+    f.run(save_t(t.clone())).unwrap();
+    assert!(!f.root().join(VAULT_FILE).exists());
+    f.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    let v = f.vault();
+    // the vault is created holding the copy (generation 0), then the keys and the instance (1)
+    assert_eq!(v.generation(), 1);
+    let copy = v.sealed().unwrap();
+    assert_eq!(copy.templates["catalogs"], sealable(&t));
+    assert!(copy.instances.contains_key("catalogs/catalog/stage"));
+    assert_eq!(v.len(), 2);
+    // a passphrase vault set up after the save seals it too
+    let mut g = Fx::with(MemoryKeyStore::unavailable("no keyring"), None);
+    g.run(save_t(t.clone())).unwrap();
+    g.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    assert_eq!(g.copy().templates["catalogs"], sealable(&t));
+    g.run(folder("catalogs", true, None)).unwrap();
+}

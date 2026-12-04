@@ -802,11 +802,33 @@ fn a_wrong_passphrase_then_escape_ends_the_import() {
 #[cfg(target_os = "linux")]
 #[test]
 fn without_a_keyring_the_passphrase_is_set_and_the_import_applies() {
-    let e = setup();
-    std::fs::remove_file(vault_dir(&e).join("vault.bin")).unwrap();
+    // No vault.bin and a template made in this run through the template form, so the first
+    // keys seal it (a template file from before the run needs review, which the
+    // app answers from then on; the fixture changes, not the product: not a weakening).
+    let e = env();
+    let mut made = cmd("vault.addTemplate", Value::Null);
+    for (f, v) in [
+        ("name", json!("catalogs")),
+        ("description", json!("Catalog services")),
+        ("base_url", json!("http://127.0.0.1:9/p/{project}/{env}")),
+        ("has_projects", json!(true)),
+        ("env.add", json!("stage")),
+        ("env.add", json!("tst")),
+        ("env.add", json!("prod")),
+        ("env.2.protected", json!(true)),
+        ("auth.scheme", json!("basic")),
+        ("auth.username", json!("public_key")),
+        ("auth.password", json!("secret_key")),
+        ("test.method", json!("GET")),
+        ("test.path", json!("/echo")),
+    ] {
+        made += &cmd("vault.form.set", json!({"field": f, "value": v}));
+    }
+    made += &cmd("vault.form.save", Value::Null);
+    made += "wait-for 15000 /vault/counts/templates == 1\nwait-for 15000 /vault/form == null\n";
     let p = fixture(&e, "keys.csv", &csv());
     let s = format!(
-        "{SHOWN}{}wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n\
+        "{SHOWN}{made}{}wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n\
          wait-for 5000 /vault/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /vault/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\n\
          {}{IMPORT}{IMPORTED}{}",
         cmd("vault.importKeys", json!({"key": "t:catalogs", "path": p.display().to_string()})),

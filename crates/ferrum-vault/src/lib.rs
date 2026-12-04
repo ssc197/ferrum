@@ -16,7 +16,8 @@
 //!
 //! The agent side: [`openapi`] (the reduced OpenAPI document: JSON only, bounded, `$ref`s
 //! resolved within a byte budget, stored privately), [`hub`] (the `ferrum` MCP server as a
-//! pure state machine: initialize, tools/list, strict argument checks).
+//! pure state machine: initialize, tools/list, strict argument checks), [`seal`] (the
+//! copy of the security model sealed inside `vault.bin`, and the drift of the files from it).
 
 pub mod engine;
 pub mod fake_http;
@@ -27,6 +28,7 @@ pub mod keystore;
 pub mod log;
 pub mod model;
 pub mod openapi;
+pub mod seal;
 pub mod secret;
 pub mod service;
 pub mod store;

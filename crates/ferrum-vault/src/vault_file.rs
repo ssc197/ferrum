@@ -12,8 +12,9 @@
 //!   base64. `key_kind` 2: the key is `Argon2id(passphrase, salt, m, t, p)`; the parameters
 //!   are bounded before any derivation, so a tampered header cannot make Ferrum allocate
 //!   gigabytes.
-//! * Plaintext: JSON `{"generation": n, "secrets": {"<id>": {"v": "<value>", "prev":
-//!   "<value>"?, "changed": "<date>"}}}`. It lives only in wiped-on-drop buffers: the
+//! * Plaintext: JSON `{"generation": n, "sealed": {...}?, "secrets": {"<id>": {"v": "<value>", "prev":
+//!   "<value>"?, "changed": "<date>"}}}`. `sealed` is the copy of the security model
+//!   ([`crate::seal`]); a vault written before the sealed copy existed has none (and opens unchanged). It lives only in wiped-on-drop buffers: the
 //!   decrypted bytes, the parsed values ([`SecretValue`]), the serialised bytes before
 //!   encryption (a buffer that wipes its old allocation whenever it grows). Residual, stated:
 //!   `serde_json` copies a string that contains a JSON escape through its own scratch
@@ -53,7 +54,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::keystore::{KeyStore, KeyStoreError};
-use crate::secret::{SecretId, SecretSource, SecretValue, check_secret_value};
+use crate::seal::Sealed;
+use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 
 pub const VAULT_FILE: &str = "vault.bin";
 pub const LOCK_FILE: &str = "vault.lock";
@@ -138,6 +140,9 @@ pub enum VaultFileError {
     WrongKey,
     /// The file is not a vault of this version, is cut short, or has impossible values.
     Damaged(String),
+    /// The file on disk has a lower generation than the one this handle holds: an older
+    /// copy was put back. Nothing is read from it.
+    Replaced,
     KeyStore(KeyStoreError),
     Io(io::Error),
     /// A change or an operation that is not allowed (a bad value, no previous value, a
@@ -152,6 +157,7 @@ impl fmt::Display for VaultFileError {
             VaultFileError::WrongKind => f.write_str("the vault is protected another way"),
             VaultFileError::WrongKey => f.write_str("the key does not open the vault (a wrong passphrase or key, or a damaged file)"),
             VaultFileError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
+            VaultFileError::Replaced => f.write_str("vault.bin was replaced by an older copy"),
             VaultFileError::KeyStore(e) => write!(f, "{e}"),
             VaultFileError::Io(e) => write!(f, "{e}"),
             VaultFileError::Refused(s) => f.write_str(s),
@@ -212,6 +218,9 @@ struct Entry {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Plain {
     generation: u64,
+    /// The copy of the security model; None: written before the sealed copy existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed: Option<Sealed>,
     secrets: BTreeMap<String, Entry>,
 }
 
@@ -556,6 +565,11 @@ impl VaultFile {
     /// exist). Refused when one exists. With the OS store the key goes into the store
     /// first; if that fails nothing is written.
     pub fn create(dir: &Path, key: NewKey) -> Result<VaultFile, VaultFileError> {
+        Self::create_sealed(dir, key, Sealed::default())
+    }
+
+    /// [`VaultFile::create`] with `sealed` as the new vault's copy, in its first write.
+    pub fn create_sealed(dir: &Path, key: NewKey, sealed: Sealed) -> Result<VaultFile, VaultFileError> {
         // Never made here: a directory that is gone was moved by another process
         // and a vault made in its place would take the key's item.
         // Checked with a call that cannot make it.
@@ -581,7 +595,7 @@ impl VaultFile {
                 (derive(pass, &salt, p)?, Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) })
             }
         };
-        let plain = Plain::default();
+        let plain = Plain { sealed: Some(sealed), ..Plain::default() };
         let written = seal(&k, &header, &plain).and_then(|bytes| Ok(write_atomic(dir, VAULT_FILE, &bytes)?));
         if let Err(e) = written {
             // The key was stored for a file that does not exist: let the store put back what
@@ -818,13 +832,33 @@ impl VaultFile {
             // Rotated or re-protected by another process: this handle's key is stale.
             return Err(VaultFileError::WrongKey);
         }
-        self.plain = unseal(&self.key, &bytes, hlen)?;
+        let plain = unseal(&self.key, &bytes, hlen)?;
+        if plain.generation < self.plain.generation {
+            // An older vault.bin put back: never read, never written over by this handle.
+            return Err(VaultFileError::Replaced);
+        }
+        self.plain = plain;
         self.stamp = stamp;
         Ok(true)
     }
 
     /// Apply `changes` as ONE write (see the module docs). Either all apply or none.
     pub fn apply(&mut self, changes: Vec<Change>) -> Result<(), VaultFileError> {
+        self.apply_sealed(changes, None)
+    }
+
+    /// The copy of the security model; None: a vault written before the sealed copy existed (no member).
+    pub fn sealed(&self) -> Option<&Sealed> {
+        self.plain.sealed.as_ref()
+    }
+
+    /// Replace the copy: written like [`VaultFile::apply`] (a new generation, the same AEAD).
+    pub fn set_sealed(&mut self, s: Sealed) -> Result<(), VaultFileError> {
+        self.apply_sealed(Vec::new(), Some(s))
+    }
+
+    /// [`VaultFile::apply`] and, with `sealed`, the new copy, in ONE write.
+    pub fn apply_sealed(&mut self, changes: Vec<Change>, sealed: Option<Sealed>) -> Result<(), VaultFileError> {
         for c in &changes {
             if let Change::Set { value, id, .. } = c {
                 check_secret_value(value.expose()).map_err(|e| VaultFileError::Refused(format!("{id}: {e}")))?;
@@ -859,6 +893,9 @@ impl VaultFile {
                     }
                 }
             }
+        }
+        if let Some(s) = sealed {
+            next.sealed = Some(s);
         }
         next.generation = self.plain.generation + 1;
         let bytes = seal(&self.key, &self.header, &next)?;
@@ -923,6 +960,13 @@ impl SecretSource for VaultFile {
 
     fn secret(&self, id: &SecretId) -> Option<SecretValue> {
         self.get(id).cloned()
+    }
+
+    fn bound(&self, reference: &str) -> Bound {
+        match self.sealed() {
+            Some(s) => s.bound(reference),
+            None => Bound::Unsealed,
+        }
     }
 
     fn for_each_secret(&self, f: &mut dyn FnMut(&SecretId, &SecretValue)) {
