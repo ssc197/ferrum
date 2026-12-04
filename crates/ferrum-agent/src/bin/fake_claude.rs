@@ -26,10 +26,43 @@
 //! latter in its own process group; text `child:N` / `detached:N`), `{"hang": true}` (stops
 //! reading stdin forever: a stalled CLI that never sees EOF). A turn without its own
 //! `result` line ends with a success result.
+//!
+//! MCP on the control channel (the servers Ferrum hosts as SDK-type servers).
+//! Each step sends one `mcp_message` control request (request ids `mcp-<n>`, logged as
+//! `{"mcp_sent": {rid, server, id}}`) and waits for its control response, which ends the
+//! wait with the text `mcp:<compact mcp_response>` (`mcp:control_error` for an error
+//! response). No response within 60 s: the text `mcp:timeout`. Members of every such step:
+//! `"server"` (default `ferrum`), `"id"` (the JSON-RPC id; default a counter), `"nowait":
+//! true` (send and go on; the answer is only logged), `"quiet": true` (no text).
+//! - `{"mcp_initialize": true}`, `{"mcp_tools_list": true}`, `{"mcp_call": {"name": "fetch",
+//!   "arguments": {...}}, "id": 7}`;
+//! - `{"mcp_raw": <any JSON>, "server": "<name>"}`: exactly that as `message`
+//!   (`"omit_message": true`: a request without a `message` member);
+//! - `{"mcp_deep": n}`: a `tools/call` whose `params` nest `n` objects (built as text, so it
+//!   can be deeper than any JSON parser takes);
+//! - `{"mcp_cancel": 7}`: `notifications/cancelled` `{requestId: 7}` (does not wait);
+//!   `{"ctl_cancel": 7}`: `control_cancel_request` for the `mcp_message` whose JSON-RPC id
+//!   is 7 (type included: `7` is not `"7"`; logged as `{"ctl_cancel_sent": rid}`).
+//!
+//! The script's top-level `"mcp_handshake": "early"` (the default when the `initialize`
+//! control request names `sdkMcpServers`) or `"none"`: early, before answering the
+//! `initialize` it sends `initialize`, `notifications/initialized` and `tools/list` for each
+//! named server and waits for each answer (logged; `{"init_answered": true}` follows);
+//! `system/init` then lists each as `{"name", "status": "connected", "source": "sdk"}`.
+//!
+//! At start the fake logs its environment variable NAMES (`env_names`) and, for each entry
+//! of `FAKE_CLAUDE_ENV_NEEDLES` (a `;`-separated list given by the test), whether any
+//! environment value contains it (`env_needles`, booleans in order). Values are never
+//! written.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+/// How long an MCP step waits for its answer.
+const MCP_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Fake {
     sid: String,
@@ -48,6 +81,16 @@ struct Fake {
     mcp_servers: Vec<Value>,
     /// The permission mode it is in (`--permission-mode`, then `set_permission_mode`).
     mode: String,
+    /// The SDK-type servers the `initialize` control request named.
+    sdk_servers: Vec<String>,
+    /// `mcp_message` request ids sent so far: the last one's number.
+    mcp_n: u64,
+    /// The JSON-RPC id counter of MCP steps without their own `"id"`.
+    mcp_next: u64,
+    /// `mcp_message` request ids still unanswered.
+    mcp_sent: HashSet<String>,
+    /// Compact JSON-RPC id of a sent message → its request id (for `ctl_cancel`).
+    mcp_ids: HashMap<String, String>,
 }
 
 enum Wait {
@@ -55,6 +98,8 @@ enum Wait {
     Interrupt(Vec<Value>),
     /// Until a user message arrives in the running turn (steering): then these steps.
     Steer(Vec<Value>),
+    /// Until the control response to `mcp_message` `rid` (or `deadline`).
+    Mcp { rid: String, quiet: bool, deadline: Instant },
 }
 
 fn subst(v: &Value, sid: &str, cwd: &str) -> Value {
@@ -116,6 +161,26 @@ impl Fake {
             } else if let Some(then) = s.get("wait_interrupt").and_then(Value::as_array) {
                 self.waiting = Some((Wait::Interrupt(then.clone()), steps));
                 return;
+            } else if let Some(rid) = s.get("init_answer") {
+                self.answer_init(rid.clone());
+            } else if let Some(id) = s.get("ctl_cancel") {
+                if let Some(rid) = self.mcp_ids.get(&id.to_string()).cloned() {
+                    self.log(json!({ "ctl_cancel_sent": rid }));
+                    self.emit(json!({"type":"control_cancel_request","request_id":rid}));
+                }
+            } else if let Some(id) = s.get("mcp_cancel") {
+                let server = s.get("server").and_then(Value::as_str).unwrap_or("ferrum").to_string();
+                let text = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id,"reason":"cancelled by the fake"}}).to_string();
+                self.mcp_send(&server, Some(&text), None);
+            } else if ["mcp_initialize", "mcp_tools_list", "mcp_call", "mcp_raw", "mcp_deep"].iter().any(|k| s.get(*k).is_some()) {
+                let server = s.get("server").and_then(Value::as_str).unwrap_or("ferrum").to_string();
+                let (text, id) = self.mcp_text(&s);
+                let rid = self.mcp_send(&server, text.as_deref(), id);
+                if s.get("nowait").and_then(Value::as_bool) != Some(true) {
+                    let quiet = s.get("quiet").and_then(Value::as_bool) == Some(true);
+                    self.waiting = Some((Wait::Mcp { rid, quiet, deadline: Instant::now() + MCP_TIMEOUT }, steps));
+                    return;
+                }
             } else if let Some(w) = s.get("write") {
                 let p = std::path::Path::new(&self.cwd).join(w.get("path").and_then(Value::as_str).unwrap_or("out.txt"));
                 let _ = std::fs::write(p, w.get("content").and_then(Value::as_str).unwrap_or(""));
@@ -166,6 +231,101 @@ impl Fake {
         }
     }
 
+    /// The `message` text of an MCP step (`None`: no `message` member) and its JSON-RPC id
+    /// as compact JSON.
+    fn mcp_text(&mut self, s: &Value) -> (Option<String>, Option<String>) {
+        let mut id = || {
+            s.get("id").cloned().unwrap_or_else(|| {
+                self.mcp_next += 1;
+                json!(self.mcp_next)
+            })
+        };
+        if let Some(n) = s.get("mcp_deep").and_then(Value::as_u64) {
+            let id = id();
+            let n = n as usize;
+            return (Some(format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{}1{}}}"#, r#"{"a":"#.repeat(n), "}".repeat(n))), Some(id.to_string()));
+        }
+        let message = if let Some(raw) = s.get("mcp_raw") {
+            if s.get("omit_message").and_then(Value::as_bool) == Some(true) {
+                return (None, None);
+            }
+            raw.clone()
+        } else if s.get("mcp_initialize").is_some() {
+            json!({"jsonrpc":"2.0","id":id(),"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fake_claude","version":"0"}}})
+        } else if s.get("mcp_tools_list").is_some() {
+            json!({"jsonrpc":"2.0","id":id(),"method":"tools/list","params":{}})
+        } else {
+            let c = &s["mcp_call"];
+            json!({"jsonrpc":"2.0","id":id(),"method":"tools/call","params":{"name":c.get("name").cloned().unwrap_or(json!("fetch")),"arguments":c.get("arguments").cloned().unwrap_or(json!({}))}})
+        };
+        let key = message.get("id").map(Value::to_string);
+        (Some(message.to_string()), key)
+    }
+
+    /// Send one `mcp_message` control request (written as text: a message deeper than any
+    /// parser takes stays as built). Its request id.
+    fn mcp_send(&mut self, server: &str, message: Option<&str>, id: Option<String>) -> String {
+        self.mcp_n += 1;
+        let rid = format!("mcp-{}", self.mcp_n);
+        let m = message.map(|t| format!(r#","message":{t}"#)).unwrap_or_default();
+        let line = format!(r#"{{"type":"control_request","request_id":{},"request":{{"subtype":"mcp_message","server_name":{}{m}}}}}"#, json!(rid), json!(server));
+        self.mcp_sent.insert(rid.clone());
+        if let Some(k) = &id {
+            self.mcp_ids.insert(k.clone(), rid.clone());
+        }
+        // logged before it is sent: whoever sees its effects finds it in the log
+        let shown: String = server.chars().take(80).collect();
+        self.log(json!({"mcp_sent": {"rid": rid, "server": shown, "id": id}}));
+        let _ = writeln!(self.out, "{line}");
+        let _ = self.out.flush();
+        rid
+    }
+
+    /// The control response to `mcp_message` `rid`: a step waiting for it goes on.
+    fn mcp_answered(&mut self, rid: &str, v: &Value) {
+        let ok = v.pointer("/response/subtype").and_then(Value::as_str) == Some("success");
+        let text = match v.pointer("/response/response/mcp_response") {
+            Some(m) if ok => format!("mcp:{m}"),
+            _ => "mcp:control_error".to_string(),
+        };
+        if matches!(&self.waiting, Some((Wait::Mcp { rid: r, .. }, _)) if r == rid)
+            && let Some((Wait::Mcp { quiet, .. }, rest)) = self.waiting.take()
+        {
+            let mut s = if quiet { Vec::new() } else { vec![json!({ "text": text })] };
+            s.extend(rest);
+            self.steps(s);
+        }
+    }
+
+    /// When the step waiting for an MCP answer gives up.
+    fn deadline(&self) -> Option<Instant> {
+        match &self.waiting {
+            Some((Wait::Mcp { deadline, .. }, _)) => Some(*deadline),
+            _ => None,
+        }
+    }
+
+    /// No MCP answer in time: the step ends with the text `mcp:timeout`.
+    fn mcp_timeout(&mut self) {
+        if matches!(&self.waiting, Some((Wait::Mcp { .. }, _)))
+            && let Some((Wait::Mcp { quiet, .. }, rest)) = self.waiting.take()
+        {
+            let mut s = if quiet { Vec::new() } else { vec![json!({ "text": "mcp:timeout" })] };
+            s.extend(rest);
+            self.steps(s);
+        }
+    }
+
+    /// The `initialize` control response (logged as `{"init_answered": true}`).
+    fn answer_init(&mut self, rid: Value) {
+        self.log(json!({ "init_answered": true }));
+        self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{
+            "models":[{"value":"default","displayName":"Default"},{"value":"haiku","displayName":"Haiku"}],
+            "commands":self.script.get("commands").cloned().unwrap_or(json!([{"name":"compact","description":"Clear the conversation history but keep a summary","argumentHint":"<optional instructions>","builtin":true},{"name":"review","description":"Review the diff (project)","argumentHint":""},{"name":"pdf","description":"Fill PDF forms (skill)","argumentHint":""}])),
+            "account":{"email":"fake@example.invalid"},
+            "current_permission_mode":"default"}}}));
+    }
+
     /// The script's token model (`"usage": {"base", "per_turn", "window"}`): (context used
     /// after the turns so far, the window). `None`: the old fixed numbers.
     fn used(&self) -> Option<(u64, u64)> {
@@ -187,11 +347,25 @@ impl Fake {
                         Value::String(s) if s == "silent" => {}
                         Value::String(s) if s == "error" => self.emit(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"initialize failed"}})),
                         Value::Object(o) if o.contains_key("exit") => std::process::exit(o["exit"].as_i64().unwrap_or(1) as i32),
-                        _ => self.emit(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{
-                            "models":[{"value":"default","displayName":"Default"},{"value":"haiku","displayName":"Haiku"}],
-                            "commands":self.script.get("commands").cloned().unwrap_or(json!([{"name":"compact","description":"Clear the conversation history but keep a summary","argumentHint":"<optional instructions>","builtin":true},{"name":"review","description":"Review the diff (project)","argumentHint":""},{"name":"pdf","description":"Fill PDF forms (skill)","argumentHint":""}])),
-                            "account":{"email":"fake@example.invalid"},
-                            "current_permission_mode":"default"}}})),
+                        _ => {
+                            let servers: Vec<String> = v.pointer("/request/sdkMcpServers").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                            self.sdk_servers = servers.clone();
+                            if servers.is_empty() || self.script.get("mcp_handshake").and_then(Value::as_str) == Some("none") {
+                                self.answer_init(rid);
+                            } else {
+                                // the SDK servers are connected before the answer (no turn
+                                // runs yet: no result line)
+                                let mut s = Vec::new();
+                                for n in &servers {
+                                    s.push(json!({"mcp_initialize": true, "server": n, "quiet": true}));
+                                    s.push(json!({"mcp_raw": {"jsonrpc":"2.0","method":"notifications/initialized"}, "server": n, "quiet": true}));
+                                    s.push(json!({"mcp_tools_list": true, "server": n, "quiet": true}));
+                                }
+                                s.push(json!({ "init_answer": rid }));
+                                self.result_sent = true;
+                                self.steps(s);
+                            }
+                        }
                     },
                     "set_permission_mode" | "set_model" => {
                         let mode = self.script.get("set_mode").and_then(Value::as_str).unwrap_or("ok");
@@ -255,15 +429,17 @@ impl Fake {
             }
             "control_response" => {
                 let rid = v.pointer("/response/request_id").and_then(Value::as_str).unwrap_or("").to_string();
+                if self.mcp_sent.remove(&rid) {
+                    return self.mcp_answered(&rid, &v);
+                }
                 let allow = v.pointer("/response/response/behavior").and_then(Value::as_str) == Some("allow");
-                if let Some((Wait::Ask { id, allow: a, deny: d }, rest)) = self.waiting.take() {
-                    if id == rid {
-                        let mut s = if allow { a } else { d };
-                        s.extend(rest);
-                        self.steps(s);
-                    } else {
-                        self.waiting = Some((Wait::Ask { id, allow: a, deny: d }, rest));
-                    }
+                // only the answer to the waiting ask ends a wait (any other wait stays)
+                if matches!(&self.waiting, Some((Wait::Ask { id, .. }, _)) if *id == rid)
+                    && let Some((Wait::Ask { allow: a, deny: d, .. }, rest)) = self.waiting.take()
+                {
+                    let mut s = if allow { a } else { d };
+                    s.extend(rest);
+                    self.steps(s);
                 }
             }
             "user" if matches!(self.waiting, Some((Wait::Steer(_), _))) => {
@@ -293,8 +469,10 @@ impl Fake {
                 self.turn += 1;
                 self.result_sent = false;
                 if self.turn == 1 {
+                    let mut servers = self.mcp_servers.clone();
+                    servers.extend(self.sdk_servers.iter().map(|n| json!({"name": n, "status": "connected", "source": "sdk"})));
                     self.emit(json!({"type":"system","subtype":"init","session_id":"$SID","cwd":"$CWD","model":"fake-model","permissionMode":self.mode.clone(),
-                        "claude_code_version":"0.0.0-fake","tools":["Read","Edit","Bash"],"mcp_servers":self.mcp_servers.clone(),
+                        "claude_code_version":"0.0.0-fake","tools":["Read","Edit","Bash"],"mcp_servers":servers,
                         "slash_commands":["compact","review","pdf"],"skills":["pdf"],"uuid":"u"}));
                 }
                 self.steps(steps);
@@ -403,8 +581,34 @@ pub fn main() {
     let log_path = std::env::var("FAKE_CLAUDE_LOG").ok().or_else(|| default_script.then(|| format!("{argv0}.log")));
     let log = log_path.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut f = Fake { sid, cwd, script, turn: 0, waiting: None, log, out: std::io::stdout(), result_sent: false, msg: 0, resumed: args.iter().any(|a| a == "--resume"), mcp_servers: Vec::new(), mode: after("--permission-mode").map(|m| if m == "manual" { "default".to_string() } else { m }).unwrap_or_else(|| "default".into()) };
+    let mut f = Fake {
+        sid,
+        cwd,
+        script,
+        turn: 0,
+        waiting: None,
+        log,
+        out: std::io::stdout(),
+        result_sent: false,
+        msg: 0,
+        resumed: args.iter().any(|a| a == "--resume"),
+        mcp_servers: Vec::new(),
+        mode: after("--permission-mode").map(|m| if m == "manual" { "default".to_string() } else { m }).unwrap_or_else(|| "default".into()),
+        sdk_servers: Vec::new(),
+        mcp_n: 0,
+        mcp_next: 0,
+        mcp_sent: HashSet::new(),
+        mcp_ids: HashMap::new(),
+    };
     f.log(json!({ "argv": args, "pid": std::process::id() }));
+    // the environment: names only, and for each needle the test gave whether any value
+    // holds it (never a value)
+    let mut names: Vec<String> = std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+    names.sort();
+    let needles: Vec<bool> = std::env::var("FAKE_CLAUDE_ENV_NEEDLES")
+        .map(|n| n.split(';').filter(|x| !x.is_empty()).map(|x| std::env::vars_os().any(|(k, v)| k != "FAKE_CLAUDE_ENV_NEEDLES" && v.to_string_lossy().contains(x))).collect())
+        .unwrap_or_default();
+    f.log(json!({ "env_names": names, "env_needles": needles }));
     // the MCP servers Ferrum passed (`--mcp-config <file>`): logged, and reported in
     // `system/init` (a name containing "fail" as failed)
     if let Some(p) = after("--mcp-config") {
@@ -440,9 +644,32 @@ pub fn main() {
         let text = std::fs::read_to_string(&p).unwrap_or_default();
         f.log(json!({ "append_system_prompt_file": text, "append_system_prompt_path": p }));
     }
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    // stdin is read on its own thread, one line at a time (a rendezvous channel: a step
+    // that stops reading leaves the rest in the pipe), so an MCP step can give up waiting
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(0);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    loop {
+        let line = match f.deadline() {
+            Some(d) => match rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
+                Ok(l) => l,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    f.mcp_timeout();
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(l) => l,
+                Err(_) => break,
+            },
+        };
         f.on_line(line.trim_end());
     }
 }

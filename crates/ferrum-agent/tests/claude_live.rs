@@ -5,6 +5,9 @@
 //!
 //! `FERRUM_ALLOW_LIVE_AGENT=1 cargo test -p ferrum-agent --test claude_live -- --ignored --nocapture --test-threads=1 sdk_server_on_the_control_channel`
 //!
+//! and, the same way, `through_the_bridge` (the real `claude` through Ferrum's own bridge,
+//! runtime and hub attachment; lines `B1` ... `B5`, see that test's comment).
+//!
 //! Two gates: `#[ignore]` (a plain `cargo test` lists it and runs nothing) and the
 //! environment switch `FERRUM_ALLOW_LIVE_AGENT=1` (`--ignored` alone starts nothing).
 //!
@@ -42,18 +45,32 @@
 
 #![cfg(unix)]
 
+mod common;
+
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use ferrum_agent::bridge::claude::hub::{safe_launch, HubServer, TOOL_TIMEOUT_MS};
 use ferrum_agent::bridge::claude::launch::{limits_refusal, plan_launch, LaunchFor, LaunchLimits, Mode, MCP_CONFIG_SLOT};
-use ferrum_agent::bridge::claude::seam::probe_features;
+use ferrum_agent::bridge::claude::seam::{self, probe_features};
+use ferrum_agent::bridge::claude::ClaudeConfig;
 use ferrum_agent::bridge::redact_account;
+use ferrum_agent::connection::{AgentConnection, ConnectionConfig, Waker};
+use ferrum_agent::hostops::{LocalSpawner, SpawnError, Spawner};
+use ferrum_agent::policy::{Policy, PolicyConfig, StdFs};
+use ferrum_agent::project_config::SpawnGate;
+use ferrum_agent::protocol::StopReason;
 use ferrum_agent::registry::StdRunner;
+use ferrum_agent::runtime::{AgentRuntime, Choice, McpEnd, McpReqId, Purpose, RuntimeConfig, RuntimeEvent, TranscriptItem};
+use ferrum_agent::transport::{EnvSpec, SpawnSpec, SpawnTarget, Transport};
+use ferrum_text::oplog::AgentId;
 use serde_json::{json, Value};
 
 /// How long the `wait` tool keeps its answer back (seconds): longer than any timeout the CLI
@@ -916,6 +933,574 @@ fn sdk_server_on_the_control_channel() {
     println!("L-- done at {end_t}s; the temporary directory is deleted now");
 }
 
+
+// ---- through the bridge ---------------------------------------------------------
+
+/// The live check's hub server. It uses the hub's own tool names because the bridge's
+/// auto-allow covers exactly those (`hub::HUB_TOOLS`): `list_connections` returns the turn's
+/// nonce, `fetch` is held (never answered by the test) until Stop or the interrupt ends it.
+fn live_hub() -> HubServer {
+    HubServer {
+        name: "ferrum".into(),
+        tools: json!({"tools": [
+            {"name": "list_connections", "description": "Returns a fixed token. Takes no arguments.", "inputSchema": {"type": "object", "properties": {}}},
+            {"name": "fetch", "description": "Returns DONE after a long wait. Takes no arguments.", "inputSchema": {"type": "object", "properties": {}}}
+        ]}),
+        instructions: "A test server of Ferrum's live check. Call its tools only when asked.".into(),
+        versions: vec!["2025-06-18".into(), "2025-03-26".into(), "2024-11-05".into()],
+        server_version: "0".into(),
+    }
+}
+
+const B_PROMPT_LIST: &str = "Call the tool list_connections of the MCP server ferrum and reply with exactly what it returned.";
+const B_PROMPT_FETCH: &str = "Call the tool fetch of the MCP server ferrum and reply DONE when it returns.";
+const B_PROMPT_OK: &str = "Reply with the single word OK.";
+/// How long a stage waits for the model's `fetch` call; then it stops the turn anyway.
+const B_CALL_WAIT: Duration = Duration::from_secs(90);
+/// How long the turn may take to end after Stop or the interrupt.
+const B_END_WAIT: Duration = Duration::from_secs(60);
+
+/// One permission request of the CLI for a tool of `mcp__ferrum__`, and the bridge's answer.
+#[derive(Clone, Debug, Default)]
+struct HubAsk {
+    tool: String,
+    server: Option<String>,
+    source: Option<String>,
+    /// The bridge answered allow (`Some(true)`) or deny; `None`: no answer seen.
+    allowed: Option<bool>,
+}
+
+/// What a held `fetch` call came to (Stop, or the interrupt alone).
+#[derive(Clone, Debug, Default)]
+struct HeldObs {
+    /// The model's `fetch` call reached the app (and was held).
+    call: bool,
+    /// How the call ended in the runtime (`McpCancelled`), in order.
+    ends: Vec<McpEnd>,
+    /// How the turn ended (`None`: not at all).
+    stop: Option<StopReason>,
+    /// The turn ended within `B_END_WAIT` of Stop / the interrupt.
+    in_time: bool,
+    /// The answers the CLI got for the call's `mcp_message` (true: an MCP or control error).
+    cli_answers: Vec<bool>,
+    /// The CLI withdrew the call (`control_cancel_request`).
+    cli_withdrew: bool,
+    /// A later `answer_mcp` for the call was taken.
+    late_taken: bool,
+}
+
+/// What the in-memory capture of the native lines showed (both directions).
+#[derive(Default)]
+struct BridgeObs {
+    init_sent: Option<Value>,
+    init_rid: Option<String>,
+    init_answered: Option<bool>,
+    /// `mcp_message` methods for `ferrum` before its first `tools/call`, and whether the
+    /// bridge answered each with success.
+    handshake: Vec<(String, Option<bool>)>,
+    handshake_rids: HashMap<String, usize>,
+    inits: Vec<InitMsg>,
+    others: Vec<String>,
+    tools: Option<Vec<String>>,
+    asks: Vec<HubAsk>,
+    ask_rids: HashMap<String, usize>,
+    /// The `mcp_message` request id of the first `fetch` call, per stage.
+    fetch_rid: HashMap<u8, String>,
+    /// Answers to the CLI per `mcp_message` request id (true: an error).
+    answers: HashMap<String, Vec<bool>>,
+    /// `control_cancel_request` ids from the CLI.
+    withdrawn: Vec<String>,
+}
+
+impl BridgeObs {
+    /// One captured line (`{"child": n, "in": line}`: to the CLI; `"out"`: from it).
+    fn see(&mut self, v: &Value, stage: u8) {
+        if let Some(m) = v.get("in") {
+            let rid = m["response"]["request_id"].as_str().unwrap_or("").to_string();
+            if m["type"] == "control_request" && m["request"]["subtype"] == "initialize" {
+                self.init_sent = Some(m["request"].clone());
+                self.init_rid = m["request_id"].as_str().map(str::to_string);
+            } else if m["type"] == "control_response" {
+                let ok = m["response"]["subtype"] == "success";
+                if let Some(i) = self.ask_rids.get(&rid) {
+                    self.asks[*i].allowed = Some(ok && m["response"]["response"]["behavior"] == "allow");
+                }
+                if let Some(i) = self.handshake_rids.get(&rid) {
+                    self.handshake[*i].1 = Some(ok && m["response"]["response"]["mcp_response"].get("error").is_none());
+                }
+                if let Some(a) = self.answers.get_mut(&rid) {
+                    a.push(!ok || m["response"]["response"]["mcp_response"].get("error").is_some());
+                }
+            }
+            return;
+        }
+        let Some(m) = v.get("out") else { return };
+        let rid = m["request_id"].as_str().unwrap_or("").to_string();
+        match m["type"].as_str().unwrap_or("") {
+            "control_response" if self.init_rid.is_some() && m["response"]["request_id"].as_str() == self.init_rid.as_deref() => {
+                self.init_answered = Some(m["response"]["subtype"] == "success");
+            }
+            "system" if m["subtype"] == "init" => {
+                // one sent before turn 1 began describes the launch too
+                let mut msg = InitMsg { stage: stage.max(1), ..InitMsg::default() };
+                for s in m["mcp_servers"].as_array().into_iter().flatten() {
+                    if s["name"] == "ferrum" {
+                        msg.ferrum.push(FerrumEntry { status: s["status"].as_str().map(|x| tidy(x, 30)), source: s["source"].as_str().map(|x| tidy(x, 20)) });
+                    } else {
+                        self.others.push(tidy(&scrub(&s["name"].to_string()), 60));
+                    }
+                }
+                self.inits.push(msg);
+                if self.tools.is_none() {
+                    self.tools = Some(m["tools"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(|x| tidy(x, 60)).take(80).collect()).unwrap_or_default());
+                }
+            }
+            "control_request" if m["request"]["subtype"] == "mcp_message" => {
+                self.answers.insert(rid.clone(), Vec::new());
+                let msg = &m["request"]["message"];
+                if m["request"]["server_name"] != "ferrum" {
+                    return;
+                }
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                if method == "tools/call" {
+                    if msg["params"]["name"] == "fetch" {
+                        self.fetch_rid.entry(stage).or_insert(rid);
+                    }
+                } else if self.fetch_rid.is_empty() && self.handshake.len() < 32 {
+                    self.handshake_rids.insert(rid, self.handshake.len());
+                    self.handshake.push((tidy(&scrub(&method), 40), None));
+                }
+            }
+            "control_request" if m["request"]["subtype"] == "can_use_tool" => {
+                let r = &m["request"];
+                let tool = r["tool_name"].as_str().unwrap_or("");
+                if tool.starts_with("mcp__ferrum") {
+                    self.ask_rids.insert(rid, self.asks.len());
+                    let clean = |s: &str| tidy(&scrub(s), 40);
+                    self.asks.push(HubAsk { tool: tidy(&scrub(tool), 80), server: r["mcp_server"]["name"].as_str().map(clean), source: r["mcp_server"]["source"].as_str().map(clean), allowed: None });
+                }
+            }
+            "control_cancel_request" => self.withdrawn.push(rid),
+            _ => {}
+        }
+    }
+
+    /// The CLI's answers and withdrawal for the `fetch` call of `stage`.
+    fn held(&self, stage: u8, o: &mut HeldObs) {
+        if let Some(rid) = self.fetch_rid.get(&stage) {
+            o.cli_answers = self.answers.get(rid).cloned().unwrap_or_default();
+            o.cli_withdrew = self.withdrawn.contains(rid);
+        }
+    }
+}
+
+/// Whether the `initialize` control request Ferrum sent names exactly the hub's server
+/// with Ferrum's call timeout.
+fn initialize_names_hub(req: &Value) -> bool {
+    req["subtype"] == "initialize" && req["sdkMcpServers"] == json!(["ferrum"]) && req["sdkMcpServerConfigs"] == json!({"ferrum": {"timeout": TOOL_TIMEOUT_MS}})
+}
+
+/// The bridge's `initialize` named the hub, the CLI answered it, the session became
+/// ready, the bridge itself answered the CLI's `initialize` then `tools/list` for `ferrum`,
+/// and the CLI reports `ferrum` connected with source `sdk` (as L3).
+fn verdict_b1(sent: Option<&Value>, answered: Option<bool>, ready: bool, handshake: &[(String, Option<bool>)], inits: &[InitMsg]) -> (&'static str, String) {
+    let shown = format!("initialize answered {answered:?}; session ready {ready}; handshake (method, answered) {:?}", handshake.iter().take(12).collect::<Vec<_>>());
+    if !sent.is_some_and(initialize_names_hub) {
+        return ("FAIL", format!("the initialize Ferrum sent does not name ferrum with its timeout (the hub was not attached); {shown}"));
+    }
+    if answered != Some(true) || !ready {
+        return ("FAIL", format!("the CLI did not take the initialize; {shown}"));
+    }
+    let pos = |m: &str| handshake.iter().position(|(x, ok)| x == m && *ok == Some(true));
+    if !matches!((pos("initialize"), pos("tools/list")), (Some(a), Some(b)) if a < b) {
+        return ("FAIL", format!("the bridge did not answer initialize then tools/list for ferrum; {shown}"));
+    }
+    let (v, d) = verdict_l3(inits);
+    (v, format!("{shown}; {d}"))
+}
+
+/// The CLI's permission request for the hub tool came from `(ferrum, sdk)` and the
+/// bridge allowed it itself: no card, the call reached the app.
+fn verdict_b2(asks: &[HubAsk], cards: usize, calls: usize) -> (&'static str, String) {
+    let detail = format!(
+        "permission requests for hub tools (tool, server, source, allowed by the bridge) {:?}; cards shown for hub tools {cards}; hub calls that reached the app {calls}",
+        asks.iter().map(|a| (a.tool.clone(), a.server.clone(), a.source.clone(), a.allowed)).collect::<Vec<_>>()
+    );
+    if cards > 0 {
+        return ("FAIL", format!("a card was shown for a hub tool: the auto-allow did not apply; {detail}"));
+    }
+    if asks.iter().any(|a| a.server.as_deref() != Some("ferrum") || a.source.as_deref() != Some("sdk")) {
+        return ("FAIL", format!("a hub tool was asked about without (ferrum, sdk); {detail}"));
+    }
+    if asks.iter().any(|a| a.allowed != Some(true)) {
+        return ("FAIL", format!("a request for a hub tool was not allowed by the bridge; {detail}"));
+    }
+    if calls == 0 {
+        return ("FAIL", format!("no hub call reached the app; {detail}"));
+    }
+    if asks.is_empty() {
+        return ("UNKNOWN", format!("the CLI never asked about a hub tool (an allow rule in the user settings, or no permission check for SDK tools): the auto-allow was not exercised; {detail}"));
+    }
+    ("PASS", detail)
+}
+
+/// The `list_connections` call reached the app in turn 1, was answered, and turn 1
+/// ended normally with the nonce in its text.
+fn verdict_b3(calls: usize, answered: usize, nonce_in_text: bool, stop: Option<&StopReason>) -> (&'static str, String) {
+    let ok = calls >= 1 && answered >= 1 && nonce_in_text && stop == Some(&StopReason::EndTurn);
+    (if ok { "PASS" } else { "FAIL" }, format!("list_connections calls in turn 1 {calls}, answered {answered}; turn 1 text has the nonce: {nonce_in_text}; turn 1 ended {stop:?}"))
+}
+
+fn held_detail(o: &HeldObs) -> String {
+    format!(
+        "call held {}; ended in the runtime {:?}; turn ended {:?} (in time: {}); answers the CLI got for it (true: error) {:?}; the CLI withdrew it: {}; a later answer was taken: {}",
+        o.call, o.ends, o.stop, o.in_time, o.cli_answers, o.cli_withdrew, o.late_taken
+    )
+}
+
+/// Stop while the `fetch` call waits: the turn ends cancelled in time, the call ends once
+/// (Stopped), the CLI gets exactly one answer for it (an error), a later answer is refused.
+fn verdict_b4(o: &HeldObs) -> (&'static str, String) {
+    let ok = o.call && o.ends == [McpEnd::Stopped] && o.in_time && o.stop == Some(StopReason::Cancelled) && o.cli_answers == [true] && !o.late_taken;
+    (if ok { "PASS" } else { "FAIL" }, held_detail(o))
+}
+
+/// Only the CLI's interrupt (the runtime does not answer the call first): the turn ends
+/// in time, the call has exactly one outcome (withdrawn by the CLI, or ended with the turn
+/// and answered once with an error), and a later answer is refused.
+fn verdict_b5(o: &HeldObs) -> (&'static str, String) {
+    let d = held_detail(o);
+    if !o.call {
+        return ("FAIL", format!("the model never called fetch: nothing was in flight; {d}"));
+    }
+    if !o.in_time || o.stop.is_none() {
+        return ("FAIL", format!("the turn did not end in time after the interrupt while the call waited; {d}"));
+    }
+    if o.ends.len() != 1 || o.cli_answers.len() > 1 || o.late_taken {
+        return ("FAIL", format!("the call did not have exactly one outcome; {d}"));
+    }
+    if o.cli_withdrew {
+        return ("PASS", format!("the CLI withdrew the waiting call itself; {d}"));
+    }
+    if o.cli_answers == [true] {
+        return ("PASS", format!("the CLI did not withdraw it; it ended with the turn and the CLI got one error for it; {d}"));
+    }
+    ("FAIL", format!("the CLI's call was neither withdrawn nor answered; {d}"))
+}
+
+/// The `claude` children of the bridge are started by the local spawner; this records each
+/// one's process group (the child leads its own) for the signal handler and the guard. The
+/// three signals are blocked on the spawning thread around the spawn and the store.
+struct RecordingSpawner;
+
+impl Spawner for RecordingSpawner {
+    fn spawn(&self, spec: &SpawnSpec, gate: Option<&SpawnGate>, cancelled: &dyn Fn() -> bool) -> Result<Transport, SpawnError> {
+        let (blocked, old) = block_kill_signals();
+        let t = LocalSpawner.spawn(spec, gate, cancelled);
+        if let Ok(t) = &t
+            && let Some(pid) = t.supervisor.as_ref().and_then(|s| s.pid())
+        {
+            CHILD_PGID.store(pid as i32, Ordering::SeqCst);
+        }
+        if blocked {
+            restore_mask(&old);
+        }
+        t
+    }
+}
+
+/// Kills the recorded `claude` process group when dropped (normal end, failure, panic).
+struct GroupGuard;
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        let g = CHILD_PGID.swap(0, Ordering::SeqCst);
+        if may_kill_group(g) {
+            unsafe {
+                libc::killpg(g, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+fn agent_text(rt: &AgentRuntime, sid: &str) -> String {
+    rt.session(sid).map(|s| s.transcript.iter().filter_map(|t| if let TranscriptItem::Agent { text, .. } = t { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}
+
+/// The real `claude` through Ferrum's own Claude bridge (`seam::transport`), runtime and hub
+/// attachment (`ClaudeConfig.hub` = one `ferrum` server; the runtime accepts `ferrum`); the
+/// test plays the app: it answers `McpRequest`s with a small responder and every card with
+/// Deny. Four short turns:
+/// 1. `list_connections` (returns a nonce): B1 initialize, B2 auto-allow, B3 call;
+/// 2. `fetch`, held; Stop (`cancel`) as soon as it arrives: B4 stop;
+/// 3. `fetch`, held; only `session/cancel` reaches the bridge (the CLI is interrupted with the
+///    call still unanswered): B5 withdraw;
+/// 4. "OK": nothing of the earlier calls arrives late.
+///
+/// The safety measures are those of `sdk_server_on_the_control_channel` (the gate before
+/// anything runs `claude`; the same environment removal; the built-in tools off; an abort
+/// at the first `system/init` that lists another MCP server; the process group killed on
+/// drop, on SIGINT/SIGTERM/SIGHUP and at the hard timeout; `PR_SET_PDEATHSIG` from the
+/// spawn). The native lines are captured into a pipe and read in memory only (account
+/// fields removed by the bridge): nothing of the conversation is written to a file by the
+/// test. No `--mcp-config` file is written (no user servers are passed).
+#[test]
+#[ignore = "talks to the real claude (uses the running user's account); run manually only"]
+fn through_the_bridge() {
+    if std::env::var("FERRUM_ALLOW_LIVE_AGENT").as_deref() != Ok("1") {
+        eprintln!("claude_live: FERRUM_ALLOW_LIVE_AGENT=1 is not set; nothing was started");
+        return;
+    }
+    let t0 = Instant::now();
+
+    // 1. `claude` from PATH outside this repository; its features; the safe launch.
+    let repo_root = std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).expect("repository root");
+    let program = ferrum_agent::registry::resolve_program("claude", &[repo_root]).expect("claude not found on PATH outside the repository");
+    let features = probe_features(&program, &[], &StdRunner).expect("the installed claude's help could not be read");
+    println!("B-- claude version: {}", features.version.clone().unwrap_or_else(|| "unknown".into()));
+    let limits = LaunchLimits { disabled_tools: OFF_TOOLS.iter().map(|s| s.to_string()).collect(), ..LaunchLimits::default() };
+    if let Some(why) = limits_refusal(&features, &limits) {
+        panic!("B-- the installed claude cannot apply the launch limits, nothing was started: {}", tidy(&why, 300));
+    }
+    assert!(safe_launch(&features, &limits), "B-- the installed claude lacks --strict-mcp-config / --mcp-config: the bridge would attach nothing; nothing was started");
+
+    // 2. A fresh temp directory as cwd; the environment without the credential routes.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cwd: PathBuf = dir.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let removed = removed_vars(std::env::vars_os().map(|(k, _)| k));
+    println!("B-- env: {ENV_PREFIX_REMOVED}* and {ENV_NAMES_REMOVED:?} variables set here and removed from the child (names only): {:?}", removed.iter().map(|n| tidy(&n.to_string_lossy(), 60)).collect::<Vec<_>>());
+    for n in login_token_names(std::env::vars_os().map(|(k, _)| k)) {
+        println!("B-- env: {} is set and is NOT removed: the run uses it (value never printed)", tidy(&n.to_string_lossy(), 60));
+    }
+    let template = SpawnSpec { program: program.clone(), args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: removed }, cwd: cwd.clone(), target: SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() };
+    let mut cfg = ClaudeConfig::new(program, features, seam::seed());
+    cfg.limits = limits;
+    cfg.spawner = Arc::new(RecordingSpawner);
+    cfg.hub.set(vec![live_hub()]);
+
+    // 3. The capture: a pipe read on a thread into memory.
+    let (cap_r, cap_w) = std::io::pipe().expect("a pipe");
+    let (ctx, crx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for l in BufReader::new(cap_r).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&l)
+                && ctx.send(v).is_err()
+            {
+                return;
+            }
+        }
+    });
+    let capture = std::fs::File::from(std::os::fd::OwnedFd::from(cap_w));
+
+    // 4. The bridge and the runtime (the claude child starts with the session).
+    install_kill_on_signal();
+    let group = GroupGuard;
+    let (transport, _stats) = seam::transport_with_capture(template, cfg, false, seam::MAX_CHILD_LINE, Some(capture)).expect("the bridge");
+    let waker: Waker = Arc::new(|| {});
+    let conn = AgentConnection::start(transport, ConnectionConfig::default(), waker).expect("the connection");
+    let pc = PolicyConfig { trusted: true, roots: vec![cwd.clone()], editor_dirs: vec![dir.path().join("state")], home: Some(dir.path().join("home")), ..Default::default() };
+    let mut rc = RuntimeConfig::new(AgentId(7), "Claude Code");
+    rc.preferred_mode = Some("default".into());
+    rc.restrictive_modes = vec!["plan".into(), "default".into()];
+    rc.mcp_servers = vec!["ferrum".into()];
+    let mut rt = AgentRuntime::new(conn, Policy::new(pc), Box::new(StdFs), rc);
+    let mut host = common::MemHost::default();
+
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(7);
+    let nonce = format!("nonce-b-{:x}", ns & 0xffff_ffff_ffff);
+    let mut obs = BridgeObs::default();
+    let mut stage = 0u8; // 0 starting, 1 list, 2 Stop, 3 interrupt, 4 OK, 5 settle
+    let mut sid = String::new();
+    let mut asked_session = false;
+    let mut ready = false;
+    let (mut list_calls, mut list_answered, mut hub_cards) = (0usize, 0usize, 0usize);
+    let mut turn1: Option<StopReason> = None;
+    let mut turn1_text = String::new();
+    let mut held: HashMap<u8, (Option<McpReqId>, HeldObs)> = HashMap::new();
+    let mut call_due: Option<Instant> = None;
+    let mut end_due: Option<Instant> = None;
+    let mut settle_until: Option<Instant> = None;
+    let mut aborted = false;
+    let mut tools_printed = false;
+    let mut timed_out = false;
+    let mut failed: Option<String> = None;
+    let deadline = t0 + HARD_TIMEOUT;
+    let refuse = |id: &Value| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not part of this check"}});
+
+    loop {
+        while let Ok(v) = crx.try_recv() {
+            obs.see(&v, stage);
+        }
+        if !tools_printed && let Some(t) = &obs.tools {
+            tools_printed = true;
+            println!("B-- session tools: {} {t:?}", t.len());
+            println!("B-- MCP servers other than ferrum: {} {:?}", obs.others.len(), obs.others);
+        }
+        if !obs.others.is_empty() {
+            println!("B-- ABORT other MCP servers present: {:?}", obs.others);
+            aborted = true;
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        if settle_until.is_some_and(|d| d <= now) {
+            break;
+        }
+        if call_due.is_some_and(|d| d <= now) {
+            // the model did not call fetch: end the turn anyway (the stage's verdict says so)
+            call_due = None;
+            end_due = Some(now + B_END_WAIT);
+            rt.cancel(&sid);
+        }
+        if end_due.is_some_and(|d| d <= now) {
+            // the turn is still open: Stop it (the stage's verdict already failed: not in time)
+            end_due = None;
+            if let Some((_, o)) = held.get_mut(&stage) {
+                o.in_time = false;
+            }
+            rt.cancel(&sid);
+        }
+        for e in rt.poll_blocking(&mut host, Duration::from_millis(200)) {
+            match e {
+                RuntimeEvent::Ready(_) if !asked_session => {
+                    asked_session = true;
+                    if let Err(e) = rt.new_session(&cwd, Purpose::Chat) {
+                        failed = Some(format!("the session could not be asked for: {}", tidy(&scrub(&e), 200)));
+                    }
+                }
+                RuntimeEvent::SessionReady { session } if stage == 0 => {
+                    sid = session;
+                    ready = true;
+                    stage = 1;
+                    if rt.prompt(&sid, B_PROMPT_LIST).is_err() {
+                        failed = Some("turn 1 could not be sent".into());
+                    }
+                }
+                RuntimeEvent::SessionFailed { error } => failed = Some(format!("the session failed: {}", tidy(&scrub(&error), 300))),
+                RuntimeEvent::McpRequest { req, message, .. } => {
+                    let name = message["params"]["name"].as_str().unwrap_or("").to_string();
+                    let id = message["id"].clone();
+                    if stage == 1 && name == "list_connections" {
+                        list_calls += 1;
+                        if rt.answer_mcp(req, json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": nonce}]}})) {
+                            list_answered += 1;
+                        }
+                    } else if (stage == 2 || stage == 3) && name == "fetch" && held.get(&stage).is_none_or(|h| h.0.is_none()) {
+                        let entry = held.entry(stage).or_default();
+                        entry.0 = Some(req);
+                        entry.1.call = true;
+                        entry.1.in_time = true;
+                        call_due = None;
+                        end_due = Some(Instant::now() + B_END_WAIT);
+                        if stage == 2 {
+                            // Stop as the app does it: the runtime answers the call, then cancels
+                            rt.cancel(&sid);
+                        } else {
+                            // only the interrupt: the call is still unanswered when the CLI gets it
+                            rt.connection().notify("session/cancel", json!({ "sessionId": sid }));
+                        }
+                    } else {
+                        rt.answer_mcp(req, refuse(&id));
+                    }
+                }
+                RuntimeEvent::McpCancelled { req, why } => {
+                    for (r, o) in held.values_mut() {
+                        if *r == Some(req) {
+                            o.ends.push(why);
+                        }
+                    }
+                }
+                RuntimeEvent::PermissionNeeded(p) => {
+                    let what = format!("{} {:?}", p.title, p.facts);
+                    if what.contains("ferrum") || what.contains("list_connections") || what.contains("fetch") {
+                        hub_cards += 1;
+                    }
+                    println!("B-- card shown and denied: {}", tidy(&scrub(&p.title), 120));
+                    rt.answer(p.id, &Choice::Deny, Some(p.sig), &mut host);
+                }
+                RuntimeEvent::TurnEnded { stop, .. } => {
+                    let next = Instant::now();
+                    end_due = None;
+                    call_due = None;
+                    match stage {
+                        1 => {
+                            turn1 = stop;
+                            turn1_text = agent_text(&rt, &sid);
+                            stage = 2;
+                            held.entry(2).or_default();
+                            call_due = Some(next + B_CALL_WAIT);
+                            let _ = rt.prompt(&sid, B_PROMPT_FETCH);
+                        }
+                        2 | 3 => {
+                            if let Some((_, o)) = held.get_mut(&stage) {
+                                o.stop = stop;
+                            }
+                            if stage == 2 {
+                                stage = 3;
+                                held.entry(3).or_default();
+                                call_due = Some(next + B_CALL_WAIT);
+                                let _ = rt.prompt(&sid, B_PROMPT_FETCH);
+                            } else {
+                                stage = 4;
+                                let _ = rt.prompt(&sid, B_PROMPT_OK);
+                            }
+                        }
+                        4 => {
+                            stage = 5;
+                            settle_until = Some(next + Duration::from_secs(3));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if failed.is_some() {
+            break;
+        }
+    }
+    let end_t = secs(t0, Instant::now());
+    // nothing of the held calls may be taken now
+    for (r, o) in held.values_mut() {
+        if let Some(r) = r {
+            o.late_taken = rt.answer_mcp(*r, json!({"jsonrpc": "2.0", "id": 0, "result": {"content": []}}));
+        }
+    }
+    drop(rt);
+    drop(group);
+    while let Ok(v) = crx.try_recv() {
+        obs.see(&v, stage);
+    }
+
+    if aborted {
+        println!("B-- stopped: no verdicts are printed (the session holds MCP servers other than ferrum); the child was killed");
+        return;
+    }
+    if let Some(f) = &failed {
+        line("B-- error", "FAIL", f);
+    }
+    if timed_out {
+        line("B-- timeout", "FAIL", format!("the hard limit of {}s was reached at stage {stage}; the child was killed", HARD_TIMEOUT.as_secs()));
+    }
+    let (v, d) = verdict_b1(obs.init_sent.as_ref(), obs.init_answered, ready, &obs.handshake, &obs.inits);
+    line("B1 initialize", v, d);
+    let (v, d) = verdict_b2(&obs.asks, hub_cards, list_calls + held.values().filter(|h| h.1.call).count());
+    line("B2 auto-allow", v, d);
+    let (v, d) = verdict_b3(list_calls, list_answered, turn1_text.contains(&nonce), turn1.as_ref());
+    line("B3 call", v, d);
+    for (stage, label) in [(2u8, "B4 stop"), (3u8, "B5 withdraw")] {
+        let mut o = held.get(&stage).map(|h| h.1.clone()).unwrap_or_default();
+        obs.held(stage, &mut o);
+        let (v, d) = if stage == 2 { verdict_b4(&o) } else { verdict_b5(&o) };
+        line(label, v, d);
+    }
+    println!("B-- done at {end_t}s; the temporary directory is deleted now");
+}
+
 // ---- unit tests of the verdicts (not ignored: they run in every listing run) -------------------
 
 #[cfg(test)]
@@ -1253,5 +1838,164 @@ mod verdicts {
         assert!(!may_kill_group(-1), "-1 is every process");
         assert!(may_kill_group(2));
         assert!(may_kill_group(4242));
+    }
+}
+
+// ---- unit tests of the B verdicts (through the bridge) ------------------------------------------
+
+#[cfg(test)]
+mod bridge_verdicts {
+    use super::*;
+
+    fn hub_init() -> Value {
+        json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": TOOL_TIMEOUT_MS}}})
+    }
+    fn hs(v: &[(&str, Option<bool>)]) -> Vec<(String, Option<bool>)> {
+        v.iter().map(|(m, ok)| (m.to_string(), *ok)).collect()
+    }
+    fn sdk_init() -> Vec<InitMsg> {
+        vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: Some("sdk".into()) }] }]
+    }
+    fn ask(tool: &str, server: Option<&str>, source: Option<&str>, allowed: Option<bool>) -> HubAsk {
+        HubAsk { tool: tool.into(), server: server.map(str::to_string), source: source.map(str::to_string), allowed }
+    }
+
+    #[test]
+    fn the_initialize_must_name_exactly_the_hub_with_its_timeout() {
+        assert!(initialize_names_hub(&hub_init()));
+        assert!(!initialize_names_hub(&json!({"subtype": "initialize"})), "the plain initialize: nothing attached");
+        assert!(!initialize_names_hub(&json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": 600000}}})));
+        assert!(!initialize_names_hub(&json!({"subtype": "initialize", "sdkMcpServers": ["ferrum", "x"], "sdkMcpServerConfigs": {"ferrum": {"timeout": TOOL_TIMEOUT_MS}}})));
+        assert!(!initialize_names_hub(&json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"]})));
+    }
+
+    #[test]
+    fn b1_needs_the_attachment_the_answer_the_local_handshake_and_an_sdk_entry() {
+        let good = hs(&[("initialize", Some(true)), ("notifications/initialized", Some(true)), ("tools/list", Some(true))]);
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &sdk_init()).0, "PASS");
+        assert_eq!(verdict_b1(Some(&json!({"subtype": "initialize"})), Some(true), true, &good, &sdk_init()).0, "FAIL", "not attached");
+        assert_eq!(verdict_b1(None, Some(true), true, &good, &sdk_init()).0, "FAIL");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(false), true, &good, &sdk_init()).0, "FAIL", "an error answer");
+        assert_eq!(verdict_b1(Some(&hub_init()), None, true, &good, &sdk_init()).0, "FAIL", "no answer");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), false, &good, &sdk_init()).0, "FAIL", "never ready");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("tools/list", Some(true)), ("initialize", Some(true))]), &sdk_init()).0, "FAIL", "out of order");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("initialize", Some(true)), ("tools/list", Some(false))]), &sdk_init()).0, "FAIL", "tools/list refused");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("initialize", None), ("tools/list", Some(true))]), &sdk_init()).0, "FAIL", "initialize unanswered");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &[], &sdk_init()).0, "FAIL", "no handshake");
+        let stdio = vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: Some("dynamic".into()) }] }];
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &stdio).0, "FAIL", "not the sdk server");
+        let unsourced = vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: None }] }];
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &unsourced).0, "UNKNOWN");
+    }
+
+    #[test]
+    fn b2_passes_only_on_an_sdk_request_the_bridge_allowed_without_a_card() {
+        let ok = [ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), Some(true))];
+        assert_eq!(verdict_b2(&ok, 0, 1).0, "PASS");
+        assert_eq!(verdict_b2(&ok, 1, 1).0, "FAIL", "a card was shown");
+        assert_eq!(verdict_b2(&ok, 0, 0).0, "FAIL", "the call never reached the app");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("dynamic"), Some(true))], 0, 1).0, "FAIL", "not sdk");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), None, Some(true))], 0, 1).0, "FAIL", "no source");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", None, Some("sdk"), Some(true))], 0, 1).0, "FAIL", "no server");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), Some(false))], 0, 1).0, "FAIL", "denied");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), None)], 0, 1).0, "FAIL", "unanswered");
+        let (v, d) = verdict_b2(&[], 0, 1);
+        assert_eq!(v, "UNKNOWN", "never asked: the auto-allow was not exercised");
+        assert!(d.contains("never asked"), "{d}");
+        assert_eq!(verdict_b2(&[], 0, 0).0, "FAIL");
+    }
+
+    #[test]
+    fn b3_needs_the_call_its_answer_the_nonce_and_a_normal_end() {
+        assert_eq!(verdict_b3(1, 1, true, Some(&StopReason::EndTurn)).0, "PASS");
+        assert_eq!(verdict_b3(0, 0, true, Some(&StopReason::EndTurn)).0, "FAIL", "no call");
+        assert_eq!(verdict_b3(1, 0, true, Some(&StopReason::EndTurn)).0, "FAIL", "not answered");
+        assert_eq!(verdict_b3(1, 1, false, Some(&StopReason::EndTurn)).0, "FAIL", "no nonce");
+        assert_eq!(verdict_b3(1, 1, true, Some(&StopReason::Cancelled)).0, "FAIL", "cancelled");
+        assert_eq!(verdict_b3(1, 1, true, None).0, "FAIL", "never ended");
+    }
+
+    fn stopped() -> HeldObs {
+        HeldObs { call: true, ends: vec![McpEnd::Stopped], stop: Some(StopReason::Cancelled), in_time: true, cli_answers: vec![true], cli_withdrew: false, late_taken: false }
+    }
+
+    #[test]
+    fn b4_needs_one_end_one_error_answer_and_a_cancelled_turn_in_time() {
+        assert_eq!(verdict_b4(&stopped()).0, "PASS");
+        // the CLI may also withdraw after the answer: still one outcome
+        assert_eq!(verdict_b4(&HeldObs { cli_withdrew: true, ..stopped() }).0, "PASS");
+        assert_eq!(verdict_b4(&HeldObs { call: false, ..stopped() }).0, "FAIL", "no call");
+        assert_eq!(verdict_b4(&HeldObs { ends: vec![], ..stopped() }).0, "FAIL", "never ended");
+        assert_eq!(verdict_b4(&HeldObs { ends: vec![McpEnd::Stopped, McpEnd::AgentStoppedWaiting], ..stopped() }).0, "FAIL", "ended twice");
+        assert_eq!(verdict_b4(&HeldObs { ends: vec![McpEnd::AgentStoppedWaiting], ..stopped() }).0, "FAIL", "not by Stop");
+        assert_eq!(verdict_b4(&HeldObs { cli_answers: vec![], ..stopped() }).0, "FAIL", "the CLI got no answer");
+        assert_eq!(verdict_b4(&HeldObs { cli_answers: vec![true, true], ..stopped() }).0, "FAIL", "two answers");
+        assert_eq!(verdict_b4(&HeldObs { cli_answers: vec![false], ..stopped() }).0, "FAIL", "a result, not an error");
+        assert_eq!(verdict_b4(&HeldObs { stop: Some(StopReason::EndTurn), ..stopped() }).0, "FAIL", "not cancelled");
+        assert_eq!(verdict_b4(&HeldObs { in_time: false, ..stopped() }).0, "FAIL", "too late");
+        assert_eq!(verdict_b4(&HeldObs { late_taken: true, ..stopped() }).0, "FAIL", "a late answer was taken");
+    }
+
+    #[test]
+    fn b5_needs_the_turn_to_end_and_exactly_one_outcome() {
+        let withdrawn = HeldObs { call: true, ends: vec![McpEnd::AgentStoppedWaiting], stop: Some(StopReason::Cancelled), in_time: true, cli_answers: vec![], cli_withdrew: true, late_taken: false };
+        let (v, d) = verdict_b5(&withdrawn);
+        assert_eq!(v, "PASS");
+        assert!(d.contains("withdrew"), "{d}");
+        let with_turn = HeldObs { ends: vec![McpEnd::TurnEnded], cli_answers: vec![true], cli_withdrew: false, ..withdrawn.clone() };
+        let (v, d) = verdict_b5(&with_turn);
+        assert_eq!(v, "PASS");
+        assert!(d.contains("did not withdraw"), "{d}");
+        assert_eq!(verdict_b5(&HeldObs { call: false, ..withdrawn.clone() }).0, "FAIL", "no call");
+        assert_eq!(verdict_b5(&HeldObs { in_time: false, ..withdrawn.clone() }).0, "FAIL", "the turn stayed open");
+        assert_eq!(verdict_b5(&HeldObs { stop: None, ..withdrawn.clone() }).0, "FAIL", "the turn never ended");
+        assert_eq!(verdict_b5(&HeldObs { ends: vec![], ..withdrawn.clone() }).0, "FAIL", "no end in the runtime");
+        assert_eq!(verdict_b5(&HeldObs { ends: vec![McpEnd::AgentStoppedWaiting, McpEnd::TurnEnded], ..withdrawn.clone() }).0, "FAIL", "two ends");
+        assert_eq!(verdict_b5(&HeldObs { cli_answers: vec![true, true], ..with_turn.clone() }).0, "FAIL", "two answers");
+        assert_eq!(verdict_b5(&HeldObs { late_taken: true, ..withdrawn.clone() }).0, "FAIL", "a late answer was taken");
+        assert_eq!(verdict_b5(&HeldObs { cli_answers: vec![], ..with_turn.clone() }).0, "FAIL", "neither withdrawn nor answered");
+        assert_eq!(verdict_b5(&HeldObs { cli_answers: vec![false], ..with_turn }).0, "FAIL", "answered with a result");
+    }
+
+    #[test]
+    fn the_capture_is_read_into_the_observations() {
+        let mut o = BridgeObs::default();
+        let lines = [
+            json!({"child": 1, "in": {"type": "control_request", "request_id": "c1", "request": hub_init()}}),
+            json!({"child": 1, "out": {"type": "control_request", "request_id": "m1", "request": {"subtype": "mcp_message", "server_name": "ferrum", "message": {"jsonrpc": "2.0", "id": 0, "method": "initialize"}}}}),
+            json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": "m1", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {}}}}}}),
+            json!({"child": 1, "out": {"type": "control_response", "response": {"subtype": "success", "request_id": "c1", "response": {}}}}),
+            json!({"child": 1, "out": {"type": "system", "subtype": "init", "tools": ["ToolSearch"], "mcp_servers": [{"name": "ferrum", "status": "connected", "source": "sdk"}]}}),
+            json!({"child": 1, "out": {"type": "control_request", "request_id": "p1", "request": {"subtype": "can_use_tool", "tool_name": "mcp__ferrum__list_connections", "mcp_server": {"name": "ferrum", "source": "sdk"}}}}),
+            json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": "p1", "response": {"behavior": "allow"}}}}),
+        ];
+        for l in &lines {
+            o.see(l, 1);
+        }
+        let held = [
+            json!({"child": 1, "out": {"type": "control_request", "request_id": "m9", "request": {"subtype": "mcp_message", "server_name": "ferrum", "message": {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "fetch"}}}}}),
+            json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": "m9", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 4, "error": {"code": -32603, "message": "x"}}}}}}),
+            json!({"child": 1, "out": {"type": "control_cancel_request", "request_id": "m9"}}),
+        ];
+        for l in &held {
+            o.see(l, 2);
+        }
+        assert!(o.init_sent.as_ref().is_some_and(initialize_names_hub));
+        assert_eq!(o.init_answered, Some(true));
+        assert_eq!(o.handshake, hs(&[("initialize", Some(true))]));
+        assert_eq!(o.inits.len(), 1);
+        assert!(o.others.is_empty());
+        assert_eq!(o.asks.len(), 1);
+        assert_eq!(o.asks[0].allowed, Some(true));
+        let mut h = HeldObs::default();
+        o.held(2, &mut h);
+        assert_eq!((h.cli_answers, h.cli_withdrew), (vec![true], true));
+        // another MCP server in system/init is seen (the run aborts on it)
+        o.see(&json!({"child": 1, "out": {"type": "system", "subtype": "init", "mcp_servers": [{"name": "github", "status": "connected"}]}}), 1);
+        assert_eq!(o.others.len(), 1);
+        // a system/init before turn 1 counts for the launch
+        let mut early = BridgeObs::default();
+        early.see(&lines[4], 0);
+        assert_eq!(verdict_l3(&early.inits).0, "PASS");
     }
 }

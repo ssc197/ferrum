@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 mod common;
+#[path = "claude_bridge_vault/mod.rs"] mod vault;
 
 use std::path::PathBuf;
 use std::sync::Arc;
