@@ -299,23 +299,7 @@ pub fn wrap_detail(detail: &str, width: f32, mut measure: impl FnMut(&str) -> f3
 
 /// `text` shaped to fit `max_w`: cut with a trailing `…` when it does not.
 pub fn ellipsize(cx: &mut Cx, text: &str, font: FontId, fs: f32, max_w: f32, fg: Color) -> std::sync::Arc<ferrum_gfx::ShapedLine> {
-    let full = cx.text().shape(text, font, fs, fg);
-    if full.width() <= max_w {
-        return full;
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let (mut lo, mut hi) = (0usize, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        let s: String = chars[..mid].iter().collect::<String>() + "\u{2026}";
-        if cx.text().shape(&s, font, fs, fg).width() <= max_w {
-            lo = mid
-        } else {
-            hi = mid - 1
-        }
-    }
-    let s: String = chars[..lo].iter().collect::<String>() + "\u{2026}";
-    cx.text().shape(&s, font, fs, fg)
+    ferrum_gfx::ui::ellipsize(cx, text, font, fs, max_w, fg)
 }
 
 /// The keyboard focus ring: 2 px `focusBorder`, 2 px outside the

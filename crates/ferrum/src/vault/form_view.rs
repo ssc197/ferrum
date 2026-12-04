@@ -639,9 +639,9 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
     hits
 }
 
-/// One line of text in `r`, clipped.
+/// One line of text in `r`, cut with an ellipsis where it does not fit.
 fn text(scene: &mut Scene, cx: &mut Cx, t: &str, size: f32, col: ferrum_gfx::Color, r: Rect) {
-    let l = cx.text().shape(t, FontId::UI, size, col);
+    let l = view_kit::ellipsize(cx, t, FontId::UI, size, r.w.max(0.0), col);
     scene.push_clip(r);
     scene.draw_text_line(&l, Point::new(r.x, r.y), r.h);
     scene.pop_clip();
@@ -663,7 +663,7 @@ fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, 
     let bg = if hover && enabled { th.button_secondary_hover_bg } else { th.button_secondary_bg };
     scene.fill_rounded(r, m.px(8.0), if enabled { bg } else { bg.fade(0.5) });
     let fg = th.button_secondary_fg;
-    let l = cx.text().shape(label, FontId::UI, m.ui, if enabled { fg } else { fg.fade(0.6) });
+    let l = view_kit::ellipsize(cx, label, FontId::UI, m.ui, (r.w - m.px(8.0)).max(0.0), if enabled { fg } else { fg.fade(0.6) });
     scene.draw_text_line(&l, Point::new(r.x + (r.w - l.width()) * 0.5, r.y), r.h);
 }
 

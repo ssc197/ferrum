@@ -503,7 +503,8 @@ fn dot(scene: &mut Scene, r: Rect, c: Color, filled: bool) {
 
 #[allow(clippy::too_many_arguments)]
 fn text(scene: &mut Scene, cx: &mut Cx, t: &str, size: f32, col: Color, at: Point, max_w: f32, h: f32) -> f32 {
-    let l = cx.text().shape(t, FontId::UI, size, col);
+    // too long for the room: an ellipsis, never a hard clip
+    let l = view_kit::ellipsize(cx, t, FontId::UI, size, max_w.max(0.0), col);
     let w = l.width().min(max_w.max(0.0));
     scene.push_clip(Rect::new(at.x, at.y, max_w.max(0.0), h));
     scene.draw_text_line(&l, at, h);

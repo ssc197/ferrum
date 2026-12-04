@@ -506,7 +506,8 @@ fn act_glyph(sc: &mut Scene, act: Act, r: Rect, c: Color) {
 
 #[allow(clippy::too_many_arguments)]
 fn shape_clip(scene: &mut Scene, cx: &mut Cx, text: &str, size: f32, col: Color, at: Point, max_w: f32, h: f32) -> f32 {
-    let l = cx.text().shape(text, FontId::UI, size, col);
+    // too long for the room: cut with an ellipsis, never hard-clipped
+    let l = view_kit::ellipsize(cx, text, FontId::UI, size, max_w.max(0.0), col);
     let w = l.width().min(max_w.max(0.0));
     scene.push_clip(Rect::new(at.x, at.y, max_w.max(0.0), h));
     scene.draw_text_line(&l, at, h);
@@ -758,7 +759,7 @@ impl SidebarView for CustomView {
                     }
                 }
                 Row::Empty(t) => {
-                    let s = cx.text().shape(t, FontId::UI, m.ui_small, th.desc_fg);
+                    let s = view_kit::ellipsize(cx, t, FontId::UI, m.ui_small, (rr.w - m.px(36.0)).max(0.0), th.desc_fg);
                     scene.draw_text_line(&s, Point::new(rr.x + m.px(28.0), yy), row_h);
                 }
                 Row::Detail(t, col) => {

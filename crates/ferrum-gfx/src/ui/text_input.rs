@@ -7,6 +7,28 @@ use crate::input::{Event, Key, MouseButton};
 use crate::scene::{RectStyle, Scene};
 use crate::text::{FontId, ShapedLine, TextStyle};
 use std::ops::Range;
+
+/// `text` shaped to fit `max_w`: cut with a trailing `\u{2026}` when it does not. (The one
+/// ellipsis helper: `ferrum::view_kit::ellipsize` is this function.)
+pub fn ellipsize(cx: &mut Cx, text: &str, font: FontId, fs: f32, max_w: f32, fg: Color) -> Arc<ShapedLine> {
+    let full = cx.text().shape(text, font, fs, fg);
+    if full.width() <= max_w {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let s: String = chars[..mid].iter().collect::<String>() + "\u{2026}";
+        if cx.text().shape(&s, font, fs, fg).width() <= max_w {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    let s: String = chars[..lo].iter().collect::<String>() + "\u{2026}";
+    cx.text().shape(&s, font, fs, fg)
+}
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -566,9 +588,8 @@ impl TextInput {
         let x0 = inner.x - self.scroll_x;
         let lh = inner.h;
         if self.text.is_empty() && self.preedit.is_empty() && !self.placeholder.is_empty() {
-            let ph = cx
-                .text()
-                .shape(&self.placeholder, st.font, st.font_size, st.placeholder);
+            // cut with an ellipsis where the field is too narrow for it (never a hard clip)
+            let ph = ellipsize(cx, &self.placeholder, st.font, st.font_size, (inner.w - 2.0).max(0.0), st.placeholder);
             scene.draw_text_line(&ph, Point::new(inner.x, inner.y), lh);
         } else {
             let sel = self.selection();
