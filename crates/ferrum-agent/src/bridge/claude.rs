@@ -23,6 +23,7 @@
 //! against the installed CLI (2.1.329).
 
 pub mod ask;
+pub mod hub;
 pub mod launch;
 pub mod prompt;
 pub mod raw;
@@ -32,6 +33,8 @@ pub mod tools;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod hub_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -118,6 +121,8 @@ pub struct ClaudeConfig {
     pub rules: crate::pathrules::PathRules,
     /// The `--mcp-config` document of new processes (see [`launch::McpCell`]).
     pub mcp: launch::McpCell,
+    /// The servers Ferrum hosts that new processes are told about (Vault; see [`hub`]).
+    pub hub: hub::HubCell,
     /// The `--settings` document of new processes (Ferrum's switches; same cell type).
     pub settings: launch::McpCell,
     /// The project's instructions of new processes ("Load this project's instructions":
@@ -142,6 +147,7 @@ impl ClaudeConfig {
             runner: Arc::new(crate::registry::StdRunner),
             rules: crate::pathrules::PathRules::Host,
             mcp: launch::McpCell::default(),
+            hub: hub::HubCell::default(),
             settings: launch::McpCell::default(),
             instructions: launch::McpCell::default(),
         }
@@ -160,6 +166,8 @@ pub struct ClaudeOptions {
     pub allow_persistent_rules: bool,
     /// The MCP servers of new `claude` processes (the app keeps it current).
     pub mcp: launch::McpCell,
+    /// The servers Ferrum hosts that new `claude` processes are told about (empty: none).
+    pub hub: hub::HubCell,
     /// The `--settings` document of new `claude` processes (the app's switches).
     pub settings: launch::McpCell,
     /// The project's instruction text of new `claude` processes (the app's source).
@@ -206,6 +214,7 @@ pub fn spawn_on(
     cfg.model = opts.model.clone().filter(|m| !m.is_empty());
     cfg.allow_persistent_rules = opts.allow_persistent_rules;
     cfg.mcp = opts.mcp.clone();
+    cfg.hub = opts.hub.clone();
     cfg.settings = opts.settings.clone();
     cfg.instructions = opts.instructions.clone();
     if let Some(v) = view {
@@ -443,6 +452,8 @@ pub struct ClaudeBridge {
     children: HashMap<ChildId, String>,
     /// Our requests to the client: id → (session, CLI request id).
     client_reqs: HashMap<String, (String, String)>,
+    /// The attachment of Ferrum's hub, per session ([`hub::State`]).
+    hub: hub::State,
     pub counters: Counters,
     /// `false` until the seam's `claude --help` probe answered ([`Self::set_features`]);
     /// `session/new` requests wait for it.
@@ -532,6 +543,7 @@ impl ClaudeBridge {
             sessions: HashMap::new(),
             children: HashMap::new(),
             client_reqs: HashMap::new(),
+            hub: hub::State::default(),
             counters: Counters::default(),
             features_known: true,
             waiting_new: Vec::new(),
@@ -667,6 +679,7 @@ impl ClaudeBridge {
         let child = self.next_child;
         self.next_child = self.next_child.wrapping_add(1).max(1);
         let ctl = self.ctl_id();
+        let init = self.hub_initialize(sid);
         let Some(s) = self.sessions.get(sid) else { return };
         let plan = plan_launch(
             &self.cfg.program,
@@ -697,7 +710,7 @@ impl ClaudeBridge {
         }
         self.children.insert(child, sid.to_string());
         out.push(ClaudeOut::Spawn { child, spec: plan.spec });
-        out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, json!({ "subtype": "initialize" })) });
+        out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, init) });
     }
 
     /// Close least-recently-used idle processes so at most `max_live_children` run
@@ -896,6 +909,7 @@ impl ClaudeBridge {
                 no_context_usage: false,
             },
         );
+        self.hub.admit(&sid, p);
         self.spawn(&sid, out);
     }
 
@@ -1022,6 +1036,7 @@ impl ClaudeBridge {
                 None => return out.push(rpc_error(&id, code::INVALID_PARAMS, "servers must be an object")),
             },
             Some("mcpReconnect") => match str_of(p, "name").filter(|n| !n.is_empty() && n.len() <= 64 && !n.chars().any(char::is_control)) {
+                Some(n) if self.hub_refuse_reconnect(&id, n, out) => return,
                 Some(n) => ("an MCP server", json!({ "subtype": "mcp_reconnect", "serverName": n })),
                 None => return out.push(rpc_error(&id, code::INVALID_PARAMS, "a server name is needed")),
             },
@@ -1038,9 +1053,13 @@ impl ClaudeBridge {
         let mut sent = 0;
         for (sid, child) in ready {
             let ctl = self.ctl_id();
+            let mut req = req.clone();
+            if req["subtype"] == "mcp_set_servers" {
+                req["servers"] = hub::filter_set_servers(&req["servers"], self.hub.attached(&sid));
+            }
             if let Some(s) = self.sessions.get_mut(&sid) {
                 s.controls.insert(ctl.clone(), Ctl::Custom { what });
-                out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, req.clone()) });
+                out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, req) });
                 sent += 1;
             }
         }
@@ -1078,6 +1097,7 @@ impl ClaudeBridge {
         if let Some(mut s) = self.sessions.remove(&sid) {
             self.end_session_waits(&mut s, "the session was closed", out);
         }
+        self.hub.forget(&sid);
         out.push(rpc_result(&id, json!({})));
     }
 
@@ -1106,6 +1126,9 @@ impl ClaudeBridge {
     }
 
     fn on_client_response(&mut self, id: &Value, result: Option<&Value>) -> Vec<ClaudeOut> {
+        if let Some(out) = self.hub_client_response(id, result) {
+            return out;
+        }
         let mut out = Vec::new();
         let key = match id {
             Value::String(s) => s.clone(),
@@ -1189,6 +1212,7 @@ impl ClaudeBridge {
                     s.pending_new = None;
                     self.end_session_waits(&mut s, "cancelled", &mut out);
                 }
+                self.hub.forget(&sid);
                 return out;
             }
             for c in s.controls.values_mut() {
@@ -1488,6 +1512,9 @@ impl ClaudeBridge {
         };
         let req = v.get("request").cloned().unwrap_or(Value::Null);
         let Some(child) = self.sessions.get(sid).and_then(|s| s.child) else { return };
+        if str_of(&req, "subtype") == Some("mcp_message") {
+            return self.hub_mcp_message(sid, &rid, &req, line, child, out);
+        }
         if str_of(&req, "subtype") != Some("can_use_tool") {
             self.counters.unknown_control_requests += 1;
             let what = one_line(str_of(&req, "subtype").unwrap_or("?"), 60);
@@ -1529,6 +1556,10 @@ impl ClaudeBridge {
             // answers it by itself
             return self.cannot_show(sid, &rid, &tool_use_id, &tool_name, out);
         }
+        if self.hub_auto_allow(sid, &rid, &req, &input_raw, &tool_use_id, out) {
+            return;
+        }
+        let Some(s) = self.sessions.get(sid) else { return };
         let agent = str_of(&req, "agent_id").map(|a| one_line(a, 80));
         let mcp = req.get("mcp_server").map(|m| (one_line(str_of(m, "name").unwrap_or("?"), 80), one_line(str_of(m, "source").unwrap_or("unknown source"), 40)));
         let roots: Vec<PathBuf> = std::iter::once(s.cwd.clone()).chain(s.add_dirs.iter().cloned()).collect();
@@ -1654,6 +1685,8 @@ impl ClaudeBridge {
         if let Some(perm) = s.perms.remove(rid) {
             self.client_reqs.remove(&perm.client_id);
             out.push(notify("$/cancel_request", json!({ "requestId": perm.client_id })));
+        } else {
+            self.hub_cancel(sid, rid, out);
         }
     }
 
@@ -1824,7 +1857,12 @@ impl ClaudeBridge {
 
     fn announce_tool(&mut self, sid: &str, id: &str, name: &str, input: &Value, parent: Option<&str>, out: &mut Vec<ClaudeOut>) {
         let Some(s) = self.sessions.get(sid) else { return };
-        let m = map_tool_use(id, name, input, &s.cwd, parent);
+        let mut m = map_tool_use(id, name, input, &s.cwd, parent);
+        if let Mapped::Call { fields, .. } = &mut m
+            && let Some(row) = self.hub.row_for(sid, id, name, input)
+        {
+            fields["title"] = json!(row);
+        }
         self.announce_mapped(sid, id, name, m, out);
     }
 
@@ -1917,6 +1955,9 @@ impl ClaudeBridge {
             let text = result_text(b.get("content"));
             let mut u = map_tool_result(id, meta.map(|m| m.kind), meta.map(|m| m.name.as_str()), is_error, &text, structured, &s.cwd);
             u["sessionUpdate"] = json!("tool_call_update");
+            if let Some(row) = self.hub.row_done(sid, id, &text) {
+                u["title"] = json!(row);
+            }
             out.push(update(sid, u));
         }
     }
@@ -2001,6 +2042,7 @@ impl ClaudeBridge {
             self.client_reqs.remove(&p.client_id);
             out.push(notify("$/cancel_request", json!({ "requestId": p.client_id })));
         }
+        self.hub.end_session(&s.id, out);
     }
 
     fn child_gone(&mut self, child: ChildId, why: String) -> Vec<ClaudeOut> {

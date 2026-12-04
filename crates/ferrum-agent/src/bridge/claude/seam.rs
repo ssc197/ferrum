@@ -277,16 +277,18 @@ impl Inner {
         }
     }
 
-    /// Fill the `--mcp-config` slot of a plan: the servers of [`super::launch::McpCell`] in a
-    /// file only this user can read (on the children's host; never on the command line,
-    /// where other users could read env values), or no `--mcp-config` at all.
+    /// Fill the `--mcp-config` slot of a plan: the servers of [`super::launch::McpCell`]
+    /// (without the reserved name: [`super::hub::strip_reserved`]) in a file only this user
+    /// can read (on the children's host; never on the command line, where other users could
+    /// read env values), or no `--mcp-config` at all.
     fn mcp_args(&self, args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
         let slot = std::ffi::OsStr::new(super::launch::MCP_CONFIG_SLOT);
         let Some(i) = args.iter().position(|a| a == slot) else { return args };
         let mut args = args;
         let sid = args.iter().position(|a| a == "--session-id" || a == "--resume").and_then(|j| args.get(j + 1)).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let name: String = format!("mcp-{sid}.json").chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
-        match self.mcp.get().map(|json| self.spawner.write_private(&name, &json)) {
+        // the name `ferrum` and SDK-type entries are Ferrum's own: never in this document
+        match self.mcp.get().map(|json| self.spawner.write_private(&name, &super::hub::strip_reserved(&json))) {
             Some(Ok(path)) => {
                 args[i] = path.into_os_string();
                 let mut f = lock(&self.private_files);

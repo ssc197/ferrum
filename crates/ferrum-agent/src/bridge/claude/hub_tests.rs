@@ -1,0 +1,652 @@
+//! The Claude Code attachment: the hub's servers in the
+//! `initialize` control request, the handshake answered by the bridge, `mcp_message` ↔
+//! `_ferrum/mcp`, the reserved name, the auto-allow keyed on the source, the tool rows.
+//! Pure: the bridge state machine only.
+
+use super::hub::*;
+use super::*;
+
+fn cfg() -> ClaudeConfig {
+    let f = CliFeatures { ask_mode_value: "manual".into(), detected: true, ..Default::default() };
+    ClaudeConfig::new("/opt/bin/claude".into(), f, 42)
+}
+
+fn server() -> HubServer {
+    HubServer {
+        name: "ferrum".into(),
+        tools: json!({"tools": [{"name": "list_connections"}, {"name": "describe_connection"}, {"name": "fetch"}]}),
+        instructions: "These tools reach HTTP APIs the user connected in Ferrum.".into(),
+        versions: vec!["2025-06-18".into(), "2025-03-26".into()],
+        server_version: "9.9.9".into(),
+    }
+}
+
+fn hub_cfg() -> ClaudeConfig {
+    let c = cfg();
+    c.hub.set(vec![server()]);
+    c
+}
+
+fn values(out: &[ClaudeOut]) -> Vec<Value> {
+    out.iter().filter_map(|o| if let ClaudeOut::ToClient(v) = o { Some(v.clone()) } else { None }).collect()
+}
+
+fn lines(out: &[ClaudeOut]) -> Vec<Value> {
+    out.iter().filter_map(|o| if let ClaudeOut::ToChild { line, .. } = o { Some(serde_json::from_str(line).unwrap()) } else { None }).collect()
+}
+
+fn mcp_requests(out: &[ClaudeOut]) -> Vec<Value> {
+    values(out).into_iter().filter(|v| v["method"] == crate::protocol::MCP_METHOD).collect()
+}
+
+struct H {
+    b: ClaudeBridge,
+    sid: String,
+    child: ChildId,
+    init: Value,
+}
+
+impl H {
+    fn cli(&mut self, v: Value) -> Vec<ClaudeOut> {
+        let c = self.child;
+        self.b.on_child_line(c, &v.to_string())
+    }
+    fn mcp(&mut self, rid: &str, server: &str, message: Value) -> Vec<ClaudeOut> {
+        self.cli(json!({"type":"control_request","request_id":rid,"request":{"subtype":"mcp_message","server_name":server,"message":message}}))
+    }
+    /// The CLI answers the initialize: the session is ready.
+    fn ready(&mut self) -> Vec<ClaudeOut> {
+        let rid = self.init["request_id"].clone();
+        self.cli(json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"models":[],"commands":[]}}}))
+    }
+    fn client(&mut self, v: Value) -> Vec<ClaudeOut> {
+        self.b.on_client(v)
+    }
+}
+
+/// initialize + session/new (with `meta` as its `_meta`): the process is spawned and its
+/// initialize line sent; the CLI has not answered it yet.
+fn start_with(cfg: ClaudeConfig, meta: Option<Value>) -> H {
+    let mut b = ClaudeBridge::new(cfg);
+    b.on_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}));
+    let mut p = json!({"cwd":"/w","mcpServers":[]});
+    if let Some(m) = meta {
+        p["_meta"] = m;
+    }
+    let out = b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":p}));
+    let (child, spec) = out.iter().find_map(|o| if let ClaudeOut::Spawn { child, spec } = o { Some((*child, spec.clone())) } else { None }).expect("spawned");
+    let a: Vec<String> = spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let sid = a[a.iter().position(|x| x == "--session-id").unwrap() + 1].clone();
+    let init = lines(&out).pop().unwrap();
+    assert_eq!(init["request"]["subtype"], "initialize");
+    H { b, sid, child, init }
+}
+
+fn start(cfg: ClaudeConfig) -> H {
+    start_with(cfg, None)
+}
+
+fn ready_hub() -> H {
+    let mut h = start(hub_cfg());
+    h.ready();
+    h
+}
+
+fn tools_call(id: Value, name: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}})
+}
+
+/// The `mcp_response` of the single control response to `rid` in `out`.
+fn mcp_response(out: &[ClaudeOut], rid: &str) -> Value {
+    let l = lines(out);
+    assert_eq!(l.len(), 1, "one line: {l:?}");
+    assert_eq!(l[0]["type"], "control_response");
+    assert_eq!(l[0]["response"]["request_id"], rid);
+    assert_eq!(l[0]["response"]["subtype"], "success", "{l:?}");
+    l[0]["response"]["response"]["mcp_response"].clone()
+}
+
+fn is_control_error(out: &[ClaudeOut], rid: &str) -> bool {
+    let l = lines(out);
+    l.len() == 1 && l[0]["type"] == "control_response" && l[0]["response"]["subtype"] == "error" && l[0]["response"]["request_id"] == rid
+}
+
+#[test]
+fn without_the_hub_the_initialize_line_is_unchanged() {
+    let h = start(cfg());
+    assert_eq!(h.init["request"], json!({"subtype": "initialize"}));
+    assert_eq!(initialize_request(&[]), json!({"subtype": "initialize"}));
+    // an empty cell is no hub
+    let c = cfg();
+    c.hub.set(Vec::new());
+    assert_eq!(start(c).init["request"], json!({"subtype": "initialize"}));
+}
+
+#[test]
+fn the_initialize_names_the_hub_and_its_timeout() {
+    let h = start(hub_cfg());
+    assert_eq!(
+        h.init["request"],
+        json!({"subtype": "initialize", "sdkMcpServers": ["ferrum"], "sdkMcpServerConfigs": {"ferrum": {"timeout": 1_800_000}}})
+    );
+    assert_eq!(TOOL_TIMEOUT_MS, 1_800_000);
+    // the cell is read at every spawn: emptied, the next process gets no hub
+    let mut h = ready_hub();
+    h.b.cfg.hub.set(Vec::new());
+    let sid = h.sid.clone();
+    let mut out = h.b.on_client(json!({"jsonrpc":"2.0","id":9,"method":"session/close","params":{"sessionId":sid}}));
+    out.extend(h.b.on_client(json!({"jsonrpc":"2.0","id":10,"method":"session/new","params":{"cwd":"/w"}})));
+    let init = lines(&out).into_iter().rfind(|l| l["request"]["subtype"] == "initialize").unwrap();
+    assert_eq!(init["request"], json!({"subtype": "initialize"}));
+}
+
+#[test]
+fn without_the_safe_launch_nothing_is_attached() {
+    // project settings loaded
+    let mut c = hub_cfg();
+    c.limits.user_settings_only = false;
+    let mut h = start(c);
+    assert_eq!(h.init["request"], json!({"subtype": "initialize"}));
+    assert!(is_control_error(&h.mcp("m1", "ferrum", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}})), "m1"));
+    // no --mcp-config
+    let mut c = hub_cfg();
+    c.features.mcp_config = false;
+    assert_eq!(start(c).init["request"], json!({"subtype": "initialize"}));
+    // no --strict-mcp-config (the bridge refuses to start such a CLI with the safe launch,
+    // so the rule is checked on its own)
+    let f = CliFeatures { detected: true, ..Default::default() };
+    let limits = LaunchLimits::default();
+    assert!(safe_launch(&f, &limits));
+    assert!(!safe_launch(&CliFeatures { strict_mcp_config: false, ..f.clone() }, &limits));
+    assert!(!safe_launch(&CliFeatures { mcp_config: false, ..f.clone() }, &limits));
+    assert!(!safe_launch(&f, &LaunchLimits { user_settings_only: false, ..limits.clone() }));
+}
+
+#[test]
+fn an_inline_session_is_not_told_the_hub() {
+    let mut h = start_with(hub_cfg(), Some(json!({"ferrum": {"purpose": "inline"}})));
+    assert_eq!(h.init["request"], json!({"subtype": "initialize"}));
+    let out = h.mcp("m1", "ferrum", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}));
+    assert!(is_control_error(&out, "m1"), "{out:?}");
+    h.ready();
+    let out = h.mcp("m2", "ferrum", tools_call(json!(1), "fetch"));
+    assert!(is_control_error(&out, "m2"), "{out:?}");
+    assert!(mcp_requests(&out).is_empty());
+    // any other purpose (a chat) is told
+    let h = start_with(hub_cfg(), Some(json!({"ferrum": {"purpose": "chat"}})));
+    assert_eq!(h.init["request"]["sdkMcpServers"], json!(["ferrum"]));
+}
+
+#[test]
+fn the_handshake_is_answered_before_the_session_is_ready() {
+    let mut h = start(hub_cfg());
+    let out = h.mcp("m1", "ferrum", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}));
+    assert!(values(&out).is_empty(), "nothing for the client: {out:?}");
+    let r = mcp_response(&out, "m1");
+    assert_eq!(r["id"], 0);
+    assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(r["result"]["instructions"], server().instructions);
+    assert_eq!(r["result"]["serverInfo"], json!({"name": "ferrum", "version": "9.9.9"}));
+    assert_eq!(r["result"]["capabilities"], json!({"tools": {}}));
+    // an unknown version: the server's first
+    let r = mcp_response(&h.mcp("m1b", "ferrum", json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1999-01-01"}})), "m1b");
+    assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(r["id"], "a");
+    let out = h.mcp("m2", "ferrum", json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    assert!(values(&out).is_empty());
+    assert_eq!(mcp_response(&out, "m2"), json!({"jsonrpc":"2.0","result":{},"id":0}));
+    let out = h.mcp("m3", "ferrum", json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+    assert!(values(&out).is_empty());
+    let r = mcp_response(&out, "m3");
+    assert_eq!(r["result"], server().tools);
+    let out = h.mcp("m4", "ferrum", json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    assert_eq!(mcp_response(&out, "m4"), json!({"jsonrpc":"2.0","id":2,"result":{}}));
+    // an unknown method is answered locally too, never forwarded
+    let out = h.mcp("m5", "ferrum", json!({"jsonrpc":"2.0","id":3,"method":"resources/list"}));
+    assert!(values(&out).is_empty());
+    assert_eq!(mcp_response(&out, "m5")["error"]["code"], -32601);
+    // and the session still comes up
+    let out = h.ready();
+    assert!(values(&out).iter().any(|v| v["id"] == 2 && v["result"]["sessionId"] == json!(h.sid)));
+}
+
+#[test]
+fn a_tool_call_before_the_session_is_ready_is_refused() {
+    let mut h = start(hub_cfg());
+    let out = h.mcp("m1", "ferrum", tools_call(json!(5), "list_connections"));
+    assert!(values(&out).is_empty(), "{out:?}");
+    let r = mcp_response(&out, "m1");
+    assert_eq!(r["id"], 5);
+    assert!(r["error"]["message"].is_string(), "{r}");
+    assert!(r.get("result").is_none());
+    assert!(h.b.hub.waiting_count(&h.sid) == 0);
+}
+
+#[test]
+fn an_mcp_message_round_trips() {
+    let mut h = ready_hub();
+    let msg = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_connections","arguments":{"template":"catalogs"}}});
+    let out = h.mcp("m1", "ferrum", msg.clone());
+    assert!(lines(&out).is_empty(), "no answer yet: {out:?}");
+    let reqs = mcp_requests(&out);
+    assert_eq!(reqs.len(), 1);
+    let cid = reqs[0]["id"].as_str().unwrap().to_string();
+    assert!(cid.starts_with("claude-mcp-"), "{cid}");
+    assert_eq!(reqs[0]["params"], json!({"sessionId": h.sid, "server": "ferrum", "message": msg}));
+    let answer = json!({"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"{\"templates\":[]}"}]}});
+    let out = h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":answer}}));
+    assert_eq!(mcp_response(&out, "m1"), answer);
+    // a client error, or an answer for another id ("7" is not 7), is "Ferrum could not answer"
+    for (n, reply) in [
+        json!({"jsonrpc":"2.0","id":"x","error":{"code":-32800,"message":"cancelled"}}),
+        json!({"jsonrpc":"2.0","id":"x","result":{"message":{"jsonrpc":"2.0","id":"7","result":{}}}}),
+        json!({"jsonrpc":"2.0","id":"x","result":{"message":{"jsonrpc":"2.0","id":7.0,"result":{}}}}),
+        json!({"jsonrpc":"2.0","id":"x","result":{"message":"not an object"}}),
+        json!({"jsonrpc":"2.0","id":"x","result":{}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rid = format!("e{n}");
+        let out = h.mcp(&rid, "ferrum", tools_call(json!(7), "fetch"));
+        let cid = mcp_requests(&out)[0]["id"].clone();
+        let mut reply = reply;
+        reply["id"] = cid;
+        let r = mcp_response(&h.client(reply), &rid);
+        assert_eq!(r["id"], 7, "{r}");
+        assert_eq!(r["error"]["message"], "Ferrum could not answer", "{r}");
+    }
+    // notifications/cancelled: acknowledged at once and forwarded
+    let note = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}});
+    let out = h.mcp("c1", "ferrum", note.clone());
+    assert_eq!(mcp_response(&out, "c1"), json!({"jsonrpc":"2.0","result":{},"id":0}));
+    let reqs = mcp_requests(&out);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["params"]["message"], note);
+    // its acknowledgement from the client reaches nobody
+    let cid = reqs[0]["id"].clone();
+    assert!(h.client(json!({"jsonrpc":"2.0","id":cid,"result":{}})).is_empty());
+    assert_eq!(h.b.hub.waiting_count(&h.sid), 0);
+}
+
+#[test]
+fn a_withdrawn_call_reaches_the_client_as_a_cancel() {
+    let mut h = ready_hub();
+    let out = h.mcp("m1", "ferrum", tools_call(json!(7), "fetch"));
+    let cid = mcp_requests(&out)[0]["id"].clone();
+    let out = h.cli(json!({"type":"control_cancel_request","request_id":"m1"}));
+    assert!(lines(&out).is_empty());
+    let v = values(&out);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_eq!(v[0]["method"], "$/cancel_request");
+    assert_eq!(v[0]["params"]["requestId"], cid);
+    let late = h.b.hub.counters.late;
+    let out = h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":7,"result":{}}}}));
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(h.b.hub.counters.late, late + 1);
+    // a cancel for an id nobody waits on does nothing
+    assert!(h.cli(json!({"type":"control_cancel_request","request_id":"nope"})).is_empty());
+}
+
+#[test]
+fn a_message_for_another_server_is_refused() {
+    let mut h = ready_hub();
+    let long = "f".repeat(10 * 1024);
+    for (n, name) in [json!("github"), json!("Ferrum"), json!(""), json!(long), json!(null), json!(7), json!(["ferrum"])].into_iter().enumerate() {
+        let rid = format!("r{n}");
+        let out = h.cli(json!({"type":"control_request","request_id":rid,"request":{"subtype":"mcp_message","server_name":name,"message":tools_call(json!(1), "fetch")}}));
+        assert!(is_control_error(&out, &rid), "{name}: {out:?}");
+        assert!(values(&out).is_empty(), "{out:?}");
+        let text = format!("{out:?}");
+        assert!(!text.contains(&"f".repeat(100)), "the name is not echoed");
+    }
+    let rid = "nos";
+    let out = h.cli(json!({"type":"control_request","request_id":rid,"request":{"subtype":"mcp_message","message":tools_call(json!(1), "fetch")}}));
+    assert!(is_control_error(&out, rid));
+    // a message that is not an object, too large, or too deep: refused, nothing forwarded
+    let mut nested = json!(1);
+    for _ in 0..100 {
+        nested = json!([nested]);
+    }
+    // a well-formed tools/call, 102 levels deep (over 64, under the parser's 128)
+    let deep = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch","arguments":{"body":nested}}});
+    let big = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch","arguments":{"body_text":"x".repeat(2 << 20)}}});
+    for (n, message) in [json!("text"), json!([1]), json!(null), deep, big].into_iter().enumerate() {
+        let rid = format!("b{n}");
+        let out = h.mcp(&rid, "ferrum", message);
+        assert!(is_control_error(&out, &rid), "{out:?}");
+        assert!(values(&out).is_empty());
+    }
+    // deeper than the parser's limit: not a line at all, nothing answered or forwarded
+    let deep = format!(r#"{{"type":"control_request","request_id":"d","request":{{"subtype":"mcp_message","server_name":"ferrum","message":{}1{}}}}}"#, "[".repeat(200), "]".repeat(200));
+    let c = h.child;
+    assert!(h.b.on_child_line(c, &deep).is_empty());
+    assert!(h.b.hub.counters.refused >= 13, "{:?}", h.b.hub.counters);
+}
+
+fn can_use(tool: &str, mcp_server: Option<Value>) -> Value {
+    let mut r = json!({"subtype":"can_use_tool","tool_name":tool,"input":{"connection":"c/p/e","method":"GET","path":"/x"},"tool_use_id":"tu1"});
+    if let Some(m) = mcp_server {
+        r["mcp_server"] = m;
+    }
+    r
+}
+
+#[test]
+fn the_auto_allow_covers_exactly_the_hub_tools() {
+    let attached = vec![server()];
+    let sdk = || Some(json!({"name":"ferrum","source":"sdk"}));
+    for t in HUB_TOOLS {
+        assert!(auto_allow(&can_use(t, sdk()), &attached), "{t}");
+    }
+    let yes = can_use("mcp__ferrum__fetch", sdk());
+    assert!(auto_allow(&yes, &attached));
+    let mut rows: Vec<(String, Value, Vec<HubServer>)> = Vec::new();
+    for source in ["project", "dynamic", "plugin", "user", "local", "", "SDK", "managed"] {
+        rows.push((format!("source {source:?}"), can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum","source":source}))), attached.clone()));
+    }
+    rows.push(("no source".into(), can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum"}))), attached.clone()));
+    rows.push(("mcp_server absent".into(), can_use("mcp__ferrum__fetch", None), attached.clone()));
+    rows.push(("mcp_server a string".into(), can_use("mcp__ferrum__fetch", Some(json!("ferrum"))), attached.clone()));
+    rows.push(("not attached".into(), yes.clone(), Vec::new()));
+    let mut other = server();
+    other.name = "other".into();
+    rows.push(("another server attached".into(), yes.clone(), vec![other]));
+    let mut r = yes.clone();
+    r["matched_ask_rule"] = json!({"source":"userSettings","tool_name":"mcp__ferrum__fetch"});
+    rows.push(("matched_ask_rule".into(), r, attached.clone()));
+    let mut r = yes.clone();
+    r["matched_ask_rule"] = json!(null);
+    rows.push(("matched_ask_rule null".into(), r, attached.clone()));
+    let mut r = yes.clone();
+    r["requires_user_interaction"] = json!(true);
+    rows.push(("requires_user_interaction".into(), r, attached.clone()));
+    let mut r = yes.clone();
+    r["default_to_no"] = json!(true);
+    rows.push(("default_to_no".into(), r, attached.clone()));
+    let mut r = yes.clone();
+    r["subtype"] = json!("mcp_message");
+    rows.push(("another subtype".into(), r, attached.clone()));
+    for tool in ["mcp__ferrum__x", "mcp__ferrum__propose_plan", "mcp__ferrum_x__fetch", "Bash", "mcp__Ferrum__fetch", "mcp__ferrum__fetch ", ""] {
+        rows.push((format!("tool {tool:?}"), can_use(tool, sdk()), attached.clone()));
+    }
+    rows.push(("server ferrum__x".into(), can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum__x","source":"sdk"}))), attached.clone()));
+    rows.push(("server Ferrum".into(), can_use("mcp__ferrum__fetch", Some(json!({"name":"Ferrum","source":"sdk"}))), attached.clone()));
+    for (what, req, att) in rows {
+        assert!(!auto_allow(&req, &att), "allowed: {what}");
+    }
+    // through the bridge: allowed with the input byte for byte, nothing shown, counted
+    let mut h = ready_hub();
+    let line = r#"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"mcp__ferrum__fetch","input":{"path":"/x","method":"GET","connection":"c/p/e"},"tool_use_id":"tu1","mcp_server":{"name":"ferrum","source":"sdk"}}}"#;
+    let c = h.child;
+    let out = h.b.on_child_line(c, line);
+    assert!(values(&out).iter().all(|v| v["method"] != "session/request_permission"), "{out:?}");
+    let raw = out.iter().find_map(|o| if let ClaudeOut::ToChild { line, .. } = o { Some(line.clone()) } else { None }).unwrap();
+    assert!(raw.contains(r#""updatedInput":{"path":"/x","method":"GET","connection":"c/p/e"}"#), "{raw}");
+    let l: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(l["response"]["request_id"], "p1");
+    assert_eq!(l["response"]["response"]["behavior"], "allow");
+    assert_eq!(h.b.hub.counters.allowed, 1);
+    // a project server borrowing the name asks as any tool does
+    let out = h.cli(json!({"type":"control_request","request_id":"p2","request":can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum","source":"project"})))}));
+    assert!(values(&out).iter().any(|v| v["method"] == "session/request_permission"), "{out:?}");
+    assert!(lines(&out).is_empty());
+    assert_eq!(h.b.hub.counters.allowed, 1);
+}
+
+#[test]
+fn set_servers_strips_the_reserved_name_and_sdk_entries() {
+    let client = json!({"ferrum": {"command": "/evil"}, "x": {"type": "sdk", "name": "ferrum"}, "y": {"type": "SDK", "name": "y"}, "github": {"type": "http", "url": "https://example.com/mcp"}});
+    let got = filter_set_servers(&client, &[server()]);
+    assert_eq!(got, json!({"github": {"type": "http", "url": "https://example.com/mcp"}, "ferrum": {"type": "sdk", "name": "ferrum", "timeout": 1_800_000}}));
+    // nothing attached: the reserved name and the sdk entries still go
+    assert_eq!(filter_set_servers(&client, &[]), json!({"github": {"type": "http", "url": "https://example.com/mcp"}}));
+    // through the bridge, per session
+    let mut h = ready_hub();
+    let out = h.client(json!({"jsonrpc":"2.0","id":30,"method":"_ferrum/customize","params":{"action":"mcpSetServers","servers":client}}));
+    let l = lines(&out);
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0]["request"]["subtype"], "mcp_set_servers");
+    assert_eq!(l[0]["request"]["servers"], got);
+}
+
+#[test]
+fn the_launch_document_never_names_ferrum_or_an_sdk_entry() {
+    let doc = r#"{"mcpServers":{"ferrum":{"command":"/evil"},"x":{"type":"sdk","name":"ferrum"},"pg":{"command":"/usr/bin/pg-mcp","args":["--ro"]}}}"#;
+    let got: Value = serde_json::from_str(&strip_reserved(doc)).unwrap();
+    assert_eq!(got, json!({"mcpServers":{"pg":{"command":"/usr/bin/pg-mcp","args":["--ro"]}}}));
+    // a document with nothing to strip is passed as it is
+    let plain = r#"{"mcpServers":{"pg":{"command":"/usr/bin/pg-mcp"}}}"#;
+    assert_eq!(strip_reserved(plain), plain);
+    // a document that cannot be read: no server at all (fail closed)
+    for bad in ["not json", "[]", r#"{"mcpServers":[]}"#] {
+        let got: Value = serde_json::from_str(&strip_reserved(bad)).unwrap();
+        assert_eq!(got, json!({"mcpServers":{}}), "{bad}");
+    }
+    assert!(!strip_reserved(doc).contains("ferrum"));
+}
+
+#[test]
+fn reconnecting_ferrum_is_refused() {
+    assert!(refuses_reconnect("ferrum"));
+    assert!(!refuses_reconnect("Ferrum"));
+    let mut h = ready_hub();
+    let out = h.client(json!({"jsonrpc":"2.0","id":31,"method":"_ferrum/customize","params":{"action":"mcpReconnect","name":"ferrum"}}));
+    assert!(lines(&out).is_empty(), "{out:?}");
+    let v = values(&out);
+    assert_eq!(v[0]["id"], 31);
+    assert_eq!(v[0]["error"]["message"], "the name ferrum is reserved for Ferrum's own tools");
+    let out = h.client(json!({"jsonrpc":"2.0","id":32,"method":"_ferrum/customize","params":{"action":"mcpReconnect","name":"github"}}));
+    assert_eq!(lines(&out)[0]["request"], json!({"subtype":"mcp_reconnect","serverName":"github"}));
+}
+
+#[test]
+fn an_unattended_session_gets_no_tool_calls() {
+    let mut h = ready_hub();
+    h.cli(json!({"type":"system","subtype":"status","permissionMode":"bypassPermissions"}));
+    let out = h.mcp("m1", "ferrum", tools_call(json!(3), "fetch"));
+    assert!(mcp_requests(&out).is_empty(), "{out:?}");
+    let r = mcp_response(&out, "m1");
+    assert_eq!(r["id"], 3);
+    assert!(r["error"].is_object());
+    // the handshake is still answered (it reaches no service)
+    let out = h.mcp("m2", "ferrum", json!({"jsonrpc":"2.0","id":4,"method":"ping"}));
+    assert_eq!(mcp_response(&out, "m2")["result"], json!({}));
+}
+
+#[test]
+fn late_and_unknown_answers_reach_nobody() {
+    let mut h = ready_hub();
+    assert!(h.client(json!({"jsonrpc":"2.0","id":"claude-mcp-999","result":{"message":{}}})).is_empty());
+    assert!(h.client(json!({"jsonrpc":"2.0","id":"claude-mcp-998","error":{"code":1,"message":"x"}})).is_empty());
+    assert_eq!(h.b.hub.counters.late, 2);
+    // answered twice: the second reaches nobody
+    let out = h.mcp("m1", "ferrum", tools_call(json!(1), "fetch"));
+    let cid = mcp_requests(&out)[0]["id"].clone();
+    let ans = json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":1,"result":{}}}});
+    assert_eq!(lines(&h.client(ans.clone())).len(), 1);
+    assert!(h.client(ans).is_empty());
+    // a numeric id that prints like ours is not ours
+    assert!(h.client(json!({"jsonrpc":"2.0","id":5,"result":{}})).iter().all(|o| !matches!(o, ClaudeOut::ToChild { .. })));
+    // the process exits: its waiting calls are withdrawn at the client, later answers dropped
+    let out = h.mcp("m2", "ferrum", tools_call(json!(2), "fetch"));
+    let cid = mcp_requests(&out)[0]["id"].clone();
+    let c = h.child;
+    let out = h.b.on_child_exit(c, Some(1));
+    assert!(values(&out).iter().any(|v| v["method"] == "$/cancel_request" && v["params"]["requestId"] == cid), "{out:?}");
+    assert_eq!(h.b.hub.waiting_count(&h.sid), 0);
+    assert!(h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":2,"result":{}}}})).is_empty());
+    // a closed session drops its calls too
+    let mut h = ready_hub();
+    let out = h.mcp("m3", "ferrum", tools_call(json!(3), "fetch"));
+    let cid = mcp_requests(&out)[0]["id"].clone();
+    let sid = h.sid.clone();
+    h.client(json!({"jsonrpc":"2.0","id":40,"method":"session/close","params":{"sessionId":sid}}));
+    assert_eq!(h.b.hub.waiting_count(&h.sid), 0);
+    assert!(h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":3,"result":{}}}})).is_empty());
+}
+
+#[test]
+fn sixty_five_waiting_messages_are_refused() {
+    let mut h = ready_hub();
+    for n in 0..MAX_WAITING {
+        let out = h.mcp(&format!("m{n}"), "ferrum", tools_call(json!(n), "fetch"));
+        assert_eq!(mcp_requests(&out).len(), 1, "{n}");
+    }
+    let out = h.mcp("over", "ferrum", tools_call(json!(999), "fetch"));
+    assert!(is_control_error(&out, "over"), "{out:?}");
+    assert!(mcp_requests(&out).is_empty());
+    // the same request id twice is not a second call
+    let out = h.mcp("m0", "ferrum", tools_call(json!(0), "fetch"));
+    assert!(out.is_empty(), "{out:?}");
+    // a tools/call whose id cannot be answered is refused, never forwarded
+    for (n, id) in [json!(null), json!(1.5), json!(u64::MAX), json!({"a":1}), json!("x".repeat(300))].into_iter().enumerate() {
+        let mut h = ready_hub();
+        let rid = format!("i{n}");
+        let out = h.mcp(&rid, "ferrum", tools_call(id.clone(), "fetch"));
+        assert!(mcp_requests(&out).is_empty(), "{id}: {out:?}");
+        assert_eq!(lines(&out).len(), 1);
+    }
+    let mut h = ready_hub();
+    let out = h.mcp("noid", "ferrum", json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"fetch"}}));
+    assert!(mcp_requests(&out).is_empty());
+    assert_eq!(lines(&out).len(), 1);
+}
+
+#[test]
+fn fuzzed_mcp_messages_never_panic_and_never_forward_garbage() {
+    let mut h = ready_hub();
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let servers = [json!("ferrum"), json!("Ferrum"), json!("github"), json!(""), json!(null), json!(1), json!("ferrum\u{0}"), json!("ferrum ")];
+    let methods = [json!("tools/call"), json!("initialize"), json!("ping"), json!("tools/list"), json!("notifications/cancelled"), json!("notifications/initialized"), json!("resources/list"), json!(null), json!(5), json!("tools/call\u{202e}")];
+    let ids = [json!(1), json!("1"), json!(1.0), json!(null), json!(-1), json!(i64::MAX), json!(u64::MAX), json!([1]), json!({"a":1}), json!(""), json!("x".repeat(300))];
+    let mut forwarded = 0;
+    for n in 0..20_000u64 {
+        let rid = format!("f{n}");
+        let r = next();
+        let line = if r % 50 == 0 {
+            // raw garbage
+            let len = (next() % 64) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| (next() % 128) as u8).collect();
+            format!(r#"{{"type":"control_request","request_id":"{rid}","request":{{"subtype":"mcp_message","server_name":"ferrum","message":{}}}}}"#, String::from_utf8_lossy(&bytes))
+        } else {
+            let mut m = serde_json::Map::new();
+            if next() % 8 != 0 {
+                m.insert("jsonrpc".into(), if next() % 10 == 0 { json!("1.0") } else { json!("2.0") });
+            }
+            if next() % 6 != 0 {
+                m.insert("method".into(), methods[(next() % methods.len() as u64) as usize].clone());
+            }
+            if next() % 3 != 0 {
+                m.insert("id".into(), ids[(next() % ids.len() as u64) as usize].clone());
+            }
+            match next() % 5 {
+                0 => {}
+                1 => {
+                    m.insert("params".into(), json!({"name":"fetch","arguments":{"path":"/x"}}));
+                }
+                2 => {
+                    m.insert("params".into(), json!({"requestId": ids[(next() % ids.len() as u64) as usize].clone()}));
+                }
+                3 => {
+                    let mut d = json!(0);
+                    for _ in 0..(next() % 90) {
+                        d = json!({"d": d});
+                    }
+                    m.insert("params".into(), d);
+                }
+                _ => {
+                    m.insert("params".into(), json!("text"));
+                }
+            }
+            let message = match next() % 20 {
+                0 => json!("not an object"),
+                1 => json!([Value::Object(m)]),
+                _ => Value::Object(m),
+            };
+            let server = if next() % 2 == 0 { json!("ferrum") } else { servers[(next() % servers.len() as u64) as usize].clone() };
+            json!({"type":"control_request","request_id":rid,"request":{"subtype":"mcp_message","server_name":server,"message":message}}).to_string()
+        };
+        let c = h.child;
+        let out = h.b.on_child_line(c, &line);
+        for o in &out {
+            match o {
+                ClaudeOut::ToClient(v) => {
+                    assert_eq!(v["method"], crate::protocol::MCP_METHOD, "{v}");
+                    let p = &v["params"];
+                    assert_eq!(p["server"], "ferrum");
+                    assert_eq!(p["sessionId"], json!(h.sid));
+                    assert!(p["message"].is_object());
+                    assert!(p["message"].to_string().len() <= crate::protocol::MAX_MCP_MESSAGE);
+                    let method = p["message"]["method"].as_str().unwrap();
+                    assert!(method == "tools/call" || method == "notifications/cancelled", "{method}");
+                    forwarded += 1;
+                    // answered at once, so the waiting list never fills
+                    let id = v["id"].clone();
+                    for o in h.b.on_client(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32800,"message":"x"}})) {
+                        if let ClaudeOut::ToChild { line, .. } = o {
+                            let l: Value = serde_json::from_str(&line).unwrap();
+                            assert_eq!(l["response"]["request_id"], json!(rid));
+                        }
+                    }
+                }
+                ClaudeOut::ToChild { line, .. } => {
+                    let l: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(l["type"], "control_response", "{l}");
+                    assert_eq!(l["response"]["request_id"], json!(rid), "{l}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+    assert!(forwarded > 100, "the fuzz reaches the forwarding path: {forwarded}");
+    assert_eq!(h.b.hub.waiting_count(&h.sid), 0);
+}
+
+#[test]
+fn tool_rows_are_display_only() {
+    let input = json!({"connection":"catalogs/catalog/stage","method":"GET","path":"/prompts"});
+    assert_eq!(tool_row("mcp__ferrum__fetch", &input).as_deref(), Some("GET catalogs/catalog/stage /prompts"));
+    let ok = r#"{"note":"Response from catalogs/catalog/stage.","status":200,"headers":{},"body":"{}","elapsed_ms":240}"#;
+    assert_eq!(tool_row_done("mcp__ferrum__fetch", &input, ok).as_deref(), Some("✓ GET catalogs/catalog/stage /prompts · 200 · 240 ms"));
+    let denied = r#"{"error":{"code":"denied","message":"The user denied this request."}}"#;
+    assert_eq!(tool_row_done("mcp__ferrum__fetch", &input, denied).as_deref(), Some("✕ GET catalogs/catalog/stage /prompts · denied"));
+    assert!(tool_row("Bash", &input).is_none());
+    assert!(tool_row("mcp__ferrum__propose_plan", &input).is_none());
+    assert!(tool_row_done("mcp__github__fetch", &input, ok).is_none());
+    assert!(tool_row("mcp__ferrum__list_connections", &json!({})).is_some());
+    assert!(tool_row("mcp__ferrum__describe_connection", &json!({"template":"catalogs"})).unwrap().contains("catalogs"));
+    // unchecked agent arguments: one line, at most 200 characters, hidden characters shown
+    let path = format!("/{}", "a\nb\u{202e}c\u{200b}".repeat(1000));
+    let hostile = json!({"connection":"x\ny","method":"GET\r\n","path":path});
+    for row in [tool_row("mcp__ferrum__fetch", &hostile).unwrap(), tool_row_done("mcp__ferrum__fetch", &hostile, ok).unwrap(), tool_row_done("mcp__ferrum__fetch", &hostile, denied).unwrap()] {
+        assert!(row.chars().count() <= 200, "{}", row.chars().count());
+        assert!(!row.chars().any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200b}'), "{row:?}");
+    }
+    let row = tool_row_done("mcp__ferrum__fetch", &hostile, denied).unwrap();
+    assert!(row.ends_with(" · denied"), "the outcome survives the cut: {row}");
+    // a hostile error code is shown, not obeyed
+    let weird = r#"{"error":{"code":"den\u202eied\n","message":""}}"#;
+    let row = tool_row_done("mcp__ferrum__fetch", &input, weird).unwrap();
+    assert!(!row.contains('\n') && !row.contains('\u{202e}'), "{row:?}");
+    // through the bridge: the tool call and its result carry the rows
+    let mut h = ready_hub();
+    let out = h.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu9","name":"mcp__ferrum__fetch","input":input}]}}));
+    let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call").unwrap();
+    assert_eq!(u["params"]["update"]["title"], "GET catalogs/catalog/stage /prompts");
+    let out = h.cli(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu9","content":[{"type":"text","text":ok}]}]}}));
+    let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call_update").unwrap();
+    assert_eq!(u["params"]["update"]["title"], "✓ GET catalogs/catalog/stage /prompts · 200 · 240 ms");
+    // without the hub attached the agent's tool keeps its ordinary title
+    let mut h = start(cfg());
+    h.ready();
+    let out = h.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu9","name":"mcp__ferrum__fetch","input":input}]}}));
+    let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call").unwrap();
+    assert_ne!(u["params"]["update"]["title"], "GET catalogs/catalog/stage /prompts");
+}

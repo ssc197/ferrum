@@ -176,7 +176,7 @@ impl AgentSettings {
             limits.user_settings_only = false;
             limits.no_hooks = false;
         }
-        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id).filter(|m| m != "auto"), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default(), settings: Default::default(), instructions: Default::default() }
+        ferrum_agent::bridge::claude::ClaudeOptions { limits, mode: self.mode_for(id).filter(|m| m != "auto"), model: None, allow_persistent_rules: self.claude_allow_persistent_rules, mcp: Default::default(), hub: Default::default(), settings: Default::default(), instructions: Default::default() }
     }
 
     pub fn sensitive(&self) -> Vec<String> {
