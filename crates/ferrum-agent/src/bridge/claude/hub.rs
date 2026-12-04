@@ -32,14 +32,16 @@ use serde_json::{Map, Value, json};
 
 use super::launch::{CliFeatures, LaunchLimits};
 use super::{ChildId, ClaudeBridge, ClaudeOut, Proc, code, control_answer, control_answer_raw, control_error, notify, rpc_error, str_of};
+use crate::customize::is_reserved_mcp_name;
 use crate::protocol::{MAX_MCP_LINE, MAX_MCP_MESSAGE, MCP_METHOD, compact_len};
 
 /// Claude Code reaches Ferrum's hub through SDK-type MCP servers on its control channel. `false` until the
 /// While `false` the
 /// app attaches nothing (the test-only override is the app's). Changed only by a commit quoting the PASS lines.
 pub const VAULT_HUB_VERIFIED: bool = false;
-/// The name of Ferrum's own tool server; no other server may use it.
-pub const RESERVED_SERVER: &str = "ferrum";
+/// The name of Ferrum's own tool server; no other server may use it (the name
+/// `customize` reserves; [`crate::customize::is_reserved_mcp_name`] also covers `ferrum__*`).
+pub const RESERVED_SERVER: &str = crate::customize::RESERVED_MCP_NAME;
 /// The tools of the `ferrum` server as Claude Code names them.
 pub const HUB_TOOLS: [&str; 3] = ["mcp__ferrum__list_connections", "mcp__ferrum__describe_connection", "mcp__ferrum__fetch"];
 /// The per-call timeout Ferrum asks Claude Code for (30 minutes).
@@ -117,6 +119,8 @@ struct Waiting {
     sid: String,
     /// The CLI's control request id (`None`: a forwarded notification; its answer is dropped).
     rid: Option<String>,
+    /// The process that asked: the answer is written to it only.
+    child: ChildId,
     /// The MCP message's own id (checked usable before it was stored).
     mcp_id: Value,
 }
@@ -185,7 +189,18 @@ impl State {
     /// The session's process is gone or its waits end: its calls are withdrawn at the
     /// client (their answers then reach nobody).
     pub(super) fn end_session(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
-        let gone: Vec<String> = self.waiting.iter().filter(|(_, w)| w.sid == sid).map(|(k, _)| k.clone()).collect();
+        self.withdraw(|w| w.sid == sid, out);
+    }
+
+    /// A process is gone: the calls it made are withdrawn (also when the bridge had
+    /// already let go of it).
+    pub(super) fn end_child(&mut self, child: ChildId, out: &mut Vec<ClaudeOut>) {
+        self.withdraw(|w| w.child == child, out);
+    }
+
+    fn withdraw(&mut self, which: impl Fn(&Waiting) -> bool, out: &mut Vec<ClaudeOut>) {
+        let mut gone: Vec<String> = self.waiting.iter().filter(|(_, w)| which(w)).map(|(k, _)| k.clone()).collect();
+        gone.sort();
         for k in gone {
             self.waiting.remove(&k);
             out.push(notify("$/cancel_request", json!({ "requestId": k })));
@@ -316,7 +331,7 @@ fn is_sdk_entry(v: &Value) -> bool {
 /// entry of `"type": "sdk"`, with `{"type":"sdk","name":n,"timeout":TOOL_TIMEOUT_MS}` for
 /// each attached server (re-sent so the set never drops it).
 pub fn filter_set_servers(servers: &Value, attached: &[HubServer]) -> Value {
-    let mut out: Map<String, Value> = servers.as_object().map(|o| o.iter().filter(|(k, v)| k.as_str() != RESERVED_SERVER && !is_sdk_entry(v)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    let mut out: Map<String, Value> = servers.as_object().map(|o| o.iter().filter(|(k, v)| !is_reserved_mcp_name(k) && !is_sdk_entry(v)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     for s in attached {
         out.insert(s.name.clone(), json!({ "type": "sdk", "name": s.name, "timeout": TOOL_TIMEOUT_MS }));
     }
@@ -331,7 +346,7 @@ pub fn strip_reserved(doc: &str) -> String {
     let Ok(mut v) = serde_json::from_str::<Value>(doc) else { return NONE.to_string() };
     let Some(servers) = v.get_mut("mcpServers").and_then(Value::as_object_mut) else { return NONE.to_string() };
     let before = servers.len();
-    servers.retain(|k, e| k != RESERVED_SERVER && !is_sdk_entry(e));
+    servers.retain(|k, e| !is_reserved_mcp_name(k) && !is_sdk_entry(e));
     if servers.len() == before {
         return doc.to_string();
     }
@@ -340,7 +355,7 @@ pub fn strip_reserved(doc: &str) -> String {
 
 /// A reconnect of this server is refused (the name is Ferrum's own).
 pub fn refuses_reconnect(server: &str) -> bool {
-    server == RESERVED_SERVER
+    is_reserved_mcp_name(server)
 }
 
 /// The `_ferrum/mcp` params for one message.
@@ -503,7 +518,7 @@ impl ClaudeBridge {
             self.hub.counters.local += 1;
             out.push(ClaudeOut::ToChild { child, line: control_answer(rid, notification_ack()) });
             if ready {
-                self.hub_forward(sid, None, &server.name, message, Value::Null, out);
+                self.hub_forward(Waiting { sid: sid.to_string(), rid: None, child, mcp_id: Value::Null }, &server.name, message, out);
             }
             return;
         }
@@ -527,15 +542,16 @@ impl ClaudeBridge {
             self.hub.counters.refused += 1;
             return out.push(ClaudeOut::ToChild { child, line: control_error(rid, "too many tool calls are waiting") });
         }
-        self.hub_forward(sid, Some(rid.to_string()), &server.name, message, id, out);
+        self.hub_forward(Waiting { sid: sid.to_string(), rid: Some(rid.to_string()), child, mcp_id: id }, &server.name, message, out);
     }
 
-    fn hub_forward(&mut self, sid: &str, rid: Option<String>, server: &str, message: &Value, mcp_id: Value, out: &mut Vec<ClaudeOut>) {
+    fn hub_forward(&mut self, w: Waiting, server: &str, message: &Value, out: &mut Vec<ClaudeOut>) {
         self.hub.next += 1;
         let client_id = format!("claude-mcp-{}", self.hub.next);
-        self.hub.waiting.insert(client_id.clone(), Waiting { sid: sid.to_string(), rid, mcp_id });
+        let params = to_client(&w.sid, server, message);
+        self.hub.waiting.insert(client_id.clone(), w);
         self.hub.counters.forwarded += 1;
-        out.push(ClaudeOut::ToClient(json!({ "jsonrpc": "2.0", "id": client_id, "method": MCP_METHOD, "params": to_client(sid, server, message) })));
+        out.push(ClaudeOut::ToClient(json!({ "jsonrpc": "2.0", "id": client_id, "method": MCP_METHOD, "params": params })));
     }
 
     /// `control_cancel_request` for a forwarded call: withdrawn at the client. `false`: not
@@ -557,7 +573,12 @@ impl ClaudeBridge {
             return Some(out);
         };
         let Some(rid) = w.rid else { return Some(out) };
-        let Some(child) = self.sessions.get(&w.sid).and_then(|s| s.child) else { return Some(out) };
+        // only to the process that asked: a resumed one never issued this id
+        if self.sessions.get(&w.sid).and_then(|s| s.child) != Some(w.child) {
+            self.hub.counters.late += 1;
+            return Some(out);
+        }
+        let child = w.child;
         let body = mcp_reply(result.and_then(|r| r.get("message")), &json!({ "id": w.mcp_id }));
         out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, body) });
         Some(out)

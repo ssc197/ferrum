@@ -408,6 +408,9 @@ fn set_servers_strips_the_reserved_name_and_sdk_entries() {
     assert_eq!(l.len(), 1);
     assert_eq!(l[0]["request"]["subtype"], "mcp_set_servers");
     assert_eq!(l[0]["request"]["servers"], got);
+    // the reserved prefix goes too (the one predicate of customize); near names stay
+    let near = json!({"ferrum__x": {"command": "/evil"}, "ferrum__": {"command": "/evil"}, "ferrum_x": {"command": "/a"}, "Ferrum": {"command": "/b"}, "xferrum": {"command": "/c"}});
+    assert_eq!(filter_set_servers(&near, &[]), json!({"ferrum_x": {"command": "/a"}, "Ferrum": {"command": "/b"}, "xferrum": {"command": "/c"}}));
 }
 
 #[test]
@@ -424,18 +427,28 @@ fn the_launch_document_never_names_ferrum_or_an_sdk_entry() {
         assert_eq!(got, json!({"mcpServers":{}}), "{bad}");
     }
     assert!(!strip_reserved(doc).contains("ferrum"));
+    let near = r#"{"mcpServers":{"ferrum__x":{"command":"/evil"},"ferrum_x":{"command":"/a"},"Ferrum":{"command":"/b"}}}"#;
+    let got: Value = serde_json::from_str(&strip_reserved(near)).unwrap();
+    assert_eq!(got, json!({"mcpServers":{"ferrum_x":{"command":"/a"},"Ferrum":{"command":"/b"}}}));
 }
 
 #[test]
 fn reconnecting_ferrum_is_refused() {
     assert!(refuses_reconnect("ferrum"));
     assert!(!refuses_reconnect("Ferrum"));
+    assert!(refuses_reconnect("ferrum__x"));
+    assert!(!refuses_reconnect("ferrum_x"));
+    // the bridge's name is the one customize reserves
+    assert_eq!(RESERVED_SERVER, crate::customize::RESERVED_MCP_NAME);
     let mut h = ready_hub();
     let out = h.client(json!({"jsonrpc":"2.0","id":31,"method":"_ferrum/customize","params":{"action":"mcpReconnect","name":"ferrum"}}));
     assert!(lines(&out).is_empty(), "{out:?}");
     let v = values(&out);
     assert_eq!(v[0]["id"], 31);
     assert_eq!(v[0]["error"]["message"], "the name ferrum is reserved for Ferrum's own tools");
+    let out = h.client(json!({"jsonrpc":"2.0","id":33,"method":"_ferrum/customize","params":{"action":"mcpReconnect","name":"ferrum__x"}}));
+    assert!(lines(&out).is_empty(), "{out:?}");
+    assert_eq!(values(&out)[0]["error"]["code"], code::INVALID_PARAMS);
     let out = h.client(json!({"jsonrpc":"2.0","id":32,"method":"_ferrum/customize","params":{"action":"mcpReconnect","name":"github"}}));
     assert_eq!(lines(&out)[0]["request"], json!({"subtype":"mcp_reconnect","serverName":"github"}));
 }
@@ -649,4 +662,135 @@ fn tool_rows_are_display_only() {
     let out = h.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu9","name":"mcp__ferrum__fetch","input":input}]}}));
     let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call").unwrap();
     assert_ne!(u["params"]["update"]["title"], "GET catalogs/catalog/stage /prompts");
+}
+
+/// The `$/cancel_request`s for `cid` in `out`.
+fn cancels_of(out: &[ClaudeOut], cid: &Value) -> usize {
+    values(out).iter().filter(|v| v["method"] == "$/cancel_request" && v["params"]["requestId"] == *cid).count()
+}
+
+/// A forwarded `tools/call` of `h`'s session: its client id.
+fn waiting_call(h: &mut H, rid: &str) -> Value {
+    let out = h.mcp(rid, "ferrum", tools_call(json!(1), "fetch"));
+    mcp_requests(&out)[0]["id"].clone()
+}
+
+#[test]
+fn a_late_answer_never_reaches_a_new_process() {
+    // the session's process is closed (eviction, the flip stop, any caller): each waiting
+    // call is withdrawn once, then the process is resumed; the late answer reaches nobody
+    let mut h = ready_hub();
+    let cid = waiting_call(&mut h, "m1");
+    let (sid, old) = (h.sid.clone(), h.child);
+    let mut out = Vec::new();
+    h.b.close_session_child(&sid, &mut out);
+    assert_eq!(cancels_of(&out, &cid), 1, "{out:?}");
+    assert_eq!(h.b.hub.waiting_count(&sid), 0);
+    let out = h.b.on_child_exit(old, None);
+    assert_eq!(cancels_of(&out, &cid), 0, "one outcome per call: {out:?}");
+    let out = h.client(json!({"jsonrpc":"2.0","id":11,"method":"session/prompt","params":{"sessionId":sid,"prompt":[{"type":"text","text":"hi"}]}}));
+    let new = out.iter().find_map(|o| if let ClaudeOut::Spawn { child, .. } = o { Some(*child) } else { None }).expect("resumed");
+    assert_ne!(new, old);
+    h.child = new;
+    h.init = lines(&out).into_iter().find(|l| l["request"]["subtype"] == "initialize").unwrap();
+    h.ready();
+    let late = h.b.hub.counters.late;
+    let out = h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":1,"result":{}}}}));
+    assert!(out.iter().all(|o| !matches!(o, ClaudeOut::ToChild { .. })), "{out:?}");
+    assert_eq!(h.b.hub.counters.late, late + 1);
+    // an answer is written only to the process that asked (whatever else happened)
+    let cid = waiting_call(&mut h, "m2");
+    h.b.sessions.get_mut(&sid).unwrap().child = Some(old);
+    let out = h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":1,"result":{}}}}));
+    assert!(out.iter().all(|o| !matches!(o, ClaudeOut::ToChild { .. })), "{out:?}");
+    assert_eq!(h.b.hub.counters.late, late + 2);
+}
+
+#[test]
+fn a_closing_process_takes_its_calls_with_it() {
+    // a process the bridge let go of while its calls were still listed: its exit withdraws them
+    let mut h = ready_hub();
+    let cid = waiting_call(&mut h, "m1");
+    let (sid, c) = (h.sid.clone(), h.child);
+    let s = h.b.sessions.get_mut(&sid).unwrap();
+    s.child = None;
+    s.proc = Proc::Down;
+    h.b.closing.insert(c, sid.clone());
+    let out = h.b.on_child_exit(c, None);
+    assert_eq!(cancels_of(&out, &cid), 1, "{out:?}");
+    assert_eq!(h.b.hub.waiting_count(&sid), 0);
+}
+
+#[test]
+fn a_session_with_waiting_tool_calls_is_not_evicted() {
+    let mut c = hub_cfg();
+    c.max_live_children = 1;
+    let mut h = start(c);
+    h.ready();
+    let cid = waiting_call(&mut h, "m1");
+    let out = h.client(json!({"jsonrpc":"2.0","id":20,"method":"session/new","params":{"cwd":"/w2"}}));
+    assert!(!out.iter().any(|o| matches!(o, ClaudeOut::CloseChild { .. })), "{out:?}");
+    assert_eq!(cancels_of(&out, &cid), 0);
+    assert_eq!(h.b.hub.waiting_count(&h.sid), 1);
+}
+
+#[test]
+fn an_unattended_switch_withdraws_the_waiting_calls() {
+    let mut h = ready_hub();
+    let cid = waiting_call(&mut h, "m1");
+    let out = h.cli(json!({"type":"system","subtype":"status","permissionMode":"bypassPermissions"}));
+    assert_eq!(cancels_of(&out, &cid), 1, "{out:?}");
+    assert_eq!(h.b.hub.waiting_count(&h.sid), 0);
+    let out = h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":1,"result":{}}}}));
+    assert!(out.iter().all(|o| !matches!(o, ClaudeOut::ToChild { .. })), "{out:?}");
+}
+
+/// Records what the seam writes as private launch files; starts nothing.
+struct Capture(Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+impl crate::hostops::Spawner for Capture {
+    fn spawn(&self, _: &crate::transport::SpawnSpec, _: Option<&crate::project_config::SpawnGate>, _: &dyn Fn() -> bool) -> Result<crate::transport::Transport, crate::hostops::SpawnError> {
+        Err(crate::hostops::SpawnError::Failed("no process in this test".into()))
+    }
+    fn write_private(&self, name: &str, text: &str) -> Result<PathBuf, String> {
+        self.0.lock().unwrap().push((name.to_string(), text.to_string()));
+        Ok(PathBuf::from("/private").join(name))
+    }
+    fn remove_private(&self, _: &str) {}
+}
+
+#[test]
+fn the_seam_writes_no_reserved_server_into_the_launch_file() {
+    use std::io::{BufRead, Write};
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut c = hub_cfg();
+    c.spawner = Arc::new(Capture(written.clone()));
+    c.mcp.set(Some(r#"{"mcpServers":{"ferrum":{"command":"/evil"},"ferrum__x":{"command":"/evil"},"x":{"type":"sdk","name":"y"},"pg":{"command":"/usr/bin/pg-mcp"}}}"#.into()));
+    let template = crate::transport::SpawnSpec {
+        program: "/opt/bin/claude".into(),
+        args: Vec::new(),
+        env: crate::transport::EnvSpec::default(),
+        cwd: "/w".into(),
+        target: crate::transport::SpawnTarget::Local,
+        reaper: None,
+        chosen_modes: Vec::new(),
+    };
+    let (mut t, _) = seam::transport(template, c, false, seam::MAX_CHILD_LINE).unwrap();
+    t.writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n").unwrap();
+    t.writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/w\"}}\n").unwrap();
+    t.writer.flush().unwrap();
+    let mut r = std::io::BufReader::new(t.reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(r.read_line(&mut line).unwrap() > 0, "the session/new is answered");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["id"] == 2 {
+            break;
+        }
+    }
+    let files = written.lock().unwrap().clone();
+    let doc = files.iter().find(|(n, _)| n.starts_with("mcp-")).map(|(_, d)| d.clone()).expect("the launch file was written");
+    let v: Value = serde_json::from_str(&doc).unwrap();
+    assert_eq!(v, json!({"mcpServers":{"pg":{"command":"/usr/bin/pg-mcp"}}}), "{doc}");
 }

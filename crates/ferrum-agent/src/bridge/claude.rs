@@ -732,6 +732,7 @@ impl ClaudeBridge {
                         && s.pending_new.is_none()
                         && s.perms.is_empty()
                         && s.controls.values().all(|c| matches!(c, Ctl::ContextUsage))
+                        && self.hub.waiting_count(&s.id) == 0
                 })
                 .min_by_key(|s| s.last_used)
                 .map(|s| s.id.clone());
@@ -749,6 +750,7 @@ impl ClaudeBridge {
             s.proc = Proc::Down;
             self.closing.insert(c, sid.to_string());
             out.push(ClaudeOut::CloseChild { child: c });
+            self.hub.end_session(sid, out);
         }
     }
 
@@ -1758,6 +1760,8 @@ impl ClaudeBridge {
                         out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, deny("Claude Code switched to a mode Ferrum did not choose.", true, &perm.tool_use_id)) });
                     }
                 }
+                // a call forwarded before the switch is not answered by an allow now
+                self.hub.end_session(sid, out);
                 let asking = s.controls.values().any(|c| matches!(c, Ctl::SetMode { req: None, mode: Mode::Ask }));
                 if let (Some(child), true, false) = (s.child, s.proc == Proc::Ready, asking) {
                     s.controls.insert(ctl.clone(), Ctl::SetMode { req: None, mode: Mode::Ask });
@@ -2048,6 +2052,7 @@ impl ClaudeBridge {
     fn child_gone(&mut self, child: ChildId, why: String) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let Some(sid) = self.children.remove(&child) else { return out };
+        self.hub.end_child(child, &mut out);
         if self.closing.remove(&child).is_some() {
             // a closed process is gone (expected): its slot is free, its session may resume
             self.start_waiting(&mut out);
