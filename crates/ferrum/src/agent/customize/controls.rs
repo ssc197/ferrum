@@ -79,7 +79,25 @@ fn here_word(here: bool) -> &'static str {
 }
 
 /// Turn `it` on or off, everywhere (`here == false`) or for this folder only.
+/// A Claude Code MCP row of the reserved name cannot be switched: nothing is stored or
+/// written, the row says why.
+pub(super) fn reserved_row(wb: &mut Workbench, it: &Item) -> bool {
+    if it.agent != Agent::Claude || it.section != Section::Mcp || !ferrum_agent::customize::is_reserved_mcp_name(&it.name) {
+        return false;
+    }
+    let ctx = launch_ctx(wb);
+    let reason = match &wb.agent.custom.inv {
+        Some(inv) => state_of(inv, it, &ctx).reason().to_string(),
+        None => ferrum_agent::customize::OFF_RESERVED.to_string(),
+    };
+    wb.notify(Level::Info, &reason);
+    true
+}
+
 pub fn switch(wb: &mut Workbench, it: &Item, on: bool, here: bool) {
+    if reserved_row(wb, it) {
+        return;
+    }
     if !require_trust(wb) {
         return;
     }
@@ -231,6 +249,9 @@ pub fn set_shown(wb: &mut Workbench, on: bool, confirmed: bool) {
 
 pub fn toggle(wb: &mut Workbench, it: &Item) {
     let Some(inv) = wb.agent.custom.inv.clone() else { return };
+    if reserved_row(wb, it) {
+        return;
+    }
     let st = state_of(&inv, it, &launch_ctx(wb));
     let on = match it.section {
         // a hook bound to a changed definition shows Off: turning it on asks again

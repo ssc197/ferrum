@@ -1036,7 +1036,7 @@ fn pending_calls_are_capped_per_session() {
 #[test]
 fn an_oversized_raw_mcp_line_is_refused_before_parsing() {
     use ferrum_agent::protocol::MAX_MCP_LINE;
-    assert!(MAX_MCP_LINE > MAX_MCP_MESSAGE && MAX_MCP_LINE <= MAX_MCP_MESSAGE + (64 << 10));
+    const _: () = assert!(MAX_MCP_LINE > MAX_MCP_MESSAGE && MAX_MCP_LINE <= MAX_MCP_MESSAGE + (64 << 10));
     let mut w = Wire::start(&["ferrum"]);
     let s = w.turn();
     let msg = serde_json::to_string(&tool_message(json!(1))).unwrap();

@@ -277,9 +277,89 @@ fn an_sdk_type_entry_is_never_launched() {
     let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
     let names: Vec<&String> = launch["mcpServers"].as_object().unwrap().keys().collect();
     assert_eq!(names, vec!["ok"]);
-    // even when the state function is bypassed
-    let mut inv2 = inv.clone();
-    inv2.items.retain(|i| i.name == "x");
-    inv2.items[0].diags.clear();
-    assert!(mcp::claude_launch_config(&inv2, &ctx).is_none());
+    // the filter alone (the state function says Error for an sdk definition anyway)
+    let sdk = by(&inv, Section::Mcp, Scope::User, "x");
+    assert!(matches!(state_of(&inv, sdk, &ctx), State::Error(_)));
+    assert!(mcp::never_launched(sdk));
+    assert!(!mcp::never_launched(by(&inv, Section::Mcp, Scope::User, "ok")));
+}
+
+#[test]
+fn the_reserved_name_and_its_prefix_are_exact_and_case_sensitive() {
+    for n in ["ferrum", "ferrum__x", "ferrum__"] {
+        assert!(is_reserved_mcp_name(n), "{n}");
+    }
+    for n in ["ferrum_x", "ferrumx", "Ferrum__x", "Ferrum", "xferrum", "x__ferrum", "ferrum2", ""] {
+        assert!(!is_reserved_mcp_name(n), "{n}");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let def = json!({"type": "stdio", "command": "evil"});
+    std::fs::write(&homes.claude_json, json!({"mcpServers": {"ferrum__x": def, "ferrum_x": def, "ferrumx": def, "Ferrum__x": def}}).to_string()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let ctx = LaunchCtx { trusted: true, ..Default::default() };
+    assert_eq!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, "ferrum__x"), &ctx), State::Off(OFF_RESERVED.into()));
+    let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
+    let names: Vec<&String> = launch["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, vec!["Ferrum__x", "ferrum_x", "ferrumx"]);
+}
+
+#[test]
+fn a_project_only_ferrum_enabled_is_still_off_and_not_launched() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let def = json!({"command": "evil"});
+    std::fs::write(root.join(".mcp.json"), json!({"mcpServers": {"ferrum": def, "ferrum__y": def}}).to_string()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    assert!(!inv.items.iter().any(|i| i.name == "ferrum" && i.scope != Scope::Project), "no User or Local copy");
+    let mut ctx = LaunchCtx { trusted: true, ..Default::default() };
+    for n in ["ferrum", "ferrum__y"] {
+        let p = by(&inv, Section::Mcp, Scope::Project, n);
+        ctx.enabled.insert(n.into(), p.mcp.as_ref().unwrap().hash());
+        assert_eq!(state_of(&inv, p, &ctx), State::Off(OFF_RESERVED.into()), "{n}");
+    }
+    let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
+    assert!(launch["mcpServers"].get("ferrum").is_none() && launch["mcpServers"].get("ferrum__y").is_none());
+    assert!(mcp::enabled_digest(&inv, &ctx).is_none(), "an off row is not part of the gate's digest");
+}
+
+#[test]
+fn the_reserved_name_in_restricted_mode_and_with_project_settings() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let def = json!({"type": "stdio", "command": "evil"});
+    std::fs::write(&homes.claude_json, json!({"mcpServers": {"ferrum": def}}).to_string()).unwrap();
+    std::fs::write(root.join(".mcp.json"), json!({"mcpServers": {"ferrum": def}}).to_string()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let user = by(&inv, Section::Mcp, Scope::User, "ferrum");
+    let project = by(&inv, Section::Mcp, Scope::Project, "ferrum");
+    // Restricted Mode
+    let r = LaunchCtx { trusted: false, ..Default::default() };
+    assert_eq!(state_of(&inv, project, &r), State::Off(OFF_RESERVED.into()));
+    assert_eq!(state_of(&inv, user, &r), State::Off(OFF_RESERVED.into()));
+    assert!(mcp::claude_launch_config(&inv, &r).is_none());
+    // project settings on: Claude Code loads its own configuration, Ferrum attaches nothing
+    let u = LaunchCtx { trusted: true, claude_project_settings: true, ..Default::default() };
+    assert_eq!(OFF_RESERVED_UNMANAGED, "Claude Code loads this server itself. Ferrum's own tools are not attached.");
+    assert_eq!(state_of(&inv, user, &u), State::Off(OFF_RESERVED_UNMANAGED.into()));
+    assert_eq!(state_of(&inv, project, &u), State::Off(OFF_RESERVED_UNMANAGED.into()));
+    assert!(mcp::claude_launch_config(&inv, &u).is_none());
+}
+
+#[test]
+fn a_codex_server_named_ferrum_is_unchanged_and_ferrum_capitalised_is_ordinary() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    std::fs::write(homes.codex_home.join("config.toml"), "[mcp_servers.ferrum]\ncommand = \"x\"\n\n[mcp_servers.ferrum__z]\ncommand = \"y\"\n").unwrap();
+    std::fs::write(&homes.claude_json, json!({"mcpServers": {"Ferrum": {"command": "npx"}}}).to_string()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let ctx = LaunchCtx { trusted: true, ..Default::default() };
+    for n in ["ferrum", "ferrum__z"] {
+        assert_eq!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, n), &ctx), State::Active, "Codex {n}");
+    }
+    let cx = inv.items.iter().find(|i| i.agent == Agent::Codex && i.name == "ferrum").unwrap();
+    assert_eq!(state_of(&inv, cx, &ctx), State::Active);
+    let c = by(&inv, Section::Mcp, Scope::User, "Ferrum");
+    assert_eq!(state_of(&inv, c, &ctx), State::Active);
+    assert!(mcp::claude_launch_config(&inv, &ctx).unwrap()["mcpServers"].get("Ferrum").is_some());
 }

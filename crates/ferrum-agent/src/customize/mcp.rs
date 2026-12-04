@@ -3,7 +3,7 @@
 //! a Claude launch, secrets (detection, masking, `${VAR}` references), the paste parser
 //! ("MCP: Add Server..."), the agent CLIs' argument lists and text edits of `.mcp.json`.
 
-use super::{Agent, Inventory, Item, LaunchCtx, RESERVED_MCP_NAME, Scope, Section, State, state_of};
+use super::{Agent, Inventory, Item, LaunchCtx, Scope, Section, State, is_reserved_mcp_name, state_of};
 use serde_json::{Map, Value, json};
 
 /// One server definition, as the agent's configuration spells it (Claude Code's shape).
@@ -212,10 +212,10 @@ pub fn shell_quote(s: &str) -> String {
 
 // ------------------------------------------------------------------- the Claude launch
 
-/// Defence in depth, whatever `state_of` says: Ferrum's own server name (exact, case-sensitive)
+/// Defence in depth, whatever `state_of` says: Ferrum's own server name and its `ferrum__` prefix (exact, case-sensitive)
 /// and an in-process (`"type": "sdk"`) definition never go in the launch document.
 pub fn never_launched(it: &Item) -> bool {
-    it.name == RESERVED_MCP_NAME || it.mcp.as_ref().is_some_and(|d| d.value.get("type").and_then(Value::as_str) == Some("sdk"))
+    is_reserved_mcp_name(&it.name) || it.mcp.as_ref().is_some_and(|d| d.value.get("type").and_then(Value::as_str) == Some("sdk"))
 }
 
 /// The `--mcp-config` document for a Claude Code launch with Ferrum's safe launch on:

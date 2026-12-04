@@ -1142,6 +1142,9 @@ fn require_trust(wb: &mut Workbench) -> bool {
 
 /// Turn a project MCP server on for this folder: bound to its exact definition.
 pub fn turn_on(wb: &mut Workbench, it: &Item) {
+    if controls::reserved_row(wb, it) {
+        return;
+    }
     if !require_trust(wb) || (it.scope != Scope::User && refuse_in_scratch(wb)) {
         return;
     }

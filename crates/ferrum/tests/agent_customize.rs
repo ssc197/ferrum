@@ -148,14 +148,35 @@ fn the_reserved_row_says_why() {
     let e = setup(true, false);
     let def = json!({"type": "stdio", "command": FAKE_MCP, "args": [], "env": {}});
     w(&e.root.join("home/.claude.json"), &json!({"mcpServers": {"memory": def, "ferrum": def, "Ferrum": def}}).to_string());
-    let s = format!("{SCANNED}{}", dump(&e, "v.json"));
+    w(&e.ws.join(".mcp.json"), &json!({"mcpServers": {"ferrum": def, "ferrum__x": def}}).to_string());
+    let reserved = "The name ferrum is reserved for Ferrum's own tools.";
+    let s = format!(
+        "{SCANNED}{}{}{}{}{}{}",
+        dump(&e, "v.json"),
+        cmd("agentCustomizations.toggle", json!({"key": "claude:user:mcp:ferrum"})),
+        cmd("agentCustomizations.toggle", json!({"key": "claude:project:mcp:ferrum"})),
+        cmd("agentCustomizations.turnOn", json!({"key": "claude:project:mcp:ferrum"})),
+        cmd("agentCustomizations.turnOn", json!({"key": "claude:project:mcp:ferrum__x"})),
+        dump(&e, "after.json"),
+    );
     let (code, out) = run_c(&e, &s, false);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "v.json");
     let row = item(&st, "claude:user:mcp:ferrum");
     assert_eq!(row["state"], "off", "{row}");
-    assert_eq!(row["reason"], "The name ferrum is reserved for Ferrum's own tools.");
+    assert_eq!(row["reason"], reserved);
     assert_eq!(item(&st, "claude:user:mcp:Ferrum")["state"], "active", "the comparison is exact");
+    let after = state(&e, "after.json");
+    for key in ["claude:user:mcp:ferrum", "claude:project:mcp:ferrum", "claude:project:mcp:ferrum__x"] {
+        let r = item(&after, key);
+        assert_eq!(r["state"], "off", "{key}: {r}");
+        assert_eq!(r["reason"], reserved, "{key}");
+    }
+    assert!(after["toasts"].as_array().unwrap().iter().any(|t| t["message"] == reserved), "the row says why: {}", after["toasts"]);
+    assert!(!after["toasts"].to_string().contains("loads it from its next start"), "{}", after["toasts"]);
+    assert!(user_settings(&e).get("ferrum.agent.mcp").is_none(), "nothing stored: {}", user_settings(&e));
+    assert!(after["agent"]["customize"]["ctx"]["enabled"].as_object().is_none_or(|m| m.is_empty()));
+    assert!(cli_log(&e).is_empty());
 }
 
 /// The view's own dump (`selected`, `rows`) in the dump `name`.
