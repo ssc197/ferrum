@@ -164,11 +164,9 @@ fn main() {
     let headless = !windowed_script && (screenshot.is_some() || script.is_some() || no_render);
     // A real window needs a display and the window libraries (loaded at run time); say so in one
     // line and exit, before anything is read or written (the dependency would panic instead).
-    if !headless {
-        if let Err(line) = ferrum_platform::display::preflight() {
-            eprintln!("ferrum: {line}");
-            std::process::exit(1);
-        }
+    if !headless && let Err(line) = ferrum_platform::display::preflight() {
+        eprintln!("ferrum: {line}");
+        std::process::exit(1);
     }
     // A test host (a server started directly, no wsl.exe) exists only in scripted test mode.
     if remote.as_ref().is_some_and(|r| matches!(r.authority, ferrum::host::Authority::Test(_))) && script.is_none() {
