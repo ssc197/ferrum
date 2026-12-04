@@ -32,6 +32,7 @@ pub mod process;
 pub mod program;
 pub mod quote;
 pub mod shell;
+pub mod signals;
 pub mod timezone;
 pub mod treewatch;
 pub mod walltimer;

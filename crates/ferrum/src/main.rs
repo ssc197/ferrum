@@ -89,6 +89,8 @@ fn main() {
     // A file-size limit (`ulimit -f`) must surface as EFBIG (a journal write error the user
     // is told about), never as SIGXFSZ killing the editor.
     ferrum_platform::private::ignore_sigxfsz();
+    // SIGTERM / SIGINT / SIGHUP quit through the workbench (journals kept), not by the default action.
+    ferrum_platform::signals::request();
     #[cfg(windows)]
     ferrum_platform::console::attach_parent_console();
     let mut screenshot: Option<PathBuf> = None;

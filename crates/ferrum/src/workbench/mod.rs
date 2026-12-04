@@ -715,6 +715,11 @@ pub struct Workbench {
     pub quit_requested: bool,
     /// The user quit with "Quit and Keep Changes": journals of unsaved documents stay.
     pub keep_journals_at_exit: bool,
+    /// SIGTERM / SIGINT / SIGHUP arrived while a write was still landing: quit when it has (or
+    /// when the bounded wait ends), keeping the recovery journals.
+    pub signal_quit: bool,
+    /// The quit of a termination signal went through (the scripted runner ends its script there).
+    pub signal_exit: bool,
     /// Tests (`workbench.test.holdSaves`): saves wait after their will-save hooks until
     /// `workbench.test.resumeSaves` — a format-on-save that takes its time.
     pub test_hold_saves: bool,
@@ -828,6 +833,8 @@ impl Workbench {
     pub fn new(start: StartOptions, waker: Waker, cx: &mut Cx) -> Workbench {
         // background searches of huge documents (the find widget) wake this window
         crate::editor::find::set_waker(waker.clone());
+        // SIGTERM / SIGINT / SIGHUP quit through `quit_on_signal` (only when `main` asked for it).
+        ferrum_platform::signals::install(waker.clone());
         let settings = crate::trust::load_settings(None, true);
         // The window's mode: the flags, then the kind of start, then
         // the user's `ferrum.startupMode`; "ask" paints the first-run page first.
@@ -930,6 +937,8 @@ impl Workbench {
             collab: Default::default(),
             quit_requested: false,
             keep_journals_at_exit: false,
+            signal_quit: false,
+            signal_exit: false,
             test_hold_saves: false,
             skip_wsl_prompt: false,
             bench_type: None,
@@ -1758,6 +1767,14 @@ impl Workbench {
     /// runner while waiting).
     pub fn on_wake(&mut self, cx: &mut Cx) {
         self.wakes += 1;
+        // A termination signal (or one that waited for a write to land): the quit of
+        // `quit_on_signal`; nothing else of this wake matters then.
+        if ferrum_platform::signals::take() || self.signal_quit {
+            self.quit_on_signal(cx);
+            if self.quit_requested {
+                return;
+            }
+        }
         // A wake repaints only when something VISIBLE changed: each source below reports
         // that itself, and a cheap signature of the chrome (toasts, modals, overlays,
         // status text, tabs) catches the rest. Background noise (log lines nobody is

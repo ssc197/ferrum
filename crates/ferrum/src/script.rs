@@ -156,7 +156,7 @@ impl Runner {
             self.fire_timers();
             self.count_redraw();
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || self.wb.signal_exit {
                 break;
             }
             let until = self.wb.timers.next_deadline().map(|t| t.min(deadline)).unwrap_or(deadline);
@@ -1216,6 +1216,10 @@ pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
         let trace = std::env::var("FERRUM_SCRIPT_TRACE").is_ok_and(|v| v == "1");
         let watchdog = Watchdog::start(step_cap());
         for (n, line) in text.lines().enumerate() {
+            // a termination signal quit the window (journals kept): the script ends there
+            if r.wb.signal_exit {
+                break;
+            }
             watchdog.step(n + 1, line);
             if trace {
                 eprintln!("script step {}: {line}", n + 1);

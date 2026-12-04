@@ -2676,11 +2676,44 @@ Raising the Linux limits (as root; lasts until reboot, put the same lines in\n\
         cx.quit();
     }
 
+    /// SIGTERM / SIGINT / SIGHUP (`ferrum_platform::signals`): no question can be asked, so unsaved
+    /// work is neither saved nor dropped: the journals are made durable and KEPT (offered at the next
+    /// start, like after a crash but without losing the last second), the session is saved, the
+    /// services stop. A write already on its way is let land first (an exit mid-write would leave
+    /// neither file); the wait ends with the bounded `QUIT_SAVE_WAIT`.
+    pub fn quit_on_signal(&mut self, cx: &mut Cx) {
+        crate::dialogs::cancel_open(self);
+        if self.docs.any_writing() || !self.moves.is_empty() {
+            if !self.signal_quit {
+                self.signal_quit = true;
+                self.docs.cancel_queued_all();
+                self.timers.request(cx, QUIT_SAVE_WAIT, super::TIMER_QUIT_WAIT);
+                log::info!("termination signal: waiting for a write to land");
+            }
+            return;
+        }
+        log::info!("termination signal: quitting, keeping the recovery journals");
+        self.signal_quit = false;
+        self.signal_exit = true;
+        self.quit_keep_journals(cx);
+    }
+
     /// Quit is waiting for saves that do not finish (a hung mount, a stopped WSL server): say
     /// what is still being written and offer Wait / Quit Anyway. Quitting is safe: unsaved
     /// work is in the recovery data and is offered at the next start. Wait is the default;
     /// Quit Anyway needs a deliberate focus move.
     pub(crate) fn quit_wait_expired(&mut self, cx: &mut Cx) {
+        if self.signal_quit {
+            // the bounded wait of a termination signal is over: what is still being written stays
+            // in the recovery data (as with Quit Anyway)
+            self.signal_quit = false;
+            self.signal_exit = true;
+            for d in self.docs.lane_docs() {
+                self.docs.cancel_lane(d);
+            }
+            self.quit_keep_journals(cx);
+            return;
+        }
         if !self.pending_quit {
             return;
         }
