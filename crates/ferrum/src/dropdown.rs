@@ -46,6 +46,10 @@ pub struct Dropdown {
     pub anchor: Rect,
     pub rect: Rect,
     input_rect: Rect,
+    /// The scrollbar as last painted: (track, thumb); only while the list overflows.
+    bar: Option<(Rect, Rect)>,
+    /// Dragging the thumb: where in the thumb it was taken.
+    drag: Option<f32>,
     /// (rect, position in `shown`, item index) of the rows the last paint drew.
     rows: Vec<(Rect, usize, usize)>,
     on_pick: Option<Pick>,
@@ -144,6 +148,19 @@ impl Dropdown {
             self.rows.push((rr, pos, i));
             yy += row_h;
         }
+        // The thin scrollbar: a thumb in the popup's right padding, only while the list overflows.
+        self.bar = None;
+        let count = self.shown.len();
+        if count > visible && visible > 0 {
+            let top = ir.bottom() + m.px(4.0);
+            let track = Rect::new(r.right() - m.px(6.0), top, m.px(5.0), visible as f32 * row_h);
+            let th_h = (track.h * visible as f32 / count as f32).max(m.px(20.0)).min(track.h);
+            let max = (count - visible) as f32;
+            let ty = track.y + (track.h - th_h) * (self.scroll as f32 / max);
+            let thumb = Rect::new(track.x + m.px(1.0), ty, m.px(3.0), th_h);
+            scene.fill_rounded(thumb, m.px(1.5), if self.drag.is_some() { th.slider_active } else { th.slider });
+            self.bar = Some((track, thumb));
+        }
         scene.pop_layer();
     }
 
@@ -162,6 +179,7 @@ impl Dropdown {
                 Some(json!({"label": it.label, "description": it.description, "checked": Self::checked(it), "id": it.id, "rect": j(*r)}))
             }).collect::<Vec<_>>(),
             "count": self.shown.len(),
+            "scrollbar": self.bar.map(|(t, h)| json!({"track": j(t), "thumb": j(h)})),
         })
     }
 }
@@ -221,6 +239,8 @@ pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<Q
         anchor,
         rect: Rect::ZERO,
         input_rect: Rect::ZERO,
+        bar: None,
+        drag: None,
         rows: Vec::new(),
         on_pick: Some(on_pick),
     };
@@ -303,11 +323,36 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             cx.request_redraw();
             true
         }
+        Event::MouseMove { pos, .. } if d.drag.is_some() => {
+            if let (Some(grab), Some((track, thumb))) = (d.drag, d.bar) {
+                let max = d.shown.len().saturating_sub(d.visible);
+                let room = (track.h - thumb.h).max(1.0);
+                let frac = ((pos.y - grab - track.y) / room).clamp(0.0, 1.0);
+                d.scroll = (frac * max as f32).round() as usize;
+                cx.request_redraw();
+            }
+            true
+        }
         Event::MouseMove { pos, .. } => {
             if let Some((_, p, i)) = d.rows.iter().find(|(r, ..)| r.contains(*pos)).copied()
                 && d.row_item(p, i).is_some()
             {
                 d.selected = p;
+                cx.request_redraw();
+            }
+            true
+        }
+        Event::MouseDown { button: MouseButton::Left, pos, .. } if d.bar.is_some_and(|(t, _)| t.inset(-2.0).contains(*pos)) => {
+            if let Some((track, thumb)) = d.bar {
+                let max = d.shown.len().saturating_sub(d.visible);
+                if thumb.contains(*pos) {
+                    d.drag = Some(pos.y - thumb.y);
+                } else {
+                    // a click on the track puts the thumb's middle there
+                    let room = (track.h - thumb.h).max(1.0);
+                    let frac = ((pos.y - thumb.h * 0.5 - track.y) / room).clamp(0.0, 1.0);
+                    d.scroll = (frac * max as f32).round() as usize;
+                }
                 cx.request_redraw();
             }
             true
@@ -332,6 +377,9 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             on_anchor
         }
         Event::MouseUp { .. } => {
+            if d.drag.take().is_some() {
+                cx.request_redraw();
+            }
             d.input.event(ev, cx);
             true
         }

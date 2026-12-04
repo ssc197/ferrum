@@ -518,6 +518,39 @@ fn the_wheel_scrolls_a_long_list_to_its_last_row_and_it_stays_there() {
     }
 }
 
+/// A list that overflows has a thin scrollbar thumb that follows the scroll position and can be
+/// dragged; a list that fits has none.
+#[test]
+fn an_overflowing_list_has_a_scrollbar_thumb_that_follows_and_drags() {
+    let e = env_fake();
+    many_models(&e);
+    let wheel = "scroll-at /dropdown/rows/0/rect 1\nsettle\n".repeat(3);
+    let s = format!("{}{OPEN_MODEL}{}{wheel}{}", started(), dump(&e, "top.json"), dump(&e, "mid.json"));
+    plain_run(&e, &s);
+    let top = state(&e, "top.json");
+    let bar = &top["dropdown"]["scrollbar"];
+    assert!(bar.is_object(), "14 models overflow: a scrollbar: {}", top["dropdown"]);
+    let (track, thumb) = (rect(&bar["track"]), rect(&bar["thumb"]));
+    assert!(thumb[3] < track[3] && thumb[3] > 0.0, "the thumb is a part of the track: {track:?} {thumb:?}");
+    assert!((thumb[1] - track[1]).abs() < 0.5, "at the top: {track:?} {thumb:?}");
+    assert!(thumb[0] >= track[0] && thumb[0] + thumb[2] <= track[0] + track[2] + 0.5, "thin, inside the track");
+    let mid = rect(&state(&e, "mid.json")["dropdown"]["scrollbar"]["thumb"]);
+    assert!(mid[1] > thumb[1] + 1.0, "the thumb follows the wheel: {thumb:?} -> {mid:?}");
+    // dragging the thumb to the bottom of the track scrolls to the end
+    let (x, y) = (thumb[0] + thumb[2] * 0.5, thumb[1] + thumb[3] * 0.5);
+    let to = track[1] + track[3] + 40.0;
+    let drag = format!("{}{OPEN_MODEL}drag {x} {y} {x} {to}\nsettle\n{}", started(), dump(&e, "dragged.json"));
+    plain_run(&e, &drag);
+    let d = state(&e, "dragged.json");
+    let vis = d["dropdown"]["visible"].as_u64().unwrap();
+    assert_eq!(d["dropdown"]["scroll"].as_u64().unwrap(), 14 - vis, "dragged to the end: {}", d["dropdown"]);
+    // a list that fits has none
+    let e2 = env_fake();
+    plain_run(&e2, &format!("{}{OPEN_MODEL}{}", started(), dump(&e2, "few.json")));
+    let few = state(&e2, "few.json");
+    assert!(few["dropdown"]["scrollbar"].is_null(), "no scrollbar when everything fits: {}", few["dropdown"]);
+}
+
 #[test]
 fn in_a_short_window_the_wheel_still_reaches_the_last_row() {
     let e = env_fake();
