@@ -869,6 +869,8 @@ fn save(wb: &mut Workbench) {
         let Some(f) = c.form.as_mut().filter(|f| f.saving) else { return };
         f.saving = false;
         match r {
+            // Until then the form stays open, saying so
+            Ok(ferrum_vault::service::Outcome::NeedsReview { .. }) => f.error = Some((SAVE_FIELD.into(), "Review this template's settings first.".into())),
             Ok(_) => {
                 c.form = None;
                 c.tree.select_request = Some(format!("t:{name}"));

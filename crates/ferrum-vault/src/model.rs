@@ -875,6 +875,45 @@ pub struct FolderState {
 #[serde(transparent)]
 pub struct Folders(pub BTreeMap<String, FolderState>);
 
+/// Whether `k` is a folder key of the app's own forms (`agent::customize::root_key` in the
+/// `ferrum` crate; a test there checks both agree):
+///
+/// ```text
+/// key    = local | remote
+/// local  = "/" …                     (Unix)
+///        | letter ":" ("\" | "/") … (Windows drive)
+///        | "\\" …                    (Windows UNC, "\\?\" included)
+/// remote = label ":" "/" …           (the host's label, then its absolute path)
+/// label  = ("WSL" | "Collaboration") [": " name] | ("SSH" | "Container") ": " name
+/// name   = one or more characters
+/// ```
+///
+/// and no control, bidi or zero-width character anywhere.
+pub fn folder_key_ok(k: &str) -> bool {
+    if k.chars().any(|c| c.is_control() || crate::hub::is_format_char(c)) {
+        return false;
+    }
+    let b = k.as_bytes();
+    if k.starts_with('/') || k.starts_with("\\\\") {
+        return true;
+    }
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        return true;
+    }
+    for (kind, bare) in [("WSL", true), ("Collaboration", true), ("SSH", false), ("Container", false)] {
+        let Some(rest) = k.strip_prefix(kind) else { continue };
+        if bare && rest.starts_with(":/") {
+            return true;
+        }
+        if let Some(rest) = rest.strip_prefix(": ")
+            && let Some(i) = rest.find(":/")
+        {
+            return i > 0;
+        }
+    }
+    false
+}
+
 impl Folders {
     pub fn is_on(&self, folder: &str, template: &str) -> bool {
         self.0.get(folder).is_some_and(|f| f.on.iter().any(|t| t == template))

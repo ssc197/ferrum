@@ -218,6 +218,11 @@ struct Entry {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Plain {
     generation: u64,
+    /// This vault's random id (hex of 16 bytes from the OS RNG): made with the vault, kept by
+    /// every write and rekey; a vault written before it has none until its first write.
+    /// A window tells an older copy of its vault (same id) from a new vault (another id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     /// The copy of the security model; None: written before the sealed copy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<Sealed>,
@@ -595,7 +600,7 @@ impl VaultFile {
                 (derive(pass, &salt, p)?, Header { kind: KeyKind::Passphrase, kdf: Some((salt, p)) })
             }
         };
-        let plain = Plain { sealed: Some(sealed), ..Plain::default() };
+        let plain = Plain { id: Some(new_id()?), sealed: Some(sealed), ..Plain::default() };
         let written = seal(&k, &header, &plain).and_then(|bytes| Ok(write_atomic(dir, VAULT_FILE, &bytes)?));
         if let Err(e) = written {
             // The key was stored for a file that does not exist: let the store put back what
@@ -852,6 +857,11 @@ impl VaultFile {
         self.plain.sealed.as_ref()
     }
 
+    /// This vault's id (None: written before ids, until its first write).
+    pub fn id(&self) -> Option<&str> {
+        self.plain.id.as_deref()
+    }
+
     /// Replace the copy: written like [`VaultFile::apply`] (a new generation, the same AEAD).
     pub fn set_sealed(&mut self, s: Sealed) -> Result<(), VaultFileError> {
         self.apply_sealed(Vec::new(), Some(s))
@@ -897,6 +907,9 @@ impl VaultFile {
         if let Some(s) = sealed {
             next.sealed = Some(s);
         }
+        if next.id.is_none() {
+            next.id = Some(new_id()?);
+        }
         next.generation = self.plain.generation + 1;
         let bytes = seal(&self.key, &self.header, &next)?;
         write_atomic(&self.dir, VAULT_FILE, &bytes)?;
@@ -914,6 +927,9 @@ impl VaultFile {
         self.reload_if_changed()?;
         let mut next = self.plain.clone();
         next.generation += 1;
+        if next.id.is_none() {
+            next.id = Some(new_id()?);
+        }
         match new {
             NewKey::Passphrase(pass, p) => {
                 let salt: [u8; SALT_LEN] = random()?;
@@ -951,6 +967,12 @@ impl VaultFile {
         self.writes += 1;
         Ok(())
     }
+}
+
+/// A new vault id: 16 bytes from the OS RNG, as hex.
+fn new_id() -> Result<String, VaultFileError> {
+    let b: [u8; 16] = random()?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 impl SecretSource for VaultFile {

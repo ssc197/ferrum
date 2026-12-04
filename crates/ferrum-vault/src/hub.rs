@@ -283,10 +283,21 @@ fn refuse(id: &Value, why: String) -> Route {
 
 // ---------------------------------------------------------------- argument checks
 
-/// Characters that change how text is displayed without being visible: bidi controls,
-/// zero-width characters and the byte order mark.
+/// Characters that change how text is displayed without being visible: bidi controls (the
+/// Arabic letter mark included), zero-width and invisible operators, line and paragraph
+/// separators, the byte order mark, interlinear annotation controls and tag characters.
 pub(crate) fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 /// An agent-supplied name, made safe to put in a message (which may reach a log or a tool

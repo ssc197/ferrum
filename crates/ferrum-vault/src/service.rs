@@ -630,6 +630,14 @@ struct State {
     replaced: bool,
     /// A vault was open in this run: its file disappearing is a failure, not "not set up".
     had_vault: bool,
+    /// The id of the vault this run had open (None: none yet, or one written before ids):
+    /// `high_gen` is the floor for this id; a vault with another id is a new vault.
+    vault_id: Option<String>,
+    /// A vault with another id than this run's is there (Start Over in another window): it
+    /// stays locked until the user's own Unlock opens it.
+    elsewhere: bool,
+    /// The deferred list did not reach `vault.bin` (why): no other vault write until it did.
+    deferred_failed: Option<String>,
     /// Tests: saves are not refused while an entry is changed (`test-hooks` only).
     #[cfg(feature = "test-hooks")]
     skip_changed: bool,
@@ -682,6 +690,9 @@ impl State {
             high_gen: 0,
             replaced: false,
             had_vault: false,
+            vault_id: None,
+            elsewhere: false,
+            deferred_failed: None,
             #[cfg(feature = "test-hooks")]
             skip_changed: false,
         }
@@ -1177,13 +1188,13 @@ impl State {
             _ => return,
         }
         let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) else { return };
-        match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), false) {
+        match self.open_file(Unlock::KeyStore(&*ks), false, false) {
             Ok(v) => self.note_legacy(&v),
             Err(e) => {
                 // One attempt per run, whether the failure lasts (no item opens the vault)
                 // or passes (a keyring that did not answer this time).
                 self.settle_failed = true;
-                log::warn!("vault: the vault did not open to settle its key: {e}");
+                log::warn!("vault: the vault did not open to settle its key: {}", e.message);
             }
         }
         self.stamps[2] = stamp(&root.join(VAULT_FILE));
@@ -1322,21 +1333,82 @@ impl State {
             return;
         }
         let r = match self.slot.write().unwrap_or_else(|e| e.into_inner()).vault.as_mut() {
-            Some(v) => v.reload_if_changed().map(|_| ()),
-            None => Ok(()),
+            Some(v) => v.reload_if_changed().map(|_| Some((v.id().map(str::to_string), v.generation()))),
+            None => Ok(None),
         };
         match r {
-            Ok(()) => self.note_generation(),
+            Ok(Some((id, generation))) => {
+                if self.accept(id, generation, false).is_err() {
+                    self.close_vault();
+                } else if !self.deferred.is_empty() {
+                    let _ = self.apply_deferred();
+                }
+            }
+            Ok(None) => {}
             Err(e) => {
                 let _ = self.fail_use(e);
             }
         }
     }
 
-    /// Keep the open vault's generation as the lowest this run accepts.
+    /// THE check of every `vault.bin` read from disk (an open with the key store or a
+    /// passphrase, an unlock, Change Passphrase, a reload), right after its authenticated
+    /// open and before anything is written: the same vault (same id) below the highest
+    /// generation this run saw is an older copy put back, refused until Start Over; a vault
+    /// with another id (Start Over in another window) is opened only by the user's own
+    /// Unlock (`explicit`), never on the way to something else.
+    fn accept(&mut self, id: Option<String>, generation: u64, explicit: bool) -> Result<(), Failure> {
+        if self.had_vault {
+            // A file without an id is an older copy of this run's vault (ids came later).
+            let same = match (id.as_deref(), self.vault_id.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            if same {
+                if generation < self.high_gen {
+                    return Err(self.fail_use(VaultFileError::Replaced));
+                }
+            } else if !explicit {
+                self.elsewhere = true;
+                self.dirty = true;
+                self.notice(ELSEWHERE.into());
+                return Err(fail(FailureCode::VaultLocked, ELSEWHERE));
+            } else {
+                // A new vault, opened by the user: its own floor starts here.
+                self.high_gen = 0;
+            }
+        }
+        self.elsewhere = false;
+        if id.is_some() {
+            self.vault_id = id;
+        }
+        self.high_gen = self.high_gen.max(generation);
+        self.had_vault = true;
+        Ok(())
+    }
+
+    /// Open `vault.bin` from disk and pass it through [`State::accept`]. Every open of the
+    /// file goes through here.
+    fn open_file(&mut self, unlock: Unlock, keep_legacy: bool, explicit: bool) -> Result<VaultFile, Failure> {
+        let root = self.dir()?.root().to_path_buf();
+        let pass = matches!(unlock, Unlock::Passphrase(_));
+        let v = match VaultFile::open_with_legacy(&root, unlock, keep_legacy) {
+            Ok(v) => v,
+            Err(VaultFileError::WrongKey) if pass => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
+            Err(e) => return Err(self.fail_open(e)),
+        };
+        self.accept(v.id().map(str::to_string), v.generation(), explicit)?;
+        Ok(v)
+    }
+
+    /// After this run's own write: its generation and id are the floor.
     fn note_generation(&mut self) {
-        if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
-            self.high_gen = self.high_gen.max(v.generation());
+        let now = self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map(|v| (v.id().map(str::to_string), v.generation()));
+        if let Some((id, generation)) = now {
+            self.high_gen = self.high_gen.max(generation);
+            if id.is_some() {
+                self.vault_id = id;
+            }
         }
     }
 
@@ -1354,6 +1426,10 @@ impl State {
         if stamp(&v) != self.stamps[2] {
             self.reprobe();
         }
+        // A deferred list that did not reach vault.bin is tried again at every command.
+        if self.deferred_failed.is_some() && !self.deferred.is_empty() {
+            let _ = self.apply_deferred();
+        }
     }
 
     // --- the vault ---------------------------------------------------------------------
@@ -1361,11 +1437,20 @@ impl State {
     /// Open the vault if it is not open. With `create`, a missing vault is created when
     /// the key store answers.
     fn need_vault(&mut self, create: bool) -> Result<(), Failure> {
+        self.need_vault_as(create, false)
+    }
+
+    /// [`State::need_vault`]; `explicit`: the user's own Unlock (opens a vault Start Over
+    /// made in another window).
+    fn need_vault_as(&mut self, create: bool, explicit: bool) -> Result<(), Failure> {
         if let Some(why) = &self.failed {
             return Err(fail(FailureCode::VaultFailed, why.clone()));
         }
         if self.is_open() {
             return Ok(());
+        }
+        if self.elsewhere && !explicit {
+            return Err(fail(FailureCode::VaultLocked, ELSEWHERE));
         }
         let root = self.dir()?.root().to_path_buf();
         let ks = self.cfg.keystore.clone();
@@ -1381,7 +1466,11 @@ impl State {
                     let copy = self.remembered_copy();
                     let made = if keep { VaultFile::create_sealed(&root, NewKey::KeyStore(&crate::keystore::BothItems::new(&*ks)), copy) } else { VaultFile::create_sealed(&root, NewKey::KeyStore(&*ks), copy) };
                     match made {
-                        Ok(v) => self.put_vault(v),
+                        Ok(v) => {
+                            // made by this run: its id and generation are the floor
+                            self.accept(v.id().map(str::to_string), v.generation(), true)?;
+                            self.put_vault(v)
+                        }
                         Err(e) => {
                             self.setup = None;
                             Err(match e {
@@ -1392,22 +1481,16 @@ impl State {
                     }
                 }
             },
-            Some(KeyKind::KeyStore) => match VaultFile::open_with_legacy(&root, Unlock::KeyStore(&*ks), self.keep_legacy()) {
-                Ok(v) => self.put_vault(v),
-                Err(e) => Err(self.fail_open(e)),
-            },
+            Some(KeyKind::KeyStore) => {
+                let v = self.open_file(Unlock::KeyStore(&*ks), keep, explicit)?;
+                self.put_vault(v)
+            }
             Some(KeyKind::Passphrase) => Err(fail(FailureCode::VaultLocked, LOCKED)),
         }
     }
 
+    /// Hold `v`, which [`State::accept`] passed (an open) or this run made.
     fn put_vault(&mut self, v: VaultFile) -> Result<(), Failure> {
-        if v.generation() < self.high_gen {
-            // An older vault.bin than this run saw: never opened (old switches, grants and
-            // removed keys would come back).
-            return Err(self.fail_use(VaultFileError::Replaced));
-        }
-        self.high_gen = v.generation();
-        self.had_vault = true;
         self.note_legacy(&v);
         self.kind = Some(v.kind());
         self.setup = None;
@@ -1416,7 +1499,8 @@ impl State {
         self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
         self.dirty = true;
         self.remembered.clear();
-        self.apply_deferred();
+        // what was removed while locked first; a failure is shown and retried, the open stands
+        let _ = self.apply_deferred();
         Ok(())
     }
 
@@ -1459,8 +1543,17 @@ impl State {
         }
     }
 
-    /// Run `f` on the open vault (one write), then note the file's new stamp.
+    /// Run `f` on the open vault (one write), then note the file's new stamp. What the user
+    /// removed while the vault was locked is written first: no other write goes before it.
     fn with_vault(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
+        if self.is_open() && !self.deferred.is_empty() {
+            self.apply_deferred()?;
+        }
+        self.write_vault(f)
+    }
+
+    /// [`State::with_vault`] without the deferred list first (its own write).
+    fn write_vault(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
         let slot = self.slot.clone();
         let r = {
             let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
@@ -1495,7 +1588,10 @@ impl State {
         let root = self.dir()?.root().to_path_buf();
         self.may_create()?;
         match VaultFile::create_sealed(&root, NewKey::Passphrase(new, self.cfg.kdf), self.remembered_copy()) {
-            Ok(v) => self.put_vault(v),
+            Ok(v) => {
+                self.accept(v.id().map(str::to_string), v.generation(), true)?;
+                self.put_vault(v)
+            }
             Err(VaultFileError::Refused(m)) => Err(invalid(m)),
             Err(e) => Err(fail(FailureCode::Io, e.to_string())),
         }
@@ -1510,14 +1606,10 @@ impl State {
         }
         match self.kind {
             None => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
-            Some(KeyKind::KeyStore) => self.need_vault(false),
+            Some(KeyKind::KeyStore) => self.need_vault_as(false, true),
             Some(KeyKind::Passphrase) => {
-                let root = self.dir()?.root().to_path_buf();
-                match VaultFile::open(&root, Unlock::Passphrase(pass)) {
-                    Ok(v) => self.put_vault(v),
-                    Err(VaultFileError::WrongKey) => Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
-                    Err(e) => Err(self.fail_open(e)),
-                }
+                let v = self.open_file(Unlock::Passphrase(pass), false, true)?;
+                self.put_vault(v)
             }
         }
     }
@@ -1532,14 +1624,13 @@ impl State {
             Some(KeyKind::KeyStore) => return Err(invalid("the vault is kept by the system keyring, not a passphrase")),
             Some(KeyKind::Passphrase) => {}
         }
-        let root = self.dir()?.root().to_path_buf();
-        let mut v = match VaultFile::open(&root, Unlock::Passphrase(old)) {
-            Ok(v) => v,
-            Err(VaultFileError::WrongKey) => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
-            Err(e) => return Err(self.fail_open(e)),
-        };
-        v.rekey(NewKey::Passphrase(new, self.cfg.kdf)).map_err(|e| self.fail_use(e))?;
-        self.put_vault(v)
+        // the old passphrase is the user's own authentication: explicit
+        let v = self.open_file(Unlock::Passphrase(old), false, true)?;
+        self.put_vault(v)?;
+        // a vault write like any other: the deferred list first (a failure stops it), and
+        // its new generation is the floor
+        let kdf = self.cfg.kdf;
+        self.with_vault(|v| v.rekey(NewKey::Passphrase(new, kdf)))
     }
 
     fn start_over(&mut self) -> Result<(), Failure> {
@@ -1558,6 +1649,9 @@ impl State {
         self.high_gen = 0;
         self.replaced = false;
         self.had_vault = false;
+        self.vault_id = None;
+        self.elsewhere = false;
+        self.deferred_failed = None;
         self.kind = None;
         self.failed = None;
         self.setup = Some(setup(&*self.cfg.keystore));
@@ -1978,7 +2072,7 @@ impl State {
         if self.kind.is_none() {
             return Ok(None);
         }
-        self.need_vault(false).map_err(|f| if f.code == FailureCode::VaultLocked { fail(FailureCode::VaultLocked, UNLOCK_TO_CHANGE) } else { f })?;
+        self.need_vault(false).map_err(|f| if f.code == FailureCode::VaultLocked && f.message != ELSEWHERE { fail(FailureCode::VaultLocked, UNLOCK_TO_CHANGE) } else { f })?;
         let copy = self.copy_now();
         if check {
             self.unchanged(copy.as_ref())?;
@@ -2074,39 +2168,49 @@ impl State {
     /// When the vault opens: the removals made while it was locked reach the copy (one
     /// write), each only if the files still lack the entry, and so do switches off in
     /// `folders.json`.
-    fn apply_deferred(&mut self) {
+    fn apply_deferred(&mut self) -> Result<(), Failure> {
         if !self.is_open() {
-            return;
+            return Ok(());
         }
         let deferred = std::mem::take(&mut self.deferred);
-        let Some(mut copy) = self.copy_now() else { return };
-        // A switch off in folders.json (turned off while locked, in this run or an earlier
-        // one) leaves the copy too: a switch is on only where both say on.
-        for (folder, f) in copy.folders.iter_mut() {
-            f.on.retain(|t| self.folders.is_on(folder, t));
+        // A vault of before the sealed copy existed has no copy: the keys still go (nothing is sealed silently).
+        let now = self.copy_now();
+        let mut copy = now.clone();
+        if let Some(copy) = &mut copy {
+            // A switch off in folders.json (turned off while locked, in this run or an
+            // earlier one) leaves the copy too: a switch is on only where both say on.
+            for (folder, f) in copy.folders.iter_mut() {
+                f.on.retain(|t| self.folders.is_on(folder, t));
+            }
         }
         // What the user removed while the vault was locked goes whatever the files say by
         // now (an entry put back in them meanwhile is not the user's): the copy's entries,
         // the switches, and the removed entries' keys, in ONE write.
         let (mut names, mut refs) = (BTreeSet::new(), BTreeSet::new());
-        for d in deferred {
+        for d in &deferred {
             match d {
                 Deferred::Template(n) => {
-                    copy.remove_template(&n);
-                    names.insert(n);
+                    if let Some(c) = &mut copy {
+                        c.remove_template(n);
+                    }
+                    names.insert(n.clone());
                 }
                 Deferred::SwitchOff(folder, t) => {
-                    if let Some(f) = copy.folders.get_mut(&folder) {
-                        f.on.retain(|x| *x != t);
+                    if let Some(f) = copy.as_mut().and_then(|c| c.folders.get_mut(folder)) {
+                        f.on.retain(|x| x != t);
                     }
                 }
                 Deferred::Instance(r) => {
-                    copy.instances.remove(&r.to_string());
+                    if let Some(c) = &mut copy {
+                        c.instances.remove(&r.to_string());
+                    }
                     refs.insert(r.to_string());
                 }
             }
         }
-        copy.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+        if let Some(c) = &mut copy {
+            c.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+        }
         let ids: Vec<SecretId> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
             g.vault
@@ -2114,13 +2218,25 @@ impl State {
                 .map(|v| v.ids().filter(|id| id.conn_parts().is_some_and(|(r, _)| refs.contains(r) || r.split('/').next().is_some_and(|t| names.contains(t)))).collect())
                 .unwrap_or_default()
         };
-        let now = self.copy_now();
-        let copy = Some(copy).filter(|c| now.as_ref() != Some(c) && !(now.is_none() && *c == Sealed::default()));
+        let copy = copy.filter(|c| now.as_ref() != Some(c));
         if ids.is_empty() && copy.is_none() {
-            return;
+            self.deferred_failed = None;
+            return Ok(());
         }
-        if let Err(e) = self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy)) {
-            log::warn!("vault: removals made while it was locked did not reach the vault: {e}");
+        match self.write_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy)) {
+            Ok(()) => {
+                self.deferred_failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                // Kept whole, shown, and tried again before any other vault write.
+                let mut back = deferred;
+                back.append(&mut self.deferred);
+                self.deferred = back;
+                self.deferred_failed = Some(e.message.clone());
+                self.notice(format!("{DEFERRED_FAILED} {}", e.message));
+                Err(fail(e.code, format!("{DEFERRED_FAILED} {}", e.message)))
+            }
         }
     }
 
@@ -2134,6 +2250,10 @@ impl State {
 // ---------------------------------------------------------------------------------------
 // Import, previous keys, folders, the log, export, rename
 
+/// The deferred list did not reach `vault.bin`.
+const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not written yet; Ferrum tries again before the next change:";
+/// A vault with another id than the one this run had open.
+const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
 /// `vault.bin` disappeared while this run had it.
 const REMOVED: &str = "vault.bin was removed while Ferrum had it open. Start Over makes a new vault.";
 const NO_ROWS: &str = "The file has no rows.";
@@ -2714,8 +2834,9 @@ impl State {
         if folder.is_empty() {
             return Err(invalid("no folder"));
         }
-        // A folder key is a path: never text that could read as a row of another entry.
-        if !Path::new(folder).is_absolute() || folder.chars().any(|c| c.is_control() || crate::hub::is_format_char(c)) {
+        // A folder key turned on is one of the app's own forms (`model::folder_key_ok`); a
+        // switch that exists can always be turned off, whatever its key looks like.
+        if on && !model::folder_key_ok(folder) {
             return Err(invalid("not a folder path"));
         }
         if on {

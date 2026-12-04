@@ -101,7 +101,7 @@ fn row<'a>(d: &'a [Drift], what: &str) -> &'a Drift {
 
 /// A service on a temp config directory.
 struct Fx {
-    d: tempfile::TempDir,
+    d: Arc<tempfile::TempDir>,
     cfg: PathBuf,
     ks: Arc<MemoryKeyStore>,
     s: Service,
@@ -121,7 +121,7 @@ impl Fx {
         let ks = Arc::new(ks);
         let cfgs = ServiceConfig { config_dir: cfg.clone(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
         let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
-        let mut f = Fx { d, cfg, ks, s, rx, last: None };
+        let mut f = Fx { d: Arc::new(d), cfg, ks, s, rx, last: None };
         f.run(Command::Load).unwrap();
         f
     }
@@ -138,6 +138,24 @@ impl Fx {
         let mut f = Fx::passphrase(None);
         f.run(save_t(catalogs(origin))).unwrap();
         f
+    }
+
+    /// Another window: a second service on the same directory and key store, after `Load`.
+    fn other(&self) -> Fx {
+        let cfgs = ServiceConfig { config_dir: self.cfg.clone(), keystore: self.ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() };
+        let (s, rx) = Service::start(cfgs, Arc::new(|| {}));
+        let mut f = Fx { d: self.d.clone(), cfg: self.cfg.clone(), ks: self.ks.clone(), s, rx, last: None };
+        f.run(Command::Load).unwrap();
+        f
+    }
+
+    /// The vault opened with `pass`.
+    fn vault_with(&self, pass: &str) -> VaultFile {
+        VaultFile::open(&self.root(), Unlock::Passphrase(&sv(pass))).unwrap()
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.last.as_ref().expect("a snapshot").notices.clone()
     }
 
     /// A new run of the app on the same directory and key store (the vault locked again).
@@ -1007,4 +1025,241 @@ fn set_folder_refuses_a_key_that_is_not_a_path() {
     refused(r, "not a folder path");
     let r = f.run(Command::SetFolder { folder: "/w/\u{202E}x".into(), template: "catalogs".into(), seen: None, on: true });
     refused(r, "not a folder path");
+}
+
+#[test]
+fn change_passphrase_refuses_an_older_vault_put_back() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(folder("catalogs", true, None)).unwrap();
+    let older = std::fs::read(f.root().join(VAULT_FILE)).unwrap();
+    f.run(folder("catalogs", false, None)).unwrap();
+    f.run(Command::Lock).unwrap();
+    f.put_back(&older, 10);
+    vault_failed(f.run(Command::ChangePassphrase { old: sv(PASS), new: sv("a different passphrase") }));
+    assert_eq!(std::fs::read(f.root().join(VAULT_FILE)).unwrap(), older, "nothing written over it");
+}
+
+/// The deferred list when its write fails (a link planted at the lock file): kept, shown,
+/// written before any other vault write, retried; Lock keeps it too.
+#[cfg(unix)]
+#[test]
+fn a_failed_deferred_write_is_kept_and_tried_again() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    f.run(save_i("catalogs/catalog/tst", &PAIR, None)).unwrap();
+    f.run(folder("catalogs", true, None)).unwrap();
+    let stage = reference("catalogs/catalog/stage");
+    f.run(Command::Lock).unwrap();
+    f.run(folder("catalogs", false, None)).unwrap();
+    f.edit_files(|c| c.instance_mut(&stage).unwrap().fields_set.clear());
+    f.run(Command::DeleteInstance { reference: stage.clone() }).unwrap();
+    let lock = f.root().join(ferrum_vault::vault_file::LOCK_FILE);
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(f.d.path().join("elsewhere"), &lock).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(f.notices().iter().any(|n| n.starts_with("Changes made while the vault was locked are not written yet")), "{:?}", f.notices());
+    assert!(keyed(&f.vault()).contains("catalogs/catalog/stage"), "nothing written yet");
+    assert!(f.run(Command::RemoveKeys { reference: reference("catalogs/catalog/tst") }).is_err());
+    f.run(Command::Lock).unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let v = f.vault();
+    assert!(!keyed(&v).contains("catalogs/catalog/stage"), "the keys are gone");
+    assert!(v.sealed().unwrap().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")), "the switch is off");
+}
+
+/// Change Passphrase is a vault write too: the deferred list goes first, and while it
+/// cannot be written the change fails with that failure.
+#[cfg(unix)]
+#[test]
+fn change_passphrase_waits_for_the_deferred_list() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_i("catalogs/catalog/tst", &PAIR, None)).unwrap();
+    f.run(folder("catalogs", true, None)).unwrap();
+    f.run(Command::Lock).unwrap();
+    f.run(folder("catalogs", false, None)).unwrap();
+    let lock = f.root().join(ferrum_vault::vault_file::LOCK_FILE);
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(f.d.path().join("elsewhere"), &lock).unwrap();
+    let e = f.run(Command::ChangePassphrase { old: sv(PASS), new: sv("a different passphrase") }).unwrap_err();
+    assert!(e.message.starts_with("Changes made while the vault was locked are not written yet"), "{}", e.message);
+    std::fs::remove_file(&lock).unwrap();
+    f.run(Command::ChangePassphrase { old: sv(PASS), new: sv("a different passphrase") }).unwrap();
+    let v = f.vault_with("a different passphrase");
+    assert!(v.sealed().unwrap().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")), "the switch is off");
+    assert!(keyed(&v).contains("catalogs/catalog/tst"));
+}
+
+/// A vault of before the sealed copy existed (no id) put back at a lower generation is the same vault: refused,
+/// before and after this run's first sealed-copy write gave the vault its id; never "replaced by
+/// Start Over in another window".
+#[test]
+fn an_older_copy_without_an_id_is_refused() {
+    let mut files = files_with(&[catalogs("https://api.example")]);
+    files.upsert_instance(Instance::new(&reference("catalogs/catalog/stage"))).unwrap();
+    // Change Passphrase is the first sealed-copy write
+    let mut f = Fx::with(MemoryKeyStore::unavailable("no keyring"), Some(&files));
+    copyless_passphrase_vault(&f.root(), "{}");
+    let older = std::fs::read(f.root().join(VAULT_FILE)).unwrap();
+    f.run(Command::Load).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(f.vault().id(), None);
+    f.run(Command::ChangePassphrase { old: sv(PASS), new: sv(PASS) }).unwrap();
+    f.run(Command::Lock).unwrap();
+    f.put_back(&older, 10);
+    vault_failed(f.run(Command::Unlock { passphrase: sv(PASS) }));
+    // saving keys is the first sealed-copy write
+    let mut g = Fx::with(MemoryKeyStore::unavailable("no keyring"), Some(&files));
+    copyless_passphrase_vault(&g.root(), "{}");
+    let older = std::fs::read(g.root().join(VAULT_FILE)).unwrap();
+    g.run(Command::Load).unwrap();
+    g.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let (_, digest) = needs_review(g.run(save_i("catalogs/catalog/stage", &PAIR, None)));
+    g.run(save_i("catalogs/catalog/stage", &PAIR, Some(&digest))).unwrap();
+    assert!(g.vault().id().is_some());
+    g.run(Command::Lock).unwrap();
+    g.put_back(&older, 10);
+    vault_failed(g.run(Command::Unlock { passphrase: sv(PASS) }));
+    assert!(!g.notices().iter().any(|n| n == ELSEWHERE), "{:?}", g.notices());
+    vault_failed(g.run(Command::ChangePassphrase { old: sv(PASS), new: sv("a different passphrase") }));
+    assert_eq!(std::fs::read(g.root().join(VAULT_FILE)).unwrap(), older, "nothing written over it");
+}
+
+/// A passphrase vault of before the sealed copy existed (no copy, no id) with `secrets`, at generation 4.
+fn copyless_passphrase_vault(dir: &Path, secrets: &str) {
+    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+    let salt = [5u8; 16];
+    let mut key = [0u8; 32];
+    let params = argon2::Params::new(KDF.m_kib, KDF.t, KDF.p, Some(32)).unwrap();
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).hash_password_into(PASS.as_bytes(), &salt, &mut key).unwrap();
+    let mut header = b"FRVT".to_vec();
+    header.extend_from_slice(&[1, 2]);
+    header.extend_from_slice(&salt);
+    for n in [KDF.m_kib, KDF.t, KDF.p] {
+        header.extend_from_slice(&n.to_le_bytes());
+    }
+    let nonce = [9u8; 24];
+    let mut buf = format!(r#"{{"generation":4,"secrets":{secrets}}}"#).into_bytes();
+    let cipher = chacha20poly1305::XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key));
+    cipher.encrypt_in_place(chacha20poly1305::XNonce::from_slice(&nonce), &header, &mut buf).unwrap();
+    let mut file = header;
+    file.extend_from_slice(&nonce);
+    file.extend_from_slice(&buf);
+    std::fs::write(dir.join(VAULT_FILE), &file).unwrap();
+}
+
+#[test]
+fn a_deferred_removal_deletes_keys_of_a_vault_without_a_copy() {
+    let mut files = files_with(&[catalogs("https://api.example")]);
+    files.upsert_instance(Instance::new(&reference("catalogs/catalog/stage"))).unwrap();
+    let mut f = Fx::with(MemoryKeyStore::unavailable("no keyring"), Some(&files));
+    copyless_passphrase_vault(&f.root(), r#"{"conn:catalogs/catalog/stage#secret_key":{"v":"sk-zq7canary-9-0123456789","changed":"2026-12-01"}}"#);
+    f.run(Command::Load).unwrap();
+    f.run(Command::DeleteInstance { reference: reference("catalogs/catalog/stage") }).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let v = f.vault();
+    assert!(keyed(&v).is_empty(), "the keys went");
+    assert_eq!(v.sealed(), None, "nothing sealed silently");
+    assert!(v.id().is_some(), "the first sealed write gives the vault its id");
+}
+
+#[test]
+fn start_over_in_another_window_is_a_new_vault_passphrase() {
+    let mut a = Fx::sealed("https://api.example");
+    let id = a.vault().id().unwrap().to_string();
+    let mut b = a.other();
+    b.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    b.run(Command::StartOver).unwrap();
+    b.run(Command::SetPassphrase { new: sv("the new passphrase") }).unwrap();
+    assert_ne!(b.vault_with("the new passphrase").id().unwrap(), id);
+    a.run(Command::Load).unwrap();
+    assert_eq!(a.state(), VaultState::Locked, "not failed, not older");
+    // the old passphrase does not open it; the new one, typed by the user, does
+    assert_eq!(a.run(Command::Unlock { passphrase: sv(PASS) }).unwrap_err().code, FailureCode::WrongPassphrase);
+    a.run(Command::Unlock { passphrase: sv("the new passphrase") }).unwrap();
+    assert_eq!(a.state(), VaultState::Open);
+    a.run(save_t(named("towns"))).unwrap();
+    b.run(save_t(named("cities"))).unwrap();
+    assert_eq!(b.state(), VaultState::Open);
+    assert!(a.root().join(VAULT_FILE).exists());
+}
+
+#[test]
+fn start_over_in_another_window_needs_the_users_unlock_key_store() {
+    let mut a = Fx::with(MemoryKeyStore::new(), None);
+    a.run(save_t(catalogs("https://api.example"))).unwrap();
+    a.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    let mut b = a.other();
+    b.run(Command::StartOver).unwrap();
+    b.run(save_t(named("towns"))).unwrap();
+    b.run(save_i("towns/hill/stage", &PAIR, None)).unwrap();
+    a.run(Command::Load).unwrap();
+    assert_eq!(a.state(), VaultState::Locked);
+    // never opened on the way to something else
+    let e = a.run(save_i("catalogs/catalog/tst", &PAIR, None)).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultLocked, ELSEWHERE));
+    assert!(a.notices().iter().any(|n| n == ELSEWHERE), "{:?}", a.notices());
+    assert_eq!(a.state(), VaultState::Locked, "locked, not failed: Start Over is not the remedy");
+    a.run(Command::Unlock { passphrase: sv("") }).unwrap();
+    assert_eq!(a.state(), VaultState::Open);
+    a.run(save_t(named("cities"))).unwrap();
+    b.run(save_t(named("roads"))).unwrap();
+    assert_eq!(b.state(), VaultState::Open);
+    assert!(keyed(&b.vault()).contains("towns/hill/stage"), "B's vault is whole");
+}
+
+const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
+
+#[test]
+fn remote_folder_keys_turn_on_and_off() {
+    let mut f = Fx::sealed("https://api.example");
+    for k in ["WSL: Ubuntu:/home/me/app", "WSL:/home/me/app", "SSH: me@box:/srv/app", "Container: web:/workspace", "C:\\Users\\me\\app", "\\\\server\\share\\app"] {
+        f.run(Command::SetFolder { folder: k.into(), template: "catalogs".into(), seen: None, on: true }).unwrap_or_else(|e| panic!("{k}: {}", e.message));
+        assert!(f.copy().folders[k].on.iter().any(|t| t == "catalogs"), "{k}");
+        f.run(Command::SetFolder { folder: k.into(), template: "catalogs".into(), seen: None, on: false }).unwrap();
+        assert!(!f.copy().folders.contains_key(k), "{k}");
+    }
+    refused(f.run(Command::SetFolder { folder: "catalogs: base URL".into(), template: "catalogs".into(), seen: None, on: true }), "not a folder path");
+    // a switch that exists can always be turned off, whatever its key looks like
+    f.run(Command::SetFolder { folder: "catalogs: base URL".into(), template: "catalogs".into(), seen: None, on: false }).unwrap();
+}
+
+#[test]
+fn every_display_changing_character_is_escaped() {
+    let mut folders = Folders::default();
+    for c in ['\u{061C}', '\u{2028}', '\u{2029}', '\u{2060}', '\u{2064}', '\u{FEFF}', '\u{FFF9}', '\u{FFFB}', '\u{E0041}', '\u{E007F}'] {
+        folders.set_on(&format!("/w/{c}x"), "catalogs", true);
+    }
+    let d = seal::drift(&files_with(&[catalogs("https://api.example")]), &folders, None, None, &|_| None);
+    let rows: Vec<&Drift> = d.iter().filter(|r| r.what.starts_with("folder ")).collect();
+    assert_eq!(rows.len(), 10, "{d:#?}");
+    for r in rows {
+        assert!(r.what.contains("\\u{"), "{:?}", r.what);
+        assert!(r.what.chars().all(|c| c.is_ascii() || c == '…'), "{:?}", r.what);
+    }
+}
+
+/// With only a switch turned off while locked (no drift row refuses saving), a vault write
+/// waits for the deferred list: refused for it, not tried before it.
+#[cfg(unix)]
+#[test]
+fn no_vault_write_goes_before_the_deferred_list() {
+    let mut f = Fx::sealed("https://api.example");
+    f.run(save_i("catalogs/catalog/tst", &PAIR, None)).unwrap();
+    f.run(folder("catalogs", true, None)).unwrap();
+    f.run(Command::Lock).unwrap();
+    f.run(folder("catalogs", false, None)).unwrap();
+    let lock = f.root().join(ferrum_vault::vault_file::LOCK_FILE);
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(f.d.path().join("elsewhere"), &lock).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let e = f.run(Command::RemoveKeys { reference: reference("catalogs/catalog/tst") }).unwrap_err();
+    assert!(e.message.starts_with("Changes made while the vault was locked are not written yet"), "{}", e.message);
+    assert!(keyed(&f.vault()).contains("catalogs/catalog/tst"));
+    std::fs::remove_file(&lock).unwrap();
+    // the next command writes the list first, then its own change
+    f.run(Command::RemoveKeys { reference: reference("catalogs/catalog/tst") }).unwrap();
+    let v = f.vault();
+    assert!(keyed(&v).is_empty());
+    assert!(v.sealed().unwrap().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
 }

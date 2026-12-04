@@ -580,7 +580,7 @@ pub fn fail(wb: &mut Workbench, f: &Failure) {
 /// `/vault/file`. Before the first snapshot (not started, or `Load` not answered yet)
 /// every key is null, `state` included.
 fn file_json(snap: Option<&Snapshot>) -> Value {
-    let Some(s) = snap else { return json!({"state": Value::Null, "kind": Value::Null, "setup": Value::Null, "reason": Value::Null}) };
+    let Some(s) = snap else { return json!({"state": Value::Null, "kind": Value::Null, "setup": Value::Null, "reason": Value::Null, "notices": []}) };
     let kind = |k: Option<KeyKind>| match k {
         Some(KeyKind::KeyStore) => json!("keystore"),
         Some(KeyKind::Passphrase) => json!("passphrase"),
@@ -593,7 +593,8 @@ fn file_json(snap: Option<&Snapshot>) -> Value {
         VaultState::Open => ("open", Value::Null, Value::Null),
         VaultState::Failed(why) => ("failed", Value::Null, json!(why)),
     };
-    json!({"state": state, "kind": kind(s.kind), "setup": setup, "reason": reason})
+    // the service's notices: sentences for the user, never a value
+    json!({"state": state, "kind": kind(s.kind), "setup": setup, "reason": reason, "notices": s.notices})
 }
 
 fn counts_json(snap: Option<&Snapshot>) -> Value {
@@ -645,6 +646,29 @@ pub fn dump(wb: &Workbench) -> Value {
 mod tests {
     use super::*;
 
+    /// Every folder key the agent layer makes is one the vault accepts for a switch.
+    #[test]
+    fn the_vault_accepts_every_folder_key_the_app_makes() {
+        use crate::host::Authority;
+        let path = std::path::Path::new("/home/me/app");
+        let hosts = [
+            Authority::Wsl(None).label_with(""),
+            Authority::Wsl(Some("Ubuntu".into())).label_with("Ubuntu"),
+            Authority::Ssh("me@box".into()).label_with(""),
+            Authority::Container { name: "web".into(), user: None }.label_with(""),
+            Authority::Test("t".into()).label_with("t"),
+            Authority::Collab("ab12".into()).label_with("host"),
+        ];
+        for label in hosts {
+            let k = crate::agent::customize::remote_root_key(&label, path);
+            assert!(ferrum_vault::model::folder_key_ok(&k), "{k}");
+        }
+        let local = std::env::temp_dir();
+        let k = local.to_string_lossy();
+        assert!(ferrum_vault::model::folder_key_ok(&k), "{k}");
+        assert!(!ferrum_vault::model::folder_key_ok("catalogs: base URL"));
+    }
+
     fn noop() -> Pending {
         Box::new(|_, _, _| {})
     }
@@ -660,6 +684,18 @@ mod tests {
         assert!(c.pending.is_empty());
         assert!(!c.loaded);
         assert!(c.svc.is_none() && c.rx.is_none());
+    }
+
+    /// The service's notices (the vault replaced by Start Over in another window among
+    /// them) are in dump-state, for the section's tests.
+    #[test]
+    fn the_dump_shows_the_services_notices() {
+        let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, previous: Default::default(), dir: None, notices: vec![said.into()] };
+        let f = file_json(Some(&s));
+        assert_eq!(f["state"], "locked");
+        assert_eq!(f["notices"], json!([said]));
+        assert_eq!(file_json(None)["notices"], json!([]));
     }
 
     #[test]

@@ -350,8 +350,14 @@ pub fn root_key(wb: &Workbench) -> Option<String> {
     let ws = wb.workspace.as_ref()?;
     Some(match &ws.root {
         HostPath::Local(_) => super::hostfs::root(wb)?.to_string_lossy().into_owned(),
-        HostPath::Remote(r) => format!("{}:{}", wb.host.label(), super::remote::from_remote(r).display()),
+        HostPath::Remote(r) => remote_root_key(&wb.host.label(), &super::remote::from_remote(r)),
     })
+}
+
+/// [`root_key`] of a remote folder: the host's label, `:`, its path (`ferrum_vault`'s
+/// `model::folder_key_ok` accepts exactly these forms; a test in `vault` checks it).
+pub fn remote_root_key(label: &str, path: &std::path::Path) -> String {
+    format!("{label}:{}", path.display())
 }
 
 fn setting(wb: &Workbench) -> Value {
