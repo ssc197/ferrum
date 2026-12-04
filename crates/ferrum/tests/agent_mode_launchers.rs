@@ -27,9 +27,15 @@ fn ferrum(args: &[&str]) -> (i32, String) {
 
 #[test]
 fn the_command_line_names_agent_and_ide() {
+    // `--help` is a real flag: exit 0 and the help text, which names both modes
     let (code, out) = ferrum(&["--agent", "--help"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("--agent | --ide"), "the help lists the modes: {out}");
+    // a malformed flag value is still a usage error, exit 2, and its usage line lists the modes
+    // (an unknown flag is taken as a path, so it is not a usage error)
+    let (code, out) = ferrum(&["--size", "nope"]);
     assert_eq!(code, 2, "{out}");
-    assert!(out.contains("[--agent | --ide]"), "usage lists the modes: {out}");
+    assert!(out.contains("[--agent | --ide]"), "the usage error lists the modes: {out}");
     let (code, out) = ferrum(&["--agent", "--ide"]);
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("--agent and --ide cannot be used together"), "{out}");
