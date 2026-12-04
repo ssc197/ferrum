@@ -540,9 +540,11 @@ impl Workbench {
         if self.features.on(crate::features::Feature::Collaboration) && crate::collab::ui::share_visible(self) {
             let sw = crate::collab::ui::share_width(self);
             let x = left - share_gap - sw;
-            // The menu bar comes first: no Share button where it would not leave the whole bar
-            // its room (the order is Agent mode, Share, the command centre, then the menus).
-            let fits = self.title_paint.menus_end.is_none_or(|e| x.round() - m.px(12.0) >= e + m.px(12.0));
+            // The command centre and the menu bar come first: no Share button where it would leave
+            // the command centre under its 220 px (Back / Forward included, as the Agent mode
+            // button's rule below) -- the order is Agent mode, Share, the command centre, then the menus.
+            let nav = if self.title_nav_shown() { title_nav_w(&m) } else { 0.0 };
+            let fits = self.title_paint.menus_end.is_none_or(|e| x.round() - m.px(12.0) - (e + m.px(12.0)) - nav >= m.px(220.0));
             if fits {
                 out.push((Rect::new(x.round(), (t.y + (t.h - ch) * 0.5).round(), sw.round(), ch), Hit::TitleShare));
                 left = x.round();

@@ -92,9 +92,14 @@ fn the_title_bar_gives_up_agent_mode_then_share_then_menus_as_it_narrows() {
     assert!(shown >= 1 && shown <= all_menus, "{shown} of {all_menus}");
     // the order: at some width Agent mode is gone while Share is still there
     let mut seen_share_without_agent = false;
-    for w in (420..=1100).step_by(40) {
+    // (a fine step: the widths where Share and the command centre trade places are a few pixels wide)
+    for w in (420..=1100).step_by(8) {
         let st = run(&e, w, 300);
         let n = names(&st);
+        // the order: the command centre outlasts Share, which outlasts Agent mode
+        let cc = st["titleBar"]["commandCenter"]["visible"] == true;
+        assert!(cc || !n.contains(&"share".to_string()), "{w}: Share outlived the command centre: {n:?}");
+        assert!(cc || !n.contains(&"agentMode".to_string()), "{w}: Agent mode outlived the command centre: {n:?}");
         if n.contains(&"share".to_string()) && !n.contains(&"agentMode".to_string()) {
             seen_share_without_agent = true;
         }
