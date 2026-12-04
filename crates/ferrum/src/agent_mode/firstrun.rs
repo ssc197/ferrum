@@ -132,36 +132,22 @@ impl FeatureStep {
         self.mode.0 == WindowMode::Agent
     }
 
-    /// Agents is ticked (or forced on by Agent Mode).
-    fn agents_ticked(&self) -> bool {
-        self.on.on(Feature::Agents) || self.agents_forced()
-    }
-
-    /// Vault needs Agents: with Agents unticked its box is disabled and unticked.
-    fn needs_agents(&self, f: Feature) -> bool {
-        f == Feature::Vault && !self.agents_ticked()
-    }
-
     fn enabled(&self, f: Feature) -> bool {
-        !(f == Feature::Agents && self.agents_forced()) && !self.needs_agents(f)
+        !(f == Feature::Agents && self.agents_forced())
     }
 
     fn checked(&self, f: Feature) -> bool {
-        if self.needs_agents(f) {
-            return false;
-        }
         self.on.on(f) || (f == Feature::Agents && self.agents_forced())
     }
 
-    /// What Continue writes for a box: what is shown, except Vault, whose own tick is kept while
-    /// Agents is unticked (the box is disabled then, and the user never unticked it).
+    /// What Continue writes for a box: what is shown.
     fn stored(&self, f: Feature) -> bool {
-        if f == Feature::Vault { self.on.on(f) } else { self.checked(f) }
+        self.checked(f)
     }
 
     /// What a disabled box says in place of the feature's description.
-    fn note(&self, f: Feature) -> &'static str {
-        if self.needs_agents(f) { VAULT_NEEDS_AGENTS } else { AGENTS_FORCED }
+    fn note(&self, _f: Feature) -> &'static str {
+        AGENTS_FORCED
     }
 }
 
@@ -390,8 +376,6 @@ fn paint_features(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiThe
 
 /// Shown in place of Agents' description while Agent mode forces it on.
 const AGENTS_FORCED: &str = "Agent Mode needs Agents.";
-/// Shown in place of Vault's description while Agents is unticked.
-const VAULT_NEEDS_AGENTS: &str = "Vault needs Agents.";
 
 fn features_event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let Some(st) = wb.am.first_run.as_mut().and_then(|f| f.features.as_mut()) else { return false };

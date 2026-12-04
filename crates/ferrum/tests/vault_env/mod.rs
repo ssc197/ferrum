@@ -24,9 +24,9 @@ pub const PASS: &str = "correct horse battery staple";
 /// Starts the service and waits for its first snapshot.
 pub const REFRESH: &str = "cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n";
 
-/// Shows the Agent Customizations view (which starts the service) and waits for its first
+/// Shows the Vault view (which starts the service) and waits for its first
 /// snapshot.
-pub const SHOWN: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /vault/loaded == true\n";
+pub const SHOWN: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/loaded == true\n";
 
 const CATALOGS_CSV: &str = include_str!("../../../ferrum-vault/tests/fixtures/catalogs-keys.csv");
 

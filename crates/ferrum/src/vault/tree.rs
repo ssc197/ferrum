@@ -485,7 +485,7 @@ pub fn dump(wb: &Workbench) -> Value {
     let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
     let painted: BTreeMap<usize, &PaintedRow> = t.painted.iter().map(|p| (p.i, p)).collect();
     let listed: BTreeSet<usize> = (0..rows.len().min(LISTED)).chain(painted.keys().copied().filter(|i| *i < rows.len())).collect();
-    let filtered = !wb.agent.custom.filter.trim().is_empty();
+    let filtered = !wb.agent.custom.vault.filter.trim().is_empty();
     let switch = super::actions::switch_state(wb);
     let list: Vec<Value> = listed
         .into_iter()

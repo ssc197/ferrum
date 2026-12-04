@@ -249,7 +249,7 @@ fn replace_keys_keeps_the_old_ones_as_previous_and_restore_swaps_back() {
     let b = row(&e, "b.json", KEY);
     assert_eq!(b["state"], "ok", "the old keys are back: {b}");
     assert!(b["text"].as_str().unwrap().contains("200"), "{b}");
-    let view = state(&e, "b.json")["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.agentCustomizations").map(|v| v["state"].clone()).expect("the view");
+    let view = state(&e, "b.json")["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.vault").map(|v| v["state"].clone()).expect("the view");
     assert_eq!(view["selected"], KEY, "the note's row is selected");
     assert_eq!(details(&e, "b.json", KEY).first().map(String::as_str), Some(note), "the note under the row");
     assert_eq!(server.requests().len(), 2);

@@ -1,7 +1,7 @@
-//! The Vault section of the Agent Customizations view: the UI
-//! on top of `ferrum-vault`. Nothing here runs, reads or creates anything until the
-//! section is first used (a `vault.*` command, or showing the section, which starts it
-//! on paint in the view's `prepare`; never in a guest window): then [`ensure_started`]
+//! The Vault view: the UI on top of `ferrum-vault`, a side bar view of its
+//! own (`sidebar`; in Agent Mode a page of the centre). Nothing here runs, reads or creates
+//! anything until the view is first used (a `vault.*` command, or showing the view, which starts
+//! it on paint in the view's `prepare`; never in a guest window): then [`ensure_started`]
 //! starts the service thread and sends `Load`.
 //!
 //! * The service thread owns the files, the vault and the engine; this side only sends
@@ -9,7 +9,7 @@
 //!   the service calls the window's waker after each batch; [`on_wake`] drains them with
 //!   `try_recv`, so the UI thread never waits on the service and an idle service costs no
 //!   wakeup.
-//! * The handle lives in [`VaultUi`] until the section is switched off or the window (the
+//! * The handle lives in [`VaultUi`] until the feature is switched off or the window (the
 //!   workbench) goes away. A switch-off hands the handle to a short-lived `ferrum-vault-stop`
 //!   thread (the service's own `Drop` waits for the command it is running, and that wait is never
 //!   on the UI thread); [`VaultUi`] keeps that thread's `JoinHandle` and joins it when the window
@@ -27,6 +27,7 @@ pub mod forms;
 pub mod import;
 pub mod instances;
 pub mod log;
+pub mod sidebar;
 pub mod testing;
 pub mod tree;
 pub mod unlock;
@@ -66,8 +67,12 @@ pub struct VaultUi {
     /// `vault.test.secretPrompt`: the length of the accepted value (tests).
     pub test_secret_len: Option<usize>,
     pub tree: tree::Tree,
-    /// `vault.open` asked the view to scroll to the section and take the keys (taken at paint).
+    /// `vault.open` asked the view to take the keys and select its first row (taken at paint).
     pub reveal: bool,
+    /// The view's filter text (`vault.filter`, the filter box); empty when not filtering.
+    pub filter: String,
+    /// `vault.focusFilter` asked for the filter box (taken at paint).
+    pub focus_filter: bool,
     pub form: Option<forms::TemplateForm>,
     pub form_view: form_view::FormView,
     pub tests: testing::Tests,
@@ -152,8 +157,8 @@ pub fn ensure_started(wb: &mut Workbench) {
     if ui(wb).svc.is_some() {
         return;
     }
-    // With Vault off (or Agents off, which Vault needs) nothing of it starts: a command still in
-    // flight then fails as if the service had stopped.
+    // With Vault off nothing of it starts: a command still in flight then fails as if the
+    // service had stopped. (A guest window has no Vault either.)
     if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
@@ -238,13 +243,67 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     any
 }
 
-/// `vault.open`: the Agent Customizations view (Agent Mode: its page), scrolled to the Vault
-/// section, the keys on its tree. Starts the service, as the section's own use does.
+/// Every wake: the service's events, the trash thread's answer, and the spinner's timer of the
+/// running tests (the Agents wake does not run with Agents off, which Vault does not need).
+pub fn on_wake_all(wb: &mut Workbench, cx: &mut Cx) -> bool {
+    let mut any = on_wake(wb, cx);
+    any |= import::on_wake(wb, cx);
+    if wb.features.on(crate::features::Feature::Vault) {
+        any |= crate::agent::customize::progress::tick(wb, cx);
+    }
+    any
+}
+
+/// `vault.open`: the Vault view (Agent Mode: its page), the keys on its tree and its first row
+/// selected. Starts the service, as the view's own use does.
 pub fn open(wb: &mut Workbench, cx: &mut Cx) {
+    if unlock::guest(wb) {
+        wb.notify(Level::Info, unlock::GUEST);
+        return;
+    }
     ensure_started(wb);
     st(wb).reveal = true;
-    wb.run_command(cx, crate::agent::customize::VIEW_ID, &Value::Null);
+    show(wb, cx);
+}
+
+/// `workbench.view.vault`: show the Vault view with the keyboard in it (in an Agent Mode window,
+/// its page of the centre). Nothing starts here: the view starts the service when it is painted.
+pub fn show(wb: &mut Workbench, cx: &mut Cx) {
+    if unlock::guest(wb) {
+        wb.notify(Level::Info, unlock::GUEST);
+        return;
+    }
+    if wb.mode == crate::agent_mode::WindowMode::Agent {
+        crate::agent_mode::pages::show(wb, cx, crate::agent_mode::pages::AgentPage::Vault);
+    } else if let Some(i) = wb.sidebar.index_of(sidebar::VIEW_ID) {
+        wb.sidebar.active = i;
+        wb.sidebar.visible = true;
+        wb.focus_sidebar(cx);
+    }
     cx.request_redraw();
+}
+
+/// The view forgets what it showed (selection, scroll, filter box): Vault was switched off.
+pub fn reset_view(wb: &mut Workbench) {
+    crate::workbench::views::with_sidebar_of::<sidebar::VaultView, _>(wb, sidebar::VIEW_ID, |v, _| v.reset());
+}
+
+/// The view is there exactly while Vault is on and the window is not a collaboration guest. A
+/// guest's view waits in the feature stash (as a switched-off feature's does) and comes back
+/// when the window is not a guest again. Called before each paint (it only looks), and when the
+/// switch changes.
+pub fn sync_view(wb: &mut Workbench) {
+    let wanted = wb.features.on(crate::features::Feature::Vault) && !unlock::guest(wb);
+    let present = wb.sidebar.index_of(sidebar::VIEW_ID).is_some();
+    if present && !wanted {
+        crate::features::stash_views(wb, crate::features::Feature::Vault);
+        // the page of an Agent Mode window falls back to the chat
+        if wb.am.pages.page == crate::agent_mode::pages::AgentPage::Vault {
+            wb.am.pages.page = crate::agent_mode::pages::AgentPage::Chat;
+        }
+    } else if !present && wanted && wb.features_installed.on(crate::features::Feature::Vault) {
+        crate::features::unstash_views(wb, crate::features::Feature::Vault);
+    }
 }
 
 /// The status bar's Vault item (`status.vault`): the lock state in a word and a sentence, and
@@ -252,6 +311,7 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx) {
 /// only when the snapshot does; absent while Vault is off.
 pub fn decorate_status(wb: &mut Workbench) {
     use crate::statusbar::StatusItem;
+    sync_view(wb);
     // (a collaboration guest window has no Vault actions: the item would do nothing)
     if !wb.features.on(crate::features::Feature::Vault) || unlock::guest(wb) {
         wb.status.remove(STATUS_ID);
@@ -276,7 +336,9 @@ pub const STATUS_ID: &str = "status.vault";
 /// Register the section's commands (cheap: nothing starts).
 pub fn install(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
+    wb.register_sidebar_view(Box::new(sidebar::VaultView::new()));
     wb.commands.register(Cmd::new("vault.open", "Open Vault", |wb, cx, _| open(wb, cx)).category("Vault"));
+    wb.commands.register(Cmd::new(sidebar::VIEW_ID, "Show Vault", |wb, cx, _| show(wb, cx)).category("View"));
     wb.commands.register(
         Cmd::new("vault.refresh", "Refresh", |wb, _cx, _| {
             if ui(wb).svc.is_some() {
@@ -299,6 +361,7 @@ pub fn install(wb: &mut Workbench) {
     );
     tree::register(wb);
     view::register(wb);
+    sidebar::register(wb);
     actions::register(wb);
     unlock::register(wb);
     forms::register(wb);
@@ -323,6 +386,9 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     c.started = false;
     c.save_tests = 0;
     c.error = None;
+    c.filter.clear();
+    c.focus_filter = false;
+    c.reveal = false;
     c.tree.forget();
     c.import.last_path = None;
     wb.toasts.dismiss_key(import::TOAST_KEY);

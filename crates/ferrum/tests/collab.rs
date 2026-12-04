@@ -674,6 +674,9 @@ fn guest_window_is_restricted() {
     // (identical toasts coalesce: one refusal shown for the three commands)
     assert_eq!(s["notifications"], serde_json::json!(["The vault is only available to the host."]), "{}", s["notifications"]);
     assert!(s["statusById"].get("status.vault").is_none(), "no Vault item in a guest window: {}", s["statusById"]);
+    // and no Vault icon or view in the activity bar and the side bar
+    assert!(!s["sidebarViews"].to_string().contains("workbench.view.vault"), "no Vault view in a guest window: {}", s["sidebarViews"]);
+    assert!(!s["activityBar"]["buttons"].to_string().contains("workbench.view.vault"), "no Vault icon in a guest window");
     assert_eq!(s["vault"]["started"], false, "Refresh did not start the service");
     assert!(s["quickInput"].is_null(), "Unlock asked nothing");
     assert_eq!(s["vault"]["unlock"]["testOk"], 0, "the action did not run");
@@ -701,7 +704,7 @@ fn guest_window_view_starts_no_vault() {
         &e,
         &l,
         &format!(
-            "{JOINED}cmd workbench.view.agentCustomizations\nwait 2500\n\
+            "{JOINED}cmd workbench.view.agentCustomizations\ncmd workbench.view.vault\nwait 2500\n\
              dump-state {}\nwait 300",
             e.root.join("guest-view.json").display()
         ),
@@ -713,6 +716,8 @@ fn guest_window_view_starts_no_vault() {
     let s: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("guest-view.json")).unwrap()).unwrap();
     assert_eq!(s["vault"]["started"], false, "the view started the service: {}", s["vault"]);
     assert_eq!(s["vault"]["loaded"], false);
+    assert!(s["notifications"].to_string().contains("The vault is only available to the host."), "{}", s["notifications"]);
+    assert_ne!(s["sidebarActive"], "workbench.view.vault");
     // (the guest leaves only by exiting: a window that left the session is a plain window)
     assert!(!e.guest_cfg.join("vault").exists(), "the guest made a vault folder");
 }

@@ -44,7 +44,7 @@ fn row(e: &Env, name: &str, key: &str) -> Value {
 /// The Agent Customizations view's own dump.
 fn view(e: &Env, name: &str) -> Value {
     let st = state(e, name);
-    st["sidebarViews"].as_array().into_iter().flatten().find(|v| v["id"] == "workbench.view.agentCustomizations").map(|v| v["state"].clone()).unwrap_or(Value::Null)
+    st["sidebarViews"].as_array().into_iter().flatten().find(|v| v["id"] == "workbench.view.vault").map(|v| v["state"].clone()).unwrap_or(Value::Null)
 }
 
 fn rect(v: &Value) -> [f64; 4] {
@@ -199,7 +199,7 @@ fn the_selected_row_scrolls_into_view() {
     seed_catalogs(&e, "http://127.0.0.1:9");
     let s = format!(
         "{SHOWN}{}{PAINTED}{FOCUS}{}key end\n{}key home\n{}",
-        cmd("agentCustomizations.filter", json!({"text": "stage"})),
+        cmd("vault.filter", json!({"text": "stage"})),
         select("t:catalogs"),
         dump(&e, "a.json"),
         dump(&e, "b.json")

@@ -1171,11 +1171,11 @@ fn turning_agents_on_live_installs_once() {
     assert_eq!(got, want);
 }
 
-/// Vault needs Agents (its section is part of an Agents view): turning Agents
-/// off ends the vault service thread, its commands are gone, and the service does not start again.
+/// Vault does not need Agents (it has a view of its own): turning Agents off leaves the vault
+/// service thread and its commands as they were, and the service can be started again.
 #[cfg(target_os = "linux")]
 #[test]
-fn agents_off_ends_the_vault_service() {
+fn agents_off_leaves_the_vault_service_running() {
     let scratch = tempfile::tempdir().unwrap();
     let (on, offp) = (scratch.path().join("on.json"), scratch.path().join("off.json"));
     let start = "cmd workbench.test.featureEntry {\"feature\": \"agents\", \"entry\": \"vaultStart\"}\n";
@@ -1191,8 +1191,9 @@ fn agents_off_ends_the_vault_service() {
     let threads = |st: &Value| st["process"]["threadNames"].to_string();
     assert!(threads(&on).contains("vault-service"), "control: the service ran: {}", threads(&on));
     assert_eq!(off_st["features"]["agents"]["on"], false);
-    assert!(!threads(&off_st).contains("vault-service"), "the vault service outlived Agents: {}", threads(&off_st));
-    assert!(off_st["featuresRefused"].to_string().contains("vault_service"), "{}", off_st["featuresRefused"]);
+    assert_eq!(off_st["features"]["vault"]["on"], true);
+    assert!(threads(&off_st).contains("vault-service"), "the vault service stopped with Agents: {}", threads(&off_st));
+    assert!(!off_st["featuresRefused"].to_string().contains("vault_service"), "{}", off_st["featuresRefused"]);
     assert!(!off_st["toasts"].to_string().contains("vault service stopped"), "{}", off_st["toasts"]);
 }
 
@@ -1513,8 +1514,8 @@ fn a_service_started_again_does_not_trust_the_old_snapshot() {
         v::SHOWN,
         v::unlock(),
         v::dump(&e, "open.json"),
-        disable("agents"),
-        enable("agents"),
+        disable("vault"),
+        enable("vault"),
         v::dump(&e, "prompt.json"),
         v::dump(&e, "after.json"),
     );
@@ -1570,10 +1571,10 @@ fn vault_on_registers_its_commands() {
     let st = dump("{}");
     assert_eq!(st["features"]["vault"]["on"], true);
     let registered = st["features"]["vault"]["registered"].as_u64().unwrap();
-    assert!(registered >= 36, "the 36 vault commands (and the test-only ones): {registered}");
+    assert!(registered >= 38, "the 38 vault commands (and the test-only ones): {registered}");
     assert_eq!(st["features"]["vault"]["commands"], registered);
     let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
-    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 36);
+    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 38);
     assert!(!pinned.lines().any(|l| l.starts_with("vault.") && !l.ends_with(" vault")), "every vault command is tagged vault");
 }
 
@@ -1759,11 +1760,11 @@ fn vault_off_then_on_shows_the_current_state() {
     assert_eq!(again["vault"]["counts"]["instances"], 1);
 }
 
-/// Vault needs Agents: Agents off hides Vault (commands, service) with Vault's own key untouched;
-/// Agents on again brings it back; with Vault's own key false it stays off.
+/// Vault does not need Agents: Agents off leaves Vault (commands, service) as it was, Agents on
+/// again changes nothing of it; with Vault's own key false it stays off through both.
 #[cfg(target_os = "linux")]
 #[test]
-fn agents_off_hides_vault_and_agents_on_brings_it_back() {
+fn agents_off_and_on_leave_vault_as_it_was() {
     let scratch = tempfile::tempdir().unwrap();
     let (on, offp, again) = (scratch.path().join("on.json"), scratch.path().join("off.json"), scratch.path().join("again.json"));
     let script = format!(
@@ -1779,14 +1780,14 @@ fn agents_off_hides_vault_and_agents_on_brings_it_back() {
     let (on, off_st, again) = (read(&on), read(&offp), read(&again));
     assert!(names(&on).contains("vault-service"));
     assert_eq!(off_st["features"]["agents"]["on"], false);
-    assert_eq!(off_st["features"]["vault"]["on"], false, "Vault needs Agents");
-    assert_eq!(off_st["features"]["vault"]["commands"], 0);
-    assert!(!names(&off_st).contains("vault-service"), "{}", names(&off_st));
+    assert_eq!(off_st["features"]["vault"]["on"], true, "Vault does not need Agents");
+    assert_eq!(off_st["features"]["vault"]["commands"], on["features"]["vault"]["commands"]);
+    assert!(names(&off_st).contains("vault-service"), "{}", names(&off_st));
     assert_eq!(again["features"]["agents"]["on"], true);
-    assert_eq!(again["features"]["vault"]["on"], true, "its own switch is on: it is back");
+    assert_eq!(again["features"]["vault"]["on"], true);
     assert_eq!(again["features"]["vault"]["commands"], on["features"]["vault"]["commands"]);
     assert_eq!(file_says(&file, "vault"), Some(true), "the stored key was never changed: {file}");
-    // its own switch off: Agents on again does not bring it back
+    // its own switch off: Agents off and on again does not bring it back
     let script = format!("settle\n{}{}settle\n{}", disable("agents"), enable("agents"), dump_to(&again_path(scratch.path())));
     let ((code, err), _, file) = run_cfg(&off("vault"), &[], &script, &[], false, &[]);
     assert_eq!(code, Some(0), "{err}");
@@ -1800,11 +1801,11 @@ fn again_path(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("second.json")
 }
 
-/// With Agents off the switch commands still tell the truth about Vault's own key: turning Vault off
-/// then writes it (nothing is running to ask about), and Vault on writes it back; neither starts
-/// anything.
+/// With Agents off the switch commands work on Vault as they do with it on: turning Vault off
+/// writes the key (nothing is running to ask about), and Vault on writes it back and is in effect
+/// at once; neither starts anything.
 #[test]
-fn vault_switch_commands_work_on_its_own_key_while_agents_is_off() {
+fn vault_switch_commands_work_while_agents_is_off() {
     let script = format!("settle\n{}settle", disable("vault"));
     let ((code, err), st, file) = run_cfg(r#"{"ferrum.features.agents": false}"#, &[], &script, &[], false, &[]);
     assert_eq!(code, Some(0), "{err}");
@@ -1815,11 +1816,12 @@ fn vault_switch_commands_work_on_its_own_key_while_agents_is_off() {
     let ((code, err), st, file) = run_cfg(r#"{"ferrum.features.agents": false, "ferrum.features.vault": false}"#, &[], &script, &[], false, &[]);
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(file_says(&file, "vault"), Some(true), "{file}");
-    assert_eq!(st["features"]["vault"]["on"], false, "still not in effect: Agents is off");
-    assert!(st["notifications"].to_string().contains("Vault needs Agents. It turns on with Agents."), "{}", st["notifications"]);
+    assert_eq!(st["features"]["vault"]["on"], true, "in effect with Agents off");
+    assert!(!st["notifications"].to_string().contains("needs Agents"), "{}", st["notifications"]);
 }
 
-/// A window with Agents on and Vault off shows no Vault section in the Agent Customizations view.
+/// A window with Agents on and Vault off shows no Vault view and no link to it in the Agent
+/// Customizations view.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_customize_view_has_no_vault_rows_with_vault_off() {
@@ -1832,61 +1834,36 @@ fn the_customize_view_has_no_vault_rows_with_vault_off() {
     assert_eq!(st["vault"]["started"], false);
     assert_eq!(st["vault"]["tree"]["painted"], 0, "{}", st["vault"]["tree"]);
     assert_eq!(st["vault"]["tree"]["rows"], 0, "{}", st["vault"]["tree"]);
+    assert!(!st["sidebarViews"].to_string().contains("workbench.view.vault"), "no view");
+    assert_eq!(st["agent"]["customize"]["vaultLink"], false, "no link row: {}", st["agent"]["customize"]);
 }
 
-/// Turning Agents off while Vault has a prompt open: the one question names it (Vault stops with
-/// Agents). Cancel keeps both features, the prompt and the service; the answer turns both off and
-/// closes the prompt, silently.
+/// Turning Agents off while Vault has a prompt open asks nothing (Vault does not stop with
+/// Agents): both stay on, the prompt and the service are kept.
 #[cfg(not(windows))]
 #[test]
-fn agents_off_with_an_unlock_prompt_open_asks_and_names_it() {
+fn agents_off_with_an_unlock_prompt_open_leaves_vault_and_its_prompt() {
     use vault_env as v;
     let e = vault_seeded();
-    let script = format!(
-        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{}{PRESS_CANCEL}{}",
-        v::SHOWN,
-        disable("agents"),
-        v::dump(&e, "asked.json"),
-        v::dump(&e, "kept.json"),
-    );
-    let (code, out) = v::run(&e, &script);
-    assert_eq!(code, 0, "{out}");
-    let asked = v::state(&e, "asked.json");
-    assert_eq!(asked["modal"]["message"], "Close what Vault has open and stop its work?", "{}", asked["modal"]);
-    let detail = asked["modal"]["detail"].as_str().unwrap();
-    assert!(detail.starts_with("Agents is being turned off, and Vault needs Agents."), "{detail}");
-    assert!(detail.contains("The open Vault prompt closes."), "{detail}");
-    let kept = v::state(&e, "kept.json");
-    assert_eq!((kept["features"]["agents"]["on"].clone(), kept["features"]["vault"]["on"].clone()), (Value::Bool(true), Value::Bool(true)), "Cancel keeps both");
-    assert_eq!(kept["quickInput"]["mode"], "secret", "and the prompt");
-    assert!(names(&kept).contains("vault-service"));
-    // the answer
-    let script = format!(
-        "{}{PROMPT_OPEN}{}wait-for 5000 /modal != null\n{PRESS_PRIMARY}wait-state 10000 /features/agents/on false\nsettle\nwait-for 10000 /vault/stopping == 0\n{}",
-        v::SHOWN,
-        disable("agents"),
-        v::dump(&e, "after.json"),
-    );
+    let script = format!("{}{PROMPT_OPEN}{}wait-state 10000 /features/agents/on false\nsettle\n{}", v::SHOWN, disable("agents"), v::dump(&e, "after.json"));
     let (code, out) = v::run(&e, &script);
     assert_eq!(code, 0, "{out}");
     let st = v::state(&e, "after.json");
-    assert_eq!(st["features"]["vault"]["on"], false);
-    assert!(st["quickInput"].is_null());
-    assert_eq!(st["vault"]["unlock"]["testAborted"], 1);
-    assert!(!st["notifications"].to_string().contains("The vault is locked."), "{}", st["notifications"]);
-    assert!(!names(&st).contains("vault-service"));
-    assert_eq!(file_says(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap(), "vault"), None, "Vault's own key was not written");
+    assert!(st["modal"].is_null(), "no question: {}", st["modal"]);
+    assert_eq!((st["features"]["agents"]["on"].clone(), st["features"]["vault"]["on"].clone()), (Value::Bool(false), Value::Bool(true)));
+    assert_eq!(st["quickInput"]["mode"], "secret", "the prompt is kept");
+    assert_eq!(st["vault"]["unlock"]["testAborted"], 0);
+    assert!(names(&st).contains("vault-service"));
 }
 
-/// Agents turned off by editing the settings file: no question, and the one Vault notice says why
-/// Vault stopped (not that Vault was turned off in the settings).
+/// Agents turned off by editing the settings file leaves Vault alone: no notice about it.
 #[cfg(not(windows))]
 #[test]
-fn a_settings_edit_turning_agents_off_says_why_vault_stopped() {
+fn a_settings_edit_turning_agents_off_leaves_vault_alone() {
     use vault_env as v;
     let e = vault_seeded();
     let script = format!(
-        "{}{PROMPT_OPEN}write-file {} {}\nwait-state 10000 /features/agents/on false\nsettle\nwait-for 10000 /vault/stopping == 0\n{}",
+        "{}{PROMPT_OPEN}write-file {} {}\nwait-state 10000 /features/agents/on false\nsettle\n{}",
         v::SHOWN,
         e.cfg.join("settings.json").display(),
         r#"{"ferrum.features.agents": false}"#,
@@ -1895,14 +1872,13 @@ fn a_settings_edit_turning_agents_off_says_why_vault_stopped() {
     let (code, out) = v::run(&e, &script);
     assert_eq!(code, 0, "{out}");
     let st = v::state(&e, "after.json");
-    assert!(st["modal"].is_null() && st["quickInput"].is_null());
+    assert_eq!(st["features"]["vault"]["on"], true);
+    assert_eq!(st["quickInput"]["mode"], "secret");
     let all = st["notifications"].to_string();
-    assert!(all.contains("Vault stopped because Agents was turned off. The open Vault prompt was closed."), "{all}");
-    assert!(!all.contains("Vault was turned off in the settings"), "{all}");
-    assert!(!all.contains("The vault is locked."), "{all}");
+    assert!(!all.contains("Vault"), "{all}");
 }
 
-/// A live switch-off leaves no Vault rows in the Agent Customizations view (and no section).
+/// A live switch-off leaves no Vault rows (and no view).
 #[cfg(not(windows))]
 #[test]
 fn a_live_switch_off_leaves_no_vault_rows() {
@@ -1917,7 +1893,7 @@ fn a_live_switch_off_leaves_no_vault_rows() {
     );
     let (code, out) = v::run(&e, &script);
     assert_eq!(code, 0, "{out}");
-    assert!(v::state(&e, "before.json")["vault"]["tree"]["rows"].as_u64().unwrap() > 0, "control: the section had rows");
+    assert!(v::state(&e, "before.json")["vault"]["tree"]["rows"].as_u64().unwrap() > 0, "control: the view had rows");
     let st = v::state(&e, "after.json");
     assert_eq!(st["vault"]["tree"]["rows"], 0, "{}", st["vault"]["tree"]);
     assert_eq!(st["vault"]["tree"]["painted"], 0);

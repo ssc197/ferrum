@@ -101,26 +101,25 @@ fn a_switched_off_feature_reads_disabled_with_enable() {
     assert_eq!(r["buttons"], serde_json::json!(["Enable"]), "{r}");
 }
 
-/// Vault needs Agents: while Agents is off its row reads Disabled with the note, its button does
-/// nothing (no modal, nothing written); with Agents on the row is an ordinary one.
+/// Vault does not need Agents: with Agents off its row is an ordinary one (no note), its button
+/// works and writes Vault's own key.
 #[test]
-fn the_vault_row_needs_agents() {
+fn the_vault_row_does_not_need_agents() {
     let click = "cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nsettle";
     let ((code, err), st, file) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": false}"#, click, None, false);
     assert_eq!(code, Some(0), "{err}");
     let r = &rows(&st)[2];
     assert_eq!(r["id"], "vault", "{r}");
-    assert_eq!(r["state"], "Disabled", "{r}");
-    assert_eq!(r["note"], "Vault needs Agents.", "{r}");
-    assert_eq!(r["buttonEnabled"], false, "{r}");
-    assert!(st["modal"].is_null());
-    let written: Value = serde_json::from_str(&file).unwrap();
-    assert_eq!(written["ferrum.features.vault"], false, "the click wrote nothing: {file}");
-    // Vault's own key on, Agents off: still Disabled with the note, the key is not touched
-    let ((code, err), st, file) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": true}"#, click, None, false);
-    assert_eq!(code, Some(0), "{err}");
-    assert_eq!(rows(&st)[2]["state"], "Disabled");
+    assert_eq!(r["state"], "Enabled", "the click turned it on: {r}");
+    assert_eq!(r["note"], Value::Null, "{r}");
+    assert_eq!(r["buttonEnabled"], true, "{r}");
+    assert_eq!(st["features"]["agents"]["on"], false);
     assert_eq!(serde_json::from_str::<Value>(&file).unwrap()["ferrum.features.vault"], true, "{file}");
+    // Vault's own key on, Agents off: Enabled
+    let ((code, err), st, _) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": true}"#, "cmd workbench.view.extensions\nsettle", None, false);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(rows(&st)[2]["state"], "Enabled");
+    assert_eq!(rows(&st)[2]["note"], Value::Null);
     // Agents on: an ordinary row
     let st = run_ok("cmd workbench.view.extensions\nsettle");
     let r = &rows(&st)[2];

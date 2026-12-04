@@ -1,8 +1,7 @@
-//! Painting the Vault section in the Agent Customizations view:
+//! Painting the rows of the Vault side bar view (`vault/sidebar.rs`):
 //! the header, the template / project / environment rows with their state marks and
-//! counts, the banner, link and detail rows; the clicks on them. The customize view embeds
-//! the section as `Row::C` / `Hit::C` (like the Routines sections) and paints only the
-//! visible rows.
+//! counts, the banner, link and detail rows; the clicks on them. The view owns the layout
+//! and the scrolling and paints only the visible rows through [`paint_row`].
 //!
 //! The selection has one owner, the view: [`prepare`] mirrors it into `Tree.selected` at each
 //! paint, and a command that selects a row (`vault.test.select`) leaves a
@@ -99,7 +98,7 @@ pub fn prepare(wb: &mut Workbench, selected: Option<&str>) -> usize {
     super::st(wb).tree.painted.clear();
     let Some(snap) = super::st(wb).snap.clone() else { return 0 };
     let extra = Extra { banner: super::unlock::banner(wb), progress: super::testing::progress_row(wb), details: key.as_deref().map(|k| details(wb, k)).unwrap_or_default() };
-    let filter = Filter::parse(&wb.agent.custom.filter);
+    let filter = Filter::parse(&wb.agent.custom.vault.filter);
     let folder = super::folder_key(wb);
     let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let input = TreeInput { snap: &snap, filter: &filter, folder: folder.as_deref(), now_secs, extra: &extra };
@@ -536,7 +535,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             let mut right = rr.right() - m.px(8.0);
             if let Some(c) = r.count {
                 // filtering: "12 of 156"
-                right -= count(scene, cx, wb, c, right, yy, row_h, !wb.agent.custom.filter.trim().is_empty());
+                right -= count(scene, cx, wb, c, right, yy, row_h, !wb.agent.custom.vault.filter.trim().is_empty());
             }
             if matches!(hover, Some(CHit::Header | CHit::HeaderAct(_))) {
                 // a 20 px button in a 22 px target
@@ -686,7 +685,7 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
     let Some(i) = rows.iter().position(|r| r.key == k) else { return false };
     let (kind, indent, has_children) = (rows[i].kind, rows[i].indent, rows[i].expanded.is_some());
     // a filtered tree shows every row open (toggling changes nothing there)
-    let filtered = !Filter::parse(&wb.agent.custom.filter).is_empty();
+    let filtered = !Filter::parse(&wb.agent.custom.vault.filter).is_empty();
     let open = has_children && (filtered || wb.agent.custom.vault.tree.is_expanded(&k));
     let plain = mods == Modifiers::NONE;
     let args = json!({"key": k});

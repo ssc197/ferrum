@@ -418,6 +418,8 @@ vault.delete vault
 vault.duplicateTemplate vault
 vault.edit vault
 vault.exportTemplates vault
+vault.filter vault
+vault.focusFilter vault
 vault.forgetAllKeys vault
 vault.forgetPrevious vault
 vault.form.cancel vault
@@ -592,3 +594,4 @@ workbench.view.explorer core
 workbench.view.extensions core
 workbench.view.scm core
 workbench.view.search core
+workbench.view.vault vault

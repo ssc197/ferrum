@@ -19,7 +19,7 @@ const INSTANCES: usize = 9_990;
 const WINDOW: &str = "resize 1400 860\n";
 
 /// Shows the view and waits (5 s at most) for the snapshot and a frame that painted it.
-const SHOWN_5S: &str = "cmd workbench.view.agentCustomizations\nwait-for 5000 /vault/loaded == true\nwait-for 5000 /vault/tree/painted > 0\n";
+const SHOWN_5S: &str = "cmd workbench.view.vault\nwait-for 5000 /vault/loaded == true\nwait-for 5000 /vault/tree/painted > 0\n";
 
 /// The typing measurement runs alone: the other tests of this file each run a `ferrum` with
 /// 9 990 instances, and would measure themselves into its UI thread's CPU time (shared
@@ -39,7 +39,7 @@ fn tree(e: &Env, name: &str) -> Value {
 /// The Agent Customizations view's own dump.
 fn view(e: &Env, name: &str) -> Value {
     let st = state(e, name);
-    st["sidebarViews"].as_array().into_iter().flatten().find(|v| v["id"] == "workbench.view.agentCustomizations").map(|v| v["state"].clone()).unwrap_or(Value::Null)
+    st["sidebarViews"].as_array().into_iter().flatten().find(|v| v["id"] == "workbench.view.vault").map(|v| v["state"].clone()).unwrap_or(Value::Null)
 }
 
 fn rect(v: &Value) -> [f64; 4] {
@@ -99,7 +99,7 @@ fn typing_in_the_filter_stays_under_the_frame_budget() {
     // `bench-type 26` types "abcdefghijklmnopqrstuvwxyz" one key at a time: each prefix is a
     // substring of every project name, so every key matches all 9 990 and expands them all
     let s = format!(
-        "{WINDOW}{SHOWN_5S}settle\ncmd agentCustomizations.focusFilter\nsettle\n{}bench-type 26\n{}",
+        "{WINDOW}{SHOWN_5S}settle\ncmd vault.focusFilter\nsettle\n{}bench-type 26\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json")
     );
@@ -193,7 +193,7 @@ fn scrolling_ten_thousand_rows_paints_a_window() {
     let e = seeded();
     // "p" matches every project (and maybe some of the user's own skills and plugins, listed
     // after the section): scroll so the section's last row is the list's last one
-    let filtered = format!("{WINDOW}{SHOWN_5S}{}settle\n", cmd("agentCustomizations.filter", json!({"text": "p"})));
+    let filtered = format!("{WINDOW}{SHOWN_5S}{}settle\n", cmd("vault.filter", json!({"text": "p"})));
     // a first run finds where the section starts in the list, unscrolled
     let (code, out) = run(&e, &format!("{filtered}{}", dump(&e, "top.json")));
     assert_eq!(code, 0, "{out}");

@@ -748,7 +748,7 @@ pub fn close_then(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut Workbe
 fn replace(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
     st(wb).form = Some(form);
     wb.agent.custom.form = None;
-    crate::agent::customize::show_view(wb, cx);
+    super::show(wb, cx);
 }
 
 /// The row key of the command's arguments, else the selected row.

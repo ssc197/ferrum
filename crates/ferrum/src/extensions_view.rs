@@ -35,7 +35,7 @@ pub(crate) fn description(f: Feature) -> &'static str {
     match f {
         Feature::Agents => "Chat, Agent Mode, routines, review and MCP.",
         Feature::Collaboration => "Share a folder with others in real time.",
-        Feature::Vault => "API keys and MCP tokens for agents.",
+        Feature::Vault => "Saved connections with their API keys and tokens, in a view of their own.",
         Feature::Remote => "Open folders in WSL, over SSH and in containers.",
         Feature::LanguageServers => "Diagnostics, completion and navigation from language servers on your machine.",
     }
@@ -79,11 +79,9 @@ fn items(wb: &Workbench) -> Vec<Item> {
     v
 }
 
-/// Why a feature row cannot be switched now: Vault needs Agents (its section is part of an Agents
-/// view), so while Agents is off its row says so and its button does nothing.
-pub(crate) fn blocked(wb: &Workbench, item: &Item) -> Option<&'static str> {
+/// Why a row cannot be switched now (no feature needs another).
+pub(crate) fn blocked(_wb: &Workbench, item: &Item) -> Option<&'static str> {
     match item {
-        Item::Feature(Feature::Vault) if !wb.features.on(Feature::Agents) => Some("Vault needs Agents."),
         // A grammar library of another platform is never offered.
         Item::Component(id) if !components::available_here(id) => Some("This component is not available for this platform."),
         _ => None,

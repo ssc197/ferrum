@@ -1154,9 +1154,10 @@ impl Workbench {
         }));
         self.register_panel_view(Box::new(crate::terminal::TerminalView::new()));
         crate::features::install(self, crate::features::Feature::LanguageServers);
+        // Vault before Agents: a window that turns Agents on live then has the same view order as a start.
+        crate::features::install(self, crate::features::Feature::Vault);
         crate::features::install(self, crate::features::Feature::Agents);
         crate::features::install(self, crate::features::Feature::Collaboration);
-        crate::features::install(self, crate::features::Feature::Vault);
         // Agents may have been turned off while Ferrum was closed (a settings edit): its routines leave
         // the system scheduler, as they do when the switch is turned off in a window.
         if !self.features.on(crate::features::Feature::Agents) {
@@ -1950,6 +1951,7 @@ impl Workbench {
         pt.mark("wake:views");
         // AI agents (reports itself whether anything visible changed).
         redraw |= crate::agent::on_wake(self, cx);
+        redraw |= crate::vault::on_wake_all(self, cx);
         redraw |= crate::agent_mode::on_wake(self, cx);
         pt.mark("wake:agent");
         for i in 0..self.aux.views.len() {

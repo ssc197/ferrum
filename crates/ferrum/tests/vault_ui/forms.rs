@@ -474,7 +474,7 @@ fn a_second_escape_cancels_the_form_and_asks_when_it_changed() {
 
 /// The customize view's own dump (`/sidebarViews/<i>`) in the dump `name`.
 fn custom_view(e: &Env, name: &str) -> Value {
-    state(e, name)["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.agentCustomizations").map(|v| v["state"].clone()).expect("the view")
+    state(e, name)["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.vault").map(|v| v["state"].clone()).expect("the view")
 }
 
 #[test]
@@ -545,7 +545,7 @@ fn up_and_down_stay_in_the_form() {
     seed(&e, &[catalogs_template("http://127.0.0.1:9"), second], &[]);
     let mut s = format!("{REFRESH}{}", cmd("vault.addTemplate", Value::Null));
     // the first template's row selected (the filter keeps the Vault rows in view)
-    s += &cmd("agentCustomizations.filter", json!({"text": "catalogs"}));
+    s += &cmd("vault.filter", json!({"text": "catalogs"}));
     // (selected by command: the row's middle is its inline actions' place, Add Instance first)
     s += "wait-for 15000 /vault/tree/painted > 0\n";
     s += &cmd("vault.test.select", json!({"key": "t:catalogs"}));

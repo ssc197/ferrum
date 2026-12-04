@@ -26,6 +26,8 @@ pub enum AgentPage {
     Chat,
     Projects,
     Customize,
+    /// The Vault view (`vault::sidebar`), hosted like Customize.
+    Vault,
     Settings,
 }
 
@@ -35,6 +37,7 @@ impl AgentPage {
             AgentPage::Chat => "chat",
             AgentPage::Projects => "projects",
             AgentPage::Customize => "customize",
+            AgentPage::Vault => "vault",
             AgentPage::Settings => "settings",
         }
     }
@@ -44,6 +47,7 @@ impl AgentPage {
             AgentPage::Chat => "Chat",
             AgentPage::Projects => "Projects",
             AgentPage::Customize => "Customize",
+            AgentPage::Vault => "Vault",
             AgentPage::Settings => "Settings",
         }
     }
@@ -85,8 +89,13 @@ pub fn show(wb: &mut Workbench, cx: &mut Cx, p: AgentPage) {
                     wb.focus_sidebar(cx);
                 }
             }
+            AgentPage::Vault => crate::vault::show(wb, cx),
             _ => {}
         }
+        return;
+    }
+    if p == AgentPage::Vault && wb.sidebar.index_of(crate::vault::sidebar::VIEW_ID).is_none() {
+        // no Vault view (Vault is off, or this is a collaboration guest window): nothing to show
         return;
     }
     if p == AgentPage::Projects {
@@ -95,25 +104,37 @@ pub fn show(wb: &mut Workbench, cx: &mut Cx, p: AgentPage) {
     if p == AgentPage::Settings && wb.am.pages.settings.is_none() {
         wb.am.pages.settings = Some(Box::new(SettingsEditor::new(Scope::User)));
     }
-    if p == AgentPage::Customize {
-        // first time on screen: the view scans (as when the IDE shows it)
-        let i = wb.sidebar.index_of(crate::agent::customize::VIEW_ID);
-        if let Some(i) = i {
-            crate::workbench::views::with_sidebar(wb, i, |v, wb| v.on_focus(wb, true));
-        }
+    // first time on screen: the Customize view scans (as when the IDE shows it)
+    page_focus(wb, p, true);
+    // the page that was on screen gives the keyboard back to its view
+    if p != wb.am.pages.page {
+        page_focus(wb, wb.am.pages.page, false);
     }
     wb.am.pages.page = p;
     wb.focus_aux(cx);
     cx.request_redraw();
 }
 
+/// The side bar view a page hosts.
+fn hosted_id(p: AgentPage) -> Option<&'static str> {
+    match p {
+        AgentPage::Customize => Some(crate::agent::customize::VIEW_ID),
+        AgentPage::Vault => Some(crate::vault::sidebar::VIEW_ID),
+        _ => None,
+    }
+}
+
+/// Tell the view page `p` hosts that it gained or lost the keyboard.
+fn page_focus(wb: &mut Workbench, p: AgentPage, on: bool) {
+    if let Some(i) = hosted_id(p).and_then(|id| wb.sidebar.index_of(id)) {
+        crate::workbench::views::with_sidebar(wb, i, |v, wb| v.on_focus(wb, on));
+    }
+}
+
 /// Back to the chat, the keyboard in its composer.
 pub fn close(wb: &mut Workbench, cx: &mut Cx) {
-    if wb.am.pages.page == AgentPage::Customize
-        && let Some(i) = wb.sidebar.index_of(crate::agent::customize::VIEW_ID)
-    {
-        crate::workbench::views::with_sidebar(wb, i, |v, wb| v.on_focus(wb, false));
-    }
+    let p = wb.am.pages.page;
+    page_focus(wb, p, false);
     wb.am.pages.page = AgentPage::Chat;
     crate::agent::open_chat(wb, cx);
     cx.request_redraw();
@@ -171,8 +192,8 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, th: &UiTheme, r
                 wb.am.pages.settings = Some(s);
             }
         }
-        AgentPage::Customize => {
-            if let Some(i) = wb.sidebar.index_of(crate::agent::customize::VIEW_ID) {
+        AgentPage::Customize | AgentPage::Vault => {
+            if let Some(i) = hosted_id(p).and_then(|id| wb.sidebar.index_of(id)) {
                 crate::workbench::views::with_sidebar(wb, i, |v, wb| v.paint(wb, scene, cx, b, focused));
             }
         }
@@ -197,8 +218,8 @@ fn with_view<R>(wb: &mut Workbench, f: impl FnOnce(&mut dyn PageView, &mut Workb
             wb.am.pages.settings = Some(s);
             Some(r)
         }
-        AgentPage::Customize => {
-            let i = wb.sidebar.index_of(crate::agent::customize::VIEW_ID)?;
+        p @ (AgentPage::Customize | AgentPage::Vault) => {
+            let i = wb.sidebar.index_of(hosted_id(p)?)?;
             crate::workbench::views::with_sidebar(wb, i, |v, wb| f(&mut Customize(v), wb, b))
         }
         _ => None,
@@ -279,8 +300,8 @@ pub fn context_keys(wb: &Workbench, keys: &mut crate::keymap::ContextKeys) {
                 s.context_keys(true, keys);
             }
         }
-        AgentPage::Customize => {
-            let v = wb.sidebar.index_of(crate::agent::customize::VIEW_ID).and_then(|i| wb.sidebar.views.get(i)).and_then(|v| v.as_ref());
+        p @ (AgentPage::Customize | AgentPage::Vault) => {
+            let v = hosted_id(p).and_then(|id| wb.sidebar.index_of(id)).and_then(|i| wb.sidebar.views.get(i)).and_then(|v| v.as_ref());
             if let Some(v) = v {
                 v.context_keys(true, keys);
             }

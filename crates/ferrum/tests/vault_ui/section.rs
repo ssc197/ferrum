@@ -162,7 +162,7 @@ fn a_click_selects_a_row() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(tree(&e, "a.json")["selected"], "i:catalogs/catalog/stage");
     let st = state(&e, "a.json");
-    let view = st["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.agentCustomizations").expect("the view");
+    let view = st["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.vault").expect("the view");
     assert_eq!(view["state"]["selected"], "i:catalogs/catalog/stage", "the view's selection is the same");
 }
 
@@ -192,7 +192,7 @@ fn a_click_on_the_header_collapses_the_section() {
 fn the_views_filter_box_filters_the_section() {
     let e = env();
     seed_catalogs(&e, "http://127.0.0.1:9");
-    let s = format!("{SHOWN}{}{}", cmd("agentCustomizations.filter", serde_json::json!({"text": "env:prod"})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}{}", cmd("vault.filter", serde_json::json!({"text": "env:prod"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
@@ -207,7 +207,7 @@ fn the_views_filter_box_filters_the_section() {
 fn only_the_visible_rows_are_painted() {
     let e = env();
     seed_catalogs(&e, "http://127.0.0.1:9");
-    let s = format!("{SHOWN}{}{PAINTED}{}", cmd("agentCustomizations.filter", serde_json::json!({"text": "stage"})), dump(&e, "a.json"));
+    let s = format!("{SHOWN}{}{PAINTED}{}", cmd("vault.filter", serde_json::json!({"text": "stage"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
@@ -230,7 +230,7 @@ fn a_long_description_is_cut_not_overlapping() {
     // filtering gives the template row its count badge ("1": one project of one)
     let s = format!(
         "{SHOWN}{unlocked}{}{PAINTED}dump-painted {}\n{}",
-        cmd("agentCustomizations.filter", serde_json::json!({"text": "catalogs"})),
+        cmd("vault.filter", serde_json::json!({"text": "catalogs"})),
         e.root.join("p.json").display(),
         dump(&e, "a.json")
     );
@@ -912,6 +912,7 @@ fn the_palette_has_exactly_the_vault_commands() {
         "Start Over...",
         "Open Folder",
         "Open Vault",
+        "Focus Filter",
         "Export Templates (No Keys)...",
         "Forget All Keys...",
     ]

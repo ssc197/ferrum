@@ -76,7 +76,7 @@ pub fn guest_refusal(id: &str) -> Option<&'static str> {
         "workbench.action.replaceInFiles" => "Replace in files is only available to the host.",
         _ if id.starts_with("workbench.action.chat.") || id.starts_with("ferrum.agent.") => "Agents run on the host. You can watch what they do.",
         // A guest window has no Vault actions
-        _ if id.starts_with("vault.") => crate::vault::unlock::GUEST,
+        _ if id.starts_with("vault.") || id == crate::vault::sidebar::VIEW_ID => crate::vault::unlock::GUEST,
         _ => return None,
     })
 }

@@ -32,6 +32,7 @@ const IDS: &[&str] = &[
     "workbench.action.openGlobalKeybindingsFile",
     "workbench.action.showAboutDialog",
     "workbench.view.agentCustomizations",
+    "workbench.view.vault",
     "workbench.mcp.addConfiguration",
     "workbench.trust.manage",
     "workbench.trust.manageFolders",
@@ -128,6 +129,10 @@ pub fn gate(wb: &mut Workbench, cx: &mut Cx, id: &str, args: &Value) -> bool {
     match id {
         "workbench.view.agentCustomizations" => {
             super::pages::show(wb, cx, super::pages::AgentPage::Customize);
+            return true;
+        }
+        "workbench.view.vault" => {
+            crate::vault::show(wb, cx);
             return true;
         }
         "workbench.action.openSettings" => {

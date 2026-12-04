@@ -24,14 +24,19 @@ use serde_json::Value;
 pub enum SwitchState {
     Enabled,
     Guest,
+    /// Agents is off: nothing could use the connections the switch turns on.
+    AgentsOff,
     NoFolder,
     Restricted,
 }
 
-/// The switch's state: a guest window first, then no folder, then a folder that is not trusted.
-pub fn switch_state_of(has_folder: bool, guest: bool, trusted: bool) -> SwitchState {
+/// The switch's state: a guest window first, then Agents off, then no folder, then a folder that
+/// is not trusted. (The switch is the one part of Vault that is about agents.)
+pub fn switch_state_of(has_folder: bool, guest: bool, trusted: bool, agents: bool) -> SwitchState {
     if guest {
         SwitchState::Guest
+    } else if !agents {
+        SwitchState::AgentsOff
     } else if !has_folder {
         SwitchState::NoFolder
     } else if !trusted {
@@ -43,7 +48,7 @@ pub fn switch_state_of(has_folder: bool, guest: bool, trusted: bool) -> SwitchSt
 
 /// [`switch_state_of`] for this window.
 pub fn switch_state(wb: &Workbench) -> SwitchState {
-    switch_state_of(super::folder_key(wb).is_some(), wb.collab.guest.is_some() || wb.host.is_collab(), wb.agents_trusted())
+    switch_state_of(super::folder_key(wb).is_some(), wb.collab.guest.is_some() || wb.host.is_collab(), wb.agents_trusted(), wb.features.on(crate::features::Feature::Agents))
 }
 
 impl SwitchState {
@@ -52,6 +57,7 @@ impl SwitchState {
         match self {
             SwitchState::Enabled => "",
             SwitchState::Guest => "Agents run on the host.",
+            SwitchState::AgentsOff => "Agents is turned off.",
             SwitchState::NoFolder => "Open a folder to turn connections on for it.",
             SwitchState::Restricted => "This folder is in Restricted Mode.",
         }
@@ -62,6 +68,7 @@ impl SwitchState {
         match self {
             SwitchState::Enabled => "enabled",
             SwitchState::Guest => "guest",
+            SwitchState::AgentsOff => "agentsOff",
             SwitchState::NoFolder => "noFolder",
             SwitchState::Restricted => "restricted",
         }
@@ -410,12 +417,15 @@ mod tests {
 
     #[test]
     fn the_switch_state_table() {
-        assert_eq!(switch_state_of(true, false, true), SwitchState::Enabled);
-        assert_eq!(switch_state_of(true, true, true), SwitchState::Guest);
-        assert_eq!(switch_state_of(false, false, true), SwitchState::NoFolder);
-        assert_eq!(switch_state_of(true, false, false), SwitchState::Restricted);
-        assert_eq!(switch_state_of(false, true, false), SwitchState::Guest, "guest first");
-        assert_eq!(switch_state_of(false, false, false), SwitchState::NoFolder, "no folder before trust");
+        assert_eq!(switch_state_of(true, false, true, true), SwitchState::Enabled);
+        assert_eq!(switch_state_of(true, true, true, true), SwitchState::Guest);
+        assert_eq!(switch_state_of(false, false, true, true), SwitchState::NoFolder);
+        assert_eq!(switch_state_of(true, false, false, true), SwitchState::Restricted);
+        assert_eq!(switch_state_of(false, true, false, true), SwitchState::Guest, "guest first");
+        assert_eq!(switch_state_of(false, false, false, true), SwitchState::NoFolder, "no folder before trust");
+        assert_eq!(switch_state_of(true, false, true, false), SwitchState::AgentsOff);
+        assert_eq!(switch_state_of(false, true, true, false), SwitchState::Guest, "guest before Agents off");
+        assert_eq!(SwitchState::AgentsOff.reason(), "Agents is turned off.");
         assert_eq!(SwitchState::Enabled.reason(), "");
         assert_eq!(SwitchState::Guest.reason(), "Agents run on the host.");
         assert_eq!(SwitchState::NoFolder.reason(), "Open a folder to turn connections on for it.");

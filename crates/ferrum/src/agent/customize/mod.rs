@@ -1963,7 +1963,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "form": c.form.as_ref().map(Form::dump), "runs": c.runs, "cliDone": c.cli_done, "show": c.show.name(), "filter": c.filter,
         "counts": Section::ALL.iter().map(|sec| (sec.title().to_string(), json!([rows(wb).iter().filter(|(i, _)| i.section == *sec).count(), section_total(wb, *sec)]))).collect::<serde_json::Map<String, Value>>(),
         "visible": visible(wb), "ctx": ctx, "launchSettings": launch, "liveSent": c.live_sent, "gateTag": gate_tag(wb),
-        "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb), "progress": progress::dump(wb),
+        "pendingEdits": c.pending_edits.len(), "routines": crate::routines::dump(wb), "progress": progress::dump(wb), "vaultLink": wb.sidebar.index_of(crate::vault::sidebar::VIEW_ID).is_some(),
     })
 }
 

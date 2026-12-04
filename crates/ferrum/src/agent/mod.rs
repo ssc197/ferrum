@@ -500,8 +500,6 @@ pub fn install(wb: &mut Workbench) {
     handoff::register(wb);
     history::register(wb);
     customize::install(wb);
-    // Vault is its own feature, installed inside Agents' scope: its commands are tagged `vault`.
-    crate::features::install(wb, crate::features::Feature::Vault);
     crate::agent_mode::scratch::register_commands(wb);
 }
 
@@ -1643,8 +1641,6 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         return false;
     }
     let mut visible = customize::on_wake(wb, cx);
-    visible |= crate::vault::on_wake(wb, cx);
-    visible |= crate::vault::import::on_wake(wb, cx);
     visible |= history::on_wake(wb, cx);
     modes::store_pending(wb);
     if !wb.agent.conns.is_empty() {
