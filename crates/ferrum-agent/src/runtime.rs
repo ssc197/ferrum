@@ -103,6 +103,16 @@ impl RuntimeConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PromptId(pub u64);
 
+/// The source of every [`PromptId`]: one per process, so a stale answer meant for a card of
+/// a runtime that is gone (an agent restarted) never names a card of another.
+static NEXT_PROMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl PromptId {
+    fn fresh() -> PromptId {
+        PromptId(NEXT_PROMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// One choice of a prompt. A choice is an IDENTITY (never a position): the UI focuses and
 /// answers a `(PromptId, Choice)` pair.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -437,7 +447,6 @@ pub struct AgentRuntime {
     pending: HashMap<ReqId, Pending>,
     parked: BTreeMap<PromptId, Parked>,
     held: VecDeque<Gated>,
-    next_prompt: u64,
     terminals: HashMap<String, Terminal>,
     next_terminal: u64,
     waits: Vec<(Id, String)>,
@@ -467,7 +476,6 @@ impl AgentRuntime {
             pending: HashMap::new(),
             parked: BTreeMap::new(),
             held: VecDeque::new(),
-            next_prompt: 1,
             terminals: HashMap::new(),
             next_terminal: 1,
             waits: Vec::new(),
@@ -949,7 +957,7 @@ impl AgentRuntime {
                 self.alive = false;
                 self.out.push(RuntimeEvent::Failed(e));
             }
-            AgentEvent::Response { id, result, .. } => self.on_response(id, result),
+            AgentEvent::Response { id, local, result, .. } => self.on_response(id, result, local),
             AgentEvent::Request { id, method, params } => self.on_request(id, &method, params, host),
             AgentEvent::Update { session_id, update } => self.on_update(&session_id, update, host),
             AgentEvent::CancelRequest { id } => {
@@ -999,11 +1007,17 @@ impl AgentRuntime {
         self.out.push(RuntimeEvent::AgentExited { info, expected });
     }
 
-    fn on_response(&mut self, id: ReqId, result: Result<Value, RpcError>) {
+    /// `local`: the transport produced `result` (the agent did not answer).
+    fn on_response(&mut self, id: ReqId, result: Result<Value, RpcError>, local: bool) {
         let Some(p) = self.pending.remove(&id) else { return };
         match p {
             Pending::Ext => self.out.push(RuntimeEvent::ExtDone { req: id.0, result: result.map_err(|e| e.to_string()) }),
             Pending::NewSession { purpose, cwd, prior } => match result.as_ref().ok().and_then(NewSession::parse).filter(|ns| prior.as_ref().is_none_or(|p| p.id == ns.session_id)) {
+                // an id already open is refused (as `resume_session` does): the open
+                // session, its turn and its cards stay as they are
+                Some(ns) if self.sessions.contains_key(&ns.session_id) => {
+                    self.out.push(RuntimeEvent::SessionFailed { error: format!("{} answered with the id of a chat that is already open: nothing was opened.", self.cfg.agent_name) });
+                }
                 Some(ns) => {
                     let sid = ns.session_id.clone();
                     let prior = prior.map(|b| *b);
@@ -1147,7 +1161,8 @@ impl AgentRuntime {
                 let Some(t) = self.turns.iter_mut().find(|t| t.id == turn) else { return };
                 t.ended_ms = Some(now);
                 t.req = None;
-                let exited = matches!(&result, Err(e) if e.code == codes::AGENT_EXITED);
+                // only the transport's own answer means the agent exited; the agent's code proves nothing
+                let exited = local && matches!(&result, Err(e) if e.code == codes::AGENT_EXITED);
                 match result {
                     Ok(v) => {
                         let stop = StopReason::parse(v.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn"));
@@ -1467,8 +1482,7 @@ impl AgentRuntime {
             .map(|(k, _)| *k)
             .collect();
         let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what: what.clone(), answer: None, allowed: None }, None, Some(req.tool_call_id.clone()));
-        let pid = PromptId(self.next_prompt);
-        self.next_prompt += 1;
+        let pid = PromptId::fresh();
         let prompt = PermissionPrompt {
             id: pid,
             session: req.session_id.clone(),
@@ -1544,8 +1558,7 @@ impl AgentRuntime {
 
     #[allow(clippy::too_many_arguments)]
     fn park(&mut self, turn: TurnId, session: &str, title: String, facts: Vec<String>, claims: Vec<String>, dangerous: bool, gated: Gated, loc: Option<Location>) {
-        let id = PromptId(self.next_prompt);
-        self.next_prompt += 1;
+        let id = PromptId::fresh();
         let now = self.now();
         let options = vec![
             PromptOption { label: "Deny".into(), choice: Choice::Deny },
@@ -1680,8 +1693,7 @@ impl AgentRuntime {
         }
         let dangerous = tc.kind.as_ref().is_some_and(|k| matches!(k, ToolKind::Execute | ToolKind::Delete | ToolKind::Move | ToolKind::Fetch))
             || d.facts.iter().any(|f| f.starts_with("Dangerous") || f.starts_with("Unknown") || f.contains("OUTSIDE the workspace"));
-        let pid = PromptId(self.next_prompt);
-        self.next_prompt += 1;
+        let pid = PromptId::fresh();
         PermissionPrompt {
             id: pid,
             session: req.session_id.clone(),

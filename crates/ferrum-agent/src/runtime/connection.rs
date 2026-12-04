@@ -241,8 +241,7 @@ impl AgentRuntime {
         }
         let now = self.now();
         let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what: title.clone(), answer: None, allowed: None }, None, None);
-        let pid = PromptId(self.next_prompt);
-        self.next_prompt += 1;
+        let pid = PromptId::fresh();
         let prompt = PermissionPrompt {
             id: pid,
             session: session.clone(),
@@ -291,6 +290,9 @@ impl AgentRuntime {
         let Some(opt) = p.prompt.options.iter().find(|o| o.choice == *choice).cloned() else { return false };
         let Some(call) = self.mcp.calls.get(&req).filter(|c| c.card == Some(id)) else { return false };
         if choice.allows() {
+            // defence in depth: a call ends with its turn (`mcp_turn_ended`), Stop and exit,
+            // and an open session's turn cannot be replaced (a reused session id is
+            // refused), so no known path reaches this with another turn running
             if self.turn_of(&call.session) != Some(call.turn) {
                 return false;
             }

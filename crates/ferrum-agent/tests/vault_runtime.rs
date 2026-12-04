@@ -1135,3 +1135,63 @@ fn a_late_allow_after_the_turn_does_nothing() {
     w.barrier();
     assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::ConnectionAnswered { .. })), "{:?}", w.events);
 }
+
+
+/// The agent answers a second `session/new` with the id of a session already open: the
+/// new session is refused, the open one (its turn, its card) is untouched.
+#[test]
+fn a_reused_session_id_is_refused_and_the_open_session_untouched() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    let turn = w.rt.running_turn().map(|t| t.id);
+    let (req, acp) = w.pending_call(&s, json!(1));
+    let p = w.park(req, prod_write("1"));
+    let root = w.root.clone();
+    w.rt.new_session(&root, Purpose::Chat).unwrap();
+    let new = w.next_from_client("session/new");
+    w.send(json!({"jsonrpc": "2.0", "id": new["id"], "result": {"sessionId": s}}));
+    w.until("refused", |e| matches!(e, RuntimeEvent::SessionFailed { .. }));
+    w.barrier();
+    assert!(!w.events.iter().any(|e| matches!(e, RuntimeEvent::SessionReady { .. })), "{:?}", w.events);
+    assert_eq!(w.rt.running_turn().map(|t| t.id), turn);
+    assert!(w.live(p.id));
+    assert_eq!(w.rt.mcp_pending(&s), 1);
+    assert!(!w.answered(acp));
+    // the card follows the normal rules
+    assert!(!w.rt.answer_connection(p.id, &Choice::AllowOnce, p.sig, "Prod"));
+    assert!(w.rt.answer_connection(p.id, &Choice::AllowOnce, p.sig, "prod"));
+    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, card: shown(&p), req, choice: Choice::AllowOnce });
+}
+
+/// A live agent answering `session/prompt` with the "agent exited" code did not exit: its
+/// calls end as `TurnEnded`. Only the transport's own answer on an exit means `Exited`.
+#[test]
+fn an_agent_sent_exit_code_is_a_turn_end() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.session();
+    w.rt.prompt(&s, "go").unwrap();
+    let prompt = w.next_from_client("session/prompt");
+    let (req, acp) = w.pending_call(&s, json!(1));
+    w.end_turn(&prompt, json!({"code": codes::AGENT_EXITED, "message": "the agent exited"}));
+    assert_eq!(code(&w.response(acp)), codes::REQUEST_CANCELLED);
+    w.until("McpCancelled", |e| *e == RuntimeEvent::McpCancelled { req, why: McpEnd::TurnEnded });
+    assert!(!w.events.iter().any(|e| matches!(e, RuntimeEvent::AgentExited { .. })));
+}
+
+/// `PromptId`s come from one process-wide counter: a stale answer meant for a card of one
+/// runtime can never name a card of another.
+#[test]
+fn prompt_ids_are_unique_across_runtimes() {
+    let mut a = Wire::start(&["ferrum"]);
+    let mut b = Wire::start(&["ferrum"]);
+    let sa = a.turn();
+    let sb = b.turn();
+    let (ra, _) = a.pending_call(&sa, json!(1));
+    let (rb, _) = b.pending_call(&sb, json!(1));
+    let pa = a.park(ra, card("1"));
+    let pb = b.park(rb, card("1"));
+    assert_ne!(pa.id, pb.id);
+    assert!(!a.rt.answer_connection(pb.id, &Choice::AllowOnce, pb.sig, ""));
+    assert!(!b.rt.answer_connection(pa.id, &Choice::AllowOnce, pa.sig, ""));
+    assert!(a.live(pa.id) && b.live(pb.id));
+}

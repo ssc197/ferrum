@@ -103,8 +103,9 @@ pub enum AgentEvent {
     /// The connection could not be established (handshake error, version mismatch); the
     /// agent is being stopped.
     Failed(String),
-    /// The answer to a request sent with [`AgentConnection::request`].
-    Response { id: ReqId, method: String, result: Result<Value, RpcError> },
+    /// The answer to a request sent with [`AgentConnection::request`]. `local`: the
+    /// transport produced it (the agent exited or never answered in time), not the agent.
+    Response { id: ReqId, method: String, local: bool, result: Result<Value, RpcError> },
     /// A request from the agent (`fs/*`, `terminal/*`, `session/request_permission`):
     /// answer it with [`AgentConnection::respond`].
     Request { id: Id, method: String, params: Value },
@@ -459,6 +460,7 @@ impl AgentConnection {
             self.shared.push(AgentEvent::Response {
                 id: ReqId(id),
                 method: method.into(),
+                local: true,
                 result: Err(RpcError::new(codes::AGENT_EXITED, "the agent is not running")),
             });
             return ReqId(id);
@@ -626,7 +628,7 @@ impl Shared {
                 if n == INIT_ID {
                     return self.on_initialized(result);
                 }
-                self.push(AgentEvent::Response { id: ReqId(n), method: p.method, result });
+                self.push(AgentEvent::Response { id: ReqId(n), method: p.method, local: false, result });
             }
             // the same bound after parsing (whatever the scan above did not see)
             Incoming::Request { id, method, .. } if method == protocol::MCP_METHOD && bytes.len() > protocol::MAX_MCP_LINE => {
@@ -801,6 +803,7 @@ impl Shared {
                     self.push(AgentEvent::Response {
                         id: ReqId(id),
                         method,
+                        local: true,
                         result: Err(RpcError::new(codes::TIMED_OUT, "the agent did not answer in time")),
                     });
                 }
@@ -842,6 +845,7 @@ impl Shared {
             self.push(AgentEvent::Response {
                 id: ReqId(id),
                 method: p.method,
+                local: true,
                 result: Err(RpcError::new(codes::AGENT_EXITED, "the agent exited")),
             });
         }
