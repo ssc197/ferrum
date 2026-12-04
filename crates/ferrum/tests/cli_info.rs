@@ -22,15 +22,28 @@ fn run(args: &[&str], extra_env: &[(&str, &str)]) -> (Output, tempfile::TempDir)
     }
     // a hard timeout: a start that opens a window (all libraries present and a reachable display) must fail, not hang
     let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    // drain both pipes while waiting, so a chatty child cannot stall on a full pipe
+    fn drain(mut r: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.read_to_end(&mut v);
+            v
+        })
+    }
+    let (so, se) = (drain(child.stdout.take().unwrap()), drain(child.stderr.take().unwrap()));
     let t0 = std::time::Instant::now();
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
         if t0.elapsed() > std::time::Duration::from_secs(20) {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("ferrum {args:?} did not exit within 20 s");
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let out = child.wait_with_output().unwrap();
+    };
+    let out = Output { status, stdout: so.join().unwrap(), stderr: se.join().unwrap() };
     (out, home)
 }
 
