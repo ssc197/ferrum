@@ -2191,6 +2191,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.toasts.dismiss_key(&old.toast_key());
                 wb.agent.chat_dirty = true;
             }
+            // No connection names a server yet (`RuntimeConfig::mcp_servers` is
+            RuntimeEvent::McpRequest { .. } | RuntimeEvent::McpNotification { .. } | RuntimeEvent::ConnectionAnswered { .. } | RuntimeEvent::McpCancelled { .. } => {}
             RuntimeEvent::PermissionResolved { id: pid } => {
                 let pid = card_id(wb, id, pid);
                 if let Some(c) = wb.agent.cards.get_mut(&pid)

@@ -617,6 +617,61 @@ pub struct QuestionAnswer {
     pub other: Option<String>,
 }
 
+/// The ACP extension request that carries one MCP message between an agent and a server
+/// Ferrum hosts: `{sessionId, server, message}`, answered
+/// `{"message": <MCP response>}`.
+pub const MCP_METHOD: &str = "_ferrum/mcp";
+
+/// The largest MCP message carried, in its compact JSON form.
+pub const MAX_MCP_MESSAGE: usize = 2 << 20;
+
+/// `_ferrum/mcp` params. Strict: anything over a bound or of the wrong shape is refused,
+/// never cut.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpRequest {
+    pub session_id: String,
+    pub server: String,
+    pub message: Value,
+}
+
+impl McpRequest {
+    /// `server` is `[a-z0-9_-]{1,64}`; `message` is an object of at most
+    /// [`MAX_MCP_MESSAGE`] bytes in compact JSON.
+    pub fn parse(p: &Value) -> Option<McpRequest> {
+        let session_id = p.get("sessionId")?.as_str().filter(|s| !s.is_empty() && s.len() <= caps::SHORT)?;
+        let server = p.get("server")?.as_str().filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'))?;
+        let message = p.get("message").filter(|m| m.is_object())?;
+        if compact_len(message, MAX_MCP_MESSAGE)? > MAX_MCP_MESSAGE {
+            return None;
+        }
+        Some(McpRequest { session_id: session_id.into(), server: server.into(), message: message.clone() })
+    }
+}
+
+/// The length of `v` in compact JSON, counted without building it; stops counting (and
+/// answers more than `max`) once past `max`. `None` if it cannot be written.
+fn compact_len(v: &Value, max: usize) -> Option<usize> {
+    struct Count(usize, usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            if self.0 > self.1 {
+                return Err(std::io::Error::other("over"));
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0, max);
+    match serde_json::to_writer(&mut c, v) {
+        Ok(()) => Some(c.0),
+        Err(_) if c.0 > max => Some(c.0),
+        Err(_) => None,
+    }
+}
+
 /// `fs/read_text_file` params.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsReadParams {

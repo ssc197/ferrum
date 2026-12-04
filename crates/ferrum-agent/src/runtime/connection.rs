@@ -1,0 +1,407 @@
+//! `_ferrum/mcp` and connection cards.
+//!
+//! An agent connection reaches a server Ferrum hosts only when the app named that server in
+//! [`RuntimeConfig::mcp_servers`](super::RuntimeConfig::mcp_servers); by default every
+//! `_ferrum/mcp` is refused. Only `tools/call` (through the run control, during a turn) and
+//! `notifications/cancelled` are carried; the bridge answers the handshake itself.
+//!
+//! A connection card is a [`PermissionPrompt`] of its own kind: the exact request, Deny
+//! first, allowed only through [`AgentRuntime::answer_connection`] for the signature shown
+//! (and, for a protected write, the environment's name typed). Stop, the agent withdrawing
+//! the call, its exit, the connection dropping and switching the server off end the call
+//! and its card; an answer after that reaches nobody.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use super::{AgentRuntime, Choice, Gated, Parked, PermissionPrompt, PromptId, PromptOption, Purpose, RuntimeEvent};
+use crate::activity::{Kind, Provenance, Status, TurnId};
+use crate::host::Host;
+use crate::jsonrpc::{Id, MAX_ID_LEN, RpcError, codes};
+use crate::protocol::McpRequest;
+
+/// A pending `tools/call` carried over `_ferrum/mcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct McpReqId(pub u64);
+
+/// Why a pending `tools/call` ended without the app's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpEnd {
+    /// Stop, or the server was switched off for this connection.
+    Stopped,
+    /// The agent withdrew the call (`$/cancel_request`): nothing is answered.
+    AgentStoppedWaiting,
+    /// The agent exited or the connection dropped.
+    Exited,
+    /// The agent sent the same JSON-RPC request again: the new one has its own card.
+    Superseded,
+}
+
+impl McpEnd {
+    /// What an ended card says.
+    pub fn text(self) -> &'static str {
+        match self {
+            McpEnd::Stopped => "Stopped",
+            McpEnd::AgentStoppedWaiting => "The agent stopped waiting",
+            McpEnd::Exited => "The agent exited",
+            McpEnd::Superseded => "The agent sent the same request again",
+        }
+    }
+}
+
+/// The request a connection card shows; the prompt's signature covers all of it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConnectionCard {
+    pub reference: String,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<String>,
+    pub body_sha256: String,
+    pub body_bytes: u64,
+    /// Some(env) only for a protected **write**: the name the user types.
+    pub typed_env: Option<String>,
+    pub protected: bool,
+    pub write: bool,
+    pub deletes: bool,
+    pub facts: Vec<String>,
+    pub reason: Option<String>,
+    pub reads_grant_label: Option<String>,
+    /// The JSON-RPC id of the tool call, for superseding.
+    pub rpc_id: String,
+    /// The 201st-call card: "This turn made 200 requests. Continue?"
+    pub limit: bool,
+}
+
+/// The pending `tools/call`s of one runtime.
+#[derive(Default)]
+pub(super) struct McpState {
+    next: u64,
+    calls: BTreeMap<McpReqId, Call>,
+}
+
+struct Call {
+    /// The `_ferrum/mcp` request: answered once, by the app or cancelled.
+    id: Id,
+    session: String,
+    server: String,
+    turn: TurnId,
+    /// The live card, if any.
+    card: Option<PromptId>,
+}
+
+fn refuse(code: i64, why: &str) -> Result<Value, RpcError> {
+    Err(RpcError::new(code, why))
+}
+
+/// A JSON-RPC request id: a string (bounded) or an integer.
+fn rpc_id_ok(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => s.len() <= MAX_ID_LEN,
+        Some(Value::Number(n)) => n.is_i64() || n.is_u64(),
+        _ => false,
+    }
+}
+
+impl AgentRuntime {
+    /// The `_ferrum/mcp` arm of `on_request`.
+    pub(super) fn on_mcp(&mut self, id: Id, params: &Value, host: &mut dyn Host) {
+        let closed = "no tool server of this name is attached to this agent";
+        // a connection given no server answers every message alike (no oracle)
+        if self.cfg.mcp_servers.is_empty() {
+            return self.conn.respond(&id, refuse(codes::METHOD_NOT_FOUND, closed));
+        }
+        let Some(req) = McpRequest::parse(params) else {
+            return self.conn.respond(&id, refuse(codes::INVALID_PARAMS, "invalid _ferrum/mcp params"));
+        };
+        if !self.cfg.mcp_servers.contains(&req.server) {
+            return self.conn.respond(&id, refuse(codes::METHOD_NOT_FOUND, closed));
+        }
+        let Some(s) = self.sessions.get(&req.session_id) else {
+            return self.conn.respond(&id, refuse(codes::RESOURCE_NOT_FOUND, "unknown session"));
+        };
+        if s.purpose == Some(Purpose::InlineEdit) {
+            return self.conn.respond(&id, refuse(codes::DENIED_BY_EDITOR, "inline sessions have no tools"));
+        }
+        let notification = req.message.get("id").is_none();
+        match req.message.get("method").and_then(Value::as_str) {
+            Some("notifications/cancelled") if notification => {
+                self.conn.respond(&id, Ok(json!({})));
+                self.out.push(RuntimeEvent::McpNotification { session: req.session_id, server: req.server, message: req.message });
+            }
+            Some("tools/call") => {
+                if !rpc_id_ok(req.message.get("id")) {
+                    return self.conn.respond(&id, refuse(codes::INVALID_PARAMS, "a tools/call needs a JSON-RPC id"));
+                }
+                if self.turn_of(&req.session_id).is_none() {
+                    return self.conn.respond(&id, refuse(codes::REQUEST_CANCELLED, "no prompt turn is running"));
+                }
+                self.gate(Gated::Mcp { id, req }, host);
+            }
+            _ => self.conn.respond(&id, refuse(codes::METHOD_NOT_FOUND, "only tools/call and notifications/cancelled are carried")),
+        }
+    }
+
+    /// A `tools/call` passed the run control: it reaches the app.
+    pub(super) fn mcp_pass(&mut self, id: Id, req: McpRequest) {
+        // checked again: the turn may have ended, or the server been removed, while held
+        let Some(turn) = self.turn_of(&req.session_id) else {
+            return self.conn.respond(&id, refuse(codes::REQUEST_CANCELLED, "no prompt turn is running"));
+        };
+        if !self.cfg.mcp_servers.contains(&req.server) {
+            return self.conn.respond(&id, refuse(codes::REQUEST_CANCELLED, "the tool server was switched off"));
+        }
+        self.mcp.next += 1;
+        let r = McpReqId(self.mcp.next);
+        self.mcp.calls.insert(r, Call { id, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
+        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, turn, server: req.server, message: req.message });
+    }
+
+    /// Answer the pending `tools/call` `req` with the server's `message` (once). A card
+    /// still shown for it ends. `false`: no such pending call (answered, cancelled, gone).
+    pub fn answer_mcp(&mut self, req: McpReqId, message: Value) -> bool {
+        let Some(c) = self.mcp.calls.remove(&req) else { return false };
+        if let Some(pid) = c.card {
+            self.end_card(pid, None);
+        }
+        self.conn.respond(&c.id, Ok(json!({ "message": message })));
+        true
+    }
+
+    /// Show a connection card for the pending call `req`. `None` (nothing shown): no such
+    /// call, it already has a live card, or the card is inconsistent (a protected write
+    /// without the name to type). A live card of another call of the same session with the
+    /// same `rpc_id` is superseded and its call ends.
+    pub fn park_connection(&mut self, req: McpReqId, card: ConnectionCard) -> Option<PromptId> {
+        let c = self.mcp.calls.get(&req)?;
+        if c.card.is_some() {
+            return None;
+        }
+        let needs_name = card.protected && (card.write || card.deletes) && !card.limit;
+        if (needs_name && card.typed_env.is_none()) || card.typed_env.as_ref().is_some_and(|e| e.trim().is_empty()) {
+            return None;
+        }
+        let (session, turn, rid) = (c.session.clone(), c.turn, c.id.clone());
+        let older: Vec<(McpReqId, PromptId)> = self
+            .mcp
+            .calls
+            .iter()
+            .filter(|(k, x)| **k != req && x.session == session)
+            .filter_map(|(k, x)| {
+                let pid = x.card?;
+                let shown = self.parked.get(&pid)?.prompt.connection.as_deref()?;
+                (shown.rpc_id == card.rpc_id).then_some((*k, pid))
+            })
+            .collect();
+        let title = if card.limit { "Continue sending requests?".to_string() } else { format!("Send a request to {}?", card.reference) };
+        let mut options = if card.limit {
+            vec![PromptOption { label: "Stop".into(), choice: Choice::Deny }, PromptOption { label: "Allow 200 More".into(), choice: Choice::AllowOnce }]
+        } else {
+            vec![PromptOption { label: "Deny".into(), choice: Choice::Deny }, PromptOption { label: "Allow Once".into(), choice: Choice::AllowOnce }]
+        };
+        // the reads grant: reads of an unprotected environment only
+        if let Some(label) = &card.reads_grant_label
+            && !card.limit
+            && !card.protected
+            && !card.write
+            && !card.deletes
+        {
+            options.push(PromptOption { label: label.clone(), choice: Choice::AllowReadsInFolder });
+        }
+        let now = self.now();
+        let entry = self.activity.push(turn, now, Status::Pending, Provenance::Observed, Kind::Permission { what: title.clone(), answer: None, allowed: None }, None, None);
+        let pid = PromptId(self.next_prompt);
+        self.next_prompt += 1;
+        let prompt = PermissionPrompt {
+            id: pid,
+            session: session.clone(),
+            turn: Some(turn),
+            title,
+            facts: card.facts.clone(),
+            claims: card.reason.iter().cloned().collect(),
+            options,
+            default_option: 0,
+            dangerous: true,
+            agent_side: false,
+            tool_call: None,
+            questions: Vec::new(),
+            connection: Some(Box::new(card)),
+            diff: Vec::new(),
+            diff_source: super::DiffSource::None,
+            sig: 0,
+        }
+        .seal();
+        for (oreq, opid) in older {
+            if let Some(p) = self.parked.remove(&opid) {
+                self.cancel_entry(p.entry, McpEnd::Superseded);
+                self.out.push(RuntimeEvent::PermissionSuperseded { old: opid, new: Some(pid), why: McpEnd::Superseded.text().into() });
+            }
+            if let Some(c) = self.mcp.calls.get_mut(&oreq) {
+                c.card = None;
+            }
+            self.end_call(oreq, McpEnd::Superseded, true);
+        }
+        if let Some(c) = self.mcp.calls.get_mut(&req) {
+            c.card = Some(pid);
+        }
+        self.out.push(RuntimeEvent::PermissionNeeded(prompt.clone()));
+        self.parked.insert(pid, Parked { prompt, gated: Gated::Connection { id: rid, session, req }, entry, sources: Vec::new() });
+        Some(pid)
+    }
+
+    /// Decide connection card `id`. An allow needs the signature shown (`shown`), the
+    /// environment's name typed exactly when the card asks for it, and the call still
+    /// pending; a Deny is always accepted. Emits [`RuntimeEvent::ConnectionAnswered`]; the
+    /// app answers the agent. `false`: nothing changed.
+    pub fn answer_connection(&mut self, id: PromptId, choice: &Choice, shown: u64, typed: &str) -> bool {
+        let Some(p) = self.parked.get(&id) else { return false };
+        let Gated::Connection { req, .. } = p.gated else { return false };
+        let Some(card) = p.prompt.connection.as_deref() else { return false };
+        let Some(opt) = p.prompt.options.iter().find(|o| o.choice == *choice).cloned() else { return false };
+        if !self.mcp.calls.get(&req).is_some_and(|c| c.card == Some(id)) {
+            return false;
+        }
+        if choice.allows() {
+            if shown != p.prompt.sig {
+                return false;
+            }
+            if let Some(env) = &card.typed_env
+                && typed != env
+            {
+                return false;
+            }
+        }
+        let Some(p) = self.parked.remove(&id) else { return false };
+        if let Some(c) = self.mcp.calls.get_mut(&req) {
+            c.card = None;
+        }
+        let allowed = opt.choice.allows();
+        if let Some(e) = self.activity.get_mut(p.entry) {
+            if let Kind::Permission { answer, allowed: a, .. } = &mut e.kind {
+                *answer = Some(opt.label.clone());
+                *a = Some(allowed);
+            }
+            e.status = if allowed { Status::Done } else { Status::Denied };
+        }
+        self.out.push(RuntimeEvent::PermissionResolved { id });
+        self.out.push(RuntimeEvent::ConnectionAnswered { prompt: id, req, choice: opt.choice });
+        true
+    }
+
+    /// `answer()` on a connection card: only a Deny (`None`: not a connection card).
+    pub(super) fn answer_card(&mut self, id: PromptId, choice: &Choice) -> Option<bool> {
+        let p = self.parked.get(&id)?;
+        if !matches!(p.gated, Gated::Connection { .. }) {
+            return None;
+        }
+        if *choice != Choice::Deny {
+            return Some(false);
+        }
+        let sig = p.prompt.sig;
+        Some(self.answer_connection(id, &Choice::Deny, sig, ""))
+    }
+
+    /// Pending `tools/call`s of `session`.
+    pub fn mcp_pending(&self, session: &str) -> usize {
+        self.mcp.calls.values().filter(|c| c.session == session).count()
+    }
+
+    /// Replace the servers this connection accepts (Vault, Agents or trust changed). Pending calls of a removed server end as on Stop.
+    pub fn set_mcp_servers(&mut self, names: Vec<String>) {
+        self.cfg.mcp_servers = names;
+        let gone: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| !self.cfg.mcp_servers.contains(&c.server)).map(|(k, _)| *k).collect();
+        for r in gone {
+            self.end_call(r, McpEnd::Stopped, true);
+        }
+        let servers = &self.cfg.mcp_servers;
+        let held: Vec<Gated> = self.held.iter().filter(|g| matches!(g, Gated::Mcp { req, .. } if !servers.contains(&req.server))).cloned().collect();
+        self.held.retain(|g| !matches!(g, Gated::Mcp { req, .. } if !servers.contains(&req.server)));
+        for g in held {
+            self.reply_cancelled(&g);
+        }
+    }
+
+    /// Stop (`cancel`): every pending call of `session` ends, answered cancelled.
+    pub(super) fn mcp_end_session(&mut self, session: &str) {
+        let mine: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| c.session == session).map(|(k, _)| *k).collect();
+        for r in mine {
+            self.end_call(r, McpEnd::Stopped, true);
+        }
+        let held: Vec<Gated> = self.held.iter().filter(|g| matches!(g, Gated::Mcp { req, .. } if req.session_id == session)).cloned().collect();
+        self.held.retain(|g| !matches!(g, Gated::Mcp { req, .. } if req.session_id == session));
+        for g in held {
+            self.reply_cancelled(&g);
+        }
+    }
+
+    /// The agent withdrew request `id` (`$/cancel_request`): a pending call ends unanswered.
+    pub(super) fn mcp_withdrawn(&mut self, id: &Id) {
+        let mine: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| c.id == *id).map(|(k, _)| *k).collect();
+        for r in mine {
+            self.end_call(r, McpEnd::AgentStoppedWaiting, false);
+        }
+        self.held.retain(|g| !matches!(g, Gated::Mcp { id: h, .. } if h == id));
+    }
+
+    /// The agent exited: every pending call ends.
+    pub(super) fn mcp_exited(&mut self) {
+        let all: Vec<McpReqId> = self.mcp.calls.keys().copied().collect();
+        for r in all {
+            self.end_call(r, McpEnd::Exited, true);
+        }
+    }
+
+    /// End pending call `req`: its card ends, the agent is answered cancelled (unless it
+    /// withdrew the call), the app is told.
+    fn end_call(&mut self, req: McpReqId, why: McpEnd, respond: bool) {
+        let Some(c) = self.mcp.calls.remove(&req) else { return };
+        if let Some(pid) = c.card {
+            self.end_card(pid, Some(why));
+        }
+        if respond {
+            self.conn.respond(&c.id, Err(RpcError::new(codes::REQUEST_CANCELLED, format!("the tool call was cancelled: {}", why.text()))));
+        }
+        self.out.push(RuntimeEvent::McpCancelled { req, why });
+    }
+
+    fn end_card(&mut self, pid: PromptId, why: Option<McpEnd>) {
+        if let Some(p) = self.parked.remove(&pid) {
+            match why {
+                Some(w) => self.cancel_entry(p.entry, w),
+                None => {
+                    if let Some(e) = self.activity.get_mut(p.entry) {
+                        e.status = Status::Cancelled;
+                    }
+                }
+            }
+            self.out.push(RuntimeEvent::PermissionResolved { id: pid });
+        }
+    }
+
+    fn cancel_entry(&mut self, entry: crate::activity::EntryId, why: McpEnd) {
+        if let Some(e) = self.activity.get_mut(entry) {
+            if let Kind::Permission { answer, allowed, .. } = &mut e.kind {
+                *answer = Some(why.text().into());
+                *allowed = Some(false);
+            }
+            e.status = Status::Cancelled;
+        }
+    }
+}
+
+/// The connection drops (the app lets the runtime go): every pending call is answered
+/// cancelled before the agent's input closes.
+impl Drop for AgentRuntime {
+    fn drop(&mut self) {
+        let why = Err(RpcError::new(codes::REQUEST_CANCELLED, "the tool call was cancelled: the connection closed"));
+        for c in std::mem::take(&mut self.mcp.calls).into_values() {
+            self.conn.respond(&c.id, why.clone());
+        }
+        for g in &self.held {
+            if let Gated::Mcp { id, .. } = g {
+                self.conn.respond(id, why.clone());
+            }
+        }
+    }
+}

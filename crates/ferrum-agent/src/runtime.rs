@@ -32,6 +32,9 @@ use crate::protocol::{
 };
 use crate::transport::ExitInfo;
 
+mod connection;
+pub use connection::{ConnectionCard, McpEnd, McpReqId};
+
 /// Clock for activity timestamps (wall-clock ms; injectable for tests).
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -64,6 +67,10 @@ pub struct RuntimeConfig {
     /// The agent uses the client file system methods (then the runtime tells it, via the
     /// session system prompt where supported, that writes land in unsaved buffers).
     pub uses_client_fs: bool,
+    /// The servers Ferrum hosts that this connection may reach over `_ferrum/mcp` (for the Vault:
+    /// the app names `ferrum` only for an attached Claude Code connection). Empty (the
+    /// default): every `_ferrum/mcp` is refused.
+    pub mcp_servers: Vec<String>,
     pub clock: Clock,
     /// Resolve a bare program name for `terminal/create` (PATH search).
     pub resolve_program: ProgramResolver,
@@ -83,6 +90,7 @@ impl RuntimeConfig {
             preferred_mode: None,
             restrictive_modes: Vec::new(),
             uses_client_fs: true,
+            mcp_servers: Vec::new(),
             clock: Arc::new(crate::util::now_ms),
             resolve_program: Arc::new(crate::registry::resolve_on_path),
             max_transcript_bytes: 4 << 20,
@@ -102,6 +110,9 @@ pub enum Choice {
     AllowOnce,
     /// Remember for this session (editor-side: exact target only).
     AllowSession,
+    /// A connection card's "Always Allow Reads of <template> <environment> in This Folder"
+    /// (for the Vault; decided by the app through [`AgentRuntime::answer_connection`]).
+    AllowReadsInFolder,
     /// Deny. Always present on every prompt (synthesized when the agent offers no reject
     /// option). For an agent-side request it answers the agent's `reject_once` option when
     /// there is one, else `{"outcome": "cancelled"}`: never another option by position.
@@ -115,7 +126,7 @@ pub enum Choice {
 impl Choice {
     pub fn allows(&self) -> bool {
         match self {
-            Choice::AllowOnce | Choice::AllowSession => true,
+            Choice::AllowOnce | Choice::AllowSession | Choice::AllowReadsInFolder => true,
             Choice::Deny => false,
             Choice::Agent { kind, .. } => kind.allows(),
         }
@@ -132,6 +143,7 @@ impl Choice {
         match self {
             Choice::AllowOnce => "AllowOnce".into(),
             Choice::AllowSession => "AllowSession".into(),
+            Choice::AllowReadsInFolder => "AllowReadsInFolder".into(),
             Choice::Deny => "Deny".into(),
             Choice::Agent { option_id, kind } => format!("Agent:{}:{}", kind_name(kind), reveal(option_id)),
         }
@@ -192,6 +204,9 @@ pub struct PermissionPrompt {
     /// The agent's questions (a question card, answered by [`Runtime::answer_questions`] or
     /// declined with [`Choice::Deny`]); empty for a permission request.
     pub questions: Vec<AskedQuestion>,
+    /// A connection card (Vault): the exact request the user decides on, answered only by
+    /// [`AgentRuntime::answer_connection`] (a Deny also by [`AgentRuntime::answer`]).
+    pub connection: Option<Box<ConnectionCard>>,
     /// The diff to show: of THIS prompt's tool call only (`(line, '+' | '-' | ' ')`).
     pub diff: Vec<(String, char)>,
     pub diff_source: DiffSource,
@@ -204,7 +219,7 @@ impl PermissionPrompt {
     fn seal(mut self) -> PermissionPrompt {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&self.title, &self.facts, &self.claims, &self.diff, &self.questions).hash(&mut h);
+        (&self.title, &self.facts, &self.claims, &self.diff, &self.questions, &self.connection).hash(&mut h);
         for o in &self.options {
             (&o.label, &o.choice).hash(&mut h);
         }
@@ -229,6 +244,15 @@ pub enum RuntimeEvent {
     /// The agent changed (or repeated) the request after asking: the old prompt is inert,
     /// `new` (if any) shows the changed content and needs its own answer.
     PermissionSuperseded { old: PromptId, new: Option<PromptId>, why: String },
+    /// A `tools/call` for a server Ferrum hosts (`_ferrum/mcp`) passed the run
+    /// control: the app answers it with [`AgentRuntime::answer_mcp`].
+    McpRequest { req: McpReqId, session: String, turn: TurnId, server: String, message: Value },
+    /// An MCP `notifications/cancelled` (already acknowledged to the agent).
+    McpNotification { session: String, server: String, message: Value },
+    /// The user decided a connection card; the runtime sent nothing to the agent.
+    ConnectionAnswered { prompt: PromptId, req: McpReqId, choice: Choice },
+    /// A pending `tools/call` ended without the app's answer (its card, if any, is gone).
+    McpCancelled { req: McpReqId, why: McpEnd },
     ModeChanged { session: String, mode: String },
     /// The agent refused (or failed) the switch of a chat session to the mode that asks
     /// before changes: the session stays in the mode the agent reports; nothing queued may be
@@ -336,12 +360,17 @@ enum Gated {
     Command { id: Id, p: TerminalCreateParams, facts: CommandFacts },
     AgentPermission { id: Id, req: PermissionRequest },
     AgentQuestion { id: Id, req: QuestionRequest },
+    /// A `tools/call` over `_ferrum/mcp` waiting for the run control.
+    Mcp { id: Id, req: crate::protocol::McpRequest },
+    /// A connection card of the pending `tools/call` `req` (`id`: its `_ferrum/mcp` request).
+    Connection { id: Id, session: String, req: McpReqId },
 }
 
 impl Gated {
     fn id(&self) -> &Id {
         match self {
             Gated::Read { id, .. } | Gated::Write { id, .. } | Gated::Command { id, .. } | Gated::AgentPermission { id, .. } | Gated::AgentQuestion { id, .. } => id,
+            Gated::Mcp { id, .. } | Gated::Connection { id, .. } => id,
         }
     }
 
@@ -352,6 +381,8 @@ impl Gated {
             Gated::Command { p, .. } => &p.session_id,
             Gated::AgentPermission { req, .. } => &req.session_id,
             Gated::AgentQuestion { req, .. } => &req.session_id,
+            Gated::Mcp { req, .. } => &req.session_id,
+            Gated::Connection { session, .. } => session,
         }
     }
 }
@@ -413,6 +444,8 @@ pub struct AgentRuntime {
     alive: bool,
     /// The texts of messages being steered into a running turn (by the caller's key).
     steer_text: HashMap<u64, String>,
+    /// Pending `_ferrum/mcp` tool calls (`runtime/connection.rs`).
+    mcp: connection::McpState,
     /// Connection events handled by `poll_max` (per-wake bounds in tests).
     polled: u64,
 }
@@ -440,6 +473,7 @@ impl AgentRuntime {
             out: Vec::new(),
             alive: true,
             steer_text: HashMap::new(),
+            mcp: Default::default(),
             polled: 0,
         }
     }
@@ -536,6 +570,10 @@ impl AgentRuntime {
         let mut params = json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] });
         if self.cfg.project_skills {
             params["_meta"] = json!({ "ferrum": { "projectSkills": true } });
+        }
+        if purpose == Purpose::InlineEdit {
+            // the bridges attach no tool server Ferrum hosts to an inline session
+            params["_meta"]["ferrum"]["purpose"] = json!("inline");
         }
         let extra: Vec<String> =
             self.policy.config().roots.iter().filter(|r| *r != cwd).map(|r| r.to_string_lossy().into_owned()).collect();
@@ -676,6 +714,7 @@ impl AgentRuntime {
     /// permission of the session with `cancelled`, refuses held requests, marks running
     /// tool calls cancelled. The turn ends when the agent answers the prompt.
     pub fn cancel(&mut self, session: &str) {
+        self.mcp_end_session(session);
         let Some(t) = self.sessions.get(session).and_then(|s| s.current_turn) else { return };
         if let Some(ti) = self.turns.iter_mut().find(|x| x.id == t && x.is_running()) {
             ti.cancelling = true;
@@ -735,6 +774,9 @@ impl AgentRuntime {
     /// signature of the content the user answered (see [`PermissionPrompt::sig`]): an
     /// answer given for other content is refused (`false`). A Deny is always accepted.
     pub fn answer(&mut self, id: PromptId, choice: &Choice, shown: Option<u64>, host: &mut dyn Host) -> bool {
+        if let Some(done) = self.answer_card(id, choice) {
+            return done;
+        }
         let Some(p) = self.parked.remove(&id) else { return false };
         let stale = shown.is_some_and(|s| s != p.prompt.sig) && *choice != Choice::Deny;
         let Some(opt) = p.prompt.options.iter().find(|o| o.choice == *choice).cloned().filter(|_| !stale) else {
@@ -794,7 +836,7 @@ impl AgentRuntime {
                         let ap = if session_grant { Approval::UserForSession } else { Approval::User };
                         self.do_command(id, p, facts, ap, host);
                     }
-                    Gated::AgentPermission { .. } | Gated::AgentQuestion { .. } => {}
+                    Gated::AgentPermission { .. } | Gated::AgentQuestion { .. } | Gated::Mcp { .. } | Gated::Connection { .. } => {}
                 }
             }
         }
@@ -908,6 +950,7 @@ impl AgentRuntime {
             AgentEvent::Request { id, method, params } => self.on_request(id, &method, params, host),
             AgentEvent::Update { session_id, update } => self.on_update(&session_id, update, host),
             AgentEvent::CancelRequest { id } => {
+                self.mcp_withdrawn(&id);
                 let key = self.parked.iter().find(|(_, p)| *p.gated.id() == id).map(|(k, _)| *k);
                 if let Some(k) = key
                     && let Some(p) = self.parked.remove(&k)
@@ -933,6 +976,7 @@ impl AgentRuntime {
 
     fn on_exit(&mut self, info: ExitInfo, expected: bool, host: &mut dyn Host) {
         self.alive = false;
+        self.mcp_exited();
         let now = self.now();
         for t in self.turns.iter_mut().filter(|t| t.is_running()) {
             t.ended_ms = Some(now);
@@ -1294,6 +1338,7 @@ impl AgentRuntime {
                 }
                 self.gate(Gated::AgentPermission { id, req }, host);
             }
+            crate::protocol::MCP_METHOD => self.on_mcp(id, &params, host),
             _ => self.conn.respond(&id, Err(RpcError::new(codes::METHOD_NOT_FOUND, "unsupported"))),
         }
     }
@@ -1395,6 +1440,9 @@ impl AgentRuntime {
             }
             Gated::AgentPermission { id, req } => self.agent_permission(id, req, turn, inline, host),
             Gated::AgentQuestion { id, req } => self.agent_question(id, req, turn, inline),
+            Gated::Mcp { id, req } => self.mcp_pass(id, req),
+            // parked by `park_connection`, never gated
+            Gated::Connection { .. } => {}
         }
     }
 
@@ -1429,6 +1477,7 @@ impl AgentRuntime {
             agent_side: true,
             tool_call: Some(req.tool_call_id.clone()),
             questions: req.questions.clone(),
+            connection: None,
             diff: Vec::new(),
             diff_source: DiffSource::None,
             sig: 0,
@@ -1520,6 +1569,7 @@ impl AgentRuntime {
             agent_side: false,
             tool_call: None,
             questions: Vec::new(),
+            connection: None,
             diff: Vec::new(),
             diff_source: DiffSource::None,
             sig: 0,
@@ -1640,6 +1690,7 @@ impl AgentRuntime {
             agent_side: true,
             tool_call: Some(tc.id.clone()),
             questions: Vec::new(),
+            connection: None,
             diff: d.diff,
             diff_source: d.diff_source,
             sig: 0,
