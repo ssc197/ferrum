@@ -504,6 +504,11 @@ impl State {
     }
 }
 
+/// The MCP server name Ferrum's own tools use in a Claude Code launch; a user or repository
+/// server of exactly this name (case-sensitive) never reaches the launch document.
+pub const RESERVED_MCP_NAME: &str = "ferrum";
+/// Off because the name is Ferrum's own.
+pub const OFF_RESERVED: &str = "The name ferrum is reserved for Ferrum's own tools.";
 /// Off because Ferrum's safe launch keeps project MCP servers out.
 pub const OFF_PROJECT_MCP: &str = "Project MCP servers are not loaded with Ferrum's safe launch. Turn it on for this project to load exactly this server.";
 /// Off because the definition changed after the user turned it on.
@@ -550,6 +555,9 @@ fn claude_rank(s: Scope) -> u8 {
 
 /// The state of `item` in `inv` for the launch `ctx`.
 pub fn state_of(inv: &Inventory, item: &Item, ctx: &LaunchCtx) -> State {
+    if item.agent == Agent::Claude && item.section == Section::Mcp && item.name == RESERVED_MCP_NAME {
+        return State::Off(OFF_RESERVED.into());
+    }
     if let Some(e) = item.diags.iter().find(|d| d.error) {
         return State::Error(if e.line > 0 { format!("line {}: {}", e.line, e.message) } else { e.message.clone() });
     }

@@ -143,6 +143,21 @@ fn view_lists_every_scope_with_states(remote: bool) {
     assert_eq!(st["agent"]["customize"]["runs"], 0);
 }
 
+#[test]
+fn the_reserved_row_says_why() {
+    let e = setup(true, false);
+    let def = json!({"type": "stdio", "command": FAKE_MCP, "args": [], "env": {}});
+    w(&e.root.join("home/.claude.json"), &json!({"mcpServers": {"memory": def, "ferrum": def, "Ferrum": def}}).to_string());
+    let s = format!("{SCANNED}{}", dump(&e, "v.json"));
+    let (code, out) = run_c(&e, &s, false);
+    assert_eq!(code, 0, "{out}");
+    let st = state(&e, "v.json");
+    let row = item(&st, "claude:user:mcp:ferrum");
+    assert_eq!(row["state"], "off", "{row}");
+    assert_eq!(row["reason"], "The name ferrum is reserved for Ferrum's own tools.");
+    assert_eq!(item(&st, "claude:user:mcp:Ferrum")["state"], "active", "the comparison is exact");
+}
+
 /// The view's own dump (`selected`, `rows`) in the dump `name`.
 fn view_state(e: &Env, name: &str) -> Value {
     let st = state(e, name);

@@ -3,7 +3,7 @@
 //! a Claude launch, secrets (detection, masking, `${VAR}` references), the paste parser
 //! ("MCP: Add Server..."), the agent CLIs' argument lists and text edits of `.mcp.json`.
 
-use super::{Agent, Inventory, Item, LaunchCtx, Scope, Section, State, state_of};
+use super::{Agent, Inventory, Item, LaunchCtx, RESERVED_MCP_NAME, Scope, Section, State, state_of};
 use serde_json::{Map, Value, json};
 
 /// One server definition, as the agent's configuration spells it (Claude Code's shape).
@@ -212,6 +212,12 @@ pub fn shell_quote(s: &str) -> String {
 
 // ------------------------------------------------------------------- the Claude launch
 
+/// Defence in depth, whatever `state_of` says: Ferrum's own server name (exact, case-sensitive)
+/// and an in-process (`"type": "sdk"`) definition never go in the launch document.
+pub fn never_launched(it: &Item) -> bool {
+    it.name == RESERVED_MCP_NAME || it.mcp.as_ref().is_some_and(|d| d.value.get("type").and_then(Value::as_str) == Some("sdk"))
+}
+
 /// The `--mcp-config` document for a Claude Code launch with Ferrum's safe launch on:
 /// exactly the Claude MCP servers whose state is Active (the user's own User / Local
 /// servers unless turned off, the project servers the user turned on whose definition is
@@ -222,7 +228,8 @@ pub fn claude_launch_config(inv: &Inventory, ctx: &LaunchCtx) -> Option<Value> {
     }
     let mut servers = Map::new();
     for it in inv.items.iter().filter(|i| i.agent == Agent::Claude && i.section == Section::Mcp) {
-        if state_of(inv, it, ctx) == State::Active
+        if !never_launched(it)
+            && state_of(inv, it, ctx) == State::Active
             && let Some(d) = &it.mcp
         {
             servers.insert(it.name.clone(), d.value.clone());

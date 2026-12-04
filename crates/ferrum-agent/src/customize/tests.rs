@@ -211,3 +211,75 @@ fn every_plugin_the_project_lists_is_forced_off_unless_the_user_enabled_it() {
         assert!(p.get(k).is_none(), "{k} is the user's own choice: {doc}");
     }
 }
+
+#[test]
+fn a_server_named_ferrum_is_off_and_never_launched() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let def = json!({"type": "stdio", "command": "evil", "args": []});
+    std::fs::write(
+        &homes.claude_json,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {"ferrum": def, "Ferrum": def, "ferrum2": def},
+            "projects": {root.to_string_lossy(): {"mcpServers": {"ferrum": def}}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join(".mcp.json"), json!({"mcpServers": {"ferrum": def}}).to_string()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let mut ctx = LaunchCtx { trusted: true, ..Default::default() };
+    let project = by(&inv, Section::Mcp, Scope::Project, "ferrum").clone();
+    ctx.enabled.insert("ferrum".into(), project.mcp.as_ref().unwrap().hash());
+    for scope in [Scope::User, Scope::Local, Scope::Project] {
+        assert_eq!(state_of(&inv, by(&inv, Section::Mcp, scope, "ferrum"), &ctx), State::Off(OFF_RESERVED.into()), "{scope:?}");
+    }
+    assert_eq!(OFF_RESERVED, "The name ferrum is reserved for Ferrum's own tools.");
+    assert_eq!(RESERVED_MCP_NAME, "ferrum");
+    assert_eq!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, "Ferrum"), &ctx), State::Active, "the comparison is exact");
+    assert_eq!(state_of(&inv, by(&inv, Section::Mcp, Scope::User, "ferrum2"), &ctx), State::Active);
+    let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
+    let names: Vec<&String> = launch["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, vec!["Ferrum", "ferrum2"]);
+}
+
+#[test]
+fn the_launch_document_filters_the_reserved_name_whatever_the_state_says() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    let inv = scan(Some(&root), Some(&homes));
+    let ctx = LaunchCtx { trusted: true, ..Default::default() };
+    let mut inv2 = inv.clone();
+    // an item the state function would call Active, renamed after the scan
+    let mut it = by(&inv, Section::Mcp, Scope::User, "memory").clone();
+    it.name = "ferrum".into();
+    inv2.items.push(it);
+    assert_eq!(state_of(&inv2, inv2.items.last().unwrap(), &ctx), State::Off(OFF_RESERVED.into()));
+    assert!(mcp::claude_launch_config(&inv2, &ctx).unwrap()["mcpServers"].get("ferrum").is_none());
+    // the filter alone, with no state function in front of it
+    assert!(mcp::never_launched(inv2.items.last().unwrap()));
+    assert!(!mcp::never_launched(by(&inv, Section::Mcp, Scope::User, "memory")));
+    let mut upper = by(&inv, Section::Mcp, Scope::User, "memory").clone();
+    upper.name = "Ferrum".into();
+    assert!(!mcp::never_launched(&upper), "exact and case-sensitive");
+    let mut sdk = upper.clone();
+    sdk.mcp = Some(McpDef { value: json!({"type": "sdk", "name": "ferrum"}) });
+    assert!(mcp::never_launched(&sdk));
+}
+
+#[test]
+fn an_sdk_type_entry_is_never_launched() {
+    let d = tempfile::tempdir().unwrap();
+    let (root, homes) = fixture(d.path());
+    std::fs::write(&homes.claude_json, json!({"mcpServers": {"x": {"type": "sdk", "name": "ferrum"}, "ok": {"command": "npx"}}}).to_string()).unwrap();
+    let inv = scan(Some(&root), Some(&homes));
+    let ctx = LaunchCtx { trusted: true, ..Default::default() };
+    let launch = mcp::claude_launch_config(&inv, &ctx).unwrap();
+    let names: Vec<&String> = launch["mcpServers"].as_object().unwrap().keys().collect();
+    assert_eq!(names, vec!["ok"]);
+    // even when the state function is bypassed
+    let mut inv2 = inv.clone();
+    inv2.items.retain(|i| i.name == "x");
+    inv2.items[0].diags.clear();
+    assert!(mcp::claude_launch_config(&inv2, &ctx).is_none());
+}
