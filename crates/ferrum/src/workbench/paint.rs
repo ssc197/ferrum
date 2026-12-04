@@ -540,8 +540,13 @@ impl Workbench {
         if self.features.on(crate::features::Feature::Collaboration) && crate::collab::ui::share_visible(self) {
             let sw = crate::collab::ui::share_width(self);
             let x = left - share_gap - sw;
-            out.push((Rect::new(x.round(), (t.y + (t.h - ch) * 0.5).round(), sw.round(), ch), Hit::TitleShare));
-            left = x.round();
+            // The menu bar comes first: no Share button where it would not leave the whole bar
+            // its room (the order is Agent mode, Share, the command centre, then the menus).
+            let fits = self.title_paint.menus_end.is_none_or(|e| x.round() - m.px(12.0) >= e + m.px(12.0));
+            if fits {
+                out.push((Rect::new(x.round(), (t.y + (t.h - ch) * 0.5).round(), sw.round(), ch), Hit::TitleShare));
+                left = x.round();
+            }
         }
         // The avatar stack: where the Share button is (guest) or left of it.
         if let Some(aw) = crate::collab::ui::avatars_width(self).filter(|_| self.features.on(crate::features::Feature::Collaboration)) {
@@ -632,24 +637,35 @@ impl Workbench {
         scene.image(logo, &crate::brand::image(crate::brand::title_mark(mark_px), mark_px));
         let hover_bg = toolbar_hover(th);
         let menus = self.menu_title_rects(cx);
+        // Where the whole menu bar would end: the controls on its right (Share, Agent mode) are
+        // shown only while they leave it its room, so it is measured before they are placed.
+        let menus_full_end = menus.last().map_or(logo.right(), |(r, _)| r.right());
+        // ---- right controls: Chat, then the layout controls
+        let label = cx.text().shape("Chat", FontId::UI, m.px(12.0), th.fg);
+        self.title_paint.chat_label_w = Some(label.width().ceil());
+        let label = cx.text().shape("Agent mode", FontId::UI, m.px(12.0), th.fg);
+        self.title_paint.agent_label_w = Some(label.width().ceil());
+        self.title_paint.menus_end = Some(menus_full_end);
+        let controls = self.title_controls();
+        let controls_x = controls.iter().map(|(r, _)| r.x).fold(t.right(), f32::min);
+        // The menu bar: whole titles only, and never into the controls (a window too narrow for
+        // all of them shows the first ones; the rest stay in the command palette and on Alt).
+        let menu_limit = controls_x - m.px(12.0);
         let mut menus_end = logo.right();
+        self.title_paint.menus.clear();
         for (i, (r, lbl)) in menus.iter().enumerate() {
+            if r.right() > menu_limit {
+                break;
+            }
             let open = self.menu_open.as_ref().is_some_and(|(mi, _)| *mi == i);
             if open || self.hover == Some(Hit::MenuTitle(i)) {
                 scene.fill_rounded(*r, m.px(6.0), hover_bg);
             }
             scene.draw_text_line(lbl, Point::new(r.x + m.px(7.0), r.y), r.h);
             self.hits.push(*r, Hit::MenuTitle(i));
+            self.title_paint.menus.push(*r);
             menus_end = r.right();
         }
-        // ---- right controls: Chat, then the layout controls
-        let label = cx.text().shape("Chat", FontId::UI, m.px(12.0), th.fg);
-        self.title_paint.chat_label_w = Some(label.width().ceil());
-        let label = cx.text().shape("Agent mode", FontId::UI, m.px(12.0), th.fg);
-        self.title_paint.agent_label_w = Some(label.width().ceil());
-        self.title_paint.menus_end = Some(menus_end);
-        let controls = self.title_controls();
-        let controls_x = controls.iter().map(|(r, _)| r.x).fold(t.right(), f32::min);
         let subtle = th.text_subtle;
         for (r, hit) in &controls {
             let hovered = self.hover == Some(*hit);

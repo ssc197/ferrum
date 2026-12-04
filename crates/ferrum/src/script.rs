@@ -1649,6 +1649,7 @@ impl Workbench {
                 "hover": self.hover == Some(Hit::CommandCenter),
             },
             "titleText": self.title_paint.title_text,
+            "menus": self.title_paint.menus.iter().map(|r| rect_json(*r)).collect::<Vec<_>>(),
             "back": self.nav_button_dump(0),
             "forward": self.nav_button_dump(1),
             "controls": self.title_controls().iter().map(|(r, h)| json!({

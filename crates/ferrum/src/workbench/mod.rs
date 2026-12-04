@@ -254,6 +254,8 @@ pub struct TitlePaint {
     /// the button must leave the command centre is measured from there).
     pub agent_label_w: Option<f32>,
     pub menus_end: Option<f32>,
+    /// The menu titles as painted (the ones that fit; dump-state `/titleBar/menus`).
+    pub menus: Vec<Rect>,
     /// Back and Forward as painted: (rect, enabled); `None` when they are not shown.
     pub nav: Option<[(Rect, bool); 2]>,
 }
