@@ -625,6 +625,125 @@ pub const MCP_METHOD: &str = "_ferrum/mcp";
 /// The largest MCP message carried, in its compact JSON form.
 pub const MAX_MCP_MESSAGE: usize = 2 << 20;
 
+/// The longest raw `_ferrum/mcp` line read: [`MAX_MCP_MESSAGE`] plus room for the envelope
+/// (`sessionId`, `server`, the ids, escaped). A longer one is refused from its size, before
+/// it is parsed ([`mcp_line_over`]).
+pub const MAX_MCP_LINE: usize = MAX_MCP_MESSAGE + (32 << 10);
+
+/// Is `line` a `_ferrum/mcp` request longer than [`MAX_MCP_LINE`]? `Some(id)` (the request's
+/// id, if it has a usable one) when it is. Found by a scan of the top-level members that
+/// builds nothing and recurses nowhere, so a line no parser would take is still answered.
+/// Fail closed: any top-level `method` member naming [`MCP_METHOD`] counts.
+pub(crate) fn mcp_line_over(line: &[u8]) -> Option<Option<crate::jsonrpc::Id>> {
+    if line.len() <= MAX_MCP_LINE {
+        return None;
+    }
+    let (mut mcp, mut id) = (false, None);
+    scan_members(line, |key, value| {
+        match small_string(key).as_deref() {
+            Some("method") => mcp |= small_string(value).as_deref() == Some(MCP_METHOD),
+            Some("id") if value.len() <= 8 * crate::jsonrpc::MAX_ID_LEN => {
+                id = match serde_json::from_slice::<Value>(value) {
+                    Ok(Value::Number(n)) => n.as_i64().map(crate::jsonrpc::Id::Num),
+                    Ok(Value::String(s)) if s.len() <= crate::jsonrpc::MAX_ID_LEN => Some(crate::jsonrpc::Id::Str(s)),
+                    _ => None,
+                }
+            }
+            _ => {}
+        }
+    });
+    mcp.then_some(id)
+}
+
+/// A JSON string token of at most a few hundred bytes, decoded (escapes included).
+fn small_string(raw: &[u8]) -> Option<String> {
+    (raw.len() <= 512 && raw.first() == Some(&b'"')).then(|| serde_json::from_slice::<String>(raw).ok()).flatten()
+}
+
+/// Call `f(key, value)` with the raw bytes of each member of the top-level object in `b`;
+/// stops at the first thing that is not well formed.
+fn scan_members(b: &[u8], mut f: impl FnMut(&[u8], &[u8])) {
+    let ws = |mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = ws(0);
+    if b.get(i) != Some(&b'{') {
+        return;
+    }
+    i += 1;
+    loop {
+        i = ws(i);
+        if b.get(i) != Some(&b'"') {
+            return;
+        }
+        let Some(k) = skip_string(b, i) else { return };
+        let key = &b[i..k];
+        i = ws(k);
+        if b.get(i) != Some(&b':') {
+            return;
+        }
+        let v = ws(i + 1);
+        let Some(e) = skip_value(b, v) else { return };
+        f(key, &b[v..e]);
+        i = ws(e);
+        match b.get(i) {
+            Some(b',') => i += 1,
+            _ => return,
+        }
+    }
+}
+
+/// The end of the string token starting at `b[i] == '"'`.
+fn skip_string(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'"' => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// The end of the value starting at `b[i]` (nesting counted, not recursed).
+fn skip_value(b: &[u8], i: usize) -> Option<usize> {
+    match *b.get(i)? {
+        b'"' => skip_string(b, i),
+        b'{' | b'[' => {
+            let (mut depth, mut j) = (0usize, i);
+            while j < b.len() {
+                match b[j] {
+                    b'"' => {
+                        j = skip_string(b, j)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(j + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            None
+        }
+        _ => {
+            let mut j = i;
+            while j < b.len() && !matches!(b[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            (j > i).then_some(j)
+        }
+    }
+}
+
 /// `_ferrum/mcp` params. Strict: anything over a bound or of the wrong shape is refused,
 /// never cut.
 #[derive(Clone, Debug, PartialEq)]
@@ -650,7 +769,7 @@ impl McpRequest {
 
 /// The length of `v` in compact JSON, counted without building it; stops counting (and
 /// answers more than `max`) once past `max`. `None` if it cannot be written.
-fn compact_len(v: &Value, max: usize) -> Option<usize> {
+pub(crate) fn compact_len(v: &Value, max: usize) -> Option<usize> {
     struct Count(usize, usize);
     impl std::io::Write for Count {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {

@@ -12,14 +12,23 @@
 //! and its card; an answer after that reaches nobody.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use super::{AgentRuntime, Choice, Gated, Parked, PermissionPrompt, PromptId, PromptOption, Purpose, RuntimeEvent};
+use super::{AgentRuntime, Choice, Gated, Parked, PermissionPrompt, PromptId, PromptOption, Purpose, RunState, RuntimeEvent};
 use crate::activity::{Kind, Provenance, Status, TurnId};
 use crate::host::Host;
-use crate::jsonrpc::{Id, MAX_ID_LEN, RpcError, codes};
-use crate::protocol::McpRequest;
+use crate::jsonrpc::{Id, RpcError, codes};
+use crate::protocol::{MAX_MCP_MESSAGE, McpRequest, compact_len};
+
+/// Pending `tools/call`s of one chat at once; over it a call is refused (the app's own
+/// limit, four cards per chat, is lower).
+pub const MAX_MCP_PENDING: usize = 8;
+/// `tools/call`s held by Pause at once (all chats of the connection).
+pub const MAX_MCP_HELD: usize = 16;
+/// Bytes (compact messages) of the `tools/call`s held by Pause at once.
+pub const MAX_MCP_HELD_BYTES: usize = 8 << 20;
 
 /// A pending `tools/call` carried over `_ferrum/mcp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -30,6 +39,8 @@ pub struct McpReqId(pub u64);
 pub enum McpEnd {
     /// Stop, or the server was switched off for this connection.
     Stopped,
+    /// The prompt turn the call belongs to ended (normally or with an error).
+    TurnEnded,
     /// The agent withdrew the call (`$/cancel_request`): nothing is answered.
     AgentStoppedWaiting,
     /// The agent exited or the connection dropped.
@@ -43,6 +54,7 @@ impl McpEnd {
     pub fn text(self) -> &'static str {
         match self {
             McpEnd::Stopped => "Stopped",
+            McpEnd::TurnEnded => "The turn ended",
             McpEnd::AgentStoppedWaiting => "The agent stopped waiting",
             McpEnd::Exited => "The agent exited",
             McpEnd::Superseded => "The agent sent the same request again",
@@ -68,22 +80,29 @@ pub struct ConnectionCard {
     pub facts: Vec<String>,
     pub reason: Option<String>,
     pub reads_grant_label: Option<String>,
-    /// The JSON-RPC id of the tool call, for superseding.
+    /// The JSON-RPC id of the tool call, as the app shows it. Shown and signed only: the
+    /// runtime supersedes on the id it read from the call itself (with its type), never on
+    /// this text.
     pub rpc_id: String,
     /// The 201st-call card: "This turn made 200 requests. Continue?"
     pub limit: bool,
 }
 
+/// The source of every [`McpReqId`]: one per process, so an answer meant for a call of a
+/// runtime that is gone (an agent restarted) never names a call of another.
+static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
+
 /// The pending `tools/call`s of one runtime.
 #[derive(Default)]
 pub(super) struct McpState {
-    next: u64,
     calls: BTreeMap<McpReqId, Call>,
 }
 
 struct Call {
     /// The `_ferrum/mcp` request: answered once, by the app or cancelled.
     id: Id,
+    /// The MCP message's own JSON-RPC id, with its type (`7` is not `"7"`): the supersede key.
+    key: Id,
     session: String,
     server: String,
     turn: TurnId,
@@ -95,13 +114,9 @@ fn refuse(code: i64, why: &str) -> Result<Value, RpcError> {
     Err(RpcError::new(code, why))
 }
 
-/// A JSON-RPC request id: a string (bounded) or an integer.
-fn rpc_id_ok(v: Option<&Value>) -> bool {
-    match v {
-        Some(Value::String(s)) => s.len() <= MAX_ID_LEN,
-        Some(Value::Number(n)) => n.is_i64() || n.is_u64(),
-        _ => false,
-    }
+/// The MCP message's JSON-RPC id: a string (bounded) or an integer that fits an `i64`.
+fn rpc_key(message: &Value) -> Option<Id> {
+    Id::from_value(message.get("id")?)
 }
 
 impl AgentRuntime {
@@ -131,30 +146,48 @@ impl AgentRuntime {
                 self.out.push(RuntimeEvent::McpNotification { session: req.session_id, server: req.server, message: req.message });
             }
             Some("tools/call") => {
-                if !rpc_id_ok(req.message.get("id")) {
+                if rpc_key(&req.message).is_none() {
                     return self.conn.respond(&id, refuse(codes::INVALID_PARAMS, "a tools/call needs a JSON-RPC id"));
                 }
-                if self.turn_of(&req.session_id).is_none() {
+                let Some(turn) = self.turn_of(&req.session_id) else {
                     return self.conn.respond(&id, refuse(codes::REQUEST_CANCELLED, "no prompt turn is running"));
+                };
+                // what Pause holds is bounded in number and bytes
+                let mut bytes = 0;
+                if self.run == RunState::Paused {
+                    bytes = compact_len(&req.message, MAX_MCP_MESSAGE).unwrap_or(usize::MAX);
+                    let (n, b) = self.held.iter().fold((0usize, 0usize), |(n, b), g| match g {
+                        Gated::Mcp { bytes, .. } => (n + 1, b.saturating_add(*bytes)),
+                        _ => (n, b),
+                    });
+                    if n >= MAX_MCP_HELD || b.saturating_add(bytes) > MAX_MCP_HELD_BYTES {
+                        return self.conn.respond(&id, refuse(codes::DENIED_BY_EDITOR, "too many tool calls are waiting while the agent is paused"));
+                    }
                 }
-                self.gate(Gated::Mcp { id, req }, host);
+                self.gate(Gated::Mcp { id, req, turn, bytes }, host);
             }
             _ => self.conn.respond(&id, refuse(codes::METHOD_NOT_FOUND, "only tools/call and notifications/cancelled are carried")),
         }
     }
 
-    /// A `tools/call` passed the run control: it reaches the app.
-    pub(super) fn mcp_pass(&mut self, id: Id, req: McpRequest) {
-        // checked again: the turn may have ended, or the server been removed, while held
-        let Some(turn) = self.turn_of(&req.session_id) else {
-            return self.conn.respond(&id, refuse(codes::REQUEST_CANCELLED, "no prompt turn is running"));
-        };
+    /// A `tools/call` of prompt turn `turn` passed the run control: it reaches the app.
+    pub(super) fn mcp_pass(&mut self, id: Id, req: McpRequest, turn: TurnId) {
+        // checked again: the turn may have ended (a call held in one turn never passes in
+        // the next), or the server been removed, while held
+        if self.turn_of(&req.session_id) != Some(turn) {
+            return self.conn.respond(&id, refuse(codes::REQUEST_CANCELLED, "the prompt turn of this tool call ended"));
+        }
         if !self.cfg.mcp_servers.contains(&req.server) {
             return self.conn.respond(&id, refuse(codes::REQUEST_CANCELLED, "the tool server was switched off"));
         }
-        self.mcp.next += 1;
-        let r = McpReqId(self.mcp.next);
-        self.mcp.calls.insert(r, Call { id, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
+        let Some(key) = rpc_key(&req.message) else {
+            return self.conn.respond(&id, refuse(codes::INVALID_PARAMS, "a tools/call needs a JSON-RPC id"));
+        };
+        if self.mcp_pending(&req.session_id) >= MAX_MCP_PENDING {
+            return self.conn.respond(&id, refuse(codes::DENIED_BY_EDITOR, "too many tool calls of this chat are waiting"));
+        }
+        let r = McpReqId(NEXT_REQ.fetch_add(1, Ordering::Relaxed));
+        self.mcp.calls.insert(r, Call { id, key, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
         self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, turn, server: req.server, message: req.message });
     }
 
@@ -171,8 +204,9 @@ impl AgentRuntime {
 
     /// Show a connection card for the pending call `req`. `None` (nothing shown): no such
     /// call, it already has a live card, or the card is inconsistent (a protected write
-    /// without the name to type). A live card of another call of the same session with the
-    /// same `rpc_id` is superseded and its call ends.
+    /// without the name to type). A live card of another call of the same session whose
+    /// message had the same JSON-RPC id (type included; `card.rpc_id` is not consulted) is
+    /// superseded and its call ends.
     pub fn park_connection(&mut self, req: McpReqId, card: ConnectionCard) -> Option<PromptId> {
         let c = self.mcp.calls.get(&req)?;
         if c.card.is_some() {
@@ -182,17 +216,13 @@ impl AgentRuntime {
         if (needs_name && card.typed_env.is_none()) || card.typed_env.as_ref().is_some_and(|e| e.trim().is_empty()) {
             return None;
         }
-        let (session, turn, rid) = (c.session.clone(), c.turn, c.id.clone());
+        let (session, turn, rid, key) = (c.session.clone(), c.turn, c.id.clone(), c.key.clone());
         let older: Vec<(McpReqId, PromptId)> = self
             .mcp
             .calls
             .iter()
-            .filter(|(k, x)| **k != req && x.session == session)
-            .filter_map(|(k, x)| {
-                let pid = x.card?;
-                let shown = self.parked.get(&pid)?.prompt.connection.as_deref()?;
-                (shown.rpc_id == card.rpc_id).then_some((*k, pid))
-            })
+            .filter(|(k, x)| **k != req && x.session == session && x.key == key)
+            .filter_map(|(k, x)| x.card.filter(|pid| self.parked.contains_key(pid)).map(|pid| (*k, pid)))
             .collect();
         let title = if card.limit { "Continue sending requests?".to_string() } else { format!("Send a request to {}?", card.reference) };
         let mut options = if card.limit {
@@ -251,18 +281,19 @@ impl AgentRuntime {
     }
 
     /// Decide connection card `id`. An allow needs the signature shown (`shown`), the
-    /// environment's name typed exactly when the card asks for it, and the call still
-    /// pending; a Deny is always accepted. Emits [`RuntimeEvent::ConnectionAnswered`]; the
+    /// environment's name typed exactly when the card asks for it, the call still pending
+    /// and its prompt turn still the session's running turn; a Deny is always accepted. Emits [`RuntimeEvent::ConnectionAnswered`]; the
     /// app answers the agent. `false`: nothing changed.
     pub fn answer_connection(&mut self, id: PromptId, choice: &Choice, shown: u64, typed: &str) -> bool {
         let Some(p) = self.parked.get(&id) else { return false };
         let Gated::Connection { req, .. } = p.gated else { return false };
-        let Some(card) = p.prompt.connection.as_deref() else { return false };
+        let Some(card) = p.prompt.connection.clone() else { return false };
         let Some(opt) = p.prompt.options.iter().find(|o| o.choice == *choice).cloned() else { return false };
-        if !self.mcp.calls.get(&req).is_some_and(|c| c.card == Some(id)) {
-            return false;
-        }
+        let Some(call) = self.mcp.calls.get(&req).filter(|c| c.card == Some(id)) else { return false };
         if choice.allows() {
+            if self.turn_of(&call.session) != Some(call.turn) {
+                return false;
+            }
             if shown != p.prompt.sig {
                 return false;
             }
@@ -285,7 +316,7 @@ impl AgentRuntime {
             e.status = if allowed { Status::Done } else { Status::Denied };
         }
         self.out.push(RuntimeEvent::PermissionResolved { id });
-        self.out.push(RuntimeEvent::ConnectionAnswered { prompt: id, req, choice: opt.choice });
+        self.out.push(RuntimeEvent::ConnectionAnswered { prompt: id, card, req, choice: opt.choice });
         true
     }
 
@@ -319,6 +350,17 @@ impl AgentRuntime {
         self.held.retain(|g| !matches!(g, Gated::Mcp { req, .. } if !servers.contains(&req.server)));
         for g in held {
             self.reply_cancelled(&g);
+        }
+    }
+
+    /// Prompt turn `turn` ended (normally, with an error or cancelled; `why` is `Exited` when
+    /// the agent's exit ended it): each of its pending calls ends, answered cancelled once,
+    /// and its card closes. A call Pause still holds is ended when it is released
+    /// (`mcp_pass`) or on Stop.
+    pub(super) fn mcp_turn_ended(&mut self, turn: TurnId, why: McpEnd) {
+        let mine: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| c.turn == turn).map(|(k, _)| *k).collect();
+        for r in mine {
+            self.end_call(r, why, true);
         }
     }
 

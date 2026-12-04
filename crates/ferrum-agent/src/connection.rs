@@ -605,6 +605,13 @@ impl Shared {
 
     fn handle_message(&self, bytes: &[u8]) {
         lock(&self.stats).messages_in += 1;
+        // a `_ferrum/mcp` line over its bound is refused from its size, never parsed
+        if let Some(id) = protocol::mcp_line_over(bytes) {
+            return match id {
+                Some(id) => self.send(&jsonrpc::response(&id, Err(RpcError::new(codes::INVALID_PARAMS, "the _ferrum/mcp message is too large")))),
+                None => self.protocol_error("an oversized _ferrum/mcp message without a usable id; dropped".into()),
+            };
+        }
         let msg = match jsonrpc::decode(bytes) {
             Ok(m) => m,
             Err(e) => return self.protocol_error(e.to_string()),
@@ -620,6 +627,10 @@ impl Shared {
                     return self.on_initialized(result);
                 }
                 self.push(AgentEvent::Response { id: ReqId(n), method: p.method, result });
+            }
+            // the same bound after parsing (whatever the scan above did not see)
+            Incoming::Request { id, method, .. } if method == protocol::MCP_METHOD && bytes.len() > protocol::MAX_MCP_LINE => {
+                self.send(&jsonrpc::response(&id, Err(RpcError::new(codes::INVALID_PARAMS, "the _ferrum/mcp message is too large"))))
             }
             Incoming::Request { id, method, params } => match method.as_str() {
                 "fs/read_text_file" | "fs/write_text_file" | "terminal/create" | "terminal/output" | "terminal/release"

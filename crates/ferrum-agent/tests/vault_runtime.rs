@@ -268,6 +268,39 @@ fn code(r: &Value) -> i64 {
     r["error"]["code"].as_i64().unwrap_or_else(|| panic!("not an error: {r}"))
 }
 
+/// The card prompt `p` showed (what `ConnectionAnswered` must carry).
+fn shown(p: &PermissionPrompt) -> Box<ConnectionCard> {
+    p.connection.clone().expect("a connection card")
+}
+
+impl Wire {
+    /// Send one raw line (the agent's bytes as they are).
+    fn send_raw(&mut self, line: &[u8]) {
+        let o = self.out.as_mut().expect("the agent's output is open");
+        o.write_all(line).unwrap();
+        o.write_all(b"\n").unwrap();
+        o.flush().unwrap();
+    }
+
+    /// End the running turn of `s` with the agent's answer `result` to its `session/prompt`.
+    fn end_turn(&mut self, prompt: &Value, result: Value) {
+        let mut m = json!({"jsonrpc": "2.0", "id": prompt["id"]});
+        if result.get("code").is_some() {
+            m["error"] = result;
+        } else {
+            m["result"] = result;
+        }
+        self.send(m);
+        self.until("turn end", |e| matches!(e, RuntimeEvent::TurnEnded { .. }));
+    }
+
+    /// Every response the client sent to the agent's request `id` so far.
+    fn responses(&mut self, id: i64) -> usize {
+        self.drain();
+        self.seen.iter().filter(|v| v["id"] == id && v.get("method").is_none()).count()
+    }
+}
+
 #[test]
 fn a_connection_without_the_hub_refuses_tool_messages() {
     // the default: no server named, every _ferrum/mcp refused
@@ -609,7 +642,7 @@ fn allow_only_through_answer_connection() {
     assert!(!w.rt.answer_connection(p.id, &Choice::AllowSession, p.sig, ""));
     assert!(w.rt.answer_connection(p.id, &Choice::AllowReadsInFolder, p.sig, ""));
     w.until("resolved", |e| *e == RuntimeEvent::PermissionResolved { id: p.id });
-    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, req, choice: Choice::AllowReadsInFolder });
+    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, card: shown(&p), req, choice: Choice::AllowReadsInFolder });
     assert!(!w.live(p.id));
     // the runtime does not answer the agent on a decision: the app does
     w.barrier();
@@ -624,7 +657,7 @@ fn allow_only_through_answer_connection() {
     let (req2, acp2) = w.pending_call(&s, json!(2));
     let p = w.park(req2, card("2"));
     assert!(w.rt.answer(p.id, &Choice::Deny, Some(p.sig.wrapping_add(1)), &mut w.host));
-    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, req: req2, choice: Choice::Deny });
+    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, card: shown(&p), req: req2, choice: Choice::Deny });
     w.barrier();
     assert!(!w.answered(acp2));
     assert!(w.rt.activity().entries().iter().any(|e| e.status == Status::Denied && matches!(&e.kind, Kind::Permission { allowed: Some(false), .. })));
@@ -632,7 +665,7 @@ fn allow_only_through_answer_connection() {
     let (req3, _) = w.pending_call(&s, json!(3));
     let p = w.park(req3, card("3"));
     assert!(w.rt.deny_prompt(p.id, &mut w.host));
-    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, req: req3, choice: Choice::Deny });
+    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, card: shown(&p), req: req3, choice: Choice::Deny });
 }
 
 #[test]
@@ -646,7 +679,7 @@ fn a_protected_write_needs_the_typed_name() {
         assert!(w.live(p.id));
     }
     assert!(w.rt.answer_connection(p.id, &Choice::AllowOnce, p.sig, "prod"));
-    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, req, choice: Choice::AllowOnce });
+    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, card: shown(&p), req, choice: Choice::AllowOnce });
     // Deny needs no name
     let (req2, _) = w.pending_call(&s, json!(2));
     let p = w.park(req2, prod_write("2"));
@@ -663,7 +696,7 @@ fn a_protected_read_needs_no_typed_name() {
     c.reference = "loremapi/catalog/prod".into();
     let p = w.park(req, c);
     assert!(w.rt.answer_connection(p.id, &Choice::AllowOnce, p.sig, ""));
-    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, req, choice: Choice::AllowOnce });
+    w.until("answered", |e| *e == RuntimeEvent::ConnectionAnswered { prompt: p.id, card: shown(&p), req, choice: Choice::AllowOnce });
 }
 
 #[test]
@@ -855,4 +888,250 @@ fn the_signature_covers_the_whole_request() {
     let mut c = prod_write("1");
     c.typed_env = Some("production".into());
     assert_ne!(sig(&mut w, c), a);
+}
+
+
+/// A pending call and a parked card of a turn end with the turn (normal end and error):
+/// one cancelled response each, the card closed, a late allow does nothing.
+#[test]
+fn a_turn_end_ends_its_calls_and_cards() {
+    for result in [json!({"stopReason": "end_turn"}), json!({"code": -32603, "message": "boom"})] {
+        let mut w = Wire::start(&["ferrum"]);
+        let s = w.session();
+        w.rt.prompt(&s, "go").unwrap();
+        let prompt = w.next_from_client("session/prompt");
+        let (ra, aa) = w.pending_call(&s, json!(1));
+        let (rb, ab) = w.pending_call(&s, json!(2));
+        let pb = w.park(rb, prod_write("2"));
+        w.end_turn(&prompt, result.clone());
+        assert_eq!(code(&w.response(aa)), codes::REQUEST_CANCELLED, "{result}");
+        assert_eq!(code(&w.response(ab)), codes::REQUEST_CANCELLED, "{result}");
+        w.until("a", |e| *e == RuntimeEvent::McpCancelled { req: ra, why: McpEnd::TurnEnded });
+        w.until("b", |e| *e == RuntimeEvent::McpCancelled { req: rb, why: McpEnd::TurnEnded });
+        w.until("resolved", |e| *e == RuntimeEvent::PermissionResolved { id: pb.id });
+        assert!(!w.live(pb.id));
+        assert_eq!(w.rt.mcp_pending(&s), 0);
+        // the late allow, with no turn and in the next turn
+        assert!(!w.rt.answer_connection(pb.id, &Choice::AllowOnce, pb.sig, "prod"));
+        w.rt.prompt(&s, "again").unwrap();
+        w.next_from_client("session/prompt");
+        assert!(!w.rt.answer_connection(pb.id, &Choice::AllowOnce, pb.sig, "prod"));
+        assert!(!w.rt.answer_mcp(ra, json!({})));
+        assert!(!w.rt.answer_mcp(rb, json!({})));
+        w.barrier();
+        assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::ConnectionAnswered { .. })), "{:?}", w.events);
+        assert_eq!((w.responses(aa), w.responses(ab)), (1, 1), "answered once each");
+        assert_eq!(McpEnd::TurnEnded.text(), "The turn ended");
+    }
+}
+
+/// Stop with no running turn: what the turn end already answered is not answered again;
+/// a call still held (paused) is answered once.
+#[test]
+fn stop_with_no_running_turn_answers_each_call_once() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.session();
+    w.rt.prompt(&s, "go").unwrap();
+    let prompt = w.next_from_client("session/prompt");
+    let (ra, aa) = w.pending_call(&s, json!(1));
+    let pa = w.park(ra, card("1"));
+    w.rt.pause();
+    let held = w.tool_call(&s, json!(2));
+    w.barrier();
+    w.end_turn(&prompt, json!({"stopReason": "end_turn"}));
+    assert!(w.rt.running_turn().is_none());
+    w.rt.cancel(&s);
+    assert_eq!(code(&w.response(held)), codes::REQUEST_CANCELLED);
+    w.rt.resume(&mut w.host);
+    w.barrier();
+    assert_eq!((w.responses(aa), w.responses(held)), (1, 1), "answered once each");
+    let cancelled = w.mcp_events().iter().filter(|e| matches!(e, RuntimeEvent::McpCancelled { .. })).count();
+    assert_eq!(cancelled, 1, "{:?}", w.events);
+    assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::McpRequest { message, .. } if message["id"] == 2)));
+    assert!(!w.rt.answer_connection(pa.id, &Choice::AllowOnce, pa.sig, ""));
+    assert_eq!(w.rt.mcp_pending(&s), 0);
+}
+
+/// A call held by Pause in turn 1 and released in turn 2 is ended, never passed.
+#[test]
+fn a_held_call_does_not_cross_into_the_next_turn() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.session();
+    w.rt.prompt(&s, "go").unwrap();
+    let prompt = w.next_from_client("session/prompt");
+    w.rt.pause();
+    let held = w.tool_call(&s, json!(1));
+    w.barrier();
+    w.end_turn(&prompt, json!({"stopReason": "end_turn"}));
+    w.rt.prompt(&s, "again").unwrap();
+    w.next_from_client("session/prompt");
+    assert!(w.rt.running_turn().is_some());
+    w.rt.resume(&mut w.host);
+    assert_eq!(code(&w.response(held)), codes::REQUEST_CANCELLED);
+    w.barrier();
+    assert!(w.mcp_events().is_empty(), "{:?}", w.events);
+    assert_eq!(w.rt.mcp_pending(&s), 0);
+    assert_eq!(w.responses(held), 1);
+    // a call of the new turn still passes
+    w.pending_call(&s, json!(2));
+}
+
+/// The supersede key is the JSON-RPC id with its type, taken from the message: 7 and "7"
+/// are two calls, and the card's own `rpc_id` text decides nothing.
+#[test]
+fn seven_and_string_seven_never_supersede() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    let (r1, a1) = w.pending_call(&s, json!(7));
+    let (r2, a2) = w.pending_call(&s, json!("7"));
+    let p1 = w.park(r1, card("7"));
+    let p2 = w.park(r2, card("7"));
+    assert!(w.live(p1.id) && w.live(p2.id));
+    // a card whose rpc_id text claims 7 for another call supersedes nothing
+    let (r3, _) = w.pending_call(&s, json!(9));
+    let p3 = w.park(r3, card("7"));
+    assert!(w.live(p1.id) && w.live(p2.id) && w.live(p3.id));
+    assert!(!w.events.iter().any(|e| matches!(e, RuntimeEvent::PermissionSuperseded { .. })), "{:?}", w.events);
+    assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::McpCancelled { .. })));
+    w.barrier();
+    assert!(!w.answered(a1) && !w.answered(a2));
+    // the integer 7 sent again supersedes the integer 7 only, whatever its card's text
+    let (r4, _) = w.pending_call(&s, json!(7));
+    let p4 = w.park(r4, card("something else"));
+    w.until("McpCancelled", |e| *e == RuntimeEvent::McpCancelled { req: r1, why: McpEnd::Superseded });
+    assert!(!w.live(p1.id) && w.live(p2.id) && w.live(p3.id) && w.live(p4.id));
+    // and the string "7" again supersedes the string "7"
+    let (r5, _) = w.pending_call(&s, json!("7"));
+    w.park(r5, card("7"));
+    w.until("McpCancelled", |e| *e == RuntimeEvent::McpCancelled { req: r2, why: McpEnd::Superseded });
+    assert!(w.live(p3.id) && w.live(p4.id));
+}
+
+/// Pending calls of one chat are capped: over the cap the call is refused, nothing emitted.
+#[test]
+fn pending_calls_are_capped_per_session() {
+    use ferrum_agent::runtime::MAX_MCP_PENDING;
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    for i in 0..MAX_MCP_PENDING {
+        w.pending_call(&s, json!(i));
+    }
+    assert_eq!(w.rt.mcp_pending(&s), MAX_MCP_PENDING);
+    let over = w.tool_call(&s, json!("over"));
+    let r = w.response(over);
+    assert_eq!(code(&r), codes::DENIED_BY_EDITOR, "{r}");
+    w.barrier();
+    assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::McpRequest { message, .. } if message["id"] == "over")));
+    assert_eq!(w.rt.mcp_pending(&s), MAX_MCP_PENDING);
+    // another chat is not affected
+    w.session_with(Purpose::Chat, "s2");
+    w.rt.prompt("s2", "go").unwrap();
+    w.next_from_client("session/prompt");
+    w.pending_call("s2", json!(1));
+}
+
+/// A `_ferrum/mcp` line above the MCP bound plus the envelope is refused from its raw size,
+/// before it is parsed: whitespace padding, an escaped member name, and nesting no parser
+/// would take all get the error answer with the request's id.
+#[test]
+fn an_oversized_raw_mcp_line_is_refused_before_parsing() {
+    use ferrum_agent::protocol::MAX_MCP_LINE;
+    assert!(MAX_MCP_LINE > MAX_MCP_MESSAGE && MAX_MCP_LINE <= MAX_MCP_MESSAGE + (64 << 10));
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    let msg = serde_json::to_string(&tool_message(json!(1))).unwrap();
+    let pad = " ".repeat(MAX_MCP_LINE);
+    let lines = [
+        (5001, format!(r#"{{"jsonrpc":"2.0","id":5001,"method":"_ferrum/mcp","params":{{"sessionId":"{s}","server":"ferrum","message":{msg}{pad}}}}}"#)),
+        (5002, format!(r#"{{"jsonrpc":"2.0","id":5002,"method":"_ferrum\/mcp","params":{{"sessionId":"{s}","server":"ferrum","message":{msg},"x":"{pad}"}}}}"#)),
+        (5003, format!(r#"{{"params":{{"sessionId":"{s}","server":"ferrum","message":{msg},"deep":{}{}}},"jsonrpc":"2.0","method":"_ferrum/mcp","id":5003}}"#, "[".repeat(MAX_MCP_LINE / 2 + 1), "]".repeat(MAX_MCP_LINE / 2 + 1))),
+    ];
+    for (id, line) in &lines {
+        assert!(line.len() > MAX_MCP_LINE);
+        w.send_raw(line.as_bytes());
+        let r = w.response(*id);
+        assert_eq!(code(&r), codes::INVALID_PARAMS, "{id}: {}", r["error"]);
+        assert!(r["error"]["message"].as_str().unwrap().contains("too large"), "{id}: {}", r["error"]);
+    }
+    w.barrier();
+    assert!(w.mcp_events().is_empty(), "{:?}", w.events);
+    // a large line of another method is not touched by this bound
+    let id = w.request("x/big", json!({"pad": "x".repeat(MAX_MCP_LINE)}));
+    let r = w.response(id);
+    assert_eq!(code(&r), codes::METHOD_NOT_FOUND, "{}", r["error"]);
+}
+
+/// Tool calls held while paused are bounded in number and in bytes: over the bound the
+/// call is refused at once.
+#[test]
+fn held_tool_calls_are_bounded() {
+    use ferrum_agent::runtime::{MAX_MCP_HELD, MAX_MCP_HELD_BYTES};
+    // the number
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    w.rt.pause();
+    let held: Vec<i64> = (0..MAX_MCP_HELD).map(|i| w.tool_call(&s, json!(i))).collect();
+    let over = w.tool_call(&s, json!("over"));
+    let r = w.response(over);
+    assert_eq!(code(&r), codes::DENIED_BY_EDITOR, "{r}");
+    w.barrier();
+    assert!(held.iter().all(|a| !w.answered(*a)), "the held calls wait");
+    assert!(w.mcp_events().is_empty(), "{:?}", w.events);
+
+    // the bytes
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    w.rt.pause();
+    let big = |rpc: i64| {
+        let mut m = tool_message(json!(rpc));
+        m["params"]["arguments"]["pad"] = json!("x".repeat(MAX_MCP_MESSAGE - 4096));
+        m
+    };
+    let fit = MAX_MCP_HELD_BYTES / MAX_MCP_MESSAGE;
+    assert!(fit < MAX_MCP_HELD, "the byte bound is the one reached here");
+    let held: Vec<i64> = (0..fit as i64).map(|i| w.request("_ferrum/mcp", Wire::mcp_params(&s, "ferrum", big(i)))).collect();
+    let over = w.request("_ferrum/mcp", Wire::mcp_params(&s, "ferrum", big(99)));
+    let r = w.response(over);
+    assert_eq!(code(&r), codes::DENIED_BY_EDITOR, "{r}");
+    // a small one still fits
+    let small = w.tool_call(&s, json!(100));
+    w.barrier();
+    assert!(held.iter().all(|a| !w.answered(*a)) && !w.answered(small), "the held calls wait");
+    w.rt.resume(&mut w.host);
+    assert_eq!(w.mcp_events().iter().filter(|e| matches!(e, RuntimeEvent::McpRequest { .. })).count(), fit + 1);
+}
+
+/// `McpReqId`s come from one process-wide counter: a late answer meant for one runtime's
+/// call can never name another runtime's call.
+#[test]
+fn request_ids_are_unique_across_runtimes() {
+    let mut a = Wire::start(&["ferrum"]);
+    let mut b = Wire::start(&["ferrum"]);
+    let sa = a.turn();
+    let sb = b.turn();
+    let (ra, _) = a.pending_call(&sa, json!(1));
+    let (rb, _) = b.pending_call(&sb, json!(1));
+    assert_ne!(ra, rb);
+    assert!(!a.rt.answer_mcp(rb, json!({})));
+    assert!(!b.rt.answer_mcp(ra, json!({})));
+    assert_eq!((a.rt.mcp_pending(&sa), b.rt.mcp_pending(&sb)), (1, 1));
+}
+
+/// The second lock on a card that outlived its turn: whatever ends (or fails to end) the
+/// turn's calls, an allow is refused unless the call's turn is the session's running turn.
+#[test]
+fn a_late_allow_after_the_turn_does_nothing() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.session();
+    w.rt.prompt(&s, "go").unwrap();
+    let prompt = w.next_from_client("session/prompt");
+    let (req, _) = w.pending_call(&s, json!(1));
+    let p = w.park(req, card("1"));
+    w.end_turn(&prompt, json!({"stopReason": "end_turn"}));
+    assert!(!w.rt.answer_connection(p.id, &Choice::AllowOnce, p.sig, ""));
+    w.rt.prompt(&s, "again").unwrap();
+    w.next_from_client("session/prompt");
+    assert!(!w.rt.answer_connection(p.id, &Choice::AllowOnce, p.sig, ""));
+    w.barrier();
+    assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::ConnectionAnswered { .. })), "{:?}", w.events);
 }

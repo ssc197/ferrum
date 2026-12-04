@@ -25,7 +25,7 @@ impl Id {
         }
     }
 
-    fn from_value(v: &Value) -> Option<Id> {
+    pub(crate) fn from_value(v: &Value) -> Option<Id> {
         match v {
             Value::Number(n) => n.as_i64().map(Id::Num),
             Value::String(s) if s.len() <= MAX_ID_LEN => Some(Id::Str(s.clone())),

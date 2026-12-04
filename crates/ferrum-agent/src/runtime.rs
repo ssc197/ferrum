@@ -33,7 +33,7 @@ use crate::protocol::{
 use crate::transport::ExitInfo;
 
 mod connection;
-pub use connection::{ConnectionCard, McpEnd, McpReqId};
+pub use connection::{ConnectionCard, MAX_MCP_HELD, MAX_MCP_HELD_BYTES, MAX_MCP_PENDING, McpEnd, McpReqId};
 
 /// Clock for activity timestamps (wall-clock ms; injectable for tests).
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -249,8 +249,10 @@ pub enum RuntimeEvent {
     McpRequest { req: McpReqId, session: String, turn: TurnId, server: String, message: Value },
     /// An MCP `notifications/cancelled` (already acknowledged to the agent).
     McpNotification { session: String, server: String, message: Value },
-    /// The user decided a connection card; the runtime sent nothing to the agent.
-    ConnectionAnswered { prompt: PromptId, req: McpReqId, choice: Choice },
+    /// The user decided a connection card; the runtime sent nothing to the agent. `card` is
+    /// the request the card showed (the signature the user answered covers it): the app
+    /// sends, and grants, from it, never from state read later.
+    ConnectionAnswered { prompt: PromptId, card: Box<ConnectionCard>, req: McpReqId, choice: Choice },
     /// A pending `tools/call` ended without the app's answer (its card, if any, is gone).
     McpCancelled { req: McpReqId, why: McpEnd },
     ModeChanged { session: String, mode: String },
@@ -360,8 +362,9 @@ enum Gated {
     Command { id: Id, p: TerminalCreateParams, facts: CommandFacts },
     AgentPermission { id: Id, req: PermissionRequest },
     AgentQuestion { id: Id, req: QuestionRequest },
-    /// A `tools/call` over `_ferrum/mcp` waiting for the run control.
-    Mcp { id: Id, req: crate::protocol::McpRequest },
+    /// A `tools/call` over `_ferrum/mcp` waiting for the run control: of prompt turn `turn`,
+    /// `bytes` its compact message (counted while paused).
+    Mcp { id: Id, req: crate::protocol::McpRequest, turn: TurnId, bytes: usize },
     /// A connection card of the pending `tools/call` `req` (`id`: its `_ferrum/mcp` request).
     Connection { id: Id, session: String, req: McpReqId },
 }
@@ -1144,6 +1147,7 @@ impl AgentRuntime {
                 let Some(t) = self.turns.iter_mut().find(|t| t.id == turn) else { return };
                 t.ended_ms = Some(now);
                 t.req = None;
+                let exited = matches!(&result, Err(e) if e.code == codes::AGENT_EXITED);
                 match result {
                     Ok(v) => {
                         let stop = StopReason::parse(v.get("stopReason").and_then(Value::as_str).unwrap_or("end_turn"));
@@ -1163,6 +1167,7 @@ impl AgentRuntime {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.message_entry = None;
                 }
+                self.mcp_turn_ended(turn, if exited { McpEnd::Exited } else { McpEnd::TurnEnded });
                 self.out.push(RuntimeEvent::TurnEnded { session, turn, stop, error });
             }
         }
@@ -1440,7 +1445,7 @@ impl AgentRuntime {
             }
             Gated::AgentPermission { id, req } => self.agent_permission(id, req, turn, inline, host),
             Gated::AgentQuestion { id, req } => self.agent_question(id, req, turn, inline),
-            Gated::Mcp { id, req } => self.mcp_pass(id, req),
+            Gated::Mcp { id, req, turn, .. } => self.mcp_pass(id, req, turn),
             // parked by `park_connection`, never gated
             Gated::Connection { .. } => {}
         }
