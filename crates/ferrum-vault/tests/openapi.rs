@@ -232,12 +232,24 @@ fn random_value(g: &mut Rng, depth: u32) -> Value {
         2 => Value::String("é".repeat(g.below(700) as usize)),
         3 => {
             let refs = ["#/components/schemas/A", "#/components/schemas/B", "#/components/x", "http://x", "#/components/schemas/A/properties/p"];
-            json!({"$ref": refs[g.below(5) as usize]})
+            // Now and then a ref over 1 KiB (to a name that exists, or to nothing).
+            match g.below(6) {
+                0 => json!({"$ref": format!("#/components/schemas/A/properties/{}", "L".repeat(1100 + g.below(2000) as usize))}),
+                1 => json!({"$ref": format!("#/components/schemas/{}", "M".repeat(300 + g.below(900) as usize))}),
+                _ => json!({"$ref": refs[g.below(5) as usize]}),
+            }
         }
         4 | 5 => Value::Array((0..g.below(4)).map(|_| random_value(g, depth + 1)).collect()),
         _ => {
             let keys = ["description", "summary", "properties", "items", "p", "$ref", "content", "schema"];
-            Value::Object((0..g.below(5)).map(|_| (keys[g.below(8) as usize].to_string(), random_value(g, depth + 1))).collect())
+            Value::Object(
+                (0..g.below(5))
+                    .map(|_| {
+                        let k = if g.below(12) == 0 { "K".repeat(1100 + g.below(3000) as usize) } else { keys[g.below(8) as usize].to_string() };
+                        (k, random_value(g, depth + 1))
+                    })
+                    .collect(),
+            )
         }
     }
 }
@@ -263,7 +275,7 @@ fn hostile_shapes_never_panic() {
         let versions = [json!("3.0.0"), json!("3.1.0"), json!("2.0"), json!(3)];
         let d = json!({"openapi": versions[g.below(4) as usize].clone(), "info": random_value(&mut g, 0),
             "paths": if g.below(10) == 0 { random_value(&mut g, 0) } else { Value::Object(paths) },
-            "components": {"schemas": {"A": random_value(&mut g, 0), "B": {"$ref": "#/components/schemas/A", "x": random_value(&mut g, 0)}}}});
+            "components": {"schemas": {"A": random_value(&mut g, 0), "M".repeat(400): {}, "B": {"$ref": "#/components/schemas/A", "x": random_value(&mut g, 0)}}}});
         let bytes = doc(d);
         if let Ok(r) = reduce(&bytes) {
             let mut cursor = None;
@@ -414,10 +426,25 @@ fn path_level_parameters_are_counted_before_they_are_copied() {
     let d = doc(json!({"openapi": "3.0.0", "paths": {"/a": item}}));
     let limit = 1 << 20;
     assert!(d.len() < limit && d.len() > 150 << 10, "{}", d.len());
-    assert_eq!(reduce_limited(&d, limit).unwrap_err(), OpenApiError::TooLarge);
+    assert_eq!(reduce_limited(&d, limit).unwrap_err(), OpenApiError::TooLargeReduced);
+    assert!(OpenApiError::TooLargeReduced.message().contains("shared parameters are copied"));
+    // The refusal comes before the copies that do not fit: 4 fit, the 5th is not made.
+    let (r, copies) = reduce_counting_copies(&d, limit);
+    assert_eq!(r.unwrap_err(), OpenApiError::TooLargeReduced);
+    assert_eq!(copies, 4, "copies made before the refusal");
     // One operation fits.
     let one = doc(json!({"openapi": "3.0.0", "paths": {"/a": {"parameters": item["parameters"].clone(), "get": {"responses": {}}}}}));
     assert!(reduce_limited(&one, limit).is_ok());
+}
+
+#[test]
+fn the_copy_check_is_pure_and_exact() {
+    assert_eq!(next_copy(100, 0, 50, 200), Some(50));
+    assert_eq!(next_copy(100, 50, 50, 200), Some(100));
+    assert_eq!(next_copy(100, 100, 1, 200), None);
+    assert_eq!(next_copy(100, 100, 0, 200), Some(100));
+    assert_eq!(next_copy(usize::MAX, 1, 1, usize::MAX), None);
+    assert_eq!(next_copy(1, usize::MAX, usize::MAX, usize::MAX), None);
 }
 
 #[test]
@@ -431,7 +458,7 @@ fn reduce_never_returns_what_save_would_refuse() {
     let d = doc(json!({"openapi": "3.0.0", "paths": paths}));
     let limit = 1 << 20;
     assert!(d.len() < limit, "{}", d.len());
-    assert_eq!(reduce_limited(&d, limit).unwrap_err(), OpenApiError::TooLarge);
+    assert_eq!(reduce_limited(&d, limit).unwrap_err(), OpenApiError::TooLargeReduced);
     // Under the limit the result is exactly what fits.
     let ok = reduce_limited(&d, 2 << 20).unwrap();
     assert!(serde_json::to_vec(&ok).unwrap().len() < 2 << 20);
@@ -507,8 +534,13 @@ fn what_was_cut_is_reported() {
     let r = reduce(&d).unwrap();
     assert_eq!((r.descriptions_cut, r.dropped_long_names, r.dropped_long_components), (0, 1, 1));
     let note = r.cut_note().unwrap();
-    assert!(note.contains("1 operations with names over 300") && note.contains("1 components with names over 256"), "{note}");
+    assert!(note.contains("1 operations with names over 300") && note.contains("1 components with names over 256 bytes"), "{note}");
     assert_eq!(reduce(&many(3)).unwrap().cut_note(), None);
+    // The bound is in bytes: 200 two-byte characters are 400 bytes.
+    let d = doc(json!({"openapi": "3.0.0", "paths": {}, "components": {"schemas": {"é".repeat(200): {}, "é".repeat(128): {}}}}));
+    let r = reduce(&d).unwrap();
+    assert_eq!(r.dropped_long_components, 1);
+    assert_eq!(r.components["schemas"].as_object().unwrap().len(), 1);
     // A stored document from before these fields loads.
     let mut v = serde_json::to_value(reduce(&many(1)).unwrap()).unwrap();
     v.as_object_mut().unwrap().remove("descriptions_cut");
@@ -517,8 +549,11 @@ fn what_was_cut_is_reported() {
 }
 
 #[test]
-fn hostile_sizes_hold_their_bounds() {
-    // Long keys, long refs, large arrays and wrong types: each bound is asserted.
+fn hostile_sizes_never_panic_and_stay_small() {
+    // A smoke test over odd shapes: whatever `reduce` accepts stays within the output bounds.
+    // The bounds themselves are pinned by their own tests: `a_ref_over_1_kib_*`,
+    // `a_long_component_name_*`, `a_resolved_ref_is_charged_*`, `path_level_parameters_*`,
+    // `output_nesting_*`, `nesting_just_under_*`, `an_operation_text_*`, `a_wide_ref_fan_out_*`.
     let long_key = "q".repeat(200_000);
     let big_array: Vec<Value> = (0..50_000).map(|i| json!(i)).collect();
     let cases = [
@@ -533,7 +568,7 @@ fn hostile_sizes_hold_their_bounds() {
             "components": {"parameters": {"p1": {"name": "x"}}}})),
     ];
     for (i, d) in cases.iter().enumerate() {
-        let Ok(r) = reduce(d) else { continue };
+        let r = reduce(d).unwrap_or_else(|e| panic!("case {i} is refused: {e:?}"));
         assert!(serde_json::to_vec(&r).unwrap().len() <= MAX_DOCUMENT_BYTES, "case {i}");
         for o in &r.operations {
             let v = operation(&r, &o.op).unwrap();

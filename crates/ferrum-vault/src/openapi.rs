@@ -69,7 +69,7 @@ impl Reduced {
             parts.push(format!("{} operations with names over {MAX_OPERATION_NAME} characters were left out", self.dropped_long_names));
         }
         if self.dropped_long_components > 0 {
-            parts.push(format!("{} components with names over {MAX_COMPONENT_NAME} characters were left out", self.dropped_long_components));
+            parts.push(format!("{} components with names over {MAX_COMPONENT_NAME} bytes were left out", self.dropped_long_components));
         }
         if self.descriptions_cut > 0 {
             parts.push(format!("{} descriptions were cut to {MAX_DESCRIPTION_CHARS} characters", self.descriptions_cut));
@@ -91,6 +91,9 @@ pub struct Operation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenApiError {
     TooLarge,
+    /// The document is within the limit but too large once its shared parameters are copied
+    /// into each operation, or once reduced.
+    TooLargeReduced,
     TooManyOperations(usize),
     NotJson,
     NotOpenApi3(String),
@@ -102,6 +105,7 @@ impl OpenApiError {
     pub fn message(&self) -> String {
         match self {
             OpenApiError::TooLarge => "The OpenAPI document is larger than 16 MiB.".into(),
+            OpenApiError::TooLargeReduced => "The OpenAPI document is too large once its shared parameters are copied into each operation.".into(),
             OpenApiError::TooManyOperations(n) => format!("The OpenAPI document has {n} operations; Ferrum reads at most {MAX_OPERATIONS}."),
             OpenApiError::NotJson => "Ferrum reads OpenAPI documents in JSON. Convert this one to JSON first.".into(),
             OpenApiError::NotOpenApi3(s) | OpenApiError::Invalid(s) => s.clone(),
@@ -194,6 +198,27 @@ pub fn reduce(bytes: &[u8]) -> Result<Reduced, OpenApiError> {
 /// of the interface.
 #[doc(hidden)]
 pub fn reduce_limited(bytes: &[u8], limit: usize) -> Result<Reduced, OpenApiError> {
+    reduce_inner(bytes, limit, &mut 0)
+}
+
+/// [`reduce_limited`] and the number of copies of path-level parameters it made. Not part of
+/// the interface (the tests pin that the size check comes before the copies).
+#[doc(hidden)]
+pub fn reduce_counting_copies(bytes: &[u8], limit: usize) -> (Result<Reduced, OpenApiError>, usize) {
+    let mut n = 0;
+    let r = reduce_inner(bytes, limit, &mut n);
+    (r, n)
+}
+
+/// Whether one more copy of `shared_len` bytes of parameters may be made: the document, the
+/// copies already made and this one must stay within `limit`. The new running total, or `None`.
+#[doc(hidden)]
+pub fn next_copy(doc_len: usize, copied: usize, shared_len: usize, limit: usize) -> Option<usize> {
+    let total = copied.checked_add(shared_len)?;
+    (doc_len.checked_add(total)? <= limit).then_some(total)
+}
+
+fn reduce_inner(bytes: &[u8], limit: usize, copies: &mut usize) -> Result<Reduced, OpenApiError> {
     if bytes.len() > limit {
         return Err(OpenApiError::TooLarge);
     }
@@ -255,10 +280,8 @@ pub fn reduce_limited(bytes: &[u8], limit: usize) -> Result<Reduced, OpenApiErro
                 dropped += 1;
                 continue;
             }
-            copied = copied.saturating_add(shared_len);
-            if bytes.len().saturating_add(copied) > limit {
-                return Err(OpenApiError::TooLarge);
-            }
+            copied = next_copy(bytes.len(), copied, shared_len, limit).ok_or(OpenApiError::TooLargeReduced)?;
+            *copies += 1;
             let mut parameters = shared.clone();
             if let Some(Value::Array(a)) = o.remove("parameters") {
                 parameters.extend(a);
@@ -312,7 +335,7 @@ pub fn reduce_limited(bytes: &[u8], limit: usize) -> Result<Reduced, OpenApiErro
     let r = Reduced { title, version, operations, components, dropped_long_names: dropped, descriptions_cut: cuts, dropped_long_components: long_components };
     // What `save` would write must fit what `load` reads.
     if json_len(&r) > limit {
-        return Err(OpenApiError::TooLarge);
+        return Err(OpenApiError::TooLargeReduced);
     }
     Ok(r)
 }
