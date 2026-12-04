@@ -741,6 +741,13 @@ fn an_unattended_switch_withdraws_the_waiting_calls() {
     let out = h.cli(json!({"type":"system","subtype":"status","permissionMode":"bypassPermissions"}));
     assert_eq!(cancels_of(&out, &cid), 1, "{out:?}");
     assert_eq!(h.b.hub.waiting_count(&h.sid), 0);
+    // the CLI, still running, gets its one answer for the call: an MCP error
+    let answers: Vec<Value> = lines(&out).into_iter().filter(|l| l["type"] == "control_response" && l["response"]["request_id"] == "m1").collect();
+    assert_eq!(answers.len(), 1, "{out:?}");
+    assert_eq!(answers[0]["response"]["subtype"], "success");
+    let r = &answers[0]["response"]["response"]["mcp_response"];
+    assert_eq!(r["id"], 1);
+    assert_eq!(r["error"]["message"], "Ferrum's tools are not available in a mode Ferrum did not choose.");
     let out = h.client(json!({"jsonrpc":"2.0","id":cid,"result":{"message":{"jsonrpc":"2.0","id":1,"result":{}}}}));
     assert!(out.iter().all(|o| !matches!(o, ClaudeOut::ToChild { .. })), "{out:?}");
 }

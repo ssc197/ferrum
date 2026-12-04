@@ -198,13 +198,30 @@ impl State {
         self.withdraw(|w| w.child == child, out);
     }
 
-    fn withdraw(&mut self, which: impl Fn(&Waiting) -> bool, out: &mut Vec<ClaudeOut>) {
+    /// The session's CLI, still running (`live`: its current process), switched into a mode
+    /// Ferrum did not choose: its calls are withdrawn at the client and each one that process
+    /// asked is answered once, with an MCP error (the CLI would otherwise wait for it).
+    pub(super) fn refuse_session(&mut self, sid: &str, live: Option<ChildId>, out: &mut Vec<ClaudeOut>) {
+        for (_, w) in self.withdraw(|w| w.sid == sid, out) {
+            if let (Some(rid), Some(child)) = (w.rid, live.filter(|c| *c == w.child)) {
+                let error = mcp_error(&w.mcp_id, code::INTERNAL_ERROR, "Ferrum's tools are not available in a mode Ferrum did not choose.");
+                out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, json!({ "mcp_response": error })) });
+            }
+        }
+    }
+
+    /// Withdraw the calls `which` picks at the client; they are returned (by client id).
+    fn withdraw(&mut self, which: impl Fn(&Waiting) -> bool, out: &mut Vec<ClaudeOut>) -> Vec<(String, Waiting)> {
         let mut gone: Vec<String> = self.waiting.iter().filter(|(_, w)| which(w)).map(|(k, _)| k.clone()).collect();
         gone.sort();
+        let mut calls = Vec::new();
         for k in gone {
-            self.waiting.remove(&k);
-            out.push(notify("$/cancel_request", json!({ "requestId": k })));
+            if let Some(w) = self.waiting.remove(&k) {
+                out.push(notify("$/cancel_request", json!({ "requestId": k })));
+                calls.push((k, w));
+            }
         }
+        calls
     }
 
     /// The title of a hub tool's call, remembering what its result row needs. `None`: not

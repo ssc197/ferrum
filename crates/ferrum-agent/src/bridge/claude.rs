@@ -1760,8 +1760,9 @@ impl ClaudeBridge {
                         out.push(ClaudeOut::ToChild { child, line: control_answer(&rid, deny("Claude Code switched to a mode Ferrum did not choose.", true, &perm.tool_use_id)) });
                     }
                 }
-                // a call forwarded before the switch is not answered by an allow now
-                self.hub.end_session(sid, out);
+                // a call forwarded before the switch is not answered by an allow now; the
+                // running CLI gets its answer (an error) at once
+                self.hub.refuse_session(sid, s.child, out);
                 let asking = s.controls.values().any(|c| matches!(c, Ctl::SetMode { req: None, mode: Mode::Ask }));
                 if let (Some(child), true, false) = (s.child, s.proc == Proc::Ready, asking) {
                     s.controls.insert(ctl.clone(), Ctl::SetMode { req: None, mode: Mode::Ask });
