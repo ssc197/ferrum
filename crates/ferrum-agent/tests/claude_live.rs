@@ -28,7 +28,8 @@
 //!   user's own settings already allow is never asked about; the CLI loads the
 //!   user's settings (`--setting-sources user`; hooks are off). The test prints the
 //!   tool names and MCP servers the session reports and stops at once if any MCP server
-//!   other than `ferrum` is present;
+//!   other than `ferrum` is present, or any tool outside the test's expected set is offered
+//!   (`FIRST_TOOLS`, `BRIDGE_TOOLS`: an allow list, since a denylist cannot know newer tools);
 //! - every environment variable whose name starts with `ANTHROPIC_`, and also
 //!   `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` and
 //!   `AWS_BEARER_TOKEN_BEDROCK`, is removed from the child's environment. `CLAUDE_CODE_OAUTH_TOKEN`
@@ -52,8 +53,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,7 @@ use ferrum_agent::project_config::SpawnGate;
 use ferrum_agent::protocol::StopReason;
 use ferrum_agent::registry::StdRunner;
 use ferrum_agent::runtime::{AgentRuntime, Choice, McpEnd, McpReqId, Purpose, RuntimeConfig, RuntimeEvent, TranscriptItem};
-use ferrum_agent::transport::{EnvSpec, SpawnSpec, SpawnTarget, Transport};
+use ferrum_agent::transport::{EnvSpec, ExitInfo, SpawnSpec, SpawnTarget, Supervisor, Transport};
 use ferrum_text::oplog::AgentId;
 use serde_json::{json, Value};
 
@@ -84,7 +85,13 @@ const PROMPT_WAIT: &str = "Call the tool wait of the MCP server ferrum and reply
 /// (`ToolSearch` stays on: the CLI needs it to find the MCP tools).
 const OFF_TOOLS: &[&str] = &[
     "Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit", "Task", "TodoWrite", "Agent", "Skill", "SlashCommand", "BashOutput", "KillShell", "LSP",
+    "ListMcpResourcesTool", "ReadMcpResourceTool", "Monitor", "TaskStop", "TaskOutput", "EnterWorktree", "ExitWorktree", "AskUserQuestion",
 ];
+/// The only tools `sdk_server_on_the_control_channel` may be offered: `ToolSearch`, the SDK
+/// server's `ping` and `wait`, and the tools of the stdio server of the same name (`fake_mcp`:
+/// `echo`, `add`, `env_probe`). Any other name in a `system/init` stops the run (a denylist
+/// cannot know the CLI's newer built-in tools).
+const FIRST_TOOLS: &[&str] = &["ToolSearch", "mcp__ferrum__ping", "mcp__ferrum__wait", "mcp__ferrum__echo", "mcp__ferrum__add", "mcp__ferrum__env_probe"];
 /// Every environment variable with this prefix is removed from the child (a sweep, not a list).
 const ENV_PREFIX_REMOVED: &str = "ANTHROPIC_";
 /// Stages whose `system/init` messages and permission questions describe the launch itself
@@ -360,8 +367,22 @@ impl Drop for Guard {
 
 /// The child's process group, for the signal handler (0: none to kill).
 static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
+/// A `claude` is being started and its group id is not stored yet (the spawning thread blocks
+/// the three signals; the handler, on another thread, waits for the store).
+static SPAWNING: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn kill_group_then_die(sig: libc::c_int) {
+    // a spawn in progress on another thread: wait for its group id (at most about 5 s; the
+    // spawning thread cannot run this handler, it blocks the signals)
+    let mut waited = 0;
+    while SPAWNING.load(Ordering::SeqCst) && waited < 500 {
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: 10_000_000 };
+        // nanosleep is async-signal-safe
+        unsafe {
+            libc::nanosleep(&ts, std::ptr::null_mut());
+        }
+        waited += 1;
+    }
     let g = CHILD_PGID.load(Ordering::SeqCst);
     if may_kill_group(g) {
         // only async-signal-safe calls from here on
@@ -397,6 +418,23 @@ fn kill_signals_set() -> libc::sigset_t {
     }
 }
 
+/// Runs `spawn` with SIGINT/SIGTERM/SIGHUP blocked on this thread and `SPAWNING` set, and
+/// stores the group id it returns before either is undone: a signal in that window either
+/// waits here (this thread) or waits in the handler (another thread) until the group is known.
+fn spawn_window<T>(spawn: impl FnOnce() -> (T, Option<i32>)) -> T {
+    let (blocked, old) = block_kill_signals();
+    SPAWNING.store(true, Ordering::SeqCst);
+    let (t, pgid) = spawn();
+    if let Some(g) = pgid {
+        CHILD_PGID.store(g, Ordering::SeqCst);
+    }
+    SPAWNING.store(false, Ordering::SeqCst);
+    if blocked {
+        restore_mask(&old);
+    }
+    t
+}
+
 /// Blocks SIGINT/SIGTERM/SIGHUP in this thread; returns whether it worked and the old mask.
 fn block_kill_signals() -> (bool, libc::sigset_t) {
     unsafe {
@@ -405,6 +443,16 @@ fn block_kill_signals() -> (bool, libc::sigset_t) {
         libc::sigemptyset(&mut old);
         let ok = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old) == 0;
         (ok, old)
+    }
+}
+
+/// This thread's signal mask.
+fn current_mask() -> libc::sigset_t {
+    unsafe {
+        let mut m: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut m);
+        libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut m);
+        m
     }
 }
 
@@ -553,7 +601,8 @@ fn sdk_server_on_the_control_channel() {
     // old mask back in `pre_exec`. If the test process dies without running Drop (SIGKILL,
     // abort), on Linux the kernel kills `claude` with it (`PR_SET_PDEATHSIG`); `fake_mcp` then
     // reads end-of-file on its stdin and exits.
-    let (blocked, old_mask) = block_kill_signals();
+    // (the mask the child gets back: this thread's before `spawn_window` blocks the signals)
+    let old_mask = current_mask();
     unsafe {
         cmd.pre_exec(move || {
             restore_mask(&old_mask);
@@ -565,13 +614,11 @@ fn sdk_server_on_the_control_channel() {
         });
     }
     install_kill_on_signal();
-    let spawned = cmd.spawn();
-    if let Ok(c) = &spawned {
-        CHILD_PGID.store(c.id() as i32, Ordering::SeqCst);
-    }
-    if blocked {
-        restore_mask(&old_mask);
-    }
+    let spawned = spawn_window(|| {
+        let r = cmd.spawn();
+        let pgid = r.as_ref().ok().map(|c| c.id() as i32);
+        (r, pgid)
+    });
     let child = spawned.expect("claude could not be started");
     let mut guard = Guard(Some(child));
     let (mut stdin, stdout, stderr) = {
@@ -629,7 +676,7 @@ fn sdk_server_on_the_control_channel() {
     let mut requested_version: Option<String> = None;
     let mut inits: Vec<InitMsg> = Vec::new();
     let mut tools_printed = false;
-    let mut abort_other_servers = false;
+    let mut abort: Option<String> = None;
     let mut asked: Vec<Asked> = Vec::new();
     let mut denied: Vec<String> = Vec::new();
     let mut ping_stages: Vec<u8> = Vec::new();
@@ -703,15 +750,23 @@ fn sdk_server_on_the_control_channel() {
                     }
                 }
                 inits.push(msg);
+                // (every name, compared as sent; printed only tidied)
+                let raw: Vec<String> = v["tools"].as_array().map(|a| a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default();
                 if !tools_printed {
                     tools_printed = true;
-                    let names: Vec<String> = v["tools"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(|x| tidy(x, 60)).take(80).collect()).unwrap_or_default();
-                    println!("L-- session tools: {} {names:?}", v["tools"].as_array().map(|a| a.len()).unwrap_or(0));
+                    let names: Vec<String> = raw.iter().map(|x| tidy(&scrub(x), 60)).take(80).collect();
+                    println!("L-- session tools: {} {names:?}", raw.len());
                     println!("L-- MCP servers other than ferrum: {} {others:?}", others.len());
                 }
                 if !others.is_empty() {
                     println!("L-- ABORT other MCP servers present: {others:?}");
-                    abort_other_servers = true;
+                    abort = Some("the session holds MCP servers other than ferrum".into());
+                    break;
+                }
+                let extra = unexpected_tools(&raw, FIRST_TOOLS);
+                if !extra.is_empty() {
+                    println!("L-- ABORT unexpected tools offered: {:?}", extra.iter().map(|x| tidy(&scrub(x), 60)).take(40).collect::<Vec<_>>());
+                    abort = Some("the CLI offers tools outside the expected set".into());
                     break;
                 }
             }
@@ -874,8 +929,8 @@ fn sdk_server_on_the_control_channel() {
     drop(stdin);
     guard.kill();
 
-    if abort_other_servers {
-        println!("L-- stopped: no verdicts are printed (the session holds MCP servers other than ferrum); the child was killed");
+    if let Some(why) = abort {
+        println!("L-- stopped: no verdicts are printed ({why}); the child was killed");
         return;
     }
 
@@ -1010,14 +1065,21 @@ struct BridgeObs {
     answers: HashMap<String, Vec<bool>>,
     /// `control_cancel_request` ids from the CLI.
     withdrawn: Vec<String>,
+    /// User messages sent to the CLI so far: the turn a line arrived in (stamped in the
+    /// capture's own order, however late it is read).
+    turn: u8,
+    /// Tools a `system/init` offered outside `BRIDGE_TOOLS` (tidied for printing).
+    unexpected: Vec<String>,
 }
 
 impl BridgeObs {
     /// One captured line (`{"child": n, "in": line}`: to the CLI; `"out"`: from it).
-    fn see(&mut self, v: &Value, stage: u8) {
+    fn see(&mut self, v: &Value) {
         if let Some(m) = v.get("in") {
             let rid = m["response"]["request_id"].as_str().unwrap_or("").to_string();
-            if m["type"] == "control_request" && m["request"]["subtype"] == "initialize" {
+            if m["type"] == "user" {
+                self.turn = self.turn.saturating_add(1);
+            } else if m["type"] == "control_request" && m["request"]["subtype"] == "initialize" {
                 self.init_sent = Some(m["request"].clone());
                 self.init_rid = m["request_id"].as_str().map(str::to_string);
             } else if m["type"] == "control_response" {
@@ -1042,7 +1104,7 @@ impl BridgeObs {
             }
             "system" if m["subtype"] == "init" => {
                 // one sent before turn 1 began describes the launch too
-                let mut msg = InitMsg { stage: stage.max(1), ..InitMsg::default() };
+                let mut msg = InitMsg { stage: self.turn.max(1), ..InitMsg::default() };
                 for s in m["mcp_servers"].as_array().into_iter().flatten() {
                     if s["name"] == "ferrum" {
                         msg.ferrum.push(FerrumEntry { status: s["status"].as_str().map(|x| tidy(x, 30)), source: s["source"].as_str().map(|x| tidy(x, 20)) });
@@ -1051,8 +1113,15 @@ impl BridgeObs {
                     }
                 }
                 self.inits.push(msg);
+                // (every name, compared as sent; kept only tidied)
+                let raw: Vec<String> = m["tools"].as_array().map(|a| a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).collect()).unwrap_or_default();
+                for t in unexpected_tools(&raw, BRIDGE_TOOLS) {
+                    if self.unexpected.len() < 40 {
+                        self.unexpected.push(tidy(&scrub(&t), 60));
+                    }
+                }
                 if self.tools.is_none() {
-                    self.tools = Some(m["tools"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(|x| tidy(x, 60)).take(80).collect()).unwrap_or_default());
+                    self.tools = Some(raw.iter().map(|x| tidy(&scrub(x), 60)).take(80).collect());
                 }
             }
             "control_request" if m["request"]["subtype"] == "mcp_message" => {
@@ -1064,7 +1133,7 @@ impl BridgeObs {
                 let method = msg["method"].as_str().unwrap_or("").to_string();
                 if method == "tools/call" {
                     if msg["params"]["name"] == "fetch" {
-                        self.fetch_rid.entry(stage).or_insert(rid);
+                        self.fetch_rid.entry(self.turn).or_insert(rid);
                     }
                 } else if self.fetch_rid.is_empty() && self.handshake.len() < 32 {
                     self.handshake_rids.insert(rid, self.handshake.len());
@@ -1074,7 +1143,7 @@ impl BridgeObs {
             "control_request" if m["request"]["subtype"] == "can_use_tool" => {
                 let r = &m["request"];
                 let tool = r["tool_name"].as_str().unwrap_or("");
-                if tool.starts_with("mcp__ferrum") {
+                if tool.starts_with("mcp__ferrum__") {
                     self.ask_rids.insert(rid, self.asks.len());
                     let clean = |s: &str| tidy(&scrub(s), 40);
                     self.asks.push(HubAsk { tool: tidy(&scrub(tool), 80), server: r["mcp_server"]["name"].as_str().map(clean), source: r["mcp_server"]["source"].as_str().map(clean), allowed: None });
@@ -1092,6 +1161,31 @@ impl BridgeObs {
             o.cli_withdrew = self.withdrawn.contains(rid);
         }
     }
+}
+
+/// The only tools `through_the_bridge` may be offered (a trailing `*`: a prefix); any other
+/// name in a `system/init` stops the run before a verdict.
+const BRIDGE_TOOLS: &[&str] = &["ToolSearch", "mcp__ferrum__*"];
+
+/// The tools of the CLI's `system/init` outside `allowed` (exact names, or a prefix ending in
+/// `*`), in order.
+fn unexpected_tools(tools: &[String], allowed: &[&str]) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|t| {
+            !allowed.iter().any(|a| match a.strip_suffix('*') {
+                Some(prefix) => t.starts_with(prefix),
+                None => t.as_str() == *a,
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Cards shown for a hub tool: the CLI's permission requests for a `mcp__ferrum__` tool that
+/// the bridge did not allow itself (it passed them on as a card; the test denies every card).
+fn hub_cards(asks: &[HubAsk]) -> usize {
+    asks.iter().filter(|a| a.allowed == Some(false)).count()
 }
 
 /// Whether the `initialize` control request Ferrum sent names exactly the hub's server
@@ -1121,7 +1215,8 @@ fn verdict_b1(sent: Option<&Value>, answered: Option<bool>, ready: bool, handsha
 
 /// The CLI's permission request for the hub tool came from `(ferrum, sdk)` and the
 /// bridge allowed it itself: no card, the call reached the app.
-fn verdict_b2(asks: &[HubAsk], cards: usize, calls: usize) -> (&'static str, String) {
+fn verdict_b2(asks: &[HubAsk], calls: usize) -> (&'static str, String) {
+    let cards = hub_cards(asks);
     let detail = format!(
         "permission requests for hub tools (tool, server, source, allowed by the bridge) {:?}; cards shown for hub tools {cards}; hub calls that reached the app {calls}",
         asks.iter().map(|a| (a.tool.clone(), a.server.clone(), a.source.clone(), a.allowed)).collect::<Vec<_>>()
@@ -1161,6 +1256,9 @@ fn held_detail(o: &HeldObs) -> String {
 /// Stop while the `fetch` call waits: the turn ends cancelled in time, the call ends once
 /// (Stopped), the CLI gets exactly one answer for it (an error), a later answer is refused.
 fn verdict_b4(o: &HeldObs) -> (&'static str, String) {
+    if !o.call {
+        return ("UNKNOWN", format!("the model never called fetch: nothing was in flight, Stop was not exercised; {}", held_detail(o)));
+    }
     let ok = o.call && o.ends == [McpEnd::Stopped] && o.in_time && o.stop == Some(StopReason::Cancelled) && o.cli_answers == [true] && !o.late_taken;
     (if ok { "PASS" } else { "FAIL" }, held_detail(o))
 }
@@ -1171,13 +1269,16 @@ fn verdict_b4(o: &HeldObs) -> (&'static str, String) {
 fn verdict_b5(o: &HeldObs) -> (&'static str, String) {
     let d = held_detail(o);
     if !o.call {
-        return ("FAIL", format!("the model never called fetch: nothing was in flight; {d}"));
+        return ("UNKNOWN", format!("the model never called fetch: nothing was in flight, the interrupt was not exercised; {d}"));
     }
     if !o.in_time || o.stop.is_none() {
         return ("FAIL", format!("the turn did not end in time after the interrupt while the call waited; {d}"));
     }
     if o.ends.len() != 1 || o.cli_answers.len() > 1 || o.late_taken {
         return ("FAIL", format!("the call did not have exactly one outcome; {d}"));
+    }
+    if o.cli_answers.iter().any(|error| !error) {
+        return ("FAIL", format!("the CLI got a success result for a call nobody answered; {d}"));
     }
     if o.cli_withdrew {
         return ("PASS", format!("the CLI withdrew the waiting call itself; {d}"));
@@ -1188,37 +1289,74 @@ fn verdict_b5(o: &HeldObs) -> (&'static str, String) {
     ("FAIL", format!("the CLI's call was neither withdrawn nor answered; {d}"))
 }
 
+/// The supervisors of the `claude` processes the bridge started (for the guard).
+type Children = Arc<Mutex<Vec<Arc<dyn Supervisor>>>>;
+
 /// The `claude` children of the bridge are started by the local spawner; this records each
-/// one's process group (the child leads its own) for the signal handler and the guard. The
-/// three signals are blocked on the spawning thread around the spawn and the store.
-struct RecordingSpawner;
+/// one's process group (the child leads its own) for the signal handler, inside the spawn
+/// window (`spawn_window`), and keeps its supervisor for the guard.
+struct RecordingSpawner(Children);
 
 impl Spawner for RecordingSpawner {
     fn spawn(&self, spec: &SpawnSpec, gate: Option<&SpawnGate>, cancelled: &dyn Fn() -> bool) -> Result<Transport, SpawnError> {
-        let (blocked, old) = block_kill_signals();
-        let t = LocalSpawner.spawn(spec, gate, cancelled);
-        if let Ok(t) = &t
-            && let Some(pid) = t.supervisor.as_ref().and_then(|s| s.pid())
-        {
-            CHILD_PGID.store(pid as i32, Ordering::SeqCst);
-        }
-        if blocked {
-            restore_mask(&old);
-        }
-        t
+        spawn_window(|| {
+            let mut t = LocalSpawner.spawn(spec, gate, cancelled);
+            let mut pgid = None;
+            if let Ok(t) = &mut t
+                && let Some(inner) = t.supervisor.take()
+            {
+                let pid = inner.pid().map(|p| p as i32).filter(|p| may_kill_group(*p));
+                pgid = pid;
+                let sup: Arc<dyn Supervisor> = Arc::new(RecordedChild { inner, pgid: pid.unwrap_or(0), cell: &CHILD_PGID });
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).push(sup.clone());
+                t.supervisor = Some(sup);
+            }
+            (t, pgid)
+        })
     }
 }
 
-/// Kills the recorded `claude` process group when dropped (normal end, failure, panic).
-struct GroupGuard;
+/// A `claude` the bridge started: its group id leaves `cell` (the signal handler's) BEFORE
+/// the bridge reaps it, so a pid the system reuses afterwards is never signalled.
+struct RecordedChild {
+    inner: Arc<dyn Supervisor>,
+    pgid: i32,
+    cell: &'static AtomicI32,
+}
+
+impl RecordedChild {
+    fn forget(&self) {
+        let _ = self.cell.compare_exchange(self.pgid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+impl Supervisor for RecordedChild {
+    fn wait_exit(&self) {
+        self.inner.wait_exit();
+    }
+    fn reap(&self) -> ExitInfo {
+        self.forget();
+        self.inner.reap()
+    }
+    fn kill(&self) {
+        // the inner supervisor signals the group only while the child is not reaped
+        self.inner.kill();
+    }
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+}
+
+/// Kills every `claude` the bridge started, with its group, when dropped (normal end,
+/// failure, panic): the handler's group id is cleared first, then each supervisor kills what
+/// it still owns (never a reaped, possibly reused, pid).
+struct GroupGuard(Children);
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        let g = CHILD_PGID.swap(0, Ordering::SeqCst);
-        if may_kill_group(g) {
-            unsafe {
-                libc::killpg(g, libc::SIGKILL);
-            }
+        CHILD_PGID.store(0, Ordering::SeqCst);
+        for s in self.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            s.kill();
         }
     }
 }
@@ -1239,7 +1377,8 @@ fn agent_text(rt: &AgentRuntime, sid: &str) -> String {
 ///
 /// The safety measures are those of `sdk_server_on_the_control_channel` (the gate before
 /// anything runs `claude`; the same environment removal; the built-in tools off; an abort
-/// at the first `system/init` that lists another MCP server; the process group killed on
+/// at a `system/init` that lists another MCP server or a tool outside `ToolSearch` and
+/// `mcp__ferrum__*`; the process group killed on
 /// drop, on SIGINT/SIGTERM/SIGHUP and at the hard timeout; `PR_SET_PDEATHSIG` from the
 /// spawn). The native lines are captured into a pipe and read in memory only (account
 /// fields removed by the bridge): nothing of the conversation is written to a file by the
@@ -1276,7 +1415,8 @@ fn through_the_bridge() {
     let template = SpawnSpec { program: program.clone(), args: vec![], env: EnvSpec { inherit: true, set: vec![], remove: removed }, cwd: cwd.clone(), target: SpawnTarget::Local, reaper: None, chosen_modes: Vec::new() };
     let mut cfg = ClaudeConfig::new(program, features, seam::seed());
     cfg.limits = limits;
-    cfg.spawner = Arc::new(RecordingSpawner);
+    let children: Children = Arc::default();
+    cfg.spawner = Arc::new(RecordingSpawner(children.clone()));
     cfg.hub.set(vec![live_hub()]);
 
     // 3. The capture: a pipe read on a thread into memory.
@@ -1295,7 +1435,7 @@ fn through_the_bridge() {
 
     // 4. The bridge and the runtime (the claude child starts with the session).
     install_kill_on_signal();
-    let group = GroupGuard;
+    let group = GroupGuard(children);
     let (transport, _stats) = seam::transport_with_capture(template, cfg, false, seam::MAX_CHILD_LINE, Some(capture)).expect("the bridge");
     let waker: Waker = Arc::new(|| {});
     let conn = AgentConnection::start(transport, ConnectionConfig::default(), waker).expect("the connection");
@@ -1314,14 +1454,14 @@ fn through_the_bridge() {
     let mut sid = String::new();
     let mut asked_session = false;
     let mut ready = false;
-    let (mut list_calls, mut list_answered, mut hub_cards) = (0usize, 0usize, 0usize);
+    let (mut list_calls, mut list_answered) = (0usize, 0usize);
     let mut turn1: Option<StopReason> = None;
     let mut turn1_text = String::new();
     let mut held: HashMap<u8, (Option<McpReqId>, HeldObs)> = HashMap::new();
     let mut call_due: Option<Instant> = None;
     let mut end_due: Option<Instant> = None;
     let mut settle_until: Option<Instant> = None;
-    let mut aborted = false;
+    let mut aborted: Option<&str> = None;
     let mut tools_printed = false;
     let mut timed_out = false;
     let mut failed: Option<String> = None;
@@ -1330,7 +1470,7 @@ fn through_the_bridge() {
 
     loop {
         while let Ok(v) = crx.try_recv() {
-            obs.see(&v, stage);
+            obs.see(&v);
         }
         if !tools_printed && let Some(t) = &obs.tools {
             tools_printed = true;
@@ -1339,7 +1479,12 @@ fn through_the_bridge() {
         }
         if !obs.others.is_empty() {
             println!("B-- ABORT other MCP servers present: {:?}", obs.others);
-            aborted = true;
+            aborted = Some("the session holds MCP servers other than ferrum");
+            break;
+        }
+        if !obs.unexpected.is_empty() {
+            println!("B-- ABORT unexpected tools offered: {:?}", obs.unexpected);
+            aborted = Some("the CLI offers tools outside ToolSearch and mcp__ferrum__*");
             break;
         }
         let now = Instant::now();
@@ -1415,10 +1560,7 @@ fn through_the_bridge() {
                     }
                 }
                 RuntimeEvent::PermissionNeeded(p) => {
-                    let what = format!("{} {:?}", p.title, p.facts);
-                    if what.contains("ferrum") || what.contains("list_connections") || what.contains("fetch") {
-                        hub_cards += 1;
-                    }
+                    // (B2 counts hub cards from the CLI's own permission requests, not from here)
                     println!("B-- card shown and denied: {}", tidy(&scrub(&p.title), 120));
                     rt.answer(p.id, &Choice::Deny, Some(p.sig), &mut host);
                 }
@@ -1470,14 +1612,15 @@ fn through_the_bridge() {
             o.late_taken = rt.answer_mcp(*r, json!({"jsonrpc": "2.0", "id": 0, "result": {"content": []}}));
         }
     }
-    drop(rt);
+    // the group first (its supervisors still own the children), then the bridge
     drop(group);
+    drop(rt);
     while let Ok(v) = crx.try_recv() {
-        obs.see(&v, stage);
+        obs.see(&v);
     }
 
-    if aborted {
-        println!("B-- stopped: no verdicts are printed (the session holds MCP servers other than ferrum); the child was killed");
+    if let Some(why) = aborted {
+        println!("B-- stopped: no verdicts are printed ({why}); the child was killed");
         return;
     }
     if let Some(f) = &failed {
@@ -1488,7 +1631,7 @@ fn through_the_bridge() {
     }
     let (v, d) = verdict_b1(obs.init_sent.as_ref(), obs.init_answered, ready, &obs.handshake, &obs.inits);
     line("B1 initialize", v, d);
-    let (v, d) = verdict_b2(&obs.asks, hub_cards, list_calls + held.values().filter(|h| h.1.call).count());
+    let (v, d) = verdict_b2(&obs.asks, list_calls + held.values().filter(|h| h.1.call).count());
     line("B2 auto-allow", v, d);
     let (v, d) = verdict_b3(list_calls, list_answered, turn1_text.contains(&nonce), turn1.as_ref());
     line("B3 call", v, d);
@@ -1891,18 +2034,17 @@ mod bridge_verdicts {
     #[test]
     fn b2_passes_only_on_an_sdk_request_the_bridge_allowed_without_a_card() {
         let ok = [ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), Some(true))];
-        assert_eq!(verdict_b2(&ok, 0, 1).0, "PASS");
-        assert_eq!(verdict_b2(&ok, 1, 1).0, "FAIL", "a card was shown");
-        assert_eq!(verdict_b2(&ok, 0, 0).0, "FAIL", "the call never reached the app");
-        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("dynamic"), Some(true))], 0, 1).0, "FAIL", "not sdk");
-        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), None, Some(true))], 0, 1).0, "FAIL", "no source");
-        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", None, Some("sdk"), Some(true))], 0, 1).0, "FAIL", "no server");
-        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), Some(false))], 0, 1).0, "FAIL", "denied");
-        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), None)], 0, 1).0, "FAIL", "unanswered");
-        let (v, d) = verdict_b2(&[], 0, 1);
+        assert_eq!(verdict_b2(&ok, 1).0, "PASS");
+        assert_eq!(verdict_b2(&ok, 0).0, "FAIL", "the call never reached the app");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("dynamic"), Some(true))], 1).0, "FAIL", "not sdk");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), None, Some(true))], 1).0, "FAIL", "no source");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", None, Some("sdk"), Some(true))], 1).0, "FAIL", "no server");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), Some(false))], 1).0, "FAIL", "denied");
+        assert_eq!(verdict_b2(&[ask("mcp__ferrum__list_connections", Some("ferrum"), Some("sdk"), None)], 1).0, "FAIL", "unanswered");
+        let (v, d) = verdict_b2(&[], 1);
         assert_eq!(v, "UNKNOWN", "never asked: the auto-allow was not exercised");
         assert!(d.contains("never asked"), "{d}");
-        assert_eq!(verdict_b2(&[], 0, 0).0, "FAIL");
+        assert_eq!(verdict_b2(&[], 0).0, "FAIL");
     }
 
     #[test]
@@ -1924,7 +2066,9 @@ mod bridge_verdicts {
         assert_eq!(verdict_b4(&stopped()).0, "PASS");
         // the CLI may also withdraw after the answer: still one outcome
         assert_eq!(verdict_b4(&HeldObs { cli_withdrew: true, ..stopped() }).0, "PASS");
-        assert_eq!(verdict_b4(&HeldObs { call: false, ..stopped() }).0, "FAIL", "no call");
+        let (v, d) = verdict_b4(&HeldObs { call: false, ends: vec![], stop: Some(StopReason::Cancelled), cli_answers: vec![], ..stopped() });
+        assert_eq!(v, "UNKNOWN", "the model never called fetch: nothing was in flight");
+        assert!(d.contains("never called"), "{d}");
         assert_eq!(verdict_b4(&HeldObs { ends: vec![], ..stopped() }).0, "FAIL", "never ended");
         assert_eq!(verdict_b4(&HeldObs { ends: vec![McpEnd::Stopped, McpEnd::AgentStoppedWaiting], ..stopped() }).0, "FAIL", "ended twice");
         assert_eq!(verdict_b4(&HeldObs { ends: vec![McpEnd::AgentStoppedWaiting], ..stopped() }).0, "FAIL", "not by Stop");
@@ -1946,7 +2090,11 @@ mod bridge_verdicts {
         let (v, d) = verdict_b5(&with_turn);
         assert_eq!(v, "PASS");
         assert!(d.contains("did not withdraw"), "{d}");
-        assert_eq!(verdict_b5(&HeldObs { call: false, ..withdrawn.clone() }).0, "FAIL", "no call");
+        let (v, d) = verdict_b5(&HeldObs { call: false, ends: vec![], cli_withdrew: false, ..withdrawn.clone() });
+        assert_eq!(v, "UNKNOWN", "the model never called fetch: nothing was in flight");
+        assert!(d.contains("never called"), "{d}");
+        assert_eq!(verdict_b5(&HeldObs { cli_answers: vec![false], ..withdrawn.clone() }).0, "FAIL", "withdrawn, but the CLI got a success result for it");
+        assert_eq!(verdict_b5(&HeldObs { cli_answers: vec![true], ..withdrawn.clone() }).0, "PASS", "withdrawn after one error answer");
         assert_eq!(verdict_b5(&HeldObs { in_time: false, ..withdrawn.clone() }).0, "FAIL", "the turn stayed open");
         assert_eq!(verdict_b5(&HeldObs { stop: None, ..withdrawn.clone() }).0, "FAIL", "the turn never ended");
         assert_eq!(verdict_b5(&HeldObs { ends: vec![], ..withdrawn.clone() }).0, "FAIL", "no end in the runtime");
@@ -1968,17 +2116,19 @@ mod bridge_verdicts {
             json!({"child": 1, "out": {"type": "system", "subtype": "init", "tools": ["ToolSearch"], "mcp_servers": [{"name": "ferrum", "status": "connected", "source": "sdk"}]}}),
             json!({"child": 1, "out": {"type": "control_request", "request_id": "p1", "request": {"subtype": "can_use_tool", "tool_name": "mcp__ferrum__list_connections", "mcp_server": {"name": "ferrum", "source": "sdk"}}}}),
             json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": "p1", "response": {"behavior": "allow"}}}}),
+            json!({"child": 1, "in": {"type": "user", "message": {"role": "user", "content": "list"}}}),
         ];
         for l in &lines {
-            o.see(l, 1);
+            o.see(l);
         }
         let held = [
+            json!({"child": 1, "in": {"type": "user", "message": {"role": "user", "content": "fetch"}}}),
             json!({"child": 1, "out": {"type": "control_request", "request_id": "m9", "request": {"subtype": "mcp_message", "server_name": "ferrum", "message": {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "fetch"}}}}}),
             json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": "m9", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 4, "error": {"code": -32603, "message": "x"}}}}}}),
             json!({"child": 1, "out": {"type": "control_cancel_request", "request_id": "m9"}}),
         ];
         for l in &held {
-            o.see(l, 2);
+            o.see(l);
         }
         assert!(o.init_sent.as_ref().is_some_and(initialize_names_hub));
         assert_eq!(o.init_answered, Some(true));
@@ -1991,11 +2141,109 @@ mod bridge_verdicts {
         o.held(2, &mut h);
         assert_eq!((h.cli_answers, h.cli_withdrew), (vec![true], true));
         // another MCP server in system/init is seen (the run aborts on it)
-        o.see(&json!({"child": 1, "out": {"type": "system", "subtype": "init", "mcp_servers": [{"name": "github", "status": "connected"}]}}), 1);
+        o.see(&json!({"child": 1, "out": {"type": "system", "subtype": "init", "mcp_servers": [{"name": "github", "status": "connected"}]}}));
         assert_eq!(o.others.len(), 1);
         // a system/init before turn 1 counts for the launch
         let mut early = BridgeObs::default();
-        early.see(&lines[4], 0);
+        early.see(&lines[4]);
         assert_eq!(verdict_l3(&early.inits).0, "PASS");
+    }
+
+    /// The capture is drained late (here: all of it after the main loop reached stage 5): each
+    /// `fetch` call is still filed under the turn it arrived in.
+    #[test]
+    fn fetch_calls_are_filed_under_the_turn_they_arrived_in() {
+        let user = |t: &str| json!({"child": 1, "in": {"type": "user", "message": {"role": "user", "content": t}}});
+        let fetch = |rid: &str, id: u64| json!({"child": 1, "out": {"type": "control_request", "request_id": rid, "request": {"subtype": "mcp_message", "server_name": "ferrum", "message": {"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "fetch"}}}}});
+        let err = |rid: &str| json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"mcp_response": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "x"}}}}}});
+        let lines = [user("list"), user("fetch"), fetch("m2", 2), err("m2"), user("fetch"), fetch("m3", 3), json!({"child": 1, "out": {"type": "control_cancel_request", "request_id": "m3"}}), user("OK")];
+        let mut o = BridgeObs::default();
+        for l in &lines {
+            o.see(l);
+        }
+        let mut h2 = HeldObs::default();
+        o.held(2, &mut h2);
+        assert_eq!((h2.cli_answers, h2.cli_withdrew), (vec![true], false), "stage 2: Stop's one error answer");
+        let mut h3 = HeldObs::default();
+        o.held(3, &mut h3);
+        assert_eq!((h3.cli_answers, h3.cli_withdrew), (vec![], true), "stage 3: withdrawn, not stage 2's answers");
+    }
+
+    /// A card is counted for a hub tool only from the CLI's own permission request for a
+    /// `mcp__ferrum__` tool that the bridge did not allow itself (the test denies every card):
+    /// never from a card's title or facts.
+    #[test]
+    fn hub_cards_come_from_the_permission_requests_only() {
+        let mut o = BridgeObs::default();
+        let ask_line = |rid: &str, tool: &str| json!({"child": 1, "out": {"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": tool, "input": {"url": "fetch ferrum list_connections"}, "mcp_server": {"name": "ferrum", "source": "sdk"}}}});
+        let answer = |rid: &str, behavior: &str| json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"behavior": behavior}}}});
+        // a denied card of another tool that mentions fetch and ferrum: not a hub card
+        for l in [ask_line("p1", "WebFetch"), answer("p1", "deny"), ask_line("p2", "mcp__ferrum_x__fetch"), answer("p2", "deny")] {
+            o.see(&l);
+        }
+        assert_eq!(hub_cards(&o.asks), 0);
+        assert_eq!(verdict_b2(&o.asks, 1).0, "UNKNOWN");
+        // the hub tools allowed by the bridge (one of them `fetch`): no card
+        for l in [ask_line("p3", "mcp__ferrum__list_connections"), answer("p3", "allow"), ask_line("p5", "mcp__ferrum__fetch"), answer("p5", "allow")] {
+            o.see(&l);
+        }
+        assert_eq!(hub_cards(&o.asks), 0);
+        assert_eq!(verdict_b2(&o.asks, 1).0, "PASS");
+        // the hub tool answered deny: the card was shown (and denied by the test)
+        for l in [ask_line("p4", "mcp__ferrum__fetch"), answer("p4", "deny")] {
+            o.see(&l);
+        }
+        assert_eq!(hub_cards(&o.asks), 1);
+        let (v, d) = verdict_b2(&o.asks, 2);
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("card"), "{d}");
+    }
+
+    /// The handler's group id is cleared before the bridge reaps a `claude` (a reaped pid can
+    /// be reused), and only when it is that child's.
+    #[test]
+    fn a_recorded_child_leaves_the_handler_before_it_is_reaped() {
+        static CELL: AtomicI32 = AtomicI32::new(0);
+        struct Inner(Mutex<Vec<i32>>);
+        impl Supervisor for Inner {
+            fn wait_exit(&self) {}
+            fn reap(&self) -> ExitInfo {
+                self.0.lock().unwrap().push(CELL.load(Ordering::SeqCst));
+                ExitInfo::default()
+            }
+            fn kill(&self) {
+                self.0.lock().unwrap().push(-1);
+            }
+            fn pid(&self) -> Option<u32> {
+                Some(4242)
+            }
+        }
+        let inner = Arc::new(Inner(Mutex::new(Vec::new())));
+        let c = RecordedChild { inner: inner.clone(), pgid: 4242, cell: &CELL };
+        CELL.store(4242, Ordering::SeqCst);
+        c.kill();
+        assert_eq!(CELL.load(Ordering::SeqCst), 4242, "a kill of a live child keeps it");
+        c.reap();
+        assert_eq!(*inner.0.lock().unwrap(), vec![-1, 0], "cleared before the reap");
+        // a newer child's id is left alone
+        CELL.store(5151, Ordering::SeqCst);
+        c.reap();
+        assert_eq!(CELL.load(Ordering::SeqCst), 5151);
+    }
+
+    /// Both live tests stop when the CLI offers any tool outside their expected set.
+    #[test]
+    fn any_tool_outside_the_expected_set_aborts() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(unexpected_tools(&names(&["ToolSearch", "mcp__ferrum__list_connections", "mcp__ferrum__fetch"]), BRIDGE_TOOLS).is_empty());
+        assert!(unexpected_tools(&[], BRIDGE_TOOLS).is_empty());
+        assert_eq!(unexpected_tools(&names(&["ToolSearch", "Monitor"]), BRIDGE_TOOLS), names(&["Monitor"]), "one extra built-in");
+        assert_eq!(unexpected_tools(&names(&["mcp__github__create_issue", "ToolSearch"]), BRIDGE_TOOLS), names(&["mcp__github__create_issue"]), "an MCP tool of another server");
+        assert_eq!(unexpected_tools(&names(&["mcp__ferrum_x__fetch"]), BRIDGE_TOOLS), names(&["mcp__ferrum_x__fetch"]), "not the ferrum server");
+        assert_eq!(unexpected_tools(&names(&["toolsearch"]), BRIDGE_TOOLS), names(&["toolsearch"]), "exact names");
+        let first = names(&["ToolSearch", "mcp__ferrum__ping", "mcp__ferrum__wait", "mcp__ferrum__echo", "mcp__ferrum__add", "mcp__ferrum__env_probe"]);
+        assert!(unexpected_tools(&first, FIRST_TOOLS).is_empty());
+        assert_eq!(unexpected_tools(&names(&["mcp__ferrum__fetch", "EnterWorktree"]), FIRST_TOOLS), names(&["mcp__ferrum__fetch", "EnterWorktree"]), "the first test allows only its own five tools");
+        assert_eq!(unexpected_tools(&names(&["mcp__other__ping"]), FIRST_TOOLS), names(&["mcp__other__ping"]));
     }
 }

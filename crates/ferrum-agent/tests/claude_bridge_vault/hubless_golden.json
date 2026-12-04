@@ -1,0 +1,46 @@
+{
+  "recorded_from": "commit ca2ec52 (the code before the attachment): tests/claude_bridge.rs harness with features.mcp_config = true, script {\"turns\": [[{\"text\": \"OK\"}]]}, one prompt; session id, root and temp dir replaced; get_context_usage left out (it follows the turn at its own time)",
+  "argv": [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+    "--verbose",
+    "--permission-prompt-tool",
+    "stdio",
+    "--include-partial-messages",
+    "--permission-mode",
+    "manual",
+    "--session-id",
+    "<sid>",
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config",
+    "--settings",
+    "{\"disableAllHooks\":true}",
+    "--append-system-prompt=You are running inside the Ferrum editor. Files you write with fs/write_text_file are applied to the user's open editor buffers as unsaved changes for review; they are NOT on disk until the user saves. Commands you run see the files on disk. Read files with fs/read_text_file to see the user's unsaved edits."
+  ],
+  "received": [
+    {
+      "request": {
+        "subtype": "initialize"
+      },
+      "request_id": "ferrum-1",
+      "type": "control_request"
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "text": "Reply with the single word OK",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      },
+      "parent_tool_use_id": null,
+      "type": "user"
+    }
+  ]
+}

@@ -194,6 +194,20 @@ fn vault_initialize_names_the_server() {
     assert_eq!(inits[1], json!({"subtype": "initialize"}));
 }
 
+/// The fake reports an SDK server `failed` when the bridge's answer to its handshake is an
+/// error (here: the CLI's `initialize` carries the id `1.5`, which the bridge refuses with an
+/// MCP error), so "it reports it connected" above says that the bridge's handshake worked.
+#[test]
+fn vault_a_broken_handshake_is_reported_failed() {
+    let mut h = hub_start(json!({"mcp_handshake_id": 1.5}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "hi").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    let st = h.rt.session(&sid).unwrap().mcp_status.clone();
+    assert!(st.iter().any(|(n, s, _)| n == "ferrum" && s == "failed"), "{st:?}");
+    assert!(!st.iter().any(|(n, s, _)| n == "ferrum" && s == "connected"), "{st:?}");
+}
+
 #[test]
 fn vault_the_handshake_before_the_session_is_answered() {
     let mut h = hub_start(json!({}));
@@ -472,8 +486,47 @@ fn vault_a_withdrawn_call_is_cancelled_in_the_runtime() {
     assert_eq!(h.mcp_events(), 0, "{:?}", h.events);
 }
 
+/// The interrupt alone (the runtime does not answer the call first: only `session/cancel`
+/// reaches the bridge) while a call waits, and the CLI does NOT withdraw it: the turn ends,
+/// the call ends once in the runtime, the CLI gets exactly one answer for it (an error), and
+/// nothing of it arrives in the next turn.
+#[test]
+fn vault_an_interrupt_with_the_call_unanswered_and_not_withdrawn() {
+    let mut h = hub_start(json!({"turns": [[call("fetch", json!(7)), {"wait_interrupt": [interrupted()]}], [{"text": "second"}]]}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "fetch").unwrap();
+    let (req, _) = h.mcp_request();
+    let rid = h.rid_of(&json!(7));
+    h.rt.connection().notify("session/cancel", json!({ "sessionId": sid }));
+    let why = h.mcp_cancelled(req);
+    assert!(matches!(why, McpEnd::TurnEnded | McpEnd::Stopped), "{why:?}");
+    let (stop, err) = h.turn_end();
+    assert!(stop.is_some() && err.is_none(), "{stop:?} {err:?}");
+    assert!(h.cli_got(|v| v["response"]["request_id"] == rid));
+    let a = h.answers_to(&rid);
+    assert_eq!(a.len(), 1, "{a:?}");
+    let r = &a[0]["response"];
+    assert!(r["subtype"] == "error" || (r["response"]["mcp_response"]["error"].is_object() && r["response"]["mcp_response"].get("result").is_none()), "{r}");
+    assert!(!h.cli_log().iter().any(|l| l.get("ctl_cancel_sent").is_some()), "the CLI did not withdraw it");
+    assert!(!h.rt.answer_mcp(req, result(&json!(7), "late")), "a late answer reaches nobody");
+    h.rt.prompt(&sid, "next").unwrap();
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert_eq!(h.last_text(&sid), "second");
+    assert_eq!(h.answers_to(&rid).len(), 1);
+    assert_eq!(h.mcp_events(), 0, "{:?}", h.events);
+}
+
 /// The process that made a call is gone and its session resumed in a new one: the call
 /// ended once, a late answer reaches nobody, the new process gets nothing for it.
+///
+/// The bridge's other guard, "an answer is written only to the process that asked"
+/// (`hub_client_response`), is not reached here and no real sequence reaches it: every path
+/// that changes a session's process (exit, close, eviction, a stalled input, an unattended
+/// switch) withdraws that process's waiting calls first, and lines of a process the session
+/// no longer owns are dropped before they are read, so a call is never still listed for a
+/// process that is no longer the session's. The unit test
+/// `hub_tests::a_late_answer_never_reaches_a_new_process` covers it by setting the state
+/// directly.
 #[test]
 fn vault_a_late_answer_after_the_process_was_replaced_reaches_nobody() {
     let mut h = hub_start(json!({"turns": [[call("fetch", json!(7)), {"exit": 3}]], "resume_turns": [[{"text": "resumed"}]]}));
@@ -580,31 +633,30 @@ fn vault_mcp_message_bounds_and_ids() {
     assert!(h.rt.is_alive());
 }
 
-/// With the hub cell empty (the default) nothing changes: the launch, the `initialize`
-/// control request and every line the CLI receives are those of a connection without the
-/// safe launch's `--mcp-config` (every test of `claude_bridge.rs`), and an `mcp_message`
-/// from the CLI is refused without reaching the app.
+/// With the hub cell empty (the default) nothing changes: the launch and every line the CLI
+/// receives are those the code BEFORE the attachment sent (a transcript recorded at commit
+/// ca2ec52 with the same harness, script and prompt: `hubless_golden.json`), and an
+/// `mcp_message` from the CLI is refused without reaching the app.
 #[test]
 fn vault_without_the_hub_every_message_is_as_before() {
+    let golden: Value = serde_json::from_str(include_str!("hubless_golden.json")).unwrap();
     let script = json!({"turns": [[{"text": "OK"}]]});
-    // (the context meter's `get_context_usage` follows the turn at its own time)
-    let received = |h: &H| -> Vec<Value> { h.cli_log().iter().filter_map(|l| l.get("in").cloned()).filter(|v| v["request"]["subtype"] != "get_context_usage").collect() };
-    // before: the harness of every older test
-    let mut a = start(script.clone(), |_| {});
-    let sa = a.session();
-    a.rt.prompt(&sa, "Reply with the single word OK").unwrap();
-    assert_eq!(a.turn_end().0, Some(StopReason::EndTurn));
-    // now: the safe launch complete, the cell empty
+    // the safe launch complete, the cell empty
     let mut b = vstart(script, false, vec![], |_| {});
     let sb = b.session();
     b.rt.prompt(&sb, "Reply with the single word OK").unwrap();
     assert_eq!(b.turn_end().0, Some(StopReason::EndTurn));
-    assert_eq!(initialize_requests(&b), vec![json!({"subtype": "initialize"})]);
-    assert_eq!(normalized(&a.launches()[0]), normalized(&b.launches()[0]));
-    let (ra, rb) = (received(&a), received(&b));
-    let norm = |v: &[Value], sid: &str| v.iter().map(|x| x.to_string().replace(sid, "<sid>")).collect::<Vec<_>>();
-    assert_eq!(norm(&ra, &sa), norm(&rb, &sb));
     assert_eq!(b.agent_text(&sb), "OK");
+    // only what must differ is replaced: the session id, the root and the temp directory
+    let root = b.root.to_string_lossy().into_owned();
+    let dir = b.root.parent().unwrap().to_string_lossy().into_owned();
+    let norm = |s: &str| s.replace(&sb, "<sid>").replace(&root, "<root>").replace(&dir, "<dir>");
+    let argv: Vec<String> = b.launches()[0].iter().map(|a| norm(a)).collect();
+    let want_argv: Vec<String> = golden["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+    assert_eq!(argv, want_argv);
+    // (the context meter's `get_context_usage` follows the turn at its own time)
+    let received: Vec<Value> = b.cli_log().iter().filter_map(|l| l.get("in").cloned()).filter(|v| v["request"]["subtype"] != "get_context_usage").map(|v| serde_json::from_str(&norm(&v.to_string())).unwrap()).collect();
+    assert_eq!(Value::Array(received), golden["received"]);
     // the CLI talks MCP anyway: refused, nothing reaches the app
     let mut c = vstart(json!({"turns": [[{"mcp_call": {"name": "fetch", "arguments": {}}, "id": 7}]]}), false, vec![], |_| {});
     let sc = c.session();

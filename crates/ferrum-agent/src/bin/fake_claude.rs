@@ -48,7 +48,10 @@
 //! control request names `sdkMcpServers`) or `"none"`: early, before answering the
 //! `initialize` it sends `initialize`, `notifications/initialized` and `tools/list` for each
 //! named server and waits for each answer (logged; `{"init_answered": true}` follows);
-//! `system/init` then lists each as `{"name", "status": "connected", "source": "sdk"}`.
+//! `system/init` then lists each as `{"name", "status", "source": "sdk"}`: `connected`, or
+//! `failed` when the answer to its `initialize` or `tools/list` was an error (a control
+//! error or an MCP error) or did not come in time. `"mcp_handshake_id": x` gives that
+//! `initialize` the JSON-RPC id `x` (a test breaks the handshake with an id Ferrum refuses).
 //!
 //! At start the fake logs its environment variable NAMES (`env_names`) and, for each entry
 //! of `FAKE_CLAUDE_ENV_NEEDLES` (a `;`-separated list given by the test), whether any
@@ -91,6 +94,10 @@ struct Fake {
     mcp_sent: HashSet<String>,
     /// Compact JSON-RPC id of a sent message → its request id (for `ctl_cancel`).
     mcp_ids: HashMap<String, String>,
+    /// Handshake requests (`initialize`, `tools/list`) still unanswered: request id → server.
+    handshake: HashMap<String, String>,
+    /// SDK servers whose handshake got an error or no answer in time (reported `failed`).
+    sdk_failed: HashSet<String>,
 }
 
 enum Wait {
@@ -176,6 +183,9 @@ impl Fake {
                 let server = s.get("server").and_then(Value::as_str).unwrap_or("ferrum").to_string();
                 let (text, id) = self.mcp_text(&s);
                 let rid = self.mcp_send(&server, text.as_deref(), id);
+                if s.get("handshake").and_then(Value::as_bool) == Some(true) {
+                    self.handshake.insert(rid.clone(), server);
+                }
                 if s.get("nowait").and_then(Value::as_bool) != Some(true) {
                     let quiet = s.get("quiet").and_then(Value::as_bool) == Some(true);
                     self.waiting = Some((Wait::Mcp { rid, quiet, deadline: Instant::now() + MCP_TIMEOUT }, steps));
@@ -288,6 +298,11 @@ impl Fake {
             Some(m) if ok => format!("mcp:{m}"),
             _ => "mcp:control_error".to_string(),
         };
+        if let Some(server) = self.handshake.remove(rid)
+            && (!ok || v.pointer("/response/response/mcp_response/error").is_some())
+        {
+            self.sdk_failed.insert(server);
+        }
         if matches!(&self.waiting, Some((Wait::Mcp { rid: r, .. }, _)) if r == rid)
             && let Some((Wait::Mcp { quiet, .. }, rest)) = self.waiting.take()
         {
@@ -308,8 +323,11 @@ impl Fake {
     /// No MCP answer in time: the step ends with the text `mcp:timeout`.
     fn mcp_timeout(&mut self) {
         if matches!(&self.waiting, Some((Wait::Mcp { .. }, _)))
-            && let Some((Wait::Mcp { quiet, .. }, rest)) = self.waiting.take()
+            && let Some((Wait::Mcp { rid, quiet, .. }, rest)) = self.waiting.take()
         {
+            if let Some(server) = self.handshake.remove(&rid) {
+                self.sdk_failed.insert(server);
+            }
             let mut s = if quiet { Vec::new() } else { vec![json!({ "text": "mcp:timeout" })] };
             s.extend(rest);
             self.steps(s);
@@ -357,9 +375,13 @@ impl Fake {
                                 // runs yet: no result line)
                                 let mut s = Vec::new();
                                 for n in &servers {
-                                    s.push(json!({"mcp_initialize": true, "server": n, "quiet": true}));
+                                    let mut init = json!({"mcp_initialize": true, "server": n, "quiet": true, "handshake": true});
+                                    if let Some(id) = self.script.get("mcp_handshake_id") {
+                                        init["id"] = id.clone();
+                                    }
+                                    s.push(init);
                                     s.push(json!({"mcp_raw": {"jsonrpc":"2.0","method":"notifications/initialized"}, "server": n, "quiet": true}));
-                                    s.push(json!({"mcp_tools_list": true, "server": n, "quiet": true}));
+                                    s.push(json!({"mcp_tools_list": true, "server": n, "quiet": true, "handshake": true}));
                                 }
                                 s.push(json!({ "init_answer": rid }));
                                 self.result_sent = true;
@@ -470,7 +492,7 @@ impl Fake {
                 self.result_sent = false;
                 if self.turn == 1 {
                     let mut servers = self.mcp_servers.clone();
-                    servers.extend(self.sdk_servers.iter().map(|n| json!({"name": n, "status": "connected", "source": "sdk"})));
+                    servers.extend(self.sdk_servers.iter().map(|n| json!({"name": n, "status": if self.sdk_failed.contains(n) { "failed" } else { "connected" }, "source": "sdk"})));
                     self.emit(json!({"type":"system","subtype":"init","session_id":"$SID","cwd":"$CWD","model":"fake-model","permissionMode":self.mode.clone(),
                         "claude_code_version":"0.0.0-fake","tools":["Read","Edit","Bash"],"mcp_servers":servers,
                         "slash_commands":["compact","review","pdf"],"skills":["pdf"],"uuid":"u"}));
@@ -598,6 +620,8 @@ pub fn main() {
         mcp_n: 0,
         mcp_next: 0,
         mcp_sent: HashSet::new(),
+        handshake: HashMap::new(),
+        sdk_failed: HashSet::new(),
         mcp_ids: HashMap::new(),
     };
     f.log(json!({ "argv": args, "pid": std::process::id() }));
