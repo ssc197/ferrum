@@ -95,19 +95,25 @@ fn the_welcome_page_has_a_start_row_and_a_start_in_control() {
     assert_eq!(start[i]["command"], "ferrum.mode.agent");
     assert_eq!(i, 1, "the row after Open folder");
     let seg = a["welcome"]["startIn"].as_array().unwrap();
-    assert_eq!(seg.iter().map(|s| s["label"].as_str().unwrap()).collect::<Vec<_>>(), ["IDE", "Agent mode"]);
-    assert!(seg.iter().all(|s| s["selected"] == false), "the default is \"ask\": neither is selected");
+    assert_eq!(seg.iter().map(|s| s["label"].as_str().unwrap()).collect::<Vec<_>>(), ["Ask", "IDE", "Agent mode"]);
+    assert_eq!(seg.iter().map(|s| s["value"].as_str().unwrap()).collect::<Vec<_>>(), ["ask", "ide", "agent"], "the values the setting takes");
+    assert_eq!(seg.iter().map(|s| s["selected"].clone()).collect::<Vec<_>>(), [true, false, false], "the default is \"ask\": Ask is selected");
     // the row runs the command
     run_in(&e, &format!("settle\nclick-at /welcome/start/{i}/rect\nsettle\n{}", dump(&e, "row.json")), &["--ide"]);
     assert_eq!(state(&e, "row.json")["mode"], "agent");
     // the control writes the user setting
-    let write = format!("settle\nclick-at /welcome/startIn/1/rect\nsettle\n{}click-at /welcome/startIn/0/rect\nsettle\n{}", dump(&e, "s1.json"), dump(&e, "s0.json"));
+    let write = format!("settle\nclick-at /welcome/startIn/2/rect\nsettle\n{}click-at /welcome/startIn/1/rect\nsettle\n{}", dump(&e, "s1.json"), dump(&e, "s0.json"));
     let startup = || serde_json::from_str::<Value>(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap()["ferrum.startupMode"].clone();
     run_in(&e, &write, &["--ide"]);
     assert_eq!(startup(), "ide", "the last click wrote IDE");
     let (s1, s0) = (state(&e, "s1.json"), state(&e, "s0.json"));
-    assert_eq!(s1["welcome"]["startIn"][1]["selected"], true);
-    assert_eq!(s0["welcome"]["startIn"][0]["selected"], true);
+    assert_eq!(s1["welcome"]["startIn"][2]["selected"], true);
+    assert_eq!(s0["welcome"]["startIn"][1]["selected"], true);
+    assert_eq!(s0["welcome"]["startIn"][0]["selected"], false);
+    // Ask writes "ask" again
+    run_in(&e, &format!("settle\nclick-at /welcome/startIn/0/rect\nsettle\n{}", dump(&e, "ask.json")), &["--ide"]);
+    assert_eq!(startup(), "ask");
+    assert_eq!(state(&e, "ask.json")["welcome"]["startIn"][0]["selected"], true);
     assert_eq!(s0["mode"], "ide", "choosing does not switch this window");
 }
 
@@ -140,7 +146,7 @@ fn switching_agents_on_and_off_adds_and_removes_the_entry_points_live() {
     assert!(control(&b, "agentMode").is_none(), "{}", b["titleBar"]["controls"]);
     assert_eq!(b["welcome"]["startIn"].as_array().unwrap().len(), 1);
     assert!(control(&c, "agentMode").is_some(), "{}", c["titleBar"]["controls"]);
-    assert_eq!(c["welcome"]["startIn"].as_array().unwrap().len(), 2);
+    assert_eq!(c["welcome"]["startIn"].as_array().unwrap().len(), 3);
 }
 
 #[test]

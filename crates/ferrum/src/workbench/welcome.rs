@@ -513,20 +513,16 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     items.push((Item::Checkbox, check_r));
     y += row;
 
-    // 5. "Start in": IDE · Agent mode, 12 px below; writes the user
-    // setting `ferrum.startupMode`. With Agents off only IDE is offered. "ask" selects neither.
+    // 5. "Start in": Ask · IDE · Agent mode, 12 px below; writes the user
+    // setting `ferrum.startupMode` ("ask", "ide", "agent"; unset is "ask"). With Agents off there is
+    // nothing to ask or choose: only IDE, selected.
     y += m.px(12.0);
     let start_in = start_in_labels(wb);
     let sl = cx.text().shape("Start in", FontId::UI, m.px(12.0), th.text_subtle);
     let seg_h = m.px(28.0);
     scene.draw_text_line(&sl, Point::new(left, y), seg_h);
     let seg_r = Rect::new((left + sl.width().ceil() + m.px(12.0)).round(), y, crate::view_kit::segmented_width(cx, &m, &start_in), seg_h);
-    let current = crate::agent_mode::firstrun::user_setting(&wb.settings);
-    let selected = match current.as_deref() {
-        Some("ide") => 0,
-        Some("agent") if start_in.len() > 1 => 1,
-        _ => usize::MAX,
-    };
+    let selected = start_in_selected(wb);
     let segs = crate::view_kit::paint_segmented(scene, cx, &th, &m, seg_r, &start_in, selected, &[]);
     for (i, sr) in segs.into_iter().enumerate() {
         let n = items.len();
@@ -557,9 +553,23 @@ fn paint_full(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, gi: usize, r: 
     }
 }
 
-/// The segments of "Start in": Agent mode is offered while Agents is on.
+/// The segments of "Start in" with the `ferrum.startupMode` value each writes: Ask and Agent mode
+/// are offered while Agents is on.
+fn start_in_values(wb: &Workbench) -> Vec<(&'static str, &'static str)> {
+    if wb.features.on(crate::features::Feature::Agents) { vec![("Ask", "ask"), ("IDE", "ide"), ("Agent mode", "agent")] } else { vec![("IDE", "ide")] }
+}
+
 fn start_in_labels(wb: &Workbench) -> Vec<&'static str> {
-    if wb.features.on(crate::features::Feature::Agents) { vec!["IDE", "Agent mode"] } else { vec!["IDE"] }
+    start_in_values(wb).into_iter().map(|(l, _)| l).collect()
+}
+
+/// The selected segment: the stored value, "ask" when there is none (the default); with Agents
+/// off the window always starts in the IDE.
+fn start_in_selected(wb: &Workbench) -> usize {
+    let values = start_in_values(wb);
+    let current = crate::agent_mode::firstrun::user_setting(&wb.settings);
+    let want = if values.len() == 1 { "ide" } else { current.as_deref().filter(|v| matches!(*v, "ide" | "agent")).unwrap_or("ask") };
+    values.iter().position(|(_, v)| *v == want).unwrap_or(usize::MAX)
 }
 
 /// Run item `n` of the page as last painted.
@@ -582,7 +592,9 @@ pub fn activate(wb: &mut Workbench, cx: &mut Cx, n: usize) {
             wb.run_command(cx, "workbench.action.chat.open", &Value::Null);
         }
         Item::StartIn(i) => {
-            crate::agent_mode::firstrun::write_setting(wb, cx, if i == 0 { "ide" } else { "agent" });
+            if let Some((_, v)) = start_in_values(wb).get(i).copied() {
+                crate::agent_mode::firstrun::write_setting(wb, cx, v);
+            }
         }
         Item::Checkbox => {
             let on = wb.settings.value("workbench.startupEditor").as_str() != Some("none");
@@ -708,7 +720,7 @@ pub fn dump(wb: &Workbench) -> Value {
                     .items
                     .iter()
                     .filter_map(|(it, r)| match it {
-                        Item::StartIn(i) => Some(json!({ "label": start_in_labels(wb).get(*i).copied().unwrap_or(""), "rect": rect(*r), "selected": crate::agent_mode::firstrun::user_setting(&wb.settings).as_deref() == Some(if *i == 0 { "ide" } else { "agent" }) })),
+                        Item::StartIn(i) => Some(json!({ "label": start_in_labels(wb).get(*i).copied().unwrap_or(""), "rect": rect(*r), "value": start_in_values(wb).get(*i).map(|(_, v)| *v), "selected": start_in_selected(wb) == *i })),
                         _ => None,
                     })
                     .collect::<Vec<_>>(),
