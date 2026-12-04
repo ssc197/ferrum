@@ -94,7 +94,6 @@ fn the_section_lists_templates_projects_and_environments() {
     assert_eq!(
         got,
         vec![
-            row("Header", "Vault", json!([3, 3]), "", "none"),
             row("Template", "catalogs", json!(null), "Catalog services · 1 project · off for this folder", "none"),
             row("Project", "catalog", json!([2, 3]), "! 1 without keys", "none"),
             row("Environment", "stage", json!(null), "not tested", "none"),
@@ -102,15 +101,14 @@ fn the_section_lists_templates_projects_and_environments() {
             row("Environment", "prod", json!(null), "no keys", "nokeys"),
         ]
     );
-    assert_eq!(list[1]["on"], false);
-    assert_eq!(list[1]["key"], "t:catalogs");
-    assert_eq!(list[3]["key"], "i:catalogs/catalog/stage");
-    assert_eq!((list[0]["indent"].as_u64(), list[1]["indent"].as_u64(), list[2]["indent"].as_u64(), list[3]["indent"].as_u64()), (Some(0), Some(0), Some(1), Some(2)));
-    assert_eq!(t["rows"], 6);
+    assert_eq!(list[0]["on"], false);
+    assert_eq!(list[0]["key"], "t:catalogs");
+    assert_eq!(list[2]["key"], "i:catalogs/catalog/stage");
+    assert_eq!((list[0]["indent"].as_u64(), list[1]["indent"].as_u64(), list[2]["indent"].as_u64()), (Some(0), Some(1), Some(2)));
+    assert_eq!(t["rows"], 5, "no row of the Vault's own on top: the view's title is its header");
     assert_eq!((t["shown"].as_u64(), t["total"].as_u64()), (Some(3), Some(3)));
-    assert_eq!(t["sectionCollapsed"], false);
-    assert!(list[1]["rect"].is_array() && list[1]["twistie"].is_array(), "painted rows carry their rects: {}", list[1]);
-    assert!(list[3]["twistie"].is_null(), "an environment has no twistie");
+    assert!(list[0]["rect"].is_array() && list[0]["twistie"].is_array(), "painted rows carry their rects: {}", list[0]);
+    assert!(list[2]["twistie"].is_null(), "an environment has no twistie");
     let text = std::fs::read_to_string(e.root.join("a.json")).unwrap();
     assert!(!text.contains("sk-0123456789") && !text.contains("pk-0123456789"), "no value in the dump");
 }
@@ -133,7 +131,7 @@ fn a_click_on_the_twistie_collapses_and_expands() {
     let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/1/twistie\n{}click-at /vault/tree/list/1/twistie\n{}",
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/0/twistie\n{}click-at /vault/tree/list/0/twistie\n{}",
         dump(&e, "a.json"),
         dump(&e, "b.json"),
         dump(&e, "c.json")
@@ -141,10 +139,10 @@ fn a_click_on_the_twistie_collapses_and_expands() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let rows = |n: &str| tree(&e, n)["rows"].as_u64().unwrap();
-    assert_eq!(rows("a.json"), 3, "header, template, project (collapsed)");
-    assert_eq!(rows("b.json"), 2, "the template collapsed");
-    assert_eq!(rows("c.json"), 3, "and expanded again");
-    assert_eq!(tree(&e, "b.json")["list"][1]["expanded"], false);
+    assert_eq!(rows("a.json"), 2, "template, project (collapsed)");
+    assert_eq!(rows("b.json"), 1, "the template collapsed");
+    assert_eq!(rows("c.json"), 2, "and expanded again");
+    assert_eq!(tree(&e, "b.json")["list"][0]["expanded"], false);
 }
 
 #[test]
@@ -154,7 +152,7 @@ fn a_click_selects_a_row() {
     let unlocked = unlock();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/3/rect\n{}",
+        "{SHOWN}{unlocked}{PAINTED}{}click-at /vault/tree/list/2/rect\n{}",
         cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "a.json")
     );
@@ -176,16 +174,31 @@ fn a_test_select_survives_the_next_paint() {
     assert_eq!(tree(&e, "a.json")["selected"], "t:catalogs");
 }
 
+/// The view's title is its header. No row of the Vault's own on top (it was a second, collapsible
+/// "Vault" header under the title); the first row is a template, and with no connections the one row is
+/// the empty-state hint.
 #[test]
-fn a_click_on_the_header_collapses_the_section() {
+fn the_view_has_no_header_row_of_its_own() {
     let e = env();
+    // an open vault: no banner rows above the tree
+    let unlocked = unlock();
     seed_one_project(&e);
-    let s = format!("{SHOWN}{PAINTED}click-at /vault/tree/list/0/rect\n{}", dump(&e, "a.json"));
+    let s = format!("{SHOWN}{unlocked}{PAINTED}{}", dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "a.json");
-    assert_eq!(t["sectionCollapsed"], true);
-    assert_eq!(t["rows"], 1);
+    assert!(t["list"].as_array().unwrap().iter().all(|r| r["label"] != "Vault" && r["kind"] != "Header"), "{}", t["list"]);
+    assert_eq!(t["list"][0]["kind"], "Template", "{}", t["list"]);
+    assert!(t.get("sectionCollapsed").is_none(), "nothing collapses the whole view: {t}");
+    // no connections: the hint is the one row
+    let e = env();
+    seed(&e, &[], &[]);
+    let unlocked = unlock();
+    let (code, out) = run(&e, &format!("{SHOWN}{unlocked}{PAINTED}{}", dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    let t = tree(&e, "b.json");
+    assert_eq!(t["rows"], 1, "{}", t["list"]);
+    assert_eq!((t["list"][0]["kind"].as_str(), t["list"][0]["label"].as_str()), (Some("Empty"), Some("No connections. Add a template with +.")));
 }
 
 #[test]
@@ -200,7 +213,6 @@ fn the_views_filter_box_filters_the_section() {
     let envs: Vec<&serde_json::Value> = t["list"].as_array().unwrap().iter().filter(|r| r["kind"] == "Environment").collect();
     assert_eq!(envs.len(), 50);
     assert!(envs.iter().all(|r| r["label"] == "prod"), "{envs:?}");
-    assert_eq!(t["list"][0]["count"], serde_json::json!([50, 150]));
 }
 
 #[test]
@@ -236,7 +248,7 @@ fn a_long_description_is_cut_not_overlapping() {
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    let row = &tree(&e, "a.json")["list"][1];
+    let row = &tree(&e, "a.json")["list"][0];
     assert_eq!(row["count"], serde_json::json!([1, 1]), "{row}");
     let r: Vec<f64> = row["rect"].as_array().expect("painted").iter().map(|v| v.as_f64().unwrap()).collect();
     let painted: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
@@ -270,20 +282,28 @@ fn the_shown_section_costs_zero_wakes_while_idle() {
     assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
 }
 
+/// The view's actions (Add, Refresh, More) are buttons on the filter row, always there: the view's title
+/// is its header, there is no row of its own to carry them on hover.
 #[test]
-fn hovering_the_header_shows_its_actions_and_refresh_reloads() {
+fn the_views_actions_sit_on_the_filter_row_and_refresh_reloads() {
     let e = env();
     seed_one_project(&e);
-    let s = format!(
-        "{SHOWN}{PAINTED}settle\nmove-to /vault/tree/list/0/rect\n{}click-at /vault/tree/list/0/actions/1/rect\nsettle\n{}",
-        dump(&e, "a.json"),
-        dump(&e, "b.json")
-    );
+    let s = format!("{SHOWN}{PAINTED}settle\n{}click-at /vault/tree/actions/1/rect\nsettle\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    let ids: Vec<&str> = a["vault"]["tree"]["list"][0]["actions"].as_array().expect("the header was painted").iter().map(|x| x["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "the hovered header shows Add, Refresh and More");
+    let acts = a["vault"]["tree"]["actions"].as_array().expect("the buttons were painted");
+    let ids: Vec<&str> = acts.iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "Add, Refresh and More");
+    let labels: Vec<&str> = acts.iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Add Connection Template...", "Refresh", "More Actions..."]);
+    let view = a["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.vault").expect("the view");
+    let list_top = rect_of(&view["state"]["listRect"])[1];
+    for x in acts {
+        let r = rect_of(&x["rect"]);
+        assert!(r[2] >= 22.0 && r[3] >= 22.0, "a 22 x 22 target: {x}");
+        assert!(r[1] + r[3] <= list_top + 0.5, "above the list, on the filter row: {x}");
+    }
     let b = state(&e, "b.json");
     let (ea, eb) = (a["vault"]["events"].as_u64().unwrap(), b["vault"]["events"].as_u64().unwrap());
     assert!(eb >= ea + 2, "Refresh sent Load: a snapshot and its Finished ({ea} -> {eb})");
@@ -301,7 +321,7 @@ fn enter_on_a_connection_row_warns_nothing() {
     seed_one_project(&e);
     let s = format!(
         "{SHOWN}{unlocked}{PAINTED}cmd notifications.clearAll
-{}click-at /vault/tree/list/3/rect
+{}click-at /vault/tree/list/2/rect
 key enter
 wait-for 60000 /vault/tests/running == false
 settle
@@ -488,7 +508,7 @@ fn the_context_menu_of_each_kind() {
     seed_one_project(&e);
     // bottom up: a right click selects its row, and the details shift the rows below it
     let s = format!(
-        "{SHOWN}{unlocked}{PAINTED}{}settle\nrclick-at /vault/tree/list/3/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/2/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/1/rect\n{}",
+        "{SHOWN}{unlocked}{PAINTED}{}settle\nrclick-at /vault/tree/list/2/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/1/rect\n{}key escape\nsettle\nrclick-at /vault/tree/list/0/rect\n{}",
         cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "e.json"),
         dump(&e, "p.json"),
@@ -527,7 +547,7 @@ fn rename_waits_for_the_vault_and_moves_the_template() {
     let e = env();
     seed_one_project(&e);
     let s = format!(
-        "{SHOWN}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext towns\nkey enter\n{}wait-for 15000 /vault/tree/list/1/key == \"t:towns\"\n{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 15000 /vault/counts/templates == 2\n{}",
+        "{SHOWN}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext towns\nkey enter\n{}wait-for 15000 /vault/tree/list/0/key == \"t:towns\"\n{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 15000 /vault/counts/templates == 2\n{}",
         cmd("vault.rename", serde_json::json!({"key": "t:catalogs"})),
         answer_unlock(),
         cmd("vault.duplicateTemplate", serde_json::json!({"key": "t:towns"})),

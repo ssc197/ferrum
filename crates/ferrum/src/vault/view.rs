@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 /// What a click on the section hits.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CHit {
-    Header,
+    /// One of the view's action buttons (on the filter row).
     HeaderAct(&'static str),
     /// A row (its key).
     Row(String),
@@ -56,13 +56,13 @@ impl CAct {
     }
 }
 
-/// The header's "..." (a menu, not a command run).
+/// The "..." button (a menu, not a command run).
 pub const SECTION_MENU: &str = "vault.sectionMenu";
 
-/// The header's actions on hover, left to right.
+/// The view's action buttons, left to right (on the filter row).
 const HEADER_ACTS: [(Icon, &str); 3] = [(Icon::Add, "vault.addTemplate"), (Icon::Refresh, "vault.refresh"), (Icon::Ellipsis, SECTION_MENU)];
 
-/// The header's "..." menu.
+/// The "..." button's menu.
 pub fn section_menu() -> Vec<MenuEntry> {
     vec![
         MenuEntry::item("Add Template...", "vault.addTemplate"),
@@ -513,6 +513,33 @@ fn count(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, (n, of): (u32, u32), ri
     l.width()
 }
 
+/// The width the view's action buttons take at the right of the filter row.
+pub fn actions_width(m: &crate::workbench::Metrics) -> f32 {
+    m.px(22.0) * HEADER_ACTS.len() as f32 + m.px(4.0)
+}
+
+/// Paint the view's action buttons (Add, Refresh, More) at the right end of `row`, a 20 px button in
+/// a 22 px target each; returns their hits and keeps their rects for the dump.
+pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, row: Rect, hover: Option<&CHit>) -> Vec<(Rect, CHit)> {
+    let (m, th) = (wb.m, wb.theme.clone());
+    let (hit_w, btn) = (m.px(22.0), m.px(20.0));
+    let mut right = row.right();
+    let mut hits = Vec::new();
+    let mut acts = Vec::new();
+    for (icon, cmd) in HEADER_ACTS.iter().rev() {
+        let hb = Rect::new(right - hit_w, row.y + (row.h - hit_w) * 0.5, hit_w, hit_w);
+        let b = Rect::new(hb.x + (hit_w - btn) * 0.5, hb.y + (hit_w - btn) * 0.5, btn, btn);
+        view_kit::icon_button(scene, &th, b, hover == Some(&CHit::HeaderAct(cmd)), |sc, r, c| icons::draw(sc, *icon, r, c));
+        let label = tooltip_of(None, &CHit::HeaderAct(cmd)).unwrap_or("");
+        acts.push((*cmd, label, hb));
+        hits.push((hb, CHit::HeaderAct(cmd)));
+        right -= hit_w;
+    }
+    acts.reverse();
+    super::st(wb).tree.painted_acts = acts;
+    hits
+}
+
 /// Paint row `i` in `rr`; returns its hit rectangles (later ones win).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: Rect, hover: Option<&CHit>, selected: bool, focused: bool) -> Vec<(Rect, CHit)> {
@@ -525,31 +552,6 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
     // the label column: after the twistie and the state mark
     let lx = x0 + isz * 2.0 + m.px(4.0);
     match r.kind {
-        CKind::Header => {
-            scene.fill_rect(rr, th.section_header_bg);
-            let ic = if r.expanded == Some(false) { Icon::ChevronRight } else { Icon::ChevronDown };
-            icons::draw(scene, ic, Rect::new(rr.x + m.px(2.0), yy + (row_h - isz) * 0.5, isz, isz), th.section_header_fg);
-            let l = cx.text().shape(&r.label, crate::workbench::UI_SEMIBOLD, m.ui_small, th.section_header_fg);
-            scene.draw_text_line(&l, Point::new(rr.x + m.px(20.0), yy), row_h);
-            hits.push((rr, CHit::Header));
-            let mut right = rr.right() - m.px(8.0);
-            if let Some(c) = r.count {
-                // filtering: "12 of 156"
-                right -= count(scene, cx, wb, c, right, yy, row_h, !wb.agent.custom.vault.filter.trim().is_empty());
-            }
-            if matches!(hover, Some(CHit::Header | CHit::HeaderAct(_))) {
-                // a 20 px button in a 22 px target
-                let (hit_w, btn) = (m.px(22.0), m.px(20.0));
-                right -= m.px(4.0);
-                for (icon, cmd) in HEADER_ACTS.iter().rev() {
-                    let hb = Rect::new(right - hit_w, yy + (row_h - hit_w) * 0.5, hit_w, hit_w);
-                    let b = Rect::new(hb.x + (hit_w - btn) * 0.5, hb.y + (hit_w - btn) * 0.5, btn, btn);
-                    view_kit::icon_button(scene, th, b, hover == Some(&CHit::HeaderAct(cmd)), |sc, r, c| icons::draw(sc, *icon, r, c));
-                    hits.push((hb, CHit::HeaderAct(cmd)));
-                    right -= hit_w;
-                }
-            }
-        }
         CKind::Empty => {
             fit(scene, cx, &r.label, FontId::UI, m.ui_small, th.desc_fg, Point::new(rr.x + m.px(28.0), yy), rr.right() - rr.x - m.px(32.0), row_h);
         }
@@ -635,10 +637,6 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
 /// A left click on a hit of the section (`clicks`: 2 = double click).
 pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32, selected: &mut Option<String>) {
     match h {
-        CHit::Header => {
-            let t = &mut super::st(wb).tree;
-            t.section_collapsed = !t.section_collapsed;
-        }
         CHit::HeaderAct(cmd) if *cmd == SECTION_MENU => wb.open_context_menu(pos, section_menu()),
         CHit::HeaderAct(cmd) => {
             wb.run_command(cx, cmd, &json!({}));
@@ -751,7 +749,7 @@ fn open_menu_at_row(wb: &mut Workbench, i: usize, key: &str) {
 /// the header's menu.
 pub fn right_click(wb: &mut Workbench, h: &CHit, pos: Point, selected: &mut Option<String>) {
     match h {
-        CHit::Header | CHit::HeaderAct(_) => wb.open_context_menu(pos, section_menu()),
+        CHit::HeaderAct(_) => wb.open_context_menu(pos, section_menu()),
         CHit::Row(k) | CHit::Twistie(k) | CHit::Act(k, _) | CHit::Switch(k) => {
             *selected = Some(k.clone());
             open_menu(wb, pos, k);

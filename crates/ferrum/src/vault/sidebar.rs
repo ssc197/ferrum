@@ -104,6 +104,15 @@ impl VaultView {
         (0..wb.agent.custom.vault.tree.cached().len()).filter(|i| view::selectable(wb, *i)).collect()
     }
 
+    /// Does the hit count at `pos`? A row's hit only inside the list (not under the filter row or
+    /// the form); the view's action buttons sit above the list.
+    fn live(&self, h: &Hit, pos: Point) -> bool {
+        match h {
+            Hit::C(i) => self.list_rect.contains(pos) || matches!(self.chits.get(*i as usize), Some(view::CHit::HeaderAct(_))),
+            _ => true,
+        }
+    }
+
     fn click(&mut self, wb: &mut Workbench, cx: &mut Cx, h: Hit, pos: Point, clicks: u32) {
         if let Hit::C(i) = h
             && let Some(h) = self.chits.get(i as usize).cloned()
@@ -186,7 +195,11 @@ impl SidebarView for VaultView {
         let pad = m.px(8.0);
         self.filter.style = view_kit::input_style(&th, &m);
         let mut y = rect.y + m.px(6.0);
-        let fr = Rect::new(rect.x + pad, y, (rect.w - pad * 2.0).max(0.0), m.px(24.0));
+        // the view's actions (Add, Refresh, More) sit at the right of the filter row: the view's
+        // title is its header, so there is no row of its own to carry them
+        let acts_w = view::actions_width(&m);
+        let row = Rect::new(rect.x + pad, y, (rect.w - pad * 2.0).max(0.0), m.px(24.0));
+        let fr = Rect::new(row.x, row.y, (row.w - acts_w).max(0.0), row.h);
         self.filter.paint(scene, cx, fr);
         self.hits.push((fr, Hit::Filter));
         y = fr.bottom() + m.px(6.0);
@@ -250,6 +263,11 @@ impl SidebarView for VaultView {
             _ => None,
         };
         self.chits.clear();
+        let acts = Rect::new((row.right() - acts_w).max(row.x), row.y, acts_w.min(row.w), row.h);
+        for (r, h) in view::paint_actions(wb, scene, acts, chover.as_ref()) {
+            self.hits.push((r, Hit::C(self.chits.len() as u16)));
+            self.chits.push(h);
+        }
         let mut cpainted = Vec::new();
         let content_h = n as f32 * row_h;
         self.scroll = self.scroll.clamp(0.0, (content_h - body.h).max(0.0));
@@ -376,7 +394,7 @@ impl SidebarView for VaultView {
                 };
                 self.selected = view::key_of(wb, sel[i]);
                 if *key == Key::Home {
-                    // the header above the first row too
+                    // the top of the list
                     self.scroll = 0.0;
                 }
                 self.reveal = true;
@@ -385,10 +403,7 @@ impl SidebarView for VaultView {
             }
             Event::MouseMove { pos, .. } => {
                 let h = self.hits.iter().rev().find(|(r, _)| r.contains(*pos)).map(|(_, h)| *h);
-                let h = match h {
-                    Some(Hit::C(_)) if !self.list_rect.contains(*pos) => None,
-                    other => other,
-                };
+                let h = h.filter(|h| self.live(h, *pos));
                 if h != self.hover {
                     self.hover = h;
                     cx.request_redraw();
@@ -412,7 +427,7 @@ impl SidebarView for VaultView {
                 true
             }
             Event::MouseDown { button, pos, click_count, .. } => {
-                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && (!matches!(h, Hit::C(_)) || self.list_rect.contains(*pos))).map(|(_, h)| *h);
+                let hit = self.hits.iter().rev().find(|(r, h)| r.contains(*pos) && self.live(h, *pos)).map(|(_, h)| *h);
                 if *button == MouseButton::Right {
                     if let Some(Hit::C(i)) = hit
                         && let Some(h) = self.chits.get(i as usize).cloned()

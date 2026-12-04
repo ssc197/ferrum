@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CKind {
-    Header,
     Banner,
     Link,
     Progress,
@@ -91,7 +90,6 @@ struct BuildKey {
     folder: Option<String>,
     expansion: u64,
     selected: Option<String>,
-    collapsed: bool,
     extra: Extra,
     minute: u64,
 }
@@ -120,7 +118,8 @@ pub struct Tree {
     pub select_request: Option<String>,
     /// The rows the last frame painted.
     pub painted: Vec<PaintedRow>,
-    pub section_collapsed: bool,
+    /// The view's action buttons the last frame painted: (command, label, rect), left to right.
+    pub painted_acts: Vec<(&'static str, &'static str, Rect)>,
     /// How many times the rows were built (tests).
     pub builds: u64,
     /// Instances shown, and all instances.
@@ -167,7 +166,6 @@ impl Tree {
             folder: input.folder.map(str::to_string),
             expansion: self.expansion,
             selected: self.selected.clone(),
-            collapsed: self.section_collapsed,
             extra: input.extra.clone(),
             minute: input.now_secs / 60,
         };
@@ -241,14 +239,8 @@ impl Tree {
         self.default_open.clear();
 
         let mut out = Vec::new();
-        let mut header = CRow::new(CKind::Header, "header".into(), 0, "Vault".into());
-        header.count = Some((self.shown as u32, self.total as u32));
-        header.expanded = Some(!self.section_collapsed);
-        out.push(header);
-        if self.section_collapsed {
-            self.rows = out;
-            return;
-        }
+        // (no row of the Vault's own on top: the view's title is its header, and the count of
+        // instances is in no chrome; `shown` and `total` are for the dump)
         out.extend(input.extra.banner.iter().cloned());
         out.extend(input.extra.progress.iter().cloned());
         if conns.templates.is_empty() {
@@ -503,7 +495,7 @@ pub fn dump(wb: &Workbench) -> Value {
         })
         .collect();
     json!({"rows": rows.len(), "painted": t.painted.len(), "builds": t.builds, "selected": t.selected,
-           "sectionCollapsed": t.section_collapsed, "shown": t.shown, "total": t.total, "list": list})
+           "actions": t.painted_acts.iter().map(|(id, label, r)| json!({"id": id, "label": label, "rect": rj(*r)})).collect::<Vec<_>>(), "shown": t.shown, "total": t.total, "list": list})
 }
 
 #[cfg(test)]
@@ -580,11 +572,10 @@ mod tests {
         let rows = t.rows(&input(&s, &f, Some("/w"), NOW, &x)).to_vec();
         let got: Vec<(CKind, u8, &str, &str, CState)> =
             rows.iter().map(|r| (r.kind, r.indent, r.label.as_str(), r.text.as_str(), r.state)).collect();
-        assert_eq!(rows[0].kind, CKind::Header);
-        assert_eq!(rows[0].count, Some((9, 9)));
-        assert_eq!(rows[0].label, "Vault");
+        assert_eq!(rows[0].kind, CKind::Template, "the view's title is the header: no row of its own on top");
+        assert_eq!((t.shown, t.total), (9, 9));
         assert_eq!(
-            got[1..],
+            got,
             [
                 (CKind::Template, 0, "loremapi", "Prompt management · 3 projects · on for this folder", CState::None),
                 (CKind::Project, 1, "Billing", "", CState::None),
@@ -598,10 +589,10 @@ mod tests {
                 (CKind::Environment, 1, "test", "no keys", CState::NoKeys),
             ]
         );
-        assert_eq!(rows[2].count, Some((3, 3)));
-        assert_eq!(rows[7].count, Some((2, 3)));
-        assert_eq!(rows[1].on, Some(true));
-        assert_eq!(rows[8].on, Some(false));
+        assert_eq!(rows[1].count, Some((3, 3)));
+        assert_eq!(rows[6].count, Some((2, 3)));
+        assert_eq!(rows[0].on, Some(true));
+        assert_eq!(rows[7].on, Some(false));
     }
 
     #[test]
@@ -611,9 +602,9 @@ mod tests {
         let s = snap(1, vec![t], insts, &[]);
         let (f, x) = (Filter::default(), Extra::default());
         let mut tree = Tree::default();
-        assert_eq!(tree.rows(&input(&s, &f, None, NOW, &x)).len(), 2);
+        assert_eq!(tree.rows(&input(&s, &f, None, NOW, &x)).len(), 1);
         tree.toggle("t:loremapi");
-        assert_eq!(tree.rows(&input(&s, &f, None, NOW, &x)).len(), 54);
+        assert_eq!(tree.rows(&input(&s, &f, None, NOW, &x)).len(), 53);
     }
 
     #[test]
@@ -631,9 +622,9 @@ mod tests {
         let rows = tree.rows(&input(&s, &f, None, NOW, &x)).to_vec();
         assert_eq!(rows.iter().filter(|r| r.kind == CKind::Environment).count(), 52);
         assert_eq!(rows.iter().filter(|r| r.kind == CKind::Project).count(), 52);
-        assert_eq!(rows[0].count, Some((52, 156)));
-        assert_eq!(rows[1].count, Some((52, 52)));
-        assert_eq!(rows[2].count, Some((1, 3)));
+        assert_eq!((tree.shown, tree.total), (52, 156));
+        assert_eq!(rows[0].count, Some((52, 52)));
+        assert_eq!(rows[1].count, Some((1, 3)));
     }
 
     #[test]
@@ -673,8 +664,8 @@ mod tests {
         let (f, x) = (Filter::default(), Extra::default());
         let mut tree = Tree::default();
         let rows = tree.rows(&input(&s, &f, None, NOW, &x)).to_vec();
-        assert_eq!(rows[1].text, "1 environment");
-        assert_eq!((rows[2].kind, rows[2].indent, rows[2].key.as_str()), (CKind::Environment, 1, "i:stripe/live"));
+        assert_eq!(rows[0].text, "1 environment");
+        assert_eq!((rows[1].kind, rows[1].indent, rows[1].key.as_str()), (CKind::Environment, 1, "i:stripe/live"));
         assert_eq!(tree.parent("i:stripe/live").as_deref(), Some("t:stripe"));
         assert_eq!(tree.parent("i:loremapi/catalog/tst").as_deref(), Some("p:loremapi/catalog"));
         assert_eq!(tree.parent("p:loremapi/catalog").as_deref(), Some("t:loremapi"));
@@ -686,8 +677,8 @@ mod tests {
         let s = snap(1, vec![], vec![], &[]);
         let (f, x) = (Filter::default(), Extra::default());
         let rows = Tree::default().rows(&input(&s, &f, None, NOW, &x)).to_vec();
-        assert_eq!(rows.len(), 2);
-        assert_eq!((rows[1].kind, rows[1].label.as_str()), (CKind::Empty, "No connections. Add a template with +."));
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].kind, rows[0].label.as_str()), (CKind::Empty, "No connections. Add a template with +."));
     }
 
     #[test]

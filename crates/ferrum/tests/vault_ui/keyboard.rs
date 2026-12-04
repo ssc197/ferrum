@@ -212,7 +212,7 @@ fn the_selected_row_scrolls_into_view() {
     let lr = rect(&view(&e, "a.json")["listRect"]);
     let r = rect(&last["rect"]);
     assert!(r[1] >= lr[1] - 0.5 && r[1] + r[3] <= lr[1] + lr[3] + 0.5, "the last row {r:?} is inside the list {lr:?}");
-    // home: back to the top, the section's header painted again
+    // home: back to the top of the list
     let b = tree(&e, "b.json");
     assert_ne!(b["selected"], last["key"]);
     assert!(b["list"][0]["rect"].is_array(), "the top of the list is painted: {} {}", b["list"][0], view(&e, "b.json"));
@@ -224,7 +224,7 @@ fn every_action_has_a_label_and_a_22_px_target_in_compact_density() {
     settings(&e, json!({"ferrum.density": "compact"}));
     seed_one_project(&e, "http://127.0.0.1:9");
     let s = format!(
-        "{SHOWN}{PAINTED}{}{}{}{}{}{}{}move-to /vault/tree/list/0/rect\n{}",
+        "{SHOWN}{PAINTED}{}{}{}{}{}{}{}{}",
         cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
         select("t:catalogs"),
         dump(&e, "t.json"),
@@ -268,8 +268,14 @@ fn every_action_has_a_label_and_a_22_px_target_in_compact_density() {
     assert_eq!(row(&e, "p.json", "p:catalogs/catalog")["actions"].as_array().unwrap().len(), 3);
     assert_eq!(row(&e, "i.json", "i:catalogs/catalog/stage")["name"], "stage, not tested");
     assert_eq!(row(&e, "i.json", "i:catalogs/catalog/stage")["actions"].as_array().unwrap().len(), 4);
-    let header = row(&e, "h.json", "header");
-    assert_eq!(header["actions"].as_array().map(Vec::len), Some(3), "the header's actions on hover: {header}");
+    let acts = tree(&e, "h.json")["actions"].as_array().expect("the view's actions").clone();
+    assert_eq!(acts.len(), 3, "the view's actions: Add, Refresh, More");
+    for a in &acts {
+        assert!(!a["label"].as_str().unwrap_or_default().is_empty(), "a label: {a}");
+        let x = rect(&a["rect"]);
+        assert!(x[2] >= 22.0 && x[3] >= 22.0, "a 22 x 22 target: {a}");
+        checked += 1;
+    }
     assert!(checked >= 14, "{checked}");
 }
 
