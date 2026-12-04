@@ -299,7 +299,8 @@ fn in_agent_mode_vault_open_shows_the_vault_page() {
 /// way to switch off there is a settings edit.)
 #[test]
 fn in_agent_mode_switching_vault_off_live_leaves_the_vault_page_for_the_chat() {
-    for how in ["settings"] {
+    let how = "settings";
+    {
         let e = env();
         seed_one(&e);
         let home = e.root.join("home");
