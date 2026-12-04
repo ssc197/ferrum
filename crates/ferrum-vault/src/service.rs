@@ -179,7 +179,9 @@ pub enum Command {
     /// list the user was shown (`seen`: its `seal::drift_digest`). Refused when the list is no
     /// longer the same; an entry missing from the files leaves the copy and its keys leave
     /// `vault.bin` in the same write. Needs the vault open.
-    ConfirmSettings { seen: String },
+    /// `allow`: the hashes of the rows with `grants_access` the user ticked (a vault written
+    /// before the sealed copy only); an empty list adopts no switch and no grant.
+    ConfirmSettings { allow: Vec<String>, seen: String },
     /// The last `last` entries of a template's call log (filtered by project and
     /// environment), oldest first.
     ReadLog { template: String, project: Option<String>, environment: Option<String>, last: usize },
@@ -272,6 +274,38 @@ const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
 const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
 const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
 const STALE_REVIEW: &str = "The files changed again. Review them once more.";
+
+const SET_UP_TO_TEST: &str = "Set up the vault to test this connection.";
+
+/// The secrets of a run while there is no vault at all: none. No read can return a key.
+struct NoKeys;
+
+impl SecretSource for NoKeys {
+    fn generation(&self) -> u64 {
+        0
+    }
+    fn secret(&self, _: &SecretId) -> Option<SecretValue> {
+        None
+    }
+    fn for_each_secret(&self, _: &mut dyn FnMut(&SecretId, &SecretValue)) {}
+    fn bound(&self, _: &str) -> Bound {
+        Bound::NotBound
+    }
+}
+
+/// Without a vault: the test of a connection whose template needs no key (no secret field,
+/// no secret header), from the files as before the sealed copy; one that needs a key asks for the vault.
+/// The CA file's digest is the one read now (no key can go anywhere).
+fn keyless_test(t: &Template, i: &Instance) -> Result<(Result<Target, String>, TestRequest), Failure> {
+    if !t.secret_fields().is_empty() {
+        return Err(fail(FailureCode::NoVault, SET_UP_TO_TEST));
+    }
+    let Some(test) = t.test.clone() else {
+        return Err(invalid(NO_TEST));
+    };
+    let ca: BTreeMap<String, String> = t.ca_file.iter().filter_map(|p| seal::ca_digest(Path::new(p)).ok().map(|d| (p.clone(), d))).collect();
+    Ok((target_of(t, i, &ca), test))
+}
 
 /// A reference the sealed copy does not hold: it does not exist for key-bearing calls.
 fn unknown_connection(r: &Reference) -> Failure {
@@ -811,7 +845,7 @@ impl State {
             }
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
-            Command::ConfirmSettings { seen } => done(self.confirm_settings(&seen)),
+            Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
             Command::ReadLog { template, project, environment, last } => Some(self.read_log(&template, project.as_deref(), environment.as_deref(), last).map(Outcome::Log)),
             Command::ClearLog { template } => done(self.call_log().and_then(|l| l.clear(&template).map_err(log_failure))),
             Command::ExportTemplates { path } => Some(self.export_templates(path).map(Outcome::Exported)),
@@ -906,19 +940,33 @@ impl State {
         if refs.is_empty() {
             return Ok(Some(Outcome::Tests { done: 0, failed: 0, cancelled: false }));
         }
-        // Built from the sealed copy only: what is only in the files does not exist here.
-        let (model, copy) = self.sealed_model()?;
-        for r in &refs {
-            let (Some(i), Some(t)) = (model.instance(r), model.template(&r.template)) else {
-                return Err(unknown_connection(r));
-            };
-            let Some(test) = t.test.clone() else {
-                return Err(invalid(NO_TEST));
-            };
-            jobs.push((r.clone(), target_of(t, i, &copy.ca), test));
-            versions.insert(r.to_string(), self.version(r));
-        }
-        let engine = self.engine()?;
+        let engine = if self.kind.is_none() && self.failed.is_none() {
+            // No vault at all: only a connection that needs no key is tested, from the files
+            // as before the sealed copy, on an engine whose source holds no secret.
+            for r in &refs {
+                let (Some(i), Some(t)) = (self.conns.instance(r), self.conns.template(&r.template)) else {
+                    return Err(fail(FailureCode::Gone, format!("{r} no longer exists")));
+                };
+                let (target, test) = keyless_test(t, i)?;
+                jobs.push((r.clone(), target, test));
+                versions.insert(r.to_string(), self.version(r));
+            }
+            self.new_engine(Arc::new(NoKeys))?
+        } else {
+            // Built from the sealed copy only: what is only in the files does not exist here.
+            let (model, copy) = self.sealed_model()?;
+            for r in &refs {
+                let (Some(i), Some(t)) = (model.instance(r), model.template(&r.template)) else {
+                    return Err(unknown_connection(r));
+                };
+                let Some(test) = t.test.clone() else {
+                    return Err(invalid(NO_TEST));
+                };
+                jobs.push((r.clone(), target_of(t, i, &copy.ca), test));
+                versions.insert(r.to_string(), self.version(r));
+            }
+            self.engine()?
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         for (r, target, test) in jobs.iter() {
             match target {
@@ -1043,19 +1091,26 @@ impl State {
         }
         // The test is built from, and the keys bound to, the instance as the command carries
         // it merged onto the copy's, against the copy's template (never the files').
-        let Some((c, ct)) = copy.as_ref().and_then(|c| seal::template_for_calls(c, &self.conns, &r.template).map(|ct| (c, ct))) else {
-            return Err(unknown_connection(&r));
+        let (target, test, engine) = match copy.as_ref().and_then(|c| seal::template_for_calls(c, &self.conns, &r.template).map(|ct| (c, ct))) {
+            Some((c, ct)) => {
+                let Some(test) = ct.test.clone() else {
+                    return Err(invalid(NO_TEST));
+                };
+                let merged = merge_onto(c.instance(&r).unwrap_or_else(|| Instance::new(&r)), inst.clone());
+                let bound = seal::bound_of(&ct, &merged);
+                let target = target_of(&ct, &merged, &c.ca).map_err(invalid)?;
+                let values = secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect();
+                let overlay = Overlay { values, bound: BTreeMap::from([(r.to_string(), bound)]), base: self.slot.clone() };
+                (target, test, self.new_engine(Arc::new(overlay))?)
+            }
+            // No vault and no keys given: a connection that needs none, as before the sealed copy.
+            None if copy.is_none() => {
+                let (target, test) = keyless_test(&t, &inst)?;
+                (target.map_err(invalid)?, test, self.new_engine(Arc::new(NoKeys))?)
+            }
+            None => return Err(unknown_connection(&r)),
         };
-        let Some(test) = ct.test.clone() else {
-            return Err(invalid(NO_TEST));
-        };
-        let merged = merge_onto(c.instance(&r).unwrap_or_else(|| Instance::new(&r)), inst.clone());
-        let bound = seal::bound_of(&ct, &merged);
-        let target = target_of(&ct, &merged, &c.ca).map_err(invalid)?;
         self.wipe_pending();
-        let values = secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect();
-        let overlay = Overlay { values, bound: BTreeMap::from([(r.to_string(), bound)]), base: self.slot.clone() };
-        let engine = self.new_engine(Arc::new(overlay))?;
         let cancel = Arc::new(AtomicBool::new(false));
         submit_test(&engine, &self.me, id, target, &test, &cancel);
         self.pending = Some(Pending { id, instance: inst, secrets, keep_previous, seen, cancel, failed: None });
@@ -2308,7 +2363,7 @@ impl State {
 
     /// `ConfirmSettings`: the copy becomes the files for every row of the drift list the
     /// user saw, in ONE vault write with the removed entries' keys.
-    fn confirm_settings(&mut self, seen: &str) -> Result<(), Failure> {
+    fn confirm_settings(&mut self, seen: &str, allow: &[String]) -> Result<(), Failure> {
         self.writable()?;
         if self.copy_to_change(false)?.is_none() {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
@@ -2325,21 +2380,10 @@ impl State {
             return Ok(());
         }
         let read = |p: &str| reads.borrow().get(p).cloned().flatten();
-        let mut copy = seal::of_files(&self.conns, &self.folders, &read);
+        // Only rows of this list that grant access can be ticked.
+        let allow: BTreeSet<String> = allow.iter().filter(|h| rows.iter().any(|d| d.grants_access && &d.hash == *h)).cloned().collect();
+        let (copy, folders) = seal::of_files(&self.conns, &self.folders, old.as_ref(), &allow, &read);
         let old = old.unwrap_or_default();
-        // A template whose instances' sealed bases move loses its switches and
-        // read grants (in the copy and in folders.json).
-        let moved: BTreeSet<String> = old
-            .instances
-            .keys()
-            .filter(|r| copy.instances.contains_key(*r) && old.bound(r) != copy.bound(r))
-            .filter_map(|r| r.split('/').next().map(str::to_string))
-            .collect();
-        let mut folders = self.folders.clone();
-        for t in &moved {
-            copy.drop_switches(t);
-            folders = folders_without(&folders, t);
-        }
         // What left the copy takes its keys along: removed instances, and every key of a
         // removed template.
         let gone_refs: BTreeSet<String> = old.instances.keys().filter(|r| !copy.instances.contains_key(*r)).cloned().collect();

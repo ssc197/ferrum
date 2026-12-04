@@ -199,7 +199,12 @@ impl Fx {
     }
 
     fn confirm(&mut self, seen: &str) -> Result<Outcome, Failure> {
-        self.run(Command::ConfirmSettings { seen: seen.into() })
+        self.run(Command::ConfirmSettings { allow: Vec::new(), seen: seen.into() })
+    }
+
+    /// Confirm the list `d` with the access rows `allow` ticked.
+    fn confirm_ticked(&mut self, d: &[Drift], allow: &[&Drift]) -> Result<Outcome, Failure> {
+        self.run(Command::ConfirmSettings { allow: allow.iter().map(|r| r.hash.clone()).collect(), seen: seal::drift_digest(d) })
     }
 
     /// Review and confirm what the snapshot shows.
@@ -373,8 +378,10 @@ fn a_switch_or_grant_edited_in_the_file_does_not_exist() {
     assert!(!folders.0.contains_key("/x"), "{folders:?}");
     let d = r.f.drift();
     let sw = row(&d, "folder \"/x\": catalogs switch");
-    assert_eq!((sw.was.as_str(), sw.now.as_str(), sw.changed), ("(not confirmed)", "on", false));
-    assert_eq!(row(&d, "folder \"/w\": read grant catalogs/*/prod").now, "allow");
+    // A sealed vault's row of a switch only folders.json has says it will be removed
+    assert_eq!((sw.was.as_str(), sw.now.as_str(), sw.changed), ("(none)", "on (added outside Ferrum; will be removed)", false));
+    // A grant only folders.json has will be removed, not adopted
+    assert_eq!(row(&d, "folder \"/w\": read grant catalogs/*/prod").now, "allow (added outside Ferrum; will be removed)");
     // off in folders.json only: off for agents (list, describe and fetch read this model)
     r.f.edit_folders(|f| f.set_on("/w", "catalogs", false));
     let (_, folders) = r.f.effective();
@@ -730,4 +737,198 @@ fn the_effective_model_takes_only_a_failed_status_from_the_files() {
     let lt = eff.instance(&reference(STAGE)).unwrap().last_test.clone().unwrap();
     assert_eq!((lt.ok, lt.status, lt.error.as_deref(), lt.at.as_str()), (false, Some(503), None, ""));
     r.f.confirm_shown();
+}
+
+
+const REMOVED: &str = "on (added outside Ferrum; will be removed)";
+const SET_UP: &str = "Set up the vault to test this connection.";
+
+/// A sealed vault never adopts a switch or a grant only folders.json has: its row says it will be
+/// removed, Confirm removes it from folders.json, and it never enters the copy, ticked or not.
+#[test]
+fn a_switch_or_grant_planted_in_folders_json_is_removed_by_confirm() {
+    let mut r = rig();
+    r.f.edit_folders(|f| {
+        f.set_on("/", "catalogs", true);
+        f.0.get_mut("/").unwrap().reads.insert("catalogs/*/prod".into(), Reads::Allow);
+    });
+    let d = r.f.drift();
+    let sw = row(&d, "folder \"/\": catalogs switch").clone();
+    let gr = row(&d, "folder \"/\": read grant catalogs/*/prod").clone();
+    assert_eq!(gr.now, "allow (added outside Ferrum; will be removed)");
+    for x in [&sw, &gr] {
+        assert!(x.now == REMOVED || x == &gr, "{x:?}");
+        assert!(!x.grants_access && !x.changed, "{x:?}");
+    }
+    // even with both ticked (a sealed vault offers no tick)
+    r.f.confirm_ticked(&d, &[&sw, &gr]).unwrap();
+    assert!(r.f.folders().0.get("/").is_none_or(|f| f.on.is_empty() && f.reads.is_empty()), "{:?}", r.f.folders());
+    assert!(!r.f.copy().folders.contains_key("/"));
+    let (_, folders) = r.f.effective();
+    assert!(!folders.is_on("/", "catalogs"));
+    assert!(r.f.drift().is_empty());
+}
+
+/// A vault of before the sealed copy existed may adopt its folders.json switches and grants, each only when the
+/// user ticked its row; those rows come first and their folder is shown whole.
+fn copyless_with_switches() -> (Fx, FakeServer) {
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let mut files = Connections::default();
+    files.add_template(catalogs(&a.origin())).unwrap();
+    files.upsert_instance(Instance::new(&reference(STAGE))).unwrap();
+    let mut f = Fx::with(Some(&files));
+    f.edit_folders(|x| {
+        x.set_on("/w", "catalogs", true);
+        x.set_on(&format!("/x/{}", "d".repeat(400)), "catalogs", true);
+        x.0.get_mut("/w").unwrap().reads.insert("catalogs/*/stage".into(), Reads::Allow);
+    });
+    copyless_passphrase_vault(&f.root(), &stage_secrets(&stage_key(&keys)));
+    f.run(Command::Load).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    (f, a)
+}
+
+#[test]
+fn a_copyless_confirmation_adopts_only_the_ticked_access_rows() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let access: Vec<&Drift> = d.iter().filter(|r| r.grants_access).collect();
+    assert_eq!(access.len(), 3, "{d:#?}");
+    assert!(d[..3].iter().all(|r| r.grants_access), "access rows first: {d:#?}");
+    let w = row(&d, "folder \"/w\": catalogs switch");
+    assert_eq!((w.was.as_str(), w.now.as_str()), ("(not confirmed)", "on"));
+    f.confirm_ticked(&d, &[w]).unwrap();
+    let copy = f.copy();
+    assert_eq!(copy.folders["/w"].on, ["catalogs"]);
+    assert!(copy.folders["/w"].grants.is_empty(), "the unticked grant is not adopted");
+    assert_eq!(copy.folders.len(), 1, "the unticked switch is not adopted: {:?}", copy.folders);
+    let files = f.folders();
+    assert!(files.is_on("/w", "catalogs"));
+    assert!(files.0["/w"].reads.is_empty(), "the unticked grant left folders.json");
+    assert!(!files.0.keys().any(|k| k.starts_with("/x/")), "the unticked switch left folders.json");
+    assert!(f.drift().is_empty());
+}
+
+#[test]
+fn a_copyless_confirmation_with_nothing_ticked_adopts_no_access() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(f.copy().folders.is_empty());
+    assert!(f.folders().0.values().all(|x| x.on.is_empty() && x.reads.is_empty()), "{:?}", f.folders());
+    assert!(f.copy().templates.contains_key("catalogs"), "the rest is confirmed");
+}
+
+#[test]
+fn a_tick_of_another_list_adopts_nothing_and_the_digest_still_covers_the_rows() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let w = row(&d, "folder \"/w\": catalogs switch").clone();
+    let mut other = d.clone();
+    other.retain(|r| !r.grants_access);
+    let e = f.run(Command::ConfirmSettings { allow: vec![w.hash.clone()], seen: seal::drift_digest(&other) }).unwrap_err();
+    assert_eq!(e.message, STALE);
+    assert_eq!(f.vault().sealed(), None, "nothing sealed");
+}
+
+/// Folder keys, grant patterns and header names in a row's name are never cut.
+#[test]
+fn a_rows_name_is_never_cut() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let long = format!("/x/{}", "d".repeat(400));
+    assert!(d.iter().any(|r| r.what == format!("folder \"{long}\": catalogs switch")), "{d:#?}");
+    let pattern = format!("catalogs/{}/stage", "p".repeat(300));
+    let mut folders = Folders::default();
+    folders.set_on("/w", "catalogs", true);
+    folders.0.get_mut("/w").unwrap().reads.insert(pattern.clone(), Reads::Allow);
+    let d = seal::drift(&f.files(), &folders, Some(&Sealed::default()), None, &|_| None);
+    assert!(d.iter().any(|r| r.what == format!("folder \"/w\": read grant {pattern}")), "{d:#?}");
+}
+
+#[test]
+fn confirming_a_moved_base_turns_its_switches_off_in_the_copy() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = base_of(&r.b.origin()));
+    let d = r.f.drift();
+    let sw = row(&d, "catalogs: folder switches");
+    assert_eq!(sw.now, "switches for catalogs will be turned off");
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.copy().folders.values().all(|x| !x.on.iter().any(|t| t == "catalogs")), "{:?}", r.f.copy().folders);
+    assert!(!r.f.effective().1.is_on("/w", "catalogs"));
+}
+
+#[test]
+fn confirming_a_moved_base_turns_its_switches_off_in_folders_json() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = base_of(&r.b.origin()));
+    let d = r.f.drift();
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.folders().is_on("/w", "catalogs"), "{:?}", r.f.folders());
+    assert!(r.f.drift().is_empty());
+}
+
+#[test]
+fn a_read_grant_on_in_the_copy_but_off_in_folders_json_is_off() {
+    let files = {
+        let mut c = Connections::default();
+        c.add_template(catalogs("https://api.example")).unwrap();
+        c
+    };
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    let mut folders = Folders::default();
+    folders.set_on("/w", "catalogs", true);
+    let (_, eff) = seal::effective(&copy, &files, &folders);
+    assert!(eff.0["/w"].reads.is_empty(), "{eff:?}");
+    folders.0.get_mut("/w").unwrap().reads.insert("catalogs/*/stage".into(), Reads::Allow);
+    let (_, eff) = seal::effective(&copy, &files, &folders);
+    assert_eq!(eff.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "on where both say on");
+}
+
+/// Without any vault, a connection that needs no key is tested from the files as in 0.1.
+#[test]
+fn without_a_vault_a_keyless_connection_is_tested() {
+    let a = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::with(None);
+    let mut t = catalogs(&a.origin());
+    t.name = "open".into();
+    t.auth = ferrum_vault::model::Auth::None;
+    f.run(save_t(t)).unwrap();
+    f.run(save_i("open/catalog/stage", &[])).unwrap();
+    passed(f.test("open/catalog/stage"));
+    let save = Command::SaveInstance { instance: Instance::new(&reference("open/catalog/stage")), secrets: vec![], keep_previous: false, seen: None, test_first: true };
+    assert!(matches!(f.run(save), Ok(Outcome::Done)));
+    assert_eq!(a.requests().len(), 2);
+    assert!(!f.root().join(VAULT_FILE).exists());
+}
+
+#[test]
+fn without_a_vault_a_keyed_connection_asks_for_the_vault() {
+    let a = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::with(None);
+    f.run(save_t(catalogs(&a.origin()))).unwrap();
+    f.run(save_i(STAGE, &[])).unwrap();
+    assert_eq!(f.test(STAGE).unwrap_err().message, SET_UP);
+    let save = Command::SaveInstance { instance: Instance::new(&reference(STAGE)), secrets: vec![], keep_previous: false, seen: None, test_first: true };
+    assert_eq!(f.run(save).unwrap_err().message, SET_UP);
+    assert!(a.requests().is_empty());
+}
+
+#[test]
+fn without_a_vault_a_template_that_gains_a_key_in_the_file_is_not_tested() {
+    let a = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::with(None);
+    let mut t = catalogs(&a.origin());
+    t.name = "open".into();
+    t.auth = ferrum_vault::model::Auth::None;
+    f.run(save_t(t)).unwrap();
+    f.run(save_i("open/catalog/stage", &[])).unwrap();
+    f.edit_files(|c| c.template_mut("open").unwrap().auth = serde_json::from_value(serde_json::json!({"scheme": "bearer", "token": "token"})).unwrap());
+    assert_eq!(f.test("open/catalog/stage").unwrap_err().message, SET_UP);
+    assert!(a.requests().is_empty());
 }

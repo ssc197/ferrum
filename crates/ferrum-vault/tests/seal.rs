@@ -978,10 +978,10 @@ fn folder_keys_cannot_imitate_rows_and_text_is_escaped() {
         for s in [&r.what, &r.was, &r.now] {
             assert!(!s.chars().any(|c| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')), "{s:?}");
         }
-        assert!(r.what.chars().count() <= 260, "what is cut: {}", r.what);
     }
     assert!(d.iter().any(|r| r.what.contains("\\u{202e}") && r.what.contains("\\u{0}")), "{d:#?}");
-    assert!(d.iter().any(|r| r.what.contains("(4") && r.what.contains("characters)")), "{d:#?}");
+    // A folder key is shown whole, never cut
+    assert!(d.iter().any(|r| r.what == format!("folder \"/w/{}\": catalogs switch", "d".repeat(400))), "{d:#?}");
     assert!(d.iter().any(|r| r.what.starts_with("folder \"catalogs: base URL\"")), "{d:#?}");
 }
 

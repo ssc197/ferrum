@@ -200,7 +200,7 @@ pub fn normalise_base(url: &str) -> Option<String> {
 pub struct Drift {
     /// The field: `catalogs: fixed headers X-Api`, `catalogs/catalog/tst: base URL`,
     /// `folder "/w": catalogs switch`. Escaped (control, bidi and zero-width characters
-    /// as `\u{..}`) and cut with the count past 200 characters.
+    /// as `\u{..}`), never cut: folder keys, grant patterns and header names are shown whole.
     pub what: String,
     /// The copy's value ([`NOT_CONFIRMED`] when the copy does not have the entry).
     pub was: String,
@@ -211,6 +211,11 @@ pub struct Drift {
     pub hash: String,
     /// The copy has the entry (a missing file side included): saving is refused.
     pub changed: bool,
+    /// Confirming this row turns a folder switch or a read grant on (a vault written before
+    /// the sealed copy existed only): it is adopted only when the user ticked it (`ConfirmSettings.allow`). These
+    /// rows come first in the list. A vault with a copy never adopts a switch or grant
+    /// only `folders.json` has: its row says it will be removed.
+    pub grants_access: bool,
     /// The instance may have stored keys: decided from the ids in `vault.bin` (never from
     /// the files), and true when they cannot be read (the vault locked).
     pub has_keys: bool,
@@ -338,9 +343,14 @@ struct Out(Vec<Drift>);
 impl Out {
     /// A row. `raw` is the field's two whole values (copy, files) for the row's hash.
     fn push(&mut self, what: String, was: String, now: String, changed: bool, raw: Value) {
-        let hash = sha256_hex(&serde_json::to_vec(&serde_json::json!([what, raw])).unwrap_or_default());
-        self.0.push(Drift { what: cut(&what), was, now, hash, changed, has_keys: false, removes_keys: false });
+        let hash = row_hash(&what, &raw);
+        self.0.push(Drift { what: escape(&what), was, now, hash, changed, grants_access: false, has_keys: false, removes_keys: false });
     }
+}
+
+/// A row's hash: SHA-256 of the canonical JSON of its field and its whole values.
+fn row_hash(what: &str, raw: &Value) -> String {
+    sha256_hex(&serde_json::to_vec(&serde_json::json!([what, raw])).unwrap_or_default())
 }
 
 fn env_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Option<&Template>) {
@@ -518,10 +528,34 @@ fn folder_name(k: &str) -> String {
     format!("folder \"{}\"", k.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// What a switch or grant only `folders.json` has shows when the vault has a copy: Confirm
+/// removes it (it never enters the copy).
+pub const ADDED_OUTSIDE: &str = "on (added outside Ferrum; will be removed)";
+/// The same for a read grant.
+pub const GRANT_ADDED_OUTSIDE: &str = "allow (added outside Ferrum; will be removed)";
+
+/// The name and raw values of the row of a switch (`grant: false`) or read grant only
+/// `folders.json` has; `copyless`: the vault has no copy (the row may grant access).
+fn access_row(k: &str, item: &str, grant: bool, copyless: bool) -> (String, Value) {
+    let what = if grant { format!("{}: read grant {item}", folder_name(k)) } else { format!("{}: {item} switch", folder_name(k)) };
+    let raw = if copyless { serde_json::json!([k, item, false, true]) } else { serde_json::json!([k, item, false, true, "removed"]) };
+    (what, raw)
+}
+
 fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
     let empty = BTreeMap::new();
     let copy = sealed.map_or(&empty, |s| &s.folders);
+    let copyless = sealed.is_none();
     let keys: BTreeSet<&String> = copy.keys().chain(folders.0.keys()).collect();
+    let only_in_files = |out: &mut Out, k: &str, item: &str, grant: bool| {
+        let (what, raw) = access_row(k, item, grant, copyless);
+        if copyless {
+            out.push(what, NOT_CONFIRMED.into(), if grant { "allow" } else { "on" }.into(), false, raw);
+            out.0.last_mut().expect("pushed above").grants_access = true;
+        } else {
+            out.push(what, NONE.into(), if grant { GRANT_ADDED_OUTSIDE } else { ADDED_OUTSIDE }.into(), false, raw);
+        }
+    };
     for k in keys {
         let c = copy.get(k).cloned().unwrap_or_default();
         let (on, grants): (BTreeSet<String>, BTreeSet<String>) = match folders.0.get(k) {
@@ -529,24 +563,41 @@ fn folder_rows(out: &mut Out, folders: &Folders, sealed: Option<&Sealed>) {
             None => Default::default(),
         };
         let con: BTreeSet<String> = c.on.iter().cloned().collect();
-        let f = folder_name(k);
         for t in con.union(&on) {
-            match (con.contains(t), on.contains(t)) {
-                // Off in folders.json is off for agents (on needs both), so nothing to review.
-                (true, false) => {}
-                (false, true) => out.push(format!("{f}: {t} switch"), NOT_CONFIRMED.into(), "on".into(), false, serde_json::json!([k, t, false, true])),
-                _ => {}
+            // On in the copy and off in folders.json is off for agents (on needs both): no row.
+            if !con.contains(t) && on.contains(t) {
+                only_in_files(out, k, t, false);
             }
         }
         let cg: BTreeSet<String> = c.grants.iter().cloned().collect();
         for g in cg.union(&grants) {
             match (cg.contains(g), grants.contains(g)) {
-                (true, false) => out.push(format!("{f}: read grant {g}"), "allow".into(), NONE.into(), true, serde_json::json!([k, g, true, false])),
-                (false, true) => out.push(format!("{f}: read grant {g}"), NOT_CONFIRMED.into(), "allow".into(), false, serde_json::json!([k, g, false, true])),
+                (true, false) => out.push(format!("{}: read grant {g}", folder_name(k)), "allow".into(), NONE.into(), true, serde_json::json!([k, g, true, false])),
+                (false, true) => only_in_files(out, k, g, true),
                 _ => {}
             }
         }
     }
+}
+
+/// The templates whose sealed instances' bases move when the copy becomes the files: their
+/// switches and read grants go at Confirm.
+pub fn moved_templates(old: &Sealed, files: &Connections) -> BTreeSet<String> {
+    let by_ref = file_instances(files);
+    let mut moved = BTreeSet::new();
+    for (r, ci) in &old.instances {
+        let (Ok(x), Some(fi)) = (Reference::parse(r), by_ref.get(r)) else { continue };
+        let (Some(ct), Some(ft)) = (old.templates.get(&x.template), files.template(&x.template)) else { continue };
+        if bound_of(ct, &ci.to_instance(&x)) != bound_of(&sealable(ft), &SealedInstance::of(fi).to_instance(&x)) {
+            moved.insert(x.template);
+        }
+    }
+    moved
+}
+
+/// Does `t` have a switch or read grant in `folders`?
+fn has_access(folders: &Folders, t: &str) -> bool {
+    folders.0.values().any(|f| f.on.iter().any(|x| x == t) || f.reads.keys().any(|g| g.split('/').next() == Some(t)))
 }
 
 /// Every difference between the files and the copy, one row per field (see [`Drift`]).
@@ -581,7 +632,16 @@ pub fn drift(files: &Connections, folders: &Folders, sealed: Option<&Sealed>, ke
         let has_keys = keyed.is_none_or(|k| k.contains(&r));
         instance_rows(&mut out, &r, s.instances.get(&r), by_ref.get(&r).copied(), has_keys);
     }
+    if let Some(c) = sealed {
+        for t in moved_templates(c, files) {
+            if c.folders.values().any(|f| f.on.contains(&t) || f.grants.iter().any(|g| g.split('/').next() == Some(t.as_str()))) || has_access(folders, &t) {
+                out.push(format!("{t}: folder switches"), "on".into(), format!("switches for {t} will be turned off"), true, serde_json::json!([t, "switches off"]));
+            }
+        }
+    }
     folder_rows(&mut out, folders, sealed);
+    // The rows that would grant access come first (each is ticked on its own).
+    out.0.sort_by_key(|d| !d.grants_access);
     out.0
 }
 
@@ -662,11 +722,16 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
     (c, f)
 }
 
-/// The copy equal to the files (Review and confirm): every template through [`sealable`],
-/// the digest of each CA file from `ca_bytes` (the reads the confirmed list was built from;
-/// an unreadable one gets no digest, so key-bearing calls with it are refused), every
-/// instance of a template of the files, and every switch and read grant of `folders.json`.
-pub fn of_files(files: &Connections, folders: &Folders, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> Sealed {
+/// The copy equal to the files (Review and confirm), and `folders.json` as it is to be
+/// written: every template through [`sealable`], the digest of each CA file from `ca_bytes`
+/// (the reads the confirmed list was built from; an unreadable one gets no digest, so
+/// key-bearing calls with it are refused), every instance of a template of the files.
+///
+/// Folder switches and read grants: one in both the copy (`old`) and `folders.json` stays;
+/// one only in `folders.json` never enters a copy that exists and is removed from
+/// hash is in `allow` (the user ticked it); otherwise it is removed the same way. A template
+/// whose sealed bases move loses its switches and grants in both.
+pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, allow: &BTreeSet<String>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Sealed, Folders) {
     let mut s = Sealed::default();
     for t in &files.templates {
         s.templates.insert(t.name.clone(), sealable(t));
@@ -681,17 +746,50 @@ pub fn of_files(files: &Connections, folders: &Folders, ca_bytes: &dyn Fn(&str) 
             s.instances.insert(i.reference().to_string(), SealedInstance::of(i));
         }
     }
+    let kept = |k: &str, item: &str, grant: bool| match old {
+        Some(o) => o.folders.get(k).is_some_and(|f| if grant { f.grants.iter().any(|g| g == item) } else { f.on.iter().any(|t| t == item) }),
+        None => {
+            let (what, raw) = access_row(k, item, grant, true);
+            allow.contains(&row_hash(&what, &raw))
+        }
+    };
+    let mut json = folders.clone();
     for (k, f) in &folders.0 {
         let mut on: Vec<String> = Vec::new();
         for t in &f.on {
-            if !on.contains(t) {
-                on.push(t.clone());
+            if kept(k, t, false) {
+                if !on.contains(t) {
+                    on.push(t.clone());
+                }
+            } else if let Some(j) = json.0.get_mut(k) {
+                j.on.retain(|x| x != t);
             }
         }
-        let grants: Vec<String> = f.reads.iter().filter(|(_, r)| **r == Reads::Allow).map(|(p, _)| p.clone()).collect();
+        let mut grants: Vec<String> = Vec::new();
+        for (g, r) in &f.reads {
+            if *r != Reads::Allow {
+                continue;
+            }
+            if kept(k, g, true) {
+                grants.push(g.clone());
+            } else if let Some(j) = json.0.get_mut(k) {
+                j.reads.remove(g);
+            }
+        }
         if !on.is_empty() || !grants.is_empty() {
             s.folders.insert(k.clone(), FolderSeal { on, grants });
         }
     }
-    s
+    if let Some(o) = old {
+        for t in moved_templates(o, files) {
+            s.drop_switches(&t);
+            for f in json.0.values_mut() {
+                f.on.retain(|x| *x != t);
+                f.reads.retain(|g, _| g.split('/').next() != Some(t.as_str()));
+            }
+        }
+    }
+    // a folder left with nothing in it goes (the user's own empty entries stay)
+    json.0.retain(|k, f| !(f.on.is_empty() && f.reads.is_empty() && f.extra.is_empty()) || folders.0.get(k).is_some_and(|o| o.on.is_empty() && o.reads.is_empty()));
+    (s, json)
 }
