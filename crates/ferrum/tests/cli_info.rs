@@ -20,7 +20,17 @@ fn run(args: &[&str], extra_env: &[(&str, &str)]) -> (Output, tempfile::TempDir)
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd.output().unwrap();
+    // a hard timeout: a start that opens a window (all libraries present and a reachable display) must fail, not hang
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let t0 = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > std::time::Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("ferrum {args:?} did not exit within 20 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
     (out, home)
 }
 
@@ -73,7 +83,7 @@ fn a_start_with_no_display_is_one_clear_line_and_a_non_zero_exit() {
 /// the start does not panic before it reaches the (unreachable) display.
 #[test]
 fn an_x11_start_names_a_missing_library_and_never_panics() {
-    let (out, _home) = run(&["--new-window"], &[("DISPLAY", ":99")]);
+    let (out, _home) = run(&["--new-window"], &[("DISPLAY", ":9999")]);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "{err}");
     assert_ne!(out.status.code(), Some(0), "{err}");
