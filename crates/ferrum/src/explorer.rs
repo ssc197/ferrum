@@ -50,6 +50,8 @@ pub struct Explorer {
     collapsed: bool,
     /// The "Open Folder" button of the empty state (no folder open).
     open_folder_button: Option<Rect>,
+    /// The new-name row as painted: (the name box, its icon, the icon is a folder's).
+    edit_row: Option<(Rect, Rect, bool)>,
     /// Geometry of the rows painted last (for `dump-state`): name, shown label, twistie,
     /// icon, label right edge.
     geom: Vec<RowGeom>,
@@ -87,6 +89,7 @@ impl Explorer {
             edit: None,
             pending_reveal: None,
             open_folder_button: None,
+            edit_row: None,
             scrollbar: Scrollbar::vertical(),
             focused: false,
             header_rect: Rect::ZERO,
@@ -513,6 +516,7 @@ impl SidebarView for Explorer {
             "collapsed": self.collapsed,
             "headerActions": self.action_rects.iter().map(|(r, c)| json!({"command": c, "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "openFolderButton": self.open_folder_button.map(|r| json!([r.x, r.y, r.w, r.h])),
+            "editRow": self.edit_row.map(|(b, i, folder)| json!({"box": [b.x, b.y, b.w, b.h], "icon": [i.x, i.y, i.w, i.h], "folder": folder})),
         })
     }
 
@@ -589,6 +593,7 @@ impl SidebarView for Explorer {
         let sel_idx = self.selected.as_ref().and_then(|p| ws.tree.row_index(p));
         let mut labels = Vec::new();
         self.geom.clear();
+        self.edit_row = None;
         for vi in range.clone() {
             let y = body.y + vi as f32 * row_h - self.scroll;
             let hl = Rect::new(body.x + inset, y, (body.w - 2.0 * inset).max(0.0), row_h);
@@ -599,11 +604,19 @@ impl SidebarView for Explorer {
                 _ => (vi, false),
             };
             if is_edit_row {
+                // The row of a sibling at this depth: the generic file or folder icon in the twistie
+                // box, and the name box starting where the siblings' names start.
                 let depth = edit_insert.map(|e| e.1).unwrap_or(0);
-                let x = base_x + depth as f32 * indent + twistie + m.px(6.0) - m.px(4.0);
+                let ix = base_x + depth as f32 * indent;
+                let x = ix + twistie + m.px(6.0);
                 if let Some(e) = self.edit.as_mut() {
+                    let folder = matches!(e.kind, EditKind::NewFolder(_));
+                    let ir = Rect::new(ix, y + ((row_h - twistie) * 0.5).round(), twistie, twistie);
+                    icons::draw(scene, if folder { Icon::Folder } else { Icon::File }, ir, th.icon_subtle);
                     e.input.style = input_style(wb, &m);
-                    e.input.paint(scene, cx, Rect::new(x, y + m.px(2.0), (hl.right() - x).max(0.0), row_h - m.px(4.0)));
+                    let br = Rect::new(x, y + m.px(2.0), (hl.right() - x).max(0.0), row_h - m.px(4.0));
+                    e.input.paint(scene, cx, br);
+                    self.edit_row = Some((br, ir, folder));
                 }
                 continue;
             }

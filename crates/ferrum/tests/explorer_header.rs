@@ -66,6 +66,25 @@ fn editing(st: &Value) -> &Value {
     &st["sidebarViews"][0]["state"]["editing"]
 }
 
+/// The new-name row lines its box up with the siblings' names (it was 4 px left of them) and
+/// shows the generic file or folder icon where a sibling shows its mark.
+#[test]
+fn the_name_row_lines_up_with_its_siblings_and_shows_an_icon() {
+    for (what, idx, folder) in [("file", NEW_FILE, false), ("folder", NEW_FOLDER, true)] {
+        let e = env();
+        let st = run(&e, &format!("settle\n{FOCUSED}{}settle", icon(idx)));
+        let v = &st["sidebarViews"][0]["state"];
+        let row = &v["editRow"];
+        assert!(row.is_object(), "new {what}: no name row geometry: {v}");
+        assert_eq!(row["folder"], folder, "new {what}");
+        let x = |r: &Value| r[0].as_f64().unwrap();
+        let sibling = v["rows"].as_array().unwrap().first().unwrap_or_else(|| panic!("no sibling: {v}"));
+        assert!((x(&row["box"]) - x(&sibling["label"])).abs() < 0.5, "new {what}: box {} vs sibling label {}", row["box"], sibling["label"]);
+        let (ic, bx) = (&row["icon"], &row["box"]);
+        assert!(ic[2].as_f64().unwrap() > 0.0 && x(ic) + ic[2].as_f64().unwrap() <= x(bx), "new {what}: an icon left of the box: {ic} {bx}");
+    }
+}
+
 #[test]
 fn new_file_and_new_folder_show_the_name_row_and_focus_the_explorer() {
     for (what, idx) in [("file", NEW_FILE), ("folder", NEW_FOLDER)] {
