@@ -9,7 +9,9 @@
 //!   byte alignments (the characters of the encoding of `s` preceded by 0, 1 or 2 other bytes
 //!   that depend on `s` alone), so `s` inside a larger encoded text is found;
 //! * percent-encoded (every byte but letters, digits and `-._~`), upper and lower hex, and
-//!   the form-encoded variant with `+` for a space;
+//!   the form-encoded variant with `+` for a space; and the forms of encoders that leave
+//!   more bytes as they are (`PERCENT_KEEPS`: `/`; `!'()*`; `!$&'()*+,;=:@`;
+//!   `!'()*;,/?:@&=+$#`);
 //! * JSON-escaped, when it differs from plain: `\"` and `\\`, optionally `\/`, non-ASCII as
 //!   is or as `\uXXXX` (lower or upper hex), optionally the HTML-safe escapes of `<`, `>`, `&`
 //!   (as Go's encoder writes them);
@@ -19,6 +21,7 @@
 //! ([`sent_items`]): one encoding step of the header value on the wire is then found, which is
 //! two steps from the keys.
 //!
+//! Every form is matched ignoring ASCII case (so hex and percent forms in any mix of case).
 //! Matches are found leftmost-longest and replaced with `[masked:<label>]`. A part of a
 //! value, a hash, or an unlisted encoding (base32, double encoding of a key other than the
 //! sent Basic value, a value split across fields) is not found: the threat model states it.
@@ -63,10 +66,19 @@ fn hex(b: &[u8], upper: bool) -> Vec<u8> {
     o
 }
 
+/// The sets of bytes some percent-encoders leave as they are besides letters, digits and
+/// `-._~`: Python's `quote` (`/`), JavaScript's `encodeURIComponent`
+/// (`!'()*`), a path segment's (`!$&'()*+,;=:@`, RFC 3986 `pchar`) and `encodeURI`'s.
+const PERCENT_KEEPS: [&[u8]; 4] = [b"/", b"!'()*", b"!$&'()*+,;=:@", b"!'()*;,/?:@&=+$#"];
+
 fn percent(b: &[u8], upper: bool, plus: bool) -> Vec<u8> {
+    percent_keeping(b, upper, plus, b"")
+}
+
+fn percent_keeping(b: &[u8], upper: bool, plus: bool, keep: &[u8]) -> Vec<u8> {
     let mut o = Vec::with_capacity(b.len() * 3);
     for &x in b {
-        if x.is_ascii_alphanumeric() || b"-._~".contains(&x) {
+        if x.is_ascii_alphanumeric() || b"-._~".contains(&x) || keep.contains(&x) {
             o.push(x);
         } else if plus && x == b' ' {
             o.push(b'+');
@@ -148,6 +160,10 @@ pub fn forms(value: &[u8]) -> Vec<Vec<u8>> {
         }
         f.push(hex(value, upper));
     }
+    // (the automaton ignores ASCII case, so one case of these covers every mix)
+    for keep in PERCENT_KEEPS {
+        f.push(percent_keeping(value, true, false, keep));
+    }
     if let Ok(s) = std::str::from_utf8(value) {
         for slash in [false, true] {
             for na in [NonAscii::Raw, NonAscii::Lower, NonAscii::Upper] {
@@ -213,7 +229,12 @@ impl Masker {
         let ac = if patterns.is_empty() {
             None
         } else {
+            // ASCII case is ignored: hex and percent forms are found whatever
+            // the case of each hex digit (`%2f%2F`, `aB09`); for the other forms a match
+            // differing only in case is masked too (it fails safe: no ordinary text is the
+            // 8+ byte value or its encoding up to case). Still one linear pass.
             let built = AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
                 .match_kind(MatchKind::LeftmostLongest)
                 .build(patterns.iter().map(|p| p.as_slice()));
             match built {

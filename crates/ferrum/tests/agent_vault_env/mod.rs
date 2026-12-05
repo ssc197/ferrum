@@ -302,6 +302,16 @@ pub fn needles(n: usize, authorization: Option<&str>) -> Vec<Vec<u8>> {
         out.push(k.bytes().map(|b| format!("%{b:02x}")).collect());
         out.push(k.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect());
         out.push(serde_json::to_string(k).unwrap().trim_matches('"').to_string());
+        // Mixed-case hex and percent forms, the percent forms of encoders that
+        // leave reserved bytes as they are, and every character as a `\uXXXX` escape (an
+        // NDJSON line's decoded pass)
+        let mixed = |s: String| -> String { s.chars().enumerate().map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect() };
+        out.push(mixed(k.bytes().map(|b| format!("{b:02x}")).collect()));
+        out.push(mixed(k.bytes().map(|b| format!("%{b:02x}")).collect()));
+        for keep in [&b"/"[..], b"!'()*", b"!$&'()*+,;=:@", b"!'()*;,/?:@&=+$#"] {
+            out.push(k.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || keep.contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect());
+        }
+        out.push(k.chars().map(|c| format!("\\u{:04x}", c as u32)).collect());
     }
     out.extend(base64_forms(WORD));
     if let Some(a) = authorization {

@@ -1299,30 +1299,69 @@ impl Masks {
     /// * It does not parse (the byte mask broke it, e.g. a digit-only key echoed as a number):
     ///   `original` is parsed instead, its decoded strings masked, re-serialised, and that masked
     ///   as bytes again (which catches the number); the result may no longer be JSON, and holds
-    ///   no key. Neither parses: the byte-masked body as it is.
+    ///   no key. Neither parses: each line on its own ([`Masks::mask_decoded_lines`]: NDJSON).
     fn mask_decoded(&self, original: &[u8], masked: Vec<u8>) -> (Vec<u8>, usize) {
         if !could_hide_a_key(original) {
             return (masked, 0);
         }
         #[cfg(feature = "test-hooks")]
         DECODED_PARSES.fetch_add(1, Ordering::SeqCst);
-        let (v, again) = match serde_json::from_slice::<serde_json::Value>(&masked) {
+        match self.decode_one(original, &masked) {
+            Some(r) => r,
+            None => self.mask_decoded_lines(original, masked),
+        }
+    }
+
+    /// [`Masks::mask_decoded`] of one JSON document: None when neither `masked` nor
+    /// `original` parses (each is parsed at most once).
+    fn decode_one(&self, original: &[u8], masked: &[u8]) -> Option<(Vec<u8>, usize)> {
+        let (v, again) = match serde_json::from_slice::<serde_json::Value>(masked) {
             Ok(v) => (v, false),
-            Err(_) => match serde_json::from_slice::<serde_json::Value>(original) {
-                Ok(v) => (v, true),
-                Err(_) => return (masked, 0),
-            },
+            Err(_) => (serde_json::from_slice::<serde_json::Value>(original).ok()?, true),
         };
         let (v, n) = self.mask_json(v);
         if n == 0 && !again {
-            return (masked, 0);
+            return Some((masked.to_vec(), 0));
         }
-        match serde_json::to_vec(&v) {
+        Some(match serde_json::to_vec(&v) {
             Ok(b) if again => (self.mask(&b).0, n),
             Ok(b) => (b, n),
             // Never the unmasked decode: nothing at all.
             Err(_) => (b"[masked]".to_vec(), n.max(1)),
+        })
+    }
+}
+
+impl Masks {
+    /// A body that is no one JSON document either way (NDJSON, JSON lines, a log): each line
+    /// through [`Masks::mask_decoded`] on its own, joined by `\n` again. A line
+    /// of the masked body is paired with the original's line of the same number (the byte mask
+    /// never removes a `\n`: no form of a key holds one); when the counts differ the masked
+    /// line is its own original. Each line is parsed at most twice: linear in the body.
+    fn mask_decoded_lines(&self, original: &[u8], masked: Vec<u8>) -> (Vec<u8>, usize) {
+        if !masked.contains(&b'\n') {
+            return (masked, 0);
         }
+        let ml: Vec<&[u8]> = masked.split(|b| *b == b'\n').collect();
+        let ol: Vec<&[u8]> = original.split(|b| *b == b'\n').collect();
+        let paired = ml.len() == ol.len();
+        let mut out = Vec::with_capacity(masked.len());
+        let mut n = 0;
+        for (i, m) in ml.iter().enumerate() {
+            if i > 0 {
+                out.push(b'\n');
+            }
+            let o = if paired { ol[i] } else { m };
+            // a line with no escape that could hide a key, or that is no JSON: as it is
+            match could_hide_a_key(o).then(|| self.decode_one(o, m)).flatten() {
+                Some((b, k)) => {
+                    n += k;
+                    out.extend_from_slice(&b);
+                }
+                None => out.extend_from_slice(m),
+            }
+        }
+        (out, n)
     }
 }
 

@@ -835,6 +835,26 @@ fn a_key_in_json_escapes_is_masked_once_decoded() {
     assert!(v["masked"].as_u64().unwrap() > 0);
 }
 
+/// An NDJSON answer is no one JSON document; each line is
+/// masked through the decoded pass, so a key in `\uXXXX` escapes on any line does not reach
+/// the agent once its line is parsed.
+#[test]
+fn a_key_in_json_escapes_on_an_ndjson_line_is_masked_once_decoded() {
+    let mut f = Fx::new();
+    let v = ok(f.fetch(get(STAGE, "/echo-ndjson")));
+    let body = v["body"].as_str().unwrap();
+    let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(lines.len() >= 2, "{} lines", lines.len());
+    for l in &lines {
+        let parsed: Value = serde_json::from_str(l).expect("each line is still JSON");
+        let c = parsed["credential"].as_str().unwrap_or("");
+        assert!(c.contains("[masked:"), "a line's credential is not masked once decoded");
+        assert_no_needle("a parsed line", c);
+    }
+    assert_no_needle("the answer, decoded", &unescape_u(body));
+    assert!(v["masked"].as_u64().unwrap() > 0);
+}
+
 /// `\uXXXX` escapes decoded by hand (a body that no longer parses is read this way too).
 fn unescape_u(s: &str) -> String {
     let mut out = String::new();

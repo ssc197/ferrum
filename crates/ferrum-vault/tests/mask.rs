@@ -239,3 +239,54 @@ fn random_embedding_never_survives() {
         }
     }
 }
+
+/// Hex and percent forms are matched whatever the case of each
+/// hex digit (`%2f` next to `%2F`, `aB` hex), as some encoders write them.
+#[test]
+fn mixed_case_hex_and_percent_are_masked() {
+    let m = masker();
+    let mixed = |s: String| -> String { s.chars().enumerate().map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect() };
+    for secret in [SECRET, TOKEN] {
+        for form in [mixed(hex(secret.as_bytes(), false)), mixed(pct(secret.as_bytes(), false, false)), mixed(pct(secret.as_bytes(), true, true))] {
+            let text = format!("before {form} after");
+            let (out, n) = m.mask_text(&text);
+            assert!(n >= 1 && !out.contains(&form), "{form:?} not masked: {out}");
+            assert!(out.starts_with("before ") && out.ends_with(" after"), "{out}");
+        }
+    }
+    // ordinary text that only resembles nothing stays
+    let (out, n) = m.mask_text("Before AND after: no key here, 0123456789abcdef.");
+    assert_eq!((out.as_str(), n), ("Before AND after: no key here, 0123456789abcdef.", 0));
+}
+
+/// Percent-encoding that leaves some reserved bytes as they are.
+fn pct_keep(b: &[u8], keep: &[u8]) -> String {
+    let mut o = String::new();
+    for &x in b {
+        if x.is_ascii_alphanumeric() || b"-._~".contains(&x) || keep.contains(&x) {
+            o.push(x as char);
+        } else {
+            o.push_str(&format!("%{x:02X}"));
+        }
+    }
+    o
+}
+
+/// The percent forms of encoders that leave bytes unescaped:
+/// `/` (Python's `quote`), `!'()*` (JavaScript's `encodeURIComponent`), the path-segment set
+/// `!$&'()*+,;=:@`, and `encodeURI`'s reserved set.
+#[test]
+fn percent_forms_that_keep_reserved_bytes_are_masked() {
+    let m = masker();
+    let secret = "sk-lf/ab+cd=(q)!*'x;y,z?w:v@u&t$s#r é";
+    let m2 = Masker::new(vec![MaskItem::new("r#s", secret.as_bytes())]);
+    for keep in [&b"/"[..], b"!'()*", b"!$&'()*+,;=:@", b"!'()*;,/?:@&=+$#"] {
+        for (mm, s) in [(&m, SECRET), (&m2, secret)] {
+            let form = pct_keep(s.as_bytes(), keep);
+            let text = format!("x={form}&y=1");
+            let (out, n) = mm.mask_text(&text);
+            assert!(n >= 1 && !out.contains(&form), "{form:?} not masked: {out}");
+            assert!(out.starts_with("x=") && out.ends_with("&y=1"), "{out}");
+        }
+    }
+}
