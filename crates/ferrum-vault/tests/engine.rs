@@ -465,7 +465,7 @@ fn tls_untrusted_fails_and_the_ca_file_makes_it_pass() {
     // `Target.ca` replaces `ca_file` (the digest of a file that is not there is none)
     target.ca = Some((fixtures().join("missing.pem"), String::new()));
     let e = engine.call(&target, &AgentRequest::get("/echo"), &ctx(), &AllowAll).unwrap_err();
-    assert_eq!(e.code, Code::TlsFailed, "{e:?}");
+    assert_eq!(e.code, Code::BadBaseUrl, "{e:?}"); // read before any connection, a not-sent refusal
 }
 
 /// The CA bytes whose digest was checked are the bytes rustls gets: the file replaced right

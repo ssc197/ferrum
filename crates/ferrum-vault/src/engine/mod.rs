@@ -1351,7 +1351,10 @@ fn send_error(e: http::SendError) -> CallError {
         S::Connect(m) => CallError::new(Code::ConnectFailed, m),
         S::Lost(m) => CallError::new(Code::ConnectionLost, m),
         S::Tls(m) => CallError::new(Code::TlsFailed, m),
-        S::CaFile(m) => CallError::new(Code::TlsFailed, m),
+        // read before any connection (and its PEM parsed before one): nothing was sent, so it
+        // is the connection's own data refused, never a failure that may follow a sent
+        // request
+        S::CaFile(m) => CallError::new(Code::BadBaseUrl, m),
         S::CaChanged(m) => CallError::new(Code::BadBaseUrl, m),
         S::Other(m) => CallError::new(Code::ConnectionLost, m),
         S::TooLarge { status, headers } => CallError {

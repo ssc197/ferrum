@@ -503,6 +503,32 @@ fn a_changed_credential_after_the_card_sends_nothing() {
     assert!(f.server.requests().is_empty());
 }
 
+/// The CA file is read before any connection, so a CA file that
+/// is missing or unreadable when an allowed write (or a read by rule) runs is a refusal that
+/// says nothing was sent, never "it may have been applied".
+#[test]
+fn an_unreadable_ca_file_sends_nothing_and_says_so() {
+    let mut f = Fx::new();
+    let mut t = catalogs(&f.server.origin());
+    let p = f.d.path().join("ca.pem");
+    std::fs::write(&p, b"one").unwrap();
+    let d = ferrum_vault::seal::ca_digest(&p).unwrap();
+    t["ca_file"] = json!(p.to_str().unwrap());
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    std::fs::remove_file(&p).unwrap();
+    let unreadable = ("bad_request".to_string(), "the CA file of catalogs could not be read; nothing was sent".to_string());
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), unreadable, "a write");
+    assert_eq!(err(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/items"}))), unreadable, "a read by rule");
+    // a directory put in its place after the card cannot be read as a file either
+    std::fs::write(&p, b"one").unwrap();
+    let c = card(f.fetch(json!({"connection": TST, "method": "DELETE", "path": "/items/1"})));
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), unreadable, "a delete");
+    assert!(f.server.requests().is_empty());
+}
+
 /// A `_method` parameter in any spelling the engine counts is shown as a
 /// delete (its value is the agent's: fail closed).
 #[test]

@@ -666,7 +666,7 @@ fn a_ca_failure_names_no_path() {
     f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(digest), seen: None, replaces: Some("catalogs".into()) }).unwrap();
     std::fs::remove_file(&ca).unwrap();
     let (code, message) = err(f.fetch(get(STAGE, "/prompts")));
-    assert_eq!(code, "tls_failed");
+    assert_eq!(code, "bad_request"); // read before any connection, a not-sent refusal
     let tmp = f._d.path().to_str().unwrap().to_string();
     assert!(!message.contains(&tmp) && !message.contains("/home") && !message.contains("ca.pem"), "{message}");
     assert!(message.contains("catalogs"), "{message}");

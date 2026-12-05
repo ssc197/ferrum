@@ -61,7 +61,8 @@ pub enum SendError {
     TooLarge { status: u16, headers: Vec<(String, String)> },
     /// A `Content-Encoding` other than `identity`; the body was not read.
     Encoding { status: u16, headers: Vec<(String, String)>, encoding: String },
-    /// The CA file could not be read.
+    /// The CA file could not be read (or is not PEM). Always before any connection: nothing
+    /// was sent.
     CaFile(String),
     /// The CA file's bytes are not the ones sealed for it.
     CaChanged(String),
@@ -129,7 +130,7 @@ impl Client {
                     match item {
                         Ok(ureq::tls::PemItem::Certificate(c)) => certs.push(c),
                         Ok(_) => {}
-                        Err(_) => return Err(SendError::CaFile("the CA file is not a PEM file".into())),
+                        Err(_) => return Err(SendError::CaFile("the CA file is not a PEM file; nothing was sent".into())),
                     }
                 }
             }
@@ -199,7 +200,7 @@ pub fn read_ca_file(p: &Path, sealed: &str, template: &str) -> Result<Vec<u8>, S
     // template only.
     let b = crate::seal::read_ca(p).map_err(|e| {
         log::warn!("vault: the CA file {} of {template} could not be read: {e}", p.display());
-        SendError::CaFile(format!("the CA file of {template} could not be read"))
+        SendError::CaFile(format!("the CA file of {template} could not be read; nothing was sent"))
     })?;
     #[cfg(feature = "test-hooks")]
     after_read(p);
