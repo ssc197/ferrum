@@ -354,7 +354,8 @@ pub struct EngineConfig {
     pub log_dir: Option<PathBuf>,
     /// For `User-Agent: Ferrum/<version>`.
     pub version: String,
-    /// Requests at once over all templates, and the most workers.
+    /// Requests at once over all templates, and the most workers: 3 to 8 (a smaller value is
+    /// 3: the user's reserve and one worker for agents).
     pub workers: usize,
 }
 
@@ -412,6 +413,13 @@ fn agent_workers(workers: usize) -> usize {
     workers.saturating_sub(USER_WORKERS).max(1)
 }
 
+/// The pool's size (and the requests at once over all templates) for `workers` configured:
+/// at most 8, and at least [`USER_WORKERS`] + 1, so a pool configured smaller still keeps the
+/// user's reserve beside its one agent worker.
+fn pool_size(workers: usize) -> usize {
+    workers.clamp(USER_WORKERS + 1, 8)
+}
+
 /// The request engine.
 pub struct Engine {
     secrets: SharedSecrets,
@@ -426,7 +434,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(secrets: SharedSecrets, clock: Arc<dyn Clock>, config: EngineConfig) -> Arc<Engine> {
-        let workers = config.workers.clamp(1, 8);
+        let workers = pool_size(config.workers);
         Arc::new(Engine {
             secrets,
             clock,
@@ -872,7 +880,7 @@ impl Engine {
         let spawn = {
             let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             p.queue.push_back(job);
-            if p.workers < self.config.workers.clamp(1, 8) {
+            if p.workers < pool_size(self.config.workers) {
                 p.workers += 1;
                 true
             } else {
@@ -899,7 +907,7 @@ impl Engine {
     /// [`agent_workers`] run), until none is left; then it ends. An agent's call left queued
     /// is taken by the worker of the next agent's call that ends.
     fn work(&self) {
-        let most = agent_workers(self.config.workers.clamp(1, 8));
+        let most = agent_workers(pool_size(self.config.workers));
         loop {
             let (job, agents) = {
                 let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());

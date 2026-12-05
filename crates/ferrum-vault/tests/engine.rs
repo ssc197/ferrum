@@ -116,6 +116,19 @@ fn canary() -> Masker {
     ])
 }
 
+/// Every string of `v` (member names too).
+fn every_string(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| every_string(x, out)),
+        serde_json::Value::Object(o) => o.iter().for_each(|(k, x)| {
+            out.push(k.clone());
+            every_string(x, out);
+        }),
+        _ => {}
+    }
+}
+
 fn assert_clean(what: &str, text: &str) {
     if let Some(l) = canary().find(text.as_bytes()) {
         panic!("{what} holds a form of {l}: {text}");
@@ -566,17 +579,35 @@ fn the_sent_header_value_is_masked_one_encoding_step_away() {
         Auth::Header { header: "X-Api-Key".into(), prefix: "Key-v1 ".into(), field: "value".into() },
     ] {
         let r = rig(auth.clone());
-        let resp = r.get("/echo").unwrap();
-        let body = resp.body.clone().unwrap();
-        let sent = r.server.requests().last().and_then(|q| q.header("Authorization").or_else(|| q.header("X-Api-Key")).map(str::to_string)).expect("the credential header");
-        let mut items = vec![MaskItem::new("sent", sent.as_bytes())];
-        if let Some((_, t)) = sent.split_once(' ') {
-            items.push(MaskItem::new("sent-credential", t.as_bytes()));
+        // Also the answers whose whole-value forms go through `mask_json` and
+        // `mask_decoded` (a JSON string, and `\uXXXX` escapes of every character)
+        for path in ["/echo", "/echo-json", "/echo-escaped"] {
+            let resp = r.get(path).unwrap();
+            let body = resp.body.clone().unwrap();
+            let sent = r.server.requests().last().and_then(|q| q.header("Authorization").or_else(|| q.header("X-Api-Key")).map(str::to_string)).expect("the credential header");
+            let items = || {
+                let mut items = vec![MaskItem::new("sent", sent.as_bytes())];
+                if let Some((_, t)) = sent.split_once(' ') {
+                    items.push(MaskItem::new("sent-credential", t.as_bytes()));
+                }
+                items
+            };
+            if let Some(l) = Masker::new(items()).find(body.as_bytes()) {
+                panic!("{auth:?}: the {path} answer holds a form of {l} (a {}-byte sent value)", sent.len());
+            }
+            // and once parsed (what the agent's JSON reader gives back)
+            if path != "/echo" {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|_| panic!("{auth:?}: the {path} answer is still JSON"));
+                let mut strings = Vec::new();
+                every_string(&parsed, &mut strings);
+                for s in strings {
+                    if let Some(l) = Masker::new(items()).find(s.as_bytes()) {
+                        panic!("{auth:?}: a string of the parsed {path} answer holds a form of {l} (a {}-byte sent value)", sent.len());
+                    }
+                }
+            }
+            assert_clean(&format!("{auth:?} {path}"), &body);
         }
-        if let Some(l) = Masker::new(items).find(body.as_bytes()) {
-            panic!("{auth:?}: the /echo answer holds a form of {l} (a {}-byte sent value)", sent.len());
-        }
-        assert_clean(&format!("{auth:?}"), &body);
     }
 }
 
@@ -1098,6 +1129,41 @@ fn agent_fetches_leave_room_for_the_users_own_calls() {
         assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), ("agent", Ok(200)));
     }
     assert!(r.engine.workers() <= 8);
+}
+
+/// An engine configured with fewer than 3 workers still
+/// keeps the user's reserve: with every agent worker busy on a slow call, the user's own call
+/// (a Test) starts at once, for 1 and 2 configured workers alike.
+#[test]
+fn the_users_reserve_holds_with_fewer_than_three_workers() {
+    for workers in [1, 2] {
+        let server = FakeServer::start(Script::default()).unwrap();
+        let engine = Engine::new(secrets(), Arc::new(SystemClock::new()), EngineConfig { os_roots: false, log_dir: None, version: "9.9.9".into(), workers });
+        let mut target = Target::new("svc/app/stage", &format!("{}/api", server.origin()), bearer());
+        target.limits = RateSpec { per_second: 1000, concurrent: 16 };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let agent = CallContext { single_fetch: true, ..ctx() };
+        let mut slow = AgentRequest::get("/slow");
+        slow.query = Some(json!({"ms": 3000}).as_object().unwrap().clone());
+        for _ in 0..4 {
+            let tx = tx.clone();
+            engine.submit(target.clone(), slow.clone(), agent.clone(), Arc::new(AllowAll), move |res| {
+                let _ = tx.send(("agent", res.map(|x| x.status)));
+            });
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        let user = tx.clone();
+        engine.submit(target.clone(), AgentRequest::get("/x"), ctx(), Arc::new(AllowAll), move |res| {
+            let _ = user.send(("user", res.map(|x| x.status)));
+        });
+        let (who, res) = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!((who, res), ("user", Ok(200)), "{workers} workers: the user's call came first");
+        assert!(t.elapsed() < Duration::from_millis(1500), "{workers} workers: it did not wait for an agent's call: {:?}", t.elapsed());
+        for _ in 0..4 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), ("agent", Ok(200)), "{workers} workers");
+        }
+    }
 }
 
 #[test]
