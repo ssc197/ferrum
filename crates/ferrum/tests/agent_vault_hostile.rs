@@ -583,8 +583,32 @@ fn the_agent_cannot_plant_an_instance_for_the_users_next_import() {
     assert!(!copy_of(&e).instances.contains_key("catalogs/catalog/tst"), "nothing sealed");
     assert!(evil.requests().is_empty(), "the attacker's server got nothing");
     assert!(srv.requests().is_empty());
-    std::fs::remove_file(&csv).unwrap();
     no_canary(&e, &out, &["r.json", "c.json"], None);
+    // the same import with the review's Continue: the keys are written onto the instance the
+    // copy holds (none: a new one), never the files' planted one, so a read of tst goes to
+    // the sealed server and the agent's server still gets nothing
+    plays(&e, json!({"turns": [[nowait(fetch("tst", "GET", "/prompts", None, 61)), {"wait_interrupt": []}]], "unique_rids": true}));
+    let s = format!(
+        "{}{VAULT_VIEW}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /modal/message == \"Confirm the settings of catalogs?\"\n{FIRST_BUTTON}wait-for 15000 /modal == null\nwait 500\nsettle\n{OPEN_CLAUDE}{}wait-for 20000 /agent/cards >= 1\nsettle\n{}wait-for 20000 /vault/hub/calls == 0\nsettle\n{}{STOP}{}",
+        unlock_lines(),
+        cmd("vault.importKeys", json!({"key": "t:catalogs"})),
+        pick("Choose File"),
+        csv.display(),
+        pick("Continue"),
+        submit("go"),
+        cmd("agent.test.answer", json!({"id": 1, "option": 1})),
+        dump(&e, "d.json"),
+        turn_done(0)
+    );
+    let out = go(&e, &s);
+    std::fs::remove_file(&csv).unwrap();
+    assert!(vault_ids(&e).iter().any(|i| i.contains("catalogs/catalog/tst")), "the keys were written");
+    let copy = copy_of(&e);
+    assert_eq!(copy.instances.get("catalogs/catalog/tst").map(|i| i.base_url.clone()), Some(None), "no override sealed");
+    assert_eq!(answer_to(&e, 61).0["status"], 200, "the read ran against the sealed server");
+    assert!(srv.requests().iter().any(|r| r.target.starts_with("/p/catalog/tst/prompts")));
+    assert!(evil.requests().is_empty(), "the attacker's server got nothing");
+    no_canary(&e, &out, &["d.json"], recorded_auth(&srv).as_deref());
 }
 
 /// A read grant written in `folders.json`: a GET of tst still shows a card.
