@@ -718,7 +718,8 @@ fn decided_label(choice: &Choice, _write: bool, r: &Result<Outcome, Failure>) ->
         "connect_failed" => format!("{what}; the connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
         "connection_lost" | "timeout" => format!("{what}; Ferrum could not confirm whether it was sent or applied ({shown})"),
         "too_large" | "unsupported_encoding" => format!("{sent}; its answer could not be used ({shown})"),
-        "rate_limited" => format!("{what}; rate limited, try again later"),
+        // a `fetch` is rate limited before anything is sent
+        "rate_limited" => format!("{what}, but not sent: rate limited, try again later"),
         "tls_failed" => format!("{what}; the secure connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
         _ => format!("{unsure} ({shown})"),
     }
@@ -1115,7 +1116,7 @@ mod tests {
         assert!(l.contains("could not confirm") && !l.contains("not sent"), "{l}"); // a write's connect_failed is not sure either
         assert!(decided_label(&Choice::AllowOnce, false, &e("connect_failed", "m")).contains("could not confirm"));
         let l = decided_label(&Choice::AllowOnce, true, &e("rate_limited", "m"));
-        assert!(l.starts_with("Allowed once") && l.contains("rate limited") && l != SENT, "{l}");
+        assert!(l.starts_with("Allowed once, but not sent") && l.contains("rate limited") && l != SENT, "{l}"); // A fetch is rate limited before anything is sent
         assert!(decided_label(&Choice::AllowOnce, true, &Err(Failure { code: ferrum_vault::service::FailureCode::Gone, message: "m".into() })).contains("could not confirm"));
         // A refused reads grant stored nothing: it never says reads are allowed.
         for code in ["denied", "unknown_connection", "off_in_this_folder", "vault_locked", "no_keys", "connection_lost", "cancelled"] {
