@@ -687,7 +687,8 @@ fn export_writes_names_and_no_key() {
         unlock(),
         cmd("vault.exportTemplates", json!({})),
         dump(&e, "prompt.json"),
-        cmd("vault.exportTemplates", json!({"path": out_file.display().to_string()})),
+        // Only the test-only wrapper lets the arguments answer the question
+        cmd("vault.test.confirmed", json!({"command": "vault.exportTemplates", "args": {"path": out_file.display().to_string()}})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -712,7 +713,8 @@ fn export_into_the_connections_directory_is_refused() {
     std::fs::create_dir_all(&log_dir).unwrap();
     let log = log_dir.join("catalogs.log");
     std::fs::write(&log, "a call log\n").unwrap();
-    let s = format!("{SHOWN}{}wait-for 15000 /notifications/0 != null\n{}", cmd("vault.exportTemplates", json!({"path": log.display().to_string()})), dump(&e, "a.json"));
+    // Only the test-only wrapper lets the arguments answer the question
+    let s = format!("{SHOWN}{}wait-for 15000 /notifications/0 != null\n{}", cmd("vault.test.confirmed", json!({"command": "vault.exportTemplates", "args": {"path": log.display().to_string()}})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "a call log\n", "the call log was overwritten");

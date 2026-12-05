@@ -900,6 +900,9 @@ struct State {
     /// A vault with another id than this run's is there (Start Over in another window): it
     /// stays locked until the user's own Unlock opens it.
     elsewhere: bool,
+    /// A key-store vault's handle went stale and the file was not read again yet: the
+    /// user's next command (never an agent's) opens it to learn which vault it is.
+    probe_pending: bool,
     /// When the vault this window last had open was made (`VaultFile::created`, 0: not
     /// recorded, the oldest); None: no vault yet in this run. Kept across Start Over: a
     /// vault with another id is newer only when it was made later than this one.
@@ -964,6 +967,7 @@ impl State {
             had_vault: false,
             vault_id: None,
             elsewhere: false,
+            probe_pending: false,
             last_created: None,
             deferred_failed: None,
             #[cfg(feature = "test-hooks")]
@@ -1612,10 +1616,22 @@ impl State {
         let c = self.reload_connections();
         let f = self.reload_folders();
         self.reprobe();
+        self.probe_if_pending();
         self.settle_legacy_key();
         // The probe reads the key store: an agent's command leaves it to the user's next one.
         self.setup = if self.kind.is_none() && !self.agent_call { Some(setup(&*self.cfg.keystore)) } else { None };
         c.and(f)
+    }
+
+    /// The key-store probe [`State::reprobe`] left for the user's command (never an agent's).
+    fn probe_if_pending(&mut self) {
+        if self.probe_pending && !self.agent_call {
+            self.probe_pending = false;
+            if self.kind == Some(KeyKind::KeyStore) && self.failed.is_none() && !self.is_open() {
+                // its own refusal (a vault made elsewhere) is the answer here
+                let _ = self.need_vault(false);
+            }
+        }
     }
 
     fn reload_connections(&mut self) -> Result<(), Failure> {
@@ -1701,11 +1717,12 @@ impl State {
             Ok(None) => {}
             Err(e) => {
                 let _ = self.fail_use(e);
-                // A key-store vault needs no prompt: open the file now, so that a vault made
-                // by Start Over in another window is known at once (`Snapshot::elsewhere`, its
-                // notice) instead of at the next change. Its own refusal is the answer here.
+                // A key-store vault needs no prompt: the file is opened at the user's next
+                // command (this one, unless an agent's: an agent's call never reads the key
+                // store), so that a vault made by Start Over in another window is known then
+                // (`Snapshot::elsewhere`, its notice) instead of at the next change.
                 if self.kind == Some(KeyKind::KeyStore) && self.failed.is_none() && !self.is_open() {
-                    let _ = self.need_vault(false);
+                    self.probe_pending = true;
                 }
             }
         }
@@ -1813,6 +1830,7 @@ impl State {
         if stamp(&v) != self.stamps[2] {
             self.reprobe();
         }
+        self.probe_if_pending();
         // A deferred list that did not reach vault.bin is tried again at every command.
         if self.deferred_failed.is_some() && !self.deferred.is_empty() {
             let _ = self.apply_deferred();

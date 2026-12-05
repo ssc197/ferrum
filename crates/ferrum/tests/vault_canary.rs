@@ -250,7 +250,8 @@ fn no_secret_appears_in_the_ui_the_dumps_the_logs_or_any_file_but_the_vault() {
         st.step(&e, "key enter\nwait-for 15000 /vault/file/state == \"open\"\n");
     }
     // 9. export the templates
-    st.step(&e, &format!("cmd notifications.clearAll\n{}wait-for 15000 /notifications/0 != null\n", cmd("vault.exportTemplates", json!({"path": exported.display().to_string()}))));
+    // Only the test-only wrapper lets the arguments answer the question
+    st.step(&e, &format!("cmd notifications.clearAll\n{}wait-for 15000 /notifications/0 != null\n", cmd("vault.test.confirmed", json!({"command": "vault.exportTemplates", "args": {"path": exported.display().to_string()}}))));
     st.add(&format!("shot {}\n", e.root.join("final.png").display()));
 
     let (code, out) = run_rendered_with_env(&e, &st.script, &[("FERRUM_LOG", "debug")]);

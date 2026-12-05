@@ -103,7 +103,8 @@ fn plain_http_needs_the_deliberate_dialog() {
     s += &dump(&e, "c.json");
     // off needs no dialog; "confirmed" skips it
     s += &set("allow_http", json!(false));
-    s += &cmd("vault.form.set", json!({"field": "allow_http", "value": true, "confirmed": true}));
+    // Only the test-only wrapper lets the arguments answer the question
+    s += &cmd("vault.test.confirmed", json!({"command": "vault.form.set", "args": {"field": "allow_http", "value": true, "confirmed": true}}));
     s += &dump(&e, "d.json");
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");

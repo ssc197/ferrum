@@ -157,7 +157,7 @@ fn show_log(wb: &mut Workbench, a: &Value) {
 }
 
 fn clear_log(wb: &mut Workbench, a: &Value) {
-    let confirmed = a.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
+    let confirmed = super::pre_confirmed(wb, a);
     let named = a.get("template").and_then(Value::as_str).map(str::to_string).or_else(|| key_arg(wb, a).and_then(|k| Scope::of(&k)).map(|s| s.template));
     match named {
         Some(t) => ask_clear(wb, t, confirmed),

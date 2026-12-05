@@ -713,3 +713,79 @@ fn template_save_on_a_locked_vault_unlocks_then_saves() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(copy_of(&e).unwrap().templates["catalogs"].description, "Catalog services 3");
 }
+
+/// A planted keybinding cannot answer a Vault question for the user. Each
+/// command bound with its skip-the-question argument opens its question (or its prompt) and
+/// changes nothing; only the test-only `vault.test.confirmed` answers one.
+#[cfg(not(windows))]
+#[test]
+fn bound_keys_never_answer_a_vault_question() {
+    let bind = |e: &Env, command: &str, args: Value| {
+        let b = json!([{"key": "ctrl+alt+k", "command": command, "args": args}]);
+        std::fs::write(e.cfg.join("keybindings.json"), serde_json::to_string(&b).unwrap()).unwrap();
+    };
+    let press = |e: &Env, before: &str| {
+        let s = format!("{SHOWN}{}{PAINTED}{before}settle\nkey ctrl+alt+k\nwait 300\nsettle\n{}", unlock(), dump(e, "k.json"));
+        let (code, out) = run(e, &s);
+        assert_eq!(code, 0, "{out}");
+        state(e, "k.json")
+    };
+    // Delete and Remove Keys
+    for (command, message) in [("vault.delete", "Delete catalogs?"), ("vault.removeKeys", "Remove the keys of catalogs?")] {
+        let e = env();
+        seed_stage(&e);
+        bind(&e, command, json!({"key": "t:catalogs", "confirmed": true}));
+        let k = press(&e, "");
+        assert_eq!(k["modal"]["message"], message, "{command}: {}", k["modal"]);
+        assert_eq!(vault_ids(&e).len(), 2, "{command}: the keys stay");
+        assert_eq!(connections_json(&e)["templates"][0]["name"], "catalogs", "{command}");
+    }
+    // Forget All Keys
+    let e = env();
+    seed_stage(&e);
+    bind(&e, "vault.forgetAllKeys", json!({"confirmed": true}));
+    let k = press(&e, "");
+    assert_eq!(k["modal"]["message"], "Forget all keys?", "{}", k["modal"]);
+    assert_eq!(vault_ids(&e).len(), 2, "the keys stay");
+    // Clear Log
+    let e = env();
+    seed_stage(&e);
+    let log = vault_dir(&e).join("log");
+    std::fs::create_dir_all(&log).unwrap();
+    bind(&e, "vault.clearLog", json!({"template": "catalogs", "confirmed": true}));
+    let k = press(&e, "");
+    assert_eq!(k["modal"]["message"], "Clear the log of catalogs?", "{}", k["modal"]);
+    // Turn On, in a folder that already has a switch: still the question
+    let e = env();
+    let mut second = catalogs_template(ORIGIN);
+    second.name = "second".into();
+    seed(&e, &[catalogs_template(ORIGIN), second], &[(STAGE, &PAIR)]);
+    let (code, out) = run(&e, &format!("{SHOWN}{}{}{FIRST_BUTTON}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n", unlock(), cmd("vault.turnOnForFolder", json!({"template": "catalogs"}))));
+    assert_eq!(code, 0, "{out}");
+    bind(&e, "vault.turnOnForFolder", json!({"template": "second", "on": true, "confirmed": true}));
+    let k = press(&e, "");
+    assert_eq!(k["modal"]["message"], "Let agents in 'ws' use second?", "{}", k["modal"]);
+    assert_eq!(k["vault"]["folder"]["on"], json!(["catalogs"]), "not turned on");
+    // the same without "confirmed": a bound turn-on always asks
+    bind(&e, "vault.turnOnForFolder", json!({"template": "second", "on": true}));
+    let k = press(&e, "");
+    assert_eq!(k["modal"]["message"], "Let agents in 'ws' use second?", "{}", k["modal"]);
+    assert_eq!(k["vault"]["folder"]["on"], json!(["catalogs"]));
+    // Export to a path: the path is asked, never written at once
+    let e = env();
+    seed_stage(&e);
+    let out_file = e.root.join("victim.txt");
+    std::fs::write(&out_file, "the user's file\n").unwrap();
+    bind(&e, "vault.exportTemplates", json!({"path": out_file.display().to_string()}));
+    let k = press(&e, "");
+    assert_eq!(k["quickInput"]["mode"], "prompt", "the path is asked: {}", k["quickInput"]);
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "the user's file\n", "nothing written");
+    // Allow plain HTTP in an open form
+    let e = env();
+    seed_stage(&e);
+    bind(&e, "vault.form.set", json!({"field": "allow_http", "value": true, "confirmed": true}));
+    let k = press(&e, &(cmd("vault.edit", json!({"key": "t:catalogs"})) + "wait-for 5000 /vault/form != null\n" + &cmd("vault.form.set", json!({"field": "more", "value": true}))));
+    assert_eq!(k["modal"]["message"], "Allow plain HTTP for catalogs?", "{}", k["modal"]);
+    let http = k["vault"]["form"]["rows"].as_array().unwrap().iter().find(|r| r["id"] == "allow_http").cloned().unwrap_or(Value::Null);
+    assert_eq!(http["value"], "false", "unchanged: {http}");
+}

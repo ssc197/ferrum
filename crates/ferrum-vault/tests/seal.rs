@@ -1491,3 +1491,27 @@ fn a_stale_confirm_brings_the_new_list_even_for_a_ca_file() {
     f.run(Command::ConfirmSettings { allow: Vec::new(), seen: seal::drift_digest(&fresh) }).unwrap();
     assert_eq!(f.copy().ca[&ca.display().to_string()], sha256_hex(b"other bytes"));
 }
+
+/// The key-store probe after `vault.bin` changed waits for the user's next
+/// command: an agent's call (a hub tool) right after never reads the key store.
+#[test]
+fn an_agent_call_after_a_start_over_elsewhere_never_reads_the_key_store() {
+    let mut a = Fx::with(MemoryKeyStore::new(), None);
+    a.run(save_t(catalogs("https://api.example"))).unwrap();
+    a.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    let mut b = a.other();
+    b.run(Command::StartOver).unwrap();
+    b.run(save_t(named("towns"))).unwrap();
+    b.run(save_i("towns/hill/stage", &PAIR, None)).unwrap();
+    let before = a.ks.loads();
+    let call = match ferrum_vault::hub::route(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_connections", "arguments": {}}})) {
+        ferrum_vault::hub::Route::Call { call, .. } => call,
+        other => panic!("not a call: {other:?}"),
+    };
+    let hub = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+    let _ = a.run(Command::HubCall(Box::new(hub)));
+    assert_eq!(a.ks.loads(), before, "the agent's call reached the key store");
+    // the user's next command does the probe
+    a.run(Command::Load).unwrap();
+    assert!(elsewhere_now(&a));
+}

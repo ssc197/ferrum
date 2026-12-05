@@ -426,7 +426,8 @@ fn a_confirmed_delete_removes_the_template_and_its_keys() {
     seed_one_project(&e);
     let s = format!(
         "{REFRESH}{unlocked}{}wait-for 15000 /vault/counts/templates == 0\n{}",
-        cmd("vault.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        // Only the test-only wrapper lets the arguments answer the question
+        cmd("vault.test.confirmed", serde_json::json!({"command": "vault.delete", "args": {"key": "t:catalogs", "confirmed": true}})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -448,7 +449,8 @@ fn remove_keys_keeps_the_instance_and_shows_no_keys() {
     // confirmed, on a locked vault: the vault prompt comes, then the keys go
     let s = format!(
         "{SHOWN}{}{}wait-for 15000 /vault/counts/noKeys == 1\n{}{}",
-        cmd("vault.removeKeys", serde_json::json!({"key": "i:catalogs/catalog/stage", "confirmed": true})),
+        // Only the test-only wrapper lets the arguments answer the question
+        cmd("vault.test.confirmed", serde_json::json!({"command": "vault.removeKeys", "args": {"key": "i:catalogs/catalog/stage", "confirmed": true}})),
         answer_unlock(),
         cmd("vault.test.toggle", serde_json::json!({"key": "p:catalogs/catalog"})),
         dump(&e, "b.json")
@@ -570,7 +572,8 @@ fn remove_keys_of_a_template_is_one_service_command() {
     let s = format!(
         "{REFRESH}{unlocked}cmd notifications.clearAll\nsettle\n{}{}wait-for 30000 /vault/counts/noKeys == 150\nsettle\n{}",
         dump(&e, "a.json"),
-        cmd("vault.removeKeys", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        // Only the test-only wrapper lets the arguments answer the question
+        cmd("vault.test.confirmed", serde_json::json!({"command": "vault.removeKeys", "args": {"key": "t:catalogs", "confirmed": true}})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -677,11 +680,13 @@ fn a_second_template_in_the_same_folder_does_not_ask() {
     let mut other = catalogs_template("http://127.0.0.1:9");
     other.name = "second".into();
     seed(&e, &[catalogs_template("http://127.0.0.1:9"), other], &[("catalogs/a/stage", &[("public_key", "pk-0123456789"), ("secret_key", "sk-zq7canary-0123456789")])]);
+    // A command's turn-on always asks; the second one is the user's Space on the
+    // view's own switch, which is the path that asks nothing
     let s = format!(
-        "{REFRESH}{}{}{TURN_ON}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}wait-for 15000 /vault/folder/on == [\"catalogs\",\"second\"]\n{}",
+        "{SHOWN}{}{}{TURN_ON}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{PAINTED}cmd workbench.action.focusSideBar\n{}wait 100\nkey space\nwait-for 15000 /vault/folder/on == [\"catalogs\",\"second\"]\n{}",
         unlock(),
         cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
-        cmd("vault.turnOnForFolder", serde_json::json!({"template": "second"})),
+        cmd("vault.test.select", serde_json::json!({"key": "t:second"})),
         dump(&e, "a.json")
     );
     let (code, out) = run(&e, &s);
@@ -728,7 +733,8 @@ fn restricted_mode_disables_only_the_switch() {
         dump(&e, "a.json"),
         cmd("vault.test.select", serde_json::json!({"key": "t:catalogs"})),
         dump(&e, "c.json"),
-        cmd("vault.delete", serde_json::json!({"key": "t:catalogs", "confirmed": true})),
+        // Only the test-only wrapper lets the arguments answer the question
+        cmd("vault.test.confirmed", serde_json::json!({"command": "vault.delete", "args": {"key": "t:catalogs", "confirmed": true}})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);

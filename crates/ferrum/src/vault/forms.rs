@@ -801,15 +801,16 @@ fn edit_template(wb: &mut Workbench, cx: &mut Cx, name: &str, focus: Option<&str
 }
 
 /// `vault.form.set {"field", "value", "confirmed"?}`. Turning on plain HTTP asks
-/// first (unless confirmed); the draft changes only on Allow.
+/// first (unless confirmed under `vault.test.confirmed`); the draft changes only on Allow.
 fn form_set(wb: &mut Workbench, a: &Value) {
     let Some(field) = a.get("field").and_then(Value::as_str).map(str::to_string) else { return };
     let value = a.get("value").cloned().unwrap_or(Value::Null);
+    // (scripted tests only: a keybinding's "confirmed" still gets the question)
+    let confirmed = super::pre_confirmed(wb, a);
     let Some(f) = st(wb).form.as_ref() else { return };
     if f.saving {
         return;
     }
-    let confirmed = a.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
     // "turning on" is decided by the parser `set` uses, so `"true"` asks too
     if field == "allow_http" && flag(&value) == Ok(true) && !f.draft.allow_http && !confirmed {
         let name = if f.draft.name.is_empty() { "this template".to_string() } else { f.draft.name.clone() };

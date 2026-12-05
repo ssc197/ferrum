@@ -773,8 +773,17 @@ fn exported_text(templates: usize, instances: usize) -> String {
 /// `vault.exportTemplates {"path"?}`: the path (asked for when not given; a relative
 /// one is under the home folder), then `ExportTemplates`. No key is in the file.
 fn export_templates(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
-    if let Some(p) = a.get("path").and_then(Value::as_str) {
+    let given = a.get("path").and_then(Value::as_str);
+    // a given path is written at once only for a scripted test; anyone else's (a keybinding)
+    // fills the prompt, where the user sees it
+    if let Some(p) = given
+        && st(wb).test_confirmed
+    {
         return export_to(wb, p);
+    }
+    if let Some(p) = given {
+        super::prompt(wb, EXPORT_PROMPT, p, None, |wb, _cx, text| export_to(wb, &text));
+        return;
     }
     let home = dirs::home_dir().unwrap_or_default();
     let initial = home.join(EXPORT_NAME).to_string_lossy().into_owned();
@@ -803,7 +812,7 @@ fn export_to(wb: &mut Workbench, text: &str) {
 /// `vault.forgetAllKeys {"confirmed"?}`: ask (irreversible), then through the vault
 /// `ForgetAllKeys`: every stored key goes, the templates and instances stay.
 fn forget_all_keys(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
-    if a.get("confirmed").and_then(Value::as_bool) == Some(true) {
+    if super::pre_confirmed(wb, a) {
         return forget_all_now(wb, cx);
     }
     let detail = "Every stored key of every connection is removed from the vault. Templates and instances stay. This cannot be undone.";

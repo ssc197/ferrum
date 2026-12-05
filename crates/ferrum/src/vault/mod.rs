@@ -68,6 +68,9 @@ pub struct VaultUi {
     /// Switches turned off while the vault was locked: (folder, template). Their copy follows
     /// at the next unlock; until then the template says so. Cleared when the vault opens.
     pub off_locked: std::collections::BTreeSet<(String, String)>,
+    /// `vault.test.confirmed` runs a command now (scripted tests only): its `confirmed` (or
+    /// `path`) argument may answer its question. Never set in a normal run.
+    pub test_confirmed: bool,
     /// Events received from the service (tests, diagnostics: an idle service sends none).
     pub events: u64,
     /// `vault.test.secretPrompt`: the length of the accepted value (tests).
@@ -548,6 +551,13 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
     }
     st(wb).closing = false;
     cx.request_redraw();
+}
+
+/// Does the command's `confirmed` argument answer its question? Only under
+/// `vault.test.confirmed`, a test-only command (a normal run has no such id): a keybinding,
+/// the palette or any other caller that passes `"confirmed": true` still gets the question
+pub fn pre_confirmed(wb: &Workbench, a: &Value) -> bool {
+    wb.agent.custom.vault.test_confirmed && a.get("confirmed").and_then(Value::as_bool) == Some(true)
 }
 
 /// The open folder as `folders.json` keys it (the agent layer's folder key).

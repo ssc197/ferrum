@@ -279,6 +279,56 @@ impl Summary {
         out
     }
 
+    /// The list's lines for one paint, with room for at most `room` lines and the check box
+    /// of row `focus` (if any) in view: (lines shown, the lines).
+    fn settle(&mut self, width: u32, room: usize, focus: Option<usize>, wrap: &dyn Fn(usize) -> Vec<String>) -> (usize, Vec<WrappedLine>) {
+        let room = room.max(1);
+        if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
+            self.wrapped = Some((width, vec![None; self.details.len()]));
+        }
+        if let Some(row) = focus.filter(|r| self.wrapped.as_ref().is_some_and(|w| *r < w.1.len())) {
+            // the focused row and the rows above it that fill the view down to its end are
+            // laid out first, so its place is known before the scroll is chosen
+            let mut below = self.ensure_row(row, wrap);
+            let mut k = row;
+            while k > 0 && below < room {
+                k -= 1;
+                below += self.ensure_row(k, wrap);
+            }
+            let at = self.line_of_row(row);
+            let end = at + self.ensure_row(row, wrap);
+            let fits = self.total_lines().clamp(1, room);
+            if at < self.scroll {
+                self.scroll = at;
+            } else if end > self.scroll + fits {
+                self.scroll = (end - fits).min(at);
+            }
+        }
+        // laying out can only add lines: lay out again while the list can grow (at most once
+        // per line of room; each row is wrapped once)
+        let mut visible = 0;
+        let mut shown = Vec::new();
+        for _ in 0..=room {
+            let v = self.total_lines().clamp(1, room);
+            if v == visible {
+                break;
+            }
+            visible = v;
+            shown = self.lay_out_visible(width, visible, wrap);
+        }
+        (visible, shown)
+    }
+
+    /// Lay out row `row` if it is not yet; its line count.
+    fn ensure_row(&mut self, row: usize, wrap: &dyn Fn(usize) -> Vec<String>) -> usize {
+        let Some(r) = self.wrapped.as_mut().and_then(|w| w.1.get_mut(row)) else { return 0 };
+        let lines = r.get_or_insert_with(|| wrap(row));
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.len()
+    }
+
     /// [`Summary::max_scroll`] for `visible` lines.
     fn max_scroll_for(&self, visible: usize) -> usize {
         self.total_lines().saturating_sub(visible.max(1))
@@ -812,29 +862,14 @@ impl Modal {
         let bh = m.px(34.0);
         let buttons_h = pad + bh + pad + self.check_h(m);
         let fixed = head_h + bullets_h + footer_h + buttons_h;
-        let total_lines = sum.total_lines();
-        let visible = if sum.expanded {
-            let room = ((area.h - m.px(60.0) - fixed - m.px(12.0) - list_pad * 2.0) / row_h).floor().max(3.0) as usize;
-            total_lines.clamp(1, room.min(18))
-        } else {
-            0
-        };
-        sum.visible = visible;
+        let room = if sum.expanded { ((area.h - m.px(60.0) - fixed - m.px(12.0) - list_pad * 2.0) / row_h).floor().max(3.0) as usize } else { 0 };
         // the focused check box is in view
         let slots = row_slots(self.buttons.len(), &sum);
         let focused_row = slots.iter().find(|(s, _)| *s == self.selected).map(|(_, i)| *i);
-        if let Some(row) = focused_row {
-            let at = sum.line_of_row(row);
-            if at < sum.scroll {
-                sum.scroll = at;
-            } else if at >= sum.scroll + visible.max(1) {
-                sum.scroll = at + 1 - visible.max(1);
-            }
-        }
-        sum.scroll = sum.scroll.min(sum.max_scroll());
         // only the rows shown are laid out (a list of any length paints at the cost of its
-        // visible part)
-        let shown: Vec<WrappedLine> = if sum.expanded {
+        // visible part); its height and the focus scroll come from them, in this same paint
+        // (no line of a value waits for a later frame)
+        let (visible, shown): (usize, Vec<WrappedLine>) = if sum.expanded {
             let text = std::cell::RefCell::new(cx.text());
             // (the rows are lent to the layout, not copied: the list may be long)
             let details = std::mem::take(&mut sum.details);
@@ -845,12 +880,13 @@ impl Modal {
                 let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
                 wrap_detail(&row.text, avail, |t| text.borrow_mut().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width())
             };
-            let shown = sum.lay_out_visible(inner_w as u32, visible, &wrap);
+            let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
             sum.details = details;
-            shown
+            out
         } else {
-            Vec::new()
+            (0, Vec::new())
         };
+        sum.visible = visible;
         let list_h = if sum.expanded { m.px(12.0) + list_pad * 2.0 + row_h * visible as f32 } else { 0.0 };
         let h = fixed + list_h;
         let y = (area.y + (area.h * 0.3 - h * 0.5).max(m.px(40.0))).min((area.bottom() - h - m.px(20.0)).max(area.y + m.px(8.0)));
@@ -938,7 +974,7 @@ impl Modal {
             let max = sum.max_scroll();
             if max > 0 {
                 let track = Rect::new(lr.right() - m.px(7.0), lr.y + m.px(3.0), m.px(4.0), lr.h - m.px(6.0));
-                let frac = visible as f32 / total_lines.max(1) as f32;
+                let frac = visible as f32 / sum.total_lines().max(1) as f32;
                 let th_h = (track.h * frac).max(m.px(18.0));
                 let ty = track.y + (track.h - th_h) * (sum.scroll as f32 / max as f32);
                 scene.fill_rounded(Rect::new(track.x, ty, track.w, th_h), 2.0, th.desc_fg.fade(0.45));
@@ -1618,6 +1654,43 @@ mod tests {
         let before = calls.get();
         let _ = s.lay_out_visible(400, 18, &wrap);
         assert!(calls.get() > before);
+    }
+
+    /// The list's height and the focus scroll come from the rows as laid out,
+    /// in the same paint (no second frame, no timer): a value that wraps is whole on the first
+    /// frame, and a focused box far down is drawn where the focus is.
+    #[test]
+    fn the_first_paint_sizes_the_list_and_the_focus_from_the_wrapped_rows() {
+        // a field name and a long value wrapping to three lines: four lines, all shown
+        let rows = vec![DetailRow::line("base URL", Tone::Normal), DetailRow::line("was → now", Tone::Normal)];
+        let mut s = Summary::new(vec![], "", rows);
+        s.expanded = true;
+        let wrap = |i: usize| if i == 0 { vec!["base URL".to_string()] } else { vec!["a".to_string(), "b".to_string(), "c".to_string()] };
+        let (visible, shown) = s.settle(500, 18, None, &wrap);
+        assert_eq!(visible, 4, "the list is as tall as its wrapped lines");
+        assert_eq!(shown.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["base URL", "a", "b", "c"]);
+        // ten rows of three lines in room for six; the focus goes to the last row at once
+        let rows: Vec<DetailRow> = (0..10).map(|i| DetailRow::line(format!("row {i}"), Tone::Normal)).collect();
+        let mut s = Summary::new(vec![], "", rows);
+        s.expanded = true;
+        let wrap = |i: usize| vec![format!("row {i}"), "x".to_string(), "y".to_string()];
+        let (visible, shown) = s.settle(500, 6, Some(9), &wrap);
+        assert_eq!(visible, 6);
+        assert_eq!(shown.len(), 6);
+        assert!(shown.iter().any(|l| l.0 == 9 && l.2), "the focused row's first line (its box) is drawn: {shown:?}");
+        assert_eq!(shown.last().map(|l| (l.0, l.1.as_str())), Some((9, "y")), "and its whole text");
+        // a far focus in a huge list still wraps only about what is shown
+        let rows: Vec<DetailRow> = (0..100_000).map(|i| DetailRow::line(format!("row {i}"), Tone::Normal)).collect();
+        let mut s = Summary::new(vec![], "", rows);
+        s.expanded = true;
+        let calls = std::cell::Cell::new(0usize);
+        let wrap = |i: usize| {
+            calls.set(calls.get() + 1);
+            vec![format!("row {i}"), "more".to_string()]
+        };
+        let (_, shown) = s.settle(500, 18, Some(99_999), &wrap);
+        assert!(shown.iter().any(|l| l.0 == 99_999 && l.2), "the last row's box is drawn");
+        assert!(calls.get() < 60, "only about what is shown was wrapped: {}", calls.get());
     }
 
     fn ticked_rows_modal() -> (Modal, Ticks) {

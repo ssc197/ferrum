@@ -661,7 +661,7 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
         }
         // a disabled switch does nothing; its reason is its tooltip and the template's details
         CHit::Switch(k) if super::actions::switch_state(wb) == super::actions::SwitchState::Enabled => {
-            wb.run_command(cx, "vault.turnOnForFolder", &json!({"key": k}));
+            super::actions::switch_clicked(wb, cx, &json!({"key": k}));
         }
         CHit::Switch(k) => *selected = Some(k.clone()),
         CHit::Link(cmd, args) => {
@@ -718,7 +718,7 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
         }
         // the template's folder switch (a disabled one: the command gives the reason)
         Key::Space if plain && kind == CKind::Template => {
-            wb.run_command(cx, "vault.turnOnForFolder", &args);
+            super::actions::switch_clicked(wb, cx, &args);
         }
         Key::F(2) if plain && kind != CKind::Environment => {
             wb.run_command(cx, "vault.rename", &args);

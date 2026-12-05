@@ -442,6 +442,7 @@ vault.showLog vault
 vault.startOver vault
 vault.test vault
 vault.test.confirmSettings vault
+vault.test.confirmed vault
 vault.test.needOpen vault
 vault.test.secretPrompt vault
 vault.test.select vault

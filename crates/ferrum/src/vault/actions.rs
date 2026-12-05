@@ -125,8 +125,9 @@ fn key_arg(wb: &Workbench, a: &Value) -> Option<String> {
     a.get("key").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.vault.tree.selected.clone())
 }
 
-fn confirmed(a: &Value) -> bool {
-    a.get("confirmed").and_then(Value::as_bool).unwrap_or(false)
+/// The question is answered by the arguments (scripted tests only: [`super::pre_confirmed`]).
+fn confirmed(wb: &Workbench, a: &Value) -> bool {
+    super::pre_confirmed(wb, a)
 }
 
 /// "its 150 instances and their keys" / "its instance and its keys" / "its 3 instances"
@@ -233,7 +234,7 @@ fn ask_and_remove(wb: &mut Workbench, cx: &mut Cx, a: &Value, button: &'static s
         wb.notify(Level::Info, &format!("{} {nothing}", name_of(&key)));
         return;
     };
-    if confirmed(a) {
+    if confirmed(wb, a) {
         remove(wb, cx, what);
         return;
     }
@@ -358,7 +359,11 @@ pub fn off_text_now(wb: &Workbench) -> &'static str {
 ///   unlock or set-up step, then the rest). Then the first turn-on in a folder with no entry
 ///   yet asks (unless `confirmed`), then a template the copy does not hold shows its settings
 ///   ([`send_reviewed`]) before anything is written.
-fn set_folder(wb: &mut Workbench, cx: &mut Cx, template: String, on: Option<bool>, confirmed: bool) {
+///
+/// `ask`: a turn-on always asks (a command: a keybinding, the palette, a menu); false only for
+/// the user's own click or Space on the view's switch, where a folder that already has a
+/// switch turns on without the question.
+fn set_folder(wb: &mut Workbench, cx: &mut Cx, template: String, on: Option<bool>, confirmed: bool, ask: bool) {
     let Some(folder) = super::folder_key(wb) else { return };
     let Some(snap) = st(wb).snap.clone() else {
         super::ensure_started(wb);
@@ -380,21 +385,21 @@ fn set_folder(wb: &mut Workbench, cx: &mut Cx, template: String, on: Option<bool
         return;
     }
     if matches!(snap.vault, VaultState::Open) {
-        turn_on(wb, folder, template, confirmed);
+        turn_on(wb, folder, template, confirmed, ask);
     } else {
         // the unlock (or set-up) step first; Escape there leaves the switch off
-        super::unlock::with_vault(wb, cx, move |wb, _| turn_on(wb, folder, template, confirmed));
+        super::unlock::with_vault(wb, cx, move |wb, _| turn_on(wb, folder, template, confirmed, ask));
     }
 }
 
 /// [`set_folder`]'s turn-on once the vault can be used.
-fn turn_on(wb: &mut Workbench, folder: String, template: String, confirmed: bool) {
+fn turn_on(wb: &mut Workbench, folder: String, template: String, confirmed: bool, ask: bool) {
     let Some(snap) = st(wb).snap.clone() else { return };
     let send_it = move |wb: &mut Workbench, folder: String, template: String| {
         let t = template.clone();
         send_reviewed(wb, Reviewed::new(&t, move |_, seen| Command::SetFolder { folder: folder.clone(), template: template.clone(), seen, on: true }, shown));
     };
-    if confirmed || snap.folders.0.contains_key(&folder) {
+    if confirmed || (!ask && snap.folders.0.contains_key(&folder)) {
         send_it(wb, folder, template);
         return;
     }
@@ -545,6 +550,17 @@ fn confirm_settings(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     super::unlock::with_vault(wb, cx, |wb, _| open_review(wb));
 }
 
+/// `vault.test.confirmed {"command": "vault.…", "args": {…}}` (scripted tests only): run the
+/// command with [`super::pre_confirmed`] on, so its `confirmed` (or `path`) argument answers
+/// its question.
+fn test_confirmed(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    let Some(id) = a.get("command").and_then(Value::as_str).filter(|i| i.starts_with("vault.")).map(str::to_string) else { return };
+    let args = a.get("args").cloned().unwrap_or_else(|| json!({}));
+    st(wb).test_confirmed = true;
+    wb.run_command(cx, &id, &args);
+    st(wb).test_confirmed = false;
+}
+
 /// `vault.test.confirmSettings {"seen", "allow"?}` (scripted tests only, never in a normal
 /// run): answer a list the test read from the dump.
 fn test_confirm_settings(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
@@ -649,16 +665,26 @@ fn send_seen(wb: &mut Workbench, mut r: Reviewed, seen: Option<String>) -> u64 {
 /// `vault.turnOnForFolder`: a template from `template` or the row `key` (else the
 /// selected row, else a pick of the templates).
 fn turn_on_for_folder(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    turn_on_for_folder_as(wb, cx, a, true);
+}
+
+/// The view's own switch (a click on it, or Space on its row): the user's gesture on Ferrum's
+/// UI, which no keybinding can make. A folder that already has a switch turns on at once.
+pub fn switch_clicked(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    turn_on_for_folder_as(wb, cx, a, false);
+}
+
+fn turn_on_for_folder_as(wb: &mut Workbench, cx: &mut Cx, a: &Value, ask: bool) {
     let state = switch_state(wb);
     if state != SwitchState::Enabled {
         wb.notify(Level::Info, state.reason());
         return;
     }
     let on = a.get("on").and_then(Value::as_bool);
-    let confirmed = confirmed(a);
+    let confirmed = confirmed(wb, a);
     let named = a.get("template").and_then(Value::as_str).map(str::to_string).or_else(|| key_arg(wb, a).and_then(|k| template_of(&k)));
     if let Some(t) = named {
-        set_folder(wb, cx, t, on, confirmed);
+        set_folder(wb, cx, t, on, confirmed, ask);
         return;
     }
     let Some(snap) = st(wb).snap.clone() else {
@@ -677,7 +703,7 @@ fn turn_on_for_folder(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
             ..QuickItem::default()
         })
         .collect();
-    super::pick(wb, "Turn on connections for this folder", items, move |wb, cx, item| set_folder(wb, cx, item.id.clone(), on, confirmed));
+    super::pick(wb, "Turn on connections for this folder", items, move |wb, cx, item| set_folder(wb, cx, item.id.clone(), on, confirmed, ask));
 }
 
 /// Register this part's commands (row actions: hidden from the palette, they act on a row).
@@ -695,6 +721,8 @@ pub fn register(wb: &mut Workbench) {
     wb.commands.register(Cmd::new("vault.copyReference", "Copy Connection Reference", copy_reference).hidden());
     // the row's link; never an external caller's
     wb.commands.register(Cmd::new("vault.confirmSettings", "Review and Confirm Connection Settings...", confirm_settings).hidden());
+    // scripted tests: run a vault command with its question answered by its arguments
+    wb.commands.register(Cmd::new("vault.test.confirmed", "Test Run Vault Command Confirmed", test_confirmed).test_only());
     wb.commands.register(Cmd::new("vault.test.confirmSettings", "Test Confirm Connection Settings", test_confirm_settings).test_only());
 }
 
