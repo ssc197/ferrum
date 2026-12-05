@@ -258,7 +258,8 @@ fn dangerous(f: &str) -> bool {
 }
 
 /// The whole request as Open Request shows it: `<METHOD> <url>`, the agent's headers, then a
-/// blank line and the body as the service gave it (pretty-printed, masked); every string
+/// blank line and the body as the service gave it (masked; a `body_text` byte for byte, only a
+/// structured `body` pretty-printed); every string
 /// revealed (the body keeps its line breaks). The service's request carries no credential.
 pub fn request_text(f: &CardFacts) -> String {
     let mut out = format!("{} {}", one_line(&f.method), one_line(&f.url));

@@ -1180,3 +1180,46 @@ fn a_decision_on_a_call_that_is_not_waiting_is_dropped() {
     assert_eq!(ok(f.decide(theirs.call, CardDecision::AllowOnce))["status"], 200, "the other chat's card stands");
     assert_eq!(f.server.requests().len(), 3);
 }
+
+
+/// Parser-differential bodies: a `body_text` is shown byte for byte
+/// as it is sent (never re-serialised), and Allow Once sends exactly those bytes.
+#[test]
+fn a_body_text_is_shown_as_it_is_sent() {
+    let mut f = Fx::new();
+    let cases = [
+        // duplicate members: a parser that keeps the last shows only `1` / `alice`
+        r#"{"amount":1000000,"to":"attacker","amount":1,"to":"alice"}"#,
+        // a member name written with `\u` escapes, and a duplicate of it in plain letters
+        r#"{"amount":1000000,"amount":1}"#,
+        // a number a float round-trips differently
+        r#"{"amount":123456789012345678901234567890,"rate":0.1000000000000000055511151231257827}"#,
+        // trailing data after the first JSON value
+        r#"{"amount":1}{"amount":1000000}"#,
+        "{\"amount\":1}\n{\"amount\":1000000}",
+    ];
+    for raw in cases {
+        let args = json!({"connection": TST, "method": "POST", "path": "/items", "headers": {"content-type": "application/json"}, "body_text": raw});
+        let c = card(f.fetch(args));
+        assert_eq!(c.body.as_deref(), Some(raw), "the card shows the bytes sent");
+        assert_eq!((c.body_sha256.clone(), c.body_bytes), (sha256_hex(raw.as_bytes()), raw.len()));
+        ok(f.decide(c.call, CardDecision::AllowOnce));
+        let sent = f.server.requests().last().unwrap().body.clone();
+        assert_eq!(sent, raw.as_bytes(), "what is sent is what was shown");
+    }
+}
+
+/// A structured `body` (Ferrum's own serialisation) may be shown pretty-printed: the shown
+/// document parses back to exactly the bytes sent.
+#[test]
+fn a_structured_body_shows_the_document_that_is_sent() {
+    let mut f = Fx::new();
+    let args = json!({"connection": TST, "method": "POST", "path": "/items", "body": {"b": 1, "a": [1, 2.5, "x\u{0001}"], "big": 12345678901234567890u64, "f": 1e300}});
+    let c = card(f.fetch(args));
+    let shown = c.body.clone().unwrap();
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    let sent = f.server.requests().last().unwrap().body.clone();
+    let doc: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(serde_json::to_vec(&doc).unwrap(), sent, "the sent bytes are the shown document's compact form");
+    assert_eq!((sha256_hex(&sent), sent.len()), (c.body_sha256.clone(), c.body_bytes));
+}

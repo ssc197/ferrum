@@ -669,10 +669,14 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
     let agent: Vec<String> = a.request.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
     let agent_headers = p.headers.iter().filter(|(k, _)| agent.contains(&k.to_ascii_lowercase())).map(|(k, v)| (k.clone(), mask(v))).collect();
     let bytes = p.body.as_deref().unwrap_or(&[]);
+    // A `body_text` is shown byte for byte as it is sent (a re-serialised
+    // document hides duplicate members, escaped names, numbers a float changes and trailing
+    // data). Only a structured `body`, which Ferrum serialises itself, is pretty-printed: from
+    // the bytes sent, so the shown document's compact form IS those bytes.
     let body = p.body.as_deref().and_then(|b| std::str::from_utf8(b).ok()).map(|text| {
-        let shown = match serde_json::from_str::<Value>(text) {
-            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| text.to_string()),
-            Err(_) => text.to_string(),
+        let shown = match (&a.request.body, serde_json::from_str::<Value>(text)) {
+            (Some(_), Ok(v)) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| text.to_string()),
+            _ => text.to_string(),
         };
         mask(&shown)
     });
