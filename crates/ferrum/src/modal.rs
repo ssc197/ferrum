@@ -112,6 +112,9 @@ pub struct Modal {
     /// The first button answers only once the details list was shown to its end
     /// disabled until then, and Enter never chooses it.
     read_first: bool,
+    /// When the event loop first saw that first button enabled: its own input guard runs
+    /// from then, for a click and for a key alike (set at the first event after it).
+    enabled_at: Option<Duration>,
     /// A check box row above the buttons (the import preview's "Replace existing").
     check: Option<CheckRow>,
 }
@@ -223,6 +226,10 @@ pub struct Summary {
     /// Every row has been laid out and the list's last line painted in view: a list
     /// that fits at its first paint, a longer one once scrolled to its end. Never unset.
     pub seen_end: bool,
+    /// The end was shown at the list's first paint (a list that fits): the first button's
+    /// guard is the dialog's own.
+    seen_at_first_paint: bool,
+    painted_once: bool,
     /// The rows with a line painted in the last paint, in order (scripted tests read what is
     /// visible, not the list's model).
     painted: Vec<usize>,
@@ -445,6 +452,7 @@ impl Modal {
             learn_rect: Rect::ZERO,
             rect: Rect::ZERO,
             read_first: false,
+            enabled_at: None,
             check: None,
         }
     }
@@ -584,7 +592,8 @@ impl Modal {
 
     /// The Tab order: the buttons by index, the disclosure right before the cancel button.
     fn tab_order(&self) -> Vec<usize> {
-        let mut seq: Vec<usize> = (0..self.buttons.len()).collect();
+        // a disabled button takes no focus
+        let mut seq: Vec<usize> = (0..self.buttons.len()).filter(|i| self.button_enabled(*i)).collect();
         if let Some(t) = self.toggle_slot() {
             let at = seq.iter().position(|i| *i == self.cancel).unwrap_or(seq.len());
             seq.insert(at, t);
@@ -708,6 +717,12 @@ impl Modal {
 
     /// Handle one event at clock time `now` (see the module docs for the rules).
     pub fn event(&mut self, ev: &Event, now: Duration) -> ModalOutcome {
+        if self.read_first && self.enabled_at.is_none() && self.button_enabled(0) {
+            // enabled at the first paint: the dialog's own guard; later: from the first event
+            // after the paint that enabled it
+            let first = self.summary.as_ref().is_some_and(|s| s.seen_at_first_paint);
+            self.enabled_at = Some(if first { self.shown_at.unwrap_or(now) } else { now });
+        }
         if self.guarded(now) {
             // Everything is ignored (and a press started now never completes a click),
             // with ONE exception: a plain Enter on a dialog the user's own command raised
@@ -753,12 +768,22 @@ impl Modal {
                     // deliberate focus move (the default is always safe). That holds for
                     // background dialogs too: Enter on a SAFE button (the default, or one
                     // focused by the user) is accepted, so the highlighted choice answers.
-                    // A button that needs the list read is never Enter's (a click only),
-                    // and a disabled one answers nothing.
+                    // A button that needs the list read answers a key only when enabled,
+                    // focused by the user's own move, and past its guard since it was enabled
                     if self.read_first && self.selected == 0 {
-                        return ModalOutcome::None;
+                        return if self.first_answers(now) && self.focus_moved { ModalOutcome::Chosen(0) } else { ModalOutcome::None };
                     }
                     if !self.is_dangerous(self.selected) || self.focus_moved {
+                        return ModalOutcome::Chosen(self.selected);
+                    }
+                }
+                // Space answers the focused button of a review list, as Enter does
+                Key::Space if self.read_first && !mods.ctrl && !mods.alt && !mods.meta && self.selected < self.buttons.len() => {
+                    if self.selected == 0 {
+                        if self.first_answers(now) && self.focus_moved {
+                            return ModalOutcome::Chosen(0);
+                        }
+                    } else if !self.is_dangerous(self.selected) || self.focus_moved {
                         return ModalOutcome::Chosen(self.selected);
                     }
                 }
@@ -779,7 +804,11 @@ impl Modal {
                     self.selected = to;
                 }
                 Key::Left if self.selected < self.buttons.len() => {
-                    let to = self.selected.saturating_sub(1);
+                    let mut to = self.selected.saturating_sub(1);
+                    // a disabled button takes no focus
+                    if !self.button_enabled(to) {
+                        to = self.selected;
+                    }
                     self.focus_moved |= to != self.selected;
                     self.selected = to;
                 }
@@ -816,6 +845,10 @@ impl Modal {
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
                 self.pressed = self.hit(*pos);
+                // a press on the first button of a review list counts only past its guard
+                if self.read_first && self.pressed == Some(0) && !self.first_answers(now) {
+                    self.pressed = None;
+                }
             }
             Event::MouseUp { button: MouseButton::Left, pos, .. } => {
                 let pressed = self.pressed.take();
@@ -857,13 +890,20 @@ impl Modal {
 
     /// Button `i` answers now: a [`Modal::after_reading`] first button only once the details
     /// list was shown to its end.
+    /// The first button of an [`Modal::after_reading`] dialog answers now: enabled, and its
+    /// input guard over since it became so.
+    fn first_answers(&self, now: Duration) -> bool {
+        self.button_enabled(0) && self.enabled_at.is_some_and(|t| now >= t + INPUT_GUARD)
+    }
+
     pub fn button_enabled(&self, i: usize) -> bool {
         !(self.read_first && i == 0) || self.summary.as_ref().is_some_and(|s| s.seen_end)
     }
 
-    /// The first button answers only after the details list was shown to its end, and never
-    /// to Enter: for Review and confirm, whose digest covers rows that do
-    /// not all fit the dialog.
+    /// The first button is disabled (no focus, no answer) until the details list was shown to
+    /// its end, by scrolling or by keys; then it answers a click, or Enter / Space once the
+    /// user moved the focus onto it, each past its own input guard: for
+    /// Review and confirm, whose digest covers rows that do not all fit the dialog.
     pub fn after_reading(mut self) -> Modal {
         self.read_first = true;
         self
@@ -932,8 +972,12 @@ impl Modal {
             // the end of the list is on screen, every row laid out
             let all = sum.wrapped.as_ref().is_some_and(|w| w.1.iter().all(Option::is_some));
             if all && sum.scroll + out.0 >= sum.total_lines() {
+                if !sum.seen_end && !sum.painted_once {
+                    sum.seen_at_first_paint = true;
+                }
                 sum.seen_end = true;
             }
+            sum.painted_once = true;
             sum.painted = out.1.iter().map(|l| l.0).collect();
             sum.painted.dedup();
             out
@@ -1264,6 +1308,41 @@ mod tests {
         let mut m = m;
         m.became_front(Duration::ZERO);
         m
+    }
+
+    /// A review list's first button is no focus
+    /// stop and answers nothing while disabled; once the list's end was shown it takes the focus
+    /// by Tab and answers Enter or Space, past its own guard; Enter on the default cancels.
+    #[test]
+    fn a_read_first_button_answers_keys_only_when_enabled_focused_and_past_its_guard() {
+        let make = || shown(Modal::new("m", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(Summary::new(Vec::new(), "", vec![DetailRow::line("a", Tone::Normal)])).after_reading());
+        // disabled: Tab never lands on it, nothing answers it
+        let mut m = make();
+        for _ in 0..4 {
+            assert_eq!(chosen_at(&mut m, key(Key::Tab), LATER), None);
+            assert_ne!(m.selected, 0, "a disabled Confirm takes no focus");
+        }
+        assert_eq!(chosen_at(&mut m, key(Key::Left), LATER), None);
+        assert_ne!(m.selected, 0);
+        // Enter on the default: Cancel
+        let mut m = make();
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), LATER), Some(1));
+        // enabled (the end shown): Tab to it; a key inside its guard answers nothing
+        let mut m = make();
+        m.summary.as_mut().unwrap().seen_end = true;
+        let t = LATER;
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), t), None);
+        assert_eq!(m.selected, 0, "Tab reaches the enabled Confirm");
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), t + Duration::from_millis(100)), None, "inside its guard");
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), t + INPUT_GUARD), Some(0));
+        let mut m = make();
+        m.summary.as_mut().unwrap().seen_end = true;
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), t), None);
+        assert_eq!(chosen_at(&mut m, key(Key::Space), t + INPUT_GUARD), Some(0), "Space as Enter");
+        // enabled but focused by nobody: Enter answers the focused Cancel
+        let mut m = make();
+        m.summary.as_mut().unwrap().seen_end = true;
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), t + INPUT_GUARD), Some(1));
     }
 
     fn chosen_at(m: &mut Modal, ev: Event, now: Duration) -> Option<usize> {

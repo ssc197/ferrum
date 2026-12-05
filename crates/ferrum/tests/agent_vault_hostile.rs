@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 
 const STOP: &str = "cmd workbench.action.chat.cancel\n";
 /// The first button of the open dialog, by a deliberate move past its input guard.
-/// A review list read to its end, then its first button clicked
-const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey end\nsettle\nkey end\nsettle\nkey end\nsettle\nclick-at /modal/rects/0\n";
+/// A review list read to its end, then its first button clicked past its own guard
+const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey end\nsettle\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\n";
 const FIRST_BUTTON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
 /// Shows the Vault view and waits for its rows (the service reads the files again).
 const VAULT_VIEW: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/loaded == true\ncmd vault.refresh\nwait-for 15000 /vault/tree/painted > 0\n";
@@ -670,7 +670,7 @@ fn the_agent_cannot_plant_an_instance_for_the_users_next_import() {
     // the sealed server and the agent's server still gets nothing
     plays(&e, json!({"turns": [[nowait(fetch("tst", "GET", "/prompts", None, 61)), {"wait_interrupt": []}]], "unique_rids": true}));
     let s = format!(
-        "{}{VAULT_VIEW}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\n{READ_AND_CONFIRM}wait-for 15000 /modal == null\nwait 500\nsettle\n{OPEN_CLAUDE}{}wait-for 20000 /agent/cards >= 1\nsettle\n{}wait-for 20000 /vault/hub/calls == 0\nsettle\n{}{STOP}{}", // The message now counts the rows; the list is read to its end and Continue clicked (Enter never answers it)
+        "{}{VAULT_VIEW}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\n{READ_AND_CONFIRM}wait-for 15000 /modal == null\nwait 500\nsettle\n{OPEN_CLAUDE}{}wait-for 20000 /agent/cards >= 1\nsettle\n{}wait-for 20000 /vault/hub/calls == 0\nsettle\n{}{STOP}{}", // The message now counts the rows; the list is read to its end and Continue clicked once the end was shown
         unlock_lines(),
         cmd("vault.importKeys", json!({"key": "t:catalogs"})),
         pick("Choose File"),

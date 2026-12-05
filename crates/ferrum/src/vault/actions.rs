@@ -554,7 +554,8 @@ fn first_use_counts(drift: &[Drift]) -> String {
 }
 
 /// The dialog of a list: its rows shown at once, Cancel the default and Enter's, the first
-/// button dangerous, irreversible when keys go, and answering only to a click once the list
+/// button dangerous, irreversible when keys go, and disabled (no focus, no answer) until the
+/// list was shown to its end (then a click, or Tab and Enter, past its own guard).
 fn list_modal(message: &str, footer: &str, first: &str, rows: Vec<DetailRow>, removes: bool, then: impl FnOnce(&mut Workbench, &mut Cx, usize) + 'static) -> Modal {
     let mut s = Summary::new(Vec::new(), footer, rows);
     s.expanded = true;

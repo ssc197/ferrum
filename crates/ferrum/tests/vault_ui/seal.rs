@@ -24,8 +24,8 @@ const ONCE_ROW: &str = "Ferrum now protects these settings. Review and confirm t
 const REVIEW: &str = "cmd vault.confirmSettings {}\nwait-for 5000 /modal/message contains \"changed outside Ferrum:\"\nsettle\n"; // The message counts the rows
 /// The first-turn-on dialog or the review step answered with its first button (a focus move
 /// past the input guard, then Enter).
-/// A review list read to its end, then its first button clicked
-const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey end\nsettle\nkey end\nsettle\nkey end\nsettle\nclick-at /modal/rects/0\n";
+/// A review list read to its end, then its first button clicked past its own guard
+const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey end\nsettle\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\n";
 const FIRST_BUTTON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
 /// Waits for the drift list of the open vault.
 const DRIFTED: &str = "wait-for 15000 /vault/drift/0 != null\n";
@@ -270,7 +270,7 @@ fn a_copyless_vault_asks_to_confirm_once() {
     no_mark(&e, &["a.json", "b.json"], &out);
     // tick the workspace's row only, then Confirm (a click on each)
     let s = format!(
-        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nclick-at /modal/summary/details/{ws_row}/checkRect\n{}advance 500\nkey end\nsettle\nkey end\nsettle\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\nsettle\n{}", // Confirm answers once the list was scrolled to its end
+        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nclick-at /modal/summary/details/{ws_row}/checkRect\n{}advance 500\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\nsettle\n{}", // Confirm answers once the list was scrolled to its end
         unlock(),
         dump(&e, "c.json"),
         dump(&e, "d.json")
@@ -349,7 +349,7 @@ fn the_switch_without_a_vault_runs_the_set_up_first() {
     c.add_template(catalogs_template(ORIGIN)).unwrap();
     dir.save_connections(&c).unwrap();
     let s = format!(
-        "{REFRESH}{}{}wait-for 5000 /vault/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /vault/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\nwait-for 15000 /modal/message == \"Let agents in 'ws' use catalogs?\"\n{FIRST_BUTTON}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}", // The message now counts the rows; the list is read to its end and Continue clicked (Enter never answers it)
+        "{REFRESH}{}{}wait-for 5000 /vault/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /vault/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\nwait-for 15000 /modal/message == \"Let agents in 'ws' use catalogs?\"\n{FIRST_BUTTON}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}", // The message now counts the rows; the list is read to its end and Continue clicked once the end was shown
         cmd("vault.turnOnForFolder", json!({"template": "catalogs"})),
         "wait-for 5000 /modal/message == \"Protect the vault with a passphrase?\"\nadvance 500\nkey tab\nkey enter\n",
         dump(&e, "a.json"),
@@ -380,7 +380,7 @@ fn the_first_turn_on_shows_what_is_sealed() {
     let e = env();
     files_only(&e, &[showing_template()], &[]);
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{FIRST_BUTTON}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}", // The message now counts the rows; the list is read to its end and Continue clicked (Enter never answers it)
+        "{SHOWN}{}{PAINTED}{}{FIRST_BUTTON}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/folder/on == [\"catalogs\"]\n{}", // The message now counts the rows; the list is read to its end and Continue clicked once the end was shown
         unlock(),
         cmd("vault.turnOnForFolder", json!({"template": "catalogs"})),
         dump(&e, "a.json"),
@@ -451,7 +451,7 @@ fn the_first_key_shows_the_template_first() {
     let e = env();
     files_only(&e, &[catalogs_template(&server.origin())], &[]);
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext Catalog\nkey enter\n{}{}{}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/counts/instances == 1\nwait-for 15000 /vault/saveTests == 0\n{}", // The message now counts the rows; the list is read to its end and Continue clicked (Enter never answers it)
+        "{SHOWN}{}{PAINTED}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext Catalog\nkey enter\n{}{}{}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/counts/instances == 1\nwait-for 15000 /vault/saveTests == 0\n{}", // The message now counts the rows; the list is read to its end and Continue clicked once the end was shown
         unlock(),
         cmd("vault.addInstance", json!({"key": "t:catalogs"})),
         pick("New project"),
@@ -566,7 +566,7 @@ fn confirming_a_removal_says_so_and_is_not_the_default() {
     assert!(!drift(&e, "b.json").is_empty());
     assert_eq!(vault_ids(&e).len(), 2, "the keys are still there");
     // a deliberate click does
-    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nkey end\nsettle\nkey end\nsettle\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\n{}", unlock(), dump(&e, "c.json")); // Confirm answers once the list was scrolled to its end
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\n{}", unlock(), dump(&e, "c.json")); // Confirm answers once the list was scrolled to its end
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert!(vault_ids(&e).is_empty(), "the keys are gone");
@@ -580,7 +580,7 @@ fn the_template_form_shows_the_review_step() {
     let e = env();
     files_only(&e, &[catalogs_template(ORIGIN)], &[]);
     let s = format!(
-        "{SHOWN}{}{PAINTED}{}wait-for 5000 /vault/form != null\n{}{}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/form == null\n{}", // The message now counts the rows; the list is read to its end and Continue clicked (Enter never answers it)
+        "{SHOWN}{}{PAINTED}{}wait-for 5000 /vault/form != null\n{}{}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}{READ_AND_CONFIRM}wait-for 15000 /vault/form == null\n{}", // The message now counts the rows; the list is read to its end and Continue clicked once the end was shown
         unlock(),
         cmd("vault.edit", json!({"key": "t:catalogs"})),
         cmd("vault.form.set", json!({"field": "description", "value": "Catalog services 2"})),
@@ -912,7 +912,7 @@ fn review_shows_the_dangerous_rows_first_and_confirms_only_after_its_end() {
         }
     });
     let s = format!(
-        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}advance 500\nkey tab\nkey enter\nsettle\n{}key end\nsettle\nkey end\nsettle\n{}advance 500\nkey tab\nkey enter\nsettle\n{}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\n",
+        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}advance 500\nkey tab\nkey enter\nsettle\n{}advance 500\nkey tab\nkey enter\nsettle\nadvance 500\nkey end\nsettle\nkey end\nsettle\n{}advance 500\nkey tab\nsettle\n{}key enter\nwait-for 15000 /vault/drift == []\n",
         unlock(),
         dump(&e, "a.json"),
         dump(&e, "b.json"),
@@ -934,10 +934,28 @@ fn review_shows_the_dangerous_rows_first_and_confirms_only_after_its_end() {
     // Tab + Enter before the end: nothing (the dialog stays, nothing sealed)
     let b = state(&e, "b.json");
     assert!(b["modal"].is_object(), "the dialog is still open");
+    assert_ne!(b["modal"]["selected"], "Confirm", "a disabled Confirm cannot take the focus");
+    // (that Enter was on the details toggle, the next focus stop: the list was hidden, and the
+    // script shows it again with Tab, Enter before reading it to its end)
     assert_ne!(b["vault"]["drift"], json!([]));
     // scrolled to the end: enabled, still never by Enter
     let c = state(&e, "c.json");
     assert_eq!((c["modal"]["summary"]["seenEnd"].clone(), c["modal"]["enabled"].clone()), (json!(true), json!([true, true])));
+    // the keyboard path: Tab reaches the enabled Confirm, and Enter (after the guard) confirms
+    // (the coordinator's ruling: a keyboard-only user can confirm once the end was shown)
     let d = state(&e, "d.json");
-    assert!(d["modal"].is_object(), "Enter does not confirm");
+    assert_eq!(d["modal"]["selected"], "Confirm", "Tab reaches the enabled Confirm");
+}
+
+/// Cancel has the default focus, and Enter there
+/// cancels: nothing is confirmed, the list stays changed.
+#[test]
+fn enter_on_the_review_with_the_default_focus_cancels() {
+    let e = env();
+    seed_stage(&e);
+    edit_conns(&e, |c| c["instances"][0]["base_url"] = json!(format!("{ORIGIN}/elsewhere/{{env}}")));
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}settle\nadvance 500\nkey enter\nwait-for 5000 /modal == null\nsettle\n{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_ne!(state(&e, "a.json")["vault"]["drift"], json!([]), "nothing was confirmed");
 }
