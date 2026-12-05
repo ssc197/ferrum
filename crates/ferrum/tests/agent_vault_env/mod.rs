@@ -264,9 +264,31 @@ fn base64_forms(s: &str) -> Vec<String> {
     out
 }
 
+/// One encoding step of `s` as it may sit inside a longer text: base64 and base64url at the
+/// three alignments ([`base64_forms`]), the whole of `s` encoded in both alphabets with and
+/// without padding, hex in both cases, and percent-encoded (both cases, and the URL component
+/// form).
+fn encoded_forms(s: &str) -> Vec<String> {
+    let mut out = base64_forms(s);
+    for a in [STANDARD, URL_SAFE] {
+        let whole = base64(s.as_bytes(), a);
+        out.push(whole.trim_end_matches('=').to_string());
+        out.push(whole);
+    }
+    let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
+    out.push(hex.to_uppercase());
+    out.push(hex);
+    out.push(s.bytes().map(|b| format!("%{b:02X}")).collect());
+    out.push(s.bytes().map(|b| format!("%{b:02x}")).collect());
+    out.push(s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect());
+    out
+}
+
 /// Every form of key pair `n` to look for: the word, each key in plain, base64 at three
 /// alignments, hex (both cases), percent-encoded (both cases, and the URL component form),
-/// JSON-escaped, and the exact `Authorization` value the fake server recorded (when given).
+/// JSON-escaped, and (when given) the exact `Authorization` value the fake server recorded
+/// and its credential without the scheme word, each in plain and one encoding step away
+/// ([`encoded_forms`]).
 pub fn needles(n: usize, authorization: Option<&str>) -> Vec<Vec<u8>> {
     let (pk, sk) = canary(n);
     let mut out: Vec<String> = vec![WORD.to_string()];
@@ -283,7 +305,14 @@ pub fn needles(n: usize, authorization: Option<&str>) -> Vec<Vec<u8>> {
     }
     out.extend(base64_forms(WORD));
     if let Some(a) = authorization {
-        out.push(a.to_string());
+        // the whole header value as sent, and its credential without the scheme word: each
+        // one encoding step away (base64 / base64url at three alignments, whole with and
+        // without padding, hex in both cases, percent-encoded)
+        let token = a.split_once(' ').map(|(_, t)| t.trim_start()).filter(|t| !t.is_empty());
+        for v in std::iter::once(a).chain(token) {
+            out.push(v.to_string());
+            out.extend(encoded_forms(v));
+        }
     }
     out.sort();
     out.dedup();
@@ -292,7 +321,31 @@ pub fn needles(n: usize, authorization: Option<&str>) -> Vec<Vec<u8>> {
 
 /// The first needle found in `bytes`, as text (never the bytes around it).
 pub fn found(bytes: &[u8], needles: &[Vec<u8>]) -> Option<String> {
-    needles.iter().find(|n| !n.is_empty() && bytes.windows(n.len()).any(|w| w == n.as_slice())).map(|n| format!("a form {} bytes long", n.len()))
+    find_any(bytes, needles, &by_first_byte(needles)).map(|i| format!("a form {} bytes long", needles[i].len()))
+}
+
+/// The needles' indices by their first byte.
+fn by_first_byte(needles: &[Vec<u8>]) -> Vec<Vec<usize>> {
+    let mut by: Vec<Vec<usize>> = vec![Vec::new(); 256];
+    for (i, n) in needles.iter().enumerate() {
+        if let Some(b) = n.first() {
+            by[*b as usize].push(i);
+        }
+    }
+    by
+}
+
+/// The index of a needle that occurs in `hay` (one pass: at each byte only the needles that
+/// start with it are compared).
+fn find_any(hay: &[u8], needles: &[Vec<u8>], by_first: &[Vec<usize>]) -> Option<usize> {
+    for i in 0..hay.len() {
+        for &k in &by_first[hay[i] as usize] {
+            if hay[i..].starts_with(&needles[k]) {
+                return Some(k);
+            }
+        }
+    }
+    None
 }
 
 // ------------------------------------------------------------------ the remote host's side (Linux)
@@ -360,22 +413,25 @@ pub fn memory_contains(pid: u32, needle: &[u8]) -> std::io::Result<bool> {
 }
 
 /// [`memory_contains`] for many needles in one pass: the index of the first needle found.
+/// Regions are read in order; a needle across two adjacent mappings (one's end is the next
+/// one's start) is found. A page the kernel will not read (`EIO`: `[vvar]`, a device mapping,
+/// a page that went away) is skipped and counted; more than [`SKIP_BUDGET`] of the readable
+/// bytes outside `[vvar]` / `[vvar_vclock]` / `[vsyscall]` skipped is an `Err` (the probe
+/// would not have seen the memory).
 #[cfg(target_os = "linux")]
 pub fn memory_find(pid: u32, needles: &[Vec<u8>]) -> std::io::Result<Option<usize>> {
     use std::io::Error;
     use std::os::unix::fs::FileExt;
+    const PAGE: u64 = 4096;
+    const CHUNK: usize = 4 << 20;
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
     let mem = std::fs::File::open(format!("/proc/{pid}/mem"))?;
-    let mut by_first: Vec<Vec<usize>> = vec![Vec::new(); 256];
-    for (i, n) in needles.iter().enumerate() {
-        if let Some(b) = n.first() {
-            by_first[*b as usize].push(i);
-        }
-    }
+    let by_first = by_first_byte(needles);
     let longest = needles.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    const CHUNK: usize = 4 << 20;
     let mut buf = vec![0u8; CHUNK + longest];
-    let mut read_total = 0u64;
+    let (mut read_total, mut readable, mut skipped) = (0u64, 0u64, 0u64);
+    // the tail of the last read carried into the next one, and where that read ended
+    let (mut carry, mut carried_to) = (0usize, u64::MAX);
     for line in maps.lines() {
         let mut f = line.split_whitespace();
         let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
@@ -384,70 +440,144 @@ pub fn memory_find(pid: u32, needles: &[Vec<u8>]) -> std::io::Result<Option<usiz
         }
         let Some((a, b)) = range.split_once('-') else { continue };
         let (Ok(start), Ok(end)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) else { continue };
+        let special = ["[vvar]", "[vvar_vclock]", "[vsyscall]"].iter().any(|n| line.ends_with(n));
+        if !special {
+            readable += end - start;
+        }
         let mut at = start;
-        let mut carry = 0usize;
         while at < end {
+            if carried_to != at {
+                carry = 0;
+            }
             let want = ((end - at) as usize).min(CHUNK);
             let n = match mem.read_at(&mut buf[carry..carry + want], at) {
+                Ok(0) => {
+                    // the mapping ends early (the process changed it): the rest is not seen
+                    if !special {
+                        skipped += end - at;
+                    }
+                    break;
+                }
                 Ok(n) => n,
-                // a mapping the kernel does not let anyone read ([vvar], a device): skip it
-                Err(err) if err.raw_os_error() == Some(5) => break,
+                // a page the kernel does not let anyone read: skip it, count it
+                Err(err) if err.raw_os_error() == Some(5) => {
+                    let next = ((at / PAGE) + 1) * PAGE;
+                    if !special {
+                        skipped += next.min(end) - at;
+                    }
+                    at = next;
+                    continue;
+                }
                 // not permitted (or the process is gone): the probe cannot say "no"
                 Err(err) => return Err(err),
             };
-            if n == 0 {
-                break;
-            }
             read_total += n as u64;
             let have = carry + n;
-            let hay = &buf[..have];
-            for i in 0..have {
-                for &k in &by_first[hay[i] as usize] {
-                    if hay[i..].starts_with(&needles[k]) {
-                        return Ok(Some(k));
-                    }
-                }
+            if let Some(k) = find_any(&buf[..have], needles, &by_first) {
+                return Ok(Some(k));
             }
             carry = (longest - 1).min(have);
             buf.copy_within(have - carry..have, 0);
             at += n as u64;
+            carried_to = at;
         }
     }
     if read_total == 0 {
         return Err(Error::other(format!("nothing of process {pid}'s memory could be read")));
     }
+    if skipped * SKIP_BUDGET.1 > readable * SKIP_BUDGET.0 {
+        return Err(Error::other(format!("process {pid}: {skipped} of {readable} readable bytes could not be read ({read_total} read)")));
+    }
     Ok(None)
 }
 
+/// The share of a process's readable bytes (outside `[vvar]`, `[vvar_vclock]`, `[vsyscall]`)
+/// [`memory_find`] may skip on `EIO` and still answer: 1 in 100.
+#[cfg(target_os = "linux")]
+pub const SKIP_BUDGET: (u64, u64) = (1, 100);
+
 /// The first file under `dir` (recursively, links not followed) holding one of `needles`:
-/// its path and what was found.
-pub fn file_holding(dir: &Path, needles: &[Vec<u8>]) -> Option<String> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    for x in rd.flatten() {
-        let Ok(t) = x.file_type() else { continue };
+/// its path and what was found. A directory or file that cannot be read is an `Err` (its
+/// path), never "nothing found".
+pub fn file_holding(dir: &Path, needles: &[Vec<u8>]) -> Result<Option<String>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|x| format!("{}: {}", dir.display(), x.kind()))?;
+    for x in rd {
+        let x = x.map_err(|x| format!("{}: {}", dir.display(), x.kind()))?;
+        let t = x.file_type().map_err(|err| format!("{}: {}", x.path().display(), err.kind()))?;
         let p = x.path();
         if t.is_dir() {
-            if let Some(f) = file_holding(&p, needles) {
-                return Some(f);
+            if let Some(f) = file_holding(&p, needles)? {
+                return Ok(Some(f));
             }
-        } else if t.is_file()
-            && let Ok(bytes) = std::fs::read(&p)
-            && let Some(what) = found(&bytes, needles)
-        {
-            return Some(format!("{}: {what}", p.display()));
+        } else if t.is_file() {
+            let bytes = std::fs::read(&p).map_err(|err| format!("{}: {}", p.display(), err.kind()))?;
+            if let Some(what) = found(&bytes, needles) {
+                return Ok(Some(format!("{}: {what}", p.display())));
+            }
         }
     }
-    None
+    Ok(None)
 }
+
+/// Every `*.log` file under `dir` (recursively, links not followed).
+fn logs_under(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for x in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = x.path();
+        match x.file_type() {
+            Ok(t) if t.is_dir() => logs_under(&p, out),
+            Ok(t) if t.is_file() && p.extension().is_some_and(|e| e == "log") => out.push(p),
+            _ => {}
+        }
+    }
+}
+
+/// The regular files process `pid` has open (deleted ones and memory files included), each
+/// read through its `/proc/<pid>/fd/<n>` link: the first holding a needle (its fd and target
+/// path, what was found). A file that cannot be read is an `Err`.
+#[cfg(target_os = "linux")]
+pub fn open_file_holding(pid: u32, needles: &[Vec<u8>]) -> Result<Option<String>, String> {
+    let dir = format!("/proc/{pid}/fd");
+    let rd = std::fs::read_dir(&dir).map_err(|x| format!("{dir}: {}", x.kind()))?;
+    for x in rd.flatten() {
+        let link = x.path();
+        // the fd may close between the listing and here: then there is nothing to read
+        let Ok(meta) = std::fs::metadata(&link) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let target = std::fs::read_link(&link).map(|t| t.display().to_string()).unwrap_or_default();
+        let bytes = match std::fs::read(&link) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("{} ({target}): {}", link.display(), err.kind())),
+        };
+        if let Some(what) = found(&bytes, needles) {
+            return Ok(Some(format!("{} ({target}): {what}", link.display())));
+        }
+    }
+    Ok(None)
+}
+
+/// Is `pid` the server's agent reaper (a fresh image of the same binary)?
+#[cfg(target_os = "linux")]
+fn is_reaper(pid: u32) -> bool {
+    contains(&proc_bytes(pid, "cmdline"), b"--ferrum-agent-reaper")
+}
+
+/// Text that reaches the server only over the link, inside a relayed message (in its heap,
+/// never in its binary): the describe result's notes and the in-flight call's arguments.
+#[cfg(target_os = "linux")]
+const HEAP_MARKERS: [&[u8]; 2] = [b"Never delete.", b"\"ms\":8000"];
 
 /// The remote suites' proof that the server never holds a key: a turn in a remote
 /// window lists, describes, fetches `/echo`, gets a card for a read of `tst` that the user
 /// allows (`agent.test.answer`: past the card's input guard, which a later move of the card
 /// re-arms; the guard is the cards suite's subject), then fetches `/slow?ms=8000`. While that
 /// request is in flight: no `ferrum-server` of the test holds any form of the keys in its
-/// memory, no file under the remote home, the runtime directory or the temp directory (the
-/// server's) holds one, and the engine's worker thread runs in the client and in no server.
-/// `extra`: more environment of the client (the server inherits it).
+/// memory (the probe shown to read each one's stack, and the main server's heap), no file it
+/// has open and no file under the remote home, the runtime, data and temp directories (the
+/// server's) or any log of the test holds one, and the engine's worker thread runs in the
+/// client and in no server. `extra`: more environment of the client (the server inherits it).
 #[cfg(target_os = "linux")]
 pub fn check_the_server_never_holds_a_key(extra: &[(&str, &str)]) {
     use ferrum_vault::fake_http::{FakeServer, Script};
@@ -482,6 +612,22 @@ pub fn check_the_server_never_holds_a_key(extra: &[(&str, &str)]) {
         agent_env::turn_done(0),
         agent_env::dump(&e, "a.json")
     );
+    // the host's directories (the server's home, runtime, data and temp directories) and
+    // every log of the test (the agent's input, the launchers', the app's)
+    let disk = |n: &[Vec<u8>]| {
+        for dir in [e.root.join("home"), run_dir.clone(), tmp.clone(), e.root.join("xdg")] {
+            if dir.exists() {
+                assert_eq!(file_holding(&dir, n), Ok(None), "a file under {} holds a key", dir.display());
+            }
+        }
+        let mut logs = Vec::new();
+        logs_under(&e.root, &mut logs);
+        assert!(logs.iter().any(|l| l.ends_with("bin/claude.log")), "the agent's log was not found: {logs:?}");
+        for l in logs {
+            let bytes = std::fs::read(&l).unwrap_or_else(|x| panic!("{}: {}", l.display(), x.kind()));
+            assert_eq!(found(&bytes, n), None, "{} holds a key", l.display());
+        }
+    };
     let slow = |srv: &FakeServer| srv.requests().iter().any(|r| r.target.contains("/slow"));
     let (code, out) = std::thread::scope(|sc| {
         let run = sc.spawn(|| run_vault_env(&e, &s, &vars));
@@ -495,36 +641,39 @@ pub fn check_the_server_never_holds_a_key(extra: &[(&str, &str)]) {
         let n = needles(1, Some(&auth));
         let servers = server_pids(&e);
         assert!(!servers.is_empty(), "no ferrum-server of this test was found");
+        assert!(servers.iter().any(|p| !is_reaper(*p)), "no main server among {servers:?}");
         let root = e.root.to_string_lossy().into_owned();
         for pid in &servers {
             // the probe reads this server: its environment (on its stack) names the test's root
-            assert_eq!(memory_contains(*pid, root.as_bytes()).map_err(|x| x.kind()), Ok(true), "the probe does not see server {pid}'s memory");
+            assert_eq!(memory_contains(*pid, root.as_bytes()).map_err(|x| x.kind()), Ok(true), "the probe does not see server {pid}'s stack");
+            // ... and the main server's heap: text that came over the link
+            if !is_reaper(*pid) {
+                let heap = memory_find(*pid, &HEAP_MARKERS.map(<[u8]>::to_vec)).unwrap_or_else(|x| panic!("server {pid}'s memory could not be read: {x}"));
+                assert!(heap.is_some(), "the probe does not see server {pid}'s heap (no relayed text found)");
+            }
             let tmpdir = format!("TMPDIR={tmp_s}");
             assert!(proc_bytes(*pid, "environ").split(|b| *b == 0).any(|v| v == tmpdir.as_bytes()), "server {pid}'s temp files are not in the scanned directory");
             let hit = memory_find(*pid, &n).unwrap_or_else(|x| panic!("server {pid}'s memory could not be read: {x}"));
             assert_eq!(hit.map(|i| format!("a form {} bytes long", n[i].len())), None, "server {pid} holds a key in its memory");
+            assert_eq!(open_file_holding(*pid, &n), Ok(None), "a file server {pid} has open holds a key");
             assert!(!thread_names(*pid).iter().any(|t| t == "vault-worker"), "the engine runs in server {pid}");
-        }
-        for dir in [e.root.join("home"), run_dir.clone(), tmp.clone()] {
-            assert_eq!(file_holding(&dir, &n), None, "a file under {} holds a key", dir.display());
         }
         let clients = client_pids(&e);
         assert_eq!(clients.len(), 1, "the ferrum client of this test: {clients:?}");
         assert!(thread_names(clients[0]).iter().any(|t| t == "vault-worker"), "the engine's worker runs in the client: {:?}", thread_names(clients[0]));
+        assert!(slow(&srv) && !run.is_finished(), "the scan ran past the in-flight request");
+        disk(&n);
         run.join().expect("the run")
     });
-    assert_eq!(code, 0, "{out}");
+    assert_eq!(code, 0, "{}", found(out.as_bytes(), &needles(1, None)).map_or(out.clone(), |_| "(the output holds a key)".into()));
     for id in 41..=45 {
-        let (v, err) = tool_answer(&e, &json!(id)).unwrap_or_else(|| panic!("no tool answer to {id}: {:?}", claude_log(&e).iter().rev().take(8).collect::<Vec<_>>()));
-        assert!(!err, "call {id} failed: {}", v["error"]);
+        let (v, err) = tool_answer(&e, &json!(id)).unwrap_or_else(|| panic!("no tool answer to {id} ({} lines in the agent's log)", claude_log(&e).len()));
+        assert!(!err, "call {id} failed: {}", v["error"]["code"]);
     }
     let a = agent_env::state(&e, "a.json");
-    assert_eq!(a["agent"]["cards"][0]["answer"], "Allowed once and sent", "{}", a["agent"]["cards"]);
+    assert_eq!(a["agent"]["cards"][0]["answer"], "Allowed once and sent", "{}", a["agent"]["cards"][0]["answer"]);
     assert_eq!(srv.requests().iter().filter(|r| r.target.contains("/p/catalog/tst/prompts")).count(), 1);
-    // after the run: still nothing on the host's disk
+    // after the run: still nothing on the host's disk or in a log
     let auth = srv.requests().iter().find(|r| r.target.contains("/echo")).and_then(|r| r.header("Authorization").map(str::to_string));
-    let n = needles(1, auth.as_deref());
-    for dir in [e.root.join("home"), run_dir, tmp] {
-        assert_eq!(file_holding(&dir, &n), None, "a file under {} holds a key", dir.display());
-    }
+    disk(&needles(1, auth.as_deref()));
 }

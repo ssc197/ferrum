@@ -433,11 +433,11 @@ fn the_server_never_holds_a_key() {
 }
 
 /// `ferrum-server` has no vault code: `cargo tree` finds no path from it to
-/// `ferrum-vault` (and does find one from the editor, so the command itself works).
+/// `ferrum-vault` for any target (and does find one from the editor, so the command itself works).
 #[test]
 fn the_server_does_not_link_the_vault() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let tree = |pkg: &str| std::process::Command::new(&cargo).args(["tree", "--offline", "-p", pkg, "-i", "ferrum-vault"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("cargo tree");
+    let tree = |pkg: &str| std::process::Command::new(&cargo).args(["tree", "--offline", "--target", "all", "-p", pkg, "-i", "ferrum-vault"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("cargo tree");
     let editor = tree("ferrum");
     assert!(editor.status.success(), "{}", String::from_utf8_lossy(&editor.stderr));
     let server = tree("ferrum-server");
