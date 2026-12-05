@@ -2245,6 +2245,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 // a request card of an agent that is not the selected one waits out of sight:
                 // the toast leads to it
                 let elsewhere = p.connection.is_some() && wb.agent.selected != id;
+                // a limit card's Deny stops the whole chat: its toast says so
+                let deny = if p.connection.as_ref().is_some_and(|c| c.limit) { "Stop" } else { "Deny" };
                 wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
                 note_attention(wb, &pid.toast_key(), Some(pid));
@@ -2266,7 +2268,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                         &format!("{name} is waiting for you: {title}"),
                         vec![
                             ToastAction::new("Show Request", "agent.showPermission", json!({ "conn": pid.conn, "id": pid.prompt.0 })),
-                            ToastAction::new("Deny", "agent.denyPermission", json!({ "conn": pid.conn, "id": pid.prompt.0 })),
+                            ToastAction::new(deny, "agent.denyPermission", json!({ "conn": pid.conn, "id": pid.prompt.0 })),
                         ],
                         true,
                     );
