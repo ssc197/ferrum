@@ -3917,6 +3917,13 @@ impl State {
         }
         self.need_vault(true)?;
         let preview = self.import.take().expect("an open import").preview;
+        // A row that moves a sealed instance's base takes the
+        // template's switches and grants with it, in the copy (this same vault write) and in
+        // folders.json, as a manual base change does.
+        let moved = copy.templates.get(&template).is_some_and(|t| preview.moves_a_base(t, |r| copy.instance(r)));
+        if moved {
+            copy.drop_switches(&template);
+        }
         let before = self.vault_writes();
         let mut next = self.conns.clone();
         // Every row starts from the copy's instance (or a new one), never the files': an
@@ -3954,6 +3961,9 @@ impl State {
             }
         }
         self.save_connections(next)?;
+        if moved {
+            self.drop_from_folders(&template)?;
+        }
         Ok(Outcome::Imported { report: report.expect("set by apply"), failed_tests, vault_writes, path })
     }
 
@@ -4343,9 +4353,25 @@ impl State {
         }
         self.rename_instances(next, moves)?;
         self.rename_folders(template, Some((from, to)), template);
+        let mut moved = false;
         if let Some(mut c) = copy {
+            // A base that holds `{project}` moves with the name;
+            // the template's switches and grants are then dropped, as for a manual change.
+            moved = c.templates.get(template).is_some_and(|t| {
+                c.instances.iter().filter_map(|(r, i)| Reference::parse(r).ok().map(|r| (r, i))).filter(|(r, _)| r.template == template && r.project.as_deref() == Some(from)).any(|(r, i)| {
+                    let mut moved_to = r.clone();
+                    moved_to.project = Some(to.to_string());
+                    seal::bound_of(t, &i.to_instance(&r)) != seal::bound_of(t, &i.to_instance(&moved_to))
+                })
+            });
             rename_in_copy(&mut c, template, Some((from, to)), template);
+            if moved {
+                c.drop_switches(template);
+            }
             self.write_copy(c)?;
+        }
+        if moved {
+            self.drop_from_folders(template)?;
         }
         Ok(())
     }

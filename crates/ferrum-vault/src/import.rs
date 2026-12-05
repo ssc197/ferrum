@@ -995,6 +995,10 @@ pub struct PreviewRow {
     pub display: String,
     pub label: Option<String>,
     pub fields: Vec<FieldShown>,
+    /// The row sets a base URL that is not the instance's now: (was, now), "the template's"
+    /// for none. Shown for review; applying a moved base turns the template's folder switches
+    /// and read grants off, as a manual change does.
+    pub base_url: Option<(String, String)>,
     pub status: Status,
 }
 
@@ -1085,6 +1089,17 @@ impl Preview {
     /// The instance [`apply`] would write for `r` over `current` (its plain fields, label,
     /// base URL and variables; not its `fields_set`): what "Test new keys first" tests.
     /// None when `r` is not importable.
+    /// Does a row move the base (origin or path) of an instance that `current` holds, against
+    /// the template `t`?
+    pub fn moves_a_base(&self, t: &Template, current: impl Fn(&Reference) -> Option<Instance>) -> bool {
+        self.pending.iter().flatten().any(|p| {
+            let (Some(url), Some(old)) = (&p.base_url, current(&p.reference)) else { return false };
+            let mut new = old.clone();
+            new.base_url = Some(url.clone());
+            crate::seal::bound_of(t, &old) != crate::seal::bound_of(t, &new)
+        })
+    }
+
     pub fn planned(&self, r: &Reference, current: Option<&Instance>) -> Option<Instance> {
         let p = self.pending.iter().flatten().find(|p| &p.reference == r)?;
         let mut inst = current.cloned().unwrap_or_else(|| Instance::new(r));
@@ -1237,17 +1252,28 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
             }
             (None, None) => Status::Error("no connection name".into()),
         };
+        // The base URL the row sets, when it is not the instance's now.
+        let base_url = match (&status, &reference, &row.base_url) {
+            (Status::New | Status::Replaces, Some(r), Some(now)) => {
+                let was = conns.instance(r).and_then(|i| i.base_url.clone());
+                (was.as_deref() != Some(now.as_str())).then(|| (was.unwrap_or_else(|| TEMPLATES_BASE.to_string()), now.clone()))
+            }
+            _ => None,
+        };
         let p = match (&status, &reference) {
             (Status::New | Status::Replaces, Some(r)) => {
                 Some(Pending { reference: r.clone(), secrets: row.secrets, plain: row.plain, label: label.clone(), base_url: row.base_url, vars: row.vars })
             }
             _ => None,
         };
-        out_rows.push(PreviewRow { line: row.line, reference, display, label, fields, status });
+        out_rows.push(PreviewRow { line: row.line, reference, display, label, fields, base_url, status });
         pending.push(p);
     }
     Ok(Preview { template: template.into(), rows: out_rows, pending })
 }
+
+/// The `was` of a preview row's base URL when the instance has none of its own.
+pub const TEMPLATES_BASE: &str = "the template's";
 
 /// What [`apply`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

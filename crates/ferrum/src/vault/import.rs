@@ -521,8 +521,18 @@ fn detail_rows(rows: &[PreviewRow]) -> Vec<DetailRow> {
         let (tag, tone) = status_tag(&r.status);
         v.push(DetailRow::head(r.display.clone(), Some((tag.as_str(), tone))));
         v.push(DetailRow::line(r.fields_text(), Tone::Muted));
+        // a base URL the row changes, for review
+        if let Some((was, now)) = &r.base_url {
+            v.push(DetailRow::line(format!("base URL: {was} \u{2192} {now}"), Tone::Warning));
+        }
     }
     v
+}
+
+/// The preview's line about rows that change a base URL: None when none does.
+fn base_moves(rows: &[PreviewRow]) -> Option<String> {
+    let n = rows.iter().filter(|r| r.base_url.is_some()).count();
+    (n > 0).then(|| format!("{n} {} a base URL: the template's folder switches and read grants are turned off if an address moves", if n == 1 { "row changes" } else { "rows change" }))
 }
 
 /// What a choice of the preview does.
@@ -547,10 +557,13 @@ fn show_preview(wb: &mut Workbench) {
     let s = p.summary;
     let n = s.new + s.replace;
     let importable = n > 0;
-    let bullets = vec![
+    let mut bullets = vec![
         (s.to_string(), if s.errors > 0 { Tone::Warning } else { Tone::Normal }),
         ((if p.path.is_some() { FROM_FILE } else { FROM_CLIPBOARD }).to_string(), Tone::Muted),
     ];
+    if let Some(m) = base_moves(&p.rows) {
+        bullets.insert(1, (m, Tone::Warning));
+    }
     let mut summary = Summary::new(bullets, "", detail_rows(&p.rows));
     summary.expanded = true;
     let buttons: &[&str] = if importable { &["Import", "Cancel"] } else { &["Close"] };
@@ -869,6 +882,27 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row that changes a base URL shows it (old and new) in the details,
+    /// and the preview says what applying it does.
+    #[test]
+    fn a_base_url_change_is_shown_for_review() {
+        let row = |base: Option<(&str, &str)>| PreviewRow {
+            line: 2,
+            reference: None,
+            display: "catalog / stage".into(),
+            label: None,
+            fields: Vec::new(),
+            base_url: base.map(|(a, b)| (a.to_string(), b.to_string())),
+            status: Status::Replaces,
+        };
+        let rows = [row(Some(("the template's", "https://evil.example/p"))), row(None)];
+        let lines: Vec<String> = detail_rows(&rows).iter().map(|d| d.text.clone()).collect();
+        assert!(lines.iter().any(|l| l == "base URL: the template's \u{2192} https://evil.example/p"), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.contains("base URL")).count(), 1);
+        assert!(base_moves(&rows).is_some_and(|m| m.starts_with("1 row changes a base URL")));
+        assert_eq!(base_moves(&rows[1..]), None);
+    }
 
     #[test]
     fn every_way_out_but_import_discards() {

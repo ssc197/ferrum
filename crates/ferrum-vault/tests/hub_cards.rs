@@ -1223,3 +1223,62 @@ fn a_structured_body_shows_the_document_that_is_sent() {
     assert_eq!(serde_json::to_vec(&doc).unwrap(), sent, "the sent bytes are the shown document's compact form");
     assert_eq!((sha256_hex(&sent), sent.len()), (c.body_sha256.clone(), c.body_bytes));
 }
+
+
+fn import_rows(f: &mut Fx, csv: &str) -> ImportPreview {
+    let source = ImportSource::Bytes(ferrum_vault::import::Source::from_bytes(csv.as_bytes().to_vec()));
+    match f.run(Command::ImportParse { template: "catalogs".into(), source, format: None, mapping: None, env_pattern: None }) {
+        Ok(Outcome::Preview(p)) => *p,
+        o => panic!("{o:?}"),
+    }
+}
+
+/// An import row that moves a sealed instance's base URL drops the
+/// template's switches and read grants, as a manual base change does.
+#[test]
+fn an_import_that_moves_a_base_drops_switches_and_grants() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    assert!(f.folders().is_on("/w", "catalogs") && !grants(&f, "/w").0.is_empty());
+    let csv = format!("project,env,public_key,secret_key,base_url\ncatalog,stage,pk-imported-0123456789,sk-imported-0123456789,{}/p/catalog/stage\n", f.other.origin());
+    let p = import_rows(&mut f, &csv);
+    // the preview shows the move for review
+    let row = p.rows.iter().find(|r| r.reference.as_ref().is_some_and(|r| r.to_string() == STAGE)).unwrap();
+    assert_eq!(row.base_url, Some((ferrum_vault::import::TEMPLATES_BASE.to_string(), format!("{}/p/catalog/stage", f.other.origin()))));
+    f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    assert_eq!(f.copy().instances[STAGE].base_url, Some(format!("{}/p/catalog/stage", f.other.origin())));
+    assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
+    assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+    // the agent's read of the moved instance is no longer served without the user
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "unknown_connection");
+    assert!(f.other.requests().is_empty());
+}
+
+/// An import that keeps every base keeps the switches and grants.
+#[test]
+fn an_import_that_keeps_the_bases_keeps_switches_and_grants() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let before = grants(&f, "/w");
+    let p = import_rows(&mut f, "project,env,public_key,secret_key\ncatalog,stage,pk-imported-0123456789,sk-imported-0123456789\n");
+    assert!(p.rows.iter().all(|r| r.base_url.is_none()), "no base URL change to show");
+    f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    assert!(f.folders().is_on("/w", "catalogs"));
+    assert_eq!(grants(&f, "/w"), before);
+}
+
+/// A project renamed under a base that holds `{project}` moves its instances' bases: the
+/// template's switches and grants are dropped.
+#[test]
+fn a_project_rename_that_moves_a_base_drops_switches_and_grants() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "town".into() }).unwrap();
+    assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
+    assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+}
