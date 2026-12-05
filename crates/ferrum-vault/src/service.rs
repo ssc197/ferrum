@@ -1123,8 +1123,8 @@ struct State {
     /// `cancelled` on Lock, `HubCancel`, a closed chat and when the service ends.
     fetches: BTreeMap<u64, Running>,
     /// The `fetch` calls waiting for the user's card, by `HubCall` id: at most [`MAX_CARDS`].
-    /// Kept over Lock (the decision then answers `vault_locked`); dropped by `HubCancel`, a
-    /// closed chat, their decision and the end of the service. Memory only: a new run knows none.
+    /// Dropped by Lock, `HubCancel`, a closed chat, their decision and the end of the
+    /// service. Memory only: a new run knows none.
     cards: BTreeMap<u64, Waiting>,
     /// Chats whose prompt turn (the value) had a `fetch` refused for holding a stored key
     /// every later `fetch` of that turn is refused with [`TURN_SPENT`] and
@@ -1325,6 +1325,8 @@ impl State {
                 // Tests would read an empty vault; pending values go with the key.
                 self.cancel_runs();
                 self.cancel_fetches();
+                // 10.5: the service lets go of every waiting card; unlocking brings none back
+                self.cards.clear();
                 self.cancel_attach(None, FailureCode::VaultLocked, ATTACH_LOCKED);
                 self.wipe_pending();
                 self.drop_import();

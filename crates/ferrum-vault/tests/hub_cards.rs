@@ -700,8 +700,8 @@ fn a_lock_after_the_card_sends_nothing() {
     let mut f = Fx::new();
     let c = card(f.fetch(get(TST, "/prompts")));
     f.run(Command::Lock).unwrap();
-    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "vault_locked");
-    // Unlocked again: the decision was taken, the call is gone.
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into())); // Lock ends the card in the service
+    // Unlocked again: the call is gone.
     f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
     assert!(f.server.requests().is_empty());
@@ -923,7 +923,7 @@ fn decide_and_cancel_never_reach_the_key_store() {
     let c = card(f.fetch(get(TST, "/prompts")));
     f.run(Command::Lock).unwrap();
     let before = f.ks.loads();
-    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)).0, "vault_locked");
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)).0, "cancelled"); // Lock ended the card in the service
     assert_eq!(f.ks.loads(), before);
     assert!(f.server.requests().is_empty());
     // A run with no vault at all, each as its first command: the set-up probe reads the key
@@ -951,7 +951,7 @@ fn decide_and_cancel_never_reach_the_key_store() {
 #[test]
 fn an_agent_command_never_applies_deferred_removals() {
     let mut f = Fx::new();
-    let c = card(f.fetch(get(TST, "/prompts")));
+    let _waiting = card(f.fetch(get(TST, "/prompts"))); // Lock ends this card in the service (it was the one denied below)
     f.run(Command::Lock).unwrap();
     // A removal while locked waits for the open (keys shown as none, so no unlock is needed).
     let path = f.file("connections.json");
@@ -976,7 +976,7 @@ fn an_agent_command_never_applies_deferred_removals() {
     // An agent's calls: no vault write.
     let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool("list_connections", json!({})) }; // The new turn member
     ok(f.hub(Command::HubCall(Box::new(list))));
-    card(f.fetch(get(TST, "/x")));
+    let c = card(f.fetch(get(TST, "/x"))); // Lock ended the earlier card, so the Deny names this one
     assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");
     f.run(Command::HubCancel { call: 999_999 }).unwrap();
     assert_eq!(std::fs::read(root.join("vault.bin")).unwrap(), bytes, "an agent's command wrote vault.bin");
@@ -1281,4 +1281,17 @@ fn a_project_rename_that_moves_a_base_drops_switches_and_grants() {
     assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
     assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
     assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+}
+
+
+/// The service itself lets go of a waiting card on Lock; after
+/// Unlock its decision is `cancelled` and nothing is sent, whatever the app did.
+#[test]
+fn lock_ends_the_waiting_cards_in_the_service() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    f.run(Command::Lock).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    assert!(f.server.requests().is_empty(), "nothing was sent");
 }
