@@ -682,3 +682,154 @@ fn switching_to_auto_leaves_a_pending_write_pending() {
     assert_eq!((hub_of(&a)["waiting"].clone(), hub_of(&a)["decides"].clone()), (json!(1), json!(0)), "{}", hub_of(&a));
     assert!(srv.requests().is_empty());
 }
+
+// ------------------------------------------------------------------ notes
+
+/// The toast of a limit card (the chat hidden) offers
+/// Show Request and Stop: its "Deny" stops the whole chat, so it says so. A request card's
+/// toast still says Deny.
+#[test]
+fn the_limit_cards_toast_says_stop() {
+    let srv = server();
+    let unknown = |id: u64| json!({"mcp_call": {"name": "fetch", "arguments": {"connection": "nope/x", "method": "GET", "path": "/a"}}, "id": id, "quiet": true});
+    let mut a: Vec<Value> = vec![json!({"sleep_ms": 1000})];
+    a.extend((0..200).map(|i| unknown(1000 + i)));
+    a.push(nowait(fetch("stage", "GET", "/prompts", None, 1200)));
+    a.push(json!({"wait_interrupt": []}));
+    let e = claude_and_vault(json!({"by_text": {"a": a}}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}cmd workbench.action.chat.close\nwait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{STOP}{}",
+        unlock_lines(),
+        submit("a"),
+        dump(&e, "b.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    assert_eq!(card(&b, 0)["connection"]["limit"], true, "{}", card(&b, 0));
+    let toasts: Vec<Value> = b["toasts"].as_array().into_iter().flatten().filter(|t| t["key"].as_str().is_some_and(|k| k.starts_with("agent.permission."))).cloned().collect();
+    assert_eq!(toasts.len(), 1, "{}", b["toasts"]);
+    assert_eq!(toasts[0]["buttons"], json!(["Show Request", "Stop"]), "{}", toasts[0]);
+    assert!(srv.requests().is_empty());
+}
+
+/// 200 `fetch` calls of a turn that reach the service and are refused (an unknown
+/// connection), each waiting for its answer.
+fn two_hundred(from: u64) -> Vec<Value> {
+    (0..200).map(|i| json!({"mcp_call": {"name": "fetch", "arguments": {"connection": "nope/x", "method": "GET", "path": "/a"}}, "id": from + i, "quiet": true})).collect()
+}
+
+/// How many control responses the agent got for the call whose JSON-RPC id is `id`.
+fn answers_to(e: &agent_env::Env, id: u64) -> usize {
+    let log = claude_log(e);
+    let rids: Vec<Value> = log.iter().filter_map(|v| v.get("mcp_sent")).filter(|s| s.get("id").and_then(Value::as_str) == Some(id.to_string().as_str())).filter_map(|s| s.get("rid").cloned()).collect();
+    log.iter().filter_map(|v| v.get("in")).filter(|v| v.get("type").and_then(Value::as_str) == Some("control_response") && v.pointer("/response/request_id").is_some_and(|r| rids.contains(r))).count()
+}
+
+/// The agent cancels the limit card's own call while two
+/// more are held behind it: that call is answered once (the agent stopped waiting), the card
+/// passes to the next held call with its input guard armed again, nothing is sent until the
+/// user allows more, and then exactly the two held calls go.
+#[test]
+fn the_agent_cancels_the_limit_cards_own_call() {
+    let srv = server();
+    let mut a = two_hundred(1000);
+    a.extend([nowait(fetch("stage", "GET", "/prompts", None, 1200)), nowait(fetch("stage", "GET", "/prompts", None, 1201)), nowait(fetch("stage", "GET", "/prompts", None, 1202))]);
+    a.extend([json!({"sleep_ms": 1500}), json!({"mcp_cancel": 1200}), json!({"wait_interrupt": []})]);
+    let e = claude_and_vault(json!({"by_text": {"a": a}}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}wait-for 60000 /vault/hub/limitHeld == 3\nwait-for 20000 /vault/hub/limitCards == 2\nwait-for 20000 /agent/cards >= 2\nsettle\n{}{}wait 100\nkey enter\nsettle\n{}{}wait-for 20000 /vault/hub/limitHeld == 0\nwait-for 20000 /vault/hub/calls == 0\nsettle\n{}{STOP}{}",
+        unlock_lines(),
+        submit("a"),
+        dump(&e, "b.json"),
+        cmd("agent.showPermission", json!({"id": 2})),
+        dump(&e, "g.json"),
+        answer(2, 1),
+        dump(&e, "a.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    assert_eq!(card(&b, 0)["answer"], "The agent stopped waiting", "{}", card(&b, 0));
+    assert_eq!(card(&b, 1)["connection"]["limit"], true, "the card passed on: {}", card(&b, 1));
+    assert!(card(&b, 1)["answer"].is_null());
+    assert_eq!((hub_of(&b)["limitWaiting"].clone(), hub_of(&b)["limitHeld"].clone()), (json!(1), json!(2)), "{}", hub_of(&b));
+    assert_eq!(error_of(&e, 1200), ("cancelled".into(), "the agent stopped waiting for the user's answer; nothing was sent".into()));
+    assert_eq!(answers_to(&e, 1200), 1, "answered once");
+    assert!(card(&state(&e, "g.json"), 1)["answer"].is_null(), "Enter inside the new card's guard answers nothing");
+    let a0 = state(&e, "a.json");
+    assert_eq!(card(&a0, 1)["answer"], "Allowed 200 more calls");
+    for id in [1201, 1202] {
+        assert_eq!(answer_to(&e, id).0["status"], 200, "call {id}");
+        assert_eq!(answers_to(&e, id), 1, "call {id} answered once");
+    }
+    assert_eq!(srv.requests().len(), 2, "exactly the two held calls");
+}
+
+/// Three calls held behind the limit, then the vault is locked before the user
+/// answers the card: every held call is answered once (`vault_locked`), the card ends saying
+/// so, "Allow 200 More" on it afterwards (and after the unlock) sends nothing.
+#[test]
+fn a_lock_between_holding_and_allow_200_more_sends_nothing() {
+    let srv = server();
+    let mut a = two_hundred(1000);
+    a.extend([nowait(fetch("stage", "GET", "/prompts", None, 1200)), nowait(fetch("stage", "GET", "/prompts", None, 1201)), nowait(fetch("stage", "GET", "/prompts", None, 1202))]);
+    a.push(json!({"wait_interrupt": []}));
+    let e = claude_and_vault(json!({"by_text": {"a": a}}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}wait-for 60000 /vault/hub/limitHeld == 3\nwait-for 20000 /agent/cards >= 1\nsettle\ncmd vault.lock\nwait-for 15000 /vault/file/state != \"open\"\nwait-for 20000 /vault/hub/limitHeld == 0\nsettle\n{}{}wait 300\nsettle\n{}{}wait 300\nsettle\n{}{STOP}{}",
+        unlock_lines(),
+        submit("a"),
+        dump(&e, "b.json"),
+        answer(1, 1),
+        unlock_lines(),
+        answer(1, 1),
+        dump(&e, "a.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    assert_eq!(card(&b, 0)["answer"], "Cancelled (the vault was locked)", "{}", card(&b, 0));
+    for id in [1200, 1201, 1202] {
+        assert_eq!(error_of(&e, id), ("vault_locked".into(), "the vault is locked; the user can unlock it in Ferrum's Vault view".into()), "call {id}");
+        assert_eq!(answers_to(&e, id), 1, "call {id} answered once");
+    }
+    let a0 = state(&e, "a.json");
+    assert_eq!(card(&a0, 0)["answer"], "Cancelled (the vault was locked)", "the allow changed nothing");
+    assert_eq!((hub_of(&a0)["moreAllowed"].clone(), hub_of(&a0)["decides"].clone()), (json!(0), json!(0)), "{}", hub_of(&a0));
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+/// The turn's 201st call carries the JSON-RPC id of a request card still
+/// waiting: the request card ends superseded, the service lets go of its call (its place
+/// among the chat's cards is free), and the limit card waits; nothing is sent.
+#[test]
+fn a_limit_card_with_a_waiting_cards_id_supersedes_it() {
+    let srv = server();
+    let mut a = vec![nowait(post(1, 7)), json!({"sleep_ms": 1500})];
+    a.extend((0..199).map(|i| json!({"mcp_call": {"name": "fetch", "arguments": {"connection": "nope/x", "method": "GET", "path": "/a"}}, "id": 1000 + i, "quiet": true})));
+    a.push(nowait(fetch("stage", "GET", "/prompts", None, 7)));
+    a.push(json!({"wait_interrupt": []}));
+    let e = claude_and_vault(json!({"by_text": {"a": a}}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /vault/hub/waiting == 0\nwait-for 20000 /agent/cards >= 2\nsettle\n{}{}wait 300\nsettle\n{}{STOP}{}",
+        unlock_lines(),
+        submit("a"),
+        dump(&e, "b.json"),
+        answer(1, 1),
+        dump(&e, "a.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    assert!(card(&b, 0)["answer"].as_str().unwrap_or("").starts_with("Superseded"), "{}", card(&b, 0));
+    assert_eq!(card(&b, 1)["connection"]["limit"], true, "{}", card(&b, 1));
+    assert!(card(&b, 1)["answer"].is_null(), "the limit card waits");
+    let h = hub_of(&b);
+    assert_eq!((h["waiting"].clone(), h["calls"].clone(), h["limitWaiting"].clone()), (json!(0), json!(0), json!(1)), "{h}");
+    assert!(h["cancels"].as_u64().unwrap_or(0) >= 1, "the service let go of the request card's call: {h}");
+    let a0 = state(&e, "a.json");
+    assert!(card(&a0, 0)["answer"].as_str().unwrap_or("").starts_with("Superseded"), "the allow changed nothing: {}", card(&a0, 0));
+    assert_eq!(hub_of(&a0)["decides"], 0);
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}

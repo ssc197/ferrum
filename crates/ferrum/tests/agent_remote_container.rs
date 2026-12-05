@@ -26,7 +26,10 @@ mod vault_suite;
 mod vault_notices_suite;
 #[path = "agent_vault_cards.rs"]
 mod vault_cards_suite;
-// agent_vault_approvals and agent_vault_hostile join here with the later tasks that add them.
+#[path = "agent_vault_approvals.rs"]
+mod vault_approvals_suite;
+#[path = "agent_vault_hostile.rs"]
+mod vault_hostile_suite;
 
 #[test]
 fn this_binary_runs_the_suites_in_a_container() {
