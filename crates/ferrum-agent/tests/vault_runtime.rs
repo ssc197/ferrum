@@ -331,7 +331,7 @@ fn a_tool_message_reaches_the_app_and_its_answer_the_agent() {
     let s = w.turn();
     let acp = w.tool_call(&s, json!(7));
     let ev = w.until("McpRequest", |e| matches!(e, RuntimeEvent::McpRequest { .. }));
-    let RuntimeEvent::McpRequest { req, session, turn, server, message } = ev else { unreachable!() };
+    let RuntimeEvent::McpRequest { req, session, received: _, turn, server, message } = ev else { unreachable!() }; // The event carries `received`
     assert_eq!(session, s);
     assert_eq!(Some(turn), w.rt.running_turn().map(|t| t.id));
     assert_eq!(server, "ferrum");
@@ -531,6 +531,28 @@ fn oversized_and_malformed_params_are_refused() {
     let at = big(MAX_MCP_MESSAGE);
     w.request("_ferrum/mcp", Wire::mcp_params(&s, "ferrum", at.clone()));
     w.until("McpRequest", |e| matches!(e, RuntimeEvent::McpRequest { message, .. } if *message == at));
+}
+
+/// A call held by Pause carries the time it first reached the
+/// runtime (the agent's wait began then), not the time it passed.
+#[test]
+fn a_held_call_carries_when_it_was_received() {
+    let now = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+    let clock = now.clone();
+    let mut w = Wire::start_with(&["ferrum"], move |rc| rc.clock = Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst)));
+    let s = w.turn();
+    w.rt.pause();
+    w.tool_call(&s, json!(1));
+    w.barrier();
+    now.store(901_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(w.rt.now_ms(), 901_000);
+    w.rt.resume(&mut w.host);
+    let evs = w.mcp_events();
+    assert!(matches!(&evs[0], RuntimeEvent::McpRequest { received: 1_000, .. }), "{evs:?}");
+    // not held: received when it passes
+    w.tool_call(&s, json!(2));
+    let ev = w.until("McpRequest", |e| matches!(e, RuntimeEvent::McpRequest { message, .. } if message["id"] == 2));
+    assert!(matches!(ev, RuntimeEvent::McpRequest { received: 901_000, .. }), "{ev:?}");
 }
 
 #[test]

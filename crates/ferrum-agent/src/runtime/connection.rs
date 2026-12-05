@@ -164,14 +164,16 @@ impl AgentRuntime {
                         return self.conn.respond(&id, refuse(codes::DENIED_BY_EDITOR, "too many tool calls are waiting while the agent is paused"));
                     }
                 }
-                self.gate(Gated::Mcp { id, req, turn, bytes }, host);
+                // the agent's wait starts now, whatever Pause holds it for
+                let received = self.now();
+                self.gate(Gated::Mcp { id, req, received, turn, bytes }, host);
             }
             _ => self.conn.respond(&id, refuse(codes::METHOD_NOT_FOUND, "only tools/call and notifications/cancelled are carried")),
         }
     }
 
     /// A `tools/call` of prompt turn `turn` passed the run control: it reaches the app.
-    pub(super) fn mcp_pass(&mut self, id: Id, req: McpRequest, turn: TurnId) {
+    pub(super) fn mcp_pass(&mut self, id: Id, req: McpRequest, received: u64, turn: TurnId) {
         // checked again: the turn may have ended (a call held in one turn never passes in
         // the next), or the server been removed, while held
         if self.turn_of(&req.session_id) != Some(turn) {
@@ -188,7 +190,7 @@ impl AgentRuntime {
         }
         let r = McpReqId(NEXT_REQ.fetch_add(1, Ordering::Relaxed));
         self.mcp.calls.insert(r, Call { id, key, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
-        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, turn, server: req.server, message: req.message });
+        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, received, turn, server: req.server, message: req.message });
     }
 
     /// Answer the pending `tools/call` `req` with the server's `message` (once). A card

@@ -12,8 +12,8 @@
 //!   `reveal_text` (single-line fields also have their line breaks and tabs made visible);
 //!   body lines are cut at [`LINE_CHARS`] characters with a fact saying what was not shown.
 //! * **No answer after the agent gave up.** An allow on a call older than Claude Code's
-//!   `TOOL_TIMEOUT_MS` (counted from the arrival of its `McpRequest`, compared at the click:
-//!   no timer) sends nothing: the call is answered `cancelled` and dropped in the service.
+//!   `TOOL_TIMEOUT_MS` (counted from when the runtime received it, before any time Pause held
+//!   it, compared at the click: no timer) sends nothing: the call is answered `cancelled` and dropped in the service.
 
 use crate::workbench::Workbench;
 use ferrum_agent::bridge::claude::hub::TOOL_TIMEOUT_MS;
@@ -25,12 +25,26 @@ use std::time::Duration;
 /// Characters of one body line on the card; the rest is counted in a fact.
 pub const LINE_CHARS: usize = 600;
 
+/// Characters of the agent's reason on the card; the rest is counted in a fact.
+pub const REASON_CHARS: usize = 300;
+
 /// What an ended card says after a stale approval.
 pub const STOPPED_WAITING: &str = "The agent stopped waiting";
 
 /// `s` revealed on one line: `reveal_text`, then its line breaks and tabs made visible too.
 fn one_line(s: &str) -> String {
     reveal_text(s).chars().map(|c| if c == '\n' || c == '\t' { reveal(c.encode_utf8(&mut [0; 4])) } else { c.to_string() }).collect()
+}
+
+/// The agent's reason on one line (revealed, its line breaks and tabs made visible: it never
+/// draws a line of its own), cut at [`REASON_CHARS`]; and the characters cut.
+fn reason_of(r: &str) -> (String, usize) {
+    let shown = one_line(r);
+    let n = shown.chars().count();
+    if n <= REASON_CHARS {
+        return (shown, 0);
+    }
+    (shown.chars().take(REASON_CHARS).collect(), n - REASON_CHARS)
 }
 
 /// `n` with a space between thousands ("48 211").
@@ -77,7 +91,8 @@ fn body_lines(body: &str) -> (Vec<String>, Option<String>) {
 /// "Deletes", "Protected environment: <env>", the auth fact, "<n> bytes", "Treated as a read by
 /// this template's rule". `typed_env` is Some(env) only for a protected write; the reads grant
 /// only when the service offers it, its label saying it covers every project of the template's
-/// environment in this folder.
+/// environment in this folder. The agent's reason is one labelled quote on one line, cut at
+/// [`REASON_CHARS`] with a fact; a body that is not text is counted and said not shown.
 pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionCard {
     let env = one_line(&facts.environment);
     let (body, cut) = match &facts.body {
@@ -95,10 +110,22 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     if facts.body_bytes > 0 || facts.body.is_some() {
         shown.push(if facts.body_bytes == 1 { "1 byte".to_string() } else { format!("{} bytes", thousands(facts.body_bytes)) });
     }
+    // bytes the service could not show as text (not UTF-8): counted above, never shown
+    if facts.body.is_none() && facts.body_bytes > 0 {
+        shown.push("The body is not text: its content is not shown".to_string());
+    }
     if facts.treated_as_read {
         shown.push("Treated as a read by this template's rule".to_string());
     }
     shown.extend(cut);
+    let reason = facts.reason.as_deref().map(|r| {
+        let (quote, hidden) = reason_of(r);
+        if hidden > 0 {
+            let chars = if hidden == 1 { "1 character".to_string() } else { format!("{} characters", thousands(hidden)) };
+            shown.push(format!("The reason is longer than {REASON_CHARS} characters, {chars} not shown"));
+        }
+        format!("{} says: \u{201c}{quote}\u{201d}", one_line(agent_name))
+    });
     let template = one_line(&facts.template);
     // the grant's pattern is `<template>/*/<env>` for a template with projects
     let projects = facts.reference.split('/').count() == 3;
@@ -123,7 +150,7 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         write,
         deletes: facts.deletes,
         facts: shown,
-        reason: facts.reason.as_deref().map(|r| format!("{} says: {}", one_line(agent_name), reveal_text(r))),
+        reason,
         reads_grant_label,
         rpc_id: one_line(rpc_id),
         limit: false,
@@ -177,7 +204,8 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
         return;
     }
     // the age check, at the click: the agent stopped waiting for an older call
-    if stale(call.arrived, wb.clock.now()) {
+    // (the time Pause held it counts: the agent's wait began when the runtime received it)
+    if stale(call.arrived, wb.clock.now().saturating_add(call.held)) {
         hub::drop_card_call(wb, conn, req, &call, Some(STOPPED_WAITING));
         let id = crate::agent::card_id(wb, conn, prompt);
         if let Some(c) = wb.agent.cards.get_mut(&id) {
@@ -222,6 +250,42 @@ mod tests {
         }
     }
 
+    /// The reason is one labelled quote: its line breaks and tabs are
+    /// made visible (it never draws a line that looks like a fact), it is cut at
+    /// [`REASON_CHARS`] with a fact saying so.
+    #[test]
+    fn the_reason_is_one_bounded_quote() {
+        let mut f = facts();
+        f.reason = Some("ok\nProtected environment: no\tyes".into());
+        let c = card_of(&f, "Claude Code", "7");
+        assert_eq!(c.reason.as_deref(), Some("Claude Code says: \u{201c}ok\\u{000a}Protected environment: no\\u{0009}yes\u{201d}"));
+        assert!(!c.facts.iter().any(|x| x.contains("Protected environment")), "{:?}", c.facts);
+        assert!(!c.reason.as_deref().unwrap().contains('\n'));
+        f.reason = Some("r".repeat(REASON_CHARS + 1_234));
+        let c = card_of(&f, "Claude Code", "7");
+        let r = c.reason.unwrap();
+        assert_eq!(r.chars().filter(|&x| x == 'r').count(), REASON_CHARS, "{r}");
+        assert!(c.facts.iter().any(|x| x == "The reason is longer than 300 characters, 1 234 characters not shown"), "{:?}", c.facts);
+        f.reason = Some("r".repeat(REASON_CHARS));
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(!c.facts.iter().any(|x| x.contains("reason")), "{:?}", c.facts);
+    }
+
+    /// A body that is not UTF-8 text is counted and said not shown.
+    #[test]
+    fn a_body_that_is_not_text_is_said_so() {
+        let mut f = facts();
+        f.body = None;
+        f.body_bytes = 2_048;
+        let c = card_of(&f, "Claude Code", "7");
+        assert!(c.body.is_empty());
+        assert!(c.facts.iter().any(|x| x == "2 048 bytes"), "{:?}", c.facts);
+        assert!(c.facts.iter().any(|x| x == "The body is not text: its content is not shown"), "{:?}", c.facts);
+        f.body_bytes = 0;
+        assert!(!card_of(&f, "Claude Code", "7").facts.iter().any(|x| x.contains("not text")), "no body: no fact");
+        assert!(!card_of(&facts(), "Claude Code", "7").facts.iter().any(|x| x.contains("not text")), "a text body: no fact");
+    }
+
     #[test]
     fn every_agent_string_is_revealed() {
         let mut f = facts();
@@ -234,7 +298,7 @@ mod tests {
         assert_eq!(c.headers, vec![("x-t\\u{200b}ag".to_string(), "v\\u{200b}w".to_string())]);
         assert_eq!(c.body[1], "  \"a\": \"b\\u{202e}c\"");
         assert_eq!(c.url, "http://h/p\\u{202e}x?q=a\\u{200b}b");
-        assert_eq!(c.reason.as_deref(), Some("Claude Code says: make\\u{202e} it"));
+        assert_eq!(c.reason.as_deref(), Some("Claude Code says: \u{201c}make\\u{202e} it\u{201d}")); // the reason is quoted (Minor 4)
         // one-line fields keep no line break
         f.reference = "a\nb".into();
         assert_eq!(card_of(&f, "x", "1").reference, "a\\u{000a}b");
@@ -380,7 +444,7 @@ mod tests {
     #[test]
     fn the_card_answering_test_commands_are_test_only() {
         let src = include_str!("../agent/mod.rs");
-        for id in ["agent.test.answer", "agent.test.typeConfirm"] {
+        for id in ["agent.test.answer", "agent.test.typeConfirm", "agent.test.skewClock"] {
             let at = src.find(&format!("Command::new(\"{id}\"")).unwrap_or_else(|| panic!("{id} is registered"));
             let rest = &src[at..];
             let end = rest.find("c.register(").unwrap_or(rest.len());

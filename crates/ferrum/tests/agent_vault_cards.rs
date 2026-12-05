@@ -309,6 +309,30 @@ fn an_answer_after_the_timeout_sends_nothing() {
     assert_eq!((hub_of(&a)["stale"].clone(), hub_of(&a)["decides"].clone(), hub_of(&a)["cancels"].clone()), (json!(1), json!(0), json!(1)), "{}", hub_of(&a));
 }
 
+/// The age is counted from when the runtime first received the call:
+/// a call held by Pause gets no extra time (the agent's wait began when it sent it).
+#[test]
+fn a_call_held_by_pause_gets_no_extra_time() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[{"sleep_ms": 1500}, fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd agent.pause\nwait-for 20000 /agent/conns/0/runState == \"Paused\"\nwait 3000\n{}{}cmd agent.resume\nwait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\n{}{}{}",
+        unlock_lines(),
+        dump(&e, "h.json"),
+        cmd("agent.test.skewClock", json!({"ms": 1_800_001})),
+        cmd("agent.test.answer", json!({"id": 1, "option": 1})),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    go(&e, &s);
+    assert_eq!(hub_of(&state(&e, "h.json"))["sent"], 0, "Pause held the call");
+    assert!(srv.requests().is_empty(), "nothing is sent after the agent gave up");
+    assert_eq!(error_of(&e, 41), ("cancelled".into(), STOPPED.into()));
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "The agent stopped waiting");
+    assert_eq!((hub_of(&a)["stale"].clone(), hub_of(&a)["decides"].clone()), (json!(1), json!(0)), "{}", hub_of(&a));
+}
+
 #[test]
 fn an_answer_just_inside_the_timeout_is_sent() {
     let srv = server();
@@ -411,6 +435,26 @@ fn the_fifth_waiting_card_is_refused_and_frees_its_slot() {
     assert!(srv.requests().is_empty());
     let a = state(&e, "a.json");
     assert_eq!(hub_of(&a)["waiting"], 0, "Stop ended the cards");
+}
+
+/// The agent's own MCP cancel of a call that waits on a card ends
+/// the card ("The agent stopped waiting") and frees its place: four more
+/// cards wait in that chat.
+#[test]
+fn the_agents_cancel_ends_its_card_and_frees_its_slot() {
+    let srv = server();
+    let mut steps = vec![nowait(fetch("tst", "POST", "/prompts", Some(json!({"n": 0})), 41)), json!({"sleep_ms": 1500}), json!({"mcp_cancel": 41}), json!({"sleep_ms": 500})];
+    steps.extend((1..=4).map(|i| nowait(fetch("tst", "POST", "/prompts", Some(json!({"n": i})), 41 + i))));
+    steps.push(json!({"wait_interrupt": []}));
+    let e = claude_and_vault(json!({ "turns": [steps] }), &srv.origin());
+    let s = format!("{}wait-for 20000 /agent/cards >= 5\nwait-for 20000 /vault/hub/waiting == 4\nsettle\n{}cmd workbench.action.chat.cancel\n{}", until_cards(1), dump(&e, "a.json"), turn_done(0));
+    go(&e, &s);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "The agent stopped waiting", "{}", card(&a, 0));
+    let h = hub_of(&a);
+    assert_eq!((h["waiting"].clone(), h["overLimit"].clone(), h["stale"].clone(), h["cancels"].clone()), (json!(4), json!(0), json!(1), json!(1)), "{h}");
+    assert!((1..5).all(|i| card(&a, i)["answer"].is_null()), "four cards wait: {}", a["agent"]["cards"]);
+    assert!(srv.requests().is_empty());
 }
 
 /// The same JSON-RPC id again: the old card's call is dropped from the
@@ -529,6 +573,42 @@ fn a_lost_session_ends_a_waiting_card() {
 fn stop_ends_a_waiting_card() {
     let (e, _) = ended_with_a_waiting_card(waiting_write(), "cmd workbench.action.chat.cancel\n", &[]);
     assert_eq!(hub_of(&state(&e, "a.json"))["chatsClosed"], 1);
+}
+
+/// A card waits when the service's thread ends. A new service
+/// numbers its commands from 1 again, so the old card's call id can name another call there:
+/// the old card ends with its service (the agent is answered `cancelled`), and an allow on it
+/// afterwards decides nothing and sends nothing, while a new call of the new service waits.
+#[test]
+fn a_card_ends_with_its_service() {
+    let srv = server();
+    let turns = json!([[
+        nowait(fetch("tst", "POST", "/prompts", Some(json!({"v": "A"})), 41)),
+        {"sleep_ms": 6000},
+        nowait(fetch("tst", "POST", "/prompts", Some(json!({"v": "B"})), 42)),
+        {"wait_interrupt": []}
+    ]]);
+    let e = claude_and_vault(json!({ "turns": turns }), &srv.origin());
+    let s = format!(
+        "{}{}cmd vault.test.dropService\n{}wait-for 20000 /agent/cards >= 2\nsettle\n{PAST_GUARD}{}{}wait 300\nsettle\n{}cmd workbench.action.chat.cancel\n{}",
+        until_cards(1),
+        dump(&e, "b.json"),
+        unlock_lines(),
+        dump(&e, "c.json"),
+        cmd("agent.test.answer", json!({"id": 1, "option": 1})),
+        dump(&e, "a.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    assert_eq!(hub_of(&state(&e, "b.json"))["waiting"], 1);
+    let c = state(&e, "c.json");
+    assert_eq!(hub_of(&c)["waiting"], 1, "only the new service's call waits: {}", hub_of(&c));
+    assert_eq!(card(&c, 0)["answer"], "Cancelled (the request ended in Ferrum)", "{}", card(&c, 0));
+    assert!(card(&c, 1)["answer"].is_null(), "the new card waits: {}", card(&c, 1));
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["decides"], 0, "the old card decides nothing: {}", hub_of(&a));
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    assert_eq!(error_of(&e, 41).0, "cancelled");
 }
 
 /// A card of a hidden chat is reachable: the toast leads to it.

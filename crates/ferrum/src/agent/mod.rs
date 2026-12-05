@@ -830,6 +830,10 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
     let mut rc = RuntimeConfig::new(agent, &entry.display_name);
+    if wb.start.test_mode {
+        // scripted tests move the runtime's clock ahead (`agent.test.skewClock`)
+        rc.clock = std::sync::Arc::new(|| ferrum_agent::util::now_ms().saturating_add(TEST_CLOCK_SKEW.load(std::sync::atomic::Ordering::Relaxed)));
+    }
     // the folder's "Load this project's skills" (the Codex bridge sends a project skill's
     // `/name` as Codex's skill input only then)
     let lc = customize::launch_ctx(wb);
@@ -1491,6 +1495,10 @@ fn card_from_args(wb: &Workbench, a: &Value) -> Option<CardId> {
 }
 
 /// Run control (Pause / Step / Resume): only where gating works (see `Caps`).
+/// Milliseconds the runtimes' clocks run ahead (`agent.test.skewClock`, scripted tests only:
+/// a normal run never reads it).
+static TEST_CLOCK_SKEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn run_control(wb: &mut Workbench, what: &str) {
     let id = wb.agent.selected.clone();
     with_rt(wb, &id, |rt, wb| match what {
@@ -2258,7 +2266,11 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
-            RuntimeEvent::McpRequest { req, session, turn, server, message } => crate::vault::hub::on_mcp_request(wb, id, req, &session, turn, &server, message),
+            RuntimeEvent::McpRequest { req, session, received, turn, server, message } => {
+                // how long Pause held it: the agent's wait began when the runtime received it
+                let held = wb.agent.rt(id).map_or(0, |rt| rt.now_ms().saturating_sub(received));
+                crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, message)
+            }
             RuntimeEvent::McpNotification { session, message, .. } => crate::vault::hub::on_mcp_notification(wb, id, &session, &message),
             RuntimeEvent::McpCancelled { req, why } => crate::vault::hub::on_mcp_cancelled(wb, id, req, why),
             // the user's answer on a connection card (only `answer_connection` emits it)
@@ -2644,6 +2656,15 @@ fn register_commands(wb: &mut Workbench) {
                 }
                 wb.agent.chat_dirty = true;
             }
+        })
+        .test_only(),
+    );
+    c.register(
+        Command::new("agent.test.skewClock", "Move the Runtime Clock Ahead (test)", |_wb, _cx, a| {
+            // Scripted tests only: every runtime's clock (taken in test mode only) runs `ms`
+            // ahead from now on, e.g. a call held by Pause for longer than the agent waits.
+            let ms = a.get("ms").and_then(Value::as_u64).unwrap_or(0);
+            TEST_CLOCK_SKEW.store(ms, std::sync::atomic::Ordering::Relaxed);
         })
         .test_only(),
     );

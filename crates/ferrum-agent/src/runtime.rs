@@ -256,7 +256,9 @@ pub enum RuntimeEvent {
     PermissionSuperseded { old: PromptId, new: Option<PromptId>, why: String },
     /// A `tools/call` for a server Ferrum hosts (`_ferrum/mcp`) passed the run
     /// control: the app answers it with [`AgentRuntime::answer_mcp`].
-    McpRequest { req: McpReqId, session: String, turn: TurnId, server: String, message: Value },
+    /// `received`: the runtime's clock ([`AgentRuntime::now_ms`]) when the call first reached
+    /// it, before Pause held it (the agent's own wait began then).
+    McpRequest { req: McpReqId, session: String, received: u64, turn: TurnId, server: String, message: Value },
     /// An MCP `notifications/cancelled` (already acknowledged to the agent).
     McpNotification { session: String, server: String, message: Value },
     /// The user decided a connection card; the runtime sent nothing to the agent. `card` is
@@ -373,8 +375,9 @@ enum Gated {
     AgentPermission { id: Id, req: PermissionRequest },
     AgentQuestion { id: Id, req: QuestionRequest },
     /// A `tools/call` over `_ferrum/mcp` waiting for the run control: of prompt turn `turn`,
-    /// `bytes` its compact message (counted while paused).
-    Mcp { id: Id, req: crate::protocol::McpRequest, turn: TurnId, bytes: usize },
+    /// `bytes` its compact message (counted while paused), `received` the runtime's clock when
+    /// it arrived.
+    Mcp { id: Id, req: crate::protocol::McpRequest, received: u64, turn: TurnId, bytes: usize },
     /// A connection card of the pending `tools/call` `req` (`id`: its `_ferrum/mcp` request).
     Connection { id: Id, session: String, req: McpReqId },
 }
@@ -525,6 +528,11 @@ impl AgentRuntime {
     }
     pub fn run_state(&self) -> RunState {
         self.run
+    }
+    /// The runtime's clock, in milliseconds (`RuntimeConfig::clock`): what
+    /// `RuntimeEvent::McpRequest::received` is counted on.
+    pub fn now_ms(&self) -> u64 {
+        self.now()
     }
     pub fn agent(&self) -> AgentId {
         self.cfg.agent
@@ -1460,7 +1468,7 @@ impl AgentRuntime {
             }
             Gated::AgentPermission { id, req } => self.agent_permission(id, req, turn, inline, host),
             Gated::AgentQuestion { id, req } => self.agent_question(id, req, turn, inline),
-            Gated::Mcp { id, req, turn, .. } => self.mcp_pass(id, req, turn),
+            Gated::Mcp { id, req, received, turn, .. } => self.mcp_pass(id, req, received, turn),
             // parked by `park_connection`, never gated
             Gated::Connection { .. } => {}
         }

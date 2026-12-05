@@ -93,6 +93,10 @@ pub struct VaultUi {
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
+    /// Which service runs: bumped each time one starts. A new service numbers its commands
+    /// from 1 again, so a call id is only good with the generation it was sent to (the hub's
+    /// cards and cancels check it).
+    svc_epoch: u64,
     /// The `ferrum-vault-stop` threads still ending a service; joined when the window goes away.
     stoppers: Stoppers,
     rx: Option<Receiver<Event>>,
@@ -179,6 +183,7 @@ pub fn ensure_started(wb: &mut Workbench) {
     let c = st(wb);
     c.svc = Some(svc);
     c.rx = Some(rx);
+    c.svc_epoch += 1;
     fresh_service(c);
     c.started = true;
     load(wb);
@@ -229,14 +234,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             Ok(ev) => ev,
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
-                // the thread ended (it panicked): forget it (the next use starts a new
-                // one), show it once, and end every command in flight with that failure so
-                // no run, import or prompt stays in progress
-                let waiting = stop(st(wb));
-                fail(wb, &stopped());
-                for then in waiting {
-                    then(wb, cx, Err(stopped()));
-                }
+                service_ended(wb, cx);
                 any = true;
                 break;
             }
@@ -389,6 +387,17 @@ pub fn install(wb: &mut Workbench) {
         })
         .test_only(),
     );
+    // scripted tests: the service's thread ends as if it had panicked (its handle is dropped
+    // on a stopper thread, the window handles it as a disconnect)
+    wb.commands.register(
+        Cmd::new("vault.test.dropService", "Test Drop Vault Service", |wb, cx, _| {
+            if let Some(svc) = st(wb).svc.take() {
+                st(wb).stoppers.end(svc);
+                service_ended(wb, cx);
+            }
+        })
+        .test_only(),
+    );
     tree::register(wb);
     view::register(wb);
     sidebar::register(wb);
@@ -429,6 +438,7 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
     for then in waiting {
         then(wb, cx, Err(stopped()));
     }
+    hub::service_gone(wb);
 }
 
 /// Who a quick input or a modal belongs to, so that switching Vault off can close them.
@@ -574,6 +584,19 @@ pub const STOPPED: &str = "The vault service stopped.";
 
 fn stopped() -> Failure {
     Failure { code: FailureCode::Io, message: STOPPED.into() }
+}
+
+/// The service's thread ended (it panicked): forget it (the next use starts a new one), show
+/// it once, and end every command in flight with that failure so no run, import or prompt
+/// stays in progress.
+fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
+    let waiting = stop(st(wb));
+    fail(wb, &stopped());
+    for then in waiting {
+        then(wb, cx, Err(stopped()));
+    }
+    // what still waits for the user (cards) ends with it: nothing goes to the next service
+    hub::service_gone(wb);
 }
 
 /// Forget a service whose thread ended; returns the callbacks of the commands in flight, in

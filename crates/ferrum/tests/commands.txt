@@ -31,6 +31,7 @@ agent.test.expandCard agents
 agent.test.history agents
 agent.test.queueAction agents
 agent.test.refuseStarts agents
+agent.test.skewClock agents
 agent.test.typeConfirm agents
 agent.test.welcome agents
 agent.toggleFollow agents
@@ -445,6 +446,7 @@ vault.startOver vault
 vault.test vault
 vault.test.confirmSettings vault
 vault.test.confirmed vault
+vault.test.dropService vault
 vault.test.needOpen vault
 vault.test.secretPrompt vault
 vault.test.select vault
