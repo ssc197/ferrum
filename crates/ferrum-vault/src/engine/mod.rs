@@ -313,6 +313,9 @@ pub struct Response {
     pub body: Option<String>,
     /// For a binary body: "binary response (image/png, 48 213 bytes) not shown".
     pub note: Option<String>,
+    /// A JSON body nested too deep to decode: its escaped strings were not checked by the
+    /// mask (it was masked as bytes only). The agent is told so.
+    pub escapes_unchecked: bool,
     /// The full size of the body as read.
     pub bytes: u64,
     pub truncated: bool,
@@ -860,6 +863,7 @@ impl Engine {
             Some(t) => is_text_type(t),
             None => std::str::from_utf8(&raw.body).is_ok(),
         };
+        let mut escapes_unchecked = false;
         let (body, note, truncated) = if p.method == "HEAD" {
             (None, None, false)
         } else if text {
@@ -867,8 +871,9 @@ impl Engine {
             masked += n;
             // A JSON body: its decoded strings too (a key in `\uXXXX` escapes; the agent's own
             // parse would decode it).
-            let (m, k) = masker.mask_decoded(&raw.body, m);
+            let (m, k, deep) = masker.mask_decoded(&raw.body, m);
             masked += k;
+            escapes_unchecked = deep;
             let mut s = String::from_utf8_lossy(&m).into_owned();
             let truncated = s.len() > p.max_response_bytes;
             if truncated {
@@ -883,7 +888,7 @@ impl Engine {
             let t = ctype.unwrap_or_else(|| "unknown type".into());
             (None, Some(format!("binary response ({t}, {} bytes) not shown", group_thousands(bytes))), false)
         };
-        Response { status: raw.status, headers, body, note, bytes, truncated, masked, elapsed_ms }
+        Response { status: raw.status, headers, body, note, escapes_unchecked, bytes, truncated, masked, elapsed_ms }
     }
 
     /// Run one call on a worker; `done` gets the result on that worker (it pushes to a
@@ -1014,6 +1019,7 @@ impl Engine {
                 headers: Vec::new(),
                 body: None,
                 note: None,
+                escapes_unchecked: false,
                 bytes: body.len() as u64,
                 truncated: false,
                 masked: *masked,
@@ -1333,15 +1339,23 @@ impl Masks {
     ///   `original` is parsed instead, its decoded strings masked, re-serialised, and that masked
     ///   as bytes again (which catches the number); the result may no longer be JSON, and holds
     ///   no key. Neither parses: each line on its own ([`Masks::mask_decoded_lines`]: NDJSON).
-    fn mask_decoded(&self, original: &[u8], masked: Vec<u8>) -> (Vec<u8>, usize) {
+    ///
+    /// The third member: `original` is one JSON document nested deeper than the parser's limit
+    /// (128), so its escaped strings were not decoded: masked as bytes only, and the caller
+    /// says so.
+    fn mask_decoded(&self, original: &[u8], masked: Vec<u8>) -> (Vec<u8>, usize, bool) {
         if !could_hide_a_key(original) {
-            return (masked, 0);
+            return (masked, 0, false);
         }
         #[cfg(feature = "test-hooks")]
         DECODED_PARSES.fetch_add(1, Ordering::SeqCst);
         match self.decode_one(original, &masked) {
-            Some(r) => r,
-            None => self.mask_decoded_lines(original, masked),
+            Some((b, n)) => (b, n, false),
+            None => {
+                let deep = too_deep(original);
+                let (b, n) = self.mask_decoded_lines(original, masked);
+                (b, n, deep)
+            }
         }
     }
 
@@ -1415,6 +1429,12 @@ fn log_failure(e: &std::io::Error) -> String {
 /// (`check_secret_value`). `/` may be written plain or as `\/` and any character as `\uXXXX`,
 /// mixed within one key: those two are the ones that matter. (`\\u`, an escaped backslash
 /// followed by `u`, also counts: a needless parse, never a missed one.)
+/// `b` fails to parse as JSON for the parser's recursion limit. Asked only after the decoded
+/// pass failed to parse it (`IgnoredAny` skips values without the limit, so a tree is tried).
+fn too_deep(b: &[u8]) -> bool {
+    matches!(serde_json::from_slice::<serde_json::Value>(b), Err(e) if e.to_string().contains("recursion limit"))
+}
+
 fn could_hide_a_key(body: &[u8]) -> bool {
     body.windows(2).any(|w| w[0] == b'\\' && (w[1] == b'u' || w[1] == b'/'))
 }

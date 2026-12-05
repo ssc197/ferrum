@@ -346,6 +346,13 @@ fn serve(tcp: TcpStream, sh: &Shared) {
             let doc = format!("{{\"credentials\":[{}]}}", items.join(","));
             respond(&mut stream, 200, &[("Content-Type", "application/json".into())], doc.as_bytes());
         }
+        "/echo-deep" => {
+            // the escaped credentials nested `depth` arrays deep
+            let d = q("depth").unwrap_or(1) as usize;
+            let items: Vec<String> = credentials(&req, &query).iter().map(|c| format!("\"{}\"", escape_all(c))).collect();
+            let doc = format!("{}{{\"credentials\":[{}]}}{}", "[".repeat(d), items.join(","), "]".repeat(d));
+            respond(&mut stream, 200, &[("Content-Type", "application/json".into())], doc.as_bytes());
+        }
         "/echo-ndjson" => {
             let lines: Vec<String> = credentials(&req, &query).iter().map(|c| format!("{{\"credential\":\"{}\"}}\n", escape_all(c))).collect();
             let mut body = lines.concat().into_bytes();

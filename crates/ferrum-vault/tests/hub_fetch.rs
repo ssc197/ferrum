@@ -1219,3 +1219,21 @@ fn a_key_in_a_request_ends_the_turns_fetches() {
     assert_eq!(log.iter().filter(|l| l.contains("secret_in_request")).count(), 1, "{log:?}");
     assert_log_clean(&log);
 }
+
+
+/// The note a response gets when its escaped text could not be checked (`service` DEEP_NOTE).
+const TOO_DEEP: &str = "Ferrum could not check this body's escaped text (it is nested more than 128 levels deep): it was masked as bytes only.";
+
+/// A JSON response nested deeper than serde's limit (200 levels) cannot be decoded for the
+/// mask: the agent is told so in the result's note (fail closed: never silent). Shallower
+/// nesting is decoded and masked as before, with no such note.
+#[test]
+fn a_body_too_deep_to_decode_is_said_so() {
+    let mut f = Fx::new();
+    let deep = ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/echo-deep", "query": {"depth": 200}})));
+    assert!(deep["note"].as_str().is_some_and(|n| n.ends_with(TOO_DEEP)), "{}", deep["note"]);
+    assert!(deep.get("binary").is_none(), "a text body: no binary note");
+    let shallow = ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/echo-deep", "query": {"depth": 50}})));
+    assert!(!shallow["note"].as_str().unwrap().contains(TOO_DEEP));
+    assert_no_needle("the shallow answer", shallow["body"].as_str().unwrap());
+}

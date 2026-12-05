@@ -559,6 +559,9 @@ const READ_ONLY: &str = "the chat is in a mode that changes nothing";
 pub const APPROVED: &str = "approved by you";
 /// The calls waiting for a card over all chats; one more is refused (`rate_limited`).
 pub const MAX_CARDS: usize = 64;
+/// The note of a response whose escaped text could not be checked.
+const DEEP_NOTE: &str = "Ferrum could not check this body's escaped text (it is nested more than 128 levels deep): it was masked as bytes only.";
+
 /// A `fetch` in a turn whose request held a stored key.
 pub const TURN_SPENT: &str = "a request of this turn held one of the user's stored keys; no request is sent until the user's next message";
 const TOO_MANY_WAITING: &str = "too many requests are waiting for you";
@@ -750,6 +753,9 @@ fn fetch_result(reference: &str, r: &Response) -> Value {
     });
     if let Some(n) = &r.note {
         out["binary"] = Value::String(n.clone());
+    }
+    if r.escapes_unchecked {
+        out["note"] = Value::String(format!("{} {DEEP_NOTE}", out["note"].as_str().unwrap_or_default()));
     }
     out
 }
