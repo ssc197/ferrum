@@ -3153,7 +3153,7 @@ impl State {
         if folders != self.folders {
             self.save_folders(folders)?;
         }
-        log::info!("{}", confirmed_line(&rows));
+        log::info!("{}", confirmed_line(rows));
         Ok(())
     }
 
