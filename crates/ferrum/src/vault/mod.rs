@@ -255,7 +255,13 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 if matches!(s.vault, VaultState::Open) {
                     c.off_locked.clear();
                 }
+                let was_open = c.snap.as_deref().is_some_and(|o| matches!(o.vault, VaultState::Open));
+                let closed = was_open && !matches!(s.vault, VaultState::Open);
                 c.snap = Some(s);
+                // locked (or closed): the cards waiting for the user end, truthfully
+                if closed {
+                    hub::vault_closed(wb);
+                }
                 forms::on_snapshot(wb);
                 for n in new {
                     wb.notify(Level::Warning, &n);

@@ -5,7 +5,8 @@
 //! it when it carries any form of any vault secret, ask the [`Gate`] (the approval hook),
 //! wait for the limits, add the credentials, send it (no redirect followed), mask
 //! the response and write the call log. [`Engine::submit`] runs it on a worker of a
-//! pool of at most 8 threads, started on demand; a worker that finds the queue empty ends,
+//! pool of at most 8 threads, started on demand (an agent's `fetch` calls use at most 6 of
+//! them: the user's own calls never wait behind them); a worker that finds the queue empty ends,
 //! so an idle engine has no thread at all.
 
 pub mod http;
@@ -377,6 +378,12 @@ enum Job {
 }
 
 impl Job {
+    /// An agent's single `fetch` ([`CallContext::single_fetch`]): it may use only part of the
+    /// pool ([`USER_WORKERS`] are kept for the rest).
+    fn agents(&self) -> bool {
+        matches!(self, Job::Call { ctx, .. } if ctx.single_fetch)
+    }
+
     fn run(self, engine: &Engine) {
         match self {
             Job::Call { target, req, ctx, gate, done } => done(engine.call(&target, &req, &ctx, &*gate)),
@@ -391,7 +398,18 @@ pub const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct PoolState {
     queue: VecDeque<Job>,
+    /// Agents' calls running now (at most [`agent_workers`]).
+    agents: usize,
     workers: usize,
+}
+
+/// Workers kept for the user's own work (a Test, an OpenAPI document): the agents' `fetch`
+/// calls never take them, so a user's call starts at once however many agent calls run or wait.
+pub const USER_WORKERS: usize = 2;
+
+/// The most agents' calls running at once in a pool of `workers` (at least 1).
+fn agent_workers(workers: usize) -> usize {
+    workers.saturating_sub(USER_WORKERS).max(1)
 }
 
 /// The request engine.
@@ -867,12 +885,23 @@ impl Engine {
         }
     }
 
+    /// A worker: the first queued job it may run (an agent's call only while fewer than
+    /// [`agent_workers`] run), until none is left; then it ends. An agent's call left queued
+    /// is taken by the worker of the next agent's call that ends.
     fn work(&self) {
+        let most = agent_workers(self.config.workers.clamp(1, 8));
         loop {
-            let job = {
+            let (job, agents) = {
                 let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                match p.queue.pop_front() {
-                    Some(j) => j,
+                let free = p.agents < most;
+                match p.queue.iter().position(|j| free || !j.agents()).and_then(|i| p.queue.remove(i)) {
+                    Some(j) => {
+                        let a = j.agents();
+                        if a {
+                            p.agents += 1;
+                        }
+                        (j, a)
+                    }
                     None => {
                         p.workers -= 1;
                         return;
@@ -880,6 +909,10 @@ impl Engine {
                 }
             };
             job.run(self);
+            if agents {
+                let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                p.agents -= 1;
+            }
         }
     }
 

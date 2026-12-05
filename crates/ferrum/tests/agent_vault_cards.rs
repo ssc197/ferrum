@@ -1033,7 +1033,7 @@ fn an_allow_that_was_not_sent_never_reads_allow_once() {
     assert!(!label.is_empty() && !label.contains("Allow Once") && label != "Allowed once and sent", "{label}");
     assert!(label.starts_with("Allowed once"), "it says the user allowed it: {label}");
     // The final words, not the "sending" ones (nothing listens there)
-    assert_eq!(label, "Allowed once, but not sent: the connection failed (connect_failed)");
+    assert_eq!(label, "Allowed once; the connection failed, and Ferrum could not confirm whether it was sent (connect_failed)"); // A write's connect_failed may have come after it was written
 }
 
 /// An allowed write that Stop cancels while it is on the wire

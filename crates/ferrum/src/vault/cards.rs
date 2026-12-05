@@ -163,6 +163,37 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     }
 }
 
+/// The 201st-call card: "This turn made `made` requests.
+/// Continue?". It holds no request (nothing of the agent's call is on it: the call has not
+/// reached the service), no typed field, and its answers are Stop (the default) and "Allow 200
+/// More"; the runtime signs it like every card.
+pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
+    ConnectionCard {
+        reference: String::new(),
+        method: String::new(),
+        url: String::new(),
+        headers: Vec::new(),
+        body: Vec::new(),
+        body_sha256: String::new(),
+        body_bytes: 0,
+        typed_env: None,
+        protected: false,
+        write: false,
+        deletes: false,
+        facts: vec![format!("This turn made {} requests. Continue?", thousands(made as usize))],
+        reason: None,
+        reads_grant_label: None,
+        rpc_id: one_line(rpc_id),
+        limit: true,
+    }
+}
+
+/// What an answered limit card says: what the user chose, as a fact (never a button's words).
+pub const LIMIT_STOPPED: &str = "Stopped";
+pub fn limit_allowed() -> String {
+    format!("Allowed {} more calls", super::hub::TURN_LIMIT)
+}
+
 // ---------------------------------------------------------------- the card painted
 
 /// Body lines a card shows before Show All (the permission cards' bound).
@@ -343,6 +374,9 @@ fn check(scene: &mut Scene, r: Rect, c: Color) {
 /// so what is hit-tested is what is painted.
 #[allow(clippy::too_many_arguments)]
 fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focused_field: bool, expanded: bool, mut out: Option<(&mut Scene, &UiTheme)>) -> CardHits {
+    if c.limit {
+        return walk_limit(cx, m, r, c, out);
+    }
     let mut hits = CardHits::default();
     let p = m.px(14.0);
     let x = r.x + p;
@@ -506,6 +540,38 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
     hits
 }
 
+/// The limit card's layout ([`limit_card`]): the header and its one fact, then the buttons.
+/// No request block, no Show All, no Open Request, no field: it holds no request.
+fn walk_limit(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, mut out: Option<(&mut Scene, &UiTheme)>) -> CardHits {
+    let mut hits = CardHits::default();
+    let p = m.px(14.0);
+    let x = r.x + p;
+    let inner = (r.w - p * 2.0).max(m.px(40.0));
+    let mut y = r.y + p;
+    if let Some((scene, th)) = out.as_mut() {
+        let dot = m.px(8.0);
+        scene.fill_rounded(Rect::new(x, y + m.px(6.0), dot, dot), dot * 0.5, th.state_warning);
+        let t = crate::view_kit::ellipsize(cx, "Continue sending requests?", crate::workbench::UI_SEMIBOLD, m.ui, (inner - dot - m.px(8.0)).max(m.px(20.0)), th.text_strong);
+        scene.draw_text_line(&t, Point::new(x + dot + m.px(8.0), y), m.px(20.0));
+    }
+    y += m.px(20.0) + m.px(10.0);
+    let fs = m.ui_small + 1.0;
+    let line = m.px(18.0);
+    for f in &c.facts {
+        let lines = wrap_ui(cx, f, FontId::UI, fs, inner);
+        if let Some((scene, th)) = out.as_mut() {
+            for (i, t) in lines.iter().enumerate() {
+                let l = cx.text().shape(t, FontId::UI, fs, th.fg);
+                scene.draw_text_line(&l, Point::new(x, y + i as f32 * line), line);
+            }
+        }
+        y += lines.len() as f32 * line;
+        hits.facts.push(f.clone());
+    }
+    hits.buttons_y = y + m.px(12.0);
+    hits
+}
+
 /// The height of a waiting card's content (`w` wide), from its top to where its answer
 /// buttons start ([`CardHits::buttons_y`]).
 pub fn height(cx: &mut Cx, c: &ConnectionCard, expanded: bool, m: &Metrics, w: f32) -> f32 {
@@ -537,16 +603,17 @@ pub fn paint_ended(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r:
         scene.line(Point::new(cx0 - z, cy0 - z), Point::new(cx0 + z, cy0 + z), 1.2, th.desc_fg);
         scene.line(Point::new(cx0 + z, cy0 - z), Point::new(cx0 - z, cy0 + z), 1.2, th.desc_fg);
     }
-    let t = crate::view_kit::ellipsize(cx, &format!("{label} \u{b7} {} {}", c.method, c.reference), FontId::UI, m.ui_small + 1.0, row.w - m.px(22.0), th.desc_fg);
+    let what = if c.limit { "this turn's requests".to_string() } else { format!("{} {}", c.method, c.reference) };
+    let t = crate::view_kit::ellipsize(cx, &format!("{label} \u{b7} {what}"), FontId::UI, m.ui_small + 1.0, row.w - m.px(22.0), th.desc_fg);
     scene.draw_text_line(&t, Point::new(row.x + m.px(22.0), row.y), row.h);
 }
 
 /// What a card says as soon as the user answered it (the runtime took the answer): Denied, or
-/// that the allow is on its way (the service's answer sets the final words). None: the card's
-/// own option label (the 201st-call card).
+/// that the allow is on its way (the service's answer sets the final words); the limit card
+/// says what was chosen ("Stopped", "Allowed 200 more calls"), never its button's words.
 pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
     if c.limit {
-        return None;
+        return Some(if choice.allows() { limit_allowed() } else { LIMIT_STOPPED.to_string() });
     }
     Some(match choice {
         Choice::Deny => DENIED.to_string(),
@@ -557,11 +624,12 @@ pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
 
 /// The words of an allowed card once the service answered its decision:
 /// "not sent" only for the answers given before anything left Ferrum; a request that may have
-/// gone out (lost, timed out, cancelled while running, or an answer this build does not know)
+/// gone out (lost, timed out, a failed connection, cancelled while running, or an answer this
+/// build does not know)
 /// says Ferrum could not confirm whether it was sent; one the server answered says it was
 /// sent. A reads grant is "allowed" only once its request was sent (a refused one stored
 /// nothing). `write`: the card's request changes something.
-fn decided_label(choice: &Choice, write: bool, r: &Result<Outcome, Failure>) -> String {
+fn decided_label(choice: &Choice, _write: bool, r: &Result<Outcome, Failure>) -> String {
     let grant = *choice == Choice::AllowReadsInFolder;
     let sent = if grant { format!("{GRANT}, and sent") } else { SENT.to_string() };
     let what = if grant { ASKED_GRANT } else { "Allowed once" };
@@ -582,7 +650,9 @@ fn decided_label(choice: &Choice, write: bool, r: &Result<Outcome, Failure>) -> 
         "vault_locked" => format!("{what}, but not sent: the vault is locked"),
         "no_keys" => format!("{what}, but not sent: the connection has no keys"),
         "cancelled" if message == ferrum_vault::service::NOT_WAITING => format!("{what}, but not sent (cancelled)"),
-        "connect_failed" if write => format!("{what}, but not sent: the connection failed ({shown})"),
+        // the engine reports an unreachable host or network as `connect_failed` also when it
+        // came after the request was written: never "not sent"
+        "connect_failed" => format!("{what}; the connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
         "connection_lost" | "timeout" => format!("{what}; Ferrum could not confirm whether it was sent or applied ({shown})"),
         "too_large" | "unsupported_encoding" => format!("{sent}; its answer could not be used ({shown})"),
         "rate_limited" => format!("{what}; rate limited, try again later"),
@@ -680,6 +750,11 @@ pub fn stale(arrived: Duration, now: Duration) -> bool {
 /// that the hub may no longer serve, sends nothing and drops the call in the service.
 pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, req: McpReqId, choice: &Choice, card: &ConnectionCard) {
     use super::hub;
+    // the limit card decides no request: its answer goes to the hub's turn limit (no
+    // `HubDecide`: nothing of it reaches the service)
+    if card.limit {
+        return hub::limit_answered(wb, conn, prompt, req, choice);
+    }
     // an allow that sends nothing says so, never the button's label
     let unsent = choice.allows() && !card.limit;
     let Some(call) = hub::card_call(wb, conn, req, prompt) else {
@@ -971,8 +1046,10 @@ mod tests {
             let l = decided_label(&Choice::AllowOnce, true, &e(code, "m"));
             assert!(l.starts_with("Allowed once and sent;") && l.contains("answer could not be used") && l.contains(code), "{l}");
         }
-        // connect_failed: a write never connected (a lost write is connection_lost), so it
-        assert!(decided_label(&Choice::AllowOnce, true, &e("connect_failed", "m")).starts_with("Allowed once, but not sent"));
+        // connect_failed: the engine also reports an unreachable host or network after the
+        // request was written (A), so neither a write nor a read is said not sent.
+        let l = decided_label(&Choice::AllowOnce, true, &e("connect_failed", "m")); // a write's connect_failed is not sure either
+        assert!(l.contains("could not confirm") && !l.contains("not sent"), "{l}"); // a write's connect_failed is not sure either
         assert!(decided_label(&Choice::AllowOnce, false, &e("connect_failed", "m")).contains("could not confirm"));
         let l = decided_label(&Choice::AllowOnce, true, &e("rate_limited", "m"));
         assert!(l.starts_with("Allowed once") && l.contains("rate limited") && l != SENT, "{l}");
@@ -985,6 +1062,25 @@ mod tests {
         assert!(decided_label(&Choice::AllowReadsInFolder, false, &e("denied", "m")).starts_with("Reads in this folder not allowed"));
         assert!(!not_sent_label(&Choice::AllowReadsInFolder).contains("Reads allowed"));
         assert!(!answered_label(&c, &Choice::AllowReadsInFolder).unwrap().contains("Reads allowed"));
+    }
+
+    /// The limit card holds no request and no field, and ends with
+    /// true words: never its button's label, never "sent".
+    #[test]
+    fn the_limit_card_says_what_was_chosen() {
+        let c = limit_card(200, "7");
+        assert!(c.limit && c.typed_env.is_none() && c.reads_grant_label.is_none());
+        assert!(c.method.is_empty() && c.url.is_empty() && c.reference.is_empty() && c.headers.is_empty() && c.body.is_empty() && c.reason.is_none());
+        assert_eq!(c.facts, vec!["This turn made 200 requests. Continue?".to_string()]);
+        assert_eq!(limit_card(1_200, "7").facts[0], "This turn made 1 200 requests. Continue?");
+        assert_eq!(answered_label(&c, &Choice::AllowOnce).as_deref(), Some("Allowed 200 more calls"));
+        assert_eq!(answered_label(&c, &Choice::Deny).as_deref(), Some("Stopped"));
+        for ch in [Choice::AllowOnce, Choice::Deny] {
+            let l = answered_label(&c, &ch).unwrap();
+            assert!(!l.contains("Allow 200 More") && !l.contains("sent"), "{l}");
+        }
+        // no request card's words either
+        assert_ne!(answered_label(&c, &Choice::Deny).as_deref(), Some(DENIED));
     }
 
     #[test]

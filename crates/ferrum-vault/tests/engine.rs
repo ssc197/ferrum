@@ -1042,6 +1042,38 @@ fn the_log_has_every_call_and_no_secret() {
     assert_clean("the log", &String::from_utf8_lossy(&r.log_bytes()));
 }
 
+/// Agents' `fetch` calls never take every worker. With the pool
+/// full of slow agent calls (more than the workers), the user's own call (a Test of a
+/// connection) starts at once instead of waiting behind them; the agents' calls all finish.
+#[test]
+fn agent_fetches_leave_room_for_the_users_own_calls() {
+    let mut r = rig(bearer());
+    r.target.limits = RateSpec { per_second: 1000, concurrent: 16 };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let agent = CallContext { single_fetch: true, ..ctx() };
+    let mut slow = AgentRequest::get("/slow");
+    slow.query = Some(json!({"ms": 3000}).as_object().unwrap().clone());
+    for _ in 0..12 {
+        let tx = tx.clone();
+        r.engine.submit(r.target.clone(), slow.clone(), agent.clone(), Arc::new(AllowAll), move |res| {
+            let _ = tx.send(("agent", res.map(|x| x.status)));
+        });
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    let user = tx.clone();
+    r.engine.submit(r.target.clone(), AgentRequest::get("/x"), ctx(), Arc::new(AllowAll), move |res| {
+        let _ = user.send(("user", res.map(|x| x.status)));
+    });
+    let (who, res) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!((who, res), ("user", Ok(200)), "the user's call came first");
+    assert!(t.elapsed() < Duration::from_millis(1500), "it did not wait for an agent's call: {:?}", t.elapsed());
+    for _ in 0..12 {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), ("agent", Ok(200)));
+    }
+    assert!(r.engine.workers() <= 8);
+}
+
 #[test]
 fn the_pool_runs_calls_and_ends_when_idle() {
     let r = rig(bearer());

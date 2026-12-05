@@ -1416,18 +1416,29 @@ pub fn cancel(wb: &mut Workbench) -> bool {
         return true;
     }
     let Some(sid) = wb.agent.conns.get(&id).and_then(|c| c.session.clone()) else { return false };
-    let running = wb.agent.rt(&id).is_some_and(|rt| rt.running_turn().is_some_and(|t| t.session == sid));
+    stop_chat(wb, &id, &sid)
+}
+
+/// Stop chat `sid` of connection `id` while its turn runs (the Stop of [`cancel`], and Stop on
+/// a Vault limit card): Ferrum's tool calls of the chat are answered first (a waiting request
+/// card's call `denied`: the user stopped it), then the runtime ends the turn and every other
+/// pending call. `false`: no turn of that chat runs.
+pub fn stop_chat(wb: &mut Workbench, id: &str, sid: &str) -> bool {
+    let running = wb.agent.rt(id).is_some_and(|rt| rt.running_turn().is_some_and(|t| t.session == sid));
     if !running {
         return false;
     }
-    with_rt(wb, &id, |rt, _| rt.cancel(&sid));
-    crate::vault::hub::chat_closed(wb, &id, &sid);
+    crate::vault::hub::chat_closed(wb, id, sid);
+    with_rt(wb, id, |rt, _| rt.cancel(sid));
     for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none()) {
         c.answer = Some("Cancelled (the turn was stopped)".into());
     }
     wb.agent.chat_dirty = true;
     true
 }
+
+/// What a card the agent withdrew says (until Ferrum knows better: a Vault card says why).
+pub const WITHDRAWN: &str = "Withdrawn by the agent";
 
 /// Answer permission card `id` with `choice` (an identity; the view enforced the input
 /// rules). The answer carries the signature of the content the card showed: the runtime
@@ -2288,7 +2299,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 if let Some(c) = wb.agent.cards.get_mut(&pid)
                     && c.answer.is_none()
                 {
-                    c.answer = Some("Withdrawn by the agent".into());
+                    c.answer = Some(WITHDRAWN.into());
                 }
                 wb.toasts.dismiss_key(&pid.toast_key());
                 wb.agent.chat_dirty = true;
@@ -2647,11 +2658,13 @@ fn register_commands(wb: &mut Workbench) {
     c.register(
         Command::new("agent.test.answer", "Answer Permission (test)", |wb, _cx, a| {
             // Scripted tests only: bypasses the card's input guard on purpose to test the runtime path.
-            // `"sig"`: the signature the answer carries (another card's, to test the refusal).
+            // `"sig"`: the signature the answer carries (another card's, to test the refusal);
+            // `"sigOf"`: the signature of the card with that prompt id.
             let idx = a.get("option").and_then(Value::as_u64).unwrap_or(0) as usize;
             let Some(id) = card_from_args(wb, a) else { return };
             if let Some(ch) = wb.agent.cards.get(&id).and_then(|c| c.prompt.options.get(idx)).map(|o| o.choice.clone()) {
-                let sig = a.get("sig").and_then(Value::as_u64).or_else(|| wb.agent.cards.get(&id).map(|c| c.prompt.sig));
+                let of = a.get("sigOf").and_then(Value::as_u64).map(|p| wb.agent.cards.iter().filter(|(k, _)| k.prompt.0 == p).max_by_key(|(k, _)| k.conn).map_or(0, |(_, c)| c.prompt.sig));
+                let sig = a.get("sig").and_then(Value::as_u64).or(of).or_else(|| wb.agent.cards.get(&id).map(|c| c.prompt.sig));
                 answer_shown(wb, id, &ch, sig);
             }
         })

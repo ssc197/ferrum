@@ -18,6 +18,8 @@
 //!   [`MAX_CARDS_PER_CHAT`] waiting per chat, only in the chat on screen of its connection; any
 //!   other is answered with a fixed sentence and dropped from the service at once. Nothing here
 //!   sends the card decision: only the user's answer on the card does, in `vault::cards`.
+//! * **A turn's 201st `fetch` asks first.** It is held on the limit card ([`TURN_LIMIT`])
+//!   before it reaches the service; the card's answer is never a request decision.
 //! * **No prompt, no key store.** An agent's call never starts the service (its `Load` is the
 //!   user's) and never opens the vault: with the vault not open here the call is answered
 //!   `vault_locked` with a sentence that is true for the state (no vault, locked, nothing on for
@@ -137,6 +139,10 @@ struct Call {
     held: Duration,
     /// The runtime's connection card shown for it, while it waits for the user.
     card: Option<PromptId>,
+    /// Its request changes something (a write or a delete, as its card said): once allowed it
+    /// may be on the wire, so a call ended in Ferrum then is told it may have been applied
+    /// False until its card is shown.
+    write: bool,
     /// That card's whole request (`cards::request_text`: masked by the service, revealed),
     /// for Open Request; kept only while the card waits.
     request: Option<std::sync::Arc<str>>,
@@ -145,6 +151,23 @@ struct Call {
     epoch: u64,
     /// The `HubCall`'s command id (what `HubCancel` names).
     svc: u64,
+}
+
+/// A `fetch` the turn's limit holds back ([`TURN_LIMIT`]): never sent to the service. The
+/// first one of a turn has the limit card; a later one of the same turn waits behind it with
+/// no card of its own, and goes (or ends) with the card's answer.
+struct Limited {
+    session: String,
+    /// The prompt turn it belongs to (the limit is per turn).
+    turn: u64,
+    rpc_id: Value,
+    /// As [`Call::arrived`] and [`Call::held`]: the age check of its request card counts from
+    /// when it first arrived, not from the limit card's answer.
+    arrived: Duration,
+    held: Duration,
+    /// The limit card, on the first held call of the turn only.
+    card: Option<PromptId>,
+    call: ToolCall,
 }
 
 /// A Claude Code connection (native bridge): the cell its bridge reads at each spawn, whether
@@ -183,6 +206,14 @@ pub struct HubUi {
     chats: BTreeSet<String>,
     /// Calls per (connection, turn).
     turn_calls: BTreeMap<(String, u64), u32>,
+    /// `fetch` calls sent per (connection, turn), and how many the turn may send before the
+    /// limit card asks again ([`TURN_LIMIT`], plus [`TURN_LIMIT`] per "Allow 200 More").
+    turn_fetches: BTreeMap<(String, u64), (u32, u32)>,
+    /// `fetch` calls the turn's limit holds back, by (connection, the runtime's request id).
+    limits: BTreeMap<(String, u64), Limited>,
+    /// Limit cards shown, and "Allow 200 More" answers, in all.
+    limit_cards: u64,
+    more_allowed: u64,
     /// Request cards shown, in all.
     cards: usize,
     /// `HubCancel` sent, in all.
@@ -291,7 +322,10 @@ pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &s
         Route::Notification(_) | Route::Ignore => {
             answer(wb, conn, req, json!({"jsonrpc": "2.0", "result": {}, "id": 0}));
         }
-        Route::Call { id, call } => call_service(wb, conn, req, session, held, turn, id, call),
+        Route::Call { id, call } => {
+            let arrived = wb.clock.now();
+            call_service(wb, conn, req, session, held, arrived, turn, id, call)
+        }
     }
 }
 
@@ -314,8 +348,14 @@ fn one_line(s: &str, max: usize) -> String {
     out
 }
 
+/// Calls one prompt turn may send to `fetch` before a card asks the user to continue
+/// the 201st waits on the limit card, before it reaches the service.
+pub const TURN_LIMIT: u32 = 200;
+
+/// Send call `req` to the service (`arrived`: the workbench clock when its `McpRequest` came;
+/// a call the turn's limit held keeps its first time).
 #[allow(clippy::too_many_arguments)]
-fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, turn: TurnId, id: Value, call: ToolCall) {
+fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, arrived: Duration, turn: TurnId, id: Value, call: ToolCall) {
     let tool = Tool::of(&call);
     // the key taken when the connection started (`started`), never the agent's
     let folder = hub(wb).attached.get(conn).and_then(|a| a.folder.clone());
@@ -328,6 +368,17 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
         notice(wb, conn, session, kind);
         return;
     }
+    // The turn's limit: the 201st `fetch` (and any later one of the turn while its card waits)
+    // is held on the limit card and never reaches the service until the user allows more.
+    if tool == Tool::Fetch {
+        let k = (conn.to_string(), turn.0);
+        let (sent, allowed) = hub(wb).turn_fetches.get(&k).copied().unwrap_or((0, TURN_LIMIT));
+        let behind = hub(wb).limits.iter().any(|((c, _), l)| c == conn && l.turn == turn.0);
+        if sent >= allowed || behind {
+            let l = Limited { session: session.to_string(), turn: turn.0, rpc_id: id, arrived, held, card: None, call };
+            return hold(wb, conn, req, l, sent);
+        }
+    }
     let mode = wb.agent.rt(conn).and_then(|rt| rt.session(session)).and_then(|s| s.mode.clone());
     let chat = format!("{conn}/{session}");
     let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), folder: folder.clone(), mode: chat_mode(mode.as_deref()), tool: call };
@@ -337,13 +388,93 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
         answer(wb, conn, req, vhub::tool_error(&id, "vault_locked", LOCKED_NOT_OPEN));
         return;
     }
-    let arrived = wb.clock.now();
     let epoch = super::ui(wb).svc_epoch;
     let h = hub(wb);
     h.sent += 1;
     *h.turn_calls.entry((conn.to_string(), turn.0)).or_default() += 1;
+    if tool == Tool::Fetch {
+        h.turn_fetches.entry((conn.to_string(), turn.0)).or_insert((0, TURN_LIMIT)).0 += 1;
+    }
     h.chats.insert(chat.clone());
-    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, request: None, epoch, svc });
+    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, write: false, request: None, epoch, svc });
+}
+
+/// What the 201st call is answered when the user chose Stop on the limit card.
+pub const LIMIT_STOPPED: &str = "the user stopped this chat at the limit of requests for one turn; nothing was sent";
+
+/// Hold `l` (call `req`) behind the turn's limit: the turn's first held call gets the limit
+/// card ("This turn made `made` requests. Continue?"), shown only in the chat on screen of its
+/// connection (else it is refused, as a request card would be); a later one waits behind it.
+fn hold(wb: &mut Workbench, conn: &str, req: McpReqId, mut l: Limited, made: u32) {
+    let carded = hub(wb).limits.iter().any(|((c, _), x)| c == conn && x.turn == l.turn && x.card.is_some());
+    if !carded {
+        let chat = format!("{conn}/{}", l.session);
+        if hub(wb).ended.contains(&chat) || !shown_here(wb, conn, &l.session) {
+            answer(wb, conn, req, vhub::tool_error(&l.rpc_id, "denied", NOT_SHOWN));
+            return;
+        }
+        let card = super::cards::limit_card(made, &l.rpc_id.to_string());
+        let Some(pid) = crate::agent::with_rt(wb, conn, |rt, _| rt.park_connection(req, card)).flatten() else {
+            answer(wb, conn, req, vhub::tool_error(&l.rpc_id, "denied", NOT_SHOWN));
+            return;
+        };
+        l.card = Some(pid);
+        hub(wb).limit_cards += 1;
+    }
+    hub(wb).limits.insert((conn.to_string(), req.0), l);
+}
+
+/// The held calls of connection `conn`'s turn `turn`, in the order they came.
+fn held_of(wb: &mut Workbench, conn: &str, turn: u64) -> Vec<u64> {
+    hub(wb).limits.iter().filter(|((c, _), l)| c == conn && l.turn == turn).map(|((_, r), _)| *r).collect()
+}
+
+/// The limit card's own call left without its answer (the agent stopped waiting, its cancel):
+/// the next held call of the turn, if any, gets the card.
+fn limit_card_gone(wb: &mut Workbench, conn: &str, turn: u64) {
+    let carded = hub(wb).limits.iter().any(|((c, _), x)| c == conn && x.turn == turn && x.card.is_some());
+    let Some(next) = held_of(wb, conn, turn).first().copied().filter(|_| !carded) else { return };
+    let Some(l) = hub(wb).limits.remove(&(conn.to_string(), next)) else { return };
+    let made = hub(wb).turn_fetches.get(&(conn.to_string(), turn)).map_or(TURN_LIMIT, |f| f.0);
+    hold(wb, conn, McpReqId(next), l, made);
+}
+
+/// The user answered the limit card `prompt` of call `req` (only through `answer_connection`,
+/// as every card; never a `HubDecide`: nothing of it goes to the service). "Allow 200 More"
+/// adds [`TURN_LIMIT`] to the turn's allowance and lets its held calls go, in order, through
+/// every check a call gets; "Stop" answers this call `denied` and stops the chat (its other
+/// held calls end with the turn).
+pub(super) fn limit_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, req: McpReqId, choice: &ferrum_agent::runtime::Choice) {
+    use ferrum_agent::runtime::Choice;
+    let key = (conn.to_string(), req.0);
+    if !hub(wb).limits.get(&key).is_some_and(|l| l.card == Some(prompt)) {
+        return;
+    }
+    match choice {
+        Choice::AllowOnce => {
+            let Some(turn) = hub(wb).limits.get(&key).map(|l| l.turn) else { return };
+            let h = hub(wb);
+            h.more_allowed += 1;
+            h.turn_fetches.entry((conn.to_string(), turn)).or_insert((0, TURN_LIMIT)).1 += TURN_LIMIT;
+            // all of the turn's held calls leave the hold first (a call sent below is not
+            // held again behind the ones still to go)
+            let all: Vec<(u64, Limited)> = held_of(wb, conn, turn).into_iter().filter_map(|r| hub(wb).limits.remove(&(conn.to_string(), r)).map(|l| (r, l))).collect();
+            for (r, l) in all {
+                // what held when it came may not hold now (Vault off, the chat ended)
+                if !still_served(wb, conn, &l.session) {
+                    answer(wb, conn, McpReqId(r), cancelled(&l.rpc_id));
+                    continue;
+                }
+                call_service(wb, conn, McpReqId(r), &l.session, l.held, l.arrived, TurnId(turn), l.rpc_id, l.call);
+            }
+        }
+        Choice::Deny => {
+            let Some(l) = hub(wb).limits.remove(&key) else { return };
+            answer(wb, conn, req, vhub::tool_error(&l.rpc_id, "denied", LIMIT_STOPPED));
+            crate::agent::stop_chat(wb, conn, &l.session);
+        }
+        _ => {}
+    }
 }
 
 /// The service answered a call: the agent gets its answer (when the runtime still waits for
@@ -566,6 +697,7 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
         return refuse_card(wb, conn, req, &call, "denied", NOT_SHOWN);
     };
     call.card = Some(pid);
+    call.write = f.write || f.deletes;
     call.request = Some(std::sync::Arc::from(super::cards::request_text(f)));
     let h = hub(wb);
     h.cards += 1;
@@ -681,6 +813,18 @@ fn revealed(v: Value) -> Value {
 /// [`MAX_CARDS_PER_CHAT`] is free. A raw id is never forwarded.
 pub fn on_mcp_notification(wb: &mut Workbench, conn: &str, session: &str, message: &Value) {
     let Route::Notification(Notice::Cancelled { request_id }) = vhub::route(message) else { return };
+    // a call the turn's limit holds: it ends here (nothing was sent); its card, if it had it,
+    // goes to the next held call of the turn
+    let held: Vec<(String, u64)> = hub(wb).limits.iter().filter(|((c, _), l)| c == conn && l.session == session && l.rpc_id == request_id).map(|(k, _)| k.clone()).collect();
+    for key in held {
+        let Some(l) = hub(wb).limits.remove(&key) else { continue };
+        hub(wb).stale += 1;
+        if let Some(pid) = l.card {
+            card_ends(wb, conn, pid, super::cards::STOPPED_WAITING);
+        }
+        answer(wb, conn, McpReqId(key.1), vhub::tool_error(&l.rpc_id, "cancelled", STOPPED_WAITING));
+        limit_card_gone(wb, conn, l.turn);
+    }
     let hit: Vec<(String, u64)> = hub(wb).calls.iter().filter(|((c, _), call)| c == conn && call.session == session && call.rpc_id == request_id).map(|(k, _)| k.clone()).collect();
     for key in hit {
         let Some(call) = hub(wb).calls.get(&key) else { continue };
@@ -699,16 +843,39 @@ pub fn on_mcp_notification(wb: &mut Workbench, conn: &str, session: &str, messag
 
 /// The runtime ended a pending call without the app's answer (Stop, the turn ended, the agent
 /// withdrew it or exited): its service call is cancelled; the runtime answered the agent.
+///
+/// The card of the call ended too: the runtime's generic "withdrawn" becomes what happened
+/// (`why`: "The agent stopped waiting", "Stopped", "The turn ended", "The agent exited"). A
+/// held call's limit card passes to the next held call of its turn.
 pub fn on_mcp_cancelled(wb: &mut Workbench, conn: &str, req: McpReqId, why: McpEnd) {
-    let _ = why;
-    if let Some(call) = hub(wb).calls.remove(&(conn.to_string(), req.0)) {
+    let key = (conn.to_string(), req.0);
+    let mut card = None;
+    if let Some(call) = hub(wb).calls.remove(&key) {
+        card = call.card;
         cancel_in_service(wb, call.svc, call.epoch);
     }
+    if let Some(l) = hub(wb).limits.remove(&key) {
+        card = l.card;
+        if card.is_some() {
+            limit_card_gone(wb, conn, l.turn);
+        }
+    }
+    let Some(pid) = card else { return };
+    let label = if why == McpEnd::AgentStoppedWaiting { super::cards::STOPPED_WAITING } else { why.text() };
+    let id = crate::agent::card_id(wb, conn, pid);
+    if let Some(c) = wb.agent.cards.get_mut(&id)
+        && c.answer.as_deref().is_none_or(|a| a == crate::agent::WITHDRAWN)
+    {
+        c.answer = Some(label.into());
+    }
+    wb.agent.chat_dirty = true;
 }
 
-/// A prompt turn ended: its count goes.
+/// A prompt turn ended: its counts go (the next turn starts at 0 with [`TURN_LIMIT`]).
 pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
-    hub(wb).turn_calls.remove(&(conn.to_string(), turn.0));
+    let h = hub(wb);
+    h.turn_calls.remove(&(conn.to_string(), turn.0));
+    h.turn_fetches.remove(&(conn.to_string(), turn.0));
 }
 
 /// The agent's answer to a call the app ends (a closed chat, Vault off).
@@ -719,23 +886,68 @@ fn cancelled(rpc_id: &Value) -> Value {
 /// What a card ended by Ferrum (its chat ended, Vault or the hub went off) says.
 pub const CARD_ENDED: &str = "Cancelled (the request ended in Ferrum)";
 
-/// End the app's calls that `hit` (connection, call): each is answered `cancelled` (when the
-/// runtime still waits for it) and leaves; the service is told by the caller (a closed chat
-/// cancels every call of it there).
-fn end_calls(wb: &mut Workbench, hit: impl Fn(&str, &Call) -> bool) {
+/// What a waiting card says when the user stopped its chat, and what its call is answered.
+pub const STOPPED_LABEL: &str = "Stopped";
+pub const STOPPED_BY_USER: &str = "the user stopped this chat in Ferrum; nothing was sent";
+/// What a waiting card says when the vault was locked.
+pub const LOCKED_LABEL: &str = "Cancelled (the vault was locked)";
+/// A write that was allowed and may be on the wire when its call ended in Ferrum
+/// the agent is never told nothing was sent.
+pub const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request was being sent; it may have been applied, so check before sending it again";
+
+/// How calls ended by Ferrum are told: what a waiting card (and a call held by the turn's
+/// limit) says, and what its call is answered. Nothing of these was sent.
+#[derive(Clone, Copy)]
+struct Ending {
+    label: &'static str,
+    code: &'static str,
+    message: &'static str,
+}
+
+/// A chat closed, Vault or the hub off, the service or the session gone.
+const ENDED: Ending = Ending { label: CARD_ENDED, code: "cancelled", message: CANCELLED };
+/// The user's Stop.
+const STOPPED: Ending = Ending { label: STOPPED_LABEL, code: "denied", message: STOPPED_BY_USER };
+/// The vault locked.
+const LOCKED_ENDING: Ending = Ending { label: LOCKED_LABEL, code: "vault_locked", message: LOCKED };
+
+/// End the app's calls that `hit` (connection, chat, waits on a card or the turn's limit):
+/// each leaves and is answered (when the runtime still waits for it). A waiting card ends
+/// saying `how.label` and its call is answered `how`; a call being decided or running is
+/// answered for what may have happened: an allowed write `connection_lost` (it may have been
+/// applied), anything else `cancelled`. The service lets go of each call; a closed chat is
+/// the caller's business.
+fn end_calls(wb: &mut Workbench, how: Ending, hit: impl Fn(&str, &str, bool) -> bool) {
     let gone: Vec<((String, u64), Call)> = {
         let h = hub(wb);
-        let keys: Vec<(String, u64)> = h.calls.iter().filter(|((c, _), call)| hit(c, call)).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<(String, u64)> = h.calls.iter().filter(|((c, _), call)| hit(c, &call.chat, call.card.is_some())).map(|(k, _)| k.clone()).collect();
         keys.into_iter().filter_map(|k| h.calls.remove(&k).map(|c| (k, c))).collect()
     };
     for ((conn, req), call) in gone {
-        // a waiting card ends with its call: answered here, never answerable again
-        if let Some(pid) = call.card {
-            card_ends(wb, &conn, pid, CARD_ENDED);
-        }
+        let message = match call.card {
+            // a waiting card ends with its call: answered here, never answerable again
+            Some(pid) => {
+                card_ends(wb, &conn, pid, how.label);
+                vhub::tool_error(&call.rpc_id, how.code, how.message)
+            }
+            None if call.write => vhub::tool_error(&call.rpc_id, "connection_lost", MAY_HAVE_BEEN_SENT),
+            None => cancelled(&call.rpc_id),
+        };
         // (also when the chat was never recorded: the service lets go of this call)
         cancel_in_service(wb, call.svc, call.epoch);
-        answer(wb, &conn, McpReqId(req), cancelled(&call.rpc_id));
+        answer(wb, &conn, McpReqId(req), message);
+    }
+    // the calls the turn's limit holds (never sent to the service)
+    let held: Vec<((String, u64), Limited)> = {
+        let h = hub(wb);
+        let keys: Vec<(String, u64)> = h.limits.iter().filter(|((c, _), l)| hit(c, &format!("{c}/{}", l.session), true)).map(|(k, _)| k.clone()).collect();
+        keys.into_iter().filter_map(|k| h.limits.remove(&k).map(|l| (k, l))).collect()
+    };
+    for ((conn, req), l) in held {
+        if let Some(pid) = l.card {
+            card_ends(wb, &conn, pid, how.label);
+        }
+        answer(wb, &conn, McpReqId(req), vhub::tool_error(&l.rpc_id, how.code, how.message));
     }
 }
 
@@ -756,7 +968,7 @@ fn card_ends(wb: &mut Workbench, conn: &str, pid: PromptId, text: &str) {
 /// from 1 again (a call id of the old one may name another call there). Its chats are
 /// forgotten with it.
 pub fn service_gone(wb: &mut Workbench) {
-    end_calls(wb, |_, _| true);
+    end_calls(wb, ENDED, |_, _, _| true);
     hub(wb).chats.clear();
 }
 
@@ -782,7 +994,7 @@ pub fn chat_shown(wb: &mut Workbench, conn: &str, session: &str) {
 
 fn close_session(wb: &mut Workbench, conn: &str, session: &str) {
     let chat = format!("{conn}/{session}");
-    end_calls(wb, |c, call| c == conn && call.chat == chat);
+    end_calls(wb, ENDED, |c, ch, _| c == conn && ch == chat);
     if hub(wb).chats.remove(&chat) {
         close_chat(wb, chat);
     }
@@ -793,11 +1005,20 @@ fn close_session(wb: &mut Workbench, conn: &str, session: &str) {
 /// [`refresh_attachments`]' business).
 pub fn end_all(wb: &mut Workbench, why: &str) {
     log::info!("vault hub: every call ends ({why})");
-    end_calls(wb, |_, _| true);
+    end_calls(wb, ENDED, |_, _, _| true);
     let chats: Vec<String> = std::mem::take(&mut hub(wb).chats).into_iter().collect();
     for chat in chats {
         close_chat(wb, chat);
     }
+}
+
+/// The vault is no longer open here (Lock, or it closed): every waiting card ends saying so
+/// and its call is answered `vault_locked`, and the service lets go of it (it would keep it
+/// over a lock); a call held by the turn's limit ends too. Unlocking brings none back: a call
+/// after it gets a new card. A request allowed and running is the service's to answer (its
+/// lock cancels it, a write as `connection_lost`).
+pub fn vault_closed(wb: &mut Workbench) {
+    end_calls(wb, LOCKED_ENDING, |_, _, waiting| waiting);
 }
 
 /// What holds now goes to every Claude Code connection: its cell (what its next `claude`
@@ -821,7 +1042,7 @@ pub fn refresh_attachments(wb: &mut Workbench) {
         };
         let names: Vec<String> = if told { vec![RESERVED_SERVER.to_string()] } else { Vec::new() };
         if lost {
-            end_calls(wb, |c, _| c == conn);
+            end_calls(wb, ENDED, |c, _, _| c == conn);
         }
         crate::agent::with_rt(wb, &conn, |rt, _| {
             if lost {
@@ -841,10 +1062,12 @@ pub fn session_lost(error: &str) -> bool {
     error.ends_with(&format!("({})", ferrum_agent::jsonrpc::codes::AGENT_EXITED))
 }
 
-/// Chat `<conn>/<session>` ended (Stop): its calls leave, the service drops what it holds of it.
+/// Chat `<conn>/<session>` was stopped by the user (Stop): its calls leave (a waiting card says
+/// Stopped, its call is answered `denied`: the user did not let it go), the service drops what
+/// it holds of it. Runs before the runtime ends the turn, so the agent gets these answers.
 pub fn chat_closed(wb: &mut Workbench, conn: &str, session: &str) {
     let chat = format!("{conn}/{session}");
-    end_calls(wb, |c, call| c == conn && call.chat == chat);
+    end_calls(wb, STOPPED, |c, ch, _| c == conn && ch == chat);
     if hub(wb).chats.remove(&chat) {
         close_chat(wb, chat);
     }
@@ -855,12 +1078,14 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     let prefix = format!("{conn}/");
     // its calls and cards end: answered (while the runtime is still there) and dropped from
     // the service
-    end_calls(wb, |c, _| c == conn);
+    end_calls(wb, ENDED, |c, _, _| c == conn);
     let h = hub(wb);
     h.attached.remove(conn);
     h.ended.retain(|c| !c.starts_with(&prefix));
     h.calls.retain(|(c, _), _| c != conn);
     h.turn_calls.retain(|(c, _), _| c != conn);
+    h.turn_fetches.retain(|(c, _), _| c != conn);
+    h.limits.retain(|(c, _), _| c != conn);
     let gone: Vec<String> = h.chats.iter().filter(|c| c.starts_with(&prefix)).cloned().collect();
     for chat in gone {
         hub(wb).chats.remove(&chat);
@@ -906,6 +1131,10 @@ pub fn dump(wb: &Workbench) -> Value {
         "stale": h.stale,
         "superseded": h.superseded,
         "overLimit": h.over_limit,
+        "limitWaiting": h.limits.values().filter(|l| l.card.is_some()).count(),
+        "limitHeld": h.limits.len(),
+        "limitCards": h.limit_cards,
+        "moreAllowed": h.more_allowed,
         "turnCalls": turns,
         "sent": h.sent,
         "refused": h.refused,
@@ -1082,7 +1311,7 @@ mod tests {
         let deny = code.find("pub(super) fn denied_by_user").unwrap();
         let next = deny + code[deny..].find("\n}\n").unwrap();
         assert!(uses[0] > deny && uses[0] < next, "only in denied_by_user");
-        assert_eq!(code.matches("NOT_SHOWN)").count(), 3, "the card that could not be shown: {}", code.matches("NOT_SHOWN)").count());
+        assert_eq!(code.matches("NOT_SHOWN)").count(), 5, "the card that could not be shown: {}", code.matches("NOT_SHOWN)").count()); // 3 to 5, the limit card that could not be shown
         let (m, _) = answer_of(&json!(7), Tool::Fetch, Ok(Outcome::Hub(HubReply::NeedsCard(Box::new(card(48_131))))), LOCKED);
         assert!(m.to_string().contains(NOT_SHOWN) && !m.to_string().contains("48131"), "{m}");
     }

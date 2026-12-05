@@ -38,6 +38,21 @@ pub fn description(agent: &str, mode: &str) -> Option<&'static str> {
     }
 }
 
+/// What the mode pickers say about `mode` of `agent` in this window: [`description`], and for
+/// Claude Code's Auto and Codex's Auto (sandboxed) while Vault is on, that Vault still asks
+/// (Vault approves nothing by mode:).
+pub fn description_for(wb: &Workbench, agent: &str, mode: &str) -> Option<String> {
+    let d = description(agent, mode)?;
+    let auto = matches!((agent, mode), ("claude-code", CLAUDE_AUTO) | ("codex", "auto-sandboxed"));
+    if auto && wb.features.on(crate::features::Feature::Vault) {
+        return Some(format!("{d}{VAULT_STILL_ASKS}"));
+    }
+    Some(d.to_string())
+}
+
+/// Added to an Auto mode's description while Vault is on.
+pub const VAULT_STILL_ASKS: &str = " Vault still asks before every change.";
+
 /// A default-mode setting value (the user's words) as the agent's mode id.
 pub fn setting_to_id(agent: &str, value: &str) -> Option<&'static str> {
     match (agent, value) {
@@ -350,7 +365,7 @@ pub fn pick_folder_default(wb: &mut Workbench, _cx: &mut Cx) {
     for (id, name) in &modes {
         items.push(QuickItem {
             label: (*name).into(),
-            description: description(&agent, id).unwrap_or("").into(),
+            description: description_for(wb, &agent, id).unwrap_or_default(),
             detail: if current.as_deref() == Some(*id) { "current".into() } else { String::new() },
             id: (*id).into(),
             ..Default::default()

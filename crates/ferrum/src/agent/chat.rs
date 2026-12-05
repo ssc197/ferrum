@@ -583,8 +583,11 @@ pub const PLAIN_STATEMENT: &str = "With Claude Code and Codex, Ferrum starts the
 /// labels). "Always Allow" is never offered for a dangerous action.
 pub fn card_options(p: &ferrum_agent::runtime::PermissionPrompt, agent: &str) -> Vec<(String, Choice, bool)> {
     let mut out = Vec::new();
+    // the limit card's own words (made by the runtime, never the agent's): Stop, Allow 200 More
+    let limit = p.connection.as_ref().is_some_and(|k| k.limit);
     for o in &p.options {
         let label = match &o.choice {
+            _ if limit => o.label.clone(),
             Choice::Deny => "Deny".to_string(),
             Choice::AllowOnce => "Allow Once".to_string(),
             Choice::AllowSession => "Allow for This Chat Session (this exact target)".to_string(),
@@ -1845,6 +1848,14 @@ fn typed_hash(t: &str) -> u64 {
     h.finish()
 }
 
+/// Keep only the entries of the cards still waiting (`waiting`) in the view's per-card maps:
+/// an answered or removed card is never painted as waiting again, so its entries would only
+/// grow the maps (one per card ever shown).
+fn prune_card_maps(layout: &mut HashMap<CardId, (u64, [i32; 4])>, frame: &mut HashMap<CardId, u64>, waiting: impl Fn(&CardId) -> bool) {
+    layout.retain(|k, _| waiting(k));
+    frame.retain(|k, _| waiting(k));
+}
+
 /// A click on a card option counts only when its press came after the guard.
 fn card_press_ok(wb: &Workbench, pid: CardId, pressed_at: Duration) -> bool {
     let Some(c) = wb.agent.cards.get(&pid) else { return false };
@@ -2940,6 +2951,8 @@ impl ChatView {
         let mut y = tr.y + m.px(18.0) - self.scroll;
         let x = tr.x + pad;
         self.shown_cards.clear();
+        // what is kept per card is kept only while it waits (B)
+        prune_card_maps(&mut self.card_layout, &mut self.card_frame, |id| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
         let mut newly_shown: Vec<CardId> = Vec::new();
         let mut rearm: Vec<CardId> = Vec::new();
         for (ri, r) in rows.iter().enumerate() {
@@ -3419,7 +3432,7 @@ impl ChatView {
         let cid = super::card_id(wb, &c.conn, c.prompt.id);
         let focused_field = self.focused && self.focus == Some(Act::CardField(cid));
         let hits = crate::vault::cards::paint(scene, cx, th, &m, card, k, &c.typed, focused_field, c.expanded);
-        let mut v = json!({"id": c.prompt.id.0, "connection": true, "rect": rj(card), "block": rj(hits.block), "quote": hits.quote.map(rj), "facts": hits.facts, "bodyFacts": hits.body_facts, "modeButtons": [], "notes": []});
+        let mut v = json!({"id": c.prompt.id.0, "connection": true, "limit": k.limit, "rect": rj(card), "block": rj(hits.block), "quote": hits.quote.map(rj), "facts": hits.facts, "bodyFacts": hits.body_facts, "modeButtons": [], "notes": []});
         if let Some(sr) = hits.show_all {
             let label = if c.expanded { "Show Less" } else { "Show All" };
             self.button(scene, cx, wb, sr, label, Act::ExpandCard(cid), Btn::Secondary, true);
@@ -4078,8 +4091,8 @@ fn mode_choice(wb: &Workbench) -> Option<Choice3> {
         .map(|(id, n)| QuickItem {
             label: ferrum_agent::policy::reveal(n),
             // VS Code Quick Pick: the name, a one-line plain description
-            description: match super::modes::description(&sel, id) {
-                Some(d) => d.to_string(),
+            description: match super::modes::description_for(wb, &sel, id) {
+                Some(d) => d,
                 None if unattended.contains(id) => format!("{} \u{2014} acts WITHOUT asking you", ferrum_agent::policy::reveal(id)),
                 None => ferrum_agent::policy::reveal(id),
             },
@@ -4386,6 +4399,26 @@ mod tests {
         let mut never = None;
         assert!(super::type_into(&mut typed, &mut never, Some("o"), Duration::from_secs(30)));
         assert_eq!(never, None);
+    }
+
+    /// The per-card maps keep only the cards still waiting.
+    #[test]
+    fn the_card_maps_keep_only_waiting_cards() {
+        use super::{CardId, HashMap};
+        use ferrum_agent::runtime::PromptId;
+        let id = |p: u64| CardId { conn: 1, prompt: PromptId(p) };
+        let mut layout: HashMap<CardId, (u64, [i32; 4])> = (1..=4).map(|p| (id(p), (p, [0; 4]))).collect();
+        let mut frame: HashMap<CardId, u64> = (1..=4).map(|p| (id(p), p)).collect();
+        // 2 answered, 4 gone: 1 and 3 still wait
+        super::prune_card_maps(&mut layout, &mut frame, |k| k.prompt.0 == 1 || k.prompt.0 == 3);
+        let mut l: Vec<u64> = layout.keys().map(|k| k.prompt.0).collect();
+        let mut f: Vec<u64> = frame.keys().map(|k| k.prompt.0).collect();
+        l.sort();
+        f.sort();
+        assert_eq!((l, f), (vec![1, 3], vec![1, 3]));
+        assert_eq!(layout[&id(3)], (3, [0; 4]), "a waiting card's entry is kept as it was");
+        super::prune_card_maps(&mut layout, &mut frame, |_| false);
+        assert!(layout.is_empty() && frame.is_empty());
     }
 
     /// The folder is stripped only where a path starts, never inside another path.
