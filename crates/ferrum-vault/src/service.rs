@@ -2768,6 +2768,28 @@ impl State {
 // ---------------------------------------------------------------------------------------
 // The sealed copy
 
+/// Names in the Confirm log line, and the characters of each.
+const LOGGED_NAMES: usize = 20;
+const LOGGED_NAME_CHARS: usize = 200;
+
+/// The log line of a Review and confirm: the count and the first [`LOGGED_NAMES`] row names,
+/// each cut at [`LOGGED_NAME_CHARS`] (an attacker-sized list never makes a huge line).
+fn confirmed_line(rows: &[Drift]) -> String {
+    let names: Vec<String> = rows
+        .iter()
+        .take(LOGGED_NAMES)
+        .map(|d| match d.what.char_indices().nth(LOGGED_NAME_CHARS) {
+            Some((i, _)) => format!("{}...", &d.what[..i]),
+            None => d.what.clone(),
+        })
+        .collect();
+    let mut line = format!("vault: Confirmed {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
+    if rows.len() > LOGGED_NAMES {
+        line.push_str(&format!(" and {} more", rows.len() - LOGGED_NAMES));
+    }
+    line
+}
+
 /// The carried instance's fields applied onto `base` (the copy's instance, or a new one),
 /// never onto the files' instance.
 fn merge_onto(mut base: Instance, carried: Instance) -> Instance {
@@ -3131,8 +3153,7 @@ impl State {
         if folders != self.folders {
             self.save_folders(folders)?;
         }
-        let names: Vec<&str> = rows.iter().map(|d| d.what.as_str()).collect();
-        log::info!("vault: Confirmed {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
+        log::info!("{}", confirmed_line(&rows));
         Ok(())
     }
 
@@ -4693,6 +4714,20 @@ impl State {
 mod tests {
     use super::*;
     use crate::keystore::MemoryKeyStore;
+
+    /// The Confirm log line holds the count and the first names only, however
+    /// many rows an attacker's edit made.
+    #[test]
+    fn the_confirm_log_line_is_bounded() {
+        let row = |i: usize| Drift { what: format!("t{i}: description {}", "x".repeat(300)), was: String::new(), now: String::new(), hash: String::new(), changed: true, grants_access: false, has_keys: false, removes_keys: false };
+        let rows: Vec<Drift> = (0..100_000).map(row).collect();
+        let line = confirmed_line(&rows);
+        assert!(line.starts_with("vault: Confirmed 100000 settings changed outside Ferrum: t0: "), "{}", &line[..80]);
+        assert!(line.len() < 16 * 1024, "{} bytes", line.len());
+        assert!(line.ends_with("and 99980 more"), "{}", &line[line.len() - 40..]);
+        let short: Vec<Drift> = (0..2).map(|i| Drift { what: format!("t{i}: notes"), ..row(i) }).collect();
+        assert_eq!(confirmed_line(&short), "vault: Confirmed 2 settings changed outside Ferrum: t0: notes; t1: notes");
+    }
 
     fn state() -> (tempfile::TempDir, State, Receiver<Event>) {
         let d = tempfile::tempdir().unwrap();
