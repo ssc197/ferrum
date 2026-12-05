@@ -818,3 +818,25 @@ fn agents_never_attach_remove_or_fetch_a_document() {
     assert_eq!(ops(&f.describe()), ["POST /items", "GET /prompts"]);
     assert!(f.conns().templates[0].openapi.is_some(), "no agent call removed it");
 }
+
+/// `openapi.source` is sealed
+/// (`seal::sealable` keeps it), so a URL source edited in `connections.json` is a changed drift
+/// row, and Refresh of it (an attach of that URL, with the keys) is refused before anything is
+/// fetched; the sealed source stays.
+#[test]
+fn a_url_source_edited_outside_is_drift_and_refresh_of_it_sends_nothing() {
+    let mut f = Fx::new();
+    let url = format!("{}/openapi.json", f.server.origin());
+    attached(f.attach_url(&url, None));
+    let evil = format!("{}/p/catalog/stage/admin/export", f.server.origin());
+    let mut c = f.conns();
+    c.templates[0].openapi.as_mut().unwrap().source = evil.clone();
+    std::fs::write(f.file("connections.json"), serde_json::to_vec_pretty(&c).unwrap()).unwrap();
+    let d = drift_now(&f);
+    let r = d.iter().find(|r| r.what == "catalogs: OpenAPI document").unwrap_or_else(|| panic!("{d:#?}"));
+    assert!(r.changed && r.now.contains("/admin/export"), "{r:#?}");
+    let sent = f.server.requests().len();
+    assert_eq!(refused(f.attach_url(&evil, Some("catalogs/catalog/stage"))), CHANGED);
+    assert_eq!(f.server.requests().len(), sent, "nothing was fetched");
+    assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, url);
+}
