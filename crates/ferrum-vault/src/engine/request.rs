@@ -5,6 +5,10 @@ use serde_json::{Map, Value};
 
 use super::{url, Access, Auth, CallError, Code, ReadPolicy, Target};
 
+/// The longest URL a request may have: scheme, host, path and the encoded query (the
+/// credential a `query` auth adds comes after).
+pub const MAX_URL: usize = 16 * 1024;
+
 /// The most a request body may be.
 pub const MAX_BODY: usize = 1 << 20;
 /// The default and the most of `max_response_bytes`.
@@ -120,6 +124,11 @@ pub fn prepare(target: &Target, req: &AgentRequest, version: &str) -> Result<Pre
         None => String::new(),
     };
     let full = url::build(&base, &req.path, &query, target.allow_encoded_slash).map_err(url_error)?;
+    // The URL as sent has a stated maximum: a query of many long values
+    // would otherwise make a card and a request line of megabytes.
+    if full.len() > MAX_URL {
+        return Err(CallError::new(Code::TooLarge, "the URL is over 16 KiB"));
+    }
 
     // Headers: the agent's, checked.
     if req.headers.len() > 8 {

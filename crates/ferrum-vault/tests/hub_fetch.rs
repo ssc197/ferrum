@@ -1237,3 +1237,16 @@ fn a_body_too_deep_to_decode_is_said_so() {
     assert!(!shallow["note"].as_str().unwrap().contains(TOO_DEEP));
     assert_no_needle("the shallow answer", shallow["body"].as_str().unwrap());
 }
+
+
+/// The URL as sent has a stated maximum (16 KiB, path and query encoded): one over it is
+/// refused `too_large` before anything is sent or shown on a card; one under it goes.
+#[test]
+fn a_url_over_its_maximum_is_refused() {
+    let mut f = Fx::new();
+    let query = |n: usize| -> Value { (0..64).map(|i| (format!("q{i}"), json!("v".repeat(n)))).collect::<serde_json::Map<String, Value>>().into() };
+    let (code, message) = err(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": query(300)})));
+    assert_eq!((code.as_str(), message.as_str()), ("too_large", "the URL is over 16 KiB"));
+    assert!(f.server.requests().is_empty(), "nothing was sent");
+    assert_eq!(ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": query(200)})))["status"], 200);
+}
