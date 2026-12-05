@@ -132,8 +132,8 @@ impl Sealed {
         self.drop_switches(name);
     }
 
-    /// Drop the template's folder switches and read grants
-    /// Empty folders go.
+    /// Drop the template's folder switches and read grants (a moved base URL or a
+    /// deleted template). Empty folders go.
     pub fn drop_switches(&mut self, name: &str) {
         for f in self.folders.values_mut() {
             f.on.retain(|t| t != name);
@@ -192,15 +192,6 @@ pub fn read_ca(path: &Path) -> io::Result<Vec<u8>> {
 /// One read of a CA file ([`read_ca`]) and the SHA-256 (hex) of those bytes.
 pub fn ca_digest(path: &Path) -> io::Result<String> {
     read_ca(path).map(|b| sha256_hex(&b))
-}
-
-/// The origin (scheme, host in ASCII form, port) of the instance `i`'s effective base URL
-/// template's switches and read grants; a new path on the same origin keeps them (the keys stay
-/// bound to the whole base, [`bound_of`]). None: no base that parses.
-pub fn origin_of(t: &Template, i: &Instance) -> Option<String> {
-    let u = url::Url::parse(&t.effective_base_url(i).ok()?).ok()?;
-    u.host_str()?;
-    Some(u.origin().ascii_serialization())
 }
 
 /// A base URL as keys are bound to it: parsed (host lower case and in ASCII form, default
@@ -766,15 +757,16 @@ fn access_rows(out: &mut Out, k: &str, item: &str, grant: bool, copyless: bool) 
     }
 }
 
-/// The templates whose sealed instances' origins move when the copy becomes the files: their
-/// switches and read grants go at Confirm.
+/// The templates whose sealed instances' bases (the whole normalised base URL, its path
+/// included: the agent is confined to the path, so a new path is a new destination) move when
+/// the copy becomes the files: their switches and read grants go at Confirm.
 pub fn moved_templates(old: &Sealed, files: &Connections) -> BTreeSet<String> {
     let by_ref = file_instances(files);
     let mut moved = BTreeSet::new();
     for (r, ci) in &old.instances {
         let (Ok(x), Some(fi)) = (Reference::parse(r), by_ref.get(r)) else { continue };
         let (Some(ct), Some(ft)) = (old.templates.get(&x.template), files.template(&x.template)) else { continue };
-        if origin_of(ct, &ci.to_instance(&x)) != origin_of(&sealable(ft), &SealedInstance::of(fi).to_instance(&x)) {
+        if bound_of(ct, &ci.to_instance(&x)) != bound_of(&sealable(ft), &SealedInstance::of(fi).to_instance(&x)) {
             moved.insert(x.template);
         }
     }

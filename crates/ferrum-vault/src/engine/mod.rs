@@ -878,7 +878,7 @@ pub const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the a
 /// and `[` turned into `_`, so `.method` counts); and a top-level JSON member (`body`, or a
 /// `body_text` that parses as JSON) named exactly `_method`, any case. Fail closed: a false
 /// match only turns a read by rule into a card.
-fn method_parameter(req: &AgentRequest) -> bool {
+pub fn method_parameter(req: &AgentRequest) -> bool {
     let exact = |k: &str| k.eq_ignore_ascii_case("_method");
     let as_php = |k: &str| {
         let k: String = k.trim().chars().map(|c| if matches!(c, '.' | ' ' | '[') { '_' } else { c }).collect();

@@ -18,9 +18,9 @@ use ferrum_vault::engine::SystemClock;
 use ferrum_vault::fake_http::{Fault, FakeServer, Script};
 use ferrum_vault::hub::{self, Route, ToolCall};
 use ferrum_vault::keystore::{KeyStore, MemoryKeyStore};
-use ferrum_vault::model::{self, Folders, Instance, Reads, Reference, Template};
+use ferrum_vault::model::{self, Connections, Folders, Instance, Reads, Reference, Template};
 use ferrum_vault::openapi::sha256_hex;
-use ferrum_vault::seal::Sealed;
+use ferrum_vault::seal::{self, Sealed};
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::*;
 use ferrum_vault::vault_file::{KdfParams, Unlock, VaultFile};
@@ -38,6 +38,7 @@ const CHANGED: &str = "the connection changed since you approved; nothing was se
 const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
 const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
 const WAITING: &str = "too many requests are waiting for you";
+const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
 const GONE: &str = "the request is no longer waiting";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
 
@@ -424,13 +425,153 @@ fn a_read_post_says_so() {
 fn a_changed_template_after_the_card_sends_nothing() {
     let mut f = Fx::new();
     let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    // A change that keeps the base (a base path change drops the switch, below)
     let mut t = catalogs(&f.server.origin());
-    t["base_url"] = json!(format!("{}/api/p/{{project}}/{{env}}", f.server.origin()));
+    t["fixed_headers"] = json!({"X-Team": "ops"});
     f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    assert!(f.folders().is_on("/w", "catalogs"), "the switch stays on");
     let (code, message) = err(f.decide(c.call, CardDecision::AllowOnce));
     assert!(f.server.requests().is_empty(), "nothing was sent");
     assert_eq!(code, "denied");
     assert_eq!(message, CHANGED);
+    // A new base path after the card: the switch is gone, nothing is sent.
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    let mut t = catalogs(&f.server.origin());
+    t["fixed_headers"] = json!({"X-Team": "ops"});
+    t["base_url"] = json!(format!("{}/api/p/{{project}}/{{env}}", f.server.origin()));
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "unknown_connection");
+    assert!(f.server.requests().is_empty());
+}
+
+/// An edit of the template's JSON; Some: the CA digest the form showed.
+type Edit = dyn Fn(&Fx, &mut Value) -> Option<String>;
+
+/// The credential arrangement is part of what was approved: the auth scheme,
+/// the auth header or parameter name, the extra secret headers and the CA file's digest. A change
+/// to any of them after the card sends nothing, though the request itself is the same.
+#[test]
+fn a_changed_credential_after_the_card_sends_nothing() {
+    let ca = |f: &Fx, bytes: &[u8]| {
+        let p = f.d.path().join(format!("ca-{}.pem", bytes.len()));
+        std::fs::write(&p, bytes).unwrap();
+        (p.to_str().unwrap().to_string(), ferrum_vault::seal::ca_digest(&p).unwrap())
+    };
+    let edits: Vec<Box<Edit>> = vec![
+        Box::new(|_, t| {
+            t["auth"] = json!({"scheme": "header", "header": "X-Api-Key", "value": "secret_key"});
+            None
+        }),
+        Box::new(|_, t| {
+            t["auth"] = json!({"scheme": "bearer", "token": "secret_key"});
+            None
+        }),
+        Box::new(|_, t| {
+            t["extra_secret_headers"] = json!([{"header": "X-Other", "field": "other_key"}]);
+            None
+        }),
+        Box::new(move |f, t| {
+            let (p, d) = ca(f, b"one");
+            t["ca_file"] = json!(p);
+            Some(d)
+        }),
+    ];
+    for (n, edit) in edits.iter().enumerate() {
+        let mut f = Fx::new();
+        let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+        let mut t = catalogs(&f.server.origin());
+        let seen = edit(&f, &mut t);
+        f.run(Command::SaveTemplate { template: template(t), ca_seen: seen, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+        assert!(f.folders().is_on("/w", "catalogs"), "case {n}");
+        assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("denied".into(), CHANGED.into()), "case {n}");
+        assert!(f.server.requests().is_empty(), "case {n}");
+    }
+    // Another CA file saved in its place: its path and digest are part of the approval.
+    let mut f = Fx::new();
+    let mut t = catalogs(&f.server.origin());
+    let (p, d) = ca(&f, b"one");
+    t["ca_file"] = json!(p);
+    f.run(Command::SaveTemplate { template: template(t.clone()), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
+    let (p, d) = ca(&f, b"three");
+    t["ca_file"] = json!(p);
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("denied".into(), CHANGED.into()));
+    assert!(f.server.requests().is_empty());
+}
+
+/// A `_method` parameter in any spelling the engine counts is shown as a
+/// delete (its value is the agent's: fail closed).
+#[test]
+fn a_method_parameter_is_shown_as_a_delete() {
+    let mut f = Fx::new();
+    let form = |t: &str| json!({"connection": TST, "method": "POST", "path": "/search", "body_text": t, "headers": {"content-type": "application/x-www-form-urlencoded"}});
+    for args in [
+        json!({"connection": TST, "method": "GET", "path": "/x", "query": {"_method": "DELETE"}}),
+        json!({"connection": TST, "method": "GET", "path": "/x", "query": {"_METHOD": "delete"}}),
+        json!({"connection": TST, "method": "GET", "path": "/x", "query": {".method": "DELETE"}}),
+        json!({"connection": TST, "method": "POST", "path": "/search", "body": {"_method": "DELETE"}}),
+        form("q=1&_method=DELETE"),
+        form("q=1;%2Emethod=DELETE"),
+        json!({"connection": TST, "method": "POST", "path": "/search", "body_text": "--b\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--b--", "headers": {"content-type": "multipart/form-data; boundary=b"}}),
+        json!({"connection": TST, "method": "GET", "path": "/x", "headers": {"x-http-method-override": " delete "}}),
+    ] {
+        let c = card(f.fetch(args.clone()));
+        assert!(c.write && c.deletes, "{args}");
+    }
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"method": "x"}})));
+    assert!(c.write && !c.deletes);
+    assert!(f.server.requests().is_empty());
+}
+
+/// The grant reaches the copy first, then folders.json. A failed copy write
+/// writes nothing; a failed folders.json write takes the grant out of the copy again. Either
+/// way the answer says the grant was not saved, and nothing is sent.
+#[cfg(unix)]
+#[test]
+fn a_grant_that_cannot_be_saved_sends_nothing() {
+    // The copy write fails (a link planted at the vault's lock file).
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    let lock = root.join(ferrum_vault::vault_file::LOCK_FILE);
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(f.d.path().join("elsewhere"), &lock).unwrap();
+    let folders = std::fs::read(f.file("folders.json")).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NOT_SAVED.into()));
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(std::fs::read(f.file("folders.json")).unwrap(), folders, "folders.json unchanged");
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+    assert!(f.server.requests().is_empty());
+    drop(f);
+    // The folders.json write fails (a directory in its place): the copy goes back.
+    let mut f = Fx::new();
+    let copy = f.copy();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    let path = f.file("folders.json");
+    let folders = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("x"), b"x").unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NOT_SAVED.into()));
+    assert_eq!(f.copy(), copy, "the grant left the copy again");
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::write(&path, folders).unwrap();
+    assert!(f.server.requests().is_empty());
+}
+
+/// A write that timed out may have been applied (the answer can stall after
+/// the request went out); a read keeps `timeout`.
+#[test]
+fn a_timed_out_write_may_have_been_sent() {
+    let mut f = Fx::with(false, |o| {
+        let mut t = catalogs(o);
+        t["limits"]["timeout_secs"] = json!(1);
+        t
+    });
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/slow", "query": {"ms": 3000}, "body": {"a": 1}})));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), MAY_HAVE_BEEN_SENT.into()));
+    assert_eq!(err(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/slow", "query": {"ms": 3000}}))).0, "timeout");
 }
 
 #[test]
@@ -561,15 +702,38 @@ fn a_moved_origin_drops_switches_and_grants() {
 }
 
 #[test]
-fn a_new_base_path_on_the_same_origin_keeps_switches_and_grants() {
+fn a_new_base_path_drops_switches_and_grants() { // Inverted; a base path is a boundary
     let mut f = Fx::new();
     let c = card(f.fetch(get(TST, "/prompts")));
     ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    // The confirm review of the same edit made outside Ferrum says the switches go.
+    let origin = f.server.origin();
+    let path = f.file("connections.json");
+    let before = std::fs::read(&path).unwrap();
+    f.edit_connections(|t| t["base_url"] = json!(format!("{origin}/api/p/{{project}}/{{env}}")));
+    let files: Connections = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let rows = seal::drift(&files, &f.folders(), Some(&f.copy()), None, &|_| None);
+    assert!(rows.iter().any(|d| d.what == "catalogs: folder switches" && d.now == "switches for catalogs will be turned off"), "{rows:#?}");
+    std::fs::write(&path, before).unwrap();
     let mut t = catalogs(&f.server.origin());
     t["base_url"] = json!(format!("{}/api/p/{{project}}/{{env}}", f.server.origin()));
     f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
-    assert!(f.folders().is_on("/w", "catalogs"));
-    assert_eq!(grants(&f, "/w").0, ["catalogs/*/tst"]);
+    assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders()); // Inverted
+    assert_eq!(grants(&f, "/w"), (vec![], vec![])); // Inverted
+    assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
+}
+
+/// An instance whose base path moves on the same origin loses them too.
+#[test]
+fn an_instance_with_a_new_base_path_drops_switches_and_grants() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let mut i = Instance::new(&reference(STAGE));
+    i.base_url = Some(format!("{}/api/p/catalog/stage", f.server.origin()));
+    f.run(Command::SaveInstance { instance: i, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }).unwrap();
+    assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
 }
 
 #[test]
@@ -690,7 +854,8 @@ fn an_agent_command_never_applies_deferred_removals() {
 #[test]
 fn a_grant_pattern_names_its_template() {
     let mut f = Folders::default();
-    for bad in ["*/*/tst", "*/tst", "*", "", "catalogs", "catalogs//tst", "catalogs/*/tst/x", "Bad Name/tst"] {
+    // A wildcard or invalid environment, and a middle that is not `*` or a project
+    for bad in ["*/*/tst", "*/tst", "*", "", "catalogs", "catalogs//tst", "catalogs/*/tst/x", "Bad Name/tst", "catalogs/*", "catalogs/*/*", "catalogs/a/*", "catalogs/Bad Env", "catalogs/a b/tst", "catalogs/x/TST"] {
         assert!(f.set_read_grant("/w", bad).is_err(), "{bad:?}");
     }
     assert!(f.0.get("/w").is_none_or(|x| x.reads.is_empty()));
@@ -700,6 +865,10 @@ fn a_grant_pattern_names_its_template() {
     assert_eq!(f.read_grant("/w", &reference("towns/tst")), Some(Reads::Allow));
     // A stored `*` first segment (planted in folders.json) is never honoured.
     let planted: Folders = serde_json::from_value(json!({"/w": {"on": ["catalogs"], "reads": {"*/*/tst": "allow", "*/tst": "allow"}}})).unwrap();
+    assert_eq!(planted.read_grant("/w", &reference(TST)), None);
+    assert_eq!(planted.read_grant("/w", &reference("towns/tst")), None);
+    // A stored `*` environment is never honoured either.
+    let planted: Folders = serde_json::from_value(json!({"/w": {"on": ["catalogs"], "reads": {"catalogs/*/*": "allow", "towns/*": "allow"}}})).unwrap();
     assert_eq!(planted.read_grant("/w", &reference(TST)), None);
     assert_eq!(planted.read_grant("/w", &reference("towns/tst")), None);
     // Bounds: a pattern over MAX_FOLDER_TEXT, a folder already holding MAX_FOLDER_ITEMS.

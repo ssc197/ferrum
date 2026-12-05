@@ -28,7 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::engine::{
-    Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, ExactGate, METHOD_OVERRIDE_HEADERS, Prepared,
+    Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, ExactGate, METHOD_OVERRIDE_HEADERS, Prepared, method_parameter,
     RateSpec, ReadPolicy, Response, SharedSecrets, Target, needs_approval,
 };
 use crate::hub::{FetchArgs, ToolCall, shown};
@@ -460,7 +460,7 @@ pub struct CardFacts {
     pub body_sha256: String,
     pub body_bytes: usize,
     pub write: bool,
-    /// `DELETE`, or a method-override header saying `DELETE`.
+    /// `DELETE`, a method-override header saying `DELETE`, or any `_method` parameter.
     pub deletes: bool,
     pub protected: bool,
     /// A `POST` listed in the template's `read_posts`.
@@ -497,6 +497,7 @@ const DENIED_BY_USER: &str = "the user denied the request";
 const CHANGED_SINCE: &str = "the connection changed since you approved; nothing was sent";
 const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
 const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
+const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
 const NOT_WAITING: &str = "the request is no longer waiting";
 const CANCELLED: &str = "the call was cancelled";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
@@ -520,10 +521,11 @@ fn clean(s: &str) -> String {
 /// An engine error as a tool error: only the tool error codes. The engine's two codes outside
 /// that list are told in other words: a base URL or CA file that is not the sealed one is
 /// `bad_request` (the user's data, reviewed in Ferrum); a lost connection is `connect_failed`
-/// for a read, and for a `write` `connection_lost` saying it may have been applied, so the agent
-/// never sends it again blindly.
+/// for a read, and a lost or timed-out `write` is `connection_lost` saying it may have been
+/// applied, so the agent never sends it again blindly.
 fn engine_error(e: &CallError, write: bool) -> HubReply {
-    if e.code == Code::ConnectionLost && write {
+    // A write that timed out may have gone out too
+    if (e.code == Code::ConnectionLost || e.code == Code::Timeout) && write {
         return HubReply::of(Err(hub_tools::tool_error(ToolCode::ConnectionLost, MAY_HAVE_BEEN_SENT)));
     }
     let code = match e.code {
@@ -579,7 +581,10 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         };
         mask(&shown)
     });
-    let overrides_to_delete = p.headers.iter().any(|(k, v)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o)) && v.trim().eq_ignore_ascii_case("DELETE"));
+    // An override header naming DELETE (any case or padding), or any `_method` parameter the
+    // engine counts (its value is the agent's, not checked here: shown as a delete, fail closed).
+    let overrides_to_delete = p.headers.iter().any(|(k, v)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o)) && v.to_ascii_lowercase().contains("delete"))
+        || method_parameter(&a.request);
     let mut auth_fact = match &t.auth {
         model::Auth::None => format!("Ferrum adds no credentials to {reference}"),
         model::Auth::Bearer { .. } => format!("Ferrum adds the bearer token of {reference}"),
@@ -917,6 +922,16 @@ struct Waiting {
     target: Target,
     /// The request as the card showed it: the only one an allow may send.
     approved: Prepared,
+    /// How Ferrum adds the credentials (scheme, header or parameter names, the extra secret
+    /// headers, the CA file and its sealed digest): approved with the card, compared again.
+    credentials: Credentials,
+}
+
+/// What of a target says how the credentials go out and is not in [`Prepared`].
+type Credentials = (Auth, Vec<(String, String)>, Option<(PathBuf, String)>);
+
+fn credentials(t: &Target) -> Credentials {
+    (t.auth.clone(), t.extra_secret_headers.clone(), t.ca.clone())
 }
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
@@ -2383,7 +2398,7 @@ impl State {
             None => None,
         };
         let sealed_t = sealable(&t);
-        let moved = origins_moved(&copy, copy.templates.get(&name), &sealed_t);
+        let moved = bases_moved(&copy, copy.templates.get(&name), &sealed_t);
         copy.templates.insert(name.clone(), sealed_t.clone());
         if let Some((p, d)) = ca {
             copy.ca.insert(p, d);
@@ -2393,7 +2408,7 @@ impl State {
             Ok(r) => r.template != name || (sealed_t.environment(&r.environment).is_some() && r.project.is_some() == sealed_t.has_projects),
             Err(_) => true,
         });
-        // A moved origin drops the template's switches and grants.
+        // A moved base (origin or path) drops the template's switches and grants.
         let folders = if moved {
             copy.drop_switches(&name);
             let mut f = self.folders.clone();
@@ -2475,12 +2490,12 @@ impl State {
         for (f, v) in &secrets {
             inst.fields_set.insert(f.clone(), FieldInfo { len: v.len(), changed: today.clone() });
         }
-        // An instance whose effective origin moves takes its template's switches
-        // and grants with it (the user turns it on again).
+        // An instance whose effective base (origin or path) moves takes its
+        // template's switches and grants with it (the user turns it on again).
         let mut moved = false;
         if let Some(c) = copy.as_mut() {
             moved = match (c.templates.get(&r.template), c.instance(&r)) {
-                (Some(t), Some(old)) => seal::origin_of(t, &old) != seal::origin_of(t, &inst),
+                (Some(t), Some(old)) => seal::bound_of(t, &old) != seal::bound_of(t, &inst),
                 _ => false,
             };
             if moved {
@@ -2588,13 +2603,14 @@ fn merge_onto(mut base: Instance, carried: Instance) -> Instance {
     base
 }
 
-/// Does the template's effective origin change for any of its sealed instances
-fn origins_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
+/// Does the template's effective base (the whole normalised base URL, path included: a path
+/// is a boundary the agent cannot leave) change for any of its sealed instances?
+fn bases_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
     let Some(old) = old else { return false };
     copy.instances.iter().filter(|(r, _)| r.split('/').next() == Some(new.name.as_str())).any(|(r, i)| {
         let Ok(r) = Reference::parse(r) else { return true };
         let i = i.to_instance(&r);
-        seal::origin_of(old, &i) != seal::origin_of(new, &i)
+        seal::bound_of(old, &i) != seal::bound_of(new, &i)
     })
 }
 
@@ -2970,7 +2986,8 @@ impl State {
                 return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
             }
             let facts = card_facts(id, &prepared, &r, t, a, &engine);
-            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared };
+            let credentials = credentials(&target);
+            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
             self.cards.insert(id, waiting);
             return Some(HubReply::NeedsCard(Box::new(facts)));
         }
@@ -3037,6 +3054,12 @@ impl State {
         };
         let has_projects = t.has_projects;
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED) };
+        // The card said how the credentials go ("Ferrum adds the Basic credentials of ..."):
+        // another scheme, header, parameter or CA since then is another request.
+        if credentials(&target) != w.credentials {
+            engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE));
+            return err(ToolCode::Denied, CHANGED_SINCE);
+        }
         let prepared = match engine.check(&target, &w.request) {
             Ok(p) => p,
             Err(e) => {
@@ -3070,11 +3093,23 @@ impl State {
             if !f.grants.contains(&pattern) {
                 f.grants.push(pattern);
             }
-            if next != self.folders && self.save_folders(next).is_err() {
-                return err(ToolCode::Denied, FILES_CHANGED);
+            // The copy first: a grant only folders.json holds is never honoured anyway, and one
+            // only the copy holds is off (effective needs both) and goes back out of it.
+            if let Err(e) = self.write_copy(c) {
+                log::warn!("vault: a read grant could not be written to vault.bin: {}", e.message);
+                return err(ToolCode::Denied, NOT_SAVED);
             }
-            if self.write_copy(c).is_err() {
-                return err(ToolCode::Denied, FILES_CHANGED);
+            if next != self.folders
+                && let Err(e) = self.save_folders(next)
+            {
+                log::warn!("vault: a read grant could not be written to folders.json: {}", e.message);
+                if let Some(old) = sealed
+                    && let Err(e) = self.write_copy(old)
+                {
+                    // Left in the copy only: off for agents, and Review lists it.
+                    log::warn!("vault: the read grant could not be taken out of vault.bin again: {}", e.message);
+                }
+                return err(ToolCode::Denied, NOT_SAVED);
             }
         }
         // The gate holds the request the user APPROVED, not the one prepared now: whatever the

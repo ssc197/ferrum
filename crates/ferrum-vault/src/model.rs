@@ -950,7 +950,8 @@ impl Folders {
     /// The read grant that covers `r` in `folder`, if any: `allow` when any pattern that
     /// covers it says so. A pattern counts only when its first segment is `r`'s template name
     /// itself: one with `*` (or anything else) there is never honoured, so dropping a template's
-    /// grants by that first segment drops every grant that can reach it.
+    /// grants by that first segment drops every grant that can reach it. Its last
+    /// segment, the environment, is literal too.
     pub fn read_grant(&self, folder: &str, r: &Reference) -> Option<Reads> {
         let f = self.0.get(folder)?;
         let name = r.to_string();
@@ -958,7 +959,8 @@ impl Folders {
         let mut found = None;
         for (pat, reads) in &f.reads {
             let p: Vec<&str> = pat.split('/').collect();
-            if p.first() == Some(&r.template.as_str()) && p.len() == segs.len() && p.iter().zip(&segs).all(|(a, b)| *a == "*" || a == b) {
+            // the environment is literal too: a stored `*` there is never honoured
+            if p.first() == Some(&r.template.as_str()) && p.last() != Some(&"*") && p.len() == segs.len() && p.iter().zip(&segs).all(|(a, b)| *a == "*" || a == b) {
                 if *reads == Reads::Allow {
                     return Some(Reads::Allow);
                 }
@@ -977,8 +979,14 @@ impl Folders {
         let segs: Vec<&str> = pattern.split('/').collect();
         let Some(first) = segs.first() else { return Err("an empty grant".into()) };
         check_template_name(first).map_err(|e| format!("a grant names its template first: {e}"))?;
-        if !(segs.len() == 2 || segs.len() == 3) || segs.iter().any(|s| s.is_empty()) {
-            return Err("a grant is <template>/*/<environment> or <template>/<environment>".into());
+        let shape = "a grant is <template>/*/<environment> or <template>/<environment>";
+        if !(segs.len() == 2 || segs.len() == 3) {
+            return Err(shape.into());
+        }
+        // The environment is named (never `*`); a middle segment is `*` or a project name.
+        check_environment_name(segs[segs.len() - 1]).map_err(|_| shape.to_string())?;
+        if segs.len() == 3 && segs[1] != "*" {
+            check_project_name(segs[1]).map_err(|_| shape.to_string())?;
         }
         if pattern.len() > MAX_FOLDER_TEXT || folder.len() > MAX_FOLDER_TEXT {
             return Err(format!("a grant or folder longer than {MAX_FOLDER_TEXT} bytes"));
@@ -992,7 +1000,7 @@ impl Folders {
     }
 
     /// Remove the template from every folder's `on` and every grant pattern of it (by its
-    /// first segment): a deleted template, or one whose origin moved.
+    /// first segment): a deleted template, or one whose base URL moved, path included.
     pub fn drop_template(&mut self, template: &str) {
         for f in self.0.values_mut() {
             f.on.retain(|t| t != template);
