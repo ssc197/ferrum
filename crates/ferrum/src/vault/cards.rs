@@ -549,10 +549,14 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
         let qr = Rect::new(x, y, inner, lines.len() as f32 * fact_line + m.px(8.0));
         if let Some((scene, th)) = out.as_mut() {
             scene.fill_rect(Rect::new(qr.x, qr.y, m.px(2.0), qr.h), th.widget_border);
+            // clipped to its box, as the request block is: stacked
+            // combining marks of the agent's reason cannot paint over Ferrum's facts
+            scene.push_clip(qr);
             for (i, t) in lines.iter().enumerate() {
                 let l = cx.text().shape(t, FontId::UI, fact_fs, th.desc_fg);
                 scene.draw_text_line(&l, Point::new(qr.x + m.px(12.0), qr.y + m.px(4.0) + i as f32 * fact_line), fact_line);
             }
+            scene.pop_clip();
         }
         hits.quote = Some(qr);
         y = qr.bottom() + m.px(4.0);
