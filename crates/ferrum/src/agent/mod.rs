@@ -750,6 +750,8 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     let remote = if hostfs::folder_is_remote(wb) { Some(ensure_remote(wb).ok_or("the remote host is not connected")?) } else { None };
     let mut host_seams = ferrum_agent::bridge::HostSeams { rules: hostfs::rules(wb), ..Default::default() };
     let mut connection_cfg = ConnectionConfig::default();
+    // The Vault: the servers Ferrum hosts for this connection (Claude Code's native bridge only)
+    let mut hub: Option<(ferrum_agent::bridge::claude::hub::HubCell, Vec<ferrum_agent::bridge::claude::hub::HubServer>)> = None;
     let spec = match &remote {
         Some(r) => {
             let program_name = match &entry.kind {
@@ -802,6 +804,11 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
                 opts.claude.mcp.set_source(customize::mcp_source(wb));
                 opts.claude.settings.set_source(customize::settings_source(wb));
                 opts.claude.instructions.set_source(customize::instructions_source(wb));
+                // the `ferrum` server, only when the hub may be attached now (checked again
+                // at every call)
+                let servers = crate::vault::hub::servers_for(wb);
+                opts.claude.hub.set(servers.clone());
+                hub = Some((opts.claude.hub.clone(), servers));
             }
             ferrum_agent::bridge::spawn_native(*bridge, &spec, &opts, connection_cfg.max_message_bytes)
         }
@@ -825,6 +832,8 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     rc.preferred_mode = modes::start_mode(wb, id);
     rc.restrictive_modes = if entry.quirks.restrictive_modes.is_empty() { entry.quirks.preferred_mode.iter().cloned().collect() } else { entry.quirks.restrictive_modes.clone() };
     rc.uses_client_fs = entry.quirks.uses_client_fs;
+    // `_ferrum/mcp` stays closed unless this connection's process was told the server
+    rc.mcp_servers = hub.as_ref().map(|(_, s)| s.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
     // The policy's view of the file system: this machine's, or the remote host's facts
     // (never a request on the UI thread: `remote::RemoteFs`).
     let fs: Box<dyn FsProbe> = match &remote {
@@ -861,6 +870,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             seq,
         },
     );
+    crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]));
     wb.agent.chat_dirty = true;
     Ok(())
 }
@@ -895,6 +905,8 @@ impl ferrum_agent::bridge::paths::FileView for PolicyFileView {
 /// folder is ever sent in another.
 pub fn stop_all(wb: &mut Workbench, why: &str) {
     log::info!("stopping agents / resetting agent state: {why}");
+    // the vault service lets go of every chat's calls
+    crate::vault::hub::all_ended(wb);
     for (_, mut c) in std::mem::take(&mut wb.agent.conns) {
         drop(c.rt.take()); // AgentConnection::drop: close stdin, bounded kill
     }
@@ -1391,6 +1403,7 @@ pub fn cancel(wb: &mut Workbench) -> bool {
         return false;
     }
     with_rt(wb, &id, |rt, _| rt.cancel(&sid));
+    crate::vault::hub::chat_closed(wb, &id, &sid);
     for c in wb.agent.cards.values_mut().filter(|c| c.conn == id && c.answer.is_none()) {
         c.answer = Some("Cancelled (the turn was stopped)".into());
     }
@@ -2100,6 +2113,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 }
                 end_of_turn(wb, id, turn);
                 guard::turn_ended(wb, id, turn);
+                crate::vault::hub::turn_ended(wb, id, turn);
             }
             RuntimeEvent::ModeRefused { session: _, wanted, error } => {
                 log::warn!("agent {id} refused mode {wanted}: {error}");
@@ -2191,8 +2205,11 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.toasts.dismiss_key(&old.toast_key());
                 wb.agent.chat_dirty = true;
             }
-            // No connection names a server yet (`RuntimeConfig::mcp_servers` is
-            RuntimeEvent::McpRequest { .. } | RuntimeEvent::McpNotification { .. } | RuntimeEvent::ConnectionAnswered { .. } | RuntimeEvent::McpCancelled { .. } => {}
+            // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
+            RuntimeEvent::McpRequest { req, session, turn, server, message } => crate::vault::hub::on_mcp_request(wb, id, req, &session, turn, &server, message),
+            RuntimeEvent::McpNotification { session, message, .. } => crate::vault::hub::on_mcp_notification(wb, id, &session, &message),
+            RuntimeEvent::McpCancelled { req, why } => crate::vault::hub::on_mcp_cancelled(wb, id, req, why),
+            RuntimeEvent::ConnectionAnswered { .. } => {}
             RuntimeEvent::PermissionResolved { id: pid } => {
                 let pid = card_id(wb, id, pid);
                 if let Some(c) = wb.agent.cards.get_mut(&pid)
@@ -2239,6 +2256,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
                 send::pause_all(wb, id, &format!("Waiting: {} stopped", wb.agent.display_name(id)));
                 wb.agent.terms.kill_all();
+                crate::vault::hub::conn_ended(wb, id);
             }
         }
     }

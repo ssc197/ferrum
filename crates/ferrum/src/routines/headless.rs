@@ -94,13 +94,7 @@ pub fn local_spec(r: &Routine) -> Result<RunSpec, String> {
     let mcp_setting = ferrum_workspace::settings::lookup(settings.user_layer(), crate::agent::customize::SETTING).unwrap_or(Value::Null);
     let ctx = crate::agent::customize::launch_ctx_from(&mcp_setting, Some(&key), agent.claude_project_settings, is_trusted);
     let (_, profile) = crate::agent::guard::launch_profile(e.id.as_str(), Some(&e.kind), &agent, &crate::agent::customize::gate_tag_of(&ctx));
-    let options = BridgeOptions {
-        client_version: env!("CARGO_PKG_VERSION").into(),
-        claude: agent.claude_options(&e.id),
-        file_view: Some(Arc::new(crate::agent::PolicyFileView { cfg: policy.clone() })),
-        gate: None,
-        host: Default::default(),
-    };
+    let options = bridge_options(&agent, &e.id, &policy);
     if matches!(e.kind, RegKind::Native { bridge: BridgeKind::Claude, .. }) {
         let (r1, c1) = (root.clone(), ctx.clone());
         options.claude.mcp.set_source(Some(Arc::new(move || {
@@ -125,6 +119,21 @@ pub fn local_spec(r: &Routine) -> Result<RunSpec, String> {
         policy,
         deadline: rrun::DEFAULT_DEADLINE,
     })
+}
+
+/// The bridge options of a run. A routine runs with nobody to answer a card, so it never gets
+/// Ferrum's hub: its hub cell is set empty here, explicitly, and is
+/// never one the window fills.
+fn bridge_options(agent: &crate::agent::settings::AgentSettings, id: &str, policy: &PolicyConfig) -> BridgeOptions {
+    let options = BridgeOptions {
+        client_version: env!("CARGO_PKG_VERSION").into(),
+        claude: agent.claude_options(id),
+        file_view: Some(Arc::new(crate::agent::PolicyFileView { cfg: policy.clone() })),
+        gate: None,
+        host: Default::default(),
+    };
+    options.claude.hub.set(Vec::new());
+    options
 }
 
 /// Write the outcome of a run into its record, transcript and changes.
@@ -260,4 +269,21 @@ pub fn main(args: &[String]) -> i32 {
 /// Ferrum's own executable (what OS registrations point at).
 pub fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ferrum"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A routine's `claude` is told no hub server.
+    #[test]
+    fn a_routine_gets_no_hub() {
+        let agent = crate::agent::settings::AgentSettings::default();
+        let o = bridge_options(&agent, "claude-code", &PolicyConfig::default());
+        assert!(o.claude.hub.get().is_empty());
+        // not a cell the window shares: filling another leaves it empty
+        let other = ferrum_agent::bridge::claude::hub::HubCell::default();
+        other.set(vec![crate::vault::hub::hub_server()]);
+        assert!(o.claude.hub != other && o.claude.hub.get().is_empty());
+    }
 }

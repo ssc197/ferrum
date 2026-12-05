@@ -19,11 +19,12 @@
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
 //!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
-//!   `log` (the call log).
+//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`).
 
 pub mod actions;
 pub mod form_view;
 pub mod forms;
+pub mod hub;
 pub mod import;
 pub mod instances;
 pub mod log;
@@ -86,6 +87,8 @@ pub struct VaultUi {
     pub form_view: form_view::FormView,
     pub tests: testing::Tests,
     pub import: import::ImportUi,
+    /// The hub: Claude Code's tool calls in flight, the attached connections (`hub`).
+    pub hub: hub::HubUi,
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
@@ -667,6 +670,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "form": forms::dump(wb),
         "tests": testing::dump(wb),
         "import": import::dump(wb),
+        "hub": hub::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "testSecretLen": c.test_secret_len,
