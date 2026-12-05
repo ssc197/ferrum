@@ -73,7 +73,30 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+unsafe extern "C" {
+    fn personality(persona: std::ffi::c_ulong) -> std::ffi::c_int;
+}
+
+/// The program under test starts with a fixed address-space layout (`ADDR_NO_RANDOMIZE`, which
+/// a child inherits across fork and exec). `VmRSS` counts the pages of the 300 MB test binary
+/// that are mapped into the process, and how many the kernel maps around each page fault
+/// (fault-around, 64 KB windows) depends on where the randomised load address falls
+/// against those windows: the same idle window measured 28.0 to 28.9 MB of file-backed RSS
+/// from run to run (its heap and stacks: 3.6 MB every time), and with the layout fixed 28.2 MB
+/// every time. The bounds below are about the program, not about the load address.
+fn fixed_layout() {
+    const ADDR_NO_RANDOMIZE: std::ffi::c_ulong = 0x0040000;
+    // SAFETY: personality(2) with the current persona plus a flag, on this thread only.
+    unsafe {
+        let current = personality(0xffff_ffff);
+        if current != -1 {
+            personality(current as std::ffi::c_ulong | ADDR_NO_RANDOMIZE);
+        }
+    }
+}
+
 fn run_project(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
+    fixed_layout();
     let cfg = e.root.join("lsp.json");
     let mut env = vec![("FERRUM_FAKE_LSP".to_string(), cfg.to_string_lossy().into_owned())];
     env.extend(grammars_env(&e.root));
@@ -107,9 +130,12 @@ fn idle(mode: &str) -> Idle {
     let cpu_ms = (n(&b, "/process/cpuMs") - n(&a, "/process/cpuMs")).saturating_sub(harness);
     let threads = n(&b, "/process/threads") as usize;
     eprintln!(
-        "{mode} idle on the project: RSS {:.1} MB (anon {:.1} MB), {threads} threads {:?}, idle 3 s: wakes {} redraws {} CPU {cpu_ms} ms, git runs {}",
+        "{mode} idle on the project: RSS {:.1} MB (anon {:.1} MB, file {:.1} MB, shmem {:.1} MB, peak {:.1} MB), {threads} threads {:?}, idle 3 s: wakes {} redraws {} CPU {cpu_ms} ms, git runs {}",
         n(&b, "/process/rssKb") as f64 / 1024.0,
         n(&b, "/process/rssAnonKb") as f64 / 1024.0,
+        n(&b, "/process/rssFileKb") as f64 / 1024.0,
+        n(&b, "/process/rssShmemKb") as f64 / 1024.0,
+        n(&b, "/process/hwmKb") as f64 / 1024.0,
         b["process"]["threadNames"],
         n(&b, "/wakes") - n(&a, "/wakes"),
         n(&b, "/redraws") - n(&a, "/redraws"),
