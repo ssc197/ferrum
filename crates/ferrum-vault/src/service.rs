@@ -19,7 +19,7 @@
 //!   snapshot) at most once a second, both again at its end; then its `Finished`. The
 //!   workers end with the queue: no thread is left after a run.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -31,14 +31,18 @@ use crate::engine::{
     AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, RateSpec, ReadPolicy, Response,
     SharedSecrets, Target,
 };
+use crate::hub::ToolCall;
+use crate::hub_tools::{self, ToolCode};
 use crate::import::{self, ApplyReport, Format, ImportError, MAX_IMPORT, Mapping, PreviewRow, Source, Summary};
 use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
 use crate::log::{CallLog, format_line};
 use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
+use crate::openapi::{self, Reduced};
 use crate::seal::{self, Drift, Sealed, SealedInstance, sealable};
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
 use crate::vault_file::{Change, KdfParams, KeyKind, LegacyKey, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
+use serde_json::Value;
 
 /// Called by the service thread after it pushed events.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -175,6 +179,12 @@ pub enum Command {
     ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
     /// Turn a template on or off for a folder (`folders.json`).
     SetFolder { folder: String, template: String, seen: Option<String>, on: bool },
+    /// An agent's tool call: answered from the sealed copy for the call's
+    /// folder only, with `Outcome::Hub`. It never opens the vault, never asks for anything and
+    /// never reaches the key store: with the vault key not in memory every tool answers
+    /// `vault_locked`. `list_connections` and `describe_connection` finish at once and send no
+    /// snapshot.
+    HubCall(Box<HubCall>),
     /// Review and confirm: make the sealed copy equal the files for every row of the drift
     /// list the user was shown (`seen`: its `seal::drift_digest`). Refused when the list is no
     /// longer the same; an entry missing from the files leaves the copy and its keys leave
@@ -352,6 +362,8 @@ pub enum Outcome {
     /// written. `drift` holds its values as the files hold them; the command applies when
     /// sent again with `seen: Some(digest)` and the files still show the same.
     NeedsReview { drift: Vec<Drift>, digest: String },
+    /// `HubCall`: the tool's answer.
+    Hub(HubReply),
     Preview(Box<ImportPreview>),
     /// `ImportApply` wrote its rows: `failed_tests` rows were left out because their test
     /// failed; `vault_writes` is the number of vault writes it took (1, or 0).
@@ -361,6 +373,52 @@ pub enum Outcome {
     /// `ReadLog`: `log::format_line` of each entry, oldest first.
     Log(Vec<String>),
     Exported(PathBuf),
+}
+
+/// The chat's permission mode as the hub sees it. Claude Code: Manual and Auto-edit are
+/// `Asking`, Auto is `Auto`, Plan is `ReadOnly`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatMode {
+    Asking,
+    Auto,
+    ReadOnly,
+}
+
+/// One tool call of an agent. `folder`: the chat's folder key (None: the chat has none, and
+/// nothing is on for it).
+#[derive(Debug)]
+pub struct HubCall {
+    pub chat: String,
+    pub who: String,
+    pub folder: Option<String>,
+    pub mode: ChatMode,
+    pub tool: ToolCall,
+}
+
+/// A tool's answer: the result's JSON, or one of 8's error codes with one sentence. Never a
+/// key or a form of one.
+#[derive(Debug)]
+pub enum HubReply {
+    Result(Value),
+    Error { code: String, message: String },
+}
+
+impl HubReply {
+    fn of(r: Result<Value, (String, String)>) -> HubReply {
+        match r {
+            Ok(v) => HubReply::Result(v),
+            Err((code, message)) => HubReply::Error { code, message },
+        }
+    }
+}
+
+/// What every tool answers while the vault key is not in memory.
+const HUB_LOCKED: &str = "the vault is locked; the user can unlock it in Ferrum's Vault view";
+
+/// The commands an agent sends: while one runs, nothing reaches
+/// the key store.
+fn of_agent(c: &Command) -> bool {
+    matches!(c, Command::HubCall(_))
 }
 
 #[derive(Debug)]
@@ -658,6 +716,12 @@ struct State {
     edit_seq: u64,
     /// The open import (at most one).
     import: Option<Import>,
+    /// An agent's command is running: no key-store call (`dir`, `settle_legacy_key`, the
+    /// `setup` probe); they run on the next command of the user's.
+    agent_call: bool,
+    /// The stored OpenAPI documents agents read: template → (the copy's `openapi.sha256`,
+    /// the document read with `openapi::load_checked`). Cleared when the vault closes.
+    docs: HashMap<String, (String, Arc<Reduced>)>,
     /// What the user is told once per run: sentences, no key material.
     notices: Vec<String>,
     /// The load's open to settle the key failed in this run: not tried again.
@@ -737,6 +801,8 @@ impl State {
             edits: BTreeMap::new(),
             edit_seq: 0,
             import: None,
+            agent_call: false,
+            docs: HashMap::new(),
             notices: Vec::new(),
             settle_failed: false,
             followed: false,
@@ -757,6 +823,7 @@ impl State {
 
     fn handle(&mut self, id: u64, c: Command) {
         let before = (self.vault_state(), self.kind);
+        self.agent_call = of_agent(&c);
         self.follow_a_move();
         if !matches!(c, Command::Load) {
             if self.loaded {
@@ -768,9 +835,10 @@ impl State {
         }
         // None: the command finishes later (a test run, a Save and Test).
         let result = self.run(id, c);
-        if self.kind.is_none() && self.setup.is_none() {
+        if self.kind.is_none() && self.setup.is_none() && !self.agent_call {
             self.setup = Some(setup(&*self.cfg.keystore));
         }
+        self.agent_call = false;
         if let Some(result) = result {
             self.out.push(Event::Finished { id, result });
         }
@@ -846,6 +914,7 @@ impl State {
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
+            Command::HubCall(call) => Some(Ok(Outcome::Hub(self.hub_call(&call)))),
             Command::ReadLog { template, project, environment, last } => Some(self.read_log(&template, project.as_deref(), environment.as_deref(), last).map(Outcome::Log)),
             Command::ClearLog { template } => done(self.call_log().and_then(|l| l.clear(&template).map_err(log_failure))),
             Command::ExportTemplates { path } => Some(self.export_templates(path).map(Outcome::Exported)),
@@ -1194,6 +1263,7 @@ impl State {
     }
 
     fn close_vault(&mut self) {
+        self.docs.clear();
         let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());
         if g.vault.is_some() {
             g.set(None);
@@ -1226,6 +1296,11 @@ impl State {
 
     fn dir(&mut self) -> Result<&VaultDir, Failure> {
         if self.dir.is_none() {
+            // Opening the folder may move the one of before the rename, which reads the key
+            // items: never for an agent (no vault is open without the folder anyway).
+            if self.agent_call {
+                return Err(fail(FailureCode::VaultLocked, LOCKED));
+            }
             let d = match VaultDir::open(&self.cfg.config_dir, &*self.cfg.keystore) {
                 Ok(d) => d,
                 Err(e) => {
@@ -1264,7 +1339,7 @@ impl State {
     /// The vault stays locked as it was; a failure here changes nothing and is reported by
     /// the vault's first use.
     fn settle_legacy_key(&mut self) {
-        if self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() || self.keep_legacy() || self.settle_failed {
+        if self.agent_call || self.kind != Some(KeyKind::KeyStore) || self.is_open() || self.failed.is_some() || self.keep_legacy() || self.settle_failed {
             return;
         }
         let ks = self.cfg.keystore.clone();
@@ -1351,7 +1426,8 @@ impl State {
         let f = self.reload_folders();
         self.reprobe();
         self.settle_legacy_key();
-        self.setup = if self.kind.is_none() { Some(setup(&*self.cfg.keystore)) } else { None };
+        // The probe reads the key store: an agent's command leaves it to the user's next one.
+        self.setup = if self.kind.is_none() && !self.agent_call { Some(setup(&*self.cfg.keystore)) } else { None };
         c.and(f)
     }
 
@@ -2406,6 +2482,83 @@ impl State {
         let names: Vec<&str> = rows.iter().map(|d| d.what.as_str()).collect();
         log::info!("vault: Confirmed {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
         Ok(())
+    }
+
+    /// An agent's tool call, against the sealed copy's effective model
+    /// only (`seal::effective`: a switch is on only where the copy and `folders.json` both
+    /// say so). The vault key must already be in memory: nothing is opened, nothing asked.
+    fn hub_call(&mut self, call: &HubCall) -> HubReply {
+        if !self.is_open() {
+            return HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED)));
+        }
+        // A vault written before the sealed copy existed has no copy: nothing is on until the user confirmed once.
+        let copy = self.copy_now().unwrap_or_default();
+        let (model, folders) = seal::effective(&copy, &self.conns, &self.folders);
+        let folder = call.folder.as_deref();
+        HubReply::of(match &call.tool {
+            ToolCall::List(a) => hub_tools::list(&model, &folders, folder, &self.facts(&copy), a),
+            ToolCall::Describe(a) => {
+                // The document of a template on for the folder only (no read for any other).
+                let on = folder.is_some_and(|f| folders.is_on(f, &a.template));
+                let doc = if on { self.document(&copy, &a.template) } else { None };
+                hub_tools::describe(&model, &folders, folder, doc.as_deref(), a)
+            }
+            ToolCall::Fetch(_) => Err(hub_tools::tool_error(ToolCode::BadRequest, "fetch is not available yet")),
+        })
+    }
+
+    /// What `ready` needs and the effective model does not say: the secret fields stored in
+    /// `vault.bin` per reference, and the sealed instances whose template or instance in the
+    /// files differs from the copy ("it changed since you last confirmed it").
+    fn facts(&self, copy: &Sealed) -> hub_tools::Facts {
+        let mut facts = hub_tools::Facts::default();
+        if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
+            for id in v.ids() {
+                if let Some((r, f)) = id.conn_parts() {
+                    facts.keys.entry(r.to_string()).or_default().insert(f.to_string());
+                }
+            }
+        }
+        let templates: BTreeMap<&str, bool> = copy.templates.iter().map(|(n, t)| (n.as_str(), self.conns.template(n).is_none_or(|f| sealable(f) != *t))).collect();
+        let files: BTreeMap<String, &Instance> = self.conns.instances.iter().map(|i| (i.reference().to_string(), i)).collect();
+        for (r, s) in &copy.instances {
+            let template_changed = r.split('/').next().and_then(|t| templates.get(t)).copied().unwrap_or(true);
+            if template_changed || files.get(r).is_none_or(|f| SealedInstance::of(f) != *s) {
+                facts.changed.insert(r.clone());
+            }
+        }
+        facts
+    }
+
+    /// The template's stored OpenAPI document as agents may read it: only the one whose bytes
+    /// have the digest the copy holds (`openapi::load_checked`), read once and kept until the
+    /// copy's digest changes or the vault closes. None: no digest in the copy, no file, a
+    /// file that does not match, or one that does not read.
+    fn document(&mut self, copy: &Sealed, template: &str) -> Option<Arc<Reduced>> {
+        let sha = copy.templates.get(template)?.openapi.as_ref()?.sha256.clone()?;
+        if let Some((d, doc)) = self.docs.get(template)
+            && *d == sha
+        {
+            return Some(doc.clone());
+        }
+        self.docs.remove(template);
+        let root = self.dir.as_ref()?.root().to_path_buf();
+        match openapi::load_checked(&root, template, &sha) {
+            Ok(Some(doc)) => {
+                let doc = Arc::new(doc);
+                self.docs.insert(template.to_string(), (sha, doc.clone()));
+                Some(doc)
+            }
+            // The template's name is the copy's (a checked name); nothing of the file is logged.
+            Ok(None) => {
+                log::debug!("vault: the stored OpenAPI document of {template} is missing or does not match the vault; not used");
+                None
+            }
+            Err(_) => {
+                log::debug!("vault: the stored OpenAPI document of {template} could not be read; not used");
+                None
+            }
+        }
     }
 
     /// The references with secrets in the open vault (None: not open, not known).

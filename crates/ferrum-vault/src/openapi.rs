@@ -598,8 +598,9 @@ pub fn path(vault_dir: &Path, template: &str) -> io::Result<PathBuf> {
     Ok(vault_dir.join("openapi").join(format!("{template}.json")))
 }
 
-/// Write the reduced document privately (mode 0600): a new file, then a rename.
-pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<()> {
+/// Write the reduced document privately (mode 0600): a new file, then a rename. Returns the
+/// SHA-256 (hex) of the bytes written: the digest the sealed copy keeps (`load_checked`).
+pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<String> {
     path(vault_dir, template)?;
     let bytes = serde_json::to_vec(r).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_STORED_BYTES {
@@ -607,12 +608,13 @@ pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<()> {
     }
     let dir = vault_dir.join("openapi");
     ferrum_platform::private::ensure_private_dir(&dir)?;
-    crate::vault_file::write_atomic(&dir, &format!("{template}.json"), &bytes)
+    crate::vault_file::write_atomic(&dir, &format!("{template}.json"), &bytes)?;
+    Ok(sha256_hex(&bytes))
 }
 
-/// The stored document; `None` when there is none.
-pub fn load(vault_dir: &Path, template: &str) -> io::Result<Option<Reduced>> {
-    path(vault_dir, template)?;
+/// The stored file's bytes, read once (a regular file of at most 16 MiB); `None` when there
+/// is none.
+fn read_stored(vault_dir: &Path, template: &str) -> io::Result<Option<Vec<u8>>> {
     let f = match ferrum_platform::private::open_private_read(&path(vault_dir, template)?) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -623,7 +625,26 @@ pub fn load(vault_dir: &Path, template: &str) -> io::Result<Option<Reduced>> {
     if b.len() as u64 > MAX_STORED_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the stored document is too large"));
     }
-    serde_json::from_slice(&b).map(Some).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the stored OpenAPI document is damaged"))
+    Ok(Some(b))
+}
+
+fn parse_stored(b: &[u8]) -> io::Result<Reduced> {
+    serde_json::from_slice(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "the stored OpenAPI document is damaged"))
+}
+
+/// The stored document; `None` when there is none.
+pub fn load(vault_dir: &Path, template: &str) -> io::Result<Option<Reduced>> {
+    read_stored(vault_dir, template)?.map(|b| parse_stored(&b)).transpose()
+}
+
+/// One read (regular file, at most 16 MiB, as `load`), the SHA-256 of those bytes compared
+/// with `sha256`: a mismatch is `Ok(None)`, treated as no document; a match parses those same
+/// bytes. `path`'s Err (an invalid name) is returned as Err.
+pub fn load_checked(vault_dir: &Path, template: &str, sha256: &str) -> io::Result<Option<Reduced>> {
+    match read_stored(vault_dir, template)? {
+        Some(b) if sha256_hex(&b) == sha256 => parse_stored(&b).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Delete the stored document (none is not an error).

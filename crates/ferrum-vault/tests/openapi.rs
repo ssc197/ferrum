@@ -321,6 +321,27 @@ fn save_and_load_round_trip_privately() {
 }
 
 #[test]
+fn load_checked_refuses_bytes_that_do_not_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = reduce(&fixture()).unwrap();
+    let sha = save(dir.path(), "loremapi", &r).unwrap();
+    let bytes = std::fs::read(path(dir.path(), "loremapi").unwrap()).unwrap();
+    assert_eq!(sha, sha256_hex(&bytes));
+    assert_eq!(load_checked(dir.path(), "loremapi", &sha).unwrap(), Some(r.clone()));
+    assert_eq!(load_checked(dir.path(), "loremapi", &sha256_hex(b"another document")).unwrap(), None);
+    assert_eq!(load_checked(dir.path(), "loremapi", "").unwrap(), None);
+    // Changed after the digest was taken: no document.
+    save(dir.path(), "loremapi", &reduce(&many(2)).unwrap()).unwrap();
+    assert_eq!(load_checked(dir.path(), "loremapi", &sha).unwrap(), None);
+    // None stored: none; an invalid name: Err, as `path`.
+    assert_eq!(load_checked(dir.path(), "other", &sha).unwrap(), None);
+    assert!(load_checked(dir.path(), "../x", &sha).is_err());
+    // The bytes are read once: a regular file of at most 16 MiB, as `load`.
+    std::fs::create_dir_all(path(dir.path(), "adir").unwrap()).unwrap();
+    assert!(load_checked(dir.path(), "adir", &sha).is_err());
+}
+
+#[test]
 fn path_never_leaves_the_vault_directory() {
     let dir = tempfile::tempdir().unwrap();
     for bad in ["../x", "../../etc/passwd", "a/b", "a\\b", "", "Upper", "x.json/..", "..", &"a".repeat(33)] {

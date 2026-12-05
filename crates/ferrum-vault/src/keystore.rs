@@ -268,6 +268,8 @@ impl KeyStore for BothItems<'_> {
 #[derive(Default)]
 pub struct MemoryKeyStore {
     item: Mutex<Option<Vec<u8>>>,
+    /// `load` calls, answered or not.
+    loads: std::sync::atomic::AtomicUsize,
     unavailable: Option<String>,
     fail_store: std::sync::atomic::AtomicBool,
 }
@@ -285,6 +287,12 @@ impl MemoryKeyStore {
     /// Make the next `store` calls fail (`true`) or work again.
     pub fn fail_store(&self, on: bool) {
         self.fail_store.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many times `load` was called (an agent's call must never add one). A legacy
+    /// item is its own `MemoryKeyStore` behind a `MigratingKeyStore`, with its own count.
+    pub fn loads(&self) -> usize {
+        self.loads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The raw item (tests compare keys).
@@ -308,6 +316,7 @@ impl std::fmt::Debug for MemoryKeyStore {
 
 impl KeyStore for MemoryKeyStore {
     fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.check()?;
         Ok(self.item.lock().unwrap_or_else(|e| e.into_inner()).clone().map(Zeroizing::new))
     }

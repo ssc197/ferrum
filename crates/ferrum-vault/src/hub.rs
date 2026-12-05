@@ -302,7 +302,7 @@ pub(crate) fn is_format_char(c: char) -> bool {
 
 /// An agent-supplied name, made safe to put in a message (which may reach a log or a tool
 /// row): at most 32 characters, control and display-changing characters replaced by `?`.
-fn shown(s: &str) -> String {
+pub(crate) fn shown(s: &str) -> String {
     let mut out: String = s.chars().take(32).map(|c| if c.is_control() || is_format_char(c) { '?' } else { c }).collect();
     if s.chars().nth(32).is_some() {
         out.push_str("...");
