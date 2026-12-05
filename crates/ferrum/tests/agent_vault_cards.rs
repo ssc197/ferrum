@@ -738,6 +738,41 @@ fn show_all_and_open_request() {
     assert!(srv.requests().is_empty());
 }
 
+/// A body line of wide-rendering characters (Hebrew is wider
+/// than a code cell) then an ASCII tail is wrapped by its measured width: every painted row of
+/// the block ends inside the block, and the tail is painted, collapsed and after Show All.
+#[test]
+fn a_wide_body_line_is_never_clipped_out_of_sight() {
+    let srv = server();
+    let mut b = body_of_lines(16);
+    b["a"] = json!(format!("{}TAIL", "\u{5d0}".repeat(80)));
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(b), 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{}{}{}key left\nkey left\nkey enter\nsettle\n{}{}{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "c.json"),
+        paint_dump(&e, "p.json"),
+        dump(&e, "x.json"),
+        paint_dump(&e, "q.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    for (st, painted) in [("c.json", "p.json"), ("x.json", "q.json")] {
+        let block = rect(&view_card(&state(&e, st), 1)["block"]);
+        let all: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join(painted)).unwrap()).unwrap();
+        let inside: Vec<&Value> = all.iter().filter(|i| i["kind"] == "text" && rect(&i["clip"]) == block).collect();
+        assert!(!inside.is_empty(), "{painted}: no text in the block {block:?}");
+        for t in &inside {
+            let right = t["x"].as_f64().unwrap() + t["width"].as_f64().unwrap();
+            assert!(right <= block[0] + block[2] + 0.5, "{painted}: a row runs past the block ({right} > {}): {}", block[0] + block[2], t["text"]);
+        }
+        assert!(inside.iter().any(|t| t["text"].as_str().unwrap_or("").contains("TAIL")), "{painted}: the tail is painted");
+    }
+    assert!(card(&state(&e, "x.json"), 0)["connection"]["hiddenLines"] == 0, "Show All was pressed");
+}
+
 /// Nothing painted and nothing in the request tab holds a key or the header that
 /// carries it.
 #[test]
@@ -871,6 +906,61 @@ fn a_card_for_another_agent_gets_a_toast() {
     assert!(srv.requests().is_empty());
 }
 
+/// A card shown, then hidden by another agent's chat long past
+/// its guard, is armed again when it comes back at the same place (`agent.showPermission`
+/// switches back to its agent): a press at once on Allow
+/// Once is held; after the guard the same press allows it (it is Allow Once that is hit).
+#[test]
+fn a_card_shown_again_is_armed_again() {
+    let setup = |srv: &FakeServer| {
+        let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
+        let bin = e.root.join("bin");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-codex"), bin.join("codex")).unwrap();
+        std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "codex here"}]]}).to_string()).unwrap();
+        let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+        settings["ferrum.agent.addedAgents"] = json!(["claude-code", "codex"]);
+        std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+        e
+    };
+    let shown = |e: &agent_env::Env| {
+        format!(
+            "{}{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\n{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{PAST_GUARD}settle\n{}",
+            unlock_lines(),
+            dump(e, "s.json")
+        )
+    };
+    let pick = |name: &str| format!("cmd workbench.action.chat.selectAgent\nwait 200\ntype {name}\nwait 200\nkey enter\n");
+    let srv = server();
+    let e = setup(&srv);
+    go(&e, &format!("{}cmd agent.denyPermission {{\"id\": 1}}\n{}", shown(&e), turn_done(0)));
+    let allow = rect(&option(&view_card(&state(&e, "s.json"), 1), "Allow Once")["rect"]);
+    let srv = server();
+    let e = setup(&srv);
+    let s = format!(
+        "{}{}settle\n{}advance 2000\nsettle\n{}{}wait 300\nsettle\n{}{PAST_GUARD}{}wait-for 20000 /vault/hub/calls == 0\n{}{}",
+        shown(&e),
+        pick("Codex"),
+        dump(&e, "o.json"),
+        cmd("agent.showPermission", json!({"id": 1})),
+        click(allow),
+        dump(&e, "h.json"),
+        click(allow),
+        dump(&e, "a.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let o = state(&e, "o.json");
+    assert_eq!(o["agent"]["selected"], "codex", "the card was hidden");
+    assert_eq!(card(&o, 0)["answer"], Value::Null, "the card still waits while hidden: {}", o["vault"]["hub"]);
+    let h = state(&e, "h.json");
+    assert_eq!(h["agent"]["selected"], "claude-code");
+    assert_eq!(card(&h, 0)["answer"], Value::Null, "the guard held the press: {}", card(&h, 0));
+    assert_eq!(rect(&option(&view_card(&h, 1), "Allow Once")["rect"]), allow, "back at the same place");
+    assert_eq!(hub_of(&h)["decides"], 0);
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Allowed once and sent");
+    assert_eq!(srv.requests().len(), 1);
+}
+
 /// After the allow the card is one row that says what happened, and the
 /// transcript's tool row (the bridge's `tool_row_done`) says the status.
 #[test]
@@ -942,6 +1032,38 @@ fn an_allow_that_was_not_sent_never_reads_allow_once() {
     let label = card(&a, 0)["answer"].as_str().unwrap_or("").to_string();
     assert!(!label.is_empty() && !label.contains("Allow Once") && label != "Allowed once and sent", "{label}");
     assert!(label.starts_with("Allowed once"), "it says the user allowed it: {label}");
+    // The final words, not the "sending" ones (nothing listens there)
+    assert_eq!(label, "Allowed once, but not sent: the connection failed (connect_failed)");
+}
+
+/// An allowed write that Stop cancels while it is on the wire
+/// may have gone out: the card never says "not sent", it says Ferrum could not confirm, and
+/// the agent is told it may have been applied (never a plain `cancelled`).
+#[test]
+fn a_write_stopped_while_it_runs_never_reads_not_sent() {
+    let srv = server();
+    let mut f = fetch("tst", "POST", "/slow", Some(body()), 41);
+    f["mcp_call"]["arguments"]["query"] = json!({"ms": 4000});
+    let e = claude_and_vault(json!({"turns": [[f]]}), &srv.origin());
+    let s = format!(
+        "{}{PAST_GUARD}{}wait 1500
+cmd workbench.action.chat.cancel
+wait-for 10000 /agent/cards/0/answer != null
+wait 500
+settle
+{}{}",
+        until_cards(1),
+        cmd("agent.test.answer", json!({"id": 1, "option": 1})),
+        dump(&e, "a.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    assert_eq!(srv.requests().len(), 1, "the write went out");
+    let label = card(&state(&e, "a.json"), 0)["answer"].as_str().unwrap_or("").to_string();
+    assert!(!label.contains("not sent") && label.contains("could not confirm"), "{label}");
+    // the agent is never told nothing was sent (Stop answered its call before the service did)
+    let told = claude_log(&e).iter().filter(|l| l.to_string().contains("\"id\":41")).map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(!told.contains("nothing was sent") && !told.contains("the call was cancelled"), "{told}");
 }
 
 /// A user keybinding to `vault.openRequest` with

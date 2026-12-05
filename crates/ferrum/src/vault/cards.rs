@@ -177,6 +177,11 @@ pub const DENIED: &str = "Denied";
 pub const SENT: &str = "Allowed once and sent";
 const SENDING: &str = "Allowed once: sending\u{2026}";
 const GRANT: &str = "Reads allowed in this folder";
+/// A reads grant the user chose whose request the service has not confirmed sent (the grant
+/// may not be stored): it never says reads are allowed.
+const ASKED_GRANT: &str = "Asked to allow reads in this folder";
+/// A reads grant the service refused, or that never reached it: nothing was stored.
+const NOT_GRANTED: &str = "Reads in this folder not allowed";
 
 /// The Ferrum-checked fact of the body lines a card does not show ("28 more lines not
 /// shown"): none while expanded or when every line shows.
@@ -270,6 +275,36 @@ fn wrap_mono(s: &str, per_row: usize) -> Vec<String> {
     rows
 }
 
+/// `rows` (cut by cells) cut again where a row is wider than `w` as painted: fallback fonts
+/// draw some characters wider than a code cell (Hebrew, emoji), and the block clips at its
+/// edge, so a row is split by its measured width until nothing runs past.
+/// An ASCII row is exactly its cells wide and is not measured.
+fn fit_rows(cx: &mut Cx, rows: Vec<String>, size: f32, w: f32) -> Vec<String> {
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        if r.is_ascii() {
+            out.push(r);
+            continue;
+        }
+        let mut rest: Vec<char> = r.chars().collect();
+        let width = |cx: &mut Cx, c: &[char]| cx.text().shape(&c.iter().collect::<String>(), FontId::MONO, size, Color::WHITE).width();
+        loop {
+            if rest.len() <= 1 || width(cx, &rest) <= w {
+                out.push(rest.iter().collect());
+                break;
+            }
+            let (mut lo, mut hi) = (1usize, rest.len() - 1);
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if width(cx, &rest[..mid]) <= w { lo = mid } else { hi = mid - 1 }
+            }
+            out.push(rest[..lo].iter().collect());
+            rest.drain(..lo);
+        }
+    }
+    out
+}
+
 /// `text` wrapped to `w` in `font` at `size`: at a space when one fits, else at a character
 /// (nothing runs past `w`, so nothing is clipped out of sight).
 fn wrap_ui(cx: &mut Cx, text: &str, font: FontId, size: f32, w: f32) -> Vec<String> {
@@ -337,13 +372,15 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
     let lh = m.px(18.0);
     let adv = cx.text().shape("0", FontId::MONO, code, Color::WHITE).width().max(1.0);
     let per_row = (((inner - m.px(20.0)) / adv).floor() as usize).max(8);
+    // (a row of characters drawn wider than a cell is cut again by its measured width)
     let shown = if expanded { c.body.len() } else { c.body.len().min(BODY_LINES) };
-    let mut rows: Vec<(String, u8)> = wrap_mono(&format!("{} {}", c.method, c.url), per_row).into_iter().map(|t| (t, 0)).collect();
+    let room = inner - m.px(20.0);
+    let mut rows: Vec<(String, u8)> = fit_rows(cx, wrap_mono(&format!("{} {}", c.method, c.url), per_row), code, room).into_iter().map(|t| (t, 0)).collect();
     for (k, v) in &c.headers {
-        rows.extend(wrap_mono(&format!("{k}: {v}"), per_row).into_iter().map(|t| (t, 1)));
+        rows.extend(fit_rows(cx, wrap_mono(&format!("{k}: {v}"), per_row), code, room).into_iter().map(|t| (t, 1)));
     }
     for l in &c.body[..shown] {
-        rows.extend(wrap_mono(l, per_row).into_iter().map(|t| (t, 2)));
+        rows.extend(fit_rows(cx, wrap_mono(l, per_row), code, room).into_iter().map(|t| (t, 2)));
     }
     let block = Rect::new(x, y, inner, rows.len() as f32 * lh + m.px(16.0));
     hits.block = block;
@@ -513,29 +550,54 @@ pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
     }
     Some(match choice {
         Choice::Deny => DENIED.to_string(),
-        Choice::AllowReadsInFolder => format!("{GRANT}: sending\u{2026}"),
+        Choice::AllowReadsInFolder => "Allowing reads in this folder: sending\u{2026}".to_string(),
         _ => SENDING.to_string(),
     })
 }
 
-/// The words of an allowed card once the service answered its decision: sent, or why not.
-fn decided_label(choice: &Choice, r: &Result<Outcome, Failure>) -> String {
-    let what = if *choice == Choice::AllowReadsInFolder { GRANT } else { "Allowed once" };
-    match r {
-        Ok(Outcome::Hub(HubReply::Result(_))) if what == GRANT => format!("{GRANT}, and sent"),
-        Ok(Outcome::Hub(HubReply::Result(_))) => SENT.to_string(),
-        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "denied" => format!("{what}, but not sent: Ferrum refused it"),
-        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "cancelled" => format!("{what}, but not sent (cancelled)"),
-        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "vault_locked" => format!("{what}, but not sent: the vault is locked"),
-        Ok(Outcome::Hub(HubReply::Error { code, .. })) => format!("{what}; the request failed ({})", one_line(&code.chars().take(40).collect::<String>())),
-        _ => format!("{what}; Ferrum could not confirm it was sent"),
+/// The words of an allowed card once the service answered its decision:
+/// "not sent" only for the answers given before anything left Ferrum; a request that may have
+/// gone out (lost, timed out, cancelled while running, or an answer this build does not know)
+/// says Ferrum could not confirm whether it was sent; one the server answered says it was
+/// sent. A reads grant is "allowed" only once its request was sent (a refused one stored
+/// nothing). `write`: the card's request changes something.
+fn decided_label(choice: &Choice, write: bool, r: &Result<Outcome, Failure>) -> String {
+    let grant = *choice == Choice::AllowReadsInFolder;
+    let sent = if grant { format!("{GRANT}, and sent") } else { SENT.to_string() };
+    let what = if grant { ASKED_GRANT } else { "Allowed once" };
+    let unsure = format!("{what}; Ferrum could not confirm whether it was sent");
+    let Ok(Outcome::Hub(reply)) = r else { return unsure };
+    let (code, message) = match reply {
+        HubReply::Result(_) => return sent,
+        HubReply::Error { code, message } => (code.as_str(), message.as_str()),
+        HubReply::NeedsCard(_) => return unsure,
+    };
+    let shown = one_line(&code.chars().take(40).collect::<String>());
+    match code {
+        "denied" | "unknown_connection" | "off_in_this_folder" if grant => format!("{NOT_GRANTED}, and not sent: Ferrum refused it"),
+        "denied" => format!("{what}, but not sent: Ferrum refused it"),
+        "unknown_connection" | "off_in_this_folder" | "not_allowed" | "bad_path" | "bad_header" | "bad_request" | "secret_in_request" | "read_only_mode" => {
+            format!("{what}, but not sent: Ferrum refused it ({shown})")
+        }
+        "vault_locked" => format!("{what}, but not sent: the vault is locked"),
+        "no_keys" => format!("{what}, but not sent: the connection has no keys"),
+        "cancelled" if message == ferrum_vault::service::NOT_WAITING => format!("{what}, but not sent (cancelled)"),
+        "connect_failed" if write => format!("{what}, but not sent: the connection failed ({shown})"),
+        "connection_lost" | "timeout" => format!("{what}; Ferrum could not confirm whether it was sent or applied ({shown})"),
+        "too_large" | "unsupported_encoding" => format!("{sent}; its answer could not be used ({shown})"),
+        "rate_limited" => format!("{what}; rate limited, try again later"),
+        "tls_failed" => format!("{what}; the secure connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
+        _ => format!("{unsure} ({shown})"),
     }
 }
 
-/// An allowed card whose request was not sent (its call ended in Ferrum first).
+/// An allowed card whose request was not sent (its call ended in Ferrum first; a reads grant
+/// asked for was not stored).
 fn not_sent_label(choice: &Choice) -> String {
-    let what = if *choice == Choice::AllowReadsInFolder { GRANT } else { "Allowed once" };
-    format!("{what}, but not sent (the request ended in Ferrum)")
+    if *choice == Choice::AllowReadsInFolder {
+        return format!("{NOT_GRANTED}, and not sent (the request ended in Ferrum)");
+    }
+    "Allowed once, but not sent (the request ended in Ferrum)".to_string()
 }
 
 /// Card `prompt` of connection `conn` now says `text` (its answer's true words).
@@ -666,10 +728,10 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     }
     hub::deciding(wb, conn, req);
     hub::decide_sent(wb);
-    let (c, rpc, ch) = (conn.to_string(), call.rpc_id.clone(), choice.clone());
+    let (c, rpc, ch, write) = (conn.to_string(), call.rpc_id.clone(), choice.clone(), card.write);
     super::send(wb, Command::HubDecide { call: call.svc, decision }, move |wb, _cx, r| {
         // what happened, from the service's own answer (also when the call ended meanwhile)
-        let label = unsent.then(|| decided_label(&ch, &r));
+        let label = unsent.then(|| decided_label(&ch, write, &r));
         hub::decided(wb, &c, req, &rpc, r);
         if let Some(l) = label {
             relabel(wb, &c, prompt, l);
@@ -870,14 +932,59 @@ mod tests {
         let sending = answered_label(&c, &Choice::AllowOnce).unwrap();
         assert!(sending.starts_with("Allowed once") && !sending.contains("Allow Once"));
         let ok: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Result(serde_json::json!({"status": 201}))));
-        assert_eq!(decided_label(&Choice::AllowOnce, &ok), SENT);
-        assert_eq!(decided_label(&Choice::AllowReadsInFolder, &ok), "Reads allowed in this folder, and sent");
+        assert_eq!(decided_label(&Choice::AllowOnce, true, &ok), SENT); // The card's write flag is passed
+        assert_eq!(decided_label(&Choice::AllowReadsInFolder, false, &ok), "Reads allowed in this folder, and sent"); // The card's write flag is passed
         for code in ["denied", "cancelled", "vault_locked", "network\n"] {
             let r: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: "m".into() }));
-            let l = decided_label(&Choice::AllowOnce, &r);
+            let l = decided_label(&Choice::AllowOnce, true, &r); // The card's write flag is passed
             assert!(l.starts_with("Allowed once") && l != SENT && !l.contains('\n'), "{l}");
         }
         assert!(not_sent_label(&Choice::AllowOnce).contains("not sent"));
+        // Every code the service can answer an allowed
+        // call with gets true words. "Not sent" only where nothing left; a request that may
+        // have gone out says Ferrum could not confirm; one that was answered says it was sent.
+        let e = |code: &str, message: &str| -> Result<Outcome, Failure> { Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: message.into() })) };
+        let gone = ferrum_vault::service::NOT_WAITING;
+        let not_sent = [
+            ("unknown_connection", "m"), ("off_in_this_folder", "m"), ("no_keys", "m"), ("vault_locked", "m"), ("not_allowed", "m"),
+            ("bad_path", "m"), ("bad_header", "m"), ("bad_request", "m"), ("secret_in_request", "m"), ("denied", "m"),
+            ("read_only_mode", "m"), ("cancelled", gone),
+        ];
+        for (code, msg) in not_sent {
+            for write in [true, false] {
+                let l = decided_label(&Choice::AllowOnce, write, &e(code, msg));
+                assert!(l.starts_with("Allowed once, but not sent") && !l.contains("sent;"), "{code}: {l}");
+            }
+        }
+        let unsure = [("connection_lost", "m"), ("timeout", "m"), ("cancelled", "the call was cancelled"), ("tls_failed", "m"), ("plan_changed", "m"), ("something_new", "m")];
+        for (code, msg) in unsure {
+            for write in [true, false] {
+                let l = decided_label(&Choice::AllowOnce, write, &e(code, msg));
+                assert!(l.starts_with("Allowed once;") && l.contains("could not confirm") && !l.contains("not sent"), "{code}: {l}");
+            }
+        }
+        for code in ["connection_lost", "timeout"] {
+            let l = decided_label(&Choice::AllowOnce, true, &e(code, "m"));
+            assert!(l.contains("could not confirm whether it was sent or applied"), "{l}");
+        }
+        for code in ["too_large", "unsupported_encoding"] {
+            let l = decided_label(&Choice::AllowOnce, true, &e(code, "m"));
+            assert!(l.starts_with("Allowed once and sent;") && l.contains("answer could not be used") && l.contains(code), "{l}");
+        }
+        // connect_failed: a write never connected (a lost write is connection_lost), so it
+        assert!(decided_label(&Choice::AllowOnce, true, &e("connect_failed", "m")).starts_with("Allowed once, but not sent"));
+        assert!(decided_label(&Choice::AllowOnce, false, &e("connect_failed", "m")).contains("could not confirm"));
+        let l = decided_label(&Choice::AllowOnce, true, &e("rate_limited", "m"));
+        assert!(l.starts_with("Allowed once") && l.contains("rate limited") && l != SENT, "{l}");
+        assert!(decided_label(&Choice::AllowOnce, true, &Err(Failure { code: ferrum_vault::service::FailureCode::Gone, message: "m".into() })).contains("could not confirm"));
+        // A refused reads grant stored nothing: it never says reads are allowed.
+        for code in ["denied", "unknown_connection", "off_in_this_folder", "vault_locked", "no_keys", "connection_lost", "cancelled"] {
+            let l = decided_label(&Choice::AllowReadsInFolder, false, &e(code, gone));
+            assert!(!l.contains("Reads allowed"), "{code}: {l}");
+        }
+        assert!(decided_label(&Choice::AllowReadsInFolder, false, &e("denied", "m")).starts_with("Reads in this folder not allowed"));
+        assert!(!not_sent_label(&Choice::AllowReadsInFolder).contains("Reads allowed"));
+        assert!(!answered_label(&c, &Choice::AllowReadsInFolder).unwrap().contains("Reads allowed"));
     }
 
     #[test]

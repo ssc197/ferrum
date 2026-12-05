@@ -547,8 +547,10 @@ const CHANGED_SINCE: &str = "the connection changed since you approved; nothing 
 const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
 const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
 const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
-const NOT_WAITING: &str = "the request is no longer waiting";
+/// The answer to a decision on a call that no longer waits: nothing was sent.
+pub const NOT_WAITING: &str = "the request is no longer waiting";
 const CANCELLED: &str = "the call was cancelled";
+const CANCELLED_MAY_HAVE_BEEN_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
 /// `fetch` calls running at once over all chats; one more is refused (`rate_limited`), so an
 /// agent's loop cannot queue unbounded work (the engine runs at most 8 at a time).
@@ -565,6 +567,18 @@ fn clean(s: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+/// The answer of a running `fetch` that is cancelled (Stop, the chat closed, the turn ended,
+/// a lock, Vault off). Its request was handed to the engine and may be on the wire already
+/// (the engine checks the cancel only before each send), so a write is `connection_lost`:
+/// it may have been applied, and nobody is told it was not sent. A read
+/// changes nothing and is `cancelled`.
+fn cancelled_running(write: bool) -> HubReply {
+    if write {
+        return HubReply::of(Err(hub_tools::tool_error(ToolCode::ConnectionLost, CANCELLED_MAY_HAVE_BEEN_SENT)));
+    }
+    HubReply::of(Err(hub_tools::tool_error(ToolCode::Cancelled, CANCELLED)))
 }
 
 /// An engine error as a tool error: only the tool error codes. The engine's two codes outside
@@ -1352,8 +1366,7 @@ impl State {
         let running = std::mem::take(&mut self.fetches);
         for (id, r) in &running {
             r.cancel.store(true, Ordering::SeqCst);
-            let reply = HubReply::of(Err(hub_tools::tool_error(ToolCode::Cancelled, CANCELLED)));
-            self.out.push(Event::Finished { id: *id, result: Ok(Outcome::Hub(reply)) });
+            self.out.push(Event::Finished { id: *id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
         }
         !running.is_empty()
     }
@@ -1367,8 +1380,7 @@ impl State {
         for id in ids {
             if let Some(r) = self.fetches.remove(&id) {
                 r.cancel.store(true, Ordering::SeqCst);
-                let reply = HubReply::of(Err(hub_tools::tool_error(ToolCode::Cancelled, CANCELLED)));
-                self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
+                self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
             }
         }
     }

@@ -40,6 +40,7 @@ const NO_GRANT: &str = "reads in this folder cannot be allowed for this request;
 const WAITING: &str = "too many requests are waiting for you";
 const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
 const GONE: &str = "the request is no longer waiting";
+const CANCELLED_WHILE_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
 
 fn serial() -> MutexGuard<'static, ()> {
@@ -670,6 +671,56 @@ fn cancel_before_and_during_the_request() {
     std::thread::sleep(Duration::from_millis(2200));
     while let Ok(e) = f.rx.try_recv() {
         assert!(!matches!(e, Event::Finished { id, .. } if id == decide), "a second answer");
+    }
+}
+
+/// "not sent" is said only when Ferrum knows nothing left. An
+/// allowed write cancelled while it runs (Stop, the chat closed, the turn ended) may have gone
+/// out already: it is answered `connection_lost` (may have been applied), never `cancelled`;
+/// a write cancelled before it was decided is still `cancelled` (nothing was sent).
+#[test]
+fn a_write_cancelled_while_it_runs_may_have_been_sent() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    assert!(matches!(f.run(Command::HubCancel { call: c.call }), Ok(Outcome::Done)));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()), "never started: not sent");
+    assert!(f.server.requests().is_empty());
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/slow", "query": {"ms": 2000}, "body": {"a": 1}})));
+    let decide = f.s.send(Command::HubDecide { call: c.call, decision: CardDecision::AllowOnce });
+    let t = Instant::now();
+    while f.server.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the request never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t = Instant::now();
+    f.s.send(Command::HubCancel { call: c.call });
+    match f.wait(decide) {
+        Ok(Outcome::Hub(HubReply::Error { code, message })) => assert_eq!((code.as_str(), message.as_str()), ("connection_lost", CANCELLED_WHILE_SENT)),
+        other => panic!("expected connection_lost, got {other:?}"),
+    }
+    assert!(t.elapsed() < Duration::from_millis(2500), "{:?}", t.elapsed());
+    assert_eq!(f.server.requests().len(), 1, "the write went out");
+    std::thread::sleep(Duration::from_millis(2200));
+    while let Ok(e) = f.rx.try_recv() {
+        assert!(!matches!(e, Event::Finished { id, .. } if id == decide), "a second answer");
+    }
+}
+
+/// The same for a lock (every running call is cancelled): a running write may have been sent.
+#[test]
+fn a_lock_during_a_write_says_it_may_have_been_sent() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/slow", "query": {"ms": 1500}, "body": {"a": 1}})));
+    let decide = f.s.send(Command::HubDecide { call: c.call, decision: CardDecision::AllowOnce });
+    let t = Instant::now();
+    while f.server.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the request never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.s.send(Command::Lock);
+    match f.wait(decide) {
+        Ok(Outcome::Hub(HubReply::Error { code, message })) => assert_eq!((code.as_str(), message.as_str()), ("connection_lost", CANCELLED_WHILE_SENT)),
+        other => panic!("expected connection_lost, got {other:?}"),
     }
 }
 

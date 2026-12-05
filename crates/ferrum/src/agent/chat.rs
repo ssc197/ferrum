@@ -238,6 +238,10 @@ pub struct ChatView {
     /// What each card looked like when last painted (content signature, place on screen):
     /// any change re-arms its input guard.
     card_layout: HashMap<CardId, (u64, [i32; 4])>,
+    /// The window frame each card was last painted in: a card not painted in the frame
+    /// before (another agent's chat, another view, scrolled away) is armed again when it is
+    /// back, at the same place too.
+    card_frame: HashMap<CardId, u64>,
     catchup_open: bool,
     last_width: f32,
     session_seen: Option<String>,
@@ -334,6 +338,7 @@ impl ChatView {
             card_moved: None,
             drop_hover: false,
             card_layout: HashMap::new(),
+            card_frame: HashMap::new(),
             catchup_open: false,
             last_width: 0.0,
             session_seen: None,
@@ -1733,7 +1738,10 @@ impl SidebarView for ChatView {
                 }
             }
             Event::TextInput(t) => {
-                if let Some(Act::CardField(pid)) = self.focus.clone() {
+                // (only into a field on screen, as the key branch: never a hidden card's)
+                if let Some(Act::CardField(pid)) = self.focus.clone()
+                    && self.focus_index().is_some()
+                {
                     self.edit_field(wb, pid, Some(t), now);
                     cx.request_redraw();
                     return true;
@@ -1862,16 +1870,8 @@ impl ChatView {
         if c.answer.is_some() || !c.prompt.connection.as_ref().is_some_and(|k| k.typed_env.is_some()) {
             return;
         }
-        match text {
-            // a paste that does not fit types nothing (never a cut that could match)
-            Some(t) if c.typed.chars().count() + t.chars().count() > crate::vault::cards::FIELD_CHARS => return,
-            Some(t) => c.typed.push_str(t),
-            None => {
-                c.typed.pop();
-            }
-        }
-        if c.shown_at.is_some() {
-            c.shown_at = Some(now);
+        if !type_into(&mut c.typed, &mut c.shown_at, text, now) {
+            return;
         }
         self.card_moved = None;
         wb.agent.chat_dirty = true;
@@ -3047,6 +3047,12 @@ impl ChatView {
                             // (a request card's typed name too: typing into its field re-arms it)
                             let key = (c.prompt.sig ^ typed_hash(&c.typed), [x.round() as i32, y.round() as i32, cw.round() as i32, hh]);
                             if c.answer.is_none() && self.card_layout.insert(*pid, key).is_some_and(|old| old != key) {
+                                rearm.push(*pid);
+                            }
+                            // (back on screen after frames without it: armed again)
+                            let frame = wb.frame_count;
+                            let gone = self.card_frame.insert(*pid, frame).is_some_and(|f| f.saturating_add(1) < frame);
+                            if c.answer.is_none() && gone && !rearm.contains(pid) {
                                 rearm.push(*pid);
                             }
                             let mut c = c;
@@ -4340,8 +4346,48 @@ fn paint_command_card(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c
     }
 }
 
+/// One edit of a request card's typed field (`text`: typed or pasted; None: Backspace), and
+/// the card's input guard armed again at `now` in the handler itself: a keystroke and a press
+/// handled in one batch before any paint never count.
+/// False: nothing changed (a paste that does not fit types nothing, never a cut that could
+/// match).
+fn type_into(typed: &mut String, shown_at: &mut Option<Duration>, text: Option<&str>, now: Duration) -> bool {
+    match text {
+        Some(t) if typed.chars().count() + t.chars().count() > crate::vault::cards::FIELD_CHARS => return false,
+        Some(t) => typed.push_str(t),
+        None => {
+            typed.pop();
+        }
+    }
+    if shown_at.is_some() {
+        *shown_at = Some(now);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    /// Every edit of the typed field arms the guard at once, in
+    /// the handler (no paint between the keystroke and a press); a paste that does not fit
+    /// types nothing and arms nothing.
+    #[test]
+    fn an_edit_of_the_typed_field_arms_the_guard_at_once() {
+        let (mut typed, mut shown) = (String::new(), Some(Duration::from_secs(1)));
+        assert!(super::type_into(&mut typed, &mut shown, Some("pro"), Duration::from_secs(9)));
+        assert_eq!((typed.as_str(), shown), ("pro", Some(Duration::from_secs(9))));
+        assert!(super::type_into(&mut typed, &mut shown, None, Duration::from_secs(12)));
+        assert_eq!((typed.as_str(), shown), ("pr", Some(Duration::from_secs(12))));
+        let long = "x".repeat(crate::vault::cards::FIELD_CHARS);
+        assert!(!super::type_into(&mut typed, &mut shown, Some(&long), Duration::from_secs(20)));
+        assert_eq!((typed.as_str(), shown), ("pr", Some(Duration::from_secs(12))));
+        // a card never on screen has no guard to arm yet (its first paint starts it)
+        let mut never = None;
+        assert!(super::type_into(&mut typed, &mut never, Some("o"), Duration::from_secs(30)));
+        assert_eq!(never, None);
+    }
+
     /// The folder is stripped only where a path starts, never inside another path.
     #[test]
     fn shorten_paths_is_a_prefix_strip() {
