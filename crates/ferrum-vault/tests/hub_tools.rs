@@ -679,6 +679,38 @@ fn tool_answers_hold_no_secret() {
     }
 }
 
+/// List and describe run without a card and carry text the user
+/// typed. A key pasted into a template's description, its notes, an instance's label or a
+/// variable comes out masked in both answers.
+#[test]
+fn a_key_pasted_into_user_text_is_masked() {
+    let mut f = Fx::new();
+    let [(_, u), (_, p)] = keys(1);
+    let mut t = catalogs();
+    t.description = format!("Use {p} first");
+    t.notes = format!("The public key is {u}; the token is {TOKEN}.");
+    f.run(replace_t(t)).unwrap();
+    let mut i = Instance::new(&reference("catalogs/catalog/stage"));
+    i.label = Some(format!("Catalog {u}"));
+    i.vars.insert("region".into(), p.clone());
+    f.run(save_i(i, &[])).unwrap();
+    let mut answers = Vec::new();
+    for args in [json!({}), json!({"project": "*"}), json!({"template": "catalogs"}), json!({"query": "coun"})] {
+        answers.push(ok(f.list(args)));
+    }
+    answers.push(ok(f.describe(json!({"template": "catalogs"}))));
+    let all = answers.iter().map(text).collect::<Vec<_>>().join("\n");
+    assert!(all.contains("Use [masked:catalogs/catalog/stage#secret_key] first"), "the description is masked in place");
+    assert!(all.contains("Catalog [masked:catalogs/catalog/stage#public_key]"), "the label is masked in place");
+    assert!(all.contains("[masked:orders/secretshop/stage#token]"), "the notes are masked");
+    assert!(!all.contains("zq7canary"), "an answer holds the leak oracle");
+    for s in [u, p, TOKEN.to_string()] {
+        for n in needles(&s) {
+            assert!(!all.contains(&n), "a form of a pasted key in a tool answer");
+        }
+    }
+}
+
 #[test]
 fn describe_reports_what_was_cut() {
     let mut f = Fx::new();

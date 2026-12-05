@@ -666,6 +666,16 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
     }
 }
 
+/// `v` with every string, object member names included, masked.
+fn mask_strings(v: Value, masker: &crate::engine::Masker) -> Value {
+    match v {
+        Value::String(s) => Value::String(masker.mask_text(&s).0),
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| mask_strings(x, masker)).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (masker.mask_text(&k).0, mask_strings(x, masker))).collect()),
+        other => other,
+    }
+}
+
 /// A response as the agent gets it: labelled as data, the listed headers (masked by
 /// the engine; a repeated name joined with ", "), the text body (masked and cut by the
 /// engine) or `null` with the engine's note under `binary`.
@@ -2998,7 +3008,7 @@ impl State {
         let copy = self.copy_now().unwrap_or_default();
         let (model, folders) = seal::effective(&copy, &self.conns, &self.folders);
         let folder = call.folder.as_deref();
-        Some(HubReply::of(match &call.tool {
+        let answer = match &call.tool {
             ToolCall::List(a) => hub_tools::list(&model, &folders, folder, &self.facts(&copy), a),
             ToolCall::Describe(a) => {
                 // The document of a template on for the folder only (no read for any other).
@@ -3007,6 +3017,21 @@ impl State {
                 hub_tools::describe(&model, &folders, folder, doc.as_deref(), a)
             }
             ToolCall::Fetch(a) => return self.fetch(id, call, a, &copy, &model, &folders),
+        };
+        // Both answers run without a card and carry text the user typed (descriptions, notes,
+        // labels, variables): every string in them, member names too, goes through the masker
+        // of every key in the vault, so a key pasted into such a text comes out masked. No
+        // masker (it could not be built): nothing is answered.
+        let masker = match self.engine() {
+            Ok(e) => e.masker(),
+            Err(_) => return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED)))),
+        };
+        if masker.is_broken() {
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED))));
+        }
+        Some(HubReply::of(match answer {
+            Ok(v) => Ok(mask_strings(v, &masker)),
+            Err((code, message)) => Err((code, masker.mask_text(&message).0)),
         }))
     }
 
