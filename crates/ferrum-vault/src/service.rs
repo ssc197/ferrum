@@ -28,8 +28,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::engine::{
-    Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, ExactGate, Prepared, RateSpec,
-    ReadPolicy, Response, SharedSecrets, Target, needs_approval,
+    Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Clock, Code, Engine, EngineConfig, ExactGate, METHOD_OVERRIDE_HEADERS, Prepared,
+    RateSpec, ReadPolicy, Response, SharedSecrets, Target, needs_approval,
 };
 use crate::hub::{FetchArgs, ToolCall, shown};
 use crate::hub_tools::{self, ToolCode};
@@ -190,6 +190,20 @@ pub enum Command {
     /// snapshot; a `fetch` that runs finishes when its engine worker does (or as `cancelled`
     /// on Lock and when the service ends), every other `fetch` at once.
     HubCall(Box<HubCall>),
+    /// The user's answer to a `fetch` that finished with [`HubReply::NeedsCard`] (`call`: that
+    /// `HubCall`'s id). It answers, with `Outcome::Hub`, as the `fetch` would have: at once
+    /// (`denied`, an error, or `cancelled` for a call that is not waiting: unknown, already
+    /// decided, cancelled, or of a closed chat), or when its engine worker ends. An allow sends
+    /// only the request the card showed: rebuilt from the sealed copy as it is now, checked
+    /// again, and submitted through an [`ExactGate`] only when it equals the approved one. Like
+    /// `HubCall` it never opens the vault and never reaches the key store.
+    HubDecide { call: u64, decision: CardDecision },
+    /// A waiting `fetch` is dropped (its `HubDecide` answers `cancelled`); a running one gets
+    /// its cancel flag set and is answered `cancelled` at once. Finishes with `Outcome::Done`.
+    HubCancel { call: u64 },
+    /// The chat is gone (closed, Stop of its session, its agent ended): every waiting `fetch` of
+    /// it is dropped and every running one cancelled, as [`Command::HubCancel`] does.
+    HubChatClosed { chat: String },
     /// Review and confirm: make the sealed copy equal the files for every row of the drift
     /// list the user was shown (`seen`: its `seal::drift_digest`). Refused when the list is no
     /// longer the same; an entry missing from the files leaves the copy and its keys leave
@@ -408,7 +422,55 @@ pub struct HubCall {
 #[derive(Debug)]
 pub enum HubReply {
     Result(Value),
+    /// A read that asks, or a write: nothing was sent. The call waits in the service (at most
+    /// [`MAX_CARDS`] over all chats) for [`Command::HubDecide`] naming `CardFacts::call`.
+    NeedsCard(Box<CardFacts>),
     Error { code: String, message: String },
+}
+
+/// The user's answer on a request card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardDecision {
+    Deny,
+    AllowOnce,
+    /// Allow Once, and from now on reads of this template's environment in this folder run
+    /// without a card (one sealed grant). Refused for a write and a protected environment.
+    AllowReadsInFolder,
+}
+
+/// What the request card shows, all of it checked by Ferrum on the PREPARED request (the
+/// agent's `reason` aside). Never a key or a form of one: the request passed the secret check,
+/// the credentials are not in it (`url` has no `query` auth parameter, `agent_headers` no
+/// credential header), and the body and the reason are masked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardFacts {
+    /// The `HubCall`'s command id; `HubDecide` names it.
+    pub call: u64,
+    pub reference: String,
+    pub template: String,
+    pub environment: String,
+    pub method: String,
+    /// The full URL as it will be sent, without a credential.
+    pub url: String,
+    /// The headers the agent set (as sent), in order.
+    pub agent_headers: Vec<(String, String)>,
+    /// Pretty-printed JSON, or the text; None for no body or one that is not UTF-8. Masked.
+    pub body: Option<String>,
+    /// SHA-256 (hex) of the body bytes as sent (of no bytes when there is none).
+    pub body_sha256: String,
+    pub body_bytes: usize,
+    pub write: bool,
+    /// `DELETE`, or a method-override header saying `DELETE`.
+    pub deletes: bool,
+    pub protected: bool,
+    /// A `POST` listed in the template's `read_posts`.
+    pub treated_as_read: bool,
+    /// "Ferrum adds the Basic credentials of catalogs/catalog/tst".
+    pub auth_fact: String,
+    /// The agent's words, as given and masked (the app reveals them).
+    pub reason: Option<String>,
+    /// "Always Allow Reads" is offered: a read in an environment that is not protected.
+    pub offer_reads_grant: bool,
 }
 
 impl HubReply {
@@ -426,8 +488,18 @@ const HUB_LOCKED: &str = "the vault is locked; the user can unlock it in Ferrum'
 /// The `why` of a read the sealed rule allowed (the call log's last column).
 pub const READ_BY_RULE: &str = "read (allowed by rule)";
 const READ_ONLY: &str = "the chat is in a mode that changes nothing";
-/// A request that needs the user's approval is not sent.
-const NEEDS_CARD: &str = "this request needs your approval; cards come in the next step";
+/// The `why` of a request the user allowed on its card (the call log's last column).
+pub const APPROVED: &str = "approved by you";
+/// The calls waiting for a card over all chats; one more is refused (`rate_limited`).
+pub const MAX_CARDS: usize = 64;
+const TOO_MANY_WAITING: &str = "too many requests are waiting for you";
+const DENIED_BY_USER: &str = "the user denied the request";
+const CHANGED_SINCE: &str = "the connection changed since you approved; nothing was sent";
+const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
+const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
+const NOT_WAITING: &str = "the request is no longer waiting";
+const CANCELLED: &str = "the call was cancelled";
+const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
 /// `fetch` calls running at once over all chats; one more is refused (`rate_limited`), so an
 /// agent's loop cannot queue unbounded work (the engine runs at most 8 at a time).
 pub const MAX_FETCHES: usize = 16;
@@ -447,8 +519,13 @@ fn clean(s: &str) -> String {
 
 /// An engine error as a tool error: only the tool error codes. The engine's two codes outside
 /// that list are told in other words: a base URL or CA file that is not the sealed one is
-/// `bad_request` (the user's data, reviewed in Ferrum), a lost connection `connect_failed`.
-fn engine_error(e: &CallError) -> HubReply {
+/// `bad_request` (the user's data, reviewed in Ferrum); a lost connection is `connect_failed`
+/// for a read, and for a `write` `connection_lost` saying it may have been applied, so the agent
+/// never sends it again blindly.
+fn engine_error(e: &CallError, write: bool) -> HubReply {
+    if e.code == Code::ConnectionLost && write {
+        return HubReply::of(Err(hub_tools::tool_error(ToolCode::ConnectionLost, MAY_HAVE_BEEN_SENT)));
+    }
     let code = match e.code {
         Code::NoKeys => ToolCode::NoKeys,
         Code::VaultLocked => ToolCode::VaultLocked,
@@ -480,19 +557,59 @@ fn engine_error(e: &CallError) -> HubReply {
 /// read grant covers the instance. A grant counts only when its first segment is the
 /// template's own name (a `*` there is never honoured).
 fn read_by_rule(p: &Prepared, folders: &Folders, folder: &str, r: &Reference) -> bool {
-    let grant = folders.0.get(folder).is_some_and(|f| {
-        let name = r.to_string();
-        let segs: Vec<&str> = name.split('/').collect();
-        f.reads.iter().any(|(pat, reads)| {
-            let pat: Vec<&str> = pat.split('/').collect();
-            *reads == Reads::Allow
-                && pat.first() == Some(&r.template.as_str())
-                && pat.len() == segs.len()
-                && pat.iter().zip(&segs).all(|(a, b)| *a == "*" || a == b)
-        })
-    });
+    let grant = folders.read_grant(folder, r) == Some(Reads::Allow);
     // A protected environment always asks, whatever its `reads` says
     p.access == Access::Read && !p.protected && !needs_approval(p.access, p.reads, p.protected, grant)
+}
+
+/// The request card's facts of the prepared request `p`, the `HubCall`
+/// `call`. Every text that can hold the agent's words (the headers it set, the body, the reason)
+/// goes through the engine's masker, though the secret check refused any key in the request.
+fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArgs, engine: &Engine) -> CardFacts {
+    let masker = engine.masker();
+    let mask = |s: &str| masker.mask_text(s).0;
+    let reference = r.to_string();
+    let agent: Vec<String> = a.request.headers.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+    let agent_headers = p.headers.iter().filter(|(k, _)| agent.contains(&k.to_ascii_lowercase())).map(|(k, v)| (k.clone(), mask(v))).collect();
+    let bytes = p.body.as_deref().unwrap_or(&[]);
+    let body = p.body.as_deref().and_then(|b| std::str::from_utf8(b).ok()).map(|text| {
+        let shown = match serde_json::from_str::<Value>(text) {
+            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| text.to_string()),
+            Err(_) => text.to_string(),
+        };
+        mask(&shown)
+    });
+    let overrides_to_delete = p.headers.iter().any(|(k, v)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o)) && v.trim().eq_ignore_ascii_case("DELETE"));
+    let mut auth_fact = match &t.auth {
+        model::Auth::None => format!("Ferrum adds no credentials to {reference}"),
+        model::Auth::Bearer { .. } => format!("Ferrum adds the bearer token of {reference}"),
+        model::Auth::Basic { .. } => format!("Ferrum adds the Basic credentials of {reference}"),
+        model::Auth::Header { header, .. } => format!("Ferrum adds the {header} header of {reference}"),
+        model::Auth::Query { param, .. } => format!("Ferrum adds the {param} query parameter of {reference}"),
+    };
+    for h in &t.extra_secret_headers {
+        auth_fact.push_str(&format!(" and its {} header", h.header));
+    }
+    let read = p.access == Access::Read;
+    CardFacts {
+        call,
+        reference,
+        template: r.template.clone(),
+        environment: r.environment.clone(),
+        method: p.method.clone(),
+        url: p.url.clone(),
+        agent_headers,
+        body,
+        body_sha256: crate::openapi::sha256_hex(bytes),
+        body_bytes: bytes.len(),
+        write: !read,
+        deletes: p.method == "DELETE" || overrides_to_delete,
+        protected: p.protected,
+        treated_as_read: read && p.method == "POST",
+        auth_fact,
+        reason: a.reason.as_deref().map(mask),
+        offer_reads_grant: read && !p.protected,
+    }
 }
 
 /// A response as the agent gets it: labelled as data, the listed headers (masked by
@@ -539,10 +656,11 @@ fn request_id() -> String {
     format!("r-{:02x}{:02x}{:02x}", b[0], b[1], b[2])
 }
 
-/// The commands an agent sends: while one runs, nothing reaches
-/// the key store.
+/// The commands of an agent's calls (its tool calls and the card answers and cancels that end
+/// them): while one runs, nothing reaches the key store, nothing asks, and the vault is not
+/// written for anything but the command itself (no deferred removal).
 fn of_agent(c: &Command) -> bool {
-    matches!(c, Command::HubCall(_))
+    matches!(c, Command::HubCall(_) | Command::HubDecide { .. } | Command::HubCancel { .. } | Command::HubChatClosed { .. })
 }
 
 #[derive(Debug)]
@@ -777,6 +895,30 @@ struct Pending {
 /// See `State::version`.
 type Version = (u64, BTreeMap<String, FieldInfo>);
 
+/// A `fetch` running on an engine worker, under the id of the command it answers (its
+/// `HubCall`, or the `HubDecide` that allowed it).
+struct Running {
+    cancel: Arc<AtomicBool>,
+    /// The `HubCall` it came from (`HubCancel` names it).
+    call: u64,
+    chat: String,
+    write: bool,
+}
+
+/// A `fetch` waiting for its card, under its `HubCall`'s id. No secret: the request passed
+/// the secret check and holds no credential (the target names fields, never values).
+struct Waiting {
+    chat: String,
+    who: String,
+    folder: String,
+    reference: Reference,
+    request: AgentRequest,
+    /// For the call log of a Deny (the decision itself rebuilds the target from the copy).
+    target: Target,
+    /// The request as the card showed it: the only one an allow may send.
+    approved: Prepared,
+}
+
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
@@ -849,10 +991,14 @@ struct State {
     engine: Option<Arc<Engine>>,
     runs: BTreeMap<u64, Run>,
     pending: Option<Pending>,
-    /// The agents' `fetch` calls running on the engine's workers: `HubCall` id → its cancel
-    /// flag. At most [`MAX_FETCHES`]; each finishes when its worker does, or at once as
-    /// `cancelled` on Lock and when the service ends.
-    fetches: BTreeMap<u64, Arc<AtomicBool>>,
+    /// The agents' `fetch` calls running on the engine's workers, by the id of the command
+    /// each answers. At most [`MAX_FETCHES`]; each finishes when its worker does, or at once as
+    /// `cancelled` on Lock, `HubCancel`, a closed chat and when the service ends.
+    fetches: BTreeMap<u64, Running>,
+    /// The `fetch` calls waiting for the user's card, by `HubCall` id: at most [`MAX_CARDS`].
+    /// Kept over Lock (the decision then answers `vault_locked`); dropped by `HubCancel`, a
+    /// closed chat, their decision and the end of the service. Memory only: a new run knows none.
+    cards: BTreeMap<u64, Waiting>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
     out: Vec<Event>,
     /// Per reference: the sequence number of its last change through this service.
@@ -949,6 +1095,7 @@ impl State {
             runs: BTreeMap::new(),
             pending: None,
             fetches: BTreeMap::new(),
+            cards: BTreeMap::new(),
             out: Vec::new(),
             edits: BTreeMap::new(),
             edit_seq: 0,
@@ -1070,6 +1217,15 @@ impl State {
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
             Command::HubCall(call) => self.hub_call(id, &call).map(|r| Ok(Outcome::Hub(r))),
+            Command::HubDecide { call, decision } => self.hub_decide(id, call, decision).map(|r| Ok(Outcome::Hub(r))),
+            Command::HubCancel { call } => {
+                self.hub_cancel(|c, _| c == call);
+                done(Ok(()))
+            }
+            Command::HubChatClosed { chat } => {
+                self.hub_cancel(|_, ch| ch == chat);
+                done(Ok(()))
+            }
             Command::ReadLog { template, project, environment, last } => Some(self.read_log(&template, project.as_deref(), environment.as_deref(), last).map(Outcome::Log)),
             Command::ClearLog { template } => done(self.call_log().and_then(|l| l.clear(&template).map_err(log_failure))),
             Command::ExportTemplates { path } => Some(self.export_templates(path).map(Outcome::Exported)),
@@ -1095,6 +1251,7 @@ impl State {
             }
             (self.waker)();
         }
+        self.cards.clear();
         self.wipe_pending();
         self.drop_import();
         self.close_vault();
@@ -1104,22 +1261,37 @@ impl State {
     /// worker's result, when it comes, is dropped. True when there was one.
     fn cancel_fetches(&mut self) -> bool {
         let running = std::mem::take(&mut self.fetches);
-        for (id, cancel) in &running {
-            cancel.store(true, Ordering::SeqCst);
-            let reply = HubReply::of(Err(hub_tools::tool_error(ToolCode::Cancelled, "the call was cancelled")));
+        for (id, r) in &running {
+            r.cancel.store(true, Ordering::SeqCst);
+            let reply = HubReply::of(Err(hub_tools::tool_error(ToolCode::Cancelled, CANCELLED)));
             self.out.push(Event::Finished { id: *id, result: Ok(Outcome::Hub(reply)) });
         }
         !running.is_empty()
     }
 
-    /// A `fetch`'s worker ended: answer its `HubCall`, unless it was cancelled already.
-    fn fetched(&mut self, id: u64, reference: &str, result: Result<Response, CallError>) {
-        if self.fetches.remove(&id).is_none() {
-            return;
+    /// `HubCancel` and a closed chat: the waiting calls that `hit` (`HubCall` id, chat) are
+    /// dropped, and the running ones get their cancel flag set and are answered `cancelled`
+    /// now (their worker's result, when it comes, is dropped).
+    fn hub_cancel(&mut self, hit: impl Fn(u64, &str) -> bool) {
+        self.cards.retain(|call, w| !hit(*call, &w.chat));
+        let ids: Vec<u64> = self.fetches.iter().filter(|(_, r)| hit(r.call, &r.chat)).map(|(id, _)| *id).collect();
+        for id in ids {
+            if let Some(r) = self.fetches.remove(&id) {
+                r.cancel.store(true, Ordering::SeqCst);
+                let reply = HubReply::of(Err(hub_tools::tool_error(ToolCode::Cancelled, CANCELLED)));
+                self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
+            }
         }
+    }
+
+    /// A `fetch`'s worker ended: answer its command, unless it was cancelled already.
+    fn fetched(&mut self, id: u64, reference: &str, result: Result<Response, CallError>) {
+        let Some(running) = self.fetches.remove(&id) else {
+            return;
+        };
         let reply = match result {
             Ok(r) => HubReply::Result(fetch_result(reference, &r)),
-            Err(e) => engine_error(&e),
+            Err(e) => engine_error(&e, running.write),
         };
         self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
         let before = (self.vault_state(), self.kind);
@@ -1710,7 +1882,8 @@ impl State {
             Ok(Some((id, generation, created))) => {
                 if self.accept(id, generation, created, false).is_err() {
                     self.close_vault();
-                } else if !self.deferred.is_empty() {
+                } else if !self.deferred.is_empty() && !self.agent_call {
+                    // never on an agent's command: the user's next one writes it
                     let _ = self.apply_deferred();
                 }
             }
@@ -1831,8 +2004,9 @@ impl State {
             self.reprobe();
         }
         self.probe_if_pending();
-        // A deferred list that did not reach vault.bin is tried again at every command.
-        if self.deferred_failed.is_some() && !self.deferred.is_empty() {
+        // A deferred list that did not reach vault.bin is tried again at every command of the
+        // user's (never an agent's: no vault write it did not ask for).
+        if self.deferred_failed.is_some() && !self.deferred.is_empty() && !self.agent_call {
             let _ = self.apply_deferred();
         }
     }
@@ -2209,7 +2383,7 @@ impl State {
             None => None,
         };
         let sealed_t = sealable(&t);
-        let moved = bases_moved(&copy, copy.templates.get(&name), &sealed_t);
+        let moved = origins_moved(&copy, copy.templates.get(&name), &sealed_t);
         copy.templates.insert(name.clone(), sealed_t.clone());
         if let Some((p, d)) = ca {
             copy.ca.insert(p, d);
@@ -2222,7 +2396,9 @@ impl State {
         // A moved origin drops the template's switches and grants.
         let folders = if moved {
             copy.drop_switches(&name);
-            Some(folders_without(&self.folders, &name))
+            let mut f = self.folders.clone();
+            f.drop_template(&name);
+            Some(f)
         } else {
             None
         };
@@ -2250,7 +2426,7 @@ impl State {
         next.remove_template(name);
         self.save_connections(next)?;
         self.remembered.remove(name);
-        match copy {
+        let removed = match copy {
             Some(Some(mut c)) => {
                 c.remove_template(name);
                 self.remove_secrets_sealed(&refs, Some(c))
@@ -2260,7 +2436,18 @@ impl State {
                 self.remove_secrets(&refs)
             }
             None => self.remove_secrets(&refs),
-        }
+        };
+        // Its switches and grants leave folders.json too, so a template saved
+        // later under the same name starts off everywhere.
+        let dropped = self.drop_from_folders(name);
+        removed.and(dropped)
+    }
+
+    /// The template's switches and read grants leave `folders.json`.
+    fn drop_from_folders(&mut self, template: &str) -> Result<(), Failure> {
+        let mut f = self.folders.clone();
+        f.drop_template(template);
+        if f != self.folders { self.save_folders(f) } else { Ok(()) }
     }
 
     /// Ok(Some): a `NeedsReview` (nothing written).
@@ -2288,7 +2475,17 @@ impl State {
         for (f, v) in &secrets {
             inst.fields_set.insert(f.clone(), FieldInfo { len: v.len(), changed: today.clone() });
         }
+        // An instance whose effective origin moves takes its template's switches
+        // and grants with it (the user turns it on again).
+        let mut moved = false;
         if let Some(c) = copy.as_mut() {
+            moved = match (c.templates.get(&r.template), c.instance(&r)) {
+                (Some(t), Some(old)) => seal::origin_of(t, &old) != seal::origin_of(t, &inst),
+                _ => false,
+            };
+            if moved {
+                c.drop_switches(&r.template);
+            }
             c.instances.insert(r.to_string(), SealedInstance::of(&inst));
         }
         let mut next = self.conns.clone();
@@ -2305,6 +2502,9 @@ impl State {
             if let Some(c) = copy {
                 self.write_copy(c)?;
             }
+        }
+        if moved {
+            self.drop_from_folders(&r.template)?;
         }
         Ok(None)
     }
@@ -2388,25 +2588,14 @@ fn merge_onto(mut base: Instance, carried: Instance) -> Instance {
     base
 }
 
-/// Does the template's effective base change for any of its sealed instances?
-fn bases_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
+/// Does the template's effective origin change for any of its sealed instances
+fn origins_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
     let Some(old) = old else { return false };
     copy.instances.iter().filter(|(r, _)| r.split('/').next() == Some(new.name.as_str())).any(|(r, i)| {
         let Ok(r) = Reference::parse(r) else { return true };
         let i = i.to_instance(&r);
-        let base = |t: &Template| t.effective_base_url(&i).ok().and_then(|u| seal::normalise_base(&u));
-        base(old) != base(new)
+        seal::origin_of(old, &i) != seal::origin_of(new, &i)
     })
-}
-
-/// `folders` without the template's switches and read grants.
-fn folders_without(folders: &Folders, name: &str) -> Folders {
-    let mut f = folders.clone();
-    for s in f.0.values_mut() {
-        s.on.retain(|t| t != name);
-        s.reads.retain(|p, _| p.split('/').next() != Some(name));
-    }
-    f
 }
 
 /// Move the copy's own entries of a renamed template (or project).
@@ -2735,12 +2924,13 @@ impl State {
         }))
     }
 
-    /// `fetch`, from the sealed
-    /// copy's effective model only. The decision is taken on the PREPARED request
+    /// `fetch`, from the
+    /// sealed copy's effective model only. The decision is taken on the PREPARED request
     /// (`Engine::check`), never on the agent's arguments: the method, path and headers as they
     /// will be sent, the sealed environment's `reads` and protection, and the folder's sealed
-    /// read grant. Only a read the rule allows runs, through an [`ExactGate`] holding exactly
-    /// the request checked here.
+    /// read grant. A read the rule allows runs, through an [`ExactGate`] holding exactly the
+    /// request checked here; every other request (a read that asks, every write, whatever the
+    /// mode: Auto approves nothing) waits for the user's card with nothing sent.
     fn fetch(&mut self, id: u64, call: &HubCall, a: &FetchArgs, copy: &Sealed, model: &Connections, folders: &Folders) -> Option<HubReply> {
         let err = |code: ToolCode, message: String| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
         // 2. The connection: a template on for the folder in the copy, and its instance.
@@ -2764,31 +2954,134 @@ impl State {
             Ok(p) => p,
             Err(e) => {
                 engine.log_refused(&target, &a.request, &why("refused"), &e);
-                return Some(engine_error(&e));
+                return Some(engine_error(&e, false));
             }
         };
+        let write = prepared.access == Access::Write;
         // 4. A write in a chat that changes nothing.
-        if prepared.access == Access::Write && call.mode == ChatMode::ReadOnly {
+        if write && call.mode == ChatMode::ReadOnly {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
             engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
-            return Some(engine_error(&e));
+            return Some(engine_error(&e, true));
         }
-        // 5. A read the sealed rule allows runs now; 6. everything else needs a card.
+        // 6. Everything but a read the sealed rule allows waits for the user's card.
         if !read_by_rule(&prepared, folders, folder, &r) {
-            return err(ToolCode::BadRequest, NEEDS_CARD.to_string());
+            if self.cards.len() >= MAX_CARDS {
+                return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
+            }
+            let facts = card_facts(id, &prepared, &r, t, a, &engine);
+            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared };
+            self.cards.insert(id, waiting);
+            return Some(HubReply::NeedsCard(Box::new(facts)));
         }
+        // 5. A read the sealed rule allows runs now.
+        self.submit_fetch(id, id, call.chat.clone(), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared)
+    }
+
+    /// Run `request` on a worker through an [`ExactGate`] of `approved`; `id` (the command it
+    /// answers) finishes when the worker does. None: submitted; Some: refused.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_fetch(&mut self, id: u64, call: u64, chat: String, engine: &Arc<Engine>, target: Target, request: AgentRequest, ctx: CallContext, approved: Prepared) -> Option<HubReply> {
         if self.fetches.len() >= MAX_FETCHES {
-            return err(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish"));
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish")))));
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.fetches.insert(id, cancel.clone());
-        let ctx = CallContext { cancel: Some(cancel), ..why(READ_BY_RULE) };
+        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, write: approved.access == Access::Write });
+        let ctx = CallContext { cancel: Some(cancel), ..ctx };
         let me = self.me.clone();
-        let reference = prepared.reference.clone();
-        engine.submit(target, a.request.clone(), ctx, Arc::new(ExactGate { approved: prepared }), move |result| {
+        let reference = approved.reference.clone();
+        engine.submit(target, request, ctx, Arc::new(ExactGate { approved }), move |result| {
             let _ = me.send(Msg::Fetched { id, reference, result });
         });
         None
+    }
+
+    /// `HubDecide` (steps 7 and 8). The call leaves the waiting table whatever the
+    /// answer: a decision is taken once. An allow sends only the request the card showed:
+    /// the vault key still in memory, the folder switch still on in the copy, the target rebuilt
+    /// from the copy AS IT IS NOW and checked again, and the new `Prepared` equal to the approved
+    /// one (the [`ExactGate`] checks it once more on the worker). "Always Allow Reads" writes its
+    /// one grant first, under the saving rule: never with a changed entry in the files.
+    fn hub_decide(&mut self, id: u64, call: u64, decision: CardDecision) -> Option<HubReply> {
+        let err = |code: ToolCode, message: &str| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
+        let Some(w) = self.cards.remove(&call) else { return err(ToolCode::Cancelled, NOT_WAITING) };
+        let ctx = |why: &str| CallContext { who: clean(&w.who), why: why.to_string(), single_fetch: true, ..CallContext::default() };
+        if decision == CardDecision::Deny {
+            if let Some(e) = self.engine.clone() {
+                e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER));
+            }
+            return err(ToolCode::Denied, DENIED_BY_USER);
+        }
+        if !self.is_open() {
+            return err(ToolCode::VaultLocked, HUB_LOCKED);
+        }
+        let grant = decision == CardDecision::AllowReadsInFolder;
+        if grant && (w.approved.access == Access::Write || w.approved.protected) {
+            return err(ToolCode::Denied, NO_GRANT);
+        }
+        // The copy as it is now: a template, instance, switch or key changed since the card
+        // gives another request (or none), and nothing is sent.
+        let sealed = self.copy_now();
+        let copy = sealed.clone().unwrap_or_default();
+        let (model, folders) = seal::effective(&copy, &self.conns, &self.folders);
+        let unknown = format!("{} is not a connection turned on for this folder.", w.reference);
+        if !folders.is_on(&w.folder, &w.reference.template) {
+            return err(ToolCode::UnknownConnection, &unknown);
+        }
+        let (Some(t), Some(i)) = (model.template(&w.reference.template), model.instance(&w.reference)) else {
+            return err(ToolCode::UnknownConnection, &unknown);
+        };
+        let target = match target_of(t, i, &copy.ca) {
+            Ok(target) => target,
+            Err(e) => return err(ToolCode::BadRequest, &clean(&e)),
+        };
+        let has_projects = t.has_projects;
+        let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED) };
+        let prepared = match engine.check(&target, &w.request) {
+            Ok(p) => p,
+            Err(e) => {
+                engine.log_refused(&target, &w.request, &ctx("refused"), &e);
+                return Some(engine_error(&e, w.approved.access == Access::Write));
+            }
+        };
+        if prepared != w.approved {
+            engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE));
+            return err(ToolCode::Denied, CHANGED_SINCE);
+        }
+        if self.fetches.len() >= MAX_FETCHES {
+            // before any grant is written: a refused send leaves nothing behind
+            return err(ToolCode::RateLimited, &format!("{MAX_FETCHES} requests are already running; wait for one to finish"));
+        }
+        if grant {
+            // The saving rule: no grant while an entry of the files is changed (it would
+            // seal nothing of theirs, but the user approved what the files no longer show), and
+            // no vault write before the removals still waiting for vault.bin.
+            if !self.deferred.is_empty() || self.unchanged(sealed.as_ref()).is_err() {
+                return err(ToolCode::Denied, FILES_CHANGED);
+            }
+            let r = &w.reference;
+            let pattern = if has_projects { format!("{}/*/{}", r.template, r.environment) } else { format!("{}/{}", r.template, r.environment) };
+            let mut next = self.folders.clone();
+            if next.set_read_grant(&w.folder, &pattern).is_err() || !model::folder_key_ok(&w.folder) {
+                return err(ToolCode::Denied, NO_GRANT);
+            }
+            let mut c = copy;
+            let f = c.folders.entry(w.folder.clone()).or_default();
+            if !f.grants.contains(&pattern) {
+                f.grants.push(pattern);
+            }
+            if next != self.folders && self.save_folders(next).is_err() {
+                return err(ToolCode::Denied, FILES_CHANGED);
+            }
+            if self.write_copy(c).is_err() {
+                return err(ToolCode::Denied, FILES_CHANGED);
+            }
+        }
+        // The gate holds the request the user APPROVED, not the one prepared now: whatever the
+        // check above lets through, the worker sends only what the card showed.
+        let approved_ctx = ctx(APPROVED);
+        drop(prepared);
+        self.submit_fetch(id, call, w.chat, &engine, target, w.request, approved_ctx, w.approved)
     }
 
     /// What `ready` needs and the effective model does not say: the secret fields stored in

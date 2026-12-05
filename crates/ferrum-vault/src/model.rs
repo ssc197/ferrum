@@ -947,14 +947,56 @@ impl Folders {
         }
     }
 
-    /// The read grant that covers `r` in `folder`, if any.
+    /// The read grant that covers `r` in `folder`, if any: `allow` when any pattern that
+    /// covers it says so. A pattern counts only when its first segment is `r`'s template name
+    /// itself: one with `*` (or anything else) there is never honoured, so dropping a template's
+    /// grants by that first segment drops every grant that can reach it.
     pub fn read_grant(&self, folder: &str, r: &Reference) -> Option<Reads> {
         let f = self.0.get(folder)?;
         let name = r.to_string();
         let segs: Vec<&str> = name.split('/').collect();
-        f.reads.iter().find_map(|(pat, reads)| {
+        let mut found = None;
+        for (pat, reads) in &f.reads {
             let p: Vec<&str> = pat.split('/').collect();
-            (p.len() == segs.len() && p.iter().zip(&segs).all(|(a, b)| *a == "*" || a == b)).then_some(*reads)
-        })
+            if p.first() == Some(&r.template.as_str()) && p.len() == segs.len() && p.iter().zip(&segs).all(|(a, b)| *a == "*" || a == b) {
+                if *reads == Reads::Allow {
+                    return Some(Reads::Allow);
+                }
+                found = Some(*reads);
+            }
+        }
+        found
+    }
+
+    /// Add the "Always allow reads" grant `pattern` (`<template>/*/<env>` for a template with
+    /// projects, `<template>/<env>` without) to `folder`. Refused: a first segment that is not
+    /// a template name (`*` included), a shape other than those two, an empty segment, a
+    /// pattern or folder key over [`MAX_FOLDER_TEXT`], or a folder that already holds
+    /// [`MAX_FOLDER_ITEMS`] `reads` entries (one already there is no new entry).
+    pub fn set_read_grant(&mut self, folder: &str, pattern: &str) -> Result<(), String> {
+        let segs: Vec<&str> = pattern.split('/').collect();
+        let Some(first) = segs.first() else { return Err("an empty grant".into()) };
+        check_template_name(first).map_err(|e| format!("a grant names its template first: {e}"))?;
+        if !(segs.len() == 2 || segs.len() == 3) || segs.iter().any(|s| s.is_empty()) {
+            return Err("a grant is <template>/*/<environment> or <template>/<environment>".into());
+        }
+        if pattern.len() > MAX_FOLDER_TEXT || folder.len() > MAX_FOLDER_TEXT {
+            return Err(format!("a grant or folder longer than {MAX_FOLDER_TEXT} bytes"));
+        }
+        let f = self.0.entry(folder.to_string()).or_default();
+        if !f.reads.contains_key(pattern) && f.reads.len() >= MAX_FOLDER_ITEMS {
+            return Err(format!("this folder holds {MAX_FOLDER_ITEMS} read grants already"));
+        }
+        f.reads.insert(pattern.to_string(), Reads::Allow);
+        Ok(())
+    }
+
+    /// Remove the template from every folder's `on` and every grant pattern of it (by its
+    /// first segment): a deleted template, or one whose origin moved.
+    pub fn drop_template(&mut self, template: &str) {
+        for f in self.0.values_mut() {
+            f.on.retain(|t| t != template);
+            f.reads.retain(|p, _| p.split('/').next() != Some(template));
+        }
     }
 }

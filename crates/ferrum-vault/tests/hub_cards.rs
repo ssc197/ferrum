@@ -1,0 +1,846 @@
+//! `fetch` cards. A read that asks and every write finish at once
+//! with `NeedsCard(CardFacts)` and wait in the service's pending table (at most 64). The user's
+//! `HubDecide` sends ONLY the request the card showed: the target is rebuilt from the sealed copy
+//! as it is now, checked again, and submitted through an `ExactGate` only when it equals the
+//! approved one. "Always Allow Reads" writes one sealed grant per folder, never for a write or a
+//! protected environment, never while the files are changed. A template that is deleted or whose
+//! origin moves loses its switches and grants. `HubDecide` and `HubCancel` are an
+//! agent's commands: they never reach the key store and never apply deferred removals.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use ferrum_vault::engine::SystemClock;
+use ferrum_vault::fake_http::{Fault, FakeServer, Script};
+use ferrum_vault::hub::{self, Route, ToolCall};
+use ferrum_vault::keystore::{KeyStore, MemoryKeyStore};
+use ferrum_vault::model::{self, Folders, Instance, Reads, Reference, Template};
+use ferrum_vault::openapi::sha256_hex;
+use ferrum_vault::seal::Sealed;
+use ferrum_vault::secret::SecretValue;
+use ferrum_vault::service::*;
+use ferrum_vault::vault_file::{KdfParams, Unlock, VaultFile};
+use serde_json::{Value, json};
+
+const PASS: &str = "correct horse battery staple";
+const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
+const ENVS: [&str; 4] = ["stage", "tst", "prod", "qa"];
+const STAGE: &str = "catalogs/catalog/stage";
+const TST: &str = "catalogs/catalog/tst";
+const PROD: &str = "catalogs/catalog/prod";
+const QA: &str = "catalogs/catalog/qa";
+const DENIED: &str = "the user denied the request";
+const CHANGED: &str = "the connection changed since you approved; nothing was sent";
+const FILES_CHANGED: &str = "the vault's files changed; nothing was sent";
+const NO_GRANT: &str = "reads in this folder cannot be allowed for this request; nothing was sent";
+const WAITING: &str = "too many requests are waiting for you";
+const GONE: &str = "the request is no longer waiting";
+const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
+
+fn serial() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn sv(s: &str) -> SecretValue {
+    SecretValue::from_str_copy(s)
+}
+
+fn reference(s: &str) -> Reference {
+    Reference::parse(s).unwrap()
+}
+
+/// The keys of environment `n` (1 stage, 2 tst, 3 prod, 4 qa), each holding the leak oracle.
+fn keys(n: usize) -> [(String, String); 2] {
+    [("public_key".into(), format!("pk-zq7canary-{n}-01/23+45%67")), ("secret_key".into(), format!("sk-zq7canary-{n}-01/23+45\"67\\89%ab?>?>~~>"))]
+}
+
+fn basic(n: usize) -> String {
+    let [(_, u), (_, p)] = keys(n);
+    format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}")))
+}
+
+/// Every form of `s` the leak check looks for (as `hub_fetch.rs`).
+fn needles(s: &str) -> Vec<String> {
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+    let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
+    let json = serde_json::to_string(s).unwrap();
+    let mut v = vec![s.to_string(), hex.to_uppercase(), hex, json[1..json.len() - 1].to_string()];
+    v.push(percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string());
+    v.push(percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string().to_lowercase());
+    for e in [STANDARD.encode(s), URL_SAFE.encode(s), URL_SAFE_NO_PAD.encode(s)] {
+        v.push(e);
+    }
+    for pad in ["", "x", "xx"] {
+        for e in [STANDARD.encode(format!("{pad}{s}")), URL_SAFE.encode(format!("{pad}{s}"))] {
+            v.push(e[4..e.len() - 4].to_string());
+        }
+    }
+    v
+}
+
+fn assert_no_needle(what: &str, text: &str) {
+    for n in 1..=ENVS.len() {
+        let [(_, u), (_, p)] = keys(n);
+        for s in [u.clone(), p.clone(), format!("{u}:{p}")] {
+            for needle in needles(&s) {
+                assert!(!text.contains(&needle), "{what} holds a form of a key ({needle}): {text}");
+            }
+        }
+    }
+    assert!(!text.contains("zq7canary"), "{what} holds the canary: {text}");
+}
+
+/// `catalogs` on `origin`: `stage` reads by rule, `tst` and `qa` ask, `prod` protected.
+fn catalogs(origin: &str) -> Value {
+    json!({
+        "name": "catalogs",
+        "description": "Catalog services",
+        "base_url": format!("{origin}/p/{{project}}/{{env}}"),
+        "has_projects": true,
+        "environments": [{"name": "stage", "reads": "allow"}, {"name": "tst"}, {"name": "prod", "protected": true}, {"name": "qa"}],
+        "auth": {"scheme": "basic", "username": "public_key", "password": "secret_key"},
+        "methods": ["GET", "HEAD", "POST", "PUT", "DELETE"],
+        "read_posts": ["/search"],
+        "fixed_headers": {"X-Team": "core"},
+        "agent_headers": ["x-trace", "x-http-method-override", "x-team"],
+        "limits": {"per_second": 100, "concurrent": 8, "timeout_secs": 20}
+    })
+}
+
+fn template(v: Value) -> Template {
+    serde_json::from_value(v).unwrap()
+}
+
+fn tool(name: &str, args: Value) -> ToolCall {
+    match hub::route(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})) {
+        Route::Call { call, .. } => call,
+        other => panic!("not a call: {other:?}"),
+    }
+}
+
+fn ok(r: HubReply) -> Value {
+    match r {
+        HubReply::Result(v) => v,
+        HubReply::NeedsCard(c) => panic!("expected a result, got a card: {c:?}"),
+        HubReply::Error { code, message } => panic!("expected a result, got {code}: {message}"),
+    }
+}
+
+fn err(r: HubReply) -> (String, String) {
+    match r {
+        HubReply::Error { code, message } => (code, message),
+        HubReply::NeedsCard(c) => panic!("expected an error, got a card: {c:?}"),
+        HubReply::Result(v) => panic!("expected an error, got {v}"),
+    }
+}
+
+fn card(r: HubReply) -> CardFacts {
+    match r {
+        HubReply::NeedsCard(c) => *c,
+        HubReply::Error { code, message } => panic!("expected a card, got {code}: {message}"),
+        HubReply::Result(v) => panic!("expected a card, got {v}"),
+    }
+}
+
+fn config(cfg: &Path, ks: Arc<dyn KeyStore>) -> ServiceConfig {
+    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() }
+}
+
+struct Fx {
+    _g: MutexGuard<'static, ()>,
+    d: tempfile::TempDir,
+    cfg: PathBuf,
+    ks: Arc<MemoryKeyStore>,
+    server: FakeServer,
+    other: FakeServer,
+    s: Service,
+    rx: Receiver<Event>,
+    wakes: Arc<AtomicUsize>,
+    key_store: bool,
+}
+
+fn script(other: &FakeServer) -> Script {
+    let mut script = Script { other_origin: Some(other.origin()), ..Script::default() };
+    for (n, e) in ENVS.iter().enumerate() {
+        script.keys.insert(format!("catalog/{e}"), basic(n + 1));
+    }
+    script
+}
+
+impl Fx {
+    fn new() -> Fx {
+        Fx::with(false, catalogs)
+    }
+
+    /// A vault (passphrase, or `key_store`), unlocked, with the template `t` (project
+    /// `catalog`, the four environments, the keys of its secret fields), on for "/w", saved
+    /// through the service (so sealed).
+    fn with(key_store: bool, t: impl FnOnce(&str) -> Value) -> Fx {
+        let g = serial();
+        let other = FakeServer::start(Script::default()).unwrap();
+        let server = FakeServer::start(script(&other)).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let ks = Arc::new(if key_store { MemoryKeyStore::new() } else { MemoryKeyStore::unavailable("no keyring") });
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let (s, rx) = Fx::service(&cfg, &ks, &wakes);
+        let mut f = Fx { _g: g, d, cfg, ks, server, other, s, rx, wakes, key_store };
+        f.run(Command::Load).unwrap();
+        if !key_store {
+            f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+        }
+        let t = template(t(&f.server.origin()));
+        let fields: Vec<String> = t.secret_fields().iter().map(|s| s.to_string()).collect();
+        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
+        for (n, e) in ENVS.iter().enumerate() {
+            let secrets = keys(n + 1).iter().filter(|(k, _)| fields.contains(k)).map(|(k, v)| (k.clone(), sv(v))).collect();
+            let i = Instance::new(&reference(&format!("catalogs/catalog/{e}")));
+            f.run(Command::SaveInstance { instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+        }
+        f.on("/w", "catalogs", true);
+        f
+    }
+
+    fn service(cfg: &Path, ks: &Arc<MemoryKeyStore>, wakes: &Arc<AtomicUsize>) -> (Service, Receiver<Event>) {
+        let w = wakes.clone();
+        Service::start(config(cfg, ks.clone()), Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+
+    fn restart(&mut self) {
+        let (s, rx) = Fx::service(&self.cfg, &self.ks, &self.wakes);
+        (self.s, self.rx) = (s, rx);
+    }
+
+    fn on(&mut self, folder: &str, t: &str, on: bool) {
+        self.run(Command::SetFolder { folder: folder.into(), template: t.into(), seen: None, on }).unwrap();
+    }
+
+    fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        let id = self.s.send(c);
+        self.wait(id)
+    }
+
+    fn wait(&mut self, id: u64) -> Result<Outcome, Failure> {
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::Finished { id: got, result } if got == id => return result,
+                _ => {}
+            }
+        }
+    }
+
+    fn hub(&mut self, c: Command) -> HubReply {
+        match self.run(c) {
+            Ok(Outcome::Hub(r)) => r,
+            other => panic!("a hub command answers with Outcome::Hub, got {other:?}"),
+        }
+    }
+
+    fn call(folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
+        Fx::call_of("chat-1", folder, mode, args)
+    }
+
+    fn call_of(chat: &str, folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) };
+        Command::HubCall(Box::new(call))
+    }
+
+    fn fetch_in(&mut self, folder: &str, mode: ChatMode, args: Value) -> HubReply {
+        self.hub(Fx::call(Some(folder), mode, args))
+    }
+
+    fn fetch(&mut self, args: Value) -> HubReply {
+        self.fetch_in("/w", ChatMode::Asking, args)
+    }
+
+    fn decide(&mut self, call: u64, decision: CardDecision) -> HubReply {
+        self.hub(Command::HubDecide { call, decision })
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.cfg.join(ferrum_vault::store::DIR_NAME).join(name)
+    }
+
+    fn vault(&self) -> VaultFile {
+        let root = self.cfg.join(ferrum_vault::store::DIR_NAME);
+        if self.key_store { VaultFile::open(&root, Unlock::KeyStore(&*self.ks)).unwrap() } else { VaultFile::open(&root, Unlock::Passphrase(&sv(PASS))).unwrap() }
+    }
+
+    fn copy(&self) -> Sealed {
+        self.vault().sealed().cloned().unwrap_or_default()
+    }
+
+    fn folders(&self) -> Folders {
+        serde_json::from_slice(&std::fs::read(self.file("folders.json")).unwrap()).unwrap()
+    }
+
+    fn log(&mut self) -> Vec<String> {
+        match self.run(Command::ReadLog { template: "catalogs".into(), project: None, environment: None, last: 200 }) {
+            Ok(Outcome::Log(l)) => l,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Edit `connections.json` directly (as another program would).
+    fn edit_connections(&self, f: impl FnOnce(&mut Value)) {
+        let path = self.file("connections.json");
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        f(doc["templates"].as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "catalogs").unwrap());
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+}
+
+fn get(conn: &str, path: &str) -> Value {
+    json!({"connection": conn, "method": "GET", "path": path})
+}
+
+/// The template's grant entries in the copy and in `folders.json`.
+fn grants(f: &Fx, folder: &str) -> (Vec<String>, Vec<String>) {
+    let copy = f.copy().folders.get(folder).map(|x| x.grants.clone()).unwrap_or_default();
+    let file = f.folders().0.get(folder).map(|x| x.reads.iter().filter(|(_, r)| **r == Reads::Allow).map(|(p, _)| p.clone()).collect()).unwrap_or_default();
+    (copy, file)
+}
+
+// ------------------------------------------------------------------------- the card
+
+#[test]
+fn a_read_that_asks_needs_a_card_and_sends_nothing() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!((c.write, c.offer_reads_grant, c.protected, c.treated_as_read, c.deletes), (false, true, false, false, false), "{c:?}");
+    assert_eq!((c.reference.as_str(), c.template.as_str(), c.environment.as_str(), c.method.as_str()), (TST, "catalogs", "tst", "GET"));
+    assert_eq!(c.url, format!("{}/p/catalog/tst/prompts", f.server.origin()));
+    assert_eq!(c.auth_fact, "Ferrum adds the Basic credentials of catalogs/catalog/tst");
+    assert_eq!((c.body.clone(), c.body_bytes, c.body_sha256.clone()), (None, 0, sha256_hex(b"")));
+    assert!(f.server.requests().is_empty(), "nothing was sent");
+    // Every mode: a read that asks is a card in Asking, Auto and ReadOnly alike.
+    for mode in [ChatMode::Auto, ChatMode::ReadOnly] {
+        assert!(!card(f.fetch_in("/w", mode, get(TST, "/prompts"))).write);
+    }
+    assert!(f.server.requests().is_empty());
+}
+
+#[test]
+fn allow_once_sends_exactly_the_card() {
+    let mut f = Fx::new();
+    let args = json!({"connection": TST, "method": "POST", "path": "/items", "headers": {"x-trace": "t-1"}, "body": {"a": 1, "b": [true]}, "reason": "Create one item"});
+    let c = card(f.fetch(args));
+    assert!(c.write && !c.offer_reads_grant, "{c:?}");
+    assert_eq!(c.agent_headers, vec![("x-trace".to_string(), "t-1".to_string())]);
+    assert_eq!(c.body.as_deref(), Some("{\n  \"a\": 1,\n  \"b\": [\n    true\n  ]\n}"));
+    assert_eq!(c.reason.as_deref(), Some("Create one item"));
+    let v = ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_eq!(v["status"], 201);
+    let got = f.server.requests();
+    assert_eq!(got.len(), 1);
+    let q = &got[0];
+    assert_eq!(q.method, c.method);
+    assert_eq!(format!("{}{}", f.server.origin(), q.target), c.url);
+    for (k, v) in &c.agent_headers {
+        assert_eq!(q.header(k), Some(v.as_str()), "{k}");
+    }
+    assert_eq!((sha256_hex(&q.body), q.body.len()), (c.body_sha256.clone(), c.body_bytes));
+    assert_eq!(q.header("authorization"), Some(basic(2).as_str()), "Ferrum added the credential");
+    // The log says who approved it.
+    assert!(f.log().iter().any(|l| l.contains("approved by you")), "{:?}", f.log());
+}
+
+#[test]
+fn every_write_asks_in_every_mode() {
+    let mut f = Fx::new();
+    for mode in [ChatMode::Asking, ChatMode::Auto] {
+        for (method, deletes) in [("POST", false), ("PUT", false), ("DELETE", true)] {
+            let c = card(f.fetch_in("/w", mode, json!({"connection": STAGE, "method": method, "path": "/items"})));
+            assert!(c.write && !c.offer_reads_grant, "{mode:?} {method}");
+            assert_eq!(c.deletes, deletes, "{method}");
+        }
+    }
+    assert!(f.server.requests().is_empty(), "Auto approves nothing");
+}
+
+#[test]
+fn a_protected_read_asks_and_never_offers_the_grant() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(PROD, "/prompts")));
+    assert_eq!((c.protected, c.write, c.offer_reads_grant), (true, false, false), "{c:?}");
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NO_GRANT.into()));
+    assert!(f.server.requests().is_empty());
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]), "no grant written");
+    // A write is never granted either.
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NO_GRANT.into()));
+    assert!(f.server.requests().is_empty());
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+}
+
+#[test]
+fn the_reads_grant_is_per_folder_and_sealed() {
+    let mut f = Fx::new();
+    f.on("/v", "catalogs", true);
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowReadsInFolder))["status"], 200);
+    assert_eq!(grants(&f, "/w"), (vec!["catalogs/*/tst".to_string()], vec!["catalogs/*/tst".to_string()]), "in the copy and in folders.json");
+    assert_eq!(ok(f.fetch(get(TST, "/other")))["status"], 200, "the next read runs without a card");
+    assert_eq!(f.server.requests().len(), 2);
+    assert!(!card(f.fetch_in("/v", ChatMode::Asking, get(TST, "/prompts"))).write, "another folder still asks");
+    assert_eq!(grants(&f, "/v"), (vec![], vec![]));
+    assert!(f.log().iter().any(|l| l.contains("read (allowed by rule)")));
+    assert_eq!(f.server.requests().len(), 2);
+}
+
+#[test]
+fn deny_sends_nothing() {
+    let mut f = Fx::new();
+    for args in [get(TST, "/prompts"), json!({"connection": STAGE, "method": "POST", "path": "/items"})] {
+        let c = card(f.fetch(args));
+        assert_eq!(err(f.decide(c.call, CardDecision::Deny)), ("denied".into(), DENIED.into()));
+    }
+    assert!(f.server.requests().is_empty());
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+    assert!(f.log().iter().filter(|l| l.contains("denied")).count() >= 2, "{:?}", f.log());
+}
+
+#[test]
+fn a_read_post_says_so() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/search", "body": {"q": "x"}})));
+    assert_eq!((c.treated_as_read, c.write, c.offer_reads_grant), (true, false, true), "{c:?}");
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"q": "x"}})));
+    assert!(!c.treated_as_read && c.write);
+    assert!(f.server.requests().is_empty());
+}
+
+// ------------------------------------------------------------- what changes after the card
+
+#[test]
+fn a_changed_template_after_the_card_sends_nothing() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    let mut t = catalogs(&f.server.origin());
+    t["base_url"] = json!(format!("{}/api/p/{{project}}/{{env}}", f.server.origin()));
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    let (code, message) = err(f.decide(c.call, CardDecision::AllowOnce));
+    assert!(f.server.requests().is_empty(), "nothing was sent");
+    assert_eq!(code, "denied");
+    assert_eq!(message, CHANGED);
+}
+
+#[test]
+fn a_file_edit_after_the_card_changes_nothing() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    let other = f.other.origin();
+    f.edit_connections(|t| t["base_url"] = json!(format!("{other}/p/{{project}}/{{env}}")));
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 201);
+    assert_eq!(f.server.requests().len(), 1, "the card's request went to the sealed server");
+    assert!(f.other.requests().is_empty(), "the other server got nothing");
+}
+
+#[test]
+fn a_switch_turned_off_after_the_card_sends_nothing() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.on("/w", "catalogs", false);
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "unknown_connection");
+    assert!(f.server.requests().is_empty());
+}
+
+#[test]
+fn removed_keys_after_the_card_send_nothing() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.run(Command::RemoveKeys { reference: reference(TST) }).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "no_keys");
+    assert!(f.server.requests().is_empty());
+}
+
+#[test]
+fn a_lock_after_the_card_sends_nothing() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.run(Command::Lock).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "vault_locked");
+    // Unlocked again: the decision was taken, the call is gone.
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    assert!(f.server.requests().is_empty());
+}
+
+#[test]
+fn cancel_before_and_during_the_request() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(matches!(f.run(Command::HubCancel { call: c.call }), Ok(Outcome::Done)));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    assert!(f.server.requests().is_empty());
+    // While it runs: answered cancelled at once, the worker's late result dropped.
+    let c = card(f.fetch(json!({"connection": TST, "method": "GET", "path": "/slow", "query": {"ms": 2000}})));
+    let decide = f.s.send(Command::HubDecide { call: c.call, decision: CardDecision::AllowOnce });
+    let t = Instant::now();
+    while f.server.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "the request never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t = Instant::now();
+    f.s.send(Command::HubCancel { call: c.call });
+    match f.wait(decide) {
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) => assert_eq!(code, "cancelled"),
+        other => panic!("expected cancelled, got {other:?}"),
+    }
+    assert!(t.elapsed() < Duration::from_millis(2500), "{:?}", t.elapsed());
+    std::thread::sleep(Duration::from_millis(2200));
+    while let Ok(e) = f.rx.try_recv() {
+        assert!(!matches!(e, Event::Finished { id, .. } if id == decide), "a second answer");
+    }
+}
+
+#[test]
+fn the_card_holds_no_secret_and_no_credential() {
+    let mut f = Fx::with(false, |o| {
+        let mut t = catalogs(o);
+        t["auth"] = json!({"scheme": "query", "param": "api_key", "value": "secret_key"});
+        t
+    });
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "query": {"q": "1"}, "body": {"a": "b"}, "reason": format!("use {}", keys(2)[1].1)})));
+    assert!(!c.url.contains("api_key"), "{}", c.url);
+    assert_eq!(c.url, format!("{}/p/catalog/tst/items?q=1", f.server.origin()));
+    assert_eq!(c.auth_fact, "Ferrum adds the api_key query parameter of catalogs/catalog/tst");
+    assert_no_needle("the card", &format!("{c:?}"));
+    assert!(c.reason.as_deref().unwrap().starts_with("use [masked:"), "{:?}", c.reason);
+    assert!(f.server.requests().is_empty());
+}
+
+#[test]
+fn sixty_five_waiting_calls_are_refused_not_queued() {
+    let mut f = Fx::new();
+    let calls: Vec<u64> = (0..64).map(|n| card(f.fetch(get(TST, &format!("/p{n}")))).call).collect();
+    assert_eq!(err(f.fetch(get(TST, "/p64"))), ("rate_limited".into(), WAITING.into()));
+    assert_eq!(err(f.fetch(json!({"connection": STAGE, "method": "POST", "path": "/items"}))).0, "rate_limited", "writes too");
+    // A read by rule needs no card and still runs.
+    assert_eq!(ok(f.fetch(get(STAGE, "/prompts")))["status"], 200);
+    f.run(Command::HubCancel { call: calls[0] }).unwrap();
+    card(f.fetch(get(TST, "/p65")));
+    assert_eq!(f.server.requests().len(), 1);
+}
+
+// ------------------------------------------------------------ templates that move or go
+
+#[test]
+fn a_deleted_templates_switch_and_grants_do_not_return() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    assert_eq!(grants(&f, "/w").0.len(), 1);
+    f.run(Command::DeleteTemplate { name: "catalogs".into() }).unwrap();
+    f.run(Command::SaveTemplate { template: template(catalogs(&f.server.origin())), ca_seen: None, seen: None, replaces: None }).unwrap();
+    assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
+    assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+}
+
+#[test]
+fn a_moved_origin_drops_switches_and_grants() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let mut t = catalogs(&f.other.origin());
+    t["description"] = json!("moved");
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
+    assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "unknown_connection", "the user turns it on again");
+}
+
+#[test]
+fn a_new_base_path_on_the_same_origin_keeps_switches_and_grants() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let mut t = catalogs(&f.server.origin());
+    t["base_url"] = json!(format!("{}/api/p/{{project}}/{{env}}", f.server.origin()));
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    assert!(f.folders().is_on("/w", "catalogs"));
+    assert_eq!(grants(&f, "/w").0, ["catalogs/*/tst"]);
+}
+
+#[test]
+fn an_instance_moved_to_another_origin_drops_switches_and_grants() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let mut i = Instance::new(&reference(STAGE));
+    i.base_url = Some(format!("{}/p/catalog/stage", f.other.origin()));
+    f.run(Command::SaveInstance { instance: i, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }).unwrap();
+    assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
+    assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
+    assert_eq!(grants(&f, "/w"), (vec![], vec![]));
+}
+
+#[test]
+fn a_file_edit_is_not_sealed_by_a_reads_grant() {
+    let mut f = Fx::new();
+    let other = f.other.origin();
+    f.edit_connections(|t| t["base_url"] = json!(format!("{other}/p/{{project}}/{{env}}")));
+    let folders = std::fs::read(f.file("folders.json")).unwrap();
+    let copy = f.copy();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), FILES_CHANGED.into()));
+    assert_eq!(std::fs::read(f.file("folders.json")).unwrap(), folders, "folders.json unchanged");
+    assert_eq!(f.copy(), copy, "the copy unchanged");
+    assert!(f.server.requests().is_empty() && f.other.requests().is_empty(), "nothing sent");
+}
+
+// ------------------------------------------------------------------- calls by the agent
+
+/// `HubDecide` and `HubCancel` are an agent's commands: with the vault key not in
+/// memory they answer at once and never reach the key store, also as a run's first command.
+#[test]
+fn decide_and_cancel_never_reach_the_key_store() {
+    let mut f = Fx::with(true, catalogs);
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.restart();
+    let before = f.ks.loads();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "cancelled", "a new run knows no call");
+    f.run(Command::HubCancel { call: c.call }).unwrap();
+    assert_eq!(f.ks.loads(), before, "an agent's command reached the key store");
+    // The same run: a card, then the vault closes; the decision does not open it.
+    f.run(Command::Unlock { passphrase: sv("unused") }).unwrap();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.run(Command::Lock).unwrap();
+    let before = f.ks.loads();
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)).0, "vault_locked");
+    assert_eq!(f.ks.loads(), before);
+    assert!(f.server.requests().is_empty());
+    // A run with no vault at all, each as its first command: the set-up probe reads the key
+    // store for the user's command only.
+    for (n, c) in [Command::HubDecide { call: 1, decision: CardDecision::AllowOnce }, Command::HubCancel { call: 1 }, Command::HubChatClosed { chat: "chat-1".into() }].into_iter().enumerate() {
+        let empty = f.d.path().join(format!("empty-{n}"));
+        std::fs::create_dir_all(&empty).unwrap();
+        let ks = Arc::new(MemoryKeyStore::new());
+        let (s, rx) = Fx::service(&empty, &ks, &f.wakes);
+        let id = s.send(c);
+        loop {
+            if let Event::Finished { id: got, .. } = rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                && got == id
+            {
+                break;
+            }
+        }
+        assert_eq!(ks.loads(), 0, "an agent's command probed the key store");
+    }
+}
+
+/// The refresh before a command may retry the deferred removals; never for an agent's
+/// command (a vault write the user did not start), only at the user's next one.
+#[cfg(unix)]
+#[test]
+fn an_agent_command_never_applies_deferred_removals() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    f.run(Command::Lock).unwrap();
+    // A removal while locked waits for the open (keys shown as none, so no unlock is needed).
+    let path = f.file("connections.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for i in doc["instances"].as_array_mut().unwrap() {
+        if i["environment"] == "qa" {
+            i.as_object_mut().unwrap().remove("fields_set");
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    f.run(Command::DeleteInstance { reference: reference(QA) }).unwrap();
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    let lock = root.join(ferrum_vault::vault_file::LOCK_FILE);
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(f.d.path().join("elsewhere"), &lock).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    std::fs::remove_file(&lock).unwrap();
+    let bytes = std::fs::read(root.join("vault.bin")).unwrap();
+    // A new modification time: the agent's command reads vault.bin again too (`reprobe`).
+    let when = std::time::SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options().write(true).open(root.join("vault.bin")).unwrap().set_modified(when).unwrap();
+    // An agent's calls: no vault write.
+    let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool("list_connections", json!({})) };
+    ok(f.hub(Command::HubCall(Box::new(list))));
+    card(f.fetch(get(TST, "/x")));
+    assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");
+    f.run(Command::HubCancel { call: 999_999 }).unwrap();
+    assert_eq!(std::fs::read(root.join("vault.bin")).unwrap(), bytes, "an agent's command wrote vault.bin");
+    // A grant is a vault write too: refused while the deferred list waits.
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)).0, "denied");
+    assert_eq!(std::fs::read(root.join("vault.bin")).unwrap(), bytes);
+    // The user's next command writes it.
+    f.run(Command::Load).unwrap();
+    f.run(Command::ReadLog { template: "catalogs".into(), project: None, environment: None, last: 1 }).unwrap();
+    assert_ne!(std::fs::read(root.join("vault.bin")).unwrap(), bytes, "the user's command applies the deferred list");
+    assert!(!f.copy().instances.contains_key(QA));
+}
+
+/// A grant pattern names its template literally; never `*` first. The model refuses
+/// any other, and grant matching ignores a stored one.
+#[test]
+fn a_grant_pattern_names_its_template() {
+    let mut f = Folders::default();
+    for bad in ["*/*/tst", "*/tst", "*", "", "catalogs", "catalogs//tst", "catalogs/*/tst/x", "Bad Name/tst"] {
+        assert!(f.set_read_grant("/w", bad).is_err(), "{bad:?}");
+    }
+    assert!(f.0.get("/w").is_none_or(|x| x.reads.is_empty()));
+    f.set_read_grant("/w", "catalogs/*/tst").unwrap();
+    f.set_read_grant("/w", "towns/tst").unwrap();
+    assert_eq!(f.read_grant("/w", &reference(TST)), Some(Reads::Allow));
+    assert_eq!(f.read_grant("/w", &reference("towns/tst")), Some(Reads::Allow));
+    // A stored `*` first segment (planted in folders.json) is never honoured.
+    let planted: Folders = serde_json::from_value(json!({"/w": {"on": ["catalogs"], "reads": {"*/*/tst": "allow", "*/tst": "allow"}}})).unwrap();
+    assert_eq!(planted.read_grant("/w", &reference(TST)), None);
+    assert_eq!(planted.read_grant("/w", &reference("towns/tst")), None);
+    // Bounds: a pattern over MAX_FOLDER_TEXT, a folder already holding MAX_FOLDER_ITEMS.
+    let long = format!("catalogs/{}/tst", "p".repeat(model::MAX_FOLDER_TEXT));
+    assert!(f.set_read_grant("/w", &long).is_err());
+    let mut full = Folders::default();
+    for n in 0..model::MAX_FOLDER_ITEMS {
+        full.set_read_grant("/w", &format!("catalogs/p{n}/tst")).unwrap();
+    }
+    assert!(full.set_read_grant("/w", "catalogs/*/qa").is_err(), "one more is refused");
+    full.set_read_grant("/w", "catalogs/p0/tst").unwrap();
+    assert!(!full.0["/w"].oversized("/w"));
+    // drop_template: every switch and grant of it, nothing of another.
+    let mut f = Folders::default();
+    f.set_on("/w", "catalogs", true);
+    f.set_on("/w", "towns", true);
+    f.set_read_grant("/w", "catalogs/*/tst").unwrap();
+    f.set_read_grant("/w", "towns/tst").unwrap();
+    f.set_on("/v", "catalogs", true);
+    f.drop_template("catalogs");
+    assert!(!f.is_on("/w", "catalogs") && !f.is_on("/v", "catalogs") && f.is_on("/w", "towns"));
+    assert_eq!(f.0["/w"].reads.keys().collect::<Vec<_>>(), ["towns/tst"]);
+}
+
+/// The read-grant path end to end. A granted read runs with no card; a grant for
+/// another template, environment or folder does not; a protected environment never takes one.
+#[test]
+fn a_grant_covers_its_template_environment_and_folder_only() {
+    let mut f = Fx::new();
+    // A second template with the same environments, on for "/w"; catalogs on for "/v" too.
+    let mut towns = catalogs(&f.server.origin());
+    towns["name"] = json!("towns");
+    f.run(Command::SaveTemplate { template: template(towns), ca_seen: None, seen: None, replaces: None }).unwrap();
+    let secrets = keys(2).iter().map(|(k, v)| (k.clone(), sv(v))).collect();
+    f.run(Command::SaveInstance { instance: Instance::new(&reference("towns/catalog/tst")), secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    f.on("/w", "towns", true);
+    f.on("/v", "catalogs", true);
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    assert_eq!(ok(f.fetch(get(TST, "/a")))["status"], 200, "granted: no card");
+    assert_eq!(ok(f.fetch(json!({"connection": TST, "method": "HEAD", "path": "/a"})))["status"], 200);
+    assert_eq!(ok(f.fetch(json!({"connection": TST, "method": "POST", "path": "/search", "body": {"q": 1}})))["status"], 201, "a read POST rides it");
+    let sent = f.server.requests().len();
+    assert!(!card(f.fetch(get("towns/catalog/tst", "/a"))).write, "another template asks");
+    assert!(!card(f.fetch(get(QA, "/a"))).write, "another environment asks");
+    assert!(card(f.fetch(get(PROD, "/a"))).protected, "a protected environment asks");
+    assert!(!card(f.fetch_in("/v", ChatMode::Asking, get(TST, "/a"))).write, "another folder asks");
+    assert!(card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items"}))).write, "a write asks");
+    assert_eq!(f.server.requests().len(), sent);
+    // A protected environment never takes a grant, even as a pattern planted in both files:
+    // folders.json only is not sealed, and the rule never loosens a protected environment.
+    let c = card(f.fetch(get(PROD, "/a")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)).0, "denied");
+    let path = f.file("folders.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["/w"]["reads"]["catalogs/*/prod"] = json!("allow");
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert!(card(f.fetch(get(PROD, "/a"))).protected);
+    assert_eq!(f.server.requests().len(), sent);
+}
+
+/// A write whose connection was lost after it went out says it may have been sent, so
+/// the agent never retries it blindly; a read keeps `connect_failed`.
+#[test]
+fn a_lost_write_may_have_been_sent() {
+    let mut f = Fx::new();
+    let mut s = script(&f.other);
+    s.faults.insert("catalog".into(), Fault { drop_after_send: true, ..Fault::default() });
+    f.server.set_script(s);
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), MAY_HAVE_BEEN_SENT.into()));
+    assert_eq!(f.server.requests().len(), 1, "it went out");
+    assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "connect_failed", "a read can be sent again");
+}
+
+/// `_method` makes a read a write for cards and grants too: it never rides a grant.
+#[test]
+fn a_method_parameter_never_rides_a_read_grant() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let sent = f.server.requests().len();
+    let form = |t: &str| json!({"connection": TST, "method": "POST", "path": "/search", "body_text": t, "headers": {"content-type": "application/x-www-form-urlencoded"}});
+    for args in [
+        json!({"connection": TST, "method": "GET", "path": "/x", "query": {"_method": "DELETE"}}),
+        json!({"connection": TST, "method": "GET", "path": "/x", "query": {".method": "DELETE"}}),
+        json!({"connection": TST, "method": "POST", "path": "/search", "body": {"_method": "DELETE"}}),
+        form("q=1&_method=DELETE"),
+        form("q=1;.method=DELETE"),
+        json!({"connection": TST, "method": "GET", "path": "/x", "headers": {"x-http-method-override": "DELETE"}}),
+    ] {
+        let c = card(f.fetch(args.clone()));
+        assert!(c.write && !c.offer_reads_grant && !c.treated_as_read, "{args}");
+        assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)).0, "denied", "{args}");
+    }
+    let c = card(f.fetch(json!({"connection": TST, "method": "GET", "path": "/x", "headers": {"x-http-method-override": "DELETE"}})));
+    assert!(c.deletes, "an override to DELETE deletes");
+    assert_eq!(f.server.requests().len(), sent);
+}
+
+/// The card shows the masked body and the full URL without credentials; neither the
+/// card, its `Debug`, the log nor an answer holds a key.
+#[test]
+fn the_card_and_the_log_never_hold_a_key() {
+    let mut f = Fx::new();
+    // A key in the body is refused before any card (the secret check runs first).
+    let [_, (_, sk)] = keys(2);
+    assert_eq!(err(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"k": sk}}))).0, "secret_in_request");
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "headers": {"x-trace": "a"}, "body": {"k": "v"}, "reason": format!("{} and {}", keys(1)[0].1, basic(3))})));
+    let text = format!("{c:?}");
+    assert_no_needle("the card", &text);
+    assert!(!text.to_ascii_lowercase().contains("authorization"), "{text}");
+    let v = ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_no_needle("the answer", &v.to_string());
+    assert_no_needle("the log", &f.log().join("\n"));
+}
+
+/// A decision on an unknown, already decided or cancelled call is dropped; a closed
+/// chat drops its cards and cancels its running calls, and no other chat's.
+#[test]
+fn a_decision_on_a_call_that_is_not_waiting_is_dropped() {
+    let mut f = Fx::new();
+    assert_eq!(err(f.decide(424_242, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(ok(f.decide(c.call, CardDecision::AllowOnce))["status"], 200);
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()), "already decided");
+    let c = card(f.fetch(get(TST, "/prompts")));
+    err(f.decide(c.call, CardDecision::Deny));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "cancelled", "a deny decides too");
+    // The call id of a read by rule is no card either.
+    let id = f.s.send(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/x")));
+    ok(match f.wait(id) {
+        Ok(Outcome::Hub(r)) => r,
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(err(f.decide(id, CardDecision::AllowOnce)).0, "cancelled");
+    // A closed chat.
+    let mine = card(f.hub(Fx::call_of("chat-2", Some("/w"), ChatMode::Asking, get(TST, "/a"))));
+    let theirs = card(f.fetch(get(TST, "/b")));
+    f.run(Command::HubChatClosed { chat: "chat-2".into() }).unwrap();
+    assert_eq!(err(f.decide(mine.call, CardDecision::AllowOnce)).0, "cancelled");
+    assert_eq!(ok(f.decide(theirs.call, CardDecision::AllowOnce))["status"], 200, "the other chat's card stands");
+    assert_eq!(f.server.requests().len(), 3);
+}

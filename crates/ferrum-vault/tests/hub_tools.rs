@@ -111,6 +111,7 @@ fn tool(name: &str, args: Value) -> ToolCall {
 fn ok(r: HubReply) -> Value {
     match r {
         HubReply::Result(v) => v,
+        HubReply::NeedsCard(c) => panic!("expected a result, got a card: {c:?}"), // The reply's new variant
         HubReply::Error { code, message } => panic!("expected a result, got {code}: {message}"),
     }
 }
@@ -118,6 +119,7 @@ fn ok(r: HubReply) -> Value {
 fn err(r: HubReply) -> (String, String) {
     match r {
         HubReply::Error { code, message } => (code, message),
+        HubReply::NeedsCard(c) => panic!("expected an error, got a card: {c:?}"), // The reply's new variant
         HubReply::Result(v) => panic!("expected an error, got {v}"),
     }
 }
@@ -664,6 +666,7 @@ fn tool_answers_hold_no_secret() {
     for a in &answers {
         let shown = match a {
             HubReply::Result(v) => text(v),
+            HubReply::NeedsCard(c) => format!("{c:?}"), // The reply's new variant
             HubReply::Error { code, message } => format!("{code} {message}"),
         };
         let debug = format!("{a:?}");

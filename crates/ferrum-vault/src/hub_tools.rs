@@ -49,6 +49,9 @@ pub enum ToolCode {
     UnsupportedEncoding,
     Timeout,
     ConnectFailed,
+    /// A write whose connection was lost after the request went out: it may have been applied
+    /// (never retried blindly). A read that loses its connection is `connect_failed`.
+    ConnectionLost,
     TlsFailed,
     Cancelled,
     PlanTooLarge,
@@ -76,6 +79,7 @@ impl ToolCode {
             ToolCode::UnsupportedEncoding => "unsupported_encoding",
             ToolCode::Timeout => "timeout",
             ToolCode::ConnectFailed => "connect_failed",
+            ToolCode::ConnectionLost => "connection_lost",
             ToolCode::TlsFailed => "tls_failed",
             ToolCode::Cancelled => "cancelled",
             ToolCode::PlanTooLarge => "plan_too_large",

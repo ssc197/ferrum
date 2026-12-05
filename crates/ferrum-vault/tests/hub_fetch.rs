@@ -25,7 +25,6 @@ const PASS: &str = "correct horse battery staple";
 const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
 const ENVS: [&str; 3] = ["stage", "tst", "prod"];
 const STAGE: &str = "catalogs/catalog/stage";
-const NEEDS_CARD: &str = "this request needs your approval; cards come in the next step";
 const NOT_ON: &str = "is not a connection turned on for this folder";
 /// The members of a `fetch` result, sorted.
 const RESULT: [&str; 9] = ["body", "bytes", "elapsed_ms", "headers", "masked", "note", "request_id", "status", "truncated"];
@@ -159,6 +158,7 @@ fn tool(name: &str, args: Value) -> ToolCall {
 fn ok(r: HubReply) -> Value {
     match r {
         HubReply::Result(v) => v,
+        HubReply::NeedsCard(c) => panic!("expected a result, got a card: {c:?}"), // The reply's new variant
         HubReply::Error { code, message } => panic!("expected a result, got {code}: {message}"),
     }
 }
@@ -166,8 +166,14 @@ fn ok(r: HubReply) -> Value {
 fn err(r: HubReply) -> (String, String) {
     match r {
         HubReply::Error { code, message } => (code, message),
+        HubReply::NeedsCard(c) => panic!("expected an error, got a card: {c:?}"), // The reply's new variant
         HubReply::Result(v) => panic!("expected an error, got {v}"),
     }
+}
+
+/// A request that needs the user's approval finishes with a card, nothing sent.
+fn asks(r: HubReply) -> bool {
+    matches!(r, HubReply::NeedsCard(_))
 }
 
 fn config(cfg: &Path, ks: Arc<dyn KeyStore>) -> ServiceConfig {
@@ -348,12 +354,12 @@ fn a_read_that_asks_sends_nothing_yet() {
     let mut f = Fx::new();
     for mode in [ChatMode::Asking, ChatMode::Auto, ChatMode::ReadOnly] {
         for conn in ["catalogs/catalog/tst", "catalogs/catalog/prod"] {
-            assert_eq!(err(f.fetch_as(mode, get(conn, "/prompts"))), ("bad_request".into(), NEEDS_CARD.into()), "{conn} {mode:?}");
+            assert!(asks(f.fetch_as(mode, get(conn, "/prompts"))), "{conn} {mode:?}");
         }
     }
     // A POST listed in read_posts is a read: on stage it runs, on tst it asks.
     let search = |conn: &str| json!({"connection": conn, "method": "POST", "path": "/search", "body": {"q": "x"}});
-    assert_eq!(err(f.fetch(search("catalogs/catalog/tst"))).1, NEEDS_CARD);
+    assert!(asks(f.fetch(search("catalogs/catalog/tst"))));
     assert!(f.server.requests().is_empty(), "nothing was sent");
     assert_eq!(ok(f.fetch_as(ChatMode::ReadOnly, search(STAGE)))["status"], 201);
     assert_eq!(f.server.requests().len(), 1);
@@ -367,7 +373,7 @@ fn a_protected_environment_never_reads_by_rule() {
         t["environments"][2]["reads"] = json!("allow");
         t
     });
-    assert_eq!(err(f.fetch(get("catalogs/catalog/prod", "/prompts"))).1, NEEDS_CARD);
+    assert!(asks(f.fetch(get("catalogs/catalog/prod", "/prompts"))));
     assert!(f.server.requests().is_empty());
 }
 
@@ -381,8 +387,8 @@ fn read_only_mode_refuses_writes() {
         }
         assert_eq!(err(f.fetch_as(ChatMode::ReadOnly, args.clone())), ("read_only_mode".into(), "the chat is in a mode that changes nothing".into()), "{method}");
         // Asking and Auto: a write always needs the user's click (Auto approves nothing).
-        assert_eq!(err(f.fetch_as(ChatMode::Asking, args.clone())).1, NEEDS_CARD, "{method}");
-        assert_eq!(err(f.fetch_as(ChatMode::Auto, args)).1, NEEDS_CARD, "{method}");
+        assert!(asks(f.fetch_as(ChatMode::Asking, args.clone())), "{method}");
+        assert!(asks(f.fetch_as(ChatMode::Auto, args)), "{method}");
     }
     assert!(f.server.requests().is_empty(), "no write was sent");
     assert!(f.log().iter().any(|l| l.contains("read_only_mode")));
@@ -396,8 +402,8 @@ fn a_method_override_header_is_a_write() {
     for name in ["x-http-method-override", "X-HTTP-Method-Override"] {
         let args = json!({"connection": STAGE, "method": "GET", "path": "/prompts", "headers": {name: "DELETE"}});
         assert_eq!(err(f.fetch_as(ChatMode::ReadOnly, args.clone())).0, "read_only_mode", "{name}");
-        assert_eq!(err(f.fetch_as(ChatMode::Asking, args.clone())).1, NEEDS_CARD, "{name}: not a read by rule");
-        assert_eq!(err(f.fetch_as(ChatMode::Auto, args)).1, NEEDS_CARD, "{name}");
+        assert!(asks(f.fetch_as(ChatMode::Asking, args.clone())), "{name}: not a read by rule");
+        assert!(asks(f.fetch_as(ChatMode::Auto, args)), "{name}");
     }
     // The other two names are not on this template's list: refused outright.
     for name in ["x-http-method", "x-method-override"] {
@@ -588,7 +594,7 @@ fn method_parameters_as_servers_read_them_are_writes() {
     ];
     for (n, args) in cases.into_iter().enumerate() {
         assert_eq!(err(f.fetch_as(ChatMode::ReadOnly, args.clone())).0, "read_only_mode", "case {n}");
-        assert_eq!(err(f.fetch_as(ChatMode::Asking, args)).1, NEEDS_CARD, "case {n}: not a read by rule");
+        assert!(asks(f.fetch_as(ChatMode::Asking, args)), "case {n}: not a read by rule");
     }
     assert!(f.server.requests().is_empty());
     // Names that are not `_method` on any server keep a read a read; JSON members are exact.
@@ -640,7 +646,7 @@ fn a_method_parameter_is_a_write() {
     ];
     for (n, args) in cases.into_iter().enumerate() {
         assert_eq!(err(f.fetch_as(ChatMode::ReadOnly, args.clone())).0, "read_only_mode", "case {n}");
-        assert_eq!(err(f.fetch_as(ChatMode::Asking, args)).1, NEEDS_CARD, "case {n}: not a read by rule");
+        assert!(asks(f.fetch_as(ChatMode::Asking, args)), "case {n}: not a read by rule");
     }
     assert!(f.server.requests().is_empty());
     // A member that only looks alike keeps a read a read.
@@ -881,7 +887,7 @@ fn a_file_edit_changes_nothing_for_reads() {
     assert_eq!(ok(f.fetch(get(STAGE, "/prompts")))["status"], 200);
     assert_eq!(f.server.requests().len(), 1, "the read went to the sealed server");
     for conn in ["catalogs/catalog/tst", "catalogs/catalog/prod"] {
-        assert_eq!(err(f.fetch(get(conn, "/prompts"))).1, NEEDS_CARD, "{conn}");
+        assert!(asks(f.fetch(get(conn, "/prompts"))), "{conn}");
     }
     assert!(f.other.requests().is_empty(), "the other server got nothing");
     assert_eq!(f.server.requests().len(), 1);
@@ -967,7 +973,7 @@ fn too_many_running_reads_are_refused_not_queued() {
 fn the_service_is_silent_after_the_calls() {
     let mut f = Fx::new();
     ok(f.fetch(get(STAGE, "/prompts")));
-    err(f.fetch(get("catalogs/catalog/tst", "/prompts")));
+    assert!(asks(f.fetch(get("catalogs/catalog/tst", "/prompts"))));
     ok(f.fetch(slow(50)));
     // The waker runs once per command, after its events, and once per worker result that
     // sent an answer: the fixture's 7 commands, then 2 + 1 + 2 here. Wait (bounded) until the
