@@ -62,6 +62,12 @@ pub struct VaultUi {
     pub error: Option<String>,
     /// How many of the running service's `Snapshot::notices` were shown.
     notices_shown: usize,
+    /// The vault was replaced by Start Over in another window and has not opened here since
+    /// (the banner says so instead of "The vault is locked.").
+    pub elsewhere: bool,
+    /// Switches turned off while the vault was locked: (folder, template). Their copy follows
+    /// at the next unlock; until then the template says so. Cleared when the vault opens.
+    pub off_locked: std::collections::BTreeSet<(String, String)>,
     /// Events received from the service (tests, diagnostics: an idle service sends none).
     pub events: u64,
     /// `vault.test.secretPrompt`: the length of the accepted value (tests).
@@ -226,8 +232,13 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             Event::Snapshot(s) => {
                 // Each notice once per run (the service's list only grows).
                 let new: Vec<String> = s.notices.iter().skip(st(wb).notices_shown).cloned().collect();
-                st(wb).notices_shown = s.notices.len();
-                st(wb).snap = Some(s);
+                let c = st(wb);
+                c.notices_shown = s.notices.len();
+                c.elsewhere = elsewhere_after(c.elsewhere, &new, &s.vault);
+                if matches!(s.vault, VaultState::Open) {
+                    c.off_locked.clear();
+                }
+                c.snap = Some(s);
                 for n in new {
                     wb.notify(Level::Warning, &n);
                 }
@@ -577,6 +588,20 @@ pub fn fail(wb: &mut Workbench, f: &Failure) {
     }
 }
 
+/// The service's notice of a vault replaced by Start Over in another window (its text; the
+/// service keeps the constant private).
+pub const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
+
+/// Is the vault still the one replaced elsewhere? Set by its notice (`new`: the notices this
+/// snapshot added), cleared once the vault opens here. (The service's notices only grow, so
+/// a second Start Over elsewhere in the same run is not heard: see the report.)
+fn elsewhere_after(was: bool, new: &[String], vault: &VaultState) -> bool {
+    if matches!(vault, VaultState::Open) {
+        return false;
+    }
+    was || new.iter().any(|n| n == ELSEWHERE)
+}
+
 /// `/vault/file`. Before the first snapshot (not started, or `Load` not answered yet)
 /// every key is null, `state` included.
 fn file_json(snap: Option<&Snapshot>) -> Value {
@@ -620,6 +645,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "rev": snap.map(|s| s.rev),
         "events": c.events,
         "file": file_json(snap),
+        "drift": snap.map(|s| serde_json::to_value(&s.drift).unwrap_or_default()).unwrap_or_else(|| json!([])),
         "counts": counts_json(snap),
         "folder": actions::dump_folder(wb),
         "error": c.error,
@@ -696,6 +722,16 @@ mod tests {
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
         assert_eq!(file_json(None)["notices"], json!([]));
+    }
+
+    #[test]
+    fn the_elsewhere_state_lasts_until_the_vault_opens() {
+        let n = vec![ELSEWHERE.to_string()];
+        assert!(elsewhere_after(false, &n, &VaultState::Locked));
+        assert!(elsewhere_after(true, &[], &VaultState::Locked), "it stays while locked");
+        assert!(!elsewhere_after(true, &[], &VaultState::Open), "the vault opened here");
+        assert!(!elsewhere_after(false, &n, &VaultState::Open));
+        assert!(!elsewhere_after(false, &["The vault's folder moved.".into()], &VaultState::Locked));
     }
 
     #[test]

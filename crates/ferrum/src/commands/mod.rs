@@ -267,6 +267,20 @@ mod tests {
         Command::new(id, title, |_, _, _| {})
     }
 
+    /// No `vault.*` command can be run by an external party (a language server): every id
+    /// pinned in `tests/commands.txt` (which `tests/features.rs` holds equal to the registry),
+    /// Review and confirm's `vault.confirmSettings` among them.
+    #[test]
+    fn no_vault_command_is_externally_allowed() {
+        let pinned = include_str!("../../tests/commands.txt");
+        let ids: Vec<&str> = pinned.lines().filter_map(|l| l.split_whitespace().next()).filter(|id| id.starts_with("vault.")).collect();
+        assert!(ids.contains(&"vault.confirmSettings"), "vault.confirmSettings is registered");
+        assert!(ids.len() > 30, "{ids:?}");
+        for id in ids {
+            assert!(!externally_allowed(id), "{id} is externally allowed");
+        }
+    }
+
     #[test]
     fn scoped_commands_are_tagged_and_filtered() {
         use crate::features::{Feature, Features};

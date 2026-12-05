@@ -9,7 +9,7 @@
 //!   the field a refusal belongs to. Names use the model's `check_*` functions.
 //! * Save sends `SaveTemplate`; nothing is sent to any network.
 
-use super::{send, st};
+use super::st;
 use crate::modal::Modal;
 use crate::notify::Level;
 use crate::workbench::Workbench;
@@ -864,20 +864,27 @@ fn save(wb: &mut Workbench) {
     f.saving = true;
     f.error = None;
     let name = template.name.clone();
-    send(wb, Command::SaveTemplate { template, ca_seen: None, seen: None, replaces }, move |wb, _cx, r| {
+    // a template the sealed copy does not hold shows its settings first (the review step);
+    // the form stays open, saving, until the answer; a cancelled review leaves it as it was
+    let make = move |_: &mut Workbench, seen| Command::SaveTemplate { template: template.clone(), ca_seen: None, seen, replaces: replaces.clone() };
+    let cancelled = |wb: &mut Workbench| {
+        if let Some(f) = st(wb).form.as_mut() {
+            f.saving = false;
+        }
+    };
+    let t = name.clone();
+    super::actions::send_reviewed(wb, super::actions::Reviewed::new(&t, make, move |wb, _cx, r| {
         let c = st(wb);
         let Some(f) = c.form.as_mut().filter(|f| f.saving) else { return };
         f.saving = false;
         match r {
-            // Until then the form stays open, saying so
-            Ok(ferrum_vault::service::Outcome::NeedsReview { .. }) => f.error = Some((SAVE_FIELD.into(), "Review this template's settings first.".into())),
             Ok(_) => {
                 c.form = None;
                 c.tree.select_request = Some(format!("t:{name}"));
             }
             Err(e) => f.error = Some((SAVE_FIELD.into(), sentence(&e.message))),
         }
-    });
+    }).on_cancel(cancelled));
 }
 
 /// Register the form's commands.

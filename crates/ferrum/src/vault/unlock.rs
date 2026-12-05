@@ -230,6 +230,21 @@ fn need(wb: &mut Workbench, cx: &mut Cx, job: Option<Job>) {
     let Some((state, kind)) = vault(wb) else { return abort(&job, wb) };
     match state {
         VaultState::Locked if kind == Some(KeyKind::Passphrase) => ask_unlock(wb, job, UNLOCK_PROMPT),
+        // a key-store vault replaced in another window: opened explicitly (the service takes
+        // the new vault's key from the keyring; the passphrase is not read)
+        VaultState::Locked if st(wb).elsewhere => {
+            send(wb, Command::Unlock { passphrase: SecretValue::from_str_copy("") }, move |wb, cx, r| match r {
+                Ok(_) => {
+                    if let Some(job) = job {
+                        job.run(wb, cx);
+                    }
+                }
+                Err(f) => {
+                    fail(wb, &f);
+                    abort(&job, wb);
+                }
+            });
+        }
         VaultState::None { setup: Setup::Passphrase { why } } => ask_set(wb, &why, job),
         VaultState::Failed(why) => {
             wb.notify(Level::Error, &failed_text(&why));
@@ -481,16 +496,48 @@ fn banner_whole(wb: &Workbench) -> Vec<CRow> {
     if guest(wb) {
         return Vec::new();
     }
-    match vault(wb) {
+    let drift = wb.agent.custom.vault.snap.as_deref().map(|s| s.drift.as_slice()).unwrap_or_default();
+    banner_of(vault(wb), wb.agent.custom.vault.elsewhere, drift)
+}
+
+/// The "changed outside Ferrum" row's sentence for a non-empty drift list: a vault of before
+/// the sealed copy existed is confirmed once; a changed row says agents keep the confirmed values; rows that are
+/// only unconfirmed get the milder sentence. It names no setting's value.
+pub const CHANGED_ROW: &str = "Some settings were changed outside Ferrum. Agents use the confirmed values until you review them.";
+pub const UNCONFIRMED_ROW: &str = "Some connections are not confirmed for agents yet.";
+pub const REVIEW_LINK: &str = "Review and confirm";
+
+fn drift_sentence(drift: &[ferrum_vault::seal::Drift]) -> Option<&'static str> {
+    if drift.is_empty() {
+        None
+    } else if drift.iter().any(|d| d.what == ferrum_vault::seal::CONFIRM_ONCE) {
+        Some(ferrum_vault::seal::CONFIRM_ONCE_NOW)
+    } else if drift.iter().any(|d| d.changed) {
+        Some(CHANGED_ROW)
+    } else {
+        Some(UNCONFIRMED_ROW)
+    }
+}
+
+/// [`banner_whole`] from the vault's state, whether it was replaced in another window, and the
+/// drift list. A vault replaced elsewhere is locked here: it says so and offers Unlock, never
+/// Start Over (the new vault is fine; Start Over would replace it again).
+fn banner_of(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, drift: &[ferrum_vault::seal::Drift]) -> Vec<CRow> {
+    match v {
         Some((VaultState::None { setup: Setup::Passphrase { .. } }, _)) => {
             vec![banner_row(NO_KEYRING_BANNER.into()), link(SET_LINK, "vault.setPassphrase")]
         }
+        Some((VaultState::Locked, _)) if elsewhere => vec![banner_row(super::ELSEWHERE.into()), link(UNLOCK_LINK, "vault.unlock")],
         Some((VaultState::Locked, Some(KeyKind::Passphrase))) => vec![banner_row(LOCKED.into()), link(UNLOCK_LINK, "vault.unlock")],
         Some((VaultState::Failed(why), _)) => vec![
             banner_row(failed_text(&why)),
             link(OPEN_FOLDER_LINK, "vault.openFolder"),
             link(START_OVER_LINK, "vault.startOver"),
         ],
+        Some((VaultState::Open, _)) => match drift_sentence(drift) {
+            Some(t) => vec![row(CKind::Banner, "drift".into(), t.into(), None), link(REVIEW_LINK, "vault.confirmSettings")],
+            None => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }
@@ -506,4 +553,49 @@ pub fn dump(wb: &Workbench) -> Value {
         "testOk": wb.agent.custom.vault.unlock.test_ok,
         "testAborted": wb.agent.custom.vault.unlock.test_aborted,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_vault::seal::Drift;
+
+    fn d(what: &str, changed: bool) -> Drift {
+        Drift { what: what.into(), was: String::new(), now: String::new(), hash: String::new(), changed, grants_access: false, has_keys: false, removes_keys: false }
+    }
+
+    fn labels(rows: &[CRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.label.as_str()).collect()
+    }
+
+    /// A vault replaced by Start Over in another window is unlocked, never started over.
+    #[test]
+    fn a_vault_replaced_elsewhere_offers_unlock_not_start_over() {
+        for kind in [Some(KeyKind::Passphrase), Some(KeyKind::KeyStore)] {
+            let r = banner_of(Some((VaultState::Locked, kind)), true, &[]);
+            assert_eq!(labels(&r), [super::super::ELSEWHERE, UNLOCK_LINK], "{kind:?}");
+        }
+        let r = banner_of(Some((VaultState::Locked, Some(KeyKind::Passphrase))), false, &[]);
+        assert_eq!(labels(&r), [LOCKED, UNLOCK_LINK]);
+        assert!(banner_of(Some((VaultState::Locked, Some(KeyKind::KeyStore))), false, &[]).is_empty());
+        // a removed vault.bin is a failed vault: Start Over is what makes a new one
+        let removed = "vault.bin was removed while Ferrum had it open. Start Over makes a new vault.";
+        let r = banner_of(Some((VaultState::Failed(removed.into()), Some(KeyKind::Passphrase))), true, &[]);
+        assert_eq!(labels(&r), [failed_text(removed).as_str(), OPEN_FOLDER_LINK, START_OVER_LINK]);
+    }
+
+    #[test]
+    fn the_drift_row_says_which_kind_of_change_and_links_the_review() {
+        let open = Some((VaultState::Open, Some(KeyKind::Passphrase)));
+        assert!(banner_of(open.clone(), false, &[]).is_empty());
+        let r = banner_of(open.clone(), false, &[d("a: base URL", false)]);
+        assert_eq!(labels(&r), [UNCONFIRMED_ROW, REVIEW_LINK]);
+        assert_eq!((r[0].key.as_str(), r[1].key.as_str()), ("drift", "link:vault.confirmSettings"));
+        let r = banner_of(open.clone(), false, &[d("a: base URL", false), d("b: base URL", true)]);
+        assert_eq!(labels(&r), [CHANGED_ROW, REVIEW_LINK]);
+        let r = banner_of(open, false, &[d(ferrum_vault::seal::CONFIRM_ONCE, false), d("b: base URL", true)]);
+        assert_eq!(labels(&r), [ferrum_vault::seal::CONFIRM_ONCE_NOW, REVIEW_LINK]);
+        // a locked vault has no list, so no row
+        assert!(banner_of(Some((VaultState::Locked, Some(KeyKind::KeyStore))), false, &[d("b", true)]).is_empty());
+    }
 }

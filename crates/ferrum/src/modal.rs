@@ -161,6 +161,10 @@ impl Tone {
 pub struct DetailRow {
     pub text: String,
     pub tag: Option<(String, Tone)>,
+    /// A check box before the row's first line (its state is read by the dialog's owner):
+    /// in the Tab order after the disclosure, ticked by Enter on it or a click, one at a
+    /// time; ticking chooses nothing and re-arms the input guard.
+    pub check: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     pub indent: u8,
     pub strong: bool,
     pub tone: Tone,
@@ -168,18 +172,32 @@ pub struct DetailRow {
 
 impl DetailRow {
     pub fn head(text: impl Into<String>, tag: Option<(&str, Tone)>) -> DetailRow {
-        DetailRow { text: text.into(), tag: tag.map(|(t, c)| (t.to_string(), c)), indent: 0, strong: true, tone: Tone::Normal }
+        DetailRow { text: text.into(), tag: tag.map(|(t, c)| (t.to_string(), c)), check: None, indent: 0, strong: true, tone: Tone::Normal }
     }
     pub fn line(text: impl Into<String>, tone: Tone) -> DetailRow {
-        DetailRow { text: text.into(), tag: None, indent: 1, strong: false, tone }
+        DetailRow { text: text.into(), tag: None, check: None, indent: 1, strong: false, tone }
     }
     pub fn para(text: impl Into<String>) -> DetailRow {
-        DetailRow { text: text.into(), tag: None, indent: 0, strong: false, tone: Tone::Muted }
+        DetailRow { text: text.into(), tag: None, check: None, indent: 0, strong: false, tone: Tone::Muted }
+    }
+    /// The row with a check box (see [`DetailRow::check`]).
+    pub fn with_check(mut self, state: std::rc::Rc<std::cell::Cell<bool>>) -> DetailRow {
+        self.check = Some(state);
+        self
     }
 }
 
 /// One laid-out line of the details: (row index, text, first line of the row).
 type WrappedLine = (usize, String, bool);
+
+/// The focus slots of `s`'s check boxes in a dialog of `buttons` buttons, while its details
+/// are shown: (slot, row index), from two past the check row's slot.
+fn row_slots(buttons: usize, s: &Summary) -> Vec<(usize, usize)> {
+    if !s.expanded {
+        return Vec::new();
+    }
+    s.checked_rows().into_iter().enumerate().map(|(k, i)| (buttons + 2 + k, i)).collect()
+}
 
 /// The structured body of a consequential confirmation (VS Code: a one-line message, what
 /// matters for the decision, and the rest behind "Show Details").
@@ -198,6 +216,8 @@ pub struct Summary {
     /// Lines the list showed in the last paint, and its rectangle.
     visible: usize,
     list_rect: Rect,
+    /// Where each row's check box (and its first line) was painted: (row index, rect).
+    check_rects: Vec<(usize, Rect)>,
     toggle_rect: Rect,
 }
 
@@ -231,8 +251,21 @@ impl Summary {
             "scroll": self.scroll,
             "maxScroll": self.max_scroll(),
             "visibleLines": self.visible,
-            "details": self.details.iter().map(|r| serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "indent": r.indent, "heading": r.strong})).collect::<Vec<_>>(),
+            "details": self
+                .details
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let rect = self.check_rects.iter().find(|(k, _)| *k == i).map(|(_, b)| serde_json::json!([b.x, b.y, b.w, b.h]));
+                    serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "check": r.check.as_ref().map(|c| c.get()), "checkRect": rect, "indent": r.indent, "heading": r.strong})
+                })
+                .collect::<Vec<_>>(),
         })
+    }
+
+    /// The rows with a check box, in order (row indices).
+    fn checked_rows(&self) -> Vec<usize> {
+        self.details.iter().enumerate().filter(|(_, r)| r.check.is_some()).map(|(i, _)| i).collect()
     }
 }
 
@@ -313,6 +346,29 @@ impl Modal {
 
     fn check_live(&self) -> bool {
         self.check.as_ref().is_some_and(|c| c.enabled)
+    }
+
+    /// The focus slots of the details' check boxes (shown only while the details are), from
+    /// three past the last button: (slot, row index).
+    fn row_check_slots(&self) -> Vec<(usize, usize)> {
+        self.summary.as_ref().map(|s| row_slots(self.buttons.len(), s)).unwrap_or_default()
+    }
+
+    /// The details row whose check box is the focus slot `slot`.
+    fn row_check_at(&self, slot: usize) -> Option<usize> {
+        self.row_check_slots().into_iter().find(|(s, _)| *s == slot).map(|(_, i)| i)
+    }
+
+    /// Tick or untick the details row `row` (each box on its own): nothing is chosen, the
+    /// focus stays on the box, and the input guard starts over (an Enter or a click right
+    /// after does nothing, a button needs a new deliberate move).
+    fn toggle_row_check(&mut self, row: usize, now: Duration) {
+        let Some(c) = self.summary.as_ref().and_then(|s| s.details.get(row)).and_then(|r| r.check.clone()) else { return };
+        c.set(!c.get());
+        self.shown_at = Some(now);
+        self.focus_moved = false;
+        self.guard_swallowed = true;
+        self.pressed = None;
     }
 
     /// `/modal/check` for the dump: label, state, enabled, rect.
@@ -409,6 +465,12 @@ impl Modal {
             // right after the disclosure, else before every button
             let at = self.toggle_slot().and_then(|t| seq.iter().position(|i| *i == t)).map_or(0, |p| p + 1);
             seq.insert(at, c);
+        }
+        // the details' boxes, in their order, right after the disclosure
+        if let Some(at) = self.toggle_slot().and_then(|t| seq.iter().position(|i| *i == t)) {
+            for (k, (slot, _)) in self.row_check_slots().into_iter().enumerate() {
+                seq.insert(at + 1 + k, slot);
+            }
         }
         seq
     }
@@ -552,6 +614,13 @@ impl Modal {
                         self.toggle_check(now);
                         return ModalOutcome::None;
                     }
+                    if let Some(row) = self.row_check_at(self.selected) {
+                        self.toggle_row_check(row, now);
+                        return ModalOutcome::None;
+                    }
+                    if self.selected >= self.buttons.len() {
+                        return ModalOutcome::None;
+                    }
                     // A dangerous button is never what Enter hits first: it needs a
                     // deliberate focus move (the default is always safe). That holds for
                     // background dialogs too: Enter on a SAFE button (the default, or one
@@ -628,6 +697,13 @@ impl Modal {
                         self.toggle_check(now);
                         return ModalOutcome::None;
                     }
+                    if let Some(row) = self.row_check_at(i) {
+                        self.toggle_row_check(row, now);
+                        return ModalOutcome::None;
+                    }
+                    if i >= self.buttons.len() {
+                        return ModalOutcome::None;
+                    }
                     return ModalOutcome::Chosen(i);
                 }
             }
@@ -681,7 +757,8 @@ impl Modal {
             let mut lines = Vec::new();
             for (i, row) in sum.details.iter().enumerate() {
                 let tag_w = row.tag.as_ref().map_or(0.0, |(t, _)| cx.text().shape(t, FontId::UI, m.ui_small, th.fg).width() + m.px(14.0));
-                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w).max(m.px(80.0));
+                let box_w = if row.check.is_some() { m.px(20.0) } else { 0.0 };
+                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
                 let wrapped = wrap_detail(&row.text, avail, |t| cx.text().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width());
                 if wrapped.is_empty() {
                     lines.push((i, String::new(), true));
@@ -706,6 +783,18 @@ impl Modal {
             0
         };
         sum.visible = visible;
+        // the focused check box is in view
+        let slots = row_slots(self.buttons.len(), &sum);
+        let focused_row = slots.iter().find(|(s, _)| *s == self.selected).map(|(_, i)| *i);
+        if let (Some(row), Some((_, lines))) = (focused_row, sum.wrapped.as_ref())
+            && let Some(at) = lines.iter().position(|(i, _, first)| *i == row && *first)
+        {
+            if at < sum.scroll {
+                sum.scroll = at;
+            } else if at >= sum.scroll + visible.max(1) {
+                sum.scroll = at + 1 - visible.max(1);
+            }
+        }
         sum.scroll = sum.scroll.min(sum.max_scroll());
         let list_h = if sum.expanded { m.px(12.0) + list_pad * 2.0 + row_h * visible as f32 } else { 0.0 };
         let h = fixed + list_h;
@@ -745,6 +834,7 @@ impl Modal {
             }
         }
         sum.list_rect = Rect::ZERO;
+        sum.check_rects.clear();
         if sum.expanded {
             let lr = Rect::new(tx, yy + m.px(12.0), list_w, list_pad * 2.0 + row_h * visible as f32);
             sum.list_rect = lr;
@@ -754,8 +844,30 @@ impl Modal {
                 let mut ly = lr.y + list_pad;
                 for (i, text, first) in lines.iter().skip(sum.scroll).take(visible) {
                     let row = &sum.details[*i];
-                    let x = lr.x + list_pad + row.indent as f32 * m.px(14.0);
+                    let mut x = lr.x + list_pad + row.indent as f32 * m.px(14.0);
                     let col = if row.strong { th.fg } else { row.tone.color(th) };
+                    if let Some(c) = &row.check {
+                        // a 14 px box before the first line; the row's lines all start after it
+                        let bs = m.px(14.0);
+                        if *first {
+                            let b = Rect::new(x, ly + (row_h - bs) * 0.5, bs, bs);
+                            let slot = slots.iter().find(|(_, r)| r == i).map(|(s, _)| *s);
+                            let hot = slot.is_some() && self.hover == slot;
+                            scene.rect(b, RectStyle { fill: th.surface_raised, border_color: if hot { th.fg } else { th.popup_border }, border_width: 1.0, radius: m.px(3.0) });
+                            if c.get() {
+                                crate::view_kit::draw_glyph(scene, crate::view_kit::Glyph::Check, b, th.fg);
+                            }
+                            if slot == Some(self.selected) {
+                                scene.border(b.inset(-m.px(2.0)), 1.0, m.px(5.0), th.focus_border);
+                            }
+                            let hit = Rect::new(b.x, ly, lr.right() - list_pad - b.x, row_h);
+                            sum.check_rects.push((*i, hit));
+                            if let Some(s) = slot {
+                                self.hits.push((hit, s));
+                            }
+                        }
+                        x += m.px(20.0);
+                    }
                     let sl = cx.text().shape(text, FontId::UI, m.ui_small + 1.0, col);
                     scene.draw_text_line(&sl, Point::new(x, ly), row_h);
                     if *first && let Some((tag, tone)) = &row.tag {
@@ -1414,5 +1526,53 @@ mod tests {
         chosen(&mut m, Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE });
         chosen(&mut m, Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE });
         assert!(!st.get());
+    }
+
+    type Ticks = (std::rc::Rc<std::cell::Cell<bool>>, std::rc::Rc<std::cell::Cell<bool>>);
+
+    /// A dialog whose details list has two rows with a check box each (the Vault's review of
+    /// rows that grant access) and one without.
+    fn ticked_rows_modal() -> (Modal, Ticks) {
+        let (a, b) = (std::rc::Rc::new(std::cell::Cell::new(false)), std::rc::Rc::new(std::cell::Cell::new(false)));
+        let rows = vec![DetailRow::head("folder \"/w\": catalogs switch", None).with_check(a.clone()), DetailRow::line("(not confirmed) → on", Tone::Normal), DetailRow::head("folder \"/x\": catalogs switch", None).with_check(b.clone())];
+        let mut s = Summary::new(vec![], "", rows);
+        s.expanded = true;
+        (shown(Modal::new("Confirm?", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(s)), (a, b))
+    }
+
+    /// Each box is ticked on its own (a focus move to it, then Enter; or a click), never by a
+    /// key that is not aimed at it; ticking chooses no button and re-arms the guard.
+    #[test]
+    fn the_check_boxes_of_the_details_tick_one_at_a_time() {
+        let (mut m, (a, b)) = ticked_rows_modal();
+        assert!(!a.get() && !b.get(), "unticked by default");
+        for k in [Key::Space, Key::Char('a'), Key::Char(' ')] {
+            assert_eq!(chosen(&mut m, key(k)), None);
+        }
+        assert!(!a.get() && !b.get(), "no key ticks them all");
+        // Shift+Tab from Cancel: the last box
+        let back = Event::KeyDown { key: Key::Tab, mods: Modifiers::SHIFT, text: None, repeat: false };
+        assert_eq!(chosen(&mut m, back), None);
+        assert_eq!(chosen(&mut m, key(Key::Enter)), None, "Enter on a box ticks it and chooses nothing");
+        assert!(b.get() && !a.get(), "only the focused box");
+        // the guard starts again: an Enter right after does nothing
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), LATER + Duration::from_millis(100)), None);
+        assert!(b.get());
+        // a click on the other one's box ticks only that one
+        let (mut m, (a, b)) = ticked_rows_modal();
+        let r = Rect::new(10.0, 10.0, 200.0, 20.0);
+        let at = Point::new(20.0, 20.0);
+        let slot = m.buttons.len() + 2;
+        m.hits = vec![(r, slot)];
+        chosen(&mut m, Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE });
+        assert_eq!(chosen(&mut m, Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE }), None);
+        assert!(a.get() && !b.get());
+        assert!(m.guarded(LATER + Duration::from_millis(399)));
+        // Confirm still needs its own deliberate move
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), LATER * 2), Some(1), "Enter takes Cancel");
+        let dump = m.summary.as_ref().unwrap().dump();
+        assert_eq!(dump["details"][0]["check"], true);
+        assert_eq!(dump["details"][1]["check"], serde_json::Value::Null);
+        assert_eq!(dump["details"][2]["check"], false);
     }
 }

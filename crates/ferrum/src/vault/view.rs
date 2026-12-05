@@ -121,6 +121,9 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         if state != super::actions::SwitchState::Enabled {
             d.push(state.reason().to_string());
         }
+        if super::actions::off_until_close(wb, name) {
+            d.push(super::actions::OFF_UNTIL_CLOSE.to_string());
+        }
         d
     } else if let Some(rest) = key.strip_prefix("p:") {
         project_details(snap, rest)

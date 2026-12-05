@@ -616,7 +616,8 @@ fn seed_three(e: &Env) {
 fn the_first_turn_on_asks_with_the_folders_name_and_the_instance_count() {
     let e = env();
     seed_three(&e);
-    let s = format!("{REFRESH}{}{}", cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})), dump(&e, "a.json"));
+    // the switch now unlocks a locked vault first: unlocked before, the dialog is as it was
+    let s = format!("{REFRESH}{}{}{}", unlock(), cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");
@@ -635,8 +636,10 @@ fn the_first_turn_on_asks_with_the_folders_name_and_the_instance_count() {
 fn cancel_writes_nothing() {
     let e = env();
     seed_three(&e);
+    // the switch now unlocks a locked vault first: unlocked before, Cancel is as it was
     let s = format!(
-        "{REFRESH}{}wait-for 5000 /modal != null\nadvance 500\nkey enter\nwait 300\n{}",
+        "{REFRESH}{}{}wait-for 5000 /modal != null\nadvance 500\nkey enter\nwait 300\n{}",
+        unlock(),
         cmd("vault.turnOnForFolder", serde_json::json!({"template": "catalogs"})),
         dump(&e, "a.json")
     );

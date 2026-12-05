@@ -10,14 +10,17 @@
 //!   a refused one is shown with the model's message.
 
 use super::{fail, send, st};
-use crate::modal::Modal;
+use crate::modal::{DetailRow, Modal, Summary, Tone};
 use crate::notify::Level;
 use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
 use ferrum_vault::model::{Instance, Reference, check_project_name, check_template_name};
-use ferrum_vault::service::{Command, Failure, Outcome, Snapshot, VaultState};
+use ferrum_vault::seal::{self, Drift};
+use ferrum_vault::service::{Command, Failure, FailureCode, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// Why the folder switch can or cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,7 +281,8 @@ fn rename(wb: &mut Workbench, a: &Value) {
                 return;
             }
             with_existing_vault(wb, cx, move |wb, _| {
-                send(wb, Command::RenameTemplate { from, seen: None, to }, shown);
+                let t = from.clone();
+                send_reviewed(wb, Reviewed::new(&t, move |_, seen| Command::RenameTemplate { from: from.clone(), seen, to: to.clone() }, shown));
             });
         });
     } else if let Some((template, from)) = key.strip_prefix("p:").and_then(|k| k.split_once('/')).map(|(t, p)| (t.to_string(), p.to_string())) {
@@ -308,7 +312,8 @@ fn duplicate(wb: &mut Workbench, a: &Value) {
             wb.notify(Level::Error, &sentence(&e.0));
             return;
         }
-        send(wb, Command::DuplicateTemplate { from, seen: None, to }, shown);
+        let t = from.clone();
+        send_reviewed(wb, Reviewed::new(&t, move |_, seen| Command::DuplicateTemplate { from: from.clone(), seen, to: to.clone() }, shown));
     });
 }
 
@@ -327,20 +332,55 @@ fn template_of(key: &str) -> Option<String> {
     Some(rest.split('/').next().unwrap_or(rest).to_string())
 }
 
-/// Turn the template on or off for this folder (`on`: none toggles). The first turn-on in a
-/// folder with no entry yet asks first, unless `confirmed`.
-fn set_folder(wb: &mut Workbench, template: String, on: Option<bool>, confirmed: bool) {
+/// What a switch turned off while the vault is locked says (a notification, and a line under
+/// the template until the vault opens): `folders.json` has it now, the sealed copy only at the
+/// next unlock.
+pub const OFF_UNTIL_CLOSE: &str = "Off until Ferrum closes. Unlock to make it permanent.";
+
+/// Turn the template on or off for this folder (`on`: none toggles).
+///
+/// * Off is never blocked. With the vault locked the copy follows at the next unlock, and
+///   until then the switch says so ([`OFF_UNTIL_CLOSE`]).
+/// * On needs the vault: a locked one is unlocked first, a missing one set up first (the
+///   unlock or set-up step, then the rest). Then the first turn-on in a folder with no entry
+///   yet asks (unless `confirmed`), then a template the copy does not hold shows its settings
+///   ([`send_reviewed`]) before anything is written.
+fn set_folder(wb: &mut Workbench, cx: &mut Cx, template: String, on: Option<bool>, confirmed: bool) {
     let Some(folder) = super::folder_key(wb) else { return };
     let Some(snap) = st(wb).snap.clone() else {
         super::ensure_started(wb);
         return;
     };
     let on = on.unwrap_or_else(|| !snap.folders.is_on(&folder, &template));
-    let first = on && !confirmed && !snap.folders.0.contains_key(&folder);
+    if !on {
+        send(wb, Command::SetFolder { folder: folder.clone(), template: template.clone(), seen: None, on: false }, move |wb, _cx, r| match r {
+            Ok(_) => {
+                let locked = st(wb).snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::Locked));
+                if locked {
+                    st(wb).off_locked.insert((folder, template));
+                    wb.notify(Level::Info, OFF_UNTIL_CLOSE);
+                }
+            }
+            Err(f) => fail(wb, &f),
+        });
+        return;
+    }
+    if matches!(snap.vault, VaultState::Open) {
+        turn_on(wb, folder, template, confirmed);
+    } else {
+        // the unlock (or set-up) step first; Escape there leaves the switch off
+        super::unlock::with_vault(wb, cx, move |wb, _| turn_on(wb, folder, template, confirmed));
+    }
+}
+
+/// [`set_folder`]'s turn-on once the vault can be used.
+fn turn_on(wb: &mut Workbench, folder: String, template: String, confirmed: bool) {
+    let Some(snap) = st(wb).snap.clone() else { return };
     let send_it = move |wb: &mut Workbench, folder: String, template: String| {
-        send(wb, Command::SetFolder { folder, template, seen: None, on }, shown);
+        let t = template.clone();
+        send_reviewed(wb, Reviewed::new(&t, move |_, seen| Command::SetFolder { folder: folder.clone(), template: template.clone(), seen, on: true }, shown));
     };
-    if !first {
+    if confirmed || snap.folders.0.contains_key(&folder) {
         send_it(wb, folder, template);
         return;
     }
@@ -357,9 +397,218 @@ fn set_folder(wb: &mut Workbench, template: String, on: Option<bool>, confirmed:
     super::show_modal(wb, m);
 }
 
+/// Was the switch of `template` for this folder turned off while the vault was locked (and
+/// the vault has not opened since)?
+pub fn off_until_close(wb: &Workbench, template: &str) -> bool {
+    let open = wb.agent.custom.vault.snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::Open));
+    !open && super::folder_key(wb).is_some_and(|f| wb.agent.custom.vault.off_locked.contains(&(f, template.to_string())))
+}
+
+// --- the review step and Review and confirm ---------------------------------------------------
+
+/// The service's refusal of a review whose files changed since it was shown (its text; the
+/// service keeps the constant private).
+pub const STALE_REVIEW: &str = "The files changed again. Review them once more.";
+/// The question of Review and confirm.
+pub const REVIEW_MESSAGE: &str = "Confirm these settings?";
+const REVIEW_FOOTER: &str = "Confirm makes the values in the files the ones agents and requests use.";
+const REVIEW_ACCESS: &str = " A folder switch or grant is kept only when you tick it.";
+/// The first use's footer.
+pub const FIRST_USE_FOOTER: &str = "Agents and requests will use these settings:";
+/// The line under an instance's row that has stored keys (they stay).
+pub const HAS_KEYS: &str = "has saved keys";
+/// The line under a row whose confirmation deletes stored keys.
+pub const REMOVES_KEYS: &str = "its saved keys will be removed";
+const NOTHING_TO_REVIEW: &str = "Nothing was changed outside Ferrum.";
+
+/// A drift value as the list shows it: control, bidi and zero-width characters made visible
+/// (`reveal_text`), never cut; a space the wrapped list would hide (leading, trailing or one
+/// of several in a row) as `␣`, and a line break or tab as `\n`, `\t`.
+pub fn shown_text(s: &str) -> String {
+    let t = ferrum_agent::policy::reveal_text(s);
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::with_capacity(t.len());
+    for (i, &ch) in c.iter().enumerate() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            ' ' if i == 0 || i + 1 == c.len() || c[i - 1] == ' ' || c[i + 1] == ' ' => out.push('\u{2423}'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A row's box in the list, with the row's hash (what Confirm sends when it is ticked).
+pub type Tick = (String, Rc<Cell<bool>>);
+/// How a [`Reviewed`] command is built for a digest.
+type Make = Box<dyn Fn(&mut Workbench, Option<String>) -> Command>;
+
+/// The list's rows for `drift`: the rows that grant access first (each with its own box,
+/// unticked, when `boxes`), then the changed ones, then the unconfirmed ones (each group in
+/// the service's order). Each row is its field, then
+/// `was → now`, then a line when its keys go. Returns the rows and each box with its row's
+/// hash.
+pub fn list_rows(drift: &[Drift], boxes: bool) -> (Vec<DetailRow>, Vec<Tick>) {
+    let mut order: Vec<&Drift> = drift.iter().collect();
+    order.sort_by_key(|d| (!d.grants_access, !d.changed));
+    let mut rows = Vec::new();
+    let mut ticks = Vec::new();
+    for d in order {
+        let mut head = DetailRow::head(shown_text(&d.what), None);
+        if boxes && d.grants_access {
+            let b = Rc::new(Cell::new(false));
+            ticks.push((d.hash.clone(), b.clone()));
+            head = head.with_check(b);
+        }
+        rows.push(head);
+        rows.push(DetailRow::line(format!("{} \u{2192} {}", shown_text(&d.was), shown_text(&d.now)), Tone::Normal));
+        if d.removes_keys {
+            rows.push(DetailRow::line(REMOVES_KEYS, Tone::Warning));
+        } else if d.has_keys {
+            rows.push(DetailRow::line(HAS_KEYS, Tone::Muted));
+        }
+    }
+    (rows, ticks)
+}
+
+/// The dialog of a list: its rows shown at once, Cancel the default and Enter's, the first
+/// button dangerous (a deliberate move or click) and irreversible when keys go.
+fn list_modal(message: &str, footer: &str, first: &str, rows: Vec<DetailRow>, removes: bool, then: impl FnOnce(&mut Workbench, &mut Cx, usize) + 'static) -> Modal {
+    let mut s = Summary::new(Vec::new(), footer, rows);
+    s.expanded = true;
+    let m = Modal::new(message, "", &[first, "Cancel"], 1, then).with_summary(s);
+    if removes { m.irreversible(0) } else { m }
+}
+
+/// Review and confirm: the snapshot's drift list as it is now. Confirm sends the digest of
+/// exactly this list and the hashes of the ticked rows; a list that changed since is refused
+/// by the service, said so, and shown again from the new files (never sent again unseen).
+fn open_review(wb: &mut Workbench) {
+    let Some(snap) = st(wb).snap.clone() else {
+        super::ensure_started(wb);
+        return;
+    };
+    if snap.drift.is_empty() {
+        wb.notify(Level::Info, NOTHING_TO_REVIEW);
+        return;
+    }
+    let drift = snap.drift.clone();
+    let seen = seal::drift_digest(&drift);
+    let (rows, boxes) = list_rows(&drift, true);
+    let footer = if boxes.is_empty() { REVIEW_FOOTER.to_string() } else { format!("{REVIEW_FOOTER}{REVIEW_ACCESS}") };
+    let removes = drift.iter().any(|d| d.removes_keys);
+    let m = list_modal(REVIEW_MESSAGE, &footer, "Confirm", rows, removes, move |wb, _cx, c| {
+        if c == 0 {
+            let allow = boxes.iter().filter(|(_, b)| b.get()).map(|(h, _)| h.clone()).collect();
+            confirm(wb, allow, seen);
+        }
+    });
+    super::show_modal(wb, m);
+}
+
+/// Send `ConfirmSettings`; a stale list is said and shown again.
+fn confirm(wb: &mut Workbench, allow: Vec<String>, seen: String) {
+    send(wb, Command::ConfirmSettings { allow, seen }, |wb, _cx, r| match r {
+        Ok(_) => {}
+        Err(f) if f.code == FailureCode::Invalid && f.message == STALE_REVIEW => {
+            fail(wb, &f);
+            open_review(wb);
+        }
+        Err(f) => fail(wb, &f),
+    });
+}
+
+/// `vault.confirmSettings`: Review and confirm (through the unlock step). Scripted tests may
+/// pass `{"seen": digest, "allow": [hash, ...]}` to answer a list they read from the dump.
+fn confirm_settings(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    if let Some(seen) = a.get("seen").and_then(Value::as_str) {
+        let allow = a.get("allow").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        confirm(wb, allow, seen.to_string());
+        return;
+    }
+    super::unlock::with_vault(wb, cx, |wb, _| open_review(wb));
+}
+
+/// The review step of a first use: the settings of `template` the copy does not hold yet, as
+/// the files hold them. Continue runs `go` with the digest of this list (the command is sent
+/// again with it); Cancel (the default, Escape) runs `cancel` and nothing is written.
+/// `again`: this list answers a command already sent with a digest (the files changed again).
+pub fn review_step(wb: &mut Workbench, template: &str, drift: &[Drift], digest: String, again: bool, go: impl FnOnce(&mut Workbench, &mut Cx, String) + 'static, cancel: impl FnOnce(&mut Workbench) + 'static) {
+    if again {
+        wb.notify(Level::Warning, STALE_REVIEW);
+    }
+    let (rows, _) = list_rows(drift, false);
+    let removes = drift.iter().any(|d| d.removes_keys);
+    let m = list_modal(&format!("Confirm the settings of {}?", shown_text(template)), FIRST_USE_FOOTER, "Continue", rows, removes, move |wb, cx, c| {
+        if c == 0 {
+            go(wb, cx, digest);
+        } else {
+            cancel(wb);
+        }
+    });
+    super::show_modal(wb, m);
+}
+
+/// A command that may answer `NeedsReview` (a save, a switch, a rename): how to build it with
+/// a digest, what gets its other answers, what a cancelled review runs.
+pub struct Reviewed {
+    template: String,
+    make: Make,
+    then: super::Pending,
+    cancel: Rc<dyn Fn(&mut Workbench)>,
+    /// Runs first on every answer, a `NeedsReview` too (a counter of what is in flight).
+    answer: Rc<dyn Fn(&mut Workbench)>,
+}
+
+impl Reviewed {
+    /// `make` builds the command for a digest (None the first time; it may count what it
+    /// sends); `then` gets every answer but `NeedsReview`.
+    pub fn new(template: &str, make: impl Fn(&mut Workbench, Option<String>) -> Command + 'static, then: impl FnOnce(&mut Workbench, &mut Cx, Result<Outcome, Failure>) + 'static) -> Reviewed {
+        Reviewed { template: template.to_string(), make: Box::new(make), then: Box::new(then), cancel: Rc::new(|_| {}), answer: Rc::new(|_| {}) }
+    }
+
+    /// What runs first on every answer of a command sent.
+    pub fn on_answer(mut self, f: impl Fn(&mut Workbench) + 'static) -> Reviewed {
+        self.answer = Rc::new(f);
+        self
+    }
+
+    /// What a cancelled review runs.
+    pub fn on_cancel(mut self, f: impl Fn(&mut Workbench) + 'static) -> Reviewed {
+        self.cancel = Rc::new(f);
+        self
+    }
+}
+
+/// Send `r`'s command; a `NeedsReview` shows the review step and Continue sends it again with
+/// that list's digest (a second `NeedsReview` says the files changed again and shows the new
+/// list). The command is never sent with a digest the user was not shown. Returns the id.
+pub fn send_reviewed(wb: &mut Workbench, r: Reviewed) -> u64 {
+    send_seen(wb, r, None)
+}
+
+fn send_seen(wb: &mut Workbench, r: Reviewed, seen: Option<String>) -> u64 {
+    let again = seen.is_some();
+    let c = (r.make)(wb, seen);
+    send(wb, c, move |wb, cx, res| {
+        (r.answer)(wb);
+        match res {
+            Ok(Outcome::NeedsReview { drift, digest }) => {
+                let template = r.template.clone();
+                let cancel = r.cancel.clone();
+                review_step(wb, &template, &drift, digest, again, move |wb, _, d| {
+                    send_seen(wb, r, Some(d));
+                }, move |wb| cancel(wb));
+            }
+            other => (r.then)(wb, cx, other),
+        }
+    })
+}
+
 /// `vault.turnOnForFolder`: a template from `template` or the row `key` (else the
 /// selected row, else a pick of the templates).
-fn turn_on_for_folder(wb: &mut Workbench, a: &Value) {
+fn turn_on_for_folder(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     let state = switch_state(wb);
     if state != SwitchState::Enabled {
         wb.notify(Level::Info, state.reason());
@@ -369,7 +618,7 @@ fn turn_on_for_folder(wb: &mut Workbench, a: &Value) {
     let confirmed = confirmed(a);
     let named = a.get("template").and_then(Value::as_str).map(str::to_string).or_else(|| key_arg(wb, a).and_then(|k| template_of(&k)));
     if let Some(t) = named {
-        set_folder(wb, t, on, confirmed);
+        set_folder(wb, cx, t, on, confirmed);
         return;
     }
     let Some(snap) = st(wb).snap.clone() else {
@@ -388,7 +637,7 @@ fn turn_on_for_folder(wb: &mut Workbench, a: &Value) {
             ..QuickItem::default()
         })
         .collect();
-    super::pick(wb, "Turn on connections for this folder", items, move |wb, _cx, item| set_folder(wb, item.id.clone(), on, confirmed));
+    super::pick(wb, "Turn on connections for this folder", items, move |wb, cx, item| set_folder(wb, cx, item.id.clone(), on, confirmed));
 }
 
 /// Register this part's commands (row actions: hidden from the palette, they act on a row).
@@ -402,13 +651,18 @@ pub fn register(wb: &mut Workbench) {
     }).hidden());
     wb.commands.register(Cmd::new("vault.rename", "Rename Connection...", |wb, _cx, a| rename(wb, a)).hidden());
     wb.commands.register(Cmd::new("vault.duplicateTemplate", "Duplicate Connection Template...", |wb, _cx, a| duplicate(wb, a)).hidden());
-    wb.commands.register(Cmd::new("vault.turnOnForFolder", "Turn On for This Folder...", |wb, _cx, a| turn_on_for_folder(wb, a)).category("Vault"));
+    wb.commands.register(Cmd::new("vault.turnOnForFolder", "Turn On for This Folder...", turn_on_for_folder).category("Vault"));
     wb.commands.register(Cmd::new("vault.copyReference", "Copy Connection Reference", copy_reference).hidden());
+    // the row's link, and scripted tests (a digest from the dump); never an external caller's
+    wb.commands.register(Cmd::new("vault.confirmSettings", "Review and Confirm Connection Settings...", confirm_settings).hidden());
 }
 
-/// This part's dump-state: nothing yet.
-pub fn dump(_wb: &Workbench) -> Value {
-    Value::Null
+/// This part's dump-state: the switches turned off while the vault was locked (`template`,
+/// for this window's folder), when there are any.
+pub fn dump(wb: &Workbench) -> Value {
+    let Some(folder) = super::folder_key(wb) else { return Value::Null };
+    let off: Vec<&String> = wb.agent.custom.vault.off_locked.iter().filter(|(f, _)| *f == folder).map(|(_, t)| t).filter(|t| off_until_close(wb, t)).collect();
+    if off.is_empty() { Value::Null } else { json!({"offUntilClose": off}) }
 }
 
 #[cfg(test)]
@@ -430,5 +684,50 @@ mod tests {
         assert_eq!(SwitchState::Guest.reason(), "Agents run on the host.");
         assert_eq!(SwitchState::NoFolder.reason(), "Open a folder to turn connections on for it.");
         assert_eq!(SwitchState::Restricted.reason(), "This folder is in Restricted Mode.");
+    }
+
+    fn row(what: &str, grants: bool, removes: bool) -> Drift {
+        Drift { what: what.into(), was: "a".into(), now: "b".into(), hash: format!("h-{what}"), changed: true, grants_access: grants, has_keys: removes, removes_keys: removes }
+    }
+
+    #[test]
+    fn the_list_puts_access_rows_first_each_with_its_own_unticked_box() {
+        let mut unconfirmed = row("new: base URL", false, false);
+        unconfirmed.changed = false;
+        let mut keyed = row("a/b/c: base URL", false, false);
+        keyed.has_keys = true;
+        let d = [unconfirmed, row("catalogs: base URL", false, false), row("folder \"/w\": catalogs switch", true, false), row("x/y/z: instance", false, true), row("folder \"/v\": catalogs switch", true, false), keyed];
+        let (rows, boxes) = list_rows(&d, true);
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        let to = "a \u{2192} b";
+        assert_eq!(texts, ["folder \"/w\": catalogs switch", to, "folder \"/v\": catalogs switch", to, "catalogs: base URL", to, "x/y/z: instance", to, REMOVES_KEYS, "a/b/c: base URL", to, HAS_KEYS, "new: base URL", to]);
+        assert_eq!(boxes.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(), ["h-folder \"/w\": catalogs switch", "h-folder \"/v\": catalogs switch"]);
+        assert!(boxes.iter().all(|(_, b)| !b.get()), "unticked by default");
+        assert_eq!(rows.iter().filter(|r| r.check.is_some()).count(), 2);
+        // the first-use step has no boxes
+        let (rows, boxes) = list_rows(&d, false);
+        assert!(boxes.is_empty() && rows.iter().all(|r| r.check.is_none()));
+    }
+
+    #[test]
+    fn values_are_shown_whole_with_hidden_characters_made_visible() {
+        let long = format!("https://h.example/{}", "p".repeat(5000));
+        assert_eq!(shown_text(&long), long, "never cut");
+        assert_eq!(shown_text("evil\u{202e}txt"), ferrum_agent::policy::reveal_text("evil\u{202e}txt"));
+        assert_ne!(shown_text("evil\u{202e}txt"), "evil\u{202e}txt");
+        assert_eq!(shown_text(" a  b c "), "\u{2423}a\u{2423}\u{2423}b c\u{2423}");
+        assert_eq!(shown_text("a\nb\tc"), "a\\nb\\tc");
+    }
+
+    #[test]
+    fn the_review_dialogs_default_to_cancel_and_say_when_keys_go() {
+        let (rows, _) = list_rows(&[row("x", false, true)], true);
+        let m = list_modal(REVIEW_MESSAGE, REVIEW_FOOTER, "Confirm", rows, true, |_, _, _| {});
+        assert_eq!(m.default, 1);
+        assert!(m.is_dangerous(0) && m.is_irreversible(0));
+        assert!(m.summary.as_ref().is_some_and(|s| s.expanded), "the list is shown at once");
+        let m = list_modal(REVIEW_MESSAGE, REVIEW_FOOTER, "Confirm", Vec::new(), false, |_, _, _| {});
+        assert_eq!(m.default, 1);
+        assert!(m.is_dangerous(0) && !m.is_irreversible(0));
     }
 }

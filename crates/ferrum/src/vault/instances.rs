@@ -428,21 +428,31 @@ fn save(wb: &mut Workbench, snap: &Snapshot, d: Draft, r: &Reference, test_first
     let Draft { mode, template, project, label, environment, secrets, plain, vars, .. } = d;
     // what Edit starts again from: names and plain values, no secret
     let again = Draft { mode, template, project, label, environment, secrets: Vec::new(), plain, plain_asked: 0, vars, vars_asked: 0, loaded: true };
+    // A template (or this instance's settings) the sealed copy does not hold yet is shown
+    // first: the review step, then the same values sent again with its digest. The values
+    // wait here, in this closure, until the review is answered (wiped when it is dropped).
+    let template = instance.template.clone();
     if !test_first {
-        send(wb, Command::SaveInstance { instance, secrets, keep_previous, seen: None, test_first }, shown);
+        let make = move |_: &mut Workbench, seen| Command::SaveInstance { instance: instance.clone(), secrets: secrets.clone(), keep_previous, seen, test_first };
+        super::actions::send_reviewed(wb, super::actions::Reviewed::new(&template, make, shown));
         return;
     }
     // The keys wait in the service while the test runs: turning Vault off now would lose them.
-    super::st(wb).save_tests += 1;
-    let sent = send(wb, Command::SaveInstance { instance, secrets, keep_previous, seen: None, test_first }, move |wb, _cx, r| {
-        let c = super::st(wb);
-        c.save_tests = c.save_tests.saturating_sub(1);
+    // Each send counts once; each answer (a review's too) uncounts it.
+    let make = move |wb: &mut Workbench, seen| {
+        super::st(wb).save_tests += 1;
+        Command::SaveInstance { instance: instance.clone(), secrets: secrets.clone(), keep_previous, seen, test_first }
+    };
+    let sent = super::actions::send_reviewed(wb, super::actions::Reviewed::new(&template, make, move |wb, _cx, r| {
         match r {
             Ok(Outcome::TestFailed { pending, test }) => test_failed(wb, pending, &test, again),
             Ok(_) => {}
             Err(f) => fail(wb, &f),
         }
-    });
+    }).on_answer(|wb| {
+        let c = super::st(wb);
+        c.save_tests = c.save_tests.saturating_sub(1);
+    }));
     if sent == 0 {
         // refused (Vault is off): no callback will come
         super::st(wb).save_tests = 0;
@@ -542,7 +552,9 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
             DONE => {
                 let unchanged = st(wb).snap.as_deref().and_then(|s| s.connections.instance(&inst.reference())) == Some(&inst);
                 if !unchanged {
-                    send(wb, Command::SaveInstance { instance: inst, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }, shown);
+                    let t = inst.template.clone();
+                    let make = move |_: &mut Workbench, seen| Command::SaveInstance { instance: inst.clone(), secrets: Vec::new(), keep_previous: false, seen, test_first: false };
+                    super::actions::send_reviewed(wb, super::actions::Reviewed::new(&t, make, shown));
                 }
             }
             id => {

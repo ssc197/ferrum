@@ -25,6 +25,9 @@ use std::time::Instant;
 pub const IN_PROGRESS: &str = "A test run is in progress.";
 /// Nothing to test in what was asked for.
 const NOTHING: &str = "There are no connections to test.";
+/// What a test run's note adds while settings are changed outside Ferrum.
+pub const CONFIRMED_ONLY: &str = "tested with the confirmed settings";
+
 /// The key of the note under the header in the view's notes.
 const NOTE_KEY: &str = "vault.tests";
 
@@ -50,6 +53,7 @@ pub struct Tests {
 }
 
 /// What a run tests.
+#[derive(Clone)]
 pub struct Scope {
     pub refs: Vec<Reference>,
     /// A row's name, or "all connections".
@@ -63,7 +67,8 @@ pub enum Origin {
     /// The import's "Test new keys first": `Command::ImportApply { import, test_first: true }`
     /// (the scope's references are the rows it tests); `then` gets the command's result after
     /// the run ended.
-    Import { import: u64, then: Pending },
+    /// `seen`: the digest of the review shown for it, if one was.
+    Import { import: u64, seen: Option<String>, then: Pending },
 }
 
 /// Is a run in progress?
@@ -86,7 +91,7 @@ pub fn start_run(wb: &mut Workbench, cx: &mut Cx, scope: Scope, origin: Origin) 
     let total = scope.refs.len();
     let (command, then) = match origin {
         Origin::View => (Command::Test { refs: scope.refs }, None),
-        Origin::Import { import, then } => (Command::ImportApply { import, seen: None, test_first: true }, Some(then)),
+        Origin::Import { import, seen, then } => (Command::ImportApply { import, seen, test_first: true }, Some(then)),
     };
     // shared with the callback: when the command could not be sent, `then` still gets its
     // answer (the service stopped) instead of being dropped
@@ -121,7 +126,9 @@ pub fn start_run(wb: &mut Workbench, cx: &mut Cx, scope: Scope, origin: Origin) 
 /// goes, the note says how it went, and the selected environment's log tail is read again.
 fn ended(wb: &mut Workbench, cx: &mut Cx, r: &Result<Outcome, Failure>) {
     let Some(mut run) = st(wb).tests.current.take() else { return };
-    let note = finish(&mut run, r);
+    // a test of a template changed outside Ferrum used the confirmed settings, not the files'
+    let changed = st(wb).snap.as_deref().is_some_and(|s| s.drift.iter().any(|d| d.changed));
+    let note = finish(&mut run, r).map(|t| if changed { format!("{t} ({CONFIRMED_ONLY})") } else { t });
     st(wb).tests.last = Some(run);
     if let Some(text) = note {
         wb.agent.custom.progress.notes.insert(NOTE_KEY.into(), (text, false, Some(Instant::now() + progress::NOTE_FOR)));

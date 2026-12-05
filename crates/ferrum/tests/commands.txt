@@ -413,6 +413,7 @@ vault.addTemplate vault
 vault.cancelTests vault
 vault.changePassphrase vault
 vault.clearLog vault
+vault.confirmSettings vault
 vault.copyReference vault
 vault.delete vault
 vault.duplicateTemplate vault

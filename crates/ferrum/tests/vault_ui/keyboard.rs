@@ -112,7 +112,8 @@ fn enter_tests_an_environment_and_toggles_a_project() {
 fn space_toggles_the_folder_switch() {
     let e = env();
     seed_one_project(&e, "http://127.0.0.1:9");
-    let s = format!("{SHOWN}{PAINTED}{FOCUS}{}key space\nwait 100\n{}", select("t:catalogs"), dump(&e, "a.json"));
+    // the switch now unlocks a locked vault first: unlocked before, Space is as it was
+    let s = format!("{SHOWN}{}{PAINTED}{FOCUS}{}key space\nwait 100\n{}", unlock(), select("t:catalogs"), dump(&e, "a.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let st = state(&e, "a.json");

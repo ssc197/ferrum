@@ -577,9 +577,7 @@ fn apply(wb: &mut Workbench, cx: &mut Cx) {
     let abort = move |wb: &mut Workbench| discard_import(wb, import);
     if !(u.test_first.get() && p.can_test) {
         u.stage = Stage::Applying;
-        let then = move |wb: &mut Workbench, _cx: &mut Cx| {
-            send(wb, Command::ImportApply { import, seen: None, test_first: false }, move |wb, cx, r| applied(wb, cx, import, r));
-        };
+        let then = move |wb: &mut Workbench, cx: &mut Cx| send_apply(wb, cx, import, None, None);
         return with_vault_or(wb, cx, then, abort);
     }
     // no prompt for the vault when the tests cannot run anyway
@@ -589,11 +587,26 @@ fn apply(wb: &mut Workbench, cx: &mut Cx) {
     ui(wb).stage = Stage::Testing;
     let refs: Vec<Reference> = p.rows.iter().filter(|r| matches!(r.status, Status::New | Status::Replaces)).filter_map(|r| r.reference.clone()).collect();
     let scope = Scope { refs, what: p.template.clone() };
-    let then = move |wb: &mut Workbench, cx: &mut Cx| {
-        // `then` gets every way it does not start: a run in progress, the service stopped
-        testing::start_run(wb, cx, scope, Origin::Import { import, then: Box::new(move |wb, cx, r| applied(wb, cx, import, r)) });
-    };
+    let then = move |wb: &mut Workbench, cx: &mut Cx| send_apply(wb, cx, import, None, Some(scope));
     with_vault_or(wb, cx, then, abort);
+}
+
+/// Send `ImportApply` with `seen` (the digest of a review shown), through a test run of
+/// `test`'s rows when there is one; the answer goes to [`applied`].
+fn send_apply(wb: &mut Workbench, cx: &mut Cx, import: u64, seen: Option<String>, test: Option<Scope>) {
+    match test {
+        None => {
+            ui(wb).stage = Stage::Applying;
+            send(wb, Command::ImportApply { import, seen: seen.clone(), test_first: false }, move |wb, cx, r| applied(wb, cx, import, seen.is_some(), None, r));
+        }
+        Some(scope) => {
+            ui(wb).stage = Stage::Testing;
+            let again = scope.clone();
+            let reviewed = seen.is_some();
+            // `then` gets every way it does not start: a run in progress, the service stopped
+            testing::start_run(wb, cx, scope, Origin::Import { import, seen, then: Box::new(move |wb, cx, r| applied(wb, cx, import, reviewed, Some(again), r)) });
+        }
+    }
 }
 
 /// A test-first Import while another test run goes: not applied, and said so.
@@ -616,9 +629,16 @@ fn discard_import(wb: &mut Workbench, import: u64) {
 
 /// The answer of `ImportApply`. Written: the notification and `last`. A cancelled test run
 /// (nothing written) or a failure: the import is discarded.
-fn applied(wb: &mut Workbench, _cx: &mut Cx, import: u64, r: Result<Outcome, Failure>) {
+/// A template (or instance settings) the sealed copy does not hold: the review step first;
+/// Continue applies again with its digest (`test`: through the same test run), Cancel
+/// discards the import; nothing was written. `reviewed`: this answers a send with a digest.
+fn applied(wb: &mut Workbench, _cx: &mut Cx, import: u64, reviewed: bool, test: Option<Scope>, r: Result<Outcome, Failure>) {
     ui(wb).stage = Stage::Source;
     match r {
+        Ok(Outcome::NeedsReview { drift, digest }) => {
+            let template = ui(wb).template.clone();
+            super::actions::review_step(wb, &template, &drift, digest, reviewed, move |wb, cx, d| send_apply(wb, cx, import, Some(d), test), move |wb| discard_import(wb, import));
+        }
         Ok(Outcome::Imported { report, failed_tests, vault_writes, path }) => {
             let imported = report.new + report.replaced;
             let template = ui(wb).template.clone();

@@ -18,6 +18,8 @@ mod keyboard;
 mod log;
 #[path = "vault_ui/migration.rs"]
 mod migration;
+#[path = "vault_ui/seal.rs"]
+mod seal;
 #[path = "vault_ui/section.rs"]
 mod section;
 #[path = "vault_ui/testing.rs"]
