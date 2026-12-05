@@ -1218,3 +1218,59 @@ fn no_click_target_overlaps_agent_text() {
     // the agent's words never stand where a fact is painted
     assert!(!v["facts"].as_array().unwrap().iter().any(|x| x.as_str().is_some_and(|s| s.contains("no\\u{000a}"))));
 }
+
+
+/// A POST with a path of about 2 KiB. The card's request line is bounded
+/// (its start and end shown, the middle cut, a warning fact outside the block saying how much
+/// and pointing to Open Request), so the card fits the window with its header in view; an
+/// allow is never enabled while the header is out of view.
+#[test]
+fn a_long_request_line_is_bounded_and_the_header_stays_in_view() {
+    let srv = server();
+    let path = format!("/admin/purge/{}/end", "a".repeat(2000));
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", &path, Some(json!({"a": 1})), 41)]]}), &srv.origin());
+    let s = format!("{}{}settle\n{}settle\n{}settle\n{}{}{}", until_cards(1), cmd("agent.showPermission", json!({"id": 1})), PAST_GUARD, PAST_GUARD, dump(&e, "c.json"), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0));
+    go(&e, &s);
+    let c = state(&e, "c.json");
+    let v = view_card(&c, 1);
+    let rect = v["rect"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(rect[3] < 600.0, "the card is bounded: {rect:?}");
+    let facts = v["bodyFacts"].to_string();
+    assert!(facts.contains("in its middle not shown; use Open Request"), "the cut is said outside the block: {facts}");
+    assert_eq!(v["headInView"], true, "{v}");
+    let allows: Vec<&Value> = v["options"].as_array().unwrap().iter().filter(|o| o["ghost"] == false).collect();
+    assert!(!allows.is_empty() && allows.iter().all(|o| o["enabled"] == true), "{allows:?} guarded {} head {}", v["guarded"], v["headInView"]);
+    assert!(srv.requests().is_empty());
+}
+
+/// A card taller than the transcript (a 100-line body after Show All) with its header row out
+/// of view: every allow is disabled; scrolled so the header is in view, the guard starts again.
+#[test]
+fn allows_are_disabled_while_the_cards_header_is_out_of_view() {
+    let srv = server();
+    let b = body_of_lines(100);
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(b), 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{}settle\n{}{}settle\nscroll 1000 300 20000\nsettle\n{}settle\n{}{}scroll 1000 300 -20000\nsettle\n{}{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        PAST_GUARD,
+        cmd("agent.test.expandCard", json!({"id": 1})),
+        PAST_GUARD,
+        PAST_GUARD,
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let a = state(&e, "a.json");
+    let v = view_card(&a, 1);
+    assert_eq!(v["headInView"], false, "the header is above the view: {}", v["rect"]);
+    let allows: Vec<&Value> = v["options"].as_array().unwrap().iter().filter(|o| o["ghost"] == false).collect();
+    assert!(!allows.is_empty() && allows.iter().all(|o| o["enabled"] == false && o["role"] == "disabled"), "{allows:?}");
+    let b = state(&e, "b.json");
+    let v = view_card(&b, 1);
+    assert_eq!((v["headInView"].clone(), v["guarded"].clone()), (json!(true), json!(true)), "in view: the guard starts again: {v}");
+    assert!(srv.requests().is_empty());
+}

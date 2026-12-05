@@ -242,6 +242,10 @@ pub struct ChatView {
     /// before (another agent's chat, another view, scrolled away) is armed again when it is
     /// back, at the same place too.
     card_frame: HashMap<CardId, u64>,
+    /// Vault request cards whose header row (the connection) is not painted inside the
+    /// transcript now: their allow buttons are disabled, and the input guard
+    /// starts again when the header comes into view.
+    card_head_hidden: std::collections::HashSet<CardId>,
     catchup_open: bool,
     last_width: f32,
     session_seen: Option<String>,
@@ -339,6 +343,7 @@ impl ChatView {
             drop_hover: false,
             card_layout: HashMap::new(),
             card_frame: HashMap::new(),
+            card_head_hidden: std::collections::HashSet::new(),
             catchup_open: false,
             last_width: 0.0,
             session_seen: None,
@@ -1449,6 +1454,13 @@ impl SidebarView for ChatView {
                     {
                         return true;
                     }
+                    // No allow while the card's header row is out of view
+                    if let Act::Card(pid, choice) = &act
+                        && *choice != Choice::Deny
+                        && self.card_head_hidden.contains(pid)
+                    {
+                        return true;
+                    }
                     if let Act::QOption(pid, ..) | Act::QOther(pid, _) | Act::QSubmit(pid) = &act
                         && !ask::guard_ok(wb, *pid, at)
                     {
@@ -1664,7 +1676,7 @@ impl SidebarView for ChatView {
                                     return true;
                                 }
                                 if let Act::Card(pid, choice) = &act
-                                    && !card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&act), now)
+                                    && (!card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&act), now) || (*choice != Choice::Deny && self.card_head_hidden.contains(pid)))
                                 {
                                     return true;
                                 }
@@ -3062,6 +3074,17 @@ impl ChatView {
                             if c.answer.is_none() && self.card_layout.insert(*pid, key).is_some_and(|old| old != key) {
                                 rearm.push(*pid);
                             }
+                            // A request card's header row (the connection, the question) out
+                            // of the transcript's view disables its allows; coming into view arms
+                            // the guard again
+                            if c.prompt.connection.is_some() && c.answer.is_none() {
+                                let (top, bottom) = (y + m.px(4.0) + m.px(14.0), y + m.px(4.0) + m.px(34.0));
+                                if top < tr.y || bottom > tr.bottom() {
+                                    self.card_head_hidden.insert(*pid);
+                                } else if self.card_head_hidden.remove(pid) && !rearm.contains(pid) {
+                                    rearm.push(*pid);
+                                }
+                            }
                             // (back on screen after frames without it: armed again)
                             let frame = wb.frame_count;
                             let gone = self.card_frame.insert(*pid, frame).is_some_and(|f| f.saturating_add(1) < frame);
@@ -3449,6 +3472,7 @@ impl ChatView {
         }
         let guarded = c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD);
         let named = k.typed_env.as_ref().is_none_or(|e| *e == c.typed);
+        let head_hidden = self.card_head_hidden.contains(&cid);
         let name = wb.agent.display_name(&c.conn);
         let (bh, bgap) = (m.px(32.0), m.px(8.0));
         let x = card.x + m.px(14.0);
@@ -3463,8 +3487,9 @@ impl ChatView {
             }
             let br = Rect::new(bx, by, w.min(inner), bh);
             let deny = choice == Choice::Deny;
-            // an allow waits for the exact name of a protected environment
-            let enabled = !guarded && (deny || named);
+            // an allow waits for the exact name of a protected environment, and for the card's
+            // header row in view
+            let enabled = !guarded && (deny || (named && !head_hidden));
             self.button(scene, cx, wb, br, &label, Act::Card(cid, choice), if deny { Btn::Ghost } else { Btn::Secondary }, enabled);
             let kind = if deny { "ghost" } else { "secondary" };
             shown.push(json!({"label": label, "kind": kind, "role": if enabled { kind } else { "disabled" }, "enabled": enabled, "primary": false, "ghost": deny, "rect": rj(br)}));
@@ -3472,6 +3497,7 @@ impl ChatView {
         }
         v["options"] = json!(shown);
         v["guarded"] = json!(guarded);
+        v["headInView"] = json!(!head_hidden);
         self.shown_cards.push(v);
     }
 }

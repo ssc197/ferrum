@@ -295,6 +295,38 @@ pub struct CardHits {
     pub open_request: Option<Rect>,
 }
 
+/// Rows of the request line a card shows before its middle is cut, and after it.
+pub const URL_HEAD_ROWS: usize = 3;
+pub const URL_TAIL_ROWS: usize = 2;
+/// Rows of one header a card shows after its first row when its middle is cut.
+pub const HEADER_TAIL_ROWS: usize = 1;
+/// The mark painted where rows were cut (Ferrum's fact outside the block says what it means).
+const CUT_MARK: &str = "\u{22ef}";
+
+/// `rows` with its middle cut when it has more than `head + tail` rows: the first `head`, a
+/// mark row (true), the last `tail`; and the characters cut.
+fn cut_middle(rows: Vec<String>, head: usize, tail: usize) -> (Vec<(String, bool)>, usize) {
+    if rows.len() <= head + tail + 1 {
+        return (rows.into_iter().map(|r| (r, false)).collect(), 0);
+    }
+    let n = rows.len();
+    let cut: usize = rows[head..n - tail].iter().map(|r| r.chars().count()).sum();
+    let mut out: Vec<(String, bool)> = rows[..head].iter().cloned().map(|r| (r, false)).collect();
+    out.push((CUT_MARK.to_string(), true));
+    out.extend(rows[n - tail..].iter().cloned().map(|r| (r, false)));
+    (out, cut)
+}
+
+/// The fact of a request line whose middle the card does not show.
+pub fn url_fact(total: usize, cut: usize) -> String {
+    format!("The request line is {} characters; {} in its middle not shown; use Open Request", thousands(total), thousands(cut))
+}
+
+/// The fact of headers whose middle the card does not show.
+pub fn headers_fact(cut: usize) -> String {
+    format!("{} characters of the headers not shown; use Open Request", thousands(cut))
+}
+
 /// Display cells of `c` in the code font: wide characters take two.
 fn cells(c: char) -> usize {
     if (c as u32) >= 0x2E80 { 2 } else { 1 }
@@ -421,9 +453,17 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
     // (a row of characters drawn wider than a cell is cut again by its measured width)
     let shown = shown_lines(c, expanded);
     let room = inner - m.px(20.0);
-    let mut rows: Vec<(String, u8)> = fit_rows(cx, wrap_mono(&format!("{} {}", c.method, c.url), per_row), code, room).into_iter().map(|t| (t, 0)).collect();
+    // The request line and each header are bounded in rows like the body: their start
+    // (the method, scheme, host and the path's start) and their end stay, the middle is cut
+    // with a mark, and a fact outside the block says how much and where to see it
+    let line = format!("{} {}", c.method, c.url);
+    let (url_rows, url_cut) = cut_middle(fit_rows(cx, wrap_mono(&line, per_row), code, room), URL_HEAD_ROWS, URL_TAIL_ROWS);
+    let mut rows: Vec<(String, u8)> = url_rows.into_iter().map(|(t, mark)| (t, if mark { 3 } else { 0 })).collect();
+    let mut header_cut = 0;
     for (k, v) in &c.headers {
-        rows.extend(fit_rows(cx, wrap_mono(&format!("{k}: {v}"), per_row), code, room).into_iter().map(|t| (t, 1)));
+        let (h, cut) = cut_middle(fit_rows(cx, wrap_mono(&format!("{k}: {v}"), per_row), code, room), 1, HEADER_TAIL_ROWS);
+        header_cut += cut;
+        rows.extend(h.into_iter().map(|(t, mark)| (t, if mark { 3 } else { 1 })));
     }
     for l in &c.body[..shown] {
         rows.extend(fit_rows(cx, wrap_mono(l, per_row), code, room).into_iter().map(|t| (t, 2)));
@@ -439,7 +479,7 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
             if ry + lh >= clip.y && ry <= clip.bottom() && !t.is_empty() {
                 let fg = match kind {
                     0 => th.text_strong,
-                    1 => th.desc_fg,
+                    1 | 3 => th.desc_fg,
                     _ => th.editor_fg,
                 };
                 let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(fg))]);
@@ -452,7 +492,14 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
     y = block.bottom() + m.px(6.0);
     // 3. what the block does not show, beside it (Ferrum's facts, the danger colour)
     let fact_line = m.px(18.0);
-    let mut body_facts: Vec<String> = c.facts.iter().filter(|f| fact_place(f) == FactPlace::Body).cloned().collect();
+    let mut body_facts: Vec<String> = Vec::new();
+    if url_cut > 0 {
+        body_facts.push(url_fact(line.chars().count(), url_cut));
+    }
+    if header_cut > 0 {
+        body_facts.push(headers_fact(header_cut));
+    }
+    body_facts.extend(c.facts.iter().filter(|f| fact_place(f) == FactPlace::Body).cloned());
     body_facts.extend(more_lines_fact(c, expanded));
     let fact_rows = |cx: &mut Cx, out: &mut Option<(&mut Scene, &UiTheme)>, y: &mut f32, f: &str| {
         let lines = wrap_ui(cx, f, FontId::UI, fact_fs, inner - m.px(20.0));
