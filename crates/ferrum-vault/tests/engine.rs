@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use ferrum_vault::engine::mask::{MaskItem, Masker};
 use ferrum_vault::engine::request::classify;
 use ferrum_vault::engine::{
-    Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Code, Decision, Engine, EngineConfig,
+    Access, AgentRequest, AllowAll, Auth, BasicUser, CallContext, CallError, Code, Decision, Engine, EngineConfig, ExactGate,
     FakeClock, Gate, Prepared, RateSpec, ReadPolicy, Response, SystemClock, Target, needs_approval,
 };
 use ferrum_vault::fake_http::{Fault, FakeServer, Script};
@@ -818,6 +818,109 @@ fn the_gate_sees_the_exact_request_and_decides() {
     let g = Recording { seen: Mutex::new(Vec::new()), answer: Decision::Allow };
     let _ = r.engine.call(&r.target, &AgentRequest::get("//x"), &ctx(), &g);
     assert!(g.seen.lock().unwrap().is_empty());
+}
+
+/// The gate of a decided request allows only that request,
+/// byte for byte; any difference (method, path, query, one header, body, the response bound,
+/// a changed template) is `denied` and nothing is sent.
+#[test]
+fn exact_gate_denies_any_difference() {
+    let mut r = rig(bearer());
+    r.target.agent_headers = vec!["x-trace".into()];
+    let mut base = AgentRequest::new("POST", "/items");
+    base.body = Some(json!({"a": 1}));
+    base.headers = vec![("x-trace".into(), "1".into())];
+    let gate = ExactGate { approved: r.engine.check(&r.target, &base).unwrap() };
+    let mut variants: Vec<(&str, AgentRequest)> = Vec::new();
+    let mut v = base.clone();
+    v.method = "PUT".into();
+    variants.push(("method", v));
+    let mut v = base.clone();
+    v.path = "/items/".into();
+    variants.push(("path", v));
+    let mut v = base.clone();
+    v.query = Some(json!({"a": 1}).as_object().unwrap().clone());
+    variants.push(("query", v));
+    let mut v = base.clone();
+    v.headers = vec![("x-trace".into(), "2".into())];
+    variants.push(("header value", v));
+    let mut v = base.clone();
+    v.headers = vec![("X-Trace".into(), "1".into())];
+    variants.push(("header name", v));
+    let mut v = base.clone();
+    v.headers.push(("Accept".into(), "*/*".into()));
+    variants.push(("one more header", v));
+    let mut v = base.clone();
+    v.body = Some(json!({"a": 2}));
+    variants.push(("body", v));
+    let mut v = base.clone();
+    v.max_response_bytes = 4096;
+    variants.push(("response bound", v));
+    for (what, v) in &variants {
+        let e = r.engine.call(&r.target, v, &ctx(), &gate).unwrap_err();
+        assert_eq!(e.code, Code::Denied, "{what}");
+    }
+    // The same request to a target that changed after the decision.
+    let mut moved = r.target.clone();
+    moved.fixed_headers = vec![("X-Team".into(), "core".into())];
+    assert_eq!(r.engine.call(&moved, &base, &ctx(), &gate).unwrap_err().code, Code::Denied, "fixed header");
+    let mut moved = r.target.clone();
+    moved.protected = true;
+    assert_eq!(r.engine.call(&moved, &base, &ctx(), &gate).unwrap_err().code, Code::Denied, "protected");
+    assert!(r.server.requests().is_empty(), "nothing was sent");
+    // The identical request is sent.
+    assert_eq!(r.engine.call(&r.target, &base, &ctx(), &gate).unwrap().status, 201);
+    let got = r.server.requests();
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].method.as_str(), got[0].target.as_str(), got[0].body.as_slice()), ("POST", "/api/items", &br#"{"a":1}"#[..]));
+}
+
+/// `Engine::check` is the call's own grammar, without the network: the same refusals as
+/// `call`, nothing sent, nothing logged, messages masked; a method-override header makes the
+/// prepared request a write.
+#[test]
+fn check_refuses_what_call_refuses_and_sends_nothing() {
+    let mut r = rig(bearer());
+    r.target.agent_headers = vec!["x-http-method-override".into(), "x-trace".into()];
+    let mut q = AgentRequest::get("/x");
+    q.query = Some(json!({"k": TOKEN}).as_object().unwrap().clone());
+    let mut d = AgentRequest::new("DELETE", "/x");
+    d.headers = vec![("x-trace".into(), "1".into())];
+    let cases: Vec<(AgentRequest, Code)> = vec![
+        (AgentRequest::get("//evil.example/x"), Code::BadPath),
+        (q, Code::SecretInRequest),
+        (d, Code::NotAllowed),
+        ({
+            let mut h = AgentRequest::get("/x");
+            h.headers = vec![("Authorization".into(), "x".into())];
+            h
+        }, Code::BadHeader),
+    ];
+    for (req, code) in &cases {
+        let e = r.engine.check(&r.target, req).unwrap_err();
+        assert_eq!(e.code, *code, "{req:?}");
+        assert_eq!(r.engine.call(&r.target, req, &ctx(), &AllowAll).unwrap_err().code, *code, "call agrees: {req:?}");
+        assert_clean("the error", &e.message);
+    }
+    let mut none = r.target.clone();
+    none.reference = "svc/app/tst".into();
+    assert_eq!(r.engine.check(&none, &AgentRequest::get("/x")).unwrap_err().code, Code::NoKeys);
+    let mut base = r.target.clone();
+    base.base_url = "https://user@example.invalid".into();
+    assert_eq!(r.engine.check(&base, &AgentRequest::get("/x")).unwrap_err().code, Code::BadBaseUrl);
+    assert!(r.server.requests().is_empty());
+    let calls = String::from_utf8_lossy(&r.log_bytes()).matches('\n').count();
+    assert_eq!(calls, cases.len(), "only the calls were logged, not the checks");
+    // A read with an override header is a write; without it a read.
+    let mut o = AgentRequest::get("/x");
+    o.headers = vec![("X-HTTP-Method-Override".into(), "DELETE".into())];
+    assert_eq!(r.engine.check(&r.target, &o).unwrap().access, Access::Write);
+    assert_eq!(r.engine.check(&r.target, &AgentRequest::get("/x")).unwrap().access, Access::Read);
+    // check takes no network and no limit token; the checked request is then sent as is.
+    let p = r.engine.check(&r.target, &AgentRequest::get("/x")).unwrap();
+    assert_eq!(p.url, format!("{}/api/x", r.server.origin()));
+    assert!(p.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("authorization")));
+    assert!(r.server.requests().is_empty());
 }
 
 #[test]

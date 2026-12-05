@@ -204,6 +204,25 @@ impl Gate for AllowAll {
     }
 }
 
+/// Allows only the request the user approved (or the rule allowed), byte for byte: method,
+/// URL, headers, body and every other member of [`Prepared`]. Anything else is `Deny`, so a
+/// worker never sends a request that differs from the one decided on, whatever changed
+/// between the decision and the send.
+pub struct ExactGate {
+    pub approved: Prepared,
+}
+
+impl Gate for ExactGate {
+    fn decide(&self, call: &Prepared) -> Decision {
+        if *call == self.approved { Decision::Allow } else { Decision::Deny }
+    }
+}
+
+/// Request headers that change the method a server acts on. A request carrying one (only
+/// possible when the user listed it in the template's `agent_headers`) is a write, whatever
+/// its method.
+pub const METHOD_OVERRIDE_HEADERS: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
+
 /// 10.2: does this request need a card? A read with `reads: allow` runs; every other read
 /// and every write asks. (`grant` is the folder's "Always Allow Reads" choice, which never
 /// loosens a protected environment.)
@@ -461,58 +480,96 @@ impl Engine {
             Err(e) => Err(e),
         };
         // Every text that leaves the engine is masked, errors included.
-        let masker = Some(&masks);
         if let Err(e) = &mut result {
-            e.message = masks.mask_text(&e.message).0;
-            for (_, v) in &mut e.headers {
-                *v = masks.mask_text(v).0;
-            }
+            masks.mask_error(e);
         }
-        if let Some(log) = &self.log {
-            let path = logged_path.unwrap_or_else(|| request::printable(&req.path));
-            let path = crate::log::log_path(&path, target.log_query_values);
-            let path = masks.mask_text(&path).0;
-            let (status, outcome, bytes, masked) = match &result {
-                Ok(r) => (Some(r.status), "ok".to_string(), Some(r.bytes), r.masked),
-                Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
-            };
-            let reached = result.is_ok() || result.as_ref().is_err_and(|e| e.status.is_some());
-            let entry = LogEntry {
-                at: crate::log::now_utc(),
-                connection: target.reference.clone(),
-                method: request::printable(&req.method),
-                path,
-                status,
-                outcome,
-                ms: reached.then(|| started.elapsed().as_millis() as u64),
-                bytes,
-                masked,
-                who: masker.as_ref().map_or(String::new(), |m| m.mask_text(&ctx.who).0),
-                why: masker.as_ref().map_or(String::new(), |m| m.mask_text(&ctx.why).0),
-            };
-            if let Err(e) = log.append(&target.template, &entry) {
-                log::warn!("vault: the call log could not be written: {e}");
-            }
-        }
+        self.write_log(target, req, ctx, &masks, logged_path, &result, started);
         result
     }
 
-    fn call_inner(
+    /// 6.2, the secret check and the sealed-base-URL and CA check, with no network: the
+    /// binding (`bad_base_url` when the keys are not bound to the target's base), the request
+    /// built from the agent's (one grammar with [`Engine::call`]: `call` runs the same checks
+    /// again on its worker), `vault_locked` when the masks cannot be built, `secret_in_request`
+    /// when any form of any stored secret is in the URL, a header or the body, the CA file's
+    /// digest (`bad_base_url` when it is not the sealed one), and `no_keys` when the target's
+    /// keys are missing. The credentials read for that last check are wiped at once. Errors
+    /// are masked. Nothing is logged: a caller that refuses the call on this answer logs it
+    /// with [`Engine::log_refused`].
+    pub fn check(&self, target: &Target, req: &AgentRequest) -> Result<Prepared, CallError> {
+        let bound = self.binding(target);
+        let masks = match bound {
+            Ok(()) => self.masks(target),
+            Err(_) => Masks { vault: self.masker(), pair: None },
+        };
+        let result = bound.and_then(|()| self.checked(target, req, &masks, &mut None).map(|(p, _, _)| p));
+        result.map_err(|mut e| {
+            masks.mask_error(&mut e);
+            e
+        })
+    }
+
+    /// Write the call-log line of a call refused before it reached a worker (the answer of
+    /// [`Engine::check`], or the caller's own refusal of the prepared request), as
+    /// [`Engine::call`] writes its own: the outcome's code, the path masked, never a body.
+    pub fn log_refused(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, e: &CallError) {
+        let masks = match self.binding(target) {
+            Ok(()) => self.masks(target),
+            Err(_) => Masks { vault: self.masker(), pair: None },
+        };
+        let mut e = e.clone();
+        masks.mask_error(&mut e);
+        self.write_log(target, req, ctx, &masks, None, &Err(e), std::time::Instant::now());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_log(
         &self,
         target: &Target,
         req: &AgentRequest,
         ctx: &CallContext,
-        gate: &dyn Gate,
-        masker: &Masks,
-        logged_path: &mut Option<String>,
-    ) -> Result<Response, CallError> {
-        let started = std::time::Instant::now();
-        let cancelled = || CallError::new(Code::Cancelled, "the call was cancelled");
-        if ctx.cancelled() {
-            return Err(cancelled());
+        masks: &Masks,
+        logged_path: Option<String>,
+        result: &Result<Response, CallError>,
+        started: std::time::Instant,
+    ) {
+        let Some(log) = &self.log else { return };
+        let path = logged_path.unwrap_or_else(|| request::printable(&req.path));
+        let path = crate::log::log_path(&path, target.log_query_values);
+        let path = masks.mask_text(&path).0;
+        let (status, outcome, bytes, masked) = match result {
+            Ok(r) => (Some(r.status), "ok".to_string(), Some(r.bytes), r.masked),
+            Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
+        };
+        let reached = result.is_ok() || result.as_ref().is_err_and(|e| e.status.is_some());
+        let entry = LogEntry {
+            at: crate::log::now_utc(),
+            connection: target.reference.clone(),
+            method: request::printable(&req.method),
+            path,
+            status,
+            outcome,
+            ms: reached.then(|| started.elapsed().as_millis() as u64),
+            bytes,
+            masked,
+            who: masks.mask_text(&ctx.who).0,
+            why: masks.mask_text(&ctx.why).0,
+        };
+        if let Err(e) = log.append(&target.template, &entry) {
+            log::warn!("vault: the call log could not be written: {e}");
         }
-        let prepared = request::prepare(target, req, &self.config.version)?;
+    }
+
+    /// The checks [`Engine::check`] and [`Engine::call`] share (one grammar): the prepared
+    /// request, the CA bytes to use, and the credentials.
+    /// `logged_path`: set to the built path and query once the request is built.
+    fn checked(&self, target: &Target, req: &AgentRequest, masker: &Masks, logged_path: &mut Option<String>) -> Result<(Prepared, Option<Vec<u8>>, Creds), CallError> {
+        let mut prepared = request::prepare(target, req, &self.config.version)?;
         *logged_path = Some(prepared.path_and_query.clone());
+        // A header that changes the method the server acts on makes the request a write.
+        if prepared.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) {
+            prepared.access = Access::Write;
+        }
         if masker.is_broken() {
             return Err(CallError::new(Code::VaultLocked, "the secrets could not be prepared for masking"));
         }
@@ -533,6 +590,24 @@ impl Engine {
             None => None,
         };
         let creds = self.credentials(target)?;
+        Ok((prepared, ca, creds))
+    }
+
+    fn call_inner(
+        &self,
+        target: &Target,
+        req: &AgentRequest,
+        ctx: &CallContext,
+        gate: &dyn Gate,
+        masker: &Masks,
+        logged_path: &mut Option<String>,
+    ) -> Result<Response, CallError> {
+        let started = std::time::Instant::now();
+        let cancelled = || CallError::new(Code::Cancelled, "the call was cancelled");
+        if ctx.cancelled() {
+            return Err(cancelled());
+        }
+        let (prepared, ca, creds) = self.checked(target, req, masker, logged_path)?;
         match gate.decide(&prepared) {
             Decision::Allow => {}
             Decision::Deny => return Err(CallError::new(Code::Denied, "the request was denied")),
@@ -811,6 +886,13 @@ impl Masks {
     fn mask_text(&self, s: &str) -> (String, usize) {
         let (b, n) = self.mask(s.as_bytes());
         (String::from_utf8_lossy(&b).into_owned(), n)
+    }
+    /// An error's message and headers, masked.
+    fn mask_error(&self, e: &mut CallError) {
+        e.message = self.mask_text(&e.message).0;
+        for (_, v) in &mut e.headers {
+            *v = self.mask_text(v).0;
+        }
     }
     fn find(&self, data: &[u8]) -> Option<&str> {
         self.pair.as_ref().and_then(|p| p.find(data)).or_else(|| self.vault.find(data))
