@@ -232,7 +232,7 @@ impl Fx {
     }
 
     fn hub(&mut self, name: &str, args: Value) -> HubReply {
-        let call = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool(name, args) };
+        let call = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool(name, args) }; // The new turn member
         match self.run(Command::HubCall(Box::new(call))) {
             Ok(Outcome::Hub(r)) => r,
             other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),

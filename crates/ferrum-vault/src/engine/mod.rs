@@ -553,12 +553,19 @@ impl Engine {
     /// are masked. Nothing is logged: a caller that refuses the call on this answer logs it
     /// with [`Engine::log_refused`].
     pub fn check(&self, target: &Target, req: &AgentRequest) -> Result<Prepared, CallError> {
+        self.check_in(target, req, false)
+    }
+
+    /// [`Engine::check`] for a chat that changes nothing (`read_only`): a write is refused
+    /// `read_only_mode` BEFORE the secret check, so a write's answer in Plan
+    /// says nothing about whether it held a stored key.
+    pub fn check_in(&self, target: &Target, req: &AgentRequest, read_only: bool) -> Result<Prepared, CallError> {
         let bound = self.binding(target);
         let masks = match bound {
             Ok(()) => self.masks(target),
             Err(_) => Masks { vault: self.masker(), pair: None },
         };
-        let result = bound.and_then(|()| self.checked(target, req, &masks, &mut None).map(|(p, _, _)| p));
+        let result = bound.and_then(|()| self.checked(target, req, &masks, &mut None, read_only).map(|(p, _, _)| p));
         result.map_err(|mut e| {
             masks.mask_error(&mut e);
             e
@@ -629,13 +636,17 @@ impl Engine {
     /// The checks [`Engine::check`] and [`Engine::call`] share (one grammar): the prepared
     /// request, the CA bytes to use, and the credentials.
     /// `logged_path`: set to the built path and query once the request is built.
-    fn checked(&self, target: &Target, req: &AgentRequest, masker: &Masks, logged_path: &mut Option<String>) -> Result<(Prepared, Option<Vec<u8>>, Creds), CallError> {
+    fn checked(&self, target: &Target, req: &AgentRequest, masker: &Masks, logged_path: &mut Option<String>, read_only: bool) -> Result<(Prepared, Option<Vec<u8>>, Creds), CallError> {
         let mut prepared = request::prepare(target, req, &self.config.version)?;
         *logged_path = Some(prepared.path_and_query.clone());
         // A header or a `_method` parameter that changes the method the server acts on makes
         // the request a write.
         if prepared.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req) {
             prepared.access = Access::Write;
+        }
+        // The chat's mode first: a write in Plan is refused alike whatever it holds.
+        if read_only && prepared.access == Access::Write {
+            return Err(CallError::new(Code::ReadOnlyMode, "the chat is in a mode that changes nothing"));
         }
         if masker.is_broken() {
             return Err(CallError::new(Code::VaultLocked, "the secrets could not be prepared for masking"));
@@ -682,7 +693,7 @@ impl Engine {
         if ctx.cancelled() {
             return Err(cancelled());
         }
-        let (prepared, ca, creds) = self.checked(target, req, masker, logged_path)?;
+        let (prepared, ca, creds) = self.checked(target, req, masker, logged_path, false)?;
         match gate.decide(&prepared) {
             Decision::Allow => {}
             Decision::Deny => return Err(CallError::new(Code::Denied, "the request was denied")),

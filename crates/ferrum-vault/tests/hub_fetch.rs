@@ -272,10 +272,19 @@ impl Fx {
     }
 
     fn call(folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
-        let call = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) };
+        // Each call its own prompt turn (a key in a request ends its turn's fetches)
+        let call = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) };
         Command::HubCall(Box::new(call))
     }
 
+    /// A `fetch` of chat `chat`'s prompt turn `turn`.
+    fn fetch_in(&mut self, chat: &str, turn: u64, mode: ChatMode, args: Value) -> HubReply {
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn, folder: Some("/w".into()), mode, tool: tool("fetch", args) };
+        match self.run(Command::HubCall(Box::new(call))) {
+            Ok(Outcome::Hub(r)) => r,
+            other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),
+        }
+    }
 
     fn hub_in(&mut self, folder: Option<&str>, mode: ChatMode, args: Value) -> HubReply {
         match self.run(Fx::call(folder, mode, args)) {
@@ -302,6 +311,12 @@ impl Fx {
     fn file(&self, name: &str) -> PathBuf {
         self.cfg.join(ferrum_vault::store::DIR_NAME).join(name)
     }
+}
+
+/// A prompt turn no other call of this binary has.
+fn next_turn() -> u64 {
+    static TURN: AtomicUsize = AtomicUsize::new(1_000_000);
+    TURN.fetch_add(1, Ordering::SeqCst) as u64
 }
 
 fn get(conn: &str, path: &str) -> Value {
@@ -1153,3 +1168,54 @@ fn the_service_is_silent_after_the_calls() {
     }
 }
 
+
+/// The fixed answer of a `fetch` in a turn whose request held a stored key.
+const TURN_SPENT: &str = "a request of this turn held one of the user's stored keys; no request is sent until the user's next message";
+
+/// 70 000 guesses in one Plan-mode write are answered `read_only_mode`
+/// whether or not one of them is a stored secret (another connection's, in another letter case).
+#[test]
+fn a_write_in_plan_is_refused_alike_with_or_without_a_key() {
+    let mut f = Fx::new();
+    let [(_, other), _] = keys(3);
+    let guesses = |with: bool| {
+        let mut s = String::new();
+        for i in 0..70_000 {
+            s.push_str(&format!("Winter{i:05}!\n"));
+        }
+        if with {
+            s.push_str(&other.to_ascii_uppercase());
+            s.push('\n');
+        }
+        s
+    };
+    let post = |body: String| json!({"connection": STAGE, "method": "POST", "path": "/x", "headers": {"Content-Type": "text/plain"}, "body_text": body});
+    let miss = err(f.fetch_in("plan", 1, ChatMode::ReadOnly, post(guesses(false))));
+    let hit = err(f.fetch_in("plan", 1, ChatMode::ReadOnly, post(guesses(true))));
+    assert_eq!(miss.0, "read_only_mode");
+    assert_eq!(hit, miss, "the same answer with and without a key");
+    // and the turn is not used up: nothing told the agent anything
+    assert_eq!(ok(f.fetch_in("plan", 1, ChatMode::ReadOnly, get(STAGE, "/prompts")))["status"], 200);
+    assert_eq!(f.server.requests().len(), 1);
+}
+
+/// A key in a request is refused, logged, and uses up its turn: every later `fetch` of that
+/// chat's turn (a read too) gets the fixed answer and sends nothing; the next turn, and other
+/// chats, are not held.
+#[test]
+fn a_key_in_a_request_ends_the_turns_fetches() {
+    let mut f = Fx::new();
+    let [(_, other), _] = keys(3);
+    let hit = json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {"q": other}});
+    assert_eq!(err(f.fetch_in("chat-a", 7, ChatMode::Asking, hit.clone())), ("secret_in_request".into(), SECRET_IN_REQUEST.into()));
+    for args in [get(STAGE, "/prompts"), hit.clone(), json!({"connection": STAGE, "method": "POST", "path": "/x", "body": {"a": 1}})] {
+        assert_eq!(err(f.fetch_in("chat-a", 7, ChatMode::Asking, args)), ("denied".into(), TURN_SPENT.into()));
+    }
+    assert!(f.server.requests().is_empty(), "nothing was sent");
+    // another chat, and the next turn of this one
+    assert_eq!(ok(f.fetch_in("chat-b", 7, ChatMode::Asking, get(STAGE, "/prompts")))["status"], 200);
+    assert_eq!(ok(f.fetch_in("chat-a", 8, ChatMode::Asking, get(STAGE, "/prompts")))["status"], 200);
+    let log = f.log();
+    assert_eq!(log.iter().filter(|l| l.contains("secret_in_request")).count(), 1, "{log:?}");
+    assert_log_clean(&log);
+}

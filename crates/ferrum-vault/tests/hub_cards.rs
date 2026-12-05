@@ -130,6 +130,12 @@ fn tool(name: &str, args: Value) -> ToolCall {
     }
 }
 
+/// A prompt turn no other call of this binary has.
+fn next_turn() -> u64 {
+    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
+    TURN.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
 fn ok(r: HubReply) -> Value {
     match r {
         HubReply::Result(v) => v,
@@ -258,7 +264,7 @@ impl Fx {
     }
 
     fn call_of(chat: &str, folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
-        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) };
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) }; // Each call its own turn (a key in a request ends its turn's fetches)
         Command::HubCall(Box::new(call))
     }
 
@@ -968,7 +974,7 @@ fn an_agent_command_never_applies_deferred_removals() {
     let when = std::time::SystemTime::now() + Duration::from_secs(5);
     std::fs::File::options().write(true).open(root.join("vault.bin")).unwrap().set_modified(when).unwrap();
     // An agent's calls: no vault write.
-    let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool("list_connections", json!({})) };
+    let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool("list_connections", json!({})) }; // The new turn member
     ok(f.hub(Command::HubCall(Box::new(list))));
     card(f.fetch(get(TST, "/x")));
     assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");

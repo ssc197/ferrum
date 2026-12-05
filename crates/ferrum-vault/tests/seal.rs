@@ -1520,7 +1520,7 @@ fn an_agent_call_after_a_start_over_elsewhere_never_reads_the_key_store() {
         ferrum_vault::hub::Route::Call { call, .. } => call,
         other => panic!("not a call: {other:?}"),
     };
-    let hub = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+    let hub = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call }; // The new turn member
     let _ = a.run(Command::HubCall(Box::new(hub)));
     assert_eq!(a.ks.loads(), before, "the agent's call reached the key store");
     // the user's next command does the probe

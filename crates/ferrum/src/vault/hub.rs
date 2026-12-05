@@ -208,6 +208,8 @@ pub struct HubUi {
     ended: BTreeSet<String>,
     /// The notice rows shown: (chat, kind), once per chat.
     noticed: BTreeSet<(String, NoticeKind)>,
+    /// The (chat, turn) pairs told that a request held a stored key: once per turn.
+    key_noticed: BTreeSet<(String, u64)>,
     /// Chats that sent a call (`<conn>/<session>`): each gets `HubChatClosed` when it ends.
     chats: BTreeSet<String>,
     /// Calls per (connection, turn).
@@ -387,9 +389,9 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
     }
     let mode = wb.agent.rt(conn).and_then(|rt| rt.session(session)).and_then(|s| s.mode.clone());
     let chat = format!("{conn}/{session}");
-    let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), folder: folder.clone(), mode: chat_mode(mode.as_deref()), tool: call };
+    let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), turn: turn.0, folder: folder.clone(), mode: chat_mode(mode.as_deref()), tool: call };
     let (c, s, rpc) = (conn.to_string(), session.to_string(), id.clone());
-    let svc = super::send(wb, Command::HubCall(Box::new(hc)), move |wb, _cx, r| finished(wb, &c, &s, req, &rpc, tool, folder.as_deref(), r));
+    let svc = super::send(wb, Command::HubCall(Box::new(hc)), move |wb, _cx, r| finished(wb, &c, &s, req, &rpc, tool, folder.as_deref(), turn.0, r));
     if svc == 0 {
         answer(wb, conn, req, vhub::tool_error(&id, "vault_locked", LOCKED_NOT_OPEN));
         return;
@@ -404,6 +406,10 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
     h.chats.insert(chat.clone());
     h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, write: false, request: None, epoch, svc });
 }
+
+/// The chat's notice row when a request of the agent held a stored key: no
+/// key and no request text.
+pub const KEY_IN_REQUEST: &str = "A request from the agent held one of your stored keys and was refused.";
 
 /// What the 201st call is answered when the user chose Stop on the limit card.
 pub const LIMIT_STOPPED: &str = "the user stopped this chat at the limit of requests for one turn; nothing was sent";
@@ -488,10 +494,17 @@ pub(super) fn limit_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, r
 /// dropped from the service), and the chat gets its notice row when the answer says nothing is
 /// on for the folder or the vault is locked.
 #[allow(clippy::too_many_arguments)]
-fn finished(wb: &mut Workbench, conn: &str, session: &str, req: McpReqId, rpc_id: &Value, tool: Tool, folder: Option<&str>, r: Result<Outcome, Failure>) {
+fn finished(wb: &mut Workbench, conn: &str, session: &str, req: McpReqId, rpc_id: &Value, tool: Tool, folder: Option<&str>, turn: u64, r: Result<Outcome, Failure>) {
     // a call ended by the app already (a closed chat, Vault off) was answered then
     let call = hub(wb).calls.remove(&(conn.to_string(), req.0));
     let live = call.is_some();
+    // A request that held a stored key is never silent: one notice row per turn. The
+    // service ends the turn's other fetches itself.
+    if matches!(&r, Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "secret_in_request")
+        && hub(wb).key_noticed.insert((format!("{conn}/{session}"), turn))
+    {
+        crate::agent::push_extra_in(wb, conn, session, crate::agent::Extra::Notice(KEY_IN_REQUEST.to_string()));
+    }
     if let (Some(call), Ok(Outcome::Hub(HubReply::NeedsCard(f)))) = (call, &r)
         && f.call == call.svc
     {
@@ -1121,6 +1134,7 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     h.ended.retain(|c| !c.starts_with(&prefix));
     h.calls.retain(|(c, _), _| c != conn);
     h.turn_calls.retain(|(c, _), _| c != conn);
+    h.key_noticed.retain(|(chat, _)| !chat.starts_with(&prefix));
     h.turn_fetches.retain(|(c, _), _| c != conn);
     h.limits.retain(|(c, _), _| c != conn);
     let gone: Vec<String> = h.chats.iter().filter(|c| c.starts_with(&prefix)).cloned().collect();

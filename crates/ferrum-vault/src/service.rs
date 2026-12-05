@@ -456,6 +456,9 @@ pub enum ChatMode {
 pub struct HubCall {
     pub chat: String,
     pub who: String,
+    /// The chat's prompt turn (the app's `TurnId`): a key in a request uses up the rest of the
+    /// turn's `fetch` calls.
+    pub turn: u64,
     pub folder: Option<String>,
     pub mode: ChatMode,
     pub tool: ToolCall,
@@ -556,6 +559,8 @@ const READ_ONLY: &str = "the chat is in a mode that changes nothing";
 pub const APPROVED: &str = "approved by you";
 /// The calls waiting for a card over all chats; one more is refused (`rate_limited`).
 pub const MAX_CARDS: usize = 64;
+/// A `fetch` in a turn whose request held a stored key.
+pub const TURN_SPENT: &str = "a request of this turn held one of the user's stored keys; no request is sent until the user's next message";
 const TOO_MANY_WAITING: &str = "too many requests are waiting for you";
 const DENIED_BY_USER: &str = "the user denied the request";
 const CHANGED_SINCE: &str = "the connection changed since you approved; nothing was sent";
@@ -1117,6 +1122,11 @@ struct State {
     /// Kept over Lock (the decision then answers `vault_locked`); dropped by `HubCancel`, a
     /// closed chat, their decision and the end of the service. Memory only: a new run knows none.
     cards: BTreeMap<u64, Waiting>,
+    /// Chats whose prompt turn (the value) had a `fetch` refused for holding a stored key
+    /// every later `fetch` of that turn is refused with [`TURN_SPENT`] and
+    /// sends nothing, so each answer about a guessed key costs a turn the user sees. Dropped
+    /// with the chat.
+    spent: BTreeMap<String, u64>,
     /// The `AttachOpenApi` whose document is being fetched or reduced on a worker (at most one).
     attaching: Option<Attaching>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
@@ -1226,6 +1236,7 @@ impl State {
             pending: None,
             fetches: BTreeMap::new(),
             cards: BTreeMap::new(),
+            spent: BTreeMap::new(),
             attaching: None,
             out: Vec::new(),
             edits: BTreeMap::new(),
@@ -1367,6 +1378,7 @@ impl State {
                 done(Ok(()))
             }
             Command::HubChatClosed { chat } => {
+                self.spent.remove(&chat);
                 self.hub_cancel(|_, ch| ch == chat);
                 done(Ok(()))
             }
@@ -3160,6 +3172,10 @@ impl State {
     /// mode: Auto approves nothing) waits for the user's card with nothing sent.
     fn fetch(&mut self, id: u64, call: &HubCall, a: &FetchArgs, copy: &Sealed, model: &Connections, folders: &Folders) -> Option<HubReply> {
         let err = |code: ToolCode, message: String| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
+        // 1. A turn whose request held a stored key sends nothing more.
+        if self.spent.get(&call.chat) == Some(&call.turn) {
+            return err(ToolCode::Denied, TURN_SPENT.to_string());
+        }
         // 2. The connection: a template on for the folder in the copy, and its instance.
         let unknown = || format!("{} is not a connection turned on for this folder.", shown(&a.connection));
         let Some(folder) = call.folder.as_deref() else { return err(ToolCode::UnknownConnection, unknown()) };
@@ -3177,10 +3193,20 @@ impl State {
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED.to_string()) };
         let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, ..CallContext::default() };
         // 3. The request as it will be sent, checked against the sealed base, CA and keys.
-        let prepared = match engine.check(&target, &a.request) {
+        // A write in a chat that changes nothing is refused before the secret check.
+        let prepared = match engine.check_in(&target, &a.request, call.mode == ChatMode::ReadOnly) {
             Ok(p) => p,
+            Err(e) if e.code == Code::ReadOnlyMode => {
+                engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+                return Some(engine_error(&e, true));
+            }
             Err(e) => {
                 engine.log_refused(&target, &a.request, &why("refused"), &e);
+                // A key in the request: the rest of the turn sends nothing; the app tells
+                // the user once per turn.
+                if e.code == Code::SecretInRequest {
+                    self.spent.insert(call.chat.clone(), call.turn);
+                }
                 return Some(engine_error(&e, false));
             }
         };

@@ -1006,15 +1006,44 @@ fn a_secret_in_the_agents_request_is_refused() {
         json!({"connection": "catalogs/catalog/tst", "method": "POST", "path": "/prompts", "body": [b64]}),
         json!({"connection": "catalogs/catalog/tst", "method": "POST", "path": "/prompts", "body_text": format!("k={pct}"), "headers": {"content-type": "text/plain"}}),
     ];
-    let turn: Vec<Value> = cases.drain(..).enumerate().map(|(i, a)| call("fetch", a, 41 + i as u64)).chain([json!({"text": "done"})]).collect();
-    let n = turn.len() as u64 - 1;
-    let e = claude_and_vault(json!({ "turns": [turn] }), &srv.origin());
-    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
+    // Each case in a turn of its own (a key in a request ends its turn's fetches)
+    let turns: Vec<Value> = cases.drain(..).enumerate().map(|(i, a)| json!([call("fetch", a, 41 + i as u64), {"text": "done"}])).collect();
+    let n = turns.len() as u64; // One case per turn
+    let e = claude_and_vault(json!({ "turns": turns }), &srv.origin()); // One case per turn
+    let steps: String = (0..n as usize).map(|i| format!("{}{}", submit("go"), turn_done(i))).collect(); // One turn per case
+    go(&e, &format!("{}{OPEN_CLAUDE}{steps}{}", unlock_lines(), dump(&e, "a.json"))); // One turn per case
     for id in 41..41 + n {
         assert_eq!(error_of(&e, id).0, "secret_in_request", "case {}", id - 41);
     }
     assert!(srv.requests().is_empty(), "nothing was sent");
     assert_eq!(state(&e, "a.json")["agent"]["cards"].as_array().map_or(0, Vec::len), 0, "no card");
+}
+
+/// A key in a request is never silent. The chat shows one notice row for the
+/// turn (no key, no request text), the call log has the line, and every later `fetch` of that
+/// turn is refused with nothing sent; the next turn (the user's next message) fetches again.
+#[test]
+fn a_key_in_a_request_is_told_and_ends_the_turns_fetches() {
+    let srv = server();
+    let (_, sk) = canary(1);
+    let keyed = json!({"connection": "catalogs/catalog/stage", "method": "GET", "path": "/x", "query": {"q": sk}});
+    let a = json!([call("fetch", keyed.clone(), 41), fetch("stage", "GET", "/prompts", None, 42), call("fetch", keyed, 43), {"text": "done"}]);
+    let b = json!([fetch("stage", "GET", "/prompts", None, 51), {"text": "done"}]);
+    let e = claude_and_vault(json!({ "turns": [a, b] }), &srv.origin());
+    let out = go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}{}settle\n{}", unlock_lines(), submit("go"), turn_done(0), submit("again"), turn_done(1), dump(&e, "a.json")));
+    assert_eq!(error_of(&e, 41).0, "secret_in_request");
+    for id in [42, 43] {
+        assert_eq!(error_of(&e, id), ("denied".to_string(), ferrum_vault::service::TURN_SPENT.to_string()), "call {id}");
+    }
+    let (v, err) = answer_to(&e, 51);
+    assert!(!err && v["status"] == 200, "the next turn fetches: {}", v["status"]);
+    assert_eq!(srv.requests().len(), 1, "only the next turn's read was sent");
+    let a = state(&e, "a.json");
+    let told = a["agent"]["extras"].as_object().into_iter().flat_map(|m| m.values()).flat_map(|v| v.as_array().cloned().unwrap_or_default()).filter(|x| x.as_str().is_some_and(|x| x.contains(ferrum::vault::hub::KEY_IN_REQUEST))).count();
+    assert_eq!(told, 1, "one notice row for the turn: {}", a["agent"]["extras"]);
+    let log = std::fs::read_to_string(e.cfg.join("vault/log/catalogs.jsonl")).unwrap_or_default();
+    assert_eq!(log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|v| v["outcome"] == "secret_in_request").count(), 1, "the call log has it");
+    no_canary(&e, &out, &["a.json"], recorded_auth(&srv).as_deref());
 }
 
 /// URL tricks never leave the host: each is `bad_path` and the other origin gets nothing.
