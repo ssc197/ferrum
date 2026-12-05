@@ -165,7 +165,8 @@ fn confirm_clears_the_row() {
     let s = format!(
         "{SHOWN}{}{PAINTED}{DRIFTED}{}wait-for 15000 /vault/drift == []\n{PAINTED}settle\n{}",
         unlock(),
-        cmd("vault.confirmSettings", json!({"seen": seal::drift_digest(&shown)})),
+        // Only the test-only id answers a list from its digest
+        cmd("vault.test.confirmSettings", json!({"seen": seal::drift_digest(&shown)})),
         dump(&e, "b.json")
     );
     let (code, out) = run(&e, &s);
@@ -643,4 +644,72 @@ fn a_test_with_changed_files_says_it_used_the_confirmed_settings() {
     let a = serde_json::to_string(&state(&e, "a.json")).unwrap();
     assert!(a.contains("tested with the confirmed settings"), "{a}");
     no_mark(&e, &["a.json"], &out);
+}
+
+/// The command a keybinding (or any caller) can run never confirms from its
+/// arguments. A digest anyone can compute from the files, bound to a key, opens the list and
+/// changes nothing.
+#[test]
+fn a_bound_confirm_with_a_digest_opens_the_list_and_confirms_nothing() {
+    let e = env();
+    seed_stage(&e);
+    edit_conns(&e, |c| c["templates"][0]["base_url"] = json!("http://127.0.0.1:8/p/{project}/{env}"));
+    let (code, out) = run(&e, &format!("{SHOWN}{}{PAINTED}{DRIFTED}settle\n{}", unlock(), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let shown = drift(&e, "a.json");
+    let digest = seal::drift_digest(&shown);
+    let allow: Vec<String> = shown.iter().map(|d| d.hash.clone()).collect();
+    let bound = json!([{"key": "ctrl+alt+k", "command": "vault.confirmSettings", "args": {"seen": digest, "allow": allow}}]);
+    std::fs::write(e.cfg.join("keybindings.json"), serde_json::to_string(&bound).unwrap()).unwrap();
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}settle\nkey ctrl+alt+k\nwait-for 5000 /modal/message == \"Confirm these settings?\"\nsettle\n{}key escape\nwait 300\n{}{}wait 300\n{}",
+        unlock(),
+        dump(&e, "b.json"),
+        cmd("vault.confirmSettings", json!({"seen": digest, "allow": allow})),
+        "wait-for 5000 /modal/message == \"Confirm these settings?\"\nkey escape\n",
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "b.json")["modal"]["buttons"], json!(["Confirm", "Cancel"]), "the list is shown");
+    assert_eq!(drift(&e, "c.json"), shown, "nothing was confirmed");
+    assert_eq!(drift_row(&e, "c.json"), CHANGED_ROW);
+    #[cfg(not(windows))]
+    assert_eq!(copy_of(&e).unwrap().templates["catalogs"].base_url, format!("{ORIGIN}/p/{{project}}/{{env}}"), "the copy is unchanged");
+}
+
+/// Duplicate on a locked vault runs the unlock step, then duplicates.
+#[cfg(not(windows))]
+#[test]
+fn duplicate_on_a_locked_vault_unlocks_then_duplicates() {
+    let e = env();
+    seed_stage(&e);
+    let s = format!(
+        "{SHOWN}{PAINTED}{}wait-for 5000 /quickInput/mode == \"prompt\"\nkey enter\nwait-for 5000 /vault/unlock/asking == \"unlock\"\ntext {PASS}\nkey enter\nwait-for 15000 /vault/counts/templates == 2\n{}",
+        cmd("vault.duplicateTemplate", json!({"key": "t:catalogs"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(copy_of(&e).unwrap().templates.contains_key("catalogs-copy"), "sealed");
+    let n = state(&e, "a.json")["notifications"].to_string();
+    assert!(!n.contains("Unlock the vault to change"), "the refusal became the unlock step: {n}");
+}
+
+/// The template form's Save on a locked vault runs the unlock step, then saves.
+#[cfg(not(windows))]
+#[test]
+fn template_save_on_a_locked_vault_unlocks_then_saves() {
+    let e = env();
+    seed_stage(&e);
+    let s = format!(
+        "{SHOWN}{PAINTED}{}wait-for 5000 /vault/form != null\n{}{}wait-for 5000 /vault/unlock/asking == \"unlock\"\ntext {PASS}\nkey enter\nwait-for 15000 /vault/form == null\n{}",
+        cmd("vault.edit", json!({"key": "t:catalogs"})),
+        cmd("vault.form.set", json!({"field": "description", "value": "Catalog services 3"})),
+        cmd("vault.form.save", json!({})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(copy_of(&e).unwrap().templates["catalogs"].description, "Catalog services 3");
 }

@@ -933,7 +933,7 @@ mod tests {
         for r in refs {
             connections.upsert_instance(Instance::new(&Reference::parse(r).unwrap())).unwrap();
         }
-        Snapshot { rev: 1, connections, folders: Folders::default(), vault: VaultState::Locked, kind: None, previous: Default::default(), drift: Vec::new(), dir: None, notices: Vec::new() }
+        Snapshot { rev: 1, connections, folders: Folders::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), dir: None, notices: Vec::new() }
     }
 
     fn empty() -> Snapshot {

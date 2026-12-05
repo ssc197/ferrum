@@ -211,8 +211,10 @@ pub struct Summary {
     pub expanded: bool,
     /// Scroll offset of the details list, in lines.
     pub scroll: usize,
-    /// Laid-out lines of the details for a text width.
-    wrapped: Option<(u32, Vec<WrappedLine>)>,
+    /// The details' rows wrapped for a text width, each only once it was shown (None: not
+    /// laid out yet, counted as one line). A list of any length costs what its visible part
+    /// costs; every line can still be scrolled to (the count grows as rows are laid out).
+    wrapped: Option<(u32, Vec<Option<Vec<String>>>)>,
     /// Lines the list showed in the last paint, and its rectangle.
     visible: usize,
     list_rect: Rect,
@@ -231,7 +233,55 @@ impl Summary {
     }
 
     fn max_scroll(&self) -> usize {
-        self.wrapped.as_ref().map_or(0, |w| w.1.len()).saturating_sub(self.visible.max(1))
+        self.total_lines().saturating_sub(self.visible.max(1))
+    }
+
+    /// Lines of the details as laid out so far (a row not laid out yet counts as one).
+    fn total_lines(&self) -> usize {
+        self.wrapped.as_ref().map_or(0, |w| w.1.iter().map(|r| r.as_ref().map_or(1, |l| l.len().max(1))).sum())
+    }
+
+    /// The first line of row `row`.
+    fn line_of_row(&self, row: usize) -> usize {
+        self.wrapped.as_ref().map_or(0, |w| w.1.iter().take(row).map(|r| r.as_ref().map_or(1, |l| l.len().max(1))).sum())
+    }
+
+    /// Lay out (for `width`) the rows that cover the `visible` lines from the scroll offset,
+    /// each through `wrap` once, and return those lines: (row, text, first line of the row).
+    fn lay_out_visible(&mut self, width: u32, visible: usize, wrap: &dyn Fn(usize) -> Vec<String>) -> Vec<WrappedLine> {
+        if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
+            self.wrapped = Some((width, vec![None; self.details.len()]));
+        }
+        self.scroll = self.scroll.min(self.max_scroll_for(visible));
+        let Some((_, rows)) = self.wrapped.as_mut() else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut line = 0usize;
+        for (i, r) in rows.iter_mut().enumerate() {
+            if out.len() >= visible {
+                break;
+            }
+            let n = r.as_ref().map_or(1, |l| l.len().max(1));
+            if line + n <= self.scroll {
+                line += n;
+                continue;
+            }
+            let lines = r.get_or_insert_with(|| wrap(i));
+            if lines.is_empty() {
+                lines.push(String::new());
+            }
+            for (k, l) in lines.iter().enumerate() {
+                if line >= self.scroll && out.len() < visible {
+                    out.push((i, l.clone(), k == 0));
+                }
+                line += 1;
+            }
+        }
+        out
+    }
+
+    /// [`Summary::max_scroll`] for `visible` lines.
+    fn max_scroll_for(&self, visible: usize) -> usize {
+        self.total_lines().saturating_sub(visible.max(1))
     }
 
     fn scroll_by(&mut self, lines: i64) {
@@ -754,20 +804,7 @@ impl Modal {
         let list_w = text_w;
         let inner_w = list_w - list_pad * 2.0 - m.px(8.0);
         if sum.expanded && sum.wrapped.as_ref().is_none_or(|c| c.0 != inner_w as u32) {
-            let mut lines = Vec::new();
-            for (i, row) in sum.details.iter().enumerate() {
-                let tag_w = row.tag.as_ref().map_or(0.0, |(t, _)| cx.text().shape(t, FontId::UI, m.ui_small, th.fg).width() + m.px(14.0));
-                let box_w = if row.check.is_some() { m.px(20.0) } else { 0.0 };
-                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
-                let wrapped = wrap_detail(&row.text, avail, |t| cx.text().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width());
-                if wrapped.is_empty() {
-                    lines.push((i, String::new(), true));
-                }
-                for (k, l) in wrapped.into_iter().enumerate() {
-                    lines.push((i, l, k == 0));
-                }
-            }
-            sum.wrapped = Some((inner_w as u32, lines));
+            sum.wrapped = Some((inner_w as u32, vec![None; sum.details.len()]));
         }
         let head_h = pad + msg_lh * msg_lines.len().max(1) as f32 + m.px(8.0);
         let bullets_h: f32 = bullets.iter().map(|b| lh * b.0.len().max(1) as f32).sum::<f32>() + if bullets.is_empty() { 0.0 } else { m.px(4.0) };
@@ -775,7 +812,7 @@ impl Modal {
         let bh = m.px(34.0);
         let buttons_h = pad + bh + pad + self.check_h(m);
         let fixed = head_h + bullets_h + footer_h + buttons_h;
-        let total_lines = sum.wrapped.as_ref().map_or(0, |c| c.1.len());
+        let total_lines = sum.total_lines();
         let visible = if sum.expanded {
             let room = ((area.h - m.px(60.0) - fixed - m.px(12.0) - list_pad * 2.0) / row_h).floor().max(3.0) as usize;
             total_lines.clamp(1, room.min(18))
@@ -786,9 +823,8 @@ impl Modal {
         // the focused check box is in view
         let slots = row_slots(self.buttons.len(), &sum);
         let focused_row = slots.iter().find(|(s, _)| *s == self.selected).map(|(_, i)| *i);
-        if let (Some(row), Some((_, lines))) = (focused_row, sum.wrapped.as_ref())
-            && let Some(at) = lines.iter().position(|(i, _, first)| *i == row && *first)
-        {
+        if let Some(row) = focused_row {
+            let at = sum.line_of_row(row);
             if at < sum.scroll {
                 sum.scroll = at;
             } else if at >= sum.scroll + visible.max(1) {
@@ -796,6 +832,25 @@ impl Modal {
             }
         }
         sum.scroll = sum.scroll.min(sum.max_scroll());
+        // only the rows shown are laid out (a list of any length paints at the cost of its
+        // visible part)
+        let shown: Vec<WrappedLine> = if sum.expanded {
+            let text = std::cell::RefCell::new(cx.text());
+            // (the rows are lent to the layout, not copied: the list may be long)
+            let details = std::mem::take(&mut sum.details);
+            let wrap = |i: usize| {
+                let row = &details[i];
+                let tag_w = row.tag.as_ref().map_or(0.0, |(t, _)| text.borrow_mut().shape(t, FontId::UI, m.ui_small, th.fg).width() + m.px(14.0));
+                let box_w = if row.check.is_some() { m.px(20.0) } else { 0.0 };
+                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
+                wrap_detail(&row.text, avail, |t| text.borrow_mut().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width())
+            };
+            let shown = sum.lay_out_visible(inner_w as u32, visible, &wrap);
+            sum.details = details;
+            shown
+        } else {
+            Vec::new()
+        };
         let list_h = if sum.expanded { m.px(12.0) + list_pad * 2.0 + row_h * visible as f32 } else { 0.0 };
         let h = fixed + list_h;
         let y = (area.y + (area.h * 0.3 - h * 0.5).max(m.px(40.0))).min((area.bottom() - h - m.px(20.0)).max(area.y + m.px(8.0)));
@@ -840,9 +895,9 @@ impl Modal {
             sum.list_rect = lr;
             scene.rect(lr, RectStyle { fill: th.editor_bg, border_color: th.popup_border, border_width: 1.0, radius: m.px(8.0) });
             scene.push_clip(lr.inset(1.0));
-            if let Some((_, lines)) = &sum.wrapped {
+            {
                 let mut ly = lr.y + list_pad;
-                for (i, text, first) in lines.iter().skip(sum.scroll).take(visible) {
+                for (i, text, first) in shown.iter() {
                     let row = &sum.details[*i];
                     let mut x = lr.x + list_pad + row.indent as f32 * m.px(14.0);
                     let col = if row.strong { th.fg } else { row.tone.color(th) };
@@ -1532,6 +1587,39 @@ mod tests {
 
     /// A dialog whose details list has two rows with a check box each (the Vault's review of
     /// rows that grant access) and one without.
+    /// A list of 100 000 rows wraps only the rows it shows (a paint of a huge
+    /// review list costs what its visible part costs), and every row can still be scrolled to.
+    #[test]
+    fn a_huge_details_list_wraps_only_what_it_shows() {
+        let rows: Vec<DetailRow> = (0..100_000).map(|i| DetailRow::line(format!("row {i}"), Tone::Normal)).collect();
+        let mut s = Summary::new(vec![], "", rows);
+        s.expanded = true;
+        let calls = std::cell::Cell::new(0usize);
+        // each row wraps to two lines
+        let wrap = |i: usize| {
+            calls.set(calls.get() + 1);
+            vec![format!("row {i}"), "more".to_string()]
+        };
+        let shown = s.lay_out_visible(500, 18, &wrap);
+        assert!(calls.get() <= 18, "only the visible rows were wrapped: {}", calls.get());
+        assert_eq!(shown.len(), 18);
+        assert_eq!((shown[0].1.as_str(), shown[1].1.as_str(), shown[2].1.as_str()), ("row 0", "more", "row 1"));
+        assert!(shown[0].2 && !shown[1].2 && shown[2].2, "first lines are marked");
+        // the end is reachable, and what is there is the last row
+        for _ in 0..4 {
+            s.scroll = s.max_scroll();
+            let _ = s.lay_out_visible(500, 18, &wrap);
+        }
+        s.scroll = s.max_scroll();
+        let shown = s.lay_out_visible(500, 18, &wrap);
+        assert_eq!(shown.last().map(|l| l.0), Some(99_999), "the last row is shown at the end");
+        assert!(calls.get() < 200, "still only what was shown: {}", calls.get());
+        // a new width wraps again
+        let before = calls.get();
+        let _ = s.lay_out_visible(400, 18, &wrap);
+        assert!(calls.get() > before);
+    }
+
     fn ticked_rows_modal() -> (Modal, Ticks) {
         let (a, b) = (std::rc::Rc::new(std::cell::Cell::new(false)), std::rc::Rc::new(std::cell::Cell::new(false)));
         let rows = vec![DetailRow::head("folder \"/w\": catalogs switch", None).with_check(a.clone()), DetailRow::line("(not confirmed) → on", Tone::Normal), DetailRow::head("folder \"/x\": catalogs switch", None).with_check(b.clone())];

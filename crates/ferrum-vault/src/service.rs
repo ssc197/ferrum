@@ -97,6 +97,9 @@ pub struct Snapshot {
     pub folders: Folders,
     pub vault: VaultState,
     pub kind: Option<KeyKind>,
+    /// A vault made by Start Over in another window waits for the user's Unlock (the vault is
+    /// `Locked` meanwhile; Unlock opens it, nothing else does). False again once it is open.
+    pub elsewhere: bool,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
@@ -107,8 +110,9 @@ pub struct Snapshot {
     /// The vault directory in use (`<config>/vault`, or the legacy one for a run whose
     /// move failed). None until it was opened.
     pub dir: Option<PathBuf>,
-    /// Messages for the user, each once per run, in the order they arose
-    /// The list only grows: show
+    /// Messages for the user, each once per run, in the order they arose (the vault's
+    /// folder or key of before the rename), except the Start Over
+    /// elsewhere one, which comes again for each such Start Over. The list only grows: show
     /// the ones after those already shown. Never key material.
     pub notices: Vec<String>,
 }
@@ -281,10 +285,13 @@ fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
     Failure { code, message: message.into() }
 }
 
-const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
+/// A change to the sealed copy while the vault is locked (the app runs the unlock step, then
+/// sends the command again).
+pub const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
 const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
 const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
-const STALE_REVIEW: &str = "The files changed again. Review them once more.";
+/// A review answered with the digest of a list the files no longer show.
+pub const STALE_REVIEW: &str = "The files changed again. Review them once more.";
 
 const SET_UP_TO_TEST: &str = "Set up the vault to test this connection.";
 
@@ -1433,6 +1440,7 @@ impl State {
             folders: self.folders.clone(),
             vault: self.vault_state(),
             kind: self.kind,
+            elsewhere: self.elsewhere,
             previous,
             drift,
             dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
@@ -1693,6 +1701,12 @@ impl State {
             Ok(None) => {}
             Err(e) => {
                 let _ = self.fail_use(e);
+                // A key-store vault needs no prompt: open the file now, so that a vault made
+                // by Start Over in another window is known at once (`Snapshot::elsewhere`, its
+                // notice) instead of at the next change. Its own refusal is the answer here.
+                if self.kind == Some(KeyKind::KeyStore) && self.failed.is_none() && !self.is_open() {
+                    let _ = self.need_vault(false);
+                }
             }
         }
     }
@@ -1726,13 +1740,26 @@ impl State {
             }
             if self.had_vault {
                 self.dirty = true;
-                self.notice(ELSEWHERE.into());
+                // Once per Start Over elsewhere: told again for the next one, after the user
+                // opened this one (the list grows; the UI shows what it has not shown yet).
+                if !self.elsewhere {
+                    self.notices.push(ELSEWHERE.into());
+                }
                 if !explicit {
                     self.elsewhere = true;
                     return Err(fail(FailureCode::VaultLocked, ELSEWHERE));
                 }
                 // A new vault, opened by the user: its own floor starts here.
                 self.high_gen = 0;
+                // What this window removed while it waited was removed from the old vault's
+                // entries: in the new one it goes only where the files still lack the entry
+                // (an instance or template the other window made again keeps its keys).
+                let (conns, folders) = (&self.conns, &self.folders);
+                self.deferred.retain(|d| match d {
+                    Deferred::Template(n) => conns.template(n).is_none(),
+                    Deferred::Instance(r) => conns.instance(r).is_none(),
+                    Deferred::SwitchOff(f, t) => !folders.is_on(f, t),
+                });
             }
         }
         if !same {
@@ -2630,6 +2657,9 @@ impl State {
         let list = seal::drift_list(&self.conns, &self.folders, old.as_ref(), self.keyed().as_ref(), &ca);
         let rows = &list.rows;
         if seal::drift_digest(rows) != seen {
+            // the answer comes after a snapshot with the list as it is now (a CA file's
+            // bytes change without any stamp the refresh watches)
+            self.dirty = true;
             return Err(invalid(STALE_REVIEW));
         }
         if rows.is_empty() {
@@ -2817,7 +2847,7 @@ impl State {
 /// The deferred list did not reach `vault.bin`.
 const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not written yet; Ferrum tries again before the next change:";
 /// A vault with another id than the one this run had open.
-const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
+pub const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
 /// `vault.bin` disappeared while this run had it.
 const REMOVED: &str = "vault.bin was removed while Ferrum had it open. Start Over makes a new vault.";
 const NO_ROWS: &str = "The file has no rows.";
@@ -3414,6 +3444,7 @@ impl State {
         // Off is a removal: a locked vault takes it in folders.json now, and the copy
         // follows when the vault opens (`apply_deferred`).
         let copy = if on { self.copy_to_change(true)?.map(Some) } else { self.copy_for_removal_unchecked()? };
+        let mut creating = false;
         let mut copy = match copy {
             Some(Some(c)) => c,
             Some(None) => {
@@ -3427,6 +3458,14 @@ impl State {
                 }
                 return Ok(None);
             }
+            // No vault: turning on creates it (a key-store set-up; a passphrase one is refused
+            // here, the app runs its set-up step first), so the switch is sealed and reviewed
+            // like any other. Nothing is written before the review.
+            None if on => {
+                self.can_create()?;
+                creating = true;
+                self.remembered_copy()
+            }
             None => {
                 if self.folders.is_on(folder, template) != on {
                     let mut next = self.folders.clone();
@@ -3438,6 +3477,9 @@ impl State {
         };
         if on && let Some(o) = self.reviewed(&mut copy, template, &[], seen) {
             return Ok(Some(o));
+        }
+        if creating {
+            self.need_vault(true)?;
         }
         let f = copy.folders.entry(folder.to_string()).or_default();
         f.on.retain(|t| t != template);

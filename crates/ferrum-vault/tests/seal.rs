@@ -1372,3 +1372,122 @@ fn no_vault_write_goes_before_the_deferred_list() {
     assert!(keyed(&v).is_empty());
     assert!(v.sealed().unwrap().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
 }
+
+
+/// Send `c(seen)`; a `NeedsReview` is answered with its own digest (the list was shown).
+fn reviewed_run(f: &mut Fx, c: impl Fn(Option<&str>) -> Command) -> Result<Outcome, Failure> {
+    match f.run(c(None)) {
+        Ok(Outcome::NeedsReview { digest, .. }) => f.run(c(Some(&digest))),
+        other => other,
+    }
+}
+
+fn elsewhere_now(f: &Fx) -> bool {
+    f.last.as_ref().expect("a snapshot").elsewhere
+}
+
+/// The snapshot says a vault waits for the user's Unlock, and a second Start Over
+/// elsewhere (after the first new vault was opened here) is told again: a key-store window
+/// is never left with no way to unlock.
+#[test]
+fn a_second_start_over_elsewhere_is_heard_again_key_store() {
+    let mut a = Fx::with(MemoryKeyStore::new(), None);
+    a.run(save_t(catalogs("https://api.example"))).unwrap();
+    a.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    assert!(!elsewhere_now(&a));
+    let mut b = a.other();
+    b.run(Command::StartOver).unwrap();
+    b.run(save_t(named("towns"))).unwrap();
+    b.run(save_i("towns/hill/stage", &PAIR, None)).unwrap();
+    a.run(Command::Load).unwrap();
+    assert!(elsewhere_now(&a), "the first Start Over elsewhere");
+    assert_eq!(a.notices().iter().filter(|n| *n == ELSEWHERE).count(), 1);
+    a.run(Command::Unlock { passphrase: sv("") }).unwrap();
+    assert_eq!(a.state(), VaultState::Open);
+    assert!(!elsewhere_now(&a), "the new vault is open here");
+    let mut c = a.other();
+    c.run(Command::StartOver).unwrap();
+    c.run(save_t(named("roads"))).unwrap();
+    c.run(save_i("roads/main/stage", &PAIR, None)).unwrap();
+    a.run(Command::Load).unwrap();
+    assert!(elsewhere_now(&a), "the second Start Over elsewhere");
+    assert_eq!(a.notices().iter().filter(|n| *n == ELSEWHERE).count(), 2, "told again: {:?}", a.notices());
+    a.run(Command::Unlock { passphrase: sv("") }).unwrap();
+    assert_eq!(a.state(), VaultState::Open);
+    assert!(!elsewhere_now(&a));
+    assert!(keyed(&a.vault()).contains("roads/main/stage"), "the newest vault is the one open");
+}
+
+/// A switch turned on with no vault and a key-store set-up creates the vault (after
+/// the review of its template), so the switch is sealed: a later drift check never calls the
+/// user's own switch "added outside Ferrum".
+#[test]
+fn a_switch_turned_on_with_no_vault_creates_it_key_store() {
+    let mut f = Fx::with(MemoryKeyStore::new(), Some(&files_with(&[catalogs("https://api.example")])));
+    let digest = match f.run(folder("catalogs", true, None)) {
+        Ok(Outcome::NeedsReview { drift, digest }) => {
+            assert!(drift.iter().any(|d| d.what == "catalogs: base URL"), "{drift:#?}");
+            digest
+        }
+        other => panic!("the template is shown first, got {other:?}"),
+    };
+    assert!(!f.root().join(VAULT_FILE).exists(), "nothing created before the review");
+    assert!(f.folders_text().is_none_or(|t| !t.contains("catalogs")), "nothing written before the review");
+    f.run(folder("catalogs", true, Some(&digest))).unwrap();
+    assert_eq!(f.state(), VaultState::Open);
+    let copy = f.copy();
+    assert_eq!(copy.folders["/w"].on, ["catalogs"], "the switch is sealed");
+    assert!(copy.templates.contains_key("catalogs"));
+    let d = f.drift();
+    assert!(!d.iter().any(|r| r.now.contains(seal::OUTSIDE_REMOVED) || r.now.contains("added outside Ferrum")), "{d:#?}");
+    assert!(d.is_empty(), "{d:#?}");
+}
+
+/// A removal deferred while a vault made elsewhere waited applies to that vault
+/// only for entries the files still lack: keys the other window made again survive.
+#[test]
+fn a_deferred_removal_spares_what_the_other_window_made_again() {
+    let mut a = Fx::with(MemoryKeyStore::new(), None);
+    a.run(save_t(catalogs("https://api.example"))).unwrap();
+    a.run(save_i("catalogs/catalog/stage", &PAIR, None)).unwrap();
+    a.run(save_i("catalogs/catalog/tst", &PAIR, None)).unwrap();
+    let mut b = a.other();
+    b.run(Command::StartOver).unwrap();
+    b.run(save_t(named("towns"))).unwrap();
+    b.run(save_i("towns/hill/stage", &PAIR, None)).unwrap();
+    a.run(Command::Load).unwrap();
+    assert!(elsewhere_now(&a));
+    // removed here while the new vault waits for Unlock: deferred
+    a.run(Command::DeleteInstance { reference: reference("catalogs/catalog/stage") }).unwrap();
+    a.run(Command::DeleteInstance { reference: reference("catalogs/catalog/tst") }).unwrap();
+    // the other window makes stage again, with keys
+    reviewed_run(&mut b, |seen| save_i("catalogs/catalog/stage", &PAIR, seen)).unwrap();
+    assert!(keyed(&b.vault()).contains("catalogs/catalog/stage"));
+    a.run(Command::Unlock { passphrase: sv("") }).unwrap();
+    assert_eq!(a.state(), VaultState::Open);
+    let k = keyed(&a.vault());
+    assert!(k.contains("catalogs/catalog/stage"), "the other window's keys survive: {k:?}");
+    assert!(a.files().instance(&reference("catalogs/catalog/stage")).is_some());
+}
+
+/// A refused Confirm comes with a fresh list, also when only a CA file's bytes
+/// changed (nothing watches those), so the new list can be confirmed.
+#[test]
+fn a_stale_confirm_brings_the_new_list_even_for_a_ca_file() {
+    let mut f = Fx::passphrase(None);
+    let ca = f.d.path().join("ca.pem");
+    std::fs::write(&ca, b"the first bytes").unwrap();
+    let mut t = catalogs("https://api.example");
+    t.ca_file = Some(ca.display().to_string());
+    f.run(save_t(t)).unwrap();
+    f.edit_files(|c| c.template_mut("catalogs").unwrap().description = "edited outside".into());
+    f.run(Command::Load).unwrap();
+    let shown = f.last.as_ref().unwrap().drift.clone();
+    assert!(!shown.is_empty());
+    std::fs::write(&ca, b"other bytes").unwrap();
+    refused(f.run(Command::ConfirmSettings { allow: Vec::new(), seen: seal::drift_digest(&shown) }), STALE_REVIEW);
+    let fresh = f.last.as_ref().unwrap().drift.clone();
+    assert_ne!(fresh, shown, "the refusal came with the new list");
+    f.run(Command::ConfirmSettings { allow: Vec::new(), seen: seal::drift_digest(&fresh) }).unwrap();
+    assert_eq!(f.copy().ca[&ca.display().to_string()], sha256_hex(b"other bytes"));
+}

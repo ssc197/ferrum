@@ -336,6 +336,19 @@ fn template_of(key: &str) -> Option<String> {
 /// the template until the vault opens): `folders.json` has it now, the sealed copy only at the
 /// next unlock.
 pub const OFF_UNTIL_CLOSE: &str = "Off until Ferrum closes. Unlock to make it permanent.";
+/// The same for a vault whose key is in the system keyring (it has no Unlock step: it opens
+/// at the next change that needs it).
+pub const OFF_UNTIL_OPEN: &str = "Off until Ferrum closes. It becomes permanent when the vault next opens.";
+
+/// The off-while-locked sentence for a vault of `kind`.
+pub fn off_text(kind: Option<ferrum_vault::vault_file::KeyKind>) -> &'static str {
+    if kind == Some(ferrum_vault::vault_file::KeyKind::KeyStore) { OFF_UNTIL_OPEN } else { OFF_UNTIL_CLOSE }
+}
+
+/// [`off_text`] for this window's vault.
+pub fn off_text_now(wb: &Workbench) -> &'static str {
+    off_text(wb.agent.custom.vault.snap.as_deref().and_then(|s| s.kind))
+}
 
 /// Turn the template on or off for this folder (`on`: none toggles).
 ///
@@ -358,7 +371,8 @@ fn set_folder(wb: &mut Workbench, cx: &mut Cx, template: String, on: Option<bool
                 let locked = st(wb).snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::Locked));
                 if locked {
                     st(wb).off_locked.insert((folder, template));
-                    wb.notify(Level::Info, OFF_UNTIL_CLOSE);
+                    let t = off_text_now(wb);
+                    wb.notify(Level::Info, t);
                 }
             }
             Err(f) => fail(wb, &f),
@@ -406,9 +420,8 @@ pub fn off_until_close(wb: &Workbench, template: &str) -> bool {
 
 // --- the review step and Review and confirm ---------------------------------------------------
 
-/// The service's refusal of a review whose files changed since it was shown (its text; the
-/// service keeps the constant private).
-pub const STALE_REVIEW: &str = "The files changed again. Review them once more.";
+pub use ferrum_vault::service::STALE_REVIEW;
+use ferrum_vault::service::UNLOCK_TO_CHANGE;
 /// The question of Review and confirm.
 pub const REVIEW_MESSAGE: &str = "Confirm these settings?";
 const REVIEW_FOOTER: &str = "Confirm makes the values in the files the ones agents and requests use.";
@@ -423,7 +436,8 @@ const NOTHING_TO_REVIEW: &str = "Nothing was changed outside Ferrum.";
 
 /// A drift value as the list shows it: control, bidi and zero-width characters made visible
 /// (`reveal_text`), never cut; a space the wrapped list would hide (leading, trailing or one
-/// of several in a row) as `␣`, and a line break or tab as `\n`, `\t`.
+/// of several in a row) as `␣`, a line break or tab as `\n`, `\t`, and any other whitespace
+/// as `\u{..}`.
 pub fn shown_text(s: &str) -> String {
     let t = ferrum_agent::policy::reveal_text(s);
     let c: Vec<char> = t.chars().collect();
@@ -433,6 +447,10 @@ pub fn shown_text(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             ' ' if i == 0 || i + 1 == c.len() || c[i - 1] == ' ' || c[i + 1] == ' ' => out.push('\u{2423}'),
+            ' ' => out.push(' '),
+            // any other whitespace (no-break, ideographic, thin, ...) would split or vanish in
+            // the wrapped list: written as its code
+            ch if ch.is_whitespace() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
             _ => out.push(ch),
         }
     }
@@ -519,15 +537,20 @@ fn confirm(wb: &mut Workbench, allow: Vec<String>, seen: String) {
     });
 }
 
-/// `vault.confirmSettings`: Review and confirm (through the unlock step). Scripted tests may
-/// pass `{"seen": digest, "allow": [hash, ...]}` to answer a list they read from the dump.
+/// `vault.confirmSettings`: Review and confirm (through the unlock step).
 fn confirm_settings(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
-    if let Some(seen) = a.get("seen").and_then(Value::as_str) {
-        let allow = a.get("allow").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-        confirm(wb, allow, seen.to_string());
-        return;
-    }
+    // Its arguments are ignored: a keybinding or any other caller can pass a digest anyone
+    // computes from the files, so only the list the user sees is ever confirmed.
+    let _ = a;
     super::unlock::with_vault(wb, cx, |wb, _| open_review(wb));
+}
+
+/// `vault.test.confirmSettings {"seen", "allow"?}` (scripted tests only, never in a normal
+/// run): answer a list the test read from the dump.
+fn test_confirm_settings(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
+    let Some(seen) = a.get("seen").and_then(Value::as_str) else { return };
+    let allow = a.get("allow").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    confirm(wb, allow, seen.to_string());
 }
 
 /// The review step of a first use: the settings of `template` the copy does not hold yet, as
@@ -559,13 +582,15 @@ pub struct Reviewed {
     cancel: Rc<dyn Fn(&mut Workbench)>,
     /// Runs first on every answer, a `NeedsReview` too (a counter of what is in flight).
     answer: Rc<dyn Fn(&mut Workbench)>,
+    /// The unlock step ran once for it already (a second refusal is shown, not retried).
+    unlocked: bool,
 }
 
 impl Reviewed {
     /// `make` builds the command for a digest (None the first time; it may count what it
     /// sends); `then` gets every answer but `NeedsReview`.
     pub fn new(template: &str, make: impl Fn(&mut Workbench, Option<String>) -> Command + 'static, then: impl FnOnce(&mut Workbench, &mut Cx, Result<Outcome, Failure>) + 'static) -> Reviewed {
-        Reviewed { template: template.to_string(), make: Box::new(make), then: Box::new(then), cancel: Rc::new(|_| {}), answer: Rc::new(|_| {}) }
+        Reviewed { template: template.to_string(), make: Box::new(make), then: Box::new(then), cancel: Rc::new(|_| {}), answer: Rc::new(|_| {}), unlocked: false }
     }
 
     /// What runs first on every answer of a command sent.
@@ -588,10 +613,11 @@ pub fn send_reviewed(wb: &mut Workbench, r: Reviewed) -> u64 {
     send_seen(wb, r, None)
 }
 
-fn send_seen(wb: &mut Workbench, r: Reviewed, seen: Option<String>) -> u64 {
+fn send_seen(wb: &mut Workbench, mut r: Reviewed, seen: Option<String>) -> u64 {
     let again = seen.is_some();
-    let c = (r.make)(wb, seen);
-    send(wb, c, move |wb, cx, res| {
+    let c = (r.make)(wb, seen.clone());
+    let answer = r.answer.clone();
+    let id = send(wb, c, move |wb, cx, res| {
         (r.answer)(wb);
         match res {
             Ok(Outcome::NeedsReview { drift, digest }) => {
@@ -601,9 +627,23 @@ fn send_seen(wb: &mut Workbench, r: Reviewed, seen: Option<String>) -> u64 {
                     send_seen(wb, r, Some(d));
                 }, move |wb| cancel(wb));
             }
+            // the copy cannot change while the vault is locked: the unlock step, then the
+            // same command again (once)
+            Err(f) if f.code == FailureCode::VaultLocked && f.message == UNLOCK_TO_CHANGE && !r.unlocked => {
+                r.unlocked = true;
+                let cancel = r.cancel.clone();
+                super::unlock::with_vault_or(wb, cx, move |wb, _| {
+                    send_seen(wb, r, seen);
+                }, move |wb| cancel(wb));
+            }
             other => (r.then)(wb, cx, other),
         }
-    })
+    });
+    if id == 0 {
+        // refused before it was sent (Vault is off): no answer will uncount it
+        answer(wb);
+    }
+    id
 }
 
 /// `vault.turnOnForFolder`: a template from `template` or the row `key` (else the
@@ -653,8 +693,9 @@ pub fn register(wb: &mut Workbench) {
     wb.commands.register(Cmd::new("vault.duplicateTemplate", "Duplicate Connection Template...", |wb, _cx, a| duplicate(wb, a)).hidden());
     wb.commands.register(Cmd::new("vault.turnOnForFolder", "Turn On for This Folder...", turn_on_for_folder).category("Vault"));
     wb.commands.register(Cmd::new("vault.copyReference", "Copy Connection Reference", copy_reference).hidden());
-    // the row's link, and scripted tests (a digest from the dump); never an external caller's
+    // the row's link; never an external caller's
     wb.commands.register(Cmd::new("vault.confirmSettings", "Review and Confirm Connection Settings...", confirm_settings).hidden());
+    wb.commands.register(Cmd::new("vault.test.confirmSettings", "Test Confirm Connection Settings", test_confirm_settings).test_only());
 }
 
 /// This part's dump-state: the switches turned off while the vault was locked (`template`,
@@ -717,6 +758,25 @@ mod tests {
         assert_ne!(shown_text("evil\u{202e}txt"), "evil\u{202e}txt");
         assert_eq!(shown_text(" a  b c "), "\u{2423}a\u{2423}\u{2423}b c\u{2423}");
         assert_eq!(shown_text("a\nb\tc"), "a\\nb\\tc");
+    }
+
+    /// Whitespace other than a single inner space is never lost in the list
+    /// (the wrapped list splits on every kind of whitespace).
+    #[test]
+    fn unicode_whitespace_is_shown_not_lost() {
+        assert_eq!(shown_text("v1\u{3000}"), "v1\\u{3000}");
+        assert_eq!(shown_text("a\u{a0}b"), "a\\u{a0}b");
+        assert_eq!(shown_text("\u{2009}x"), "\\u{2009}x");
+        assert_ne!(shown_text("v1\u{202f}"), shown_text("v1"));
+        assert_eq!(shown_text("a b"), "a b", "a single inner space stays");
+    }
+
+    /// A key-store vault has no Unlock to point at.
+    #[test]
+    fn the_off_sentence_names_no_unlock_for_a_key_store_vault() {
+        assert_eq!(off_text(Some(ferrum_vault::vault_file::KeyKind::Passphrase)), OFF_UNTIL_CLOSE);
+        let k = off_text(Some(ferrum_vault::vault_file::KeyKind::KeyStore));
+        assert!(!k.contains("Unlock") && k.starts_with("Off until Ferrum closes."), "{k}");
     }
 
     #[test]

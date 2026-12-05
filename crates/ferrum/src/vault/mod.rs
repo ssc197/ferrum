@@ -172,9 +172,17 @@ pub fn ensure_started(wb: &mut Workbench) {
     let c = st(wb);
     c.svc = Some(svc);
     c.rx = Some(rx);
-    c.notices_shown = 0;
+    fresh_service(c);
     c.started = true;
     load(wb);
+}
+
+/// A new service starts: nothing the window remembers of the old one's vault stays (its
+/// notices, the "replaced elsewhere" state, the switches turned off while it was locked).
+fn fresh_service(c: &mut VaultUi) {
+    c.notices_shown = 0;
+    c.elsewhere = false;
+    c.off_locked.clear();
 }
 
 /// Send `Load`; `loaded` turns true when it finishes.
@@ -234,7 +242,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 let new: Vec<String> = s.notices.iter().skip(st(wb).notices_shown).cloned().collect();
                 let c = st(wb);
                 c.notices_shown = s.notices.len();
-                c.elsewhere = elsewhere_after(c.elsewhere, &new, &s.vault);
+                c.elsewhere = elsewhere_of(&s);
                 if matches!(s.vault, VaultState::Open) {
                     c.off_locked.clear();
                 }
@@ -588,18 +596,14 @@ pub fn fail(wb: &mut Workbench, f: &Failure) {
     }
 }
 
-/// The service's notice of a vault replaced by Start Over in another window (its text; the
-/// service keeps the constant private).
-pub const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
+/// The service's notice of a vault replaced by Start Over in another window.
+pub use ferrum_vault::service::ELSEWHERE;
 
-/// Is the vault still the one replaced elsewhere? Set by its notice (`new`: the notices this
-/// snapshot added), cleared once the vault opens here. (The service's notices only grow, so
-/// a second Start Over elsewhere in the same run is not heard: see the report.)
-fn elsewhere_after(was: bool, new: &[String], vault: &VaultState) -> bool {
-    if matches!(vault, VaultState::Open) {
-        return false;
-    }
-    was || new.iter().any(|n| n == ELSEWHERE)
+/// Does the vault wait for the user's Unlock after a Start Over in another window? The
+/// service's own state (`Snapshot::elsewhere`, which a second Start Over sets again), never
+/// a guess from the notices; never while the vault is open here.
+fn elsewhere_of(s: &Snapshot) -> bool {
+    s.elsewhere && !matches!(s.vault, VaultState::Open)
 }
 
 /// `/vault/file`. Before the first snapshot (not started, or `Load` not answered yet)
@@ -717,26 +721,41 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, previous: Default::default(), drift: Vec::new(), dir: None, notices: vec![said.into()] };
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), dir: None, notices: vec![said.into()] };
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
         assert_eq!(file_json(None)["notices"], json!([]));
     }
 
+    /// The elsewhere state is the service's: set while a vault made elsewhere
+    /// waits, gone once it opens here, set again by the next Start Over elsewhere; a notice
+    /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), dir: None, notices };
         let n = vec![ELSEWHERE.to_string()];
-        assert!(elsewhere_after(false, &n, &VaultState::Locked));
-        assert!(elsewhere_after(true, &[], &VaultState::Locked), "it stays while locked");
-        assert!(!elsewhere_after(true, &[], &VaultState::Open), "the vault opened here");
-        assert!(!elsewhere_after(false, &n, &VaultState::Open));
-        assert!(!elsewhere_after(false, &["The vault's folder moved.".into()], &VaultState::Locked));
+        assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
+        assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
+        assert!(!elsewhere_of(&snap(true, VaultState::Open, Vec::new())), "the vault opened here");
+        assert!(!elsewhere_of(&snap(false, VaultState::Open, n.clone())));
+        assert!(!elsewhere_of(&snap(false, VaultState::Locked, n.clone())), "the notice of an earlier one does not set it");
+        assert!(elsewhere_of(&snap(true, VaultState::Locked, vec![ELSEWHERE.into(), ELSEWHERE.into()])), "a second Start Over elsewhere");
+    }
+
+    /// A new service (Vault turned off and on) starts with no window-side
+    /// memory of the old one's vault.
+    #[test]
+    fn a_new_service_forgets_the_old_ones_vault_lines() {
+        let mut c = VaultUi { elsewhere: true, notices_shown: 3, ..Default::default() };
+        c.off_locked.insert(("/w".into(), "catalogs".into()));
+        fresh_service(&mut c);
+        assert!(!c.elsewhere && c.off_locked.is_empty() && c.notices_shown == 0);
     }
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, previous: Default::default(), drift: Vec::new(), dir: None, notices: Vec::new() })), ..Default::default() };
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), dir: None, notices: Vec::new() })), ..Default::default() };
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }
