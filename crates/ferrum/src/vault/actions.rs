@@ -427,8 +427,9 @@ pub fn off_until_close(wb: &Workbench, template: &str) -> bool {
 
 pub use ferrum_vault::service::STALE_REVIEW;
 use ferrum_vault::service::UNLOCK_TO_CHANGE;
-/// The question of Review and confirm.
-pub const REVIEW_MESSAGE: &str = "Confirm these settings?";
+/// The end of Review and confirm's message: "12 settings changed outside Ferrum: 3 change
+/// where keys are sent or what is allowed" ([`review_message`]).
+pub const REVIEW_MESSAGE: &str = "changed outside Ferrum";
 const REVIEW_FOOTER: &str = "Confirm makes the values in the files the ones agents and requests use.";
 const REVIEW_ACCESS: &str = " A folder switch or grant is kept only when you tick it.";
 /// The first use's footer.
@@ -474,7 +475,9 @@ type Make = Box<dyn Fn(&mut Workbench, Option<String>) -> Command>;
 /// hash.
 pub fn list_rows(drift: &[Drift], boxes: bool) -> (Vec<DetailRow>, Vec<Tick>) {
     let mut order: Vec<&Drift> = drift.iter().collect();
-    order.sort_by_key(|d| (!d.grants_access, !d.changed));
+    // By what a row changes, the most dangerous first (a stable sort: the
+    // service's order inside a class); the rows with a box stay on top
+    order.sort_by_key(|d| (!d.grants_access, danger(d), !d.changed));
     let mut rows = Vec::new();
     let mut ticks = Vec::new();
     for d in order {
@@ -495,12 +498,67 @@ pub fn list_rows(drift: &[Drift], boxes: bool) -> (Vec<DetailRow>, Vec<Tick>) {
     (rows, ticks)
 }
 
+/// A review row's class, the most dangerous first: 0 where keys go (a base
+/// URL, auth and secret headers, a CA file, plain HTTP, the variables a base can hold, a row
+/// past the list's bounds); 1 what is allowed (methods, read POSTs, protection, reads, headers,
+/// the test request, projects and the rest not named here: an unknown member fails safe); 2
+/// folder switches and read grants; 3 a whole entry added or removed (an instance,
+/// the environments, a template); 4 cosmetic (description, notes, label).
+pub fn danger(d: &Drift) -> u8 {
+    if d.what.ends_with(" more differences not shown") {
+        return 0;
+    }
+    // the field: after the entry's name (`t: `, `t/p/e: `, `folder "<key>": `, whose `"` and
+    // `\` are escaped)
+    let field = match d.what.strip_prefix("folder \"") {
+        Some(rest) => {
+            let mut esc = false;
+            let end = rest.char_indices().find(|(_, c)| {
+                let quote = *c == '"' && !esc;
+                esc = *c == '\\' && !esc;
+                quote
+            });
+            end.map_or("", |(i, _)| rest[i + 1..].trim_start_matches(": "))
+        }
+        None => d.what.split_once(": ").map_or(d.what.as_str(), |(_, f)| f),
+    };
+    let is = |p: &str| field == p || field.starts_with(&format!("{p} "));
+    if field.ends_with(" switch") || field.starts_with("read grant ") || field == "folder switches" {
+        return 2;
+    }
+    if field == "instance" || field == "template" || field == "environments" {
+        return 3;
+    }
+    if ["description", "notes", "label"].contains(&field) {
+        return 4;
+    }
+    let keys_go = ["base URL", "auth", "secret headers", "CA file", "CA file content", "plain HTTP", "variable", "variables", "user name"].iter().any(|p| is(p))
+        || (field.starts_with("environment ") && field.ends_with(" base URL"));
+    if keys_go { 0 } else { 1 }
+}
+
+/// The message of a review list: how many rows, and how many change where keys are sent or
+/// what is allowed (every class but the cosmetic one), counted by Ferrum.
+pub fn review_counts(drift: &[Drift]) -> String {
+    let n = drift.len();
+    let k = drift.iter().filter(|d| danger(d) < 4).count();
+    format!("{n} {} {}: {k} {} where keys are sent or what is allowed", if n == 1 { "setting" } else { "settings" }, REVIEW_MESSAGE, if k == 1 { "changes" } else { "change" })
+}
+
+/// The counts of a first use's review: "5 settings: 4 change where keys are sent or what is
+/// allowed".
+fn first_use_counts(drift: &[Drift]) -> String {
+    let n = drift.len();
+    let k = drift.iter().filter(|d| danger(d) < 4).count();
+    format!("{n} {}: {k} {} where keys are sent or what is allowed", if n == 1 { "setting" } else { "settings" }, if k == 1 { "changes" } else { "change" })
+}
+
 /// The dialog of a list: its rows shown at once, Cancel the default and Enter's, the first
-/// button dangerous (a deliberate move or click) and irreversible when keys go.
+/// button dangerous, irreversible when keys go, and answering only to a click once the list
 fn list_modal(message: &str, footer: &str, first: &str, rows: Vec<DetailRow>, removes: bool, then: impl FnOnce(&mut Workbench, &mut Cx, usize) + 'static) -> Modal {
     let mut s = Summary::new(Vec::new(), footer, rows);
     s.expanded = true;
-    let m = Modal::new(message, "", &[first, "Cancel"], 1, then).with_summary(s);
+    let m = Modal::new(message, "", &[first, "Cancel"], 1, then).with_summary(s).after_reading();
     if removes { m.irreversible(0) } else { m }
 }
 
@@ -521,7 +579,7 @@ fn open_review(wb: &mut Workbench) {
     let (rows, boxes) = list_rows(&drift, true);
     let footer = if boxes.is_empty() { REVIEW_FOOTER.to_string() } else { format!("{REVIEW_FOOTER}{REVIEW_ACCESS}") };
     let removes = drift.iter().any(|d| d.removes_keys);
-    let m = list_modal(REVIEW_MESSAGE, &footer, "Confirm", rows, removes, move |wb, _cx, c| {
+    let m = list_modal(&review_counts(&drift), &footer, "Confirm", rows, removes, move |wb, _cx, c| {
         if c == 0 {
             let allow = boxes.iter().filter(|(_, b)| b.get()).map(|(h, _)| h.clone()).collect();
             confirm(wb, allow, seen);
@@ -579,7 +637,7 @@ pub fn review_step(wb: &mut Workbench, template: &str, drift: &[Drift], digest: 
     }
     let (rows, _) = list_rows(drift, false);
     let removes = drift.iter().any(|d| d.removes_keys);
-    let m = list_modal(&format!("Confirm the settings of {}?", shown_text(template)), FIRST_USE_FOOTER, "Continue", rows, removes, move |wb, cx, c| {
+    let m = list_modal(&format!("Confirm the settings of {}? {}", shown_text(template), first_use_counts(drift)), FIRST_USE_FOOTER, "Continue", rows, removes, move |wb, cx, c| {
         if c == 0 {
             go(wb, cx, digest);
         } else {
@@ -759,6 +817,41 @@ mod tests {
         Drift { what: what.into(), was: "a".into(), now: "b".into(), hash: format!("h-{what}"), changed: true, grants_access: grants, has_keys: removes, removes_keys: removes }
     }
 
+    /// The classes, and the counts the message states.
+    #[test]
+    fn review_rows_are_ordered_by_what_they_change_and_counted() {
+        for (what, class) in [
+            ("catalogs: base URL", 0),
+            ("catalogs/catalog/stage: base URL", 0),
+            ("catalogs: environment tst base URL", 0),
+            ("catalogs: auth scheme", 0),
+            ("catalogs: CA file content", 0),
+            ("catalogs: plain HTTP", 0),
+            ("catalogs/catalog/stage: variable region", 0),
+            ("3 more differences not shown", 0),
+            ("catalogs: methods 6", 1),
+            ("catalogs: read POSTs /x", 1),
+            ("catalogs: environment prod protected", 1),
+            ("catalogs: environment stage reads", 1),
+            ("catalogs: fixed headers X-Team", 1),
+            ("catalogs: some member of a newer build", 1),
+            ("folder \"/w\": catalogs switch", 2),
+            ("folder \"/a\\\": base URL\": read grant catalogs/*/stage", 2),
+            ("catalogs: folder switches", 2),
+            ("catalogs/catalog/qa: instance", 3),
+            ("catalogs: environments", 3),
+            ("towns: template", 3),
+            ("catalogs: description", 4),
+            ("catalogs: notes", 4),
+            ("catalogs/catalog/stage: label", 4),
+        ] {
+            assert_eq!(danger(&row(what, false, false)), class, "{what}");
+        }
+        let d = [row("a: description", false, false), row("a: base URL", false, false), row("b: notes", false, false)];
+        assert_eq!(review_counts(&d), "3 settings changed outside Ferrum: 1 changes where keys are sent or what is allowed");
+        assert_eq!(first_use_counts(&d[..1]), "1 setting: 0 change where keys are sent or what is allowed");
+    }
+
     #[test]
     fn the_list_puts_access_rows_first_each_with_its_own_unticked_box() {
         let mut unconfirmed = row("new: base URL", false, false);
@@ -769,7 +862,8 @@ mod tests {
         let (rows, boxes) = list_rows(&d, true);
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         let to = "a \u{2192} b";
-        assert_eq!(texts, ["folder \"/w\": catalogs switch", to, "folder \"/v\": catalogs switch", to, "catalogs: base URL", to, "x/y/z: instance", to, REMOVES_KEYS, "a/b/c: base URL", to, HAS_KEYS, "new: base URL", to]);
+        // After the access rows, by danger (base URLs before a removed instance)
+        assert_eq!(texts, ["folder \"/w\": catalogs switch", to, "folder \"/v\": catalogs switch", to, "catalogs: base URL", to, "a/b/c: base URL", to, HAS_KEYS, "new: base URL", to, "x/y/z: instance", to, REMOVES_KEYS]);
         assert_eq!(boxes.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(), ["h-folder \"/w\": catalogs switch", "h-folder \"/v\": catalogs switch"]);
         assert!(boxes.iter().all(|(_, b)| !b.get()), "unticked by default");
         assert_eq!(rows.iter().filter(|r| r.check.is_some()).count(), 2);

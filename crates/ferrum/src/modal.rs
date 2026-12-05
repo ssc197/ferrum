@@ -109,6 +109,9 @@ pub struct Modal {
     more_rect: Rect,
     learn_rect: Rect,
     rect: Rect,
+    /// The first button answers only once the details list was shown to its end
+    /// disabled until then, and Enter never chooses it.
+    read_first: bool,
     /// A check box row above the buttons (the import preview's "Replace existing").
     check: Option<CheckRow>,
 }
@@ -217,6 +220,12 @@ pub struct Summary {
     wrapped: Option<(u32, Vec<Option<Vec<String>>>)>,
     /// Lines the list showed in the last paint, and its rectangle.
     visible: usize,
+    /// Every row has been laid out and the list's last line painted in view: a list
+    /// that fits at its first paint, a longer one once scrolled to its end. Never unset.
+    pub seen_end: bool,
+    /// The rows with a line painted in the last paint, in order (scripted tests read what is
+    /// visible, not the list's model).
+    painted: Vec<usize>,
     list_rect: Rect,
     /// Where each row's check box (and its first line) was painted: (row index, rect).
     check_rects: Vec<(usize, Rect)>,
@@ -367,6 +376,8 @@ impl Summary {
             "scroll": self.scroll,
             "maxScroll": self.max_scroll(),
             "visibleLines": self.visible,
+            "seenEnd": self.seen_end,
+            "paintedRows": self.painted,
             "details": self
                 .details
                 .iter()
@@ -433,6 +444,7 @@ impl Modal {
             more_rect: Rect::ZERO,
             learn_rect: Rect::ZERO,
             rect: Rect::ZERO,
+            read_first: false,
             check: None,
         }
     }
@@ -741,6 +753,11 @@ impl Modal {
                     // deliberate focus move (the default is always safe). That holds for
                     // background dialogs too: Enter on a SAFE button (the default, or one
                     // focused by the user) is accepted, so the highlighted choice answers.
+                    // A button that needs the list read is never Enter's (a click only),
+                    // and a disabled one answers nothing.
+                    if self.read_first && self.selected == 0 {
+                        return ModalOutcome::None;
+                    }
                     if !self.is_dangerous(self.selected) || self.focus_moved {
                         return ModalOutcome::Chosen(self.selected);
                     }
@@ -817,7 +834,7 @@ impl Modal {
                         self.toggle_row_check(row, now);
                         return ModalOutcome::None;
                     }
-                    if i >= self.buttons.len() {
+                    if i >= self.buttons.len() || !self.button_enabled(i) {
                         return ModalOutcome::None;
                     }
                     return ModalOutcome::Chosen(i);
@@ -836,6 +853,20 @@ impl Modal {
             _ => {}
         }
         ModalOutcome::None
+    }
+
+    /// Button `i` answers now: a [`Modal::after_reading`] first button only once the details
+    /// list was shown to its end.
+    pub fn button_enabled(&self, i: usize) -> bool {
+        !(self.read_first && i == 0) || self.summary.as_ref().is_some_and(|s| s.seen_end)
+    }
+
+    /// The first button answers only after the details list was shown to its end, and never
+    /// to Enter: for Review and confirm, whose digest covers rows that do
+    /// not all fit the dialog.
+    pub fn after_reading(mut self) -> Modal {
+        self.read_first = true;
+        self
     }
 
     /// Painted button rectangles `[x, y, w, h]` by button index (for scripted tests).
@@ -898,6 +929,13 @@ impl Modal {
             };
             let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
             sum.details = details;
+            // the end of the list is on screen, every row laid out
+            let all = sum.wrapped.as_ref().is_some_and(|w| w.1.iter().all(Option::is_some));
+            if all && sum.scroll + out.0 >= sum.total_lines() {
+                sum.seen_end = true;
+            }
+            sum.painted = out.1.iter().map(|l| l.0).collect();
+            sum.painted.dedup();
             out
         } else {
             (0, Vec::new())
@@ -1049,7 +1087,10 @@ impl Modal {
         self.paint_check(scene, cx, r, by, th, m);
         for i in (0..self.buttons.len()).rev() {
             let focused = i == self.selected;
-            let (bg, hover_bg, fg) = if focused {
+            let (bg, hover_bg, fg) = if !self.button_enabled(i) {
+                // disabled: no hover, the muted text
+                (th.button_secondary_bg, th.button_secondary_bg, th.desc_fg)
+            } else if focused {
                 (th.button_bg, th.button_hover_bg, th.button_fg)
             } else {
                 (th.button_secondary_bg, th.button_secondary_hover_bg, th.button_secondary_fg)

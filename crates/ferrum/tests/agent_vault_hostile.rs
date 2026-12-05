@@ -26,13 +26,15 @@ use std::path::{Path, PathBuf};
 
 const STOP: &str = "cmd workbench.action.chat.cancel\n";
 /// The first button of the open dialog, by a deliberate move past its input guard.
+/// A review list read to its end, then its first button clicked
+const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey end\nsettle\nkey end\nsettle\nkey end\nsettle\nclick-at /modal/rects/0\n";
 const FIRST_BUTTON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
 /// Shows the Vault view and waits for its rows (the service reads the files again).
 const VAULT_VIEW: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/loaded == true\ncmd vault.refresh\nwait-for 15000 /vault/tree/painted > 0\n";
 /// Waits for the drift list of the open vault.
 const DRIFTED: &str = "wait-for 15000 /vault/drift/0 != null\n";
 /// Opens Review and confirm and waits for its list.
-const REVIEW: &str = "cmd vault.confirmSettings {}\nwait-for 5000 /modal/message == \"Confirm these settings?\"\nsettle\n";
+const REVIEW: &str = "cmd vault.confirmSettings {}\nwait-for 5000 /modal/message contains \"changed outside Ferrum:\"\nsettle\n"; // The message now counts the rows
 /// The saving rule's refusal (`ferrum_vault::service` CHANGED).
 const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
 
@@ -537,7 +539,7 @@ fn the_agent_cannot_seed_a_template_before_the_first_key() {
     }, "unique_rids": true});
     plays(&e, script);
     let s = format!(
-        "cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n{OPEN_CLAUDE}{}{}cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n{}{}wait-for 5000 /vault/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /vault/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\nwait-for 15000 /modal/message == \"Let agents in 'ws' use catalogs?\"\n{FIRST_BUTTON}wait-for 15000 /modal/message == \"Confirm the settings of catalogs?\"\nsettle\n{}advance 500\nkey escape\nwait 300\nsettle\n{}{}{}{}",
+        "cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n{OPEN_CLAUDE}{}{}cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n{}{}wait-for 5000 /vault/unlock/asking == \"set\"\ntext {PASS}\nkey enter\nwait-for 5000 /vault/unlock/asking == \"repeat\"\ntext {PASS}\nkey enter\nwait-for 15000 /modal/message == \"Let agents in 'ws' use catalogs?\"\n{FIRST_BUTTON}wait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}advance 500\nkey escape\nwait 300\nsettle\n{}{}{}{}", // The message now counts the rows
         submit("a"),
         turn_done(0),
         cmd("vault.turnOnForFolder", json!({"template": "catalogs"})),
@@ -642,7 +644,7 @@ fn the_agent_cannot_plant_an_instance_for_the_users_next_import() {
     std::fs::write(&csv, format!("project,env,public_key,secret_key\nCatalog,tst,{pk},{sk}\n")).unwrap();
     let pick = |typed: &str| format!("wait-for 5000 /quickInput/mode == \"pick\"\ntext {typed}\nkey enter\n");
     let s = format!(
-        "{}{OPEN_CLAUDE}{}{}{VAULT_VIEW}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /modal/message == \"Confirm the settings of catalogs?\"\nsettle\n{}advance 500\nkey escape\nwait 300\nsettle\n{}",
+        "{}{OPEN_CLAUDE}{}{}{VAULT_VIEW}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\nsettle\n{}advance 500\nkey escape\nwait 300\nsettle\n{}", // The message now counts the rows
         unlock_lines(),
         submit("go"),
         turn_done(0),
@@ -668,7 +670,7 @@ fn the_agent_cannot_plant_an_instance_for_the_users_next_import() {
     // the sealed server and the agent's server still gets nothing
     plays(&e, json!({"turns": [[nowait(fetch("tst", "GET", "/prompts", None, 61)), {"wait_interrupt": []}]], "unique_rids": true}));
     let s = format!(
-        "{}{VAULT_VIEW}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /modal/message == \"Confirm the settings of catalogs?\"\n{FIRST_BUTTON}wait-for 15000 /modal == null\nwait 500\nsettle\n{OPEN_CLAUDE}{}wait-for 20000 /agent/cards >= 1\nsettle\n{}wait-for 20000 /vault/hub/calls == 0\nsettle\n{}{STOP}{}",
+        "{}{VAULT_VIEW}{}{}wait-for 5000 /dialog/open == true\ndialog pick {}\nwait-for 15000 /quickInput/items/0 == \"Continue\"\n{}wait-for 15000 /modal/message != null\nwait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\nwait-for 15000 /modal/message contains \"Confirm the settings of catalogs?\"\n{READ_AND_CONFIRM}wait-for 15000 /modal == null\nwait 500\nsettle\n{OPEN_CLAUDE}{}wait-for 20000 /agent/cards >= 1\nsettle\n{}wait-for 20000 /vault/hub/calls == 0\nsettle\n{}{STOP}{}", // The message now counts the rows; the list is read to its end and Continue clicked (Enter never answers it)
         unlock_lines(),
         cmd("vault.importKeys", json!({"key": "t:catalogs"})),
         pick("Choose File"),

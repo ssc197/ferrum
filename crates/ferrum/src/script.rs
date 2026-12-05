@@ -1519,6 +1519,7 @@ impl Workbench {
                 "guarded": m.guarded(self.clock.now()),
                 "primary": m.buttons.get(m.selected),
                 "rects": m.button_rects(),
+                "enabled": (0..m.buttons.len()).map(|i| m.button_enabled(i)).collect::<Vec<_>>(),
                 "summary": m.summary.as_ref().map(|s| s.dump()),
                 "focusOnDetailsToggle": m.summary.is_some() && m.toggle_slot() == Some(m.selected),
                 "learnMore": m.learn_more.is_some(),
