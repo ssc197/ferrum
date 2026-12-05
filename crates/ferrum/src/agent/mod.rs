@@ -870,7 +870,9 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             seq,
         },
     );
-    crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]));
+    // the folder's key from the root resolved above (no second file-system call)
+    let folder = customize::root_key_of(wb, &root);
+    crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]), folder);
     wb.agent.chat_dirty = true;
     Ok(())
 }
@@ -2534,6 +2536,17 @@ fn register_commands(wb: &mut Workbench) {
             wb.agent.test_refuse_starts = n;
             for g in wb.agent.gates.values() {
                 g.force_refusals.store(n, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .test_only(),
+    );
+    // scripted tests: end the selected agent's connection (stdin closed, as a bridge or agent
+    // that goes away), so the app sees the agent exit
+    c.register(
+        Command::new("agent.test.endConnection", "End Agent Connection (test)", |wb, _cx, _| {
+            let id = wb.agent.selected.clone();
+            if let Some(rt) = wb.agent.rt(&id) {
+                rt.connection().begin_stop();
             }
         })
         .test_only(),

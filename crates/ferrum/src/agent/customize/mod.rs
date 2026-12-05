@@ -354,6 +354,16 @@ pub fn root_key(wb: &Workbench) -> Option<String> {
     })
 }
 
+/// [`root_key`] from the folder agents work in as [`super::root`] already gave it (`root`): no
+/// file-system call, so it can be taken on the UI thread (the hub keeps it per connection).
+pub fn root_key_of(wb: &Workbench, root: &std::path::Path) -> Option<String> {
+    let ws = wb.workspace.as_ref()?;
+    Some(match &ws.root {
+        HostPath::Local(_) => root.to_string_lossy().into_owned(),
+        HostPath::Remote(_) => remote_root_key(&wb.host.label(), root),
+    })
+}
+
 /// [`root_key`] of a remote folder: the host's label, `:`, its path (`ferrum_vault`'s
 /// `model::folder_key_ok` accepts exactly these forms; a test in `vault` checks it).
 pub fn remote_root_key(label: &str, path: &std::path::Path) -> String {

@@ -393,6 +393,70 @@ fn stop_closes_the_chat() {
     assert_eq!(h["calls"], 0, "{h}");
 }
 
+/// A write needs a card; until the cards exist it is answered `denied`,
+/// nothing is sent, and the service lets go of the waiting call at once: 70 writes in a row
+/// (more than the service's 64 waiting cards) are each denied, never `rate_limited`.
+#[test]
+fn write_fetches_are_denied_and_free_their_slot() {
+    let srv = server();
+    let writes: Vec<Value> = (0..70).map(|i| call("fetch", json!({"connection": "catalogs/catalog/stage", "method": "POST", "path": "/prompts", "body": {"n": i}}), 100 + i)).collect();
+    let e = claude_and_vault(json!([writes]), &srv.origin());
+    let (code, out) = run_vault(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    for i in 0..70u64 {
+        let (v, err) = tool_answer(&e, &json!(100 + i)).unwrap_or_else(|| panic!("no answer to write {i}"));
+        assert!(err, "{v}");
+        assert_eq!(v["error"]["code"], "denied", "write {i}: {v}");
+        assert_eq!(v["error"]["message"], ferrum::vault::hub::NO_CARDS, "write {i}: {v}");
+    }
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    let h = hub_of(&state(&e, "a.json")).clone();
+    assert_eq!((h["sent"].clone(), h["calls"].clone()), (json!(70), json!(0)), "{h}");
+}
+
+/// A fake server whose `catalog` answers after 20 s: a read stays in flight.
+fn slow_server() -> FakeServer {
+    let mut s = Script::default();
+    s.keys.insert("catalog/stage".into(), basic(1));
+    s.faults.insert("catalog".into(), ferrum_vault::fake_http::Fault { delay_ms: 20_000, ..Default::default() });
+    FakeServer::start(s).expect("the fake server")
+}
+
+/// A read in flight (allowed by rule, the server slow) when `end` runs; the chat is closed in
+/// the service.
+fn ended_with_a_call_in_flight(end: &str) -> Value {
+    let srv = slow_server();
+    let fetch = call("fetch", json!({"connection": "catalogs/catalog/stage", "method": "GET", "path": "/prompts"}), 41);
+    let e = claude_and_vault(json!([[fetch]]), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/hub/calls == 1
+{}{end}{}",
+        unlock_lines(),
+        dump(&e, "b.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(hub_of(&state(&e, "b.json"))["chatsClosed"], 0);
+    hub_of(&state(&e, "a.json")).clone()
+}
+
+/// The agent's exit (its connection ends) closes its chat in the service.
+#[test]
+fn the_agents_exit_closes_a_chat_with_a_call_in_flight() {
+    let h = ended_with_a_call_in_flight("cmd agent.test.endConnection\nwait-for 20000 /agent/conns/0/exited != null\nsettle\n");
+    assert_eq!(h["chatsClosed"], 1, "{h}");
+    assert_eq!((h["calls"].clone(), h["attached"].clone()), (json!(0), json!([])), "{h}");
+}
+
+/// Stopping every agent (here: trust revoked) closes the chat in the service.
+#[test]
+fn stopping_all_agents_closes_a_chat_with_a_call_in_flight() {
+    let h = ended_with_a_call_in_flight("cmd workbench.trust.set {\"trusted\": false}\nwait-for 20000 /agent/conns/0 == null\nsettle\n");
+    assert_eq!(h["chatsClosed"], 1, "{h}");
+    assert_eq!((h["calls"].clone(), h["attached"].clone()), (json!(0), json!([])), "{h}");
+}
+
 // ------------------------------------------------------------------ pure agreements
 
 #[test]

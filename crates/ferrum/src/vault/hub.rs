@@ -129,14 +129,24 @@ struct Call {
     svc: u64,
 }
 
+/// A connection started with the `ferrum` server.
+struct Attached {
+    #[allow(dead_code)]
+    cell: HubCell,
+    /// The folder's key (`folders.json`'s), taken once when the connection started from the
+    /// folder it was started in (a folder switch stops every connection): never from the agent,
+    /// and no file-system call on the UI thread at a tool call.
+    folder: Option<String>,
+}
+
 /// The section's hub state: calls in flight, the attached connections, per-turn counts.
 #[derive(Default)]
 pub struct HubUi {
     /// Calls in flight, by (connection, the runtime's request id).
     calls: BTreeMap<(String, u64), Call>,
-    /// The connections started with the `ferrum` server, and the cell their bridge reads at
-    /// each spawn.
-    attached: BTreeMap<String, HubCell>,
+    /// The connections started with the `ferrum` server: the cell their bridge reads at each
+    /// spawn and their folder's key.
+    attached: BTreeMap<String, Attached>,
     /// Chats that sent a call (`<conn>/<session>`): each gets `HubChatClosed` when it ends.
     chats: BTreeSet<String>,
     /// Calls per (connection, turn).
@@ -155,12 +165,13 @@ fn hub(wb: &mut Workbench) -> &mut HubUi {
     &mut super::st(wb).hub
 }
 
-/// A connection started: `cell` is its bridge's hub cell, `servers` what it was given.
-pub fn started(wb: &mut Workbench, conn: &str, cell: Option<HubCell>, servers: &[HubServer]) {
+/// A connection started: `cell` is its bridge's hub cell, `servers` what it was given,
+/// `folder` the key of the folder it was started in.
+pub fn started(wb: &mut Workbench, conn: &str, cell: Option<HubCell>, servers: &[HubServer], folder: Option<String>) {
     let h = hub(wb);
     match cell {
-        Some(c) if !servers.is_empty() => {
-            h.attached.insert(conn.to_string(), c);
+        Some(cell) if !servers.is_empty() => {
+            h.attached.insert(conn.to_string(), Attached { cell, folder });
         }
         _ => {
             h.attached.remove(conn);
@@ -198,7 +209,8 @@ fn claude_native(wb: &Workbench, conn: &str) -> bool {
 /// Why this message is refused before the service (None: it goes on). Re-evaluated now, at
 /// every call: what held when the process started may not hold any more.
 fn refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
-    if !claude_native(wb, conn) || server != RESERVED_SERVER {
+    // a connection not started with the server (or ended) has none, whatever it sends
+    if !claude_native(wb, conn) || server != RESERVED_SERVER || !super::ui(wb).hub.attached.contains_key(conn) {
         return Some(NOT_ATTACHED);
     }
     why_not(wb)
@@ -244,7 +256,8 @@ fn one_line(s: &str, max: usize) -> String {
 
 fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, turn: TurnId, id: Value, call: ToolCall) {
     let tool = Tool::of(&call);
-    let folder = super::folder_key(wb);
+    // the key taken when the connection started (`started`), never the agent's
+    let folder = hub(wb).attached.get(conn).and_then(|a| a.folder.clone());
     // The vault is not open here: answered now, without starting the service (its `Load` is
     // the user's: an agent's call never reaches the key store) and without a prompt.
     let open = super::ui(wb).svc.is_some() && super::ui(wb).snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::Open));
