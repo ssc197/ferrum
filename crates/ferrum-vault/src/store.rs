@@ -444,6 +444,10 @@ impl VaultDir {
     /// `connections.json`; an empty model when there is none.
     pub fn load_connections(&self) -> Result<Connections, StoreError> {
         let c: Connections = self.read_json(CONNECTIONS_FILE)?;
+        // the item counts first, the file refused whole over one
+        if let Some(why) = c.over_a_count() {
+            return Err(StoreError::Damaged { file: CONNECTIONS_FILE, why: format!("it is over a limit: {why}") });
+        }
         c.validate().map_err(StoreError::Invalid)?;
         Ok(c)
     }
@@ -454,11 +458,20 @@ impl VaultDir {
         self.write_json(CONNECTIONS_FILE, c)
     }
 
+    /// `folders.json`; refused whole over an item count.
     pub fn load_folders(&self) -> Result<Folders, StoreError> {
-        self.read_json(FOLDERS_FILE)
+        let f: Folders = self.read_json(FOLDERS_FILE)?;
+        if let Some(why) = f.over_a_count() {
+            return Err(StoreError::Damaged { file: FOLDERS_FILE, why: format!("it is over a limit: {why}") });
+        }
+        Ok(f)
     }
 
+    /// Write `folders.json`; refused over an item count (the next load would refuse it).
     pub fn save_folders(&self, f: &Folders) -> Result<(), StoreError> {
+        if let Some(why) = f.over_a_count() {
+            return Err(StoreError::Invalid(crate::model::ModelError(format!("{FOLDERS_FILE} would be over a limit: {why}"))));
+        }
         self.write_json(FOLDERS_FILE, f)
     }
 }

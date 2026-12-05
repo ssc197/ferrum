@@ -1004,18 +1004,22 @@ fn a_sealed_folder_with_an_oversized_file_entry_is_off() {
     assert!(!eff.is_on("/w", "catalogs") && eff.0.get("/w").is_none_or(|x| x.reads.is_empty()), "{:?}", eff.0.get("/w").map(|x| x.on.len()));
 }
 
-/// A hostile folders.json near the 16 MiB limit (a 1 MiB key with 100 000 names, and
-/// 100 000 folders): the drift list is built fast and stays small, Confirm removes the
+/// A hostile folders.json at its item counts (a 1 MiB key with MAX_FOLDER_LOAD_ITEMS names,
+/// and MAX_FOLDER_ENTRIES folders): the drift list is built fast and stays small, Confirm removes the
 /// entries, and nothing is on for agents.
 #[test]
 fn a_hostile_folders_json_gives_a_bounded_review() {
-    use ferrum_vault::model::{FolderState, MAX_FOLDERS};
+    use ferrum_vault::model::{FolderState, MAX_FOLDERS, MAX_FOLDER_ENTRIES, MAX_FOLDER_LOAD_ITEMS};
     let mut r = rig();
     r.f.run(folder("catalogs", true)).unwrap();
     let big = format!("/{}", "b".repeat(1024 * 1024));
+    // the file loads only within the item counts, so the big entry holds
+    // MAX_FOLDER_LOAD_ITEMS names and the others fill MAX_FOLDER_ENTRIES with
+    // the user's own and the big one; both still far past the review's bounds
+    let others = MAX_FOLDER_ENTRIES - 2;
     r.f.edit_folders(|f| {
-        f.0.insert(big.clone(), FolderState { on: (0..100_000).map(|i| format!("t{i}")).collect(), ..Default::default() });
-        for i in 0..100_000 {
+        f.0.insert(big.clone(), FolderState { on: (0..MAX_FOLDER_LOAD_ITEMS).map(|i| format!("t{i}")).collect(), ..Default::default() });
+        for i in 0..others {
             f.0.insert(format!("/f/{i:06}"), FolderState { on: vec!["catalogs".into()], ..Default::default() });
         }
     });
@@ -1028,8 +1032,8 @@ fn a_hostile_folders_json_gives_a_bounded_review() {
     assert_eq!(entry.now, seal::OUTSIDE_REMOVED);
     assert!(!entry.grants_access);
     let more = d.iter().find(|x| x.what.ends_with(" more folders")).unwrap_or_else(|| panic!("no more-folders row"));
-    // the big entry and the 100 000 others, less the first MAX_FOLDERS (the big one among them)
-    assert_eq!(more.what, format!("{} more folders", 100_001 - MAX_FOLDERS));
+    // the big entry and the others, less the first MAX_FOLDERS (the big one among them)
+    assert_eq!(more.what, format!("{} more folders", others + 1 - MAX_FOLDERS));
     let t1 = std::time::Instant::now();
     r.f.confirm(&seal::drift_digest(&d)).unwrap();
     let confirm_ms = t1.elapsed().as_millis();

@@ -321,3 +321,87 @@ fn folders_grants() {
     assert_eq!(v.read_grant("k", &Reference::parse("loremapi/catalog/stage").unwrap()), Some(Reads::Allow));
     assert_eq!(v.read_grant("k", &Reference::parse("loremapi/catalog/tst").unwrap()), None);
 }
+
+/// The item counts of `connections.json` and `folders.json` are
+/// bounded on load. A file over a count is refused whole with a message naming the file and
+/// the limit (never a partial load); at the limit it loads. Saving over a count is refused too.
+#[test]
+fn files_over_an_item_count_are_refused_whole() {
+    use ferrum_vault::keystore::MemoryKeyStore;
+    use ferrum_vault::store::VaultDir;
+    let d = tempfile::tempdir().unwrap();
+    let dir = VaultDir::open(d.path(), &MemoryKeyStore::new()).unwrap();
+    let write = |name: &str, v: &serde_json::Value| std::fs::write(dir.root().join(name), serde_json::to_vec(v).unwrap()).unwrap();
+    let base = serde_json::to_value(loremapi()).unwrap();
+    let file = |t: serde_json::Value, instances: Vec<serde_json::Value>| serde_json::json!({"templates": [t], "instances": instances});
+    // (what is set, at the limit, one over, the limit's words)
+    type Edit = Box<dyn Fn(&mut serde_json::Value, usize)>;
+    let cases: Vec<(&str, usize, Edit, bool)> = vec![
+        ("variables", MAX_VARS, Box::new(|t, n| t["vars"] = serde_json::json!((0..n).map(|i| format!("v{i}")).collect::<Vec<_>>())), false),
+        ("read POST paths", MAX_READ_POSTS, Box::new(|t, n| t["read_posts"] = serde_json::json!((0..n).map(|i| format!("/r{i}")).collect::<Vec<_>>())), false),
+        ("fixed headers", MAX_FIXED_HEADERS, Box::new(|t, n| t["fixed_headers"] = serde_json::Value::Object((0..n).map(|i| (format!("x-f{i}"), serde_json::json!("v"))).collect())), false),
+        ("agent headers", MAX_AGENT_HEADERS, Box::new(|t, n| t["agent_headers"] = serde_json::json!((0..n).map(|i| format!("x-a{i}")).collect::<Vec<_>>())), false),
+        ("environments", MAX_ENVIRONMENTS, Box::new(|t, n| t["environments"] = serde_json::json!((0..n).map(|i| serde_json::json!({"name": format!("e{i}"), "protected": false, "reads": "ask"})).collect::<Vec<_>>())), false),
+        ("variables of one instance", MAX_INSTANCE_FIELDS, Box::new(|i, n| i["vars"] = serde_json::Value::Object((0..n).map(|k| (format!("v{k}"), serde_json::json!("a"))).collect())), true),
+        ("plain fields of one instance", MAX_INSTANCE_FIELDS, Box::new(|i, n| i["plain"] = serde_json::Value::Object((0..n).map(|k| (format!("p{k}"), serde_json::json!("a"))).collect())), true),
+    ];
+    for (what, limit, edit, on_instance) in &cases {
+        for (n, ok) in [(*limit, true), (*limit + 1, false)] {
+            let mut t = base.clone();
+            let mut i = serde_json::json!({"template": "loremapi", "project": "catalog", "environment": "stage"});
+            if *on_instance { edit(&mut i, n) } else { edit(&mut t, n) }
+            write("connections.json", &file(t, vec![i]));
+            match dir.load_connections() {
+                Err(e) if !ok => {
+                    let m = e.to_string();
+                    assert!(m.contains("connections.json") && m.contains(&format!("at most {limit} {what}")), "{what}: {m}");
+                }
+                // at the limit the counts pass (the file may still fail another rule, never a count)
+                Err(e) if ok => assert!(!e.to_string().contains("at most"), "{what} at the limit: {e}"),
+                Ok(c) if !ok => panic!("{what}: {} templates loaded over the limit", c.templates.len()),
+                _ => {}
+            }
+        }
+    }
+    // templates and instances
+    let many_t: Vec<serde_json::Value> = (0..=MAX_TEMPLATES).map(|k| { let mut t = base.clone(); t["name"] = serde_json::json!(format!("t{k}")); t }).collect();
+    write("connections.json", &serde_json::json!({"templates": many_t, "instances": []}));
+    let m = dir.load_connections().unwrap_err().to_string();
+    assert!(m.contains("connections.json") && m.contains(&format!("at most {MAX_TEMPLATES} templates")), "{m}");
+    let many_i: Vec<serde_json::Value> = (0..=MAX_INSTANCES).map(|k| serde_json::json!({"template": "loremapi", "project": format!("p{k}"), "environment": "stage"})).collect();
+    write("connections.json", &file(base.clone(), many_i));
+    let m = dir.load_connections().unwrap_err().to_string();
+    assert!(m.contains("connections.json") && m.contains(&format!("at most {MAX_INSTANCES} instances")), "{m}");
+    // folders.json: entries, switches and grants of one entry
+    let folders = |entries: usize, on: usize, reads: usize| {
+        let mut m = serde_json::Map::new();
+        for k in 0..entries {
+            let mut e = serde_json::json!({"on": [], "reads": {}});
+            if k == 0 {
+                e["on"] = serde_json::json!((0..on).map(|i| format!("t{i}")).collect::<Vec<_>>());
+                e["reads"] = serde_json::Value::Object((0..reads).map(|i| (format!("t{i}/*/stage"), serde_json::json!("allow"))).collect());
+            }
+            m.insert(format!("/f/{k}"), e);
+        }
+        serde_json::Value::Object(m)
+    };
+    for (e, on, reads, limit, what) in [
+        (MAX_FOLDER_ENTRIES, 1, 1, MAX_FOLDER_ENTRIES, "folders"),
+        (1, MAX_FOLDER_LOAD_ITEMS, 0, MAX_FOLDER_LOAD_ITEMS, "switches in one folder"),
+        (1, 0, MAX_FOLDER_LOAD_ITEMS, MAX_FOLDER_LOAD_ITEMS, "read grants in one folder"),
+    ] {
+        write("folders.json", &folders(e, on, reads));
+        let f = dir.load_folders().unwrap_or_else(|x| panic!("{what} at the limit: {x}"));
+        assert_eq!(f.0.len(), e);
+        let over = |x: usize| if x == limit { x + 1 } else { x };
+        write("folders.json", &folders(over(e), if what.starts_with("switches") { over(on) } else { on }, if what.starts_with("read") { over(reads) } else { reads }));
+        let m = dir.load_folders().unwrap_err().to_string();
+        assert!(m.contains("folders.json") && m.contains(&format!("at most {limit} {what}")), "{what}: {m}");
+    }
+    // a save over a count is refused too (the next load would refuse the file)
+    let mut big = Folders::default();
+    for k in 0..=MAX_FOLDER_ENTRIES {
+        big.set_on(&format!("/g/{k}"), "loremapi", true);
+    }
+    assert!(dir.save_folders(&big).unwrap_err().to_string().contains(&format!("at most {MAX_FOLDER_ENTRIES} folders")));
+}

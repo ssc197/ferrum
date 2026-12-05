@@ -16,6 +16,23 @@ pub const MAX_INSTANCES: usize = 10_000;
 pub const MAX_ENVIRONMENTS: usize = 16;
 pub const MAX_NOTES: usize = 32 * 1024;
 pub const MAX_EXTRA_SECRET_HEADERS: usize = 3;
+/// Item counts checked when `connections.json` is loaded and saved (a file over
+/// one is refused whole, naming the file and the limit). Each is well above real use.
+/// Variables of one template.
+pub const MAX_VARS: usize = 32;
+/// `read_posts` of one template.
+pub const MAX_READ_POSTS: usize = 256;
+/// Fixed headers of one template.
+pub const MAX_FIXED_HEADERS: usize = 64;
+/// `agent_headers` of one template.
+pub const MAX_AGENT_HEADERS: usize = 64;
+/// Variables, plain fields or set fields of one instance (each).
+pub const MAX_INSTANCE_FIELDS: usize = 64;
+/// `folders.json` entries (folders) on load and save...
+pub const MAX_FOLDER_ENTRIES: usize = 10_000;
+/// ...and switches, or read grants, of one entry on load (a Ferrum save never writes more than
+/// [`MAX_FOLDER_ITEMS`] grants; an entry between the two loads and is one review row).
+pub const MAX_FOLDER_LOAD_ITEMS: usize = 1024;
 /// `folders.json` bounds: a folder key, a switch's name or a grant pattern longer
 /// than this many bytes...
 pub const MAX_FOLDER_TEXT: usize = 4096;
@@ -477,8 +494,25 @@ impl Template {
         v
     }
 
+    /// The first item count of this template over its limit.
+    pub fn over_a_count(&self) -> Option<String> {
+        let counts = [
+            (self.vars.len(), MAX_VARS, "variables"),
+            (self.environments.len(), MAX_ENVIRONMENTS, "environments"),
+            (self.extra_secret_headers.len(), MAX_EXTRA_SECRET_HEADERS, "extra secret headers"),
+            (self.methods.len(), METHODS.len(), "methods"),
+            (self.read_posts.len(), MAX_READ_POSTS, "read POST paths"),
+            (self.fixed_headers.len(), MAX_FIXED_HEADERS, "fixed headers"),
+            (self.agent_headers.len(), MAX_AGENT_HEADERS, "agent headers"),
+        ];
+        counts.into_iter().find(|(n, max, _)| n > max).map(|(n, max, what)| format!("at most {max} {what} in one template (one has {n})"))
+    }
+
     /// Every rule that does not need the network.
     pub fn validate(&self) -> Result<(), ModelError> {
+        if let Some(m) = self.over_a_count() {
+            return err(m);
+        }
         check_template_name(&self.name)?;
         if self.description.chars().count() > 200 || self.description.contains(['\n', '\r']) {
             return err("the description must be one line of at most 200 characters");
@@ -722,6 +756,31 @@ impl Default for Connections {
 }
 
 impl Connections {
+    /// The first item count over its limit, as "at most N <items>": checked on
+    /// load before anything else of the file is looked at, so a file over one is refused
+    /// whole. Linear in the items.
+    pub fn over_a_count(&self) -> Option<String> {
+        if self.templates.len() > MAX_TEMPLATES {
+            return Some(format!("at most {MAX_TEMPLATES} templates ({} listed)", self.templates.len()));
+        }
+        if self.instances.len() > MAX_INSTANCES {
+            return Some(format!("at most {MAX_INSTANCES} instances ({} listed)", self.instances.len()));
+        }
+        for t in &self.templates {
+            if let Some(m) = t.over_a_count() {
+                return Some(m);
+            }
+        }
+        for i in &self.instances {
+            for (n, what) in [(i.vars.len(), "variables"), (i.plain.len(), "plain fields"), (i.fields_set.len(), "set fields")] {
+                if n > MAX_INSTANCE_FIELDS {
+                    return Some(format!("at most {MAX_INSTANCE_FIELDS} {what} of one instance (one has {n})"));
+                }
+            }
+        }
+        None
+    }
+
     pub fn template(&self, name: &str) -> Option<&Template> {
         self.templates.iter().find(|t| t.name == name)
     }
@@ -847,6 +906,9 @@ impl Connections {
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut per: BTreeMap<&str, usize> = BTreeMap::new();
+        if let Some(m) = self.over_a_count() {
+            return err(m);
+        }
         for i in &self.instances {
             let r = Reference::new(&i.template, i.project.as_deref(), &i.environment)?;
             self.check_reference(&r)?;
@@ -935,6 +997,23 @@ pub fn folder_key_ok(k: &str) -> bool {
 }
 
 impl Folders {
+    /// The first item count over its limit: entries, then switches and read
+    /// grants of one entry. Checked on load (the file refused whole) and on save.
+    pub fn over_a_count(&self) -> Option<String> {
+        if self.0.len() > MAX_FOLDER_ENTRIES {
+            return Some(format!("at most {MAX_FOLDER_ENTRIES} folders ({} listed)", self.0.len()));
+        }
+        for f in self.0.values() {
+            if f.on.len() > MAX_FOLDER_LOAD_ITEMS {
+                return Some(format!("at most {MAX_FOLDER_LOAD_ITEMS} switches in one folder (one has {})", f.on.len()));
+            }
+            if f.reads.len() > MAX_FOLDER_LOAD_ITEMS {
+                return Some(format!("at most {MAX_FOLDER_LOAD_ITEMS} read grants in one folder (one has {})", f.reads.len()));
+            }
+        }
+        None
+    }
+
     pub fn is_on(&self, folder: &str, template: &str) -> bool {
         self.0.get(folder).is_some_and(|f| f.on.iter().any(|t| t == template))
     }
