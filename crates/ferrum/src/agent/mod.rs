@@ -164,6 +164,9 @@ pub enum Extra {
     Stop { turn: TurnId, reason: String, ok: bool },
     Error(String),
     Notice(String),
+    /// A notice with a link that runs one of Ferrum's own commands at the user's click (the
+    /// Vault's notice rows: never a command named by an agent).
+    Link { text: String, label: &'static str, command: &'static str },
     Card(CardId),
     /// The card a Ferrum slash command shows (`/usage`, `/status`:).
     Command(Box<ferrum_agent::slash::Card>),
@@ -987,6 +990,8 @@ pub fn trust_changed(wb: &mut Workbench, trusted: bool) {
     // the other trust state carries over).
     stop_keeping_message(wb, if trusted { "workspace trust granted" } else { "workspace trust revoked" });
     sync_trust(wb);
+    // what the next Claude Code process is told follows the trust state
+    crate::vault::hub::refresh_attachments(wb);
 }
 
 /// Bring every runtime's policy in line with the window's trust decision.
@@ -1245,11 +1250,15 @@ pub fn choose_agent(wb: &mut Workbench, cx: &mut Cx, id: &str) {
 /// A new chat with the selected agent (no choice).
 pub fn new_chat_for_selected(wb: &mut Workbench, cx: &mut Cx) {
     let id = wb.agent.selected.clone();
-    if let Some(c) = wb.agent.conns.get_mut(&id)
-        && let Some(s) = c.session.take()
-        && !c.history.contains(&s)
-    {
-        c.history.push(s);
+    let old = wb.agent.conns.get_mut(&id).and_then(|c| c.session.take());
+    if let Some(s) = old {
+        // the chat it replaces on this connection ends for the vault hub
+        crate::vault::hub::end_session(wb, &id, &s);
+        if let Some(c) = wb.agent.conns.get_mut(&id)
+            && !c.history.contains(&s)
+        {
+            c.history.push(s);
+        }
     }
     wb.agent.catchup = None;
     wb.agent.review.selected_turn = None;
@@ -1466,6 +1475,13 @@ pub fn run_control(wb: &mut Workbench, what: &str) {
         "step" => rt.step(&mut host::AppHost { wb }),
         _ => rt.resume(&mut host::AppHost { wb }),
     });
+    wb.agent.chat_dirty = true;
+}
+
+/// [`push_extra`] into chat `session` of `conn` (not necessarily the one on screen).
+pub fn push_extra_in(wb: &mut Workbench, conn: &str, session: &str, e: Extra) {
+    let at = wb.agent.rt(conn).and_then(|rt| rt.session(session)).map(|s| s.transcript.len()).unwrap_or(0);
+    wb.agent.extras.entry(extras_key(conn, session)).or_default().push((at, e));
     wb.agent.chat_dirty = true;
 }
 
@@ -1996,14 +2012,21 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 history::on_session_ready(wb, id, &session);
                 let model = wb.agent.settings.model_for(id);
                 let mut queued = None;
+                let mut replaced = None;
                 if let Some(c) = wb.agent.conns.get_mut(id) {
                     c.creating_session = false;
-                    if let Some(old) = c.session.replace(session.clone())
-                        && !c.history.contains(&old)
+                    replaced = c.session.replace(session.clone());
+                    if let Some(old) = &replaced
+                        && !c.history.contains(old)
                     {
-                        c.history.push(old);
+                        c.history.push(old.clone());
                     }
                     queued = c.queued.take();
+                }
+                // a chat replaced on this connection (or its key used again) ends for the
+                // vault hub before the new one can call
+                if let Some(old) = replaced {
+                    crate::vault::hub::end_session(wb, id, &old);
                 }
                 if let Some(m) = model {
                     with_rt(wb, id, |rt, _| {
@@ -2116,6 +2139,10 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 end_of_turn(wb, id, turn);
                 guard::turn_ended(wb, id, turn);
                 crate::vault::hub::turn_ended(wb, id, turn);
+                // the session's own process is gone: its chat ends for the vault hub
+                if error.as_deref().is_some_and(crate::vault::hub::session_lost) {
+                    crate::vault::hub::end_session(wb, id, &session);
+                }
             }
             RuntimeEvent::ModeRefused { session: _, wanted, error } => {
                 log::warn!("agent {id} refused mode {wanted}: {error}");

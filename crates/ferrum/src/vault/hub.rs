@@ -129,10 +129,17 @@ struct Call {
     svc: u64,
 }
 
-/// A connection started with the `ferrum` server.
+/// A Claude Code connection (native bridge): the cell its bridge reads at each spawn, whether
+/// the `ferrum` server is in it now, and the folder's key.
 struct Attached {
-    #[allow(dead_code)]
+    /// Read by the bridge at each new `claude` process: refilled by [`refresh_attachments`].
     cell: HubCell,
+    /// The cell holds the `ferrum` server now.
+    on: bool,
+    /// A process of this connection may have been told about the server (it was on at the
+    /// start or since): the runtime keeps carrying that process's messages, so that the app
+    /// answers each with what is true now (refused while off), never a stale yes.
+    told: bool,
     /// The folder's key (`folders.json`'s), taken once when the connection started from the
     /// folder it was started in (a folder switch stops every connection): never from the agent,
     /// and no file-system call on the UI thread at a tool call.
@@ -144,9 +151,11 @@ struct Attached {
 pub struct HubUi {
     /// Calls in flight, by (connection, the runtime's request id).
     calls: BTreeMap<(String, u64), Call>,
-    /// The connections started with the `ferrum` server: the cell their bridge reads at each
-    /// spawn and their folder's key.
+    /// Claude Code's connections: the cell their bridge reads at each spawn (refilled when
+    /// Vault, Agents, trust or collaboration hosting change) and their folder's key.
     attached: BTreeMap<String, Attached>,
+    /// The notice rows shown: (chat, kind), once per chat.
+    noticed: BTreeSet<(String, NoticeKind)>,
     /// Chats that sent a call (`<conn>/<session>`): each gets `HubChatClosed` when it ends.
     chats: BTreeSet<String>,
     /// Calls per (connection, turn).
@@ -159,21 +168,25 @@ pub struct HubUi {
     refused: u64,
     /// `HubChatClosed` sent, in all.
     chats_closed: u64,
+    /// [`refresh_attachments`] runs, in all.
+    refreshes: u64,
 }
 
 fn hub(wb: &mut Workbench) -> &mut HubUi {
     &mut super::st(wb).hub
 }
 
-/// A connection started: `cell` is its bridge's hub cell, `servers` what it was given,
-/// `folder` the key of the folder it was started in.
+/// A connection started: `cell` is its bridge's hub cell (Claude Code's native bridge only),
+/// `servers` what it was given, `folder` the key of the folder it was started in (kept also
+/// when the server is off: [`refresh_attachments`] may turn it on later).
 pub fn started(wb: &mut Workbench, conn: &str, cell: Option<HubCell>, servers: &[HubServer], folder: Option<String>) {
     let h = hub(wb);
     match cell {
-        Some(cell) if !servers.is_empty() => {
-            h.attached.insert(conn.to_string(), Attached { cell, folder });
+        Some(cell) => {
+            let on = !servers.is_empty();
+            h.attached.insert(conn.to_string(), Attached { cell, on, told: on, folder });
         }
-        _ => {
+        None => {
             h.attached.remove(conn);
         }
     }
@@ -209,11 +222,21 @@ fn claude_native(wb: &Workbench, conn: &str) -> bool {
 /// Why this message is refused before the service (None: it goes on). Re-evaluated now, at
 /// every call: what held when the process started may not hold any more.
 fn refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
-    // a connection not started with the server (or ended) has none, whatever it sends
-    if !claude_native(wb, conn) || server != RESERVED_SERVER || !super::ui(wb).hub.attached.contains_key(conn) {
+    // a connection whose processes were never told about the server (or that ended) has
+    // none, whatever it sends
+    let a = super::ui(wb).hub.attached.get(conn);
+    if !claude_native(wb, conn) || server != RESERVED_SERVER || !a.is_some_and(|a| a.told) {
         return Some(NOT_ATTACHED);
     }
-    why_not(wb)
+    // what holds now, in the words that are true (Vault off, not trusted, ...)
+    if let Some(why) = why_not(wb) {
+        return Some(why);
+    }
+    // the cell was not refilled for this state: nothing passes until it is
+    if !a.is_some_and(|a| a.on) {
+        return Some(NOT_AVAILABLE);
+    }
+    None
 }
 
 /// A `tools/call` for a server Ferrum hosts passed the runtime's run control.
@@ -262,15 +285,16 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, tu
     // the user's: an agent's call never reaches the key store) and without a prompt.
     let open = super::ui(wb).svc.is_some() && super::ui(wb).snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::Open));
     if !open {
-        let why = locked_text(wb, folder.as_deref());
-        answer(wb, conn, req, vhub::tool_error(&id, "vault_locked", why));
+        let kind = locked_kind(wb, folder.as_deref());
+        answer(wb, conn, req, vhub::tool_error(&id, "vault_locked", kind.locked_text()));
+        notice(wb, conn, session, kind);
         return;
     }
     let mode = wb.agent.rt(conn).and_then(|rt| rt.session(session)).and_then(|s| s.mode.clone());
     let chat = format!("{conn}/{session}");
     let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), folder: folder.clone(), mode: chat_mode(mode.as_deref()), tool: call };
-    let (c, rpc) = (conn.to_string(), id.clone());
-    let svc = super::send(wb, Command::HubCall(Box::new(hc)), move |wb, _cx, r| finished(wb, &c, req, &rpc, tool, folder.as_deref(), r));
+    let (c, s, rpc) = (conn.to_string(), session.to_string(), id.clone());
+    let svc = super::send(wb, Command::HubCall(Box::new(hc)), move |wb, _cx, r| finished(wb, &c, &s, req, &rpc, tool, folder.as_deref(), r));
     if svc == 0 {
         answer(wb, conn, req, vhub::tool_error(&id, "vault_locked", LOCKED_NOT_OPEN));
         return;
@@ -283,15 +307,22 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, tu
 }
 
 /// The service answered a call: the agent gets its answer (when the runtime still waits for
-/// it), a call that needs a card is dropped from the service.
-fn finished(wb: &mut Workbench, conn: &str, req: McpReqId, rpc_id: &Value, tool: Tool, folder: Option<&str>, r: Result<Outcome, Failure>) {
-    hub(wb).calls.remove(&(conn.to_string(), req.0));
-    let locked = locked_text(wb, folder);
-    let (message, cancel) = answer_of(rpc_id, tool, r, locked);
+/// it), a call that needs a card is dropped from the service, and the chat gets its notice
+/// row when the answer says nothing is on for the folder or the vault is locked.
+#[allow(clippy::too_many_arguments)]
+fn finished(wb: &mut Workbench, conn: &str, session: &str, req: McpReqId, rpc_id: &Value, tool: Tool, folder: Option<&str>, r: Result<Outcome, Failure>) {
+    // a call ended by the app already (a closed chat, Vault off) was answered then
+    let live = hub(wb).calls.remove(&(conn.to_string(), req.0)).is_some();
+    let kind = locked_kind(wb, folder);
+    let shown = live.then(|| notice_for(&r, tool, kind, nothing_on(wb, folder))).flatten();
+    let (message, cancel) = answer_of(rpc_id, tool, r, kind.locked_text());
     if let Some(call) = cancel {
         send_if_running(wb, Command::HubCancel { call });
     }
     answer(wb, conn, req, message);
+    if let Some(k) = shown {
+        notice(wb, conn, session, k);
+    }
 }
 
 /// Send `c` only to a service that runs (never starting one: its `Load` is the user's).
@@ -310,17 +341,90 @@ const LOCKED_FAILED: &str = "the vault could not be opened; the user can check i
 const LOCKED_NOTHING_ON: &str = "no connection is turned on for this folder; the user can turn one on in Ferrum's Vault view";
 const LOCKED: &str = "the vault is locked; the user can unlock it in Ferrum's Vault view";
 
-/// The `vault_locked` sentence that is true now: no snapshot yet (the service not used in this
-/// window), no vault, a vault that does not open, nothing on for the folder (as the files
-/// say: the vault cannot be read), or locked.
-fn locked_text(wb: &Workbench, folder: Option<&str>) -> &'static str {
-    let Some(s) = super::ui(wb).snap.as_deref().filter(|_| super::ui(wb).svc.is_some()) else { return LOCKED_NOT_OPEN };
+/// The state a `vault_locked` answer is about, true now: no snapshot yet (the service not used
+/// in this window), no vault, a vault that does not open, nothing on for the folder (as the
+/// files say: the vault cannot be read), or locked.
+fn locked_kind(wb: &Workbench, folder: Option<&str>) -> NoticeKind {
+    let Some(s) = super::ui(wb).snap.as_deref().filter(|_| super::ui(wb).svc.is_some()) else { return NoticeKind::NotOpen };
     match &s.vault {
-        VaultState::None { .. } => LOCKED_NONE,
-        VaultState::Failed(_) => LOCKED_FAILED,
-        VaultState::Locked if !folder.is_some_and(|f| s.folders.0.get(f).is_some_and(|st| !st.on.is_empty())) => LOCKED_NOTHING_ON,
-        VaultState::Locked | VaultState::Open => LOCKED,
+        VaultState::None { .. } => NoticeKind::NoVault,
+        VaultState::Failed(_) => NoticeKind::Failed,
+        VaultState::Locked if nothing_on(wb, folder) => NoticeKind::NothingOn,
+        VaultState::Locked | VaultState::Open => NoticeKind::Locked,
     }
+}
+
+/// No template is on for the folder (as the last snapshot says).
+fn nothing_on(wb: &Workbench, folder: Option<&str>) -> bool {
+    let snap = super::ui(wb).snap.as_deref();
+    !folder.is_some_and(|f| snap.is_some_and(|s| s.folders.0.get(f).is_some_and(|st| !st.on.is_empty())))
+}
+
+/// A notice row of a chat: one per kind and chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NoticeKind {
+    /// Nothing is on for the folder.
+    NothingOn,
+    Locked,
+    /// The vault is not open in this window (the service not used yet).
+    NotOpen,
+    NoVault,
+    Failed,
+}
+
+/// Where a notice row's link goes: Ferrum's own commands, never anything the agent sent.
+pub const OPEN_VAULT: &str = "vault.open";
+pub const UNLOCK_VAULT: &str = "vault.unlock";
+
+impl NoticeKind {
+    /// The `vault_locked` sentence for the agent.
+    fn locked_text(self) -> &'static str {
+        match self {
+            NoticeKind::NothingOn => LOCKED_NOTHING_ON,
+            NoticeKind::Locked => LOCKED,
+            NoticeKind::NotOpen => LOCKED_NOT_OPEN,
+            NoticeKind::NoVault => LOCKED_NONE,
+            NoticeKind::Failed => LOCKED_FAILED,
+        }
+    }
+
+    /// The row the user sees: (text, link label, command). Each is true for its state; the
+    /// command runs at the user's click only (the unlock prompt follows the click, never the
+    /// agent's call).
+    pub fn row(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            NoticeKind::NothingOn => ("Claude Code asked for your connections. None is turned on for this folder.", "Choose connections...", OPEN_VAULT),
+            NoticeKind::Locked => ("Claude Code asked for your connections. The vault is locked.", "Unlock...", UNLOCK_VAULT),
+            NoticeKind::NotOpen => ("Claude Code asked for your connections. The vault is not open in this window.", "Open the vault...", UNLOCK_VAULT),
+            NoticeKind::NoVault => ("Claude Code asked for your connections. There is no vault yet.", "Set up the vault...", OPEN_VAULT),
+            NoticeKind::Failed => ("Claude Code asked for your connections. The vault could not be opened.", "Show the vault...", OPEN_VAULT),
+        }
+    }
+}
+
+/// The notice a service answer calls for, if any. Pure. `list` with no template and some
+/// off for the folder, or `unknown_connection` with nothing on: nothing is on; `vault_locked`:
+/// the locked state `locked` (true now).
+fn notice_for(r: &Result<Outcome, Failure>, tool: Tool, locked: NoticeKind, nothing_on: bool) -> Option<NoticeKind> {
+    match r {
+        Ok(Outcome::Hub(HubReply::Result(v))) if tool == Tool::List => {
+            let none = v.get("templates").and_then(Value::as_array).is_some_and(|t| t.is_empty());
+            let off = v.get("off_in_this_folder").and_then(Value::as_u64).unwrap_or(0);
+            (none && off > 0).then_some(NoticeKind::NothingOn)
+        }
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "unknown_connection" && nothing_on => Some(NoticeKind::NothingOn),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "vault_locked" => Some(locked),
+        _ => None,
+    }
+}
+
+/// Show `kind`'s notice row in chat `<conn>/<session>`, once per chat.
+fn notice(wb: &mut Workbench, conn: &str, session: &str, kind: NoticeKind) {
+    if !hub(wb).noticed.insert((format!("{conn}/{session}"), kind)) {
+        return;
+    }
+    let (text, label, command) = kind.row();
+    crate::agent::push_extra_in(wb, conn, session, crate::agent::Extra::Link { text: text.to_string(), label, command });
 }
 
 /// The agent's answer to the service's reply, and the `HubCall` to drop from the service (a
@@ -378,6 +482,91 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
     hub(wb).turn_calls.remove(&(conn.to_string(), turn.0));
 }
 
+/// The agent's answer to a call the app ends (a closed chat, Vault off).
+fn cancelled(rpc_id: &Value) -> Value {
+    vhub::tool_error(rpc_id, "cancelled", CANCELLED)
+}
+
+/// End the app's calls that `hit` (connection, call): each is answered `cancelled` (when the
+/// runtime still waits for it) and leaves; the service is told by the caller (a closed chat
+/// cancels every call of it there).
+fn end_calls(wb: &mut Workbench, hit: impl Fn(&str, &Call) -> bool) {
+    let gone: Vec<((String, u64), Call)> = {
+        let h = hub(wb);
+        let keys: Vec<(String, u64)> = h.calls.iter().filter(|((c, _), call)| hit(c, call)).map(|(k, _)| k.clone()).collect();
+        keys.into_iter().filter_map(|k| h.calls.remove(&k).map(|c| (k, c))).collect()
+    };
+    for ((conn, req), call) in gone {
+        answer(wb, &conn, McpReqId(req), cancelled(&call.rpc_id));
+        // (also when the chat was never recorded: the service lets go of this call)
+        send_if_running(wb, Command::HubCancel { call: call.svc });
+    }
+}
+
+/// One chat ended (its tab closed, deleted, replaced by a new chat on its connection, or its
+/// session lost): its waiting calls are answered `cancelled`, the service lets go of every
+/// call and card of it. Other chats are untouched.
+pub fn end_session(wb: &mut Workbench, conn: &str, session: &str) {
+    let chat = format!("{conn}/{session}");
+    end_calls(wb, |c, call| c == conn && call.chat == chat);
+    if hub(wb).chats.remove(&chat) {
+        close_chat(wb, chat);
+    }
+}
+
+/// Every chat's calls end (Vault, Agents or trust going off): each waiting call is answered
+/// `cancelled`, every chat is closed in the service. The connections stay (their cells are
+/// [`refresh_attachments`]' business).
+pub fn end_all(wb: &mut Workbench, why: &str) {
+    log::info!("vault hub: every call ends ({why})");
+    end_calls(wb, |_, _| true);
+    let chats: Vec<String> = std::mem::take(&mut hub(wb).chats).into_iter().collect();
+    for chat in chats {
+        close_chat(wb, chat);
+    }
+}
+
+/// What holds now goes to every Claude Code connection: its cell (what its next `claude`
+/// process is told) and the runtime's list of servers. A connection that loses the server has
+/// every waiting call ended: the app's are answered `cancelled` and cancelled in the service,
+/// then the runtime ends the rest (the ones Pause holds); a process told about it before keeps
+/// its messages carried to the app, which refuses each with the sentence that is true now.
+/// Runs on the UI thread before any later message is handled, so no call is answered under
+/// the old state.
+pub fn refresh_attachments(wb: &mut Workbench) {
+    let servers = servers_for(wb);
+    let conns: Vec<String> = hub(wb).attached.keys().cloned().collect();
+    for conn in conns {
+        let (lost, told) = {
+            let Some(a) = hub(wb).attached.get_mut(&conn) else { continue };
+            a.cell.set(servers.clone());
+            let lost = a.on && servers.is_empty();
+            a.on = !servers.is_empty();
+            a.told |= a.on;
+            (lost, a.told)
+        };
+        let names: Vec<String> = if told { vec![RESERVED_SERVER.to_string()] } else { Vec::new() };
+        if lost {
+            end_calls(wb, |c, _| c == conn);
+        }
+        crate::agent::with_rt(wb, &conn, |rt, _| {
+            if lost {
+                // every pending and held call of the server ends now, answered cancelled
+                rt.set_mcp_servers(Vec::new());
+            }
+            rt.set_mcp_servers(names);
+        });
+    }
+    hub(wb).refreshes += 1;
+}
+
+/// A turn ended with this error: true when it says the session's own process is gone (the
+/// bridge's "agent exited" code, at the end of the text where the runtime puts it; an agent's
+/// text ends with its own code).
+pub fn session_lost(error: &str) -> bool {
+    error.ends_with(&format!("({})", ferrum_agent::jsonrpc::codes::AGENT_EXITED))
+}
+
 /// Chat `<conn>/<session>` ended (Stop): its calls leave, the service drops what it holds of it.
 pub fn chat_closed(wb: &mut Workbench, conn: &str, session: &str) {
     let chat = format!("{conn}/{session}");
@@ -426,7 +615,10 @@ pub fn dump(wb: &Workbench) -> Value {
     json!({
         "enabled": attachment_enabled(wb),
         "servers": servers_for(wb).len(),
-        "attached": h.attached.keys().collect::<Vec<_>>(),
+        "attached": h.attached.iter().filter(|(_, a)| a.on).map(|(k, _)| k).collect::<Vec<_>>(),
+        "told": h.attached.iter().filter(|(_, a)| a.told).map(|(k, _)| k).collect::<Vec<_>>(),
+        "notices": h.noticed.len(),
+        "refreshes": h.refreshes,
         "calls": h.calls.len(),
         "cards": h.cards,
         "turnCalls": turns,

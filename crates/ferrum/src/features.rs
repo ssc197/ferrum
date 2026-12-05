@@ -773,6 +773,8 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             }
             set_state(wb, wb.features.with(f, false));
             crate::agent::stop_all(wb, "Agents turned off");
+            // (no connection is left; what a later one is told follows the switch)
+            crate::vault::hub::refresh_attachments(wb);
             crate::routines::stop(wb);
             stash_views(wb, f);
             if announce && n > 0 {
@@ -813,6 +815,12 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             // the service before it is stopped.
             crate::vault::close_open(wb, cx);
             set_state(wb, wb.features.with(f, false));
+            // Every call ends while the service still runs (each agent is answered
+            // `cancelled`, the service cancels the chats' calls before it stops), and the
+            // agents lose the hub (the next process is told nothing, a running one's next
+            // call is refused).
+            crate::vault::hub::end_all(wb, "Vault turned off");
+            crate::vault::hub::refresh_attachments(wb);
             crate::vault::reset_view(wb);
             crate::vault::stop_service(wb, cx);
             // What the callbacks of the stopped requests opened, in their turn.
@@ -840,6 +848,8 @@ fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
     } else {
         install(wb, f);
     }
+    // what the next Claude Code process is told follows the switch (Vault, Agents)
+    crate::vault::hub::refresh_attachments(wb);
     match f {
         Feature::Agents => {
             crate::agent::reload_settings(wb);

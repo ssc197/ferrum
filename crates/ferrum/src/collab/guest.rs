@@ -216,6 +216,9 @@ fn join_here(wb: &mut Workbench, cx: &mut Cx, invite: Invite) {
         ssh_trusted: false,
         sign_in_pending: None,
     }));
+    // a guest window gives its agents no Vault hub
+    crate::vault::hub::refresh_attachments(wb);
+
     begin(wb);
     wb.toasts.push_keyed(TOAST_PROGRESS, Level::Info, &format!("Joining collaboration session '{shown}'…"), vec![ToastAction::new("Cancel", "ferrum.collab.leave", Value::Null)], true);
     super::update_status(wb);
@@ -604,6 +607,8 @@ fn close_window(wb: &mut Workbench, cx: &mut Cx, last: Phase) {
     if wb.host.is_collab() {
         wb.switch_host_now(cx, HostTarget::Local(None));
     }
+    // no longer a guest: what the next Claude Code process is told follows
+    crate::vault::hub::refresh_attachments(wb);
     super::update_status(wb);
 }
 

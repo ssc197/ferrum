@@ -100,6 +100,8 @@ enum Act {
     QOther(CardId, usize),
     QSubmit(CardId),
     Copy(String),
+    /// A notice row's link: one of Ferrum's own commands (`Extra::Link`), run at the row.
+    Command(&'static str),
     /// The welcome: an agent's row, its own sign-in command, checking again, the vendor's
     /// install page, back to the list, Manage Workspace Trust.
     Agent(String),
@@ -277,6 +279,8 @@ struct Painted {
     pending: Option<String>,
     /// The inline agent choice as painted: purpose, cards (id, rect, selected).
     choice: Option<Value>,
+    /// The notice rows with a link as painted: text, label, command, the link's rect.
+    notices: Vec<Value>,
     queued: Vec<Value>,
     /// Agent Mode: the header, its project chip, the empty state,
     /// the change cards.
@@ -1970,6 +1974,10 @@ impl ChatView {
             Act::ToggleActivity => self.activity_open = !self.activity_open,
             Act::CatchupToggle => self.catchup_open = !self.catchup_open,
             Act::CatchupDismiss => wb.agent.catchup = None,
+            // a Ferrum constant (`Extra::Link`), run here at the row
+            Act::Command(id) => {
+                wb.run_command(cx, id, &Value::Null);
+            }
         }
         wb.agent.chat_dirty = true;
         cx.request_redraw();
@@ -2021,6 +2029,7 @@ impl ChatView {
             })),
             "pending": p.pending,
             "choice": p.choice,
+            "notices": p.notices,
             "queued": p.queued,
             "cards": self.shown_cards,
             "agentHeader": p.agent_header,
@@ -2803,6 +2812,13 @@ impl ChatView {
                     laid.insert(ri, l.clone());
                     Self::md_height(&l, gap, code_pad) + m.px(14.0)
                 }
+                // the text, then its link on a line of its own
+                Row::Extra(Extra::Link { text, .. }) => {
+                    let t = ferrum_agent::policy::reveal_text(text);
+                    let l = self.md(cx, wb, (format!("x:{t}"), 0), &t, cw - m.px(24.0), th.fg, true);
+                    laid.insert(ri, l.clone());
+                    Self::md_height(&l, gap, code_pad) + m.px(14.0) + m.px(22.0)
+                }
                 Row::Plan => m.px(26.0) + sess.plan.len() as f32 * m.px(20.0) + m.px(6.0),
                 Row::Working => m.px(26.0),
                 Row::Changes(t) => {
@@ -2983,6 +2999,29 @@ impl ChatView {
                         }
                     }
                     Row::Extra(Extra::Command(c)) => paint_command_card(wb, scene, cx, Rect::new(x, y, cw, h), c),
+                    Row::Extra(Extra::Link { text, label, command }) => {
+                        // the notice's own neutral rule and tint (no accent fill), the text,
+                        // then the link in the link colour, painted and hit-tested at the
+                        // same rect (`m.px`)
+                        let rr = Rect::new(x, y + m.px(2.0), cw, h - m.px(6.0));
+                        scene.fill_rounded(rr, m.px(4.0), th.desc_fg.fade(0.08));
+                        scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), th.widget_border);
+                        if let Some(l) = laid.get(&ri) {
+                            Self::paint_md(scene, wb, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr);
+                        }
+                        let ll = shape(cx, label, m.ui_small + 1.0, th.link_fg);
+                        let lr = Rect::new(x + m.px(12.0), rr.bottom() - m.px(24.0), (ll.width() + m.px(4.0)).min(cw - m.px(24.0)), m.px(20.0));
+                        let k = self.push(lr, Act::Command(command));
+                        if self.is_hot(k) || self.is_focus(k) {
+                            scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(3.0), ll.width(), 1.0), th.link_fg);
+                        }
+                        if self.is_focus(k) {
+                            scene.border(lr, 1.0, m.px(3.0), th.focus_border);
+                        }
+                        scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
+                        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+                        self.painted.notices.push(json!({"text": ferrum_agent::policy::reveal_text(text), "label": label, "command": command, "link": rj(lr)}));
+                    }
                     Row::Extra(Extra::Error(_)) | Row::Extra(Extra::Notice(_)) => {
                         let err = matches!(r, Row::Extra(Extra::Error(_)));
                         let c = if err { th.error_icon } else { th.info_icon };

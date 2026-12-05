@@ -556,11 +556,15 @@ pub(crate) fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
 /// The chat on screen goes to this window's list (New Chat does the same).
 fn detach_current(wb: &mut Workbench) {
     let sel = wb.agent.selected.clone();
-    if let Some(c) = wb.agent.conns.get_mut(&sel)
-        && let Some(s) = c.session.take()
-        && !c.history.contains(&s)
-    {
-        c.history.push(s);
+    let old = wb.agent.conns.get_mut(&sel).and_then(|c| c.session.take());
+    if let Some(s) = old {
+        // the chat leaves the Chat tab: it ends for the vault hub
+        crate::vault::hub::end_session(wb, &sel, &s);
+        if let Some(c) = wb.agent.conns.get_mut(&sel)
+            && !c.history.contains(&s)
+        {
+            c.history.push(s);
+        }
     }
     wb.agent.history.restored = None;
     wb.agent.catchup = None;
@@ -967,10 +971,14 @@ pub fn delete_now(wb: &mut Workbench, s: &Summary, agent_too: bool) {
         wb.agent.history.restored = None;
         wb.agent.chat_dirty = true;
     }
+    let live = wb.agent.conns.get(&s.agent).and_then(|c| c.rt.as_ref()).is_some_and(|rt| rt.session(&s.id).is_some());
+    if live {
+        // a deleted chat ends for the vault hub (its process may still run)
+        crate::vault::hub::end_session(wb, &s.agent, &s.id);
+    }
     if !agent_too {
         return;
     }
-    let live = wb.agent.conns.get(&s.agent).and_then(|c| c.rt.as_ref()).is_some_and(|rt| rt.session(&s.id).is_some());
     if live {
         wb.notify(Level::Warning, "This chat is open in this window: it was removed from the list, its session file is kept.");
         return;
@@ -1027,14 +1035,26 @@ pub fn register(wb: &mut Workbench) {
     c.register(Command::new("workbench.action.chat.deleteChat", "Delete Chat from History...", |wb, cx, _| pick_delete(wb, cx)).category("Chat"));
     c.register(Command::new("workbench.action.chat.clearHistory", "Clear Chat History...", |wb, cx, _| clear(wb, cx)).category("Chat"));
     c.register(
-        Command::new("agent.test.history", "Chat History Action (test)", |wb, _cx, a| {
+        Command::new("agent.test.history", "Chat History Action (test)", |wb, cx, a| {
             let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            let sum = Summary { agent: s("agent"), id: s("id"), title: s("title"), ..Default::default() };
+            // `"of": "current"` / `"previous"`: the agent's chat on screen, or the last one it
+            // left (a test cannot know the session ids the bridge makes)
+            let of = |which: &str| {
+                let c = wb.agent.conns.get(&s("agent"));
+                match which {
+                    "current" => c.and_then(|c| c.session.clone()),
+                    "previous" => c.and_then(|c| c.history.last().cloned()),
+                    _ => None,
+                }
+            };
+            let id = of(&s("of")).unwrap_or_else(|| s("id"));
+            let sum = Summary { agent: s("agent"), id, title: s("title"), ..Default::default() };
             match s("do").as_str() {
                 "rename" => rename_to(wb, &sum.agent, &sum.id, &s("title")),
                 "delete" => delete_now(wb, &sum, a.get("agentToo").and_then(Value::as_bool) == Some(true)),
                 // the Delete dialog itself (the pick's choice)
                 "deleteDialog" => delete(wb, sum),
+                "open" => open_past(wb, cx, sum),
                 "clear" => clear_now(wb),
                 _ => {}
             }

@@ -24,8 +24,12 @@
 //! `{"exit": code}`, lifecycle probes `{"pid": true}` / `{"pwd": true}` / `{"parent": true}`
 //! (text `agentpid:N` / `cwd:P` / `parent:<program that started it>`), `{"spawn_child": true}` / `{"spawn_detached": true}` (a `sleep` child, the
 //! latter in its own process group; text `child:N` / `detached:N`), `{"hang": true}` (stops
-//! reading stdin forever: a stalled CLI that never sees EOF). A turn without its own
-//! `result` line ends with a success result.
+//! reading stdin forever: a stalled CLI that never sees EOF), `{"sleep_ms": n}` (waits n ms,
+//! at most 60 s, reading nothing). A turn without its own `result` line ends with a success
+//! result. The script's top-level `"by_text": {"<message>": [steps]}`: a user message whose
+//! text is exactly a key plays those steps instead of `turns[n]` (it still counts as a turn).
+//! `"unique_rids": true`: the `mcp_message` request ids are `mcp-<pid>-<n>` (processes of
+//! several chats write one log).
 //!
 //! MCP on the control channel (the servers Ferrum hosts as SDK-type servers).
 //! Each step sends one `mcp_message` control request (request ids `mcp-<n>`, logged as
@@ -194,6 +198,9 @@ impl Fake {
             } else if let Some(w) = s.get("write") {
                 let p = std::path::Path::new(&self.cwd).join(w.get("path").and_then(Value::as_str).unwrap_or("out.txt"));
                 let _ = std::fs::write(p, w.get("content").and_then(Value::as_str).unwrap_or(""));
+            } else if let Some(ms) = s.get("sleep_ms").and_then(Value::as_u64) {
+                let _ = self.out.flush();
+                std::thread::sleep(Duration::from_millis(ms.min(60_000)));
             } else if let Some(c) = s.get("exit").and_then(Value::as_i64) {
                 let _ = self.out.flush();
                 std::process::exit(c as i32);
@@ -276,7 +283,8 @@ impl Fake {
     /// parser takes stays as built). Its request id.
     fn mcp_send(&mut self, server: &str, message: Option<&str>, id: Option<String>) -> String {
         self.mcp_n += 1;
-        let rid = format!("mcp-{}", self.mcp_n);
+        // `"unique_rids": true`: the process id in each (two chats' processes share one log)
+        let rid = if self.script.get("unique_rids").and_then(Value::as_bool) == Some(true) { format!("mcp-{}-{}", std::process::id(), self.mcp_n) } else { format!("mcp-{}", self.mcp_n) };
         let m = message.map(|t| format!(r#","message":{t}"#)).unwrap_or_default();
         let line = format!(r#"{{"type":"control_request","request_id":{},"request":{{"subtype":"mcp_message","server_name":{}{m}}}}}"#, json!(rid), json!(server));
         self.mcp_sent.insert(rid.clone());
@@ -487,7 +495,11 @@ impl Fake {
             "user" => {
                 let key = if self.resumed && self.script.get("resume_turns").is_some() { "resume_turns" } else { "turns" };
                 let turns = self.script.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-                let steps = turns.get(self.turn).and_then(Value::as_array).cloned().unwrap_or_else(|| vec![json!({"text":"OK"})]);
+                // `"by_text"`: a user message whose text is a key plays those steps instead
+                // (two chats of one script do different things)
+                let said = v.pointer("/message/content/0/text").and_then(Value::as_str).unwrap_or("");
+                let mine = self.script.get("by_text").and_then(|m| m.get(said)).and_then(Value::as_array).cloned();
+                let steps = mine.or_else(|| turns.get(self.turn).and_then(Value::as_array).cloned()).unwrap_or_else(|| vec![json!({"text":"OK"})]);
                 self.turn += 1;
                 self.result_sent = false;
                 if self.turn == 1 {

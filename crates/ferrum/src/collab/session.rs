@@ -459,6 +459,9 @@ pub fn start(wb: &mut Workbench, cx: &mut Cx, read_only: bool, link_file: Option
         ssh_link: None,
         outbox_max: if super::test_mode() { std::env::var("FERRUM_TEST_COLLAB_OUTBOX").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_OUTBOX) } else { MAX_OUTBOX },
     }));
+    // a hosting window gives its agents no Vault hub
+    crate::vault::hub::refresh_attachments(wb);
+
     wb.collab.events = Counters::default();
     let mut text = "Invitation link copied to clipboard! Send it to anyone you trust or click \"More info\" to learn about secure sharing.".to_string();
     if cfg!(windows) {
@@ -630,6 +633,8 @@ pub fn decide(wb: &mut Workbench, ticket: Option<u64>, accept: bool, read_only: 
 /// `ferrum.collab.end`, after the confirmation (or directly when nobody is connected).
 pub fn end(wb: &mut Workbench, reason: u8) {
     let Some(mut h) = wb.collab.host.take() else { return };
+    // hosting ended: what the next Claude Code process is told follows
+    crate::vault::hub::refresh_attachments(wb);
     for g in h.guests.values() {
         g.send(CollabChannel::Session, Msg::SessionEnded(msg::SessionEnded { reason }));
         let _ = g.out.send(Out::Close);
