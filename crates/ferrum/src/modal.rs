@@ -223,6 +223,10 @@ pub struct Summary {
     toggle_rect: Rect,
 }
 
+/// Details lists up to this many rows are wrapped whole at the first paint; longer ones
+/// (a review of thousands of rows) only wrap what they show.
+const EAGER_ROWS: usize = 500;
+
 impl Summary {
     pub fn new(bullets: Vec<(String, Tone)>, footer: &str, details: Vec<DetailRow>) -> Summary {
         Summary { bullets, footer: footer.to_string(), details, ..Default::default() }
@@ -285,6 +289,16 @@ impl Summary {
         let room = room.max(1);
         if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
             self.wrapped = Some((width, vec![None; self.details.len()]));
+        }
+        // a list that fits a dialog is laid out whole: its length is exact at once, so Page
+        // Down moves a whole page and End reaches the end (an unlaid row counts as one line
+        // and the scroll is clamped to that count, which stopped them short)
+        // (the rows of `details` are lent to the layout while it runs: count the laid-out slots)
+        let rows = self.wrapped.as_ref().map_or(0, |w| w.1.len());
+        if rows <= EAGER_ROWS {
+            for row in 0..rows {
+                self.ensure_row(row, wrap);
+            }
         }
         if let Some(row) = focus.filter(|r| self.wrapped.as_ref().is_some_and(|w| *r < w.1.len())) {
             // the focused row and the rows above it that fill the view down to its end are
@@ -1691,6 +1705,29 @@ mod tests {
         let (_, shown) = s.settle(500, 18, Some(99_999), &wrap);
         assert!(shown.iter().any(|l| l.0 == 99_999 && l.2), "the last row's box is drawn");
         assert!(calls.get() < 60, "only about what is shown was wrapped: {}", calls.get());
+    }
+
+    /// A dialog-sized list (the project-configuration dialog has about 37 lines) knows its
+    /// true length at the first paint: Page Down moves a whole page and End reaches the end
+    /// at once, even when the rows below the first window wrap to more than one line. (With
+    /// the rows not laid out yet counted as one line each, Page Down stopped 4 lines short
+    /// and End did not reach the last line.)
+    #[test]
+    fn a_dialog_sized_list_pages_and_ends_by_its_true_length() {
+        let rows: Vec<DetailRow> = (0..30).map(|i| DetailRow::line(format!("row {i}"), Tone::Normal)).collect();
+        let mut s = Summary::new(vec![], "", rows);
+        s.expanded = true;
+        // the first 20 rows are one line, the last 10 three lines: 50 lines
+        let wrap = |i: usize| if i < 20 { vec![format!("row {i}")] } else { vec!["a".to_string(), "b".to_string(), "c".to_string()] };
+        let (visible, _) = s.settle(500, 18, None, &wrap);
+        assert_eq!(visible, 18);
+        assert_eq!(s.total_lines(), 50, "every row is laid out at the first paint");
+        s.scroll_by(2);
+        s.scroll_by(17);
+        assert_eq!(s.scroll, 19, "two lines, then a page of 17");
+        s.scroll = s.max_scroll();
+        let _ = s.settle(500, 18, None, &wrap);
+        assert_eq!(s.scroll, 50 - 18, "End shows the last line");
     }
 
     fn ticked_rows_modal() -> (Modal, Ticks) {
