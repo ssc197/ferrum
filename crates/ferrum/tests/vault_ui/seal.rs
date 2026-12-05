@@ -863,3 +863,24 @@ fn a_bound_turn_on_only_opens_the_guarded_question() {
     assert!(!folders_path(&e).exists(), "nothing written");
     assert!(copy_of(&e).unwrap().folders.is_empty(), "nothing sealed");
 }
+
+/// In an Agent Mode window the selected template's details say plainly that
+/// agents there cannot use connections (the folder switch is not for them); in the IDE they
+/// do not.
+#[test]
+fn the_template_details_say_agent_mode_cannot_use_connections() {
+    const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections.";
+    let template_details = |e: &Env, name: &str| -> Vec<String> {
+        rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let select = format!("{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
+    let e = env();
+    seed_stage(&e);
+    let agent = "cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\ncmd workbench.view.vault\nsettle\n";
+    let (code, out) = run(&e, &format!("{SHOWN}{PAINTED}{select}{}{agent}{PAINTED}{select}{}", dump(&e, "a.json"), dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    let d = template_details(&e, "a.json");
+    assert!(!d.iter().any(|l| l == IN_AGENT_MODE), "the IDE: {d:?}");
+    let d = template_details(&e, "b.json");
+    assert!(d.iter().any(|l| l == IN_AGENT_MODE), "Agent Mode: {d:?}");
+}

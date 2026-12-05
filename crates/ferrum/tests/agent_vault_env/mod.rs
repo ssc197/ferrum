@@ -169,6 +169,14 @@ pub fn run_vault_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, Stri
     agent_env::run_local_env(e, script, &[&ws], &env)
 }
 
+/// [`run_vault`] of a window started in Agent Mode on `e.ws` (`--agent <ws>`; local only).
+pub fn run_vault_agent_mode(e: &Env, script: &str) -> (i32, String) {
+    let h = home(e);
+    let ws = agent_env::p(&e.ws);
+    let env: Vec<(&str, &str)> = vec![("HOME", h.as_str()), ("USERPROFILE", h.as_str()), OVERRIDE];
+    agent_env::run_local_env(e, script, &["--agent", &ws], &env)
+}
+
 /// A trusted workspace whose default agent is Claude Code (the fake on PATH plays `script`).
 pub fn env_claude(script: Value) -> Env {
     let e = agent_env::env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));

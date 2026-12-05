@@ -115,6 +115,10 @@ pub const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet:
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
 
+/// A template's details in an Agent Mode window: its switch is not for
+/// agents there.
+pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections.";
+
 /// The lines under the selected row: names, lengths, dates and rules; never a value (nor
 /// anything of `Instance.extra`, which is not the model's to show).
 pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
@@ -135,6 +139,9 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         }
         if !super::hub::safe_launch(wb) {
             d.push(NEEDS_SAFE_LAUNCH.to_string());
+        }
+        if crate::agent_mode::is_agent(wb) {
+            d.push(IN_AGENT_MODE.to_string());
         }
         d
     } else if let Some(rest) = key.strip_prefix("p:") {

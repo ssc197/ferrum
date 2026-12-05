@@ -631,3 +631,75 @@ fn a_session_ready_that_replaces_the_current_chat_ends_it() {
     let e = chat_end_with_a_call_in_flight_after(json!({"by_text": by, "init_delay_ms": 4000}), &before, &turn_done(1));
     assert_eq!(error_code(&e, 41).as_deref(), Some("cancelled"));
 }
+
+// ------------------------------------------------------------------ Agent Mode
+
+/// An Agent Mode window on a TRUSTED project folder (`--agent <folder>`, the test switch on):
+/// no `ferrum` server is attached or told, the agent's calls are refused, and the fake server
+/// receives nothing
+#[test]
+fn an_agent_mode_window_on_a_trusted_folder_has_no_hub() {
+    if agent_env::remote() {
+        return;
+    }
+    let srv = server_with(10);
+    let e = claude_and_vault(json!({ "turns": [[call("list_connections", json!({}), 41), read("harbour", 42), {"text": "a"}]] }), &srv.origin(), true);
+    let s = format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("first"), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_vault_agent_mode(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["mode"], "agent", "the window is in Agent Mode");
+    let h = hub_of(&a);
+    assert_eq!((h["servers"].clone(), h["attached"].clone(), h["sent"].clone()), (json!(0), json!([]), json!(0)), "{h}");
+    assert_eq!(told(&e), vec![json!([])], "the process is told no server");
+    assert!(srv.requests().is_empty(), "the fake server received nothing");
+}
+
+/// A chat with the hub; the window switches to Agent Mode: the connection loses the server
+/// (its next call is refused with the reason); back to the IDE: a new chat is told it again.
+#[test]
+fn switching_to_agent_mode_detaches_and_back_attaches() {
+    let srv = server_with(10);
+    let by = json!({
+        "first": [call("list_connections", json!({}), 41), {"text": "a"}],
+        "again": [call("list_connections", json!({}), 42), {"text": "a2"}],
+        "third": [call("list_connections", json!({}), 43), {"text": "c"}],
+    });
+    let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}{}cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\n{}{}{}cmd ferrum.mode.openInEditor\nwait-for 10000 /mode == \"ide\"\n{NEW_CHAT}{}{}{}",
+        unlock_lines(),
+        submit("first"),
+        turn_done(0),
+        dump(&e, "b.json"),
+        submit("again"),
+        turn_done(1),
+        submit("third"),
+        turn_done(2),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    ok_answer(&e, 41);
+    let r = mcp_response(&e, &json!(42)).unwrap_or_else(|| panic!("no answer to 42"));
+    assert_eq!(r.pointer("/response/response/mcp_response/error/message").and_then(Value::as_str), Some(ferrum::vault::hub::IN_AGENT_MODE), "{r}");
+    let b = state(&e, "b.json");
+    assert_eq!((hub_of(&b)["servers"].clone(), hub_of(&b)["attached"].clone()), (json!(0), json!([])), "{}", hub_of(&b));
+    ok_answer(&e, 43);
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["attached"], json!(["claude-code"]), "{}", hub_of(&a));
+    assert_eq!(told(&e).last(), Some(&json!(["ferrum"])), "the chat after the switch back is told the server");
+}
+
+/// A read in flight when the window switches to Agent Mode ends as Vault-off does: the agent
+/// gets `cancelled`, the request ends cancelled, nothing more is sent.
+#[test]
+fn switching_to_agent_mode_ends_calls_in_flight() {
+    let (srv, e) = in_flight_then(|_| "cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\n".into(), true);
+    let a = state(&e, "a.json");
+    assert_eq!(error_code(&e, 41).as_deref(), Some("cancelled"));
+    let h = hub_of(&a);
+    assert_eq!((h["calls"].clone(), h["attached"].clone()), (json!(0), json!([])), "{h}");
+    assert_eq!(logged(&e, "cancelled"), 1, "the request ended cancelled");
+    assert!(srv.requests().len() <= 1, "nothing more was sent");
+}

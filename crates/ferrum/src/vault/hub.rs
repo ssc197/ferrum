@@ -82,6 +82,10 @@ fn why_not(wb: &Workbench) -> Option<&'static str> {
     if super::unlock::guest(wb) || wb.collab.host.is_some() {
         return Some(NOT_AVAILABLE);
     }
+    // Agent Mode: never, whatever the folder's trust
+    if crate::agent_mode::is_agent(wb) {
+        return Some(IN_AGENT_MODE);
+    }
     if !wb.is_trusted() {
         return Some(NOT_TRUSTED);
     }
@@ -100,13 +104,15 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 }
 
 const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
+/// Why an Agent Mode window has no hub
+pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
 const VAULT_OFF: &str = "Vault is turned off in Ferrum; the user can turn it on in the Extensions view";
 const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
 const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
 const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
 
 /// The servers a new Claude Code process gets: the `ferrum` server when [`attachment_enabled`],
-/// Vault on, Agents on, not a guest or collaboration window, the folder trusted, and Claude
+/// Vault on, Agents on, not a guest or collaboration window, not Agent Mode, the folder trusted, and Claude
 /// Code's safe launch in force; else none.
 pub fn servers_for(wb: &Workbench) -> Vec<HubServer> {
     if why_not(wb).is_none() { vec![hub_server()] } else { Vec::new() }
@@ -925,6 +931,10 @@ struct Ending {
 
 /// A chat closed, Vault or the hub off, the service or the session gone.
 const ENDED: Ending = Ending { label: CARD_ENDED, code: "cancelled", message: CANCELLED };
+/// What a waiting card says when the window switched to Agent Mode.
+pub const AGENT_MODE_LABEL: &str = "Cancelled (the window switched to Agent Mode)";
+/// The window switched to Agent Mode: nothing of its card was sent.
+const AGENT_MODE_ENDING: Ending = Ending { label: AGENT_MODE_LABEL, code: "cancelled", message: "the window switched to Agent Mode in Ferrum; nothing was sent" };
 /// The user's Stop.
 const STOPPED: Ending = Ending { label: STOPPED_LABEL, code: "denied", message: STOPPED_BY_USER };
 /// The vault locked.
@@ -1092,7 +1102,9 @@ pub fn refresh_attachments(wb: &mut Workbench) {
         };
         let names: Vec<String> = if told { vec![RESERVED_SERVER.to_string()] } else { Vec::new() };
         if lost {
-            end_calls(wb, ENDED, |c, _, _| c == conn);
+            // the window switched to Agent Mode: said so; anything else as Vault off
+            let how = if crate::agent_mode::is_agent(wb) { AGENT_MODE_ENDING } else { ENDED };
+            end_calls(wb, how, |c, _, _| c == conn);
         }
         crate::agent::with_rt(wb, &conn, |rt, _| {
             if lost {

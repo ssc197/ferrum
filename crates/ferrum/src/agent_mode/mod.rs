@@ -221,6 +221,8 @@ pub fn open_in_editor(wb: &mut Workbench, cx: &mut Cx, file: Option<PathBuf>) {
     let cpu0 = cpu_now();
     // 1. Layout and focus: the chat is the Secondary Side Bar, visible, with the keyboard.
     wb.mode = WindowMode::Ide;
+    // The Vault's hub may be attached again in the IDE.
+    crate::vault::hub::refresh_attachments(wb);
     // 2-5. Settings layer, services, syntax, the language-server gate.
     light::wake(wb, cx);
     // 6. Leftover journals of a crash (deferred at start).
@@ -284,6 +286,8 @@ pub fn enter_agent(wb: &mut Workbench, cx: &mut Cx) {
     wb.save_session();
     light::sleep(wb, cx);
     wb.mode = WindowMode::Agent;
+    // No Vault hub in Agent Mode: running connections lose it, their calls end.
+    crate::vault::hub::refresh_attachments(wb);
     keep_chat_shown(wb);
     wb.menu_open = None;
     show_chat(wb, cx);
