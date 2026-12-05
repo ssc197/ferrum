@@ -42,6 +42,9 @@ pub enum Purpose {
     InstallComponent,
     /// Install Components from Folder.
     InstallComponentFolder,
+    /// Vault: a template's OpenAPI document (Choose File... of the template form; the local
+    /// dialog, as Import Keys'; the path goes to the vault service, which reads the file).
+    OpenApiDocument,
     /// Vault: Import Connection Keys (one key file; always the local dialog, also in a remote
     /// window, so keys never go to a remote host; the file goes to the vault service).
     ImportKeys,
@@ -55,6 +58,7 @@ impl Purpose {
             Purpose::SaveAs(_) => "saveAs",
             Purpose::InstallComponent => "installComponent",
             Purpose::InstallComponentFolder => "installComponentFolder",
+            Purpose::OpenApiDocument => "openApiDocument",
             Purpose::ImportKeys => "importKeys",
         }
     }
@@ -66,13 +70,13 @@ impl Purpose {
 
     /// Picks an existing file.
     pub fn is_file(&self) -> bool {
-        matches!(self, Purpose::OpenFile | Purpose::InstallComponent | Purpose::ImportKeys)
+        matches!(self, Purpose::OpenFile | Purpose::InstallComponent | Purpose::ImportKeys | Purpose::OpenApiDocument)
     }
 
     /// Always the local dialog, whatever host the window is connected to: components are installed
     /// on this computer, and a key file never goes to a remote host.
     fn local_only(&self) -> bool {
-        matches!(self, Purpose::InstallComponent | Purpose::InstallComponentFolder | Purpose::ImportKeys)
+        matches!(self, Purpose::InstallComponent | Purpose::InstallComponentFolder | Purpose::ImportKeys | Purpose::OpenApiDocument)
     }
 }
 
@@ -304,6 +308,11 @@ pub fn import_keys(wb: &mut Workbench, cx: &mut Cx) {
     start(wb, cx, Purpose::ImportKeys);
 }
 
+/// Vault: a template's OpenAPI document (its answer goes to `vault::forms::file_chosen`).
+pub fn openapi_document(wb: &mut Workbench, cx: &mut Cx) {
+    start(wb, cx, Purpose::OpenApiDocument);
+}
+
 /// Save As (and the first save of an untitled document).
 pub fn save_as(wb: &mut Workbench, cx: &mut Cx, doc: DocId) {
     start(wb, cx, Purpose::SaveAs(doc));
@@ -338,6 +347,7 @@ fn start(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose) {
         Purpose::SaveAs(d) => (DialogKind::SaveFile { suggested_name: suggested_name(wb, d) }, "Save As"),
         Purpose::InstallComponent => (DialogKind::OpenFile { multiple: false }, "Install Components from File"),
         Purpose::InstallComponentFolder => (DialogKind::OpenFolder, "Install Components from Folder"),
+        Purpose::OpenApiDocument => (DialogKind::OpenFile { multiple: false }, "Attach OpenAPI Document"),
         Purpose::ImportKeys => (DialogKind::OpenFile { multiple: false }, "Import Keys"),
     };
     let req = DialogRequest {
@@ -381,6 +391,9 @@ pub fn cancel_open(wb: &mut Workbench) {
     if let Some(Purpose::SaveAs(d)) = p {
         wb.save_cancelled(d);
     }
+    if p == Some(Purpose::OpenApiDocument) {
+        crate::vault::forms::file_cancelled(wb);
+    }
     wb.dialogs.last = json!({ "purpose": p.map(|p| p.name()), "result": "cancelled", "by": "app" });
 }
 
@@ -421,6 +434,9 @@ fn route(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, a: BackendAnswer) {
             if let Purpose::SaveAs(d) = purpose {
                 wb.save_cancelled(d);
             }
+            if purpose == Purpose::OpenApiDocument {
+                crate::vault::forms::file_cancelled(wb);
+            }
         }
         DialogResult::Unavailable(why) => {
             log::info!("system file dialog unavailable ({}): {why}; using the built-in dialog", a.backend);
@@ -437,7 +453,7 @@ fn route(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, a: BackendAnswer) {
         }
         DialogResult::Picked(paths) => {
             // the folder of a key file is not remembered
-            if let Some(first) = paths.first().filter(|_| purpose != Purpose::ImportKeys) {
+            if let Some(first) = paths.first().filter(|_| !matches!(purpose, Purpose::ImportKeys | Purpose::OpenApiDocument)) {
                 let dir = if purpose.is_folder() { Some(first.as_path()) } else { first.parent() };
                 if let Some(d) = dir.filter(|d| d.is_dir()) {
                     wb.store.state.last_dialog_dir = Some(d.to_path_buf());
@@ -487,6 +503,12 @@ pub fn accept_paths(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, paths: Ve
                     wb.notify(Level::Error, &e);
                     wb.save_cancelled(doc);
                 }
+            }
+        }
+        Purpose::OpenApiDocument => {
+            // read by the vault service on a worker (no file IO here); never opened
+            if let Some(p) = paths.into_iter().next() {
+                crate::vault::forms::file_chosen(wb, cx, p);
             }
         }
         Purpose::ImportKeys => {

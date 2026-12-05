@@ -433,6 +433,10 @@ vault.importKeys vault
 vault.lock vault
 vault.moveFileToTrash vault
 vault.open vault
+vault.openApi.chooseFile vault
+vault.openApi.fromUrl vault
+vault.openApi.refresh vault
+vault.openApi.remove vault
 vault.openFolder vault
 vault.openNotes vault
 vault.refresh vault

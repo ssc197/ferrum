@@ -571,3 +571,372 @@ fn up_and_down_stay_in_the_form() {
     assert_eq!(custom_view(&e, "b.json")["selected"], selected);
     assert_ne!(custom_view(&e, "c.json")["selected"], selected, "outside the form Down moves the list");
 }
+
+// ------------------------------------------------------------------ the OpenAPI row, the CA digest
+
+/// A two-operation OpenAPI 3 document in JSON.
+const DOC: &str = r#"{"openapi":"3.0.3","info":{"title":"Orders","version":"1"},"paths":{"/a":{"get":{"summary":"List a","responses":{"200":{"description":"ok"}}}},"/b":{"post":{"summary":"Make b","responses":{"201":{"description":"made"}}}}}}"#;
+
+/// The edit form of `catalogs`, the vault open.
+fn edit_catalogs() -> String {
+    format!("{REFRESH}{}{}settle\n", unlock(), cmd("vault.edit", json!({"key": "t:catalogs"})))
+}
+
+/// `command` run under the test-only wrapper (its arguments skip the dialogs).
+fn confirmed(command: &str, args: Value) -> String {
+    cmd("vault.test.confirmed", json!({"command": command, "args": args}))
+}
+
+/// Waits for the OpenAPI document's read (started by the line before) to end.
+const READ: &str = "wait-for 15000 /vault/form/doc/busy == false\nsettle\n";
+
+/// The ids of the form's rows in the dump `name`.
+fn ids(e: &Env, name: &str) -> Vec<String> {
+    form(e, name)["rows"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// The index of row `id` in the dump `name`.
+fn index(e: &Env, name: &str, id: &str) -> usize {
+    ids(e, name).iter().position(|i| i == id).unwrap_or_else(|| panic!("no row {id}"))
+}
+
+/// The script lines that bring row `id` of the edit form into view: Description clicked,
+/// then Tab to `id` (the form scrolls to its focus). `name`: a dump of that form.
+fn focus_row(e: &Env, name: &str, id: &str) -> String {
+    let stops: Vec<String> = form(e, name)["rows"].as_array().unwrap().iter().filter(|r| r["readOnly"] == false).map(|r| r["id"].as_str().unwrap().to_string()).collect();
+    let from = stops.iter().position(|s| s == "description").unwrap();
+    let to = stops.iter().position(|s| s == id).unwrap_or_else(|| panic!("{id} is not a stop"));
+    format!("click-at /vault/form/rows/1/rect\n{}settle\n", "key tab\n".repeat(to - from))
+}
+
+/// The vault's sealed copy (opened with the library after the run; outside Windows).
+#[cfg(not(windows))]
+fn sealed_copy(e: &Env) -> ferrum_vault::seal::Sealed {
+    use ferrum_vault::secret::SecretValue;
+    use ferrum_vault::store::VaultDir;
+    use ferrum_vault::vault_file::{Unlock, VaultFile};
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
+    let pass = SecretValue::from_str_copy(PASS);
+    VaultFile::open(dir.root(), Unlock::Passphrase(&pass)).expect("open the vault").sealed().cloned().expect("a copy")
+}
+
+#[test]
+fn the_openapi_row_follows_the_notes() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let open = format!("{REFRESH}{}settle\n", cmd("vault.edit", json!({"key": "t:catalogs"})));
+    let (code, out) = run(&e, &format!("{open}{}", dump(&e, "z.json")));
+    assert_eq!(code, 0, "{out}");
+    // (the row is far down the form: Tab brings its first button into view)
+    let mut s = format!("{open}{}", focus_row(&e, "z.json", "openapi.file"));
+    s += &dump(&e, "a.json");
+    s += &format!("dump-painted {}\n", e.root.join("p.json").display());
+    s += &cmd("vault.addTemplate", Value::Null);
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let got = ids(&e, "a.json");
+    let at = got.iter().position(|i| i == "notes").unwrap();
+    assert_eq!(&got[at..at + 7], ["notes", "openapi", "openapi.file", "openapi.url", "openapi.refresh", "openapi.remove", "more"]);
+    let doc = row(&e, "a.json", "openapi");
+    assert_eq!((doc["label"].as_str(), doc["value"].as_str(), doc["readOnly"].as_bool()), (Some("OpenAPI document"), Some("none"), Some(true)));
+    let labels: Vec<(String, bool)> = got[at + 2..at + 6].iter().map(|i| {
+        let r = row(&e, "a.json", i);
+        (r["label"].as_str().unwrap().to_string(), r["readOnly"].as_bool().unwrap())
+    }).collect();
+    assert_eq!(labels, [("Choose File...".to_string(), false), ("From URL...".to_string(), false), ("Refresh".to_string(), true), ("Remove".to_string(), true)], "no document: nothing to refresh or remove");
+    let painted: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
+    for t in ["OpenAPI document", "Choose File...", "From URL..."] {
+        assert!(painted.iter().any(|p| p["text"] == t), "{t} is painted");
+    }
+    // the buttons sit under the row, each inside the side bar, none over another
+    let rects: Vec<[f64; 4]> = got[at + 2..at + 6].iter().map(|i| rect(&row(&e, "a.json", i)["rect"])).collect();
+    let notes = rect(&row(&e, "a.json", "notes")["rect"]);
+    for (k, a) in rects.iter().enumerate() {
+        assert!(a[1] > notes[1] + notes[3] - 0.5, "under the notes: {a:?}");
+        for b in &rects[k + 1..] {
+            assert!(!(a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]), "{a:?} overlaps {b:?}");
+        }
+    }
+    // a new template has no document yet (nothing to attach it to before the first Save)
+    assert!(!ids(&e, "b.json").iter().any(|i| i.starts_with("openapi")), "{:?}", ids(&e, "b.json"));
+}
+
+#[test]
+fn choose_file_attaches_and_shows_the_count() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let file = e.root.join("orders-api.json");
+    std::fs::write(&file, DOC).unwrap();
+    let (code, out) = run(&e, &format!("{}{}", edit_catalogs(), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let i = index(&e, "a.json", "openapi.file");
+    // the button opens the system dialog; its answer goes to the service as a path
+    let mut s = edit_catalogs();
+    s += &focus_row(&e, "a.json", "openapi.file");
+    s += &format!("click-at /vault/form/rows/{i}/rect\nwait-for 5000 /dialog/purpose != null\n");
+    s += &dump(&e, "b.json");
+    s += &format!("dialog pick {}\n{READ}", file.display());
+    s += &dump(&e, "c.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!(b["dialog"]["purpose"], "openApiDocument", "{}", b["dialog"]);
+    let value = row(&e, "c.json", "openapi")["value"].as_str().unwrap().to_string();
+    assert!(value.starts_with("orders-api.json \u{b7} 2 operations \u{b7} fetched 20"), "{value}");
+    assert!(!value.contains(e.root.to_str().unwrap()), "the file's name, not its folder: {value}");
+    assert_eq!(form(&e, "c.json")["error"], Value::Null);
+    assert_eq!(row(&e, "c.json", "openapi.refresh")["readOnly"], false);
+    assert_eq!(row(&e, "c.json", "openapi.remove")["readOnly"], false);
+    let j = connections_json(&e);
+    assert_eq!(j["templates"][0]["openapi"]["operations"], 2, "{}", j["templates"][0]);
+    assert!(vault_dir(&e).join("openapi").join("catalogs.json").exists());
+}
+
+#[test]
+fn saving_the_form_keeps_the_attached_document() {
+    // The form opened before the attach; Save must not clear it
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let file = e.root.join("api.json");
+    std::fs::write(&file, DOC).unwrap();
+    let mut s = edit_catalogs();
+    s += &confirmed("vault.openApi.chooseFile", json!({"template": "catalogs", "path": file.display().to_string()}));
+    s += READ;
+    s += &set("description", json!("Catalog services, edited"));
+    s += &cmd("vault.form.save", Value::Null);
+    s += SAVED;
+    // a second edit and Save: still there
+    s += &cmd("vault.edit", json!({"key": "t:catalogs"}));
+    s += &set("description", json!("Edited twice"));
+    s += &cmd("vault.form.save", Value::Null);
+    s += SAVED;
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let j = connections_json(&e);
+    let t = &j["templates"][0];
+    assert_eq!(t["description"], "Edited twice");
+    assert_eq!(t["openapi"]["operations"], 2, "the document is still attached: {t}");
+    let sha = t["openapi"]["sha256"].as_str().expect("its digest").to_string();
+    #[cfg(not(windows))]
+    {
+        let copy = sealed_copy(&e);
+        assert_eq!(copy.templates["catalogs"].openapi.as_ref().and_then(|o| o.sha256.clone()).as_deref(), Some(sha.as_str()), "the copy keeps its digest");
+    }
+    let _ = sha;
+}
+
+#[test]
+fn from_url_offers_keys_only_under_the_base() {
+    let e = env();
+    // the stage instance's Basic pair (pk-orders-1:sk-orders-1) is what the fake wants there
+    let mut script = Script::default();
+    script.keys.insert("catalog/stage".into(), "Basic cGstb3JkZXJzLTE6c2stb3JkZXJzLTE=".into());
+    let server = FakeServer::start(script).expect("the fake server");
+    let origin = server.origin();
+    seed(&e, &[catalogs_template(&origin)], &[("catalogs/catalog/stage", &[("public_key", "pk-orders-1"), ("secret_key", "sk-orders-1")])]);
+    let (code, out) = run(&e, &format!("{}{}", edit_catalogs(), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let i = index(&e, "a.json", "openapi.url");
+    let under = format!("{origin}/p/catalog/stage/openapi.json");
+    let other = format!("{origin}/openapi.json");
+    let mut s = edit_catalogs();
+    s += &focus_row(&e, "a.json", "openapi.url");
+    s += &format!("click-at /vault/form/rows/{i}/rect\nwait-for 5000 /quickInput/mode == \"prompt\"\ntext {under}\nkey enter\nwait-for 5000 /dropdown != null\nsettle\n");
+    s += &dump(&e, "b.json");
+    // Use the keys of the stage instance
+    s += &format!("key down\nkey enter\n{READ}");
+    s += &dump(&e, "c.json");
+    // a URL outside every base: no question, no key
+    // (the keyboard this time: the button keeps the focus, Enter presses it)
+    s += &format!("key enter\nwait-for 5000 /quickInput/mode == \"prompt\"\ntext {other}\nkey enter\nwait 100\n");
+    s += &dump(&e, "d.json");
+    s += READ;
+    s += &dump(&e, "f.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    let d = &b["dropdown"];
+    let labels: Vec<&str> = d["rows"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Without keys", "Use the keys of catalogs/catalog/stage"], "{d}");
+    assert_eq!(rect(&d["anchor"]), rect(&row(&e, "b.json", "openapi.url")["rect"]), "the pick opens at the button");
+    assert!(form(&e, "c.json")["error"].is_null(), "{}", form(&e, "c.json"));
+    assert!(row(&e, "c.json", "openapi")["value"].as_str().unwrap().contains("2 operations"));
+    assert_eq!(state(&e, "d.json")["dropdown"], Value::Null, "nothing to choose outside the base");
+    assert!(row(&e, "f.json", "openapi")["value"].as_str().unwrap().starts_with(&format!("{other} \u{b7} 2 operations")), "{}", row(&e, "f.json", "openapi"));
+    let got = server.requests();
+    let keyed: Vec<_> = got.iter().filter(|r| r.target == "/p/catalog/stage/openapi.json").collect();
+    assert_eq!(keyed.len(), 1, "{got:?}");
+    assert_eq!(keyed[0].header("authorization"), Some("Basic cGstb3JkZXJzLTE6c2stb3JkZXJzLTE="), "the keys went under the base");
+    let plain: Vec<_> = got.iter().filter(|r| r.target == "/openapi.json").collect();
+    assert_eq!(plain.len(), 1, "{got:?}");
+    assert!(plain[0].header("authorization").is_none(), "no key outside the base");
+}
+
+#[test]
+fn a_yaml_document_shows_the_reason() {
+    let e = env();
+    let server = FakeServer::start(Script::default()).expect("the fake server");
+    let origin = server.origin();
+    seed(&e, &[catalogs_template(&origin)], &[]);
+    let mut s = edit_catalogs();
+    s += &confirmed("vault.openApi.fromUrl", json!({"template": "catalogs", "url": format!("{origin}/openapi.yaml"), "keys": null}));
+    s += READ;
+    s += &dump(&e, "a.json");
+    // a document with long descriptions: attached, and what was cut is said on the row
+    s += &confirmed("vault.openApi.fromUrl", json!({"template": "catalogs", "url": format!("{origin}/openapi.json?desc=900"), "keys": null}));
+    s += READ;
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = form(&e, "a.json");
+    assert_eq!(a["error"][0], "openapi", "{a}");
+    assert!(a["error"][1].as_str().unwrap().contains("JSON"), "the reducer's reason: {}", a["error"]);
+    assert_eq!(row(&e, "a.json", "openapi")["value"], "none");
+    let b = row(&e, "b.json", "openapi");
+    assert!(b["value"].as_str().unwrap().contains("2 operations"), "{b}");
+    assert!(b["hint"].as_str().unwrap().contains("descriptions were cut"), "the cut note: {b}");
+    assert_eq!(form(&e, "b.json")["error"], Value::Null, "a later attach clears the refusal");
+}
+
+#[test]
+fn remove_clears_the_row() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let file = e.root.join("api.json");
+    std::fs::write(&file, DOC).unwrap();
+    let mut s = edit_catalogs();
+    s += &confirmed("vault.openApi.chooseFile", json!({"template": "catalogs", "path": file.display().to_string()}));
+    s += READ;
+    s += &dump(&e, "a.json");
+    s += &cmd("vault.openApi.remove", json!({"template": "catalogs"}));
+    s += "wait-for 15000 /vault/form/doc/operations == null\nsettle\n";
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(row(&e, "a.json", "openapi")["value"].as_str().unwrap().contains("2 operations"));
+    assert_eq!(row(&e, "b.json", "openapi")["value"], "none");
+    assert_eq!(row(&e, "b.json", "openapi.remove")["readOnly"], true);
+    assert_eq!(connections_json(&e)["templates"][0]["openapi"], Value::Null);
+    assert!(!vault_dir(&e).join("openapi").join("catalogs.json").exists());
+}
+
+#[test]
+fn a_bound_key_never_attaches_a_document() {
+    // Only the user starts an attach; a key bound with arguments gets the
+    // same dialogs as the button (the arguments skip them only under the test-only wrapper)
+    let e = env();
+    let server = FakeServer::start(Script::default()).expect("the fake server");
+    let origin = server.origin();
+    seed(&e, &[catalogs_template(&origin)], &[("catalogs/catalog/stage", &[("public_key", "pk-orders-1"), ("secret_key", "sk-orders-1")])]);
+    let file = e.root.join("api.json");
+    std::fs::write(&file, DOC).unwrap();
+    let b = json!([
+        {"key": "ctrl+alt+k", "command": "vault.openApi.fromUrl", "args": {"template": "catalogs", "url": format!("{origin}/p/catalog/stage/openapi.json"), "keys": "catalogs/catalog/stage"}},
+        {"key": "ctrl+alt+j", "command": "vault.openApi.chooseFile", "args": {"template": "catalogs", "path": file.display().to_string()}}
+    ]);
+    std::fs::write(e.cfg.join("keybindings.json"), serde_json::to_string(&b).unwrap()).unwrap();
+    let mut s = edit_catalogs();
+    s += "key ctrl+alt+k\nwait 300\nsettle\n";
+    s += &dump(&e, "a.json");
+    s += "key escape\nsettle\nkey ctrl+alt+j\nwait 300\nsettle\n";
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["quickInput"]["mode"], "prompt", "the URL is asked: {}", a["quickInput"]);
+    assert_eq!(a["quickInput"]["text"], "", "and not filled in from the binding");
+    assert_eq!(state(&e, "b.json")["dialog"]["purpose"], "openApiDocument", "the file is chosen in the dialog");
+    assert!(server.requests().is_empty(), "nothing was fetched");
+    assert_eq!(connections_json(&e)["templates"][0]["openapi"], Value::Null);
+}
+
+#[test]
+fn the_ca_row_shows_the_files_digest() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let ca = e.root.join("ca.pem");
+    std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
+    let digest = ferrum_vault::seal::ca_digest(&ca).unwrap();
+    let mut s = format!("{REFRESH}{}", cmd("vault.edit", json!({"key": "t:catalogs"})));
+    s += &set("more", json!(true));
+    s += &set("ca_file", json!(ca.display().to_string()));
+    s += "wait-for 15000 /vault/form/ca/state == \"digest\"\nsettle\n";
+    s += &dump(&e, "a.json");
+    s += &set("ca_file", json!(e.root.join("missing.pem").display().to_string()));
+    s += "wait-for 15000 /vault/form/ca/state == \"unreadable\"\nsettle\n";
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = row(&e, "a.json", "ca_file");
+    assert!(a["hint"].as_str().unwrap().contains(&format!("SHA-256 {}", &digest[..16])), "{a}");
+    assert!(!a["hint"].as_str().unwrap().contains(&digest[16..]), "the short form: {a}");
+    let b = row(&e, "b.json", "ca_file");
+    assert!(b["hint"].as_str().unwrap().contains("cannot be read"), "{b}");
+}
+
+#[test]
+fn a_ca_file_replaced_after_it_was_shown_is_not_sealed() {
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let ca = e.root.join("ca.pem");
+    let (a_text, b_text) = ("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n");
+    std::fs::write(&ca, a_text).unwrap();
+    let a = ferrum_vault::seal::ca_digest(&ca).unwrap();
+    let mut s = edit_catalogs();
+    s += &set("more", json!(true));
+    s += &set("ca_file", json!(ca.display().to_string()));
+    s += "wait-for 15000 /vault/form/ca/state == \"digest\"\nsettle\n";
+    s += &dump(&e, "a.json");
+    // another program replaces the file after the form showed it
+    s += &format!("write-file {} {}\n", ca.display(), b_text.replace('\n', "\\n"));
+    s += &cmd("vault.form.save", Value::Null);
+    s += "wait-for 15000 /vault/form/saving == false\nwait-for 15000 /vault/form/ca/state == \"digest\"\nsettle\n";
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    std::fs::write(e.root.join("b.pem"), b_text).unwrap();
+    let b = ferrum_vault::seal::ca_digest(&e.root.join("b.pem")).unwrap();
+    assert_ne!(a, b);
+    assert!(row(&e, "a.json", "ca_file")["hint"].as_str().unwrap().contains(&a[..16]));
+    let f = form(&e, "b.json");
+    assert_eq!(f["error"][1], "The CA file changed since the form showed it. Check it and save again.", "{f}");
+    assert!(row(&e, "b.json", "ca_file")["hint"].as_str().unwrap().contains(&b[..16]), "the digest was read again: {}", row(&e, "b.json", "ca_file"));
+    assert_eq!(connections_json(&e)["templates"][0]["ca_file"], Value::Null, "nothing saved");
+    #[cfg(not(windows))]
+    assert!(sealed_copy(&e).ca.is_empty(), "the copy's ca is unchanged");
+}
+
+#[test]
+fn a_ca_file_that_no_longer_matches_the_sealed_digest_is_said() {
+    // The sealed digest, and plainly when the file on disk differs
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let ca = e.root.join("ca.pem");
+    std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
+    let a = ferrum_vault::seal::ca_digest(&ca).unwrap();
+    let mut s = edit_catalogs();
+    s += &set("more", json!(true));
+    s += &set("ca_file", json!(ca.display().to_string()));
+    s += "wait-for 15000 /vault/form/ca/state == \"digest\"\n";
+    s += &cmd("vault.form.save", Value::Null);
+    s += SAVED;
+    s += &cmd("vault.edit", json!({"key": "t:catalogs"}));
+    s += &set("more", json!(true));
+    s += "wait-for 15000 /vault/form/ca/state == \"digest\"\nsettle\n";
+    s += &dump(&e, "a.json");
+    s += &format!("write-file {} {}\n", ca.display(), "-----BEGIN CERTIFICATE-----\\nBBBB\\n-----END CERTIFICATE-----\\n");
+    s += &cmd("vault.form.cancel", Value::Null);
+    s += REFRESH;
+    s += &cmd("vault.edit", json!({"key": "t:catalogs"}));
+    s += &set("more", json!(true));
+    s += "wait-for 15000 /vault/form/ca/state == \"digest\"\nsettle\n";
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let ha = row(&e, "a.json", "ca_file")["hint"].as_str().unwrap().to_string();
+    assert!(ha.contains(&a[..16]) && !ha.contains("no longer matches"), "{ha}");
+    let hb = row(&e, "b.json", "ca_file")["hint"].as_str().unwrap().to_string();
+    assert!(hb.contains("no longer matches the sealed digest"), "{hb}");
+    assert!(hb.contains(&format!("sealed: SHA-256 {}", &a[..16])), "the sealed digest is shown: {hb}");
+}

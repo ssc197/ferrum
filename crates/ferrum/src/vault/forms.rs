@@ -13,16 +13,18 @@ use super::st;
 use crate::modal::Modal;
 use crate::notify::Level;
 use crate::workbench::Workbench;
-use ferrum_vault::engine::url::{parse_base, substitute};
+use ferrum_vault::engine::url::{document_url, parse_base, substitute};
 use ferrum_vault::model::{
-    Auth, Environment, ExtraSecretHeader, Limits, MAX_ENVIRONMENTS, MAX_EXTRA_SECRET_HEADERS, MAX_NOTES, METHODS, ModelError, Reads, Reference, Template, TestRequest,
-    check_environment_name, check_field_name, check_template_name,
+    Auth, Environment, ExtraSecretHeader, Instance, Limits, MAX_ENVIRONMENTS, MAX_EXTRA_SECRET_HEADERS, MAX_NOTES, METHODS, ModelError, OpenApiRef, Reads, Reference, Template,
+    TestRequest, check_environment_name, check_field_name, check_template_name,
 };
-use ferrum_vault::service::{Command, Snapshot};
+use ferrum_vault::service::{Command, OpenApiSource, Outcome, Snapshot};
 use ferrum_gfx::Cx;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 
 /// The kind of a form row (how `form_view` paints it and what `set` takes).
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +89,65 @@ pub const VARS_HINT: &str = "Not secret. Shown in the UI and given to the agent.
 /// The refusal of notes longer than [`MAX_NOTES`].
 pub const NOTES_LIMIT: &str = "Notes are limited to 32 KiB.";
 
+/// The row of the template's OpenAPI document and its buttons.
+pub const DOC_ROW: &str = "openapi";
+/// The line of the OpenAPI row while a document is read.
+pub const DOC_READING: &str = "Reading the OpenAPI document...";
+/// Save while a document is read.
+pub const DOC_WAIT: &str = "Wait until the OpenAPI document is read, then save.";
+/// Save before the CA file's digest is shown.
+pub const CA_WAIT: &str = "Wait until the CA file's digest is shown, then save.";
+/// Save with a CA file that cannot be read.
+pub const CA_UNREADABLE: &str = "The CA file cannot be read. Check it and save again.";
+
+/// What the form shows of the CA file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaShown {
+    /// The read is running (on a thread of its own).
+    Reading,
+    /// SHA-256 (hex) of the file as it was read.
+    Digest(String),
+    Unreadable,
+}
+
+/// "SHA-256 <first 16 hex digits>".
+fn short(digest: &str) -> String {
+    format!("SHA-256 {}", digest.get(..16).unwrap_or(digest))
+}
+
+/// `source` as the row shows it: a URL without user name, password or fragment; a file
+/// by its name only. No file is looked at. Control characters are shown as `?`.
+pub fn source_shown(source: &str) -> String {
+    let lower = source.get(..8).unwrap_or(source).to_ascii_lowercase();
+    let shown = if lower.starts_with("https://") || lower.starts_with("http://") {
+        let at = source.find("://").map_or(0, |i| i + 3);
+        let (scheme, rest) = source.split_at(at);
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let tail = tail.split_once('#').map_or(tail, |(t, _)| t);
+        format!("{scheme}{host}{tail}")
+    } else {
+        let name = source.rsplit(['/', '\\']).next().unwrap_or(source);
+        name.to_string()
+    };
+    shown.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
+/// The OpenAPI row's value: "none", or "<file name or URL> · 212 operations · fetched 2026-12-01".
+pub fn doc_text(doc: Option<&OpenApiRef>) -> String {
+    let Some(d) = doc else { return "none".into() };
+    let mut parts = vec![source_shown(&d.source)];
+    if let Some(n) = d.operations {
+        parts.push(if n == 1 { "1 operation".into() } else { format!("{n} operations") });
+    }
+    if let Some(f) = &d.fetched {
+        parts.push(format!("fetched {}", f.get(..10).unwrap_or(f)));
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" \u{b7} ")
+}
+
 /// An open template form.
 #[derive(Clone, Debug)]
 pub struct TemplateForm {
@@ -103,6 +164,17 @@ pub struct TemplateForm {
     pub saving: bool,
     /// The field to focus when the form opens (`notes` for Open API Notes).
     pub focus: Option<String>,
+    /// The CA file's digest as the form shows it: (the path it was read for, what the read
+    /// gave). Read off the UI thread ([`read_ca`]) when the form opens and when the path
+    /// changes; Save sends the digest shown as `ca_seen`.
+    pub ca: Option<(String, CaShown)>,
+    /// The sealed digest of the CA file (short form, or "none") when the file on disk no
+    /// longer matches it (the snapshot's drift row of this template's CA file).
+    pub ca_sealed: Option<String>,
+    /// An OpenAPI document is being read for this template (Save waits for it).
+    pub doc_busy: bool,
+    /// The `cut` sentence of the last attach of this template's document.
+    pub doc_cut: Option<String>,
     /// This form among the forms opened in this process (a dialog answers only its own).
     id: u64,
     /// The draft as the form opened ([`changed`](Self::changed)).
@@ -263,7 +335,7 @@ impl TemplateForm {
             extra: Map::new(),
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        TemplateForm { base: draft.clone(), draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None, id }
+        TemplateForm { base: draft.clone(), draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None, ca: None, ca_sealed: None, doc_busy: false, doc_cut: None, id }
     }
 
     /// Edit `t` (members this Ferrum does not know are kept). Its name is read-only: Rename...
@@ -343,6 +415,22 @@ impl TemplateForm {
         v.push(row("limits.concurrent", "Requests at once", FieldKind::Number, l.concurrent.to_string(), "1-8", 0));
         v.push(row("limits.timeout_secs", "Timeout (seconds)", FieldKind::Number, l.timeout_secs.to_string(), "1-120", 0));
         v.push(row("notes", "Notes for the agent", FieldKind::MultiLine, &t.notes, "At most 32 KiB", 0));
+        // the template's OpenAPI document: only a saved template has one
+        if self.original.is_some() {
+            let hint = if self.doc_busy { DOC_READING.to_string() } else { self.doc_cut.clone().unwrap_or_default() };
+            let mut doc = row(DOC_ROW, "OpenAPI document", FieldKind::Text, doc_text(t.openapi.as_ref()), "", 0);
+            doc.hint = hint;
+            doc.read_only = true;
+            v.push(doc);
+            // (a read in progress does not disable them: the focus stays where it is; a
+            // second attach is refused while one runs, see `attach`)
+            let none = t.openapi.is_none();
+            for (id, label, off) in [("openapi.file", "Choose File...", false), ("openapi.url", "From URL...", false), ("openapi.refresh", "Refresh", none), ("openapi.remove", "Remove", none)] {
+                let mut b = row(id, label, FieldKind::Button, "", "", 0);
+                b.read_only = off;
+                v.push(b);
+            }
+        }
         v.push(row("more", "More", FieldKind::Switch, b(self.more), "", 0));
         if !self.more {
             return v;
@@ -362,11 +450,50 @@ impl TemplateForm {
         v.push(row("vars", "Variables", FieldKind::Text, t.vars.join(", "), VARS_HINT, 0));
         v.push(row("allow_http", "Allow plain HTTP", FieldKind::Switch, b(t.allow_http), HTTP_DETAIL, 0));
         v.push(row("allow_encoded_slash", "Allow encoded slashes in paths", FieldKind::Switch, b(t.allow_encoded_slash), "", 0));
-        v.push(row("ca_file", "Extra CA certificate file", FieldKind::Text, t.ca_file.clone().unwrap_or_default(), "", 0));
+        v.push(row("ca_file", "Extra CA certificate file", FieldKind::Text, t.ca_file.clone().unwrap_or_default(), &self.ca_text(), 0));
         v.push(row("log_bodies", "Log request and response bodies", FieldKind::Switch, b(t.log_bodies), "", 0));
         v.push(row("log_query_values", "Log query values", FieldKind::Switch, b(t.log_query_values), "", 0));
         v.push(row("allow_in_routines", "Allow in routines", FieldKind::Switch, b(t.allow_in_routines), "", 0));
         v
+    }
+
+    /// The CA row's line under the path: the digest of the file as it is now (short form),
+    /// and, when the file no longer matches the sealed digest, that digest and so plainly.
+    fn ca_text(&self) -> String {
+        let Some(path) = &self.draft.ca_file else { return String::new() };
+        let mut out = match &self.ca {
+            Some((p, shown)) if p == path => match shown {
+                CaShown::Reading => "Reading the file...".to_string(),
+                CaShown::Digest(d) => short(d),
+                CaShown::Unreadable => "The file cannot be read.".to_string(),
+            },
+            _ => "Reading the file...".to_string(),
+        };
+        if let Some(sealed) = &self.ca_sealed {
+            out.push_str(&format!(" The file on disk no longer matches the sealed digest (sealed: {sealed})."));
+        }
+        out
+    }
+
+    /// Follow the service's snapshot: the template's OpenAPI reference (only Attach and Remove
+    /// change it, never this form's Save) and the CA file's sealed digest when the file on
+    /// disk no longer matches it.
+    pub fn sync_snapshot(&mut self, snap: &Snapshot) {
+        let Some(name) = self.original.clone() else { return };
+        if let Some(t) = snap.connections.template(&name) {
+            self.draft.openapi = t.openapi.clone();
+            self.base.openapi = t.openapi.clone();
+        }
+        let what = format!("{name}: CA file content");
+        self.ca_sealed = snap.drift.iter().find(|d| d.what == what).and_then(|d| {
+            let path = self.draft.ca_file.as_deref()?;
+            match d.was.rsplit_once(' ') {
+                Some((p, h)) if p == path && h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(short(h)),
+                Some((p, _)) if p == path => Some("none".into()),
+                _ if d.was == ferrum_vault::seal::NONE => Some("none".into()),
+                _ => None,
+            }
+        });
     }
 
     /// Change one field (ids as [`rows`](Self::rows) gives them; `env.add`,
@@ -689,6 +816,14 @@ impl TemplateForm {
             "more": self.more,
             "editing": self.original,
             "saving": self.saving,
+            // the OpenAPI document (an edited template only) and the CA file's digest as shown
+            "doc": self.original.as_ref().map(|_| json!({"busy": self.doc_busy, "operations": self.draft.openapi.as_ref().and_then(|o| o.operations), "cut": self.doc_cut})),
+            "ca": self.ca.as_ref().map(|(p, c)| match c {
+                CaShown::Reading => json!({"path": p, "state": "reading"}),
+                CaShown::Digest(d) => json!({"path": p, "state": "digest", "short": short(d)}),
+                CaShown::Unreadable => json!({"path": p, "state": "unreadable"}),
+            }),
+            "caSealed": self.ca_sealed,
             "focus": self.focus,
             "rev": self.rev,
         })
@@ -748,6 +883,9 @@ pub fn close_then(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut Workbe
 fn replace(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
     st(wb).form = Some(form);
     wb.agent.custom.form = None;
+    on_snapshot(wb);
+    doc_state(wb);
+    read_ca(wb, true);
     super::show(wb, cx);
 }
 
@@ -800,9 +938,10 @@ fn edit_template(wb: &mut Workbench, cx: &mut Cx, name: &str, focus: Option<&str
     open(wb, cx, f);
 }
 
-/// `vault.form.set {"field", "value", "confirmed"?}`. Turning on plain HTTP asks
+/// `vault.form.set {"field", "value", "confirmed"?}` (the form view calls it directly; the
+/// command is test-only: no keybinding can change a draft). Turning on plain HTTP asks
 /// first (unless confirmed under `vault.test.confirmed`); the draft changes only on Allow.
-fn form_set(wb: &mut Workbench, a: &Value) {
+pub(super) fn form_set(wb: &mut Workbench, a: &Value) {
     let Some(field) = a.get("field").and_then(Value::as_str).map(str::to_string) else { return };
     let value = a.get("value").cloned().unwrap_or(Value::Null);
     // (scripted tests only: a keybinding's "confirmed" still gets the question)
@@ -835,11 +974,18 @@ fn set_field(wb: &mut Workbench, field: &str, value: &Value) {
     if let Err(m) = f.set(field, value) {
         f.error = Some((field.to_string(), m));
     }
+    if field == "ca_file" {
+        // the drift row is about the path the files have: follow the draft's
+        on_snapshot(wb);
+        read_ca(wb, false);
+    }
 }
 
 /// `vault.form.save`: validate, then send `SaveTemplate`. Success closes the form and
-/// selects the template's row; a refusal stays on the form.
-fn save(wb: &mut Workbench) {
+/// selects the template's row; a refusal stays on the form. The template keeps the OpenAPI
+/// reference the service has (only Attach and Remove change it), and `ca_seen` is the CA
+/// file's digest the form shows (a file replaced since is refused by the service).
+pub(super) fn save(wb: &mut Workbench) {
     let c = st(wb);
     let Some(f) = c.form.as_ref() else { return };
     if f.saving {
@@ -854,20 +1000,44 @@ fn save(wb: &mut Workbench) {
     };
     let checked = f.validate(&snap);
     let replaces = f.original.clone();
+    let busy = f.doc_busy;
+    let shown = f.ca.clone();
     let Some(f) = st(wb).form.as_mut() else { return };
-    let template = match checked {
+    let mut template = match checked {
         Ok(t) => t,
         Err(e) => {
             f.error = Some(e);
             return;
         }
     };
+    if busy {
+        f.error = Some((SAVE_FIELD.into(), DOC_WAIT.into()));
+        return;
+    }
+    // the reference the service holds, never the draft's
+    template.openapi = replaces.as_deref().and_then(|n| snap.connections.template(n)).and_then(|t| t.openapi.clone());
+    let ca_seen = match &template.ca_file {
+        None => None,
+        Some(p) => match shown {
+            Some((q, CaShown::Digest(d))) if q == *p => Some(d),
+            Some((q, CaShown::Reading)) if q == *p => {
+                f.error = Some(("ca_file".into(), CA_WAIT.into()));
+                return;
+            }
+            _ => {
+                f.error = Some(("ca_file".into(), CA_UNREADABLE.into()));
+                read_ca(wb, true);
+                return;
+            }
+        },
+    };
+    let Some(f) = st(wb).form.as_mut() else { return };
     f.saving = true;
     f.error = None;
     let name = template.name.clone();
     // a template the sealed copy does not hold shows its settings first (the review step);
     // the form stays open, saving, until the answer; a cancelled review leaves it as it was
-    let make = move |_: &mut Workbench, seen| Command::SaveTemplate { template: template.clone(), ca_seen: None, seen, replaces: replaces.clone() };
+    let make = move |_: &mut Workbench, seen| Command::SaveTemplate { template: template.clone(), ca_seen: ca_seen.clone(), seen, replaces: replaces.clone() };
     let cancelled = |wb: &mut Workbench| {
         if let Some(f) = st(wb).form.as_mut() {
             f.saving = false;
@@ -883,31 +1053,337 @@ fn save(wb: &mut Workbench) {
                 c.form = None;
                 c.tree.select_request = Some(format!("t:{name}"));
             }
-            Err(e) => f.error = Some((SAVE_FIELD.into(), sentence(&e.message))),
+            Err(e) => {
+                f.error = Some((SAVE_FIELD.into(), sentence(&e.message)));
+                // the file may have changed: what it is now is shown (the next Save sends it)
+                read_ca(wb, true);
+            }
         }
     }).on_cancel(cancelled));
 }
 
+// ------------------------------------------------------------------ the CA file's digest
+
+/// The CA digest reads: one thread at a time, each one bounded read (`seal::ca_digest`),
+/// never on the UI thread. Its answer wakes the window once.
+#[derive(Default)]
+pub struct CaReader {
+    tx: Option<Sender<(u64, String, Option<String>)>>,
+    rx: Option<Receiver<(u64, String, Option<String>)>>,
+    /// A read is running.
+    busy: bool,
+}
+
+/// Show the digest of the open form's CA file: read it when the path changed since the
+/// last read (or always, `again`). A read already running answers first; the path the
+/// form has then is read next.
+pub(super) fn read_ca(wb: &mut Workbench, again: bool) {
+    let Some(f) = st(wb).form.as_mut() else { return };
+    let Some(path) = f.draft.ca_file.clone() else {
+        f.ca = None;
+        return;
+    };
+    if !again && f.ca.as_ref().is_some_and(|(p, _)| *p == path) {
+        return;
+    }
+    f.ca = Some((path.clone(), CaShown::Reading));
+    let id = f.id;
+    if !st(wb).ca_reader.busy {
+        start_read(wb, id, path);
+    }
+}
+
+fn start_read(wb: &mut Workbench, id: u64, path: String) {
+    let waker = wb.waker.clone();
+    let r = &mut st(wb).ca_reader;
+    if r.tx.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        r.tx = Some(tx);
+        r.rx = Some(rx);
+    }
+    let Some(tx) = r.tx.clone() else { return };
+    let p = path.clone();
+    let spawned = std::thread::Builder::new().name("ferrum-vault-ca".into()).spawn(move || {
+        let digest = ferrum_vault::seal::ca_digest(Path::new(&p)).ok();
+        let _ = tx.send((id, p, digest));
+        waker();
+    });
+    match spawned {
+        Ok(_) => r.busy = true,
+        Err(_) => {
+            if let Some(f) = st(wb).form.as_mut().filter(|f| f.id == id) {
+                f.ca = Some((path, CaShown::Unreadable));
+            }
+        }
+    }
+}
+
+/// The CA reads that finished (from the vault's wake): shown on the form they were for,
+/// when it still shows that path; then the path the form has now, if it waits for a read.
+pub(super) fn on_wake(wb: &mut Workbench) -> bool {
+    let mut any = false;
+    while let Some(Ok((id, path, digest))) = st(wb).ca_reader.rx.as_ref().map(Receiver::try_recv) {
+        any = true;
+        st(wb).ca_reader.busy = false;
+        if let Some(f) = st(wb).form.as_mut().filter(|f| f.id == id)
+            && f.ca.as_ref().is_some_and(|(p, s)| *p == path && *s == CaShown::Reading)
+        {
+            f.ca = Some((path, digest.map_or(CaShown::Unreadable, CaShown::Digest)));
+        }
+    }
+    if any && !st(wb).ca_reader.busy {
+        let next = st(wb).form.as_ref().and_then(|f| match &f.ca {
+            Some((p, CaShown::Reading)) => Some((f.id, p.clone())),
+            _ => None,
+        });
+        if let Some((id, p)) = next {
+            start_read(wb, id, p);
+        }
+    }
+    any
+}
+
+/// A new snapshot: the open form follows it.
+pub(super) fn on_snapshot(wb: &mut Workbench) {
+    let c = st(wb);
+    let (Some(snap), Some(f)) = (c.snap.clone(), c.form.as_mut()) else { return };
+    f.sync_snapshot(&snap);
+}
+
+// ------------------------------------------------------------------ the OpenAPI document
+
+/// The OpenAPI documents being read and the last `cut` sentence of each template.
+#[derive(Default)]
+pub struct DocUi {
+    pub busy: BTreeSet<String>,
+    pub cut: BTreeMap<String, String>,
+    /// The template a Choose File... dialog is open for.
+    pub file_for: Option<String>,
+}
+
+/// The open form, when it edits `template`.
+fn form_of<'a>(wb: &'a mut Workbench, template: &str) -> Option<&'a mut TemplateForm> {
+    st(wb).form.as_mut().filter(|f| f.original.as_deref() == Some(template))
+}
+
+/// Bring the open form's OpenAPI state in line with [`DocUi`].
+fn doc_state(wb: &mut Workbench) {
+    let c = st(wb);
+    let Some(f) = c.form.as_mut() else { return };
+    let Some(name) = f.original.clone() else { return };
+    f.doc_busy = c.openapi.busy.contains(&name);
+    f.doc_cut = c.openapi.cut.get(&name).cloned();
+}
+
+/// The template a `vault.openApi.*` command is for: its `template`, else the open form's.
+fn doc_template(wb: &Workbench, a: &Value) -> Option<String> {
+    a.get("template").and_then(Value::as_str).map(str::to_string).or_else(|| wb.agent.custom.vault.form.as_ref().and_then(|f| f.original.clone()))
+}
+
+/// The arguments may answer the dialogs only under the test-only `vault.test.confirmed`:
+/// a keybinding, the palette or any other caller gets the dialogs.
+fn scripted(wb: &Workbench) -> bool {
+    wb.agent.custom.vault.test_confirmed
+}
+
+/// Attach the document of `source` to `template` (through the unlock step). The service
+/// reads, masks and reduces it on a worker; its refusal is shown on the form's OpenAPI row.
+fn attach(wb: &mut Workbench, cx: &mut Cx, template: String, source: OpenApiSource) {
+    super::unlock::with_vault(wb, cx, move |wb, _cx| {
+        if st(wb).openapi.busy.contains(&template) {
+            return;
+        }
+        st(wb).openapi.busy.insert(template.clone());
+        if let Some(f) = form_of(wb, &template)
+            && f.error.as_ref().is_some_and(|(e, _)| e == DOC_ROW)
+        {
+            f.error = None;
+        }
+        doc_state(wb);
+        let t = template.clone();
+        super::send(wb, Command::AttachOpenApi { template, source }, move |wb, _cx, r| {
+            st(wb).openapi.busy.remove(&t);
+            match r {
+                Ok(Outcome::OpenApi { cut, .. }) => {
+                    match cut {
+                        Some(c) => st(wb).openapi.cut.insert(t.clone(), c),
+                        None => st(wb).openapi.cut.remove(&t),
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => match form_of(wb, &t) {
+                    Some(f) => f.error = Some((DOC_ROW.into(), sentence(&e.message))),
+                    None => super::fail(wb, &e),
+                },
+            }
+            doc_state(wb);
+        });
+    });
+}
+
+/// `vault.openApi.chooseFile {"template"}`: the system open dialog (local, as Import
+/// Keys'); the chosen path goes to the service, which reads it (no file IO here).
+fn choose_file(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    let Some(template) = doc_template(wb, a) else { return };
+    if scripted(wb)
+        && let Some(p) = a.get("path").and_then(Value::as_str)
+    {
+        attach(wb, cx, template, OpenApiSource::File(PathBuf::from(p)));
+        return;
+    }
+    st(wb).openapi.file_for = Some(template);
+    crate::dialogs::openapi_document(wb, cx);
+}
+
+/// The dialog's file (`Purpose::OpenApiDocument`): attached to the template it was opened for.
+pub fn file_chosen(wb: &mut Workbench, cx: &mut Cx, path: PathBuf) {
+    let Some(template) = st(wb).openapi.file_for.take() else { return };
+    attach(wb, cx, template, OpenApiSource::File(path));
+}
+
+/// The dialog was closed without a file.
+pub fn file_cancelled(wb: &mut Workbench) {
+    st(wb).openapi.file_for = None;
+}
+
+/// `vault.openApi.fromUrl {"template"}`: the URL (a Quick Input step), then, when it is under
+/// an instance's base URL, the keys pick at the row. `vault.openApi.refresh`: the stored URL
+/// again (shown, to be confirmed), the keys asked again; a stored file is read again.
+fn from_url(wb: &mut Workbench, cx: &mut Cx, a: &Value, refresh: bool) {
+    let Some(template) = doc_template(wb, a) else { return };
+    if scripted(wb)
+        && let Some(url) = a.get("url").and_then(Value::as_str)
+    {
+        let keys_of = a.get("keys").and_then(Value::as_str).and_then(|k| Reference::parse(k).ok());
+        attach(wb, cx, template, OpenApiSource::Url { url: url.to_string(), keys_of });
+        return;
+    }
+    let mut initial = String::new();
+    if refresh {
+        let stored = st(wb).snap.as_ref().and_then(|s| s.connections.template(&template)).and_then(|t| t.openapi.as_ref()).map(|o| o.source.clone());
+        let Some(source) = stored.filter(|s| !s.is_empty()) else { return };
+        let lower = source.get(..8).unwrap_or(&source).to_ascii_lowercase();
+        if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+            attach(wb, cx, template, OpenApiSource::File(PathBuf::from(source)));
+            return;
+        }
+        initial = source;
+    }
+    let button = if refresh { "openapi.refresh" } else { "openapi.url" };
+    super::prompt(wb, "The OpenAPI document's URL (https://...)", &initial, None, move |wb, cx, url| {
+        let url = url.trim().to_string();
+        if !url.is_empty() {
+            keys_step(wb, cx, template, url, button);
+        }
+    });
+}
+
+/// The instances of `template` whose base URL (as the files have it; the service checks the
+/// sealed copy again) has `url` under it, and that have keys.
+fn offers(snap: &Snapshot, template: &str, url: &str) -> Vec<Reference> {
+    let Some(t) = snap.connections.template(template) else { return Vec::new() };
+    let under = |i: &Instance| {
+        let Ok(b) = t.effective_base_url(i) else { return false };
+        let Ok(base) = parse_base(&b, t.allow_http) else { return false };
+        document_url(url, t.allow_http, Some((&base, t.allow_encoded_slash))).is_ok()
+    };
+    snap.connections.instances_of(template).filter(|i| !i.fields_set.is_empty() && under(i)).map(Instance::reference).collect()
+}
+
+/// The keys choice: none to offer, the document is fetched without keys; else a pick
+/// opened at the button (anchored).
+fn keys_step(wb: &mut Workbench, cx: &mut Cx, template: String, url: String, button: &str) {
+    let refs = st(wb).snap.as_ref().map(|s| offers(s, &template, &url)).unwrap_or_default();
+    if refs.is_empty() {
+        attach(wb, cx, template, OpenApiSource::Url { url, keys_of: None });
+        return;
+    }
+    let mut items = vec![crate::quick_input::QuickItem { label: "Without keys".into(), id: String::new(), ..Default::default() }];
+    for r in &refs {
+        items.push(crate::quick_input::QuickItem { label: format!("Use the keys of {r}"), id: r.to_string(), ..Default::default() });
+    }
+    let id = st(wb).form.as_ref().filter(|f| f.original.as_deref() == Some(template.as_str())).map(|f| f.id);
+    let pick = move |wb: &mut Workbench, cx: &mut Cx, it: &crate::quick_input::QuickItem| {
+        let keys_of = (!it.id.is_empty()).then(|| Reference::parse(&it.id).ok()).flatten();
+        attach(wb, cx, template, OpenApiSource::Url { url, keys_of });
+    };
+    match id.and_then(|_| super::form_view::rect_of(wb, button)) {
+        Some(anchor) => {
+            crate::dropdown::open(wb, anchor, None, items, Box::new(pick));
+            cx.request_redraw();
+        }
+        // the form is not on screen: the Quick Pick
+        None => super::pick(wb, "The keys to send with the request", items, pick),
+    }
+}
+
+/// `vault.openApi.remove {"template"}`.
+fn remove_doc(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    let Some(template) = doc_template(wb, a) else { return };
+    super::unlock::with_vault(wb, cx, move |wb, _cx| {
+        let t = template.clone();
+        super::send(wb, Command::RemoveOpenApi { template }, move |wb, _cx, r| match r {
+            Ok(_) => {
+                st(wb).openapi.cut.remove(&t);
+                if let Some(f) = form_of(wb, &t)
+                    && f.error.as_ref().is_some_and(|(e, _)| e == DOC_ROW)
+                {
+                    f.error = None;
+                }
+                doc_state(wb);
+            }
+            Err(e) => match form_of(wb, &t) {
+                Some(f) => f.error = Some((DOC_ROW.into(), sentence(&e.message))),
+                None => super::fail(wb, &e),
+            },
+        });
+    });
+}
+
+/// A button of the OpenAPI row (`openapi.file`, `.url`, `.refresh`, `.remove`) of the open form.
+pub(super) fn doc_button(wb: &mut Workbench, cx: &mut Cx, id: &str) {
+    let Some(template) = st(wb).form.as_ref().filter(|f| !f.doc_busy).and_then(|f| f.original.clone()) else { return };
+    let a = json!({"template": template});
+    match id {
+        "openapi.file" => choose_file(wb, cx, &a),
+        "openapi.url" => from_url(wb, cx, &a, false),
+        "openapi.refresh" => from_url(wb, cx, &a, true),
+        "openapi.remove" => remove_doc(wb, cx, &a),
+        _ => {}
+    }
+}
+
 /// Register the form's commands.
 pub fn register(wb: &mut Workbench) {
+    for c in commands() {
+        wb.commands.register(c);
+    }
+}
+
+/// The form's commands (the registry drops the test-only ones outside `--script`).
+fn commands() -> Vec<crate::commands::Command> {
     use crate::commands::Command as Cmd;
-    wb.commands.register(
+    vec![
         Cmd::new("vault.addTemplate", "Add Connection Template...", |wb, cx, _| {
             super::ensure_started(wb);
             open(wb, cx, TemplateForm::new());
         })
         .category("Vault"),
-    );
-    wb.commands.register(Cmd::new("vault.edit", "Edit Connection...", |wb, cx, a| edit(wb, cx, a, None)).hidden());
-    wb.commands.register(Cmd::new("vault.openNotes", "Open API Notes", |wb, cx, a| edit(wb, cx, a, Some("notes"))).hidden());
-    wb.commands.register(Cmd::new("vault.form.set", "Set Connection Template Field", |wb, _cx, a| form_set(wb, a)).hidden());
-    wb.commands.register(Cmd::new("vault.form.save", "Save Connection Template", |wb, _cx, _| save(wb)).hidden());
-    wb.commands.register(
+        Cmd::new("vault.edit", "Edit Connection...", |wb, cx, a| edit(wb, cx, a, None)).hidden(),
+        Cmd::new("vault.openNotes", "Open API Notes", |wb, cx, a| edit(wb, cx, a, Some("notes"))).hidden(),
+        // test-only: no keybinding can set a draft field; the form view
+        // calls `form_set` itself
+        Cmd::new("vault.form.set", "Set Connection Template Field", |wb, _cx, a| form_set(wb, a)).test_only(),
+        Cmd::new("vault.form.save", "Save Connection Template", |wb, _cx, _| save(wb)).hidden(),
+        Cmd::new("vault.openApi.chooseFile", "Attach OpenAPI Document from File...", choose_file).hidden(),
+        Cmd::new("vault.openApi.fromUrl", "Attach OpenAPI Document from URL...", |wb, cx, a| from_url(wb, cx, a, false)).hidden(),
+        Cmd::new("vault.openApi.refresh", "Refresh OpenAPI Document", |wb, cx, a| from_url(wb, cx, a, true)).hidden(),
+        Cmd::new("vault.openApi.remove", "Remove OpenAPI Document", remove_doc).hidden(),
         Cmd::new("vault.form.cancel", "Cancel Connection Template", |wb, _cx, _| {
             st(wb).form = None;
         })
         .hidden(),
-    );
+    ]
 }
 
 /// `/vault/form`: the open form's dump, else null.
@@ -1160,4 +1636,70 @@ mod tests {
         assert!(!f.changed(), "back as it was");
     }
 
+
+    #[test]
+    fn a_bound_key_finds_no_vault_form_set() {
+        // Outside `--script` the command does not exist, so a keybinding
+        // bound to it gets "command 'vault.form.set' not found" and changes nothing
+        let mut r = crate::commands::CommandRegistry::default();
+        for c in commands() {
+            r.register(c);
+        }
+        assert!(r.get("vault.form.set").is_none(), "registered in a normal window");
+        for id in ["vault.form.save", "vault.form.cancel", "vault.edit", "vault.openApi.chooseFile", "vault.openApi.fromUrl", "vault.openApi.refresh", "vault.openApi.remove"] {
+            assert!(r.get(id).is_some(), "{id}");
+        }
+        let mut r = crate::commands::CommandRegistry::default();
+        r.test_mode = true;
+        for c in commands() {
+            r.register(c);
+        }
+        assert!(r.get("vault.form.set").is_some(), "scripted tests keep it");
+    }
+
+    #[test]
+    fn the_openapi_row_shows_no_user_info_and_a_files_name() {
+        assert_eq!(source_shown("https://user:pw@api.example.com/v1/openapi.json#x"), "https://api.example.com/v1/openapi.json");
+        assert_eq!(source_shown("http://u@127.0.0.1:8080/a?b=c"), "http://127.0.0.1:8080/a?b=c");
+        assert_eq!(source_shown("/home/me/docs/orders.json"), "orders.json");
+        assert_eq!(source_shown("C:\\docs\\orders.json"), "orders.json");
+        assert_eq!(source_shown("a\u{7}b.json"), "a?b.json");
+        assert_eq!(doc_text(None), "none");
+        let r = OpenApiRef { source: "/x/api.json".into(), fetched: Some("2026-12-01T10:00:00Z".into()), sha256: Some("ab".into()), operations: Some(212), extra: Map::new() };
+        assert_eq!(doc_text(Some(&r)), "api.json \u{b7} 212 operations \u{b7} fetched 2026-12-01");
+    }
+
+    #[test]
+    fn the_ca_row_says_when_the_file_no_longer_matches_the_sealed_digest() {
+        use ferrum_vault::seal::Drift;
+        let mut t = filled().validate(&empty()).unwrap();
+        t.ca_file = Some("/c/ca.pem".into());
+        let mut s = snap(std::slice::from_ref(&t), &[]);
+        let mut f = TemplateForm::edit(&t);
+        f.ca = Some(("/c/ca.pem".into(), CaShown::Digest("b".repeat(64))));
+        f.sync_snapshot(&s);
+        assert_eq!(f.ca_text(), format!("SHA-256 {}", "b".repeat(16)), "matches: the digest only");
+        s.drift.push(Drift { what: "orders: CA file content".into(), was: format!("/c/ca.pem {}", "a".repeat(64)), now: format!("/c/ca.pem {}", "b".repeat(64)), hash: String::new(), changed: true, grants_access: false, has_keys: false, removes_keys: false });
+        f.sync_snapshot(&s);
+        assert!(f.ca_text().ends_with(&format!("The file on disk no longer matches the sealed digest (sealed: SHA-256 {}).", "a".repeat(16))), "{}", f.ca_text());
+        // another path in the draft: the sealed digest of the old one is not about it
+        f.set("ca_file", &json!("/c/other.pem")).unwrap();
+        f.sync_snapshot(&s);
+        assert_eq!(f.ca_sealed, None);
+    }
+
+    #[test]
+    fn the_draft_follows_the_services_openapi_reference() {
+        let t = filled().validate(&empty()).unwrap();
+        let mut f = TemplateForm::edit(&t);
+        f.set("description", &json!("changed")).unwrap();
+        let mut with = t.clone();
+        with.openapi = Some(OpenApiRef { source: "/x/api.json".into(), fetched: None, sha256: Some("ab".into()), operations: Some(2), extra: Map::new() });
+        f.sync_snapshot(&snap(std::slice::from_ref(&with), &[]));
+        assert_eq!(f.draft.openapi, with.openapi);
+        assert_eq!(f.draft.description, "changed", "the user's edits stay");
+        f.set("description", &json!(t.description.clone())).unwrap();
+        assert!(!f.changed(), "an attach is not a change of the form");
+        assert!(f.set("openapi", &json!(null)).is_err(), "no field sets it");
+    }
 }

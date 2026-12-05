@@ -6,8 +6,9 @@
 //!   before it is painted. Text wraps by a character estimate, as the view's detail lines do.
 //! * Only the focused row has a live control (one `TextInput`, one `TextArea`); the other
 //!   rows are painted from the model's values. Every change of a text row goes through
-//!   `vault.form.set` (so the plain-HTTP question and the refusals apply); the `.add`
-//!   rows set on Enter.
+//!   `forms::form_set` (so the plain-HTTP question and the refusals apply; called directly,
+//!   so `vault.form.set` can stay test-only); the `.add` rows set on Enter.
+//! * The OpenAPI row: its value and note as text, its four buttons on a wrapped line.
 //! * No timer: the caret is the `TextInput` / `TextArea` one, as everywhere in the view.
 //! * Auth rows are field NAMES; no secret is ever in the form.
 
@@ -250,6 +251,41 @@ fn layout(f: &TemplateForm, fv: &FormView, m: &Metrics, width: f32) -> (Vec<Plac
             while i < rows.len() && rows[i].id.starts_with(&prefix) {
                 i += 1;
             }
+            continue;
+        }
+        // the OpenAPI document: its value and note, then its buttons on a wrapped line
+        if r.id == forms::DOC_ROW {
+            l.put(Rect::new(x, l.y, cw, label_h), Piece::Label(r.label.clone()), None);
+            l.y += label_h;
+            let vh = m.px(18.0);
+            for line in wrap(&r.value, chars) {
+                l.put(Rect::new(x, l.y, cw, vh), Piece::Value(line), None);
+                l.y += vh;
+            }
+            match error_of(&r.id) {
+                Some(e) => l.lines(x, &e, true),
+                None if !r.hint.is_empty() => l.lines(x, &r.hint, false),
+                None => {}
+            }
+            l.y += m.px(4.0);
+            let bh = m.px(26.0);
+            let mut bx = x;
+            for b in rows.iter().filter(|b| b.id.starts_with("openapi.")) {
+                let bw = (b.label.chars().count() as f32 * m.ui * 0.55 + m.px(20.0)).min(cw);
+                if bx > x && bx + bw > x + cw {
+                    bx = x;
+                    l.y += bh + m.px(4.0);
+                }
+                let br = Rect::new(bx, l.y, bw, bh);
+                l.put(br, Piece::Row(b.clone()), Some((br, hit_of(b))));
+                bx += bw + gap;
+            }
+            l.y += bh + gap;
+            i += 1;
+            continue;
+        }
+        if r.id.starts_with("openapi.") {
+            i += 1;
             continue;
         }
         // the methods: check boxes on one wrapped line
@@ -612,6 +648,12 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
                             view_kit::focus_ring(scene, &th, &m, r, m.px(6.0));
                         }
                     }
+                    FieldKind::Button if row.id.starts_with("openapi.") => {
+                        secondary_button(scene, cx, &th, &m, r, &row.label, hovered, !row.read_only);
+                        if ring {
+                            view_kit::focus_ring(scene, &th, &m, r, m.px(8.0));
+                        }
+                    }
                     FieldKind::Button => {
                         let icon = match row.id.rsplit('.').next() {
                             Some("up") => Icon::ArrowUp,
@@ -669,8 +711,9 @@ fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, 
 
 // ------------------------------------------------------------------ actions
 
-fn set(wb: &mut Workbench, cx: &mut Cx, field: &str, value: Value) {
-    wb.run_command(cx, "vault.form.set", &json!({"field": field, "value": value}));
+/// Set a field: `forms::form_set` itself, not the (test-only) command.
+fn set(wb: &mut Workbench, _cx: &mut Cx, field: &str, value: Value) {
+    forms::form_set(wb, &json!({"field": field, "value": value}));
 }
 
 /// The form's error is on `field` (a refusal of the last set).
@@ -685,6 +728,7 @@ fn act(wb: &mut Workbench, cx: &mut Cx, r: &FormRow) {
     }
     match &r.kind {
         FieldKind::Switch | FieldKind::Check => set(wb, cx, &r.id, json!(r.value != "true")),
+        FieldKind::Button if r.id.starts_with("openapi.") => forms::doc_button(wb, cx, &r.id),
         FieldKind::Button => set(wb, cx, &r.id, Value::Null),
         FieldKind::Pick(options) => {
             let items = options.iter().map(|o| QuickItem { label: o.clone(), id: o.clone(), ..Default::default() }).collect();
@@ -696,7 +740,13 @@ fn act(wb: &mut Workbench, cx: &mut Cx, r: &FormRow) {
 }
 
 fn save(wb: &mut Workbench, cx: &mut Cx) {
-    wb.run_command(cx, "vault.form.save", &json!({}));
+    forms::save(wb);
+    cx.request_redraw();
+}
+
+/// The last paint's rect of row `id` (an anchored pick opens there).
+pub(super) fn rect_of(wb: &Workbench, id: &str) -> Option<Rect> {
+    wb.agent.custom.vault.form_view.rects.iter().find(|(x, _)| x == id).map(|(_, r)| *r)
 }
 
 /// Cancel: the form closes (asking first when it changed).

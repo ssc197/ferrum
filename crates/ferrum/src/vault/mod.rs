@@ -85,6 +85,10 @@ pub struct VaultUi {
     /// `vault.focusFilter` asked for the filter box (taken at paint).
     pub focus_filter: bool,
     pub form: Option<forms::TemplateForm>,
+    /// The CA file digest reads of the template form (off the UI thread).
+    pub ca_reader: forms::CaReader,
+    /// The OpenAPI documents being read, and the last attach's `cut` of each template.
+    pub openapi: forms::DocUi,
     pub form_view: form_view::FormView,
     pub tests: testing::Tests,
     pub import: import::ImportUi,
@@ -252,6 +256,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     c.off_locked.clear();
                 }
                 c.snap = Some(s);
+                forms::on_snapshot(wb);
                 for n in new {
                     wb.notify(Level::Warning, &n);
                 }
@@ -272,6 +277,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 pub fn on_wake_all(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut any = on_wake(wb, cx);
     any |= import::on_wake(wb, cx);
+    any |= forms::on_wake(wb);
     if wb.features.on(crate::features::Feature::Vault) {
         any |= crate::agent::customize::progress::tick(wb, cx);
     }
@@ -476,7 +482,12 @@ pub fn secret_prompt(wb: &mut Workbench, message: &str, check: Option<crate::qui
 
 fn vault_quick(q: &crate::quick_input::QuickInput) -> bool {
     use crate::quick_input::QuickMode;
-    q.owner == Some(OWNER) || matches!(&q.mode, QuickMode::Path(d) if d.purpose == crate::dialogs::Purpose::ImportKeys)
+    q.owner == Some(OWNER) || matches!(&q.mode, QuickMode::Path(d) if vault_purpose(d.purpose))
+}
+
+/// A file dialog Vault opened (a key file, an OpenAPI document).
+fn vault_purpose(p: crate::dialogs::Purpose) -> bool {
+    matches!(p, crate::dialogs::Purpose::ImportKeys | crate::dialogs::Purpose::OpenApiDocument)
 }
 
 fn vault_modal(m: &crate::modal::Modal) -> bool {
@@ -511,7 +522,7 @@ pub fn in_use(wb: &Workbench) -> InUse {
         prompt: wb.quick.as_ref().is_some_and(vault_quick)
             || wb.modal.as_ref().is_some_and(vault_modal)
             || wb.modal_queue.iter().any(vault_modal)
-            || wb.dialogs.pending_purpose() == Some(crate::dialogs::Purpose::ImportKeys),
+            || wb.dialogs.pending_purpose().is_some_and(vault_purpose),
         form: c.form.as_ref().is_some_and(|f| f.changed()),
         import: c.import.stage == import::Stage::Applying,
         tests: testing::running(wb),
@@ -532,7 +543,7 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
             crate::quick_input::cancel(wb, cx);
             any = true;
         }
-        if wb.dialogs.pending_purpose() == Some(crate::dialogs::Purpose::ImportKeys) {
+        if wb.dialogs.pending_purpose().is_some_and(vault_purpose) {
             crate::dialogs::cancel_open(wb);
             any = true;
         }

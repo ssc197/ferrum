@@ -250,14 +250,19 @@ pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<Q
     wb.dropdown = Some(d);
 }
 
-/// Close without a change; the focus goes back to the composer.
+/// Close without a change; the focus goes back to the composer (a dropdown of no chat
+/// control, the Vault form's, leaves the focus where it is).
 pub fn cancel(wb: &mut Workbench, cx: &mut Cx) {
-    if wb.dropdown.take().is_some() {
-        back_to_composer(wb, cx);
+    if let Some(d) = wb.dropdown.take() {
+        back_to_composer(wb, cx, d.owner.is_some());
     }
 }
 
-fn back_to_composer(wb: &mut Workbench, cx: &mut Cx) {
+fn back_to_composer(wb: &mut Workbench, cx: &mut Cx, chat: bool) {
+    if !chat {
+        cx.request_redraw();
+        return;
+    }
     wb.agent.focus_input = true;
     wb.focus_aux(cx);
     cx.request_redraw();
@@ -270,7 +275,7 @@ fn choose(wb: &mut Workbench, cx: &mut Cx, pos: usize) {
         return;
     };
     let cb = d.on_pick.take();
-    back_to_composer(wb, cx);
+    back_to_composer(wb, cx, d.owner.is_some());
     if let Some(cb) = cb {
         cb(wb, cx, &it);
     }

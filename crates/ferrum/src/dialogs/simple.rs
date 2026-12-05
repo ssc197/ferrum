@@ -189,6 +189,7 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx, purpose: Purpose, start: Option<&Pa
         Purpose::SaveAs(_) => "Save As".into(),
         Purpose::InstallComponent => "Install Components from File".into(),
         Purpose::InstallComponentFolder => "Install Components from Folder".into(),
+        Purpose::OpenApiDocument => "Attach OpenAPI Document".into(),
         Purpose::ImportKeys => "Import Keys".into(),
     };
     if let Some(r) = select {
@@ -292,7 +293,7 @@ pub fn items(wb: &mut Workbench, text: &str) -> (Vec<QuickItem>, String) {
         msg = match d.purpose {
             Purpose::OpenFolder | Purpose::InstallComponentFolder => "Tab completes; Enter selects the highlighted folder.".into(),
             Purpose::OpenFile | Purpose::InstallComponent => "Tab completes; Enter opens a file or enters a folder.".into(),
-            Purpose::ImportKeys => "Tab completes; Enter selects the file or enters a folder.".into(),
+            Purpose::ImportKeys | Purpose::OpenApiDocument => "Tab completes; Enter selects the file or enters a folder.".into(),
             Purpose::SaveAs(_) => "Type a file name; Tab completes; Enter saves.".into(),
         };
     }
@@ -403,6 +404,8 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
     let eff = match purpose {
         Purpose::InstallComponent => Purpose::OpenFile,
         Purpose::InstallComponentFolder => Purpose::OpenFolder,
+        // an OpenAPI document is chosen like a key file (a local file, its folder not kept)
+        Purpose::OpenApiDocument => Purpose::ImportKeys,
         p => p,
     };
     let next = match (&item, eff) {
@@ -432,7 +435,7 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
             (Some(p), Purpose::OpenFile | Purpose::ImportKeys) if p.is_dir() => Next::Goto(format!("{}{}", text, if text.ends_with(['/', '\\']) { "" } else { std::path::MAIN_SEPARATOR_STR })),
             (Some(p), Purpose::SaveAs(_)) if !seg.is_empty() && !p.is_dir() => Next::Pick(p.clone()),
             (Some(_), Purpose::SaveAs(_)) => Next::Stay("Type a file name."),
-            (Some(_), Purpose::OpenFile | Purpose::InstallComponent | Purpose::ImportKeys) => Next::Stay("That file does not exist."),
+            (Some(_), Purpose::OpenFile | Purpose::InstallComponent | Purpose::ImportKeys | Purpose::OpenApiDocument) => Next::Stay("That file does not exist."),
             (Some(_), Purpose::OpenFolder | Purpose::InstallComponentFolder) => Next::Stay("That is not an existing folder."),
             (None, _) => Next::Stay("Type an absolute path."),
         },
@@ -442,7 +445,7 @@ pub fn accept(wb: &mut Workbench, cx: &mut Cx, q: QuickInput) {
             // The hook would report a cancel: this is an answer.
             let dir = if purpose.is_folder() { Some(p.as_path()) } else { p.parent() };
             // the folder of a key file is not remembered
-            if let Some(dir) = dir.filter(|d| d.is_dir() && purpose != Purpose::ImportKeys) {
+            if let Some(dir) = dir.filter(|d| d.is_dir() && !matches!(purpose, Purpose::ImportKeys | Purpose::OpenApiDocument)) {
                 wb.store.state.last_dialog_dir = Some(dir.to_path_buf());
             }
             drop(q);
@@ -544,7 +547,7 @@ fn accept_remote(wb: &mut Workbench, cx: &mut Cx, q: QuickInput, item: Option<Qu
             }
         }
         // never reached (Import Keys always uses the local dialog); a key file is never opened
-        Purpose::ImportKeys => {}
+        Purpose::ImportKeys | Purpose::OpenApiDocument => {}
         _ => wb.open_host_file(cx, &crate::host::HostPath::Remote(p), crate::workbench::OpenOptions::default()),
     }
     cx.request_redraw();
