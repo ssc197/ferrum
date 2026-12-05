@@ -37,10 +37,14 @@ fn reference(s: &str) -> Reference {
     Reference::parse(s).unwrap()
 }
 
-/// The fixture keys of `r` (`n` its place in the list): the leak oracle `zq7canary` in each.
+/// The fixture keys of `r` (`n` its place in the list): the leak oracle `zq7canary` in each,
+/// and characters that percent-encoding and JSON escaping change (`/ + " \ %`).
 fn keys(n: usize) -> [(String, String); 2] {
-    [("public_key".into(), format!("pk-zq7canary-{n}-0123456789")), ("secret_key".into(), format!("sk-zq7canary-{n}-0123456789"))]
+    [("public_key".into(), format!("pk-zq7canary-{n}-01/23+45%67")), ("secret_key".into(), format!("sk-zq7canary-{n}-01/23+45\"67\\89%ab"))]
 }
+
+/// The `orders` instance's token.
+const TOKEN: &str = "tk-zq7canary-99-01/23+45\"67\\89%ab";
 
 fn catalogs() -> Template {
     serde_json::from_value(json!({
@@ -170,7 +174,7 @@ impl Fx {
             }
         }
         f.run(save_t(orders())).unwrap();
-        f.run(save_i(Instance::new(&reference("orders/secretshop/stage")), &[("token".into(), "tk-zq7canary-99-0123456789".into())])).unwrap();
+        f.run(save_i(Instance::new(&reference("orders/secretshop/stage")), &[("token".into(), TOKEN.into())])).unwrap();
         f.run(folder("catalogs", true)).unwrap();
         f
     }
@@ -233,6 +237,17 @@ fn doc_of(paths: &[&str], description: &str) -> Reduced {
     openapi::reduce(&serde_json::to_vec(&json!({"openapi": "3.0.0", "info": {"title": "t", "version": "1"}, "paths": p})).unwrap()).unwrap()
 }
 
+/// The member names of an object, sorted.
+fn members(v: &Value) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().unwrap_or_else(|| panic!("not an object: {v}")).keys().map(String::as_str).collect();
+    k.sort();
+    k
+}
+
+const SUMMARY: [&str; 8] = ["description", "environments", "has_notes", "has_openapi", "methods", "name", "projects", "reference_format"];
+const ROW: [&str; 6] = ["connection", "label", "protected", "reads", "ready", "vars"];
+const RULES: [&str; 7] = ["agent_headers", "allow_encoded_slash", "limits", "methods", "protected", "read_posts", "reads"];
+
 fn text(v: &Value) -> String {
     serde_json::to_string(v).unwrap()
 }
@@ -256,6 +271,12 @@ fn the_summary_lists_only_templates_on_for_the_folder() {
     let ts = v["templates"].as_array().unwrap();
     assert_eq!(ts.len(), 1, "{v}");
     let t = &ts[0];
+    // Exactly these members: nothing of the whole Template (base URL, headers, auth) slips in.
+    assert_eq!(members(&v), ["off_in_this_folder", "templates"]);
+    assert_eq!(members(t), SUMMARY);
+    for e in t["environments"].as_array().unwrap() {
+        assert_eq!(members(e), ["name", "protected", "reads"]);
+    }
     assert_eq!(t["name"], "catalogs");
     assert_eq!(t["description"], "Catalog services");
     assert_eq!(t["reference_format"], "catalogs/<project>/<environment>");
@@ -303,6 +324,8 @@ fn template_alone_gives_project_names_and_pages() {
             args["cursor"] = json!(c);
         }
         let v = ok(f.list(args));
+        assert_eq!(members(&v), ["next_cursor", "off_in_this_folder", "project_names", "templates"]);
+        assert_eq!(members(&v["templates"][0]), SUMMARY);
         let got: Vec<String> = v["project_names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
         assert_eq!(got.len(), want, "page {page}");
         names.extend(got);
@@ -322,6 +345,17 @@ fn instances_say_ready_or_why_not() {
     assert_eq!(v["next_cursor"], Value::Null);
     let rows = v["instances"].as_array().unwrap();
     let row = |c: &str| rows.iter().find(|r| r["connection"] == c).unwrap_or_else(|| panic!("no {c} in {v}")).clone();
+    assert_eq!(members(&v), ["instances", "next_cursor", "total"]);
+    for r in rows {
+        // Exactly these members (and `why` when not ready): nothing of the whole Instance
+        // (fields_set, base URL, plain values) slips in.
+        let mut want = ROW.to_vec();
+        if r["ready"] == false {
+            want.push("why");
+            want.sort();
+        }
+        assert_eq!(members(r), want, "{r}");
+    }
     assert_eq!(row("catalogs/catalog/stage"), json!({"connection": "catalogs/catalog/stage", "label": "Catalog", "protected": false, "reads": "allow", "ready": true, "vars": {"region": "eu"}}));
     assert_eq!(row("catalogs/catalog/tst")["reads"], "ask");
     let r = row(NO_KEYS);
@@ -393,6 +427,17 @@ fn describe_gives_notes_rules_and_the_labelled_index() {
     let v = ok(f.describe(json!({"template": "catalogs"})));
     assert_eq!(f.snaps, 0, "a hub call sends no snapshot");
     assert_eq!(v["notes"], "Call stage first. Never delete.");
+    let mut top = vec!["next_cursor", "notes", "openapi_note", "operations", "rules", "template"];
+    if doc.cut_note().is_some() {
+        top.push("openapi_cut");
+        top.sort();
+    }
+    assert_eq!(members(&v), top);
+    assert_eq!(members(&v["rules"]), RULES);
+    assert_eq!(members(&v["rules"]["limits"]), ["concurrent", "per_second", "timeout_secs"]);
+    for o in v["operations"].as_array().unwrap() {
+        assert_eq!(members(o), ["op", "summary"]);
+    }
     assert_eq!(
         v["rules"],
         json!({"methods": ["GET", "HEAD", "POST"], "reads": {"stage": "allow", "tst": "ask", "prod": "ask"}, "protected": ["prod"],
@@ -409,7 +454,7 @@ fn describe_gives_notes_rules_and_the_labelled_index() {
     let mut g = Fx::new();
     let v = ok(g.describe(json!({"template": "catalogs"})));
     no_document(&v);
-    assert!(v.get("operations").is_none() && v.get("openapi_note").is_none());
+    assert_eq!(members(&v), ["notes", "openapi", "rules", "template"]);
 }
 
 #[test]
@@ -418,6 +463,13 @@ fn describe_one_operation() {
     f.attach(&fixture());
     let v = ok(f.describe(json!({"template": "catalogs", "operation": "GET /prompts/{name}"})));
     assert_eq!(v["operation"]["op"], "GET /prompts/{name}");
+    let mut top = vec!["notes", "openapi_note", "operation", "rules", "template"];
+    if fixture().cut_note().is_some() {
+        top.push("openapi_cut");
+        top.sort();
+    }
+    assert_eq!(members(&v), top);
+    assert_eq!(members(&v["rules"]), RULES);
     assert_eq!(v["openapi_note"], OPENAPI_NOTE);
     assert!(v.get("operations").is_none());
     let (code, message) = err(f.describe(json!({"template": "catalogs", "operation": "GET /nope\u{202e}\u{0}"})));
@@ -562,16 +614,34 @@ fn a_hub_call_never_reaches_the_key_store() {
     assert!(items.loads().0 > before.0, "Load probes the key store as before");
 }
 
-/// Every form of `s` the leak check looks for.
+/// Every form of `s` the leak check looks for: plain, hex in both cases,
+/// base64 and URL-safe base64 (with and without padding) at the three alignments,
+/// percent-encoded, and JSON-escaped.
 fn needles(s: &str) -> Vec<String> {
-    let b64 = base64::engine::general_purpose::STANDARD;
-    let mut v = vec![s.to_string(), s.bytes().map(|b| format!("{b:02x}")).collect()];
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+    let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
+    let json = serde_json::to_string(s).unwrap();
+    let mut v = vec![s.to_string(), hex.to_uppercase(), hex, json[1..json.len() - 1].to_string()];
+    v.push(percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string());
+    for e in [STANDARD.encode(s), URL_SAFE.encode(s), URL_SAFE_NO_PAD.encode(s)] {
+        v.push(e);
+    }
     for pad in ["", "x", "xx"] {
-        let e = b64.encode(format!("{pad}{s}"));
-        // The middle that does not depend on what is around it.
-        v.push(e[4..e.len() - 4].to_string());
+        for e in [STANDARD.encode(format!("{pad}{s}")), URL_SAFE.encode(format!("{pad}{s}"))] {
+            // The middle that does not depend on what is around it.
+            v.push(e[4..e.len() - 4].to_string());
+        }
     }
     v
+}
+
+#[test]
+fn the_needles_differ_from_the_plain_key() {
+    let [_, (_, s)] = keys(1);
+    let n = needles(&s);
+    // the JSON-escaped and percent-encoded forms are forms of their own
+    assert!(n[3] != s && n[4] != s, "{n:?}");
+    assert!(n[3].contains("\\\"") && n[3].contains("\\\\") && n[4].contains("%2F") && n[4].contains("%2B") && n[4].contains("%25"), "{n:?}");
 }
 
 #[test]
@@ -586,7 +656,7 @@ fn tool_answers_hold_no_secret() {
         answers.push(f.describe(args));
     }
     let mut secrets: Vec<String> = (1..=9).flat_map(|n| keys(n).map(|(_, v)| v)).collect();
-    secrets.push("tk-zq7canary-99-0123456789".into());
+    secrets.push(TOKEN.into());
     for n in 1..=9 {
         let [(_, p), (_, s)] = keys(n);
         secrets.push(format!("{p}:{s}"));
@@ -655,4 +725,119 @@ fn the_document_is_read_once_and_cached() {
     f.run(Command::Lock).unwrap();
     f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     no_document(&ok(f.describe(json!({"template": "catalogs"}))));
+}
+
+#[test]
+fn a_document_that_does_not_match_is_read_once_until_it_changes() {
+    let mut f = Fx::new();
+    f.attach(&fixture());
+    let file = openapi::path(&f.root(), "catalogs").unwrap();
+    // Planted after the copy took its digest: refused, and not read again for every describe.
+    openapi::save(&f.root(), "catalogs", &doc_of(&["/planted"], "p")).unwrap();
+    let before = openapi::reads_of(&file);
+    for _ in 0..3 {
+        no_document(&ok(f.describe(json!({"template": "catalogs"}))));
+    }
+    assert_eq!(openapi::reads_of(&file) - before, 1, "a refused document is read once");
+    // Replaced: read again, once.
+    openapi::save(&f.root(), "catalogs", &doc_of(&["/planted", "/again"], "p")).unwrap();
+    for _ in 0..3 {
+        no_document(&ok(f.describe(json!({"template": "catalogs"}))));
+    }
+    assert_eq!(openapi::reads_of(&file) - before, 2, "a changed file is read once more");
+    // The sealed document put back: read and used (and kept: a later plant is not read).
+    openapi::save(&f.root(), "catalogs", &fixture()).unwrap();
+    assert_eq!(ops(&ok(f.describe(json!({"template": "catalogs"})))).len(), 6);
+    assert_eq!(openapi::reads_of(&file) - before, 3);
+    // Closing the vault forgets both caches: the refusal is read again, once.
+    openapi::save(&f.root(), "catalogs", &doc_of(&["/planted"], "p")).unwrap();
+    f.run(Command::Lock).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let n = openapi::reads_of(&file);
+    no_document(&ok(f.describe(json!({"template": "catalogs"}))));
+    no_document(&ok(f.describe(json!({"template": "catalogs"}))));
+    assert_eq!(openapi::reads_of(&file), n + 1);
+}
+
+#[test]
+fn unconfirmed_templates_and_instances_do_not_exist_for_agents() {
+    let mut f = Fx::new();
+    // Only in the files: a template turned on in folders.json, and an instance of catalogs.
+    let mut c = f.dir().load_connections().unwrap();
+    let mut ghost = orders();
+    ghost.name = "ghost".into();
+    ghost.base_url = "https://ghost.invalid/{project}/{env}".into();
+    c.add_template(ghost).unwrap();
+    c.upsert_instance(Instance::new(&reference("ghost/ghostproj/stage"))).unwrap();
+    c.upsert_instance(Instance::new(&reference("catalogs/zeta/stage"))).unwrap();
+    f.dir().save_connections(&c).unwrap();
+    let mut folders = f.dir().load_folders().unwrap();
+    folders.set_on("/w", "ghost", true);
+    f.dir().save_folders(&folders).unwrap();
+    let all = [
+        ok(f.list(json!({}))),
+        ok(f.list(json!({"project": "*"}))),
+        ok(f.list(json!({"template": "catalogs"}))),
+    ];
+    for v in &all {
+        let t = text(v);
+        assert!(!t.contains("ghost") && !t.contains("zeta"), "{t}");
+    }
+    assert_eq!(all[0]["off_in_this_folder"], 1, "the unconfirmed template is not counted either");
+    assert_eq!(all[1]["total"], 9);
+    // Never a nearest name.
+    for (r, word) in [(f.describe(json!({"template": "ghos"})), "ghost"), (f.list(json!({"project": "ghostpro"})), "ghost"), (f.list(json!({"project": "zet"})), "zeta")] {
+        let (code, message) = err(r);
+        assert_eq!(code, "unknown_connection");
+        let nearest = message.split_once("Nearest:").map(|(_, n)| n).unwrap_or("");
+        assert!(!nearest.contains(word), "{message}");
+    }
+    assert_eq!(err(f.describe(json!({"template": "ghost"}))).0, "unknown_connection");
+}
+
+#[test]
+fn a_template_changed_in_the_files_is_not_ready() {
+    let mut f = Fx::new();
+    let mut c = f.dir().load_connections().unwrap();
+    c.template_mut("catalogs").unwrap().description = "Planted".into();
+    f.dir().save_connections(&c).unwrap();
+    let v = ok(f.list(json!({"project": "catalog"})));
+    for r in v["instances"].as_array().unwrap() {
+        assert_eq!((r["ready"].clone(), r["why"].clone()), (json!(false), json!("it changed since you last confirmed it")), "{r}");
+    }
+    // The copy's description is the one given.
+    assert_eq!(ok(f.list(json!({})))["templates"][0]["description"], "Catalog services");
+}
+
+/// Size, modification time and content of a file (None: absent).
+fn file_state(p: &Path) -> Option<(u64, std::time::SystemTime, Vec<u8>)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().unwrap(), std::fs::read(p).unwrap()))
+}
+
+#[test]
+fn hub_calls_write_nothing() {
+    let mut f = Fx::new();
+    f.attach(&fixture());
+    let root = f.root();
+    // connections.json also holds each instance's last_test.
+    let files = [root.join("connections.json"), root.join("folders.json"), root.join(VAULT_FILE), openapi::path(&root, "catalogs").unwrap()];
+    let before: Vec<_> = files.iter().map(|p| file_state(p)).collect();
+    assert!(before.iter().all(Option::is_some));
+    let names = |d: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    let listing = names(&root);
+    for args in [json!({}), json!({"project": "*"}), json!({"template": "catalogs"}), json!({"project": "councl"})] {
+        f.list(args);
+    }
+    for args in [json!({"template": "catalogs"}), json!({"template": "catalogs", "operation": "GET /prompts"}), json!({"template": "nope"})] {
+        f.describe(args);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    let after: Vec<_> = files.iter().map(|p| file_state(p)).collect();
+    assert!(before == after, "a hub call changed a file");
+    assert_eq!(names(&root), listing);
 }

@@ -675,6 +675,19 @@ fn stamp(p: &Path) -> Stamp {
     std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
+/// A stored OpenAPI document's size, modification time and (Unix) inode, without following
+/// a link; `None` when there is no such entry.
+type DocStamp = Option<(u64, Option<SystemTime>, u64)>;
+
+fn doc_stamp(p: &Path) -> DocStamp {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((m.len(), m.modified().ok(), inode))
+}
+
 struct State {
     cfg: ServiceConfig,
     events: Sender<Event>,
@@ -722,6 +735,10 @@ struct State {
     /// The stored OpenAPI documents agents read: template → (the copy's `openapi.sha256`,
     /// the document read with `openapi::load_checked`). Cleared when the vault closes.
     docs: HashMap<String, (String, Arc<Reduced>)>,
+    /// The documents refused: template → (the copy's digest, the stamp of the file that was
+    /// read). Not read again until either changes, so a planted file costs one read, not one
+    /// per `describe`. Cleared with `docs`.
+    doc_misses: HashMap<String, (String, DocStamp)>,
     /// What the user is told once per run: sentences, no key material.
     notices: Vec<String>,
     /// The load's open to settle the key failed in this run: not tried again.
@@ -803,6 +820,7 @@ impl State {
             import: None,
             agent_call: false,
             docs: HashMap::new(),
+            doc_misses: HashMap::new(),
             notices: Vec::new(),
             settle_failed: false,
             followed: false,
@@ -1264,6 +1282,7 @@ impl State {
 
     fn close_vault(&mut self) {
         self.docs.clear();
+        self.doc_misses.clear();
         let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());
         if g.vault.is_some() {
             g.set(None);
@@ -2543,8 +2562,15 @@ impl State {
         }
         self.docs.remove(template);
         let root = self.dir.as_ref()?.root().to_path_buf();
+        // Taken before the read: a file changed after it has another stamp at the next call.
+        let stamp = openapi::path(&root, template).ok().and_then(|p| doc_stamp(&p));
+        if self.doc_misses.get(template).is_some_and(|(d, s)| *d == sha && *s == stamp) {
+            return None;
+        }
+        self.doc_misses.insert(template.to_string(), (sha.clone(), stamp));
         match openapi::load_checked(&root, template, &sha) {
             Ok(Some(doc)) => {
+                self.doc_misses.remove(template);
                 let doc = Arc::new(doc);
                 self.docs.insert(template.to_string(), (sha, doc.clone()));
                 Some(doc)

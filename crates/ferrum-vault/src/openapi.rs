@@ -612,14 +612,30 @@ pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<String>
     Ok(sha256_hex(&bytes))
 }
 
+/// Tests (`test-hooks` only): how many times a stored document at `path` was opened to be
+/// read. Keyed by path, so tests in their own directories do not see each other's reads.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn reads_of(path: &Path) -> usize {
+    READS.lock().unwrap_or_else(|e| e.into_inner()).get(path).copied().unwrap_or(0)
+}
+
+#[cfg(feature = "test-hooks")]
+static READS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> = std::sync::LazyLock::new(Default::default);
+
 /// The stored file's bytes, read once (a regular file of at most 16 MiB); `None` when there
 /// is none.
 fn read_stored(vault_dir: &Path, template: &str) -> io::Result<Option<Vec<u8>>> {
-    let f = match ferrum_platform::private::open_private_read(&path(vault_dir, template)?) {
+    let p = path(vault_dir, template)?;
+    let f = match ferrum_platform::private::open_private_read(&p) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    #[cfg(feature = "test-hooks")]
+    {
+        *READS.lock().unwrap_or_else(|e| e.into_inner()).entry(p.clone()).or_default() += 1;
+    }
     let mut b = Vec::new();
     f.take(MAX_STORED_BYTES + 1).read_to_end(&mut b)?;
     if b.len() as u64 > MAX_STORED_BYTES {
