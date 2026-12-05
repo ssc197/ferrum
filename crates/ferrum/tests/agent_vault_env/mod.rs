@@ -629,7 +629,7 @@ pub fn check_the_server_never_holds_a_key(extra: &[(&str, &str)]) {
         }
     };
     let slow = |srv: &FakeServer| srv.requests().iter().any(|r| r.target.contains("/slow"));
-    let (code, out) = std::thread::scope(|sc| {
+    let (code, out, n) = std::thread::scope(|sc| { // the scope's needles go to the exit-code message
         let run = sc.spawn(|| run_vault_env(&e, &s, &vars));
         let end = Instant::now() + Duration::from_secs(180);
         while !slow(&srv) {
@@ -637,6 +637,8 @@ pub fn check_the_server_never_holds_a_key(extra: &[(&str, &str)]) {
             assert!(Instant::now() < end, "the slow request never came");
             std::thread::sleep(Duration::from_millis(20));
         }
+        // when the fake server recorded `/slow`: the checks below finish inside its 8 s
+        let seen_at = Instant::now();
         let auth = srv.requests().iter().find(|r| r.target.contains("/echo")).and_then(|r| r.header("Authorization").map(str::to_string)).expect("the /echo request carried the key");
         let n = needles(1, Some(&auth));
         let servers = server_pids(&e);
@@ -662,10 +664,13 @@ pub fn check_the_server_never_holds_a_key(extra: &[(&str, &str)]) {
         assert_eq!(clients.len(), 1, "the ferrum client of this test: {clients:?}");
         assert!(thread_names(clients[0]).iter().any(|t| t == "vault-worker"), "the engine's worker runs in the client: {:?}", thread_names(clients[0]));
         assert!(slow(&srv) && !run.is_finished(), "the scan ran past the in-flight request");
+        let took = seen_at.elapsed();
+        assert!(took < Duration::from_millis(7500), "the memory, fd and client checks took {took:?}, past the in-flight request's 8 s");
         disk(&n);
-        run.join().expect("the run")
+        let (code, out) = run.join().expect("the run");
+        (code, out, n)
     });
-    assert_eq!(code, 0, "{}", found(out.as_bytes(), &needles(1, None)).map_or(out.clone(), |_| "(the output holds a key)".into()));
+    assert_eq!(code, 0, "{}", found(out.as_bytes(), &n).map_or(out.clone(), |_| "(the output holds a key)".into())); // the scope's full needle set
     for id in 41..=45 {
         let (v, err) = tool_answer(&e, &json!(id)).unwrap_or_else(|| panic!("no tool answer to {id} ({} lines in the agent's log)", claude_log(&e).len()));
         assert!(!err, "call {id} failed: {}", v["error"]["code"]);

@@ -337,7 +337,7 @@ fn a_call_held_by_pause_gets_no_extra_time() {
 fn an_answer_just_inside_the_timeout_is_sent() {
     let srv = server();
     let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
-    go(&e, &format!("{}advance 1800000\n{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0)));
+    go(&e, &format!("{}advance 1799000\n{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0))); // 1 s of slack (the arrival time is virtual, the runtime's held time real)
     assert_eq!(srv.requests().len(), 1);
 }
 
@@ -1033,7 +1033,7 @@ fn an_allow_that_was_not_sent_never_reads_allow_once() {
     assert!(!label.is_empty() && !label.contains("Allow Once") && label != "Allowed once and sent", "{label}");
     assert!(label.starts_with("Allowed once"), "it says the user allowed it: {label}");
     // The final words, not the "sending" ones (nothing listens there)
-    assert_eq!(label, "Allowed once; the connection failed, and Ferrum could not confirm whether it was sent (connect_failed)"); // A write's connect_failed may have come after it was written
+    assert_eq!(label, "Allowed once; Ferrum could not confirm whether it was sent or applied (connection_lost)"); // a write that could not connect is answered connection_lost
 }
 
 /// An allowed write that Stop cancels while it is on the wire
@@ -1045,19 +1045,31 @@ fn a_write_stopped_while_it_runs_never_reads_not_sent() {
     let mut f = fetch("tst", "POST", "/slow", Some(body()), 41);
     f["mcp_call"]["arguments"]["query"] = json!({"ms": 4000});
     let e = claude_and_vault(json!({"turns": [[f]]}), &srv.origin());
+    // Stop waits on evidence that sending began, not on a
+    // fixed wait: a file open in the editor says "posted" once the fake server has the POST
+    let flag = e.ws.join("sent.txt");
+    std::fs::write(&flag, "waiting\n").unwrap();
     let s = format!(
-        "{}{PAST_GUARD}{}wait 1500
+        "cmd workbench.test.open {{\"path\": \"{}\"}}\nwait-for 15000 /active/loaded == true\n{}{PAST_GUARD}{}wait-for 30000 /active/text contains \"posted\"
 cmd workbench.action.chat.cancel
 wait-for 10000 /agent/cards/0/answer != null
 wait 500
 settle
 {}{}",
+        flag.display(),
         until_cards(1),
         cmd("agent.test.answer", json!({"id": 1, "option": 1})),
         dump(&e, "a.json"),
         turn_done(0)
     );
-    go(&e, &s);
+    std::thread::scope(|sc| { // The run beside the watch for the POST
+        let run = sc.spawn(|| go(&e, &s));
+        while !run.is_finished() && !srv.requests().iter().any(|r| r.method == "POST") {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::fs::write(&flag, "posted\n").unwrap();
+        run.join().expect("the run");
+    });
     assert_eq!(srv.requests().len(), 1, "the write went out");
     let label = card(&state(&e, "a.json"), 0)["answer"].as_str().unwrap_or("").to_string();
     assert!(!label.contains("not sent") && label.contains("could not confirm"), "{label}");
