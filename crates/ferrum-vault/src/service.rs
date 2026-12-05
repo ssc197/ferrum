@@ -552,6 +552,8 @@ pub const NOT_WAITING: &str = "the request is no longer waiting";
 const CANCELLED: &str = "the call was cancelled";
 const CANCELLED_MAY_HAVE_BEEN_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
+/// A write that could not connect, failed TLS or timed out: it may or may not have gone out.
+const NOT_CONFIRMED: &str = "Ferrum could not confirm whether the request was sent; it may have been applied, so check before sending it again";
 /// `fetch` calls running at once over all chats; one more is refused (`rate_limited`), so an
 /// agent's loop cannot queue unbounded work (the engine runs at most 8 at a time).
 pub const MAX_FETCHES: usize = 16;
@@ -589,13 +591,17 @@ fn cancelled_running(write: bool) -> HubReply {
 /// blindly. `write`: a write the engine was asked to SEND (a check before sending passes
 /// false: nothing went out).
 fn engine_error(e: &CallError, write: bool) -> HubReply {
-    // A write that timed out may have gone out too
-    // A write that could not connect may have gone out as well: the engine reports an
-    // unreachable host or network as `connect_failed` also when it came after the request was
-    // written, and a TLS failure can come while the answer is read
-    // Told the same way, failing safe.
-    if matches!(e.code, Code::ConnectionLost | Code::Timeout | Code::ConnectFailed | Code::TlsFailed) && write {
+    // A connection lost after the request was written: it may have been applied.
+    if e.code == Code::ConnectionLost && write {
         return HubReply::of(Err(hub_tools::tool_error(ToolCode::ConnectionLost, MAY_HAVE_BEEN_SENT)));
+    }
+    // A write that timed out, could not connect or failed TLS may have gone out too, or not:
+    // the answer can stall after the request was sent (a connect timeout looks the same), the
+    // engine reports an unreachable host or network as `connect_failed` also when it came
+    // after the request was written, and a TLS failure can come while the answer is read (an
+    // alert after the request). Told so, failing safe, never "lost after".
+    if matches!(e.code, Code::Timeout | Code::ConnectFailed | Code::TlsFailed) && write {
+        return HubReply::of(Err(hub_tools::tool_error(ToolCode::ConnectionLost, NOT_CONFIRMED)));
     }
     let code = match e.code {
         Code::NoKeys => ToolCode::NoKeys,

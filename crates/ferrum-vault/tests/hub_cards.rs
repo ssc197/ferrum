@@ -42,6 +42,8 @@ const NOT_SAVED: &str = "the grant could not be saved; nothing was sent";
 const GONE: &str = "the request is no longer waiting";
 const CANCELLED_WHILE_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
 const MAY_HAVE_BEEN_SENT: &str = "the connection was lost after the request was sent; it may have been applied, so check before sending it again";
+/// A write that failed to connect, failed TLS or timed out: whether it went out is unknown.
+const NOT_CONFIRMED: &str = "Ferrum could not confirm whether the request was sent; it may have been applied, so check before sending it again";
 
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -601,7 +603,7 @@ fn a_timed_out_write_may_have_been_sent() {
         t
     });
     let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/slow", "query": {"ms": 3000}, "body": {"a": 1}})));
-    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), MAY_HAVE_BEEN_SENT.into()));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), NOT_CONFIRMED.into())); // a timeout is not known to have been sent
     assert_eq!(err(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/slow", "query": {"ms": 3000}}))).0, "timeout");
 }
 
@@ -1035,7 +1037,7 @@ fn a_write_that_failed_to_connect_may_have_been_sent() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut f = Fx::with(false, |_| catalogs(&format!("http://127.0.0.1:{port}")));
     let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
-    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), MAY_HAVE_BEEN_SENT.into()));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), NOT_CONFIRMED.into()));
     let c = card(f.fetch(get(TST, "/prompts")));
     assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "connect_failed", "a read can be sent again");
     drop(f);
@@ -1044,7 +1046,7 @@ fn a_write_that_failed_to_connect_may_have_been_sent() {
     let tls = FakeServer::start_tls(Script::default(), &fixtures.join("untrusted.pem"), &fixtures.join("untrusted.key")).unwrap();
     let mut f = Fx::with(false, |_| catalogs(&tls.origin()));
     let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
-    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), MAY_HAVE_BEEN_SENT.into()));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), NOT_CONFIRMED.into()));
     let c = card(f.fetch(get(TST, "/prompts")));
     assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "tls_failed", "a read can be sent again");
     assert!(tls.requests().is_empty());
