@@ -82,16 +82,14 @@ pub fn seed_vault_with(cfg: &Path, seed: &Seed) {
     let mut f = Svc { s, rx };
     f.run(Command::Load);
     f.run(Command::SetPassphrase { new: SecretValue::from_str_copy(PASS) });
-    let root = cfg.join(ferrum_vault::store::DIR_NAME);
     for t in seed.templates {
-        let mut t = t.clone();
+        let t = t.clone();
         f.run(Command::SaveTemplate { template: t.clone(), ca_seen: None, seen: None, replaces: None });
         if let Some((_, doc)) = seed.docs.iter().find(|(n, _)| *n == t.name) {
-            let reduced = ferrum_vault::openapi::reduce(doc).expect("an OpenAPI document");
-            let sha = ferrum_vault::openapi::save(&root, &t.name, &reduced).expect("the stored document");
-            t.openapi = serde_json::from_value(json!({"source": "file", "sha256": sha})).expect("the document's member");
-            let name = t.name.clone();
-            f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some(name) });
+            // SaveTemplate never sets the document: it is attached
+            let file = cfg.join(format!("{}-openapi.json", t.name));
+            std::fs::write(&file, doc).expect("the document file");
+            f.run(Command::AttachOpenApi { template: t.name.clone(), source: ferrum_vault::service::OpenApiSource::File(file) });
         }
     }
     for (reference, fields) in seed.keys {
