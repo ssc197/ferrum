@@ -93,9 +93,25 @@ impl CallLog {
         file.write_all(&line)
     }
 
+    /// The log directory is there and a plain directory (false: not there). A link (or
+    /// anything else) in its place is refused, never followed: append refuses
+    /// it the same way (`ensure_private_dir`).
+    fn dir_here(&self) -> io::Result<bool> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(true),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "the log folder is not a plain directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Every entry of a template, the older file first; unreadable lines are skipped.
     pub fn read(&self, template: &str) -> io::Result<Vec<LogEntry>> {
         let mut out = Vec::new();
+        if !self.dir_here()? {
+            self.path(template)?;
+            return Ok(out);
+        }
         for p in [self.old_path(template)?, self.path(template)?] {
             let text = match std::fs::read(&p) {
                 Ok(t) => t,
@@ -113,6 +129,10 @@ impl CallLog {
 
     /// Clear Log: remove both files.
     pub fn clear(&self, template: &str) -> io::Result<()> {
+        if !self.dir_here()? {
+            self.path(template)?;
+            return Ok(());
+        }
         for p in [self.old_path(template)?, self.path(template)?] {
             match std::fs::remove_file(&p) {
                 Ok(()) => {}

@@ -91,3 +91,28 @@ fn template_names_cannot_leave_the_directory() {
         assert!(log.append(bad, &entry(0)).is_err(), "{bad}");
     }
 }
+
+/// A log directory swapped for a symbolic link to another
+/// directory is refused, never followed: append writes nothing there, Clear Log removes
+/// nothing there, and reading shows nothing from there.
+#[cfg(unix)]
+#[test]
+fn a_log_directory_that_is_a_link_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let elsewhere = d.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let line = format!("{}\n", serde_json::to_string(&entry(1)).unwrap());
+    for f in ["catalogs.jsonl", "catalogs.old.jsonl"] {
+        std::fs::write(elsewhere.join(f), &line).unwrap();
+    }
+    let dir = d.path().join("log");
+    std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+    let log = CallLog::new(dir);
+    assert!(log.append("catalogs", &entry(2)).is_err(), "append through the link");
+    assert_eq!(std::fs::read_to_string(elsewhere.join("catalogs.jsonl")).unwrap(), line, "nothing written there");
+    assert!(log.read("catalogs").is_err(), "read through the link");
+    assert!(log.clear("catalogs").is_err(), "clear through the link");
+    for f in ["catalogs.jsonl", "catalogs.old.jsonl"] {
+        assert!(elsewhere.join(f).exists(), "{f} removed through the link");
+    }
+}

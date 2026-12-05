@@ -737,6 +737,34 @@ fn the_limit_cards_toast_says_stop() {
     assert!(srv.requests().is_empty());
 }
 
+/// Stop pressed on the limit card's toast (the chat hidden)
+/// stops the chat: the held call is answered `denied` (stopped at the limit), the turn ends,
+/// and nothing is sent.
+#[test]
+fn stop_on_the_limit_cards_toast_stops_the_chat_and_sends_nothing() {
+    let srv = server();
+    let unknown = |id: u64| json!({"mcp_call": {"name": "fetch", "arguments": {"connection": "nope/x", "method": "GET", "path": "/a"}}, "id": id, "quiet": true});
+    let mut a: Vec<Value> = vec![json!({"sleep_ms": 1000})];
+    a.extend((0..200).map(|i| unknown(1000 + i)));
+    a.push(nowait(fetch("stage", "GET", "/prompts", None, 1200)));
+    a.push(json!({"wait_interrupt": []}));
+    let e = claude_and_vault(json!({"by_text": {"a": a}}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}cmd workbench.action.chat.close\nwait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{PAST_GUARD}click-toast Stop\n{}settle\n{}",
+        unlock_lines(),
+        submit("a"),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    go(&e, &s);
+    assert_eq!(error_of(&e, 1200), ("denied".into(), LIMIT_STOPPED.into()));
+    assert_eq!(answers_to(&e, 1200), 1, "answered once");
+    let a0 = state(&e, "a.json");
+    assert_eq!(a0["agent"]["conns"][0]["turns"][0]["running"], false, "the chat stopped");
+    assert_eq!((hub_of(&a0)["limitWaiting"].clone(), hub_of(&a0)["limitHeld"].clone()), (json!(0), json!(0)), "{}", hub_of(&a0));
+    assert!(srv.requests().is_empty());
+}
+
 /// 200 `fetch` calls of a turn that reach the service and are refused (an unknown
 /// connection), each waiting for its answer.
 fn two_hundred(from: u64) -> Vec<Value> {
