@@ -54,10 +54,13 @@ fn the_status_item_follows_the_vault_state_and_a_click_opens_the_vault() {
     let (t, tip) = status(&e, "start.json");
     assert_eq!(t, "Vault");
     assert_eq!(tip, "Open the Vault.");
+    // on Windows the test vault's key is in Credential Manager, and the
+    // tooltip then also says what Lock does not protect
+    let note = |t: &str| if cfg!(windows) { format!("{t} Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. A passphrase option is planned.") } else { t.to_string() };
     let (t, tip) = status(&e, "locked.json");
-    assert_eq!((t.as_str(), tip.as_str()), (Some("Vault locked"), Some("The vault is locked. Click to open the Vault.")));
+    assert_eq!((t.as_str(), tip.as_str()), (Some("Vault locked"), Some(note("The vault is locked. Click to open the Vault.").as_str()))); // note() on Windows
     let (t, tip) = status(&e, "open.json");
-    assert_eq!((t.as_str(), tip.as_str()), (Some("Vault unlocked"), Some("The vault is unlocked. Click to open the Vault.")));
+    assert_eq!((t.as_str(), tip.as_str()), (Some("Vault unlocked"), Some(note("The vault is unlocked. Click to open the Vault.").as_str()))); // note() on Windows
     assert_eq!(status(&e, "relocked.json").0, "Vault locked");
     assert_eq!(state(&e, "clicked.json")["sidebarActive"], VAULT, "the click ran vault.open");
 }

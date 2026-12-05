@@ -367,7 +367,14 @@ pub fn decorate_status(wb: &mut Workbench) {
         Some(VaultState::Open) => ("Vault unlocked", "The vault is unlocked. Click to open the Vault."),
         Some(VaultState::Failed(_)) => ("Vault needs attention", "The vault could not be opened. Click to open the Vault."),
     };
-    wb.status.set(StatusItem::new(STATUS_ID, text).right(40).icon(crate::icons::Icon::Lock).command("vault.open").tooltip(tip));
+    let mut tip = tip.to_string();
+    // where the lock state is described: what Lock does not protect, for a vault whose key is
+    // in Windows' Credential Manager only
+    let snap = wb.agent.custom.vault.snap.as_deref();
+    if let Some(note) = snap.filter(|s| matches!(s.vault, VaultState::Locked | VaultState::Open)).and_then(|s| unlock::lock_note(s.kind, cfg!(windows))) {
+        tip = format!("{tip} {note}");
+    }
+    wb.status.set(StatusItem::new(STATUS_ID, text).right(40).icon(crate::icons::Icon::Lock).command("vault.open").tooltip(&tip));
 }
 
 /// The id of the status bar item.

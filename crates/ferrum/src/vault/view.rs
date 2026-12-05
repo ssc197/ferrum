@@ -110,6 +110,11 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
     super::st(wb).tree.select_request.take()
 }
 
+/// A template's details while Claude Code's attachment is off (`VAULT_HUB_VERIFIED` false and
+pub const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet: Claude Code's attachment is not verified.";
+/// A template's details while Claude Code's safe launch is off.
+pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
+
 /// The lines under the selected row: names, lengths, dates and rules; never a value (nor
 /// anything of `Instance.extra`, which is not the model's to show).
 pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
@@ -123,6 +128,13 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         }
         if super::actions::off_until_close(wb, name) {
             d.push(super::actions::off_text_now(wb).to_string());
+        }
+        // why agents cannot use it in this window (the switch still works)
+        if !super::hub::attachment_enabled(wb) {
+            d.push(NOT_VERIFIED.to_string());
+        }
+        if !super::hub::safe_launch(wb) {
+            d.push(NEEDS_SAFE_LAUNCH.to_string());
         }
         d
     } else if let Some(rest) = key.strip_prefix("p:") {

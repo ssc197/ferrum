@@ -789,3 +789,77 @@ fn bound_keys_never_answer_a_vault_question() {
     let http = k["vault"]["form"]["rows"].as_array().unwrap().iter().find(|r| r["id"] == "allow_http").cloned().unwrap_or(Value::Null);
     assert_eq!(http["value"], "false", "unchanged: {http}");
 }
+
+/// The selected template's details say why agents cannot use it
+/// while Claude Code's attachment is not verified (this build: always), and, while Claude
+/// Code's safe launch is off (`ferrum.agent.claude.projectSettings`), that agents need it.
+#[test]
+fn the_template_details_say_why_agents_cannot_use_connections() {
+    const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet: Claude Code's attachment is not verified.";
+    const SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
+    let template_details = |e: &Env, name: &str| -> Vec<String> {
+        rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let select = format!("{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
+    let e = env();
+    seed_stage(&e);
+    let (code, out) = run(&e, &format!("{SHOWN}{PAINTED}{select}{}", dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let d = template_details(&e, "a.json");
+    assert!(d.iter().any(|l| l == NOT_VERIFIED), "{d:?}");
+    assert!(!d.iter().any(|l| l == SAFE_LAUNCH), "the safe launch is on by default: {d:?}");
+    let e = env();
+    seed_stage(&e);
+    settings(&e, json!({"ferrum.agent.claude.projectSettings": true}));
+    let (code, out) = run(&e, &format!("{SHOWN}{PAINTED}{select}{}", dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    let d = template_details(&e, "b.json");
+    assert!(d.iter().any(|l| l == NOT_VERIFIED) && d.iter().any(|l| l == SAFE_LAUNCH), "{d:?}");
+}
+
+/// With the vault locked the template form's security fields say a
+/// change needs the vault unlocked; open, they do not; a limit (not sealed) never does.
+#[cfg(not(windows))]
+#[test]
+fn the_form_says_a_security_change_needs_the_vault_unlocked() {
+    const HINT: &str = "Changing this needs the vault unlocked.";
+    let hint_of = |e: &Env, name: &str, id: &str| -> String {
+        state(e, name)["vault"]["form"]["rows"].as_array().into_iter().flatten().find(|r| r["id"] == id).and_then(|r| r["hint"].as_str()).unwrap_or("<no row>").to_string()
+    };
+    let e = env();
+    seed_stage(&e);
+    let edit = format!("{}wait-for 5000 /vault/form != null\nsettle\n", cmd("vault.edit", json!({"key": "t:catalogs"})));
+    let (code, out) = run(&e, &format!("{REFRESH}{edit}{}cmd vault.form.cancel\nwait-for 5000 /vault/form == null\n{}{edit}{}", dump(&e, "a.json"), unlock(), dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    assert_ne!(state(&e, "a.json")["vault"]["file"]["state"], "open");
+    for id in ["base_url", "env.0.protected", "env.0.reads", "auth.scheme", "methods.POST"] {
+        assert!(hint_of(&e, "a.json", id).contains(HINT), "{id} (locked): {}", hint_of(&e, "a.json", id));
+        assert!(!hint_of(&e, "b.json", id).contains(HINT), "{id} (open): {}", hint_of(&e, "b.json", id));
+    }
+    assert!(!hint_of(&e, "a.json", "limits.per_second").contains(HINT), "a limit is not sealed");
+}
+
+/// A user keybinding to `vault.turnOnForFolder` with every
+/// argument it could carry, in a folder with no switch yet, only opens the question, whose
+/// default is Cancel: Enter turns nothing on, nothing is written and nothing is sealed. (No
+/// argument names another folder: the command acts on the window's own folder.)
+#[cfg(not(windows))]
+#[test]
+fn a_bound_turn_on_only_opens_the_guarded_question() {
+    let e = env();
+    seed_stage(&e);
+    let b = json!([{"key": "ctrl+alt+k", "command": "vault.turnOnForFolder", "args": {"key": "t:catalogs", "template": "catalogs", "on": true, "confirmed": true, "folder": "/elsewhere", "seen": "x"}}]);
+    std::fs::write(e.cfg.join("keybindings.json"), serde_json::to_string(&b).unwrap()).unwrap();
+    let s = format!("{SHOWN}{}{PAINTED}settle\nkey ctrl+alt+k\nwait-for 5000 /modal != null\nsettle\n{}key enter\nwait 300\nsettle\n{}", unlock(), dump(&e, "k.json"), dump(&e, "e.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let k = state(&e, "k.json");
+    assert_eq!(k["modal"]["message"], "Let agents in 'ws' use catalogs?", "{}", k["modal"]);
+    assert_eq!(k["modal"]["buttons"], json!(["Turn On", "Cancel"]));
+    assert_eq!(k["vault"]["folder"]["on"], json!([]), "not turned on by the key");
+    let k = state(&e, "e.json");
+    assert_eq!(k["modal"], Value::Null, "Enter answered the default");
+    assert_eq!(k["vault"]["folder"]["on"], json!([]), "not turned on by Enter");
+    assert!(!folders_path(&e).exists(), "nothing written");
+    assert!(copy_of(&e).unwrap().folders.is_empty(), "nothing sealed");
+}

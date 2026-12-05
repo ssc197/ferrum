@@ -18,7 +18,7 @@ use ferrum_vault::model::{
     Auth, Environment, ExtraSecretHeader, Instance, Limits, MAX_ENVIRONMENTS, MAX_EXTRA_SECRET_HEADERS, MAX_NOTES, METHODS, ModelError, OpenApiRef, Reads, Reference, Template,
     TestRequest, check_environment_name, check_field_name, check_template_name,
 };
-use ferrum_vault::service::{Command, OpenApiSource, Outcome, Snapshot};
+use ferrum_vault::service::{Command, OpenApiSource, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,6 +84,21 @@ pub const NO_ENVIRONMENT: &str = "Add at least one environment.";
 pub const HTTP_DETAIL: &str = "Keys are sent unencrypted. Use only on a network you trust.";
 /// The field id of a failure the service gave on Save.
 pub const SAVE_FIELD: &str = "save";
+/// The hint of a security row while the vault is locked: the sealed
+/// copy changes only with the vault open (Save asks to unlock).
+pub const LOCKED_HINT: &str = "Changing this needs the vault unlocked.";
+
+/// A row whose value decides where keys go or what an agent may do: the base URLs, the
+/// environments' protection and reads, auth, methods, the More rows of headers, paths, plain
+/// HTTP, encoded slashes and the CA file.
+fn security_row(id: &str) -> bool {
+    let env = id.strip_prefix("env.").and_then(|r| r.split_once('.')).map(|(_, f)| f);
+    matches!(id, "base_url" | "agent_headers" | "read_posts" | "allow_http" | "allow_encoded_slash" | "ca_file" | "fixed_headers.add" | "extra_secret_headers.add")
+        || id.starts_with("auth.")
+        || id.starts_with("methods.")
+        || matches!(env, Some("protected" | "reads" | "base_url"))
+}
+
 /// The hint under Variables (comma-separated names, used as `{name}` in base URLs).
 pub const VARS_HINT: &str = "Not secret. Shown in the UI and given to the agent.";
 /// The refusal of notes longer than [`MAX_NOTES`].
@@ -190,6 +205,9 @@ pub struct TemplateForm {
     pub doc_busy: bool,
     /// The `cut` sentence of the last attach of this template's document.
     pub doc_cut: Option<String>,
+    /// The vault is locked (the last snapshot): the security rows say a change needs it
+    /// unlocked ([`LOCKED_HINT`]).
+    pub locked: bool,
     /// This form among the forms opened in this process (a dialog answers only its own).
     id: u64,
     /// The draft as the form opened ([`changed`](Self::changed)).
@@ -350,7 +368,7 @@ impl TemplateForm {
             extra: Map::new(),
         };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        TemplateForm { base: draft.clone(), draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None, ca: None, ca_sealed: None, doc_busy: false, doc_cut: None, id }
+        TemplateForm { base: draft.clone(), draft, original: None, error: None, more: false, rev: 0, saving: false, focus: None, ca: None, ca_sealed: None, doc_busy: false, doc_cut: None, locked: false, id }
     }
 
     /// Edit `t` (members this Ferrum does not know are kept). Its name is read-only: Rename...
@@ -369,7 +387,23 @@ impl TemplateForm {
         self.draft != self.base
     }
 
+    /// The rows's order; the rows of More only when `more`. With the
+    /// vault [`locked`](Self::locked) each security row's hint ends with [`LOCKED_HINT`].
     pub fn rows(&self) -> Vec<FormRow> {
+        let mut v = self.rows_unlocked();
+        if self.locked {
+            for r in v.iter_mut().filter(|r| !r.read_only && security_row(&r.id)) {
+                r.hint = match r.hint.as_str() {
+                    "" => LOCKED_HINT.to_string(),
+                    h if h.ends_with('.') => format!("{h} {LOCKED_HINT}"),
+                    h => format!("{h}. {LOCKED_HINT}"),
+                };
+            }
+        }
+        v
+    }
+
+    fn rows_unlocked(&self) -> Vec<FormRow> {
         let t = &self.draft;
         let b = |v: bool| v.to_string();
         let mut v = Vec::new();
@@ -494,6 +528,7 @@ impl TemplateForm {
     /// change it, never this form's Save) and the CA file's sealed digest when the file on
     /// disk no longer matches it.
     pub fn sync_snapshot(&mut self, snap: &Snapshot) {
+        self.locked = matches!(snap.vault, VaultState::Locked);
         let Some(name) = self.original.clone() else { return };
         if let Some(t) = snap.connections.template(&name) {
             self.draft.openapi = t.openapi.clone();

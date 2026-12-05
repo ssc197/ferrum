@@ -128,6 +128,15 @@ const START_OVER_NONE: &str = "The vault is not set up yet; there is nothing to 
 /// Characters a new passphrase needs at least.
 const MIN_CHARS: usize = 12;
 
+/// What Lock does not protect on Windows with the vault's key in Credential Manager
+/// said where the lock state is described, for that vault only. A
+pub const LOCK_NOTE: &str = "Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. A passphrase option is planned.";
+
+/// [`LOCK_NOTE`] for a vault of `kind` on Windows (`windows`), else none.
+pub fn lock_note(kind: Option<KeyKind>, windows: bool) -> Option<&'static str> {
+    (windows && kind == Some(KeyKind::KeyStore)).then_some(LOCK_NOTE)
+}
+
 fn failed_text(why: &str) -> String {
     format!("The vault could not be opened: {why}")
 }
@@ -582,6 +591,19 @@ mod tests {
         let removed = "vault.bin was removed while Ferrum had it open. Start Over makes a new vault.";
         let r = banner_of(Some((VaultState::Failed(removed.into()), Some(KeyKind::Passphrase))), true, &[]);
         assert_eq!(labels(&r), [failed_text(removed).as_str(), OPEN_FOLDER_LINK, START_OVER_LINK]);
+    }
+
+    /// What Lock does not protect, said only for a vault whose key
+    /// is in Windows' Credential Manager; never for a passphrase vault or another system.
+    #[test]
+    fn the_lock_note_is_only_for_a_windows_key_store_vault() {
+        assert_eq!(
+            lock_note(Some(KeyKind::KeyStore), true),
+            Some("Lock stops Ferrum's agents and commands from using the keys. It does not protect them from other programs running as you: Windows Credential Manager gives them the vault's key without asking. A passphrase option is planned.")
+        );
+        for (kind, windows) in [(Some(KeyKind::Passphrase), true), (None, true), (Some(KeyKind::KeyStore), false), (Some(KeyKind::Passphrase), false)] {
+            assert_eq!(lock_note(kind, windows), None, "{kind:?} {windows}");
+        }
     }
 
     #[test]

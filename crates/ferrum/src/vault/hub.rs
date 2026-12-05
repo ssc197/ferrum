@@ -87,10 +87,16 @@ fn why_not(wb: &Workbench) -> Option<&'static str> {
     }
     // Claude Code's safe launch: the user's settings only, so no project file adds a server
     // or an allow rule (the bridge checks the CLI's flags at spawn too)
-    if !crate::agent::settings_here(wb).claude_options(CLAUDE).limits.user_settings_only {
+    if !safe_launch(wb) {
         return Some(NOT_AVAILABLE);
     }
     None
+}
+
+/// Claude Code's safe launch is in force for this window (the user's settings only: no
+/// project file adds a server or an allow rule).
+pub fn safe_launch(wb: &Workbench) -> bool {
+    crate::agent::settings_here(wb).claude_options(CLAUDE).limits.user_settings_only
 }
 
 const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
