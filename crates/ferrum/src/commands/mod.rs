@@ -9,7 +9,13 @@
 //! completion item, code lens, `workspace/executeCommand` round trip) go through
 //! [`Workbench::run_command_from`] with [`Provenance::External`], which only runs ids on
 //! [`EXTERNAL_ALLOWLIST`]. Test-only commands ([`Command::test_only`]) are registered only
-//! in scripted test mode.
+//! in scripted test mode of a debug build ([`test_commands_allowed`]): a release binary run
+//! with `--script` cannot answer a card or confirm settings.
+
+/// Test-only commands exist: scripted test mode (`--script`) in a debug build only
+pub fn test_commands_allowed(test_mode: bool, debug: bool) -> bool {
+    test_mode && debug
+}
 
 mod editor_cmds;
 pub mod workbench_cmds;
@@ -165,7 +171,7 @@ impl CommandRegistry {
     /// would silently win): it is logged and trips a debug assertion; a deliberate
     /// replacement uses [`CommandRegistry::override_command`].
     pub fn register(&mut self, c: Command) {
-        if c.test_only && !self.test_mode {
+        if c.test_only && !test_commands_allowed(self.test_mode, cfg!(debug_assertions)) {
             return;
         }
         if self.by_id.contains_key(&c.id) {
@@ -178,7 +184,7 @@ impl CommandRegistry {
     /// Replace the existing registration of `c.id` on purpose (an extension taking over a
     /// built-in). Overriding an id nobody registered is logged and registers it.
     pub fn override_command(&mut self, c: Command) {
-        if c.test_only && !self.test_mode {
+        if c.test_only && !test_commands_allowed(self.test_mode, cfg!(debug_assertions)) {
             return;
         }
         if !self.by_id.contains_key(&c.id) {
@@ -265,6 +271,23 @@ mod tests {
 
     fn cmd(id: &str, title: &str) -> Command {
         Command::new(id, title, |_, _, _| {})
+    }
+
+    /// Test-only commands exist only in scripted test mode of a debug
+    /// build; a release binary started with `--script` registers none.
+    #[test]
+    fn test_only_commands_need_a_debug_build_and_a_script() {
+        assert!(test_commands_allowed(true, true));
+        assert!(!test_commands_allowed(true, false), "a release build with --script");
+        assert!(!test_commands_allowed(false, true));
+        assert!(!test_commands_allowed(false, false));
+        // this (debug) build: registered in scripted test mode only
+        let mut r = CommandRegistry { test_mode: true, ..Default::default() };
+        r.register(cmd("x.test.answer", "T").test_only());
+        assert_eq!(r.get("x.test.answer").is_some(), cfg!(debug_assertions));
+        let mut r = CommandRegistry::default();
+        r.register(cmd("x.test.answer", "T").test_only());
+        assert!(r.get("x.test.answer").is_none());
     }
 
     /// No `vault.*` command can be run by an external party (a language server): every id
