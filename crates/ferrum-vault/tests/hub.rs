@@ -715,3 +715,26 @@ fn results_are_one_compact_text_item() {
     assert_eq!(content[0]["text"], json!(r#"{"error":{"code":"denied","message":"the user said no"}}"#));
     assert!(e.get("error").is_none());
 }
+
+/// The schemas served are the ones
+/// print, read from the document itself (not only from the fixture copy). The one difference
+/// the document states: the `fetch` description's last sentence names `propose_plan`, added in
+/// served yet.
+#[test]
+fn tools_list_is_the_document_verbatim() {
+    let doc = include_str!("../../../docs/VAULT.md");
+    let block = |heading: &str| -> Value {
+        let at = doc.find(heading).unwrap_or_else(|| panic!("{heading} not in docs/VAULT.md"));
+        let rest = &doc[at..];
+        let start = rest.find("```json\n").unwrap_or_else(|| panic!("no json block under {heading}")) + "```json\n".len();
+        let end = rest[start..].find("```").unwrap();
+        serde_json::from_str(&rest[start..start + end]).unwrap_or_else(|e| panic!("the block under {heading} is no JSON: {e}"))
+    };
+    let mut fetch = block("### 8.3 `fetch`");
+    let d = fetch["description"].as_str().unwrap().to_string();
+    let c6 = " For several related changes use propose_plan instead.";
+    assert!(d.ends_with(c6), "{d}");
+    fetch["description"] = json!(d.trim_end_matches(c6));
+    let documented = json!({"tools": [block("### 8.1 `list_connections`"), block("### 8.2 `describe_connection`"), fetch]});
+    assert_eq!(tools_list(), documented);
+}

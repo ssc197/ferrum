@@ -372,6 +372,10 @@ fn files_over_an_item_count_are_refused_whole() {
     write("connections.json", &file(base.clone(), many_i));
     let m = dir.load_connections().unwrap_err().to_string();
     assert!(m.contains("connections.json") && m.contains(&format!("at most {MAX_INSTANCES} instances")), "{m}");
+    let per: Vec<serde_json::Value> = (0..=MAX_INSTANCES_PER_TEMPLATE).map(|k| serde_json::json!({"template": "loremapi", "project": format!("p{k}"), "environment": "stage"})).collect();
+    write("connections.json", &file(base.clone(), per));
+    let m = dir.load_connections().unwrap_err().to_string();
+    assert!(m.contains("connections.json") && m.contains(&format!("at most {MAX_INSTANCES_PER_TEMPLATE} instances of one template")), "{m}");
     // folders.json: entries, switches and grants of one entry
     let folders = |entries: usize, on: usize, reads: usize| {
         let mut m = serde_json::Map::new();

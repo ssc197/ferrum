@@ -771,6 +771,14 @@ impl Connections {
                 return Some(m);
             }
         }
+        let mut per: BTreeMap<&str, usize> = BTreeMap::new();
+        for i in &self.instances {
+            let n = per.entry(i.template.as_str()).or_default();
+            *n += 1;
+            if *n > MAX_INSTANCES_PER_TEMPLATE {
+                return Some(format!("at most {MAX_INSTANCES_PER_TEMPLATE} instances of one template"));
+            }
+        }
         for i in &self.instances {
             for (n, what) in [(i.vars.len(), "variables"), (i.plain.len(), "plain fields"), (i.fields_set.len(), "set fields")] {
                 if n > MAX_INSTANCE_FIELDS {
