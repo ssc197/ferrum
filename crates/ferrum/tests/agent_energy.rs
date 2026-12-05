@@ -5,6 +5,9 @@
 
 #[path = "agent_env/mod.rs"]
 mod agent_env;
+#[cfg(target_os = "linux")]
+#[path = "agent_vault_env/mod.rs"]
+mod agent_vault_env;
 
 use agent_env::*;
 use serde_json::{Value, json};
@@ -44,6 +47,62 @@ fn an_idle_connected_agent_with_the_chat_open_costs_zero_wakes() {
     assert_eq!(a["agent"]["conns"][0]["stats"]["wakes"], b["agent"]["conns"][0]["stats"]["wakes"]);
     assert_eq!(a["agent"]["conns"][0]["stats"]["ticks"], b["agent"]["conns"][0]["stats"]["ticks"], "the connection's timer thread slept");
     assert_eq!(b["timers"], a["timers"], "no timer armed while idle: {}", b["timers"]);
+}
+
+/// Claude Code with the `ferrum` server attached (the test
+/// switch), a template on for the folder and one `fetch` done (a read the rule allows), then
+/// 3 s idle with the chat and the Vault view open: no wake, tick, redraw or timer; no call
+/// left; no `vault-worker` thread in the process (the engine's workers end with their last job).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_idle_chat_with_the_hub_attached_costs_zero_wakes() {
+    use agent_vault_env as v;
+    let mut keys = ferrum_vault::fake_http::Script::default();
+    keys.keys.insert("catalog/stage".into(), v::basic(1));
+    let srv = ferrum_vault::fake_http::FakeServer::start(keys).expect("the fake server");
+    let fetch = json!({"mcp_call": {"name": "fetch", "arguments": {"connection": "catalogs/catalog/stage", "method": "GET", "path": "/prompts"}}, "id": 41});
+    let e = v::env_claude(json!({"turns": [[fetch, {"text": "done"}]]}));
+    let (pk, sk) = v::canary(1);
+    v::seed_vault(&e.cfg, &[v::catalogs(&srv.origin())], &[("catalogs/catalog/stage", &[("public_key", &pk), ("secret_key", &sk)])], &[(&v::folder(&e), "catalogs")]);
+    let s = format!(
+        "{}cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\n{}{SUBMIT}{}wait-for 10000 /agent/conns/0/turns/0/scanned == true\nwait-for 10000 /vault/hub/calls == 0\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}",
+        v::unlock_lines(),
+        v::OPEN_CLAUDE,
+        turn_done(0),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    // the process's threads, looked at during the idle wait (after a.json is written)
+    let (code, out, threads) = std::thread::scope(|sc| {
+        let run = sc.spawn(|| v::run_vault(&e, &s));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        while !e.root.join("a.json").exists() {
+            assert!(!run.is_finished(), "the run ended before the idle wait");
+            assert!(std::time::Instant::now() < end, "the idle wait never came");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        // every ferrum process of this test (the app, and a helper it may run); the one with the
+        // vault's service thread is the app
+        let threads: Vec<String> = v::client_pids(&e).into_iter().flat_map(v::thread_names).collect();
+        assert!(threads.iter().any(|t| t == "vault-service"), "the probe does not see the app's vault service: {threads:?}");
+        let (code, out) = run.join().expect("the run");
+        (code, out, threads)
+    });
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    let (pending, err) = v::tool_answer(&e, &json!(41)).unwrap_or_else(|| panic!("no answer to the fetch: {out}"));
+    assert!(!err && pending["status"] == 200, "the fetch ran: {pending}");
+    assert_eq!(srv.requests().len(), 1);
+    assert_eq!(b["vault"]["hub"]["enabled"], true, "the hub is attached: {}", b["vault"]["hub"]);
+    assert_eq!(b["vault"]["hub"]["calls"], 0, "{}", b["vault"]["hub"]);
+    assert_eq!((b["sidebarActive"].clone(), b["auxVisible"].clone()), (json!("workbench.view.vault"), json!(true)), "the Vault view and the chat are open");
+    assert_eq!(a["wakes"], b["wakes"], "idle with the hub woke the UI");
+    assert_eq!(a["redraws"], b["redraws"]);
+    assert_eq!(a["agent"]["conns"][0]["stats"]["wakes"], b["agent"]["conns"][0]["stats"]["wakes"]);
+    assert_eq!(a["agent"]["conns"][0]["stats"]["ticks"], b["agent"]["conns"][0]["stats"]["ticks"], "the connection's timer thread slept");
+    assert_eq!(b["timers"], a["timers"], "no timer armed while idle: {}", b["timers"]);
+    assert!(!threads.iter().any(|t| t == "vault-worker"), "an engine worker is still alive while idle: {threads:?}");
 }
 
 fn flood_turn(count: u64) -> Value {
