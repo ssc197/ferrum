@@ -2837,7 +2837,7 @@ pub fn dump(wb: &Workbench) -> Value {
             "connection": c.prompt.connection.as_deref().map(|k| json!({
                 "reference": k.reference, "method": k.method, "url": k.url, "protected": k.protected, "write": k.write,
                 "limit": k.limit, "typed": k.typed_env.as_ref().map(|_| c.typed.clone()), "typedOk": k.typed_env.as_ref().map(|e| *e == c.typed),
-                "bodyLines": k.body.len(), "hiddenLines": if c.expanded { 0 } else { k.body.len().saturating_sub(chat::CARD_DIFF_LINES) },
+                "bodyLines": k.body.len(), "hiddenLines": k.body.len() - crate::vault::cards::shown_lines(k, c.expanded),
                 "moreFact": crate::vault::cards::more_lines_fact(k, c.expanded),
                 "ended": c.answer.is_some(), "body": k.body, "headers": k.headers, "deletes": k.deletes, "rpcId": k.rpc_id,
             })),

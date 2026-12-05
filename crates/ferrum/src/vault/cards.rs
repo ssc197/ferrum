@@ -214,11 +214,22 @@ const ASKED_GRANT: &str = "Asked to allow reads in this folder";
 /// A reads grant the service refused, or that never reached it: nothing was stored.
 const NOT_GRANTED: &str = "Reads in this folder not allowed";
 
+/// Body lines a card shows after Show All: every frame wraps and measures only
+/// these, however long the body; Open Request shows the rest.
+pub const EXPANDED_LINES: usize = 100;
+
+/// The body lines of `c` the card shows.
+pub fn shown_lines(c: &ConnectionCard, expanded: bool) -> usize {
+    c.body.len().min(if expanded { EXPANDED_LINES } else { BODY_LINES })
+}
+
 /// The Ferrum-checked fact of the body lines a card does not show ("28 more lines not
-/// shown"): none while expanded or when every line shows.
+/// shown"; after Show All "50 more lines not shown; use Open Request"): none when every line
+/// shows.
 pub fn more_lines_fact(c: &ConnectionCard, expanded: bool) -> Option<String> {
-    let hidden = if expanded { 0 } else { c.body.len().saturating_sub(BODY_LINES) };
-    (hidden > 0).then(|| if hidden == 1 { "1 more line not shown".to_string() } else { format!("{} more lines not shown", thousands(hidden)) })
+    let hidden = c.body.len() - shown_lines(c, expanded);
+    let lines = if hidden == 1 { "1 more line not shown".to_string() } else { format!("{} more lines not shown", thousands(hidden)) };
+    (hidden > 0).then(|| if expanded { format!("{lines}; use Open Request") } else { lines })
 }
 
 /// Where a fact of [`card_of`] is painted: by the body it is about, under the reason's quote,
@@ -243,7 +254,7 @@ pub fn fact_place(f: &str) -> FactPlace {
 /// A fact painted in the danger colour with the warning mark: what changes or deletes data on a
 /// protected environment, and everything the card does not show.
 fn dangerous(f: &str) -> bool {
-    f == "Deletes" || f.starts_with("Protected environment: ") || f.ends_with("not shown")
+    f == "Deletes" || f.starts_with("Protected environment: ") || f.ends_with("not shown") || f.ends_with("not shown; use Open Request")
 }
 
 /// The whole request as Open Request shows it: `<METHOD> <url>`, the agent's headers, then a
@@ -407,7 +418,7 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
     let adv = cx.text().shape("0", FontId::MONO, code, Color::WHITE).width().max(1.0);
     let per_row = (((inner - m.px(20.0)) / adv).floor() as usize).max(8);
     // (a row of characters drawn wider than a cell is cut again by its measured width)
-    let shown = if expanded { c.body.len() } else { c.body.len().min(BODY_LINES) };
+    let shown = shown_lines(c, expanded);
     let room = inner - m.px(20.0);
     let mut rows: Vec<(String, u8)> = fit_rows(cx, wrap_mono(&format!("{} {}", c.method, c.url), per_row), code, room).into_iter().map(|t| (t, 0)).collect();
     for (k, v) in &c.headers {

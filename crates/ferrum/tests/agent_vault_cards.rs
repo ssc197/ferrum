@@ -738,6 +738,46 @@ fn show_all_and_open_request() {
     assert!(srv.requests().is_empty());
 }
 
+/// Show All on a body of many short non-ASCII lines shows at most
+/// 100 lines (no frame shapes them all); the painted fact says how many are not shown and
+/// points to Open Request, which still holds every line.
+#[test]
+fn show_all_is_bounded_and_open_request_holds_everything() {
+    let srv = server();
+    let mut m = serde_json::Map::new();
+    for i in 0..148 {
+        m.insert(format!("k{i:03}"), json!(format!("\u{e9}\u{5d0}{i}")));
+    }
+    let b = Value::Object(m);
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(b.clone()), 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{}key left\nkey left\nkey enter\nsettle\n{}{}{}wait-for 5000 /active/title == \"Request: POST catalogs/catalog/tst\"\n{}{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "x.json"),
+        format!("resize 1400 2600\nsettle\n{}", paint_dump(&e, "q.json")),
+        cmd("vault.openRequest", json!({})),
+        dump(&e, "o.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let x = state(&e, "x.json");
+    let k = &card(&x, 0)["connection"];
+    const FACT: &str = "50 more lines not shown; use Open Request";
+    assert_eq!((k["bodyLines"].clone(), k["hiddenLines"].clone(), k["moreFact"].clone()), (json!(150), json!(50), json!(FACT)), "{k}");
+    let v = view_card(&x, 1);
+    assert_eq!(v["showAll"]["label"], "Show Less", "{v}");
+    assert!(v["bodyFacts"].to_string().contains(FACT), "the fact sits by the body: {v}");
+    let texts = painted_texts(&e, "q.json");
+    assert!(texts.iter().any(|t| t == FACT), "painted: {:?}", texts.iter().filter(|t| t.contains("more")).collect::<Vec<_>>());
+    assert!(!texts.iter().any(|t| t.contains("k147")), "the last line is not painted in the card");
+    let o = state(&e, "o.json");
+    let want = format!("POST {}/p/catalog/tst/prompts\n\n{}", srv.origin(), serde_json::to_string_pretty(&b).unwrap());
+    assert_eq!(o["active"]["text"], want, "Open Request holds every line");
+    assert!(srv.requests().is_empty());
+}
+
 /// A body line of wide-rendering characters (Hebrew is wider
 /// than a code cell) then an ASCII tail is wrapped by its measured width: every painted row of
 /// the block ends inside the block, and the tail is painted, collapsed and after Show All.
