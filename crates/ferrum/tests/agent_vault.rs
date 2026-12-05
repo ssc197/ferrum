@@ -393,7 +393,7 @@ fn stop_closes_the_chat() {
     assert_eq!(h["calls"], 0, "{h}");
 }
 
-/// A write needs a card; until the cards exist it is answered `denied`,
+/// A write needs a card; it is answered `denied` when the user denies it,
 /// nothing is sent, and the service lets go of the waiting call at once: 70 writes in a row
 /// (more than the service's 64 waiting cards) are each denied, never `rate_limited`.
 #[test]
@@ -401,7 +401,10 @@ fn write_fetches_are_denied_and_free_their_slot() {
     let srv = server();
     let writes: Vec<Value> = (0..70).map(|i| call("fetch", json!({"connection": "catalogs/catalog/stage", "method": "POST", "path": "/prompts", "body": {"n": i}}), 100 + i)).collect();
     let e = claude_and_vault(json!([writes]), &srv.origin());
-    let (code, out) = run_vault(&e, &one_turn(&e));
+    // The user denies each write's card in turn
+    let deny_each: String = (1..=70).map(|i| format!("wait-for 20000 /agent/cards >= {i}\ncmd agent.denyPermission {{\"id\": {i}}}\n")).collect();
+    let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{deny_each}{}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_vault(&e, &s);
     assert_eq!(code, 0, "{out}");
     for i in 0..70u64 {
         let (v, err) = tool_answer(&e, &json!(100 + i)).unwrap_or_else(|| panic!("no answer to write {i}"));

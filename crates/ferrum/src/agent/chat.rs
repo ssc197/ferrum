@@ -1776,6 +1776,17 @@ pub fn link_allowed(wb: &Workbench, p: &std::path::Path) -> bool {
     rt.policy().may_show(rt.fs(), p) && super::hostfs::info(wb, p).is_some_and(|i| i.is_file)
 }
 
+/// A hash of the text typed into a request card's field (0 for none).
+fn typed_hash(t: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if t.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
 /// A click on a card option counts only when its press came after the guard.
 fn card_press_ok(wb: &Workbench, pid: CardId, pressed_at: Duration) -> bool {
     let Some(c) = wb.agent.cards.get(&pid) else { return false };
@@ -2957,7 +2968,8 @@ impl ChatView {
                             // (a question card's own height follows the user's selections, e.g. the
                             // "Other" field opening: that is not a move under the pointer)
                             let hh = if c.prompt.questions.is_empty() { h.round() as i32 } else { 0 };
-                            let key = (c.prompt.sig, [x.round() as i32, y.round() as i32, cw.round() as i32, hh]);
+                            // (a request card's typed name too: typing into its field re-arms it)
+                            let key = (c.prompt.sig ^ typed_hash(&c.typed), [x.round() as i32, y.round() as i32, cw.round() as i32, hh]);
                             if c.answer.is_none() && self.card_layout.insert(*pid, key).is_some_and(|old| old != key) {
                                 rearm.push(*pid);
                             }
@@ -3317,7 +3329,7 @@ enum CardItem {
 /// Display bounds of a card while not expanded. EVERYTHING is checked by Ferrum; what a
 /// bound leaves out is counted in a Ferrum-checked fact with a way to show it.
 const CARD_PATHS: usize = 12;
-const CARD_DIFF_LINES: usize = 12;
+pub const CARD_DIFF_LINES: usize = 12;
 const CARD_TEXT_CHARS: usize = 600;
 
 /// `t` cut to `CARD_TEXT_CHARS` (unless expanded); the characters left out are counted.

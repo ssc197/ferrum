@@ -13,9 +13,11 @@
 //! * **Everything from the agent is hostile.** The folder of a call is the window's own folder
 //!   (the chat's), never anything the agent sent. Every string of a `list_connections` or
 //!   `describe_connection` answer passes `reveal_text` (those tools run without a card). The
-//!   facts of a request that needs a card and its call id are never given to the agent: until the
-//!   cards exist such a call is answered `denied` and dropped from the service at once.
-//!   Nothing here sends the card decision (`HubDecide`): only the user's click on a card may.
+//!   facts of a request that needs a card and its call id are never given to the agent: such a
+//!   call is parked as the runtime's connection card (`vault::cards::card_of`), at most
+//!   [`MAX_CARDS_PER_CHAT`] waiting per chat, only in the chat on screen of its connection; any
+//!   other is answered with a fixed sentence and dropped from the service at once. Nothing here
+//!   sends the card decision: only the user's answer on the card does, in `vault::cards`.
 //! * **No prompt, no key store.** An agent's call never starts the service (its `Load` is the
 //!   user's) and never opens the vault: with the vault not open here the call is answered
 //!   `vault_locked` with a sentence that is true for the state (no vault, locked, nothing on for
@@ -24,11 +26,12 @@
 use crate::workbench::Workbench;
 use ferrum_agent::activity::TurnId;
 use ferrum_agent::bridge::claude::hub::{HubCell, HubServer, RESERVED_SERVER, VAULT_HUB_VERIFIED};
-use ferrum_agent::runtime::{McpEnd, McpReqId};
+use ferrum_agent::runtime::{McpEnd, McpReqId, PromptId};
 use ferrum_vault::hub::{self as vhub, Notice, Route, ToolCall};
-use ferrum_vault::service::{ChatMode, Command, Failure, HubCall, HubReply, Outcome, VaultState};
+use ferrum_vault::service::{CardFacts, ChatMode, Command, Failure, HubCall, HubReply, Outcome, VaultState};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// The test-only switch: honoured only in a debug build in scripted test mode.
 pub const TEST_OVERRIDE_ENV: &str = "FERRUM_TEST_VAULT_HUB";
@@ -126,6 +129,11 @@ struct Call {
     session: String,
     /// The MCP message's own JSON-RPC id, with its type (`7` is not `"7"`).
     rpc_id: Value,
+    /// The workbench clock when its `McpRequest` arrived (when Claude Code's own wait began):
+    /// an approval later than `TOOL_TIMEOUT_MS` after it sends nothing (`vault::cards`).
+    arrived: Duration,
+    /// The runtime's connection card shown for it, while it waits for the user.
+    card: Option<PromptId>,
     /// The `HubCall`'s command id (what `HubCancel` names).
     svc: u64,
 }
@@ -166,8 +174,18 @@ pub struct HubUi {
     chats: BTreeSet<String>,
     /// Calls per (connection, turn).
     turn_calls: BTreeMap<(String, u64), u32>,
-    /// Request cards shown.
+    /// Request cards shown, in all.
     cards: usize,
+    /// `HubCancel` sent, in all.
+    cancels: u64,
+    /// `HubDecide` sent (the user's answers on cards), in all.
+    decides: u64,
+    /// Approvals refused because the agent had stopped waiting (the age check), in all.
+    stale: u64,
+    /// Cards whose call was cancelled in the service because the same request id came again.
+    superseded: u64,
+    /// Calls refused a card because their chat had [`MAX_CARDS_PER_CHAT`] waiting.
+    over_limit: u64,
     /// `HubCall`s sent, in all (tests: a refused message sends none).
     sent: u64,
     /// Messages refused before the service (wrong agent or server, hub off).
@@ -306,25 +324,34 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, tu
         answer(wb, conn, req, vhub::tool_error(&id, "vault_locked", LOCKED_NOT_OPEN));
         return;
     }
+    let arrived = wb.clock.now();
     let h = hub(wb);
     h.sent += 1;
     *h.turn_calls.entry((conn.to_string(), turn.0)).or_default() += 1;
     h.chats.insert(chat.clone());
-    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, svc });
+    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, card: None, svc });
 }
 
 /// The service answered a call: the agent gets its answer (when the runtime still waits for
-/// it), a call that needs a card is dropped from the service, and the chat gets its notice
-/// row when the answer says nothing is on for the folder or the vault is locked.
+/// it), a call that needs a card waits for the user on one ([`park`]; one that cannot is
+/// dropped from the service), and the chat gets its notice row when the answer says nothing is
+/// on for the folder or the vault is locked.
 #[allow(clippy::too_many_arguments)]
 fn finished(wb: &mut Workbench, conn: &str, session: &str, req: McpReqId, rpc_id: &Value, tool: Tool, folder: Option<&str>, r: Result<Outcome, Failure>) {
     // a call ended by the app already (a closed chat, Vault off) was answered then
-    let live = hub(wb).calls.remove(&(conn.to_string(), req.0)).is_some();
+    let call = hub(wb).calls.remove(&(conn.to_string(), req.0));
+    let live = call.is_some();
+    if let (Some(call), Ok(Outcome::Hub(HubReply::NeedsCard(f)))) = (call, &r)
+        && f.call == call.svc
+    {
+        park(wb, conn, req, call, f);
+        return;
+    }
     let kind = locked_kind(wb, folder);
     let shown = live.then(|| notice_for(&r, tool, kind, nothing_on(wb, folder))).flatten();
     let (message, cancel) = answer_of(rpc_id, tool, r, kind.locked_text());
     if let Some(call) = cancel {
-        send_if_running(wb, Command::HubCancel { call });
+        cancel_in_service(wb, call);
     }
     answer(wb, conn, req, message);
     if let Some(k) = shown {
@@ -339,8 +366,28 @@ fn send_if_running(wb: &mut Workbench, c: Command) {
     }
 }
 
-/// What a call that needs the user's card is answered until the cards exist.
-pub const NO_CARDS: &str = "this request needs the user's approval, and Ferrum cannot ask for it in this build yet; nothing was sent";
+/// The service lets go of call `svc` (a waiting card is dropped, a running request cancelled).
+fn cancel_in_service(wb: &mut Workbench, svc: u64) {
+    if super::ui(wb).svc.is_some() {
+        hub(wb).cancels += 1;
+    }
+    send_if_running(wb, Command::HubCancel { call: svc });
+}
+
+/// Cards that may wait for the user at once in one chat (the
+/// runtime allows 8 pending calls, the service 64 cards over all chats).
+pub const MAX_CARDS_PER_CHAT: usize = 4;
+
+/// What a call that needed the user's card is answered when no card approved it: the user
+/// denied it, or no card could be shown for it (its chat is not the one on screen of its
+/// connection). A fixed sentence: never a fact of the card or its call id.
+pub const NO_CARDS: &str = "the user did not approve this request in Ferrum; nothing was sent";
+/// The fifth card of a chat (`rate_limited`).
+pub const FOUR_WAITING: &str = "four requests are already waiting for you";
+/// An approval the service refused to send (the request changed, a grant it cannot keep).
+pub const NOT_SENT: &str = "Ferrum did not send this request after the user's answer; nothing was sent";
+/// An approval later than the agent's own wait (the age check in `vault::cards`).
+pub const STOPPED_WAITING: &str = "the agent stopped waiting for the user's answer; nothing was sent";
 const CANCELLED: &str = "the call was cancelled";
 const LOCKED_NOT_OPEN: &str = "the vault is not open; the user can open it in Ferrum's Vault view";
 const LOCKED_NONE: &str = "there is no vault yet; the user can create one in Ferrum's Vault view";
@@ -453,6 +500,132 @@ fn answer_of(rpc_id: &Value, tool: Tool, r: Result<Outcome, Failure>, locked: &s
     }
 }
 
+/// Answer call `req` of `call` (removed from `calls` already) with `code` and `message`, and
+/// drop it from the service.
+fn refuse_card(wb: &mut Workbench, conn: &str, req: McpReqId, call: &Call, code: &str, message: &str) {
+    cancel_in_service(wb, call.svc);
+    answer(wb, conn, req, vhub::tool_error(&call.rpc_id, code, message));
+}
+
+/// The chat of `session` is the one on screen of connection `conn` (its card can be shown:
+/// in the chat, or behind the toast while the chat is hidden).
+fn shown_here(wb: &Workbench, conn: &str, session: &str) -> bool {
+    wb.agent.conns.get(conn).and_then(|c| c.session.as_deref()) == Some(session)
+}
+
+/// A call that needs the user's card ([`HubReply::NeedsCard`] naming `call.svc`): parked as
+/// the runtime's connection card, unless its chat is not the one on screen of its connection
+/// or already has [`MAX_CARDS_PER_CHAT`] waiting (then refused and dropped from the service).
+/// A waiting card of the same chat with the same JSON-RPC id (type included) is superseded:
+/// its call is dropped from the service before the new card is shown (the runtime then ends
+/// that card and answers its call `cancelled`).
+fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardFacts) {
+    let key = (conn.to_string(), req.0);
+    let ended = hub(wb).ended.contains(&call.chat);
+    if ended || !shown_here(wb, conn, &call.session) {
+        return refuse_card(wb, conn, req, &call, "denied", NO_CARDS);
+    }
+    let waiting = hub(wb).calls.values().filter(|c| c.chat == call.chat && c.card.is_some()).count();
+    let older: Vec<(String, u64)> = hub(wb).calls.iter().filter(|((c, _), x)| c == conn && x.session == call.session && x.rpc_id == call.rpc_id && x.card.is_some()).map(|(k, _)| k.clone()).collect();
+    if waiting - older.len() >= MAX_CARDS_PER_CHAT {
+        hub(wb).over_limit += 1;
+        return refuse_card(wb, conn, req, &call, "rate_limited", FOUR_WAITING);
+    }
+    for k in older {
+        if let Some(old) = hub(wb).calls.remove(&k) {
+            hub(wb).superseded += 1;
+            cancel_in_service(wb, old.svc);
+        }
+    }
+    let name = wb.agent.display_name(conn);
+    let card = super::cards::card_of(f, &name, &call.rpc_id.to_string());
+    let Some(pid) = crate::agent::with_rt(wb, conn, |rt, _| rt.park_connection(req, card)).flatten() else {
+        return refuse_card(wb, conn, req, &call, "denied", NO_CARDS);
+    };
+    call.card = Some(pid);
+    let h = hub(wb);
+    h.cards += 1;
+    h.calls.insert(key, call);
+}
+
+/// A parked card's call, for the user's decision on it (`vault::cards`).
+pub(super) struct CardCall {
+    /// The `HubCall`'s command id, stored when the card was parked: what `HubDecide` names.
+    pub svc: u64,
+    pub rpc_id: Value,
+    pub arrived: Duration,
+    pub session: String,
+}
+
+/// The call of connection `conn`'s runtime call `req` whose live card is `prompt` (None: no
+/// such card waits: it ended, was decided, or was never parked by the app).
+pub(super) fn card_call(wb: &Workbench, conn: &str, req: McpReqId, prompt: PromptId) -> Option<CardCall> {
+    let c = super::ui(wb).hub.calls.get(&(conn.to_string(), req.0)).filter(|c| c.card == Some(prompt))?;
+    Some(CardCall { svc: c.svc, rpc_id: c.rpc_id.clone(), arrived: c.arrived, session: c.session.clone() })
+}
+
+/// The hub still serves chat `<conn>/<session>` now (re-checked at the user's answer).
+pub(super) fn still_served(wb: &Workbench, conn: &str, session: &str) -> bool {
+    refusal(wb, conn, RESERVED_SERVER).is_none() && !super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"))
+}
+
+/// The vault service runs (a decision is never what starts it).
+pub(super) fn service_runs(wb: &Workbench) -> bool {
+    super::ui(wb).svc.is_some()
+}
+
+/// A card's call ends without a decision sent: the agent is answered `cancelled` (with
+/// `stopped`: the agent had stopped waiting), the service drops the call.
+pub(super) fn drop_card_call(wb: &mut Workbench, conn: &str, req: McpReqId, call: &CardCall, stopped: Option<&str>) {
+    hub(wb).calls.remove(&(conn.to_string(), req.0));
+    if stopped.is_some() {
+        hub(wb).stale += 1;
+    }
+    cancel_in_service(wb, call.svc);
+    answer(wb, conn, req, vhub::tool_error(&call.rpc_id, "cancelled", if stopped.is_some() { STOPPED_WAITING } else { CANCELLED }));
+}
+
+/// The user denied a card: its call leaves, the agent is told with the fixed sentence.
+pub(super) fn denied_by_user(wb: &mut Workbench, conn: &str, req: McpReqId, call: &CardCall) {
+    hub(wb).calls.remove(&(conn.to_string(), req.0));
+    answer(wb, conn, req, vhub::tool_error(&call.rpc_id, "denied", NO_CARDS));
+}
+
+/// A `HubDecide` goes to the service (counted).
+pub(super) fn decide_sent(wb: &mut Workbench) {
+    hub(wb).decides += 1;
+}
+
+/// The user allowed a card: the call waits for the service's answer to the decision (no card
+/// any more; an end of its chat still cancels it there).
+pub(super) fn deciding(wb: &mut Workbench, conn: &str, req: McpReqId) {
+    if let Some(c) = hub(wb).calls.get_mut(&(conn.to_string(), req.0)) {
+        c.card = None;
+    }
+}
+
+/// The service answered a decision: the agent gets the result (when the call was not ended
+/// by the app meanwhile: that answered it and cancelled it in the service).
+pub(super) fn decided(wb: &mut Workbench, conn: &str, req: McpReqId, rpc_id: &Value, r: Result<Outcome, Failure>) {
+    if hub(wb).calls.remove(&(conn.to_string(), req.0)).is_none() {
+        return;
+    }
+    let locked = locked_kind(wb, None).locked_text();
+    answer(wb, conn, req, decided_answer(rpc_id, r, locked));
+}
+
+/// The agent's answer to the service's reply to a decision. Pure. `denied` and `cancelled`
+/// get fixed sentences; nothing of the card is in it.
+fn decided_answer(rpc_id: &Value, r: Result<Outcome, Failure>, locked: &str) -> Value {
+    match r {
+        Ok(Outcome::Hub(HubReply::Result(v))) => vhub::tool_result(rpc_id, &v),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "denied" => vhub::tool_error(rpc_id, "denied", NOT_SENT),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "vault_locked" => vhub::tool_error(rpc_id, "vault_locked", locked),
+        Ok(Outcome::Hub(HubReply::Error { code, message })) if code != "cancelled" => vhub::tool_error(rpc_id, &code, &message),
+        _ => vhub::tool_error(rpc_id, "cancelled", CANCELLED),
+    }
+}
+
 /// Every string of `v` (keys included) through `reveal_text`: one walk for both tools whose
 /// answers carry the user's text without a card.
 fn revealed(v: Value) -> Value {
@@ -471,7 +644,7 @@ pub fn on_mcp_notification(wb: &mut Workbench, conn: &str, session: &str, messag
     let Route::Notification(Notice::Cancelled { request_id }) = vhub::route(message) else { return };
     let hit: Vec<u64> = hub(wb).calls.iter().filter(|((c, _), call)| c == conn && call.session == session && call.rpc_id == request_id).map(|(_, call)| call.svc).collect();
     for call in hit {
-        send_if_running(wb, Command::HubCancel { call });
+        cancel_in_service(wb, call);
     }
 }
 
@@ -480,7 +653,7 @@ pub fn on_mcp_notification(wb: &mut Workbench, conn: &str, session: &str, messag
 pub fn on_mcp_cancelled(wb: &mut Workbench, conn: &str, req: McpReqId, why: McpEnd) {
     let _ = why;
     if let Some(call) = hub(wb).calls.remove(&(conn.to_string(), req.0)) {
-        send_if_running(wb, Command::HubCancel { call: call.svc });
+        cancel_in_service(wb, call.svc);
     }
 }
 
@@ -494,6 +667,9 @@ fn cancelled(rpc_id: &Value) -> Value {
     vhub::tool_error(rpc_id, "cancelled", CANCELLED)
 }
 
+/// What a card ended by Ferrum (its chat ended, Vault or the hub went off) says.
+pub const CARD_ENDED: &str = "Cancelled (the request ended in Ferrum)";
+
 /// End the app's calls that `hit` (connection, call): each is answered `cancelled` (when the
 /// runtime still waits for it) and leaves; the service is told by the caller (a closed chat
 /// cancels every call of it there).
@@ -504,9 +680,19 @@ fn end_calls(wb: &mut Workbench, hit: impl Fn(&str, &Call) -> bool) {
         keys.into_iter().filter_map(|k| h.calls.remove(&k).map(|c| (k, c))).collect()
     };
     for ((conn, req), call) in gone {
-        answer(wb, &conn, McpReqId(req), cancelled(&call.rpc_id));
+        // a waiting card ends with its call: answered here, never answerable again
+        if let Some(pid) = call.card {
+            let id = crate::agent::card_id(wb, &conn, pid);
+            if let Some(c) = wb.agent.cards.get_mut(&id)
+                && c.answer.is_none()
+            {
+                c.answer = Some(CARD_ENDED.into());
+            }
+            wb.agent.chat_dirty = true;
+        }
         // (also when the chat was never recorded: the service lets go of this call)
-        send_if_running(wb, Command::HubCancel { call: call.svc });
+        cancel_in_service(wb, call.svc);
+        answer(wb, &conn, McpReqId(req), cancelled(&call.rpc_id));
     }
 }
 
@@ -594,9 +780,8 @@ pub fn session_lost(error: &str) -> bool {
 /// Chat `<conn>/<session>` ended (Stop): its calls leave, the service drops what it holds of it.
 pub fn chat_closed(wb: &mut Workbench, conn: &str, session: &str) {
     let chat = format!("{conn}/{session}");
-    let h = hub(wb);
-    h.calls.retain(|_, c| c.chat != chat);
-    if h.chats.remove(&chat) {
+    end_calls(wb, |c, call| c == conn && call.chat == chat);
+    if hub(wb).chats.remove(&chat) {
         close_chat(wb, chat);
     }
 }
@@ -604,6 +789,9 @@ pub fn chat_closed(wb: &mut Workbench, conn: &str, session: &str) {
 /// Connection `conn` ended (its agent exited, or it was stopped): every chat of it is closed.
 pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     let prefix = format!("{conn}/");
+    // its calls and cards end: answered (while the runtime is still there) and dropped from
+    // the service
+    end_calls(wb, |c, _| c == conn);
     let h = hub(wb);
     h.attached.remove(conn);
     h.ended.retain(|c| !c.starts_with(&prefix));
@@ -648,6 +836,12 @@ pub fn dump(wb: &Workbench) -> Value {
         "refreshes": h.refreshes,
         "calls": h.calls.len(),
         "cards": h.cards,
+        "waiting": h.calls.values().filter(|c| c.card.is_some()).count(),
+        "cancels": h.cancels,
+        "decides": h.decides,
+        "stale": h.stale,
+        "superseded": h.superseded,
+        "overLimit": h.over_limit,
         "turnCalls": turns,
         "sent": h.sent,
         "refused": h.refused,
@@ -778,10 +972,37 @@ mod tests {
     }
 
     /// Nothing in this module builds the user's decision on a card.
+    /// (`vault::cards`' `only_the_answered_card_sends_a_decision` checks the whole crate: the
+    /// one sender is the runtime's `ConnectionAnswered` arm.)
     #[test]
     fn no_agent_message_can_decide_a_card() {
         let src = include_str!("hub.rs");
         let decide = concat!("Command::Hub", "Decide");
         assert!(!src.contains(decide), "only the user's click on a rendered card may send it");
+        // not under another name either: no code line here names the decision or its command
+        let code: Vec<&str> = src.lines().map(str::trim).filter(|l| !l.starts_with("//")).collect();
+        for word in [concat!("Hub", "Decide"), concat!("Card", "Decision")] {
+            assert!(!code.iter().any(|l| l.contains(word)), "{word} named in hub.rs");
+        }
+    }
+
+    /// A decision's answer is the result, or a fixed sentence for
+    /// `denied` and `cancelled`; never a fact of the card.
+    #[test]
+    fn a_decisions_answer_has_fixed_sentences() {
+        let id = json!(7);
+        let e = |code: &str, message: &str| Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: message.into() }));
+        let m = decided_answer(&id, e("denied", "zz-card the request changed"), LOCKED);
+        assert_eq!(m["result"]["isError"], json!(true));
+        assert!(m.to_string().contains(NOT_SENT) && !m.to_string().contains("zz-card"), "{m}");
+        let m = decided_answer(&id, e("cancelled", "zz-card not waiting"), LOCKED);
+        assert!(m.to_string().contains(CANCELLED) && !m.to_string().contains("zz-card"), "{m}");
+        let m = decided_answer(&id, e("vault_locked", "zz-card"), LOCKED_NONE);
+        assert!(m.to_string().contains(LOCKED_NONE), "{m}");
+        let m = decided_answer(&id, Ok(Outcome::Hub(HubReply::NeedsCard(Box::new(card(48_131))))), LOCKED);
+        assert!(m.to_string().contains("cancelled") && !m.to_string().contains("zz-card") && !m.to_string().contains("48131"), "{m}");
+        let m = decided_answer(&id, Ok(Outcome::Hub(HubReply::Result(json!({"status": 201})))), LOCKED);
+        assert!(m["result"].get("isError").is_none(), "{m}");
+        assert_eq!(m["id"], id);
     }
 }

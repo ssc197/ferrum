@@ -149,6 +149,9 @@ pub struct Card {
     /// When the card first became visible (the input guard starts then).
     pub shown_at: Option<Duration>,
     pub answer: Option<String>,
+    /// A connection card of a protected write: what the user typed into its field (Allow Once
+    /// is answered only when it equals the environment's name exactly).
+    pub typed: String,
     /// Index into the transcript when it arrived (rendering position).
     pub at_item: usize,
     pub session: String,
@@ -1426,6 +1429,16 @@ pub fn cancel(wb: &mut Workbench) -> bool {
 /// rules). The answer carries the signature of the content the card showed: the runtime
 /// refuses it for any other content. Deny is always accepted.
 pub fn answer(wb: &mut Workbench, id: CardId, choice: &Choice) {
+    let sig = wb.agent.cards.get(&id).map(|c| c.prompt.sig);
+    answer_shown(wb, id, choice, sig);
+}
+
+/// [`answer`] with the signature `shown` (None: refused) as the answer's: the scripted tests'
+/// `agent.test.answer` may name another card's. A connection card (Vault) is answered through
+/// `answer_connection` with what the user typed into its field: an allow of a protected write
+/// only when that is exactly the environment's name.
+fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u64>) {
+    let Some(sig) = shown else { return };
     let Some(card) = wb.agent.cards.get(&id).cloned() else { return };
     // identity: (connection, session, prompt id, content signature)
     if wb.agent.conns.get(&card.conn).map(|c| c.seq) != Some(id.conn) || card.prompt.session != card.session {
@@ -1440,8 +1453,18 @@ pub fn answer(wb: &mut Workbench, id: CardId, choice: &Choice) {
         // a question card's Deny is Skip: the agent is told the user declined to answer
         label = "Skipped (you declined to answer)".into();
     }
-    let sig = card.prompt.sig;
-    let ok = with_rt(wb, &card.conn, |rt, wb| rt.answer(id.prompt, choice, Some(sig), &mut host::AppHost { wb })).unwrap_or(false);
+    let ok = match card.prompt.connection.as_deref() {
+        Some(c) => {
+            // the typed name, compared exactly (no trimming, no case folding): Allow is
+            // impossible until it matches
+            let typed = card.typed.clone();
+            if choice.allows() && c.typed_env.as_ref().is_some_and(|env| typed != *env) {
+                return;
+            }
+            with_rt(wb, &card.conn, |rt, _| rt.answer_connection(id.prompt, choice, sig, &typed)).unwrap_or(false)
+        }
+        None => with_rt(wb, &card.conn, |rt, wb| rt.answer(id.prompt, choice, Some(sig), &mut host::AppHost { wb })).unwrap_or(false),
+    };
     if !ok {
         return;
     }
@@ -2195,7 +2218,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 let title = p.title.clone();
                 let q = ask::QState::new(&p.questions);
                 let asking = !p.questions.is_empty();
-                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, at_item: at, session: sid.clone(), expanded: false, q });
+                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
                 note_attention(wb, &pid.toast_key(), Some(pid));
                 if asking && (!chat_visible(wb) || !wb.window_focused) {
@@ -2238,7 +2261,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
             RuntimeEvent::McpRequest { req, session, turn, server, message } => crate::vault::hub::on_mcp_request(wb, id, req, &session, turn, &server, message),
             RuntimeEvent::McpNotification { session, message, .. } => crate::vault::hub::on_mcp_notification(wb, id, &session, &message),
             RuntimeEvent::McpCancelled { req, why } => crate::vault::hub::on_mcp_cancelled(wb, id, req, why),
-            RuntimeEvent::ConnectionAnswered { .. } => {}
+            // the user's answer on a connection card (only `answer_connection` emits it)
+            RuntimeEvent::ConnectionAnswered { prompt, card, req, choice } => crate::vault::cards::on_connection_answered(wb, id, prompt, req, &choice, &card),
             RuntimeEvent::PermissionResolved { id: pid } => {
                 let pid = card_id(wb, id, pid);
                 if let Some(c) = wb.agent.cards.get_mut(&pid)
@@ -2592,10 +2616,33 @@ fn register_commands(wb: &mut Workbench) {
     c.register(
         Command::new("agent.test.answer", "Answer Permission (test)", |wb, _cx, a| {
             // Scripted tests only: bypasses the card's input guard on purpose to test the runtime path.
+            // `"sig"`: the signature the answer carries (another card's, to test the refusal).
             let idx = a.get("option").and_then(Value::as_u64).unwrap_or(0) as usize;
             let Some(id) = card_from_args(wb, a) else { return };
             if let Some(ch) = wb.agent.cards.get(&id).and_then(|c| c.prompt.options.get(idx)).map(|o| o.choice.clone()) {
-                answer(wb, id, &ch);
+                let sig = a.get("sig").and_then(Value::as_u64).or_else(|| wb.agent.cards.get(&id).map(|c| c.prompt.sig));
+                answer_shown(wb, id, &ch, sig);
+            }
+        })
+        .test_only(),
+    );
+    c.register(
+        Command::new("agent.test.typeConfirm", "Type Into a Request Card (test)", |wb, _cx, a| {
+            // Scripted tests only: what typing into a protected write's field does (the
+            // field is painted by the card): the text replaces the field's, and the card's
+            // input guard starts again.
+            let Some(id) = card_from_args(wb, a) else { return };
+            let text = a.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+            let now = wb.clock.now();
+            if let Some(c) = wb.agent.cards.get_mut(&id)
+                && c.answer.is_none()
+                && c.prompt.connection.as_ref().is_some_and(|k| k.typed_env.is_some())
+            {
+                c.typed = text;
+                if c.shown_at.is_some() {
+                    c.shown_at = Some(now);
+                }
+                wb.agent.chat_dirty = true;
             }
         })
         .test_only(),
@@ -2729,6 +2776,13 @@ pub fn dump(wb: &Workbench) -> Value {
             "offered": chat::card_options(&c.prompt, &c.conn).iter().map(|o| o.0.clone()).collect::<Vec<_>>(),
             "modeButtons": modes::card_modes(wb, c).iter().map(|m| m.label()).collect::<Vec<_>>(),
             "modeNote": modes::card_note(&modes::card_modes(wb, c)),
+            // a Vault request card: what it shows (agent text revealed, never a key)
+            "connection": c.prompt.connection.as_deref().map(|k| json!({
+                "reference": k.reference, "method": k.method, "url": k.url, "protected": k.protected, "write": k.write,
+                "limit": k.limit, "typed": k.typed_env.as_ref().map(|_| c.typed.clone()), "typedOk": k.typed_env.as_ref().map(|e| *e == c.typed),
+                "bodyLines": k.body.len(), "hiddenLines": if c.expanded { 0 } else { k.body.len().saturating_sub(chat::CARD_DIFF_LINES) },
+                "ended": c.answer.is_some(), "body": k.body, "headers": k.headers, "deletes": k.deletes, "rpcId": k.rpc_id,
+            })),
         })).collect::<Vec<_>>(),
         "slash": a.slash.dump(),
         "extras": a.extras.iter().map(|(k, v)| (k.clone(), Value::from(v.iter().map(|(i, e)| format!("{i}:{e:?}")).collect::<Vec<_>>()))).collect::<serde_json::Map<String, Value>>(),

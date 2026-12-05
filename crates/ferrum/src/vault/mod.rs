@@ -22,6 +22,7 @@
 //!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`).
 
 pub mod actions;
+pub mod cards;
 pub mod form_view;
 pub mod forms;
 pub mod hub;
