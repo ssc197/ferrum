@@ -73,30 +73,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-unsafe extern "C" {
-    fn personality(persona: std::ffi::c_ulong) -> std::ffi::c_int;
-}
-
-/// The program under test starts with a fixed address-space layout (`ADDR_NO_RANDOMIZE`, which
-/// a child inherits across fork and exec). `VmRSS` counts the pages of the 300 MB test binary
-/// that are mapped into the process, and how many the kernel maps around each page fault
-/// (fault-around, 64 KB windows) depends on where the randomised load address falls
-/// against those windows: the same idle window measured 28.0 to 28.9 MB of file-backed RSS
-/// from run to run (its heap and stacks: 3.6 MB every time), and with the layout fixed 28.2 MB
-/// every time. The bounds below are about the program, not about the load address.
-fn fixed_layout() {
-    const ADDR_NO_RANDOMIZE: std::ffi::c_ulong = 0x0040000;
-    // SAFETY: personality(2) with the current persona plus a flag, on this thread only.
-    unsafe {
-        let current = personality(0xffff_ffff);
-        if current != -1 {
-            personality(current as std::ffi::c_ulong | ADDR_NO_RANDOMIZE);
-        }
-    }
-}
-
 fn run_project(e: &Env, script: &str, args: &[&str]) -> (i32, String) {
-    fixed_layout();
     let cfg = e.root.join("lsp.json");
     let mut env = vec![("FERRUM_FAKE_LSP".to_string(), cfg.to_string_lossy().into_owned())];
     env.extend(grammars_env(&e.root));
@@ -114,6 +91,7 @@ fn lsp_messages(e: &Env) -> usize {
 
 struct Idle {
     rss_kb: u64,
+    private_kb: u64,
     threads: usize,
     cpu_ms: u64,
 }
@@ -157,7 +135,7 @@ fn idle(mode: &str) -> Idle {
         assert_eq!(b["mode"], "ide");
         assert!(git_runs(&e) > 0, "the IDE ran git on the repository (the comparison is meaningful)");
     }
-    Idle { rss_kb: n(&b, "/process/rssKb"), threads, cpu_ms }
+    Idle { rss_kb: n(&b, "/process/rssKb"), private_kb: n(&b, "/process/rssAnonKb") + n(&b, "/process/rssShmemKb"), threads, cpu_ms }
 }
 
 /// 8.2 "RSS at idle", "Threads at idle", "Idle: wakes, redraws, timers, process CPU",
@@ -174,6 +152,11 @@ fn idle_agent_mode_is_smaller_than_the_ide_with_fewer_threads_and_no_wakes() {
     let agent_threads = agent.iter().map(|r| r.threads).max().unwrap();
     let ide_threads = ide.iter().map(|r| r.threads).min().unwrap();
     eprintln!(
+        "idle private (anon + shmem): Agent Mode {:?} kB, IDE {:?} kB",
+        agent.iter().map(|r| r.private_kb).collect::<Vec<_>>(),
+        ide.iter().map(|r| r.private_kb).collect::<Vec<_>>()
+    );
+    eprintln!(
         "idle: Agent Mode RSS {:.1} MB, IDE {:.1} MB ({:.1} MB less); threads Agent Mode {agent_threads}, IDE {ide_threads}; idle CPU Agent Mode {:?} ms, IDE {:?} ms",
         agent_rss as f64 / 1024.0,
         ide_rss as f64 / 1024.0,
@@ -187,10 +170,18 @@ fn idle_agent_mode_is_smaller_than_the_ide_with_fewer_threads_and_no_wakes() {
     // the IDE holds the tree, the finder's paths and git's status on top: Agent Mode is
     // smaller in the same series
     assert!(agent_rss < ide_rss, "idle RSS: Agent Mode {agent_rss} kB, IDE {ide_rss} kB");
-    // absolute: the release target is 21.5 MB headless; a debug test binary maps more of
-    // itself, so the bound has room for that
-    let bound_mb = if cfg!(debug_assertions) { 32 } else { 25 };
-    assert!(agent_rss <= bound_mb * 1024, "idle Agent Mode RSS {agent_rss} kB over {bound_mb} MB");
+    // the idle budget is on private memory (anon + shmem); total RSS is a loose backstop
+    // The budget is on private memory, which Ferrum controls: measured over 10 runs with
+    // address randomisation on, Agent Mode 3.6 MB (3624 - 3664 kB), IDE 4.8 - 4.9 MB (4912 -
+    // 5056 kB), shmem 0; the bounds are 1.5 x the maximum rounded up to a whole MB. The file-backed
+    // pages of the binary (28 MB of the total) vary by about 1 MB with the load address and grow
+    // with code size, so total RSS only guards against gross growth.
+    let agent_private = agent.iter().map(|r| r.private_kb).max().unwrap(); // the idle budget is on private memory (anon + shmem); total RSS is a loose backstop
+    let ide_private = ide.iter().map(|r| r.private_kb).max().unwrap(); // the idle budget is on private memory (anon + shmem); total RSS is a loose backstop
+    assert!(agent_private <= 6 * 1024, "idle Agent Mode private memory (anon + shmem) {agent_private} kB over 6 MB"); // the idle budget is on private memory (anon + shmem); total RSS is a loose backstop
+    assert!(ide_private <= 8 * 1024, "idle IDE private memory (anon + shmem) {ide_private} kB over 8 MB"); // the idle budget is on private memory (anon + shmem); total RSS is a loose backstop
+    assert!(agent_rss <= 40 * 1024, "idle Agent Mode total RSS {agent_rss} kB over 40 MB (backstop)"); // the idle budget is on private memory (anon + shmem); total RSS is a loose backstop
+    assert!(ide_rss <= 48 * 1024, "idle IDE total RSS {ide_rss} kB over 48 MB (backstop)"); // the idle budget is on private memory (anon + shmem); total RSS is a loose backstop
 }
 
 /// "First frame painted N after process start" of `FERRUM_LOG_STARTUP`, in ms.

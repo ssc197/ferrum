@@ -225,6 +225,8 @@ pub struct Summary {
 
 /// Details lists up to this many rows are wrapped whole at the first paint; longer ones
 /// (a review of thousands of rows) only wrap what they show.
+// Lists over 500 rows keep the lazy estimate by design: End / Page Down converge after a few
+// presses (each lays out more rows) and nothing becomes unreachable.
 const EAGER_ROWS: usize = 500;
 
 impl Summary {
