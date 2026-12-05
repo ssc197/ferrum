@@ -792,12 +792,14 @@ fn the_card_holds_no_secret_and_no_credential() {
         t["auth"] = json!({"scheme": "query", "param": "api_key", "value": "secret_key"});
         t
     });
-    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "query": {"q": "1"}, "body": {"a": "b"}, "reason": format!("use {}", keys(2)[1].1)})));
+    // A key in the reason (an argument of the agent's) is refused before any card
+    assert_eq!(err(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "query": {"q": "1"}, "body": {"a": "b"}, "reason": format!("use {}", keys(2)[1].1)}))).0, "secret_in_request");
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "query": {"q": "1"}, "body": {"a": "b"}, "reason": "use the items"}))); // The reason holds no key
     assert!(!c.url.contains("api_key"), "{}", c.url);
     assert_eq!(c.url, format!("{}/p/catalog/tst/items?q=1", f.server.origin()));
     assert_eq!(c.auth_fact, "Ferrum adds the api_key query parameter of catalogs/catalog/tst");
     assert_no_needle("the card", &format!("{c:?}"));
-    assert!(c.reason.as_deref().unwrap().starts_with("use [masked:"), "{:?}", c.reason);
+    assert!(c.reason.as_deref().unwrap().starts_with("use the items"), "{:?}", c.reason); // The reason holds no key now
     assert!(f.server.requests().is_empty());
 }
 
@@ -1144,7 +1146,9 @@ fn the_card_and_the_log_never_hold_a_key() {
     // A key in the body is refused before any card (the secret check runs first).
     let [_, (_, sk)] = keys(2);
     assert_eq!(err(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"k": sk}}))).0, "secret_in_request");
-    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "headers": {"x-trace": "a"}, "body": {"k": "v"}, "reason": format!("{} and {}", keys(1)[0].1, basic(3))})));
+    // Keys in the reason are refused like keys anywhere in the arguments
+    assert_eq!(err(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "headers": {"x-trace": "a"}, "body": {"k": "v"}, "reason": format!("{} and {}", keys(1)[0].1, basic(3))}))).0, "secret_in_request");
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "headers": {"x-trace": "a"}, "body": {"k": "v"}, "reason": "create one"}))); // The reason holds no key
     let text = format!("{c:?}");
     assert_no_needle("the card", &text);
     assert!(!text.to_ascii_lowercase().contains("authorization"), "{text}");

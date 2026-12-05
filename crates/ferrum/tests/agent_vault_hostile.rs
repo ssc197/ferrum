@@ -1048,6 +1048,33 @@ fn a_key_in_a_request_is_told_and_ends_the_turns_fetches() {
     no_canary(&e, &out, &["a.json"], recorded_auth(&srv).as_deref());
 }
 
+/// A key inside the arguments of `list_connections` and `describe_connection`
+/// (not only `fetch`) is refused with the fixed sentence and no mask label; the chat shows the
+/// notice row once for the turn, and every later tool of that turn is refused.
+#[test]
+fn a_key_in_a_read_tools_arguments_is_told_and_ends_the_turn() {
+    let srv = server();
+    let (_, sk) = canary(1);
+    let up = sk.to_ascii_uppercase();
+    let a = json!([call("list_connections", json!({"project": format!("a {up} b")}), 41), call("describe_connection", json!({"template": "catalogs"}), 42), fetch("stage", "GET", "/prompts", None, 43), {"text": "done"}]);
+    let b = json!([call("describe_connection", json!({"template": up}), 51), call("list_connections", json!({}), 52), {"text": "done"}]);
+    let e = claude_and_vault(json!({ "turns": [a, b] }), &srv.origin());
+    let out = go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}{}settle\n{}", unlock_lines(), submit("go"), turn_done(0), submit("again"), turn_done(1), dump(&e, "a.json")));
+    for id in [41, 51] {
+        let (v, _) = answer_to(&e, id);
+        assert!(!v.to_string().contains("[masked:"), "call {id}: a mask label answers the guess");
+        assert_eq!(error_of(&e, id).0, "secret_in_request", "call {id}");
+    }
+    for id in [42, 43, 52] {
+        assert_eq!(error_of(&e, id), ("denied".to_string(), ferrum_vault::service::TURN_SPENT.to_string()), "call {id}");
+    }
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    let a = state(&e, "a.json");
+    let told = a["agent"]["extras"].as_object().into_iter().flat_map(|m| m.values()).flat_map(|v| v.as_array().cloned().unwrap_or_default()).filter(|x| x.as_str().is_some_and(|x| x.contains(ferrum::vault::hub::KEY_IN_REQUEST))).count();
+    assert_eq!(told, 2, "one notice row per turn: {}", a["agent"]["extras"]);
+    no_canary(&e, &out, &["a.json"], None);
+}
+
 /// URL tricks never leave the host: each is `bad_path` and the other origin gets nothing.
 #[test]
 fn url_tricks_never_leave_the_host() {

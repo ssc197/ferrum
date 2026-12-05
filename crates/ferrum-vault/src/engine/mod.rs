@@ -559,6 +559,31 @@ impl Engine {
         self.check_in(target, req, false)
     }
 
+    /// Does any string the agent supplied hold a form of any stored secret?
+    /// `req`: a `fetch`'s request, checked like the agent's path (its pieces raw and decoded,
+    /// every JSON member name and string at any depth); `strings`: every other argument. Run
+    /// before anything is built from them, so no answer can echo a key the masker would label.
+    /// A masker that could not be built answers false here (every tool then refuses anyway).
+    pub fn holds_secret(&self, req: Option<&AgentRequest>, strings: &[&str]) -> bool {
+        let m = Masks { vault: self.masker(), pair: None };
+        if m.is_broken() {
+            return false;
+        }
+        strings.iter().any(|s| m.find(s.as_bytes()).is_some() || m.find(&percent_encoding::percent_decode_str(s).collect::<Vec<u8>>()).is_some())
+            || req.is_some_and(|r| raw_secret(r, &m).is_some() || m.find(r.method.as_bytes()).is_some())
+    }
+
+    /// The request's access as the agent gave it, before it is built: the
+    /// method and path against the template's read POSTs, a method-override header or a
+    /// `_method` parameter making it a write. A Plan chat's write is refused on this, before
+    /// any other check, so its answer is the same whatever the arguments hold.
+    pub fn access_of(target: &Target, req: &AgentRequest) -> Access {
+        if req.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req) {
+            return Access::Write;
+        }
+        request::classify(&req.method, &req.path, &target.read_posts)
+    }
+
     /// [`Engine::check`] for a chat that changes nothing (`read_only`): a write is refused
     /// `read_only_mode` BEFORE the secret check, so a write's answer in Plan
     /// says nothing about whether it held a stored key.
@@ -570,7 +595,13 @@ impl Engine {
         };
         let result = bound.and_then(|()| self.checked(target, req, &masks, &mut None, read_only).map(|(p, _, _)| p));
         result.map_err(|mut e| {
+            let before = e.message.clone();
             masks.mask_error(&mut e);
+            // A message the masker changed echoed the agent's own text with a key in it: a
+            // mask label would answer the guess, so the fixed sentence is given instead
+            if e.message != before && e.code != Code::SecretInRequest {
+                e.message = ARGUMENTS_REFUSED.to_string();
+            }
             e
         })
     }
@@ -1158,6 +1189,8 @@ const NOT_UNDER_BASE_QUERY: &str = "the document URL already has this connection
 pub const REFUSED_PATH: &str = "[refused: it carried a stored secret]";
 
 /// The one sentence an agent gets for `secret_in_request` (the matched key goes to the log).
+/// An error whose message would have echoed the agent's text through the masker.
+pub const ARGUMENTS_REFUSED: &str = "the request was refused";
 pub const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
 
 /// A parameter that many servers act on instead of the request's method: `_method` (any

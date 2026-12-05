@@ -3165,10 +3165,29 @@ impl State {
         if !self.is_open() {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED))));
         }
+        // A turn whose request held a stored key answers nothing more, whatever the tool.
+        if self.spent.get(&call.chat) == Some(&call.turn) {
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, TURN_SPENT))));
+        }
         // A vault written before the sealed copy existed has no copy: nothing is on until the user confirmed once.
         let copy = self.copy_now().unwrap_or_default();
         let (model, folders) = seal::effective(&copy, &self.conns, &self.folders);
         let folder = call.folder.as_deref();
+        // Every string the agent gave to the two read tools, before they run
+        let strings: Vec<&str> = match &call.tool {
+            ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).collect(),
+            ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).collect(),
+            ToolCall::Fetch(_) => Vec::new(),
+        };
+        if !strings.is_empty()
+            && let Ok(engine) = self.engine()
+            && engine.holds_secret(None, &strings)
+        {
+            let tool = if matches!(call.tool, ToolCall::List(_)) { "list_connections" } else { "describe_connection" };
+            let on: Vec<String> = folder.and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
+            self.key_in_arguments(call, tool, &on);
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::SecretInRequest, crate::engine::SECRET_IN_REQUEST))));
+        }
         let answer = match &call.tool {
             ToolCall::List(a) => hub_tools::list(&model, &folders, folder, &self.facts(&copy), a),
             ToolCall::Describe(a) => {
@@ -3192,8 +3211,38 @@ impl State {
         }
         Some(HubReply::of(match answer {
             Ok(v) => Ok(mask_strings(v, &masker)),
-            Err((code, message)) => Err((code, masker.mask_text(&message).0)),
+            // A message the masker would change echoes the agent's text: never a mask label
+            Err((code, message)) => match masker.mask_text(&message) {
+                (_, 0) => Err((code, message)),
+                _ => Err((code, crate::engine::ARGUMENTS_REFUSED.to_string())),
+            },
         }))
+    }
+
+    /// A stored key in the arguments of a read tool: the turn is spent and the call-log line
+    /// is written under each template on for the folder (the connections this agent can see;
+    /// none on: no line), with no path and no argument.
+    fn key_in_arguments(&mut self, call: &HubCall, tool: &str, on: &[String]) {
+        self.spent.insert(call.chat.clone(), call.turn);
+        let Ok(log) = self.call_log() else { return };
+        for t in on {
+            let entry = crate::log::LogEntry {
+                at: crate::log::now_utc(),
+                connection: format!("{t} ({tool})"),
+                method: "-".into(),
+                path: crate::engine::REFUSED_PATH.into(),
+                status: None,
+                outcome: "secret_in_request".into(),
+                ms: None,
+                bytes: None,
+                masked: 0,
+                who: clean(&call.who),
+                why: "refused".into(),
+            };
+            if let Err(e) = log.append(t, &entry) {
+                log::warn!("vault: the call log could not be written: {e}");
+            }
+        }
     }
 
     /// `fetch`, from the
@@ -3205,10 +3254,7 @@ impl State {
     /// mode: Auto approves nothing) waits for the user's card with nothing sent.
     fn fetch(&mut self, id: u64, call: &HubCall, a: &FetchArgs, copy: &Sealed, model: &Connections, folders: &Folders) -> Option<HubReply> {
         let err = |code: ToolCode, message: String| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
-        // 1. A turn whose request held a stored key sends nothing more.
-        if self.spent.get(&call.chat) == Some(&call.turn) {
-            return err(ToolCode::Denied, TURN_SPENT.to_string());
-        }
+        // (1. a spent turn was refused in `hub_call`, for every tool)
         // 2. The connection: a template on for the folder in the copy, and its instance.
         let unknown = || format!("{} is not a connection turned on for this folder.", shown(&a.connection));
         let Some(folder) = call.folder.as_deref() else { return err(ToolCode::UnknownConnection, unknown()) };
@@ -3225,6 +3271,20 @@ impl State {
         };
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED.to_string()) };
         let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, ..CallContext::default() };
+        // A write in a chat that changes nothing is refused first, from the request as the
+        // agent gave it, so the answer is the same whatever its arguments hold
+        if call.mode == ChatMode::ReadOnly && Engine::access_of(&target, &a.request) == Access::Write {
+            let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
+            engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+            return Some(engine_error(&e, true));
+        }
+        // Then every string the agent gave, before the request is built from it
+        if engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
+            let e = CallError::new(Code::SecretInRequest, crate::engine::SECRET_IN_REQUEST);
+            engine.log_refused(&target, &a.request, &why("refused"), &e);
+            self.spent.insert(call.chat.clone(), call.turn);
+            return Some(engine_error(&e, false));
+        }
         // 3. The request as it will be sent, checked against the sealed base, CA and keys.
         // A write in a chat that changes nothing is refused before the secret check.
         let prepared = match engine.check_in(&target, &a.request, call.mode == ChatMode::ReadOnly) {

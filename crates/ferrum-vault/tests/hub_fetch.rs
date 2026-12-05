@@ -277,6 +277,15 @@ impl Fx {
         Command::HubCall(Box::new(call))
     }
 
+    /// Any tool of chat `chat`'s prompt turn `turn`.
+    fn tool_in(&mut self, chat: &str, turn: u64, mode: ChatMode, name: &str, args: Value) -> HubReply {
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn, folder: Some("/w".into()), mode, tool: tool(name, args) };
+        match self.run(Command::HubCall(Box::new(call))) {
+            Ok(Outcome::Hub(r)) => r,
+            other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),
+        }
+    }
+
     /// A `fetch` of chat `chat`'s prompt turn `turn`.
     fn fetch_in(&mut self, chat: &str, turn: u64, mode: ChatMode, args: Value) -> HubReply {
         let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn, folder: Some("/w".into()), mode, tool: tool("fetch", args) };
@@ -1249,4 +1258,44 @@ fn a_url_over_its_maximum_is_refused() {
     assert_eq!((code.as_str(), message.as_str()), ("too_large", "the URL is over 16 KiB"));
     assert!(f.server.requests().is_empty(), "nothing was sent");
     assert_eq!(ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": query(200)})))["status"], 200);
+}
+
+
+/// A stored key (another connection's, in another letter case)
+/// inside the agent's own argument of `list_connections` (project), `describe_connection`
+/// (template) and `fetch` (a header NAME), in a normal turn and in Plan. Each is answered with the
+/// fixed `secret_in_request` sentence (no mask label, no echo), the turn is spent, and no answer
+/// holds a mask label.
+#[test]
+fn a_key_in_any_tool_argument_is_refused_and_spends_the_turn() {
+    let mut f = Fx::new();
+    let [(_, other), _] = keys(3);
+    let up = other.to_ascii_uppercase();
+    let mut turn = 100;
+    for mode in [ChatMode::Asking, ChatMode::ReadOnly] {
+        let cases = [
+            ("list_connections", json!({"project": format!("a {up} b")})),
+            ("describe_connection", json!({"template": up.clone()})),
+            ("fetch", json!({"connection": STAGE, "method": "GET", "path": "/x", "headers": {format!("{up} x"): "1"}})),
+        ];
+        for (name, args) in cases {
+            turn += 1;
+            let r = f.tool_in("n1", turn, mode, name, args);
+            let text = format!("{r:?}");
+            assert!(!text.contains("[masked:"), "{name} {mode:?}: a mask label answers the guess");
+            assert_eq!(err(r), ("secret_in_request".into(), SECRET_IN_REQUEST.into()), "{name} {mode:?}");
+            // the turn is spent: every tool of it answers the fixed sentence
+            for (n, a) in [("fetch", get(STAGE, "/prompts")), ("list_connections", json!({})), ("describe_connection", json!({"template": "catalogs"}))] {
+                assert_eq!(err(f.tool_in("n1", turn, mode, n, a)), ("denied".into(), TURN_SPENT.into()), "{name} {mode:?}: then {n}");
+            }
+        }
+    }
+    // a write in Plan is still refused for the mode first, alike with or without a key
+    let post = |h: &str| json!({"connection": STAGE, "method": "POST", "path": "/x", "headers": {h: "1"}, "body": 1});
+    assert_eq!(err(f.tool_in("n1", 900, ChatMode::ReadOnly, "fetch", post(&format!("x {up}")))).0, "read_only_mode");
+    assert_eq!(err(f.tool_in("n1", 901, ChatMode::ReadOnly, "fetch", post("x-trace"))).0, "read_only_mode");
+    assert!(f.server.requests().is_empty());
+    let log = f.log();
+    assert!(log.iter().filter(|l| l.contains("secret_in_request")).count() >= 6, "{log:?}");
+    assert_log_clean(&log);
 }
