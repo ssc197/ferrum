@@ -368,13 +368,25 @@ impl Default for EngineConfig {
 
 type Done = Box<dyn FnOnce(Result<Response, CallError>) + Send>;
 
-struct Job {
-    target: Target,
-    req: AgentRequest,
-    ctx: CallContext,
-    gate: Arc<dyn Gate>,
-    done: Done,
+/// Work for a worker: one call, or a task of the vault service's (an OpenAPI document fetched
+/// or reduced: nothing slow on the service thread). Moved once: the size does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Job {
+    Call { target: Target, req: AgentRequest, ctx: CallContext, gate: Arc<dyn Gate>, done: Done },
+    Task(Box<dyn FnOnce() + Send>),
 }
+
+impl Job {
+    fn run(self, engine: &Engine) {
+        match self {
+            Job::Call { target, req, ctx, gate, done } => done(engine.call(&target, &req, &ctx, &*gate)),
+            Job::Task(f) => f(),
+        }
+    }
+}
+
+/// An OpenAPI document's whole fetch.
+pub const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct PoolState {
@@ -653,6 +665,7 @@ impl Engine {
             url: &url,
             headers: &headers,
             body: prepared.body.as_deref(),
+            limit: http::MAX_READ,
             timeout: Duration::from_secs(target.timeout_secs.clamp(1, 120)),
             https: url.starts_with("https://"),
             ca: ca.as_deref(),
@@ -814,7 +827,16 @@ impl Engine {
         gate: Arc<dyn Gate>,
         done: impl FnOnce(Result<Response, CallError>) + Send + 'static,
     ) {
-        let job = Job { target, req, ctx, gate, done: Box::new(done) };
+        self.queue(Job::Call { target, req, ctx, gate, done: Box::new(done) });
+    }
+
+    /// Run `f` on a worker of the same pool (at most 8 threads, started on demand, none left
+    /// when idle): work of the vault service's that must not run on its thread.
+    pub fn submit_task(self: &Arc<Self>, f: impl FnOnce() + Send + 'static) {
+        self.queue(Job::Task(Box::new(f)));
+    }
+
+    fn queue(self: &Arc<Self>, job: Job) {
         let spawn = {
             let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             p.queue.push_back(job);
@@ -835,8 +857,7 @@ impl Engine {
                 let jobs: Vec<Job> = p.queue.drain(..).collect();
                 drop(p);
                 for j in jobs {
-                    let r = self.call(&j.target, &j.req, &j.ctx, &*j.gate);
-                    (j.done)(r);
+                    j.run(self);
                 }
             }
         }
@@ -854,9 +875,137 @@ impl Engine {
                     }
                 }
             };
-            let r = self.call(&job.target, &job.req, &job.ctx, &*job.gate);
-            (job.done)(r);
+            job.run(self);
         }
+    }
+
+    /// GET an OpenAPI document once on a worker; `done` gets
+    /// the body on that worker. Only the vault service calls it, on the user's own command
+    /// (`AttachOpenApi`): never on its thread, never for an agent's call, never by itself.
+    ///
+    /// No redirect is followed (a `3xx` is an error that does not repeat its `Location`), at most
+    /// 16 MiB is read, the whole fetch takes at most 30 s, the body must be text (JSON, YAML,
+    /// `text/*`, or no type and UTF-8), and it is masked with every key of the vault before
+    /// `done` sees it. `cancel` set: the answer is `cancelled` and the body is not used.
+    ///
+    /// `creds`: the target of the instance whose keys the user chose, built by the service from
+    /// the sealed copy. Then, again here, its keys must be bound to its base (`binding`) and the
+    /// URL must be under that base ([`url::document_url`]: same scheme, host and port, the path
+    /// as typed under the base path followed by `/`, the path grammar); the template's fixed
+    /// headers and the credentials are added, through its CA file when it has one. Without
+    /// `creds` nothing of any connection is sent. A URL carrying a form of any stored secret is
+    /// refused. Every error text is masked.
+    pub fn fetch_document(self: &Arc<Self>, url: &str, creds: Option<Target>, cancel: Arc<AtomicBool>, done: Box<dyn FnOnce(Result<Vec<u8>, CallError>) + Send>) {
+        let me = self.clone();
+        let url = url.to_string();
+        self.submit_task(move || {
+            let r = me.document(&url, creds.as_ref(), &cancel);
+            done(r);
+        });
+    }
+
+    /// [`Engine::fetch_document`] on this thread.
+    fn document(&self, url: &str, creds: Option<&Target>, cancel: &AtomicBool) -> Result<Vec<u8>, CallError> {
+        let bound = creds.map_or(Ok(()), |t| self.binding(t));
+        let masks = match (creds, &bound) {
+            (Some(t), Ok(())) => self.masks(t),
+            _ => Masks { vault: self.masker(), pair: None },
+        };
+        let r = bound.and_then(|()| self.document_inner(url, creds, cancel, &masks));
+        r.map_err(|mut e| {
+            masks.mask_error(&mut e);
+            e
+        })
+    }
+
+    fn document_inner(&self, url: &str, creds: Option<&Target>, cancel: &AtomicBool, masks: &Masks) -> Result<Vec<u8>, CallError> {
+        let cancelled = || CallError::new(Code::Cancelled, "the fetch was cancelled");
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
+        if masks.is_broken() {
+            return Err(CallError::new(Code::VaultLocked, "the secrets could not be prepared for masking"));
+        }
+        let bad = |e: url::UrlError| CallError::new(Code::BadRequest, e.reason());
+        let under = match creds {
+            Some(t) => Some((url::parse_base(&t.base_url, t.allow_http).map_err(|e| CallError::new(Code::BadBaseUrl, e.reason()))?, t.allow_encoded_slash)),
+            None => None,
+        };
+        // Without keys the service applied the template's sealed `allow_http`; here only the
+        // shape is checked again.
+        let mut send = url::document_url(url, true, under.as_ref().map(|(b, s)| (b, *s))).map_err(bad)?;
+        let decoded = percent_encoding::percent_decode_str(&send).decode_utf8_lossy().into_owned();
+        if masks.find(url.as_bytes()).or_else(|| masks.find(send.as_bytes())).or_else(|| masks.find(decoded.as_bytes())).is_some() {
+            return Err(CallError::new(Code::SecretInRequest, DOCUMENT_SECRET));
+        }
+        let mut headers: Vec<(String, String)> = vec![
+            ("Accept".into(), "application/json".into()),
+            ("User-Agent".into(), format!("Ferrum/{}", self.config.version)),
+            ("Accept-Encoding".into(), "identity".into()),
+        ];
+        let mut ca = None;
+        if let Some(t) = creds {
+            if let Some((p, digest)) = &t.ca {
+                ca = Some(http::read_ca_file(p, digest, &t.template).map_err(send_error)?);
+            }
+            headers.extend(t.fixed_headers.iter().cloned());
+            let c = self.credentials(t)?;
+            if let Some((param, value)) = &c.query {
+                let q = send.split_once('?').map_or("", |(_, q)| q);
+                if q.split('&').any(|kv| kv.split('=').next().is_some_and(|n| n.eq_ignore_ascii_case(param))) {
+                    return Err(CallError::new(Code::BadRequest, NOT_UNDER_BASE_QUERY));
+                }
+                send.push(if send.contains('?') { '&' } else { '?' });
+                let mut pair = String::new();
+                url::append_query(&mut pair, param, value);
+                send.push_str(&pair);
+                zeroize::Zeroize::zeroize(&mut pair);
+            }
+            for (k, v) in &c.headers {
+                headers.push((k.clone(), v.to_string()));
+            }
+        }
+        let send = Zeroizing::new(send);
+        let wire = http::Wire {
+            method: "GET",
+            url: send.as_str(),
+            headers: &headers,
+            body: None,
+            limit: crate::openapi::MAX_DOCUMENT_BYTES as u64,
+            timeout: DOCUMENT_TIMEOUT,
+            https: send.starts_with("https://"),
+            ca: ca.as_deref(),
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
+        let raw = self.client.send(&wire);
+        for (_, v) in &mut headers {
+            zeroize::Zeroize::zeroize(v);
+        }
+        let raw = raw.map_err(|e| match e {
+            http::SendError::TooLarge { status, .. } => CallError { code: Code::TooLarge, message: "the document is over 16 MiB".into(), status: Some(status), headers: Vec::new() },
+            e => send_error(e),
+        })?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(cancelled());
+        }
+        if (300..400).contains(&raw.status) {
+            return Err(CallError::new(Code::BadRequest, format!("the document URL answered with a redirect (status {}); Ferrum does not follow redirects", raw.status)));
+        }
+        if !(200..300).contains(&raw.status) {
+            return Err(CallError::new(Code::BadRequest, format!("the document URL answered with status {}", raw.status)));
+        }
+        let ctype = raw.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+        let text = match &ctype {
+            Some(t) => is_text_type(t) || t == "application/yaml" || t == "application/x-yaml",
+            None => std::str::from_utf8(&raw.body).is_ok(),
+        };
+        if !text {
+            let t = ctype.unwrap_or_default();
+            return Err(CallError::new(Code::BadRequest, format!("the document is not text ({})", request::printable(&t))));
+        }
+        Ok(masks.mask(&raw.body).0)
     }
 
     /// Worker threads alive now (0 when idle).
@@ -864,6 +1013,11 @@ impl Engine {
         self.pool.lock().map(|p| p.workers).unwrap_or(0)
     }
 }
+
+/// A document URL carrying a form of a stored secret (the label goes nowhere).
+pub const DOCUMENT_SECRET: &str = "the document URL contains a stored secret";
+/// A document URL that already names the template's query auth parameter.
+const NOT_UNDER_BASE_QUERY: &str = "the document URL already has this connection's key parameter";
 
 /// The call log's path for a request refused with `secret_in_request`.
 pub const REFUSED_PATH: &str = "[refused: it carried a stored secret]";

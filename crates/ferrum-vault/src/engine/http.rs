@@ -1,7 +1,8 @@
 //! Sending: HTTP/1.1 through ureq, blocking, on the calling
 //! worker. rustls with the ring provider; certificates checked against the OS trust store
 //! (loaded once, on first use, on a worker) plus the template's CA file. No redirect is
-//! followed, no body is decompressed, the body is read up to 8 MiB.
+//! followed, no body is decompressed, the body is read up to 8 MiB (an OpenAPI document: 16
+//! MiB).
 //!
 //! One ureq agent per (scheme, CA file content, timeout), built on first use: an agent
 //! caches its rustls configuration, so the OS roots are not re-parsed per request. Plain
@@ -30,6 +31,9 @@ pub struct Wire<'a> {
     /// Every header, the credentials included.
     pub headers: &'a [(String, String)],
     pub body: Option<&'a [u8]>,
+    /// The most of the response body read ([`MAX_READ`] for a call; 16 MiB for an OpenAPI
+    /// document); more is [`SendError::TooLarge`].
+    pub limit: u64,
     /// The whole call.
     pub timeout: Duration,
     pub https: bool,
@@ -53,7 +57,7 @@ pub enum SendError {
     /// Sent (or partly), no complete answer.
     Lost(String),
     Tls(String),
-    /// The body passed [`MAX_READ`]; the connection was closed.
+    /// The body passed the wire's `limit`; the connection was closed.
     TooLarge { status: u16, headers: Vec<(String, String)> },
     /// A `Content-Encoding` other than `identity`; the body was not read.
     Encoding { status: u16, headers: Vec<(String, String)>, encoding: String },
@@ -177,7 +181,7 @@ impl Client {
             let encoding = enc.trim().to_string();
             return Err(SendError::Encoding { status, headers, encoding });
         }
-        let body = match resp.into_body().into_with_config().limit(MAX_READ).read_to_vec() {
+        let body = match resp.into_body().into_with_config().limit(w.limit).read_to_vec() {
             Ok(b) => b,
             Err(ureq::Error::BodyExceedsLimit(_)) => return Err(SendError::TooLarge { status, headers }),
             Err(e) => return Err(map_error(e)),

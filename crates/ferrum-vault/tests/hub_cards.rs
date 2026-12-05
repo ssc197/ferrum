@@ -560,6 +560,36 @@ fn a_grant_that_cannot_be_saved_sends_nothing() {
     assert!(f.server.requests().is_empty());
 }
 
+/// A grant whose folders.json write fails leaves the copy as vault.bin holds
+/// it THEN: another window's change written between the grant and the rollback is kept, and only
+/// the grant goes.
+#[cfg(unix)]
+#[test]
+fn a_grant_rollback_keeps_another_windows_change() {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    let path = f.file("folders.json");
+    let folders = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("x"), b"x").unwrap();
+    // Another window seals a switch for another folder right after this grant reached vault.bin.
+    let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
+    ferrum_vault::service::test_after_grant_written(Box::new(move || {
+        let mut v = VaultFile::open(&root, Unlock::Passphrase(&sv(PASS))).unwrap();
+        let mut s = v.sealed().cloned().unwrap();
+        s.folders.entry("/elsewhere".into()).or_default().on.push("catalogs".into());
+        v.set_sealed(s).unwrap();
+    }));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NOT_SAVED.into()));
+    let copy = f.copy();
+    assert_eq!(copy.folders.get("/elsewhere").map(|x| x.on.clone()), Some(vec!["catalogs".to_string()]), "the other window's change is kept");
+    assert!(copy.folders.get("/w").is_some_and(|x| x.grants.is_empty() && x.on == ["catalogs"]), "only the grant left the copy: {:?}", copy.folders);
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::write(&path, folders).unwrap();
+    assert!(f.server.requests().is_empty());
+}
+
 /// A write that timed out may have been applied (the answer can stall after
 /// the request went out); a read keeps `timeout`.
 #[test]

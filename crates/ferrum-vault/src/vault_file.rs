@@ -878,6 +878,24 @@ impl VaultFile {
         self.apply_sealed(Vec::new(), Some(s))
     }
 
+    /// Change the copy as it is in `vault.bin` NOW: under the write lock, after reading back
+    /// what another window wrote since this handle loaded it, `f` edits that copy, and the
+    /// result is written (one write; none when `f` changed nothing). A vault written before the sealed copy existed
+    /// (no copy) is left as it is. A change another window made meanwhile is kept, unlike
+    /// [`VaultFile::set_sealed`] of a copy taken earlier.
+    pub fn edit_sealed(&mut self, f: impl FnOnce(&mut Sealed)) -> Result<(), VaultFileError> {
+        let _lock = WriteLock::take(&self.dir)?;
+        self.reload_if_changed()?;
+        let Some(mut s) = self.plain.sealed.clone() else { return Ok(()) };
+        f(&mut s);
+        if self.plain.sealed.as_ref() == Some(&s) {
+            return Ok(());
+        }
+        let mut next = self.plain.clone();
+        next.sealed = Some(s);
+        self.write_next(next)
+    }
+
     /// [`VaultFile::apply`] and, with `sealed`, the new copy, in ONE write.
     pub fn apply_sealed(&mut self, changes: Vec<Change>, sealed: Option<Sealed>) -> Result<(), VaultFileError> {
         for c in &changes {
@@ -918,6 +936,11 @@ impl VaultFile {
         if let Some(s) = sealed {
             next.sealed = Some(s);
         }
+        self.write_next(next)
+    }
+
+    /// Write `next` as the next generation (the write lock is held by the caller).
+    fn write_next(&mut self, mut next: Plain) -> Result<(), VaultFileError> {
         if next.id.is_none() {
             next.id = Some(new_id()?);
         }

@@ -36,8 +36,8 @@ use crate::hub_tools::{self, ToolCode};
 use crate::import::{self, ApplyReport, Format, ImportError, MAX_IMPORT, Mapping, PreviewRow, Source, Summary};
 use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
 use crate::log::{CallLog, format_line};
-use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
-use crate::openapi::{self, Reduced};
+use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, OpenApiRef, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
+use crate::openapi::{self, OpenApiError, Reduced};
 use crate::seal::{self, Drift, Sealed, SealedInstance, sealable};
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
@@ -136,6 +136,19 @@ pub enum Command {
     /// a replace of a template the copy does not hold answered (what will be sealed).
     SaveTemplate { template: Template, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String> },
     DeleteTemplate { name: String },
+    /// Attach an OpenAPI document to a template, the user's
+    /// own action only: a file read once here, or a URL fetched once on an engine worker (with
+    /// a connection's keys only as [`OpenApiSource::Url`] says). The body is masked and reduced
+    /// on a worker; the service then stores it as `openapi/<template>.json` and seals its digest
+    /// in the copy (`templates[t].openapi.sha256`, and `OpenApiRef` in `connections.json`).
+    /// Finishes with [`Outcome::OpenApi`] when the worker is done. A saving command: refused
+    /// while an entry of the files is changed, with the vault locked or absent, while another
+    /// attach runs, and for a template the copy does not hold. Refresh sends it again (the keys
+    /// choice is asked again: `OpenApiRef` does not store it). Lock cancels it.
+    AttachOpenApi { template: String, source: OpenApiSource },
+    /// Remove the template's document: the file, `OpenApiRef` and the copy's digest. A saving
+    /// command, as `AttachOpenApi`.
+    RemoveOpenApi { template: String },
     /// Add or replace an instance and set the given secret fields in one vault write.
     /// The instance's `fields_set` is the service's to keep: the one passed is ignored.
     /// With `test_first` (Save and Test), the template's test runs with the new values
@@ -240,6 +253,19 @@ pub enum ImportSource {
     /// Read once on the service thread (at most 8 MiB) and closed; never copied to disk.
     File(PathBuf),
     Bytes(Source),
+}
+
+/// Where `AttachOpenApi` takes the document from.
+#[derive(Debug)]
+pub enum OpenApiSource {
+    /// Read once on the service thread: a regular file (not a FIFO or a device), at most
+    /// `openapi::MAX_DOCUMENT_BYTES`.
+    File(PathBuf),
+    /// Fetched once on an engine worker. `keys_of`: an instance of the same template whose keys
+    /// go with the request, only when the URL is under that instance's base URL as the sealed
+    /// copy holds it (same scheme, host and port; the path as typed under the base path followed
+    /// by `/`, the path grammar). None: no credential of any connection is sent.
+    Url { url: String, keys_of: Option<Reference> },
 }
 
 /// An import's preview as the app shows it: names and lengths, never a value.
@@ -386,6 +412,9 @@ pub enum Outcome {
     NeedsReview { drift: Vec<Drift>, digest: String },
     /// `HubCall`: the tool's answer.
     Hub(HubReply),
+    /// `AttachOpenApi`: the document is stored and sealed. `cut`: `Reduced::cut_note`, for the
+    /// user (what the reducer left out or cut), None when nothing was.
+    OpenApi { operations: usize, cut: Option<String> },
     Preview(Box<ImportPreview>),
     /// `ImportApply` wrote its rows: `failed_tests` rows were left out because their test
     /// failed; `vault_writes` is the number of vault writes it took (1, or 0).
@@ -479,6 +508,26 @@ impl HubReply {
             Ok(v) => HubReply::Result(v),
             Err((code, message)) => HubReply::Error { code, message },
         }
+    }
+}
+
+/// Tests (`test-hooks` only): run once right after the next read grant reached `vault.bin`
+/// and before `folders.json` is written (another window's write in between).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_after_grant_written(f: Box<dyn FnOnce() + Send>) {
+    *AFTER_GRANT.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::type_complexity)]
+static AFTER_GRANT: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "test-hooks")]
+fn run_after_grant_written() {
+    let f = AFTER_GRANT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(f) = f {
+        f();
     }
 }
 
@@ -746,6 +795,9 @@ enum Msg {
     Command(u64, Command),
     /// One test of run (or pending save) `run` ended; None: cancelled.
     Tested { run: u64, reference: Reference, result: Option<LastTest> },
+    /// The document of `AttachOpenApi` `id`, masked and reduced on a worker (the reduced
+    /// document and its JSON bytes), or why not.
+    DocumentReduced { id: u64, result: Result<Box<(Reduced, Vec<u8>)>, Failure> },
     /// The `fetch` of `HubCall` `id` ended on its worker (masked; no secret).
     Fetched { id: u64, reference: String, result: Result<Response, CallError> },
 }
@@ -771,6 +823,7 @@ impl Service {
                         Msg::Command(_, Command::Shutdown) => break,
                         Msg::Command(id, c) => st.handle(id, c),
                         Msg::Tested { run, reference, result } => st.tested(run, reference, result),
+                        Msg::DocumentReduced { id, result } => st.document_reduced(id, result),
                         Msg::Fetched { id, reference, result } => st.fetched(id, &reference, result),
                     }
                 }
@@ -1014,6 +1067,8 @@ struct State {
     /// Kept over Lock (the decision then answers `vault_locked`); dropped by `HubCancel`, a
     /// closed chat, their decision and the end of the service. Memory only: a new run knows none.
     cards: BTreeMap<u64, Waiting>,
+    /// The `AttachOpenApi` whose document is being fetched or reduced on a worker (at most one).
+    attaching: Option<Attaching>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
     out: Vec<Event>,
     /// Per reference: the sequence number of its last change through this service.
@@ -1075,6 +1130,15 @@ struct State {
     skip_changed: bool,
 }
 
+/// An `AttachOpenApi` on a worker, under its command id.
+struct Attaching {
+    id: u64,
+    template: String,
+    /// What `OpenApiRef.source` will say: the file's path or the URL.
+    source: String,
+    cancel: Arc<AtomicBool>,
+}
+
 /// A removal the copy has not seen yet (the vault was locked).
 enum Deferred {
     Template(String),
@@ -1111,6 +1175,7 @@ impl State {
             pending: None,
             fetches: BTreeMap::new(),
             cards: BTreeMap::new(),
+            attaching: None,
             out: Vec::new(),
             edits: BTreeMap::new(),
             edit_seq: 0,
@@ -1189,6 +1254,7 @@ impl State {
                 // Tests would read an empty vault; pending values go with the key.
                 self.cancel_runs();
                 self.cancel_fetches();
+                self.cancel_attach(None, FailureCode::VaultLocked, ATTACH_LOCKED);
                 self.wipe_pending();
                 self.drop_import();
                 self.close_vault();
@@ -1199,6 +1265,8 @@ impl State {
             Command::StartOver => done(self.start_over()),
             Command::SaveTemplate { template, ca_seen, seen, replaces } => Some(self.save_template(template, ca_seen, seen, replaces).map(|o| o.unwrap_or(Outcome::Done))),
             Command::DeleteTemplate { name } => done(self.delete_template(&name)),
+            Command::AttachOpenApi { template, source } => self.attach_openapi(id, &template, source).transpose(),
+            Command::RemoveOpenApi { template } => done(self.remove_openapi(&template)),
             Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: false } => Some(self.save_instance(instance, secrets, keep_previous, seen).map(|o| o.unwrap_or(Outcome::Done))),
             Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: true } => self.save_and_test(id, instance, secrets, keep_previous, seen).transpose(),
             Command::RemoveKeys { reference } => done(self.remove_keys(std::slice::from_ref(&reference))),
@@ -1260,7 +1328,8 @@ impl State {
     /// The thread ends: stop the tests, wipe pending values and the open vault.
     fn shutdown(&mut self) {
         self.cancel_runs();
-        if self.cancel_fetches() {
+        let attach = self.cancel_attach(None, FailureCode::Gone, ATTACH_ENDED);
+        if self.cancel_fetches() | attach {
             for e in std::mem::take(&mut self.out) {
                 let _ = self.events.send(e);
             }
@@ -2441,6 +2510,7 @@ impl State {
         next.remove_template(name);
         self.save_connections(next)?;
         self.remembered.remove(name);
+        self.drop_document(name);
         let removed = match copy {
             Some(Some(mut c)) => {
                 c.remove_template(name);
@@ -3090,8 +3160,9 @@ impl State {
             }
             let mut c = copy;
             let f = c.folders.entry(w.folder.clone()).or_default();
-            if !f.grants.contains(&pattern) {
-                f.grants.push(pattern);
+            let added = !f.grants.contains(&pattern);
+            if added {
+                f.grants.push(pattern.clone());
             }
             // The copy first: a grant only folders.json holds is never honoured anyway, and one
             // only the copy holds is off (effective needs both) and goes back out of it.
@@ -3099,15 +3170,30 @@ impl State {
                 log::warn!("vault: a read grant could not be written to vault.bin: {}", e.message);
                 return err(ToolCode::Denied, NOT_SAVED);
             }
+            #[cfg(feature = "test-hooks")]
+            run_after_grant_written();
             if next != self.folders
                 && let Err(e) = self.save_folders(next)
             {
                 log::warn!("vault: a read grant could not be written to folders.json: {}", e.message);
-                if let Some(old) = sealed
-                    && let Err(e) = self.write_copy(old)
-                {
-                    // Left in the copy only: off for agents, and Review lists it.
-                    log::warn!("vault: the read grant could not be taken out of vault.bin again: {}", e.message);
+                // Out of the copy as vault.bin holds it NOW (read again under the write lock), so
+                // a change another window wrote meanwhile is kept: only this grant goes.
+                if added {
+                    let folder = w.folder.clone();
+                    let taken_out = self.with_vault(|v| {
+                        v.edit_sealed(|s| {
+                            if let Some(f) = s.folders.get_mut(&folder) {
+                                f.grants.retain(|g| *g != pattern);
+                                if f.on.is_empty() && f.grants.is_empty() {
+                                    s.folders.remove(&folder);
+                                }
+                            }
+                        })
+                    });
+                    if let Err(e) = taken_out {
+                        // Left in the copy only: off for agents, and Review lists it.
+                        log::warn!("vault: the read grant could not be taken out of vault.bin again: {}", e.message);
+                    }
                 }
                 return err(ToolCode::Denied, NOT_SAVED);
             }
@@ -3991,6 +4077,7 @@ impl State {
         }
         self.rename_instances(next, moves)?;
         self.rename_folders(from, None, to);
+        self.move_document(from, to);
         match copy {
             Some(mut c) => {
                 rename_in_copy(&mut c, from, None, to);
@@ -4030,6 +4117,13 @@ impl State {
         }
         let ours = self.remembered.get(from).filter(|(r, _)| self.conns.template(from).is_some_and(|f| sealable(f) == *r)).cloned();
         self.save_connections(next)?;
+        // The copy gets its own document: the same bytes, so the same digest.
+        self.forget_document(to);
+        if let Some(root) = self.root_now()
+            && let Err(e) = openapi::duplicate(&root, from, to)
+        {
+            log::warn!("vault: the OpenAPI document of a duplicated template could not be copied: {e}");
+        }
         match copy {
             Some(mut c) => {
                 if let Some(mut st) = c.templates.get(from).cloned() {
@@ -4114,6 +4208,252 @@ impl State {
             return Ok(());
         }
         self.with_vault(|v| v.apply(ids.into_iter().map(Change::Remove).collect()))
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------
+// OpenAPI documents
+
+const ATTACHING: &str = "An OpenAPI document is being attached already; wait for it to finish.";
+const SET_UP_TO_ATTACH: &str = "Set up the vault to attach an OpenAPI document.";
+const NOT_REGULAR: &str = "the OpenAPI document must be a regular file";
+const ATTACH_LOCKED: &str = "the vault was locked before the document was attached; nothing was saved";
+const ATTACH_ENDED: &str = "Ferrum closed the vault before the document was attached; nothing was saved";
+const ATTACH_GONE: &str = "the template changed before the document was attached; nothing was saved";
+
+/// The template's name for a message: cleaned and bounded (it may be anything the app sent).
+fn name_shown(template: &str) -> String {
+    clean(template)
+}
+
+/// The one read of a document file on the service thread: opened without waiting (a FIFO
+/// swapped in does not block the open), a regular file on disk (not a FIFO, a device, a socket
+/// or a folder), at most `openapi::MAX_DOCUMENT_BYTES` read.
+fn read_document(p: &Path) -> Result<Vec<u8>, Failure> {
+    use std::io::Read as _;
+    let too_large = || invalid(OpenApiError::TooLarge.message());
+    let f = ferrum_platform::fsx::open_read(p, false).map_err(read_failure)?;
+    if !ferrum_platform::fsid::is_disk_file(&f).unwrap_or(false) {
+        return Err(invalid(NOT_REGULAR));
+    }
+    let mut b = Vec::new();
+    f.take(openapi::MAX_DOCUMENT_BYTES as u64 + 1).read_to_end(&mut b).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { too_large() } else { read_failure(e) })?;
+    if b.len() > openapi::MAX_DOCUMENT_BYTES {
+        return Err(too_large());
+    }
+    Ok(b)
+}
+
+/// On the worker: reduce a (masked) document and serialise what will be stored.
+fn reduce_document(bytes: &[u8]) -> Result<Box<(Reduced, Vec<u8>)>, Failure> {
+    let r = openapi::reduce(bytes).map_err(|e| invalid(e.message()))?;
+    let stored = serde_json::to_vec(&r).map_err(|_| invalid(OpenApiError::TooLargeReduced.message()))?;
+    Ok(Box::new((r, stored)))
+}
+
+/// A failed document fetch for the user (the engine masked the message).
+fn fetch_failure(e: CallError) -> Failure {
+    match e.code {
+        Code::TooLarge => invalid(OpenApiError::TooLarge.message()),
+        Code::VaultLocked => fail(FailureCode::VaultLocked, clean(&e.message)),
+        Code::Cancelled => fail(FailureCode::Gone, clean(&e.message)),
+        Code::Timeout | Code::ConnectFailed | Code::ConnectionLost | Code::TlsFailed => fail(FailureCode::Io, clean(&e.message)),
+        _ => invalid(clean(&e.message)),
+    }
+}
+
+impl State {
+    /// `AttachOpenApi`: Ok(None) when the document went to a worker (`document_reduced`
+    /// finishes the command). Nothing is read, fetched or written before every check passed.
+    fn attach_openapi(&mut self, id: u64, template: &str, source: OpenApiSource) -> Result<Option<Outcome>, Failure> {
+        let root = self.dir()?.root().to_path_buf();
+        openapi::path(&root, template).map_err(|_| invalid(format!("{} is not a valid template name", name_shown(template))))?;
+        if self.attaching.is_some() {
+            return Err(invalid(ATTACHING));
+        }
+        self.template_or_gone(template)?;
+        self.writable()?;
+        let Some(copy) = self.copy_to_change(true)? else {
+            return Err(fail(FailureCode::NoVault, SET_UP_TO_ATTACH));
+        };
+        let Some(sealed) = copy.templates.get(template) else {
+            return Err(fail(FailureCode::Gone, format!("the template '{template}' is not confirmed in the vault; open Vault to review it")));
+        };
+        let engine = self.engine()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let me = self.me.clone();
+        let source_text = match source {
+            OpenApiSource::File(p) => {
+                let bytes = read_document(&p)?;
+                let (e, c) = (engine.clone(), cancel.clone());
+                engine.submit_task(move || {
+                    // Masked with every key of the vault, then reduced, here on the worker.
+                    let masked = e.masker().mask(&bytes).0;
+                    drop(bytes);
+                    let result = if c.load(Ordering::SeqCst) { Err(fail(FailureCode::Gone, ATTACH_ENDED)) } else { reduce_document(&masked) };
+                    let _ = me.send(Msg::DocumentReduced { id, result });
+                });
+                p.display().to_string()
+            }
+            OpenApiSource::Url { url, keys_of } => {
+                let creds = match keys_of {
+                    None => {
+                        crate::engine::url::document_url(&url, sealed.allow_http, None).map_err(|e| invalid(e.reason()))?;
+                        None
+                    }
+                    Some(r) => {
+                        // From the sealed copy only: the instance, its base URL, allow_http, CA.
+                        if r.template != template {
+                            return Err(invalid(format!("keys can come only from an instance of {template}")));
+                        }
+                        let (model, _) = seal::effective(&copy, &self.conns, &self.folders);
+                        let (Some(t), Some(i)) = (model.template(template), model.instance(&r)) else {
+                            return Err(unknown_connection(&r));
+                        };
+                        let target = target_of(t, i, &copy.ca).map_err(|e| invalid(clean(&e)))?;
+                        let base = crate::engine::url::parse_base(&target.base_url, target.allow_http).map_err(|e| invalid(e.reason()))?;
+                        crate::engine::url::document_url(&url, target.allow_http, Some((&base, target.allow_encoded_slash))).map_err(|e| invalid(e.reason()))?;
+                        Some(target)
+                    }
+                };
+                let masker = engine.masker();
+                let decoded = percent_encoding::percent_decode_str(&url).decode_utf8_lossy().into_owned();
+                if masker.find(url.as_bytes()).is_some() || masker.find(decoded.as_bytes()).is_some() {
+                    log::warn!("vault: an OpenAPI document URL for {template} carried a stored secret; refused");
+                    return Err(invalid(crate::engine::DOCUMENT_SECRET));
+                }
+                engine.fetch_document(&url, creds, cancel.clone(), Box::new(move |r| {
+                    // On the worker: the body (masked by the engine) is reduced here too.
+                    let result = r.map_err(fetch_failure).and_then(|b| reduce_document(&b));
+                    let _ = me.send(Msg::DocumentReduced { id, result });
+                }));
+                url
+            }
+        };
+        self.attaching = Some(Attaching { id, template: template.to_string(), source: source_text, cancel });
+        Ok(None)
+    }
+
+    /// A worker's document: stored and sealed, unless its command was answered already
+    /// (cancelled by Lock, a removal, a delete or a rename of the template).
+    fn document_reduced(&mut self, id: u64, result: Result<Box<(Reduced, Vec<u8>)>, Failure>) {
+        if !self.attaching.as_ref().is_some_and(|a| a.id == id) {
+            return;
+        }
+        let Some(a) = self.attaching.take() else { return };
+        if a.cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let before = (self.vault_state(), self.kind);
+        let r = result.and_then(|b| self.store_document(&a, *b));
+        self.out.push(Event::Finished { id, result: r });
+        if self.emit(before) {
+            (self.waker)();
+        }
+    }
+
+    /// Store the reduced document and seal its digest: every saving check again, as the
+    /// files and the vault are now.
+    fn store_document(&mut self, a: &Attaching, (r, bytes): (Reduced, Vec<u8>)) -> Result<Outcome, Failure> {
+        self.refresh();
+        if !self.is_open() {
+            return Err(fail(FailureCode::VaultLocked, ATTACH_LOCKED));
+        }
+        self.template_or_gone(&a.template)?;
+        self.writable()?;
+        let Some(mut copy) = self.copy_to_change(true)? else {
+            return Err(fail(FailureCode::NoVault, SET_UP_TO_ATTACH));
+        };
+        let Some(sealed) = copy.templates.get_mut(&a.template) else {
+            return Err(fail(FailureCode::Gone, ATTACH_GONE));
+        };
+        let root = self.dir()?.root().to_path_buf();
+        let sha = openapi::save_bytes(&root, &a.template, &bytes).map_err(|e| fail(FailureCode::Io, format!("the OpenAPI document could not be stored: {e}")))?;
+        drop(bytes);
+        self.forget_document(&a.template);
+        let operations = r.operations.len();
+        // The copy holds the digest only (`seal::sealable`); the file names the source too.
+        sealed.openapi = Some(OpenApiRef { source: String::new(), fetched: None, sha256: Some(sha.clone()), operations: None, extra: serde_json::Map::new() });
+        let mut next = self.conns.clone();
+        let t = next.template_mut(&a.template).ok_or_else(|| fail(FailureCode::Gone, ATTACH_GONE))?;
+        t.openapi = Some(OpenApiRef { source: a.source.clone(), fetched: Some(crate::log::now_utc()), sha256: Some(sha), operations: Some(operations as u64), extra: serde_json::Map::new() });
+        self.save_connections(next)?;
+        self.write_copy(copy)?;
+        log::info!("vault: an OpenAPI document of {operations} operations was attached to {}", a.template);
+        Ok(Outcome::OpenApi { operations, cut: r.cut_note() })
+    }
+
+    /// `RemoveOpenApi`: the file, `OpenApiRef` and the copy's digest go.
+    fn remove_openapi(&mut self, template: &str) -> Result<(), Failure> {
+        let root = self.dir()?.root().to_path_buf();
+        openapi::path(&root, template).map_err(|_| invalid(format!("{} is not a valid template name", name_shown(template))))?;
+        self.template_or_gone(template)?;
+        self.writable()?;
+        let copy = self.copy_to_change(true)?;
+        self.cancel_attach(Some(template), FailureCode::Gone, ATTACH_GONE);
+        openapi::remove(&root, template).map_err(|e| fail(FailureCode::Io, format!("the OpenAPI document could not be removed: {e}")))?;
+        self.forget_document(template);
+        let mut next = self.conns.clone();
+        if let Some(t) = next.template_mut(template) {
+            t.openapi = None;
+        }
+        if next != self.conns {
+            self.save_connections(next)?;
+        }
+        if let Some(mut c) = copy {
+            if let Some(t) = c.templates.get_mut(template) {
+                t.openapi = None;
+            }
+            self.write_copy(c)?;
+        }
+        Ok(())
+    }
+
+    /// The running attach (of `template` only, when given) is cancelled and answered now.
+    /// True when there was one.
+    fn cancel_attach(&mut self, template: Option<&str>, code: FailureCode, why: &str) -> bool {
+        if !self.attaching.as_ref().is_some_and(|a| template.is_none_or(|t| a.template == t)) {
+            return false;
+        }
+        let Some(a) = self.attaching.take() else { return false };
+        a.cancel.store(true, Ordering::SeqCst);
+        self.out.push(Event::Finished { id: a.id, result: Err(fail(code, why)) });
+        true
+    }
+
+    /// The document cache forgets `template` (its file changed or went).
+    fn forget_document(&mut self, template: &str) {
+        self.docs.remove(template);
+        self.doc_misses.remove(template);
+    }
+
+    /// The vault directory's path, when it is known (no key store is reached).
+    fn root_now(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.root().to_path_buf())
+    }
+
+    /// A deleted template's document goes with it (what was the template's goes).
+    fn drop_document(&mut self, template: &str) {
+        self.cancel_attach(Some(template), FailureCode::Gone, ATTACH_GONE);
+        self.forget_document(template);
+        if let Some(root) = self.root_now()
+            && let Err(e) = openapi::remove(&root, template)
+        {
+            log::warn!("vault: the OpenAPI document of a deleted template could not be removed: {e}");
+        }
+    }
+
+    /// A renamed template's document moves with it (as its switches and grants do).
+    fn move_document(&mut self, from: &str, to: &str) {
+        self.cancel_attach(Some(from), FailureCode::Gone, ATTACH_GONE);
+        self.forget_document(from);
+        self.forget_document(to);
+        if let Some(root) = self.root_now()
+            && let Err(e) = openapi::rename(&root, from, to)
+        {
+            log::warn!("vault: the OpenAPI document of a renamed template could not be moved: {e}");
+        }
     }
 }
 

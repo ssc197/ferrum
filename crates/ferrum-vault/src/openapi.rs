@@ -603,13 +603,40 @@ pub fn path(vault_dir: &Path, template: &str) -> io::Result<PathBuf> {
 pub fn save(vault_dir: &Path, template: &str, r: &Reduced) -> io::Result<String> {
     path(vault_dir, template)?;
     let bytes = serde_json::to_vec(r).map_err(io::Error::other)?;
+    save_bytes(vault_dir, template, &bytes)
+}
+
+/// [`save`] of a reduced document serialised already (`serde_json::to_vec` of a [`Reduced`],
+/// done on an engine worker: a large document is not serialised on the service thread).
+pub fn save_bytes(vault_dir: &Path, template: &str, bytes: &[u8]) -> io::Result<String> {
+    path(vault_dir, template)?;
     if bytes.len() as u64 > MAX_STORED_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "the reduced document is too large"));
     }
     let dir = vault_dir.join("openapi");
     ferrum_platform::private::ensure_private_dir(&dir)?;
-    crate::vault_file::write_atomic(&dir, &format!("{template}.json"), &bytes)?;
-    Ok(sha256_hex(&bytes))
+    crate::vault_file::write_atomic(&dir, &format!("{template}.json"), bytes)?;
+    Ok(sha256_hex(bytes))
+}
+
+/// A renamed template's document goes with it: `<from>.json` becomes `<to>.json` (none is not
+/// an error). Its bytes, and so its digest, are unchanged.
+pub fn rename(vault_dir: &Path, from: &str, to: &str) -> io::Result<()> {
+    let (a, b) = (path(vault_dir, from)?, path(vault_dir, to)?);
+    match std::fs::rename(a, b) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A duplicated template gets its own copy of the document: the stored bytes of `from`, read
+/// once (a regular file of at most 16 MiB), written as `to` (none is not an error).
+pub fn duplicate(vault_dir: &Path, from: &str, to: &str) -> io::Result<()> {
+    path(vault_dir, to)?;
+    match read_stored(vault_dir, from)? {
+        Some(b) => save_bytes(vault_dir, to, &b).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// Tests (`test-hooks` only): how many times a stored document at `path` was opened to be

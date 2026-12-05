@@ -400,3 +400,72 @@ pub fn parse_back(base: &Base, final_url: &str) -> Result<(), UrlError> {
     }
     Ok(())
 }
+
+/// The one sentence of a document URL that may not take a connection's keys.
+pub const NOT_UNDER_BASE: &str = "the document URL is not under this connection's base URL";
+
+/// An OpenAPI document's URL, checked as typed; returns the
+/// URL to send.
+///
+/// * At most 2 048 bytes, no space, control character or backslash; `http://` or `https://`;
+///   no user info (an `@` in the authority, even an empty one) and no fragment (`#`).
+/// * Without `under` (no keys): `http` only for `localhost` or a loopback address, or when
+///   `allow_http` (the template's sealed switch); the URL is sent as the parser gives it.
+/// * With `under` (the sealed base of the instance whose keys go, and its template's
+///   `allow_encoded_slash`): the parsed scheme, host and port must be the base's, the path AS
+///   TYPED must start with the base's prefix followed by `/`, and the rest of it must pass
+///   the path grammar (no `.` or `..` segment, no `%2E`, `%2F`, `%5C`, `%25`, no `//`);
+///   the URL is then built again by concatenation and parsed back ([`build`]), so nothing the
+///   parser would resolve or re-encode can move it out of the base. Any failure is
+///   [`NOT_UNDER_BASE`]. The base itself passed the base URL rule with its own `allow_http`.
+pub fn document_url(text: &str, allow_http: bool, under: Option<(&Base, bool)>) -> Result<String, UrlError> {
+    let bad = |r: &str| UrlError::BadRequest(r.to_string());
+    if text.len() > 2048 {
+        return Err(bad("the document URL is longer than 2048 bytes"));
+    }
+    if text.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+        return Err(bad("the document URL may not contain spaces, control characters or a backslash"));
+    }
+    let head = text.get(..8).unwrap_or(text).to_ascii_lowercase();
+    let rest = if head.starts_with("https://") {
+        &text[8..]
+    } else if head.starts_with("http://") {
+        &text[7..]
+    } else {
+        return Err(bad("the document URL must start with https://"));
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.contains('@') {
+        return Err(bad("the document URL may not contain a user name or password"));
+    }
+    if text.contains('#') {
+        return Err(bad("the document URL may not have a fragment"));
+    }
+    let parsed = ::url::Url::parse(text).map_err(|_| bad("the document URL does not parse"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(bad("the document URL may not contain a user name or password"));
+    }
+    let Some(host) = parsed.host() else { return Err(bad("the document URL has no host")) };
+    let Some((base, allow_encoded_slash)) = under else {
+        let loopback = match &host {
+            ::url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+            ::url::Host::Ipv4(a) => a.is_loopback(),
+            ::url::Host::Ipv6(a) => a.is_loopback(),
+        };
+        if parsed.scheme() == "http" && !loopback && !allow_http {
+            return Err(bad("plain http is allowed only for localhost or a loopback address, unless the template allows it"));
+        }
+        return Ok(parsed.as_str().to_string());
+    };
+    let not_under = || UrlError::BadRequest(NOT_UNDER_BASE.to_string());
+    if parsed.scheme() != base.scheme() || host_text(&host) != base.host || parsed.port() != base.port {
+        return Err(not_under());
+    }
+    // The path and query as typed (the parser resolves `..` and `%2e` segments).
+    let typed = &rest[authority.len()..];
+    let (path, query) = typed.split_once('?').unwrap_or((typed, ""));
+    let Some(rel) = path.strip_prefix(base.prefix.as_str()).filter(|r| r.starts_with('/')) else {
+        return Err(not_under());
+    };
+    build(base, rel, query, allow_encoded_slash).map_err(|_| not_under())
+}
