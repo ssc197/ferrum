@@ -802,7 +802,7 @@ impl Engine {
             masked += n;
             // A JSON body: its decoded strings too (a key in `\uXXXX` escapes; the agent's own
             // parse would decode it).
-            let (m, k) = masker.mask_decoded(m);
+            let (m, k) = masker.mask_decoded(&raw.body, m);
             masked += k;
             let mut s = String::from_utf8_lossy(&m).into_owned();
             let truncated = s.len() > p.max_response_bytes;
@@ -1046,6 +1046,16 @@ impl Engine {
     }
 }
 
+/// Tests (`test-hooks` only): how many response bodies were parsed for the decoded pass.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn decoded_parses() -> usize {
+    DECODED_PARSES.load(Ordering::SeqCst)
+}
+
+#[cfg(feature = "test-hooks")]
+static DECODED_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The call log's why of a document fetch with a connection's keys.
 pub const DOCUMENT_WHY: &str = "OpenAPI document";
 
@@ -1224,22 +1234,56 @@ impl Masks {
         let (v, m) = self.vault.mask_json(v);
         (v, n + m)
     }
-    /// A body masked as bytes ([`Masks::mask`]) that also parses as JSON: its decoded strings
-    /// masked too ([`Masks::mask_json`]). When they hold a match, the body becomes the
-    /// re-serialised (compact) masked document; otherwise it stays as it was. The number of
-    /// matches found in the decoded strings.
-    fn mask_decoded(&self, masked: Vec<u8>) -> (Vec<u8>, usize) {
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&masked) else { return (masked, 0) };
+    /// The decoded pass over a JSON body (`original`, as received; `masked`, after
+    /// [`Masks::mask`]): its decoded strings, member names included, masked too
+    /// ([`Masks::mask_json`]), since a key written with escapes is no listed byte form and the
+    /// agent's own parse would give it back. Returns the body to give and the matches the decoded
+    /// pass found.
+    ///
+    /// * Run only when `original` holds `\u` or `\/` ([`could_hide_a_key`]): no other escape
+    ///   can change a key's bytes away from a listed form, so a body without one is left to the
+    ///   byte mask and no tree of it is built.
+    /// * The byte-masked body parses: on a match it becomes the re-serialised (compact) masked
+    ///   document, otherwise it stays as it was.
+    /// * It does not parse (the byte mask broke it, e.g. a digit-only key echoed as a number):
+    ///   `original` is parsed instead, its decoded strings masked, re-serialised, and that masked
+    ///   as bytes again (which catches the number); the result may no longer be JSON, and holds
+    ///   no key. Neither parses: the byte-masked body as it is.
+    fn mask_decoded(&self, original: &[u8], masked: Vec<u8>) -> (Vec<u8>, usize) {
+        if !could_hide_a_key(original) {
+            return (masked, 0);
+        }
+        #[cfg(feature = "test-hooks")]
+        DECODED_PARSES.fetch_add(1, Ordering::SeqCst);
+        let (v, again) = match serde_json::from_slice::<serde_json::Value>(&masked) {
+            Ok(v) => (v, false),
+            Err(_) => match serde_json::from_slice::<serde_json::Value>(original) {
+                Ok(v) => (v, true),
+                Err(_) => return (masked, 0),
+            },
+        };
         let (v, n) = self.mask_json(v);
-        if n == 0 {
+        if n == 0 && !again {
             return (masked, 0);
         }
         match serde_json::to_vec(&v) {
+            Ok(b) if again => (self.mask(&b).0, n),
             Ok(b) => (b, n),
             // Never the unmasked decode: nothing at all.
-            Err(_) => (b"[masked]".to_vec(), n),
+            Err(_) => (b"[masked]".to_vec(), n.max(1)),
         }
     }
+}
+
+/// Does a JSON text hold an escape whose decoding can turn a key into a form the byte mask
+/// missed? Only `\u` and `\/` (see `mask::json_escape`, the forms listed): `\"` and `\\`
+/// are the only ways to write `"` and `\` in a JSON string, so a key holding them is always in
+/// a listed form; `\b \f \n \r \t` stand for control characters, which no key holds
+/// (`check_secret_value`). `/` may be written plain or as `\/` and any character as `\uXXXX`,
+/// mixed within one key: those two are the ones that matter. (`\\u`, an escaped backslash
+/// followed by `u`, also counts: a needless parse, never a missed one.)
+fn could_hide_a_key(body: &[u8]) -> bool {
+    body.windows(2).any(|w| w[0] == b'\\' && (w[1] == b'u' || w[1] == b'/'))
 }
 
 fn basic_user_label(u: &BasicUser) -> &str {

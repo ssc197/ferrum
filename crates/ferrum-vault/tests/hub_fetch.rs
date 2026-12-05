@@ -835,6 +835,67 @@ fn a_key_in_json_escapes_is_masked_once_decoded() {
     assert!(v["masked"].as_u64().unwrap() > 0);
 }
 
+/// `\uXXXX` escapes decoded by hand (a body that no longer parses is read this way too).
+fn unescape_u(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("\\u") {
+        out.push_str(&rest[..i]);
+        match rest.get(i + 2..i + 6).and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32) {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[i + 6..];
+            }
+            None => {
+                out.push_str("\\u");
+                rest = &rest[i + 2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A JSON response with no escape that could hide a key (`\u`, `\/`) is
+/// left to the byte mask: no tree of it is built, however large.
+#[test]
+fn a_json_body_without_escapes_is_not_parsed() {
+    let mut f = Fx::new();
+    let before = ferrum_vault::engine::decoded_parses();
+    let v = ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/list", "query": {"n": 340000}})));
+    assert_eq!(v["status"], 200);
+    assert!(v["bytes"].as_u64().unwrap() > 7 << 20, "{}", v["bytes"]);
+    assert_eq!(ferrum_vault::engine::decoded_parses(), before, "the 8 MiB list was parsed");
+    // An escaped key still is.
+    let v = ok(f.fetch(get(STAGE, "/echo-escaped")));
+    assert_eq!(ferrum_vault::engine::decoded_parses(), before + 1);
+    assert_no_needle("the parsed answer", &unescape_u(v["body"].as_str().unwrap()));
+}
+
+/// A digit-only key echoed as a number breaks the JSON once masked as bytes;
+/// the decoded pass still runs (on the body as received), so the same key `\u`-escaped in a
+/// string does not reach the agent.
+#[test]
+fn a_masked_number_does_not_turn_off_the_decoded_pass() {
+    let mut f = Fx::new();
+    let (pk, sk) = ("31415926535897", "27182818284590");
+    let secrets = vec![("public_key".to_string(), sv(pk)), ("secret_key".to_string(), sv(sk))];
+    f.run(Command::SaveInstance { instance: Instance::new(&reference(STAGE)), secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    let mut script = Script { other_origin: Some(f.other.origin()), ..Script::default() };
+    script.keys.insert("catalog/stage".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{pk}:{sk}"))));
+    f.server.set_script(script);
+    let v = ok(f.fetch(get(STAGE, "/echo-number")));
+    assert_eq!(v["status"], 200);
+    let body = v["body"].as_str().unwrap();
+    let shown = unescape_u(body);
+    for k in [pk, sk] {
+        for n in needles(k) {
+            assert!(!shown.contains(&n), "a form of a digit-only key reached the agent");
+        }
+    }
+    assert!(shown.contains("[masked:"), "the echo was masked");
+}
+
 #[test]
 fn every_echoed_form_of_a_key_is_masked() {
     let mut f = Fx::new();

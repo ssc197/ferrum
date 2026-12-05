@@ -9,6 +9,8 @@
 //! |---|---|
 //! | `/echo` | `text/plain`: the method, target and headers, then every credential it received (the `Authorization` value, a Bearer token, a Basic pair and its halves, `X-*` header values, query values of 8+ bytes) in plain, base64 (both alphabets, padded and not, after 1 and 2 other bytes), percent-encoded (upper, lower, form), hex (lower, upper) and JSON-escaped forms |
 //! | `/echo-json` | the same credentials as a JSON document |
+//! | `/list?n=N` | `application/json`: a list of N small records with no escape in it |
+//! | `/echo-number` | `application/json`: each credential made only of digits as a JSON number, and every credential `\u`-escaped in a string |
 //! | `/echo-escaped` | `application/json`: `{"credentials":[…]}`, each credential with every character written as a `\uXXXX` escape (a key in no byte form the masker lists; a JSON parse gives it back) |
 //! | `/headers` | response headers carrying the credential (`x-request-id`, `location`), plus `set-cookie`, `www-authenticate`, `x-ratelimit-remaining`, `x-custom` |
 //! | `/openapi.json?desc=N` | `200 application/json`: an OpenAPI 3 document of two operations (`GET /prompts`, `POST /items`; with `desc`, each summary N characters long), a `servers` entry, and one component schema per form `/echo` shows of each credential it received, as that schema's description |
@@ -318,6 +320,25 @@ fn serve(tcp: TcpStream, sh: &Shared) {
         "/echo-json" => {
             let doc = serde_json::json!({"credentials": credentials(&req, &query), "body": String::from_utf8_lossy(&req.body)});
             respond(&mut stream, 200, &[("Content-Type", "application/json".into())], doc.to_string().as_bytes());
+        }
+        "/list" => {
+            let n = q("n").unwrap_or(10);
+            let mut out = String::from("[");
+            for i in 0..n {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&format!("{{\"id\":{i},\"n\":\"x\"}}"));
+            }
+            out.push(']');
+            respond(&mut stream, 200, &[("Content-Type", "application/json".into())], out.as_bytes());
+        }
+        "/echo-number" => {
+            let creds = credentials(&req, &query);
+            let numbers: Vec<&str> = creds.iter().map(String::as_str).filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())).collect();
+            let escaped: Vec<String> = creds.iter().map(|c| format!("\"{}\"", escape_all(c))).collect();
+            let doc = format!("{{\"numbers\":[{}],\"escaped\":[{}]}}", numbers.join(","), escaped.join(","));
+            respond(&mut stream, 200, &[("Content-Type", "application/json".into())], doc.as_bytes());
         }
         "/echo-escaped" => {
             let items: Vec<String> = credentials(&req, &query).iter().map(|c| format!("\"{}\"", escape_all(c))).collect();
