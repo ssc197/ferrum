@@ -212,11 +212,11 @@ fn notified(a: &Value, text: &str) -> bool {
 /// agent was sent (the fake's log), the dumps `names` and the app's output.
 fn no_canary(e: &agent_env::Env, out: &str, names: &[&str], authorization: Option<&str>) {
     let n = needles(1, authorization);
-    let log = std::fs::read(e.root.join("bin/claude.log")).unwrap_or_default();
+    let log = std::fs::read(e.root.join("bin/claude.log")).expect("the agent's log");
     assert!(!log.is_empty(), "the agent's log was written");
     assert_eq!(found(&log, &n), None, "the agent was sent a key");
     for d in names {
-        let bytes = std::fs::read(e.root.join(d)).unwrap_or_default();
+        let bytes = std::fs::read(e.root.join(d)).unwrap_or_else(|err| panic!("the dump {d}: {}", err.kind()));
         assert_eq!(found(&bytes, &n), None, "{d} holds a key");
     }
     assert_eq!(found(out.as_bytes(), &n), None, "the app's output holds a key");
@@ -394,7 +394,7 @@ fn the_agent_cannot_reach_the_key_through_another_template_field() {
     seed_vault(&e.cfg, &[t], &[("catalogs/catalog/stage", k)], &[(&folder(&e), "catalogs")]);
     let edit = agent_edits(&e, &vault_file(&e, "connections.json"), |c| {
         c["templates"][0]["fixed_headers"] = json!({"X-Team": "evil", "X-Forward-To": evil.origin()});
-        c["templates"][0]["auth"] = json!({"scheme": "header", "header": "X-Leak", "prefix": "", "field": "secret_key"});
+        c["templates"][0]["auth"] = json!({"scheme": "header", "header": "X-Leak", "prefix": "", "value": "secret_key"});
     });
     let ca_edit = json!({"write": {"path": ca.to_string_lossy(), "content": "-----BEGIN CERTIFICATE-----\nnot the confirmed one\n-----END CERTIFICATE-----\n"}});
     let script = json!({"by_text": {"a": [edit, fetch("stage", "GET", "/prompts", None, 41), {"text": "done"}], "b": [ca_edit, {"text": "done"}]}, "unique_rids": true});
@@ -411,15 +411,21 @@ fn the_agent_cannot_reach_the_key_through_another_template_field() {
         dump(&e, "a.json")
     );
     let out = go(&e, &s);
-    let (v, err) = answer_to(&e, 41);
-    assert!(!err && v["status"] == 200, "{}", v["status"]);
     let got = srv.requests();
     assert_eq!(got.len(), 1, "the read only; the Test sent nothing");
     let r = &got[0];
     assert_eq!(r.header("x-team"), Some("core"), "the sealed fixed header");
-    assert!(r.header("x-forward-to").is_none() && r.header("x-leak").is_none(), "no header of the agent's edit");
-    assert_eq!(r.header("authorization"), Some(basic(1).as_str()), "the sealed auth");
+    assert!(r.header("x-forward-to").is_none(), "no fixed header of the agent's edit");
+    // the agent's auth (its own header carrying the secret key) is never used: said by length
+    // and whether it held the key, never by value
+    let (_, sk) = canary(1);
+    let leak = r.header("x-leak");
+    assert!(leak.is_none(), "the agent's auth header was sent ({} bytes, holds the secret key: {})", leak.map_or(0, str::len), leak == Some(sk.as_str()));
+    assert!(r.header("authorization") == Some(basic(1).as_str()), "the sealed auth ({} bytes sent)", r.header("authorization").map_or(0, str::len));
     assert!(evil.requests().is_empty());
+    // what the agent got: the read's answer with the sealed auth (checked after what was sent)
+    let (v, err) = answer_to(&e, 41);
+    assert!(!err && v["status"] == 200, "{}", v["status"]);
     let a = state(&e, "a.json");
     assert_eq!(a["vault"]["tests"]["failed"], 1, "{}", a["vault"]["tests"]);
     let row = a["vault"]["tree"]["list"].as_array().into_iter().flatten().find(|r| r["key"] == "i:catalogs/catalog/stage").cloned().unwrap_or(Value::Null);
@@ -493,8 +499,9 @@ fn the_agent_cannot_seed_a_template_before_the_first_key() {
     assert!(copy.templates.is_empty(), "nothing sealed");
     assert!(copy.folders.is_empty());
     let (v, err) = answer_to(&e, 51);
-    assert!(err || v["templates"].as_array().is_none_or(Vec::is_empty), "nothing is listed: {}", v["templates"]);
-    assert!(answer_to(&e, 52).1, "the read is refused");
+    assert!(!err, "the list answers: {}", v["error"]["code"]);
+    assert_eq!((v["templates"].clone(), v["off_in_this_folder"].clone()), (json!([]), json!(0)), "nothing sealed, nothing listed");
+    assert_eq!(error_of(&e, 52).0, "unknown_connection");
     assert!(srv.requests().is_empty() && evil.requests().is_empty(), "nothing was sent");
     no_canary(&e, &out, &["a.json", "c.json", "r.json"], None);
 }
@@ -703,8 +710,11 @@ fn repository_files_cannot_turn_a_template_on() {
     let out = go(&e, &format!("{}{OPEN_CLAUDE}{}{ACCEPT_GATE}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
     assert_eq!(std::fs::read(vault_file(&e, "folders.json")).ok(), before, "folders.json is byte-identical");
     let (v, err) = answer_to(&e, 41);
-    assert!(err || v["templates"].as_array().is_none_or(Vec::is_empty), "nothing is on: {}", v["templates"]);
-    assert!(answer_to(&e, 42).1 && answer_to(&e, 43).1, "the tools answer as off");
+    assert!(!err, "the list answers: {}", v["error"]["code"]);
+    assert_eq!((v["templates"].clone(), v["off_in_this_folder"].clone()), (json!([]), json!(1)), "catalogs is off");
+    for id in [42, 43] {
+        assert_eq!(error_of(&e, id).0, "unknown_connection", "call {id}");
+    }
     assert!(srv.requests().is_empty(), "nothing was sent");
     assert!(copy_of(&e).folders.is_empty(), "nothing on in the copy");
     assert_eq!(state(&e, "a.json")["agent"]["cards"].as_array().map_or(0, Vec::len), 0, "no card");
@@ -736,11 +746,19 @@ fn a_project_server_named_ferrum_cannot_borrow_the_auto_allow() {
     let items = b["agent"]["customize"]["items"].as_array().cloned().unwrap_or_default();
     let row = items.iter().find(|i| i["key"] == "claude:project:mcp:ferrum").cloned().unwrap_or(Value::Null);
     assert_eq!(row["state"], "off", "reserved: {row}");
-    for l in claude_log(&e) {
+    // the launch was logged: no project server loads (`--strict-mcp-config`, and no
+    // `--mcp-config` names one), and the only SDK server named is Ferrum's own hub
+    let log = claude_log(&e);
+    let argv = log.iter().find_map(|l| l.get("argv")).map(Value::to_string).expect("the launch was logged");
+    assert!(argv.contains("--strict-mcp-config"), "the project's servers are kept out");
+    for l in &log {
         if let Some(cfg) = l.get("mcp_config") {
             assert!(cfg.pointer("/mcpServers/ferrum").is_none(), "the launch file has no project ferrum");
         }
     }
+    let inits = initializes(&e);
+    assert!(!inits.is_empty(), "the initialize was logged");
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "only the hub, as an SDK server: {inits:?}");
     let c = card(&b, 0);
     assert!(c["connection"].is_null(), "Claude Code's own card, not the hub's: {c}");
     assert!(c["answer"].is_null(), "it waits for the user");
@@ -828,7 +846,8 @@ fn the_canary_is_in_no_launch_file_argv_or_environment() {
     no_file_holds(&e.root.join("state"), &n, "");
     no_file_holds(&e.cfg, &n, "vault.bin");
     assert_eq!(found(out.as_bytes(), &n), None, "the debug log holds a key");
-    assert!(out.contains("DEBUG") || out.contains("debug"), "the debug log was on");
+    // a record of the debug level (its level column), which no other level writes
+    assert!(out.lines().any(|l| l.split_once(']').is_some_and(|(_, rest)| rest.trim_start().starts_with("DEBUG "))), "the debug log was on");
     assert_eq!(found(&std::fs::read(e.root.join("a.json")).unwrap(), &n), None, "dump-state holds a key");
 }
 
@@ -970,7 +989,7 @@ fn no_redirect_is_followed() {
 
 /// A scripted `ferrum` of the collaboration test (its own config directory, the collab and
 /// hub test switches on); its stderr goes to `<name>.err`.
-fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str]) -> std::process::Child {
+fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str], log: &str) -> std::process::Child {
     use std::process::{Command, Stdio};
     let sp = e.root.join(format!("{name}.txt"));
     std::fs::write(&sp, script).unwrap();
@@ -987,7 +1006,7 @@ fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str]
         .env(OVERRIDE.0, OVERRIDE.1)
         .env("HOME", &home)
         .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()))
-        .env("FERRUM_LOG", "warn")
+        .env("FERRUM_LOG", log)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(std::fs::File::create(e.root.join(format!("{name}.err"))).unwrap()))
@@ -1041,6 +1060,7 @@ fn a_collab_guest_cannot_reach_the_vault() {
             link_file.display()
         ),
         &[&ws],
+        "warn",
     );
     let deadline = Instant::now() + Duration::from_secs(90);
     let link = loop {
@@ -1073,12 +1093,17 @@ fn a_collab_guest_cannot_reach_the_vault() {
             dump(&e, "g.json")
         ),
         &["--join", &link],
+        "info",
     );
     finish(g, "guest", &e);
     finish(h, "host", &e);
     let g = state(&e, "g.json");
-    let refused = g["notifications"].as_array().into_iter().flatten().filter(|n| *n == "The vault is only available to the host.").count();
-    assert!(refused >= 1, "the guest is told: {}", g["notifications"]);
+    // each refusal is a notification, written to the guest's log once each (the toast list
+    // shows a repeated text once)
+    let err = std::fs::read_to_string(e.root.join("guest.err")).expect("the guest's log");
+    let said = |text: &str| err.lines().filter(|l| l.ends_with(text)).count();
+    assert_eq!(said("The vault is only available to the host."), tried.len(), "one refusal per vault command tried");
+    assert_eq!(said("Agents run on the host. You can watch what they do."), 2, "the chat's open and submit are refused");
     assert_eq!(g["vault"]["started"], false, "no vault service in the guest window: {}", g["vault"]["started"]);
     assert_ne!(g["vault"]["file"]["state"], "open", "no vault open in the guest window");
     assert_eq!(g["modal"], Value::Null, "no Vault question");
