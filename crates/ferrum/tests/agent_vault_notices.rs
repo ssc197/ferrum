@@ -401,8 +401,15 @@ fn a_guest_window_has_no_hub() {
 /// A read in flight in the chat on screen when `end` runs: the agent gets `cancelled`, the
 /// chat is closed in the service, the app holds no call.
 fn chat_end_with_a_call_in_flight(by: Value, before: &str, end: &str) -> agent_env::Env {
+    chat_end_with_a_call_in_flight_after(json!({ "by_text": by }), before, end)
+}
+
+/// [`chat_end_with_a_call_in_flight`] with the whole script of the fake (`by_text` is a
+/// bare `by_text` map when the value has no `by_text` member).
+fn chat_end_with_a_call_in_flight_after(script: Value, before: &str, end: &str) -> agent_env::Env {
+    let script = if script.get("by_text").is_some() { script } else { json!({ "by_text": script }) };
     let srv = server();
-    let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
+    let e = claude_and_vault(script, &srv.origin(), true);
     let s = format!(
         "{}{OPEN_CLAUDE}{before}wait-for 20000 /vault/hub/calls == 1\n{}{end}wait-for 20000 /vault/hub/calls == 0\nsettle\n{}",
         unlock_lines(),
@@ -442,15 +449,17 @@ fn opening_another_chat_ends_the_calls_of_the_chat_it_replaces() {
 #[test]
 fn closing_the_chat_ends_its_calls_only() {
     let srv = server();
-    // the first chat's read starts after the second chat was opened (it runs in its own process)
-    let by = json!({"first": [{"sleep_ms": 2500}, read("catalog", 41), {"text": "a-after"}], "second": [read("harbour", 51), {"text": "b-after"}]});
+    // the first chat's read is in flight when the second chat takes its place (a chat left
+    // in the background has its later calls refused, so its call starts first)
+    let by = json!({"first": [read("catalog", 41), {"text": "a-after"}], "second": [read("harbour", 51), {"text": "b-after"}]}); // No sleep_ms before 41
     let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
     let s = format!(
-        "{}{OPEN_CLAUDE}{}wait-for 20000 /agent/conns/0/turns/0/running == true\n{NEW_CHAT}{}wait-for 20000 /vault/hub/calls == 2\n{}cmd agent.test.history {{\"do\": \"delete\", \"agent\": \"claude-code\", \"of\": \"previous\"}}\nwait-for 20000 /vault/hub/calls <= 1\n{}{}{}{}",
+        // b.json is dumped while 41 is the one call, before the New Chat; then 51 is the one call
+        "{}{OPEN_CLAUDE}{}wait-for 20000 /vault/hub/calls == 1\n{}{NEW_CHAT}{}wait-for 20000 /vault/hub/calls == 1\nwait-for 20000 /vault/hub/chatsClosed == 1\ncmd agent.test.history {{\"do\": \"delete\", \"agent\": \"claude-code\", \"of\": \"previous\"}}\nwait-for 20000 /vault/hub/calls <= 1\n{}{}{}{}",
         unlock_lines(),
         submit("first"),
+        dump(&e, "b.json"), // Moved before the New Chat
         submit("second"),
-        dump(&e, "b.json"),
         dump(&e, "c.json"),
         turn_done(1),
         turn_done(0),
@@ -499,4 +508,126 @@ fn notice_rows_are_true_and_their_commands_are_ferrums() {
     }
     assert!(ferrum::vault::hub::session_lost("Claude Code exited (exit code 1). Send the message again to resume the conversation. (-31004)"));
     assert!(!ferrum::vault::hub::session_lost("Claude Code: (-31004) (-32603)"));
+}
+
+// ------------------------------------------------------------------ an ended chat stays ended
+
+/// What a call of a chat that ended in Ferrum is refused with.
+const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
+
+fn refused_with(e: &agent_env::Env, id: u64) -> Option<String> {
+    let r = mcp_response(e, &json!(id)).unwrap_or_else(|| panic!("no answer to {id}"));
+    r.pointer("/response/response/mcp_response/error/message").and_then(Value::as_str).map(str::to_string)
+}
+
+/// A live chat deleted while its turn goes on (in the background):
+/// its next call is refused and the service gets no `HubCall`.
+#[test]
+fn a_deleted_chat_whose_turn_goes_on_is_refused() {
+    let srv = server();
+    let by = json!({"first": [{"sleep_ms": 3000}, call("list_connections", json!({}), 41), {"text": "a"}]});
+    let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}wait-for 20000 /agent/conns/0/turns/0/running == true\n{NEW_CHAT}cmd agent.test.history {{\"do\": \"delete\", \"agent\": \"claude-code\", \"of\": \"previous\"}}\n{}{}",
+        unlock_lines(),
+        submit("first"),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(refused_with(&e, 41).as_deref(), Some(CHAT_ENDED));
+    let h = hub_of(&state(&e, "a.json")).clone();
+    assert_eq!((h["sent"].clone(), h["refused"].clone()), (json!(0), json!(1)), "{h}");
+}
+
+/// A chat left for a new chat has its later calls refused until it is
+/// shown again; then they are served.
+#[test]
+fn a_chat_left_for_a_new_chat_is_refused_until_shown_again() {
+    let srv = server();
+    let by = json!({
+        "first": [{"sleep_ms": 3000}, call("list_connections", json!({}), 41), {"text": "a"}],
+        "again": [call("list_connections", json!({}), 42), {"text": "a2"}],
+    });
+    let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}wait-for 20000 /agent/conns/0/turns/0/running == true\n{NEW_CHAT}{}cmd agent.test.history {{\"do\": \"open\", \"agent\": \"claude-code\", \"of\": \"previous\"}}\nsettle\n{}{}{}",
+        unlock_lines(),
+        submit("first"),
+        turn_done(0),
+        submit("again"),
+        turn_done(1),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(refused_with(&e, 41).as_deref(), Some(CHAT_ENDED));
+    let v = ok_answer(&e, 42);
+    assert_eq!(v["templates"][0]["name"], "catalogs", "served once shown again: {v}");
+    let h = hub_of(&state(&e, "a.json")).clone();
+    assert_eq!((h["sent"].clone(), h["refused"].clone()), (json!(1), json!(1)), "{h}");
+}
+
+/// A chat left for a new chat whose process then exits: the runtime keeps its session, so
+/// opening it again shows it (its calls are served) and its next message starts a new process.
+#[test]
+fn an_ended_chat_resumed_in_a_new_process_is_served() {
+    let srv = server();
+    let by = json!({
+        "first": [{"sleep_ms": 3000}, {"exit": 1}],
+        "again": [call("list_connections", json!({}), 42), {"text": "a2"}],
+    });
+    let e = claude_and_vault(json!({ "by_text": by }), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}wait-for 20000 /agent/conns/0/turns/0/running == true\n{NEW_CHAT}{}{}cmd agent.test.history {{\"do\": \"open\", \"agent\": \"claude-code\", \"of\": \"previous\"}}\nsettle\n{}{}{}",
+        unlock_lines(),
+        submit("first"),
+        turn_done(0),
+        dump(&e, "b.json"),
+        submit("again"),
+        turn_done(1),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(hub_of(&state(&e, "b.json"))["ended"], 1, "the chat left for a new chat is ended");
+    assert_eq!(initializes(&e).len(), 2, "the chat resumed in a new process");
+    let v = ok_answer(&e, 42);
+    assert_eq!(v["templates"][0]["name"], "catalogs", "served once its session started again: {v}");
+    let h = hub_of(&state(&e, "a.json")).clone();
+    assert_eq!((h["sent"].clone(), h["refused"].clone(), h["ended"].clone()), (json!(1), json!(0), json!(0)), "{h}");
+}
+
+/// Another agent is on screen and a live Claude Code chat is opened from
+/// the chat list: the Claude Code chat it replaces on that connection ends.
+#[test]
+fn opening_a_live_chat_of_another_agent_ends_the_one_it_replaces() {
+    let by = json!({"first": [{"text": "a"}], "second": [read("catalog", 51), {"text": "after"}]});
+    let before = format!(
+        "{}{}{NEW_CHAT}{}wait-for 20000 /vault/hub/calls == 1\nwait-for 60000 /agent/availKind/fake == \"ready\"\ncmd agent.test.welcome {{\"do\": \"pick\", \"agent\": \"fake\"}}\nwait-for 5000 /agent/selected == \"fake\"\n",
+        submit("first"),
+        turn_done(0),
+        submit("second")
+    );
+    let open = "cmd agent.test.history {\"do\": \"open\", \"agent\": \"claude-code\", \"of\": \"previous\"}\n";
+    let e = chat_end_with_a_call_in_flight_after(by, &before, &format!("{open}{}", turn_done(1)));
+    assert_eq!(error_code(&e, 51).as_deref(), Some("cancelled"));
+    let a = state(&e, "a.json");
+    let c = &a["agent"]["conns"][0];
+    assert_eq!(c["history"].as_array().map(Vec::len), Some(1), "the replaced chat is in the list: {c}");
+}
+
+/// A new session becomes ready while another chat is current on the
+/// connection (that chat was opened while the new one was starting): the one it replaces ends.
+#[test]
+fn a_session_ready_that_replaces_the_current_chat_ends_it() {
+    let by = json!({"first": [{"sleep_ms": 1500}, read("catalog", 41), {"text": "a"}], "second": [{"text": "b"}]});
+    let before = format!(
+        "{}wait-for 20000 /agent/conns/0/turns/0/running == true\n{NEW_CHAT}{}wait-for 5000 /agent/conns/0/creatingSession == true\ncmd agent.test.history {{\"do\": \"open\", \"agent\": \"claude-code\", \"of\": \"previous\"}}\n",
+        submit("first"),
+        submit("second")
+    );
+    let e = chat_end_with_a_call_in_flight_after(json!({"by_text": by, "init_delay_ms": 4000}), &before, &turn_done(1));
+    assert_eq!(error_code(&e, 41).as_deref(), Some("cancelled"));
 }

@@ -91,6 +91,7 @@ fn why_not(wb: &Workbench) -> Option<&'static str> {
 const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
 const VAULT_OFF: &str = "Vault is turned off in Ferrum; the user can turn it on in the Extensions view";
 const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
+const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
 const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
 
 /// The servers a new Claude Code process gets: the `ferrum` server when [`attachment_enabled`],
@@ -154,6 +155,11 @@ pub struct HubUi {
     /// Claude Code's connections: the cell their bridge reads at each spawn (refilled when
     /// Vault, Agents, trust or collaboration hosting change) and their folder's key.
     attached: BTreeMap<String, Attached>,
+    /// Chats ended in Ferrum (another chat took their place, deleted): every later call of
+    /// one is refused, nothing goes to the service, until the user shows it again
+    /// (`chat_shown`; the runtime keeps a chat's session, so showing it is the one way back;
+    /// a new runtime clears its connection's entries in `conn_ended`).
+    ended: BTreeSet<String>,
     /// The notice rows shown: (chat, kind), once per chat.
     noticed: BTreeSet<(String, NoticeKind)>,
     /// Chats that sent a call (`<conn>/<session>`): each gets `HubChatClosed` when it ends.
@@ -241,7 +247,8 @@ fn refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
 
 /// A `tools/call` for a server Ferrum hosts passed the runtime's run control.
 pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, turn: TurnId, server: &str, message: Value) {
-    if let Some(why) = refusal(wb, conn, server) {
+    let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
+    if let Some(why) = refusal(wb, conn, server).or(ended.then_some(CHAT_ENDED)) {
         hub(wb).refused += 1;
         answer(wb, conn, req, rpc_error(&message, why));
         return;
@@ -503,10 +510,27 @@ fn end_calls(wb: &mut Workbench, hit: impl Fn(&str, &Call) -> bool) {
     }
 }
 
-/// One chat ended (its tab closed, deleted, replaced by a new chat on its connection, or its
-/// session lost): its waiting calls are answered `cancelled`, the service lets go of every
-/// call and card of it. Other chats are untouched.
+/// One chat ended in Ferrum (another chat took its place on the connection, or it was
+/// deleted): its waiting calls are answered `cancelled`, the service lets go of every call and
+/// card of it, and it stays ended: its later calls are refused until [`chat_shown`]. Other
+/// chats are untouched.
 pub fn end_session(wb: &mut Workbench, conn: &str, session: &str) {
+    hub(wb).ended.insert(format!("{conn}/{session}"));
+    close_session(wb, conn, session);
+}
+
+/// The chat's own process is gone ([`session_lost`]): what it waited for ends, but the chat
+/// is not ended (its next message starts the session again).
+pub fn session_gone(wb: &mut Workbench, conn: &str, session: &str) {
+    close_session(wb, conn, session);
+}
+
+/// The user shows chat `<conn>/<session>` again: its calls are served again.
+pub fn chat_shown(wb: &mut Workbench, conn: &str, session: &str) {
+    hub(wb).ended.remove(&format!("{conn}/{session}"));
+}
+
+fn close_session(wb: &mut Workbench, conn: &str, session: &str) {
     let chat = format!("{conn}/{session}");
     end_calls(wb, |c, call| c == conn && call.chat == chat);
     if hub(wb).chats.remove(&chat) {
@@ -582,6 +606,7 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     let prefix = format!("{conn}/");
     let h = hub(wb);
     h.attached.remove(conn);
+    h.ended.retain(|c| !c.starts_with(&prefix));
     h.calls.retain(|(c, _), _| c != conn);
     h.turn_calls.retain(|(c, _), _| c != conn);
     let gone: Vec<String> = h.chats.iter().filter(|c| c.starts_with(&prefix)).cloned().collect();
@@ -606,6 +631,7 @@ pub fn all_ended(wb: &mut Workbench) {
     for c in conns {
         conn_ended(wb, &c);
     }
+    hub(wb).ended.clear();
 }
 
 /// `/vault/hub`: switches and counts, never a value or an argument.
@@ -618,6 +644,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "attached": h.attached.iter().filter(|(_, a)| a.on).map(|(k, _)| k).collect::<Vec<_>>(),
         "told": h.attached.iter().filter(|(_, a)| a.told).map(|(k, _)| k).collect::<Vec<_>>(),
         "notices": h.noticed.len(),
+        "ended": h.ended.len(),
         "refreshes": h.refreshes,
         "calls": h.calls.len(),
         "cards": h.cards,

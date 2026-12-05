@@ -2141,7 +2141,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 crate::vault::hub::turn_ended(wb, id, turn);
                 // the session's own process is gone: its chat ends for the vault hub
                 if error.as_deref().is_some_and(crate::vault::hub::session_lost) {
-                    crate::vault::hub::end_session(wb, id, &session);
+                    crate::vault::hub::session_gone(wb, id, &session);
                 }
             }
             RuntimeEvent::ModeRefused { session: _, wanted, error } => {
@@ -2663,6 +2663,7 @@ pub fn dump(wb: &Workbench) -> Value {
                 "id": c.id,
                 "ready": c.ready,
                 "exited": c.exited,
+                "creatingSession": c.creating_session,
                 "session": c.session,
                 "held": c.held.as_ref().map(|h| h.0.clone()),
                 "history": c.history,

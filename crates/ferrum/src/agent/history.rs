@@ -537,10 +537,23 @@ pub(crate) fn open_past(wb: &mut Workbench, cx: &mut Cx, s: Summary) {
     if live {
         detach_current(wb);
         wb.agent.selected = s.agent.clone();
+        // another agent was on screen: the chat this one replaces on its own connection goes
+        // to the list and ends for the vault hub, as `detach_current` does
+        let replaced = wb.agent.conns.get_mut(&s.agent).and_then(|c| c.session.take()).filter(|x| *x != s.id);
+        if let Some(old) = replaced {
+            crate::vault::hub::end_session(wb, &s.agent, &old);
+            if let Some(c) = wb.agent.conns.get_mut(&s.agent)
+                && !c.history.contains(&old)
+            {
+                c.history.push(old);
+            }
+        }
         if let Some(c) = wb.agent.conns.get_mut(&s.agent) {
             c.history.retain(|x| *x != s.id);
             c.session = Some(s.id.clone());
         }
+        // shown again: its calls are served
+        crate::vault::hub::chat_shown(wb, &s.agent, &s.id);
         if let Some((key, _)) = folder(wb) {
             note_shown(wb, &key, &s.agent, &s.id);
             save(wb);

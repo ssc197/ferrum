@@ -29,7 +29,8 @@
 //! result. The script's top-level `"by_text": {"<message>": [steps]}`: a user message whose
 //! text is exactly a key plays those steps instead of `turns[n]` (it still counts as a turn).
 //! `"unique_rids": true`: the `mcp_message` request ids are `mcp-<pid>-<n>` (processes of
-//! several chats write one log).
+//! several chats write one log). `"init_delay_ms": n`: each process answers `initialize` n ms
+//! late (a session that takes a while to start).
 //!
 //! MCP on the control channel (the servers Ferrum hosts as SDK-type servers).
 //! Each step sends one `mcp_message` control request (request ids `mcp-<n>`, logged as
@@ -369,6 +370,11 @@ impl Fake {
                 let rid = v.get("request_id").cloned().unwrap_or(Value::Null);
                 let sub = v.pointer("/request/subtype").and_then(Value::as_str).unwrap_or("");
                 match sub {
+                    // `"init_delay_ms": n`: the `initialize` is answered n ms later (at most 60 s)
+                    "initialize" if self.script.get("init_delay_ms").and_then(Value::as_u64).is_some_and(|ms| {
+                        std::thread::sleep(Duration::from_millis(ms.min(60_000)));
+                        false
+                    }) => {}
                     "initialize" => match self.script.get("init").cloned().unwrap_or(json!("ok")) {
                         Value::String(s) if s == "silent" => {}
                         Value::String(s) if s == "error" => self.emit(json!({"type":"control_response","response":{"subtype":"error","request_id":rid,"error":"initialize failed"}})),
