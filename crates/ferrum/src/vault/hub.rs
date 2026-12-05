@@ -910,6 +910,12 @@ const ENDED: Ending = Ending { label: CARD_ENDED, code: "cancelled", message: CA
 const STOPPED: Ending = Ending { label: STOPPED_LABEL, code: "denied", message: STOPPED_BY_USER };
 /// The vault locked.
 const LOCKED_ENDING: Ending = Ending { label: LOCKED_LABEL, code: "vault_locked", message: LOCKED };
+/// What a waiting write card says when its chat is confirmed in Plan.
+pub const PLAN_LABEL: &str = "Cancelled: the chat switched to Plan";
+/// What its call is answered: Plan refuses writes, as a write arriving in Plan is.
+pub const SWITCHED_TO_PLAN: &str = "the chat switched to Plan, which changes nothing; nothing was sent";
+/// The chat confirmed in Plan.
+const PLAN_ENDING: Ending = Ending { label: PLAN_LABEL, code: "read_only_mode", message: SWITCHED_TO_PLAN };
 
 /// End the app's calls that `hit` (connection, chat, waits on a card or the turn's limit):
 /// each leaves and is answered (when the runtime still waits for it). A waiting card ends
@@ -948,6 +954,31 @@ fn end_calls(wb: &mut Workbench, how: Ending, hit: impl Fn(&str, &str, bool) -> 
             card_ends(wb, &conn, pid, how.label);
         }
         answer(wb, &conn, McpReqId(req), vhub::tool_error(&l.rpc_id, how.code, how.message));
+    }
+}
+
+/// The agent confirmed chat `<conn>/<session>` in `mode` (`RuntimeEvent::ModeChanged`: the
+/// mode the service decides by). In Plan every waiting WRITE card of that chat ends
+/// it says
+/// [`PLAN_LABEL`], its call is answered `read_only_mode`, nothing was sent, and switching back
+/// brings nothing back. Read cards, calls being decided or running and calls held by the
+/// turn's limit are untouched. Between the user picking Plan and the agent confirming it a
+/// write still gets a card (never a send without the click).
+pub fn mode_changed(wb: &mut Workbench, conn: &str, session: &str, mode: &str) {
+    if chat_mode(Some(mode)) != ChatMode::ReadOnly {
+        return;
+    }
+    let chat = format!("{conn}/{session}");
+    let gone: Vec<((String, u64), Call)> = {
+        let h = hub(wb);
+        let keys: Vec<(String, u64)> = h.calls.iter().filter(|((c, _), call)| c == conn && call.chat == chat && call.card.is_some() && call.write).map(|(k, _)| k.clone()).collect();
+        keys.into_iter().filter_map(|k| h.calls.remove(&k).map(|c| (k, c))).collect()
+    };
+    for ((conn, req), call) in gone {
+        let Some(pid) = call.card else { continue };
+        card_ends(wb, &conn, pid, PLAN_ENDING.label);
+        cancel_in_service(wb, call.svc, call.epoch);
+        answer(wb, &conn, McpReqId(req), vhub::tool_error(&call.rpc_id, PLAN_ENDING.code, PLAN_ENDING.message));
     }
 }
 

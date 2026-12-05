@@ -2213,6 +2213,8 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                         send_released(wb, id, &session, text, blocks);
                     }
                 }
+                // Plan confirmed: the chat's waiting write cards end
+                crate::vault::hub::mode_changed(wb, id, &session, &mode);
                 wb.agent.chat_dirty = true;
             }
             RuntimeEvent::Steered { key, .. } => send::steered(wb, key, Ok(())),

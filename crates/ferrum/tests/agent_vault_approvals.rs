@@ -685,6 +685,28 @@ fn switching_to_auto_leaves_a_pending_write_pending() {
     assert!(srv.requests().is_empty());
 }
 
+/// The chat confirmed in Plan while a write's card and a read's
+/// card wait: the write card ends saying so, its call is answered `read_only_mode`, nothing
+/// is sent, and switching back does not bring it back; the read card still waits.
+#[test]
+fn switching_to_plan_ends_a_waiting_write_card() {
+    let srv = server();
+    let turns = json!([[nowait(post(1, 41)), nowait(fetch("tst", "GET", "/prompts", None, 42)), {"wait_interrupt": []}]]);
+    let e = claude_and_vault(json!({ "turns": turns }), &srv.origin());
+    let s = format!("{}{}wait-for 20000 /vault/hub/waiting == 1\nsettle\n{}{}wait 500\nsettle\n{}{STOP}{}", until_cards(2), choose("plan"), dump(&e, "b.json"), choose("default"), dump(&e, "a.json"), turn_done(0));
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    let (w, r) = (card_id(&b, 1), card_id(&b, 2));
+    assert_eq!(w["answer"], "Cancelled: the chat switched to Plan", "{w}");
+    assert!(r["answer"].is_null(), "the read card still waits: {r}");
+    assert_eq!(error_of(&e, 41), ("read_only_mode".into(), "the chat switched to Plan, which changes nothing; nothing was sent".into()));
+    let a = state(&e, "a.json");
+    assert_eq!(a["agent"]["conns"][0]["mode"], "default");
+    assert_eq!(card_id(&a, 1)["answer"], "Cancelled: the chat switched to Plan", "switching back does not revive it");
+    assert_eq!((hub_of(&a)["waiting"].clone(), hub_of(&a)["decides"].clone()), (json!(1), json!(0)), "{}", hub_of(&a));
+    assert!(srv.requests().is_empty());
+}
+
 // ------------------------------------------------------------------ notes
 
 /// The toast of a limit card (the chat hidden) offers
