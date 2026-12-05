@@ -153,3 +153,30 @@ fn a_late_reply_for_the_old_selection_does_not_replace_the_new_tail() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "a.json")["vault"]["log"]["tail"], json!({"key": b, "lines": 2}));
 }
+
+/// A call-log write that fails (the log folder replaced
+/// by a link) does not stop the call; the Vault view says once, as a plain notice, that requests
+/// are still sent and not recorded, naming no path; `/vault/logError` holds the reason.
+#[cfg(unix)]
+#[test]
+fn a_log_that_cannot_be_written_is_said_in_the_view() {
+    const SAID: &str = "The call log could not be written: the log folder or file is not a plain folder or file. Requests are still sent; they are not being recorded.";
+    let e = seeded(&[]);
+    let elsewhere = e.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let log = vault_dir(&e).join("log");
+    let _ = std::fs::remove_dir_all(&log);
+    std::os::unix::fs::symlink(&elsewhere, &log).unwrap();
+    let s = format!(
+        "{SHOWN}{}{}wait-for 15000 /vault/logError != null\nsettle\n{}",
+        unlock(),
+        cmd("vault.test", json!({"key": "i:catalogs/catalog/stage"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["vault"]["logError"], "the log folder or file is not a plain folder or file");
+    assert!(a["vault"]["unlock"]["banner"].as_array().unwrap().iter().any(|b| b == SAID), "{}", a["vault"]["unlock"]["banner"]);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written through the link");
+}

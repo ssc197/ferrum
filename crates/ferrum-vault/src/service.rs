@@ -107,6 +107,10 @@ pub struct Snapshot {
     /// `seal::drift_digest` of the list shown). Empty while the vault is not open: the copy
     /// cannot be read (agents get `vault_locked` anyway).
     pub drift: Vec<Drift>,
+    /// The last call-log write failed: why, in words with no path. Calls
+    /// still go; the Vault view says they are not being recorded. None again after the next
+    /// write that succeeds.
+    pub log_error: Option<String>,
     /// The vault directory in use (`<config>/vault`, or the legacy one for a run whose
     /// move failed). None until it was opened.
     pub dir: Option<PathBuf>,
@@ -1076,6 +1080,8 @@ struct State {
     rev: u64,
     /// Something a snapshot shows changed during this command.
     dirty: bool,
+    /// The engine's last call-log failure as the last snapshot showed it.
+    log_error: Option<String>,
     /// `Load` ran (or was run implicitly): until then `conns` is not the file's content.
     loaded: bool,
     /// Tests: make the next writes of `connections.json` fail.
@@ -1195,6 +1201,7 @@ impl State {
             failed: None,
             rev: 0,
             dirty: false,
+            log_error: None,
             loaded: false,
             #[cfg(test)]
             fail_json: false,
@@ -1262,6 +1269,11 @@ impl State {
     /// anything was sent.
     fn emit(&mut self, before: (VaultState, Option<KeyKind>)) -> bool {
         let mut sent = false;
+        let log_error = self.engine.as_ref().and_then(|e| e.log_error());
+        if log_error != self.log_error {
+            self.log_error = log_error;
+            self.dirty = true;
+        }
         if self.dirty || before != (self.vault_state(), self.kind) {
             self.dirty = false;
             self.rev += 1;
@@ -1732,6 +1744,7 @@ impl State {
             elsewhere: self.elsewhere,
             previous,
             drift,
+            log_error: self.log_error.clone(),
             dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
             notices: self.notices.clone(),
         }

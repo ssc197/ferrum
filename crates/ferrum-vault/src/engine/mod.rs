@@ -428,6 +428,8 @@ pub struct Engine {
     limits: limits::Limits,
     client: http::Client,
     log: Option<CallLog>,
+    /// Why the last call-log write failed (no path); None after one that succeeded.
+    log_error: Mutex<Option<String>>,
     masker: Mutex<Option<(u64, Arc<Masker>)>>,
     pool: Mutex<PoolState>,
 }
@@ -441,10 +443,16 @@ impl Engine {
             limits: limits::Limits::new(workers),
             client: http::Client::new(config.os_roots),
             log: config.log_dir.clone().map(CallLog::new),
+            log_error: Mutex::new(None),
             config,
             masker: Mutex::new(None),
             pool: Mutex::new(PoolState::default()),
         })
+    }
+
+    /// Why the last call-log write failed (none: it succeeded, or nothing was written yet).
+    pub fn log_error(&self) -> Option<String> {
+        self.log_error.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// The masker for the vault's current generation, rebuilt when it changed.
@@ -609,9 +617,13 @@ impl Engine {
             who: masks.mask_text(&ctx.who).0,
             why: masks.mask_text(&ctx.why).0,
         };
-        if let Err(e) = log.append(&target.template, &entry) {
+        // The call is not held back by its log line: the failure is kept
+        // for the Vault view, in words with no path, until a write succeeds again.
+        let failed = log.append(&target.template, &entry).err().map(|e| {
             log::warn!("vault: the call log could not be written: {e}");
-        }
+            log_failure(&e)
+        });
+        *self.log_error.lock().unwrap_or_else(|p| p.into_inner()) = failed;
     }
 
     /// The checks [`Engine::check`] and [`Engine::call`] share (one grammar): the prepared
@@ -1373,6 +1385,15 @@ impl Masks {
             }
         }
         (out, n)
+    }
+}
+
+/// A call-log write error in words, never a path: a link or another kind of file where the
+/// log folder or file should be, else the kind of the OS error.
+fn log_failure(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::InvalidInput => "the log folder or file is not a plain folder or file".to_string(),
+        k => k.to_string(),
     }
 }
 

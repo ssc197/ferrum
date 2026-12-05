@@ -191,6 +191,8 @@ struct Fx {
     rx: Receiver<Event>,
     wakes: Arc<AtomicUsize>,
     snaps: usize,
+    /// The last snapshot seen.
+    last: Option<Arc<Snapshot>>,
     others: usize,
 }
 
@@ -216,7 +218,7 @@ impl Fx {
         let ks = Arc::new(if key_store { MemoryKeyStore::new() } else { MemoryKeyStore::unavailable("no keyring") });
         let wakes = Arc::new(AtomicUsize::new(0));
         let (s, rx) = Fx::service(&cfg, &ks, &wakes);
-        let mut f = Fx { _g: g, _d: d, cfg, ks, server, other, s, rx, wakes, snaps: 0, others: 0 };
+        let mut f = Fx { _g: g, _d: d, cfg, ks, server, other, s, rx, wakes, snaps: 0, last: None, others: 0 };
         f.run(Command::Load).unwrap();
         if !key_store {
             f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
@@ -254,7 +256,10 @@ impl Fx {
         (self.snaps, self.others) = (0, 0);
         loop {
             match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
-                Event::Snapshot(_) => self.snaps += 1,
+                Event::Snapshot(snap) => {
+                    self.snaps += 1;
+                    self.last = Some(snap);
+                }
                 Event::Finished { id: got, result } if got == id => return result,
                 _ => self.others += 1,
             }
@@ -874,6 +879,30 @@ fn a_long_ndjson_body_of_empty_lines_is_masked_too() {
     }
     assert!(body[body.find("}\n\n").unwrap() + 1..].bytes().all(|b| b == b'\n'), "the padding is kept as it was");
     assert_no_needle("the answer, decoded", &unescape_u(body));
+}
+
+/// A call-log write that fails (here
+/// the log folder replaced by a link to another directory) does not stop the call, and the
+/// snapshot says the log is not being written, with no path; the next write that succeeds
+/// clears it. Nothing is written through the link.
+#[cfg(unix)]
+#[test]
+fn a_call_log_that_cannot_be_written_is_said_and_calls_go_on() {
+    let mut f = Fx::new();
+    assert_eq!(ok(f.fetch(get(STAGE, "/prompts")))["status"], 200);
+    let log = f.cfg.join("vault").join("log");
+    let elsewhere = f._d.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::rename(&log, f._d.path().join("log.real")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &log).unwrap();
+    assert_eq!(ok(f.fetch(get(STAGE, "/prompts")))["status"], 200, "the call goes on");
+    let why = f.last.as_ref().and_then(|s| s.log_error.clone()).unwrap_or_else(|| panic!("no log error in the snapshot"));
+    assert!(!why.contains('/') && !why.contains(&*f.cfg.to_string_lossy()), "no path: {why}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written through the link");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::rename(f._d.path().join("log.real"), &log).unwrap();
+    assert_eq!(ok(f.fetch(get(STAGE, "/prompts")))["status"], 200);
+    assert_eq!(f.last.as_ref().map(|s| s.log_error.clone()), Some(None), "cleared by the next write");
 }
 
 /// `\uXXXX` escapes decoded by hand (a body that no longer parses is read this way too).

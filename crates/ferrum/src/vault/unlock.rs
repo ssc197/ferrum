@@ -506,7 +506,17 @@ fn banner_whole(wb: &Workbench) -> Vec<CRow> {
         return Vec::new();
     }
     let drift = wb.agent.custom.vault.snap.as_deref().map(|s| s.drift.as_slice()).unwrap_or_default();
-    banner_of(vault(wb), wb.agent.custom.vault.elsewhere, drift)
+    let mut rows = banner_of(vault(wb), wb.agent.custom.vault.elsewhere, drift);
+    // the call log is best effort (calls still go): said while its last write failed
+    if let Some(why) = wb.agent.custom.vault.snap.as_deref().and_then(|s| s.log_error.as_deref()) {
+        rows.push(row(CKind::Banner, "logerror".into(), log_error_text(why), None));
+    }
+    rows
+}
+
+/// What the Vault view says while the last call-log write failed.
+pub fn log_error_text(why: &str) -> String {
+    format!("The call log could not be written: {why}. Requests are still sent; they are not being recorded.")
 }
 
 /// The "changed outside Ferrum" row's sentence for a non-empty drift list: a vault of before

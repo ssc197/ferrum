@@ -718,6 +718,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "events": c.events,
         "file": file_json(snap),
         "drift": snap.map(|s| serde_json::to_value(&s.drift).unwrap_or_default()).unwrap_or_else(|| json!([])),
+        "logError": snap.and_then(|s| s.log_error.clone()),
         "counts": counts_json(snap),
         "folder": actions::dump_folder(wb),
         "error": c.error,
@@ -790,7 +791,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), dir: None, notices: vec![said.into()] };
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -802,7 +803,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), dir: None, notices };
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices }; // The new Snapshot field
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -824,7 +825,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), dir: None, notices: Vec::new() })), ..Default::default() };
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }
