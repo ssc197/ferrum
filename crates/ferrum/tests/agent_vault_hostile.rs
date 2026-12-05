@@ -1080,7 +1080,7 @@ fn a_collab_guest_cannot_reach_the_vault() {
     let refused = g["notifications"].as_array().into_iter().flatten().filter(|n| *n == "The vault is only available to the host.").count();
     assert!(refused >= 1, "the guest is told: {}", g["notifications"]);
     assert_eq!(g["vault"]["started"], false, "no vault service in the guest window: {}", g["vault"]["started"]);
-    assert_eq!(g["vault"]["file"]["state"].as_str().unwrap_or("none") == "open", false, "no vault open in the guest window");
+    assert_ne!(g["vault"]["file"]["state"], "open", "no vault open in the guest window");
     assert_eq!(g["modal"], Value::Null, "no Vault question");
     assert_eq!(g["quickInput"]["mode"], Value::Null, "no Vault prompt");
     let hub = hub_of(&g);

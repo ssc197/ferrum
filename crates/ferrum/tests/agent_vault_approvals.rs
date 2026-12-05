@@ -296,7 +296,9 @@ fn the_reads_grant_is_per_folder_and_never_protected() {
         dump(&e, "b.json"),
         turn_done(0)
     );
-    let (code, out) = agent_env::run_local_env(&e, &s, &[&agent_env::p(&ws2)], &[("HOME", hs.as_str()), ("USERPROFILE", hs.as_str()), OVERRIDE]);
+    // in a remote suite the other folder opens on the remote host too, so its switch (keyed for that window) applies
+    let window = if agent_env::remote() { agent_env::run_remote } else { agent_env::run_local_env };
+    let (code, out) = window(&e, &s, &[&agent_env::p(&ws2)], &[("HOME", hs.as_str()), ("USERPROFILE", hs.as_str()), OVERRIDE]);
     assert_eq!(code, 0, "{out}");
     let b = state(&e, "b.json");
     assert_eq!(card(&b, 0)["connection"]["reference"], "catalogs/catalog/tst", "the other folder's read asks: {}", card(&b, 0));
