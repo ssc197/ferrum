@@ -584,11 +584,17 @@ fn cancelled_running(write: bool) -> HubReply {
 /// An engine error as a tool error: only the tool error codes. The engine's two codes outside
 /// that list are told in other words: a base URL or CA file that is not the sealed one is
 /// `bad_request` (the user's data, reviewed in Ferrum); a lost connection is `connect_failed`
-/// for a read, and a lost or timed-out `write` is `connection_lost` saying it may have been
-/// applied, so the agent never sends it again blindly.
+/// for a read, and a `write` that was lost, timed out, could not connect or failed TLS is
+/// `connection_lost` saying it may have been applied, so the agent never sends it again
+/// blindly. `write`: a write the engine was asked to SEND (a check before sending passes
+/// false: nothing went out).
 fn engine_error(e: &CallError, write: bool) -> HubReply {
     // A write that timed out may have gone out too
-    if (e.code == Code::ConnectionLost || e.code == Code::Timeout) && write {
+    // A write that could not connect may have gone out as well: the engine reports an
+    // unreachable host or network as `connect_failed` also when it came after the request was
+    // written, and a TLS failure can come while the answer is read
+    // Told the same way, failing safe.
+    if matches!(e.code, Code::ConnectionLost | Code::Timeout | Code::ConnectFailed | Code::TlsFailed) && write {
         return HubReply::of(Err(hub_tools::tool_error(ToolCode::ConnectionLost, MAY_HAVE_BEEN_SENT)));
     }
     let code = match e.code {
@@ -3174,7 +3180,8 @@ impl State {
             Ok(p) => p,
             Err(e) => {
                 engine.log_refused(&target, &w.request, &ctx("refused"), &e);
-                return Some(engine_error(&e, w.approved.access == Access::Write));
+                // the check before anything is sent: a write's CA failure here was not sent
+                return Some(engine_error(&e, false));
             }
         };
         if prepared != w.approved {

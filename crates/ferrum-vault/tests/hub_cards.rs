@@ -1025,6 +1025,31 @@ fn a_lost_write_may_have_been_sent() {
     assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "connect_failed", "a read can be sent again");
 }
 
+/// The engine reports an unreachable host or network as
+/// `connect_failed` also when it came after the request was written, and a TLS failure can
+/// come after it too (an alert while the answer is read): an allowed write that ends either
+/// way may have been applied, so the agent is told so and never that it could not connect.
+/// A read keeps `connect_failed` / `tls_failed`.
+#[test]
+fn a_write_that_failed_to_connect_may_have_been_sent() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut f = Fx::with(false, |_| catalogs(&format!("http://127.0.0.1:{port}")));
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), MAY_HAVE_BEEN_SENT.into()));
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "connect_failed", "a read can be sent again");
+    drop(f);
+    // a TLS failure (here a certificate no root trusts)
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let tls = FakeServer::start_tls(Script::default(), &fixtures.join("untrusted.pem"), &fixtures.join("untrusted.key")).unwrap();
+    let mut f = Fx::with(false, |_| catalogs(&tls.origin()));
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("connection_lost".into(), MAY_HAVE_BEEN_SENT.into()));
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "tls_failed", "a read can be sent again");
+    assert!(tls.requests().is_empty());
+}
+
 /// `_method` makes a read a write for cards and grants too: it never rides a grant.
 #[test]
 fn a_method_parameter_never_rides_a_read_grant() {
