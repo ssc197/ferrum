@@ -190,9 +190,11 @@ pub fn same_as_sealed(file: &Template, copy: &Template) -> bool {
     s == *copy
 }
 
-/// A document's source as shown: a URL without user info or fragment, a path whole; escaped.
+/// A document's source as shown: a URL (it starts with `http://` or `https://`, any case)
+/// without user info or fragment; anything else is a path, shown whole. Escaped.
 fn show_source(s: &str) -> String {
-    if s.contains("://") { show_base(s) } else { escape(s) }
+    let lower = s.get(..8).unwrap_or(s).to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") { show_base(s) } else { escape(s) }
 }
 
 /// One read of a CA file: a regular file of at most 1 MiB (larger or unreadable: Err).

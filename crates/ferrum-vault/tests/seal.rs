@@ -1592,3 +1592,15 @@ fn a_copy_without_a_source_keeps_the_document_and_confirm_adopts_the_source() {
     assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, doc);
     assert!(f.drift().is_empty());
 }
+
+#[test]
+fn a_path_with_a_scheme_like_part_is_shown_whole() {
+    // Only http:// and https:// sources are URLs; any other is a path, whole
+    let sha = "cd".repeat(32);
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&with_document("/home/u/api.json", &sha)));
+    let planted = "/tmp/x://evil@/home/u/api.json";
+    let d = seal::drift(&files_with(&[with_document(planted, &sha)]), &Folders::default(), Some(&copy), None, &|_| None);
+    let r = row(&d, "catalogs: OpenAPI document");
+    assert!(r.changed && r.now.ends_with(&format!("from {planted}")), "{r:#?}");
+}
