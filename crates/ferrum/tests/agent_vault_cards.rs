@@ -751,11 +751,11 @@ fn show_all_is_bounded_and_open_request_holds_everything() {
     let b = Value::Object(m);
     let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(b.clone()), 41)]]}), &srv.origin());
     let s = format!(
-        "{}{}key left\nkey left\nkey enter\nsettle\n{}{}{}wait-for 5000 /active/title == \"Request: POST catalogs/catalog/tst\"\n{}{}{}",
+        "{}{}key left\nkey left\nkey enter\nsettle\n{}resize 1400 2600\nsettle\n{}{}wait-for 5000 /active/title == \"Request: POST catalogs/catalog/tst\"\n{}{}{}",
         until_cards(1),
         cmd("agent.showPermission", json!({"id": 1})),
         dump(&e, "x.json"),
-        format!("resize 1400 2600\nsettle\n{}", paint_dump(&e, "q.json")),
+        paint_dump(&e, "q.json"),
         cmd("vault.openRequest", json!({})),
         dump(&e, "o.json"),
         cmd("agent.denyPermission", json!({"id": 1})),
