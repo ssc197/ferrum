@@ -15,9 +15,13 @@
 //!   (as Go's encoder writes them);
 //! * hex, lower and upper.
 //!
+//! For `basic` the engine also passes the credential it sends, `base64(user:password)`
+//! ([`sent_items`]): one encoding step of the header value on the wire is then found, which is
+//! two steps from the keys.
+//!
 //! Matches are found leftmost-longest and replaced with `[masked:<label>]`. A part of a
-//! value, a hash, or an unlisted encoding (base32, double encoding, a value split across
-//! fields) is not found: the threat model states it.
+//! value, a hash, or an unlisted encoding (base32, double encoding of a key other than the
+//! sent Basic value, a value split across fields) is not found: the threat model states it.
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::Engine as _;
@@ -160,6 +164,26 @@ pub fn forms(value: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// The item of one credential header value as the engine sends it (`Basic <base64(pair)>`):
+/// the credential after its scheme word (the text after the first space), or the whole value
+/// when it has none. Masked in every form [`forms`] lists, it covers one encoding step of the
+/// WHOLE value too: base64 (each alignment), hex, percent and JSON escapes of a longer text
+/// hold those of every part of it, so the forms of the part are found inside the forms of the
+/// whole, and the scheme word stays readable (`Basic [masked:…]`). The engine passes the Basic
+/// value: the only one that is not a vault value with text before it (`Bearer <token>`,
+/// `<prefix><value>` hold the token or value itself, whose own forms are found the same way).
+/// A credential under [`MIN_SECRET_LEN`] bytes is dropped by [`Masker::new`] as any other.
+pub fn sent_items(label: &str, value: &[u8]) -> Vec<MaskItem> {
+    let cred = match value.iter().position(|b| *b == b' ') {
+        Some(i) => value[i + 1..].trim_ascii_start(),
+        None => value,
+    };
+    if cred.is_empty() {
+        return Vec::new();
+    }
+    vec![MaskItem::new(label, cred)]
 }
 
 /// The masker. `Debug` prints counts only.

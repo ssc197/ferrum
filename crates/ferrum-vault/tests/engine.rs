@@ -554,6 +554,32 @@ fn every_form_echoed_is_masked() {
     }
 }
 
+/// One encoding step of the whole credential header value as sent is masked: `/echo` shows
+/// the base64, hex and percent forms of the `Authorization` value, and for Basic that value
+/// is `Basic <base64(pair)>`, two steps from the keys.
+#[test]
+fn the_sent_header_value_is_masked_one_encoding_step_away() {
+    for auth in [
+        bearer(),
+        Auth::Basic { user: BasicUser::Secret("public_key".into()), password_field: "secret_key".into() },
+        Auth::Basic { user: BasicUser::Plain("alice-the-user".into()), password_field: "secret_key".into() },
+        Auth::Header { header: "X-Api-Key".into(), prefix: "Key-v1 ".into(), field: "value".into() },
+    ] {
+        let r = rig(auth.clone());
+        let resp = r.get("/echo").unwrap();
+        let body = resp.body.clone().unwrap();
+        let sent = r.server.requests().last().and_then(|q| q.header("Authorization").or_else(|| q.header("X-Api-Key")).map(str::to_string)).expect("the credential header");
+        let mut items = vec![MaskItem::new("sent", sent.as_bytes())];
+        if let Some((_, t)) = sent.split_once(' ') {
+            items.push(MaskItem::new("sent-credential", t.as_bytes()));
+        }
+        if let Some(l) = Masker::new(items).find(body.as_bytes()) {
+            panic!("{auth:?}: the /echo answer holds a form of {l} (a {}-byte sent value)", sent.len());
+        }
+        assert_clean(&format!("{auth:?}"), &body);
+    }
+}
+
 #[test]
 fn response_headers_are_filtered_and_masked() {
     let r = rig(bearer());

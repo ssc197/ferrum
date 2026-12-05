@@ -462,9 +462,15 @@ impl Engine {
     }
 
     /// The masks of one call: the vault's, and the call's own `basic` pair `user:password`
+    /// (`SecretSource` has no pairs, so the engine adds the one it sends) with the
+    /// credential it sends, `base64(user:password)` (`mask::sent_items`), so one encoding step
+    /// of the header value `Basic <base64(pair)>` is masked too. Every other credential header
+    /// value is a vault value with text before it, whose forms the vault's masker finds inside
+    /// any encoding of the whole.
     fn masks(&self, target: &Target) -> Masks {
+        use base64::Engine as _;
         let vault = self.masker();
-        let pair = match &target.auth {
+        let items = match &target.auth {
             Auth::Basic { user, password_field } => {
                 let u = match user {
                     BasicUser::Secret(f) => self.secret_value(target, f).map(|v| v.expose().to_string()),
@@ -474,13 +480,17 @@ impl Engine {
                     (Some(u), Some(p)) => {
                         let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.expose()));
                         let label = format!("{}#{}:{}", target.reference, basic_user_label(user), password_field);
-                        Some(Masker::new(vec![MaskItem::new(label, pair.as_bytes())]))
+                        let sent = Zeroizing::new(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())));
+                        let mut items = vec![MaskItem::new(label.clone(), pair.as_bytes())];
+                        items.extend(mask::sent_items(&label, sent.as_bytes()));
+                        items
                     }
-                    _ => None,
+                    _ => Vec::new(),
                 }
             }
-            _ => None,
+            _ => Vec::new(),
         };
+        let pair = if items.is_empty() { None } else { Some(Masker::new(items)) };
         Masks { vault, pair }
     }
 
@@ -1223,8 +1233,8 @@ struct Creds {
     query: Option<(String, Zeroizing<String>)>,
 }
 
-/// The vault's masker and the call's own `basic` pair, applied pair first (so the pair is
-/// replaced whole before its halves would be).
+/// The vault's masker and the call's own `basic` pair and sent credential, applied those first
+/// (so the pair is replaced whole before its halves would be).
 struct Masks {
     vault: Arc<Masker>,
     pair: Option<Masker>,

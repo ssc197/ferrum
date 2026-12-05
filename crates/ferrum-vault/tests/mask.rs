@@ -3,7 +3,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use ferrum_vault::engine::mask::{MaskItem, Masker};
+use ferrum_vault::engine::mask::{MaskItem, Masker, sent_items};
 
 const SECRET: &str = "sk-lf/ab+cd=\"q\\x é<1>&";
 const TOKEN: &str = "tok_8f3a9c2e1d";
@@ -135,6 +135,47 @@ fn basic_pair() {
             assert!(!out.contains(&core(&STANDARD_NO_PAD, format!("{user}:{pass}").as_bytes(), k)) || k != pre.len() % 3);
         }
     }
+}
+
+/// The credential header value as sent, `Basic <base64(user:pass)>`, is masked one encoding
+/// step away (base64 / base64url at every alignment and whole, hex, percent, JSON), whole and
+/// without its scheme word: two steps from the keys, which the pair's own forms do not reach.
+/// The masker gets the sent credential ([`sent_items`]); the plain header keeps its scheme word.
+#[test]
+fn a_sent_header_value_is_masked_one_encoding_step_away() {
+    let user = "pk-ex-0123456789";
+    let pass = "sk-ex-abcdefghij+/";
+    let pair = format!("{user}:{pass}");
+    let scheme_less = STANDARD.encode(&pair);
+    let basic = format!("Basic {scheme_less}");
+    let label = "l/c/s#public_key:secret_key";
+    let mut items = vec![MaskItem::new(label, pair.as_bytes())];
+    items.extend(sent_items(label, basic.as_bytes()));
+    let m = Masker::new(items);
+    for v in [&basic, &scheme_less] {
+        for form in every_form(v.as_bytes()) {
+            let (out, n) = m.mask_text(&format!("before {form} after"));
+            assert!(n >= 1, "a form {} bytes long of a {}-byte sent value is not masked", form.len(), v.len());
+            assert!(!out.contains(&form), "a form {} bytes long survived", form.len());
+        }
+        // inside a larger encoded text, at each alignment
+        for pre in ["", "x", "xy"] {
+            for e in [&STANDARD, &URL_SAFE] {
+                let (out, n) = m.mask_text(&e.encode(format!("{pre}{v}tail")));
+                assert!(n >= 1, "{pre:?}");
+                assert!(!out.contains(&core(e, v.as_bytes(), pre.len())), "{pre:?}");
+            }
+        }
+    }
+    assert_eq!(m.mask_text(&format!("Authorization: {basic}")).0, format!("Authorization: Basic [masked:{label}]"));
+    // the credential after the scheme word; the whole value when there is none; none when
+    // under the minimum length
+    assert_eq!(Masker::new(sent_items("x#y", b"Basic abcdefgh")).find(b"abcdefgh"), Some("x#y"));
+    assert_eq!(Masker::new(sent_items("x#y", b"abcdefghijkl")).find(b"abcdefghijkl"), Some("x#y"));
+    assert_eq!(Masker::new(sent_items("x#y", b"Basic abcdefg")).values(), 0, "7 bytes: no secret");
+    assert!(sent_items("x#y", b"Basic ").is_empty());
+    // ordinary text stays
+    assert_eq!(m.mask_text("Basic auth and Bearer tokens").1, 0);
 }
 
 #[test]
