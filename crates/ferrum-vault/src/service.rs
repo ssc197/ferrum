@@ -138,7 +138,10 @@ pub enum Command {
     /// SHA-256 of the CA file the form showed beside its path (None: none was shown); a
     /// file that no longer has it refuses the save. `seen`: the digest of the `NeedsReview`
     /// a replace of a template the copy does not hold answered (what will be sealed).
-    SaveTemplate { template: Template, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String> },
+    /// `based_on`: `seal::template_digest` of the template the form opened on (None for a new
+    /// one); a save whose form did not open on the copy's own entry (or, for an entry the copy
+    /// does not hold, on the files' entry the review shows) is refused.
+    SaveTemplate { template: Template, based_on: Option<String>, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String> },
     DeleteTemplate { name: String },
     /// Attach an OpenAPI document to a template, the user's
     /// own action only: a file read once here, or a URL fetched once on an engine worker (with
@@ -160,7 +163,15 @@ pub enum Command {
     /// `last_test`; when it fails the result is `Outcome::TestFailed` and the values wait
     /// inside the service for [`Command::ResolvePending`].
     /// `seen`: the digest of a `NeedsReview` the user was shown (see [`Outcome::NeedsReview`]).
-    SaveInstance { instance: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>, test_first: bool },
+    /// `based_on`: `seal::instance_digest` of the instance the form opened on (None for a new
+    /// one), compared as `SaveTemplate`'s.
+    SaveInstance { instance: Instance, based_on: Option<String>, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>, test_first: bool },
+    /// Replace Keys (and Add Keys of an instance that exists): the keys only. The command
+    /// carries no instance field: the label, base URL, variables and plain values are the
+    /// sealed copy's (the files' for an entry the copy does not hold, shown by the review),
+    /// so a flow that shows no address cannot change one. Otherwise as
+    /// `SaveInstance`.
+    SetKeys { reference: Reference, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>, test_first: bool },
     RemoveKeys { reference: Reference },
     DeleteInstance { reference: Reference },
     /// [`Command::RemoveKeys`] of several instances at once: every reference is checked
@@ -978,6 +989,8 @@ struct Run {
 struct Pending {
     id: u64,
     instance: Instance,
+    /// The save's `based_on`, checked again when the test passed.
+    based_on: Option<String>,
     secrets: Vec<(String, SecretValue)>,
     keep_previous: bool,
     seen: Option<String>,
@@ -1306,12 +1319,17 @@ impl State {
             }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
             Command::StartOver => done(self.start_over()),
-            Command::SaveTemplate { template, ca_seen, seen, replaces } => Some(self.save_template(template, ca_seen, seen, replaces).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::SaveTemplate { template, based_on, ca_seen, seen, replaces } => Some(self.save_template(template, based_on, ca_seen, seen, replaces).map(|o| o.unwrap_or(Outcome::Done))),
             Command::DeleteTemplate { name } => done(self.delete_template(&name)),
             Command::AttachOpenApi { template, source } => self.attach_openapi(id, &template, source).transpose(),
             Command::RemoveOpenApi { template } => done(self.remove_openapi(&template)),
-            Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: false } => Some(self.save_instance(instance, secrets, keep_previous, seen).map(|o| o.unwrap_or(Outcome::Done))),
-            Command::SaveInstance { instance, secrets, keep_previous, seen, test_first: true } => self.save_and_test(id, instance, secrets, keep_previous, seen).transpose(),
+            Command::SaveInstance { instance, based_on, secrets, keep_previous, seen, test_first: false } => Some(self.save_instance(instance, based_on, secrets, keep_previous, seen).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::SaveInstance { instance, based_on, secrets, keep_previous, seen, test_first: true } => self.save_and_test(id, instance, based_on, secrets, keep_previous, seen).transpose(),
+            Command::SetKeys { reference, secrets, keep_previous, seen, test_first } => match self.keys_only(&reference) {
+                Err(e) => Some(Err(e)),
+                Ok((instance, based_on)) if test_first => self.save_and_test(id, instance, based_on, secrets, keep_previous, seen).transpose(),
+                Ok((instance, based_on)) => Some(self.save_instance(instance, based_on, secrets, keep_previous, seen).map(|o| o.unwrap_or(Outcome::Done))),
+            },
             Command::RemoveKeys { reference } => done(self.remove_keys(std::slice::from_ref(&reference))),
             Command::DeleteInstance { reference } => done(self.delete_instances(std::slice::from_ref(&reference))),
             Command::RemoveKeysOf { references } => done(self.remove_keys(&references)),
@@ -1612,7 +1630,7 @@ impl State {
 
     /// `SaveInstance { test_first: true }`: check everything a save checks, then test with
     /// the new values over the vault (an engine of its own) before anything is written.
-    fn save_and_test(&mut self, id: u64, inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
+    fn save_and_test(&mut self, id: u64, inst: Instance, based_on: Option<String>, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
         let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
         let t = self.conns.check_reference(&r).map_err(invalid)?.clone();
         check_secrets(&t, &r, &secrets)?;
@@ -1639,6 +1657,8 @@ impl State {
             self.can_create()?;
             copy = Some(self.remembered_copy());
         }
+        // The form opened on the copy's entry, or nothing is tested or saved.
+        self.based_on_instance(copy.as_ref(), &r, based_on.as_deref())?;
         if let Some(c) = copy.as_mut()
             && let Some(o) = self.reviewed(c, &r.template, std::slice::from_ref(&r), seen.as_deref())
         {
@@ -1668,7 +1688,7 @@ impl State {
         self.wipe_pending();
         let cancel = Arc::new(AtomicBool::new(false));
         submit_test(&engine, &self.me, id, target, &test, &cancel);
-        self.pending = Some(Pending { id, instance: inst, secrets, keep_previous, seen, cancel, failed: None });
+        self.pending = Some(Pending { id, instance: inst, based_on, secrets, keep_previous, seen, cancel, failed: None });
         Ok(None)
     }
 
@@ -1682,7 +1702,7 @@ impl State {
             let mut inst = p.instance;
             inst.last_test = Some(lt);
             self.refresh();
-            let r = self.save_instance(inst, p.secrets, p.keep_previous, p.seen);
+            let r = self.save_instance(inst, p.based_on, p.secrets, p.keep_previous, p.seen);
             self.out.push(Event::Finished { id, result: r.map(|o| o.unwrap_or(Outcome::Done)) });
         } else {
             p.failed = Some(lt.clone());
@@ -1700,7 +1720,7 @@ impl State {
         }
         let mut inst = p.instance;
         inst.last_test = p.failed;
-        self.save_instance(inst, p.secrets, p.keep_previous, p.seen)
+        self.save_instance(inst, p.based_on, p.secrets, p.keep_previous, p.seen)
     }
 
     // --- state -------------------------------------------------------------------------
@@ -2440,7 +2460,7 @@ impl State {
     }
 
     /// Ok(Some): a `NeedsReview` (nothing written).
-    fn save_template(&mut self, mut t: Template, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String>) -> Result<Option<Outcome>, Failure> {
+    fn save_template(&mut self, mut t: Template, based_on: Option<String>, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String>) -> Result<Option<Outcome>, Failure> {
         // The OpenAPI document is changed by AttachOpenApi and RemoveOpenApi only: a save keeps
         // the files' reference (a new template has none), whatever reference it was sent (a
         // form's snapshot may be older than an attach in another window).
@@ -2472,7 +2492,18 @@ impl State {
                 _ => return Err(invalid(CA_CHANGED)),
             }
         }
-        let Some(mut copy) = self.copy_to_change(true)? else {
+        let copy = self.copy_to_change(true)?;
+        // The form opened on the copy's own template (or, for one the copy
+        // does not hold, on the files' one the review shows; None: a new template).
+        let now = match copy.as_ref().and_then(|c| c.templates.get(&name)) {
+            Some(c) => Some(seal::template_digest(c)),
+            None => self.conns.template(&name).map(seal::template_digest),
+        };
+        if now != based_on {
+            self.dirty = true;
+            return Err(invalid(CHANGED));
+        }
+        let Some(mut copy) = copy else {
             // No vault: the files only. The template is remembered for the vault this run
             // creates when it is the user's own: no file had it before this run's save, or
             // this run saved it and the file still matches.
@@ -2586,7 +2617,7 @@ impl State {
     }
 
     /// Ok(Some): a `NeedsReview` (nothing written).
-    fn save_instance(&mut self, inst: Instance, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
+    fn save_instance(&mut self, inst: Instance, based_on: Option<String>, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
         let r = Reference::new(&inst.template, inst.project.as_deref(), &inst.environment).map_err(invalid)?;
         self.touch(&r);
         let t = self.conns.check_reference(&r).map_err(invalid)?;
@@ -2598,6 +2629,8 @@ impl State {
             self.can_create()?;
             copy = Some(self.remembered_copy());
         }
+        // The carried fields are the user's edits of the copy's own entry.
+        self.based_on_instance(copy.as_ref(), &r, based_on.as_deref())?;
         if let Some(c) = copy.as_mut()
             && let Some(o) = self.reviewed(c, &r.template, std::slice::from_ref(&r), seen.as_deref())
         {
@@ -2808,6 +2841,49 @@ impl State {
             self.unchanged(copy.as_ref())?;
         }
         Ok(Some(copy.unwrap_or_default()))
+    }
+
+    /// An instance save carries `based_on`, the digest of the entry its form
+    /// opened on. It must be the copy's own entry (`copy`: the one this save changes), or, for
+    /// an entry the copy does not hold, the files' entry as it is now (the review shows that
+    /// one), or None for an entry that exists nowhere. Else the form started from values that
+    /// were never sealed nor shown in a review (a snapshot read while the files held an outside
+    /// edit): refused with the drift sentence, and a fresh snapshot is sent.
+    fn based_on_instance(&mut self, copy: Option<&Sealed>, r: &Reference, based_on: Option<&str>) -> Result<(), Failure> {
+        let now = match copy.and_then(|c| c.instances.get(&r.to_string())) {
+            Some(s) => Some(seal::sealed_instance_digest(s)),
+            None => self.conns.instance(r).map(seal::instance_digest),
+        };
+        if now.as_deref() == based_on {
+            return Ok(());
+        }
+        self.dirty = true;
+        Err(invalid(CHANGED))
+    }
+
+    /// `SetKeys`: the instance a key replacement saves, and its `based_on`. The sealed fields
+    /// are the copy's (the vault open); for an entry the copy does not hold (or with the vault
+    /// not open: the save then refuses or reviews) the files' entry as it is now. Never a field
+    /// of the command's.
+    fn keys_only(&mut self, r: &Reference) -> Result<(Instance, Option<String>), Failure> {
+        let files = self.conns.instance(r).cloned();
+        let sealed = self.copy_now().and_then(|c| c.instances.get(&r.to_string()).cloned());
+        let mut inst = match (sealed, files) {
+            (Some(s), files) => {
+                let mut i = files.unwrap_or_else(|| Instance::new(r));
+                i.label = s.label;
+                i.base_url = s.base_url;
+                i.vars = s.vars;
+                i.plain = s.plain;
+                i
+            }
+            (None, Some(i)) => i,
+            (None, None) => return Err(fail(FailureCode::Gone, format!("{r} no longer exists"))),
+        };
+        // the last test was of the keys being replaced
+        inst.last_test = None;
+        let based_on = Some(seal::instance_digest(&inst));
+        Ok((inst, based_on))
     }
 
     /// [`State::copy_to_change`] for a removal: a locked vault gives `Some(None)` (the
@@ -4589,7 +4665,7 @@ mod tests {
     fn save(st: &mut State, rx: &Receiver<Event>, r: &str) {
         let secrets = vec![("public_key".to_string(), SecretValue::from_str_copy("pk-public-0001")), ("secret_key".to_string(), SecretValue::from_str_copy("sk-canary-0001"))];
         let instance = Instance::new(&Reference::parse(r).unwrap());
-        run(st, rx, Command::SaveInstance { instance, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+        run(st, rx, Command::SaveInstance { based_on: None, instance, secrets, keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
     }
 
     /// Every field shown as set has its value in the vault.
@@ -4622,7 +4698,7 @@ mod tests {
     fn batched_removals_write_once_and_a_gone_reference_changes_nothing() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { based_on: None, template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         for p in ["a", "b", "c", "d"] {
             save(&mut st, &rx, &format!("catalogs/{p}/stage"));
         }
@@ -4666,7 +4742,7 @@ mod tests {
     fn a_failed_json_save_never_leaves_a_field_set_without_its_value() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { based_on: None, template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         save(&mut st, &rx, "catalogs/a/stage");
         save(&mut st, &rx, "catalogs/b/stage");
         let a = Reference::parse("catalogs/a/stage").unwrap();
@@ -4688,7 +4764,7 @@ mod tests {
     fn a_failed_json_save_moves_renamed_keys_back() {
         let (_d, mut st, rx) = state();
         run(&mut st, &rx, Command::Load).unwrap();
-        run(&mut st, &rx, Command::SaveTemplate { template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap();
+        run(&mut st, &rx, Command::SaveTemplate { based_on: None, template: template("catalogs"), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         save(&mut st, &rx, "catalogs/a/stage");
         save(&mut st, &rx, "catalogs/b/stage");
         st.fail_json = true;

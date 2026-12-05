@@ -1050,6 +1050,9 @@ pub(super) fn save(wb: &mut Workbench) {
     };
     let checked = f.validate(&snap);
     let replaces = f.original.clone();
+    // the digest of the template the form opened on: the service refuses
+    // the save unless it is the sealed copy's
+    let based_on = f.original.as_ref().map(|_| ferrum_vault::seal::template_digest(&f.base));
     let busy = f.doc_busy;
     let shown = f.ca.clone();
     let Some(f) = st(wb).form.as_mut() else { return };
@@ -1087,7 +1090,7 @@ pub(super) fn save(wb: &mut Workbench) {
     let name = template.name.clone();
     // a template the sealed copy does not hold shows its settings first (the review step);
     // the form stays open, saving, until the answer; a cancelled review leaves it as it was
-    let make = move |_: &mut Workbench, seen| Command::SaveTemplate { template: template.clone(), ca_seen: ca_seen.clone(), seen, replaces: replaces.clone() };
+    let make = move |_: &mut Workbench, seen| Command::SaveTemplate { template: template.clone(), based_on: based_on.clone(), ca_seen: ca_seen.clone(), seen, replaces: replaces.clone() };
     let cancelled = |wb: &mut Workbench| {
         if let Some(f) = st(wb).form.as_mut() {
             f.saving = false;

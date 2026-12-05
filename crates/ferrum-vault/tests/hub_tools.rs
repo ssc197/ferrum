@@ -2,6 +2,9 @@
 //! the service from the sealed copy for the folder's templates only
 //! An agent's call never opens the vault and never reaches the key store.
 
+#[path = "opened/mod.rs"]
+mod opened; // The based_on of the saves
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -84,16 +87,16 @@ fn catalogs_with(sha: &str) -> Template {
 }
 
 fn save_t(t: Template) -> Command {
-    Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }
+    Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: None } // The new based_on member
 }
 
 fn replace_t(t: Template) -> Command {
     let name = t.name.clone();
-    Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some(name) }
+    Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: Some(name) } // The new based_on member
 }
 
 fn save_i(i: Instance, secrets: &[(String, String)]) -> Command {
-    Command::SaveInstance { instance: i, secrets: secrets.iter().map(|(f, v)| (f.clone(), sv(v))).collect(), keep_previous: false, seen: None, test_first: false }
+    Command::SaveInstance { based_on: None, instance: i, secrets: secrets.iter().map(|(f, v)| (f.clone(), sv(v))).collect(), keep_previous: false, seen: None, test_first: false } // The new based_on member
 }
 
 fn folder(template: &str, on: bool) -> Command {
@@ -182,6 +185,8 @@ impl Fx {
     }
 
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        // A save is sent as a form opened on the files as they are now
+        let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
         (self.snaps, self.others) = (0, 0);
         loop {

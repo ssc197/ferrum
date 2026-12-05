@@ -7,6 +7,9 @@
 //! origin moves loses its switches and grants. `HubDecide` and `HubCancel` are an
 //! agent's commands: they never reach the key store and never apply deferred removals.
 
+#[path = "opened/mod.rs"]
+mod opened; // The based_on of the saves
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
@@ -201,11 +204,11 @@ impl Fx {
         }
         let t = template(t(&f.server.origin()));
         let fields: Vec<String> = t.secret_fields().iter().map(|s| s.to_string()).collect();
-        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         for (n, e) in ENVS.iter().enumerate() {
             let secrets = keys(n + 1).iter().filter(|(k, _)| fields.contains(k)).map(|(k, v)| (k.clone(), sv(v))).collect();
             let i = Instance::new(&reference(&format!("catalogs/catalog/{e}")));
-            f.run(Command::SaveInstance { instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+            f.run(Command::SaveInstance { based_on: None, instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
         }
         f.on("/w", "catalogs", true);
         f
@@ -228,6 +231,8 @@ impl Fx {
     }
 
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        // A save is sent as a form opened on the files as they are now
+        let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
         self.wait(id)
     }
@@ -431,7 +436,7 @@ fn a_changed_template_after_the_card_sends_nothing() {
     // A change that keeps the base (a base path change drops the switch, below)
     let mut t = catalogs(&f.server.origin());
     t["fixed_headers"] = json!({"X-Team": "ops"});
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     assert!(f.folders().is_on("/w", "catalogs"), "the switch stays on");
     let (code, message) = err(f.decide(c.call, CardDecision::AllowOnce));
     assert!(f.server.requests().is_empty(), "nothing was sent");
@@ -442,7 +447,7 @@ fn a_changed_template_after_the_card_sends_nothing() {
     let mut t = catalogs(&f.server.origin());
     t["fixed_headers"] = json!({"X-Team": "ops"});
     t["base_url"] = json!(format!("{}/api/p/{{project}}/{{env}}", f.server.origin()));
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)).0, "unknown_connection");
     assert!(f.server.requests().is_empty());
 }
@@ -484,7 +489,7 @@ fn a_changed_credential_after_the_card_sends_nothing() {
         let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
         let mut t = catalogs(&f.server.origin());
         let seen = edit(&f, &mut t);
-        f.run(Command::SaveTemplate { template: template(t), ca_seen: seen, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+        f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: seen, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
         assert!(f.folders().is_on("/w", "catalogs"), "case {n}");
         assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("denied".into(), CHANGED.into()), "case {n}");
         assert!(f.server.requests().is_empty(), "case {n}");
@@ -494,11 +499,11 @@ fn a_changed_credential_after_the_card_sends_nothing() {
     let mut t = catalogs(&f.server.origin());
     let (p, d) = ca(&f, b"one");
     t["ca_file"] = json!(p);
-    f.run(Command::SaveTemplate { template: template(t.clone()), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t.clone()), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
     let (p, d) = ca(&f, b"three");
     t["ca_file"] = json!(p);
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("denied".into(), CHANGED.into()));
     assert!(f.server.requests().is_empty());
 }
@@ -514,7 +519,7 @@ fn an_unreadable_ca_file_sends_nothing_and_says_so() {
     std::fs::write(&p, b"one").unwrap();
     let d = ferrum_vault::seal::ca_digest(&p).unwrap();
     t["ca_file"] = json!(p.to_str().unwrap());
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
     std::fs::remove_file(&p).unwrap();
     let unreadable = ("bad_request".to_string(), "the CA file of catalogs could not be read; nothing was sent".to_string());
@@ -544,7 +549,7 @@ fn a_ca_file_with_no_certificate_sends_nothing_and_says_so() {
     std::fs::write(&p, b"one").unwrap();
     t["ca_file"] = json!(p.to_str().unwrap());
     let d = ferrum_vault::seal::ca_digest(&p).unwrap();
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     let refused = ("bad_request".to_string(), "the CA file of catalogs holds no certificate; nothing was sent".to_string());
     assert_eq!(err(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/items"}))), refused, "a read by rule");
     assert_eq!(err(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}}))), refused, "a write");
@@ -812,7 +817,7 @@ fn a_deleted_templates_switch_and_grants_do_not_return() {
     ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
     assert_eq!(grants(&f, "/w").0.len(), 1);
     f.run(Command::DeleteTemplate { name: "catalogs".into() }).unwrap();
-    f.run(Command::SaveTemplate { template: template(catalogs(&f.server.origin())), ca_seen: None, seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(catalogs(&f.server.origin())), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
     assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
     assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
     assert_eq!(grants(&f, "/w"), (vec![], vec![]));
@@ -825,7 +830,7 @@ fn a_moved_origin_drops_switches_and_grants() {
     ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
     let mut t = catalogs(&f.other.origin());
     t["description"] = json!("moved");
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
     assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
     assert_eq!(grants(&f, "/w"), (vec![], vec![]));
@@ -848,7 +853,7 @@ fn a_new_base_path_drops_switches_and_grants() { // Inverted; a base path is a b
     std::fs::write(&path, before).unwrap();
     let mut t = catalogs(&f.server.origin());
     t["base_url"] = json!(format!("{}/api/p/{{project}}/{{env}}", f.server.origin()));
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders()); // Inverted
     assert_eq!(grants(&f, "/w"), (vec![], vec![])); // Inverted
     assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
@@ -862,7 +867,7 @@ fn an_instance_with_a_new_base_path_drops_switches_and_grants() {
     ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
     let mut i = Instance::new(&reference(STAGE));
     i.base_url = Some(format!("{}/api/p/catalog/stage", f.server.origin()));
-    f.run(Command::SaveInstance { instance: i, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }).unwrap();
+    f.run(Command::SaveInstance { based_on: None, instance: i, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
     assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
     assert_eq!(grants(&f, "/w"), (vec![], vec![]));
 }
@@ -874,7 +879,7 @@ fn an_instance_moved_to_another_origin_drops_switches_and_grants() {
     ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
     let mut i = Instance::new(&reference(STAGE));
     i.base_url = Some(format!("{}/p/catalog/stage", f.other.origin()));
-    f.run(Command::SaveInstance { instance: i, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }).unwrap();
+    f.run(Command::SaveInstance { based_on: None, instance: i, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
     assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());
     assert!(f.copy().folders.get("/w").is_none_or(|x| !x.on.iter().any(|t| t == "catalogs")));
     assert_eq!(grants(&f, "/w"), (vec![], vec![]));
@@ -1032,9 +1037,9 @@ fn a_grant_covers_its_template_environment_and_folder_only() {
     // A second template with the same environments, on for "/w"; catalogs on for "/v" too.
     let mut towns = catalogs(&f.server.origin());
     towns["name"] = json!("towns");
-    f.run(Command::SaveTemplate { template: template(towns), ca_seen: None, seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(towns), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
     let secrets = keys(2).iter().map(|(k, v)| (k.clone(), sv(v))).collect();
-    f.run(Command::SaveInstance { instance: Instance::new(&reference("towns/catalog/tst")), secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    f.run(Command::SaveInstance { based_on: None, instance: Instance::new(&reference("towns/catalog/tst")), secrets, keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
     f.on("/w", "towns", true);
     f.on("/v", "catalogs", true);
     let c = card(f.fetch(get(TST, "/prompts")));

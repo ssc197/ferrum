@@ -84,7 +84,7 @@ pub fn seed_vault_with(cfg: &Path, seed: &Seed) {
     f.run(Command::SetPassphrase { new: SecretValue::from_str_copy(PASS) });
     for t in seed.templates {
         let t = t.clone();
-        f.run(Command::SaveTemplate { template: t.clone(), ca_seen: None, seen: None, replaces: None });
+        f.run(Command::SaveTemplate { based_on: None, template: t.clone(), ca_seen: None, seen: None, replaces: None }); // The new based_on member
         if let Some((_, doc)) = seed.docs.iter().find(|(n, _)| *n == t.name) {
             // SaveTemplate never sets the document: it is attached
             let file = cfg.join(format!("{}-openapi.json", t.name));
@@ -97,7 +97,7 @@ pub fn seed_vault_with(cfg: &Path, seed: &Seed) {
         let mut i = Instance::new(&r);
         i.label = seed.labels.iter().find(|(x, _)| x == reference).map(|(_, l)| l.to_string());
         let secrets = fields.iter().map(|(k, v)| (k.to_string(), SecretValue::from_str_copy(v))).collect();
-        f.run(Command::SaveInstance { instance: i, secrets, keep_previous: false, seen: None, test_first: false });
+        f.run(Command::SaveInstance { based_on: None, instance: i, secrets, keep_previous: false, seen: None, test_first: false }); // The new based_on member
     }
     for (folder, template) in seed.on {
         f.run(Command::SetFolder { folder: window_key(folder), template: template.to_string(), seen: None, on: true });

@@ -2,6 +2,9 @@
 //! a bulk test with progress and cancel, Save and Test (and Save Anyway), a locked vault and
 //! results for rows that vanished. No real network: the catalogs fixture on 127.0.0.1.
 
+#[path = "opened/mod.rs"]
+mod opened; // The based_on of the saves
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,6 +54,7 @@ fn reference_of(k: &CatalogKey) -> Reference {
 /// `k`'s reference with `pair`'s values.
 fn save_as(k: &CatalogKey, pair: &CatalogKey, test_first: bool) -> Command {
     Command::SaveInstance {
+        based_on: None, // The new member (the digest of the entry the form opened on)
         instance: Instance::new(&reference_of(k)),
         secrets: vec![
             ("public_key".into(), SecretValue::from_str_copy(&pair.public_key)),
@@ -89,11 +93,13 @@ impl Fixture {
         let mut f = Fixture { _d: d, cfg, ks, server, keys, s, rx, woke, last: None, progress: Vec::new(), early: Vec::new() };
         f.run(Command::Load).unwrap();
         let t = template(&f.server.origin(), 100);
-        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         f
     }
 
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        // A save is sent as a form opened on the files as they are now
+        let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
         self.wait(id)
     }
@@ -192,8 +198,8 @@ fn a_wrong_key_is_401_and_a_dead_port_is_could_not_connect() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut inst = Instance::new(&reference_of(&b));
     inst.base_url = Some(format!("http://127.0.0.1:{port}/p/{{project}}/{{env}}"));
-    let Command::SaveInstance { secrets, .. } = save_as(&b, &b, false) else { unreachable!() };
-    f.run(Command::SaveInstance { instance: inst, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    let Command::SaveInstance { based_on: None, secrets, .. } = save_as(&b, &b, false) else { unreachable!() }; // The new based_on member
+    f.run(Command::SaveInstance { based_on: None, instance: inst, secrets, keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
     assert_eq!(tests_outcome(f.run(Command::Test { refs: vec![reference_of(&b)] })), (1, 1, false));
     let lt = f.last_test(&reference_of(&b)).unwrap();
     assert!(!lt.ok);
@@ -202,7 +208,7 @@ fn a_wrong_key_is_401_and_a_dead_port_is_could_not_connect() {
     // A template without a test request.
     let mut t = template(&f.server.origin(), 100);
     t.test = None;
-    f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     let e = f.run(Command::Test { refs: vec![reference_of(&a)] }).unwrap_err();
     assert_eq!(e.code, FailureCode::Invalid);
     assert_eq!(e.message, "This template has no test request.");
@@ -228,7 +234,7 @@ fn a_bulk_test_reports_progress_and_sends_one_request_each() {
 fn cancel_stops_a_bulk_test() {
     let mut f = Fixture::new(MemoryKeyStore::new(), |_| {});
     let t = template(&f.server.origin(), 5);
-    f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     let refs = f.save_keys(60);
     let id = f.s.send(Command::Test { refs });
     // Wait for the first progress, then cancel.
@@ -443,7 +449,7 @@ fn a_stale_result_never_lands_on_new_keys() {
     // A Save and Test of new keys during a run keeps its own result, not the run's.
     f.run(save_as(&a, &a, false)).unwrap();
     let id = f.s.send(Command::Test { refs: vec![reference_of(&a)] });
-    let save = f.s.send(save_as(&a, &b, true));
+    let save = f.s.send(opened::opened(&f.cfg, save_as(&a, &b, true))); // Sent as a form opened on the files
     let pending = match f.wait(save) {
         Ok(Outcome::TestFailed { pending, .. }) => pending,
         r => panic!("{r:?}"),

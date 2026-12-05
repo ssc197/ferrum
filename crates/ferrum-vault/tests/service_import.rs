@@ -2,6 +2,9 @@
 //! keys, folder switches, the log, export, rename and Forget All Keys. No real network: the
 //! catalogs fixture on 127.0.0.1.
 
+#[path = "opened/mod.rs"]
+mod opened; // The based_on of the saves
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -53,6 +56,7 @@ fn reference_of(k: &CatalogKey) -> Reference {
 
 fn save_as(k: &CatalogKey, pair: &CatalogKey) -> Command {
     Command::SaveInstance {
+        based_on: None, // The new member (the digest of the entry the form opened on)
         instance: Instance::new(&reference_of(k)),
         secrets: vec![
             ("public_key".into(), SecretValue::from_str_copy(&pair.public_key)),
@@ -103,11 +107,13 @@ impl Fixture {
         let mut f = Fixture { d, cfg, ks, server, keys, s, rx, last: None, progress: Vec::new(), early: Vec::new() };
         f.run(Command::Load).unwrap();
         let t = template(&f.server.origin());
-        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         f
     }
 
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        // A save is sent as a form opened on the files as they are now
+        let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
         self.wait(id)
     }
@@ -418,12 +424,12 @@ fn a_template_deleted_under_a_preview_imports_nothing() {
 
     // An environment removed under a preview: its rows are error rows.
     let t = template(&f.server.origin());
-    f.run(Command::SaveTemplate { template: t.clone(), ca_seen: None, seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: t.clone(), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
     let p = f.parse_text("keys.csv", CSV);
     assert_eq!(p.summary.new, 150);
     let mut t2 = t;
     t2.environments.retain(|e| e.name != "tst");
-    f.run(Command::SaveTemplate { template: t2, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: t2, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     let (report, _, _) = f.apply(p.import, false).unwrap();
     assert_eq!((report.new, report.errors), (100, 50));
     assert_eq!(f.count(), 100);

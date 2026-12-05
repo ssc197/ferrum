@@ -18,6 +18,7 @@ use crate::modal::Modal;
 use crate::notify::Level;
 use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
+use ferrum_vault::seal;
 use ferrum_vault::model::{Instance, LastTest, Reference, Template, check_project_name, normalise_name};
 use ferrum_vault::secret::{SecretValue, check_secret_value};
 use ferrum_vault::service::{Command, Failure, Outcome, Snapshot};
@@ -62,6 +63,10 @@ struct Draft {
     plain_asked: usize,
     vars: BTreeMap<String, String>,
     vars_asked: usize,
+    /// The instance as the flow first read it from the snapshot (None: there was none). The
+    /// save starts from it, never from a later snapshot, and carries its digest
+    /// (`based_on`): the service refuses it unless it is the sealed copy's entry
+    start: Option<Instance>,
     /// The plain values and variables were taken from the instance (or a former attempt).
     loaded: bool,
 }
@@ -79,6 +84,7 @@ impl Draft {
             plain_asked: 0,
             vars: BTreeMap::new(),
             vars_asked: 0,
+            start: None,
             loaded: false,
         }
     }
@@ -246,6 +252,7 @@ fn step(wb: &mut Workbench, mut d: Draft) {
             d.plain = i.plain.clone();
             d.vars = i.vars.clone();
         }
+        d.start = snap.connections.instance(&r).cloned();
         d.loaded = true;
     }
     let secret_fields = t.secret_fields();
@@ -398,9 +405,10 @@ fn pick_environment(
     });
 }
 
-/// The instance a draft saves: the one there (its base URL, label, test) or a new one.
+/// The instance a draft saves: the one the flow started from (its base URL, label, test) or a
+/// new one.
 fn instance_of(snap: &Snapshot, d: &Draft, r: &Reference) -> Instance {
-    let mut i = snap.connections.instance(r).cloned().unwrap_or_else(|| Instance::new(r));
+    let mut i = d.start.clone().unwrap_or_else(|| Instance::new(r));
     if let Some(l) = d.label.clone() {
         i.label = Some(l);
     } else if i.label.is_none()
@@ -423,17 +431,30 @@ fn instance_of(snap: &Snapshot, d: &Draft, r: &Reference) -> Instance {
 /// a failed test asks Save Anyway / Edit / Cancel.
 fn save(wb: &mut Workbench, snap: &Snapshot, d: Draft, r: &Reference, test_first: bool) {
     let instance = instance_of(snap, &d, r);
+    // the digest of the entry the flow started from
+    let based_on = d.start.as_ref().map(seal::instance_digest);
     // replacing keys (or adding over an instance that has some) keeps the old ones as previous
     let keep_previous = d.mode != Mode::Add || has_keys(snap, r);
-    let Draft { mode, template, project, label, environment, secrets, plain, vars, .. } = d;
+    // Replace Keys shows no field of the instance: it sends the keys only, and the service
+    // takes every other field from the sealed copy
+    let keys_only = d.mode != Mode::Add && d.start.is_some();
+    let Draft { mode, template, project, label, environment, secrets, plain, vars, start, .. } = d;
     // what Edit starts again from: names and plain values, no secret
-    let again = Draft { mode, template, project, label, environment, secrets: Vec::new(), plain, plain_asked: 0, vars, vars_asked: 0, loaded: true };
+    let again = Draft { mode, template, project, label, environment, secrets: Vec::new(), plain, plain_asked: 0, vars, vars_asked: 0, start, loaded: true };
+    let reference = r.clone();
+    let command = move |instance: &Instance, based_on: &Option<String>, secrets: &Vec<(String, SecretValue)>, seen, test_first| {
+        if keys_only {
+            Command::SetKeys { reference: reference.clone(), secrets: secrets.clone(), keep_previous, seen, test_first }
+        } else {
+            Command::SaveInstance { instance: instance.clone(), based_on: based_on.clone(), secrets: secrets.clone(), keep_previous, seen, test_first }
+        }
+    };
     // A template (or this instance's settings) the sealed copy does not hold yet is shown
     // first: the review step, then the same values sent again with its digest. The values
     // wait here, in this closure, until the review is answered (wiped when it is dropped).
     let template = instance.template.clone();
     if !test_first {
-        let make = move |_: &mut Workbench, seen| Command::SaveInstance { instance: instance.clone(), secrets: secrets.clone(), keep_previous, seen, test_first };
+        let make = move |_: &mut Workbench, seen| command(&instance, &based_on, &secrets, seen, test_first);
         super::actions::send_reviewed(wb, super::actions::Reviewed::new(&template, make, shown));
         return;
     }
@@ -441,7 +462,7 @@ fn save(wb: &mut Workbench, snap: &Snapshot, d: Draft, r: &Reference, test_first
     // Each send counts once; each answer (a review's too) uncounts it.
     let make = move |wb: &mut Workbench, seen| {
         super::st(wb).save_tests += 1;
-        Command::SaveInstance { instance: instance.clone(), secrets: secrets.clone(), keep_previous, seen, test_first }
+        command(&instance, &based_on, &secrets, seen, test_first)
     };
     let sent = super::actions::send_reviewed(wb, super::actions::Reviewed::new(&template, make, move |wb, _cx, r| {
         match r {
@@ -493,13 +514,14 @@ pub fn edit(wb: &mut Workbench, cx: &mut Cx, key: &str) {
         return;
     };
     match snap.connections.instance(&r).cloned() {
-        Some(i) => edit_pick(wb, i),
+        // the digest of the entry the form opens on
+        Some(i) => edit_pick(wb, seal::instance_digest(&i), i),
         None => with_vault(wb, cx, move |wb, _cx| step(wb, Draft::at(Mode::Add, &r))),
     }
 }
 
 /// The edit pick: "Label", "Base URL for this instance", each variable, "Done" (saves).
-fn edit_pick(wb: &mut Workbench, inst: Instance) {
+fn edit_pick(wb: &mut Workbench, based_on: String, inst: Instance) {
     let Some(snap) = st(wb).snap.clone() else { return };
     let Some(t) = snap.connections.template(&inst.template).cloned() else { return };
     let not_set = || "not set".to_string();
@@ -527,7 +549,7 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
                 let init = initial(&inst.label);
                 super::prompt(wb, "Label", &init, range(&init), move |wb, _cx, text| {
                     inst.label = Some(text.trim().to_string()).filter(|s| !s.is_empty());
-                    edit_pick(wb, inst);
+                    edit_pick(wb, based_on, inst);
                 });
             }
             "base_url" => {
@@ -546,14 +568,14 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
                         }
                         inst.base_url = url;
                     }
-                    edit_pick(wb, inst);
+                    edit_pick(wb, based_on, inst);
                 });
             }
             DONE => {
                 let unchanged = st(wb).snap.as_deref().and_then(|s| s.connections.instance(&inst.reference())) == Some(&inst);
                 if !unchanged {
                     let t = inst.template.clone();
-                    let make = move |_: &mut Workbench, seen| Command::SaveInstance { instance: inst.clone(), secrets: Vec::new(), keep_previous: false, seen, test_first: false };
+                    let make = move |_: &mut Workbench, seen| Command::SaveInstance { instance: inst.clone(), based_on: Some(based_on.clone()), secrets: Vec::new(), keep_previous: false, seen, test_first: false };
                     super::actions::send_reviewed(wb, super::actions::Reviewed::new(&t, make, shown));
                 }
             }
@@ -562,7 +584,7 @@ fn edit_pick(wb: &mut Workbench, inst: Instance) {
                 let init = inst.vars.get(&v).cloned().unwrap_or_default();
                 super::prompt(wb, &var_message(&v), &init, range(&init), move |wb, _cx, text| {
                     set_var(&mut inst.vars, v, &text);
-                    edit_pick(wb, inst);
+                    edit_pick(wb, based_on, inst);
                 });
             }
         }

@@ -3,6 +3,9 @@
 //! template or instance the copy does not have answers `NeedsReview` and writes nothing
 //! until it comes back with the digest of what was shown.
 
+#[path = "opened/mod.rs"]
+mod opened; // The based_on of the saves
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -56,12 +59,12 @@ fn reference(s: &str) -> Reference {
 }
 
 fn save_t(t: Template) -> Command {
-    Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }
+    Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: None } // The new based_on member
 }
 
 fn replace_t(t: Template) -> Command {
     let name = t.name.clone();
-    Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some(name) }
+    Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: Some(name) } // The new based_on member
 }
 
 fn folder(template: &str, on: bool, seen: Option<&str>) -> Command {
@@ -72,6 +75,7 @@ const PAIR: [(&str, &str); 2] = [("public_key", "pk-zq7canary-1-0123456789"), ("
 
 fn save_i(r: &str, secrets: &[(&str, &str)], seen: Option<&str>) -> Command {
     Command::SaveInstance {
+        based_on: None, // The new member (the digest of the entry the form opened on)
         instance: Instance::new(&reference(r)),
         secrets: secrets.iter().map(|(f, v)| (f.to_string(), sv(v))).collect(),
         keep_previous: false,
@@ -167,6 +171,8 @@ impl Fx {
     }
 
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        // A save is sent as a form opened on the files as they are now
+        let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
         loop {
             match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
@@ -283,12 +289,12 @@ fn a_ca_file_changed_after_the_form_showed_it_is_refused() {
     let mut t = catalogs("https://api.example");
     t.ca_file = Some(ca.display().to_string());
     let shown = sha256_hex(b"the bytes the form showed");
-    let r = f.run(Command::SaveTemplate { template: t.clone(), ca_seen: Some(shown), seen: None, replaces: None });
+    let r = f.run(Command::SaveTemplate { based_on: None, template: t.clone(), ca_seen: Some(shown), seen: None, replaces: None }); // The new based_on member
     refused(r, "The CA file changed since the form showed it. Check it and save again.");
     assert!(f.files().templates.is_empty(), "nothing written");
     assert!(f.copy().templates.is_empty() && f.copy().ca.is_empty());
     let now = sha256_hex(b"the bytes on disk now");
-    f.run(Command::SaveTemplate { template: t, ca_seen: Some(now.clone()), seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: Some(now.clone()), seen: None, replaces: None }).unwrap(); // The new based_on member
     assert_eq!(f.copy().ca[&ca.display().to_string()], now);
 }
 
@@ -321,7 +327,7 @@ fn every_instance_is_in_the_copy_keys_or_not() {
     f.run(save_t(t)).unwrap();
     let mut i = Instance::new(&reference("open/catalog/stage"));
     i.label = Some("Catalog".into());
-    f.run(Command::SaveInstance { instance: i, secrets: vec![], keep_previous: false, seen: None, test_first: false }).unwrap();
+    f.run(Command::SaveInstance { based_on: None, instance: i, secrets: vec![], keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
     let copy = f.copy();
     assert_eq!(copy.instances["open/catalog/stage"].label.as_deref(), Some("Catalog"));
 }
@@ -1019,7 +1025,7 @@ fn replacing_a_template_the_copy_does_not_hold_needs_review() {
     assert_eq!(row(&d, "catalogs: description").now, "Catalog services, fixed", "what is sealed is the draft");
     assert!(f.copy().templates.is_empty(), "nothing sealed");
     assert_eq!(f.files().template("catalogs").unwrap().description, planted.description, "nothing written");
-    f.run(Command::SaveTemplate { template: draft.clone(), ca_seen: None, seen: Some(seen), replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: draft.clone(), ca_seen: None, seen: Some(seen), replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     assert_eq!(f.copy().templates["catalogs"], sealable(&draft));
     assert_eq!(f.files().template("catalogs").unwrap().description, "Catalog services, fixed");
 }

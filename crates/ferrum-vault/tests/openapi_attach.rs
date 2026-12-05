@@ -6,6 +6,9 @@
 //! document is stored as `openapi/<template>.json` and its digest sealed in the copy. Only the
 //! user's commands attach, remove or fetch a document: never an agent's call, never by itself.
 
+#[path = "opened/mod.rs"]
+mod opened; // The based_on of the saves
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -184,17 +187,19 @@ impl Fx {
         let mut f = Fx { _g: g, d, cfg, server, other, s, rx, done: HashMap::new() };
         f.run(Command::Load).unwrap();
         f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
-        f.run(Command::SaveTemplate { template: template(t(&f.server.origin())), ca_seen: None, seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { based_on: None, template: template(t(&f.server.origin())), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         for (n, e) in ENVS.iter().enumerate() {
             let secrets = keys(n + 1).iter().map(|(f, v)| (f.clone(), sv(v))).collect();
             let i = Instance::new(&reference(&format!("catalogs/catalog/{e}")));
-            f.run(Command::SaveInstance { instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+            f.run(Command::SaveInstance { based_on: None, instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
         }
         f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), seen: None, on: true }).unwrap();
         f
     }
 
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        // A save is sent as a form opened on the files as they are now
+        let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
         self.wait(id)
     }
@@ -619,7 +624,7 @@ fn remove_and_rename_follow_the_template() {
     assert!(f.doc_path("wards").exists(), "the duplicate keeps its own");
     let mut t = catalogs(&f.server.origin());
     t["name"] = json!("boroughs");
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: None, seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
     f.run(Command::SetFolder { folder: "/w".into(), template: "boroughs".into(), seen: None, on: true }).unwrap();
     no_document(&ok(f.hub("describe_connection", json!({"template": "boroughs"}))));
 }
@@ -731,7 +736,7 @@ fn a_source_edited_outside_is_drift_until_reviewed() {
     // Refresh (an attach of that source) and Save are refused; nothing is read or sealed.
     assert_eq!(refused(f.attach_file(&planted)), CHANGED);
     let t = c.templates[0].clone();
-    assert_eq!(refused(f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) })), CHANGED);
+    assert_eq!(refused(f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) })), CHANGED); // The new based_on member
     assert_eq!(std::fs::read(f.doc_path("catalogs")).unwrap(), stored);
     assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, p.display().to_string());
     assert_eq!(ops(&f.describe()), ["GET /a", "POST /b"], "agents keep the sealed document");
@@ -755,7 +760,7 @@ fn a_save_with_an_old_reference_keeps_the_attached_document() {
         let mut t = f.conns().templates[0].clone();
         t.openapi = stale;
         t.description = format!("Catalog services {n}");
-        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+        f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
         let now = f.conns().templates[0].clone();
         assert_eq!(now.description, format!("Catalog services {n}"), "the save happened");
         assert_eq!(now.openapi.as_ref(), Some(&named), "connections.json keeps the document");
@@ -766,7 +771,7 @@ fn a_save_with_an_old_reference_keeps_the_attached_document() {
     let mut t = template(catalogs(&f.server.origin()));
     t.name = "wards".into();
     t.openapi = Some(named);
-    f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: t, ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
     assert!(f.conns().templates.iter().find(|t| t.name == "wards").unwrap().openapi.is_none());
     assert!(f.copy().templates["wards"].openapi.is_none());
 }

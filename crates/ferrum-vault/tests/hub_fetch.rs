@@ -4,6 +4,9 @@
 //! request. The answer is labelled as data, its body and headers masked. An agent's call never
 //! opens the vault and never reaches the key store.
 
+#[path = "opened/mod.rs"]
+mod opened; // The based_on of the saves
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -223,12 +226,12 @@ impl Fx {
         if !key_store {
             f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
         }
-        f.run(Command::SaveTemplate { template: template(t(&f.server.origin())), ca_seen: None, seen: None, replaces: None }).unwrap();
+        f.run(Command::SaveTemplate { based_on: None, template: template(t(&f.server.origin())), ca_seen: None, seen: None, replaces: None }).unwrap(); // The new based_on member
         for (n, e) in ENVS.iter().enumerate() {
             let k = keys(n + 1);
             let secrets = k.iter().map(|(f, v)| (f.clone(), sv(v))).collect();
             let i = Instance::new(&reference(&format!("catalogs/catalog/{e}")));
-            f.run(Command::SaveInstance { instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+            f.run(Command::SaveInstance { based_on: None, instance: i, secrets, keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
         }
         f.run(Command::SetFolder { folder: "/w".into(), template: "catalogs".into(), seen: None, on: true }).unwrap();
         f
@@ -248,6 +251,8 @@ impl Fx {
     }
 
     fn run(&mut self, c: Command) -> Result<Outcome, Failure> {
+        // A save is sent as a form opened on the files as they are now
+        let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
         self.wait(id)
     }
@@ -270,6 +275,7 @@ impl Fx {
         let call = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) };
         Command::HubCall(Box::new(call))
     }
+
 
     fn hub_in(&mut self, folder: Option<&str>, mode: ChatMode, args: Value) -> HubReply {
         match self.run(Fx::call(folder, mode, args)) {
@@ -668,7 +674,7 @@ fn a_ca_failure_names_no_path() {
     let mut t = catalogs(&f.server.origin());
     t["ca_file"] = json!(ca.to_str().unwrap());
     let digest = ferrum_vault::seal::ca_digest(&ca).unwrap();
-    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(digest), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    f.run(Command::SaveTemplate { based_on: None, template: template(t), ca_seen: Some(digest), seen: None, replaces: Some("catalogs".into()) }).unwrap(); // The new based_on member
     std::fs::remove_file(&ca).unwrap();
     let (code, message) = err(f.fetch(get(STAGE, "/prompts")));
     assert_eq!(code, "bad_request"); // read before any connection, a not-sent refusal
@@ -950,7 +956,7 @@ fn a_masked_number_does_not_turn_off_the_decoded_pass() {
     let mut f = Fx::new();
     let (pk, sk) = ("31415926535897", "27182818284590");
     let secrets = vec![("public_key".to_string(), sv(pk)), ("secret_key".to_string(), sv(sk))];
-    f.run(Command::SaveInstance { instance: Instance::new(&reference(STAGE)), secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+    f.run(Command::SaveInstance { based_on: None, instance: Instance::new(&reference(STAGE)), secrets, keep_previous: false, seen: None, test_first: false }).unwrap(); // The new based_on member
     let mut script = Script { other_origin: Some(f.other.origin()), ..Script::default() };
     script.keys.insert("catalog/stage".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{pk}:{sk}"))));
     f.server.set_script(script);
@@ -1146,3 +1152,4 @@ fn the_service_is_silent_after_the_calls() {
         }
     }
 }
+

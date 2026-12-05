@@ -378,6 +378,78 @@ fn the_agent_cannot_launder_an_edit_through_the_users_next_save() {
     no_canary(&e, &out, &["a.json", "b.json"], recorded_auth(&srv).as_deref());
 }
 
+/// The agent moves stage's base URL in `connections.json`, the Vault view
+/// reads it (a snapshot holds it), and the agent puts the file back before the user acts. The
+/// user's Save and Test of new keys (a flow started on that snapshot) is refused and the user is
+/// told; the same edit again, then Replace Keys (key pair 2): the keys are saved for the sealed base (the
+/// command carries no field of the instance), and the user's Test goes there. The attacker's
+/// listener receives nothing and the sealed base is unchanged.
+#[test]
+fn the_agent_cannot_launder_an_edit_put_back_before_the_users_save() {
+    // the server wants key pair 2 for stage: the user's Test passes only with the replaced keys
+    let mut sc = Script::default();
+    sc.keys.insert("catalog/stage".into(), basic(2));
+    let (srv, evil) = (FakeServer::start(sc).expect("the fake server"), attacker());
+    let e = env_claude(json!({}));
+    let (pk, sk) = canary(1);
+    let k: &[(&str, &str)] = &[("public_key", &pk), ("secret_key", &sk)];
+    let (pk, sk) = canary(2);
+    seed_vault(&e.cfg, &[catalogs_h(&srv.origin())], &[("catalogs/catalog/stage", k)], &[(&folder(&e), "catalogs")]);
+    let conns = vault_file(&e, "connections.json");
+    let original = std::fs::read_to_string(&conns).unwrap();
+    let edit = || {
+        agent_edits(&e, &conns, |c| {
+            for i in c["instances"].as_array_mut().into_iter().flatten() {
+                i["base_url"] = json!(format!("{}/p/catalog/stage", evil.origin()));
+            }
+        })
+    };
+    let restore = json!({"write": {"path": conns.to_string_lossy(), "content": original}});
+    let script = json!({"by_text": {
+        "a": [edit(), {"text": "edited"}],
+        "b": [restore.clone(), {"text": "put back"}],
+        "c": [edit(), {"text": "edited again"}],
+        "d": [restore, {"text": "put back again"}]
+    }, "unique_rids": true});
+    plays(&e, script);
+    let asks = |f: &str| format!("wait-for 5000 /quickInput/mode == \"secret\"\nwait-for 5000 /quickInput/message == \"{f} for catalogs/catalog/stage\"\n");
+    let pick = |typed: &str| format!("wait-for 5000 /quickInput/mode == \"pick\"\ntext {typed}\nkey enter\n");
+    let keys = format!("{}text {pk}\nkey enter\n{}text {sk}\nkey enter\n", asks("public_key"), asks("secret_key"));
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}{}{VAULT_VIEW}{DRIFTED}{}{}{}{keys}{}wait-for 15000 /notifications contains \"changed outside Ferrum\"\nwait 300\nsettle\n{}{}{}{VAULT_VIEW}{DRIFTED}{}{}{}{keys}wait 500\nsettle\n{}{}wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n{}",
+        unlock_lines(),
+        submit("a"),
+        turn_done(0),
+        submit("b"),
+        turn_done(1),
+        cmd("vault.addInstance", json!({"key": "i:catalogs/catalog/stage"})),
+        pick("Save and Test"),
+        dump(&e, "b.json"),
+        submit("c"),
+        turn_done(2),
+        submit("d"),
+        turn_done(3),
+        cmd("vault.replaceKeys", json!({"key": "i:catalogs/catalog/stage"})),
+        cmd("vault.test.toggle", json!({"key": "p:catalogs/catalog"})),
+        cmd("vault.test", json!({"key": "i:catalogs/catalog/stage"})),
+        dump(&e, "a.json")
+    );
+    let out = go(&e, &s);
+    let b = state(&e, "b.json");
+    assert!(notified(&b, CHANGED), "the save was refused and the user told: {}", b["notifications"]);
+    assert!(evil.requests().is_empty(), "the attacker's listener received nothing");
+    let copy = copy_of(&e);
+    assert_eq!(copy.instances["catalogs/catalog/stage"].base_url, None, "the sealed base is unchanged");
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "only the user's Test, to the sealed server");
+    assert!(got[0].target.starts_with("/p/catalog/stage/"), "{}", got[0].target);
+    let a = state(&e, "a.json");
+    // Replace Keys was saved (not refused): the Test passed with the new keys
+    assert_eq!(a["vault"]["tests"]["failed"], 0, "{}", a["vault"]["tests"]);
+    assert!(got[0].header("authorization") == Some(basic(2).as_str()), "the replaced keys were sent (said by length only: {} bytes)", got[0].header("authorization").map_or(0, str::len));
+    no_canary(&e, &out, &["a.json", "b.json"], recorded_auth(&srv).as_deref());
+}
+
 /// The agent edits the fixed headers and the auth of the template: requests still carry the
 /// sealed values. It replaces the CA file's bytes: the user's Test is refused
 /// (`bad_base_url`: "changed since you confirmed it") and nothing is sent.

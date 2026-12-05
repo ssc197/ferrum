@@ -165,6 +165,28 @@ pub fn sealable(t: &Template) -> Template {
     s
 }
 
+/// What a form of the instance `i` opened on: the SHA-256 of its sealed
+/// fields (label, base URL, variables, plain values). A save carries it; the service compares
+/// it with the copy's own entry, so a form started from values the copy does not hold cannot
+/// save them.
+pub fn instance_digest(i: &Instance) -> String {
+    sealed_instance_digest(&SealedInstance::of(i))
+}
+
+/// [`instance_digest`] of the copy's own entry.
+pub fn sealed_instance_digest(s: &SealedInstance) -> String {
+    json_digest(s).1
+}
+
+/// What a template form opened on: the SHA-256 of [`sealable`] of it,
+/// without the OpenAPI reference (a save never takes the form's: only Attach and Remove
+/// change it). The same for the files' template and for the copy's.
+pub fn template_digest(t: &Template) -> String {
+    let mut s = sealable(t);
+    s.openapi = None;
+    json_digest(&s).1
+}
+
 /// A copy sealed before the document's source was: the copy's `openapi` has the
 /// files' digest and an empty source while the files name one. That source is not confirmed
 /// (a row the review adopts), never a change and never taken in silently.
