@@ -314,7 +314,7 @@ impl AgentRuntime {
         let allowed = opt.choice.allows();
         if let Some(e) = self.activity.get_mut(p.entry) {
             if let Kind::Permission { answer, allowed: a, .. } = &mut e.kind {
-                *answer = Some(opt.label.clone());
+                *answer = Some(decision_text(&opt.choice, card.limit).into());
                 *a = Some(allowed);
             }
             e.status = if allowed { Status::Done } else { Status::Denied };
@@ -433,6 +433,20 @@ impl AgentRuntime {
             }
             e.status = Status::Cancelled;
         }
+    }
+}
+
+/// What the activity log records as a connection card's answer: the user's decision in its
+/// own words, never a button's (an "Allow Once" that was never sent) and never whether the
+/// request was sent (the app tells that on the card). A limit card's answer is what it did
+/// to the chat.
+fn decision_text(choice: &Choice, limit: bool) -> &'static str {
+    match (choice, limit) {
+        (Choice::Deny, true) => "Stopped",
+        (_, true) => "Allowed 200 more calls",
+        (Choice::Deny, false) => "Denied",
+        (Choice::AllowReadsInFolder, false) => "Asked to allow reads in this folder",
+        (_, false) => "Allowed once",
     }
 }
 

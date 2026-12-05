@@ -1217,3 +1217,30 @@ fn prompt_ids_are_unique_across_runtimes() {
     assert!(!b.rt.answer_connection(pa.id, &Choice::AllowOnce, pa.sig, ""));
     assert!(a.live(pa.id) && b.live(pb.id));
 }
+
+/// The activity log records a connection card's answer as
+/// the user's decision in its own words (never a button's words, never "sent": what happened
+/// to the request is the app's to tell), and a limit card's as what it did to the chat.
+#[test]
+fn the_activity_log_records_the_decision_not_the_button() {
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    let answer_of = |w: &Wire| match &w.rt.activity().entries().last().expect("an entry").kind {
+        Kind::Permission { answer, .. } => answer.clone(),
+        other => panic!("not a permission entry: {other:?}"),
+    };
+    let mut grant = card("1");
+    grant.reads_grant_label = Some("Always Allow Reads of loremapi stage in This Folder".into());
+    let limit = ConnectionCard { limit: true, ..card("4") };
+    let limit2 = ConnectionCard { limit: true, ..card("5") };
+    let cases = [(card("1"), Choice::Deny, "Denied"), (card("2"), Choice::AllowOnce, "Allowed once"), (grant, Choice::AllowReadsInFolder, "Asked to allow reads in this folder"), (limit, Choice::Deny, "Stopped"), (limit2, Choice::AllowOnce, "Allowed 200 more calls")];
+    for (n, (c, choice, want)) in cases.into_iter().enumerate() {
+        let (req, _) = w.pending_call(&s, json!(10 + n));
+        let p = w.park(req, c);
+        assert!(w.rt.answer_connection(p.id, &choice, p.sig, ""), "case {n}");
+        let got = answer_of(&w);
+        assert_eq!(got.as_deref(), Some(want), "case {n}");
+        let got = got.unwrap_or_default();
+        assert!(!got.contains("Allow Once") && !got.contains("sent") && !got.contains("loremapi"), "case {n}: {got}");
+    }
+}
