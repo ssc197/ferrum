@@ -37,6 +37,9 @@ pub struct Dropdown {
     visible: usize,
     reveal_pending: bool,
     pub input: TextInput,
+    /// A Vault form's button the dropdown was opened at: (form id, button id). It closes when
+    /// that form is not painted in this frame, is another form, or has no such button.
+    pub form_button: Option<(u64, String)>,
     items: Vec<QuickItem>,
     /// Indices into `items` that match the filter.
     shown: Vec<usize>,
@@ -232,6 +235,7 @@ pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<Q
         visible: MAX_ROWS,
         reveal_pending: true,
         input: TextInput::new().with_placeholder("Select an option\u{2026}"),
+        form_button: None,
         items,
         shown: Vec::new(),
         selected: 0,
@@ -409,6 +413,17 @@ pub fn sync(wb: &mut Workbench) {
     let overlay = wb.modal.is_some() || wb.menu_open.is_some() || wb.context_menu.is_some() || wb.quick.is_some();
     if overlay {
         wb.dropdown = None;
+        return;
+    }
+    if let Some((id, button)) = d.form_button.clone() {
+        match crate::vault::form_anchor(wb, id, &button) {
+            Some(r) => {
+                if let Some(d) = wb.dropdown.as_mut() {
+                    d.anchor = r;
+                }
+            }
+            None => wb.dropdown = None,
+        }
         return;
     }
     let Some(o) = d.owner.clone() else { return };

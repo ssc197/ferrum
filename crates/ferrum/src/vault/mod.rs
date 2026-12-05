@@ -450,6 +450,12 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
 /// Who a quick input or a modal belongs to, so that switching Vault off can close them.
 pub const OWNER: &str = "vault";
 
+/// Where a pick opened at the button `button` of the template form `form` is now (None: that
+/// form is closed, another one, or not on screen in this frame; the pick closes).
+pub fn form_anchor(wb: &Workbench, form: u64, button: &str) -> Option<ferrum_gfx::Rect> {
+    form_view::anchor_of(wb, form, button)
+}
+
 /// Show a Vault modal (tagged, so that [`close_open`] finds it).
 pub fn show_modal(wb: &mut Workbench, m: crate::modal::Modal) {
     wb.show_modal(m.with_tag(OWNER));

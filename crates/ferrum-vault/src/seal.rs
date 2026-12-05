@@ -152,7 +152,8 @@ pub fn bound_of(t: &Template, i: &Instance) -> Bound {
 }
 
 /// A template as the copy holds it: `limits` and unknown members (`extra`, also of each
-/// environment) cleared, `openapi` reduced to its `sha256`; every other member kept.
+/// environment) cleared, `openapi` reduced to its `sha256` and `source` (what Refresh reads
+/// again: an edit of it is a changed row); every other member kept.
 pub fn sealable(t: &Template) -> Template {
     let mut s = t.clone();
     s.limits = Limits::default();
@@ -160,8 +161,38 @@ pub fn sealable(t: &Template) -> Template {
     for e in &mut s.environments {
         e.extra = Map::new();
     }
-    s.openapi = t.openapi.as_ref().map(|o| OpenApiRef { source: String::new(), fetched: None, sha256: o.sha256.clone(), operations: None, extra: Map::new() });
+    s.openapi = t.openapi.as_ref().map(|o| OpenApiRef { source: o.source.clone(), fetched: None, sha256: o.sha256.clone(), operations: None, extra: Map::new() });
     s
+}
+
+/// A copy sealed before the document's source was: the copy's `openapi` has the
+/// files' digest and an empty source while the files name one. That source is not confirmed
+/// (a row the review adopts), never a change and never taken in silently.
+fn unsealed_source<'a>(copy: &Template, file: &'a Template) -> Option<&'a str> {
+    let (c, f) = (copy.openapi.as_ref()?, file.openapi.as_ref()?);
+    (c.source.is_empty() && !f.source.is_empty() && c.sha256 == f.sha256).then_some(f.source.as_str())
+}
+
+/// The file's template is the one the copy holds (`sealable(file) == *copy`), a source the
+/// copy was sealed without (see [`unsealed_source`]) left aside: agents are not refused for it.
+pub fn same_as_sealed(file: &Template, copy: &Template) -> bool {
+    let s = sealable(file);
+    if s == *copy {
+        return true;
+    }
+    if unsealed_source(copy, file).is_none() {
+        return false;
+    }
+    let mut s = s;
+    if let Some(o) = s.openapi.as_mut() {
+        o.source = String::new();
+    }
+    s == *copy
+}
+
+/// A document's source as shown: a URL without user info or fragment, a path whole; escaped.
+fn show_source(s: &str) -> String {
+    if s.contains("://") { show_base(s) } else { escape(s) }
 }
 
 /// One read of a CA file: a regular file of at most 1 MiB (larger or unreadable: Err).
@@ -310,9 +341,10 @@ fn show(member: &str, v: Option<&Value>) -> String {
     match (member, v) {
         (_, Value::Null) => NONE.into(),
         ("base_url", Value::String(s)) => show_base(s),
-        ("openapi", Value::Object(o)) => match o.get("sha256").and_then(Value::as_str) {
-            Some(h) => escape(h),
-            None => NONE.into(),
+        ("openapi", Value::Object(o)) => match (o.get("sha256").and_then(Value::as_str), o.get("source").and_then(Value::as_str).filter(|s| !s.is_empty())) {
+            (Some(h), Some(src)) => format!("{} from {}", escape(h), show_source(src)),
+            (Some(h), None) => escape(h),
+            (None, _) => NONE.into(),
         },
         (m, Value::String(s)) if PROSE.contains(&m) => cut(s),
         (_, v) => item(Some(v)),
@@ -545,6 +577,13 @@ fn template_rows(out: &mut Out, name: &str, copy: Option<&Template>, file: Optio
         let c = cm.get(k);
         let f = fm.get(k).or_else(|| raw.get(k));
         if copy.is_some() && c == f {
+            continue;
+        }
+        // A copy sealed before sources were: the source is not confirmed, not a change.
+        if k == "openapi"
+            && let Some(src) = copy.and_then(|ct| unsealed_source(ct, file))
+        {
+            out.push(format!("{name}: OpenAPI document source"), NOT_CONFIRMED.into(), show_source(src), false, serde_json::json!([c, f]));
             continue;
         }
         let label = label_of(k);

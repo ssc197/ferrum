@@ -940,3 +940,124 @@ fn a_ca_file_that_no_longer_matches_the_sealed_digest_is_said() {
     assert!(hb.contains("no longer matches the sealed digest"), "{hb}");
     assert!(hb.contains(&format!("sealed: SHA-256 {}", &a[..16])), "the sealed digest is shown: {hb}");
 }
+
+
+const DOC_ONE: &str = r#"{"openapi":"3.0.3","info":{"title":"Orders","version":"2"},"paths":{"/a":{"get":{"summary":"List a","responses":{"200":{"description":"ok"}}}}}}"#;
+
+/// A document attached from `file` through the test-only wrapper; then the form's dump `name`.
+fn attached_from(e: &Env, file: &std::path::Path, name: &str) {
+    let mut s = edit_catalogs();
+    s += &confirmed("vault.openApi.chooseFile", json!({"template": "catalogs", "path": file.display().to_string()}));
+    s += READ;
+    s += &dump(e, name);
+    let (code, out) = run(e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(row(e, name, "openapi")["value"].as_str().unwrap().contains("2 operations"));
+}
+
+/// Waits for a modal, then presses its first button (focus moved to it: the default is Cancel).
+const FIRST: &str = "wait-for 5000 /modal/guarded == true\nadvance 500\nkey left\nkey enter\n";
+
+#[test]
+fn refresh_of_a_file_asks_with_the_whole_path_before_reading_it() {
+    // Refresh shows the full stored path and reads only after Read Again
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let file = e.root.join("api.json");
+    std::fs::write(&file, DOC).unwrap();
+    attached_from(&e, &file, "pre.json");
+    std::fs::write(&file, DOC_ONE).unwrap();
+    let i = index(&e, "pre.json", "openapi.refresh");
+    let mut s = edit_catalogs();
+    s += &focus_row(&e, "pre.json", "openapi.refresh");
+    s += &format!("click-at /vault/form/rows/{i}/rect\nwait-for 5000 /modal != null\nsettle\n");
+    s += &dump(&e, "a.json");
+    s += "wait-for 5000 /modal/guarded == true\nadvance 500\nkey escape\nwait 300\nsettle\n";
+    s += &dump(&e, "b.json");
+    s += "key enter\n";
+    s += FIRST;
+    s += READ;
+    s += &dump(&e, "c.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let m = &a["modal"];
+    assert!(m["message"].as_str().unwrap().contains(&file.display().to_string()), "the whole path: {m}");
+    assert_eq!(m["buttons"], json!(["Read Again", "Cancel"]), "{m}");
+    assert_eq!(m["default"], "Cancel", "{m}");
+    assert!(row(&e, "b.json", "openapi")["value"].as_str().unwrap().contains("2 operations"), "Cancel read nothing");
+    assert_eq!(state(&e, "b.json")["modal"], Value::Null);
+    assert!(row(&e, "c.json", "openapi")["value"].as_str().unwrap().contains("1 operation"), "{}", row(&e, "c.json", "openapi"));
+}
+
+#[test]
+fn a_source_edited_outside_is_shown_whole_and_never_read_unasked() {
+    // Connections.json points the source at another file; the button and a bound
+    // key show that whole path and read nothing until Read Again (the service then refuses:
+    // the edit is a changed row until reviewed)
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let file = e.root.join("api.json");
+    std::fs::write(&file, DOC).unwrap();
+    attached_from(&e, &file, "pre.json");
+    let planted_dir = e.root.join("x");
+    std::fs::create_dir_all(&planted_dir).unwrap();
+    let planted = planted_dir.join("api.json");
+    std::fs::write(&planted, DOC_ONE).unwrap();
+    let mut j = connections_json(&e);
+    j["templates"][0]["openapi"]["source"] = json!(planted.display().to_string());
+    std::fs::write(vault_dir(&e).join("connections.json"), serde_json::to_vec_pretty(&j).unwrap()).unwrap();
+    let stored = std::fs::read(vault_dir(&e).join("openapi").join("catalogs.json")).unwrap();
+    let b = json!([{"key": "ctrl+alt+r", "command": "vault.openApi.refresh", "args": {"template": "catalogs"}}]);
+    std::fs::write(e.cfg.join("keybindings.json"), serde_json::to_string(&b).unwrap()).unwrap();
+    let i = index(&e, "pre.json", "openapi.refresh");
+    let mut s = edit_catalogs();
+    s += &focus_row(&e, "pre.json", "openapi.refresh");
+    s += &format!("click-at /vault/form/rows/{i}/rect\nwait-for 5000 /modal != null\nsettle\n");
+    s += &dump(&e, "a.json");
+    s += "wait-for 5000 /modal/guarded == true\nadvance 500\nkey escape\nwait 300\nsettle\n";
+    s += "key ctrl+alt+r\nwait-for 5000 /modal != null\nsettle\n";
+    s += &dump(&e, "b.json");
+    s += FIRST;
+    s += "wait-for 15000 /vault/form/error != null\n";
+    s += READ;
+    s += &dump(&e, "c.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for name in ["a.json", "b.json"] {
+        let m = &state(&e, name)["modal"];
+        assert!(m["message"].as_str().unwrap().contains(&planted.display().to_string()), "{name}: the whole path: {m}");
+        assert_eq!(m["default"], "Cancel", "{m}");
+    }
+    let c = form(&e, "c.json");
+    assert!(c["error"].to_string().contains("changed outside Ferrum"), "{c}");
+    assert_eq!(std::fs::read(vault_dir(&e).join("openapi").join("catalogs.json")).unwrap(), stored, "nothing read or stored");
+    #[cfg(not(windows))]
+    assert_eq!(sealed_copy(&e).templates["catalogs"].openapi.as_ref().unwrap().source, file.display().to_string(), "nothing sealed");
+}
+
+#[test]
+fn the_keys_pick_closes_when_its_form_closes() {
+    // The pick anchored at the button goes with the form
+    let e = env();
+    let server = FakeServer::start(Script::default()).expect("the fake server");
+    let origin = server.origin();
+    seed(&e, &[catalogs_template(&origin)], &[("catalogs/catalog/stage", &[("public_key", "pk-orders-1"), ("secret_key", "sk-orders-1")])]);
+    let (code, out) = run(&e, &format!("{}{}", edit_catalogs(), dump(&e, "pre.json")));
+    assert_eq!(code, 0, "{out}");
+    let i = index(&e, "pre.json", "openapi.url");
+    let under = format!("{origin}/p/catalog/stage/openapi.json");
+    let mut s = edit_catalogs();
+    s += &focus_row(&e, "pre.json", "openapi.url");
+    s += &format!("click-at /vault/form/rows/{i}/rect\nwait-for 5000 /quickInput/mode == \"prompt\"\ntext {under}\nkey enter\nwait-for 5000 /dropdown != null\nsettle\n");
+    s += &dump(&e, "a.json");
+    s += &cmd("vault.form.cancel", Value::Null);
+    s += "settle\n";
+    s += &dump(&e, "b.json");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(state(&e, "a.json")["dropdown"].is_object());
+    assert_eq!(state(&e, "b.json")["vault"]["form"], Value::Null, "the form closed");
+    assert_eq!(state(&e, "b.json")["dropdown"], Value::Null, "and its pick with it");
+    assert!(server.requests().is_empty(), "nothing fetched");
+}

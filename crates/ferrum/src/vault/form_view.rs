@@ -58,6 +58,9 @@ pub struct FormView {
     scrolled_for: Option<String>,
     /// The focus's place among the stops (to land near it when its row goes away).
     focus_index: usize,
+    /// The frame (`Workbench::frame_count`) of the last paint: an anchored pick of the form
+    /// closes when the form was not painted in its frame.
+    painted: u64,
     /// The last paint: each row's rect, Save's and Cancel's (window coordinates).
     rects: Vec<(String, Rect)>,
     save: Option<Rect>,
@@ -506,6 +509,8 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
     sync(wb);
     let Some(f) = form(wb).cloned() else { return Vec::new() };
     fv(wb).width = area.w;
+    let frame = wb.frame_count;
+    fv(wb).painted = frame;
     if !focused {
         // no caret while the view does not have the keyboard (`event` gives it back)
         let v = fv(wb);
@@ -747,6 +752,14 @@ fn save(wb: &mut Workbench, cx: &mut Cx) {
 /// The last paint's rect of row `id` (an anchored pick opens there).
 pub(super) fn rect_of(wb: &Workbench, id: &str) -> Option<Rect> {
     wb.agent.custom.vault.form_view.rects.iter().find(|(x, _)| x == id).map(|(_, r)| *r)
+}
+
+/// The rect of the button `id` of the form `form`, when that form is open and was painted in
+/// this frame (a pick anchored at it follows it; None: the pick closes).
+pub(super) fn anchor_of(wb: &Workbench, form: u64, id: &str) -> Option<Rect> {
+    let v = &wb.agent.custom.vault.form_view;
+    let open = wb.agent.custom.vault.form.as_ref().is_some_and(|f| f.id() == form);
+    (open && v.form_id == Some(form) && v.painted == wb.frame_count).then(|| rect_of(wb, id)).flatten()
 }
 
 /// Cancel: the form closes (asking first when it changed).

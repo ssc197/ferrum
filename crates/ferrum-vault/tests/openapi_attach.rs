@@ -698,8 +698,8 @@ fn the_copy_holds_the_documents_digest() {
     let named = f.conns().templates[0].openapi.clone().unwrap();
     assert_eq!(sealed.sha256.as_deref(), Some(sha256_hex(&file).as_str()));
     assert_eq!(named.sha256, sealed.sha256);
-    // The copy keeps the digest only.
-    assert_eq!((sealed.source.as_str(), sealed.fetched.clone(), sealed.operations), ("", None, None));
+    // The copy keeps the digest and the source (the source is sealed, was "").
+    assert_eq!((sealed.source.as_str(), sealed.fetched.clone(), sealed.operations), (p.display().to_string().as_str(), None, None));
     assert_eq!(named.operations, Some(2));
     f.run(Command::RemoveOpenApi { template: "catalogs".into() }).unwrap();
     assert!(f.copy().templates["catalogs"].openapi.is_none());
@@ -709,6 +709,66 @@ fn the_copy_holds_the_documents_digest() {
     let planted = openapi::reduce(&fixture()).unwrap();
     openapi::save(&f.root(), "catalogs", &planted).unwrap();
     no_document(&f.describe());
+}
+
+/// The drift list as the service builds it now (no instance rows differ in these tests).
+fn drift_now(f: &Fx) -> Vec<ferrum_vault::seal::Drift> {
+    let dir = ferrum_vault::store::VaultDir::open(&f.cfg, &MemoryKeyStore::new()).unwrap();
+    ferrum_vault::seal::drift(&dir.load_connections().unwrap(), &dir.load_folders().unwrap(), Some(&f.copy()), None, &|_| None)
+}
+
+#[test]
+fn a_source_edited_outside_is_drift_until_reviewed() {
+    let mut f = Fx::new();
+    let p = f.write("doc.json", &two_ops());
+    attached(f.attach_file(&p));
+    let stored = std::fs::read(f.doc_path("catalogs")).unwrap();
+    // Another program points the source at its own file.
+    let planted = f.write("planted.json", &fixture());
+    let mut c = f.conns();
+    c.templates[0].openapi.as_mut().unwrap().source = planted.display().to_string();
+    std::fs::write(f.file("connections.json"), serde_json::to_vec_pretty(&c).unwrap()).unwrap();
+    // Refresh (an attach of that source) and Save are refused; nothing is read or sealed.
+    assert_eq!(refused(f.attach_file(&planted)), CHANGED);
+    let t = c.templates[0].clone();
+    assert_eq!(refused(f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) })), CHANGED);
+    assert_eq!(std::fs::read(f.doc_path("catalogs")).unwrap(), stored);
+    assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, p.display().to_string());
+    assert_eq!(ops(&f.describe()), ["GET /a", "POST /b"], "agents keep the sealed document");
+    // The review shows both whole paths; once confirmed, the user may read it.
+    let d = drift_now(&f);
+    let r = d.iter().find(|r| r.what == "catalogs: OpenAPI document").unwrap_or_else(|| panic!("{d:#?}"));
+    assert!(r.changed && r.was.contains(&p.display().to_string()) && r.now.contains(&planted.display().to_string()), "{r:#?}");
+    f.run(Command::ConfirmSettings { allow: Vec::new(), seen: ferrum_vault::seal::drift_digest(&d) }).unwrap();
+    attached(f.attach_file(&planted));
+}
+
+#[test]
+fn a_save_with_an_old_reference_keeps_the_attached_document() {
+    let mut f = Fx::new();
+    let p = f.write("doc.json", &two_ops());
+    attached(f.attach_file(&p));
+    let named = f.conns().templates[0].openapi.clone().unwrap();
+    let sealed = f.copy().templates["catalogs"].openapi.clone().unwrap();
+    let old = serde_json::from_value(json!({"source": "file", "sha256": "ab".repeat(32)})).unwrap();
+    for (n, stale) in [None, Some(old)].into_iter().enumerate() {
+        let mut t = f.conns().templates[0].clone();
+        t.openapi = stale;
+        t.description = format!("Catalog services {n}");
+        f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+        let now = f.conns().templates[0].clone();
+        assert_eq!(now.description, format!("Catalog services {n}"), "the save happened");
+        assert_eq!(now.openapi.as_ref(), Some(&named), "connections.json keeps the document");
+        assert_eq!(f.copy().templates["catalogs"].openapi.as_ref(), Some(&sealed), "the copy keeps it");
+        assert_eq!(ops(&f.describe()), ["GET /a", "POST /b"], "and agents are served it");
+    }
+    // A new template saved with a reference gets none.
+    let mut t = template(catalogs(&f.server.origin()));
+    t.name = "wards".into();
+    t.openapi = Some(named);
+    f.run(Command::SaveTemplate { template: t, ca_seen: None, seen: None, replaces: None }).unwrap();
+    assert!(f.conns().templates.iter().find(|t| t.name == "wards").unwrap().openapi.is_none());
+    assert!(f.copy().templates["wards"].openapi.is_none());
 }
 
 #[test]

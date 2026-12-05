@@ -2403,7 +2403,11 @@ impl State {
     }
 
     /// Ok(Some): a `NeedsReview` (nothing written).
-    fn save_template(&mut self, t: Template, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String>) -> Result<Option<Outcome>, Failure> {
+    fn save_template(&mut self, mut t: Template, ca_seen: Option<String>, seen: Option<String>, replaces: Option<String>) -> Result<Option<Outcome>, Failure> {
+        // The OpenAPI document is changed by AttachOpenApi and RemoveOpenApi only: a save keeps
+        // the files' reference (a new template has none), whatever reference it was sent (a
+        // form's snapshot may be older than an attach in another window).
+        t.openapi = replaces.as_ref().and_then(|n| self.conns.template(n)).and_then(|f| f.openapi.clone());
         let mut next = self.conns.clone();
         let carried = t.clone();
         let replacing = replaces.is_some();
@@ -2471,7 +2475,11 @@ impl State {
             Some((p, Err(e))) => return Err(invalid(format!("The CA file {p} cannot be read: {e}."))),
             None => None,
         };
-        let sealed_t = sealable(&t);
+        let mut sealed_t = sealable(&t);
+        // ... and the copy keeps its own (sealed) reference: drift between the two was refused above.
+        if let Some(c) = copy.templates.get(&name) {
+            sealed_t.openapi = c.openapi.clone();
+        }
         let moved = bases_moved(&copy, copy.templates.get(&name), &sealed_t);
         copy.templates.insert(name.clone(), sealed_t.clone());
         if let Some((p, d)) = ca {
@@ -3237,7 +3245,7 @@ impl State {
                 }
             }
         }
-        let templates: BTreeMap<&str, bool> = copy.templates.iter().map(|(n, t)| (n.as_str(), self.conns.template(n).is_none_or(|f| sealable(f) != *t))).collect();
+        let templates: BTreeMap<&str, bool> = copy.templates.iter().map(|(n, t)| (n.as_str(), self.conns.template(n).is_none_or(|f| !seal::same_as_sealed(f, t)))).collect();
         let files: BTreeMap<String, &Instance> = self.conns.instances.iter().map(|i| (i.reference().to_string(), i)).collect();
         for (r, s) in &copy.instances {
             let template_changed = r.split('/').next().and_then(|t| templates.get(t)).copied().unwrap_or(true);
@@ -4419,8 +4427,8 @@ impl State {
         drop(bytes);
         self.forget_document(&a.template);
         let operations = r.operations.len();
-        // The copy holds the digest only (`seal::sealable`); the file names the source too.
-        sealed.openapi = Some(OpenApiRef { source: String::new(), fetched: None, sha256: Some(sha.clone()), operations: None, extra: serde_json::Map::new() });
+        // The copy holds the digest and the source (`seal::sealable`); the file adds when and how many.
+        sealed.openapi = Some(OpenApiRef { source: a.source.clone(), fetched: None, sha256: Some(sha.clone()), operations: None, extra: serde_json::Map::new() });
         let mut next = self.conns.clone();
         let t = next.template_mut(&a.template).ok_or_else(|| fail(FailureCode::Gone, ATTACH_GONE))?;
         t.openapi = Some(OpenApiRef { source: a.source.clone(), fetched: Some(crate::log::now_utc()), sha256: Some(sha), operations: Some(operations as u64), extra: serde_json::Map::new() });

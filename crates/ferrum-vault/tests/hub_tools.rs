@@ -17,7 +17,7 @@ use ferrum_vault::openapi::{self, Reduced};
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::*;
 use ferrum_vault::store::{LEGACY_DIR_NAME, VaultDir};
-use ferrum_vault::vault_file::{KdfParams, NewKey, VAULT_FILE, VaultFile};
+use ferrum_vault::vault_file::{KdfParams, NewKey, Unlock, VAULT_FILE, VaultFile}; // Unlock
 use serde_json::{Value, json};
 
 const PASS: &str = "correct horse battery staple";
@@ -220,7 +220,15 @@ impl Fx {
     /// Store `doc` as the template's document (as an attach will) and seal its digest.
     fn attach(&mut self, doc: &Reduced) -> String {
         let sha = openapi::save(&self.root(), "catalogs", doc).unwrap();
-        self.run(replace_t(catalogs_with(&sha))).unwrap();
+        // SaveTemplate no longer sets the reference, so the
+        // files name the document and the review seals it
+        let dir = VaultDir::open(&self.cfg, &MemoryKeyStore::new()).unwrap();
+        let mut c = dir.load_connections().unwrap();
+        c.template_mut("catalogs").unwrap().openapi = catalogs_with(&sha).openapi;
+        dir.save_connections(&c).unwrap();
+        let copy = VaultFile::open(&self.root(), Unlock::Passphrase(&sv(PASS))).unwrap().sealed().cloned();
+        let d = ferrum_vault::seal::drift(&c, &dir.load_folders().unwrap(), copy.as_ref(), None, &|_| None);
+        self.run(Command::ConfirmSettings { allow: Vec::new(), seen: ferrum_vault::seal::drift_digest(&d) }).unwrap();
         sha
     }
 }

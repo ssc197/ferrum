@@ -134,6 +134,21 @@ pub fn source_shown(source: &str) -> String {
     shown.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
+/// A stored source shown whole (a Refresh asks with it): control, bidi and zero-width
+/// characters written as `\u{..}`, so no part of the path hides or reorders another.
+pub fn source_whole(source: &str) -> String {
+    let hidden = |c: char| c.is_control() || matches!(c as u32, 0xAD | 0x61C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB);
+    let mut o = String::with_capacity(source.len());
+    for c in source.chars() {
+        if hidden(c) {
+            o.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
 /// The OpenAPI row's value: "none", or "<file name or URL> · 212 operations · fetched 2026-12-01".
 pub fn doc_text(doc: Option<&OpenApiRef>) -> String {
     let Some(d) = doc else { return "none".into() };
@@ -1064,19 +1079,24 @@ pub(super) fn save(wb: &mut Workbench) {
 
 // ------------------------------------------------------------------ the CA file's digest
 
-/// The CA digest reads: one thread at a time, each one bounded read (`seal::ca_digest`),
-/// never on the UI thread. Its answer wakes the window once.
+/// The CA digest reads, never on the UI thread: one thread per (form, path), each one bounded
+/// read (`seal::ca_digest`). A read that never returns (a dead network mount) holds only its
+/// own path: another path or another form starts its own (up to [`MAX_CA_READS`] at once).
+/// Each answer wakes the window once.
 #[derive(Default)]
 pub struct CaReader {
     tx: Option<Sender<(u64, String, Option<String>)>>,
+    /// The reads running: (form id, path).
+    running: BTreeSet<(u64, String)>,
     rx: Option<Receiver<(u64, String, Option<String>)>>,
-    /// A read is running.
-    busy: bool,
 }
 
+/// Reads running at once; past it a form waits for one to end (`on_wake`).
+const MAX_CA_READS: usize = 8;
+
 /// Show the digest of the open form's CA file: read it when the path changed since the
-/// last read (or always, `again`). A read already running answers first; the path the
-/// form has then is read next.
+/// last read (or always, `again`). The same path of the same form already being read is
+/// answered by that read.
 pub(super) fn read_ca(wb: &mut Workbench, again: bool) {
     let Some(f) = st(wb).form.as_mut() else { return };
     let Some(path) = f.draft.ca_file.clone() else {
@@ -1088,7 +1108,8 @@ pub(super) fn read_ca(wb: &mut Workbench, again: bool) {
     }
     f.ca = Some((path.clone(), CaShown::Reading));
     let id = f.id;
-    if !st(wb).ca_reader.busy {
+    let r = &st(wb).ca_reader;
+    if !r.running.contains(&(id, path.clone())) && r.running.len() < MAX_CA_READS {
         start_read(wb, id, path);
     }
 }
@@ -1109,7 +1130,9 @@ fn start_read(wb: &mut Workbench, id: u64, path: String) {
         waker();
     });
     match spawned {
-        Ok(_) => r.busy = true,
+        Ok(_) => {
+            r.running.insert((id, path));
+        }
         Err(_) => {
             if let Some(f) = st(wb).form.as_mut().filter(|f| f.id == id) {
                 f.ca = Some((path, CaShown::Unreadable));
@@ -1124,19 +1147,23 @@ pub(super) fn on_wake(wb: &mut Workbench) -> bool {
     let mut any = false;
     while let Some(Ok((id, path, digest))) = st(wb).ca_reader.rx.as_ref().map(Receiver::try_recv) {
         any = true;
-        st(wb).ca_reader.busy = false;
+        st(wb).ca_reader.running.remove(&(id, path.clone()));
         if let Some(f) = st(wb).form.as_mut().filter(|f| f.id == id)
             && f.ca.as_ref().is_some_and(|(p, s)| *p == path && *s == CaShown::Reading)
         {
             f.ca = Some((path, digest.map_or(CaShown::Unreadable, CaShown::Digest)));
         }
     }
-    if any && !st(wb).ca_reader.busy {
+    if any {
         let next = st(wb).form.as_ref().and_then(|f| match &f.ca {
             Some((p, CaShown::Reading)) => Some((f.id, p.clone())),
             _ => None,
         });
-        if let Some((id, p)) = next {
+        let r = &st(wb).ca_reader;
+        if let Some((id, p)) = next
+            && !r.running.contains(&(id, p.clone()))
+            && r.running.len() < MAX_CA_READS
+        {
             start_read(wb, id, p);
         }
     }
@@ -1248,7 +1275,9 @@ pub fn file_cancelled(wb: &mut Workbench) {
 
 /// `vault.openApi.fromUrl {"template"}`: the URL (a Quick Input step), then, when it is under
 /// an instance's base URL, the keys pick at the row. `vault.openApi.refresh`: the stored URL
-/// again (shown, to be confirmed), the keys asked again; a stored file is read again.
+/// again (shown, to be confirmed), the keys asked again; a stored file only after the user saw
+/// its whole path and chose Read Again (Cancel is the default): `connections.json` names it,
+/// and what it names is read only when the user says so.
 fn from_url(wb: &mut Workbench, cx: &mut Cx, a: &Value, refresh: bool) {
     let Some(template) = doc_template(wb, a) else { return };
     if scripted(wb)
@@ -1264,7 +1293,12 @@ fn from_url(wb: &mut Workbench, cx: &mut Cx, a: &Value, refresh: bool) {
         let Some(source) = stored.filter(|s| !s.is_empty()) else { return };
         let lower = source.get(..8).unwrap_or(&source).to_ascii_lowercase();
         if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-            attach(wb, cx, template, OpenApiSource::File(PathBuf::from(source)));
+            let m = Modal::new(&format!("Read {} again?", source_whole(&source)), REREAD_DETAIL, &["Read Again", "Cancel"], 1, move |wb, cx, c| {
+                if c == 0 {
+                    attach(wb, cx, template, OpenApiSource::File(PathBuf::from(source)));
+                }
+            });
+            super::show_modal(wb, m);
             return;
         }
         initial = source;
@@ -1277,6 +1311,9 @@ fn from_url(wb: &mut Workbench, cx: &mut Cx, a: &Value, refresh: bool) {
         }
     });
 }
+
+/// The Refresh question's detail.
+const REREAD_DETAIL: &str = "The file is read, reduced and stored as the template's OpenAPI document. Agents can read it.";
 
 /// The instances of `template` whose base URL (as the files have it; the service checks the
 /// sealed copy again) has `url` under it, and that have keys.
@@ -1310,6 +1347,10 @@ fn keys_step(wb: &mut Workbench, cx: &mut Cx, template: String, url: String, but
     match id.and_then(|_| super::form_view::rect_of(wb, button)) {
         Some(anchor) => {
             crate::dropdown::open(wb, anchor, None, items, Box::new(pick));
+            // closed with the form (or when it leaves the screen): `dropdown::sync`
+            if let (Some(d), Some(id)) = (wb.dropdown.as_mut(), id) {
+                d.form_button = Some((id, button.to_string()));
+            }
             cx.request_redraw();
         }
         // the form is not on screen: the Quick Pick

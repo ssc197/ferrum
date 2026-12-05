@@ -259,13 +259,19 @@ fn the_copy_holds_the_template_as_saved() {
     t.openapi = Some(OpenApiRef { source: "https://api.example/openapi.json".into(), fetched: Some("2026-12-04".into()), sha256: Some("ab".repeat(32)), operations: Some(3), extra: Default::default() });
     t.ca_file = Some(ca.display().to_string());
     f.run(save_t(t.clone())).unwrap();
+    assert!(f.files().template("catalogs").unwrap().openapi.is_none(), "a save never sets the document");
+    // The document comes from AttachOpenApi, not from the saved template
+    let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/openapi-prompts.json");
+    f.run(Command::AttachOpenApi { template: "catalogs".into(), source: OpenApiSource::File(doc.into()) }).unwrap(); // Step added
+    t.openapi = f.files().template("catalogs").unwrap().openapi.clone(); // Step added
     let copy = f.copy();
     let s = &copy.templates["catalogs"];
     assert_eq!(s, &sealable(&t));
     assert_eq!(s.limits, Default::default(), "limits are not sealed");
     assert_eq!(s.description, "Catalog services");
     let o = s.openapi.as_ref().unwrap();
-    assert_eq!((o.source.as_str(), o.fetched.as_deref(), o.sha256.as_deref(), o.operations), ("", None, Some("ab".repeat(32).as_str()), None));
+    let attached_sha = t.openapi.as_ref().unwrap().sha256.clone().unwrap(); // The attached document's digest
+    assert_eq!((o.source.as_str(), o.fetched.as_deref(), o.sha256.as_deref(), o.operations), (doc, None, Some(attached_sha.as_str()), None)); // The source is sealed too
     assert_eq!(copy.ca[&ca.display().to_string()], sha256_hex(&std::fs::read(&ca).unwrap()));
 }
 
@@ -1514,4 +1520,75 @@ fn an_agent_call_after_a_start_over_elsewhere_never_reads_the_key_store() {
     // the user's next command does the probe
     a.run(Command::Load).unwrap();
     assert!(elsewhere_now(&a));
+}
+
+
+/// `catalogs` with a document of digest `sha` read from `source`.
+fn with_document(source: &str, sha: &str) -> Template {
+    let mut t = catalogs("https://api.example");
+    t.openapi = Some(OpenApiRef { source: source.into(), fetched: Some("2026-12-05".into()), sha256: Some(sha.into()), operations: Some(2), extra: Default::default() });
+    t
+}
+
+#[test]
+fn the_documents_source_is_sealed_and_an_edit_is_a_changed_row() {
+    let sha = "cd".repeat(32);
+    let sealed_t = with_document("/home/u/api/orders.json", &sha);
+    let s = sealable(&sealed_t);
+    assert_eq!(s.openapi.as_ref().map(|o| o.source.as_str()), Some("/home/u/api/orders.json"), "the source is sealed");
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), s);
+    assert!(seal::drift(&files_with(std::slice::from_ref(&sealed_t)), &Folders::default(), Some(&copy), None, &|_| None).is_empty());
+    // Only the source edited (the same digest): a changed row with both whole paths.
+    let files = files_with(&[with_document("/tmp/x/orders.json", &sha)]);
+    let d = seal::drift(&files, &Folders::default(), Some(&copy), None, &|_| None);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    let r = row(&d, "catalogs: OpenAPI document");
+    assert!(r.changed, "saving is refused until reviewed");
+    assert!(r.was.contains("/home/u/api/orders.json") && r.now.contains("/tmp/x/orders.json"), "{r:#?}");
+    // A URL's user info is never shown (the hash still covers it).
+    let files = files_with(&[with_document("https://user:pw@docs.example/openapi.json", &sha)]);
+    let d = seal::drift(&files, &Folders::default(), Some(&copy), None, &|_| None);
+    let r = row(&d, "catalogs: OpenAPI document");
+    assert!(r.changed && r.now.contains("https://docs.example/openapi.json") && !r.now.contains("pw"), "{r:#?}");
+}
+
+#[test]
+fn a_copy_sealed_without_a_source_is_not_confirmed_not_broken() {
+    let sha = "cd".repeat(32);
+    let file_t = with_document("/home/u/api/orders.json", &sha);
+    // A copy sealed before sources were: the digest only.
+    let mut old = sealable(&file_t);
+    old.openapi.as_mut().unwrap().source = String::new();
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), old);
+    let d = seal::drift(&files_with(&[file_t]), &Folders::default(), Some(&copy), None, &|_| None);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    let r = row(&d, "catalogs: OpenAPI document source");
+    assert_eq!((r.was.as_str(), r.now.as_str(), r.changed), (seal::NOT_CONFIRMED, "/home/u/api/orders.json", false));
+    // Another digest as well: a changed row, as before.
+    let d = seal::drift(&files_with(&[with_document("/home/u/api/orders.json", &"ef".repeat(32))]), &Folders::default(), Some(&copy), None, &|_| None);
+    assert!(row(&d, "catalogs: OpenAPI document").changed, "{d:#?}");
+}
+
+#[test]
+fn a_copy_without_a_source_keeps_the_document_and_confirm_adopts_the_source() {
+    let mut f = Fx::sealed("https://api.example");
+    let doc = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/openapi-prompts.json");
+    f.run(Command::AttachOpenApi { template: "catalogs".into(), source: OpenApiSource::File(doc.into()) }).unwrap();
+    let mut v = f.vault();
+    v.edit_sealed(|s| s.templates.get_mut("catalogs").unwrap().openapi.as_mut().unwrap().source = String::new()).unwrap();
+    drop(v);
+    // Not a break: saves go on, and the copy's empty source is not filled in by them.
+    let mut t = f.files().template("catalogs").unwrap().clone();
+    t.description = "Catalog services, again".into();
+    f.run(replace_t(t)).unwrap();
+    assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, "", "not adopted silently");
+    let d = f.drift();
+    let r = row(&d, "catalogs: OpenAPI document source");
+    assert!(!r.changed && r.was == seal::NOT_CONFIRMED && r.now == doc, "{r:#?}");
+    // The review adopts it.
+    f.run(Command::ConfirmSettings { allow: Vec::new(), seen: seal::drift_digest(&d) }).unwrap();
+    assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, doc);
+    assert!(f.drift().is_empty());
 }
