@@ -37,7 +37,9 @@
 //! `{"mcp_sent": {rid, server, id}}`) and waits for its control response, which ends the
 //! wait with the text `mcp:<compact mcp_response>` (`mcp:control_error` for an error
 //! response). No response within 60 s: the text `mcp:timeout`. Members of every such step:
-//! `"server"` (default `ferrum`), `"id"` (the JSON-RPC id; default a counter), `"nowait":
+//! `"server"` (default `ferrum`), `"id"` (the JSON-RPC id; default a counter), `"tool_use":
+//! "<id>"` (an `mcp_call` only: the CLI's `tool_use` of `mcp__<server>__<name>` is emitted
+//! first and its `tool_result`, the MCP result's content, when the answer comes), `"nowait":
 //! true` (send and go on; the answer is only logged), `"quiet": true` (no text).
 //! - `{"mcp_initialize": true}`, `{"mcp_tools_list": true}`, `{"mcp_call": {"name": "fetch",
 //!   "arguments": {...}}, "id": 7}`;
@@ -99,6 +101,8 @@ struct Fake {
     mcp_sent: HashSet<String>,
     /// Compact JSON-RPC id of a sent message → its request id (for `ctl_cancel`).
     mcp_ids: HashMap<String, String>,
+    /// `mcp_message` request ids of calls that showed the CLI's own tool call → its id.
+    tool_uses: HashMap<String, String>,
     /// Handshake requests (`initialize`, `tools/list`) still unanswered: request id → server.
     handshake: HashMap<String, String>,
     /// SDK servers whose handshake got an error or no answer in time (reported `failed`).
@@ -186,10 +190,23 @@ impl Fake {
                 self.mcp_send(&server, Some(&text), None);
             } else if ["mcp_initialize", "mcp_tools_list", "mcp_call", "mcp_raw", "mcp_deep"].iter().any(|k| s.get(*k).is_some()) {
                 let server = s.get("server").and_then(Value::as_str).unwrap_or("ferrum").to_string();
+                // `"tool_use": "<id>"` on an `mcp_call`: the CLI's own tool call first, as Claude
+                // Code shows it (`mcp__<server>__<name>` with the call's arguments)
+                let tool_use = s.get("tool_use").and_then(Value::as_str).filter(|_| s.get("mcp_call").is_some()).map(str::to_string);
+                if let Some(tu) = &tool_use {
+                    let c = &s["mcp_call"];
+                    let name = format!("mcp__{server}__{}", c.get("name").and_then(Value::as_str).unwrap_or("fetch"));
+                    self.msg += 1;
+                    let mid = format!("msg_{}", self.msg);
+                    self.emit(json!({"type":"assistant","message":{"id":mid,"role":"assistant","content":[{"type":"tool_use","id":tu,"name":name,"input":c.get("arguments").cloned().unwrap_or(json!({}))}]},"parent_tool_use_id":null,"session_id":"$SID"}));
+                }
                 let (text, id) = self.mcp_text(&s);
                 let rid = self.mcp_send(&server, text.as_deref(), id);
                 if s.get("handshake").and_then(Value::as_bool) == Some(true) {
                     self.handshake.insert(rid.clone(), server);
+                }
+                if let Some(tu) = tool_use {
+                    self.tool_uses.insert(rid.clone(), tu);
                 }
                 if s.get("nowait").and_then(Value::as_bool) != Some(true) {
                     let quiet = s.get("quiet").and_then(Value::as_bool) == Some(true);
@@ -311,6 +328,14 @@ impl Fake {
             && (!ok || v.pointer("/response/response/mcp_response/error").is_some())
         {
             self.sdk_failed.insert(server);
+        }
+        // the CLI's tool result of a call that showed its tool call (`"tool_use"`): the MCP
+        // result's content, as Claude Code passes it on
+        if let Some(tu) = self.tool_uses.remove(rid) {
+            let r = v.pointer("/response/response/mcp_response/result");
+            let content = r.and_then(|r| r.get("content")).cloned().unwrap_or_else(|| json!([{"type": "text", "text": text.clone()}]));
+            let is_error = !ok || r.and_then(|r| r.get("isError")).and_then(Value::as_bool).unwrap_or(r.is_none());
+            self.emit(json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":tu,"content":content,"is_error":is_error}]},"parent_tool_use_id":null,"session_id":"$SID"}));
         }
         if matches!(&self.waiting, Some((Wait::Mcp { rid: r, .. }, _)) if r == rid)
             && let Some((Wait::Mcp { quiet, .. }, rest)) = self.waiting.take()
@@ -641,6 +666,7 @@ pub fn main() {
         handshake: HashMap::new(),
         sdk_failed: HashSet::new(),
         mcp_ids: HashMap::new(),
+        tool_uses: HashMap::new(),
     };
     f.log(json!({ "argv": args, "pid": std::process::id() }));
     // the environment: names only, and for each needle the test gave whether any value

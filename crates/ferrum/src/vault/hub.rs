@@ -137,6 +137,9 @@ struct Call {
     held: Duration,
     /// The runtime's connection card shown for it, while it waits for the user.
     card: Option<PromptId>,
+    /// That card's whole request (`cards::request_text`: masked by the service, revealed),
+    /// for Open Request; kept only while the card waits.
+    request: Option<std::sync::Arc<str>>,
     /// The generation of the service it was sent to (`VaultUi::svc_epoch`): `svc` names a
     /// call only there.
     epoch: u64,
@@ -340,7 +343,7 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
     h.sent += 1;
     *h.turn_calls.entry((conn.to_string(), turn.0)).or_default() += 1;
     h.chats.insert(chat.clone());
-    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, epoch, svc });
+    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, request: None, epoch, svc });
 }
 
 /// The service answered a call: the agent gets its answer (when the runtime still waits for
@@ -563,9 +566,16 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
         return refuse_card(wb, conn, req, &call, "denied", NOT_SHOWN);
     };
     call.card = Some(pid);
+    call.request = Some(std::sync::Arc::from(super::cards::request_text(f)));
     let h = hub(wb);
     h.cards += 1;
     h.calls.insert(key, call);
+}
+
+/// The whole request of connection `conn`'s waiting card `prompt` (Open Request), while it
+/// waits: never anything another card or the agent names.
+pub(super) fn request_of(wb: &Workbench, conn: &str, prompt: PromptId) -> Option<std::sync::Arc<str>> {
+    super::ui(wb).hub.calls.iter().find(|((c, _), call)| c == conn && call.card == Some(prompt)).and_then(|(_, call)| call.request.clone())
 }
 
 /// A parked card's call, for the user's decision on it (`vault::cards`).
@@ -627,6 +637,7 @@ pub(super) fn decide_sent(wb: &mut Workbench) {
 pub(super) fn deciding(wb: &mut Workbench, conn: &str, req: McpReqId) {
     if let Some(c) = hub(wb).calls.get_mut(&(conn.to_string(), req.0)) {
         c.card = None;
+        c.request = None;
     }
 }
 

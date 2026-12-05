@@ -1472,6 +1472,11 @@ fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u
     if !ok {
         return;
     }
+    // a request card says what happened (Denied; an allow on its way until the service
+    // answers), never an allow button's label
+    if let Some(l) = card.prompt.connection.as_deref().and_then(|k| crate::vault::cards::answered_label(k, choice)) {
+        label = l;
+    }
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(label);
     }
@@ -2226,6 +2231,9 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 let title = p.title.clone();
                 let q = ask::QState::new(&p.questions);
                 let asking = !p.questions.is_empty();
+                // a request card of an agent that is not the selected one waits out of sight:
+                // the toast leads to it
+                let elsewhere = p.connection.is_some() && wb.agent.selected != id;
                 wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
                 note_attention(wb, &pid.toast_key(), Some(pid));
@@ -2239,7 +2247,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                         vec![ToastAction::new("Show", "agent.showPermission", json!({ "conn": pid.conn, "id": pid.prompt.0 }))],
                         true,
                     );
-                } else if !chat_visible(wb) || !wb.window_focused {
+                } else if !chat_visible(wb) || !wb.window_focused || elsewhere {
                     let name = wb.agent.display_name(id);
                     wb.toasts.push_keyed(
                         &pid.toast_key(),
@@ -2566,6 +2574,17 @@ fn register_commands(wb: &mut Workbench) {
     c.register(
         Command::new("agent.showPermission", "Show Permission Request", |wb, cx, a| {
             let id = card_from_args(wb, a);
+            // a card of another agent's chat on screen of its connection: that chat is shown
+            // (showing answers nothing)
+            if let Some(c) = id.and_then(|id| wb.agent.cards.get(&id))
+                && c.answer.is_none()
+                && c.conn != wb.agent.selected
+                && wb.agent.conns.get(&c.conn).is_some_and(|k| k.session.as_deref() == Some(c.session.as_str()))
+            {
+                wb.agent.selected = c.conn.clone();
+                wb.agent.choice = None;
+                wb.agent.chat_dirty = true;
+            }
             open_chat(wb, cx);
             wb.agent.focus_input = false;
             wb.agent.focus_card = id;
@@ -2742,7 +2761,7 @@ pub fn dump(wb: &Workbench) -> Value {
                     ferrum_agent::runtime::TranscriptItem::User(x) => json!({"user": x}),
                     ferrum_agent::runtime::TranscriptItem::Agent { text, .. } => json!({"agent": text.chars().take(4000).collect::<String>()}),
                     ferrum_agent::runtime::TranscriptItem::Thought { text, .. } => json!({"thought": text.chars().take(400).collect::<String>()}),
-                    ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": id, "status": s.tool_calls.get(id).and_then(|t| t.status.as_ref()).map(|x| format!("{x:?}"))}),
+                    ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": id, "title": s.tool_calls.get(id).and_then(|t| t.title.as_deref()).map(crate::vault::cards::one_line), "status": s.tool_calls.get(id).and_then(|t| t.status.as_ref()).map(|x| format!("{x:?}"))}),
                 }).collect::<Vec<_>>()),
                 "usage": sess.and_then(|s| s.usage),
                 "plan": sess.map(|s| s.plan.iter().map(|p| json!([p.content, p.status])).collect::<Vec<_>>()),
@@ -2802,6 +2821,7 @@ pub fn dump(wb: &Workbench) -> Value {
                 "reference": k.reference, "method": k.method, "url": k.url, "protected": k.protected, "write": k.write,
                 "limit": k.limit, "typed": k.typed_env.as_ref().map(|_| c.typed.clone()), "typedOk": k.typed_env.as_ref().map(|e| *e == c.typed),
                 "bodyLines": k.body.len(), "hiddenLines": if c.expanded { 0 } else { k.body.len().saturating_sub(chat::CARD_DIFF_LINES) },
+                "moreFact": crate::vault::cards::more_lines_fact(k, c.expanded),
                 "ended": c.answer.is_some(), "body": k.body, "headers": k.headers, "deletes": k.deletes, "rpcId": k.rpc_id,
             })),
         })).collect::<Vec<_>>(),

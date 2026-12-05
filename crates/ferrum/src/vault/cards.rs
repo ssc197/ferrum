@@ -15,11 +15,14 @@
 //!   `TOOL_TIMEOUT_MS` (counted from when the runtime received it, before any time Pause held
 //!   it, compared at the click: no timer) sends nothing: the call is answered `cancelled` and dropped in the service.
 
-use crate::workbench::Workbench;
+use crate::agent::CardId;
+use crate::theme::UiTheme;
+use crate::workbench::{Metrics, OpenOptions, Workbench};
 use ferrum_agent::bridge::claude::hub::TOOL_TIMEOUT_MS;
 use ferrum_agent::policy::{reveal, reveal_text};
 use ferrum_agent::runtime::{Choice, ConnectionCard, McpReqId, PromptId};
-use ferrum_vault::service::{CardDecision, CardFacts, Command};
+use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
+use ferrum_vault::service::{CardDecision, CardFacts, Command, Failure, HubReply, Outcome};
 use std::time::Duration;
 
 /// Characters of one body line on the card; the rest is counted in a fact.
@@ -31,8 +34,11 @@ pub const REASON_CHARS: usize = 300;
 /// What an ended card says after a stale approval.
 pub const STOPPED_WAITING: &str = "The agent stopped waiting";
 
+/// The fact of a body that is not UTF-8 text.
+pub const NOT_TEXT: &str = "The body is not text: its content is not shown";
+
 /// `s` revealed on one line: `reveal_text`, then its line breaks and tabs made visible too.
-fn one_line(s: &str) -> String {
+pub fn one_line(s: &str) -> String {
     reveal_text(s).chars().map(|c| if c == '\n' || c == '\t' { reveal(c.encode_utf8(&mut [0; 4])) } else { c.to_string() }).collect()
 }
 
@@ -112,7 +118,7 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     }
     // bytes the service could not show as text (not UTF-8): counted above, never shown
     if facts.body.is_none() && facts.body_bytes > 0 {
-        shown.push("The body is not text: its content is not shown".to_string());
+        shown.push(NOT_TEXT.to_string());
     }
     if facts.treated_as_read {
         shown.push("Treated as a read by this template's rule".to_string());
@@ -157,6 +163,435 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     }
 }
 
+// ---------------------------------------------------------------- the card painted
+
+/// Body lines a card shows before Show All (the permission cards' bound).
+pub const BODY_LINES: usize = crate::agent::chat::CARD_DIFF_LINES;
+
+/// The most characters the typed-name field holds (a longer paste types nothing).
+pub const FIELD_CHARS: usize = 256;
+
+/// What an ended card says (true for what happened, never the button's
+/// label when nothing was sent).
+pub const DENIED: &str = "Denied";
+pub const SENT: &str = "Allowed once and sent";
+const SENDING: &str = "Allowed once: sending\u{2026}";
+const GRANT: &str = "Reads allowed in this folder";
+
+/// The Ferrum-checked fact of the body lines a card does not show ("28 more lines not
+/// shown"): none while expanded or when every line shows.
+pub fn more_lines_fact(c: &ConnectionCard, expanded: bool) -> Option<String> {
+    let hidden = if expanded { 0 } else { c.body.len().saturating_sub(BODY_LINES) };
+    (hidden > 0).then(|| if hidden == 1 { "1 more line not shown".to_string() } else { format!("{} more lines not shown", thousands(hidden)) })
+}
+
+/// Where a fact of [`card_of`] is painted: by the body it is about, under the reason's quote,
+/// or with the other facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactPlace {
+    Body,
+    Reason,
+    Facts,
+}
+
+pub fn fact_place(f: &str) -> FactPlace {
+    if f.starts_with("The reason is longer than ") {
+        FactPlace::Reason
+    } else if f == NOT_TEXT || f.contains(&format!(" longer than {} characters, ", thousands(LINE_CHARS))) {
+        FactPlace::Body
+    } else {
+        FactPlace::Facts
+    }
+}
+
+/// A fact painted in the danger colour with the warning mark: what changes or deletes data on a
+/// protected environment, and everything the card does not show.
+fn dangerous(f: &str) -> bool {
+    f == "Deletes" || f.starts_with("Protected environment: ") || f.ends_with("not shown")
+}
+
+/// The whole request as Open Request shows it: `<METHOD> <url>`, the agent's headers, then a
+/// blank line and the body as the service gave it (pretty-printed, masked); every string
+/// revealed (the body keeps its line breaks). The service's request carries no credential.
+pub fn request_text(f: &CardFacts) -> String {
+    let mut out = format!("{} {}", one_line(&f.method), one_line(&f.url));
+    for (k, v) in &f.agent_headers {
+        out.push('\n');
+        out.push_str(&format!("{}: {}", one_line(k), one_line(v)));
+    }
+    match &f.body {
+        Some(b) => {
+            out.push_str("\n\n");
+            out.push_str(&reveal_text(b));
+        }
+        None if f.body_bytes > 0 => out.push_str(&format!("\n\n({NOT_TEXT}: {} bytes)", thousands(f.body_bytes))),
+        None => {}
+    }
+    out
+}
+
+/// What [`paint`] drew where. The chat view hit-tests exactly these rects (and paints the
+/// answer buttons from `buttons_y` down: they are its focus stops).
+#[derive(Clone, Debug, Default)]
+pub struct CardHits {
+    pub field: Option<Rect>,
+    /// Where the answer buttons start.
+    pub buttons_y: f32,
+    /// The agent's text: the request block and the reason's quote (no click target is there).
+    pub block: Rect,
+    pub quote: Option<Rect>,
+    /// The Ferrum facts as painted: by the body, and the others.
+    pub body_facts: Vec<String>,
+    pub facts: Vec<String>,
+    pub show_all: Option<Rect>,
+    pub open_request: Option<Rect>,
+}
+
+/// Display cells of `c` in the code font: wide characters take two.
+fn cells(c: char) -> usize {
+    if (c as u32) >= 0x2E80 { 2 } else { 1 }
+}
+
+/// `s` cut into rows of at most `per_row` cells (an empty line is one empty row).
+fn wrap_mono(s: &str, per_row: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut n = 0;
+    for c in s.chars() {
+        let w = cells(c);
+        if n + w > per_row && n > 0 {
+            rows.push(std::mem::take(&mut cur));
+            n = 0;
+        }
+        cur.push(c);
+        n += w;
+    }
+    rows.push(cur);
+    rows
+}
+
+/// `text` wrapped to `w` in `font` at `size`: at a space when one fits, else at a character
+/// (nothing runs past `w`, so nothing is clipped out of sight).
+fn wrap_ui(cx: &mut Cx, text: &str, font: FontId, size: f32, w: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest: Vec<char> = text.chars().collect();
+    let width = |cx: &mut Cx, c: &[char]| cx.text().shape(&c.iter().collect::<String>(), font, size, Color::WHITE).width();
+    while !rest.is_empty() {
+        if width(cx, &rest) <= w {
+            out.push(rest.iter().collect());
+            break;
+        }
+        let (mut lo, mut hi) = (1usize, rest.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if width(cx, &rest[..mid]) <= w { lo = mid } else { hi = mid - 1 }
+        }
+        let n = rest[..lo].iter().rposition(|c| *c == ' ').filter(|p| *p > 0).map_or(lo, |p| p + 1);
+        out.push(rest[..n].iter().collect::<String>().trim_end().to_string());
+        rest.drain(..n);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// A painted check mark (never a character: agent text cannot draw one).
+fn check(scene: &mut Scene, r: Rect, c: Color) {
+    let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
+    let lw = (z / 10.0).max(1.2);
+    scene.line(Point::new(cx - 0.3 * z, cy + 0.02 * z), Point::new(cx - 0.08 * z, cy + 0.24 * z), lw, c);
+    scene.line(Point::new(cx - 0.08 * z, cy + 0.24 * z), Point::new(cx + 0.32 * z, cy - 0.22 * z), lw, c);
+}
+
+/// The card's layout, painted when `out` is given: [`height`] and [`paint`] are this one walk,
+/// so what is hit-tested is what is painted.
+#[allow(clippy::too_many_arguments)]
+fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focused_field: bool, expanded: bool, mut out: Option<(&mut Scene, &UiTheme)>) -> CardHits {
+    let mut hits = CardHits::default();
+    let p = m.px(14.0);
+    let x = r.x + p;
+    let inner = (r.w - p * 2.0).max(m.px(40.0));
+    let mut y = r.y + p;
+    // 1. the header: the Brass dot, the question, the "protected" tag
+    let fact_fs = m.ui_small + 1.0;
+    if let Some((scene, th)) = out.as_mut() {
+        let dot = m.px(8.0);
+        scene.fill_rounded(Rect::new(x, y + m.px(6.0), dot, dot), dot * 0.5, th.state_warning);
+        let tag = c.protected.then(|| cx.text().shape("protected", FontId::UI, m.ui_small, th.state_warning));
+        let tag_w = tag.as_ref().map_or(0.0, |t| t.width() + m.px(12.0) + m.px(8.0));
+        let tw = (inner - dot - m.px(8.0) - tag_w).max(m.px(20.0));
+        let t = crate::view_kit::ellipsize(cx, &format!("Send a request to {}?", c.reference), crate::workbench::UI_SEMIBOLD, m.ui, tw, th.text_strong);
+        let tx = x + dot + m.px(8.0);
+        scene.draw_text_line(&t, Point::new(tx, y), m.px(20.0));
+        if let Some(tl) = tag {
+            let tr = Rect::new(tx + t.width() + m.px(8.0), y + m.px(1.0), tl.width() + m.px(12.0), m.px(18.0));
+            scene.fill_rounded(tr, m.px(4.0), th.surface_chip);
+            scene.draw_text_line(&tl, Point::new(tr.x + m.px(6.0), tr.y + m.px(1.0)), m.px(16.0));
+        }
+    }
+    y += m.px(20.0) + m.px(12.0);
+    // 2. the block: the request line, the agent's headers, the body's lines (the agent's
+    // text: code font on the block's own fill, clipped to it)
+    let code = m.px(12.0);
+    let lh = m.px(18.0);
+    let adv = cx.text().shape("0", FontId::MONO, code, Color::WHITE).width().max(1.0);
+    let per_row = (((inner - m.px(20.0)) / adv).floor() as usize).max(8);
+    let shown = if expanded { c.body.len() } else { c.body.len().min(BODY_LINES) };
+    let mut rows: Vec<(String, u8)> = wrap_mono(&format!("{} {}", c.method, c.url), per_row).into_iter().map(|t| (t, 0)).collect();
+    for (k, v) in &c.headers {
+        rows.extend(wrap_mono(&format!("{k}: {v}"), per_row).into_iter().map(|t| (t, 1)));
+    }
+    for l in &c.body[..shown] {
+        rows.extend(wrap_mono(l, per_row).into_iter().map(|t| (t, 2)));
+    }
+    let block = Rect::new(x, y, inner, rows.len() as f32 * lh + m.px(16.0));
+    hits.block = block;
+    if let Some((scene, th)) = out.as_mut() {
+        scene.fill_rounded(block, m.px(8.0), th.editor_bg);
+        let clip = scene.current_clip();
+        scene.push_clip(block);
+        let mut ry = block.y + m.px(8.0);
+        for (t, kind) in &rows {
+            if ry + lh >= clip.y && ry <= clip.bottom() && !t.is_empty() {
+                let fg = match kind {
+                    0 => th.text_strong,
+                    1 => th.desc_fg,
+                    _ => th.editor_fg,
+                };
+                let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(fg))]);
+                scene.draw_text_line(&l, Point::new(block.x + m.px(10.0), ry), lh);
+            }
+            ry += lh;
+        }
+        scene.pop_clip();
+    }
+    y = block.bottom() + m.px(6.0);
+    // 3. what the block does not show, beside it (Ferrum's facts, the danger colour)
+    let fact_line = m.px(18.0);
+    let mut body_facts: Vec<String> = c.facts.iter().filter(|f| fact_place(f) == FactPlace::Body).cloned().collect();
+    body_facts.extend(more_lines_fact(c, expanded));
+    let fact_rows = |cx: &mut Cx, out: &mut Option<(&mut Scene, &UiTheme)>, y: &mut f32, f: &str| {
+        let lines = wrap_ui(cx, f, FontId::UI, fact_fs, inner - m.px(20.0));
+        if let Some((scene, th)) = out.as_mut() {
+            let mark = Rect::new(x, *y + m.px(3.0), m.px(12.0), m.px(12.0));
+            if dangerous(f) {
+                crate::icons::draw(scene, crate::icons::Icon::Warning, mark, th.error_fg);
+            } else {
+                check(scene, mark, th.state_success);
+            }
+            let fg = if dangerous(f) { th.error_fg } else { th.fg };
+            for (i, t) in lines.iter().enumerate() {
+                let l = cx.text().shape(t, FontId::UI, fact_fs, fg);
+                scene.draw_text_line(&l, Point::new(x + m.px(20.0), *y + i as f32 * fact_line), fact_line);
+            }
+        }
+        *y += lines.len() as f32 * fact_line;
+    };
+    for f in &body_facts {
+        fact_rows(cx, &mut out, &mut y, f);
+    }
+    hits.body_facts = body_facts;
+    // 4. Show All / Show Less and Open Request, on their own row (the chat paints them)
+    y += m.px(4.0);
+    let bh = m.px(26.0);
+    let mut bx = x;
+    if c.body.len() > BODY_LINES {
+        let label = if expanded { "Show Less" } else { "Show All" };
+        let w = cx.text().shape(label, FontId::UI, m.ui, Color::WHITE).width() + m.px(20.0);
+        let r = Rect::new(bx, y, w.min(inner), bh);
+        hits.show_all = Some(r);
+        bx = r.right() + m.px(8.0);
+    }
+    let w = cx.text().shape("Open Request", FontId::UI, m.ui, Color::WHITE).width() + m.px(20.0);
+    hits.open_request = Some(Rect::new(bx, y, w.min((x + inner - bx).max(m.px(20.0))), bh));
+    y += bh + m.px(12.0);
+    // 5. the facts Ferrum checked, each with its painted mark
+    let facts: Vec<String> = c.facts.iter().filter(|f| fact_place(f) == FactPlace::Facts).cloned().collect();
+    for f in &facts {
+        fact_rows(cx, &mut out, &mut y, f);
+    }
+    hits.facts = facts;
+    // 6. the agent's reason: the one labelled quote `card_of` built, in its own ruled box
+    if let Some(q) = &c.reason {
+        y += m.px(8.0);
+        let lines = wrap_ui(cx, q, FontId::UI, fact_fs, inner - m.px(14.0));
+        let qr = Rect::new(x, y, inner, lines.len() as f32 * fact_line + m.px(8.0));
+        if let Some((scene, th)) = out.as_mut() {
+            scene.fill_rect(Rect::new(qr.x, qr.y, m.px(2.0), qr.h), th.widget_border);
+            for (i, t) in lines.iter().enumerate() {
+                let l = cx.text().shape(t, FontId::UI, fact_fs, th.desc_fg);
+                scene.draw_text_line(&l, Point::new(qr.x + m.px(12.0), qr.y + m.px(4.0) + i as f32 * fact_line), fact_line);
+            }
+        }
+        hits.quote = Some(qr);
+        y = qr.bottom() + m.px(4.0);
+        for f in c.facts.iter().filter(|f| fact_place(f) == FactPlace::Reason) {
+            fact_rows(cx, &mut out, &mut y, f);
+            hits.facts.push(f.clone());
+        }
+    }
+    // 7. a protected write: the field for the environment's name (the composer's field style)
+    if let Some(env) = &c.typed_env {
+        y += m.px(10.0);
+        let fr = Rect::new(x, y, inner, m.px(28.0));
+        if let Some((scene, th)) = out.as_mut() {
+            let rad = m.px(6.0);
+            scene.fill_rounded(fr, rad, th.input_bg);
+            scene.border(fr, 1.0, rad, if focused_field { th.focus_border } else { th.popup_border });
+            let tx = fr.x + m.px(8.0);
+            let room = fr.w - m.px(16.0);
+            if typed.is_empty() {
+                let l = crate::view_kit::ellipsize(cx, &format!("Type {env} to allow"), FontId::UI, m.ui, room, th.input_placeholder);
+                scene.draw_text_line(&l, Point::new(tx, fr.y), fr.h);
+                if focused_field {
+                    scene.fill_rect(Rect::new(tx, fr.y + m.px(6.0), 1.0, fr.h - m.px(12.0)), th.fg);
+                }
+            } else {
+                // what was typed, revealed; its end in sight (the caret is there)
+                let shown: Vec<char> = one_line(typed).chars().collect();
+                let mut from = 0;
+                let mut l = cx.text().shape(&shown.iter().collect::<String>(), FontId::UI, m.ui, th.fg);
+                while l.width() > room - m.px(4.0) && from + 1 < shown.len() {
+                    from += 1;
+                    l = cx.text().shape(&shown[from..].iter().collect::<String>(), FontId::UI, m.ui, th.fg);
+                }
+                scene.draw_text_line(&l, Point::new(tx, fr.y), fr.h);
+                if focused_field {
+                    scene.fill_rect(Rect::new(tx + l.width() + 1.0, fr.y + m.px(6.0), 1.0, fr.h - m.px(12.0)), th.fg);
+                }
+            }
+        }
+        hits.field = Some(fr);
+        y = fr.bottom();
+    }
+    hits.buttons_y = y + m.px(12.0);
+    hits
+}
+
+/// The height of a waiting card's content (`w` wide), from its top to where its answer
+/// buttons start ([`CardHits::buttons_y`]).
+pub fn height(cx: &mut Cx, c: &ConnectionCard, expanded: bool, m: &Metrics, w: f32) -> f32 {
+    let r = Rect::new(0.0, 0.0, w, f32::MAX / 4.0);
+    walk(cx, m, r, c, "", false, expanded, None).buttons_y
+}
+
+/// Paint a waiting card's content in `r` (the card's rect: its fill and border are the chat's):
+/// the header, the exact request, Ferrum's facts, the agent's quote, the field of a protected
+/// write. What it drew where, for the chat to hit-test and to paint its buttons.
+#[allow(clippy::too_many_arguments)]
+pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focused_field: bool, expanded: bool) -> CardHits {
+    walk(cx, m, r, c, typed, focused_field, expanded, Some((scene, th)))
+}
+
+/// An ended card is one row: what happened, and the request it was about.
+pub fn ended_height(m: &Metrics) -> f32 {
+    m.px(32.0)
+}
+
+/// Paint an ended card's row in `r`: a painted mark (sent, or not), its label, the request.
+pub fn paint_ended(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, c: &ConnectionCard, label: &str) {
+    let row = Rect::new(r.x, r.y + m.px(4.0), r.w, m.px(24.0));
+    let mark = Rect::new(row.x + m.px(3.0), row.y + m.px(6.0), m.px(12.0), m.px(12.0));
+    if label == SENT || label.starts_with(GRANT) && label.ends_with("sent") {
+        check(scene, mark, th.state_success);
+    } else {
+        let (cx0, cy0, z) = (mark.x + mark.w * 0.5, mark.y + mark.h * 0.5, mark.w * 0.25);
+        scene.line(Point::new(cx0 - z, cy0 - z), Point::new(cx0 + z, cy0 + z), 1.2, th.desc_fg);
+        scene.line(Point::new(cx0 + z, cy0 - z), Point::new(cx0 - z, cy0 + z), 1.2, th.desc_fg);
+    }
+    let t = crate::view_kit::ellipsize(cx, &format!("{label} \u{b7} {} {}", c.method, c.reference), FontId::UI, m.ui_small + 1.0, row.w - m.px(22.0), th.desc_fg);
+    scene.draw_text_line(&t, Point::new(row.x + m.px(22.0), row.y), row.h);
+}
+
+/// What a card says as soon as the user answered it (the runtime took the answer): Denied, or
+/// that the allow is on its way (the service's answer sets the final words). None: the card's
+/// own option label (the 201st-call card).
+pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
+    if c.limit {
+        return None;
+    }
+    Some(match choice {
+        Choice::Deny => DENIED.to_string(),
+        Choice::AllowReadsInFolder => format!("{GRANT}: sending\u{2026}"),
+        _ => SENDING.to_string(),
+    })
+}
+
+/// The words of an allowed card once the service answered its decision: sent, or why not.
+fn decided_label(choice: &Choice, r: &Result<Outcome, Failure>) -> String {
+    let what = if *choice == Choice::AllowReadsInFolder { GRANT } else { "Allowed once" };
+    match r {
+        Ok(Outcome::Hub(HubReply::Result(_))) if what == GRANT => format!("{GRANT}, and sent"),
+        Ok(Outcome::Hub(HubReply::Result(_))) => SENT.to_string(),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "denied" => format!("{what}, but not sent: Ferrum refused it"),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "cancelled" => format!("{what}, but not sent (cancelled)"),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) if code == "vault_locked" => format!("{what}, but not sent: the vault is locked"),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) => format!("{what}; the request failed ({})", one_line(&code.chars().take(40).collect::<String>())),
+        _ => format!("{what}; Ferrum could not confirm it was sent"),
+    }
+}
+
+/// An allowed card whose request was not sent (its call ended in Ferrum first).
+fn not_sent_label(choice: &Choice) -> String {
+    let what = if *choice == Choice::AllowReadsInFolder { GRANT } else { "Allowed once" };
+    format!("{what}, but not sent (the request ended in Ferrum)")
+}
+
+/// Card `prompt` of connection `conn` now says `text` (its answer's true words).
+fn relabel(wb: &mut Workbench, conn: &str, prompt: PromptId, text: String) {
+    let id = crate::agent::card_id(wb, conn, prompt);
+    if let Some(c) = wb.agent.cards.get_mut(&id) {
+        c.answer = Some(text);
+    }
+    wb.agent.chat_dirty = true;
+}
+
+/// The title of a request's tab.
+pub fn request_title(c: &ConnectionCard) -> String {
+    format!("Request: {} {}", c.method, c.reference)
+}
+
+/// Open Request: the whole request of waiting card `id` (kept by the hub with its call: masked
+/// by the service, revealed) as a read-only virtual document tab. Nothing is read from disk,
+/// nothing is answered; a card that no longer waits has nothing to open.
+pub fn open_request(wb: &mut Workbench, cx: &mut Cx, id: CardId) {
+    let Some(card) = wb.agent.cards.get(&id).filter(|c| c.answer.is_none()) else { return };
+    let Some(k) = card.prompt.connection.as_deref() else { return };
+    let (conn, prompt, title) = (card.conn.clone(), card.prompt.id, request_title(k));
+    let Some(text) = super::hub::request_of(wb, &conn, prompt) else { return };
+    let key = format!("vault-request:{}/{}", id.conn, id.prompt.0);
+    let doc = wb.docs.open_virtual(&key, &title, "Read-only: the request as Ferrum would send it, without its credentials");
+    if wb.replace_text(doc, &ferrum_text::Rope::from(&*text), crate::docs::bus::EditOrigin::Virtual).is_err() {
+        ::log::warn!("vault: the request tab could not be filled");
+    }
+    wb.docs.mark_clean(doc);
+    wb.open_doc(cx, doc, OpenOptions { preview: false, focus: true, ..Default::default() });
+}
+
+/// The card `vault.openRequest` opens: the newest card still waiting in the chat on screen.
+/// Never one named by the command's arguments (a keybinding's arguments pick nothing).
+fn request_card(wb: &Workbench) -> Option<CardId> {
+    let (conn, _, session) = wb.agent.current()?;
+    let seq = conn.seq;
+    wb.agent.cards.iter().filter(|(k, c)| k.conn == seq && c.session == session && c.answer.is_none() && c.prompt.connection.is_some()).map(|(k, _)| *k).max_by_key(|k| k.prompt.0)
+}
+
+/// Register `vault.openRequest` (hidden; its arguments are ignored: it opens the request of
+/// the newest waiting card on screen, and answers nothing).
+pub fn register(wb: &mut Workbench) {
+    use crate::commands::Command as Cmd;
+    wb.commands.register(
+        Cmd::new("vault.openRequest", "Open Request", |wb, cx, _| {
+            if let Some(id) = request_card(wb) {
+                open_request(wb, cx, id);
+            }
+        })
+        .category("Vault")
+        .hidden(),
+    );
+}
+
 /// The decision a card's choice stands for (`None`: none may be sent for it).
 fn decision_of(choice: &Choice, card: &ConnectionCard) -> Option<CardDecision> {
     match choice {
@@ -183,14 +618,22 @@ pub fn stale(arrived: Duration, now: Duration) -> bool {
 /// that the hub may no longer serve, sends nothing and drops the call in the service.
 pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, req: McpReqId, choice: &Choice, card: &ConnectionCard) {
     use super::hub;
+    // an allow that sends nothing says so, never the button's label
+    let unsent = choice.allows() && !card.limit;
     let Some(call) = hub::card_call(wb, conn, req, prompt) else {
         // not a card the app parked or still holds: nothing is sent (the runtime ends a call
         // it still holds with its turn, answered `cancelled`)
+        if unsent {
+            relabel(wb, conn, prompt, not_sent_label(choice));
+        }
         return;
     };
     let decision = decision_of(choice, card);
     let Some(decision) = decision.filter(|d| *d == CardDecision::Deny || hub::still_served(wb, conn, &call.session)) else {
         hub::drop_card_call(wb, conn, req, &call, None);
+        if unsent {
+            relabel(wb, conn, prompt, not_sent_label(choice));
+        }
         return;
     };
     if decision == CardDecision::Deny {
@@ -216,12 +659,22 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     }
     if !hub::service_runs(wb) {
         hub::drop_card_call(wb, conn, req, &call, None);
+        if unsent {
+            relabel(wb, conn, prompt, not_sent_label(choice));
+        }
         return;
     }
     hub::deciding(wb, conn, req);
     hub::decide_sent(wb);
-    let (c, rpc) = (conn.to_string(), call.rpc_id.clone());
-    super::send(wb, Command::HubDecide { call: call.svc, decision }, move |wb, _cx, r| hub::decided(wb, &c, req, &rpc, r));
+    let (c, rpc, ch) = (conn.to_string(), call.rpc_id.clone(), choice.clone());
+    super::send(wb, Command::HubDecide { call: call.svc, decision }, move |wb, _cx, r| {
+        // what happened, from the service's own answer (also when the call ended meanwhile)
+        let label = unsent.then(|| decided_label(&ch, &r));
+        hub::decided(wb, &c, req, &rpc, r);
+        if let Some(l) = label {
+            relabel(wb, &c, prompt, l);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -372,6 +825,59 @@ mod tests {
         assert!(!stale(Duration::ZERO, t));
         assert!(stale(Duration::ZERO, t + Duration::from_millis(1)));
         assert!(!stale(Duration::from_secs(5), Duration::ZERO), "a clock that went back is not old");
+    }
+
+    /// The facts' places, the request tab's text, the rows of the code block.
+    #[test]
+    fn facts_go_beside_what_they_are_about() {
+        let mut f = facts();
+        f.body = Some(format!("a\n{}", "x".repeat(700)));
+        f.reason = Some("r".repeat(REASON_CHARS + 5));
+        let c = card_of(&f, "Claude Code", "7");
+        let place = |p: FactPlace| c.facts.iter().filter(|x| fact_place(x) == p).cloned().collect::<Vec<_>>();
+        assert_eq!(place(FactPlace::Body), vec!["1 line longer than 600 characters, 100 characters not shown".to_string()]);
+        assert_eq!(place(FactPlace::Reason), vec!["The reason is longer than 300 characters, 5 characters not shown".to_string()]);
+        assert!(place(FactPlace::Facts).iter().any(|x| x == &f.auth_fact));
+        assert_eq!(fact_place(NOT_TEXT), FactPlace::Body);
+        assert!(dangerous("Deletes") && dangerous("Protected environment: prod") && dangerous("28 more lines not shown") && !dangerous(&f.auth_fact));
+    }
+
+    #[test]
+    fn the_request_text_is_whole_and_revealed() {
+        let mut f = facts();
+        f.body = Some(format!("{{\n  \"a\": \"{}\u{202e}\"\n}}", "y".repeat(900)));
+        let t = request_text(&f);
+        assert!(t.starts_with("POST http://127.0.0.1:9/p/catalog/tst/prompts\nx-t\\u{200b}ag: v\\u{200b}w\n\n{"), "{t}");
+        assert!(t.contains(&"y".repeat(900)), "never cut");
+        assert!(t.contains("\\u{202e}") && !t.contains('\u{202e}'));
+        f.body = None;
+        f.body_bytes = 3;
+        assert!(request_text(&f).ends_with("(The body is not text: its content is not shown: 3 bytes)"));
+    }
+
+    #[test]
+    fn code_rows_wrap_by_cells() {
+        assert_eq!(wrap_mono("abcdef", 4), vec!["abcd", "ef"]);
+        assert_eq!(wrap_mono("", 4), vec![""]);
+        assert_eq!(wrap_mono("\u{4e2d}\u{4e2d}\u{4e2d}", 4), vec!["\u{4e2d}\u{4e2d}", "\u{4e2d}"]);
+    }
+
+    /// An ended card's words are true for what happened.
+    #[test]
+    fn ended_labels_say_what_happened() {
+        let c = card_of(&facts(), "Claude Code", "7");
+        assert_eq!(answered_label(&c, &Choice::Deny).as_deref(), Some("Denied"));
+        let sending = answered_label(&c, &Choice::AllowOnce).unwrap();
+        assert!(sending.starts_with("Allowed once") && !sending.contains("Allow Once"));
+        let ok: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Result(serde_json::json!({"status": 201}))));
+        assert_eq!(decided_label(&Choice::AllowOnce, &ok), SENT);
+        assert_eq!(decided_label(&Choice::AllowReadsInFolder, &ok), "Reads allowed in this folder, and sent");
+        for code in ["denied", "cancelled", "vault_locked", "network\n"] {
+            let r: Result<Outcome, Failure> = Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: "m".into() }));
+            let l = decided_label(&Choice::AllowOnce, &r);
+            assert!(l.starts_with("Allowed once") && l != SENT && !l.contains('\n'), "{l}");
+        }
+        assert!(not_sent_label(&Choice::AllowOnce).contains("not sent"));
     }
 
     #[test]

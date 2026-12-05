@@ -439,6 +439,7 @@ vault.openApi.refresh vault
 vault.openApi.remove vault
 vault.openFolder vault
 vault.openNotes vault
+vault.openRequest vault
 vault.refresh vault
 vault.removeKeys vault
 vault.rename vault

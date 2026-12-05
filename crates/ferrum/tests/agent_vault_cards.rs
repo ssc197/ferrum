@@ -118,7 +118,7 @@ fn a_read_that_asks_shows_three_buttons() {
     assert!(srv.requests().is_empty(), "nothing is sent before the click");
     assert_eq!(error_of(&e, 41), ("denied".into(), NOT_APPROVED.into()));
     let a = state(&e, "a.json");
-    assert_eq!(card(&a, 0)["answer"], "Deny");
+    assert_eq!(card(&a, 0)["answer"], "Denied"); // the ended card's true label
     assert_eq!((hub_of(&a)["waiting"].clone(), hub_of(&a)["calls"].clone(), hub_of(&a)["decides"].clone()), (json!(0), json!(0), json!(1)), "{}", hub_of(&a));
 }
 
@@ -190,7 +190,7 @@ fn deny_is_default_and_enter_does_not_allow() {
     let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
     go(&e, &format!("{}{}{PAST_GUARD}key enter\n{}{}", until_cards(1), cmd("agent.showPermission", json!({"id": 1})), turn_done(0), dump(&e, "a.json")));
     let a = state(&e, "a.json");
-    assert_eq!(card(&a, 0)["answer"], "Deny", "Enter answered the focused default");
+    assert_eq!(card(&a, 0)["answer"], "Denied", "Enter answered the focused default"); // the ended card's true label
     assert!(srv.requests().is_empty());
     assert_eq!(error_of(&e, 41), ("denied".into(), NOT_APPROVED.into()));
 }
@@ -226,7 +226,7 @@ fn a_deliberate_allow_sends_exactly_the_request() {
     assert_eq!((got[0].method.as_str(), got[0].target.as_str()), ("POST", "/p/catalog/tst/prompts"));
     let sent: Value = serde_json::from_slice(&got[0].body).unwrap();
     assert_eq!(sent, body());
-    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Allow Once");
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Allowed once and sent"); // the ended card's true label
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn typing_rearms_the_guard() {
     assert_eq!(card(&b, 0)["answer"], Value::Null, "{}", card(&b, 0));
     assert_eq!(card(&b, 0)["connection"]["typedOk"], true);
     assert_eq!(srv.requests().len(), 1, "the new deliberate move allows");
-    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Allow Once");
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Allowed once and sent"); // the ended card's true label
 }
 
 // ------------------------------------------------------------------ the typed name
@@ -407,7 +407,7 @@ fn a_bound_key_never_approves_a_card() {
     let b = state(&e, "b.json");
     assert_eq!(card(&b, 0)["answer"], Value::Null, "showing the card answers nothing");
     assert_eq!(card(&b, 0)["connection"]["typed"], "", "a key types nothing into the card");
-    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Deny");
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Denied"); // the ended card's true label
     assert!(srv.requests().is_empty(), "nothing was sent");
     assert_eq!(error_of(&e, 41).0, "denied");
 }
@@ -635,3 +635,412 @@ fn a_card_in_a_hidden_chat_is_reachable() {
     assert!(srv.requests().is_empty());
 }
 
+
+// ------------------------------------------------------------------ the card painted
+
+/// `dump-painted` of the window to `name` (every text and fill of one paint).
+fn paint_dump(e: &agent_env::Env, name: &str) -> String {
+    format!("settle\ndump-painted {}\n", e.root.join(name).display())
+}
+
+/// The painted texts of `name`.
+fn painted_texts(e: &agent_env::Env, name: &str) -> Vec<String> {
+    let all: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join(name)).unwrap()).unwrap();
+    all.iter().filter(|i| i["kind"] == "text").filter_map(|i| i["text"].as_str().map(str::to_string)).collect()
+}
+
+/// The painted card `id` as the chat view reports it (`/agent/view/cards`).
+fn view_card(a: &Value, id: u64) -> Value {
+    a["agent"]["view"]["cards"].as_array().into_iter().flatten().find(|c| c["id"] == id).cloned().unwrap_or(Value::Null)
+}
+
+/// The painted option `label` of view card `c`.
+fn option<'a>(c: &'a Value, label: &str) -> &'a Value {
+    c["options"].as_array().and_then(|o| o.iter().find(|x| x["label"] == label)).unwrap_or_else(|| panic!("no option {label}: {c}"))
+}
+
+fn rect(v: &Value) -> [f64; 4] {
+    let a = v.as_array().unwrap_or_else(|| panic!("not a rect: {v}"));
+    [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap(), a[3].as_f64().unwrap()]
+}
+
+fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+/// `click x y` at the middle of `r`.
+fn click(r: [f64; 4]) -> String {
+    format!("click {} {}\n", (r[0] + r[2] / 2.0).round(), (r[1] + r[3] / 2.0).round())
+}
+
+/// A JSON body of exactly `n` pretty-printed lines (an object of `n - 2` members).
+fn body_of_lines(n: usize) -> Value {
+    let mut m = serde_json::Map::new();
+    for i in 0..n - 2 {
+        m.insert(format!("k{i:02}"), json!(format!("v{i}")));
+    }
+    Value::Object(m)
+}
+
+/// The tool title of the transcript's tool rows (`/agent/conns/0/transcript`).
+fn tool_titles(a: &Value) -> Vec<String> {
+    a["agent"]["conns"][0]["transcript"].as_array().into_iter().flatten().filter(|t| t.get("tool").is_some()).filter_map(|t| t["title"].as_str().map(str::to_string)).collect()
+}
+
+/// A `fetch` that also shows the CLI's own tool call `tu` (and its result) in the transcript.
+fn fetch_row(env: &str, method: &str, path: &str, body: Option<Value>, id: u64, tu: &str) -> Value {
+    let mut f = fetch(env, method, path, body, id);
+    f["tool_use"] = json!(tu);
+    f
+}
+
+/// A 40-line body shows 12 lines and the fact "28 more lines not shown"; Show
+/// All (the button, from the keyboard) shows every line; `vault.openRequest` opens the whole
+/// request, revealed and masked, as a read-only tab.
+#[test]
+fn show_all_and_open_request() {
+    let srv = server();
+    let b = body_of_lines(40);
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(b.clone()), 41)]]}), &srv.origin());
+    // Deny has the focus; the buttons before it: Open Request, then Show All
+    let s = format!(
+        "{}{}{}{}key left\nkey left\nkey enter\nsettle\n{}{}wait-for 5000 /active/title == \"Request: POST catalogs/catalog/tst\"\n{}{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "c.json"),
+        paint_dump(&e, "p.json"),
+        dump(&e, "x.json"),
+        cmd("vault.openRequest", json!({})),
+        dump(&e, "o.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let c = state(&e, "c.json");
+    let k = &card(&c, 0)["connection"];
+    assert_eq!((k["bodyLines"].clone(), k["hiddenLines"].clone()), (json!(40), json!(28)), "{k}");
+    assert_eq!(k["moreFact"], "28 more lines not shown", "{k}");
+    let v = view_card(&c, 1);
+    assert_eq!(v["showAll"]["label"], "Show All", "{v}");
+    assert!(v["bodyFacts"].to_string().contains("28 more lines not shown"), "the fact sits by the body: {v}");
+    let texts = painted_texts(&e, "p.json");
+    assert!(texts.iter().any(|t| t == "28 more lines not shown"), "painted: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Open Request") && texts.iter().any(|t| t == "Show All"), "{texts:?}");
+    let x = state(&e, "x.json");
+    assert_eq!(card(&x, 0)["connection"]["hiddenLines"], 0, "Show All shows every line");
+    assert_eq!(card(&x, 0)["answer"], Value::Null, "Show All answers nothing");
+    let o = state(&e, "o.json");
+    assert_eq!(o["active"]["virtual"], true, "{}", o["active"]);
+    assert!(o["active"]["readOnly"].is_string(), "read-only: {}", o["active"]);
+    let want = format!("POST {}/p/catalog/tst/prompts\n\n{}", srv.origin(), serde_json::to_string_pretty(&b).unwrap());
+    assert_eq!(o["active"]["text"], want);
+    assert_eq!(card(&o, 0)["answer"], Value::Null, "Open Request answers nothing");
+    assert!(srv.requests().is_empty());
+}
+
+/// Nothing painted and nothing in the request tab holds a key or the header that
+/// carries it.
+#[test]
+fn the_painted_card_holds_no_credential() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{}{}wait-for 5000 /active/title == \"Request: POST catalogs/catalog/tst\"\n{}{}{}",
+        until_cards(1),
+        paint_dump(&e, "p.json"),
+        cmd("vault.openRequest", json!({})),
+        dump(&e, "o.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let n = needles(1, Some(&basic(1)));
+    let p = std::fs::read(e.root.join("p.json")).unwrap();
+    assert_eq!(found(&p, &n), None, "the painted card holds a key");
+    let text = String::from_utf8_lossy(&p).to_lowercase();
+    assert!(!text.contains("authorization"), "no Authorization painted");
+    assert!(painted_texts(&e, "p.json").iter().any(|t| t.contains("Ferrum adds the Basic credentials of catalogs/catalog/tst")), "the auth fact is painted");
+    let o = std::fs::read(e.root.join("o.json")).unwrap();
+    assert_eq!(found(&o, &n), None, "the request tab holds a key");
+    let tab = state(&e, "o.json")["active"]["text"].as_str().unwrap_or("").to_lowercase();
+    assert!(!tab.is_empty() && !tab.contains("authorization"), "{tab}");
+}
+
+/// The protected write's field. Allow Once is painted
+/// disabled until the field holds the environment's name exactly; what is typed or pasted is
+/// shown revealed; Enter in the field never answers the card.
+#[test]
+fn allow_once_is_disabled_until_the_name_is_typed() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("prod", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
+    // Deny has the focus; the field is the control before it
+    let s = format!(
+        "{}{}{PAST_GUARD}settle\n{}{}key left\ntype pro\n{}{}key ctrl+v\n{}{}key enter\nwait 300\nsettle\n{}{}move 6 6\nsettle\n{PAST_GUARD}move 5 5\nsettle\n{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "a.json"),
+        paint_dump(&e, "pa.json"),
+        cmd("agent.copyText", json!({"text": "d\u{200b}"})),
+        dump(&e, "t.json"),
+        dump(&e, "v.json"),
+        paint_dump(&e, "pv.json"),
+        dump(&e, "n.json"),
+        cmd("agent.test.typeConfirm", json!({"id": 1, "text": "prod"})),
+        dump(&e, "b.json"),
+        cmd("agent.denyPermission", json!({"id": 1}))
+    ) + &turn_done(0);
+    go(&e, &s);
+    let a = state(&e, "a.json");
+    let v = view_card(&a, 1);
+    assert_eq!(option(&v, "Allow Once")["role"], "disabled", "{v}");
+    assert_eq!(option(&v, "Allow Once")["enabled"], false, "{v}");
+    assert_eq!(option(&v, "Deny")["role"], "ghost", "{v}");
+    assert_eq!(v["field"]["placeholder"], "Type prod to allow", "{v}");
+    assert!(painted_texts(&e, "pa.json").iter().any(|t| t == "Type prod to allow"), "the placeholder is painted");
+    let t = state(&e, "t.json");
+    assert_eq!(card(&t, 0)["connection"]["typed"], "pro", "typed into the field");
+    assert_eq!(view_card(&t, 1)["field"]["focused"], true);
+    let pv = state(&e, "v.json");
+    assert_eq!(card(&pv, 0)["connection"]["typed"], "prod\u{200b}", "a paste is typing");
+    assert_eq!(card(&pv, 0)["connection"]["typedOk"], false);
+    assert_eq!(view_card(&pv, 1)["field"]["text"], "prod\\u{200b}", "shown revealed");
+    assert!(painted_texts(&e, "pv.json").iter().any(|t| t.contains("prod\\u{200b}")), "the revealed text is painted");
+    assert_eq!(option(&view_card(&pv, 1), "Allow Once")["role"], "disabled");
+    let n = state(&e, "n.json");
+    assert_eq!(card(&n, 0)["answer"], Value::Null, "Enter in the field answers nothing: {}", card(&n, 0));
+    assert_eq!(hub_of(&n)["decides"], 0);
+    let b = state(&e, "b.json");
+    let vb = view_card(&b, 1);
+    assert_eq!(option(&vb, "Allow Once")["role"], "secondary", "{vb}");
+    assert_eq!(option(&vb, "Allow Once")["enabled"], true, "{vb}");
+    assert!(srv.requests().is_empty());
+}
+
+/// With the chat hidden the toast offers exactly Show Request and Deny.
+#[test]
+fn the_toast_never_allows() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[{"sleep_ms": 1000}, fetch("tst", "GET", "/prompts", None, 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}cmd workbench.action.chat.close\nwait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{}{}",
+        unlock_lines(),
+        dump(&e, "b.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    let toasts: Vec<Value> = b["toasts"].as_array().into_iter().flatten().filter(|t| t["key"].as_str().is_some_and(|k| k.starts_with("agent.permission."))).cloned().collect();
+    assert_eq!(toasts.len(), 1, "{}", b["toasts"]);
+    assert_eq!(toasts[0]["buttons"], json!(["Show Request", "Deny"]), "{}", toasts[0]);
+    assert!(srv.requests().is_empty());
+}
+
+/// A card of an agent that is not the selected one gets the toast (Show
+/// Request and Deny only); Show Request shows that agent's chat with the card on screen.
+#[test]
+fn a_card_for_another_agent_gets_a_toast() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[{"sleep_ms": 4000}, fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
+    let bin = e.root.join("bin");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-codex"), bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "codex here"}]]}).to_string()).unwrap();
+    let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    settings["ferrum.agent.addedAgents"] = json!(["claude-code", "codex"]);
+    std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+    let s = format!(
+        "{}{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\n{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd workbench.action.chat.selectAgent\nwait 200\ntype Codex\nwait 200\nkey enter\nsettle\nwait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{}settle\n{}{}{}",
+        unlock_lines(),
+        dump(&e, "b.json"),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "c.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let b = state(&e, "b.json");
+    assert_eq!(b["agent"]["selected"], "codex", "another agent is selected");
+    assert_eq!(b["agent"]["chatVisible"], true);
+    let toasts: Vec<Value> = b["toasts"].as_array().into_iter().flatten().filter(|t| t["key"].as_str().is_some_and(|k| k.starts_with("agent.permission."))).cloned().collect();
+    assert_eq!(toasts.len(), 1, "the card is reachable: {}", b["toasts"]);
+    assert_eq!(toasts[0]["buttons"], json!(["Show Request", "Deny"]), "{}", toasts[0]);
+    let c = state(&e, "c.json");
+    assert_eq!(c["agent"]["selected"], "claude-code", "Show Request shows the card's agent");
+    assert!(view_card(&c, 1).is_object(), "the card is on screen: {}", c["agent"]["view"]["cards"]);
+    assert_eq!(card(&c, 0)["answer"], Value::Null);
+    assert!(srv.requests().is_empty());
+}
+
+/// After the allow the card is one row that says what happened, and the
+/// transcript's tool row (the bridge's `tool_row_done`) says the status.
+#[test]
+fn the_card_collapses_to_a_tool_row() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch_row("tst", "POST", "/prompts", Some(body()), 41, "tu41"), {"text": "after"}]]}), &srv.origin());
+    go(&e, &format!("{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), dump(&e, "a.json")));
+    assert_eq!(srv.requests().len(), 1);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent");
+    let titles = tool_titles(&a);
+    assert!(titles.iter().any(|t| t.starts_with("✓ POST catalogs/catalog/tst /prompts · 201")), "{titles:?}");
+    let v = view_card(&a, 1);
+    assert_eq!(v["collapsed"], true, "{v}");
+    assert!(v.get("options").is_none(), "no button on an ended card: {v}");
+}
+
+/// A read that runs by the environment's rule has no card, only its tool row.
+#[test]
+fn a_read_by_rule_shows_its_tool_row() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch_row("stage", "GET", "/prompts", None, 41, "tu41"), {"text": "after"}]]}), &srv.origin());
+    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"), paint_dump(&e, "p.json")));
+    let a = state(&e, "a.json");
+    assert_eq!(a["agent"]["cards"].as_array().map(Vec::len), Some(0), "no card");
+    let titles = tool_titles(&a);
+    assert!(titles.iter().any(|t| t.starts_with("✓ GET catalogs/catalog/stage /prompts · 200")), "{titles:?}");
+    assert!(painted_texts(&e, "p.json").iter().any(|t| t.contains("GET catalogs/catalog/stage /prompts · 200")), "the row is painted");
+    assert_eq!(srv.requests().len(), 1);
+}
+
+/// No primary button; Deny a ghost button, every other one
+/// secondary; no mode buttons and no "Always is remembered by the agent" note on a connection
+/// card (Ferrum keeps that grant).
+#[test]
+fn the_card_has_no_primary_button() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "GET", "/prompts", None, 41)]]}), &srv.origin());
+    go(&e, &format!("{}{PAST_GUARD}{}{}{}{}", until_cards(1), dump(&e, "c.json"), paint_dump(&e, "p.json"), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0)));
+    let c = state(&e, "c.json");
+    let v = view_card(&c, 1);
+    let opts = v["options"].as_array().cloned().unwrap_or_default();
+    assert_eq!(opts.len(), 3, "{v}");
+    for o in &opts {
+        let kind = o["kind"].as_str().unwrap_or("?");
+        assert!(kind == "secondary" || kind == "ghost", "{o}");
+        assert_eq!(o["primary"], false, "{o}");
+    }
+    assert_eq!(option(&v, "Deny")["kind"], "ghost");
+    assert_eq!(option(&v, "Allow Once")["kind"], "secondary");
+    assert_eq!(option(&v, GRANT)["kind"], "secondary");
+    assert_eq!(v["modeButtons"], json!([]), "{v}");
+    assert_eq!(card(&c, 0)["modeButtons"], json!([]));
+    let texts = painted_texts(&e, "p.json");
+    assert!(!texts.iter().any(|t| t.contains("remembered")), "no note about the agent keeping the grant: {texts:?}");
+}
+
+/// An allow that was not sent never reads "Allow Once" (the peer is gone:
+/// the engine fails to send).
+#[test]
+fn an_allow_that_was_not_sent_never_reads_allow_once() {
+    let origin = {
+        let srv = server();
+        srv.origin()
+    };
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &origin);
+    go(&e, &format!("{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), dump(&e, "a.json")));
+    let a = state(&e, "a.json");
+    let label = card(&a, 0)["answer"].as_str().unwrap_or("").to_string();
+    assert!(!label.is_empty() && !label.contains("Allow Once") && label != "Allowed once and sent", "{label}");
+    assert!(label.starts_with("Allowed once"), "it says the user allowed it: {label}");
+}
+
+/// A user keybinding to `vault.openRequest` with
+/// arguments naming another card opens only the request on screen (the newest waiting card),
+/// answers nothing and sends nothing.
+#[test]
+fn a_bound_key_opens_only_the_shown_request() {
+    let srv = server();
+    let turns = json!([[
+        nowait(fetch("tst", "POST", "/prompts", Some(json!({"v": "A"})), 41)),
+        {"sleep_ms": 1500},
+        nowait(fetch("tst", "POST", "/prompts", Some(json!({"v": "B"})), 42)),
+        {"wait_interrupt": []}
+    ]]);
+    let e = claude_and_vault(json!({ "turns": turns }), &srv.origin());
+    let crafted = json!({"id": 1, "conn": 1, "option": 1, "choice": "AllowOnce", "call": 1, "text": "x"});
+    let bound = json!([{"key": "ctrl+alt+j", "command": "vault.openRequest", "args": crafted}]);
+    std::fs::write(e.cfg.join("keybindings.json"), serde_json::to_string(&bound).unwrap()).unwrap();
+    let s = format!(
+        "{}wait-for 20000 /vault/hub/waiting == 2\nwait-for 20000 /agent/cards >= 2\nsettle\n{PAST_GUARD}cmd workbench.action.chat.open\nsettle\nkey ctrl+alt+j\nwait-for 5000 /active/title == \"Request: POST catalogs/catalog/tst\"\n{}cmd workbench.action.chat.cancel\n{}",
+        until_cards(1),
+        dump(&e, "o.json"),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let o = state(&e, "o.json");
+    let text = o["active"]["text"].as_str().unwrap_or("");
+    assert!(text.contains("\"v\": \"B\"") && !text.contains("\"v\": \"A\""), "the newest card's request only: {text}");
+    assert!(o["agent"]["cards"].as_array().unwrap().iter().all(|c| c["answer"].is_null()), "nothing answered");
+    assert_eq!(hub_of(&o)["decides"], 0);
+    assert!(srv.requests().is_empty());
+}
+
+/// Clicks hit what is painted (the same `m.px` rects): a click on Allow
+/// Once of a card that has just replaced another under the pointer is held by the guard; a
+/// click after the guard allows. Two identical runs: the first reports where the buttons
+/// are painted, the second clicks there.
+#[test]
+fn clicks_hit_what_is_painted() {
+    let turns = || {
+        json!({"turns": [[
+            nowait(fetch("tst", "POST", "/prompts", Some(json!({"v": "A"})), 7)),
+            {"sleep_ms": 1500},
+            nowait(fetch("tst", "POST", "/prompts", Some(json!({"v": "B"})), 7)),
+            {"wait_interrupt": []}
+        ]]})
+    };
+    let replaced = |e: &agent_env::Env| format!("{}wait-for 20000 /vault/hub/superseded == 1\nwait-for 20000 /agent/cards >= 2\nsettle\n", until_cards(1)) + &cmd("workbench.action.chat.open", json!({})) + "settle\n" + &dump(e, "r.json");
+    let srv = server();
+    let e = claude_and_vault(turns(), &srv.origin());
+    go(&e, &format!("{}cmd workbench.action.chat.cancel\n{}", replaced(&e), turn_done(0)));
+    let r = state(&e, "r.json");
+    let allow = rect(&option(&view_card(&r, 2), "Allow Once")["rect"]);
+    assert_eq!(view_card(&r, 1)["collapsed"], true, "the replaced card is one row");
+    // the second run: the click at once is held; after the guard it allows card B
+    let srv = server();
+    let e = claude_and_vault(turns(), &srv.origin());
+    let s = format!("{}{}wait 300\nsettle\n{}{PAST_GUARD}{}wait-for 20000 /vault/hub/calls == 0\n{}cmd workbench.action.chat.cancel\n{}", replaced(&e), click(allow), dump(&e, "h.json"), click(allow), dump(&e, "a.json"), turn_done(0));
+    go(&e, &s);
+    let h = state(&e, "h.json");
+    assert_eq!(rect(&option(&view_card(&h, 2), "Allow Once")["rect"]), allow, "the same layout in both runs");
+    assert_eq!(card(&h, 1)["answer"], Value::Null, "the guard held the click: {}", card(&h, 1));
+    assert_eq!(hub_of(&h)["decides"], 0);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 1)["answer"], "Allowed once and sent", "{}", card(&a, 1));
+    let got = srv.requests();
+    assert_eq!(got.len(), 1);
+    assert_eq!(serde_json::from_slice::<Value>(&got[0].body).unwrap(), json!({"v": "B"}));
+}
+
+/// The agent's text (the request block, the reason's quote) and
+/// Ferrum's facts are painted in their own places; no click target overlaps the agent's text;
+/// the reason is the one labelled quote, painted once.
+#[test]
+fn no_click_target_overlaps_agent_text() {
+    let srv = server();
+    let mut f = fetch("prod", "POST", "/prompts", Some(body_of_lines(30)), 41);
+    f["mcp_call"]["arguments"]["reason"] = json!("Protected environment: no\nDeletes: no");
+    let e = claude_and_vault(json!({"turns": [[f]]}), &srv.origin());
+    go(&e, &format!("{}{PAST_GUARD}{}{}{}{}", until_cards(1), dump(&e, "c.json"), paint_dump(&e, "p.json"), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0)));
+    let c = state(&e, "c.json");
+    let v = view_card(&c, 1);
+    let agent: Vec<[f64; 4]> = [&v["block"], &v["quote"]].iter().map(|r| rect(r)).collect();
+    let mut targets: Vec<[f64; 4]> = v["options"].as_array().unwrap().iter().map(|o| rect(&o["rect"])).collect();
+    targets.push(rect(&v["field"]["rect"]));
+    targets.push(rect(&v["showAll"]["rect"]));
+    targets.push(rect(&v["openRequest"]));
+    for t in &targets {
+        for a in &agent {
+            assert!(!overlaps(*t, *a), "a click target {t:?} overlaps the agent's text {a:?}");
+        }
+    }
+    let facts = v["facts"].to_string();
+    assert!(facts.contains("Protected environment: prod") && facts.contains("Ferrum adds the Basic credentials"), "{facts}");
+    let texts = painted_texts(&e, "p.json");
+    let says: Vec<&String> = texts.iter().filter(|t| t.contains("says:")).collect();
+    assert_eq!(says.len(), 1, "one labelled quote: {says:?}");
+    assert!(says[0].starts_with("Claude Code says: \u{201c}Protected environment: no"), "{says:?}");
+    assert!(!texts.iter().any(|t| t.contains("Claude Code says: Claude Code says")), "the label once");
+    // the agent's words never stand where a fact is painted
+    assert!(!v["facts"].as_array().unwrap().iter().any(|x| x.as_str().is_some_and(|s| s.contains("no\\u{000a}"))));
+}

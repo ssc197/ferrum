@@ -415,6 +415,7 @@ pub fn install(wb: &mut Workbench) {
     testing::register(wb);
     import::register(wb);
     log::register(wb);
+    cards::register(wb);
 }
 
 /// Vault was turned off (alone, or because Agents was): end the service thread (its handle is

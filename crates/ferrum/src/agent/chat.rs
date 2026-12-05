@@ -94,6 +94,11 @@ enum Act {
     Queue(u64, super::send::QueueAction),
     /// Show everything a card holds (paths, diff lines, command text it hides).
     ExpandCard(CardId),
+    /// A request card's field for the protected environment's name (Vault): typing, never
+    /// an answer.
+    CardField(CardId),
+    /// A request card's Open Request: its whole request in a read-only tab (Vault).
+    OpenRequest(CardId),
     /// A question card: option `.2` of question `.1` (a radio button / checkbox), the
     /// "Other" choice of question `.1`, and Submit.
     QOption(CardId, usize, usize),
@@ -1470,6 +1475,46 @@ impl SidebarView for ChatView {
                 true
             }
             Event::KeyDown { key, mods, text, .. } => {
+                // a request card's field for the environment's name: text and paste type into
+                // it, Backspace deletes, Enter never answers, Escape denies; Tab and the arrows
+                // move the focus as from any card control
+                if let Some(Act::CardField(pid)) = self.focus.clone()
+                    && self.focus_index().is_some()
+                {
+                    let paste = (matches!(key, Key::Char('v')) && mods.ctrl && !mods.alt) || (matches!(key, Key::Insert) && mods.shift);
+                    match key {
+                        Key::Enter => return true,
+                        Key::Escape => {
+                            if card_key_ok(wb, pid, &Choice::Deny, false, now) {
+                                super::answer(wb, pid, &Choice::Deny);
+                            }
+                            cx.request_redraw();
+                            return true;
+                        }
+                        Key::Backspace => {
+                            self.edit_field(wb, pid, None, now);
+                            cx.request_redraw();
+                            return true;
+                        }
+                        _ if paste => {
+                            if let Some(t) = cx.clipboard_get() {
+                                self.edit_field(wb, pid, Some(&t), now);
+                            }
+                            cx.request_redraw();
+                            return true;
+                        }
+                        Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right => {}
+                        _ => {
+                            if let Some(t) = text.as_deref()
+                                && !mods.has_command_mods()
+                            {
+                                self.edit_field(wb, pid, Some(t), now);
+                            }
+                            cx.request_redraw();
+                            return true;
+                        }
+                    }
+                }
                 // the `/` suggestions take the keys they need while they are open
                 if self.focus.is_none() && !self.welcome_showing && self.slash.open(self.input.text()) {
                     match key {
@@ -1688,6 +1733,11 @@ impl SidebarView for ChatView {
                 }
             }
             Event::TextInput(t) => {
+                if let Some(Act::CardField(pid)) = self.focus.clone() {
+                    self.edit_field(wb, pid, Some(t), now);
+                    cx.request_redraw();
+                    return true;
+                }
                 if let Some(Act::QOther(pid, qi)) = self.focus.clone() {
                     if ask::guard_ok(wb, pid, now) {
                         super::ask::edit_other(wb, pid, qi, Some(t));
@@ -1804,6 +1854,29 @@ fn card_key_ok(wb: &Workbench, pid: CardId, choice: &Choice, moved_here_after_gu
 }
 
 impl ChatView {
+    /// Type `text` into request card `pid`'s field (None: delete the last character). A paste
+    /// is typing. Every edit re-arms the card's input guard here, in the input handler (a
+    /// click handled with the last keystroke never counts), and forgets a deliberate move.
+    fn edit_field(&mut self, wb: &mut Workbench, pid: CardId, text: Option<&str>, now: Duration) {
+        let Some(c) = wb.agent.cards.get_mut(&pid) else { return };
+        if c.answer.is_some() || !c.prompt.connection.as_ref().is_some_and(|k| k.typed_env.is_some()) {
+            return;
+        }
+        match text {
+            // a paste that does not fit types nothing (never a cut that could match)
+            Some(t) if c.typed.chars().count() + t.chars().count() > crate::vault::cards::FIELD_CHARS => return,
+            Some(t) => c.typed.push_str(t),
+            None => {
+                c.typed.pop();
+            }
+        }
+        if c.shown_at.is_some() {
+            c.shown_at = Some(now);
+        }
+        self.card_moved = None;
+        wb.agent.chat_dirty = true;
+    }
+
     /// A focus move by the user (Tab / arrows): deliberate when made after the card's guard.
     fn note_focus_move(&mut self, wb: &Workbench, now: Duration) {
         self.card_moved = None;
@@ -1974,6 +2047,9 @@ impl ChatView {
                 }
                 wb.agent.chat_dirty = true;
             }
+            // the field only takes the focus (its keys are handled in `event`)
+            Act::CardField(_) => {}
+            Act::OpenRequest(pid) => crate::vault::cards::open_request(wb, cx, pid),
             Act::Copy(t) => cx.clipboard_set(t),
             Act::Agent(id) => super::welcome::pick(wb, &id),
             Act::SignIn(id) => super::welcome::sign_in(wb, cx, &id),
@@ -3115,7 +3191,10 @@ impl ChatView {
         }
         let s = tc.status.as_ref().map(Status::from_tool).unwrap_or(Status::Pending);
         status_glyph(scene, Rect::new(row.x + m.px(2.0), row.y + m.px(5.0), m.px(14.0), m.px(14.0)), s, th);
-        let title = ferrum_agent::policy::reveal(tc.title.as_deref().unwrap_or("Tool"));
+        // the agent's title, revealed on one line (`reveal_text`, line breaks shown); a Vault
+        // row's own ✓ / ✕ is the status glyph painted before it
+        let title = crate::vault::cards::one_line(tc.title.as_deref().unwrap_or("Tool"));
+        let title = title.strip_prefix("\u{2713} ").or_else(|| title.strip_prefix("\u{2715} ")).map(str::to_string).unwrap_or(title);
         let loc = tc.locations.as_ref().and_then(|l| l.first()).cloned();
         let loc_text = loc.as_ref().map(|l| format!("{}{}", rel(wb, &l.path), l.line.map(|n| format!(":{n}")).unwrap_or_default()));
         // the diff totals of the call's own diff content
@@ -3189,6 +3268,9 @@ impl ChatView {
     fn paint_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c: &super::Card, now: Duration) {
         if !c.prompt.questions.is_empty() {
             return self.paint_question_card(wb, scene, cx, r, c, now);
+        }
+        if let Some(k) = c.prompt.connection.as_deref() {
+            return self.paint_connection_card(wb, scene, cx, r, c, k, now);
         }
         let th = &wb.theme;
         let m = wb.m;
@@ -3306,6 +3388,95 @@ impl ChatView {
         }
         self.shown_cards.push(json!({"id": c.prompt.id.0, "options": shown, "guarded": guarded, "rect": [card.x, card.y, card.w, card.h]}));
     }
+
+    /// A Vault request card (`vault::cards::paint` draws its content, the
+    /// same walk as its height): the card's fill and border, then the content, then Show All,
+    /// Open Request, the field and the answer buttons as this view's focus stops, at exactly
+    /// the rects the content was painted for. Deny a ghost button, every allow secondary (no
+    /// primary), Allow Once painted disabled until the field holds the environment's name;
+    /// never a mode button nor the note about what the agent remembers (Ferrum keeps the
+    /// reads grant). An ended card is one row saying what happened.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_connection_card(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, c: &super::Card, k: &ferrum_agent::runtime::ConnectionCard, now: Duration) {
+        let th = &wb.theme;
+        let m = wb.m;
+        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        if let Some(a) = &c.answer {
+            crate::vault::cards::paint_ended(scene, cx, th, &m, r, k, a);
+            self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a, "collapsed": true, "rect": rj(r)}));
+            return;
+        }
+        let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
+        let rad = m.px(12.0);
+        scene.fill_rounded(card, rad, th.surface_card);
+        scene.border(card, 1.0, rad, th.attention_border);
+        let cid = super::card_id(wb, &c.conn, c.prompt.id);
+        let focused_field = self.focused && self.focus == Some(Act::CardField(cid));
+        let hits = crate::vault::cards::paint(scene, cx, th, &m, card, k, &c.typed, focused_field, c.expanded);
+        let mut v = json!({"id": c.prompt.id.0, "connection": true, "rect": rj(card), "block": rj(hits.block), "quote": hits.quote.map(rj), "facts": hits.facts, "bodyFacts": hits.body_facts, "modeButtons": [], "notes": []});
+        if let Some(sr) = hits.show_all {
+            let label = if c.expanded { "Show Less" } else { "Show All" };
+            self.button(scene, cx, wb, sr, label, Act::ExpandCard(cid), Btn::Secondary, true);
+            v["showAll"] = json!({"label": label, "rect": rj(sr)});
+        }
+        if let Some(or) = hits.open_request {
+            self.button(scene, cx, wb, or, "Open Request", Act::OpenRequest(cid), Btn::Secondary, true);
+            v["openRequest"] = rj(or);
+        }
+        if let Some(fr) = hits.field {
+            // the field is a focus stop; its border shows the focus (painted by the content)
+            self.push(fr, Act::CardField(cid));
+            v["field"] = json!({"rect": rj(fr), "focused": focused_field, "text": crate::vault::cards::one_line(&c.typed), "placeholder": k.typed_env.as_ref().map(|e| format!("Type {e} to allow"))});
+        }
+        let guarded = c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD);
+        let named = k.typed_env.as_ref().is_none_or(|e| *e == c.typed);
+        let name = wb.agent.display_name(&c.conn);
+        let (bh, bgap) = (m.px(32.0), m.px(8.0));
+        let x = card.x + m.px(14.0);
+        let inner = card.w - m.px(28.0);
+        let (mut bx, mut by) = (x, hits.buttons_y);
+        let mut shown: Vec<Value> = Vec::new();
+        for (label, choice, _) in card_options(&c.prompt, &name) {
+            let w = shape(cx, &label, m.ui, th.fg).width() + m.px(28.0);
+            if bx + w > x + inner && bx > x {
+                bx = x;
+                by += bh + bgap;
+            }
+            let br = Rect::new(bx, by, w.min(inner), bh);
+            let deny = choice == Choice::Deny;
+            // an allow waits for the exact name of a protected environment
+            let enabled = !guarded && (deny || named);
+            self.button(scene, cx, wb, br, &label, Act::Card(cid, choice), if deny { Btn::Ghost } else { Btn::Secondary }, enabled);
+            let kind = if deny { "ghost" } else { "secondary" };
+            shown.push(json!({"label": label, "kind": kind, "role": if enabled { kind } else { "disabled" }, "enabled": enabled, "primary": false, "ghost": deny, "rect": rj(br)}));
+            bx += w + bgap;
+        }
+        v["options"] = json!(shown);
+        v["guarded"] = json!(guarded);
+        self.shown_cards.push(v);
+    }
+}
+
+/// The height of a Vault request card ([`ChatView::paint_connection_card`]): its content
+/// (`vault::cards::height`), the answer buttons wrapped as painted, the padding.
+fn connection_card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, k: &ferrum_agent::runtime::ConnectionCard, cw: f32) -> f32 {
+    let m = wb.m;
+    if c.answer.is_some() {
+        return crate::vault::cards::ended_height(&m);
+    }
+    let content = crate::vault::cards::height(cx, k, c.expanded, &m, cw);
+    let inner = cw - m.px(28.0);
+    let name = wb.agent.display_name(&c.conn);
+    let (mut rows, mut bx) = (1.0, 0.0);
+    for (label, _, _) in card_options(&c.prompt, &name) {
+        let w = cx.text().shape(&label, FontId::UI, m.ui, wb.theme.fg).width() + m.px(28.0);
+        if bx + w > inner && bx > 0.0 {
+            rows += 1.0;
+            bx = 0.0;
+        }
+        bx += w + m.px(8.0);
+    }
+    m.px(4.0) + content + rows * m.px(32.0) + (rows - 1.0) * m.px(8.0) + m.px(14.0) + m.px(4.0)
 }
 
 /// A card text's colour and weight.
@@ -3557,6 +3728,9 @@ pub fn card_diff(c: &super::Card) -> Vec<(String, char)> {
 fn card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, cw: f32) -> f32 {
     if !c.prompt.questions.is_empty() {
         return ask::height(cx, wb, c, cw);
+    }
+    if let Some(k) = c.prompt.connection.as_deref() {
+        return connection_card_height(cx, wb, c, k, cw);
     }
     let m = wb.m;
     let th = &wb.theme;
