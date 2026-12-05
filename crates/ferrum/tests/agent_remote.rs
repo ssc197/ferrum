@@ -59,6 +59,18 @@ mod typing_suite;
 mod energy_suite;
 #[path = "agent_native_energy.rs"]
 mod native_energy_suite;
+#[path = "agent_vault_env/mod.rs"]
+mod agent_vault_env;
+
+// The Vault suites: the hub, its tools, notices and cards with
+// the agent on the remote host; requests are made by the editor, never by the server.
+#[path = "agent_vault.rs"]
+mod vault_suite;
+#[path = "agent_vault_notices.rs"]
+mod vault_notices_suite;
+#[path = "agent_vault_cards.rs"]
+mod vault_cards_suite;
+// agent_vault_approvals and agent_vault_hostile join here with the later tasks that add them.
 
 use agent_env::*;
 use serde_json::{Value, json};
@@ -402,4 +414,33 @@ fn the_remote_file_view_and_path_facts_follow_the_policy() {
     assert!(ui.disk_stamp(&ws.join("src/a.rs")).is_some_and(|s| s.0 == 10));
     drop((view, agents));
     conn.shutdown();
+}
+
+#[test]
+fn the_vault_suites_run_through_the_server() {
+    assert!(agent_env::remote());
+    // a folder of the host is keyed by the host's label, as the window keys it
+    assert_eq!(agent_vault_env::window_key("/w"), format!("{}:/w", agent_vault_env::remote_label()));
+    assert!(ferrum_vault::model::folder_key_ok(&agent_vault_env::window_key("/w")));
+}
+
+/// While a vault request is in flight in a remote window, no `ferrum-server` of the test
+/// holds a key in its memory or on the host's disk, and the engine runs in the client only.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_never_holds_a_key() {
+    agent_vault_env::check_the_server_never_holds_a_key(&[]);
+}
+
+/// `ferrum-server` has no vault code: `cargo tree` finds no path from it to
+/// `ferrum-vault` (and does find one from the editor, so the command itself works).
+#[test]
+fn the_server_does_not_link_the_vault() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let tree = |pkg: &str| std::process::Command::new(&cargo).args(["tree", "--offline", "-p", pkg, "-i", "ferrum-vault"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("cargo tree");
+    let editor = tree("ferrum");
+    assert!(editor.status.success(), "{}", String::from_utf8_lossy(&editor.stderr));
+    let server = tree("ferrum-server");
+    assert!(!server.status.success(), "ferrum-server links ferrum-vault: {}", String::from_utf8_lossy(&server.stdout));
+    assert!(String::from_utf8_lossy(&server.stderr).contains("did not match any packages"), "{}", String::from_utf8_lossy(&server.stderr));
 }
