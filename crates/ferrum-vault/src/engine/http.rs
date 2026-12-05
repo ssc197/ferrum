@@ -210,6 +210,26 @@ pub fn read_ca_file(p: &Path, sealed: &str, template: &str) -> Result<Vec<u8>, S
     Ok(b)
 }
 
+/// A CA file's bytes for an `https` call: at least one certificate, and no damaged PEM
+/// section. An empty file, plain text, or a PEM holding only a
+/// private key gives no certificate: refused (`CaFile`, nothing was sent) rather than calling
+/// with the OS trust store alone. Checked before any connection; the message names the
+/// template only.
+pub fn check_ca_certificates(pem: &[u8], template: &str) -> Result<(), SendError> {
+    let mut certs = 0usize;
+    for item in ureq::tls::parse_pem(pem) {
+        match item {
+            Ok(ureq::tls::PemItem::Certificate(_)) => certs += 1,
+            Ok(_) => {}
+            Err(_) => return Err(SendError::CaFile(format!("the CA file of {template} is not a PEM file; nothing was sent"))),
+        }
+    }
+    if certs == 0 {
+        return Err(SendError::CaFile(format!("the CA file of {template} holds no certificate; nothing was sent")));
+    }
+    Ok(())
+}
+
 /// Tests (`test-hooks` only): files to write over right after their next read by
 /// [`read_ca_file`], each once.
 #[cfg(feature = "test-hooks")]

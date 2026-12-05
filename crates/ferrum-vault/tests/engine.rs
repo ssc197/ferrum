@@ -468,6 +468,28 @@ fn tls_untrusted_fails_and_the_ca_file_makes_it_pass() {
     assert_eq!(e.code, Code::BadBaseUrl, "{e:?}"); // read before any connection, a not-sent refusal
 }
 
+/// A CA file that holds no certificate (empty, plain text, a PEM
+/// with only a private key) is refused before any connection, for a read and a write alike,
+/// with a sentence that says nothing was sent and names no path; it never falls back to the
+/// OS trust store alone.
+#[test]
+fn a_ca_file_with_no_certificate_is_refused_before_sending() {
+    let d = tempfile::tempdir().unwrap();
+    let key = std::fs::read(fixtures().join("server.key")).unwrap();
+    for (n, bytes) in [&b"one"[..], b"", &key[..]].into_iter().enumerate() {
+        let p = d.path().join(format!("ca-{n}.pem"));
+        std::fs::write(&p, bytes).unwrap();
+        for method in ["GET", "POST"] {
+            let (server, engine, mut target) = tls_rig("server.pem", "server.key", None);
+            target.ca = Some((p.clone(), ferrum_vault::seal::ca_digest(&p).unwrap()));
+            let e = engine.call(&target, &AgentRequest::new(method, "/echo"), &ctx(), &AllowAll).unwrap_err();
+            assert_eq!(e.code, Code::BadBaseUrl, "case {n} {method}: {e:?}");
+            assert_eq!(e.message, "the CA file of svc holds no certificate; nothing was sent", "case {n} {method}");
+            assert!(server.requests().is_empty(), "case {n} {method}");
+        }
+    }
+}
+
 /// The CA bytes whose digest was checked are the bytes rustls gets: the file replaced right
 /// after the engine's one read (a test hook) changes nothing for this call, and the next
 /// call is refused on the digest; the replaced bytes are never used.

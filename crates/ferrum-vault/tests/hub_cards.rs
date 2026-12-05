@@ -529,6 +529,28 @@ fn an_unreadable_ca_file_sends_nothing_and_says_so() {
     assert!(f.server.requests().is_empty());
 }
 
+/// Over `https`, a sealed CA file that holds no certificate (here
+/// plain text) is refused `bad_request` before any card and any connection, for a read by
+/// rule and a write: the agent is told nothing was sent. (Its digest is sealed, so the file
+/// cannot change between a card and the click without being refused as changed.)
+#[test]
+fn a_ca_file_with_no_certificate_sends_nothing_and_says_so() {
+    let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let tls = FakeServer::start_tls(Script::default(), &fx.join("server.pem"), &fx.join("server.key")).unwrap();
+    let origin = tls.origin();
+    let mut f = Fx::with(false, |_| catalogs(&origin));
+    let mut t = catalogs(&origin);
+    let p = f.d.path().join("ca.pem");
+    std::fs::write(&p, b"one").unwrap();
+    t["ca_file"] = json!(p.to_str().unwrap());
+    let d = ferrum_vault::seal::ca_digest(&p).unwrap();
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(d), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    let refused = ("bad_request".to_string(), "the CA file of catalogs holds no certificate; nothing was sent".to_string());
+    assert_eq!(err(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/items"}))), refused, "a read by rule");
+    assert_eq!(err(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}}))), refused, "a write");
+    assert!(tls.requests().is_empty() && f.server.requests().is_empty());
+}
+
 /// A `_method` parameter in any spelling the engine counts is shown as a
 /// delete (its value is the agent's: fail closed).
 #[test]

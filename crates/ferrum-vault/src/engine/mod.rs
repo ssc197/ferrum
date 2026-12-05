@@ -646,6 +646,12 @@ impl Engine {
             Some((p, digest)) => Some(http::read_ca_file(p, digest, &target.template).map_err(send_error)?),
             None => None,
         };
+        // used for `https` only: then it must hold a certificate (never the OS roots alone)
+        if let Some(b) = &ca
+            && prepared.url.starts_with("https://")
+        {
+            http::check_ca_certificates(b, &target.template).map_err(send_error)?;
+        }
         let creds = self.credentials(target)?;
         Ok((prepared, ca, creds))
     }
@@ -1028,7 +1034,11 @@ impl Engine {
         let mut ca = None;
         if let Some(t) = creds {
             if let Some((p, digest)) = &t.ca {
-                ca = Some(http::read_ca_file(p, digest, &t.template).map_err(send_error)?);
+                let b = http::read_ca_file(p, digest, &t.template).map_err(send_error)?;
+                if send.starts_with("https://") {
+                    http::check_ca_certificates(&b, &t.template).map_err(send_error)?;
+                }
+                ca = Some(b);
             }
             headers.extend(t.fixed_headers.iter().cloned());
             let c = self.credentials(t)?;
