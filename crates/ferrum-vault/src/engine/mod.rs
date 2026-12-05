@@ -1352,16 +1352,17 @@ impl Masks {
         if !masked.contains(&b'\n') {
             return (masked, 0);
         }
-        let ml: Vec<&[u8]> = masked.split(|b| *b == b'\n').collect();
-        let ol: Vec<&[u8]> = original.split(|b| *b == b'\n').collect();
-        let paired = ml.len() == ol.len();
+        // no vector of lines: the two bodies are walked side by side
+        let lines = |b: &[u8]| b.iter().filter(|c| **c == b'\n').count();
+        let paired = lines(&masked) == lines(original);
+        let mut originals = original.split(|b| *b == b'\n');
         let mut out = Vec::with_capacity(masked.len());
         let mut n = 0;
-        for (i, m) in ml.iter().enumerate() {
+        for (i, m) in masked.split(|b| *b == b'\n').enumerate() {
             if i > 0 {
                 out.push(b'\n');
             }
-            let o = if paired { ol[i] } else { m };
+            let o = if paired { originals.next().unwrap_or(m) } else { m };
             // a line with no escape that could hide a key, or that is no JSON: as it is
             match could_hide_a_key(o).then(|| self.decode_one(o, m)).flatten() {
                 Some((b, k)) => {

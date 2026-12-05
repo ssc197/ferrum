@@ -855,6 +855,27 @@ fn a_key_in_json_escapes_on_an_ndjson_line_is_masked_once_decoded() {
     assert!(v["masked"].as_u64().unwrap() > 0);
 }
 
+/// An NDJSON answer near the read cap (8 MiB, nearly all empty
+/// lines) with the escaped keys on its first lines is masked line by line the same way (the
+/// pass walks the two bodies side by side, with no vector of lines).
+#[test]
+fn a_long_ndjson_body_of_empty_lines_is_masked_too() {
+    let mut f = Fx::new();
+    let pad = (8 << 20) - 4096;
+    let v = ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/echo-ndjson", "query": {"pad": pad}, "max_response_bytes": 1048576})));
+    assert_eq!(v["truncated"], true, "{}", v["bytes"]);
+    assert!(v["bytes"].as_u64().unwrap() > pad, "{}", v["bytes"]);
+    let body = v["body"].as_str().unwrap();
+    let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
+    assert!(lines.len() >= 2, "{} lines", lines.len());
+    for l in &lines {
+        let parsed: Value = serde_json::from_str(l).expect("each line is still JSON");
+        assert!(parsed["credential"].as_str().is_some_and(|c| c.contains("[masked:")), "a line's credential is not masked once decoded");
+    }
+    assert!(body[body.find("}\n\n").unwrap() + 1..].bytes().all(|b| b == b'\n'), "the padding is kept as it was");
+    assert_no_needle("the answer, decoded", &unescape_u(body));
+}
+
 /// `\uXXXX` escapes decoded by hand (a body that no longer parses is read this way too).
 fn unescape_u(s: &str) -> String {
     let mut out = String::new();

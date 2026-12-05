@@ -12,7 +12,7 @@
 //! | `/list?n=N` | `application/json`: a list of N small records with no escape in it |
 //! | `/echo-number` | `application/json`: each credential made only of digits as a JSON number, and every credential `\u`-escaped in a string |
 //! | `/echo-escaped` | `application/json`: `{"credentials":[…]}`, each credential with every character written as a `\uXXXX` escape (a key in no byte form the masker lists; a JSON parse gives it back) |
-//! | `/echo-ndjson` | `application/x-ndjson`: one line `{"credential":"…"}` per credential, each character a `\uXXXX` escape (the whole body is no one JSON document) |
+//! | `/echo-ndjson?pad=N` | `application/x-ndjson`: one line `{"credential":"…"}` per credential, each character a `\uXXXX` escape (the whole body is no one JSON document), then N more empty lines |
 //! | `/headers` | response headers carrying the credential (`x-request-id`, `location`), plus `set-cookie`, `www-authenticate`, `x-ratelimit-remaining`, `x-custom` |
 //! | `/openapi.json?desc=N` | `200 application/json`: an OpenAPI 3 document of two operations (`GET /prompts`, `POST /items`; with `desc`, each summary N characters long), a `servers` entry, and one component schema per form `/echo` shows of each credential it received, as that schema's description |
 //! | `/openapi.yaml` | `200 application/yaml`: an OpenAPI 3 document in YAML |
@@ -348,7 +348,9 @@ fn serve(tcp: TcpStream, sh: &Shared) {
         }
         "/echo-ndjson" => {
             let lines: Vec<String> = credentials(&req, &query).iter().map(|c| format!("{{\"credential\":\"{}\"}}\n", escape_all(c))).collect();
-            respond(&mut stream, 200, &[("Content-Type", "application/x-ndjson".into())], lines.concat().as_bytes());
+            let mut body = lines.concat().into_bytes();
+            body.resize(body.len() + q("pad").unwrap_or(0) as usize, b'\n');
+            respond(&mut stream, 200, &[("Content-Type", "application/x-ndjson".into())], &body);
         }
         "/headers" => {
             let auth = req.header("authorization").unwrap_or("none").to_string();
