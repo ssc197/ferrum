@@ -191,7 +191,12 @@ impl Client {
 /// sealed copy holds for it. The bytes returned are the bytes checked: the caller hands
 /// these to rustls and reads the file no second time.
 pub fn read_ca_file(p: &Path, sealed: &str, template: &str) -> Result<Vec<u8>, SendError> {
-    let b = crate::seal::read_ca(p).map_err(|e| SendError::CaFile(format!("the CA file {} could not be read: {e}", p.display())))?;
+    // The path and the OS error go to the log; the message (which reaches an agent) names the
+    // template only.
+    let b = crate::seal::read_ca(p).map_err(|e| {
+        log::warn!("vault: the CA file {} of {template} could not be read: {e}", p.display());
+        SendError::CaFile(format!("the CA file of {template} could not be read"))
+    })?;
     #[cfg(feature = "test-hooks")]
     after_read(p);
     if crate::openapi::sha256_hex(&b) != sealed {

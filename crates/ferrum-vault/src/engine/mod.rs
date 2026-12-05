@@ -566,23 +566,26 @@ impl Engine {
     fn checked(&self, target: &Target, req: &AgentRequest, masker: &Masks, logged_path: &mut Option<String>) -> Result<(Prepared, Option<Vec<u8>>, Creds), CallError> {
         let mut prepared = request::prepare(target, req, &self.config.version)?;
         *logged_path = Some(prepared.path_and_query.clone());
-        // A header that changes the method the server acts on makes the request a write.
-        if prepared.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) {
+        // A header or a `_method` parameter that changes the method the server acts on makes
+        // the request a write.
+        if prepared.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req) {
             prepared.access = Access::Write;
         }
         if masker.is_broken() {
             return Err(CallError::new(Code::VaultLocked, "the secrets could not be prepared for masking"));
         }
-        // A request that carries any form of any stored secret is refused.
-        let carried = masker
-            .find(prepared.url.as_bytes())
+        // A request that carries any form of any stored secret is refused: in the agent's
+        // pieces as given (before Ferrum percent-encodes or serialises them, which would hide a
+        // form with a byte outside `-._~` and letters and digits), and in the request as sent.
+        let carried = raw_secret(req, masker)
+            .or_else(|| masker.find(prepared.url.as_bytes()))
             .or_else(|| prepared.headers.iter().find_map(|(k, v)| masker.find(k.as_bytes()).or_else(|| masker.find(v.as_bytes()))))
             .or_else(|| prepared.body.as_deref().and_then(|b| masker.find(b)));
         if let Some(label) = carried {
-            return Err(CallError::new(
-                Code::SecretInRequest,
-                format!("the request contains a stored secret ({label}); the agent never needs one"),
-            ));
+            // The label (reference and field) is for the log: telling the agent would say which
+            // key a guessed string is, of any connection.
+            log::warn!("vault: a request to {} carried a stored secret ({label}); refused", target.reference);
+            return Err(CallError::new(Code::SecretInRequest, SECRET_IN_REQUEST));
         }
         // The CA file: ONE read, its digest checked against the copy's, and those bytes used.
         let ca = match &target.ca {
@@ -854,6 +857,102 @@ impl Engine {
     pub fn workers(&self) -> usize {
         self.pool.lock().map(|p| p.workers).unwrap_or(0)
     }
+}
+
+/// The one sentence an agent gets for `secret_in_request` (the matched key goes to the log).
+pub const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
+
+/// A query member, or a member of a form or JSON body, named `_method` (any case): many
+/// servers act on its value instead of the request's method.
+fn method_parameter(req: &AgentRequest) -> bool {
+    let named = |k: &str| k.eq_ignore_ascii_case("_method");
+    if req.query.as_ref().is_some_and(|q| q.keys().any(|k| named(k))) {
+        return true;
+    }
+    if req.body.as_ref().and_then(|b| b.as_object()).is_some_and(|o| o.keys().any(|k| named(k))) {
+        return true;
+    }
+    let Some(t) = &req.body_text else { return false };
+    let json = serde_json::from_str::<serde_json::Value>(t).ok();
+    json.as_ref().and_then(|b| b.as_object()).is_some_and(|o| o.keys().any(|k| named(k)))
+        || t.split('&').any(|pair| {
+            let name = pair.split('=').next().unwrap_or("").replace('+', " ");
+            percent_encoding::percent_decode_str(&name).decode_utf8().is_ok_and(|n| named(n.trim()))
+        })
+}
+
+/// The first stored secret found in the agent's own pieces as given: the path (and the path
+/// percent-decoded), each query name and value, each header name and value, the body text,
+/// and every name and string of a JSON body (and of a form body, decoded).
+fn raw_secret<'a>(req: &AgentRequest, m: &'a Masks) -> Option<&'a str> {
+    let decoded = |s: &str| percent_encoding::percent_decode_str(s).collect::<Vec<u8>>();
+    if let Some(l) = m.find(req.path.as_bytes()).or_else(|| m.find(&decoded(&req.path))) {
+        return Some(l);
+    }
+    if let Some(q) = &req.query {
+        for (k, v) in q {
+            if let Some(l) = m.find(k.as_bytes()) {
+                return Some(l);
+            }
+            let items: Vec<&serde_json::Value> = match v {
+                serde_json::Value::Array(a) => a.iter().collect(),
+                v => vec![v],
+            };
+            for it in items {
+                let text = match it {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                if let Some(l) = m.find(text.as_bytes()) {
+                    return Some(l);
+                }
+            }
+        }
+    }
+    if let Some(l) = req.headers.iter().find_map(|(k, v)| m.find(k.as_bytes()).or_else(|| m.find(v.as_bytes()))) {
+        return Some(l);
+    }
+    if let Some(t) = &req.body_text {
+        if let Some(l) = m.find(t.as_bytes()) {
+            return Some(l);
+        }
+        for pair in t.split('&') {
+            if let Some(l) = m.find(&decoded(&pair.replace('+', " "))) {
+                return Some(l);
+            }
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t)
+            && let Some(l) = json_secret(&v, m)
+        {
+            return Some(l);
+        }
+    }
+    req.body.as_ref().and_then(|b| json_secret(b, m))
+}
+
+/// Every member name and string of a JSON value, raw (iterative: no recursion on agent data).
+fn json_secret<'a>(v: &serde_json::Value, m: &'a Masks) -> Option<&'a str> {
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        match v {
+            serde_json::Value::String(s) => {
+                if let Some(l) = m.find(s.as_bytes()) {
+                    return Some(l);
+                }
+            }
+            serde_json::Value::Array(a) => stack.extend(a),
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    if let Some(l) = m.find(k.as_bytes()) {
+                        return Some(l);
+                    }
+                    stack.push(x);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The credentials of one call, wiped when dropped.

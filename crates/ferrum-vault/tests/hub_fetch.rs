@@ -46,10 +46,14 @@ fn reference(s: &str) -> Reference {
 }
 
 /// The keys of environment `n` (1 stage, 2 tst, 3 prod): the leak oracle `zq7canary` in each,
-/// and characters that percent-encoding and JSON escaping change (`/ + " \ %`).
+/// characters that percent-encoding and JSON escaping change (`/ + " \ %`), and in the secret
+/// key a tail (`?>?>~~>`) whose standard base64 holds `+` and `/` at every alignment.
 fn keys(n: usize) -> [(String, String); 2] {
-    [("public_key".into(), format!("pk-zq7canary-{n}-01/23+45%67")), ("secret_key".into(), format!("sk-zq7canary-{n}-01/23+45\"67\\89%ab"))]
+    [("public_key".into(), format!("pk-zq7canary-{n}-01/23+45%67")), ("secret_key".into(), format!("sk-zq7canary-{n}-01/23+45\"67\\89%ab?>?>~~>"))]
 }
+
+/// What an agent is told when its request carries a key: one sentence, naming nothing.
+const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
 
 fn basic(n: usize) -> String {
     let [(_, u), (_, p)] = keys(n);
@@ -391,6 +395,12 @@ fn a_locked_vault_answers_without_touching_the_key_store() {
         assert_eq!((f.snaps, f.others), (0, 0), "no snapshot, no unlock request, no other event");
     }
     assert_eq!(f.ks.loads(), before, "an agent's call reached the key store");
+    // The waker runs after the answer was sent: wait (bounded) for the second one, then
+    // count. The old service was joined by `restart`, so `wakes` held still before.
+    let t = Instant::now();
+    while f.wakes.load(Ordering::SeqCst) < wakes + 2 && t.elapsed() < Duration::from_secs(2) {
+        std::thread::yield_now();
+    }
     assert_eq!(f.wakes.load(Ordering::SeqCst), wakes + 2, "one wake per answer");
     assert!(f.server.requests().is_empty());
     // The user's own command opens it as before; then the same call runs.
@@ -452,8 +462,7 @@ fn a_secret_in_the_request_is_refused() {
     let hex: String = sk.bytes().map(|b| format!("{b:02x}")).collect();
     let b64url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sk);
     let b64 = base64::engine::general_purpose::STANDARD.encode(&pk);
-    // The masker's percent form (everything but letters, digits and `-._~`). In the query it
-    // would be encoded again by Ferrum: a double encoding, which 6.4 does not claim to catch.
+    // The masker's percent form (everything but letters, digits and `-._~`).
     let pct = ferrum_vault::engine::url::encode_component(&pk);
     let mut cases = vec![
         // In the path (only forms the path's byte rule lets through).
@@ -475,13 +484,94 @@ fn a_secret_in_the_request_is_refused() {
     cases.push(json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {"q": other}}));
     for (n, args) in cases.into_iter().enumerate() {
         let (code, message) = err(f.fetch(args));
-        assert_eq!(code, "secret_in_request", "case {n}: {message}");
-        assert_no_needle("the refusal", &message);
+        assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST), "case {n}");
     }
     assert!(f.server.requests().is_empty(), "nothing was sent");
     let log = f.log();
     assert!(log.iter().filter(|l| l.contains("secret_in_request")).count() >= 10, "{log:?}");
     assert_no_needle("the log", &log.join("\n"));
+}
+
+/// The check runs over the agent's pieces as given, before Ferrum encodes
+/// them. A key's standard base64 (with `+` and `/`), the Basic pair's, and the JSON-escaped
+/// form are refused in the query (name and value), a path segment, a header value and a body
+/// member; and a percent-encoded path is checked decoded.
+#[test]
+fn a_key_is_refused_before_ferrum_encodes_it() {
+    use base64::engine::general_purpose::STANDARD;
+    let mut f = Fx::new();
+    let [(_, pk), (_, sk)] = keys(2);
+    let b64 = STANDARD.encode(&sk);
+    assert!(b64.contains('+') && b64.contains('/'), "{b64}");
+    let pair = STANDARD.encode(format!("{}:{}", keys(1)[0].1, keys(1)[1].1));
+    let escaped = serde_json::to_string(&sk).unwrap();
+    let escaped = escaped[1..escaped.len() - 1].to_string();
+    assert_ne!(escaped, sk);
+    let q = |v: Value| json!({"connection": STAGE, "method": "GET", "path": "/x", "query": v});
+    let post = |b: Value| json!({"connection": STAGE, "method": "POST", "path": "/search", "body": b});
+    let cases = vec![
+        q(json!({"q": b64})),
+        q(json!({"q": [1, pair]})),
+        q(json!({"q": escaped})),
+        q(json!({b64.clone(): "1"})),
+        q(json!({"q": format!("x{}y", STANDARD.encode(format!("{pk}!")))})),
+        get(STAGE, &format!("/x/{}", b64.replace('+', "%2B"))),
+        get(STAGE, &format!("/x/{b64}")),
+        json!({"connection": STAGE, "method": "GET", "path": "/x", "headers": {"x-trace": escaped}}),
+        post(json!({"k": escaped})),
+        post(json!({"a": [{"b": escaped}]})),
+        post(json!({escaped.clone(): 1})),
+        json!({"connection": STAGE, "method": "POST", "path": "/search", "body_text": format!("k={}", ferrum_vault::engine::url::encode_component(&b64)), "headers": {"content-type": "application/x-www-form-urlencoded"}}),
+    ];
+    for (n, args) in cases.into_iter().enumerate() {
+        let (code, message) = err(f.fetch(args));
+        assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST), "case {n}");
+    }
+    assert!(f.server.requests().is_empty(), "nothing was sent");
+    assert_no_needle("the log", &f.log().join("\n"));
+}
+
+/// `_method` (any case) as a query member, a form-body member or a JSON-body
+/// member overrides the method on many servers: such a request is a write.
+#[test]
+fn a_method_parameter_is_a_write() {
+    let mut f = Fx::new();
+    let form = |t: &str| json!({"connection": STAGE, "method": "POST", "path": "/search", "body_text": t, "headers": {"content-type": "application/x-www-form-urlencoded"}});
+    let cases = vec![
+        json!({"connection": STAGE, "method": "POST", "path": "/search", "query": {"_method": "DELETE"}, "body": {"q": 1}}),
+        json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {"_METHOD": "DELETE"}}),
+        json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {"q": 1, "_Method": "DELETE"}}),
+        form("q=1&_method=DELETE"),
+        form("q=1&%5Fmethod=PUT"),
+        json!({"connection": STAGE, "method": "POST", "path": "/search", "body_text": "{\"_method\":\"DELETE\"}", "headers": {"content-type": "application/json"}}),
+    ];
+    for (n, args) in cases.into_iter().enumerate() {
+        assert_eq!(err(f.fetch_as(ChatMode::ReadOnly, args.clone())).0, "read_only_mode", "case {n}");
+        assert_eq!(err(f.fetch_as(ChatMode::Asking, args)).1, NEEDS_CARD, "case {n}: not a read by rule");
+    }
+    assert!(f.server.requests().is_empty());
+    // A member that only looks alike keeps a read a read.
+    assert_eq!(ok(f.fetch(form("q=1&method=x&_methods=y")))["status"], 201);
+}
+
+/// A CA file that does not read is told by the template's name; its path
+/// stays in the log.
+#[test]
+fn a_ca_failure_names_no_path() {
+    let mut f = Fx::new();
+    let ca = f.cfg.join("ca.pem");
+    std::fs::write(&ca, b"not a certificate").unwrap();
+    let mut t = catalogs(&f.server.origin());
+    t["ca_file"] = json!(ca.to_str().unwrap());
+    let digest = ferrum_vault::seal::ca_digest(&ca).unwrap();
+    f.run(Command::SaveTemplate { template: template(t), ca_seen: Some(digest), seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    std::fs::remove_file(&ca).unwrap();
+    let (code, message) = err(f.fetch(get(STAGE, "/prompts")));
+    assert_eq!(code, "tls_failed");
+    let tmp = f._d.path().to_str().unwrap().to_string();
+    assert!(!message.contains(&tmp) && !message.contains("/home") && !message.contains("ca.pem"), "{message}");
+    assert!(message.contains("catalogs"), "{message}");
+    assert!(f.server.requests().is_empty());
 }
 
 #[test]
@@ -786,7 +876,17 @@ fn the_service_is_silent_after_the_calls() {
     ok(f.fetch(get(STAGE, "/prompts")));
     err(f.fetch(get("catalogs/catalog/tst", "/prompts")));
     ok(f.fetch(slow(50)));
+    // The waker runs once per command, after its events, and once per worker result that
+    // sent an answer: the fixture's 7 commands, then 2 + 1 + 2 here. Wait (bounded) until the
+    // last one ran, then listen.
+    let expected = 7 + 2 + 1 + 2;
+    let t = Instant::now();
+    while f.wakes.load(Ordering::SeqCst) < expected {
+        assert!(t.elapsed() < Duration::from_secs(2), "the answer's wake did not come");
+        std::thread::yield_now();
+    }
     let wakes = f.wakes.load(Ordering::SeqCst);
+    assert_eq!(wakes, expected);
     std::thread::sleep(Duration::from_millis(300));
     assert!(matches!(f.rx.try_recv(), Err(TryRecvError::Empty)), "an event after the last result");
     assert_eq!(f.wakes.load(Ordering::SeqCst), wakes, "the waker was called after the last result");
