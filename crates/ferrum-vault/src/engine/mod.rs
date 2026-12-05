@@ -800,6 +800,10 @@ impl Engine {
         } else if text {
             let (m, n) = masker.mask(&raw.body);
             masked += n;
+            // A JSON body: its decoded strings too (a key in `\uXXXX` escapes; the agent's own
+            // parse would decode it).
+            let (m, k) = masker.mask_decoded(m);
+            masked += k;
             let mut s = String::from_utf8_lossy(&m).into_owned();
             let truncated = s.len() > p.max_response_bytes;
             if truncated {
@@ -905,20 +909,44 @@ impl Engine {
     }
 
     /// [`Engine::fetch_document`] on this thread.
+    /// A fetch that sends a connection's keys leaves one call-log line under its template (who
+    /// `you`, why `OpenAPI document`, the path and query relative to the base, masked and with
+    /// query values dropped as for any call); a keyless one belongs to no connection and leaves
+    /// none.
     fn document(&self, url: &str, creds: Option<&Target>, cancel: &AtomicBool) -> Result<Vec<u8>, CallError> {
+        let started = std::time::Instant::now();
         let bound = creds.map_or(Ok(()), |t| self.binding(t));
         let masks = match (creds, &bound) {
             (Some(t), Ok(())) => self.masks(t),
             _ => Masks { vault: self.masker(), pair: None },
         };
-        let r = bound.and_then(|()| self.document_inner(url, creds, cancel, &masks));
-        r.map_err(|mut e| {
+        let mut logged = None;
+        let r = bound.and_then(|()| self.document_inner(url, creds, cancel, &masks, &mut logged));
+        let r = r.map_err(|mut e| {
             masks.mask_error(&mut e);
             e
-        })
+        });
+        if let Some(t) = creds {
+            let ctx = CallContext { who: "you".into(), why: DOCUMENT_WHY.into(), ..CallContext::default() };
+            let req = AgentRequest::get(logged.as_deref().unwrap_or("/"));
+            let shown = r.as_ref().map(|(status, body, masked)| Response {
+                status: *status,
+                headers: Vec::new(),
+                body: None,
+                note: None,
+                bytes: body.len() as u64,
+                truncated: false,
+                masked: *masked,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+            self.write_log(t, &req, &ctx, &masks, logged, &shown.map_err(|e| e.clone()), started);
+        }
+        r.map(|(_, body, _)| body)
     }
 
-    fn document_inner(&self, url: &str, creds: Option<&Target>, cancel: &AtomicBool, masks: &Masks) -> Result<Vec<u8>, CallError> {
+    /// The fetch: (status, the masked body, matches masked). `logged`: with keys, set to the path
+    /// and query relative to the base once the URL is built (before the credentials are added).
+    fn document_inner(&self, url: &str, creds: Option<&Target>, cancel: &AtomicBool, masks: &Masks, logged: &mut Option<String>) -> Result<(u16, Vec<u8>, usize), CallError> {
         let cancelled = || CallError::new(Code::Cancelled, "the fetch was cancelled");
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled());
@@ -934,6 +962,9 @@ impl Engine {
         // Without keys the service applied the template's sealed `allow_http`; here only the
         // shape is checked again.
         let mut send = url::document_url(url, true, under.as_ref().map(|(b, s)| (b, *s))).map_err(bad)?;
+        if let Some((b, _)) = &under {
+            *logged = send.get(b.as_url().len()..).map(str::to_string);
+        }
         let decoded = percent_encoding::percent_decode_str(&send).decode_utf8_lossy().into_owned();
         if masks.find(url.as_bytes()).or_else(|| masks.find(send.as_bytes())).or_else(|| masks.find(decoded.as_bytes())).is_some() {
             return Err(CallError::new(Code::SecretInRequest, DOCUMENT_SECRET));
@@ -1005,7 +1036,8 @@ impl Engine {
             let t = ctype.unwrap_or_default();
             return Err(CallError::new(Code::BadRequest, format!("the document is not text ({})", request::printable(&t))));
         }
-        Ok(masks.mask(&raw.body).0)
+        let (body, n) = masks.mask(&raw.body);
+        Ok((raw.status, body, n))
     }
 
     /// Worker threads alive now (0 when idle).
@@ -1013,6 +1045,9 @@ impl Engine {
         self.pool.lock().map(|p| p.workers).unwrap_or(0)
     }
 }
+
+/// The call log's why of a document fetch with a connection's keys.
+pub const DOCUMENT_WHY: &str = "OpenAPI document";
 
 /// A document URL carrying a form of a stored secret (the label goes nowhere).
 pub const DOCUMENT_SECRET: &str = "the document URL contains a stored secret";
@@ -1179,6 +1214,31 @@ impl Masks {
     }
     fn find(&self, data: &[u8]) -> Option<&str> {
         self.pair.as_ref().and_then(|p| p.find(data)).or_else(|| self.vault.find(data))
+    }
+    /// [`Masker::mask_json`] with the call's pair, then the vault's.
+    fn mask_json(&self, v: serde_json::Value) -> (serde_json::Value, usize) {
+        let (v, n) = match &self.pair {
+            Some(p) => p.mask_json(v),
+            None => (v, 0),
+        };
+        let (v, m) = self.vault.mask_json(v);
+        (v, n + m)
+    }
+    /// A body masked as bytes ([`Masks::mask`]) that also parses as JSON: its decoded strings
+    /// masked too ([`Masks::mask_json`]). When they hold a match, the body becomes the
+    /// re-serialised (compact) masked document; otherwise it stays as it was. The number of
+    /// matches found in the decoded strings.
+    fn mask_decoded(&self, masked: Vec<u8>) -> (Vec<u8>, usize) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&masked) else { return (masked, 0) };
+        let (v, n) = self.mask_json(v);
+        if n == 0 {
+            return (masked, 0);
+        }
+        match serde_json::to_vec(&v) {
+            Ok(b) => (b, n),
+            // Never the unmasked decode: nothing at all.
+            Err(_) => (b"[masked]".to_vec(), n),
+        }
     }
 }
 

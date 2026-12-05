@@ -253,6 +253,31 @@ impl Masker {
         (String::from_utf8_lossy(&b).into_owned(), n)
     }
 
+    /// Every string of `v`, object member names included, masked as [`Masker::mask_text`]
+    /// masks it, and the number of matches. The strings are the DECODED ones: a key written
+    /// with `\uXXXX` escapes is in no byte form [`Masker::mask`] looks for, and a JSON parse
+    /// gives it back; once decoded it is its plain form. (`v` comes from a parse, so its depth
+    /// is bounded by the parser's.)
+    pub fn mask_json(&self, v: serde_json::Value) -> (serde_json::Value, usize) {
+        use serde_json::Value;
+        let mut n = 0;
+        let mut text = |s: &str| {
+            let (m, k) = self.mask_text(s);
+            n += k;
+            m
+        };
+        fn walk(v: Value, text: &mut dyn FnMut(&str) -> String) -> Value {
+            match v {
+                Value::String(s) => Value::String(text(&s)),
+                Value::Array(a) => Value::Array(a.into_iter().map(|x| walk(x, text)).collect()),
+                Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (text(&k), walk(x, text))).collect()),
+                other => other,
+            }
+        }
+        let v = walk(v, &mut text);
+        (v, n)
+    }
+
     /// The label of the first secret any form of which occurs in `data`.
     pub fn find(&self, data: &[u8]) -> Option<&str> {
         if self.is_broken() {

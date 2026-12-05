@@ -818,6 +818,23 @@ fn injection_text_is_data_and_the_echoed_key_is_masked() {
     assert_eq!(f.server.requests()[0].header("authorization"), Some(basic(1).as_str()));
 }
 
+/// A JSON response holding a key written with `\uXXXX` escapes is in no
+/// byte form the masker lists, and the agent's own JSON parse gives the key back. The decoded
+/// strings are masked: the answer, once parsed, holds no form of a key.
+#[test]
+fn a_key_in_json_escapes_is_masked_once_decoded() {
+    let mut f = Fx::new();
+    let v = ok(f.fetch(get(STAGE, "/echo-escaped")));
+    let body = v["body"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(body).expect("the answer is still JSON");
+    let items = parsed["credentials"].as_array().unwrap();
+    assert!(!items.is_empty() && items.iter().all(|i| i.as_str().is_some_and(|s| s.contains("[masked:"))), "every echoed credential is masked once decoded");
+    let decoded: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+    assert_no_needle("the parsed answer", &decoded.join("\n"));
+    assert_no_needle("the answer", body);
+    assert!(v["masked"].as_u64().unwrap() > 0);
+}
+
 #[test]
 fn every_echoed_form_of_a_key_is_masked() {
     let mut f = Fx::new();

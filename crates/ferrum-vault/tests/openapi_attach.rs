@@ -511,6 +511,57 @@ fn an_echoed_key_in_a_document_is_masked() {
     assert_no_needle("the stored document", &stored);
 }
 
+/// A key written with `\uXXXX` escapes is in no byte form the masker lists;
+/// the reducer's parse decodes it. The decoded strings are masked before anything is stored:
+/// in a description, a summary, a member name and an example.
+#[test]
+fn a_key_in_json_escapes_is_masked_once_decoded() {
+    let mut f = Fx::new();
+    let [(_, u), (_, p)] = keys(1);
+    let (eu, ep) = (ferrum_vault::fake_http::escape_all(&u), ferrum_vault::fake_http::escape_all(&p));
+    let doc = format!(
+        r#"{{"openapi":"3.0.0","info":{{"title":"t","version":"1"}},"paths":{{"/a":{{"get":{{"summary":"s {ep}","responses":{{"200":{{"description":"d","content":{{"application/json":{{"example":"{eu}"}}}}}}}}}}}}}},"components":{{"schemas":{{"S":{{"type":"object","description":"x {ep}","properties":{{"{eu}":{{"type":"string","example":"{ep}"}}}}}}}}}}}}"#
+    );
+    assert!(serde_json::from_str::<Value>(&doc).is_ok(), "the fixture is JSON");
+    let file = f.write("escaped.json", doc.as_bytes());
+    attached(f.attach_file(&file));
+    let stored = std::fs::read_to_string(f.doc_path("catalogs")).unwrap();
+    assert!(stored.contains("[masked:catalogs/catalog/stage#"), "the decoded keys were masked");
+    assert_no_needle("the stored document", &stored);
+    let parsed: Value = serde_json::from_str(&stored).unwrap();
+    assert_no_needle("the stored document, parsed", &format!("{parsed:#}"));
+    let index = f.describe();
+    assert_no_needle("describe_connection", &index.to_string());
+    let one = ok(f.hub("describe_connection", json!({"template": "catalogs", "operation": "GET /a"})));
+    assert_no_needle("describe_connection's operation", &one.to_string());
+    // A failure quotes nothing of the document.
+    let bad = f.write("bad.json", format!(r#"{{"openapi":"2.0","info":{{"title":"{ep}"}}}}"#).as_bytes());
+    assert_no_needle("the refusal", &refused(f.attach_file(&bad)));
+}
+
+/// A fetch that sends a connection's keys leaves one call-log line (who
+/// `you`, why `OpenAPI document`, the path as the log masks it); a keyless one leaves none.
+#[test]
+fn a_keyed_document_fetch_is_logged() {
+    let mut f = Fx::new();
+    let log = |f: &mut Fx| match f.run(Command::ReadLog { template: "catalogs".into(), project: None, environment: None, last: 100 }) {
+        Ok(Outcome::Log(l)) => l,
+        other => panic!("{other:?}"),
+    };
+    let before = log(&mut f).len();
+    attached(f.attach_url(&format!("{}/openapi.json", f.server.origin()), None));
+    assert_eq!(log(&mut f).len(), before, "a keyless fetch is not logged");
+    attached(f.attach_url(&format!("{}/p/catalog/stage/openapi.json?v=1", f.server.origin()), Some(STAGE)));
+    let lines = log(&mut f);
+    assert_eq!(lines.len(), before + 1, "{lines:?}");
+    let line = lines.last().unwrap();
+    for part in [STAGE, "GET", "/openapi.json?v=", "200", "you", "OpenAPI document"] {
+        assert!(line.contains(part), "{part} missing from {line}");
+    }
+    assert!(!line.contains("v=1"), "query values are not kept: {line}");
+    assert_no_needle("the call log", &lines.join("\n"));
+}
+
 #[test]
 fn a_binary_document_is_refused() {
     let mut f = Fx::new();

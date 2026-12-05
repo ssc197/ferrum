@@ -668,12 +668,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
 
 /// `v` with every string, object member names included, masked.
 fn mask_strings(v: Value, masker: &crate::engine::Masker) -> Value {
-    match v {
-        Value::String(s) => Value::String(masker.mask_text(&s).0),
-        Value::Array(a) => Value::Array(a.into_iter().map(|x| mask_strings(x, masker)).collect()),
-        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (masker.mask_text(&k).0, mask_strings(x, masker))).collect()),
-        other => other,
-    }
+    masker.mask_json(v).0
 }
 
 /// A response as the agent gets it: labelled as data, the listed headers (masked by
@@ -4246,22 +4241,30 @@ const NOT_REGULAR: &str = "the OpenAPI document must be a regular file";
 const ATTACH_LOCKED: &str = "the vault was locked before the document was attached; nothing was saved";
 const ATTACH_ENDED: &str = "Ferrum closed the vault before the document was attached; nothing was saved";
 const ATTACH_GONE: &str = "the template changed before the document was attached; nothing was saved";
+const MASK_BROKEN: &str = "the secrets could not be prepared for masking";
+const NOT_MASKABLE: &str = "the OpenAPI document holds a stored key Ferrum cannot mask; it was not attached";
 
 /// The template's name for a message: cleaned and bounded (it may be anything the app sent).
 fn name_shown(template: &str) -> String {
     clean(template)
 }
 
-/// The one read of a document file on the service thread: opened without waiting (a FIFO
-/// swapped in does not block the open), a regular file on disk (not a FIFO, a device, a socket
-/// or a folder), at most `openapi::MAX_DOCUMENT_BYTES` read.
-fn read_document(p: &Path) -> Result<Vec<u8>, Failure> {
-    use std::io::Read as _;
-    let too_large = || invalid(OpenApiError::TooLarge.message());
+/// The document file, opened on the service thread without waiting (a FIFO swapped in does not
+/// block the open) and checked on the opened handle: a regular file on disk (not a FIFO, a
+/// device, a socket or a folder). It is read on a worker ([`read_document`]): a slow disk or a
+/// network file system does not hold the service thread for the read.
+fn open_document(p: &Path) -> Result<std::fs::File, Failure> {
     let f = ferrum_platform::fsx::open_read(p, false).map_err(read_failure)?;
     if !ferrum_platform::fsid::is_disk_file(&f).unwrap_or(false) {
         return Err(invalid(NOT_REGULAR));
     }
+    Ok(f)
+}
+
+/// On the worker: the one read of the opened file, at most `openapi::MAX_DOCUMENT_BYTES`.
+fn read_document(f: std::fs::File) -> Result<Vec<u8>, Failure> {
+    use std::io::Read as _;
+    let too_large = || invalid(OpenApiError::TooLarge.message());
     let mut b = Vec::new();
     f.take(openapi::MAX_DOCUMENT_BYTES as u64 + 1).read_to_end(&mut b).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { too_large() } else { read_failure(e) })?;
     if b.len() > openapi::MAX_DOCUMENT_BYTES {
@@ -4270,10 +4273,25 @@ fn read_document(p: &Path) -> Result<Vec<u8>, Failure> {
     Ok(b)
 }
 
-/// On the worker: reduce a (masked) document and serialise what will be stored.
-fn reduce_document(bytes: &[u8]) -> Result<Box<(Reduced, Vec<u8>)>, Failure> {
-    let r = openapi::reduce(bytes).map_err(|e| invalid(e.message()))?;
+/// On the worker: mask a document with every key of the vault, reduce it, and serialise what
+/// will be stored. Masked twice: as bytes before the parse, and the DECODED strings (member
+/// names and values) after it, since a key written with `\uXXXX` escapes is in no byte form
+/// the masker lists and the parse gives it back. What is stored is checked once more as bytes;
+/// a match there, or a masked document that no longer reads, is refused (nothing stored).
+fn reduce_document(bytes: &[u8], masker: &crate::engine::Masker) -> Result<Box<(Reduced, Vec<u8>)>, Failure> {
+    if masker.is_broken() {
+        return Err(fail(FailureCode::VaultLocked, MASK_BROKEN));
+    }
+    let masked = masker.mask(bytes).0;
+    let r = openapi::reduce(&masked).map_err(|e| invalid(e.message()))?;
+    drop(masked);
+    let v = serde_json::to_value(&r).map_err(|_| invalid(NOT_MASKABLE))?;
+    let (v, n) = masker.mask_json(v);
+    let r: Reduced = if n == 0 { r } else { serde_json::from_value(v).map_err(|_| invalid(NOT_MASKABLE))? };
     let stored = serde_json::to_vec(&r).map_err(|_| invalid(OpenApiError::TooLargeReduced.message()))?;
+    if masker.find(&stored).is_some() {
+        return Err(invalid(NOT_MASKABLE));
+    }
     Ok(Box::new((r, stored)))
 }
 
@@ -4310,13 +4328,15 @@ impl State {
         let me = self.me.clone();
         let source_text = match source {
             OpenApiSource::File(p) => {
-                let bytes = read_document(&p)?;
+                let file = open_document(&p)?;
                 let (e, c) = (engine.clone(), cancel.clone());
                 engine.submit_task(move || {
-                    // Masked with every key of the vault, then reduced, here on the worker.
-                    let masked = e.masker().mask(&bytes).0;
-                    drop(bytes);
-                    let result = if c.load(Ordering::SeqCst) { Err(fail(FailureCode::Gone, ATTACH_ENDED)) } else { reduce_document(&masked) };
+                    // Read, masked with every key of the vault, then reduced, here on the worker.
+                    let result = if c.load(Ordering::SeqCst) {
+                        Err(fail(FailureCode::Gone, ATTACH_ENDED))
+                    } else {
+                        read_document(file).and_then(|bytes| reduce_document(&bytes, &e.masker()))
+                    };
                     let _ = me.send(Msg::DocumentReduced { id, result });
                 });
                 p.display().to_string()
@@ -4348,9 +4368,10 @@ impl State {
                     log::warn!("vault: an OpenAPI document URL for {template} carried a stored secret; refused");
                     return Err(invalid(crate::engine::DOCUMENT_SECRET));
                 }
+                let e = engine.clone();
                 engine.fetch_document(&url, creds, cancel.clone(), Box::new(move |r| {
                     // On the worker: the body (masked by the engine) is reduced here too.
-                    let result = r.map_err(fetch_failure).and_then(|b| reduce_document(&b));
+                    let result = r.map_err(fetch_failure).and_then(|b| reduce_document(&b, &e.masker()));
                     let _ = me.send(Msg::DocumentReduced { id, result });
                 }));
                 url

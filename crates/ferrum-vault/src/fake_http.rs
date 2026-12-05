@@ -9,6 +9,7 @@
 //! |---|---|
 //! | `/echo` | `text/plain`: the method, target and headers, then every credential it received (the `Authorization` value, a Bearer token, a Basic pair and its halves, `X-*` header values, query values of 8+ bytes) in plain, base64 (both alphabets, padded and not, after 1 and 2 other bytes), percent-encoded (upper, lower, form), hex (lower, upper) and JSON-escaped forms |
 //! | `/echo-json` | the same credentials as a JSON document |
+//! | `/echo-escaped` | `application/json`: `{"credentials":[…]}`, each credential with every character written as a `\uXXXX` escape (a key in no byte form the masker lists; a JSON parse gives it back) |
 //! | `/headers` | response headers carrying the credential (`x-request-id`, `location`), plus `set-cookie`, `www-authenticate`, `x-ratelimit-remaining`, `x-custom` |
 //! | `/openapi.json?desc=N` | `200 application/json`: an OpenAPI 3 document of two operations (`GET /prompts`, `POST /items`; with `desc`, each summary N characters long), a `servers` entry, and one component schema per form `/echo` shows of each credential it received, as that schema's description |
 //! | `/openapi.yaml` | `200 application/yaml`: an OpenAPI 3 document in YAML |
@@ -318,6 +319,11 @@ fn serve(tcp: TcpStream, sh: &Shared) {
             let doc = serde_json::json!({"credentials": credentials(&req, &query), "body": String::from_utf8_lossy(&req.body)});
             respond(&mut stream, 200, &[("Content-Type", "application/json".into())], doc.to_string().as_bytes());
         }
+        "/echo-escaped" => {
+            let items: Vec<String> = credentials(&req, &query).iter().map(|c| format!("\"{}\"", escape_all(c))).collect();
+            let doc = format!("{{\"credentials\":[{}]}}", items.join(","));
+            respond(&mut stream, 200, &[("Content-Type", "application/json".into())], doc.as_bytes());
+        }
         "/headers" => {
             let auth = req.header("authorization").unwrap_or("none").to_string();
             let h = vec![
@@ -576,6 +582,11 @@ fn pct(b: &[u8], upper: bool, plus: bool) -> String {
         }
     }
     o
+}
+
+/// `c` as the body of a JSON string with every character a `\uXXXX` escape (UTF-16 units).
+pub fn escape_all(c: &str) -> String {
+    c.encode_utf16().map(|u| format!("\\u{u:04x}")).collect()
 }
 
 /// The forms of `c` `/echo` shows, the JSON-escaped one aside (a JSON document carries `c`
