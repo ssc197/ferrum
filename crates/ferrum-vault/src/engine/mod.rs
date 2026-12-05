@@ -534,9 +534,15 @@ impl Engine {
         started: std::time::Instant,
     ) {
         let Some(log) = &self.log else { return };
-        let path = logged_path.unwrap_or_else(|| request::printable(&req.path));
-        let path = crate::log::log_path(&path, target.log_query_values);
-        let path = masks.mask_text(&path).0;
+        // A request refused for carrying a key logs no path and no query: Ferrum's encoding of
+        // the agent's text (base64's `+` and `/` as `%2B`, `%2F`) can hide a key from the mask.
+        let path = if result.as_ref().is_err_and(|e| e.code == Code::SecretInRequest) {
+            REFUSED_PATH.to_string()
+        } else {
+            let path = logged_path.unwrap_or_else(|| request::printable(&req.path));
+            let path = crate::log::log_path(&path, target.log_query_values);
+            masks.mask_text(&path).0
+        };
         let (status, outcome, bytes, masked) = match result {
             Ok(r) => (Some(r.status), "ok".to_string(), Some(r.bytes), r.masked),
             Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
@@ -859,26 +865,50 @@ impl Engine {
     }
 }
 
+/// The call log's path for a request refused with `secret_in_request`.
+pub const REFUSED_PATH: &str = "[refused: it carried a stored secret]";
+
 /// The one sentence an agent gets for `secret_in_request` (the matched key goes to the log).
 pub const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
 
-/// A query member, or a member of a form or JSON body, named `_method` (any case): many
-/// servers act on its value instead of the request's method.
+/// A parameter that many servers act on instead of the request's method: `_method` (any
+/// case) as a query name, a form-body name (split on `&` and `;`, `+` and percent-decoded) or
+/// a multipart part's name (`name="_method"`, either quote or none), whatever the
+/// Content-Type; query and form names as PHP reads them (leading spaces dropped; `.`, a space
+/// and `[` turned into `_`, so `.method` counts); and a top-level JSON member (`body`, or a
+/// `body_text` that parses as JSON) named exactly `_method`, any case. Fail closed: a false
+/// match only turns a read by rule into a card.
 fn method_parameter(req: &AgentRequest) -> bool {
-    let named = |k: &str| k.eq_ignore_ascii_case("_method");
-    if req.query.as_ref().is_some_and(|q| q.keys().any(|k| named(k))) {
+    let exact = |k: &str| k.eq_ignore_ascii_case("_method");
+    let as_php = |k: &str| {
+        let k: String = k.trim().chars().map(|c| if matches!(c, '.' | ' ' | '[') { '_' } else { c }).collect();
+        exact(&k)
+    };
+    if req.query.as_ref().is_some_and(|q| q.keys().any(|k| as_php(k))) {
         return true;
     }
-    if req.body.as_ref().and_then(|b| b.as_object()).is_some_and(|o| o.keys().any(|k| named(k))) {
+    if req.body.as_ref().and_then(|b| b.as_object()).is_some_and(|o| o.keys().any(|k| exact(k))) {
         return true;
     }
     let Some(t) = &req.body_text else { return false };
     let json = serde_json::from_str::<serde_json::Value>(t).ok();
-    json.as_ref().and_then(|b| b.as_object()).is_some_and(|o| o.keys().any(|k| named(k)))
-        || t.split('&').any(|pair| {
+    json.as_ref().and_then(|b| b.as_object()).is_some_and(|o| o.keys().any(|k| exact(k)))
+        || t.split(['&', ';']).any(|pair| {
             let name = pair.split('=').next().unwrap_or("").replace('+', " ");
-            percent_encoding::percent_decode_str(&name).decode_utf8().is_ok_and(|n| named(n.trim()))
+            percent_encoding::percent_decode_str(&name).decode_utf8().is_ok_and(|n| as_php(&n))
         })
+        || multipart_method(t)
+}
+
+/// A multipart part named `_method`: `name=` (any case) followed by `_method`, quoted with
+/// `"` or `'` or not at all, and then no further name character.
+fn multipart_method(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    lower.match_indices("name=").any(|(i, m)| {
+        let rest = &lower[i + m.len()..];
+        let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+        rest.strip_prefix("_method").is_some_and(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '['))
+    })
 }
 
 /// The first stored secret found in the agent's own pieces as given: the path (and the path

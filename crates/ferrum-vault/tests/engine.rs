@@ -923,6 +923,37 @@ fn check_refuses_what_call_refuses_and_sends_nothing() {
     assert!(r.server.requests().is_empty());
 }
 
+/// A call refused for carrying a key logs no path and no
+/// query. Ferrum's encoding of the agent's query (base64's `+` and `/` as `%2B`, `%2F`) would
+/// hide the key from the log's mask.
+#[test]
+fn a_refused_key_never_reaches_the_log() {
+    let mut r = rig(bearer());
+    r.target.log_query_values = true;
+    let key = "zq7canary-key-?>?>~~>-0123";
+    set(&r.secrets, "conn:svc/app/stage#extra", key);
+    let b64 = STANDARD.encode(key);
+    assert!(b64.contains('+') && b64.contains('/'), "{b64}");
+    let mut by_name = AgentRequest::get("/x");
+    by_name.query = Some(json!({b64.clone(): "1"}).as_object().unwrap().clone());
+    let mut by_value = AgentRequest::get("/x");
+    by_value.query = Some(json!({"q": b64.clone()}).as_object().unwrap().clone());
+    let by_path = AgentRequest::get(&format!("/x/{}", b64.replace('+', "%2B")));
+    for req in [&by_name, &by_value, &by_path] {
+        assert_eq!(r.err(req).code, Code::SecretInRequest, "{req:?}");
+        let e = r.engine.check(&r.target, req).unwrap_err();
+        r.engine.log_refused(&r.target, req, &ctx(), &e);
+    }
+    assert!(r.server.requests().is_empty());
+    let log = String::from_utf8_lossy(&r.log_bytes()).into_owned();
+    assert_eq!(log.matches("secret_in_request").count(), 6, "{log}");
+    let encoded = ferrum_vault::engine::url::encode_component(&b64);
+    for needle in [key.to_string(), b64.clone(), b64[4..b64.len() - 4].to_string(), encoded.clone(), encoded.to_lowercase(), b64.replace('+', "%2B")] {
+        assert!(!log.contains(&needle), "the log holds {needle}: {log}");
+    }
+    assert!(!log.contains("zq7canary") && !log.contains("%2B") && !log.contains("%2F"), "{log}");
+}
+
 #[test]
 fn policy_hooks() {
     let posts = vec!["/rest/api/3/search".to_string(), "/api/*/query".to_string()];

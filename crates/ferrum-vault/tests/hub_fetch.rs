@@ -80,6 +80,34 @@ fn needles(s: &str) -> Vec<String> {
     v
 }
 
+/// The forms the call log must not hold: [`needles`], and each base64 form percent-encoded
+/// as Ferrum encodes a query name or value (`%2B`, `%2F`, `%3D` break the base64 patterns;
+/// one decode gives them back). Not asked of responses: a server that sends a key under two
+/// encodings is past what masking claims.
+fn log_needles(s: &str) -> Vec<String> {
+    let mut v = needles(s);
+    let encoded: Vec<String> = v[6..].iter().map(|e| ferrum_vault::engine::url::encode_component(e)).filter(|e| !v.contains(e)).collect();
+    for e in encoded {
+        v.push(e.to_lowercase());
+        v.push(e);
+    }
+    v
+}
+
+/// The call log holds no form of any fixture key ([`log_needles`]).
+fn assert_log_clean(log: &[String]) {
+    let text = log.join("\n");
+    for n in 1..=3 {
+        let [(_, u), (_, p)] = keys(n);
+        for s in [u.clone(), p.clone(), format!("{u}:{p}")] {
+            for needle in log_needles(&s) {
+                assert!(!text.contains(&needle), "the log holds a form of a key ({needle}): {text}");
+            }
+        }
+    }
+    assert!(!text.contains("zq7canary"), "the log holds the canary: {text}");
+}
+
 /// Every needle of every fixture key and of each Basic pair.
 fn all_needles() -> Vec<String> {
     let mut v = Vec::new();
@@ -308,7 +336,7 @@ fn a_read_by_rule_runs_and_is_logged() {
     assert_eq!(got[0].header("x-team"), Some("core"));
     let log = f.log();
     assert!(log.iter().any(|l| l.contains(STAGE) && l.contains("read (allowed by rule)")), "{log:?}");
-    assert_no_needle("the log", &log.join("\n"));
+    assert_log_clean(&log);
     // HEAD reads too; its answer has no body.
     let v = ok(f.fetch(json!({"connection": STAGE, "method": "HEAD", "path": "/prompts"})));
     assert_eq!((v["status"].clone(), v["body"].clone()), (json!(200), Value::Null));
@@ -489,7 +517,7 @@ fn a_secret_in_the_request_is_refused() {
     assert!(f.server.requests().is_empty(), "nothing was sent");
     let log = f.log();
     assert!(log.iter().filter(|l| l.contains("secret_in_request")).count() >= 10, "{log:?}");
-    assert_no_needle("the log", &log.join("\n"));
+    assert_log_clean(&log);
 }
 
 /// The check runs over the agent's pieces as given, before Ferrum encodes
@@ -528,7 +556,72 @@ fn a_key_is_refused_before_ferrum_encodes_it() {
         assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST), "case {n}");
     }
     assert!(f.server.requests().is_empty(), "nothing was sent");
-    assert_no_needle("the log", &f.log().join("\n"));
+    assert_log_clean(&f.log());
+}
+
+/// `_method` as servers read it. A multipart part named
+/// `_method` (any Content-Type, any case, quoted or not); a form or query name that PHP turns
+/// into `_method` (`.`, a space and a stray `[` become `_`, leading spaces go); `;` as a form
+/// separator (Rack). JSON members stay exact.
+#[test]
+fn method_parameters_as_servers_read_them_are_writes() {
+    let mut f = Fx::new();
+    let text = |t: &str, ctype: &str| json!({"connection": STAGE, "method": "POST", "path": "/search", "body_text": t, "headers": {"content-type": ctype}});
+    let form = |t: &str| text(t, "application/x-www-form-urlencoded");
+    let multi = "multipart/form-data; boundary=b";
+    let query = |name: &str| json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {name: "DELETE"}});
+    let cases = vec![
+        text("--b\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nDELETE\r\n--b--\r\n", multi),
+        text("--b\r\nContent-Disposition: form-data; NAME=\"_METHOD\"\r\n\r\nDELETE\r\n--b--\r\n", multi),
+        text("--b\r\nContent-Disposition: form-data; name=_method\r\n\r\nDELETE\r\n--b--\r\n", multi),
+        text("--b\r\nContent-Disposition: form-data; name='_method'\r\n\r\nDELETE\r\n--b--\r\n", "text/plain"),
+        form("q=1&.method=DELETE"),
+        form("q=1&%20_method=DELETE"),
+        form("q=1&+.method=DELETE"),
+        form("q=1&[method=DELETE"),
+        form("q=1&%2Emethod=DELETE"),
+        form("q=1;_method=DELETE"),
+        form("q=1;.method=DELETE"),
+        query(".method"),
+        query(" _method"),
+        query("[method"),
+    ];
+    for (n, args) in cases.into_iter().enumerate() {
+        assert_eq!(err(f.fetch_as(ChatMode::ReadOnly, args.clone())).0, "read_only_mode", "case {n}");
+        assert_eq!(err(f.fetch_as(ChatMode::Asking, args)).1, NEEDS_CARD, "case {n}: not a read by rule");
+    }
+    assert!(f.server.requests().is_empty());
+    // Names that are not `_method` on any server keep a read a read; JSON members are exact.
+    for args in [
+        form("q=1&method=x&__method=y&_method_=z"),
+        json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {"q": 1, ".method": "DELETE", "method": "x"}}),
+        text("--b\r\nContent-Disposition: form-data; name=\"methods\"\r\n\r\nx\r\n--b--\r\n", multi),
+    ] {
+        assert_eq!(ok(f.fetch(args.clone()))["status"], 201, "{args}");
+    }
+}
+
+/// A request refused for carrying a key logs no path and no query, so
+/// neither the key nor a form Ferrum's encoding made of it (base64 percent-encoded) is in the
+/// call log, also with `log_query_values` on.
+#[test]
+fn a_refused_key_never_reaches_the_log() {
+    use base64::engine::general_purpose::STANDARD;
+    let mut f = Fx::with(false, |o| {
+        let mut t = catalogs(o);
+        t["log_query_values"] = json!(true);
+        t
+    });
+    let b64 = STANDARD.encode(&keys(2)[1].1);
+    assert!(b64.contains('+') && b64.contains('/'), "{b64}");
+    let q = |v: Value| json!({"connection": STAGE, "method": "GET", "path": "/x", "query": v});
+    for args in [q(json!({b64.clone(): "1"})), q(json!({"q": b64})), get(STAGE, &format!("/x/{}", b64.replace('+', "%2B")))] {
+        assert_eq!(err(f.fetch(args)).0, "secret_in_request");
+    }
+    let log = f.log();
+    assert_eq!(log.iter().filter(|l| l.contains("secret_in_request")).count(), 3, "{log:?}");
+    assert_log_clean(&log);
+    assert!(f.server.requests().is_empty());
 }
 
 /// `_method` (any case) as a query member, a form-body member or a JSON-body
