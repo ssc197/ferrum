@@ -345,6 +345,37 @@ fn a_landed_write_whose_stamp_cannot_be_read_is_a_write() {
     }
 }
 
+/// A rekey whose file landed but whose stamp cannot be read afterwards is a rekey that worked
+/// (the same rule as `a_landed_write_whose_stamp_cannot_be_read_is_a_write`): Ok, the handle uses
+/// the new key, the old passphrase no longer opens the file, and the next reload reads it again.
+/// Both kinds of rekey: a new passphrase (Change Passphrase) and the move to the key store.
+#[test]
+fn a_landed_rekey_whose_stamp_cannot_be_read_is_a_rekey() {
+    for to_store in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let first = sv("zq7canary first passphrase");
+        let second = sv("zq7canary second passphrase");
+        let mut a = VaultFile::create(d.path(), NewKey::Passphrase(&first, fast())).unwrap();
+        a.apply(vec![set("mcp:first", "value-one")]).unwrap();
+        test_after_landing(d.path(), Some(AfterLanding::StampUnreadable));
+        let r = if to_store { a.rekey(NewKey::KeyStore(&ks)) } else { a.rekey(NewKey::Passphrase(&second, fast())) };
+        r.expect("a landed rekey is a rekey");
+        let open_new = || if to_store { VaultFile::open(d.path(), Unlock::KeyStore(&ks)) } else { VaultFile::open(d.path(), Unlock::Passphrase(&second)) };
+        assert_eq!(a.kind(), if to_store { KeyKind::KeyStore } else { KeyKind::Passphrase });
+        assert_eq!(a.generation(), open_new().unwrap().generation(), "the handle holds what the file holds");
+        assert!(VaultFile::open(d.path(), Unlock::Passphrase(&first)).is_err(), "the old passphrase opens nothing");
+        // the unknown stamp: the next reload reads the file again, with the new key
+        assert!(a.reload_if_changed().unwrap(), "read again, never taken as unchanged");
+        assert!(!a.reload_if_changed().unwrap(), "known again after that read");
+        // the handle writes under the new key
+        a.apply(vec![set("mcp:second", "value-two")]).unwrap();
+        let c = open_new().unwrap();
+        assert_eq!(c.get(&id("mcp:first")).unwrap().expose(), "value-one");
+        assert_eq!(c.get(&id("mcp:second")).unwrap().expose(), "value-two");
+    }
+}
+
 #[test]
 fn reload_on_a_changed_file() {
     let d = tempfile::tempdir().unwrap();

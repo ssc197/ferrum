@@ -448,12 +448,13 @@ const UNKNOWN_STAMP: Stamp = Stamp { len: u64::MAX, modified: None, id: None };
 pub enum AfterLanding {
     /// The stamp of the new file cannot be read.
     StampUnreadable,
-    /// The write reports a failure (this handle keeps what it had before the write).
+    /// The write reports a failure (this handle keeps what it had before the write). A write
+    /// of the vault's entries only: [`VaultFile::rekey`] takes the hook and ignores this.
     ReportFailure,
 }
 
 /// Tests (`test-hooks` only): set what the next write in the vault folder `dir` meets once its
-/// file has landed, or nothing (`None`).
+/// file has landed, or nothing (`None`). A rekey is such a write too.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn test_after_landing(dir: &Path, what: Option<AfterLanding>) {
@@ -1129,12 +1130,7 @@ impl VaultFile {
         let bytes = seal(&self.key, &self.header, &next)?;
         write_atomic(&self.dir, VAULT_FILE, &bytes)?;
         #[cfg(feature = "test-hooks")]
-        let hook = {
-            let mut g = AFTER_LANDING.lock().unwrap_or_else(|e| e.into_inner());
-            let w = g.iter().find(|(d, _)| *d == self.dir).map(|(_, w)| *w);
-            g.retain(|(d, _)| *d != self.dir);
-            w
-        };
+        let hook = take_after_landing(&self.dir);
         #[cfg(feature = "test-hooks")]
         if hook == Some(AfterLanding::ReportFailure) {
             return Err(VaultFileError::Io(io::Error::other("refused by the test after the write landed")));
@@ -1194,11 +1190,28 @@ impl VaultFile {
                 self.header = header;
             }
         }
-        self.stamp = read_file(&self.dir.join(VAULT_FILE))?.1;
+        // The new file landed and this handle's key and header are the new ones: the rekey
+        // succeeded. As in `write_next`, a stamp that cannot be read is
+        // unknown, so the next use reads the file again; an error here would report a landed
+        // change of key as failed (the caller would keep the old passphrase in mind).
+        let stamp = read_file(&self.dir.join(VAULT_FILE)).map(|r| r.1);
+        #[cfg(feature = "test-hooks")]
+        let stamp = if take_after_landing(&self.dir) == Some(AfterLanding::StampUnreadable) { Err(VaultFileError::Io(io::Error::other("refused by the test"))) } else { stamp };
+        self.stamp = stamp.unwrap_or(UNKNOWN_STAMP);
         self.plain = next;
         self.writes += 1;
         Ok(())
     }
+}
+
+/// Tests (`test-hooks` only): what the write that just landed in `dir` meets, taken once
+/// ([`test_after_landing`]).
+#[cfg(feature = "test-hooks")]
+fn take_after_landing(dir: &Path) -> Option<AfterLanding> {
+    let mut g = AFTER_LANDING.lock().unwrap_or_else(|e| e.into_inner());
+    let w = g.iter().find(|(d, _)| d == dir).map(|(_, w)| *w);
+    g.retain(|(d, _)| d != dir);
+    w
 }
 
 /// Now, in nanoseconds since the Unix epoch (0 before it).
