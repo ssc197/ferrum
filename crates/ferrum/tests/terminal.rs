@@ -631,3 +631,238 @@ fn without_a_symbol_font_the_cell_is_empty_and_the_hint_shows_once() {
         "Your prompt uses symbols this font does not have. Install a Nerd Font or set terminal.integrated.fontFamily."
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Pins of the view's behaviour before its grid, input and resize code moved into
+// `terminal::surface::Surface`. Each one passed on the code before
+
+/// The JSON keys of an object, sorted.
+fn keys(v: &Value) -> Vec<String> {
+    let mut k: Vec<String> = v.as_object().unwrap_or_else(|| panic!("not an object: {v}")).keys().cloned().collect();
+    k.sort();
+    k
+}
+
+#[test]
+fn the_panel_dump_keeps_every_key() {
+    let e = env();
+    let o = run(&e, &format!("{PRELUDE}type echo DUMP-$((1+1))\\n\nwait-term 10000 \\nDUMP-2"), &["--no-render"]);
+    ok(&o);
+    let s = &o.state["panelViews"][1]["state"];
+    assert_eq!(keys(s), ["active", "find", "glyphs", "killButtons", "listRows", "paints", "screen", "symbolHint", "tabs"]);
+    assert_eq!(keys(&s["find"]), ["match", "open", "query", "rect"]);
+    assert_eq!(
+        keys(o.tab(0)),
+        ["altScreen", "cols", "cwd", "exited", "lost", "pid", "ptyCols", "ptyRows", "remote", "rows", "scrollOffset", "selection", "task", "title", "visibility", "wakes"]
+    );
+    assert_eq!(o.tab(0)["visibility"], "Visible");
+    assert_eq!(o.tab(0)["remote"], false);
+    assert!(o.tab(0)["pid"].as_u64().unwrap() > 0);
+    assert_eq!((o.tab(0)["cols"].clone(), o.tab(0)["rows"].clone()), (o.tab(0)["ptyCols"].clone(), o.tab(0)["ptyRows"].clone()));
+    assert!(s["screen"].as_array().unwrap().iter().any(|l| l == "DUMP-2"), "{}", s["screen"]);
+}
+
+/// `bash paste.sh <on|off> <bytes>`: bracketed paste asked for (`on`) or not, then the next
+/// `<bytes>` bytes of input as hex on one line.
+const PASTE_SH: &str = r#"[ "$1" = on ] && printf '\033[?2004h'
+stty -icanon -echo -icrnl min 1
+echo "READY-$1"
+timeout --foreground 5 dd bs=1 count="$2" 2>/dev/null > "$3"
+stty sane
+[ "$1" = on ] && printf '\033[?2004l'
+echo; printf 'HEX-%s=' "$1"; od -An -tx1 "$3" | tr -d ' \n'; echo; echo "DONE-$1"
+"#;
+
+#[test]
+fn paste_strips_escape_and_brackets_when_asked() {
+    let e = env();
+    std::fs::write(e.root.join("paste.sh"), PASTE_SH).unwrap();
+    let sh = e.root.join("paste.sh");
+    // The clipboard gets "a ESC [31m b LF c" from an untitled editor (the terminal is not open
+    // yet), then each paste goes to a program that reads raw bytes.
+    let o = run(
+        &e,
+        &format!(
+            "cmd workbench.action.files.newUntitledFile\ntext a\x1b[31mb\nkey enter\ntext c\nkey ctrl+a\nkey ctrl+c\n\
+             {PRELUDE}type bash {sh} on 20 {on}\\n\nwait-term 10000 \\nREADY-on\nkey ctrl+shift+v\nwait-term 10000 \\nDONE-on\n\
+             type clear; bash {sh} off 9 {off}\\n\nwait-term 10000 READY-off\nkey ctrl+shift+v\nwait-term 10000 DONE-off",
+            sh = sh.display(),
+            on = e.root.join("on.bin").display(),
+            off = e.root.join("off.bin").display(),
+        ),
+        &["--no-render"],
+    );
+    ok(&o);
+    let on = std::fs::read(e.root.join("on.bin")).unwrap();
+    let off = std::fs::read(e.root.join("off.bin")).unwrap();
+    // Asked for: inside the brackets, without the ESC that could end them early.
+    assert_eq!(on, b"\x1b[200~a[31mb\nc\x1b[201~", "{:?}", String::from_utf8_lossy(&on));
+    // Not asked for: the text as typed (line feeds as carriage returns), ESC and all.
+    assert_eq!(off, b"a\x1b[31mb\rc", "{:?}", String::from_utf8_lossy(&off));
+}
+
+/// A fake opener (`xdg-open`, and `open` for macOS) first on `PATH`: each target it is given
+/// is appended to the returned log, one per line. Returns (`PATH`, log).
+fn fake_opener(e: &Env) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = e.root.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = e.root.join("opened.txt");
+    for name in ["xdg-open", "open"] {
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()), log)
+}
+
+/// The lines of the fake opener's log once it holds `n` of them (or its lines at the deadline).
+fn opened(log: &Path, n: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let lines: Vec<String> = std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_string).collect();
+        if lines.len() >= n || std::time::Instant::now() >= deadline {
+            return lines;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+const ONLY_HTTP: &str = "Only http and https links can be opened from the terminal.";
+
+#[test]
+fn a_file_or_javascript_link_does_not_open_and_https_passes_the_check() {
+    let e = env();
+    let (path, log) = fake_opener(&e);
+    // Row 0, OSC 8 links: FILELINK (cols 0-7, file:), JSLINK (9-14, javascript:), MAILLINK
+    // (16-23, mailto:), HTTPSLINK (25-33, https:); then a plain file:///etc/passwd (35-52).
+    std::fs::write(
+        e.root.join("links.sh"),
+        r#"printf '\033]8;;file:///etc/passwd\033\\FILELINK\033]8;;\033\\ \033]8;;javascript:alert(1)\033\\JSLINK\033]8;;\033\\ \033]8;;mailto:a@example.org\033\\MAILLINK\033]8;;\033\\ \033]8;;https://example.org/pin\033\\HTTPSLINK\033]8;;\033\\ file:///etc/passwd\n'; echo LINKS-DONE
+"#,
+    )
+    .unwrap();
+    let o = run_env(
+        &e,
+        &format!(
+            "cmd workbench.action.toggleMaximizedPanel\n{PRELUDE}type clear; bash {}\\n\nwait-term 10000 \\nLINKS-DONE\n\
+             tctrlclick 0 3\nassert-state /notifications []\ntctrlclick 0 11\nassert-state /notifications []\n\
+             tctrlclick 0 19\nassert-state /notifications [\"{ONLY_HTTP}\"]\ncmd notifications.clearAll\n\
+             tctrlclick 0 40\nassert-state /notifications [\"{ONLY_HTTP}\"]\ncmd notifications.clearAll\n\
+             tctrlmove 0 28\nassert-state /statusById/terminal.link \"Ctrl+Click to open: https://example.org/pin  (shown as \\\"HTTPSLINK\\\")\"\n\
+             tctrlclick 0 28\nassert-state /notifications []",
+            e.root.join("links.sh").display()
+        ),
+        &["--no-render"],
+        &[("PATH", &path)],
+    );
+    ok(&o);
+    // Only the https target reached the opener, exactly as the program gave it: the file: and
+    // javascript: targets are not links at all, mailto: and the plain file: URL are refused.
+    assert_eq!(opened(&log, 1), ["https://example.org/pin"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(opened(&log, 1), ["https://example.org/pin"]);
+}
+
+#[test]
+fn the_osc52_notice_is_shown_once() {
+    let e = env();
+    // Two clipboard writes with different payloads, then a clipboard read whose answer (none)
+    // the program counts.
+    std::fs::write(
+        e.root.join("osc52.sh"),
+        "printf '\\033]52;c;emZ3cGF5bG9hZC1vbmU=\\a'\necho FIRST-SENT\nread -r _\nprintf '\\033]52;c;emZ3cGF5bG9hZC10d28=\\a'\nprintf '\\033]52;c;?\\a'\nstty -icanon -echo min 0 time 10\nn=$(head -c 100 | wc -c)\nstty sane\necho \"READ-BYTES=$n\"\n",
+    )
+    .unwrap();
+    let o = run(
+        &e,
+        &format!(
+            "cmd workbench.action.files.newUntitledFile\ntext KEEP-CLIP-77\nkey ctrl+a\nkey ctrl+c\n\
+             {PRELUDE}type bash {}\\n\nwait-term 10000 \\nFIRST-SENT\nwait-for 10000 /notifications/0 contains \"OSC 52\"\n\
+             cmd notifications.clearAll\ntype \\n\nwait-term 10000 \\nREAD-BYTES=\nwait 300\nassert-state /notifications []\n\
+             type echo PASTED:\nkey ctrl+shift+v\nkey enter\nwait-term 10000 \\nPASTED:KEEP-CLIP-77",
+            e.root.join("osc52.sh").display()
+        ),
+        &["--no-render"],
+    );
+    ok(&o);
+    // The notice never carries the payload; the read was not answered.
+    let screen = o.state["panelViews"][1]["state"]["screen"].to_string();
+    assert!(screen.contains("READ-BYTES=0"), "{screen}");
+    assert!(!o.stderr.contains("emZ3") && !o.stderr.contains("zq7payload"), "{}", o.stderr);
+}
+
+/// The `/layout/panel` rect of a 1000x600 window with the panel shown (no shell started).
+fn panel_rect(e: &Env) -> [f64; 4] {
+    let o = run(e, "cmd workbench.actions.view.problems\nsettle", &["--no-render", "--size", "1000x600"]);
+    ok(&o);
+    let r = o.state["layout"]["panel"].as_array().expect("layout.panel").iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    [r[0], r[1], r[2], r[3]]
+}
+
+#[test]
+fn mouse_reporting_pairs_press_and_release() {
+    let e = env();
+    let p = panel_rect(&e);
+    // Press in the middle of the terminal, release above the panel (over the editor).
+    let (x, y_in, y_out) = (p[0] + p[2] * 0.3, p[1] + p[3] * 0.6, p[1] - 40.0);
+    assert!(y_out > 0.0, "{p:?}");
+    std::fs::write(
+        e.root.join("mouse.sh"),
+        "printf '\\033[?1000h\\033[?1006h'\nstty raw -echo\nprintf 'MOUSE-READY\\r\\n'\ntimeout --foreground 3 cat > \"$1\"\nstty sane\nprintf '\\033[?1000l\\033[?1006l'\necho MOUSE-DONE\n",
+    )
+    .unwrap();
+    let out = e.root.join("mouse.bin");
+    let o = run(
+        &e,
+        &format!(
+            "{PRELUDE}type bash {} {}\\n\nwait-term 10000 MOUSE-READY\nmousedown {x} {y_in}\nmouseup {x} {y_out}\nwait-term 10000 MOUSE-DONE",
+            e.root.join("mouse.sh").display(),
+            out.display()
+        ),
+        &["--no-render", "--size", "1000x600"],
+    );
+    ok(&o);
+    let got = String::from_utf8_lossy(&std::fs::read(&out).unwrap()).into_owned();
+    // SGR: ESC [ < 0 ; col ; row M (press), ... m (release).
+    let ev: Vec<&str> = got.split('\x1b').filter(|s| !s.is_empty()).collect();
+    assert_eq!(ev.len(), 2, "{got:?}");
+    assert!(ev[0].starts_with("[<0;") && ev[0].ends_with('M'), "{got:?}");
+    assert!(ev[1].starts_with("[<0;") && ev[1].ends_with('m'), "{got:?}");
+    let row = |s: &str| s.trim_end_matches(['M', 'm']).rsplit(';').next().unwrap().parse::<u32>().unwrap();
+    // The release was outside the grid: reported at its clamped top row.
+    assert_eq!(row(ev[1]), 1, "{got:?}");
+    assert!(row(ev[0]) > 1, "{got:?}");
+}
+
+/// `bash winch.sh <stop file>`: counts SIGWINCH until the stop file exists.
+const WINCH_SH: &str = r#"n=0
+trap 'n=$((n+1))' WINCH
+echo WINCH-READY
+while [ ! -e "$1" ]; do :; done
+echo "WINCH-COUNT=$n"
+"#;
+
+#[test]
+fn a_resize_is_debounced() {
+    let e = env();
+    std::fs::write(e.root.join("winch.sh"), WINCH_SH).unwrap();
+    let stop = e.root.join("stop");
+    // Three window widths within a few milliseconds (no wake in between): the first is applied
+    // at once (no resize for 150 ms before it), the next two become one, 70 ms later.
+    let o = run(
+        &e,
+        &format!(
+            "{PRELUDE}type bash {} {}\\n\nwait-term 10000 WINCH-READY\nwait 300\nresize 1000 600\nresize 1040 600\nresize 1080 600\nwait 500\nwrite-file {} x\nwait-term 10000 \\nWINCH-COUNT=",
+            e.root.join("winch.sh").display(),
+            stop.display(),
+            stop.display()
+        ),
+        &["--no-render", "--size", "900x600"],
+    );
+    ok(&o);
+    let screen = o.state["panelViews"][1]["state"]["screen"].to_string();
+    assert!(screen.contains("WINCH-COUNT=2"), "{screen}");
+    // The pty has the last size.
+    assert_eq!((o.tab(0)["cols"].clone(), o.tab(0)["rows"].clone()), (o.tab(0)["ptyCols"].clone(), o.tab(0)["ptyRows"].clone()));
+}

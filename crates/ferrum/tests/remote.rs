@@ -431,6 +431,69 @@ fn local_terminal_beside_the_remote_one() {
     assert!(r.state["panelViews"][1]["state"]["tabs"][0]["title"].as_str().unwrap().ends_with("(local)"));
 }
 
+/// Pin (terminal agents): a remote terminal answers selection queries later; the copy
+/// finishes when the answer arrives (the clipboard and the dump's `selection`).
+#[test]
+fn a_remote_terminals_copy_and_selection_arrive_through_the_query() {
+    let e = env();
+    record_remote_trust(&e, false);
+    let r = run(
+        &e,
+        "cmd workbench.action.toggleMaximizedPanel\ncmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+         type export PS1='R> '\\n\nwait-term 10000 R>\ntype clear; echo CLR-DONE\\n\nwait-term 10000 CLR-DONE\\nR>\n\
+         type echo RCOPY-123\\n\nwait-term 10000 \\nRCOPY-123\ntdblclick 2 3\nkey ctrl+shift+c\n\
+         wait-for 10000 /panelViews/1/state/tabs/0/selection == \"RCOPY-123\"\n\
+         type echo\nkey space\nkey ctrl+shift+v\nkey enter\nwait-term 10000 \\nRCOPY-123\\nR> echo RCOPY-123\\nRCOPY-123",
+    );
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    assert_eq!(r.state["panelViews"][1]["state"]["tabs"][0]["remote"], true);
+}
+
+/// Pin (terminal agents): a remote terminal's link answers go through the same check
+/// as a local one: a mailto: target is refused with the notice, an https: one is opened (by a
+/// fake opener first on `PATH`, which records it).
+#[test]
+fn a_remote_terminals_link_answers_open_only_http() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    record_remote_trust(&e, false);
+    let bin = e.root.join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = e.root.join("opened.txt");
+    for name in ["xdg-open", "open"] {
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    // Row 0: MAILLINK (cols 0-7, mailto:), HTTPSLINK (9-17, https:), both OSC 8.
+    std::fs::write(
+        e.ws.join("links.sh"),
+        r#"printf '\033]8;;mailto:a@example.org\033\\MAILLINK\033]8;;\033\\ \033]8;;https://example.org/rpin\033\\HTTPSLINK\033]8;;\033\\\n'; echo LINKS-DONE
+"#,
+    )
+    .unwrap();
+    let only = "Only http and https links can be opened from the terminal.";
+    let script = format!(
+        "cmd workbench.action.toggleMaximizedPanel\ncmd workbench.action.terminal.toggleTerminal\nwait-for 20000 /panelViews/1/state/tabs/0/pid > 0\n\
+         type export PS1='R> '\\n\nwait-term 10000 R>\ntype clear; sh links.sh\\n\nwait-term 10000 \\nLINKS-DONE\n\
+         tctrlclick 0 3\nwait-for 10000 /notifications contains \"{only}\"\ncmd notifications.clearAll\n\
+         tctrlmove 0 12\nwait-for 10000 /statusById/terminal.link == \"Ctrl+Click to open: https://example.org/rpin  (shown as \\\"HTTPSLINK\\\")\"\n\
+         tctrlclick 0 12\nwait 500\nassert-state /notifications []"
+    );
+    let r = run_full(&e, &script, &[], None, &[("PATH", &path)], true);
+    assert_eq!(r.code, 0, "{}", tail(&r.err));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let lines = loop {
+        let l: Vec<String> = std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_string).collect();
+        if !l.is_empty() || std::time::Instant::now() >= deadline {
+            break l;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(lines, ["https://example.org/rpin"]);
+}
+
 /// Screenshots for review (`FERRUM_REMOTE_SHOTS=<dir> cargo test -p ferrum --test remote
 /// screenshots -- --ignored`): the remote indicator with explorer + terminal, the remote
 /// menu, the disconnected banner.
