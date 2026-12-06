@@ -951,6 +951,7 @@ dependencies = [
  "ferrum-text",
  "ferrum-vault",
  "ferrum-workspace",
+ "libc",
  "libloading",
  "log",
  "serde_json",

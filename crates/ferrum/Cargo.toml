@@ -43,6 +43,11 @@ tree-sitter = "0.27"
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 libloading = "0.8"
 
+# The fake terminal agent (src/bin/ferrum-fake-term-agent.rs, a test program) and the term_env
+# test harness: tty size, raw mode, signals.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 
