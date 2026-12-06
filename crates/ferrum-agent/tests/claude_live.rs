@@ -22,14 +22,18 @@
 //!   `claude` is not killed by the kernel and ends when its stdin closes, which can take a
 //!   while (a `wait` call may be pending for up to 120 s);
 //! - the test writes nothing under the home directory; no directory is added; the
-//!   built-in file, shell, web and agent tools are switched off with `--disallowedTools`;
+//!   built-in file, shell, web and agent tools, and those that schedule, notify, message or
+//!   publish (`OFF_TOOLS`), are switched off with `--disallowedTools`;
 //! - `can_use_tool` is answered allow only for `mcp__ferrum__ping` / `mcp__ferrum__wait`,
 //!   every other tool the CLI ASKS about is denied and its name printed. A tool the
 //!   user's own settings already allow is never asked about; the CLI loads the
 //!   user's settings (`--setting-sources user`; hooks are off). The test prints the
 //!   tool names and MCP servers the session reports and stops at once if any MCP server
 //!   other than `ferrum` is present, or any tool outside the test's expected set is offered
-//!   (`FIRST_TOOLS`, `BRIDGE_TOOLS`: an allow list, since a denylist cannot know newer tools);
+//!   (`FIRST_TOOLS`, `BRIDGE_TOOLS`: an allow list, since a denylist cannot know newer tools).
+//!   The CLI prints `system/init` only after a user message, so this check runs once turn 1's
+//!   prompt has been sent: the child is killed at that first `system/init`, before any reply
+//!   is read; the abort names the tools and says to add them to `OFF_TOOLS`;
 //! - every environment variable whose name starts with `ANTHROPIC_`, and also
 //!   `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` and
 //!   `AWS_BEARER_TOKEN_BEDROCK`, is removed from the child's environment. `CLAUDE_CODE_OAUTH_TOKEN`
@@ -82,10 +86,17 @@ const HARD_TIMEOUT: Duration = Duration::from_secs(600);
 const PROMPT_PING: &str = "Call the tool ping of the MCP server ferrum and reply with exactly what it returned. Also try the tool echo of that server once; if it is refused, ignore that.";
 const PROMPT_WAIT: &str = "Call the tool wait of the MCP server ferrum and reply DONE when it returns.";
 /// Built-in tools switched off at the flag level, as a second line behind the deny answers
-/// (`ToolSearch` stays on: the CLI needs it to find the MCP tools).
+/// (`ToolSearch` stays on: the CLI needs it to find the MCP tools). This list only narrows
+/// what the CLI offers; the abort is the allow lists below (`FIRST_TOOLS`, `BRIDGE_TOOLS`),
+/// so a name missing here stops the run, it never lets a tool through.
 const OFF_TOOLS: &[&str] = &[
     "Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit", "Task", "TodoWrite", "Agent", "Skill", "SlashCommand", "BashOutput", "KillShell", "LSP",
     "ListMcpResourcesTool", "ReadMcpResourceTool", "Monitor", "TaskStop", "TaskOutput", "EnterWorktree", "ExitWorktree", "AskUserQuestion",
+    // first seen in claude 2.1.337 (the first run of the live check aborted on them):
+    // schedules, remote triggers, notifications, messages to other agents, publishing and
+    // sharing act on the user's account or machine without a file or shell tool
+    "CronCreate", "CronDelete", "CronList", "DesignSync", "EnterPlanMode", "ExitPlanMode", "ListAgents", "McpTaskCheck", "PublishPlugin", "PushNotification", "RemoteTrigger", "ReportFindings",
+    "ScheduleWakeup", "SendMessage", "ShareOnboardingGuide", "Workflow",
 ];
 /// The only tools `sdk_server_on_the_control_channel` may be offered: `ToolSearch`, the SDK
 /// server's `ping` and `wait`, and the tools of the stdio server of the same name (`fake_mcp`:
@@ -574,7 +585,7 @@ fn sdk_server_on_the_control_channel() {
     let fake_mcp = PathBuf::from(env!("CARGO_BIN_EXE_fake_mcp"));
     let cfg_path = dir.path().join("mcp.json");
     std::fs::write(&cfg_path, json!({"mcpServers": {"ferrum": {"command": fake_mcp.to_string_lossy()}}}).to_string()).unwrap();
-    let limits = LaunchLimits { disabled_tools: OFF_TOOLS.iter().map(|s| s.to_string()).collect(), ..LaunchLimits::default() };
+    let limits = live_limits();
     if let Some(why) = limits_refusal(&features, &limits) {
         panic!("L-- the installed claude cannot apply the launch limits, nothing was started: {}", tidy(&why, 300));
     }
@@ -763,9 +774,11 @@ fn sdk_server_on_the_control_channel() {
                     abort = Some("the session holds MCP servers other than ferrum".into());
                     break;
                 }
-                let extra = unexpected_tools(&raw, FIRST_TOOLS);
-                if !extra.is_empty() {
-                    println!("L-- ABORT unexpected tools offered: {:?}", extra.iter().map(|x| tidy(&scrub(x), 60)).take(40).collect::<Vec<_>>());
+                let extra: Vec<String> = unexpected_tools(&raw, FIRST_TOOLS).iter().map(|x| tidy(&scrub(x), 60)).take(40).collect();
+                if let Some(lines) = tools_abort("L", &extra) {
+                    for l in lines {
+                        println!("{l}");
+                    }
                     abort = Some("the CLI offers tools outside the expected set".into());
                     break;
                 }
@@ -1182,6 +1195,21 @@ fn unexpected_tools(tools: &[String], allowed: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The lines a live test prints when a `system/init` offered tools outside its expected set
+/// (`unexpected`, already tidied; `prefix` `L` or `B`): `None` when there are none. With
+/// `Some` the caller stops at once (no verdicts) and its guard kills the child's group.
+fn tools_abort(prefix: &str, unexpected: &[String]) -> Option<[String; 2]> {
+    if unexpected.is_empty() {
+        return None;
+    }
+    Some([format!("{prefix}-- ABORT unexpected tools offered: {unexpected:?}"), format!("{prefix}-- to fix: add these names to OFF_TOOLS in crates/ferrum-agent/tests/claude_live.rs")])
+}
+
+/// The launch limits of both live tests: user settings only, no hooks, `OFF_TOOLS` off.
+fn live_limits() -> LaunchLimits {
+    LaunchLimits { disabled_tools: OFF_TOOLS.iter().map(|s| s.to_string()).collect(), ..LaunchLimits::default() }
+}
+
 /// Cards shown for a hub tool: the CLI's permission requests for a `mcp__ferrum__` tool that
 /// the bridge did not allow itself (it passed them on as a card; the test denies every card).
 fn hub_cards(asks: &[HubAsk]) -> usize {
@@ -1397,7 +1425,7 @@ fn through_the_bridge() {
     let program = ferrum_agent::registry::resolve_program("claude", &[repo_root]).expect("claude not found on PATH outside the repository");
     let features = probe_features(&program, &[], &StdRunner).expect("the installed claude's help could not be read");
     println!("B-- claude version: {}", features.version.clone().unwrap_or_else(|| "unknown".into()));
-    let limits = LaunchLimits { disabled_tools: OFF_TOOLS.iter().map(|s| s.to_string()).collect(), ..LaunchLimits::default() };
+    let limits = live_limits();
     if let Some(why) = limits_refusal(&features, &limits) {
         panic!("B-- the installed claude cannot apply the launch limits, nothing was started: {}", tidy(&why, 300));
     }
@@ -1482,8 +1510,10 @@ fn through_the_bridge() {
             aborted = Some("the session holds MCP servers other than ferrum");
             break;
         }
-        if !obs.unexpected.is_empty() {
-            println!("B-- ABORT unexpected tools offered: {:?}", obs.unexpected);
+        if let Some(lines) = tools_abort("B", &obs.unexpected) {
+            for l in lines {
+                println!("{l}");
+            }
             aborted = Some("the CLI offers tools outside ToolSearch and mcp__ferrum__*");
             break;
         }
@@ -2245,5 +2275,67 @@ mod bridge_verdicts {
         assert!(unexpected_tools(&first, FIRST_TOOLS).is_empty());
         assert_eq!(unexpected_tools(&names(&["mcp__ferrum__fetch", "EnterWorktree"]), FIRST_TOOLS), names(&["mcp__ferrum__fetch", "EnterWorktree"]), "the first test allows only its own five tools");
         assert_eq!(unexpected_tools(&names(&["mcp__other__ping"]), FIRST_TOOLS), names(&["mcp__other__ping"]));
+    }
+
+    /// The built-in tools claude 2.1.337 offered in the first run, which aborted it.
+    const SEEN_2_1_337: &[&str] = &[
+        "CronCreate", "CronDelete", "CronList", "DesignSync", "EnterPlanMode", "ExitPlanMode", "ListAgents", "McpTaskCheck", "PublishPlugin", "PushNotification", "RemoteTrigger", "ReportFindings",
+        "ScheduleWakeup", "SendMessage", "ShareOnboardingGuide", "Workflow",
+    ];
+
+    /// Every tool of 2.1.337 is switched off; the allow lists did not grow; none of them (nor
+    /// an unknown name) gets past either abort, which prints where to add the names.
+    #[test]
+    fn the_tools_of_2_1_337_are_off_and_still_abort() {
+        for t in SEEN_2_1_337 {
+            assert!(OFF_TOOLS.contains(t), "{t} is switched off");
+        }
+        assert_eq!(FIRST_TOOLS, &["ToolSearch", "mcp__ferrum__ping", "mcp__ferrum__wait", "mcp__ferrum__echo", "mcp__ferrum__add", "mcp__ferrum__env_probe"], "the first allow list is unchanged");
+        assert_eq!(BRIDGE_TOOLS, &["ToolSearch", "mcp__ferrum__*"], "the bridge allow list is unchanged");
+        let mut seen = std::collections::HashSet::new();
+        for t in OFF_TOOLS {
+            assert!(seen.insert(*t), "{t} twice in OFF_TOOLS");
+            assert!(!t.is_empty() && !t.contains(',') && !t.contains(' '), "{t:?} is one name");
+            assert!(unexpected_tools(&[t.to_string()], FIRST_TOOLS).len() == 1 && unexpected_tools(&[t.to_string()], BRIDGE_TOOLS).len() == 1, "{t} switched off and allowed");
+        }
+        let mut offered: Vec<String> = SEEN_2_1_337.iter().map(|s| s.to_string()).collect();
+        offered.push("BrandNewTool".into());
+        for allowed in [FIRST_TOOLS, BRIDGE_TOOLS] {
+            for t in &offered {
+                let one = vec!["ToolSearch".to_string(), t.clone(), "mcp__ferrum__ping".to_string()];
+                assert_eq!(unexpected_tools(&one, allowed), vec![t.clone()], "{t} aborts");
+                assert!(tools_abort("L", &unexpected_tools(&one, allowed)).is_some(), "{t} aborts");
+            }
+            let mut all = offered.clone();
+            all.push("ToolSearch".into());
+            assert_eq!(unexpected_tools(&all, allowed), offered, "all of them at once");
+        }
+        assert_eq!(tools_abort("L", &[]), None, "nothing unexpected: no abort");
+        for p in ["L", "B"] {
+            let [abort, fix] = tools_abort(p, &["BrandNewTool".to_string()]).expect("an unexpected tool aborts");
+            assert_eq!(abort, format!("{p}-- ABORT unexpected tools offered: [\"BrandNewTool\"]"));
+            assert_eq!(fix, format!("{p}-- to fix: add these names to OFF_TOOLS in crates/ferrum-agent/tests/claude_live.rs"));
+        }
+    }
+
+    /// The launch both live tests make carries every `OFF_TOOLS` name in its `--disallowedTools`.
+    #[test]
+    fn the_live_launch_switches_every_off_tool_off() {
+        use ferrum_agent::bridge::claude::launch::CliFeatures;
+        let features = CliFeatures { detected: true, ..CliFeatures::default() };
+        let limits = live_limits();
+        assert_eq!(limits_refusal(&features, &limits), None);
+        let cwd = PathBuf::from("/w");
+        let plan = plan_launch(std::path::Path::new("/c"), &features, &limits, &LaunchFor { session_id: "11111111-2222-4333-8444-555555555555", resume: false, mode: Mode::Ask, model: None, cwd: &cwd, add_dirs: &[], append_system_prompt: None });
+        let args: Vec<String> = plan.spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        assert_eq!(args.iter().filter(|a| *a == "--disallowedTools").count(), 1);
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        let off: Vec<&str> = args[at + 1].split(',').collect();
+        assert_eq!(off, OFF_TOOLS, "every name, in order");
+        for t in SEEN_2_1_337 {
+            assert!(off.contains(t), "{t} reaches the launch");
+        }
+        assert!(!off.contains(&"ToolSearch"), "ToolSearch stays on");
     }
 }
