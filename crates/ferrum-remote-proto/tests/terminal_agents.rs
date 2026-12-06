@@ -12,6 +12,10 @@ fn p(s: &str) -> RemotePath {
     RemotePath::parse(s).unwrap()
 }
 
+fn launch(items: &[&str]) -> msg::LaunchW {
+    msg::LaunchW(items.iter().map(|a| Bytes(a.as_bytes().to_vec())).collect())
+}
+
 fn plain() -> msg::OpenTerminal {
     msg::OpenTerminal {
         shell: Some("/bin/sh".into()),
@@ -27,6 +31,7 @@ fn plain() -> msg::OpenTerminal {
         expect: None,
         gate: None,
         notify: false,
+        expect_launch: msg::LaunchW::default(),
     }
 }
 
@@ -36,6 +41,7 @@ fn agent() -> msg::OpenTerminal {
         expect: Some(p("/usr/local/bin/gemini")),
         gate: Some(msg::AgentGateW { tag: "term:gemini terminal 0123abcd".into(), accepted: Some(Bytes(vec![9; 32])), once: true, decision: 41 }),
         notify: true,
+        expect_launch: launch(&["/usr/bin/node", "/usr/lib/node_modules/@google/gemini-cli/dist/index.js"]),
         ..plain()
     }
 }
@@ -97,7 +103,7 @@ fn open_terminal_round_trips_with_the_new_fields() {
 fn an_older_open_terminal_decodes_with_defaults() {
     let old = old_of(&agent());
     let new: msg::OpenTerminal = wire::from_slice(&wire::to_vec(&old)).unwrap();
-    assert_eq!(new, msg::OpenTerminal { agent_host: 0, expect: None, gate: None, notify: false, ..agent() });
+    assert_eq!(new, msg::OpenTerminal { agent_host: 0, expect: None, gate: None, notify: false, expect_launch: msg::LaunchW::default(), ..agent() });
     // the same through the message layer: an older client's `OpenTerminal` is a plain terminal
     let mut enc = Vec::new();
     wire::Wire::put(&0x0109u16, &mut enc);
@@ -106,7 +112,7 @@ fn an_older_open_terminal_decodes_with_defaults() {
 }
 
 fn plain_like(o: &msg::OpenTerminal) -> msg::OpenTerminal {
-    msg::OpenTerminal { agent_host: 0, expect: None, gate: None, notify: false, ..o.clone() }
+    msg::OpenTerminal { agent_host: 0, expect: None, gate: None, notify: false, expect_launch: msg::LaunchW::default(), ..o.clone() }
 }
 
 #[test]
@@ -135,8 +141,8 @@ fn the_old_bytes_are_unchanged_and_the_new_fields_trail() {
     let o = plain();
     let (new, old) = (wire::to_vec(&o), wire::to_vec(&old_of(&o)));
     assert!(body(&new).starts_with(body(&old)));
-    // agent_host u32 0, expect None, gate None, notify false
-    assert_eq!(&body(&new)[body(&old).len()..], &[0, 0, 0, 0, 0, 0, 0]);
+    // agent_host u32 0, expect None, gate None, notify false, expect_launch: no items
+    assert_eq!(&body(&new)[body(&old).len()..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let e = msg::TermEventW { kind: 0, text: "t".into(), code: Some(3), bytes: 1, path: None, title: String::new() };
     let (new, old) = (wire::to_vec(&e), wire::to_vec(&OldTermEventW { kind: 0, text: "t".into(), code: Some(3), bytes: 1, path: None }));
     assert!(body(&new).starts_with(body(&old)));
@@ -186,8 +192,8 @@ fn adjacent_versions_are_compatible() {
 #[test]
 fn a_malformed_new_field_is_invalid_not_half_read() {
     let mut b = Msg::OpenTerminal(agent()).encode();
-    // the last byte is `notify`
-    let n = b.len();
+    // `notify` is the byte before `expect_launch`
+    let n = b.len() - wire::to_vec(&agent().expect_launch).len();
     b[n - 1] = 7;
     assert!(matches!(Msg::decode(&b), Msg::Invalid { .. }), "{:?}", Msg::decode(&b));
     // a gate tag that claims more bytes than there are
@@ -197,4 +203,71 @@ fn a_malformed_new_field_is_invalid_not_half_read() {
     // the title is `u32 len` + "t": claim 2^30 bytes
     b[n - 5..n - 1].copy_from_slice(&(1u32 << 30).to_le_bytes());
     assert!(matches!(Msg::decode(&b), Msg::Invalid { .. }), "{:?}", Msg::decode(&b));
+}
+
+// `OpenTerminal` as an earlier build sent it (the four agent fields, no `expect_launch`).
+record! {
+    struct OpenTerminalNoLaunch {
+        shell: Option<String>,
+        args: Vec<String>,
+        cwd: Option<RemotePath>,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+        scrollback: u32,
+        osc52: u8,
+        visibility: u8,
+    }
+    ext {
+        agent_host: u32 = 0,
+        expect: Option<RemotePath> = None,
+        gate: Option<msg::AgentGateW> = None,
+        notify: bool = false,
+    }
+}
+
+/// `expect_launch` (the launch prefix the user was shown: interpreter, its arguments, the
+/// script) is the last field of the record, so a decoder that does not know it skips it, and
+/// it round-trips exactly.
+#[test]
+fn expect_launch_is_the_last_field_and_an_older_decoder_skips_it() {
+    let o = agent();
+    let enc = wire::to_vec(&o);
+    assert!(enc.ends_with(&wire::to_vec(&o.expect_launch)), "strictly trailing");
+    let back: msg::OpenTerminal = wire::from_slice(&enc).unwrap();
+    assert_eq!(back.expect_launch, o.expect_launch);
+    let older: OpenTerminalNoLaunch = wire::from_slice(&enc).unwrap();
+    assert_eq!((older.agent_host, older.notify, older.expect.clone()), (o.agent_host, o.notify, o.expect.clone()));
+    // and the encoding before the field decodes with an empty launch
+    let back: msg::OpenTerminal = wire::from_slice(&wire::to_vec(&older)).unwrap();
+    assert_eq!(back, msg::OpenTerminal { expect_launch: msg::LaunchW::default(), ..o });
+}
+
+fn with_launch(items: Vec<Vec<u8>>) -> Vec<u8> {
+    Msg::OpenTerminal(msg::OpenTerminal { expect_launch: msg::LaunchW(items.into_iter().map(Bytes).collect()), ..agent() }).encode()
+}
+
+/// The launch vector is bounded: at most `LAUNCH_MAX_ITEMS` items, each at most
+/// `MAX_PATH_BYTES`, at most `LAUNCH_MAX_BYTES` together, no NUL. Anything else makes the
+/// whole message `Invalid` (never cut, never half-read).
+#[test]
+fn an_oversized_or_malformed_launch_is_invalid() {
+    use ferrum_remote_proto::path::MAX_PATH_BYTES;
+    let ok = |b: &[u8]| matches!(Msg::decode(b), Msg::OpenTerminal(_));
+    let bad = |b: &[u8]| matches!(Msg::decode(b), Msg::Invalid { .. });
+    // at the bounds: accepted
+    assert!(ok(&with_launch(vec![b"x".to_vec(); msg::LAUNCH_MAX_ITEMS])));
+    assert!(ok(&with_launch(vec![vec![b'a'; MAX_PATH_BYTES]; msg::LAUNCH_MAX_BYTES / MAX_PATH_BYTES])));
+    // one over each bound: the whole message is invalid
+    assert!(bad(&with_launch(vec![b"x".to_vec(); msg::LAUNCH_MAX_ITEMS + 1])), "too many items");
+    assert!(bad(&with_launch(vec![vec![b'a'; MAX_PATH_BYTES + 1]])), "an item too long");
+    let mut over = vec![vec![b'a'; MAX_PATH_BYTES]; msg::LAUNCH_MAX_BYTES / MAX_PATH_BYTES];
+    over.push(b"a".to_vec());
+    assert!(bad(&with_launch(over)), "too many bytes together");
+    assert!(bad(&with_launch(vec![b"/usr/bin/node".to_vec(), b"a\0b".to_vec()])), "a NUL");
+    // a count that claims more items than there are bytes: invalid, nothing allocated for it
+    let mut b = with_launch(vec![]);
+    let n = b.len();
+    b[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(bad(&b));
 }

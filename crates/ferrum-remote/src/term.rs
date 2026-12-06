@@ -47,6 +47,9 @@ pub struct RemoteTermAgent {
     pub host: u32,
     /// The real program the user was shown.
     pub expect: Option<RemotePath>,
+    /// The whole launch prefix the user was shown (`AgentResolved.launch` of the approved
+    /// resolution, `exec` first): the server refuses any difference.
+    pub expect_launch: Vec<Bytes>,
     pub gate: msg::AgentGateW,
 }
 
@@ -220,9 +223,9 @@ impl RemoteTerminal {
     pub fn spawn(conn: &Connection, cfg: RemoteTerminalConfig, waker: Waker) -> RemoteTerminal {
         let wants = cfg.notify || cfg.agent.is_some();
         let refused = (wants && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_AGENTS)).then(|| NO_CAPABILITY.to_string());
-        let (agent_host, expect, gate) = match cfg.agent {
-            Some(a) => (a.host, a.expect, Some(a.gate)),
-            None => (0, None, None),
+        let (agent_host, expect, gate, expect_launch) = match cfg.agent {
+            Some(a) => (a.host, a.expect, Some(a.gate), msg::LaunchW(a.expect_launch)),
+            None => (0, None, None, msg::LaunchW::default()),
         };
         let open = msg::OpenTerminal {
             shell: cfg.shell,
@@ -238,6 +241,7 @@ impl RemoteTerminal {
             expect,
             gate,
             notify: cfg.notify,
+            expect_launch,
         };
         let chan = if refused.is_some() { Chan::detached(conn, waker) } else { Chan::open(conn, Msg::OpenTerminal(open), waker, None) };
         let mut mirror = RenderBuf::new();
@@ -781,6 +785,7 @@ mod tests {
             agent: Some(RemoteTermAgent {
                 host: 3,
                 expect: Some(RemotePath::parse("/usr/bin/gemini").unwrap()),
+                expect_launch: vec![Bytes(b"/usr/bin/node".to_vec()), Bytes(b"/usr/lib/gemini/index.js".to_vec())],
                 gate: msg::AgentGateW { tag: "term:gemini terminal 00".into(), accepted: Some(Bytes(vec![1; 32])), once: false, decision: 0 },
             }),
             ..RemoteTerminalConfig::default()
@@ -817,6 +822,8 @@ mod tests {
         assert_eq!((o.agent_host, o.notify), (3, true));
         assert_eq!(o.expect, Some(RemotePath::parse("/usr/bin/gemini").unwrap()));
         assert_eq!(o.gate.as_ref().map(|g| g.tag.as_str()), Some("term:gemini terminal 00"));
+        // the whole launch prefix the user was shown
+        assert_eq!(o.expect_launch, msg::LaunchW(vec![Bytes(b"/usr/bin/node".to_vec()), Bytes(b"/usr/lib/gemini/index.js".to_vec())]));
         drop(t);
     }
 
@@ -835,6 +842,8 @@ mod tests {
             let m = got(&p, 4);
             let Msg::OpenTerminal(o) = &m[0] else { panic!("{m:?}") };
             assert_eq!((o.agent_host, &o.expect, &o.gate, o.notify), (0, &None, &None, false));
+            // Nor a launch vector
+            assert_eq!(o.expect_launch, msg::LaunchW::default());
             let vis: Vec<u8> = m[1..].iter().map(|m| if let Msg::TermVisibility(v) = m { v.v } else { panic!("{m:?}") }).collect();
             assert_eq!(vis, vec![2, 1, 2], "{caps:?}");
         }

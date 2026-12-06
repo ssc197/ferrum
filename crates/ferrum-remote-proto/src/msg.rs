@@ -349,6 +349,63 @@ record! {
         gate: Option<AgentGateW> = None,
         /// Report notifications and progress (event kinds 6 and 7).
         notify: bool = false,
+        /// The whole launch prefix the user was shown and approved, `exec` first: the program,
+        /// or the interpreter, its arguments and the script of an `env` script or an npm shim
+        /// (`AgentResolved.launch` of the server's own resolution, which the local
+        /// fingerprint covers as `exec` + `pre`). The server refuses the start on ANY
+        /// difference between its resolution and this vector, item by item, and refuses a
+        /// terminal agent with an empty one. Bounded as [`LaunchW`] says. Paths are
+        /// bound, not the programs' contents, as locally.
+        expect_launch: LaunchW = LaunchW::default(),
+    }
+}
+
+/// [`LaunchW`]: at most this many items (the count of `ferrum_agent::terminal_agent::MAX_ARGS`).
+pub const LAUNCH_MAX_ITEMS: usize = 64;
+/// [`LaunchW`]: at most this many bytes of all items together (one frame payload,
+/// `frame::MAX_FRAME_PAYLOAD`); each item is a path or an argument of at most
+/// `path::MAX_PATH_BYTES`.
+pub const LAUNCH_MAX_BYTES: usize = crate::frame::MAX_FRAME_PAYLOAD;
+
+/// An argument vector on the wire: the encoding of `Vec<Bytes>`, decoded with bounds. More
+/// than [`LAUNCH_MAX_ITEMS`] items, an item longer than `path::MAX_PATH_BYTES`, more than
+/// [`LAUNCH_MAX_BYTES`] together or a NUL byte in an item is a decode error, so the message
+/// that holds it is `Invalid` as a whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchW(pub Vec<Bytes>);
+
+impl Wire for LaunchW {
+    fn put(&self, w: &mut Vec<u8>) {
+        self.0.put(w)
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let n = r.count(Bytes::MIN_SIZE)?;
+        if n > LAUNCH_MAX_ITEMS {
+            return Err(DecodeError::TooLong);
+        }
+        let mut v = Vec::with_capacity(n);
+        let mut total = 0usize;
+        for _ in 0..n {
+            let len = u32::get(r)? as usize;
+            total += len;
+            if len > crate::path::MAX_PATH_BYTES || total > LAUNCH_MAX_BYTES {
+                return Err(DecodeError::TooLong);
+            }
+            let b = r.take(len)?;
+            if b.contains(&0) {
+                return Err(DecodeError::Invalid("NUL in an argument"));
+            }
+            v.push(Bytes(b.to_vec()));
+        }
+        Ok(LaunchW(v))
+    }
+    const MIN_SIZE: usize = 4;
+}
+
+impl crate::arb::Arb for LaunchW {
+    fn arb(g: &mut crate::arb::Gen) -> Self {
+        let items: Vec<Bytes> = crate::arb::Arb::arb(g);
+        LaunchW(items.into_iter().take(LAUNCH_MAX_ITEMS).map(|b| Bytes(b.0.into_iter().map(|c| c.max(1)).collect())).collect())
     }
 }
 record! { pub struct Opened { pid: u32, info: String } }
