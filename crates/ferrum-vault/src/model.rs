@@ -97,14 +97,32 @@ pub fn query_param_byte(b: u8) -> bool {
 /// At least this many bytes with one outside a name's alphabet is taken for a key.
 pub const KEY_LIKE_MIN: usize = 20;
 
-/// The text of a name box looks like a key pasted into the wrong box: trimmed, it is longer
-/// than the box's limit (`max` bytes), or it is at least [`KEY_LIKE_MIN`] bytes and has a
-/// byte outside the name's alphabet. (A name typed by hand is short and mostly fits; an API
-/// key is long and has upper case, `+`, `/`, `.` or `=`.) Only refused text is asked about:
-/// a key that is also a valid name cannot be told from one.
+/// Prefixes of common API keys and tokens (compared in lower case; `AKIA` as written).
+const KEY_PREFIXES: [&str; 9] = ["sk-", "pk-", "sk_", "pk_", "ghp_", "github_pat_", "glpat-", "xox", "eyj"];
+
+/// The SHAPE of a key, whatever box it is in (the form fix): at least 24
+/// characters with more than 2 digits (32/40/64-character hex keys, base64 keys, UUIDs, JWTs,
+/// `ifk_test_...`), or a common key prefix (`sk-`, `sk_live_`, `ghp_`, `github_pat_`,
+/// `glpat-`, `xox`, a JWT's `eyJ`, AWS's `AKIA`). A name that a person types (`token`, `prod-eu-west-1`, `orders2024`) is short or has
+/// few digits; one that is refused costs a retype. Shared by every name box and the import's
+/// name cells (`import::looks_like_key`).
+pub fn looks_like_key(s: &str) -> bool {
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    (s.chars().count() >= 24 && s.chars().filter(char::is_ascii_digit).count() > 2) || KEY_PREFIXES.iter().any(|p| lower.starts_with(p)) || s.starts_with("AKIA")
+}
+
+/// The text of a name box looks like a key pasted into the wrong box: by its shape
+/// ([`looks_like_key`], even when it is a valid name), or, refused as a name, it is longer
+/// than the box's limit (`max` bytes) or at least [`KEY_LIKE_MIN`] bytes with a byte outside
+/// the name's alphabet. Text with whitespace is a phrase, never a key (it gets the plain
+/// "not valid" sentence and is kept).
 pub fn looks_like_a_key(s: &str, max: usize, alphabet: fn(u8) -> bool) -> bool {
     let s = s.trim();
-    s.len() > max || (s.len() >= KEY_LIKE_MIN && !s.bytes().all(alphabet))
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    looks_like_key(s) || s.len() > max || (s.len() >= KEY_LIKE_MIN && !s.bytes().all(alphabet))
 }
 
 /// What a name box says after it was emptied because its text looked like a key: `what` is
@@ -114,9 +132,9 @@ pub fn key_in_name_box(what: &str, example: &str) -> String {
 }
 
 /// A placeholder's name as a message may show it: `{name}` when it is a valid variable name
-/// (so never a pasted key), else "a placeholder".
-fn placeholder_shown(name: &str) -> String {
-    if check_field_name(name).is_ok() { format!("{{{name}}}") } else { "a placeholder".into() }
+/// that does not look like a key (so never a pasted key), else "a placeholder".
+pub fn placeholder_shown(name: &str) -> String {
+    if check_field_name(name).is_ok() && !looks_like_key(name) { format!("{{{name}}}") } else { "a placeholder".into() }
 }
 
 /// `[a-z][a-z0-9-]{0,31}`, not `ferrum` or `mcp`.
@@ -1287,12 +1305,59 @@ mod no_echo_tests {
             assert!(!looks_like_a_key(s, 32, field_name_byte), "{s:?}");
         }
         assert!(!looks_like_a_key("X-Api-Key-With-A-Long-Name", 64, header_name_byte));
-        // exactly at the bound: 19 bytes with a space is a name
-        assert!(!looks_like_a_key("abcdefghi jklmnopqr", 32, field_name_byte));
-        assert!(looks_like_a_key("abcdefghi jklmnopqrs", 32, field_name_byte));
+        // exactly at the bound: 19 bytes with a byte outside the alphabet is a name
+        assert!(!looks_like_a_key("abcdefghi.jklmnopqr", 32, field_name_byte)); // (a phrase with a space is never a key; was "abcdefghi jklmnopqr")
+        assert!(looks_like_a_key("abcdefghi.jklmnopqrs", 32, field_name_byte)); // (a phrase with a space is never a key; was "abcdefghi jklmnopqrs")
+        assert!(!looks_like_a_key("abcdefghi jklmnopqrs", 32, field_name_byte), "a phrase");
         assert_eq!(
             key_in_name_box("the field's name", "token"),
             "That looks like a key. This box is the field's name (for example token). The key itself is entered when you add a connection (Add Instance...)."
         );
+    }
+
+    /// Real key shapes are refused in every name box, valid names or not; the
+    /// names people type pass.
+    #[test]
+    fn key_shapes_are_refused_in_every_name_box() {
+        let keys = [
+            "0f3a9c2e7b5d4f1a8c6e2b9d7a4f1c3e",                         // hex 32 (a valid field name)
+            "d41d8cd98f00b204e9800998ecf8427e",                         // hex 32, starting a-f
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",                 // hex 40
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", // hex 64
+            "q8w7e6r5t4y3u2i1o0p9a8s7d6f5g4h3",                         // lower-case alphanumeric (a valid project)
+            "YWJjZGVmMTIzNDU2Nzg5MGFiY2RlZg==",                         // base64-ish
+            "sk_live_51HqZ2bExampleKey00001",                           // Stripe
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",                 // GitHub
+            "ifk_test_zq7canaryQ2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5uI",     // the incident's shape
+            "AKIAIOSFODNN7EXAMPLE",                                     // AWS
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",    // a JWT
+            "123e4567-e89b-12d3-a456-426614174000",                     // a UUID
+        ];
+        // (box, limit, alphabet)
+        type NameBox = (&'static str, usize, fn(u8) -> bool);
+        let boxes: [NameBox; 7] = [
+            ("field name", 32, field_name_byte),
+            ("variable name", 32, field_name_byte),
+            ("template name", 32, env_name_byte),
+            ("environment name", 32, env_name_byte),
+            ("project name", 64, project_name_byte),
+            ("header name", 64, header_name_byte),
+            ("query parameter name", 64, query_param_byte),
+        ];
+        for (what, max, alphabet) in boxes {
+            for k in keys {
+                assert!(looks_like_a_key(k, max, alphabet), "{what}: {k}");
+            }
+            for name in ["token", "api_key", "stage", "prod-eu-west-1", "catalog", "x-api-key", "X-API-Key", "orders2024", "public_key"] {
+                assert!(!looks_like_a_key(name, max, alphabet), "{what}: {name}");
+            }
+            if alphabet(b'-') {
+                assert!(!looks_like_a_key("catalog-north-east-2026", max, alphabet), "{what}");
+            }
+            // a phrase is not a key: it gets the plain sentence and is kept
+            assert!(!looks_like_a_key("Customer Orders Service And More Words", max, alphabet), "{what}");
+        }
+        assert_eq!(placeholder_shown(keys[0]), "a placeholder", "a valid name shaped like a key is not shown");
+        assert_eq!(placeholder_shown("region"), "{region}");
     }
 }

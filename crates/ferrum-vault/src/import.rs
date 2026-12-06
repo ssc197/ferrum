@@ -520,7 +520,8 @@ fn json_member(t: &Template, r: &mut Row, key: &str, col: Column, v: Value) -> O
         Value::Null => return None,
         Value::Number(n) if !matches!(col, Column::Field(_)) => n.to_string(),
         _ => {
-            r.error.get_or_insert_with(|| format!("{key} must be a string"));
+            // (never the member's name: it may be a key, as in a token map)
+            r.error.get_or_insert_with(|| "a value is not a string".into());
             return None;
         }
     };
@@ -913,10 +914,10 @@ pub fn rows_from_env(t: &Template, entries: &[EnvEntry], pattern: &str) -> Resul
             match unique(strict) {
                 Some(c) => (c, None),
                 None => {
-                    log::debug!("vault import: {} matches the pattern in several ways", e.name);
+                    log::debug!("vault import: the name on line {} matches the pattern in several ways", e.line);
                     let key = (None, format!("?{}", e.name));
                     order.push(key.clone());
-                    rows.insert(key, Row { line: e.line, error: Some(format!("{} matches the pattern in several ways", e.name)), ..Default::default() });
+                    rows.insert(key, Row { line: e.line, error: Some("this name matches the pattern in several ways".into()), ..Default::default() });
                     continue;
                 }
             }
@@ -1152,16 +1153,9 @@ fn moves(p: &Pending, t: &Template, current: &impl Fn(&Reference) -> Option<Inst
     crate::seal::bound_of(t, &old) != crate::seal::bound_of(t, &planned(p, Some(&old)))
 }
 
-/// Key prefixes a name never starts with.
-const KEY_PREFIXES: [&str; 6] = ["sk-", "pk-", "sk_", "pk_", "ghp_", "xox"];
-
 /// Does a cell that should be a name (a project, an environment, a label, a plain field)
-/// look like a key? At least 24 characters with more than 2 digits, or a common key prefix.
-pub fn looks_like_key(s: &str) -> bool {
-    let s = s.trim();
-    let lower = s.to_ascii_lowercase();
-    (s.chars().count() >= 24 && s.chars().filter(char::is_ascii_digit).count() > 2) || KEY_PREFIXES.iter().any(|p| lower.starts_with(p)) || s.starts_with("AKIA")
-}
+/// look like a key? The model's shape rule, shared with every name box.
+pub use crate::model::looks_like_key;
 
 /// A name cell that looks like a key, or that is one of the row's secret cells (a column
 /// mapped by mistake): its reason names what it is, never the cell.

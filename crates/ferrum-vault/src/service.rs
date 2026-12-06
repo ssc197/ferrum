@@ -5407,6 +5407,23 @@ const MASK_BROKEN: &str = "the secrets could not be prepared for masking";
 const NOT_MASKABLE: &str = "the OpenAPI document holds a stored key Ferrum cannot mask; it was not attached";
 
 /// The template's name for a message: cleaned and bounded (it may be anything the app sent).
+/// The refusal of a document URL whose query looks like it holds a key.
+pub const DOCUMENT_QUERY_KEY: &str = "the document URL's query looks like it holds a key, and the URL is kept and shown as the document's source: use Choose File..., or fetch it with the keys of a connection";
+
+/// A document URL's query has a parameter named like a credential (`api_key`, `token`...) or
+/// a value shaped like a key (`model::looks_like_key`, decoded).
+fn query_holds_a_key(url: &str) -> bool {
+    const NAMES: [&str; 12] = ["key", "apikey", "api_key", "api-key", "token", "access_token", "auth", "secret", "client_secret", "password", "sig", "signature"];
+    let Some((_, q)) = url.split_once('?') else { return false };
+    let q = q.split('#').next().unwrap_or(q);
+    q.split('&').any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_encoding::percent_decode_str(k).decode_utf8_lossy().to_ascii_lowercase();
+        let v = percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned();
+        NAMES.contains(&k.as_str()) || crate::model::looks_like_key(&v)
+    })
+}
+
 fn name_shown(template: &str) -> String {
     clean(template)
 }
@@ -5529,6 +5546,11 @@ impl State {
                 if masker.find(url.as_bytes()).is_some() || masker.find(decoded.as_bytes()).is_some() {
                     log::warn!("vault: an OpenAPI document URL for {template} carried a stored secret; refused");
                     return Err(invalid(crate::engine::DOCUMENT_SECRET));
+                }
+                // The URL is kept and shown as the document's source: a key in its query is
+                // refused, whatever its name or value (not stored yet).
+                if query_holds_a_key(&url) {
+                    return Err(invalid(DOCUMENT_QUERY_KEY));
                 }
                 let e = engine.clone();
                 engine.fetch_document(&url, creds, cancel.clone(), Box::new(move |r| {

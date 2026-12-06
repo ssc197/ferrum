@@ -190,6 +190,10 @@ fn set_project(wb: &mut Workbench, snap: &Snapshot, d: &mut Draft, typed: &str) 
         return true;
     }
     let name = normalise_name(typed);
+    if looks_like_a_key(typed, 64, project_name_byte) {
+        wb.notify(Level::Error, KEY_AS_PROJECT);
+        return false;
+    }
     if let Err(e) = check_project_name(&name) {
         wb.notify(Level::Error, &sentence(&e.0));
         return false;
@@ -381,12 +385,13 @@ fn ask_project_name(wb: &mut Workbench, d: Draft, message: &str, initial: &str) 
         let Some(snap) = st(wb).snap.clone() else { return };
         let mut d = d;
         let name = normalise_name(&text);
+        // a key (by its shape, even when it is a valid name) is not put back
+        if looks_like_a_key(&text, 64, project_name_byte) {
+            ask_project_name(wb, d, KEY_AS_PROJECT, "");
+            return;
+        }
         if let Err(e) = check_project_name(&name) {
-            if looks_like_a_key(&text, 64, project_name_byte) {
-                ask_project_name(wb, d, KEY_AS_PROJECT, "");
-            } else {
-                ask_project_name(wb, d, &sentence(&e.0), text.trim());
-            }
+            ask_project_name(wb, d, &sentence(&e.0), text.trim());
             return;
         }
         d.label = project_label(&snap, &d.template, &name).or_else(|| Some(text.trim().to_string()));

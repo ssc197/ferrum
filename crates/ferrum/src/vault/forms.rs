@@ -21,7 +21,7 @@ use ferrum_vault::engine::url::{document_url, parse_base, substitute};
 use ferrum_vault::model::{
     Auth, Environment, ExtraSecretHeader, Instance, Limits, MAX_ENVIRONMENTS, MAX_EXTRA_SECRET_HEADERS, MAX_NOTES, METHODS, ModelError, OpenApiRef, Reads, Reference, Template,
     TestRequest, check_environment_name, check_field_name, check_template_name, env_name_byte, field_name_byte, header_name_byte, key_in_name_box,
-    looks_like_a_key, query_param_byte,
+    looks_like_a_key, looks_like_key, query_param_byte,
 };
 use ferrum_vault::service::{Command, OpenApiSource, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
@@ -121,6 +121,9 @@ pub const PARAM_HINT: &str = "The parameter's name, like api_key. Its value is t
 /// The start of every refusal of a name box that was emptied because it held a key
 /// ([`ferrum_vault::model::key_in_name_box`]).
 pub const KEY_IN_NAME_BOX: &str = "That looks like a key.";
+/// The refusal of a fixed header whose value looks like a key (the view empties the row).
+pub const KEY_IN_FIXED_HEADER: &str =
+    "That looks like a key. A fixed header is not secret. Use Auth: Header, or an extra secret header, and enter the key when you add a connection.";
 /// (what the box is, a name it could hold) for [`key_in_name_box`].
 const NAME_BOX: (&str, &str) = ("the template's name", "orders");
 const ENV_BOX: (&str, &str) = ("the environment's name", "stage");
@@ -347,10 +350,10 @@ fn empty_if_key(slot: &mut String, max: usize, alphabet: fn(u8) -> bool) -> bool
     key
 }
 
-/// Drop the items of `list` that look like keys (true: one did).
-fn drop_keys(list: &mut Vec<String>, max: usize, alphabet: fn(u8) -> bool) -> bool {
+/// Drop the items of `list` that look like keys and were not in `base` (true: one did).
+fn drop_keys(list: &mut Vec<String>, base: &[String], max: usize, alphabet: fn(u8) -> bool) -> bool {
     let n = list.len();
-    list.retain(|s| !looks_like_a_key(s, max, alphabet));
+    list.retain(|s| base.contains(s) || !looks_like_a_key(s, max, alphabet));
     list.len() != n
 }
 
@@ -693,6 +696,10 @@ impl TemplateForm {
                 let s = text(value)?;
                 let (name, v) = s.split_once(':').ok_or("Type the header as Name: value.")?;
                 let (name, v) = (name.trim().to_string(), v.trim().to_string());
+                // a fixed header is plain text in connections.json and on its row
+                if v.split_whitespace().any(looks_like_key) {
+                    return Err(KEY_IN_FIXED_HEADER.into());
+                }
                 alone(|p| {
                     p.fixed_headers.insert(name.clone(), v.clone());
                 })
@@ -898,33 +905,39 @@ impl TemplateForm {
         }
     }
 
-    /// Form fix: `field` was refused at Save. When it is a name box whose text
-    /// looks like a key ([`looks_like_a_key`]), the text leaves the draft (an auth field name
-    /// goes back to its scheme's default, a list loses the items that look like keys, another
-    /// box is emptied) and the refusal to show is returned; `rev` moves, so the view's control
-    /// takes the new value and drops its undo history (`TextInput::set_text`).
+    /// When the name box `field` holds text that looks like a key
+    /// ([`looks_like_a_key`]: by its shape even when it is a valid name, or refused and too
+    /// long or not of the name's alphabet), the text leaves the draft (an auth field name goes
+    /// back to its scheme's default, a list loses the items that look like keys, another box
+    /// is emptied) and the refusal to show is returned; `rev` moves, so the view's control
+    /// takes the new value and drops its undo history (`TextInput::set_text`). Text the form
+    /// opened with is left alone (an edited template's names were accepted before).
     pub fn clear_key(&mut self, field: &str) -> Option<String> {
-        let t = &mut self.draft;
+        let editing = self.original.is_some();
+        let (t, base) = (&mut self.draft, &self.base);
         let says = |b: (&str, &str)| key_in_name_box(b.0, b.1);
         let env = field.strip_prefix("env.").and_then(|r| r.strip_suffix(".name")).and_then(|i| i.parse::<usize>().ok());
         let cleared = if field == "name" {
-            empty_if_key(&mut t.name, 32, env_name_byte).then(|| says(NAME_BOX))
+            (!editing && t.name != base.name && empty_if_key(&mut t.name, 32, env_name_byte)).then(|| says(NAME_BOX))
         } else if let Some(e) = env.and_then(|i| t.environments.get_mut(i)) {
-            empty_if_key(&mut e.name, 32, env_name_byte).then(|| says(ENV_BOX))
+            let known = base.environments.iter().any(|b| b.name == e.name);
+            (!known && empty_if_key(&mut e.name, 32, env_name_byte)).then(|| says(ENV_BOX))
         } else if field == "vars" {
-            drop_keys(&mut t.vars, 32, field_name_byte).then(|| says(VARS_BOX))
+            drop_keys(&mut t.vars, &base.vars, 32, field_name_byte).then(|| says(VARS_BOX))
         } else if field == "agent_headers" {
-            drop_keys(&mut t.agent_headers, 64, header_name_byte).then(|| says(AGENT_HEADERS_BOX))
+            drop_keys(&mut t.agent_headers, &base.agent_headers, 64, header_name_byte).then(|| says(AGENT_HEADERS_BOX))
         } else {
             let mut fresh = scheme(scheme_word(&t.auth))?;
             let default = auth_slot(&mut fresh, field)?.clone();
+            let mut before = base.auth.clone();
+            let was = auth_slot(&mut before, field).cloned();
             let (max, alphabet, what): (usize, fn(u8) -> bool, &str) = match field {
                 "auth.header" => (64, header_name_byte, "the header's name"),
                 "auth.param" => (64, query_param_byte, "the query parameter's name"),
                 _ => (32, field_name_byte, "the field's name"),
             };
             let slot = auth_slot(&mut t.auth, field)?;
-            looks_like_a_key(slot, max, alphabet).then(|| {
+            (was.as_ref() != Some(&*slot) && looks_like_a_key(slot, max, alphabet)).then(|| {
                 *slot = default.clone();
                 key_in_name_box(what, &default)
             })
@@ -935,9 +948,26 @@ impl TemplateForm {
         cleared
     }
 
+    /// Save's first step: [`clear_key`](Self::clear_key) on EVERY name box, so a key
+    /// in one box does not wait on screen for another box's refusal. The first box cleared
+    /// and its refusal, if any.
+    pub fn clear_keys(&mut self) -> Option<(String, String)> {
+        let mut fields: Vec<String> = vec!["name".into()];
+        fields.extend((0..self.draft.environments.len()).map(|i| format!("env.{i}.name")));
+        fields.extend(["auth.token", "auth.username", "auth.password", "auth.header", "auth.param", "auth.value", "vars", "agent_headers"].map(String::from));
+        let mut first = None;
+        for f in fields {
+            if let Some(m) = self.clear_key(&f) {
+                first.get_or_insert((f, m));
+            }
+        }
+        first
+    }
+
     /// `/vault/form`: the rows, the refusal shown, whether More is open, the name
-    /// being edited (null: a new template), whether Save is in flight. Field names only:
-    /// never a value.
+    /// being edited (null: a new template), whether Save is in flight. Each row carries
+    /// its box's text as typed (`value`; test-only: `--script` dumps), never a vault secret;
+    /// a key typed into a name box is cleared at Save ([`clear_keys`](Self::clear_keys)).
     pub fn dump(&self) -> Value {
         let rows: Vec<Value> = self
             .rows()
@@ -1138,6 +1168,14 @@ pub(super) fn save(wb: &mut Workbench) {
         super::ensure_started(wb);
         return;
     };
+    // a key in any name box leaves the form first, and the refusal says so
+    if let Some(e) = st(wb).form.as_mut().and_then(TemplateForm::clear_keys) {
+        if let Some(f) = st(wb).form.as_mut() {
+            f.error = Some(e);
+        }
+        return;
+    }
+    let Some(f) = st(wb).form.as_ref() else { return };
     let checked = f.validate(&snap);
     let replaces = f.original.clone();
     // the digest of the template the form opened on: the service refuses
@@ -1986,5 +2024,47 @@ mod tests {
         let m = f.set("env.add", &json!(key)).unwrap_err();
         assert_eq!(m, key_in_name_box("the environment's name", "stage"));
         assert_eq!(f.set("env.add", &json!("Stage One")).unwrap_err(), "This environment name is not valid: a-z, 0-9 and -, starting with a letter, at most 32.");
+    }
+
+    /// A key that is also a valid name is cleared by
+    /// its shape; every name box is cleared at once; a phrase is not a key; a fixed header's
+    /// value that looks like a key is refused; text the form opened with is left alone.
+    #[test]
+    fn a_valid_name_shaped_like_a_key_is_cleared_and_every_box_at_once() {
+        let hex = "d41d8cd98f00b204e9800998ecf8427e"; // a valid field name
+        let s = empty();
+        let mut f = filled();
+        f.set("auth.token", &json!(hex)).unwrap();
+        assert!(f.validate(&s).is_ok(), "a valid name: validation alone lets it through");
+        let (id, m) = f.clear_keys().expect("cleared by its shape");
+        assert_eq!((id.as_str(), m.as_str()), ("auth.token", key_in_name_box("the field's name", "token").as_str()));
+        assert_eq!(f.rows().into_iter().find(|r| r.id == "auth.token").unwrap().value, "token");
+        // two boxes: both are cleared, the first is named
+        let mut f = filled();
+        f.set("env.0.name", &json!("0f3a9c2e7b5d4f1a8c6e2b9d7a4f1c3e")).unwrap();
+        f.set("auth.token", &json!(hex)).unwrap();
+        let (id, _) = f.clear_keys().unwrap();
+        assert_eq!(id, "env.0.name");
+        assert_eq!((f.draft.environments[0].name.as_str(), f.draft.secret_fields()), ("", vec!["token"]));
+        // a phrase gets the plain sentence and is kept
+        let mut f = filled();
+        f.set("name", &json!("Customer Orders Service")).unwrap();
+        assert_eq!(f.clear_keys(), None);
+        let (id, m) = f.validate(&s).unwrap_err();
+        assert_eq!((id.as_str(), m.as_str()), ("name", "This template name is not valid: a-z, 0-9 and -, starting with a letter, at most 32."));
+        assert_eq!(f.draft.name, "Customer Orders Service");
+        // an edited template's own names are not touched
+        let mut t = filled().validate(&s).unwrap();
+        t.auth = Auth::Bearer { token: hex.into() };
+        let mut f = TemplateForm::edit(&t);
+        assert_eq!(f.clear_keys(), None, "accepted before: left alone");
+        // a fixed header's value shaped like a key is refused, never kept
+        let mut f = filled();
+        let m = f.set("fixed_headers.add", &json!("X-Api-Key: sk_live_51HqZ2bExampleKey00001")).unwrap_err();
+        assert_eq!(m, KEY_IN_FIXED_HEADER);
+        assert!(m.starts_with(KEY_IN_NAME_BOX), "the view empties the row");
+        assert!(f.draft.fixed_headers.is_empty());
+        f.set("fixed_headers.add", &json!("Accept: application/json, text/plain, application/problem+json")).unwrap();
+        assert_eq!(f.draft.fixed_headers.len(), 1, "a long value that is not a key stays allowed");
     }
 }

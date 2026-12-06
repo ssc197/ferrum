@@ -14,7 +14,7 @@ use crate::modal::{DetailRow, Modal, Summary, Tone};
 use crate::notify::Level;
 use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
-use ferrum_vault::model::{Instance, Reference, check_project_name, check_template_name};
+use ferrum_vault::model::{Instance, Reference, check_project_name, check_template_name, env_name_byte, key_in_name_box, looks_like_a_key, project_name_byte};
 use ferrum_vault::seal::{self, Drift};
 use ferrum_vault::service::{Command, Failure, FailureCode, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
@@ -286,6 +286,10 @@ fn rename(wb: &mut Workbench, a: &Value) {
             if to == from {
                 return;
             }
+            if looks_like_a_key(&to, 32, env_name_byte) {
+                wb.notify(Level::Error, &key_in_name_box("the template's name", "orders"));
+                return;
+            }
             if let Err(e) = check_template_name(&to) {
                 wb.notify(Level::Error, &sentence(&e.0));
                 return;
@@ -300,6 +304,10 @@ fn rename(wb: &mut Workbench, a: &Value) {
         super::prompt(wb, &format!("New name for the project '{template}/{from}'"), &initial, all(&initial), move |wb, cx, to| {
             let to = to.trim().to_string();
             if to == from {
+                return;
+            }
+            if looks_like_a_key(&to, 64, project_name_byte) {
+                wb.notify(Level::Error, &key_in_name_box("the project's name", "catalog"));
                 return;
             }
             if let Err(e) = check_project_name(&to) {
@@ -318,6 +326,10 @@ fn duplicate(wb: &mut Workbench, a: &Value) {
     let initial = format!("{from}-copy");
     super::prompt(wb, &format!("Name of the copy of the template '{from}'"), &initial, all(&initial), move |wb, _cx, to| {
         let to = to.trim().to_string();
+        if looks_like_a_key(&to, 32, env_name_byte) {
+            wb.notify(Level::Error, &key_in_name_box("the template's name", "orders"));
+            return;
+        }
         if let Err(e) = check_template_name(&to) {
             wb.notify(Level::Error, &sentence(&e.0));
             return;
