@@ -331,6 +331,9 @@ struct Owner {
 pub enum End {
     /// The service sent it and the server answered 2xx or 3xx (or a read tool answered).
     Check,
+    /// A read the user allowed, on its way (a request card's mark until the service answers):
+    /// the static dot, neither a check nor the warning of a write.
+    Pending,
     /// Refused, failed, cancelled, or the server's answer was 4xx or 5xx.
     Cross,
     /// A write that may have been sent: Ferrum could not confirm it.
@@ -372,8 +375,52 @@ pub const REPORTED: &str = "Reported by the agent";
 /// the write was applied.
 const NOT_SENT_CODES: &[&str] = &[
     "unknown_connection", "off_in_this_folder", "no_keys", "vault_locked", "not_allowed", "bad_path", "bad_header", "bad_request", "secret_in_request", "denied",
-    "read_only_mode", "rate_limited", "cancelled", "plan_too_large", "unknown_plan", "plan_changed", "refused",
+    "read_only_mode", "rate_limited", "cancelled", "refused",
 ];
+
+/// Whether a request left Ferrum, from its answer's code: the one classification behind both a
+/// card's words and every surface's end mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// Answered: `ok`.
+    Yes,
+    /// Sent, but its answer could not be used (too large, an encoding Ferrum does not read).
+    Unusable,
+    /// Not known: lost, timed out, a failed connection, a code this build does not know.
+    Maybe,
+    /// Never left Ferrum (refused, not allowed, ended before it was sent).
+    No,
+}
+
+/// [`Sent`] of an answer's code.
+pub fn sent_of(outcome: &str) -> Sent {
+    match outcome {
+        "ok" => Sent::Yes,
+        o if sent_unusable(o) => Sent::Unusable,
+        o if NOT_SENT_CODES.contains(&o) => Sent::No,
+        _ => Sent::Maybe,
+    }
+}
+
+/// [`Sent`] of the service's answer to a card's decision (`code`, `message`): a `cancelled`
+/// that is not the service's "no longer waiting" may have come while the request ran
+/// so it is not known; every other code as [`sent_of`]. A card's words and its mark
+/// both take this.
+pub fn sent_of_answer(code: &str, message: &str) -> Sent {
+    if code == "cancelled" && message != ferrum_vault::service::NOT_WAITING {
+        return Sent::Maybe;
+    }
+    sent_of(code)
+}
+
+/// The end of the service's answer to a card's decision: [`end_of`] by [`sent_of_answer`].
+pub fn end_of_answer(write: bool, code: &str, message: &str) -> End {
+    match sent_of_answer(code, message) {
+        Sent::Unusable | Sent::Maybe if write => End::Unsure,
+        Sent::Yes => end_of(RecordTool::Fetch, write, "ok", None),
+        _ => End::Cross,
+    }
+}
 
 /// The one rule for the mark a call's account ends with, on every surface that shows one (the
 /// tool row, the Activity list, the request card's ending line): Ferrum's check only for `ok`
@@ -388,7 +435,10 @@ pub fn end_of(tool: RecordTool, write: bool, outcome: &str, status: Option<u16>)
             RecordTool::List | RecordTool::Describe => End::Check,
         };
     }
-    if write && !NOT_SENT_CODES.contains(&outcome) { End::Unsure } else { End::Cross }
+    match sent_of(outcome) {
+        Sent::Unusable | Sent::Maybe if write => End::Unsure,
+        _ => End::Cross,
+    }
 }
 
 /// A write's answer that came but could not be used: the request was sent.
@@ -492,6 +542,7 @@ impl Record {
     pub fn end_label(end: End) -> &'static str {
         match end {
             End::Check => "check",
+            End::Pending => "pending",
             End::Cross => "cross",
             End::Unsure => "unsure",
         }
@@ -687,7 +738,7 @@ fn store_record(wb: &mut Workbench, conn: &str, session: &str, tool_use: Option<
 
 /// The notice of a chat that could not keep every Vault call it showed (the oldest reads go
 /// first, then the oldest writes).
-pub const DROPPED: &str = "Some earlier Vault calls of this chat are no longer shown here (Ferrum keeps 1 024 of them per chat). The call log in the Vault view has every call.";
+pub const DROPPED: &str = "Some earlier Vault calls of this chat are no longer shown here (Ferrum keeps 1 024 of them per chat). The call log in the Vault view has every request Ferrum sent.";
 
 /// Which of the kept items (oldest first; `writes`: each is a write) goes when the bound is
 /// reached: the oldest read, else the oldest write.
@@ -720,7 +771,10 @@ pub fn unshown(wb: &Workbench, conn: &str, s: &ferrum_agent::runtime::SessionSta
         return Vec::new();
     }
     let Some(c) = super::ui(wb).hub.records.get(conn).and_then(|c| c.get(&s.id)) else { return Vec::new() };
-    c.order.iter().filter(|id| !in_transcript(s, id)).filter_map(|id| c.by_id.get(id)).map(|h| h.record.clone()).collect()
+    // one pass over the transcript, then one lookup per record: O(items + records), never
+    // items × records
+    let ids: std::collections::HashSet<&str> = s.transcript.iter().filter_map(|t| if let ferrum_agent::runtime::TranscriptItem::Tool(k) = t { Some(k.as_str()) } else { None }).collect();
+    c.order.iter().filter(|id| !ids.contains(id.as_str())).filter_map(|id| c.by_id.get(id)).map(|h| h.record.clone()).collect()
 }
 
 /// Whose account a tool call is, on every surface that shows one (the tool row, the Activity
@@ -2031,6 +2085,8 @@ mod tests {
         assert_eq!(drop_choice([false, true].into_iter()), Some(0));
         assert_eq!(drop_choice([true, true].into_iter()), Some(0));
         assert_eq!(drop_choice(std::iter::empty()), None);
+        // The log holds the requests sent, not every call
+        assert!(DROPPED.ends_with("The call log in the Vault view has every request Ferrum sent."), "{DROPPED}");
     }
 
     /// "the user did not approve" is said only after the user's

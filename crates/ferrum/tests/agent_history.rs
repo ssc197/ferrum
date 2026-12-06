@@ -397,3 +397,40 @@ fn history_screenshots() {
     let o = cmd.output().unwrap();
     assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
+
+const VAULT_CHAT: &str = "88888888-8888-4888-8888-888888888888";
+
+/// A chat reopened from History holds no
+/// record, so a Vault call in it is the agent's claim: the hollow mark and "Reported by the
+/// agent", never a check (the store's "completed" is not Ferrum's word).
+#[test]
+fn a_vault_call_in_a_reopened_chat_is_the_agents_claim() {
+    let e = env_claude();
+    let d = home(&e).join(".claude/projects").join(encode(&e.ws));
+    let f = e.ws.to_string_lossy();
+    let input = json!({"connection": "catalogs/catalog/stage", "method": "GET", "path": "/prompts"});
+    let mut s = line(json!({"type": "user", "cwd": f, "sessionId": VAULT_CHAT, "timestamp": "2026-11-01T10:00:00.000Z", "message": {"role": "user", "content": "read the prompts"}}));
+    s += &line(json!({"type": "assistant", "cwd": f, "sessionId": VAULT_CHAT, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu-v", "name": "mcp__ferrum__fetch", "input": input}]}}));
+    s += &line(json!({"type": "user", "cwd": f, "sessionId": VAULT_CHAT, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-v", "content": "{\"status\":200}"}]}}));
+    s += &line(json!({"type": "ai-title", "aiTitle": "Read the vault prompts", "sessionId": VAULT_CHAT}));
+    std::fs::write(d.join(format!("{VAULT_CHAT}.jsonl")), s).unwrap();
+    let paint = format!("settle\ndump-painted {}\n", e.root.join("p.json").display());
+    let script = format!(
+        "{OPEN_CLAUDE}{SHOW}wait-for 15000 /agent/history/picksOpened == 1\nwait-for 15000 /agent/history/gathering == false\n{}wait-for 15000 /agent/history/restored/id == \"{VAULT_CHAT}\"\n{paint}{}",
+        pick("vault prompts"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_home(&e, &script);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let rows: Vec<Value> = a["agent"]["view"]["forge"]["tools"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 1, "{}", a["agent"]["view"]["forge"]);
+    let t = &rows[0];
+    assert_eq!((t["source"].clone(), t["mark"].clone(), t["end"].clone()), (json!("agent"), json!("hollow"), Value::Null), "{t}");
+    assert_eq!(t["texts"][0], "Reported by the agent", "{t}");
+    // no check, cross or status glyph drawn on the row
+    let items: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
+    let row: Vec<f64> = t["row"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+    let lines = items.iter().filter(|i| i["kind"] == "line" && i["from"][1].as_f64().is_some_and(|y| y >= row[1] && y < row[1] + row[3])).count();
+    assert_eq!(lines, 0, "no glyph Ferrum would draw for a result it saw");
+}

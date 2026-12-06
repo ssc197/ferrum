@@ -669,6 +669,11 @@ pub fn paint_ended(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r:
     let mark = Rect::new(row.x + m.px(3.0), row.y + m.px(6.0), m.px(12.0), m.px(12.0));
     match end {
         End::Check => check(scene, mark, th.state_success),
+        // a read on its way: the static dot (no timer)
+        End::Pending => {
+            let d = (mark.w * 0.45).round().max(m.px(4.0));
+            scene.fill_rounded(Rect::new((mark.x + (mark.w - d) * 0.5).round(), (mark.y + (mark.h - d) * 0.5).round(), d, d), d * 0.5, th.state_warning);
+        }
         End::Unsure => {
             let (cx0, cy0, z) = (mark.x + mark.w * 0.5, mark.y + mark.h * 0.5, mark.w.min(mark.h));
             let lw = (z / 10.0).max(1.2);
@@ -701,11 +706,12 @@ pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
     })
 }
 
-/// The mark of a card as soon as the user answered it: an allow on its way is not confirmed
-/// yet (the warning: it may be sent) until the service's answer sets it; a Deny or a limit
-/// card's answer is no request sent (the cross, None).
+/// The mark of a card as soon as the user answered it, until the service's answer sets it: a
+/// write on its way may be applied (the warning); a read on its way changes nothing (the
+/// static dot); a Deny or a limit card's answer is no request sent (the cross, None).
 pub fn answered_end(c: &ConnectionCard, choice: &Choice) -> Option<super::hub::End> {
-    (choice.allows() && !c.limit).then_some(super::hub::End::Unsure)
+    use super::hub::End;
+    (choice.allows() && !c.limit).then_some(if c.write { End::Unsure } else { End::Pending })
 }
 
 /// The mark of an allowed card once the service answered its decision: `hub::end_of` (the tool
@@ -716,7 +722,7 @@ fn decided_end(write: bool, r: &Result<Outcome, Failure>) -> super::hub::End {
     use ferrum_vault::service::RecordTool;
     match r {
         Ok(Outcome::Hub(HubReply::Result(v))) => super::hub::end_of(RecordTool::Fetch, write, "ok", v.get("status").and_then(serde_json::Value::as_u64).and_then(|s| u16::try_from(s).ok())),
-        Ok(Outcome::Hub(HubReply::Error { code, .. })) => super::hub::end_of(RecordTool::Fetch, write, code, None),
+        Ok(Outcome::Hub(HubReply::Error { code, message })) => super::hub::end_of_answer(write, code, message),
         // not known whether anything left Ferrum
         _ => super::hub::end_of(RecordTool::Fetch, write, "unknown", None),
     }
@@ -741,24 +747,31 @@ fn decided_label(choice: &Choice, _write: bool, r: &Result<Outcome, Failure>) ->
         HubReply::NeedsCard(_) => return unsure,
     };
     let shown = one_line(&code.chars().take(40).collect::<String>());
-    match code {
-        "denied" | "unknown_connection" | "off_in_this_folder" if grant => format!("{NOT_GRANTED}, and not sent: Ferrum refused it"),
-        "denied" => format!("{what}, but not sent: Ferrum refused it"),
-        "unknown_connection" | "off_in_this_folder" | "not_allowed" | "bad_path" | "bad_header" | "bad_request" | "secret_in_request" | "read_only_mode" => {
-            format!("{what}, but not sent: Ferrum refused it ({shown})")
-        }
-        "vault_locked" => format!("{what}, but not sent: the vault is locked"),
-        "no_keys" => format!("{what}, but not sent: the connection has no keys"),
-        "cancelled" if message == ferrum_vault::service::NOT_WAITING => format!("{what}, but not sent (cancelled)"),
-        // the engine reports an unreachable host or network as `connect_failed` also when it
-        // came after the request was written: never "not sent"
-        "connect_failed" => format!("{what}; the connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
-        "connection_lost" | "timeout" => format!("{what}; Ferrum could not confirm whether it was sent or applied ({shown})"),
-        "too_large" | "unsupported_encoding" => format!("{sent}; its answer could not be used ({shown})"),
-        // a `fetch` is rate limited before anything is sent
-        "rate_limited" => format!("{what}, but not sent: rate limited, try again later"),
-        "tls_failed" => format!("{what}; the secure connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
-        _ => format!("{unsure} ({shown})"),
+    // the words follow the same classification as the mark (`hub::sent_of`): they
+    // cannot say "not sent" where the mark warns, or "could not confirm" where it is a refusal
+    use super::hub::Sent;
+    match super::hub::sent_of_answer(code, message) {
+        Sent::Yes => sent,
+        Sent::Unusable => format!("{sent}; its answer could not be used ({shown})"),
+        Sent::No => match code {
+            "denied" | "unknown_connection" | "off_in_this_folder" if grant => format!("{NOT_GRANTED}, and not sent: Ferrum refused it"),
+            "denied" => format!("{what}, but not sent: Ferrum refused it"),
+            "vault_locked" => format!("{what}, but not sent: the vault is locked"),
+            "no_keys" => format!("{what}, but not sent: the connection has no keys"),
+            "cancelled" => format!("{what}, but not sent (cancelled)"),
+            // a `fetch` is rate limited before anything is sent (the limiter, 16 running, 64
+            // waiting)
+            "rate_limited" => format!("{what}, but not sent: rate limited, try again later"),
+            _ => format!("{what}, but not sent: Ferrum refused it ({shown})"),
+        },
+        Sent::Maybe => match code {
+            // the engine reports an unreachable host or network as `connect_failed` also when it
+            // came after the request was written (A): never "not sent"
+            "connect_failed" => format!("{what}; the connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
+            "connection_lost" | "timeout" => format!("{what}; Ferrum could not confirm whether it was sent or applied ({shown})"),
+            "tls_failed" => format!("{what}; the secure connection failed, and Ferrum could not confirm whether it was sent ({shown})"),
+            _ => format!("{unsure} ({shown})"),
+        },
     }
 }
 
@@ -889,11 +902,8 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     // (the time Pause held it counts: the agent's wait began when the runtime received it)
     if stale(call.arrived, wb.clock.now().saturating_add(call.held)) {
         hub::drop_card_call(wb, conn, req, &call, Some(STOPPED_WAITING));
-        let id = crate::agent::card_id(wb, conn, prompt);
-        if let Some(c) = wb.agent.cards.get_mut(&id) {
-            c.answer = Some(STOPPED_WAITING.into());
-        }
-        wb.agent.chat_dirty = true;
+        // nothing left Ferrum: the cross (None), never the mark the click set for "sending"
+        relabel(wb, conn, prompt, STOPPED_WAITING.into(), None);
         return;
     }
     if !hub::service_runs(wb) {
@@ -1261,5 +1271,45 @@ mod tests {
             let end = rest.find("c.register(").unwrap_or(rest.len());
             assert!(rest[..end].contains(".test_only()"), "{id} is test-only");
         }
+    }
+
+    /// A card's words and its mark come from one classification: for every code a
+    /// decided write can carry, "not sent" is the cross, "could not confirm" or "its answer could
+    /// not be used" the warning, the sent label the check; never one without the other.
+    #[test]
+    fn a_cards_words_and_mark_agree_for_every_code() {
+        use super::super::hub::End;
+        use ferrum_vault::hub_tools::ToolCode::*;
+        let codes: Vec<String> = [UnknownConnection, OffInThisFolder, NoKeys, VaultLocked, NotAllowed, BadPath, BadHeader, BadRequest, SecretInRequest, Denied, ReadOnlyMode, RateLimited, TooLarge, UnsupportedEncoding, Timeout, ConnectFailed, ConnectionLost, TlsFailed, Cancelled, PlanTooLarge, UnknownPlan, PlanChanged]
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .chain(["refused".to_string(), "zz-new-code".to_string()])
+            .collect();
+        let gone = ferrum_vault::service::NOT_WAITING;
+        for (code, message) in codes.iter().map(|c| (c.as_str(), "m")).chain([("cancelled", gone)]) {
+            let r = Ok(Outcome::Hub(HubReply::Error { code: code.into(), message: message.into() }));
+            let (label, end) = (decided_label(&Choice::AllowOnce, true, &r), decided_end(true, &r));
+            let unsure = label.contains("could not confirm") || label.contains("its answer could not be used");
+            let not_sent = label.contains("not sent");
+            assert!(unsure != not_sent, "{code}: {label}");
+            assert_eq!(end, if unsure { End::Unsure } else { End::Cross }, "{code}: {label}");
+        }
+        let ok = Ok(Outcome::Hub(HubReply::Result(serde_json::json!({"status": 201}))));
+        assert_eq!((decided_label(&Choice::AllowOnce, true, &ok), decided_end(true, &ok)), (SENT.to_string(), End::Check));
+    }
+
+    /// An allow on its way warns only for a write (it may be applied); a read on its
+    /// way gets the static dot; a Deny is the cross (None).
+    #[test]
+    fn only_a_write_on_its_way_warns() {
+        use super::super::hub::End;
+        let mut f = facts();
+        f.write = true;
+        let w = card_of(&f, "Claude Code", "7");
+        f.write = false;
+        let r = card_of(&f, "Claude Code", "7");
+        assert_eq!(answered_end(&w, &Choice::AllowOnce), Some(End::Unsure));
+        assert_eq!(answered_end(&r, &Choice::AllowOnce), Some(End::Pending));
+        assert_eq!(answered_end(&r, &Choice::Deny), None);
     }
 }

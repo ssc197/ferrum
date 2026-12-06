@@ -98,9 +98,10 @@ pub enum Item {
     User(String),
     Agent(String),
     Thought(String),
-    /// A tool call: id, title, ACP kind (`read`, `edit`, `execute`, ...), status
-    /// (`completed` / `failed`), output text (capped).
-    Tool { id: String, title: String, kind: String, status: String, output: String },
+    /// A tool call: id, title, the agent's own tool name (`mcp__ferrum__fetch`; empty when the
+    /// store has none: what tells a Vault call's row apart), ACP
+    /// kind (`read`, `edit`, `execute`, ...), status (`completed` / `failed`), output text (capped).
+    Tool { id: String, title: String, name: String, kind: String, status: String, output: String },
 }
 
 impl Item {
@@ -109,7 +110,7 @@ impl Item {
             Item::User(t) => json!({ "t": "user", "text": t }),
             Item::Agent(t) => json!({ "t": "agent", "text": t }),
             Item::Thought(t) => json!({ "t": "thought", "text": t }),
-            Item::Tool { id, title, kind, status, output } => json!({ "t": "tool", "id": id, "title": title, "kind": kind, "status": status, "output": output }),
+            Item::Tool { id, title, name, kind, status, output } => json!({ "t": "tool", "id": id, "title": title, "name": name, "kind": kind, "status": status, "output": output }),
         }
     }
 
@@ -119,7 +120,7 @@ impl Item {
             "user" => Item::User(s("text")),
             "agent" => Item::Agent(s("text")),
             "thought" => Item::Thought(s("text")),
-            "tool" => Item::Tool { id: cap(&s("id"), 200), title: cap(&s("title"), 400), kind: cap(&s("kind"), 32), status: cap(&s("status"), 32), output: s("output") },
+            "tool" => Item::Tool { id: cap(&s("id"), 200), title: cap(&s("title"), 400), name: cap(&s("name"), 200), kind: cap(&s("kind"), 32), status: cap(&s("status"), 32), output: s("output") },
             _ => return None,
         })
     }
@@ -257,7 +258,7 @@ mod tests {
         let s = Summary { agent: CLAUDE.into(), id: "x".into(), title: "T".into(), created_ms: 1, updated_ms: 2, messages: Some(3) };
         assert_eq!(Summary::from_json(&s.to_json()), Some(s));
         let t = Transcript {
-            items: vec![Item::User("hi".into()), Item::Tool { id: "1".into(), title: "Run ls".into(), kind: "execute".into(), status: "completed".into(), output: "a".into() }],
+            items: vec![Item::User("hi".into()), Item::Tool { id: "1".into(), title: "Run ls".into(), name: "Bash".into(), kind: "execute".into(), status: "completed".into(), output: "a".into() }],
             notes: vec!["n".into()],
             title: Some("T".into()),
         };

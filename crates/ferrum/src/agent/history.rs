@@ -1152,7 +1152,7 @@ mod tests {
 
     #[test]
     fn restored_state_is_sanitised() {
-        let items = vec![Item::User("hi\u{202e}there".into()), Item::Tool { id: "t".into(), title: "Run \u{200b}ls".into(), kind: "execute".into(), status: "completed".into(), output: "x".into() }];
+        let items = vec![Item::User("hi\u{202e}there".into()), Item::Tool { id: "t".into(), title: "Run \u{200b}ls".into(), name: String::new(), kind: "execute".into(), status: "completed".into(), output: "x".into() }];
         let s = SessionState::restored("id", Path::new("/w"), Some("T\u{202e}"), &items, 1 << 20);
         let ferrum_agent::runtime::TranscriptItem::User(u) = &s.transcript[0] else { panic!() };
         assert!(!u.contains('\u{202e}'), "{u}");

@@ -2393,9 +2393,13 @@ impl SessionState {
                 Item::User(t) => TranscriptItem::User(reveal_text(t)),
                 Item::Agent(t) => TranscriptItem::Agent { message_id: Some(format!("restored-{n}")), text: reveal_text(t) },
                 Item::Thought(t) => TranscriptItem::Thought { message_id: Some(format!("restored-{n}")), text: reveal_text(t) },
-                Item::Tool { id: tid, title, kind, status, output } => {
+                Item::Tool { id: tid, title, name, kind, status, output } => {
                     let key = format!("restored-{n}-{tid}");
                     let mut v = json!({ "toolCallId": key, "title": reveal(title), "kind": kind, "status": status });
+                    // the agent's tool name (a Vault call's row is the agent's claim)
+                    if !name.is_empty() {
+                        v["name"] = json!(name);
+                    }
                     if !output.is_empty() {
                         v["content"] = json!([{ "type": "content", "content": { "type": "text", "text": reveal_text(output) } }]);
                     }

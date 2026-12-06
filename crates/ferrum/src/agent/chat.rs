@@ -502,6 +502,7 @@ fn record_end(scene: &mut Scene, r: Rect, end: crate::vault::hub::End, th: &crat
     use crate::vault::hub::End;
     match end {
         End::Check => status_glyph(scene, r, Status::Done, th),
+        End::Pending => status_glyph(scene, r, Status::Pending, th),
         End::Cross => status_glyph(scene, r, Status::Failed, th),
         End::Unsure => {
             let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
@@ -2824,6 +2825,7 @@ impl ChatView {
                         ActMark::Status(_) => ("status", None),
                         ActMark::Vault(e) => ("vault", Some(match e {
                             crate::vault::hub::End::Check => "check",
+                            crate::vault::hub::End::Pending => "pending",
                             crate::vault::hub::End::Cross => "cross",
                             crate::vault::hub::End::Unsure => "unsure",
                         })),

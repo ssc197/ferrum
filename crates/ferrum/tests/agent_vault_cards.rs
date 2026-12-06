@@ -301,11 +301,13 @@ fn a_protected_read_needs_no_typed_name() {
 fn an_answer_after_the_timeout_sends_nothing() {
     let srv = server();
     let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
-    go(&e, &format!("{}advance 1800001\n{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), dump(&e, "a.json")));
+    go(&e, &format!("{}advance 1800001\n{}{}settle\n{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), dump(&e, "a.json"))); // (a paint before the dump, for the card's painted mark)
     assert!(srv.requests().is_empty(), "nothing is sent after the agent gave up");
     assert_eq!(error_of(&e, 41), ("cancelled".into(), STOPPED.into()));
     let a = state(&e, "a.json");
     assert_eq!(card(&a, 0)["answer"], "The agent stopped waiting");
+    // nothing left Ferrum: the cross, as the call's own row (never the warning of "sending")
+    assert_eq!(view_card(&a, 1)["mark"], "cross", "{}", view_card(&a, 1));
     assert_eq!((hub_of(&a)["stale"].clone(), hub_of(&a)["decides"].clone(), hub_of(&a)["cancels"].clone()), (json!(1), json!(0), json!(1)), "{}", hub_of(&a));
 }
 
@@ -1714,7 +1716,7 @@ fn a_forged_claim_has_no_check_in_the_activity_list() {
 fn the_activity_line_is_the_records() {
     let srv = server();
     let f = fetch("tst", "POST", "/prompts", Some(body()), 82);
-    let steps = json!([cli_tool_use("tu82", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), f, cli_tool_result("tu82", "{\"status\":500,\"elapsed_ms\":5}", true), {"text": "after"}]);
+    let steps = json!([cli_tool_use("tu82", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), f, cli_tool_result("tu82", "{\"status\":500,\"elapsed_ms\":987654}", true), {"text": "after"}]);
     let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
     go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
     let a = state(&e, "a.json");
@@ -1724,7 +1726,7 @@ fn the_activity_line_is_the_records() {
     assert_eq!((r["mark"].clone(), r["end"].clone(), r["label"].clone()), (json!("vault"), json!("check"), json!("Ferrum's record")), "{r}");
     let t = r["text"].as_str().unwrap();
     assert!(t.starts_with("POST catalogs/catalog/tst /prompts \u{b7} 201 \u{b7} "), "{r}");
-    assert!(!t.contains("500") && !t.contains("5 ms") && !t.contains("+0."), "nothing of the agent's: {r}");
+    assert!(!t.contains("500") && !t.contains("987654") && !t.contains("+0."), "nothing of the agent's: {r}");
 }
 
 /// The dead origin's write (allowed, the connection fails): (painted, state).
