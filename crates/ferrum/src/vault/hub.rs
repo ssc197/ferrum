@@ -30,7 +30,7 @@ use ferrum_agent::activity::TurnId;
 use ferrum_agent::bridge::claude::hub::{HubCell, HubServer, RESERVED_SERVER, VAULT_HUB_VERIFIED};
 use ferrum_agent::runtime::{McpEnd, McpReqId, PromptId};
 use ferrum_vault::hub::{self as vhub, Notice, Route, ToolCall};
-use ferrum_vault::service::{CardFacts, ChatMode, Command, Failure, HubCall, HubReply, Outcome, VaultState};
+use ferrum_vault::service::{CardFacts, ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, VaultState};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -396,7 +396,8 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
     }
     let mode = wb.agent.rt(conn).and_then(|rt| rt.session(session)).and_then(|s| s.mode.clone());
     let chat = format!("{conn}/{session}");
-    let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), turn: turn.0, folder: folder.clone(), mode: chat_mode(mode.as_deref()), tool: call };
+    // The service's field only; an Agent Mode window never reaches here yet
+    let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), turn: turn.0, folder: folder.clone(), window: HubWindow::Editor, mode: chat_mode(mode.as_deref()), tool: call };
     let (c, s, rpc) = (conn.to_string(), session.to_string(), id.clone());
     let svc = super::send(wb, Command::HubCall(Box::new(hc)), move |wb, _cx, r| finished(wb, &c, &s, req, &rpc, tool, folder.as_deref(), turn.0, r));
     if svc == 0 {

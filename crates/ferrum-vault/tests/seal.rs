@@ -1520,7 +1520,7 @@ fn an_agent_call_after_a_start_over_elsewhere_never_reads_the_key_store() {
         ferrum_vault::hub::Route::Call { call, .. } => call,
         other => panic!("not a call: {other:?}"),
     };
-    let hub = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call }; // The new turn member
+    let hub = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // The new turn member (every call states its window; an editor window here)
     let _ = a.run(Command::HubCall(Box::new(hub)));
     assert_eq!(a.ks.loads(), before, "the agent's call reached the key store");
     // the user's next command does the probe
@@ -1654,4 +1654,44 @@ fn restored_takes_the_copy_and_turns_nothing_on() {
     assert!(f.0.values().all(|x| x.on.is_empty() && x.reads.is_empty()), "{f:?}");
     assert_eq!(c.template("catalogs").unwrap().limits, ferrum_vault::model::Limits::default());
     assert!(c.instance(&r).unwrap().last_test.is_none());
+}
+
+/// A copy written with a sealed copy has no `agent_mode` member and reads as off. The
+/// choice is on only where the copy AND `connections.json` say so: a file on with the copy off is
+/// the first drift row (its `now` the plain value, no answer text); a copy on with the file off has
+/// no row; Confirm (`of_files`) and Restore (`restored`) never write it on from either side alone.
+#[test]
+fn a_copy_without_agent_mode_reads_as_off() {
+    let c4: Sealed = serde_json::from_value(serde_json::json!({"templates": {}, "instances": {}, "folders": {}, "ca": {}})).unwrap();
+    assert!(!c4.agent_mode);
+    let on = Sealed { agent_mode: true, ..Sealed::default() };
+    let back: Sealed = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+    assert!(back.agent_mode, "the copy keeps it");
+    let file_on: Connections = serde_json::from_value(serde_json::json!({"version": 1, "agent_mode": true})).unwrap();
+    let file_off = Connections::default();
+    assert!(file_on.agent_mode && !file_off.agent_mode);
+    assert!(!serde_json::to_string(&file_off).unwrap().contains("agent_mode"), "off is not written");
+    assert!(!seal::agent_mode_on(&c4, &file_on), "never from the file alone");
+    assert!(!seal::agent_mode_on(&on, &file_off), "never from the copy alone");
+    assert!(seal::agent_mode_on(&on, &file_on));
+    let none = |_: &str| None;
+    let d = seal::drift(&file_on, &Folders::default(), Some(&c4), None, &none);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert_eq!((d[0].what.as_str(), d[0].was.as_str(), d[0].now.as_str(), d[0].changed), (seal::AGENT_MODE_ROW, "off", "on", true));
+    assert!(!d[0].grants_access, "never ticked into the copy");
+    assert!(seal::drift(&file_off, &Folders::default(), Some(&on), None, &none).is_empty(), "an off has no row");
+    assert!(seal::drift(&file_on, &Folders::default(), Some(&on), None, &none).is_empty());
+    // Confirm: copy AND file
+    let list = seal::drift_list(&file_on, &Folders::default(), Some(&c4), None, &none);
+    let (s, _) = seal::of_files(&file_on, &Folders::default(), Some(&c4), &list, &Default::default(), &none);
+    assert!(!s.agent_mode, "Confirm never adopts the file's on");
+    let list = seal::drift_list(&file_off, &Folders::default(), Some(&on), None, &none);
+    let (s, _) = seal::of_files(&file_off, &Folders::default(), Some(&on), &list, &Default::default(), &none);
+    assert!(!s.agent_mode, "Confirm takes the file's off");
+    // Restore: copy AND file; a file that is missing or cannot be read is off
+    let keys = |_: &Reference| Default::default();
+    assert!(!seal::restored(&c4, Some(&file_on), Some(&Folders::default()), &keys).0.agent_mode);
+    assert!(!seal::restored(&on, Some(&file_off), Some(&Folders::default()), &keys).0.agent_mode);
+    assert!(!seal::restored(&on, None, None, &keys).0.agent_mode);
+    assert!(seal::restored(&on, Some(&file_on), Some(&Folders::default()), &keys).0.agent_mode);
 }

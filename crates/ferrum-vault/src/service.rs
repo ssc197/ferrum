@@ -109,6 +109,10 @@ pub struct Snapshot {
     /// `seal::UNREADABLE_ROW` and is built against an empty model of it. Empty while the vault
     /// is not open: the copy cannot be read (agents get `vault_locked` anyway).
     pub drift: Vec<Drift>,
+    /// Vault in Agent Mode as agents get it now (`seal::agent_mode_on`: the copy AND
+    /// `connections.json`, an unreadable file counted as off) while the vault is open; None
+    /// while it is not (the copy cannot be read).
+    pub agent_mode: Option<bool>,
     /// The last call-log write failed: why, in words with no path. Calls
     /// still go; the Vault view says they are not being recorded. None again after the next
     /// write that succeeds.
@@ -213,6 +217,15 @@ pub enum Command {
     ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
     /// Turn a template on or off for a folder (`folders.json`).
     SetFolder { folder: String, template: String, seen: Option<String>, on: bool },
+    /// Turn Vault in Agent Mode on or off: the sealed choice and its plain
+    /// reflection `agent_mode` in `connections.json`. On: the vault open (else
+    /// [`UNLOCK_TO_CHANGE`]), a copy there
+    /// no changed drift row (else [`CHANGED`]); the copy is
+    /// written first, then the file, so a stop between them leaves it off in effect. Off: never
+    /// refused; the file first (off for agents at once), then the copy, at once when the vault is
+    /// open, else at its next open in this run (and by any open: the open adopts a file's off).
+    /// Off ends the waiting cards and running calls of Agent Mode windows.
+    SetAgentMode { on: bool },
     /// An agent's tool call: answered from the sealed copy for the call's
     /// folder only, with `Outcome::Hub`. It never opens the vault, never asks for anything and
     /// never reaches the key store: with the vault key not in memory every tool answers
@@ -493,6 +506,29 @@ pub enum ChatMode {
     ReadOnly,
 }
 
+/// The kind of window a hub call came from. No default:
+/// the app states it for every call, in one place (`vault::hub::call_service`), from the
+/// window's mode when the call is sent, never from the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubWindow {
+    Editor,
+    /// A window in Agent Mode: refused ([`AGENT_MODE_OFF`]) unless Vault in Agent Mode is on
+    /// (`seal::agent_mode_on`) at the call and again at its card's answer.
+    AgentMode,
+}
+
+/// The service's answer (`denied`) to a call of an Agent Mode window while Vault in Agent Mode is
+/// not on.
+pub const AGENT_MODE_OFF: &str = "Vault is not turned on for Agent Mode in Ferrum";
+
+/// The open's notice when the copy took an off of Vault in Agent Mode that this run did not make
+/// (true whoever wrote it: another window, a hand edit, Restore of a missing file).
+pub const AGENT_MODE_NO_LONGER: &str = "Vault in Agent Mode is no longer on.";
+
+/// Restore's notice when the copy has Vault in Agent Mode on and `connections.json` was missing or
+/// could not be read: written off (copy AND file).
+pub const AGENT_MODE_LEFT_OFF: &str = "Vault in Agent Mode was not restored because connections.json was missing or could not be read. Turn it on again in the Vault view.";
+
 /// One tool call of an agent. `folder`: the chat's folder key (None: the chat has none, and
 /// nothing is on for it).
 #[derive(Debug)]
@@ -503,6 +539,8 @@ pub struct HubCall {
     /// turn's `fetch` calls.
     pub turn: u64,
     pub folder: Option<String>,
+    /// The window the call came from (no default).
+    pub window: HubWindow,
     pub mode: ChatMode,
     pub tool: ToolCall,
 }
@@ -589,6 +627,47 @@ fn run_after_grant_written() {
     let f = AFTER_GRANT.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(f) = f {
         f();
+    }
+}
+
+/// Tests (`test-hooks` only): make every `connections.json` write of the service in the vault
+/// folder `root` fail (`on`), or no longer.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_connections_write(root: &Path, on: bool) {
+    let mut g = FAIL_JSON.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|r| r != root);
+    if on {
+        g.push(root.to_path_buf());
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_JSON: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): run `f` once between the two writes of the next `SetAgentMode` in
+/// the vault folder `root` (to see which one went first).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_between_agent_mode_writes(root: &Path, f: Box<dyn FnOnce() + Send>) {
+    BETWEEN.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), f));
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::type_complexity)]
+static BETWEEN: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(Vec::new());
+
+#[allow(unused_variables)]
+fn between_agent_mode_writes(root: Option<&Path>) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let f = {
+            let mut g = BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter().position(|(r, _)| Some(r.as_path()) == root).map(|i| g.remove(i).1)
+        };
+        if let Some(f) = f {
+            f();
+        }
     }
 }
 
@@ -1066,6 +1145,8 @@ struct Running {
     /// The `HubCall` it came from (`HubCancel` names it).
     call: u64,
     chat: String,
+    /// Its call's window: an Agent Mode window's ends when Vault in Agent Mode goes off.
+    window: HubWindow,
     write: bool,
 }
 
@@ -1074,6 +1155,9 @@ struct Running {
 struct Waiting {
     chat: String,
     who: String,
+    /// Its call's window: checked again at the decision, and an Agent Mode window's card ends
+    /// when Vault in Agent Mode goes off.
+    window: HubWindow,
     folder: String,
     reference: Reference,
     request: AgentRequest,
@@ -1261,6 +1345,9 @@ enum Deferred {
     Template(String),
     /// A folder's switch turned off (folder, template): off in the copy at the open.
     SwitchOff(String, String),
+    /// Vault in Agent Mode turned off: off in the copy at the open, whatever
+    /// the file says by then.
+    AgentModeOff,
     Instance(Reference),
 }
 
@@ -1334,8 +1421,12 @@ impl State {
                 let _ = self.load();
             }
         }
+        // Vault in Agent Mode off by now (another window, an outside edit, a reload): the calls
+        // of Agent Mode windows end before the command runs, and again after it.
+        self.end_agent_mode_calls();
         // None: the command finishes later (a test run, a Save and Test).
         let result = self.run(id, c);
+        self.end_agent_mode_calls();
         if self.kind.is_none() && self.setup.is_none() && !self.agent_call {
             self.setup = Some(setup(&*self.cfg.keystore));
         }
@@ -1430,6 +1521,7 @@ impl State {
             }
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::SetAgentMode { on } => done(self.set_agent_mode(on)),
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
             Command::RestoreSettings { seen } => done(self.restore_settings(&seen)),
             Command::HubCall(call) => self.hub_call(id, &call).map(|r| Ok(Outcome::Hub(r))),
@@ -1819,7 +1911,9 @@ impl State {
     fn snapshot(&self) -> Snapshot {
         let mut previous = BTreeSet::new();
         let mut drift = Vec::new();
+        let mut agent_mode = None;
         if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
+            agent_mode = Some(v.sealed().is_some_and(|s| seal::agent_mode_on(s, &self.files_seen().0)));
             for id in v.ids() {
                 if let (Some(_), Some((r, _))) = (v.previous(&id), id.conn_parts()) {
                     previous.insert(r.to_string());
@@ -1837,6 +1931,7 @@ impl State {
             elsewhere: self.elsewhere,
             previous,
             drift,
+            agent_mode,
             log_error: self.log_error.clone(),
             dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
             notices: self.notices.clone(),
@@ -2069,6 +2164,37 @@ impl State {
         self.folders_error.is_none() && self.path(FOLDERS_FILE).is_none_or(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
     }
 
+    /// `connections.json` is not there (and so says nothing about Vault in Agent Mode).
+    fn conns_missing(&self) -> bool {
+        self.conns_error.is_none() && self.path(CONNECTIONS_FILE).is_none_or(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    }
+
+    /// Vault in Agent Mode is on for agents now: the open vault's copy AND `connections.json` as
+    /// seen (one that cannot be read is empty: off). False while the vault is not open.
+    fn agent_mode_now(&self) -> bool {
+        let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        g.vault.as_ref().and_then(|v| v.sealed()).is_some_and(|s| seal::agent_mode_on(s, &self.files_seen().0))
+    }
+
+    /// Vault in Agent Mode is not on: the waiting cards of Agent Mode windows are dropped (their
+    /// `HubDecide` answers `cancelled`) and their running calls cancelled, as Vault off and Lock
+    /// end them (a running write is `connection_lost`: it may have been applied). A call an
+    /// editor window made before it switched to Agent Mode is the app's to end (`HubCancel`).
+    fn end_agent_mode_calls(&mut self) {
+        let any = self.cards.values().any(|w| w.window == HubWindow::AgentMode) || self.fetches.values().any(|r| r.window == HubWindow::AgentMode);
+        if !any || self.agent_mode_now() {
+            return;
+        }
+        self.cards.retain(|_, w| w.window != HubWindow::AgentMode);
+        let ids: Vec<u64> = self.fetches.iter().filter(|(_, r)| r.window == HubWindow::AgentMode).map(|(id, _)| *id).collect();
+        for id in ids {
+            if let Some(r) = self.fetches.remove(&id) {
+                r.cancel.store(true, Ordering::SeqCst);
+                self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
+            }
+        }
+    }
+
     /// The files as the drift list compares them: an empty model of a file that cannot be read
     /// (never the last one read, so the list and its digest change with it).
     fn files_seen(&self) -> (std::borrow::Cow<'_, Connections>, &Folders) {
@@ -2215,6 +2341,8 @@ impl State {
                     Deferred::Template(n) => conns.template(n).is_none(),
                     Deferred::Instance(r) => conns.instance(r).is_none(),
                     Deferred::SwitchOff(f, t) => !folders.is_on(f, t),
+                    // an off is never wrong to apply
+                    Deferred::AgentModeOff => true,
                 });
             }
         }
@@ -2502,12 +2630,16 @@ impl State {
         self.setup = Some(setup(&*self.cfg.keystore));
         self.stamps[2] = stamp(&root.join(VAULT_FILE));
         self.dirty = true;
-        // The keys went with the old vault.
-        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) {
+        // The keys went with the old vault, and so did Vault in Agent Mode: the new vault's copy is
+        // off, and the file must not say on (a new vault never inherits an old file's on, and its
+        // row would say "turned on outside Ferrum").
+        let mode_on = self.conns_error.is_none() && self.conns.agent_mode;
+        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) || mode_on {
             let mut next = self.conns.clone();
             for i in &mut next.instances {
                 i.fields_set.clear();
             }
+            next.agent_mode = false;
             self.save_connections(next)?;
         }
         Ok(())
@@ -2570,6 +2702,10 @@ impl State {
         self.writable()?;
         #[cfg(test)]
         if self.fail_json {
+            return Err(fail(FailureCode::Io, "connections.json: refused by the test"));
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.dir.as_ref().is_some_and(|d| FAIL_JSON.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root())) {
             return Err(fail(FailureCode::Io, "connections.json: refused by the test"));
         }
         let dir = self.dir()?.clone();
@@ -3167,6 +3303,20 @@ impl State {
         // A folders.json that is not there (a Restore that failed or stopped half way, or a
         // hand removal) says nothing either: it is never read as "every switch off".
         let missing = self.folders_missing();
+        // Vault in Agent Mode the same way: off in connections.json turns the
+        // copy off, whoever wrote the off; a connections.json that is missing or cannot be read
+        // says nothing. An off this run made while locked goes whatever the file says by now.
+        let mut mode_outside = false;
+        if let Some(copy) = &mut copy
+            && copy.agent_mode
+        {
+            if deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
+                copy.agent_mode = false;
+            } else if self.conns_error.is_none() && !self.conns_missing() && !self.conns.agent_mode {
+                copy.agent_mode = false;
+                mode_outside = true;
+            }
+        }
         if let Some(copy) = &mut copy
             && self.folders_error.is_none()
             && !missing
@@ -3198,6 +3348,8 @@ impl State {
                         f.on.retain(|x| x != t);
                     }
                 }
+                // taken above
+                Deferred::AgentModeOff => {}
                 Deferred::Instance(r) => {
                     if let Some(c) = &mut copy {
                         c.instances.remove(&r.to_string());
@@ -3225,6 +3377,11 @@ impl State {
             Ok(()) => {
                 self.deferred_failed = None;
                 self.tell_turned_off(&outside);
+                if mode_outside {
+                    // true whoever wrote the off (another window, a hand edit, a Restore that
+                    // found connections.json missing)
+                    self.notice(AGENT_MODE_NO_LONGER.into());
+                }
                 Ok(())
             }
             Err(e) => {
@@ -3281,6 +3438,7 @@ impl State {
         // Only rows of this list that grant access can be ticked (`list.access`).
         let allow: BTreeSet<String> = allow.iter().cloned().collect();
         let (copy, folders) = seal::of_files(&self.conns, &self.folders, old.as_ref(), &list, &allow, &read);
+        let mode = copy.agent_mode;
         let old = old.unwrap_or_default();
         // What left the copy takes its keys along: removed instances, and every key of a
         // removed template.
@@ -3299,6 +3457,13 @@ impl State {
         self.with_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), Some(copy)))?;
         if folders != self.folders {
             self.save_folders(folders)?;
+        }
+        // Vault in Agent Mode: copy AND file, so the file can only go from on to off here (the
+        // copy, off, was written first).
+        if self.conns.agent_mode != mode {
+            let mut next = self.conns.clone();
+            next.agent_mode = mode;
+            self.save_connections(next)?;
         }
         log::info!("{}", confirmed_line(rows));
         Ok(())
@@ -3364,6 +3529,9 @@ impl State {
         // ever read from it.
         let missing = self.folders_missing() || self.folders_error.is_some();
         let left_off = if missing { held(&copy).0 } else { 0 };
+        // Vault in Agent Mode the same way: a connections.json missing or unreadable is off
+        // (`seal::restored`), and the notice says it was not restored.
+        let mode_left_off = copy.agent_mode && (self.conns_error.is_some() || self.conns_missing());
         let empty = Folders::default();
         let folders = if missing { Some(&empty) } else { Some(&self.folders) };
         let (conns, folders) = seal::restored(&copy, files, folders, &|r| fields.get(&r.to_string()).cloned().unwrap_or_default());
@@ -3403,6 +3571,9 @@ impl State {
                     1 => self.notices.push(format!("1 folder switch was not restored because {FOLDERS_FILE} was missing or could not be read. Turn it on again in the Vault view.")),
                     n => self.notices.push(format!("{n} folder switches were not restored because {FOLDERS_FILE} was missing or could not be read. Turn them on again in the Vault view.")),
                 }
+                if mode_left_off {
+                    self.notices.push(AGENT_MODE_LEFT_OFF.into());
+                }
                 Ok(())
             }
             Err(why) => {
@@ -3422,6 +3593,11 @@ impl State {
     fn hub_call(&mut self, id: u64, call: &HubCall) -> Option<HubReply> {
         if !self.is_open() {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED))));
+        }
+        // An Agent Mode window's call only while Vault in Agent Mode is on: the copy AND the file
+        // as they are at this call (the app's value can be stale; this check is not).
+        if call.window == HubWindow::AgentMode && !self.agent_mode_now() {
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, AGENT_MODE_OFF))));
         }
         // A turn whose request held a stored key answers nothing more, whatever the tool.
         if self.spent.get(&call.chat) == Some(&call.turn) {
@@ -3581,23 +3757,23 @@ impl State {
             }
             let facts = card_facts(id, &prepared, &r, t, a, &engine);
             let credentials = credentials(&target);
-            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
+            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
             self.cards.insert(id, waiting);
             return Some(HubReply::NeedsCard(Box::new(facts)));
         }
         // 5. A read the sealed rule allows runs now.
-        self.submit_fetch(id, id, call.chat.clone(), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared)
+        self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared)
     }
 
     /// Run `request` on a worker through an [`ExactGate`] of `approved`; `id` (the command it
     /// answers) finishes when the worker does. None: submitted; Some: refused.
     #[allow(clippy::too_many_arguments)]
-    fn submit_fetch(&mut self, id: u64, call: u64, chat: String, engine: &Arc<Engine>, target: Target, request: AgentRequest, ctx: CallContext, approved: Prepared) -> Option<HubReply> {
+    fn submit_fetch(&mut self, id: u64, call: u64, (chat, window): (String, HubWindow), engine: &Arc<Engine>, target: Target, request: AgentRequest, ctx: CallContext, approved: Prepared) -> Option<HubReply> {
         if self.fetches.len() >= MAX_FETCHES {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish")))));
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, write: approved.access == Access::Write });
+        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write });
         let ctx = CallContext { cancel: Some(cancel), ..ctx };
         let me = self.me.clone();
         let reference = approved.reference.clone();
@@ -3625,6 +3801,11 @@ impl State {
         }
         if !self.is_open() {
             return err(ToolCode::VaultLocked, HUB_LOCKED);
+        }
+        // Checked again at the user's click, from the stored call: Vault in Agent Mode can have
+        // gone off since the card was shown (another window, an outside edit of the file).
+        if w.window == HubWindow::AgentMode && !self.agent_mode_now() {
+            return err(ToolCode::Denied, AGENT_MODE_OFF);
         }
         let grant = decision == CardDecision::AllowReadsInFolder;
         if grant && (w.approved.access == Access::Write || w.approved.protected) {
@@ -3727,7 +3908,7 @@ impl State {
         // check above lets through, the worker sends only what the card showed.
         let approved_ctx = ctx(APPROVED);
         drop(prepared);
-        self.submit_fetch(id, call, w.chat, &engine, target, w.request, approved_ctx, w.approved)
+        self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved)
     }
 
     /// What `ready` needs and the effective model does not say: the secret fields stored in
@@ -4447,6 +4628,60 @@ impl State {
         self.folders = next;
         self.dirty = true;
         Ok(())
+    }
+
+    /// `SetAgentMode`. The write order makes a stop between the two writes
+    /// leave it off in effect (on needs both): on writes the copy, then the file; off writes the
+    /// file, then the copy.
+    fn set_agent_mode(&mut self, on: bool) -> Result<(), Failure> {
+        let root = self.dir.as_ref().map(|d| d.root().to_path_buf());
+        if on {
+            // the vault open (the unlock step), and no changed row
+            let Some(_) = self.copy_to_change(true)? else { return Err(invalid(NOTHING_CONFIRMED)) };
+            // A vault written by an older version: a copy holding only this choice would replace the
+            // first-use review. Nothing is written.
+            let Some(mut copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
+            self.writable()?;
+            copy.agent_mode = true;
+            self.write_copy(copy)?;
+            between_agent_mode_writes(root.as_deref());
+            if !self.conns.agent_mode {
+                let mut next = self.conns.clone();
+                next.agent_mode = true;
+                self.save_connections(next)?;
+            }
+            return Ok(());
+        }
+        // Off: the file first (off for agents at once). One that cannot be read is already off
+        // for agents and is never written over; a missing one says nothing.
+        let mut file = Ok(());
+        if self.conns_error.is_none() && self.conns.agent_mode {
+            let mut next = self.conns.clone();
+            next.agent_mode = false;
+            file = self.save_connections(next);
+        }
+        between_agent_mode_writes(root.as_deref());
+        // Then the copy: at once when the vault is open (a key-store vault opens), else at the
+        // next open in this run (the open also adopts the file's off in any run).
+        // (Recorded before the open below, so a key-store vault opening here takes this run's off
+        // without the "no longer on" notice.)
+        if self.kind.is_some() && !self.is_open() && !self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
+            self.deferred.push(Deferred::AgentModeOff);
+        }
+        if let Some(Some(mut copy)) = self.copy_for_removal_unchecked()?
+            && copy.agent_mode
+        {
+            copy.agent_mode = false;
+            if let Err(e) = self.write_copy(copy) {
+                // tried again before the next vault write and at the next open
+                if !self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
+                    self.deferred.push(Deferred::AgentModeOff);
+                }
+                return Err(e);
+            }
+        }
+        self.end_agent_mode_calls();
+        file
     }
 
     /// One switch, in the copy and in `folders.json`, and nothing else. Turning one off is

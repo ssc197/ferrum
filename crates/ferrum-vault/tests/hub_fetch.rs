@@ -273,13 +273,13 @@ impl Fx {
 
     fn call(folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
         // Each call its own prompt turn (a key in a request ends its turn's fetches)
-        let call = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) };
+        let call = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), window: HubWindow::Editor, mode, tool: tool("fetch", args) }; // (every call states its window; an editor window here)
         Command::HubCall(Box::new(call))
     }
 
     /// Any tool of chat `chat`'s prompt turn `turn`.
     fn tool_in(&mut self, chat: &str, turn: u64, mode: ChatMode, name: &str, args: Value) -> HubReply {
-        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn, folder: Some("/w".into()), mode, tool: tool(name, args) };
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode, tool: tool(name, args) }; // (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(call))) {
             Ok(Outcome::Hub(r)) => r,
             other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),
@@ -288,7 +288,7 @@ impl Fx {
 
     /// A `fetch` of chat `chat`'s prompt turn `turn`.
     fn fetch_in(&mut self, chat: &str, turn: u64, mode: ChatMode, args: Value) -> HubReply {
-        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn, folder: Some("/w".into()), mode, tool: tool("fetch", args) };
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode, tool: tool("fetch", args) }; // (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(call))) {
             Ok(Outcome::Hub(r)) => r,
             other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),

@@ -59,6 +59,11 @@ pub const UNREADABLE_ROW: &str = "could not be read";
 /// switch or a read grant (`folders.json is missing`, [`missing_row`]): changed, its `now`
 /// counts what is off for agents meanwhile. A missing file is never read as "every switch off".
 pub const MISSING_ROW: &str = "is missing";
+/// The field text of the row of `connections.json` saying Vault in Agent Mode is on while the
+/// copy says off: pushed FIRST by [`drift_list`], changed, `was` "off" and
+/// `now` "on" (the plain values; what Confirm and Restore do is the app's fixed text: both end
+/// with it off). A copy on with the file off has no row (the open adopts the off).
+pub const AGENT_MODE_ROW: &str = "Vault in Agent Mode";
 /// The `now` of the one row of a `folders.json` entry over a bound (see `model::MAX_FOLDERS`).
 pub const OUTSIDE_REMOVED: &str = "added outside Ferrum; will be removed";
 
@@ -73,6 +78,12 @@ pub struct Sealed {
     /// Reference (as text) → its sealed fields.
     #[serde(default)]
     pub instances: BTreeMap<String, SealedInstance>,
+    /// Vault in Agent Mode: the user's choice to let chats
+    /// of Agent Mode windows on a trusted project folder use the connections on for that folder.
+    /// Off by default, and absent (off) in every copy written before it. On only where
+    /// `connections.json` says on too ([`agent_mode_on`]).
+    #[serde(default)]
+    pub agent_mode: bool,
     /// Folder key → its switches and read grants.
     #[serde(default)]
     pub folders: BTreeMap<String, FolderSeal>,
@@ -1008,6 +1019,15 @@ pub fn drift_list(files: &Connections, folders: &Folders, sealed: Option<&Sealed
         // A vault written by an older version: nothing is confirmed until the user reviewed it once.
         out.push(CONFIRM_ONCE.into(), NOT_CONFIRMED.into(), CONFIRM_ONCE_NOW.into(), false, Value::Null);
     }
+    // Vault in Agent Mode on in the file and not in the copy: first (it decides whether a whole
+    // kind of window gets the hub). Changed when there is a copy (no row of a vault written before
+    // the sealed copy existed is). Never tickable: neither answer adopts it as on. On in the copy and off in the file:
+    // no row (off for agents; the open adopts it).
+    let copy_on = sealed.is_some_and(|s| s.agent_mode);
+    if files.agent_mode && !copy_on {
+        let was = if sealed.is_some() { "off" } else { NOT_CONFIRMED };
+        out.push(AGENT_MODE_ROW.into(), was.into(), "on".into(), sealed.is_some(), serde_json::json!([copy_on, true]));
+    }
     let empty = Sealed::default();
     let s = sealed.unwrap_or(&empty);
     let mut names: Vec<&str> = s.templates.keys().map(String::as_str).collect();
@@ -1084,6 +1104,12 @@ pub fn template_for_calls(sealed: &Sealed, files: &Connections, name: &str) -> O
     Some(t)
 }
 
+/// Vault in Agent Mode is on: the copy AND `connections.json` both say so (off in either is off;
+/// nothing turns it on from one side alone).
+pub fn agent_mode_on(sealed: &Sealed, files: &Connections) -> bool {
+    sealed.agent_mode && files.agent_mode
+}
+
 /// The model agents and key-bearing calls are judged against: the copy's templates,
 /// instances, switches and grants only, with their labels, descriptions and notes from the
 /// copy. From the files it takes `limits` (see [`template_for_calls`]) and, of instances in
@@ -1091,7 +1117,7 @@ pub fn template_for_calls(sealed: &Sealed, files: &Connections, name: &str) -> O
 /// failed (<status>)": the files' text and time are not passed on). A folder switch or read
 /// grant is ON only where BOTH the copy and `folders.json` say on: off in either is off.
 pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Connections, Folders) {
-    let mut c = Connections::default();
+    let mut c = Connections { agent_mode: agent_mode_on(sealed, files), ..Connections::default() };
     for name in sealed.templates.keys() {
         c.templates.extend(template_for_calls(sealed, files, name));
     }
@@ -1134,6 +1160,8 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
 /// A template or reference in `list.unshown` (a row of it past the bounds) stays as `old`
 /// has it, or out of the copy.
 ///
+/// Vault in Agent Mode: on only where `old` and the files both say on.
+///
 /// Folder switches and read grants: one in both the copy (`old`) and `folders.json` stays;
 /// one only in `folders.json` never enters a copy that exists and is removed from
 /// `folders.json`. A vault written before the sealed copy existed (`old: None`) adopts it only when its row of
@@ -1141,7 +1169,8 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
 /// over a bound of `model` keeps only what the copy has. A template whose sealed bases move
 /// loses its switches and grants in both.
 pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, list: &DriftList, allow: &BTreeSet<String>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Sealed, Folders) {
-    let mut s = Sealed::default();
+    // Vault in Agent Mode: copy AND file. Confirm takes the file's off and never its on.
+    let mut s = Sealed { agent_mode: old.is_some_and(|o| o.agent_mode) && files.agent_mode, ..Sealed::default() };
     for t in &files.templates {
         if list.unshown.contains(&t.name) {
             continue;
@@ -1262,9 +1291,12 @@ pub fn missing_row(file: &str, switches: usize, grants: usize) -> Drift {
 ///   (an entry over a bound has nothing on): Restore never turns one on. Each read grant of the
 ///   copy is written back (a grant missing from the file has a changed row saying so).
 ///   `folders: None` writes no switch and no grant.
+/// * Vault in Agent Mode: on only where the copy AND the files say on (`files: None` is off).
 /// * Everything else is dropped: entries only in the files, members the copy does not hold.
 pub fn restored(copy: &Sealed, files: Option<&Connections>, folders: Option<&Folders>, keys: &dyn Fn(&Reference) -> BTreeMap<String, crate::model::FieldInfo>) -> (Connections, Folders) {
-    let mut c = Connections::default();
+    // copy AND file: never on from the copy alone (a file that cannot be read, or an empty model
+    // of a missing one, is off)
+    let mut c = Connections { agent_mode: copy.agent_mode && files.is_some_and(|f| f.agent_mode), ..Connections::default() };
     for (name, t) in &copy.templates {
         let mut t = t.clone();
         t.name = name.clone();

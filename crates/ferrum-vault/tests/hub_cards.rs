@@ -264,7 +264,12 @@ impl Fx {
     }
 
     fn call_of(chat: &str, folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
-        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) }; // Each call its own turn (a key in a request ends its turn's fetches)
+        Fx::window_call(chat, HubWindow::Editor, folder, mode, args) // (every call states its window; these are an editor window's)
+    }
+
+    /// A `fetch` of a chat of `window`.
+    fn window_call(chat: &str, window: HubWindow, folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), window, mode, tool: tool("fetch", args) }; // Each call its own turn (a key in a request ends its turn's fetches)
         Command::HubCall(Box::new(call))
     }
 
@@ -341,6 +346,39 @@ fn a_read_that_asks_needs_a_card_and_sends_nothing() {
         assert!(!card(f.fetch_in("/w", mode, get(TST, "/prompts"))).write);
     }
     assert!(f.server.requests().is_empty());
+}
+
+/// With Vault in Agent Mode turned on, an Agent Mode window's call is judged
+/// exactly as an editor window's: a read by rule runs, a write gets its card, a protected read's
+/// card says so (the app asks for the typed name) and offers no grant, a read grant applies. A
+/// call with no folder (a chat without a project) gets nothing, whatever the choice.
+#[test]
+fn an_agent_mode_call_with_the_choice_on_is_judged_as_any_other() {
+    let mut f = Fx::new();
+    let am = |folder: Option<&str>, args: Value| Fx::window_call("chat-1", HubWindow::AgentMode, folder, ChatMode::Asking, args);
+    assert_eq!(err(f.hub(am(Some("/w"), get(STAGE, "/prompts")))), ("denied".into(), AGENT_MODE_OFF.into()), "off by default");
+    assert!(f.server.requests().is_empty());
+    f.run(Command::SetAgentMode { on: true }).unwrap();
+    ok(f.hub(am(Some("/w"), get(STAGE, "/prompts"))));
+    assert_eq!(f.server.requests().len(), 1, "a read by rule runs");
+    let c = card(f.hub(am(Some("/w"), json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}}))));
+    assert!(c.write && !c.offer_reads_grant, "{c:?}");
+    assert_eq!(f.server.requests().len(), 1, "a write waits for its card");
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_eq!(f.server.requests().len(), 2);
+    let c = card(f.hub(am(Some("/w"), get(PROD, "/prompts"))));
+    assert!(c.protected && !c.offer_reads_grant, "{c:?}");
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NO_GRANT.into()));
+    let c = card(f.hub(am(Some("/w"), get(TST, "/prompts"))));
+    assert!(c.offer_reads_grant);
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    ok(f.hub(am(Some("/w"), get(TST, "/prompts"))));
+    assert_eq!(f.server.requests().len(), 4, "the grant applies to the Agent Mode window as to any other");
+    // a scratch chat's calls carry no folder: nothing is on for them
+    assert_eq!(err(f.hub(am(None, get(STAGE, "/prompts")))).0, "unknown_connection");
+    // a folder whose switch is off: nothing either
+    assert_eq!(err(f.hub(am(Some("/other"), get(STAGE, "/prompts")))).0, "unknown_connection");
+    assert_eq!(f.server.requests().len(), 4);
 }
 
 #[test]
@@ -980,7 +1018,7 @@ fn an_agent_command_never_applies_deferred_removals() {
     let when = std::time::SystemTime::now() + Duration::from_secs(5);
     std::fs::File::options().write(true).open(root.join("vault.bin")).unwrap().set_modified(when).unwrap();
     // An agent's calls: no vault write.
-    let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool("list_connections", json!({})) }; // The new turn member
+    let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool("list_connections", json!({})) }; // The new turn member (and the window it came from)
     ok(f.hub(Command::HubCall(Box::new(list))));
     let c = card(f.fetch(get(TST, "/x"))); // Lock ended the earlier card, so the Deny names this one
     assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");

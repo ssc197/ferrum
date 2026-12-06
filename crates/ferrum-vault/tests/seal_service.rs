@@ -1247,7 +1247,7 @@ impl Fx {
     fn agent_get(&mut self, turn: u64) -> HubReply {
         let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": {"connection": STAGE, "method": "GET", "path": "/echo"}}});
         let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
-        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(c))) {
             Ok(Outcome::Hub(r)) => r,
             o => panic!("{o:?}"),
@@ -1351,7 +1351,7 @@ impl Fx {
     fn agent_fetch(&mut self, turn: u64, args: serde_json::Value) -> HubReply {
         let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": args}});
         let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
-        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(c))) {
             Ok(Outcome::Hub(r)) => r,
             o => panic!("{o:?}"),
@@ -1797,7 +1797,7 @@ fn hub_fetch(f: &mut Fx, args: serde_json::Value) -> HubReply {
         ferrum_vault::hub::Route::Call { call, .. } => call,
         other => panic!("not a call: {other:?}"),
     };
-    let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+    let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
     match f.run(Command::HubCall(Box::new(c))) {
         Ok(Outcome::Hub(h)) => h,
         o => panic!("{o:?}"),
@@ -1979,7 +1979,7 @@ fn an_unreadable_connections_file_tells_agents_the_connection_changed() {
             ferrum_vault::hub::Route::Call { call, .. } => call,
             other => panic!("{other:?}"),
         };
-        let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
         match f.run(Command::HubCall(Box::new(c))) {
             Ok(Outcome::Hub(HubReply::Result(v))) => v,
             o => panic!("{o:?}"),
@@ -2473,4 +2473,407 @@ fn the_refusal_names_the_blocking_connections_bounded() {
     let got = refused(f.restore_all());
     assert_eq!(got, prev_unrecorded("catalogs / p1 / stage, catalogs / p2 / stage, catalogs / p3 / stage and 2 more"));
     assert!(!got.contains("127.0.0.1"), "{got}");
+}
+
+// ------------------------------------------------- Vault in Agent Mode
+
+/// The open's sentence when the copy took an off it did not make in this run.
+const AGENT_MODE_NOTICE: &str = "Vault in Agent Mode is no longer on.";
+/// Restore's sentence when the file holding the choice was missing or could not be read.
+const AGENT_MODE_LEFT_OFF: &str = "Vault in Agent Mode was not restored because connections.json was missing or could not be read. Turn it on again in the Vault view.";
+/// A running write that was cancelled (as by Lock).
+const ENDED_WHILE_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
+
+fn agent_mode(on: bool) -> Command {
+    Command::SetAgentMode { on }
+}
+
+/// A prompt turn no other call of this binary has.
+fn next_turn() -> u64 {
+    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7_000_000);
+    TURN.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A `fetch` of `window` in folder "/w", chat `chat`.
+fn window_fetch(window: HubWindow, chat: &str, args: serde_json::Value) -> Command {
+    let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": args}});
+    let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+    Command::HubCall(Box::new(HubCall { chat: chat.into(), who: "t".into(), turn: next_turn(), folder: Some("/w".into()), window, mode: ChatMode::Asking, tool: call }))
+}
+
+/// `list_connections` of `window` in folder "/w".
+fn window_list(window: HubWindow) -> Command {
+    let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_connections", "arguments": {}}});
+    let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+    Command::HubCall(Box::new(HubCall { chat: "chat-1".into(), who: "t".into(), turn: next_turn(), folder: Some("/w".into()), window, mode: ChatMode::Asking, tool: call }))
+}
+
+fn stage_get() -> serde_json::Value {
+    serde_json::json!({"connection": STAGE, "method": "GET", "path": "/echo"})
+}
+
+fn stage_post(path: &str) -> serde_json::Value {
+    serde_json::json!({"connection": STAGE, "method": "POST", "path": path, "body": {"a": 1}})
+}
+
+/// The service's refusal of an Agent Mode call while the choice is off.
+fn agent_mode_refused(r: HubReply) {
+    match r {
+        HubReply::Error { code, message } => assert_eq!((code.as_str(), message.as_str()), ("denied", AGENT_MODE_OFF)),
+        o => panic!("expected the Agent Mode refusal, got {o:?}"),
+    }
+}
+
+fn ran(r: HubReply) -> serde_json::Value {
+    match r {
+        HubReply::Result(v) => v,
+        o => panic!("expected a result, got {o:?}"),
+    }
+}
+
+impl Fx {
+    fn hub_reply(&mut self, c: Command) -> HubReply {
+        match self.run(c) {
+            Ok(Outcome::Hub(r)) => r,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// The snapshot's effective choice after a fresh `Load`.
+    fn agent_mode_now(&mut self) -> Option<bool> {
+        self.run(Command::Load).unwrap();
+        self.last.as_ref().expect("a snapshot").agent_mode
+    }
+
+    /// The plain value in `connections.json` as it is on disk.
+    fn file_agent_mode(&self) -> bool {
+        self.files().agent_mode
+    }
+
+    fn unlock(&mut self) {
+        self.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    }
+
+    /// Wait for the answers of every id in `ids` (in any order), keeping the snapshots.
+    fn wait_all(&mut self, ids: &[u64]) -> std::collections::BTreeMap<u64, Result<Outcome, Failure>> {
+        let mut got = std::collections::BTreeMap::new();
+        while got.len() < ids.len() {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::Snapshot(s) => self.last = Some(s),
+                Event::Finished { id, result } if ids.contains(&id) => {
+                    assert!(got.insert(id, result).is_none(), "a second answer for {id}");
+                }
+                _ => {}
+            }
+        }
+        got
+    }
+}
+
+/// A rig with the switch on for "/w" and Vault in Agent Mode turned on by the user.
+fn agent_mode_rig() -> Rig {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(agent_mode(true)).unwrap();
+    assert_eq!(r.f.agent_mode_now(), Some(true));
+    r
+}
+
+#[test]
+fn agent_mode_is_off_by_default() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    assert!(!r.f.copy().agent_mode, "a new vault's copy is off");
+    assert!(!r.f.file_agent_mode());
+    let raw = std::fs::read_to_string(r.f.root().join("connections.json")).unwrap();
+    assert!(!raw.contains("agent_mode"), "off is not written: {raw}");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    agent_mode_refused(r.f.hub_reply(window_list(HubWindow::AgentMode)));
+    assert!(r.a.requests().is_empty(), "nothing was sent for an Agent Mode window");
+    // the same call of an editor window runs
+    ran(r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1);
+    // nothing is known while the vault is locked
+    r.f.run(Command::Lock).unwrap();
+    assert_eq!(r.f.agent_mode_now(), None);
+}
+
+#[test]
+fn turning_agent_mode_on_needs_the_vault_open_and_no_changed_rows() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    assert_eq!(r.f.run(agent_mode(true)).unwrap_err().message, UNLOCK);
+    assert!(!r.f.file_agent_mode(), "nothing written while locked");
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode);
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    assert_eq!(r.f.run(agent_mode(true)).unwrap_err().message, CHANGED);
+    assert!(!r.f.copy().agent_mode, "the copy is not written while a row is changed");
+    assert!(!r.f.files().agent_mode, "nor the file");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    r.f.confirm_shown();
+    r.f.run(agent_mode(true)).unwrap();
+    assert!(r.f.copy().agent_mode && r.f.file_agent_mode(), "on in both");
+    assert_eq!(r.f.agent_mode_now(), Some(true));
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1, "an Agent Mode call runs once the user turned it on");
+}
+
+#[test]
+fn agent_mode_cannot_be_turned_on_before_the_first_confirm() {
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let mut files = Connections::default();
+    files.add_template(catalogs(&a.origin())).unwrap();
+    files.upsert_instance(Instance::new(&reference(STAGE))).unwrap();
+    let mut f = Fx::with(Some(&files));
+    copyless_passphrase_vault(&f.root(), &stage_secrets(&stage_key(&keys)));
+    f.run(Command::Load).unwrap();
+    f.unlock();
+    let d = f.drift();
+    assert_eq!(d[0].what, CONFIRM_ONCE);
+    assert_eq!(f.run(agent_mode(true)).unwrap_err().message, NOTHING_CONFIRMED);
+    assert_eq!(f.vault().sealed(), None, "no copy was written");
+    assert!(!f.file_agent_mode());
+    assert_eq!(f.drift(), d, "the first-use review is unchanged");
+    assert_eq!(f.agent_mode_now(), Some(false));
+    // turning it off is always allowed and seals nothing
+    f.run(agent_mode(false)).unwrap();
+    assert_eq!(f.vault().sealed(), None);
+}
+
+#[test]
+fn an_outside_edit_cannot_turn_agent_mode_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    // the attack: the file written by another program
+    let path = r.f.root().join("connections.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["agent_mode"] = serde_json::Value::Bool(true);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    let d = r.f.drift();
+    assert_eq!((d[0].what.as_str(), d[0].was.as_str(), d[0].now.as_str(), d[0].changed), (seal::AGENT_MODE_ROW, "off", "on", true), "{d:#?}");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty());
+    // Confirm of that list: off in both
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.copy().agent_mode, "Confirm never adopts it as on");
+    assert!(!r.f.file_agent_mode(), "Confirm writes the file off");
+    assert!(r.f.drift().is_empty());
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    // Restore of the same list: off in both
+    r.f.edit_files(|c| c.agent_mode = true);
+    let d = r.f.drift();
+    assert_eq!(d[0].what, seal::AGENT_MODE_ROW);
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.copy().agent_mode);
+    assert!(!r.f.file_agent_mode(), "Restore writes the file off");
+    assert!(r.f.drift().is_empty());
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+}
+
+#[test]
+fn an_outside_edit_can_turn_agent_mode_off() {
+    let mut r = agent_mode_rig();
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.edit_files(|c| c.agent_mode = false);
+    assert_eq!(r.f.agent_mode_now(), Some(false), "off for agents at once");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1, "the refused call sent nothing");
+    assert!(r.f.copy().agent_mode, "the copy follows at the next open");
+    assert!(r.f.drift().is_empty(), "an off has no row");
+    r.f.restart();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "adopted at the open");
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "{:?}", r.f.notices());
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+}
+
+#[test]
+fn agent_mode_off_while_locked_survives_a_restart() {
+    let mut r = agent_mode_rig();
+    // in one run: off while locked reaches the copy at the open, with no notice (this run made it)
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(agent_mode(false)).unwrap();
+    assert!(!r.f.file_agent_mode(), "the file first, at once");
+    assert!(r.f.copy().agent_mode, "the copy follows at the open");
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode);
+    assert!(!r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "{:?}", r.f.notices());
+    // across a restart
+    r.f.run(agent_mode(true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(agent_mode(false)).unwrap();
+    r.f.restart();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the open adopts the file's off");
+    assert!(r.f.drift().is_empty(), "no row: {:?}", r.f.drift());
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "true in this run too: {:?}", r.f.notices());
+    // and Restore then has nothing to turn on
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    r.f.restore_shown().unwrap();
+    assert!(!r.f.file_agent_mode() && !r.f.copy().agent_mode);
+}
+
+#[test]
+fn restore_never_turns_agent_mode_on() {
+    let mut r = agent_mode_rig();
+    r.f.edit_files(|c| {
+        c.agent_mode = false;
+        c.template_mut("catalogs").unwrap().notes = "edited".into();
+    });
+    let d = r.f.drift();
+    assert!(d.iter().all(|x| x.what != seal::AGENT_MODE_ROW), "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.file_agent_mode(), "copy AND file: off");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "off in both after the open");
+    assert!(!r.f.file_agent_mode());
+}
+
+/// "Missing is not off": a `connections.json` that is not there, or cannot be read, is never
+/// taken for an off at the open (the copy keeps its value; agents get nothing meanwhile), and
+/// Restore of it writes the choice off and says so.
+#[test]
+fn a_missing_or_unreadable_connections_file_is_not_an_off() {
+    let mut r = agent_mode_rig();
+    let path = r.f.root().join("connections.json");
+    std::fs::write(&path, b"{not json").unwrap();
+    assert_eq!(r.f.drift_any()[0].what, format!("connections.json {}", seal::UNREADABLE_ROW));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(r.f.copy().agent_mode, "an unreadable file says nothing");
+    std::fs::remove_file(&path).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(r.f.copy().agent_mode, "nor does a missing one");
+    assert_eq!(r.f.agent_mode_now(), Some(false), "off for agents meanwhile");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.restore_shown().unwrap();
+    assert!(!r.f.file_agent_mode(), "Restore writes it off");
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_LEFT_OFF), "{:?}", r.f.notices());
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the next open adopts the off Restore wrote");
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "{:?}", r.f.notices());
+}
+
+#[test]
+fn start_over_turns_agent_mode_off_in_the_file() {
+    let mut r = agent_mode_rig();
+    r.f.run(Command::StartOver).unwrap();
+    assert!(!r.f.file_agent_mode(), "a new vault does not inherit the old file's on");
+    r.f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.drift().iter().all(|d| d.what != seal::AGENT_MODE_ROW), "{:?}", r.f.drift());
+}
+
+#[test]
+fn the_choice_is_written_in_a_safe_order() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    // a connections.json write that fails after the copy was written: off in effect, no row
+    test_fail_connections_write(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_connections_write(&root, false);
+    assert!(r.f.copy().agent_mode, "the copy first");
+    assert!(!r.f.file_agent_mode(), "the file was not written");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.drift().iter().all(|d| d.what != seal::AGENT_MODE_ROW), "never \"turned on outside\": {:?}", r.f.drift());
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(agent_mode(false)).unwrap();
+    assert!(!r.f.copy().agent_mode);
+    // what is on disk between the two writes
+    let seen: Arc<std::sync::Mutex<Vec<(bool, bool)>>> = Arc::default();
+    let between = |r: &Rig, seen: &Arc<std::sync::Mutex<Vec<(bool, bool)>>>| {
+        let (root, cfg, seen) = (r.f.root(), r.f.cfg.clone(), seen.clone());
+        test_between_agent_mode_writes(
+            &r.f.root(),
+            Box::new(move || {
+                let copy = VaultFile::open(&root, Unlock::Passphrase(&sv(PASS))).unwrap().sealed().is_some_and(|s| s.agent_mode);
+                let file = VaultDir::open(&cfg, &MemoryKeyStore::new()).unwrap().load_connections().unwrap().agent_mode;
+                seen.lock().unwrap().push((copy, file));
+            }),
+        );
+    };
+    between(&r, &seen);
+    r.f.run(agent_mode(true)).unwrap();
+    assert_eq!(seen.lock().unwrap().pop(), Some((true, false)), "on: the copy, then the file");
+    between(&r, &seen);
+    r.f.run(agent_mode(false)).unwrap();
+    assert_eq!(seen.lock().unwrap().pop(), Some((true, false)), "off: the file, then the copy");
+    assert!(!r.f.copy().agent_mode && !r.f.file_agent_mode());
+}
+
+#[test]
+fn turning_agent_mode_off_ends_its_calls() {
+    let mut r = agent_mode_rig();
+    // an Agent Mode card waiting, an Agent Mode write running, an editor card waiting
+    let HubReply::NeedsCard(waiting) = r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-a", stage_post("/items"))) else { panic!("a card") };
+    let HubReply::NeedsCard(slow) = r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-a", serde_json::json!({"connection": STAGE, "method": "POST", "path": "/slow", "query": {"ms": 3000}, "body": {"a": 1}}))) else { panic!("a card") };
+    let HubReply::NeedsCard(editor) = r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_post("/items"))) else { panic!("a card") };
+    let running = r.f.s.send(Command::HubDecide { call: slow.call, decision: CardDecision::AllowOnce });
+    let t = std::time::Instant::now();
+    while r.a.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(20), "the write never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let off = r.f.s.send(agent_mode(false));
+    let mut got = r.f.wait_all(&[running, off]);
+    assert!(matches!(got.remove(&off), Some(Ok(Outcome::Done))));
+    match got.remove(&running) {
+        Some(Ok(Outcome::Hub(HubReply::Error { code, message }))) => assert_eq!((code.as_str(), message.as_str()), ("connection_lost", ENDED_WHILE_SENT)),
+        o => panic!("expected connection_lost, got {o:?}"),
+    }
+    match r.f.hub_reply(Command::HubDecide { call: waiting.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, message } => assert_eq!((code.as_str(), message.as_str()), ("cancelled", NOT_WAITING)),
+        o => panic!("the Agent Mode card was ended: {o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 1, "only the running write went out");
+    // the editor's card is untouched; a call the app ends with HubCancel is ended by the service
+    ran(r.f.hub_reply(Command::HubDecide { call: editor.call, decision: CardDecision::AllowOnce }));
+    assert_eq!(r.a.requests().len(), 2);
+    let HubReply::NeedsCard(before) = r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_post("/items"))) else { panic!("a card") };
+    r.f.run(Command::HubCancel { call: before.call }).unwrap();
+    match r.f.hub_reply(Command::HubDecide { call: before.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, .. } => assert_eq!(code, "cancelled"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 2);
+}
+
+#[test]
+fn agent_mode_off_in_another_window_denies_at_once() {
+    let mut r = agent_mode_rig();
+    let mut b = r.f.second();
+    b.unlock();
+    assert_eq!(b.agent_mode_now(), Some(true));
+    ran(b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_get())));
+    let HubReply::NeedsCard(card) = b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_post("/items"))) else { panic!("a card") };
+    r.f.run(agent_mode(false)).unwrap();
+    agent_mode_refused(b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_get())));
+    // its waiting card: ended at its next command, never sent
+    match b.hub_reply(Command::HubDecide { call: card.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, .. } => assert!(code == "cancelled" || code == "denied", "{code}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 1);
+    assert_eq!(b.agent_mode_now(), Some(false));
+    // and off by an outside edit while the other window holds a card: hub_decide checks again
+    r.f.run(agent_mode(true)).unwrap();
+    let HubReply::NeedsCard(card) = b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_post("/items"))) else { panic!("a card") };
+    r.f.edit_files(|c| c.agent_mode = false);
+    match b.hub_reply(Command::HubDecide { call: card.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, .. } => assert!(code == "cancelled" || code == "denied", "{code}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 1);
 }
