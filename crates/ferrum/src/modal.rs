@@ -242,6 +242,9 @@ pub struct Summary {
     /// Per row, per wrapped line: painted in view. A row whose layout changes (a new
     /// width, another line count) starts again.
     seen: Vec<Vec<bool>>,
+    /// The list was laid out again since the dialog last looked ([`Summary::relayout`]): the
+    /// gated buttons' guards start again.
+    relaid: bool,
     /// The end was shown at the list's first paint (a list that fits): the first button's
     /// guard is the dialog's own.
     seen_at_first_paint: bool,
@@ -293,13 +296,21 @@ impl Summary {
         self.wrapped.as_ref().map_or(0, |w| w.1.iter().take(row).map(|r| r.as_ref().map_or(1, |l| l.len().max(1))).sum())
     }
 
+    /// A new wrap width: the rows are laid out
+    /// again and what was read of them starts again, for every row. Nothing else resets the
+    /// layout. The dialog clears its buttons' guards when it sees [`Summary::relaid`].
+    fn relayout(&mut self, width: u32) {
+        self.wrapped = Some((width, vec![None; self.details.len()]));
+        self.seen = Vec::new();
+        self.seen_end = false;
+        self.relaid = true;
+    }
+
     /// Lay out (for `width`) the rows that cover the `visible` lines from the scroll offset,
     /// each through `wrap` once, and return those lines: (row, text, first line of the row).
     fn lay_out_visible(&mut self, width: u32, visible: usize, wrap: &dyn Fn(usize) -> Vec<String>) -> Vec<WrappedLine> {
         if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
-            self.wrapped = Some((width, vec![None; self.details.len()]));
-            // a new layout: what was seen of it starts again
-            self.seen = Vec::new();
+            self.relayout(width);
         }
         // (the rows of `details` may be lent to the layout: count the laid-out slots)
         let n = self.wrapped.as_ref().map_or(0, |w| w.1.len());
@@ -343,7 +354,7 @@ impl Summary {
     fn settle(&mut self, width: u32, room: usize, focus: Option<usize>, wrap: &dyn Fn(usize) -> Vec<String>) -> (usize, Vec<WrappedLine>) {
         let room = room.max(1);
         if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
-            self.wrapped = Some((width, vec![None; self.details.len()]));
+            self.relayout(width);
         }
         // a list that fits a dialog is laid out whole: its length is exact at once, so Page
         // Down moves a whole page and End reaches the end (an unlaid row counts as one line
@@ -1030,7 +1041,7 @@ impl Modal {
         // left that only the dialog paints into (no row's text starts in it or reaches it)
         let gutter = if sum.details.iter().any(|d| d.answer) { m.px(10.0) } else { 0.0 };
         if sum.expanded && sum.wrapped.as_ref().is_none_or(|c| c.0 != inner_w as u32) {
-            sum.wrapped = Some((inner_w as u32, vec![None; sum.details.len()]));
+            sum.relayout(inner_w as u32);
         }
         let head_h = pad + msg_lh * msg_lines.len().max(1) as f32 + m.px(8.0);
         let bullets_h: f32 = bullets.iter().map(|b| lh * b.0.len().max(1) as f32).sum::<f32>() + if bullets.is_empty() { 0.0 } else { m.px(4.0) };
@@ -1060,6 +1071,14 @@ impl Modal {
             };
             let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
             sum.details = details;
+            // a new layout: the gated buttons wait for the list again, and then for their own
+            // guard again (E1); one that fit at its first paint no longer did at this width
+            if std::mem::take(&mut sum.relaid) {
+                self.enabled_at = [None; 2];
+                if sum.painted_once {
+                    sum.seen_at_first_paint = false;
+                }
+            }
             // every line of every row has been painted in view
             if sum.all_seen() {
                 if !sum.seen_end && !sum.painted_once {
@@ -1455,6 +1474,82 @@ mod tests {
         let mut m = make();
         m.summary.as_mut().unwrap().seen_end = true;
         assert_eq!(chosen_at(&mut m, key(Key::Enter), t + INPUT_GUARD), Some(1));
+    }
+
+    /// The review's list read at one width is not read at
+    /// another. A new wrap width lays the list out again and starts the count again for every
+    /// row, and the gated buttons wait again for the list and for their own guard; a paint at
+    /// the same wrap width keeps what was read. Everything is read from what is painted.
+    #[test]
+    fn a_new_width_restarts_the_count_for_every_row() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let metrics = Metrics::new(0.0, 14.0, &mut cx);
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..40).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Restore", "Cancel"], 2, |_, _, _| {}).with_summary(sum).after_reading_for(2));
+        // one paint at a dialog area `w` wide; what it painted, as the dump and the buttons say
+        let paint = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, w, 700.0), &th, &metrics);
+            let d = m.summary.as_ref().unwrap().dump();
+            (d["seenEnd"].as_bool().unwrap(), d["progress"].clone(), m.button_enabled(0), m.button_enabled(1))
+        };
+        // read to the end at 800
+        let mut last = paint(&mut m, &mut cx, 800.0);
+        assert!(!last.0 && !last.2 && !last.3, "a 40-row list does not fit: {last:?}");
+        // (the first paint marks the lines it shows: the count is what one window of the list is)
+        let first_count = last.1.clone();
+        assert_eq!(first_count, "Read to the end to confirm: 18 of 40 settings seen.");
+        for _ in 0..80 {
+            if last.0 {
+                break;
+            }
+            let s = m.summary.as_mut().unwrap();
+            s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+            last = paint(&mut m, &mut cx, 800.0);
+        }
+        assert_eq!(last, (true, serde_json::Value::Null, true, true), "read to the end");
+        let center = |m: &Modal, i: usize| {
+            let r = m.button_rects()[i];
+            Point::new(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+        };
+        let click = |m: &mut Modal, at: Duration| {
+            let p = center(m, 0);
+            let down = chosen_at(m, Event::MouseDown { button: MouseButton::Left, pos: p, click_count: 1, mods: Modifiers::NONE }, at);
+            let up = chosen_at(m, Event::MouseUp { button: MouseButton::Left, pos: p, mods: Modifiers::NONE }, at);
+            (down, up)
+        };
+        let t1 = LATER;
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t1), None);
+        assert_eq!(click(&mut m, t1 + Duration::from_millis(100)), (None, None), "inside the guard");
+        // a paint at the same wrap width (the area is wider, the dialog is as wide) keeps the marks
+        let same = paint(&mut m, &mut cx, 1000.0);
+        assert_eq!(same, (true, serde_json::Value::Null, true, true), "same wrap width: still read");
+        // a new width: nothing of it was read
+        let narrower = paint(&mut m, &mut cx, 580.0);
+        assert!(!narrower.0 && !narrower.2 && !narrower.3, "the gated buttons are disabled again: {narrower:?}");
+        assert_eq!(narrower.1, first_count, "the count starts again: one window of the list, not the whole of it");
+        assert_eq!(click(&mut m, t1 + INPUT_GUARD * 2), (None, None), "a disabled Confirm answers nothing");
+        // read it again at 580: Confirm waits for its own guard from the first event after
+        m.summary.as_mut().unwrap().scroll = 0;
+        let mut last = paint(&mut m, &mut cx, 580.0);
+        for _ in 0..80 {
+            if last.0 {
+                break;
+            }
+            let s = m.summary.as_mut().unwrap();
+            s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+            last = paint(&mut m, &mut cx, 580.0);
+        }
+        assert_eq!(last, (true, serde_json::Value::Null, true, true), "read again");
+        let t2 = t1 + INPUT_GUARD * 10;
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t2), None);
+        assert_eq!(click(&mut m, t2 + Duration::from_millis(100)), (None, None), "its own guard starts again");
+        let (down, up) = click(&mut m, t2 + INPUT_GUARD);
+        assert_eq!((down, up), (None, Some(0)), "past it the click answers");
     }
 
     /// Confirm · Restore · Cancel over one list. The

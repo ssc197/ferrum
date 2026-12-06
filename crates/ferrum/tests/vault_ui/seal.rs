@@ -992,6 +992,46 @@ fn a_form_opened_on_a_put_back_edit_offers_to_close() {
     assert_eq!(copy_of(&e).unwrap().templates["catalogs"].description, "Catalog services", "nothing was saved");
 }
 
+/// A Quick Input flow has no form to close. Its save, refused because
+/// the copy's entry changed while the step was open, says the settings changed and to start
+/// again; never the sentence written for forms.
+#[cfg(not(windows))]
+#[test]
+fn a_stale_quick_input_save_says_to_start_again() {
+    const FLOW_STALE: &str = "The settings of this connection changed while this step was open. Nothing was saved; start again.";
+    const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
+    let edited = |e: &Env| {
+        let mut c = connections_json(e);
+        c["instances"][0]["label"] = json!("Edited outside");
+        c
+    };
+    // the list the outside edit makes (the same files in a second environment), for its digest
+    let first = env();
+    seed_stage(&first);
+    edit_conns(&first, |c| c["instances"][0]["label"] = json!("Edited outside"));
+    let (code, out) = run(&first, &format!("{SHOWN}{}{PAINTED}{DRIFTED}settle\n{}", unlock(), dump(&first, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let shown = drift(&first, "a.json");
+    assert!(!shown.is_empty(), "the label edit is a change");
+    let e = env();
+    seed_stage(&e);
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"pick\"\n{}cmd vault.refresh\n{DRIFTED}{}wait-for 15000 /vault/drift == []\nsettle\nwait-for 5000 /quickInput/mode == \"pick\"\ntext Done\nkey enter\nwait-for 15000 /notifications/0 != null\nsettle\n{}",
+        unlock(),
+        cmd("vault.edit", json!({"key": format!("i:{STAGE}")})),
+        write_conns_line(&e, &edited(&e)),
+        cmd("vault.test.confirmSettings", json!({"seen": seal::drift_digest(&shown)})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let notes: Vec<String> = a["notifications"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap_or_default().to_string()).collect();
+    assert!(notes.iter().any(|n| n == FLOW_STALE), "the flow's own sentence: {notes:?}");
+    assert!(!notes.iter().any(|n| n == FORM_STALE), "never the form's: {notes:?}");
+    assert_eq!(a["modal"], Value::Null, "no Close Form question: there is no form");
+}
+
 
 /// 20 templates, each base URL edited in the file: 20 dangerous rows, more than one screen.
 fn twenty_edited_bases(e: &Env) {
