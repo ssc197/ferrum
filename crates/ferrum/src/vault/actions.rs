@@ -426,7 +426,7 @@ pub fn off_until_close(wb: &Workbench, template: &str) -> bool {
 // --- the review step and Review and confirm ---------------------------------------------------
 
 pub use ferrum_vault::service::STALE_REVIEW;
-use ferrum_vault::service::UNLOCK_TO_CHANGE;
+use ferrum_vault::service::{NOTHING_CONFIRMED, UNLOCK_TO_CHANGE};
 /// The end of Review and confirm's message: "12 settings changed outside Ferrum: 3 change
 /// where keys are sent or what is allowed" ([`review_message`]).
 pub const REVIEW_MESSAGE: &str = "changed outside Ferrum";
@@ -473,7 +473,7 @@ type Make = Box<dyn Fn(&mut Workbench, Option<String>) -> Command>;
 /// the service's order). Each row is its field, then
 /// `was → now`, then a line when its keys go. Returns the rows and each box with its row's
 /// hash.
-pub fn list_rows(drift: &[Drift], boxes: bool) -> (Vec<DetailRow>, Vec<Tick>) {
+pub fn list_rows(drift: &[Drift], boxes: bool, answers: Answers) -> (Vec<DetailRow>, Vec<Tick>) {
     let mut order: Vec<&Drift> = drift.iter().collect();
     // By what a row changes, the most dangerous first (a stable sort: the
     // service's order inside a class); the rows with a box stay on top
@@ -488,14 +488,196 @@ pub fn list_rows(drift: &[Drift], boxes: bool) -> (Vec<DetailRow>, Vec<Tick>) {
             head = head.with_check(b);
         }
         rows.push(head);
-        rows.push(DetailRow::line(format!("{} \u{2192} {}", shown_text(&d.was), shown_text(&d.now)), Tone::Normal));
-        if d.removes_keys {
-            rows.push(DetailRow::line(REMOVES_KEYS, Tone::Warning));
-        } else if d.has_keys {
+        if answers == Answers::Confirm {
+            rows.push(DetailRow::line(format!("{} \u{2192} {}", shown_text(&d.was), shown_text(&d.now)), Tone::Normal));
+            if d.removes_keys {
+                rows.push(DetailRow::line(REMOVES_KEYS, Tone::Warning));
+            } else if d.has_keys {
+                rows.push(DetailRow::line(HAS_KEYS, Tone::Muted));
+            }
+            continue;
+        }
+        // With Restore offered, no line true for one answer only is shown as a fact;
+        // each answer's outcome is the dialog's own fixed line
+        let kind = row_kind(d);
+        let value = match &kind {
+            RowKind::Summing => NOT_SHOWN_VALUE.to_string(),
+            RowKind::MovedBase(t) => format!("a base URL of {t} changed in the files"),
+            _ => format!("{} \u{2192} {}", shown_text(&d.was), shown_text(&d.now)),
+        };
+        rows.push(DetailRow::line(value, Tone::Normal));
+        if d.has_keys && !d.removes_keys {
             rows.push(DetailRow::line(HAS_KEYS, Tone::Muted));
         }
+        let (confirm, restore) = kind.answers(d);
+        if answers == Answers::Both {
+            rows.push(DetailRow::answer(confirm, if d.removes_keys && d.has_keys { Tone::Warning } else { Tone::Normal }));
+        }
+        rows.push(DetailRow::answer(restore, Tone::Normal));
     }
     (rows, ticks)
+}
+
+/// Which answers a review list offers: its rows say what each one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answers {
+    /// Confirm only (a first use, a vault of before the sealed copy existed): the rows as the sealed copy shows them.
+    Confirm,
+    /// Restore only (the view's Restore link, or a file that cannot be read).
+    Restore,
+    /// Confirm · Restore · Cancel (Review and confirm).
+    Both,
+}
+
+/// The value line of the row that sums up the rows past the list's bounds, when Restore is
+/// offered (the row's own text says what Confirm does).
+const NOT_SHOWN_VALUE: &str = "not shown in this list";
+
+/// Which file a row of a file that cannot be read is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum File {
+    Connections,
+    Folders,
+}
+
+/// What a row is, for what each answer does to it. Decided from what the service alone writes
+/// (its fixed field texts, values and flags, and names the copy holds, which are checked), so
+/// a value the files hold never picks another row's sentence; anything else is a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowKind {
+    /// `<file> could not be read` (`seal::UNREADABLE_ROW`).
+    Unreadable(File),
+    /// `folders.json is missing` (`seal::MISSING_ROW`).
+    Missing,
+    /// `N more differences not shown`.
+    Summing,
+    /// An entry the copy does not hold (only in the files).
+    FilesOnly,
+    /// A switch, a grant or a folder entry only `folders.json` has (never adopted).
+    AddedOutside,
+    /// `<t>: folder switches`: a sealed base that moves at Confirm.
+    MovedBase(String),
+    /// A read grant of the copy that `folders.json` lacks.
+    GrantMissing,
+    /// An instance or a template the files lost (its keys go at Confirm).
+    Removed,
+    /// `<t>: CA file content`: the copy holds only its digest.
+    CaContent,
+    /// `<t>: OpenAPI document`: the copy holds the digest, not the document.
+    OpenApi,
+    /// Any other field of an entry the copy holds.
+    Value,
+}
+
+/// `what` is `<t><suffix>` with `t` a template name the model accepts (no space, quote or
+/// colon): its name, else None.
+fn sealed_name<'a>(what: &'a str, suffix: &str) -> Option<&'a str> {
+    what.strip_suffix(suffix).filter(|t| check_template_name(t).is_ok())
+}
+
+fn row_kind(d: &Drift) -> RowKind {
+    use ferrum_vault::store::{CONNECTIONS_FILE, FOLDERS_FILE};
+    if d.changed && d.what == format!("{CONNECTIONS_FILE} {}", seal::UNREADABLE_ROW) {
+        return RowKind::Unreadable(File::Connections);
+    }
+    if d.changed && d.what == format!("{FOLDERS_FILE} {}", seal::UNREADABLE_ROW) {
+        return RowKind::Unreadable(File::Folders);
+    }
+    if d.changed && d.what == format!("{FOLDERS_FILE} {}", seal::MISSING_ROW) {
+        return RowKind::Missing;
+    }
+    if d.now == seal::NOT_SHOWN && d.what.strip_suffix(" more differences not shown").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return RowKind::Summing;
+    }
+    if !d.changed && d.was == seal::NOT_CONFIRMED {
+        return RowKind::FilesOnly;
+    }
+    let folder_row = d.what.starts_with("folder \"") || d.what.starts_with("a folder entry ") || d.what.strip_suffix(" more folders").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if !d.changed && folder_row && [seal::ADDED_OUTSIDE, seal::GRANT_ADDED_OUTSIDE, seal::OUTSIDE_REMOVED].contains(&d.now.as_str()) {
+        return RowKind::AddedOutside;
+    }
+    if d.changed
+        && let Some(t) = sealed_name(&d.what, ": folder switches")
+        && d.now == format!("switches for {t} will be turned off")
+    {
+        return RowKind::MovedBase(t.to_string());
+    }
+    if d.changed && d.what.starts_with("folder \"") && d.what.contains("\": read grant ") && d.was == "allow" && d.now == seal::NONE {
+        return RowKind::GrantMissing;
+    }
+    if d.changed && d.removes_keys {
+        return RowKind::Removed;
+    }
+    if d.changed && sealed_name(&d.what, ": CA file content").is_some() {
+        return RowKind::CaContent;
+    }
+    if d.changed && sealed_name(&d.what, ": OpenAPI document").is_some() {
+        return RowKind::OpenApi;
+    }
+    RowKind::Value
+}
+
+/// What Confirm does to a removed entry that has (or may have) saved keys.
+pub const CONFIRM_REMOVES_KEYS: &str = "Confirm: removed, with its saved keys.";
+pub const CONFIRM_REMOVED: &str = "Confirm: removed.";
+pub const RESTORE_WRITTEN_BACK: &str = "Restore: written back.";
+pub const CONFIRM_ADOPTED: &str = "Confirm: adopted.";
+pub const RESTORE_REMOVED_FROM_FILES: &str = "Restore: removed from the files.";
+pub const RESTORE_REMOVED: &str = "Restore: removed.";
+pub const RESTORE_UNCHANGED: &str = "Restore: unchanged.";
+pub const CONFIRM_NOT_SHOWN: &str = "Confirm: they stay unconfirmed, and their switches and grants are removed.";
+pub const RESTORE_NOT_SHOWN: &str = "Restore: their confirmed values are written back, read grants included; a folder switch only where the files still have it on.";
+pub const CONFIRM_CA: &str = "Confirm: the CA file as it is now is trusted.";
+pub const RESTORE_CA: &str = "Restore: cannot bring this file back. Put the file back, or confirm it.";
+pub const CONFIRM_OPENAPI: &str = "Confirm: the document with the new digest is used.";
+pub const RESTORE_OPENAPI: &str = "Restore: the confirmed digest is written back. It cannot bring the document back: one that does not match is not used until it is attached again.";
+pub const CONFIRM_UNREADABLE: &str = "Confirm: not offered while the file cannot be read.";
+pub const RESTORE_UNREADABLE_CONNECTIONS: &str = "Restore: written again from the confirmed settings; limits, test results and OpenAPI dates and counts go back to their defaults.";
+pub const RESTORE_UNREADABLE_FOLDERS: &str = "Restore: written again with no folder switch and no read grant.";
+pub const CONFIRM_MISSING: &str = "Confirm: every folder switch and read grant is removed.";
+pub const RESTORE_MISSING: &str = "Restore: the read grants are written back (each has its own row); the folder switches stay off until you turn them on again.";
+pub const CONFIRM_VALUE: &str = "Confirm: the value in the files (right of the arrow) is used.";
+pub const RESTORE_VALUE: &str = "Restore: the confirmed value (left of the arrow) is written back.";
+
+impl RowKind {
+    /// The row's two fixed lines: what Confirm does, what Restore does.
+    fn answers(&self, d: &Drift) -> (String, String) {
+        let (c, r): (std::borrow::Cow<str>, &str) = match self {
+            RowKind::Unreadable(File::Connections) => (CONFIRM_UNREADABLE.into(), RESTORE_UNREADABLE_CONNECTIONS),
+            RowKind::Unreadable(File::Folders) => (CONFIRM_UNREADABLE.into(), RESTORE_UNREADABLE_FOLDERS),
+            RowKind::Missing => (CONFIRM_MISSING.into(), RESTORE_MISSING),
+            RowKind::Summing => (CONFIRM_NOT_SHOWN.into(), RESTORE_NOT_SHOWN),
+            RowKind::FilesOnly => (CONFIRM_ADOPTED.into(), RESTORE_REMOVED_FROM_FILES),
+            RowKind::AddedOutside => (CONFIRM_REMOVED.into(), RESTORE_REMOVED),
+            RowKind::MovedBase(t) => (format!("Confirm: switches for {t} turned off.").into(), RESTORE_UNCHANGED),
+            RowKind::GrantMissing => (CONFIRM_REMOVED.into(), RESTORE_WRITTEN_BACK),
+            RowKind::Removed => (if d.has_keys { CONFIRM_REMOVES_KEYS } else { CONFIRM_REMOVED }.into(), RESTORE_WRITTEN_BACK),
+            RowKind::CaContent => (CONFIRM_CA.into(), RESTORE_CA),
+            RowKind::OpenApi => (CONFIRM_OPENAPI.into(), RESTORE_OPENAPI),
+            RowKind::Value => (CONFIRM_VALUE.into(), RESTORE_VALUE),
+        };
+        (c.into_owned(), r.to_string())
+    }
+
+    /// Restore changes nothing for it (the copy holds only the file's digest).
+    fn restore_cannot(&self) -> bool {
+        *self == RowKind::CaContent
+    }
+}
+
+/// The rows Restore would change (every row but those it cannot undo).
+pub fn restorable(drift: &[Drift]) -> usize {
+    drift.iter().filter(|d| !row_kind(d).restore_cannot()).count()
+}
+
+/// The list holds a vault of before the sealed copy existed's first row: nothing is confirmed, Restore is not offered.
+pub fn copyless(drift: &[Drift]) -> bool {
+    drift.iter().any(|d| d.what == seal::CONFIRM_ONCE)
+}
+
+/// The rows of the files that cannot be read (Confirm cannot succeed while there is one).
+fn unreadable(drift: &[Drift]) -> Vec<&Drift> {
+    drift.iter().filter(|d| matches!(row_kind(d), RowKind::Unreadable(_))).collect()
 }
 
 /// A review row's class, the most dangerous first: 0 where keys go (a base
@@ -506,6 +688,10 @@ pub fn list_rows(drift: &[Drift], boxes: bool) -> (Vec<DetailRow>, Vec<Tick>) {
 /// the environments, a template); 4 cosmetic (description, notes, label).
 pub fn danger(d: &Drift) -> u8 {
     if d.what.ends_with(" more differences not shown") {
+        return 0;
+    }
+    // a file that cannot be read or is missing: first, as the service puts it
+    if matches!(row_kind(d), RowKind::Unreadable(_) | RowKind::Missing) {
         return 0;
     }
     // the field: after the entry's name (`t: `, `t/p/e: `, `folder "<key>": `, whose `"` and
@@ -563,30 +749,133 @@ fn list_modal(message: &str, footer: &str, first: &str, rows: Vec<DetailRow>, re
     if removes { m.irreversible(0) } else { m }
 }
 
-/// Review and confirm: the snapshot's drift list as it is now. Confirm sends the digest of
-/// exactly this list and the hashes of the ticked rows; a list that changed since is refused
-/// by the service, said so, and shown again from the new files (never sent again unseen).
+/// Review and confirm: the snapshot's drift list as it is now, with both answers
+/// Confirm sends the digest of exactly this list and the hashes of the ticked rows,
+/// Restore the same digest; a list that changed since is refused by the service, said so, and
+/// shown again from the new files (never sent again unseen). A vault of before the sealed copy existed has nothing
+/// to restore (Confirm only); a file that cannot be read cannot be confirmed (Restore only).
 fn open_review(wb: &mut Workbench) {
+    open_list(wb, Origin::Review, None);
+}
+
+/// Which list a Restore answered: shown again from the same place when it is stale or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// Review and confirm (Confirm · Restore · Cancel).
+    Review,
+    /// The view's Restore Confirmed Settings... link (Restore · Cancel).
+    Restore,
+}
+
+/// The footer of a list that offers Restore. `kept`: the limits and the
+/// rest are kept from `connections.json` (false when it cannot be read).
+fn restore_footer(kept: bool) -> String {
+    let mut f = String::from("Restore writes the confirmed values (left of each arrow) back into the files and discards the rest. The files as they were are moved to the vault folder.");
+    if kept {
+        f.push_str(" Limits, test results and OpenAPI dates and counts are not protected and stay as they are.");
+    }
+    f
+}
+
+/// The message of the Restore list: "Restore the confirmed settings? N settings changed outside
+/// Ferrum will be discarded." (`n`: the rows Restore changes).
+pub fn restore_message(n: usize) -> String {
+    format!("Restore the confirmed settings? {n} {} {REVIEW_MESSAGE} will be discarded.", if n == 1 { "setting" } else { "settings" })
+}
+
+/// Said instead of a list of a vault of before the sealed copy existed with a file that cannot be read: neither
+/// answer can succeed.
+fn copyless_unreadable(rows: &[&Drift]) -> String {
+    let what: Vec<String> = rows.iter().map(|d| format!("{}: {}", shown_text(&d.what), shown_text(&d.now))).collect();
+    format!("{}. Nothing is confirmed yet, so nothing can be restored: fix or remove the file.", what.join("; "))
+}
+
+/// Restore says nothing it could change.
+const NOTHING_TO_RESTORE: &str = "Restore cannot bring these files back. Put the files back, or confirm them.";
+
+/// Show the list for `origin` from the snapshot as it is now. `error`: the sentence of the
+/// Restore that just failed, shown in full above the list.
+fn open_list(wb: &mut Workbench, origin: Origin, error: Option<String>) {
     let Some(snap) = st(wb).snap.clone() else {
         super::ensure_started(wb);
         return;
     };
     if snap.drift.is_empty() {
-        wb.notify(Level::Info, NOTHING_TO_REVIEW);
+        if error.is_none() {
+            wb.notify(Level::Info, NOTHING_TO_REVIEW);
+        }
         return;
     }
     let drift = snap.drift.clone();
     let seen = seal::drift_digest(&drift);
-    let (rows, boxes) = list_rows(&drift, true);
-    let footer = if boxes.is_empty() { REVIEW_FOOTER.to_string() } else { format!("{REVIEW_FOOTER}{REVIEW_ACCESS}") };
-    let removes = drift.iter().any(|d| d.removes_keys);
-    let m = list_modal(&review_counts(&drift), &footer, "Confirm", rows, removes, move |wb, _cx, c| {
-        if c == 0 {
-            let allow = boxes.iter().filter(|(_, b)| b.get()).map(|(h, _)| h.clone()).collect();
-            confirm(wb, allow, seen);
+    let bad = unreadable(&drift);
+    let old = copyless(&drift);
+    if old && !bad.is_empty() {
+        wb.notify(Level::Warning, &copyless_unreadable(&bad));
+        return;
+    }
+    // what can work: Confirm needs every file readable, Restore a copy and a row it changes
+    let can_restore = !old && restorable(&drift) > 0;
+    let can_confirm = bad.is_empty() && origin == Origin::Review;
+    let answers = match (can_confirm, can_restore) {
+        (true, true) => Answers::Both,
+        (true, false) => Answers::Confirm,
+        (false, true) => Answers::Restore,
+        (false, false) => {
+            wb.notify(Level::Info, if old { NOTHING_CONFIRMED } else { NOTHING_TO_RESTORE });
+            return;
         }
-    });
+    };
+    let (rows, boxes) = list_rows(&drift, answers == Answers::Confirm, answers);
+    let removes = drift.iter().any(|d| d.removes_keys);
+    let mut s = Summary::new(error.into_iter().map(|e| (sentence(&e), Tone::Danger)).collect(), "", rows);
+    s.expanded = true;
+    let kept = !bad.iter().any(|d| row_kind(d) == RowKind::Unreadable(File::Connections));
+    let m = match answers {
+        Answers::Confirm => {
+            s.footer = if boxes.is_empty() { REVIEW_FOOTER.to_string() } else { format!("{REVIEW_FOOTER}{REVIEW_ACCESS}") };
+            let m = Modal::new(&review_counts(&drift), "", &["Confirm", "Cancel"], 1, move |wb, _cx, c| {
+                if c == 0 {
+                    let allow = boxes.iter().filter(|(_, b)| b.get()).map(|(h, _)| h.clone()).collect();
+                    confirm(wb, allow, seen);
+                }
+            })
+            .with_summary(s)
+            .after_reading();
+            if removes { m.irreversible(0) } else { m }
+        }
+        Answers::Both => {
+            s.footer = format!("{REVIEW_FOOTER} {}", restore_footer(kept));
+            s.answer_verb = "confirm or restore";
+            // Cancel the default; Confirm and Restore each wait for the list and their own guard
+            let m = Modal::new(&review_counts(&drift), "", &["Confirm", "Restore", "Cancel"], 2, move |wb, cx, c| match c {
+                0 => confirm(wb, Vec::new(), seen),
+                1 => restore(wb, cx, seen, origin, false),
+                _ => {}
+            })
+            .with_summary(s)
+            .after_reading_for(2);
+            // Restore is never irreversible: the files are backed up first, or nothing is written
+            if removes { m.irreversible(0) } else { m }
+        }
+        Answers::Restore => {
+            s.footer = restore_footer(kept);
+            s.answer_verb = "restore";
+            Modal::new(&restore_message(restorable(&drift)), "", &["Restore", "Cancel"], 1, move |wb, cx, c| {
+                if c == 0 {
+                    restore(wb, cx, seen, origin, false);
+                }
+            })
+            .with_summary(s)
+            .after_reading()
+        }
+    };
     super::show_modal(wb, m);
+}
+
+/// The view's Restore list (Restore · Cancel).
+fn open_restore(wb: &mut Workbench) {
+    open_list(wb, Origin::Restore, None);
 }
 
 /// Send `ConfirmSettings`; a stale list is said and shown again.
@@ -601,12 +890,73 @@ fn confirm(wb: &mut Workbench, allow: Vec<String>, seen: String) {
     });
 }
 
+/// The keys of the notices of the last Restore (its result, the switches it left off, what it
+/// moved aside, or its failure): a new Restore's replace them, never stack.
+const RESTORE_KEYS: [&str; 5] = ["vault.restore.0", "vault.restore.1", "vault.restore.2", "vault.restore.3", "vault.restore.failed"];
+
+/// A notice the service gives for a Restore that was written.
+pub fn is_restore_notice(n: &str) -> bool {
+    n.starts_with(ferrum_vault::service::RESTORED)
+        || n.ends_with(" was missing. Turn it on again in the Vault view.")
+        || n.ends_with(" was missing. Turn them on again in the Vault view.")
+        || n.contains(" was not a regular file; it was moved to the ")
+}
+
+/// Show a Restore's notices as the service wrote them (from one snapshot), in place of the last
+/// Restore's.
+pub fn show_restore_notices(wb: &mut Workbench, notices: &[String]) {
+    for k in RESTORE_KEYS {
+        wb.toasts.dismiss_key(k);
+    }
+    for (k, n) in RESTORE_KEYS.iter().zip(notices) {
+        log::info!("{n}");
+        let level = if n == ferrum_vault::service::RESTORED { Level::Info } else { Level::Warning };
+        wb.toasts.push_keyed(k, level, n, Vec::new(), false);
+    }
+}
+
+/// Send `RestoreSettings` with the digest of the list shown. A stale list is said and shown
+/// again; a locked vault runs the unlock step, then the same list's answer once more; a failure
+/// is shown whole (it says which file was written, which was not, and where the old ones are),
+/// in place of the last Restore's notices and above the list shown again.
+fn restore(wb: &mut Workbench, _cx: &mut Cx, seen: String, origin: Origin, unlocked: bool) {
+    let again = seen.clone();
+    send(wb, Command::RestoreSettings { seen }, move |wb, cx, r| match r {
+        // the notices come with the snapshot before this answer (`on_wake`)
+        Ok(_) => {}
+        Err(f) if f.code == FailureCode::Invalid && f.message == STALE_REVIEW => {
+            fail(wb, &f);
+            open_list(wb, origin, None);
+        }
+        Err(f) if f.code == FailureCode::VaultLocked && f.message == UNLOCK_TO_CHANGE && !unlocked => {
+            super::unlock::with_vault(wb, cx, move |wb, cx| restore(wb, cx, again, origin, true));
+        }
+        Err(f) => {
+            st(wb).error = Some(f.message.clone());
+            for k in RESTORE_KEYS {
+                wb.toasts.dismiss_key(k);
+            }
+            let said = sentence(&f.message);
+            log::warn!("{said}");
+            wb.toasts.push_keyed("vault.restore.failed", Level::Error, &said, Vec::new(), true);
+            open_list(wb, origin, Some(f.message));
+        }
+    });
+}
+
 /// `vault.confirmSettings`: Review and confirm (through the unlock step).
 fn confirm_settings(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
     // Its arguments are ignored: a keybinding or any other caller can pass a digest anyone
     // computes from the files, so only the list the user sees is ever confirmed.
     let _ = a;
     super::unlock::with_vault(wb, cx, |wb, _| open_review(wb));
+}
+
+/// `vault.restoreSettings`: the Restore list (through the unlock step). Its arguments are
+/// ignored, as Review and confirm's: a keybinding only opens the list.
+fn restore_settings(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    let _ = a;
+    super::unlock::with_vault(wb, cx, |wb, _| open_restore(wb));
 }
 
 /// `vault.test.confirmed {"command": "vault.…", "args": {…}}` (scripted tests only): run the
@@ -636,7 +986,7 @@ pub fn review_step(wb: &mut Workbench, template: &str, drift: &[Drift], digest: 
     if again {
         wb.notify(Level::Warning, STALE_REVIEW);
     }
-    let (rows, _) = list_rows(drift, false);
+    let (rows, _) = list_rows(drift, false, Answers::Confirm);
     let removes = drift.iter().any(|d| d.removes_keys);
     let m = list_modal(&format!("Confirm the settings of {}? {}", shown_text(template), first_use_counts(drift)), FIRST_USE_FOOTER, "Continue", rows, removes, move |wb, cx, c| {
         if c == 0 {
@@ -780,6 +1130,8 @@ pub fn register(wb: &mut Workbench) {
     wb.commands.register(Cmd::new("vault.copyReference", "Copy Connection Reference", copy_reference).hidden());
     // the row's link; never an external caller's
     wb.commands.register(Cmd::new("vault.confirmSettings", "Review and Confirm Connection Settings...", confirm_settings).hidden());
+    // the row's second link; never an external caller's
+    wb.commands.register(Cmd::new("vault.restoreSettings", "Restore Confirmed Connection Settings...", restore_settings).hidden());
     // scripted tests: run a vault command with its question answered by its arguments
     wb.commands.register(Cmd::new("vault.test.confirmed", "Test Run Vault Command Confirmed", test_confirmed).test_only());
     wb.commands.register(Cmd::new("vault.test.confirmSettings", "Test Confirm Connection Settings", test_confirm_settings).test_only());
@@ -860,7 +1212,7 @@ mod tests {
         let mut keyed = row("a/b/c: base URL", false, false);
         keyed.has_keys = true;
         let d = [unconfirmed, row("catalogs: base URL", false, false), row("folder \"/w\": catalogs switch", true, false), row("x/y/z: instance", false, true), row("folder \"/v\": catalogs switch", true, false), keyed];
-        let (rows, boxes) = list_rows(&d, true);
+        let (rows, boxes) = list_rows(&d, true, Answers::Confirm); // (the answers the list offers)
         let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         let to = "a \u{2192} b";
         // After the access rows, by danger (base URLs before a removed instance)
@@ -869,8 +1221,41 @@ mod tests {
         assert!(boxes.iter().all(|(_, b)| !b.get()), "unticked by default");
         assert_eq!(rows.iter().filter(|r| r.check.is_some()).count(), 2);
         // the first-use step has no boxes
-        let (rows, boxes) = list_rows(&d, false);
+        let (rows, boxes) = list_rows(&d, false, Answers::Confirm); // (the answers the list offers)
         assert!(boxes.is_empty() && rows.iter().all(|r| r.check.is_none()));
+    }
+
+    /// The rows painted only in a review of a large or broken vault (the
+    /// summing row, a file that cannot be read, a missing folders.json) say each answer in the
+    /// dialog's own lines; a value that imitates a service text is a value; Restore-only lists
+    /// carry no Confirm line; the first-use list is as before.
+    #[test]
+    fn each_answer_is_said_by_the_dialog_for_every_row_kind() {
+        let d = |what: &str, was: &str, now: &str, changed: bool| Drift { what: what.into(), was: was.into(), now: now.into(), hash: String::new(), changed, grants_access: false, has_keys: false, removes_keys: false };
+        let answers = |x: &Drift, a: Answers| -> Vec<(String, bool)> { list_rows(std::slice::from_ref(x), false, a).0.into_iter().skip(1).map(|r| (r.text, r.answer)).collect() };
+        let summing = d("123 more differences not shown", seal::NOT_CONFIRMED, seal::NOT_SHOWN, true);
+        assert_eq!(answers(&summing, Answers::Both), [(NOT_SHOWN_VALUE.to_string(), false), (CONFIRM_NOT_SHOWN.into(), true), (RESTORE_NOT_SHOWN.into(), true)]);
+        assert!(RESTORE_NOT_SHOWN.contains("read grants included"));
+        let conns = d("connections.json could not be read", seal::NONE, "key must be a string", true);
+        assert_eq!(answers(&conns, Answers::Restore), [("(none) \u{2192} key must be a string".to_string(), false), (RESTORE_UNREADABLE_CONNECTIONS.into(), true)]);
+        let folders = d("folders.json could not be read", seal::NONE, "too big", true);
+        assert_eq!(answers(&folders, Answers::Restore)[1], (RESTORE_UNREADABLE_FOLDERS.to_string(), true));
+        let missing = d("folders.json is missing", "present", "1 folder switches and 1 read grants are off", true);
+        assert_eq!(answers(&missing, Answers::Both)[1..], [(CONFIRM_MISSING.to_string(), true), (RESTORE_MISSING.to_string(), true)]);
+        // first, like the service puts them
+        assert_eq!((danger(&conns), danger(&missing)), (0, 0));
+        // a value of the files that reads like a service text is a value
+        let fake = d("catalogs: fixed headers x: folder switches", "a", "switches for catalogs will be turned off", true);
+        assert_eq!(answers(&fake, Answers::Both)[1..], [(CONFIRM_VALUE.to_string(), true), (RESTORE_VALUE.to_string(), true)]);
+        let fake = d("catalogs: fixed headers X", seal::NONE, seal::ADDED_OUTSIDE, true);
+        assert_eq!(answers(&fake, Answers::Both)[1].0, CONFIRM_VALUE);
+        let removed = Drift { removes_keys: true, has_keys: true, ..d("a/b/c: instance", "present", seal::NONE, true) };
+        assert_eq!(answers(&removed, Answers::Both)[1..], [(CONFIRM_REMOVES_KEYS.to_string(), true), (RESTORE_WRITTEN_BACK.to_string(), true)]);
+        assert!(!answers(&removed, Answers::Both).iter().any(|(t, _)| t == REMOVES_KEYS), "the Confirm-only line is not shown as a fact");
+        assert_eq!(answers(&removed, Answers::Confirm), [("present \u{2192} (none)".to_string(), false), (REMOVES_KEYS.to_string(), false)]);
+        // what Restore cannot change does not count
+        assert_eq!(restorable(&[d("t: CA file content", "a", "b", true), d("t: notes", "a", "b", true)]), 1);
+        assert!(copyless(&[d(seal::CONFIRM_ONCE, seal::NOT_CONFIRMED, seal::CONFIRM_ONCE_NOW, false)]));
     }
 
     #[test]
@@ -904,7 +1289,7 @@ mod tests {
 
     #[test]
     fn the_review_dialogs_default_to_cancel_and_say_when_keys_go() {
-        let (rows, _) = list_rows(&[row("x", false, true)], true);
+        let (rows, _) = list_rows(&[row("x", false, true)], true, Answers::Confirm); // (the answers the list offers)
         let m = list_modal(REVIEW_MESSAGE, REVIEW_FOOTER, "Confirm", rows, true, |_, _, _| {});
         assert_eq!(m.default, 1);
         assert!(m.is_dangerous(0) && m.is_irreversible(0));

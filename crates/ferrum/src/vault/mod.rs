@@ -275,8 +275,14 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     hub::vault_closed(wb);
                 }
                 forms::on_snapshot(wb);
-                for n in new {
+                // a Restore's notices replace the last Restore's, as written
+                let restored = new.iter().any(|n| n.starts_with(ferrum_vault::service::RESTORED));
+                let (theirs, rest): (Vec<String>, Vec<String>) = new.into_iter().partition(|n| restored && actions::is_restore_notice(n));
+                for n in rest {
                     wb.notify(Level::Warning, &n);
+                }
+                if restored {
+                    actions::show_restore_notices(wb, &theirs);
                 }
             }
             Event::Finished { id, result } => {

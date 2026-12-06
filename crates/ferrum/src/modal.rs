@@ -109,12 +109,13 @@ pub struct Modal {
     more_rect: Rect,
     learn_rect: Rect,
     rect: Rect,
-    /// The first button answers only once the details list was shown to its end
-    /// disabled until then, and Enter never chooses it.
-    read_first: bool,
-    /// When the event loop first saw that first button enabled: its own input guard runs
+    /// How many first buttons answer only once the details list was shown to its end
+    /// disabled until
+    /// then, and Enter never chooses one unless the user moved the focus to it. 0: none.
+    read_first: usize,
+    /// When the event loop first saw each of those buttons enabled: its own input guard runs
     /// from then, for a click and for a key alike (set at the first event after it).
-    enabled_at: Option<Duration>,
+    enabled_at: [Option<Duration>; 2],
     /// A check box row above the buttons (the import preview's "Replace existing").
     check: Option<CheckRow>,
 }
@@ -171,6 +172,9 @@ pub struct DetailRow {
     /// in the Tab order after the disclosure, ticked by Enter on it or a click, one at a
     /// time; ticking chooses nothing and re-arms the input guard.
     pub check: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    /// The dialog's own sentence about the row (what an answer does to it):
+    /// painted after a mark no text of the row can draw, so a value never passes as one.
+    pub answer: bool,
     pub indent: u8,
     pub strong: bool,
     pub tone: Tone,
@@ -178,13 +182,17 @@ pub struct DetailRow {
 
 impl DetailRow {
     pub fn head(text: impl Into<String>, tag: Option<(&str, Tone)>) -> DetailRow {
-        DetailRow { text: text.into(), tag: tag.map(|(t, c)| (t.to_string(), c)), check: None, indent: 0, strong: true, tone: Tone::Normal }
+        DetailRow { text: text.into(), tag: tag.map(|(t, c)| (t.to_string(), c)), check: None, answer: false, indent: 0, strong: true, tone: Tone::Normal }
     }
     pub fn line(text: impl Into<String>, tone: Tone) -> DetailRow {
-        DetailRow { text: text.into(), tag: None, check: None, indent: 1, strong: false, tone }
+        DetailRow { text: text.into(), tag: None, check: None, answer: false, indent: 1, strong: false, tone }
     }
     pub fn para(text: impl Into<String>) -> DetailRow {
-        DetailRow { text: text.into(), tag: None, check: None, indent: 0, strong: false, tone: Tone::Muted }
+        DetailRow { text: text.into(), tag: None, check: None, answer: false, indent: 0, strong: false, tone: Tone::Muted }
+    }
+    /// A line of the dialog's own text about the row above it (see [`DetailRow::answer`]).
+    pub fn answer(text: impl Into<String>, tone: Tone) -> DetailRow {
+        DetailRow { text: text.into(), tag: None, check: None, answer: true, indent: 1, strong: false, tone }
     }
     /// The row with a check box (see [`DetailRow::check`]).
     pub fn with_check(mut self, state: std::rc::Rc<std::cell::Cell<bool>>) -> DetailRow {
@@ -213,6 +221,9 @@ pub struct Summary {
     pub bullets: Vec<(String, Tone)>,
     /// One plain sentence under the bullets.
     pub footer: String,
+    /// What the gated buttons do, for the line by them while the list is read ("confirm",
+    /// "restore", "confirm or restore"; empty: "confirm").
+    pub answer_verb: &'static str,
     pub details: Vec<DetailRow>,
     pub expanded: bool,
     /// Scroll offset of the details list, in lines.
@@ -402,7 +413,8 @@ impl Summary {
     /// The line by the buttons while the first button waits for the list to be read.
     pub fn progress(&self) -> String {
         let (n, m) = self.seen_settings();
-        format!("Read to the end to confirm: {n} of {m} {} seen.", if m == 1 { "setting" } else { "settings" })
+        let verb = if self.answer_verb.is_empty() { "confirm" } else { self.answer_verb };
+        format!("Read to the end to {verb}: {n} of {m} {} seen.", if m == 1 { "setting" } else { "settings" })
     }
 
     /// [`Summary::max_scroll`] for `visible` lines.
@@ -436,7 +448,7 @@ impl Summary {
                 .enumerate()
                 .map(|(i, r)| {
                     let rect = self.check_rects.iter().find(|(k, _)| *k == i).map(|(_, b)| serde_json::json!([b.x, b.y, b.w, b.h]));
-                    serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "check": r.check.as_ref().map(|c| c.get()), "checkRect": rect, "indent": r.indent, "heading": r.strong})
+                    serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "check": r.check.as_ref().map(|c| c.get()), "answer": r.answer, "checkRect": rect, "indent": r.indent, "heading": r.strong})
                 })
                 .collect::<Vec<_>>(),
         })
@@ -496,8 +508,8 @@ impl Modal {
             more_rect: Rect::ZERO,
             learn_rect: Rect::ZERO,
             rect: Rect::ZERO,
-            read_first: false,
-            enabled_at: None,
+            read_first: 0,
+            enabled_at: [None; 2],
             check: None,
         }
     }
@@ -762,11 +774,13 @@ impl Modal {
 
     /// Handle one event at clock time `now` (see the module docs for the rules).
     pub fn event(&mut self, ev: &Event, now: Duration) -> ModalOutcome {
-        if self.read_first && self.enabled_at.is_none() && self.button_enabled(0) {
-            // enabled at the first paint: the dialog's own guard; later: from the first event
-            // after the paint that enabled it
-            let first = self.summary.as_ref().is_some_and(|s| s.seen_at_first_paint);
-            self.enabled_at = Some(if first { self.shown_at.unwrap_or(now) } else { now });
+        for i in 0..self.read_first.min(self.enabled_at.len()) {
+            if self.enabled_at[i].is_none() && self.button_enabled(i) {
+                // enabled at the first paint: the dialog's own guard; later: from the first
+                // event after the paint that enabled it
+                let first = self.summary.as_ref().is_some_and(|s| s.seen_at_first_paint);
+                self.enabled_at[i] = Some(if first { self.shown_at.unwrap_or(now) } else { now });
+            }
         }
         if self.guarded(now) {
             // Everything is ignored (and a press started now never completes a click),
@@ -815,18 +829,18 @@ impl Modal {
                     // focused by the user) is accepted, so the highlighted choice answers.
                     // A button that needs the list read answers a key only when enabled,
                     // focused by the user's own move, and past its guard since it was enabled
-                    if self.read_first && self.selected == 0 {
-                        return if self.first_answers(now) && self.focus_moved { ModalOutcome::Chosen(0) } else { ModalOutcome::None };
+                    if self.gated(self.selected) {
+                        return if self.gated_answers(self.selected, now) && self.focus_moved { ModalOutcome::Chosen(self.selected) } else { ModalOutcome::None };
                     }
                     if !self.is_dangerous(self.selected) || self.focus_moved {
                         return ModalOutcome::Chosen(self.selected);
                     }
                 }
                 // Space answers the focused button of a review list, as Enter does
-                Key::Space if self.read_first && !mods.ctrl && !mods.alt && !mods.meta && self.selected < self.buttons.len() => {
-                    if self.selected == 0 {
-                        if self.first_answers(now) && self.focus_moved {
-                            return ModalOutcome::Chosen(0);
+                Key::Space if self.read_first > 0 && !mods.ctrl && !mods.alt && !mods.meta && self.selected < self.buttons.len() => {
+                    if self.gated(self.selected) {
+                        if self.gated_answers(self.selected, now) && self.focus_moved {
+                            return ModalOutcome::Chosen(self.selected);
                         }
                     } else if !self.is_dangerous(self.selected) || self.focus_moved {
                         return ModalOutcome::Chosen(self.selected);
@@ -844,7 +858,11 @@ impl Modal {
                 // the dangerous leftmost one: "Right, Enter" must not trust a folder). They
                 // move among the buttons only (the disclosure is reached with Tab).
                 Key::Right if self.selected < self.buttons.len() => {
-                    let to = (self.selected + 1).min(self.buttons.len().saturating_sub(1));
+                    let mut to = (self.selected + 1).min(self.buttons.len().saturating_sub(1));
+                    // a disabled button takes no focus
+                    if !self.button_enabled(to) {
+                        to = self.selected;
+                    }
                     self.focus_moved |= to != self.selected;
                     self.selected = to;
                 }
@@ -890,8 +908,8 @@ impl Modal {
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
                 self.pressed = self.hit(*pos);
-                // a press on the first button of a review list counts only past its guard
-                if self.read_first && self.pressed == Some(0) && !self.first_answers(now) {
+                // a press on a gated button of a review list counts only past its guard
+                if self.pressed.is_some_and(|i| self.gated(i) && !self.gated_answers(i, now)) {
                     self.pressed = None;
                 }
             }
@@ -933,24 +951,35 @@ impl Modal {
         ModalOutcome::None
     }
 
-    /// Button `i` answers now: a [`Modal::after_reading`] first button only once the details
-    /// list was shown to its end.
-    /// The first button of an [`Modal::after_reading`] dialog answers now: enabled, and its
-    /// input guard over since it became so.
-    fn first_answers(&self, now: Duration) -> bool {
-        self.button_enabled(0) && self.enabled_at.is_some_and(|t| now >= t + INPUT_GUARD)
+    /// Button `i` is one of the first buttons of an [`Modal::after_reading_for`] dialog.
+    fn gated(&self, i: usize) -> bool {
+        i < self.read_first && i < self.buttons.len()
     }
 
+    /// Gated button `i` answers now: enabled, and its own input guard over since it became so.
+    fn gated_answers(&self, i: usize, now: Duration) -> bool {
+        self.button_enabled(i) && self.enabled_at.get(i).copied().flatten().is_some_and(|t| now >= t + INPUT_GUARD)
+    }
+
+    /// Button `i` takes the focus and answers: a gated button only once the details list was
+    /// shown to its end.
     pub fn button_enabled(&self, i: usize) -> bool {
-        !(self.read_first && i == 0) || self.summary.as_ref().is_some_and(|s| s.seen_end)
+        !self.gated(i) || self.summary.as_ref().is_some_and(|s| s.seen_end)
     }
 
     /// The first button is disabled (no focus, no answer) until the details list was shown to
     /// its end, by scrolling or by keys; then it answers a click, or Enter / Space once the
     /// user moved the focus onto it, each past its own input guard: for
     /// Review and confirm, whose digest covers rows that do not all fit the dialog.
-    pub fn after_reading(mut self) -> Modal {
-        self.read_first = true;
+    pub fn after_reading(self) -> Modal {
+        self.after_reading_for(1)
+    }
+
+    /// [`Modal::after_reading`] for the first `n` buttons (at most 2: Confirm and Restore over
+    /// one list): each is disabled until the list was read, then waits its own
+    /// input guard; the cancel button is never one of them.
+    pub fn after_reading_for(mut self, n: usize) -> Modal {
+        self.read_first = n.min(self.enabled_at.len()).min(self.cancel);
         self
     }
 
@@ -993,7 +1022,7 @@ impl Modal {
         let footer_h = if footer.is_empty() { 0.0 } else { m.px(6.0) + lh * footer.len() as f32 };
         let bh = m.px(34.0);
         // One line above the buttons while the first button waits for the list
-        let progress_h = if self.read_first { lh + m.px(6.0) } else { 0.0 };
+        let progress_h = if self.read_first > 0 { lh + m.px(6.0) } else { 0.0 };
         let buttons_h = pad + bh + pad + self.check_h(m) + progress_h;
         let fixed = head_h + bullets_h + footer_h + buttons_h;
         let room = if sum.expanded { ((area.h - m.px(60.0) - fixed - m.px(12.0) - list_pad * 2.0) / row_h).floor().max(3.0) as usize } else { 0 };
@@ -1011,7 +1040,8 @@ impl Modal {
                 let row = &details[i];
                 let tag_w = row.tag.as_ref().map_or(0.0, |(t, _)| text.borrow_mut().shape(t, FontId::UI, m.ui_small, th.fg).width() + m.px(14.0));
                 let box_w = if row.check.is_some() { m.px(20.0) } else { 0.0 };
-                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
+                let mark_w = if row.answer { m.px(10.0) } else { 0.0 };
+                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w - mark_w).max(m.px(80.0));
                 wrap_detail(&row.text, avail, |t| text.borrow_mut().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width())
             };
             let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
@@ -1081,6 +1111,11 @@ impl Modal {
                     let row = &sum.details[*i];
                     let mut x = lr.x + list_pad + row.indent as f32 * m.px(14.0);
                     let col = if row.strong { th.fg } else { row.tone.color(th) };
+                    if row.answer {
+                        // the dialog's own line: a bar by every line of it, which no value draws
+                        scene.fill_rounded(Rect::new(x, ly + m.px(3.0), m.px(3.0), row_h - m.px(6.0)), m.px(1.5), th.desc_fg);
+                        x += m.px(10.0);
+                    }
                     if let Some(c) = &row.check {
                         // a 14 px box before the first line; the row's lines all start after it
                         let bs = m.px(14.0);
@@ -1126,7 +1161,7 @@ impl Modal {
         }
         // buttons: the disclosure at the left, the choices at the right
         let by = r.bottom() - bh - pad;
-        if self.read_first && !sum.seen_end {
+        if self.read_first > 0 && !sum.seen_end {
             let pl = cx.text().shape(&sum.progress(), FontId::UI, m.ui, th.desc_fg);
             scene.draw_text_line(&pl, Point::new(tx, by - self.check_h(m) - progress_h), lh);
         }
@@ -1393,6 +1428,78 @@ mod tests {
         let mut m = make();
         m.summary.as_mut().unwrap().seen_end = true;
         assert_eq!(chosen_at(&mut m, key(Key::Enter), t + INPUT_GUARD), Some(1));
+    }
+
+    /// Confirm · Restore · Cancel over one list. The
+    /// second gated button waits for the list and for its own guard exactly as the first does:
+    /// before the list was read, Tab, Left and Right never land on it and a click answers nothing;
+    /// once read, Enter, Space and a press inside its guard answer nothing, after it they do.
+    #[test]
+    fn two_read_first_buttons_each_wait_for_the_list_and_their_guard() {
+        let make = || shown(Modal::new("m", "", &["Confirm", "Restore", "Cancel"], 2, |_, _, _| {}).with_summary(Summary::new(Vec::new(), "", vec![DetailRow::line("a", Tone::Normal)])).after_reading_for(2));
+        let restore = Rect::new(100.0, 100.0, 80.0, 30.0);
+        let at = Point::new(120.0, 110.0);
+        let press = Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE };
+        let release = Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE };
+        // not read: both disabled, Cancel focused
+        let mut m = make();
+        assert_eq!((m.button_enabled(0), m.button_enabled(1), m.button_enabled(2)), (false, false, true));
+        for _ in 0..5 {
+            assert_eq!(chosen_at(&mut m, key(Key::Tab), LATER), None);
+            assert!(m.selected != 0 && m.selected != 1, "Tab lands on a disabled button: {}", m.selected);
+        }
+        let mut m = make();
+        assert_eq!(chosen_at(&mut m, key(Key::Left), LATER), None);
+        assert_eq!(m.selected, 2, "Left skips nothing onto a disabled Restore");
+        m.selected = 0;
+        assert_eq!(chosen_at(&mut m, key(Key::Right), LATER), None);
+        assert_ne!(m.selected, 1, "Right lands on a disabled Restore");
+        let mut m = make();
+        m.hits.push((restore, 1));
+        assert_eq!(chosen_at(&mut m, press.clone(), LATER), None);
+        assert_eq!(chosen_at(&mut m, release.clone(), LATER), None, "a click on a disabled Restore");
+        // read at LATER: Restore enabled, its guard runs from the first event after
+        let read = |m: &mut Modal| m.summary.as_mut().unwrap().seen_end = true;
+        let t = LATER;
+        let inside = t + Duration::from_millis(100);
+        let past = t + INPUT_GUARD;
+        let focus_restore = |m: &mut Modal| {
+            read(m);
+            assert_eq!(chosen_at(m, key(Key::Left), t), None);
+            assert_eq!(m.selected, 1, "Left reaches the enabled Restore");
+        };
+        let mut m = make();
+        focus_restore(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), inside), None, "Enter inside Restore's guard");
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), past), Some(1));
+        let mut m = make();
+        focus_restore(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Space), inside), None, "Space inside Restore's guard");
+        assert_eq!(chosen_at(&mut m, key(Key::Space), past), Some(1));
+        let mut m = make();
+        m.hits.push((restore, 1));
+        read(&mut m);
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t), None);
+        assert_eq!(chosen_at(&mut m, press.clone(), inside), None);
+        assert_eq!(chosen_at(&mut m, release.clone(), inside), None, "a click inside Restore's guard");
+        assert_eq!(chosen_at(&mut m, press.clone(), past), None);
+        assert_eq!(chosen_at(&mut m, release.clone(), past), Some(1), "a click after it");
+        // Tab reaches both once read: Confirm first, then Restore
+        let mut m = make();
+        read(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), t), None);
+        assert_eq!(m.selected, 0);
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), t), None);
+        assert_eq!(m.selected, 1);
+        // Enter on the default answers Cancel, read or not
+        let mut m = make();
+        read(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), past), Some(2));
+        // one gated button (after_reading): Restore would answer at once (the control)
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Restore", "Cancel"], 2, |_, _, _| {}).with_summary(Summary::new(Vec::new(), "", vec![DetailRow::line("a", Tone::Normal)])).after_reading());
+        assert!(m.button_enabled(1));
+        assert_eq!(chosen_at(&mut m, key(Key::Left), LATER), None);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), LATER), Some(1));
     }
 
     fn chosen_at(m: &mut Modal, ev: Event, now: Duration) -> Option<usize> {

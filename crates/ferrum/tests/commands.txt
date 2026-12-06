@@ -445,6 +445,7 @@ vault.removeKeys vault
 vault.rename vault
 vault.replaceKeys vault
 vault.restorePrevious vault
+vault.restoreSettings vault
 vault.setPassphrase vault
 vault.showLog vault
 vault.startOver vault
