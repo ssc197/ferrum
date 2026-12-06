@@ -782,32 +782,108 @@ pub fn dangerous_env(k: &str) -> bool {
         || u.starts_with("DYLD_")
 }
 
-/// Environment names that load code or choose which program runs
-/// compared without case. A terminal agent's definition that
+/// Environment names that load code, choose which program runs, or redirect configuration
+/// that can run code (the refused list), compared
+/// without case (npm, for one, reads lower-case forms). A terminal agent's definition that
 /// sets one is refused as a whole.
 ///
-/// This is a DENY-LIST: it names the variables known to load code or choose a program
-/// (dynamic loaders, search paths, interpreter start-up hooks, Git's helper programs and
-/// configuration, editors and pagers, compiler wrappers). A particular program may honour a
-/// variable that is not on it; that is why every value that is allowed is shown to the user
-/// before the first run, and why this function is not a guarantee that an allowed name is
-/// harmless.
+/// This is a DENY-LIST: it names the variables known to do that (dynamic loaders, search
+/// paths, home and configuration folders, interpreter start-up hooks and module paths,
+/// package managers' configuration, Git's helper programs and configuration, shells,
+/// editors and pagers, compilers and their flags, the .NET and JVM hooks, the agents' own
+/// settings locations). No such list is complete: a particular program may honour a
+/// variable that is not on it. That is why a name on no list is flagged in words
+/// ([`plain_env`] is the short list shown without comment), why every value that is allowed
+/// is shown to the user before the first run, and why this function is not a guarantee that
+/// an allowed name is harmless.
 pub fn loader_env(name: &str) -> bool {
     let u = name.to_ascii_uppercase();
-    const PREFIXES: &[&str] = &["FERRUM_", "LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+    const PREFIXES: &[&str] = &[
+        "FERRUM_", "LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "NPM_CONFIG_", "YARN_", "COREPACK_", "PIP_", "BUNDLE_", "LUA_",
+        "CARGO_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_",
+    ];
     const NAMES: &[&str] = &[
-        // search paths and the shell / home folders a program reads its start-up files from
-        "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "NODEFAULTCURRENTDIRECTORYINEXEPATH", "HOME", "USERPROFILE", "XDG_CONFIG_HOME",
-        "ZDOTDIR",
+        // search paths, and the home and configuration folders a program reads its start-up files from
+        "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "NODEFAULTCURRENTDIRECTORYINEXEPATH", "HOME", "USERPROFILE",
+        "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "ZDOTDIR", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "HOMEDRIVE",
+        "HOMEPATH", "HOMESHARE",
         // interpreter start-up hooks and module paths
-        "NODE_OPTIONS", "NODE_PATH", "ELECTRON_RUN_AS_NODE", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP", "PYTHONPATH",
-        "PYTHONHOME", "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "DOTNET_STARTUP_HOOKS",
-        // programs that Git, SSH and other tools start
-        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_EDITOR", "GIT_PAGER", "GIT_EXTERNAL_DIFF",
-        "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "SSH_ASKPASS", "EDITOR", "VISUAL", "PAGER", "RUSTC_WRAPPER",
-        "CARGO_BUILD_RUSTC_WRAPPER",
+        "NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "ELECTRON_RUN_AS_NODE", "BUN_OPTIONS", "DENO_DIR", "PYTHONSTARTUP",
+        "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONBREAKPOINT", "PYTHONWARNINGS", "PYTHONPYCACHEPREFIX", "PYTHONPLATLIBDIR",
+        "PYTHONEXECUTABLE", "UV_PYTHON", "UV_CONFIG_FILE", "UV_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_DEFAULT_INDEX",
+        "UV_FIND_LINKS", "CONDA_EXE", "CONDA_PYTHON_EXE", "RUBYOPT", "RUBYLIB", "RUBYSHELL", "GEM_HOME", "GEM_PATH", "RUBYGEMS_GEMDEPS",
+        "PERL5OPT", "PERL5LIB", "PERLLIB", "PERL5DB", "PERL5SHELL", "TCLLIBPATH", "TCL_LIBRARY", "TK_LIBRARY", "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS", "JAVA_HOME", "CLASSPATH", "MAVEN_OPTS", "MAVEN_ARGS", "MAVEN_HOME", "M2_HOME",
+        "GRADLE_OPTS", "GRADLE_USER_HOME", "ANT_OPTS", "SBT_OPTS", "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE", "__PSLOCKDOWNPOLICY",
+        "__COMPAT_LAYER",
+        // shells and what they run
+        "SHELL", "SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "FPATH", "BASH_LOADABLES_PATH",
+        // programs that Git, SSH and other tools start, and Git's configuration
+        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_EXTERNAL_DIFF",
+        "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR", "GIT_DIR", "GIT_COMMON_DIR", "GIT_ALLOW_PROTOCOL", "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "SSH_ASKPASS", "SUDO_ASKPASS", "EDITOR", "VISUAL", "PAGER",
+        "LESS", "LESSOPEN", "LESSCLOSE", "LESSKEY", "LESSKEYIN", "MANPAGER", "MANOPT", "BROWSER",
+        // compilers, build tools and their flags
+        "GOFLAGS", "GOENV", "GOROOT", "GOTOOLCHAIN", "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CC", "CXX", "CPP", "LD", "AR", "AS", "CFLAGS", "CXXFLAGS",
+        "CPPFLAGS", "LDFLAGS", "CGO_CFLAGS", "CGO_LDFLAGS", "MAKEFLAGS", "MFLAGS", "MAKEFILES", "MAKE", "CMAKE_TOOLCHAIN_FILE",
+        // shared libraries and data files the C library and OpenSSL load; the TLS key log
+        "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "KRB5_CONFIG", "GCONV_PATH", "LOCPATH", "NLSPATH", "GLIBC_TUNABLES",
+        "SSLKEYLOGFILE",
+        // the agents' own settings locations and the programs they run
+        "CLAUDE_CONFIG_DIR", "CLAUDE_ENV_FILE", "CLAUDE_CODE_SHELL", "CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_CODE_GIT_BASH_PATH", "CODEX_HOME",
+        "GEMINI_CLI_SYSTEM_SETTINGS_PATH", "GEMINI_CLI_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
+        "AIDER_LINT_CMD", "AIDER_TEST_CMD", "AIDER_CONFIG",
     ];
     PREFIXES.iter().any(|p| u.starts_with(p)) || NAMES.contains(&u.as_str())
+}
+
+/// Environment names that are allowed for a terminal agent but change something the user
+/// should know about: Ferrum's words for it, shown beside the value before the first run.
+/// Compared without case. `None` for a name not on this list (see [`plain_env`]).
+pub fn flagged_env(name: &str) -> Option<&'static str> {
+    let u = name.to_ascii_uppercase();
+    let u = u.as_str();
+    const PLACES: &[&str] = &[
+        "VIRTUAL_ENV", "CONDA_PREFIX", "CONDARC", "PYTHONINSPECT", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR", "TEMP", "TMP", "TMPDIR", "PROGRAMFILES", "PROGRAMW6432", "COMMONPROGRAMFILES", "MSYS", "MSYSTEM", "CYGWIN",
+        "CDPATH", "INPUTRC", "TERMINFO", "TERMINFO_DIRS", "TERMCAP", "MANPATH", "PKG_CONFIG_PATH", "HISTFILE", "NVM_DIR",
+        "NODE_COMPILE_CACHE", "CURL_HOME",
+    ];
+    Some(match u {
+        "NO_PROXY" => "lets its traffic bypass the proxy",
+        _ if u.ends_with("_PROXY") => "redirects its network traffic",
+        "ANTHROPIC_BASE_URL" | "ANTHROPIC_BEDROCK_BASE_URL" | "ANTHROPIC_VERTEX_BASE_URL" | "OPENAI_BASE_URL" | "OPENAI_API_BASE"
+        | "GOOGLE_GEMINI_BASE_URL" => "sends its requests, your code and your key to this address",
+        "NODE_TLS_REJECT_UNAUTHORIZED" | "GIT_SSL_NO_VERIFY" => "turns off certificate checks",
+        "SSL_CERT_FILE" | "SSL_CERT_DIR" | "NODE_EXTRA_CA_CERTS" | "REQUESTS_CA_BUNDLE" | "CURL_CA_BUNDLE" | "DENO_CERT"
+        | "DENO_TLS_CA_STORE" | "GIT_SSL_CAINFO" => "changes which certificates it trusts",
+        "SSH_AUTH_SOCK" | "GPG_AGENT_INFO" | "GNUPGHOME" | "KRB5CCNAME" => "changes which keys it signs or signs in with",
+        "GOPROXY" | "GOSUMDB" | "GONOSUMDB" | "GONOSUMCHECK" | "GOINSECURE" | "GOPRIVATE" | "GONOPROXY" | "GOPATH" | "GOBIN" => {
+            "changes where it downloads code from"
+        }
+        "LOCALDOMAIN" | "RES_OPTIONS" | "HOSTALIASES" => "changes how it looks up host names",
+        _ if PLACES.contains(&u) || u.starts_with("UV_") || u.starts_with("GIT_TRACE") || u.starts_with("CCACHE_") => {
+            "changes where it finds or writes files, settings or programs"
+        }
+        _ => return None,
+    })
+}
+
+/// A short stated list of environment names known to be plain data for common command-line
+/// agents (keys, model and region choices, colours, locale): shown without comment. Compared
+/// without case. Every name that is neither refused ([`loader_env`]), flagged
+/// ([`flagged_env`]) nor on this list is flagged as unknown, because no deny-list is complete.
+pub fn plain_env(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    const NAMES: &[&str] = &[
+        "NO_COLOR", "FORCE_COLOR", "TERM", "COLORTERM", "COLUMNS", "LINES", "LANG", "LANGUAGE", "TZ", "CI", "DEBUG", "IFS", "GIT_CONFIG",
+        "UV_THREADPOOL_SIZE",
+    ];
+    const SUFFIXES: &[&str] = &["_API_KEY", "_MODEL", "_REGION", "_PROJECT", "_LOCATION"];
+    let pattern = u.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && SUFFIXES.iter().any(|s| u.len() > s.len() && u.ends_with(s));
+    NAMES.contains(&u.as_str()) || u.starts_with("LC_") || u.starts_with("CLICOLOR") || u.starts_with("MALLOC_") || pattern
 }
 
 /// The fixed note on every reported command: Ferrum only classifies the text.
@@ -1184,6 +1260,49 @@ mod tests {
         }
         for n in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"] {
             assert!(dangerous_env(n) && !loader_env(n), "{n}");
+        }
+    }
+
+    /// The names and prefixes added to the refused list, as the table
+    /// states them, refused in upper and lower case.
+    #[test]
+    fn every_refused_name_and_prefix_is_refused_in_both_cases() {
+        const NAMES: &[&str] = &[
+            "GIT_CONFIG_PARAMETERS", "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR", "GIT_DIR", "GIT_COMMON_DIR", "GIT_SEQUENCE_EDITOR",
+            "GIT_ALLOW_PROTOCOL", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS", "DENO_DIR", "PYTHONUSERBASE", "PYTHONBREAKPOINT",
+            "PYTHONWARNINGS", "PYTHONPYCACHEPREFIX", "PYTHONPLATLIBDIR", "PYTHONEXECUTABLE", "UV_PYTHON", "UV_CONFIG_FILE", "UV_INDEX",
+            "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_DEFAULT_INDEX", "UV_FIND_LINKS", "CONDA_EXE", "CONDA_PYTHON_EXE", "RUBYSHELL",
+            "GEM_HOME", "GEM_PATH", "RUBYGEMS_GEMDEPS", "PERLLIB", "PERL5DB", "PERL5SHELL", "TCLLIBPATH", "TCL_LIBRARY", "TK_LIBRARY",
+            "CLASSPATH", "JDK_JAVA_OPTIONS", "JAVA_OPTS", "JAVA_HOME", "MAVEN_OPTS", "MAVEN_ARGS", "MAVEN_HOME", "M2_HOME", "GRADLE_OPTS",
+            "GRADLE_USER_HOME", "ANT_OPTS", "SBT_OPTS", "GOFLAGS", "GOENV", "GOROOT", "GOTOOLCHAIN", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTDOCFLAGS", "RUSTC", "RUSTDOC", "RUSTC_WORKSPACE_WRAPPER", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CC", "CXX", "CPP", "LD", "AR",
+            "AS", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "CGO_CFLAGS", "CGO_LDFLAGS", "MAKEFLAGS", "MFLAGS", "MAKEFILES", "MAKE",
+            "CMAKE_TOOLCHAIN_FILE", "SHELL", "SHELLOPTS", "BASHOPTS", "PS0", "PS1", "PS2", "PS4", "FPATH", "BASH_LOADABLES_PATH", "LESSOPEN",
+            "LESSCLOSE", "LESS", "LESSKEY", "LESSKEYIN", "MANPAGER", "MANOPT", "BROWSER", "SUDO_ASKPASS", "XDG_CONFIG_DIRS", "APPDATA",
+            "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE", "HOMEDRIVE", "HOMEPATH", "HOMESHARE", "WINDIR", "PSModulePath",
+            "PSExecutionPolicyPreference", "__PSLockdownPolicy", "__COMPAT_LAYER", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES",
+            "KRB5_CONFIG", "GCONV_PATH", "LOCPATH", "NLSPATH", "GLIBC_TUNABLES", "SSLKEYLOGFILE", "CLAUDE_CONFIG_DIR", "CLAUDE_ENV_FILE",
+            "CLAUDE_CODE_SHELL", "CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_CODE_GIT_BASH_PATH", "CODEX_HOME", "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+            "GEMINI_CLI_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "AIDER_LINT_CMD", "AIDER_TEST_CMD",
+            "AIDER_CONFIG",
+        ];
+        const PREFIXES: &[&str] = &[
+            "FERRUM_", "LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "NPM_CONFIG_", "YARN_", "COREPACK_", "PIP_", "BUNDLE_", "LUA_",
+            "CARGO_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_",
+        ];
+        for n in NAMES {
+            for v in [n.to_string(), n.to_ascii_uppercase(), n.to_ascii_lowercase()] {
+                assert!(loader_env(&v), "{v}");
+            }
+        }
+        for p in PREFIXES {
+            for v in [format!("{p}X"), format!("{p}SCRIPT_SHELL").to_ascii_lowercase(), format!("{p}Home")] {
+                assert!(loader_env(&v), "{v}");
+            }
+        }
+        // look-alikes of refused names that are other variables are not refused by this list
+        for n in ["SHELL_X", "MY_SHELL", "GIT_DIRS", "CCX", "LESSX", "CORS_ORIGIN", "LDX", "PS5", "CARGO", "YARN", "UV_CACHE_DIR"] {
+            assert!(!loader_env(n), "{n}");
         }
     }
 }

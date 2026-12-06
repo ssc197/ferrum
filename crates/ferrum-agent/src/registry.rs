@@ -385,14 +385,22 @@ pub fn launch_limits_mapping(entry: &AgentEntry) -> Vec<LimitMapping> {
 /// `name`, `command`, `args`, `env`, `preferredMode`, `usesClientFs`,
 /// `usesClientTerminal`). An entry with a built-in id overrides only the command / args /
 /// env of that entry. Malformed entries are skipped.
+/// The log line for a custom agent that is not added: its id (revealed; ids are not secret)
+/// and why, never its command, arguments or environment.
+fn skipped_note(id: &str, why: &str) -> String {
+    format!("The custom agent with the id {} is skipped: {why}.", crate::policy::reveal(id))
+}
+
 pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> Vec<AgentEntry> {
     let list = user_settings.get("agent.customAgents").or_else(|| user_settings.get("agent").and_then(|a| a.get("customAgents")));
     let Some(list) = list.and_then(Value::as_array) else { return entries };
+    // the names of the custom agents added so far: a later one may not look like one of them
+    let mut custom_names: Vec<String> = Vec::new();
     for v in list.iter().take(64) {
         let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
         if crate::terminal_agent::is_terminal_id(id) {
             // the two kinds of user-defined agent never share an id
-            log::warn!("A custom agent is skipped: ids starting with \"{}\" belong to terminal agents.", crate::terminal_agent::ID_PREFIX);
+            log::warn!("{}", skipped_note(id, &format!("ids starting with \"{}\" belong to terminal agents", crate::terminal_agent::ID_PREFIX)));
             continue;
         }
         let command = v.get("command").and_then(Value::as_str).map(str::to_string);
@@ -423,9 +431,14 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
         let display_name = v.get("name").and_then(Value::as_str).unwrap_or(id);
         let builtin_names: Vec<String> = entries.iter().filter(|e| e.builtin).map(|e| e.display_name.clone()).collect();
         if !crate::terminal_agent::passes_for_reserved(display_name, &builtin_names) {
-            log::warn!("A custom agent is skipped: its name is a built-in agent's name or looks like one.");
+            log::warn!("{}", skipped_note(id, "its name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's"));
             continue;
         }
+        if custom_names.iter().any(|n| crate::terminal_agent::confusable(display_name, n)) {
+            log::warn!("{}", skipped_note(id, "its name is an earlier custom agent's name or looks like one"));
+            continue;
+        }
+        custom_names.push(display_name.to_string());
         entries.push(AgentEntry {
             id: id.into(),
             display_name: display_name.into(),
@@ -946,6 +959,36 @@ mod tests {
         assert!(crate::terminal_agent::passes_for_reserved("Claude Proxy", &[]));
         assert!(!crate::terminal_agent::passes_for_reserved("\u{0421}laude Code", &[]));
         assert!(!crate::terminal_agent::passes_for_reserved("Gemini", &["Gemini".to_string()]));
+    }
+
+    /// Custom ACP names are compared by
+    /// what they look like, not by wildcard; ordinary names in any script stay; a later agent
+    /// that looks like an earlier one is skipped, and the log line names its id.
+    #[test]
+    fn custom_acp_names_are_compared_by_look_and_with_each_other() {
+        let added = |name: &str| {
+            let v = serde_json::json!({"agent.customAgents": [{"id": "mine", "name": name, "command": "/opt/mine"}]});
+            with_user_agents(builtin(), &v).iter().any(|e| e.id == "mine")
+        };
+        for name in ["\u{0410}\u{0433}\u{0435}\u{043D}\u{0442}", "\u{0410}\u{0441}\u{0441}\u{0438}\u{0441}\u{0442}\u{0435}\u{043D}\u{0442}",
+            "\u{041F}\u{043E}\u{043C}\u{043E}\u{0449}\u{043D}\u{0438}\u{043A}", "\u{65E5}\u{672C}\u{8A9E}\u{30A8}\u{30FC}\u{30B8}\u{30A7}\u{30F3}\u{30C8}",
+            "\u{52A9}\u{624B}\u{4EE3}\u{7406}\u{4EBA}\u{5DE5}", "Gemini \u{65E5}\u{672C}\u{8A9E}\u{7248}", "Claude (work)", "Codex (work)"]
+        {
+            assert!(added(name), "{name:?} was skipped");
+        }
+        for name in ["\u{0421}l\u{0430}ude \u{0421}\u{043E}de", "\u{FF23}\u{FF4F}\u{FF44}\u{FF45}\u{FF58}", "Co\u{200D}dex", "Claucle Cocle", "(odex",
+            "Ferrurn", "Claude Code 2", "OpenAI Agent", "Cl\u{00E1}ude Code", "\u{0391}nthropic"]
+        {
+            assert!(!added(name), "{name:?} was added");
+        }
+        for (first, later) in [("Work Agent", "Vvork Agent"), ("Gemini", "G\u{0435}mini"), ("Fake Agent", "fake agent")] {
+            let v = serde_json::json!({"agent.customAgents": [
+                {"id": "a", "name": first, "command": "/opt/a"}, {"id": "b", "name": later, "command": "/opt/b"}]});
+            let r = with_user_agents(builtin(), &v);
+            assert!(r.iter().any(|e| e.id == "a") && !r.iter().any(|e| e.id == "b"), "{later:?} beside {first:?}");
+        }
+        let note = skipped_note("ev\u{1b}il", "its name is taken");
+        assert!(note.contains("ev\\u{001b}il") && !note.contains('\u{1b}'), "{note}");
     }
 
     #[test]

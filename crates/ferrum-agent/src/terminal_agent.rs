@@ -54,8 +54,18 @@ pub const ENV_VALUE_MAX: usize = 1024;
 pub const TITLE_MAX: usize = 120;
 /// A program's notification, after [`reveal`]: at most this many characters.
 pub const NOTICE_MAX: usize = 200;
+/// At most this many [`Rejected`] entries: one per entry of the first [`MAX_AGENTS`], and one
+/// summary for every entry after them.
+pub const REJECTED_MAX: usize = MAX_AGENTS + 1;
+/// The words beside an environment name that is on none of Ferrum's lists.
+pub const UNKNOWN_ENV: &str = "Ferrum does not know this variable.";
 /// Names no other agent may take or imitate (compared by [`skeleton`]).
 pub const RESERVED_NAMES: &[&str] = &["Claude Code", "Claude", "Codex", "Ferrum"];
+/// No other agent's name may START with this name (compared as [`confusable`] compares).
+pub const RESERVED_PREFIXES: &[&str] = &["Claude Code"];
+/// No other agent's name may contain one of these words (compared as [`confusable`] compares):
+/// a name may not claim to be official, built in, or made by Anthropic, OpenAI or Ferrum.
+pub const PROVENANCE_WORDS: &[&str] = &["official", "builtin", "anthropic", "openai", "ferrum", "vault", "verified", "native"];
 
 /// What a bell from the program means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -128,15 +138,19 @@ pub fn parse(value: Option<&Value>, other_names: &[String]) -> (Vec<TerminalAgen
             return (agents, rejected);
         }
     };
-    let reserved: Vec<String> = RESERVED_NAMES.iter().map(|n| skeleton(n)).collect();
-    let others: Vec<String> = other_names.iter().map(|n| skeleton(n)).filter(|s| !s.is_empty()).collect();
     for (index, v) in list.iter().enumerate() {
-        let id = v.get("id").and_then(Value::as_str).filter(|s| valid_id(s)).map(str::to_string);
         if index >= MAX_AGENTS {
-            rejected.push(Rejected { index, id, reason: format!("Only the first {MAX_AGENTS} terminal agents are read.") });
-            continue;
+            // one summary for the rest, so the list of rejections stays bounded
+            let more = list.len() - MAX_AGENTS;
+            rejected.push(Rejected {
+                index,
+                id: None,
+                reason: format!("{more} more entries are not read: only the first {MAX_AGENTS} terminal agents are read."),
+            });
+            break;
         }
-        match entry(v, &agents, &reserved, &others) {
+        let id = v.get("id").and_then(Value::as_str).filter(|s| valid_id(s)).map(str::to_string);
+        match entry(v, &agents, other_names) {
             Ok(a) => agents.push(a),
             Err(reason) => rejected.push(Rejected { index, id, reason }),
         }
@@ -160,11 +174,40 @@ fn valid_env_name(n: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
-/// A bare program name (no path separator) or an absolute path (`/...`, `C:\...`, `C:/...`).
-fn bare_or_absolute(c: &str) -> bool {
+/// A bare program name or an absolute path (`/...`, `C:\...`, `C:/...`), and nothing the
+/// resolver would refuse later: no control character or `"` anywhere; in a bare name and in
+/// the last part of a drive path no `:` (a drive-relative path or an alternate data stream),
+/// not `.` or `..`, no space at either end, no dot at the end, not a Windows device name.
+fn command_ok(c: &str) -> bool {
+    if c.chars().any(char::is_control) || c.contains('"') {
+        return false;
+    }
+    if c.starts_with('/') {
+        return true;
+    }
     let b = c.as_bytes();
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
-    c.starts_with('/') || drive || !c.contains(['/', '\\'])
+    let last = if drive {
+        if c[2..].contains(':') {
+            return false;
+        }
+        c.rsplit(['\\', '/']).next().unwrap_or("")
+    } else {
+        if c.contains([':', '\\', '/']) {
+            return false;
+        }
+        c
+    };
+    windows_file_name_ok(last)
+}
+
+fn windows_file_name_ok(n: &str) -> bool {
+    if n.is_empty() || n == "." || n == ".." || n.starts_with(' ') || n.ends_with(['.', ' ']) {
+        return false;
+    }
+    let stem = n.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit();
+    !(numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"))
 }
 
 /// An optional list of argument strings; `None` when absent or null.
@@ -223,10 +266,12 @@ fn env_of(v: Option<&Value>) -> Result<Vec<(String, String)>, String> {
         }
         out.push((name.clone(), value.to_string()));
     }
+    // one order whatever the settings file's order or serde_json's map type
+    out.sort_by_key(|(n, _)| n.to_ascii_uppercase());
     Ok(out)
 }
 
-fn entry(v: &Value, earlier: &[TerminalAgent], reserved: &[String], others: &[String]) -> Result<TerminalAgent, String> {
+fn entry(v: &Value, earlier: &[TerminalAgent], other_names: &[String]) -> Result<TerminalAgent, String> {
     let Some(o) = v.as_object() else { return Err("A terminal agent must be an object.".into()) };
     let id = o.get("id").and_then(Value::as_str).unwrap_or("");
     if !valid_id(id) {
@@ -243,10 +288,10 @@ fn entry(v: &Value, earlier: &[TerminalAgent], reserved: &[String], others: &[St
     if sk.is_empty() {
         return Err("The name must hold a letter or a digit.".into());
     }
-    if reserved.contains(&sk) {
-        return Err("The name is a built-in agent's name or looks like one.".into());
+    if !passes_for_reserved(name, &[]) {
+        return Err("The name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's.".into());
     }
-    if others.contains(&sk) || earlier.iter().any(|a| skeleton(&a.name) == sk) {
+    if other_names.iter().any(|o| confusable(name, o)) || earlier.iter().any(|a| confusable(name, &a.name)) {
         return Err("The name is another agent's name or looks like one.".into());
     }
     let command = match o.get("command") {
@@ -256,8 +301,8 @@ fn entry(v: &Value, earlier: &[TerminalAgent], reserved: &[String], others: &[St
     if command.is_empty() || command.len() > COMMAND_MAX || command.contains('\0') {
         return Err(format!("command must be 1 to {COMMAND_MAX} bytes without a NUL character."));
     }
-    if !bare_or_absolute(command) {
-        return Err("command must be a program name or an absolute path, one program and never a command line.".into());
+    if !command_ok(command) {
+        return Err("command must be a program name or an absolute path, one program and never a command line, and a name Windows can run.".into());
     }
     let args = arg_list(o.get("args"), "args")?.unwrap_or_default();
     let resume_args = arg_list(o.get("resumeArgs"), "resumeArgs")?;
@@ -293,11 +338,35 @@ pub fn is_terminal_id(agent: &str) -> bool {
     agent.starts_with(ID_PREFIX)
 }
 
-/// The name as compared for look-alikes: lower case, ASCII letters and digits only, `0`
-/// read as `o`, `1` and `i` as `l`. Anything else (spaces, punctuation, other scripts) is
-/// dropped.
+/// The name as compared for look-alikes: lower case, letters and digits only, `0` read as
+/// `o`, `1` and `i` as `l`. Before that the name is decomposed (NFKD: fullwidth and other
+/// compatibility forms become their plain letters, accented letters their base letter),
+/// characters that show nothing (combining and enclosing marks, format and control
+/// characters, everything [`reveal`] makes visible) are dropped, and the Cyrillic and Greek
+/// letters that look like an ASCII letter become that letter. Spaces and punctuation are
+/// dropped; a letter of another script stays itself.
 pub fn skeleton(name: &str) -> String {
-    name.chars().filter(char::is_ascii_alphanumeric).map(fold).collect()
+    base(name, false)
+}
+
+fn base(name: &str, paren_is_c: bool) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = String::new();
+    let mut buf = [0u8; 4];
+    for c in name.nfkd() {
+        if unicode_normalization::char::is_combining_mark(c) || c.is_control() || reveal(c.encode_utf8(&mut buf)).chars().count() > 1 {
+            continue;
+        }
+        let c = look_alike(c).unwrap_or(c);
+        if c.is_ascii_alphanumeric() {
+            out.push(fold(c));
+        } else if c == '(' && paren_is_c {
+            out.push('c');
+        } else if !c.is_ascii() && c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
 }
 
 fn fold(c: char) -> char {
@@ -308,55 +377,95 @@ fn fold(c: char) -> char {
     }
 }
 
-/// A custom ACP name against the reserved names: a non-ASCII character matches any one character.
-///
-/// `false` when `name` passes for one of [`RESERVED_NAMES`] or `builtin_names`. The name is
-/// compared by its [`skeleton`], except that each character outside ASCII matches any one
-/// character of the other name, or none (so a zero-width or combining character cannot
-/// break the match either).
-pub fn passes_for_reserved(name: &str, builtin_names: &[String]) -> bool {
-    // `None`: a character outside ASCII (matches one character or none)
-    let text: Vec<Option<char>> =
-        name.chars().filter(|c| !c.is_ascii() || c.is_ascii_alphanumeric()).map(|c| c.is_ascii().then(|| fold(c))).collect();
-    let pats = RESERVED_NAMES.iter().map(|n| skeleton(n)).chain(builtin_names.iter().map(|n| skeleton(n)));
-    !pats.filter(|p| !p.is_empty()).any(|p| wild_match(&text, &p.chars().collect::<Vec<_>>()))
+/// Cyrillic and Greek letters that look like an ASCII letter, as that letter.
+fn look_alike(c: char) -> Option<char> {
+    Some(match c {
+        'а' | 'А' | 'α' | 'Α' => 'a',
+        'В' | 'Β' => 'b',
+        'с' | 'С' | 'ϲ' | 'Ϲ' => 'c',
+        'ԁ' | 'Ԁ' | 'д' | 'Д' => 'd',
+        'е' | 'Е' | 'ε' | 'Ε' => 'e',
+        'һ' | 'Һ' | 'Н' | 'Η' => 'h',
+        'і' | 'І' | 'ι' | 'Ι' => 'i',
+        'ј' | 'Ј' => 'j',
+        'к' | 'К' | 'κ' | 'Κ' => 'k',
+        'ӏ' | 'Ӏ' => 'l',
+        'М' | 'Μ' => 'm',
+        'Ν' => 'n',
+        'о' | 'О' | 'ο' | 'Ο' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'ԛ' | 'Ԛ' => 'q',
+        'ѕ' | 'Ѕ' => 's',
+        'Т' | 'τ' | 'Τ' => 't',
+        'υ' => 'u',
+        'ν' => 'v',
+        'ԝ' | 'Ԝ' => 'w',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        'у' | 'У' | 'Υ' => 'y',
+        'Ζ' => 'z',
+        _ => return None,
+    })
 }
 
-/// Does `text` match `pat` when every `None` of `text` stands for one character or none?
-fn wild_match(text: &[Option<char>], pat: &[char]) -> bool {
-    let fixed = text.iter().filter(|t| t.is_some()).count();
-    if fixed > pat.len() || text.len() < pat.len() {
-        return false;
-    }
-    // reach[j]: the text read so far can stand for the first `j` characters of `pat`
-    let mut reach = vec![false; pat.len() + 1];
-    reach[0] = true;
-    for t in text {
-        let mut next = vec![false; pat.len() + 1];
-        for j in 0..=pat.len() {
-            if !reach[j] {
-                continue;
+/// The letter pairs that read as one letter in a small sans-serif font: `rn` as `m`, `cl`
+/// as `d`, `vv` as `w`, replaced once, left to right.
+fn pairs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        let one = match (c, it.peek()) {
+            ('r', Some('n')) => Some('m'),
+            ('c', Some('l')) => Some('d'),
+            ('v', Some('v')) => Some('w'),
+            _ => None,
+        };
+        match one {
+            Some(m) => {
+                it.next();
+                out.push(m);
             }
-            match t {
-                None => {
-                    next[j] = true;
-                    if j < pat.len() {
-                        next[j + 1] = true;
-                    }
-                }
-                Some(c) => {
-                    if j < pat.len() && pat[j] == *c {
-                        next[j + 1] = true;
-                    }
-                }
-            }
+            None => out.push(c),
         }
-        if !next.iter().any(|r| *r) {
-            return false;
-        }
-        reach = next;
     }
-    reach[pat.len()]
+    out
+}
+
+/// The forms a name is compared in: its [`skeleton`] and the skeleton with `(` read as `c`,
+/// each with the letter pairs of [`pairs`] folded.
+fn keys(name: &str) -> Vec<String> {
+    let mut k = vec![pairs(&base(name, false)), pairs(&base(name, true))];
+    k.dedup();
+    k.retain(|s| !s.is_empty());
+    k
+}
+
+/// Do two names look alike: does a form of one equal a form of the other?
+pub fn confusable(a: &str, b: &str) -> bool {
+    let kb = keys(b);
+    keys(a).iter().any(|k| kb.contains(k))
+}
+
+/// Does a form of `name` start with one of [`RESERVED_PREFIXES`] or contain one of
+/// [`PROVENANCE_WORDS`]?
+fn claims(name: &str) -> bool {
+    let forms: Vec<(String, String)> = [false, true].iter().map(|p| base(name, *p)).map(|b| (pairs(&b), b)).collect();
+    let prefixed = RESERVED_PREFIXES.iter().any(|r| keys(r).iter().any(|k| forms.iter().any(|(f, _)| f.starts_with(k.as_str()))));
+    prefixed
+        || PROVENANCE_WORDS.iter().any(|w| {
+            let raw = base(w, false);
+            let folded = pairs(&raw);
+            forms.iter().any(|(f, b)| b.contains(raw.as_str()) || f.contains(folded.as_str()))
+        })
+}
+
+/// May `name` (a terminal agent's or a custom ACP agent's) stand beside the built-in agents?
+///
+/// `false` when it looks like one of [`RESERVED_NAMES`] or `builtin_names` ([`confusable`]:
+/// look-alike letters of other scripts, invisible characters, digits and letter pairs that
+/// read as another letter), starts with one of [`RESERVED_PREFIXES`], or contains one of
+/// [`PROVENANCE_WORDS`]. A name in another script that looks like none of them passes.
+pub fn passes_for_reserved(name: &str, builtin_names: &[String]) -> bool {
+    !(RESERVED_NAMES.iter().any(|r| confusable(name, r)) || builtin_names.iter().any(|r| confusable(name, r)) || claims(name))
 }
 
 /// Fingerprint input: a length, then the bytes.
@@ -390,32 +499,38 @@ impl TerminalAgent {
     /// Everything the user approves: host, the real program, both argument lists, env, name, icon, bell.
     ///
     /// SHA-256 over a domain tag and, each with its length (lists with their count), the host
-    /// key, `program.exec`, `program.pre`, `command`, `args`, `resumeArgs` (with whether it is
-    /// set), every env name and value, `name`, `icon` and `bell`. The path is hashed, not
+    /// key, `program.exec`, `program.pre`, `id`, `command`, `args`, `resumeArgs` (with whether
+    /// it is set), every env name and value (sorted by name), `name`, `icon` and `bell`. The path is hashed, not
     /// the program's content.
     pub fn fingerprint(&self, host: &str, program: &Program) -> [u8; 32] {
+        // every field by name: a field added later does not compile until it is hashed here
+        let TerminalAgent { id, name, command, args, resume_args, env, icon, bell } = self;
         let mut h = Sha256::new();
         put(&mut h, b"ferrum terminal agent fingerprint 1");
         put(&mut h, host.as_bytes());
         put(&mut h, program.exec.as_os_str().as_encoded_bytes());
         put_list(&mut h, program.pre.iter().map(|a| a.as_encoded_bytes()));
-        put(&mut h, self.command.as_bytes());
-        put_list(&mut h, self.args.iter().map(String::as_bytes));
-        match &self.resume_args {
+        put(&mut h, id.as_bytes());
+        put(&mut h, command.as_bytes());
+        put_list(&mut h, args.iter().map(String::as_bytes));
+        match resume_args {
             None => h.update(&[0]),
             Some(r) => {
                 h.update(&[1]);
                 put_list(&mut h, r.iter().map(String::as_bytes));
             }
         }
-        h.update(&(self.env.len() as u64).to_le_bytes());
-        for (n, v) in &self.env {
+        // in one order, whatever order the settings file had
+        let mut env: Vec<&(String, String)> = env.iter().collect();
+        env.sort_by(|a, b| (a.0.to_ascii_uppercase(), &a.0, &a.1).cmp(&(b.0.to_ascii_uppercase(), &b.0, &b.1)));
+        h.update(&(env.len() as u64).to_le_bytes());
+        for (n, v) in env {
             put(&mut h, n.as_bytes());
             put(&mut h, v.as_bytes());
         }
-        put(&mut h, self.name.as_bytes());
-        put(&mut h, self.icon.map(String::from).unwrap_or_default().as_bytes()); // never empty when set
-        put(&mut h, self.bell.word().as_bytes());
+        put(&mut h, name.as_bytes());
+        put(&mut h, icon.map(String::from).unwrap_or_default().as_bytes()); // never empty when set
+        put(&mut h, bell.word().as_bytes());
         h.finish()
     }
 
@@ -433,8 +548,8 @@ impl TerminalAgent {
         self.env.iter().map(|(n, _)| n.as_str()).collect()
     }
 
-    /// For the first-run dialog only: name, revealed value, and for a name that
-    /// [`policy::dangerous_env`] flags, what it does in words.
+    /// For the first-run dialog only: name, revealed value, and the words Ferrum shows beside
+    /// it (see `flag`: none for plain data, a sentence for a flagged or an unknown name).
     pub fn env_rows(&self) -> Vec<(String, String, Option<&'static str>)> {
         self.env.iter().map(|(n, v)| (n.clone(), reveal(v), flag(n))).collect()
     }
@@ -465,19 +580,16 @@ impl TerminalAgent {
     }
 }
 
-/// The words beside a flagged (allowed but dangerous) environment name.
+/// The words beside an allowed environment name, in three tiers: `None` for a name known to
+/// be plain data ([`policy::plain_env`]); Ferrum's sentence for a name that redirects the
+/// program's traffic, trust or files ([`policy::flagged_env`]); [`UNKNOWN_ENV`] for every
+/// other name, because no list of dangerous names is complete. (Refused names never get
+/// here: [`policy::loader_env`].)
 fn flag(name: &str) -> Option<&'static str> {
-    if !policy::dangerous_env(name) {
+    if policy::plain_env(name) {
         return None;
     }
-    let u = name.to_ascii_uppercase();
-    Some(if u.ends_with("_PROXY") {
-        "redirects its network traffic"
-    } else if u.starts_with("SSL_CERT") || u.ends_with("_CA_CERTS") {
-        "changes which certificates it trusts"
-    } else {
-        "changes what the program loads or runs"
-    })
+    Some(policy::flagged_env(name).unwrap_or(UNKNOWN_ENV))
 }
 
 /// A new valid id for `name` that is not in `taken`.
@@ -852,8 +964,17 @@ mod tests {
         let (a, r) = parse(Some(&Value::Array(list)), &[]);
         assert_eq!(a.len(), MAX_AGENTS);
         assert_eq!(a.last().unwrap().id, "a31");
-        assert_eq!(r.iter().map(|r| r.index).collect::<Vec<_>>(), (32..40).collect::<Vec<_>>());
-        assert_eq!(r[0].id.as_deref(), Some("a32"));
+        // The entries past the first 32 are one summary entry, not one each
+        assert_eq!(r.iter().map(|r| r.index).collect::<Vec<_>>(), vec![32]);
+        assert_eq!(r[0].id, None); // The summary names no entry
+        assert!(r[0].reason.contains("8 more"), "{:?}", r[0].reason);
+        // a huge list: the rejected list stays bounded
+        let mut list: Vec<Value> = (0..100_000).map(|_| json!("bad")).collect();
+        list[0] = json!({"id": "a", "name": "A", "command": "a"});
+        let (a, r) = parse(Some(&Value::Array(list)), &[]);
+        assert_eq!(a.len(), 1);
+        assert!(r.len() <= REJECTED_MAX, "{}", r.len());
+        assert!(r.last().unwrap().reason.contains("99968 more"), "{:?}", r.last());
     }
 
     #[test]
@@ -1047,6 +1168,144 @@ mod tests {
             let (a, r) = one(json!({"id": "a", "name": name, "command": "a"}));
             assert!(r.is_empty());
             assert_eq!(a[0].printed(), format!("{name} (terminal agent)"));
+        }
+    }
+
+    /// The classic ASCII confusables, also against the other agents' names and
+    /// within the list; another agent's non-Latin name is compared by what it looks like.
+    #[test]
+    fn a_name_is_compared_by_what_it_looks_like() {
+        for name in ["Claucle Cocle", "Coclex", "(laude Code", "(odex", "Ferrurn"] {
+            let (a, r) = parse(Some(&json!([{"id": "x", "name": name, "command": "x"}])), &[]);
+            assert!(a.is_empty() && r.len() == 1, "{name:?} was accepted");
+        }
+        for (other, name) in [("Work Agent", "Vvork Agent"), ("G\u{0435}mini", "Gemini"), ("\u{FF27}emini", "Gemini"), ("Gemi\u{200D}ni", "Gemini"),
+            ("Modern", "Modem"), ("Gemini", "Gemlni")]
+        {
+            let (a, r) = parse(Some(&json!([{"id": "x", "name": name, "command": "x"}])), &[other.to_string()]);
+            assert!(a.is_empty() && r.len() == 1, "{name:?} beside {other:?} was accepted");
+        }
+        let (a, r) = parse(
+            Some(&json!([{"id": "a", "name": "Work Agent", "command": "a"}, {"id": "b", "name": "Vvork Agent", "command": "b"}])),
+            &[],
+        );
+        assert_eq!((a.len(), r.len(), r[0].index), (1, 1, 1));
+        assert!(confusable("Claucle Cocle", "Claude Code") && confusable("(odex", "Codex") && confusable("\u{0421}l\u{0430}ude", "Claude"));
+        assert!(!confusable("Gemini", "Aider") && !confusable("\u{0410}\u{0433}\u{0435}\u{043D}\u{0442}", "Codex"));
+    }
+
+    /// A name may contain "Claude" or "Codex" but may not
+    /// start with "Claude Code" or claim provenance.
+    #[test]
+    fn a_name_cannot_claim_to_be_a_builtin_or_official() {
+        let try_name = |name: &str| parse(Some(&json!([{"id": "x", "name": name, "command": "x"}])), &[]);
+        for name in ["Claude (work)", "Claude 2", "Codex (work)", "My codex", "Work Codex", "Gemini CLI", "aider"] {
+            let (a, r) = try_name(name);
+            assert!(r.is_empty() && a.len() == 1, "{name:?}: {r:?}");
+        }
+        for name in ["Claude Code 2", "Claude Code (official)", "ClaudeCode work", "Claude Coder", "Codex official", "Official Gemini",
+            "Ferrum agent", "Built-in Helper", "Builtin", "Anthropic Agent", "OpenAI CLI", "Claude Vault", "Verified Agent", "Native Codex",
+            "Codex by 0penAI", "0fficial"]
+        {
+            let (a, r) = try_name(name);
+            assert!(a.is_empty() && r.len() == 1, "{name:?} was accepted");
+        }
+        assert!(passes_for_reserved("Codex (work)", &[]) && !passes_for_reserved("Claude Code 2", &[]));
+        assert!(!passes_for_reserved("Gemini (official)", &[]));
+    }
+
+    /// What the resolver would refuse is refused when the settings are read.
+    #[test]
+    fn a_command_the_resolver_would_refuse_is_rejected_at_once() {
+        for c in ["C:foo", "a.exe:b", "C:\\tools\\a.exe:b", "CON", "nul", "com1", "LPT9", "NUL.exe", "Aux.txt", ".", "..", "gemini.", "gemini ",
+            " gemini", "gem\nini", "gem\u{1b}ini", "gem\"ini", "C:\\tools\\gemini.", "C:\\tools\\gemini ", "C:\\tools\\CON", "/usr/bin/gem\nini"]
+        {
+            let (a, r) = one(json!({"id": "a", "name": "A", "command": c}));
+            assert!(a.is_empty() && r.len() == 1, "{c:?} was accepted");
+        }
+        for c in ["gemini", "gemini.exe", "gemini-cli", "/usr/bin/gemini", "/opt/my tools/g", "C:\\Tools\\g.exe", "C:/Tools/g.exe", "console",
+            "COM10", "nul2"]
+        {
+            let (a, r) = one(json!({"id": "a", "name": "A", "command": c}));
+            assert!(r.is_empty() && a.len() == 1, "{c:?}: {r:?}");
+        }
+    }
+
+    /// The fingerprint covers the id and does not depend on the order
+    /// of the environment in the settings file.
+    #[test]
+    fn the_fingerprint_covers_the_id_and_not_the_env_order() {
+        let a = agent();
+        let mut b = a.clone();
+        b.id = "gemini-2".into();
+        assert_ne!(a.fingerprint("local", &node()), b.fingerprint("local", &node()));
+        let mut c = a.clone();
+        c.env.reverse();
+        assert_eq!(a.fingerprint("local", &node()), c.fingerprint("local", &node()));
+        let x = one(json!({"id": "a", "name": "A", "command": "a", "env": {"B_VAR": "1", "A_VAR": "2"}})).0;
+        let mut y = x[0].clone();
+        y.env.reverse();
+        assert_eq!(x[0].fingerprint("local", &node()), y.fingerprint("local", &node()));
+        assert_eq!(x[0].env_names(), vec!["A_VAR", "B_VAR"], "read in one order");
+    }
+
+    /// Refused (the entry is rejected), flagged
+    /// in Ferrum's words, shown without comment; a name on no list is flagged as unknown.
+    #[test]
+    fn environment_names_fall_in_three_tiers() {
+        for n in ["GIT_CONFIG_PARAMETERS", "npm_config_script_shell", "CLAUDE_CONFIG_DIR", "PYTHONWARNINGS", "SHELL", "Cargo_Home", "LUA_INIT",
+            "dotnet_additional_deps", "SSLKEYLOGFILE", "CODEX_HOME"]
+        {
+            let (a, r) = one(json!({"id": "a", "name": "A", "command": "a", "env": {n: "x"}}));
+            assert!(a.is_empty() && r.len() == 1, "{n}");
+        }
+        let flagged: &[(&str, &str)] = &[
+            ("HTTPS_PROXY", "redirects its network traffic"),
+            ("all_proxy", "redirects its network traffic"),
+            ("NO_PROXY", "lets its traffic bypass the proxy"),
+            ("SSL_CERT_FILE", "changes which certificates it trusts"),
+            ("REQUESTS_CA_BUNDLE", "changes which certificates it trusts"),
+            ("NODE_EXTRA_CA_CERTS", "changes which certificates it trusts"),
+            ("NODE_TLS_REJECT_UNAUTHORIZED", "turns off certificate checks"),
+            ("GIT_SSL_NO_VERIFY", "turns off certificate checks"),
+            ("ANTHROPIC_BASE_URL", "sends its requests, your code and your key to this address"),
+            ("OPENAI_BASE_URL", "sends its requests, your code and your key to this address"),
+            ("GOOGLE_GEMINI_BASE_URL", "sends its requests, your code and your key to this address"),
+            ("SSH_AUTH_SOCK", "changes which keys it signs or signs in with"),
+            ("GOPROXY", "changes where it downloads code from"),
+            ("RES_OPTIONS", "changes how it looks up host names"),
+            ("TMPDIR", "changes where it finds or writes files, settings or programs"),
+            ("GIT_TRACE_PACKET", "changes where it finds or writes files, settings or programs"),
+            ("UV_CACHE_DIR", "changes where it finds or writes files, settings or programs"),
+        ];
+        let unknown = ["MY_TOOL_SETTING", "GEMINI_SANDBOX", "XYZ"];
+        let plain = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL", "ANTHROPIC_MODEL", "AWS_REGION",
+            "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "NO_COLOR", "FORCE_COLOR", "CLICOLOR_FORCE", "TERM", "COLORTERM", "LANG", "LC_ALL",
+            "lc_ctype", "TZ", "CI", "DEBUG", "COLUMNS", "GIT_CONFIG"];
+        let mut env = serde_json::Map::new();
+        for (n, _) in flagged {
+            env.insert(n.to_string(), json!("v"));
+        }
+        for n in unknown.iter().chain(plain.iter()) {
+            env.insert(n.to_string(), json!("v"));
+        }
+        // more names than one entry holds: three entries
+        let names: Vec<(String, Value)> = env.into_iter().collect();
+        let mut rows = Vec::new();
+        for (i, part) in names.chunks(MAX_ENV).enumerate() {
+            let (a, r) = one(json!({"id": format!("a{i}"), "name": format!("A{i}"), "command": "a", "env": part.iter().cloned().collect::<serde_json::Map<_, _>>()}));
+            assert!(r.is_empty(), "{r:?}");
+            rows.extend(a[0].env_rows());
+        }
+        let flag_of = |n: &str| rows.iter().find(|r| r.0 == n).unwrap_or_else(|| panic!("{n}")).2;
+        for (n, words) in flagged {
+            assert_eq!(flag_of(n), Some(*words), "{n}");
+        }
+        for n in unknown {
+            assert_eq!(flag_of(n), Some(UNKNOWN_ENV), "{n}");
+        }
+        for n in plain {
+            assert_eq!(flag_of(n), None, "{n}");
         }
     }
 }
