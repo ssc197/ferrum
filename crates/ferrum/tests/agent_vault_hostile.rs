@@ -36,7 +36,7 @@ const DRIFTED: &str = "wait-for 15000 /vault/drift/0 != null\n";
 /// Opens Review and confirm and waits for its list.
 const REVIEW: &str = "cmd vault.confirmSettings {}\nwait-for 5000 /modal/message contains \"changed outside Ferrum:\"\nsettle\n"; // The message now counts the rows
 /// The saving rule's refusal (`ferrum_vault::service` CHANGED).
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 
 fn call(name: &str, args: Value, id: u64) -> Value {
     json!({"mcp_call": {"name": name, "arguments": args}, "id": id})

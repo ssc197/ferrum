@@ -18,6 +18,10 @@ pub const LEGACY_DIR_NAME: &str = "connections";
 pub const CONNECTIONS_FILE: &str = "connections.json";
 pub const FOLDERS_FILE: &str = "folders.json";
 const MAX_JSON: u64 = 16 * 1024 * 1024;
+/// Where Restore moves the files it replaces.
+pub const DISCARDED_DIR: &str = "discarded";
+/// The backups of each file Restore keeps.
+const KEEP_DISCARDED: usize = 5;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -467,12 +471,127 @@ impl VaultDir {
         Ok(f)
     }
 
+    /// Restore's backup: move `connections.json` and `folders.json` into
+    /// `discarded/` as `<kind>-<stamp>-<n>.json` (`stamp`: `YYYYMMDD-HHMMSS`; `n` counts up
+    /// from 0 within that second), each name created exclusively, by rename: NOTHING is read.
+    /// Only a regular file is moved (and made 0600); anything else at the name (a FIFO, a
+    /// device, a link, an empty directory) is removed, and its file name is in the result. A
+    /// name that is not there is left alone. `discarded/` is made 0700; one that is a link or
+    /// not a directory is refused (Err) before anything is moved. Then the oldest of Restore's
+    /// own backups of each kind are removed, so that 5 are kept: the one just written is never
+    /// a candidate, and neither is a name whose stamp is later than it (it was not written by
+    /// an earlier Restore: a planted name never evicts a new backup). Blocks: the vault
+    /// service thread only.
+    pub fn move_to_discarded(&self, stamp: &str) -> io::Result<Vec<String>> {
+        let dir = self.root.join(DISCARDED_DIR);
+        ferrum_platform::private::ensure_private_dir(&dir)?;
+        let mut removed = Vec::new();
+        for file in [CONNECTIONS_FILE, FOLDERS_FILE] {
+            let from = self.root.join(file);
+            let m = match std::fs::symlink_metadata(&from) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let kind = file.trim_end_matches(".json");
+            if m.file_type().is_file() {
+                let n = move_exclusive(&from, &dir, kind, stamp)?;
+                prune(&dir, kind, stamp, n);
+            } else {
+                // a link to a directory is removed as a directory entry on Windows
+                match std::fs::remove_file(&from) {
+                    Err(_) if m.is_dir() || (cfg!(windows) && m.file_type().is_symlink()) => std::fs::remove_dir(&from)?,
+                    r => r?,
+                }
+                removed.push(file.to_string());
+            }
+        }
+        ferrum_platform::private::sync_dir(&dir);
+        ferrum_platform::private::sync_dir(&self.root);
+        Ok(removed)
+    }
+
     /// Write `folders.json`; refused over an item count (the next load would refuse it).
     pub fn save_folders(&self, f: &Folders) -> Result<(), StoreError> {
         if let Some(why) = f.over_a_count() {
             return Err(StoreError::Invalid(crate::model::ModelError(format!("{FOLDERS_FILE} would be over a limit: {why}"))));
         }
         self.write_json(FOLDERS_FILE, f)
+    }
+}
+
+/// The largest counter tried within one second.
+const MAX_IN_A_SECOND: u32 = 10_000;
+
+/// Rename `from` to `<dir>/<kind>-<stamp>-<n>.json` for the first `n` free, never replacing a
+/// name (the platform's no-replace rename; where it has none, an exclusive empty file is made
+/// first and renamed over). Never a copy. The moved file is made 0600 through a handle opened
+/// without following a link and without blocking (no byte is read). Returns `n`.
+fn move_exclusive(from: &Path, dir: &Path, kind: &str, stamp: &str) -> io::Result<u32> {
+    for n in 0..MAX_IN_A_SECOND {
+        let to = dir.join(format!("{kind}-{stamp}-{n}.json"));
+        let r = match ferrum_platform::fsx::rename_noreplace_native(from, &to) {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => match ferrum_platform::private::create_new_private(&to) {
+                Ok(_) => std::fs::rename(from, &to),
+                Err(e) => Err(e),
+            },
+            r => r,
+        };
+        match r {
+            Ok(()) => {
+                private_mode(&to);
+                return Ok(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many backups in one second"))
+}
+
+/// Make the moved file 0600 (Unix), through a handle: never follows a link, never waits.
+fn private_mode(p: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC).open(p)
+            && f.metadata().is_ok_and(|m| m.is_file())
+        {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+}
+
+/// `<kind>-<YYYYMMDD>-<HHMMSS>-<n>.json` → (stamp, n); None for any other name.
+fn backup_key(name: &str, kind: &str) -> Option<(String, u32)> {
+    let rest = name.strip_prefix(kind)?.strip_prefix('-')?.strip_suffix(".json")?;
+    let (stamp, n) = rest.rsplit_once('-')?;
+    let ok = stamp.len() == 15 && stamp.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() });
+    let n = (!n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()?;
+    ok.then(|| (stamp.to_string(), n))
+}
+
+/// Keep the newest [`KEEP_DISCARDED`] of Restore's own backups of `kind`: the one just written
+/// (`stamp`, `n`) and the newest others written before it, by their stamp and counter. Names
+/// later than the one just written are not Restore's (left alone, not counted). Only regular
+/// files are removed. Best effort: a failure keeps a backup, never removes another file.
+fn prune(dir: &Path, kind: &str, stamp: &str, n: u32) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let now = (stamp.to_string(), n);
+    let mut older: Vec<((String, u32), PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(key) = name.to_str().and_then(|s| backup_key(s, kind)) else { continue };
+        if key < now && e.file_type().is_ok_and(|t| t.is_file()) {
+            older.push((key, e.path()));
+        }
+    }
+    older.sort();
+    let excess = older.len().saturating_sub(KEEP_DISCARDED - 1);
+    for (_, p) in older.into_iter().take(excess) {
+        let _ = std::fs::remove_file(p);
     }
 }
 

@@ -612,9 +612,12 @@ fn a_grant_that_cannot_be_saved_sends_nothing() {
     let c = card(f.fetch(get(TST, "/prompts")));
     let path = f.file("folders.json");
     let folders = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("x"), b"x").unwrap();
+    let planted = path.clone(); // (the directory is planted after the command's refresh, which now reads an unreadable folders.json as empty and refuses earlier)
+    ferrum_vault::service::test_after_grant_written(Box::new(move || {
+        std::fs::remove_file(&planted).unwrap();
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("x"), b"x").unwrap();
+    })); // (as above)
     assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NOT_SAVED.into()));
     assert_eq!(f.copy(), copy, "the grant left the copy again");
     std::fs::remove_dir_all(&path).unwrap();
@@ -632,12 +635,13 @@ fn a_grant_rollback_keeps_another_windows_change() {
     let c = card(f.fetch(get(TST, "/prompts")));
     let path = f.file("folders.json");
     let folders = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("x"), b"x").unwrap();
+    let planted = path.clone(); // (the directory is planted after the command's refresh, which now reads an unreadable folders.json as empty and refuses earlier)
     // Another window seals a switch for another folder right after this grant reached vault.bin.
     let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
     ferrum_vault::service::test_after_grant_written(Box::new(move || {
+        std::fs::remove_file(&planted).unwrap();
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("x"), b"x").unwrap();
         let mut v = VaultFile::open(&root, Unlock::Passphrase(&sv(PASS))).unwrap();
         let mut s = v.sealed().cloned().unwrap();
         s.folders.entry("/elsewhere".into()).or_default().on.push("catalogs".into());

@@ -38,7 +38,7 @@ use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
 use crate::log::{CallLog, format_line};
 use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, OpenApiRef, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
 use crate::openapi::{self, OpenApiError, Reduced};
-use crate::seal::{self, Drift, Sealed, SealedInstance, sealable};
+use crate::seal::{self, Drift, Sealed, SealedInstance, UNREADABLE_ROW, sealable};
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
 use crate::vault_file::{Change, KdfParams, KeyKind, LegacyKey, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
@@ -104,8 +104,10 @@ pub struct Snapshot {
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
     /// "changed outside Ferrum" row and Review and confirm (`Command::ConfirmSettings` takes
-    /// `seal::drift_digest` of the list shown). Empty while the vault is not open: the copy
-    /// cannot be read (agents get `vault_locked` anyway).
+    /// `seal::drift_digest` of the list shown; so does `RestoreSettings`). While
+    /// `connections.json` or `folders.json` cannot be read, the list starts with that file's
+    /// `seal::UNREADABLE_ROW` and is built against an empty model of it. Empty while the vault
+    /// is not open: the copy cannot be read (agents get `vault_locked` anyway).
     pub drift: Vec<Drift>,
     /// The last call-log write failed: why, in words with no path. Calls
     /// still go; the Vault view says they are not being recorded. None again after the next
@@ -239,6 +241,16 @@ pub enum Command {
     /// `allow`: the hashes of the rows with `grants_access` the user ticked (a vault written
     /// before the sealed copy only); an empty list adopts no switch and no grant.
     ConfirmSettings { allow: Vec<String>, seen: String },
+    /// Restore the confirmed settings: write `connections.json` and
+    /// `folders.json` again from the sealed copy (`seal::restored`: nothing is turned on that
+    /// `folders.json` has off) for the drift list the user was shown (`seen`: its
+    /// `seal::drift_digest`, the unreadable-file row included). The files as they were are first
+    /// moved into `discarded/` (never read); a backup that fails writes nothing. `vault.bin` is
+    /// not written: no key is added or removed. Refused when the list is no longer the same
+    /// (`STALE_REVIEW`), locked (`UNLOCK_TO_CHANGE`), for a vault with no copy
+    /// ([`NOTHING_CONFIRMED`]) and while an OpenAPI document is being attached; never for a file
+    /// that cannot be read. Adds a notice ([`RESTORED`], or how many settings still differ).
+    RestoreSettings { seen: String },
     /// The last `last` entries of a template's call log (filtered by project and
     /// environment), oldest first.
     ReadLog { template: String, project: Option<String>, environment: Option<String>, last: usize },
@@ -343,7 +355,29 @@ fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
 /// A change to the sealed copy while the vault is locked (the app runs the unlock step, then
 /// sends the command again).
 pub const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+/// The saving commands' refusal while an entry the copy holds differs in the files: both
+/// answers are offered.
+pub const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings.";
+/// `RestoreSettings` of a vault with no copy (written before the sealed copy existed): there is nothing to restore.
+pub const NOTHING_CONFIRMED: &str = "Nothing is confirmed yet. Review and confirm the settings once.";
+/// `RestoreSettings` while an `AttachOpenApi` runs.
+const WAIT_FOR_ATTACH: &str = "Wait for the OpenAPI document to finish attaching.";
+/// The notice after a Restore that left no row ([`restored_notice`]).
+pub const RESTORED: &str = "Restored the confirmed settings.";
+
+/// The notice after a Restore: [`RESTORED`], or how many rows are left (a CA file's content, an
+/// OpenAPI document, a file it could not write).
+pub fn restored_notice(left: usize) -> String {
+    if left == 0 { RESTORED.to_string() } else { format!("{RESTORED} {left} settings still differ; review them.") }
+}
+
+/// Why `connections.json` or `folders.json` did not read, without the file's name.
+fn unreadable_why(e: &StoreError) -> String {
+    match e {
+        StoreError::Damaged { why, .. } => why.clone(),
+        e => e.to_string(),
+    }
+}
 /// A save whose form was opened on settings the copy no longer holds, with no drift left to
 /// review (an outside edit put back, another window's save): the form must be opened again
 /// (the drift refusal CHANGED runs first while the files differ).
@@ -1099,8 +1133,12 @@ struct State {
     dir: Option<VaultDir>,
     conns: Connections,
     folders: Folders,
-    /// `connections.json` did not read: it is shown as empty and not written over.
+    /// `connections.json` did not read (why): it is shown as empty and not written over, except
+    /// by Restore. The drift list starts with its row and is built against an empty model.
     conns_error: Option<String>,
+    /// `folders.json` did not read (why): its model is empty (nothing is on), it is not written
+    /// over except by Restore, and the drift list starts with its row.
+    folders_error: Option<String>,
     /// The stamps of `connections.json`, `folders.json` and `vault.bin` as last read or
     /// written by this thread.
     stamps: [Stamp; 3],
@@ -1231,6 +1269,7 @@ impl State {
             conns: Connections::default(),
             folders: Folders::default(),
             conns_error: None,
+            folders_error: None,
             stamps: [None, None, None],
             slot: Arc::default(),
             kind: None,
@@ -1387,6 +1426,7 @@ impl State {
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
+            Command::RestoreSettings { seen } => done(self.restore_settings(&seen)),
             Command::HubCall(call) => self.hub_call(id, &call).map(|r| Ok(Outcome::Hub(r))),
             Command::HubDecide { call, decision } => self.hub_decide(id, call, decision).map(|r| Ok(Outcome::Hub(r))),
             Command::HubCancel { call } => {
@@ -1781,7 +1821,7 @@ impl State {
                 }
             }
             let keyed: BTreeSet<String> = v.ids().filter_map(|id| id.conn_parts().map(|(r, _)| r.to_string())).collect();
-            drift = seal::drift(&self.conns, &self.folders, v.sealed(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok());
+            drift = self.drift_now(v.sealed(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok()).rows;
         }
         Snapshot {
             rev: self.rev,
@@ -1991,9 +2031,9 @@ impl State {
                 Ok(())
             }
             Err(e) => {
-                let why = format!("{CONNECTIONS_FILE}: {e}");
+                let why = unreadable_why(&e);
                 self.conns_error = Some(why.clone());
-                Err(fail(FailureCode::Io, why))
+                Err(fail(FailureCode::Io, format!("{CONNECTIONS_FILE} {UNREADABLE_ROW}: {why}")))
             }
         }
     }
@@ -2005,10 +2045,44 @@ impl State {
         match dir.load_folders() {
             Ok(f) => {
                 self.folders = f;
+                self.folders_error = None;
                 Ok(())
             }
-            Err(e) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}"))),
+            Err(e) => {
+                // Nothing is on while it cannot be read (fail closed), and the stale model is
+                // never written back over it.
+                let why = unreadable_why(&e);
+                self.folders = Folders::default();
+                self.folders_error = Some(why.clone());
+                Err(fail(FailureCode::Io, format!("{FOLDERS_FILE} {UNREADABLE_ROW}: {why}")))
+            }
         }
+    }
+
+    /// The files as the drift list compares them: an empty model of a file that cannot be read
+    /// (never the last one read, so the list and its digest change with it).
+    fn files_seen(&self) -> (std::borrow::Cow<'_, Connections>, &Folders) {
+        let conns = if self.conns_error.is_some() { std::borrow::Cow::Owned(Connections::default()) } else { std::borrow::Cow::Borrowed(&self.conns) };
+        (conns, &self.folders)
+    }
+
+    /// `seal::drift_list` of the files as they are seen ([`State::files_seen`]) against `copy`,
+    /// the row of each file that cannot be read first.
+    fn drift_now(&self, copy: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca: &dyn Fn(&str) -> Option<Vec<u8>>) -> seal::DriftList {
+        let (conns, folders) = self.files_seen();
+        let mut list = seal::drift_list(&conns, folders, copy, keyed, ca);
+        let mut first: Vec<Drift> = Vec::new();
+        if let Some(why) = &self.conns_error {
+            first.push(seal::unreadable_row(CONNECTIONS_FILE, why));
+        }
+        if let Some(why) = &self.folders_error {
+            first.push(seal::unreadable_row(FOLDERS_FILE, why));
+        }
+        if !first.is_empty() {
+            first.append(&mut list.rows);
+            list.rows = first;
+        }
+        list
     }
 
     /// Read `vault.bin` again after it changed on disk: its kind, and the open vault's
@@ -2461,7 +2535,15 @@ impl State {
 
     fn writable(&self) -> Result<(), Failure> {
         match &self.conns_error {
-            Some(why) => Err(fail(FailureCode::Io, format!("{why}; it is left as it is"))),
+            Some(why) => Err(fail(FailureCode::Io, format!("{CONNECTIONS_FILE} {UNREADABLE_ROW}: {why}; it is left as it is"))),
+            None => Ok(()),
+        }
+    }
+
+    /// `folders.json` may be written: it read (Restore excepted, which moves it aside first).
+    fn folders_writable(&self) -> Result<(), Failure> {
+        match &self.folders_error {
+            Some(why) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE} {UNREADABLE_ROW}: {why}; it is left as it is"))),
             None => Ok(()),
         }
     }
@@ -2779,6 +2861,15 @@ const LOGGED_NAME_CHARS: usize = 200;
 /// The log line of a Review and confirm: the count and the first [`LOGGED_NAMES`] row names,
 /// each cut at [`LOGGED_NAME_CHARS`] (an attacker-sized list never makes a huge line).
 fn confirmed_line(rows: &[Drift]) -> String {
+    answered_line("Confirmed", rows)
+}
+
+/// The log line of a Restore, bounded as [`confirmed_line`].
+fn restored_line(rows: &[Drift]) -> String {
+    answered_line("Restored the confirmed values of", rows)
+}
+
+fn answered_line(verb: &str, rows: &[Drift]) -> String {
     let names: Vec<String> = rows
         .iter()
         .take(LOGGED_NAMES)
@@ -2787,7 +2878,7 @@ fn confirmed_line(rows: &[Drift]) -> String {
             None => d.what.clone(),
         })
         .collect();
-    let mut line = format!("vault: Confirmed {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
+    let mut line = format!("vault: {verb} {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
     if rows.len() > LOGGED_NAMES {
         line.push_str(&format!(" and {} more", rows.len() - LOGGED_NAMES));
     }
@@ -2865,7 +2956,7 @@ impl State {
         if self.skip_changed {
             return Ok(());
         }
-        let drift = seal::drift(&self.conns, &self.folders, copy, self.keyed().as_ref(), &|p| seal::read_ca(Path::new(p)).ok());
+        let drift = self.drift_now(copy, self.keyed().as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows;
         if drift.iter().any(|d| d.changed) { Err(invalid(CHANGED)) } else { Ok(()) }
     }
 
@@ -2992,7 +3083,8 @@ impl State {
     fn reviewed(&self, copy: &mut Sealed, template: &str, instances: &[Reference], seen: Option<&str>) -> Option<Outcome> {
         let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
         let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
-        let rows = seal::review(&self.conns, &self.folders, Some(copy), self.keyed().as_ref(), &ca, template, instances);
+        let (conns, folders) = self.files_seen();
+        let rows = seal::review(&conns, folders, Some(copy), self.keyed().as_ref(), &ca, template, instances);
         if rows.is_empty() {
             return None;
         }
@@ -3034,11 +3126,22 @@ impl State {
         // A vault of before the sealed copy existed has no copy: the keys still go (nothing is sealed silently).
         let now = self.copy_now();
         let mut copy = now.clone();
-        if let Some(copy) = &mut copy {
-            // A switch off in folders.json (turned off while locked, in this run or an
-            // earlier one) leaves the copy too: a switch is on only where both say on.
+        // A switch off in folders.json (turned off while locked, in this run or an earlier
+        // one, in another window, or by hand) leaves the copy too, whatever the deferred list
+        // holds: a switch is on only where both say on, and nothing (Restore included) turns it
+        // on again from the copy alone. A folders.json that cannot be read says nothing.
+        let mut outside: Vec<(String, String)> = Vec::new();
+        if let Some(copy) = &mut copy
+            && self.folders_error.is_none()
+        {
             for (folder, f) in copy.folders.iter_mut() {
-                f.on.retain(|t| self.folders.is_on(folder, t));
+                f.on.retain(|t| {
+                    let on = self.folders.is_on(folder, t);
+                    if !on && !deferred.iter().any(|d| matches!(d, Deferred::SwitchOff(x, y) if x == folder && y == t)) {
+                        outside.push((folder.clone(), t.clone()));
+                    }
+                    on
+                });
             }
         }
         // What the user removed while the vault was locked goes whatever the files say by
@@ -3084,6 +3187,7 @@ impl State {
         match self.write_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy)) {
             Ok(()) => {
                 self.deferred_failed = None;
+                self.tell_turned_off(&outside);
                 Ok(())
             }
             Err(e) => {
@@ -3115,7 +3219,9 @@ impl State {
     /// `ConfirmSettings`: the copy becomes the files for every row of the drift list the
     /// user saw, in ONE vault write with the removed entries' keys.
     fn confirm_settings(&mut self, seen: &str, allow: &[String]) -> Result<(), Failure> {
+        // A file that cannot be read cannot be confirmed (Restore can write it again).
         self.writable()?;
+        self.folders_writable()?;
         if self.copy_to_change(false)?.is_none() {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
         }
@@ -3123,7 +3229,7 @@ impl State {
         // Each CA file is read ONCE: its digest is the one the list holds and the one sealed.
         let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
         let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
-        let list = seal::drift_list(&self.conns, &self.folders, old.as_ref(), self.keyed().as_ref(), &ca);
+        let list = self.drift_now(old.as_ref(), self.keyed().as_ref(), &ca);
         let rows = &list.rows;
         if seal::drift_digest(rows) != seen {
             // the answer comes after a snapshot with the list as it is now (a CA file's
@@ -3159,6 +3265,99 @@ impl State {
         }
         log::info!("{}", confirmed_line(rows));
         Ok(())
+    }
+
+    /// The copy took a switch off that `folders.json` had off and this run did not turn off:
+    /// "<template> was turned off for <folder> outside Ferrum.", once each (at most
+    /// [`TOLD_OFF`], then one line for the rest).
+    fn tell_turned_off(&mut self, outside: &[(String, String)]) {
+        for (folder, t) in outside.iter().take(TOLD_OFF) {
+            self.notice(format!("{} was turned off for {} outside Ferrum.", seal::escape(t), seal::escape(folder)));
+        }
+        if outside.len() > TOLD_OFF {
+            self.notice(format!("{} more switches were turned off outside Ferrum.", outside.len() - TOLD_OFF));
+        }
+        if !outside.is_empty() {
+            self.dirty = true;
+        }
+    }
+
+    /// `RestoreSettings`: the files written again from the copy for the
+    /// drift list the user saw. In order: the digest, the backup (moved, never read; a failure
+    /// writes nothing), `connections.json`, `folders.json`. `vault.bin` is not written.
+    fn restore_settings(&mut self, seen: &str) -> Result<(), Failure> {
+        // Not `writable`: a file that cannot be read is what Restore writes again.
+        let Some(_) = self.copy_to_change(false)? else { return Err(invalid(NOTHING_CONFIRMED)) };
+        let Some(copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
+        if self.attaching.is_some() {
+            return Err(invalid(WAIT_FOR_ATTACH));
+        }
+        let keyed = self.keyed();
+        let list = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok());
+        if seal::drift_digest(&list.rows) != seen {
+            self.dirty = true;
+            return Err(invalid(STALE_REVIEW));
+        }
+        if list.rows.is_empty() {
+            return Ok(());
+        }
+        // The keys as vault.bin holds them: each field's length and date.
+        let fields: BTreeMap<String, BTreeMap<String, FieldInfo>> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let mut m: BTreeMap<String, BTreeMap<String, FieldInfo>> = BTreeMap::new();
+            if let Some(v) = g.vault.as_ref() {
+                for id in v.ids() {
+                    if let (Some((r, field)), Some(value)) = (id.conn_parts(), v.get(&id)) {
+                        let changed = v.changed(&id).unwrap_or_default().to_string();
+                        m.entry(r.to_string()).or_default().insert(field.to_string(), FieldInfo { len: value.len(), changed });
+                    }
+                }
+            }
+            m
+        };
+        let files = self.conns_error.is_none().then_some(&self.conns);
+        let folders = self.folders_error.is_none().then_some(&self.folders);
+        let (conns, folders) = seal::restored(&copy, files, folders, &|r| fields.get(&r.to_string()).cloned().unwrap_or_default());
+        // Checked before anything is moved: a model the next load would refuse is not written.
+        conns.validate().map_err(invalid)?;
+        if let Some(why) = folders.over_a_count() {
+            return Err(invalid(format!("{FOLDERS_FILE} would be over a limit: {why}")));
+        }
+        let dir = self.dir()?.clone();
+        let removed = dir.move_to_discarded(&discard_stamp()).map_err(|e| fail(FailureCode::Io, format!("The files could not be moved to the {} folder, so nothing was restored: {e}", crate::store::DISCARDED_DIR)))?;
+        for name in removed {
+            self.notices.push(format!("{name} was not a regular file; Restore removed it."));
+        }
+        self.dirty = true;
+        for i in &conns.instances {
+            self.touch(&i.reference());
+        }
+        // Each file's model follows the disk: a write that fails leaves that file missing (its
+        // rows say so: fails closed, the copy is unchanged).
+        let wrote = dir.save_connections(&conns);
+        self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+        if wrote.is_ok() {
+            self.conns = conns;
+            self.conns_error = None;
+            #[cfg(test)]
+            {
+                self.json_writes += 1;
+            }
+        } else {
+            let _ = self.reload_connections();
+        }
+        let wrote_folders = if wrote.is_ok() { dir.save_folders(&folders) } else { Ok(()) };
+        self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
+        if wrote.is_ok() && wrote_folders.is_ok() {
+            self.folders = folders;
+            self.folders_error = None;
+        } else {
+            let _ = self.reload_folders();
+        }
+        let left = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows.len();
+        log::info!("{}", restored_line(&list.rows));
+        self.notices.push(restored_notice(left));
+        wrote.and(wrote_folders).map_err(|e| fail(FailureCode::Io, e.to_string()))
     }
 
     /// An agent's tool call, against the sealed copy's effective model
@@ -3546,6 +3745,17 @@ impl State {
 
 // ---------------------------------------------------------------------------------------
 // Import, previous keys, folders, the log, export, rename
+
+/// The switches turned off outside Ferrum told one by one at an open; the rest in one line.
+const TOLD_OFF: usize = 20;
+
+/// The `<stamp>` of Restore's backups: the UTC time as `YYYYMMDD-HHMMSS`.
+fn discard_stamp() -> String {
+    let secs = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (y, m, d) = crate::civil_from_days((secs / 86_400) as i64);
+    let t = secs % 86_400;
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", t / 3600, t / 60 % 60, t % 60)
+}
 
 /// The deferred list did not reach `vault.bin`.
 const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not written yet; Ferrum tries again before the next change:";
@@ -4131,6 +4341,7 @@ impl State {
     // --- folders and the log -----------------------------------------------------------
 
     fn save_folders(&mut self, next: Folders) -> Result<(), Failure> {
+        self.folders_writable()?;
         let dir = self.dir()?.clone();
         dir.save_folders(&next).map_err(|e| fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}")))?;
         self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));

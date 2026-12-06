@@ -1088,7 +1088,7 @@ fn the_list_has_a_bytes_bound() {
 
 
 /// The saving rule's refusal (`service` CHANGED).
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 
 fn refused(r: Result<Outcome, Failure>) -> String {
     match r {
@@ -1402,4 +1402,436 @@ fn a_save_from_a_form_opened_on_a_put_back_edit_says_to_reopen_it() {
     let based_on = Some(seal::template_digest(&t));
     assert_eq!(refused(r.f.run(Command::SaveTemplate { template: t, based_on, ca_seen: None, seen: None, replaces: Some("catalogs".into()) })), FORM_STALE);
     assert!(r.f.drift().is_empty(), "nothing to review");
+}
+
+// ------------------------------------------------- Restore the confirmed settings
+
+/// The notice after a Restore that left nothing differing.
+const RESTORED: &str = "Restored the confirmed settings.";
+
+/// The notice after a Restore that left `n` rows.
+fn restored_part(n: usize) -> String {
+    format!("Restored the confirmed settings. {n} settings still differ; review them.")
+}
+
+/// The saving refusal offers both answers.
+const CHANGED_BOTH: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings.";
+
+impl Fx {
+    fn restore(&mut self, seen: &str) -> Result<Outcome, Failure> {
+        self.run(Command::RestoreSettings { seen: seen.into() })
+    }
+
+    /// Restore what the snapshot shows.
+    fn restore_shown(&mut self) -> Result<Outcome, Failure> {
+        let d = self.drift();
+        self.restore(&seal::drift_digest(&d))
+    }
+
+    /// [`Fx::drift`] when a file may not read (`Load` then fails, and still sends its snapshot).
+    fn drift_any(&mut self) -> Vec<Drift> {
+        let _ = self.run(Command::Load);
+        self.last.as_ref().expect("a snapshot").drift.clone()
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.last.as_ref().expect("a snapshot").notices.clone()
+    }
+
+    /// The names in `discarded/` (none when it is not there).
+    fn discarded(&self) -> Vec<String> {
+        let mut v: Vec<String> = match std::fs::read_dir(self.root().join("discarded")) {
+            Ok(rd) => rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(),
+            Err(_) => Vec::new(),
+        };
+        v.sort();
+        v
+    }
+
+    /// Another window: a second service on the same directory (its vault locked).
+    fn second(&self) -> Fx {
+        let (s, rx) = Service::start(Fx::config(&self.cfg, &self.ks), Arc::new(|| {}));
+        let mut f = Fx { _d: tempfile::tempdir().unwrap(), cfg: self.cfg.clone(), ks: self.ks.clone(), s, rx, last: None };
+        f.run(Command::Load).unwrap();
+        f
+    }
+}
+
+#[test]
+fn restore_writes_the_confirmed_values_back() {
+    let mut r = rig();
+    r.f.run(save_i("catalogs/catalog/tst", &PAIR)).unwrap();
+    let (a, b) = (base_of(&r.a.origin()), base_of(&r.b.origin()));
+    let moved = format!("{}/p/catalog/stage", r.b.origin());
+    let mut extra = catalogs(&r.b.origin());
+    extra.name = "extra".into();
+    r.f.edit_files(|c| {
+        let t = c.template_mut("catalogs").unwrap();
+        t.base_url = b.clone();
+        t.fixed_headers.insert("X-Added".into(), "1".into());
+        c.instance_mut(&reference(STAGE)).unwrap().base_url = Some(moved.clone());
+        let _ = c.remove_instance(&reference("catalogs/catalog/tst"));
+        c.add_template(extra).unwrap();
+    });
+    r.f.edit_folders(|f| f.set_on("/x", "catalogs", true));
+    let d = r.f.drift();
+    assert!(d.iter().any(|x| x.changed), "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.drift().is_empty(), "{:#?}", r.f.drift());
+    let files = r.f.files();
+    let t = files.template("catalogs").unwrap();
+    assert_eq!(t.base_url, a, "the confirmed base");
+    assert!(!t.fixed_headers.contains_key("X-Added"), "{:?}", t.fixed_headers);
+    assert_eq!(files.instance(&reference(STAGE)).unwrap().base_url, None, "the instance's confirmed base");
+    assert!(files.instance(&reference("catalogs/catalog/tst")).is_some(), "the removed instance is written back");
+    assert!(files.template("extra").is_none(), "an entry only in the files is removed");
+    assert!(!r.f.folders().is_on("/x", "catalogs"), "the switch added outside is gone");
+    assert_eq!(r.f.notices().last().map(String::as_str), Some(RESTORED));
+    passed(r.f.test(STAGE));
+    assert_eq!(r.a.requests().len(), 1);
+    assert!(r.b.requests().is_empty(), "b got nothing");
+}
+
+#[test]
+fn restore_never_turns_a_switch_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    // another window turned it off while this one had the vault open: no row says so
+    r.f.edit_folders(|f| f.set_on("/w", "catalogs", false));
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let d = r.f.drift();
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "the copy still says on");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.folders().is_on("/w", "catalogs"), "{:?}", r.f.folders());
+    assert!(!r.f.effective().1.is_on("/w", "catalogs"));
+    assert!(r.f.drift().is_empty());
+}
+
+#[test]
+fn restore_writes_back_a_grant_its_row_listed() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let (w, g) = (row(&d, "folder \"/w\": catalogs switch").clone(), row(&d, "folder \"/w\": read grant catalogs/*/stage").clone());
+    f.confirm_ticked(&d, &[&w, &g]).unwrap();
+    assert_eq!(f.copy().folders["/w"].grants, ["catalogs/*/stage"]);
+    f.edit_folders(|x| {
+        x.0.get_mut("/w").unwrap().reads.clear();
+    });
+    let d = f.drift();
+    let gone = row(&d, "folder \"/w\": read grant catalogs/*/stage");
+    assert_eq!((gone.was.as_str(), gone.now.as_str(), gone.changed), ("allow", "(none)", true));
+    f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = f.folders();
+    assert_eq!(files.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "{files:?}");
+    assert!(files.is_on("/w", "catalogs"));
+    assert_eq!(f.effective().1.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow));
+    assert!(f.drift().is_empty());
+}
+
+#[test]
+fn restore_keeps_what_is_not_sealed() {
+    use ferrum_vault::model::{FieldInfo, OpenApiRef};
+    let mut r = rig();
+    passed(r.f.test(STAGE));
+    let fields = r.f.files().instance(&reference(STAGE)).unwrap().fields_set.clone();
+    assert_eq!(fields.len(), 2);
+    let (h1, h2) = ("ab".repeat(32), "cd".repeat(32));
+    r.f.edit_files(|c| {
+        let o = OpenApiRef { source: "https://docs.example/openapi.json".into(), fetched: Some("2026-12-01".into()), sha256: Some(h1.clone()), operations: Some(7), extra: serde_json::Map::new() };
+        c.template_mut("catalogs").unwrap().openapi = Some(o);
+    });
+    r.f.confirm_shown();
+    r.f.edit_files(|c| {
+        let t = c.template_mut("catalogs").unwrap();
+        t.limits.per_second = 3;
+        let o = t.openapi.as_mut().unwrap();
+        o.fetched = Some("2026-12-05".into());
+        o.operations = Some(9);
+        t.notes = "edited".into();
+        let i = c.instance_mut(&reference(STAGE)).unwrap();
+        i.fields_set.clear();
+        i.fields_set.insert("bogus".into(), FieldInfo { len: 1, changed: "2000-01-01".into() });
+    });
+    let lt = r.f.files().instance(&reference(STAGE)).unwrap().last_test.clone();
+    assert!(lt.is_some());
+    r.f.restore_shown().unwrap();
+    let files = r.f.files();
+    let t = files.template("catalogs").unwrap();
+    assert_eq!(t.limits.per_second, 3, "limits are kept from the files");
+    let o = t.openapi.clone().unwrap();
+    assert_eq!((o.fetched.as_deref(), o.operations), (Some("2026-12-05"), Some(9)), "the dates and counts of the confirmed document");
+    assert_eq!(t.notes, "Call stage first.");
+    let i = files.instance(&reference(STAGE)).unwrap();
+    assert_eq!(i.last_test, lt, "the last test is kept");
+    assert_eq!(i.fields_set, fields, "rebuilt from vault.bin");
+    // a document that is not the confirmed one: its date and count are not kept
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().openapi.as_mut().unwrap().sha256 = Some(h2.clone()));
+    r.f.restore_shown().unwrap();
+    let o = r.f.files().template("catalogs").unwrap().openapi.clone().unwrap();
+    assert_eq!((o.sha256, o.fetched, o.operations), (Some(h1), None, None));
+    assert!(r.f.drift().is_empty());
+}
+
+#[test]
+fn restore_is_bound_to_the_list_shown() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "one".into());
+    let shown = seal::drift_digest(&r.f.drift());
+    let b = base_of(&r.b.origin());
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = b.clone());
+    let path = r.f.root().join("connections.json");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(r.f.restore(&shown).unwrap_err().message, STALE);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the files are untouched");
+    assert!(!r.f.root().join("discarded").exists(), "nothing was moved");
+}
+
+#[test]
+fn restore_needs_the_vault_open_and_a_copy() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let shown = seal::drift_digest(&r.f.drift());
+    r.f.run(Command::Lock).unwrap();
+    assert_eq!(r.f.restore(&shown).unwrap_err().message, UNLOCK);
+    assert_eq!(r.f.files().template("catalogs").unwrap().notes, "edited");
+    // a vault written by an older version: nothing is confirmed, and its first-use review is unchanged
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let mut files = Connections::default();
+    files.add_template(catalogs(&a.origin())).unwrap();
+    files.upsert_instance(Instance::new(&reference(STAGE))).unwrap();
+    let mut f = Fx::with(Some(&files));
+    copyless_passphrase_vault(&f.root(), &stage_secrets(&stage_key(&keys)));
+    f.run(Command::Load).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let d = f.drift();
+    assert_eq!(d[0].what, CONFIRM_ONCE);
+    let e = f.restore(&seal::drift_digest(&d)).unwrap_err();
+    assert_eq!(e.message, NOTHING_CONFIRMED);
+    assert_eq!(f.drift(), d, "the first-use review is unchanged");
+    assert_eq!(f.vault().sealed(), None, "nothing sealed");
+    assert!(!f.root().join("discarded").exists());
+}
+
+#[test]
+fn restore_of_an_unreadable_file_is_bound_to_its_own_list() {
+    let mut r = rig();
+    let readable = r.f.drift();
+    std::fs::write(r.f.root().join("connections.json"), b"{not json").unwrap();
+    let d = r.f.drift_any();
+    assert!(d[0].what.starts_with("connections.json") && d[0].what.contains(seal::UNREADABLE_ROW) && d[0].changed, "{d:#?}");
+    let gone = row(&d, "catalogs: template");
+    assert!(gone.changed && gone.removes_keys, "built against an empty model: {gone:?}");
+    assert_ne!(seal::drift_digest(&d), seal::drift_digest(&readable));
+    assert!(r.f.confirm(&seal::drift_digest(&d)).is_err(), "Confirm cannot succeed");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = r.f.files();
+    assert_eq!(files.template("catalogs").unwrap().limits, ferrum_vault::model::Limits::default(), "the default limits");
+    assert!(files.instance(&reference(STAGE)).is_some());
+    assert!(r.f.drift().is_empty(), "{:#?}", r.f.drift());
+    assert!(r.f.keyed().contains(STAGE), "no key is removed");
+}
+
+#[test]
+fn restore_with_an_unreadable_folders_file_turns_nothing_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    std::fs::write(r.f.root().join("folders.json"), b"[1, 2").unwrap();
+    let d = r.f.drift_any();
+    assert!(d[0].what.starts_with("folders.json") && d[0].what.contains(seal::UNREADABLE_ROW) && d[0].changed, "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    let folders = r.f.folders();
+    assert!(!folders.is_on("/w", "catalogs"), "{folders:?}");
+    assert!(folders.0.values().all(|x| x.on.is_empty() && x.reads.is_empty()), "{folders:?}");
+    assert!(!r.f.effective().1.is_on("/w", "catalogs"));
+    // at the next open the copy follows the file, and the view says so
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders.is_empty(), "{:?}", r.f.copy().folders);
+    assert!(r.f.notices().iter().any(|n| n == "catalogs was turned off for /w outside Ferrum."), "{:?}", r.f.notices());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_huge_or_special_file_is_moved_aside_not_read() {
+    use std::os::unix::fs::MetadataExt;
+    let mut r = rig();
+    let root = r.f.root();
+    let big = root.join("connections.json");
+    std::fs::OpenOptions::new().write(true).truncate(true).open(&big).unwrap().set_len(40 << 20).unwrap();
+    let ino = std::fs::metadata(&big).unwrap().ino();
+    let fifo = root.join("folders.json");
+    let _ = std::fs::remove_file(&fifo);
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path; mkfifo has no other precondition.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let d = r.f.drift_any();
+    assert!(d.iter().filter(|x| x.what.contains(seal::UNREADABLE_ROW)).count() == 2, "{d:#?}");
+    let t0 = std::time::Instant::now();
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    let names = r.f.discarded();
+    let moved: Vec<&String> = names.iter().filter(|n| n.starts_with("connections-")).collect();
+    assert_eq!(moved.len(), 1, "{names:?}");
+    let m = std::fs::symlink_metadata(root.join("discarded").join(moved[0])).unwrap();
+    assert_eq!((m.ino(), m.len()), (ino, 40 << 20), "moved, not copied");
+    assert!(!names.iter().any(|n| n.starts_with("folders-")), "the FIFO is not kept: {names:?}");
+    assert!(r.f.notices().iter().any(|n| n.contains("folders.json") && n.contains("removed")), "{:?}", r.f.notices());
+    assert!(std::fs::symlink_metadata(&fifo).unwrap().is_file(), "folders.json is a file again");
+    assert!(r.f.drift().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_backs_up_by_moving_and_keeps_five() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let disc = r.f.root().join("discarded");
+    let planted = "connections-99999999-999999-0.json";
+    let mut written: Vec<String> = Vec::new();
+    for i in 0..7 {
+        if i == 6 {
+            std::fs::write(disc.join(planted), b"{}").unwrap();
+        }
+        let before = r.f.discarded();
+        r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "x".repeat(i + 1));
+        r.f.restore_shown().unwrap();
+        let new: Vec<String> = r.f.discarded().into_iter().filter(|n| n.starts_with("connections-") && !before.contains(n)).collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        written.push(new[0].clone());
+    }
+    let distinct: std::collections::BTreeSet<&String> = written.iter().collect();
+    assert_eq!(distinct.len(), 7, "{written:?}");
+    let names = r.f.discarded();
+    let mut kept: Vec<String> = names.iter().filter(|n| n.starts_with("connections-") && n.as_str() != planted).cloned().collect();
+    kept.sort();
+    let mut newest: Vec<String> = written[2..].to_vec();
+    newest.sort();
+    assert_eq!(kept, newest, "the newest five of Restore's own are kept");
+    assert!(names.iter().any(|n| n == planted), "a name Restore did not write is not counted");
+    assert_eq!(names.iter().filter(|n| n.starts_with("folders-")).count(), 5, "{names:?}");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&disc), 0o700);
+    for n in names.iter().filter(|n| n.as_str() != planted) {
+        assert_eq!(mode(&disc.join(n)), 0o600, "{n}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_discarded_folder_is_refused() {
+    let mut r = rig();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), r.f.root().join("discarded")).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let path = r.f.root().join("connections.json");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(r.f.restore_shown().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written");
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0, "nothing moved through the link");
+    // a file at that name is refused the same way
+    std::fs::remove_file(r.f.root().join("discarded")).unwrap();
+    std::fs::write(r.f.root().join("discarded"), b"x").unwrap();
+    assert!(r.f.restore_shown().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written");
+}
+
+#[test]
+fn restore_says_what_it_could_not_restore() {
+    let ca_dir = tempfile::tempdir().unwrap();
+    let ca = ca_dir.path().join("ca.pem");
+    std::fs::write(&ca, b"the CA the user confirmed").unwrap();
+    let mut r = rig_with(|t| t.ca_file = Some(ca.display().to_string()));
+    std::fs::write(&ca, b"the CA an attacker put there").unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    r.f.restore_shown().unwrap();
+    assert_eq!(r.f.notices().last().cloned(), Some(restored_part(1)));
+    let d = r.f.drift();
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert_eq!(d[0].what, "catalogs: CA file content");
+    assert_eq!(r.f.files().template("catalogs").unwrap().notes, "Call stage first.");
+}
+
+#[test]
+fn restore_never_changes_a_key_or_an_openapi_file() {
+    use ferrum_vault::secret::SecretSource;
+    let mut r = rig();
+    let doc = r.f.root().join("openapi").join("catalogs.json");
+    std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    std::fs::write(&doc, b"{\"kept\": true}").unwrap();
+    let vault = r.f.root().join(VAULT_FILE);
+    let (bytes, generation) = (std::fs::read(&vault).unwrap(), r.f.vault().generation());
+    r.f.edit_files(|c| {
+        let _ = c.remove_instance(&reference(STAGE));
+    });
+    r.f.restore_shown().unwrap();
+    assert_eq!(std::fs::read(&vault).unwrap(), bytes, "vault.bin is not written");
+    assert_eq!(r.f.vault().generation(), generation);
+    assert_eq!(std::fs::read(&doc).unwrap(), b"{\"kept\": true}");
+    assert!(r.f.keyed().contains(STAGE));
+}
+
+#[test]
+fn a_switch_turned_off_in_another_window_is_adopted_at_open() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(folder("catalogs", false)).unwrap();
+    assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "the copy follows at the next open");
+    let mut b = r.f.second();
+    b.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders.get("/w").is_none_or(|x| x.on.is_empty()), "{:?}", r.f.copy().folders);
+    assert!(b.notices().iter().any(|n| n == "catalogs was turned off for /w outside Ferrum."), "{:?}", b.notices());
+    // the window that turned it off says nothing of it
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+}
+
+fn hub_fetch(f: &mut Fx, args: serde_json::Value) -> HubReply {
+    let call = match ferrum_vault::hub::route(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": args}})) {
+        ferrum_vault::hub::Route::Call { call, .. } => call,
+        other => panic!("not a call: {other:?}"),
+    };
+    let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+    match f.run(Command::HubCall(Box::new(c))) {
+        Ok(Outcome::Hub(h)) => h,
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn a_form_and_a_card_across_a_restore() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let card = match hub_fetch(&mut r.f, serde_json::json!({"connection": STAGE, "method": "POST", "path": "/echo"})) {
+        HubReply::NeedsCard(c) => c,
+        o => panic!("{o:?}"),
+    };
+    let evil = format!("{}/p/catalog/stage", r.b.origin());
+    r.f.edit_files(|c| c.instance_mut(&reference(STAGE)).unwrap().base_url = Some(evil.clone()));
+    let d = r.f.drift();
+    let i = r.f.last.as_ref().unwrap().connections.instance(&reference(STAGE)).unwrap().clone();
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    let based_on = Some(seal::instance_digest(&i));
+    let out = r.f.run(Command::SaveInstance { instance: i, based_on, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false });
+    assert_eq!(refused(out), FORM_STALE);
+    match r.f.run(Command::HubDecide { call: card.call, decision: CardDecision::AllowOnce }) {
+        Ok(Outcome::Hub(HubReply::Result(_))) => {}
+        o => panic!("{o:?}"),
+    }
+    let got: Vec<String> = r.a.requests().iter().map(|q| q.target.clone()).collect();
+    assert_eq!(got, ["/p/catalog/stage/echo"]);
+    assert!(r.b.requests().is_empty(), "b got nothing");
+}
+
+#[test]
+fn the_saving_refusal_offers_both_answers() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let mut towns = catalogs(&r.a.origin());
+    towns.name = "towns".into();
+    assert_eq!(refused(r.f.run(save_t(towns))), CHANGED_BOTH);
+    assert_eq!(ferrum_vault::service::CHANGED, CHANGED_BOTH);
 }

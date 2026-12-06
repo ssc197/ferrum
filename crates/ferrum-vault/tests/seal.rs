@@ -25,7 +25,7 @@ use ferrum_vault::store::{FOLDERS_FILE, VaultDir};
 use ferrum_vault::vault_file::{KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
 
 const PASS: &str = "correct horse battery staple";
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 const UNLOCK: &str = "Unlock the vault to change this setting.";
 const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
 const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
@@ -1609,4 +1609,49 @@ fn a_path_with_a_scheme_like_part_is_shown_whole() {
     let d = seal::drift(&files_with(&[with_document(planted, &sha)]), &Folders::default(), Some(&copy), None, &|_| None);
     let r = row(&d, "catalogs: OpenAPI document");
     assert!(r.changed && r.now.ends_with(&format!("from {planted}")), "{r:#?}");
+}
+
+/// `seal::restored` writes the copy back. A switch is written only where the
+/// file still has it on (never on from the copy alone); the copy's grants are written back (their
+/// rows said so); an unreadable `folders.json` (None) counts as empty; `limits` and `last_test`
+/// come from the files, `fields_set` from the keys; entries only in the files are dropped.
+#[test]
+fn restored_takes_the_copy_and_turns_nothing_on() {
+    use ferrum_vault::model::{FieldInfo, Reads};
+    let r = reference("catalogs/catalog/stage");
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
+    copy.instances.insert(r.to_string(), seal::SealedInstance { base_url: Some("https://api.example/x".into()), ..Default::default() });
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    copy.folders.insert("/v".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: Vec::new() });
+    let mut files = Connections::default();
+    let mut t = catalogs("https://evil.example");
+    t.limits.per_second = 2;
+    files.add_template(t).unwrap();
+    files.add_template(named("planted")).unwrap();
+    let mut i = Instance::new(&r);
+    i.base_url = Some("https://evil.example/x".into());
+    i.last_test = Some(ferrum_vault::model::LastTest { at: "then".into(), status: Some(200), ms: None, ok: true, error: None });
+    files.upsert_instance(i).unwrap();
+    let mut folders = Folders::default();
+    folders.set_on("/w", "catalogs", true);
+    folders.set_on("/x", "catalogs", true);
+    let keys = |_: &Reference| std::collections::BTreeMap::from([("public_key".to_string(), FieldInfo { len: 9, changed: "2026-12-01".into() })]);
+    let (c, f) = seal::restored(&copy, Some(&files), Some(&folders), &keys);
+    let t = c.template("catalogs").unwrap();
+    assert_eq!((t.base_url.as_str(), t.limits.per_second), ("https://api.example/p/{project}/{env}", 2));
+    assert!(c.template("planted").is_none());
+    let i = c.instance(&r).unwrap();
+    assert_eq!(i.base_url.as_deref(), Some("https://api.example/x"));
+    assert_eq!(i.last_test.as_ref().map(|l| l.at.as_str()), Some("then"));
+    assert_eq!(i.fields_set.keys().collect::<Vec<_>>(), ["public_key"]);
+    assert!(f.is_on("/w", "catalogs"), "on in both");
+    assert!(!f.is_on("/v", "catalogs"), "off in the file stays off");
+    assert!(!f.is_on("/x", "catalogs"), "on only in the file is dropped");
+    assert_eq!(f.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "the copy's grant is written back");
+    // folders.json unreadable: no switch and no grant
+    let (c, f) = seal::restored(&copy, None, None, &keys);
+    assert!(f.0.values().all(|x| x.on.is_empty() && x.reads.is_empty()), "{f:?}");
+    assert_eq!(c.template("catalogs").unwrap().limits, ferrum_vault::model::Limits::default());
+    assert!(c.instance(&r).unwrap().last_test.is_none());
 }

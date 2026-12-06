@@ -49,6 +49,11 @@ pub const CONFIRM_ONCE: &str = "Confirm your connections for agents";
 pub const CONFIRM_ONCE_NOW: &str = "Ferrum now protects these settings. Review and confirm them once.";
 /// The `now` of the row that sums up the rows past the list's bounds.
 pub const NOT_SHOWN: &str = "not shown: Confirm leaves them unconfirmed and removes their switches and grants";
+/// The field text of the row that comes FIRST in the list while `connections.json` or
+/// `folders.json` cannot be read (`<file> could not be read`, [`unreadable_row`]; its `now`
+/// says why). Changed: Confirm cannot succeed then, Restore can. The rest
+/// of the list is built against an empty model of that file, never the last one read.
+pub const UNREADABLE_ROW: &str = "could not be read";
 /// The `now` of the one row of a `folders.json` entry over a bound (see `model::MAX_FOLDERS`).
 pub const OUTSIDE_REMOVED: &str = "added outside Ferrum; will be removed";
 
@@ -288,7 +293,7 @@ pub struct Drift {
 }
 
 /// `s` with control, bidi and zero-width characters written as `\u{..}`.
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_control() || crate::hub::is_format_char(c) {
@@ -1084,4 +1089,73 @@ pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, li
         }
     }
     (s, json)
+}
+
+/// The row [`UNREADABLE_ROW`] of `file` (`connections.json` or `folders.json`); `why` is the
+/// reason (no value of the file: the store's message). Its hash covers the reason.
+pub fn unreadable_row(file: &str, why: &str) -> Drift {
+    let what = format!("{file} {UNREADABLE_ROW}");
+    let hash = row_hash(&what, &serde_json::json!([why]));
+    Drift { what: escape(&what), was: NONE.into(), now: cut(why), hash, changed: true, grants_access: false, has_keys: false, removes_keys: false }
+}
+
+/// Restore the confirmed settings: `connections.json` and `folders.json` as
+/// they are to be written from the copy. `files` and `folders`: the files as read (None: the file
+/// could not be read; it counts as empty). `keys`: each reference's stored fields as `vault.bin`
+/// holds them (`fields_set` is rebuilt from it, never taken from the files). Pure.
+///
+/// * Templates: each one of the copy as it holds it, with the files' `limits` (the defaults when
+///   the files lack it) and, when the files' `openapi.sha256` is the copy's, the files'
+///   `openapi.fetched` and `operations` (not sealed: shown only).
+/// * Instances: each one of the copy (label, base URL, variables, plain values) whose template
+///   and environment the copy holds, with the files' `last_test`.
+/// * Folders: a switch is written only where the copy has it AND `folders.json` still has it on
+///   (an entry over a bound has nothing on): Restore never turns one on. Each read grant of the
+///   copy is written back (a grant missing from the file has a changed row saying so).
+///   `folders: None` writes no switch and no grant.
+/// * Everything else is dropped: entries only in the files, members the copy does not hold.
+pub fn restored(copy: &Sealed, files: Option<&Connections>, folders: Option<&Folders>, keys: &dyn Fn(&Reference) -> BTreeMap<String, crate::model::FieldInfo>) -> (Connections, Folders) {
+    let mut c = Connections::default();
+    for (name, t) in &copy.templates {
+        let mut t = t.clone();
+        t.name = name.clone();
+        let file = files.and_then(|f| f.template(name));
+        t.limits = file.map(|f| f.limits).unwrap_or_default();
+        if let (Some(o), Some(fo)) = (t.openapi.as_mut(), file.and_then(|f| f.openapi.as_ref()))
+            && o.sha256.is_some()
+            && fo.sha256 == o.sha256
+        {
+            o.fetched = fo.fetched.clone();
+            o.operations = fo.operations;
+        }
+        c.templates.push(t);
+    }
+    let by_ref = files.map(file_instances).unwrap_or_default();
+    for (r, s) in &copy.instances {
+        let Ok(x) = Reference::parse(r) else { continue };
+        let Some(t) = copy.templates.get(&x.template) else { continue };
+        if t.environment(&x.environment).is_none() || x.project.is_some() != t.has_projects {
+            continue;
+        }
+        let mut i = s.to_instance(&x);
+        i.last_test = by_ref.get(r).and_then(|f| f.last_test.clone());
+        i.fields_set = keys(&x);
+        c.instances.push(i);
+    }
+    let mut f = Folders::default();
+    let Some(folders) = folders else { return (c, f) };
+    for (k, s) in &copy.folders {
+        let file = folders.0.get(k).filter(|e| !e.oversized(k));
+        let mut on: Vec<String> = Vec::new();
+        for t in &s.on {
+            if file.is_some_and(|e| e.on.contains(t)) && copy.templates.contains_key(t) && !on.contains(t) {
+                on.push(t.clone());
+            }
+        }
+        let reads: BTreeMap<String, Reads> = s.grants.iter().map(|g| (g.clone(), Reads::Allow)).collect();
+        if !on.is_empty() || !reads.is_empty() {
+            f.0.insert(k.clone(), FolderState { on, reads, extra: Map::new() });
+        }
+    }
+    (c, f)
 }
