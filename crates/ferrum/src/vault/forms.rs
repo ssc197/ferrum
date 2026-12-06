@@ -1108,11 +1108,30 @@ pub(super) fn save(wb: &mut Workbench) {
             }
             Err(e) => {
                 f.error = Some((SAVE_FIELD.into(), sentence(&e.message)));
+                let id = f.id;
                 // the file may have changed: what it is now is shown (the next Save sends it)
                 read_ca(wb, true);
+                // Opened on settings that have changed since (nothing to review): the
+                // form offers to close; the user's click decides, nothing is discarded silently
+                if e.message == ferrum_vault::service::FORM_STALE {
+                    reopen_question(wb, id);
+                }
             }
         }
     }).on_cancel(cancelled));
+}
+
+/// The detail of the question after a form was refused for being opened on old settings.
+const REOPEN_DETAIL: &str = "Close Form closes it without saving. Open it again to edit the settings as they are now.";
+
+/// Close Form (closes form `id`, if it is still the open one) or Keep Editing (the default).
+fn reopen_question(wb: &mut Workbench, id: u64) {
+    let m = Modal::new(ferrum_vault::service::FORM_STALE, REOPEN_DETAIL, &["Close Form", "Keep Editing"], 1, move |wb, _cx, c| {
+        if c == 0 && st(wb).form.as_ref().is_some_and(|f| f.id == id) {
+            st(wb).form = None;
+        }
+    });
+    super::show_modal(wb, m);
 }
 
 // ------------------------------------------------------------------ the CA file's digest

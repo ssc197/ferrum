@@ -1127,7 +1127,7 @@ fn a_stale_snapshot_cannot_carry_an_edited_base_into_save_and_test() {
     // what the app sends: the instance and the digest of the snapshot's entry it opened on
     let based_on = Some(seal::instance_digest(&i));
     let out = r.f.run(Command::SaveInstance { instance: i, based_on, secrets: pair, keep_previous: true, seen: None, test_first: true });
-    assert_eq!(refused(out), CHANGED);
+    assert_eq!(refused(out), FORM_STALE); // The edit was put back, so the refusal says to reopen the form
     assert!(r.b.requests().is_empty(), "the edited address got nothing");
     assert_eq!(r.f.copy().instances[STAGE].base_url, None, "the sealed base is unchanged");
 }
@@ -1142,7 +1142,7 @@ fn a_stale_snapshot_cannot_carry_an_edited_base_into_a_save() {
     let pair = vec![("public_key".to_string(), sv("pk-new-0123456789")), ("secret_key".to_string(), sv("sk-new-0123456789"))];
     let based_on = Some(seal::instance_digest(&i));
     let out = r.f.run(Command::SaveInstance { instance: i, based_on, secrets: pair, keep_previous: true, seen: None, test_first: false });
-    assert_eq!(refused(out), CHANGED);
+    assert_eq!(refused(out), FORM_STALE); // The edit was put back, so the refusal says to reopen the form
     assert_eq!(r.f.copy().instances[STAGE].base_url, None, "the sealed base is unchanged");
     let _ = r.f.test(STAGE);
     assert!(r.b.requests().is_empty(), "the edited address got nothing");
@@ -1167,7 +1167,7 @@ fn a_stale_snapshot_cannot_carry_edited_rules_into_a_template_save() {
     t.notes = "my note".into();
     let based_on = Some(seal::template_digest(snap.connections.template("catalogs").unwrap()));
     let out = r.f.run(Command::SaveTemplate { template: t, based_on, ca_seen: None, seen: None, replaces: Some("catalogs".into()) });
-    assert_eq!(refused(out), CHANGED);
+    assert_eq!(refused(out), FORM_STALE); // The edit was put back, so the refusal says to reopen the form
     let copy = r.f.copy();
     let t = &copy.templates["catalogs"];
     assert!(!t.methods.iter().any(|m| m == "DELETE") && t.read_posts.is_empty(), "{:?} {:?}", t.methods, t.read_posts);
@@ -1224,7 +1224,7 @@ fn an_edit_from_the_copys_entry_is_saved_and_an_older_form_is_refused() {
     assert!(copy.folders.is_empty(), "the moved base took the switch");
     // a second form opened on the first entry
     edited.label = Some("Other".into());
-    assert_eq!(refused(r.f.run(Command::SaveInstance { instance: edited, based_on, secrets: vec![], keep_previous: false, seen: None, test_first: false })), CHANGED);
+    assert_eq!(refused(r.f.run(Command::SaveInstance { instance: edited, based_on, secrets: vec![], keep_previous: false, seen: None, test_first: false })), FORM_STALE); // An older form, nothing to review
 }
 
 
@@ -1385,4 +1385,21 @@ fn the_calls_own_pair_in_a_header_name_spends_the_turn() {
     assert_eq!(hit.0, "secret_in_request", "{hit:?}");
     assert_eq!(code(f.agent_fetch(2, serde_json::json!({"connection": STAGE, "method": "GET", "path": "/x"}))), ("denied".to_string(), TURN_SPENT.to_string()), "the turn is spent");
     assert!(srv.requests().is_empty());
+}
+
+// ------------------------------------------------------------------ the put-back dead end
+
+/// The form-opened-on refusal when there is no drift left to review.
+const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
+
+/// An outside edit seen by the form and put back before the save: the save is refused with a
+/// sentence of its own (there is nothing to review), not "review and confirm them first".
+#[test]
+fn a_save_from_a_form_opened_on_a_put_back_edit_says_to_reopen_it() {
+    let mut r = rig();
+    let snap = r.f.stale(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let t = snap.connections.template("catalogs").unwrap().clone();
+    let based_on = Some(seal::template_digest(&t));
+    assert_eq!(refused(r.f.run(Command::SaveTemplate { template: t, based_on, ca_seen: None, seen: None, replaces: Some("catalogs".into()) })), FORM_STALE);
+    assert!(r.f.drift().is_empty(), "nothing to review");
 }

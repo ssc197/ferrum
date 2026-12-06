@@ -344,6 +344,10 @@ fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
 /// sends the command again).
 pub const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
 const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+/// A save whose form was opened on settings the copy no longer holds, with no drift left to
+/// review (an outside edit put back, another window's save): the form must be opened again
+/// (the drift refusal CHANGED runs first while the files differ).
+pub const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
 const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
 /// A review answered with the digest of a list the files no longer show.
 pub const STALE_REVIEW: &str = "The files changed again. Review them once more.";
@@ -2525,7 +2529,7 @@ impl State {
         };
         if now != based_on {
             self.dirty = true;
-            return Err(invalid(CHANGED));
+            return Err(invalid(FORM_STALE));
         }
         let Some(mut copy) = copy else {
             // No vault: the files only. The template is remembered for the vault this run
@@ -2904,7 +2908,7 @@ impl State {
             return Ok(());
         }
         self.dirty = true;
-        Err(invalid(CHANGED))
+        Err(invalid(FORM_STALE))
     }
 
     /// `SetKeys`: the instance a key replacement saves, and its `based_on`. The sealed fields

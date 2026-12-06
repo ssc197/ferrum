@@ -959,3 +959,34 @@ fn enter_on_the_review_with_the_default_focus_cancels() {
     assert_eq!(code, 0, "{out}");
     assert_ne!(state(&e, "a.json")["vault"]["drift"], json!([]), "nothing was confirmed");
 }
+
+/// a form opened while an outside edit was in the files, the edit put back before Save:
+/// the refusal says to reopen the form (nothing to review), and the form offers Close Form.
+#[cfg(not(windows))]
+#[test]
+fn a_form_opened_on_a_put_back_edit_offers_to_close() {
+    const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
+    let e = env();
+    seed_stage(&e);
+    let original = connections_json(&e);
+    let mut edited = original.clone();
+    edited["templates"][0]["notes"] = json!("edited outside");
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}cmd vault.refresh\n{DRIFTED}{}wait-for 5000 /vault/form != null\n{}{}{}wait-for 15000 /modal/message == \"{FORM_STALE}\"\n{}advance 500\nclick-at /modal/rects/0\nwait-for 5000 /vault/form == null\n{}",
+        unlock(),
+        write_conns_line(&e, &edited),
+        cmd("vault.edit", json!({"key": "t:catalogs"})),
+        write_conns_line(&e, &original),
+        cmd("vault.form.set", json!({"field": "description", "value": "Catalog services 4"})),
+        cmd("vault.form.save", json!({})),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["buttons"], json!(["Close Form", "Keep Editing"]));
+    assert_eq!(a["modal"]["default"], "Keep Editing");
+    assert_eq!(a["vault"]["drift"], json!([]), "nothing to review");
+    assert_eq!(copy_of(&e).unwrap().templates["catalogs"].description, "Catalog services", "nothing was saved");
+}

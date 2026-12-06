@@ -418,7 +418,7 @@ fn the_agent_cannot_launder_an_edit_put_back_before_the_users_save() {
     let pick = |typed: &str| format!("wait-for 5000 /quickInput/mode == \"pick\"\ntext {typed}\nkey enter\n");
     let keys = format!("{}text {pk}\nkey enter\n{}text {sk}\nkey enter\n", asks("public_key"), asks("secret_key"));
     let s = format!(
-        "{}{OPEN_CLAUDE}{}{}{VAULT_VIEW}{DRIFTED}{}{}{}{keys}{}wait-for 15000 /notifications contains \"changed outside Ferrum\"\nwait 300\nsettle\n{}{}{}{VAULT_VIEW}{DRIFTED}{}{}{}{keys}wait 500\nsettle\n{}{}wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n{}",
+        "{}{OPEN_CLAUDE}{}{}{VAULT_VIEW}{DRIFTED}{}{}{}{keys}{}wait-for 15000 /notifications contains \"opened on settings that have changed\"\nwait 300\nsettle\n{}{}{}{VAULT_VIEW}{DRIFTED}{}{}{}{keys}wait 500\nsettle\n{}{}wait-for 60000 /vault/tests/running == false\nsettle\nwait 200\n{}", // The refusal of a put-back edit says to reopen the form
         unlock_lines(),
         submit("a"),
         turn_done(0),
@@ -438,7 +438,7 @@ fn the_agent_cannot_launder_an_edit_put_back_before_the_users_save() {
     );
     let out = go(&e, &s);
     let b = state(&e, "b.json");
-    assert!(notified(&b, CHANGED), "the save was refused and the user told: {}", b["notifications"]);
+    assert!(notified(&b, ferrum_vault::service::FORM_STALE), "the save was refused and the user told: {}", b["notifications"]); // The edit was put back, so the refusal says to reopen
     assert!(evil.requests().is_empty(), "the attacker's listener received nothing");
     let copy = copy_of(&e);
     assert_eq!(copy.instances["catalogs/catalog/stage"].base_url, None, "the sealed base is unchanged");
