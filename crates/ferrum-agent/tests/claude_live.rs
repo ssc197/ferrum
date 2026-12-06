@@ -1517,7 +1517,7 @@ fn through_the_bridge() {
                         failed = Some(format!("the session could not be asked for: {}", tidy(&scrub(&e), 200)));
                     }
                 }
-                RuntimeEvent::SessionReady { session } if stage == 0 => {
+                RuntimeEvent::SessionReady { session, .. } if stage == 0 => { // (the session's events name their extras)
                     sid = session;
                     ready = true;
                     stage = 1;
@@ -1525,7 +1525,7 @@ fn through_the_bridge() {
                         failed = Some("turn 1 could not be sent".into());
                     }
                 }
-                RuntimeEvent::SessionFailed { error } => failed = Some(format!("the session failed: {}", tidy(&scrub(&error), 300))),
+                RuntimeEvent::SessionFailed { error, .. } => failed = Some(format!("the session failed: {}", tidy(&scrub(&error), 300))), // (the session's events name their extras)
                 RuntimeEvent::McpRequest { req, message, .. } => {
                     let name = message["params"]["name"].as_str().unwrap_or("").to_string();
                     let id = message["id"].clone();

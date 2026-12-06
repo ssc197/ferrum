@@ -169,7 +169,7 @@ fn live_codex_conformance() {
     let t_ready = t0.elapsed();
     h.rt.new_session(&root, Purpose::Chat).unwrap();
     let sid = match h.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionReady { session } => session,
+        RuntimeEvent::SessionReady { session, .. } => session, // (the session's events name their extras)
         other => panic!("{other:?}"),
     };
     let t_session = t0.elapsed();

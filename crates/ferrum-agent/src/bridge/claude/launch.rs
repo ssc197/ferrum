@@ -8,8 +8,10 @@
 //!   `bypassPermissions`, `dontAsk` and every dangerous-skip flag are never passed and
 //!   cannot be selected;
 //! * `--bare` is never passed (it ignores the user's own sign-in);
-//! * no environment variable is set (in particular never `ANTHROPIC_API_KEY`); the
-//!   process inherits the user's environment and uses Claude Code's own login.
+//! * no environment variable is set here (in particular never `ANTHROPIC_API_KEY`); the
+//!   process inherits the user's environment and uses Claude Code's own login. The one
+//!   variable a launch may carry is added by the bridge after this plan: a chat's Vault
+//!   address (`FERRUM_VAULT_URL`, [`super::vault_env`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

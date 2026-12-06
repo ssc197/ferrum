@@ -411,7 +411,7 @@ fn auth_required_is_reported_with_a_sign_in_hint() {
     let root = h.root.clone();
     h.rt.new_session(&root, Purpose::Chat).unwrap();
     match h.until("fail", Duration::from_secs(10), |e| matches!(e, RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionFailed { error } => assert!(error.contains("sign in"), "{error}"),
+        RuntimeEvent::SessionFailed { error, .. } => assert!(error.contains("sign in"), "{error}"), // (the session's events name their extras)
         _ => unreachable!(),
     }
 }

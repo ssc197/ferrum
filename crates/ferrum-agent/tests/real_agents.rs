@@ -180,7 +180,7 @@ fn inline_latency(id: &str, env: &str, config: &[(&str, &str)]) {
     let t0 = Instant::now();
     h.rt.new_session(&root, Purpose::InlineEdit).unwrap();
     let sid = match h.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionReady { session } => session,
+        RuntimeEvent::SessionReady { session, .. } => session, // (the session's events name their extras)
         other => panic!("{other:?}"),
     };
     eprintln!("{id}: inline session in {:?}", t0.elapsed());

@@ -2062,7 +2062,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
                 send::pause_all(wb, id, &format!("Waiting: {} stopped", wb.agent.display_name(id)));
             }
-            RuntimeEvent::SessionReady { session } => {
+            RuntimeEvent::SessionReady { session, .. } => {
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
                 if purpose == Some(Purpose::InlineEdit) {
                     inline::session_ready(wb, id, &session);
@@ -2120,7 +2120,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     }
                 }
             }
-            RuntimeEvent::SessionFailed { error } => {
+            RuntimeEvent::SessionFailed { error, .. } => {
                 let mut queued = None;
                 if let Some(c) = wb.agent.conns.get_mut(id) {
                     c.creating_session = false;
@@ -2301,7 +2301,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
-            RuntimeEvent::McpRequest { req, session, received, turn, server, tool_use, message } => {
+            RuntimeEvent::McpRequest { req, session, received, turn, server, local: _, tool_use, message } => {
                 // how long Pause held it: the agent's wait began when the runtime received it
                 let held = wb.agent.rt(id).map_or(0, |rt| rt.now_ms().saturating_sub(received));
                 crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, tool_use, message)

@@ -3,9 +3,12 @@
 //!
 //! * Permission flags that switch the agent's own approvals off.
 //! * Environment variables: an agent process gets only the variables of [`ENV_ALLOWED`]
-//!   from the request (the bridges set none of their own; the ACP adapters get the path of
-//!   the CLI they wrap, resolved by the host); everything else the request names is dropped,
-//!   loader and interpreter start-up variables ([`is_injection_var`]) first of all.
+//!   from the request (the bridges set none of their own but the Claude bridge's Vault
+//!   address, [`VAULT_URL_VAR`], which a remote spawn does not pass yet; the ACP adapters get
+//!   the path of the CLI they wrap, resolved by the host); everything else the request names
+//!   is dropped, loader and interpreter start-up variables ([`is_injection_var`]) first of
+//!   all. The Vault address is never inherited ([`crate::transport::vault_env_of`]) and its
+//!   shape is defined once ([`vault_url_port`]).
 
 /// Flags that must never reach an agent CLI (Claude Code, Codex).
 pub const FORBIDDEN_FLAGS: [&str; 5] = ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--bare", "--dangerously-bypass-approvals-and-sandbox", "--yolo"];
@@ -54,6 +57,32 @@ pub fn forbidden_in_with<S: AsRef<str>, C: AsRef<str>>(args: &[S], chosen: &[C])
 /// The environment variables a spawn request may set for an agent process.
 pub const ENV_ALLOWED: &[&str] = &["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"];
 
+/// The variable that gives an agent process the address of Ferrum's local Vault endpoint
+/// an address and a per-chat token, never a key. Never inherited:
+/// an agent process has it only when its launch sets it, in the shape [`vault_url_port`]
+/// accepts.
+pub const VAULT_URL_VAR: &str = "FERRUM_VAULT_URL";
+
+/// Is `name` the Vault address variable? (ASCII case ignored: Windows variable names are.)
+pub fn is_vault_url_var(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(VAULT_URL_VAR))
+}
+
+/// The one definition of the Vault address's shape: `Some(port)` exactly for
+/// `http://127.0.0.1:<port>/k/<token>`, `<port>` 1 to 5 digits in `1..=65535`, `<token>` 43
+/// characters of `[A-Za-z0-9_-]` (256 bits in base64url), and nothing after it (no slash,
+/// query or fragment). Every other value: `None`.
+pub fn vault_url_port(value: &str) -> Option<u16> {
+    let rest = value.strip_prefix("http://127.0.0.1:")?;
+    let (port, token) = rest.split_once("/k/")?;
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) || port.starts_with('0') {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    let token_ok = token.len() == 43 && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (port != 0 && token_ok).then_some(port)
+}
+
 /// A variable that makes a loader, a runtime or a shell run code of its own choosing
 /// (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `NODE_OPTIONS`, `PYTHONSTARTUP`, `BASH_ENV`, …).
 pub fn is_injection_var(name: &str) -> bool {
@@ -99,5 +128,59 @@ mod tests {
         }
         assert!(env_allowed("CLAUDE_CODE_EXECUTABLE") && env_allowed("CODEX_PATH"));
         assert!(!env_allowed("FOO") && !env_allowed("ANTHROPIC_BASE_URL"));
+    }
+
+    /// A 43-character base64url token (all of its characters' classes).
+    const T43: &str = "Az09-_bcdefghijklmnopqrstuvwxyzABCDEFGHIJKL";
+
+    #[test]
+    fn the_address_shape_is_exact() {
+        assert_eq!(T43.len(), 43);
+        let t42 = &T43[..42];
+        let t44 = format!("{T43}M");
+        assert_eq!(vault_url_port(&format!("http://127.0.0.1:49731/k/{T43}")), Some(49731));
+        assert_eq!(vault_url_port(&format!("http://127.0.0.1:1/k/{T43}")), Some(1));
+        assert_eq!(vault_url_port(&format!("http://127.0.0.1:65535/k/{T43}")), Some(65535));
+        let refused = [
+            format!("http://127.0.0.1:0/k/{T43}"),
+            format!("http://127.0.0.1:65536/k/{T43}"),
+            format!("http://127.0.0.1:100000/k/{T43}"),
+            format!("http://127.0.0.1:049731/k/{T43}"),
+            format!("http://127.0.0.1:/k/{T43}"),
+            format!("http://127.0.0.1/k/{T43}"),
+            format!("http://127.0.0.1:+80/k/{T43}"),
+            format!("http://127.0.0.1:4973a/k/{T43}"),
+            format!("http://127.0.0.1:49731/k/{t42}"),
+            format!("http://127.0.0.1:49731/k/{t44}"),
+            format!("http://127.0.0.1:49731/k/{T43}/"),
+            format!("http://127.0.0.1:49731/k/{T43}/stage-azure"),
+            format!("http://127.0.0.1:49731/k/{T43}?x=1"),
+            format!("http://127.0.0.1:49731/k/{T43}#f"),
+            format!("https://127.0.0.1:49731/k/{T43}"),
+            format!("http://localhost:49731/k/{T43}"),
+            format!("http://127.0.0.2:49731/k/{T43}"),
+            format!("http://[::1]:49731/k/{T43}"),
+            format!("http://evil.example:49731/k/{T43}"),
+            format!("http://user@127.0.0.1:49731/k/{T43}"),
+            format!("http://127.0.0.1@evil.example:49731/k/{T43}"),
+            format!("HTTP://127.0.0.1:49731/k/{T43}"),
+            format!("http://127.0.0.1:49731/K/{T43}"),
+            format!("http://127.0.0.1:49731//k/{T43}"),
+            format!("http://127.0.0.1:49731/k/{}", T43.replace('A', "+")),
+            format!("http://127.0.0.1:49731/k/{}", T43.replace('A', "=")),
+            format!("http://127.0.0.1:49731/k/{}", T43.replace('A', "é")),
+            format!(" http://127.0.0.1:49731/k/{T43}"),
+            format!("http://127.0.0.1:49731/k/{T43} "),
+            format!("http://127.0.0.1:49731/k/{T43}\n"),
+            "http://127.0.0.1:49731/k/".to_string(),
+            String::new(),
+        ];
+        for v in &refused {
+            assert_eq!(vault_url_port(v), None, "{v:?}");
+        }
+        assert!(is_vault_url_var("FERRUM_VAULT_URL".as_ref()) && is_vault_url_var("ferrum_vault_url".as_ref()));
+        assert!(!is_vault_url_var("FERRUM_VAULT_URL_X".as_ref()) && !is_vault_url_var("FERRUM_VAULT".as_ref()));
+        // the allow list of a remote spawn does not take the address
+        assert!(!env_allowed(VAULT_URL_VAR));
     }
 }

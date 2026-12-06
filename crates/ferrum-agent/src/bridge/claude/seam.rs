@@ -391,7 +391,11 @@ impl Inner {
     /// across the spawn): then the lines that waited for it, then its reader thread.
     fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec, gone: &dyn Fn() -> bool) -> Result<(), SpawnError> {
         let mut env = self.template.env.clone();
-        env.set.extend(l.env);
+        // `FERRUM_VAULT_URL` only as the session's own (`transport::spawn_local` removes an
+        // inherited one), and on this machine only: a remote host's `claude` gets none yet
+        let local = self.template.target == crate::transport::SpawnTarget::Local;
+        env.set.retain(|(k, _)| !crate::launchguard::is_vault_url_var(k));
+        env.set.extend(l.env.into_iter().filter(|(k, _)| local || !crate::launchguard::is_vault_url_var(k)));
         // The template's own args come first (e.g. the script an interpreter runs).
         let mut args = self.template.args.clone();
         if let Some(g) = &self.gate {

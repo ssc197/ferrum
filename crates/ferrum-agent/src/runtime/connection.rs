@@ -10,6 +10,12 @@
 //! (and, for a protected write, the environment's name typed). Stop, the agent withdrawing
 //! the call, its exit, the connection dropping and switching the server off end the call
 //! and its card; an answer after that reaches nobody.
+//!
+//! A **local call** ([`AgentRuntime::local_call`]) is a
+//! request that came to Ferrum's local endpoint with a chat's token: it enters here as a
+//! `tools/call` of that chat would, through the same checks and the same run control, and
+//! reaches the app as [`RuntimeEvent::McpRequest`] with `local: true`. Nothing of it is ever
+//! written to the agent: its answer, its end and its card concern the app alone.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,6 +98,25 @@ pub struct ConnectionCard {
 /// runtime that is gone (an agent restarted) never names a call of another.
 static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
 
+/// Who waits for a `tools/call`'s answer.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum McpFrom {
+    /// The agent: its `_ferrum/mcp` request, answered once.
+    Agent(Id),
+    /// Ferrum's local endpoint: the call's id was given when it was accepted; nothing is
+    /// written to the agent for it.
+    Local(McpReqId),
+}
+
+impl McpFrom {
+    pub(super) fn agent(&self) -> Option<&Id> {
+        match self {
+            McpFrom::Agent(id) => Some(id),
+            McpFrom::Local(_) => None,
+        }
+    }
+}
+
 /// The pending `tools/call`s of one runtime.
 #[derive(Default)]
 pub(super) struct McpState {
@@ -99,8 +124,9 @@ pub(super) struct McpState {
 }
 
 struct Call {
-    /// The `_ferrum/mcp` request: answered once, by the app or cancelled.
-    id: Id,
+    /// The `_ferrum/mcp` request: answered once, by the app or cancelled. `None`: a local
+    /// call (the app answers its endpoint; the agent is never written to).
+    id: Option<Id>,
     /// The MCP message's own JSON-RPC id, with its type (`7` is not `"7"`): the supersede key.
     key: Id,
     session: String,
@@ -166,14 +192,18 @@ impl AgentRuntime {
                 }
                 // the agent's wait starts now, whatever Pause holds it for
                 let received = self.now();
-                self.gate(Gated::Mcp { id, req, received, turn, bytes }, host);
+                self.gate(Gated::Mcp { id: McpFrom::Agent(id), req, received, turn, bytes }, host);
             }
             _ => self.conn.respond(&id, refuse(codes::METHOD_NOT_FOUND, "only tools/call and notifications/cancelled are carried")),
         }
     }
 
     /// A `tools/call` of prompt turn `turn` passed the run control: it reaches the app.
-    pub(super) fn mcp_pass(&mut self, id: Id, req: McpRequest, received: u64, turn: TurnId) {
+    pub(super) fn mcp_pass(&mut self, from: McpFrom, req: McpRequest, received: u64, turn: TurnId) {
+        let id = match from {
+            McpFrom::Agent(id) => id,
+            McpFrom::Local(r) => return self.local_pass(r, req, received, turn),
+        };
         // checked again: the turn may have ended (a call held in one turn never passes in
         // the next), or the server been removed, while held
         if self.turn_of(&req.session_id) != Some(turn) {
@@ -189,8 +219,132 @@ impl AgentRuntime {
             return self.conn.respond(&id, refuse(codes::DENIED_BY_EDITOR, "too many tool calls of this chat are waiting"));
         }
         let r = McpReqId(NEXT_REQ.fetch_add(1, Ordering::Relaxed));
-        self.mcp.calls.insert(r, Call { id, key, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
-        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, received, turn, server: req.server, tool_use: req.tool_use, message: req.message });
+        self.mcp.calls.insert(r, Call { id: Some(id), key, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
+        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, received, turn, server: req.server, local: false, tool_use: req.tool_use, message: req.message });
+    }
+
+    /// A request of Ferrum's local endpoint for `session`, carrying that chat's token: a
+    /// `tools/call` of the hub's server `server` with the endpoint's id `rpc_id`.
+    /// Accepted only while a prompt turn of the session runs (from the user's send to
+    /// the turn's end, a waiting card included; not while idle, not after Stop), for a server
+    /// the app switched on ([`super::RuntimeConfig::local_servers`]) and within the bounds of a
+    /// chat's pending calls and of what Pause holds; then it goes through the run control as
+    /// an agent's `tools/call` does and reaches the app as [`RuntimeEvent::McpRequest`] with
+    /// `local: true` (held by Pause: when released). Its end comes as for an MCP call
+    /// ([`RuntimeEvent::McpCancelled`]: Stop, the turn's end, the server switched off, the
+    /// agent gone). Nothing is ever written to the agent for it. The refusal is a sentence for
+    /// the endpoint's client.
+    pub fn local_call(&mut self, session: &str, server: &str, rpc_id: u64) -> Result<McpReqId, &'static str> {
+        if !self.alive {
+            return Err("the agent is not running");
+        }
+        if !self.cfg.local_servers.iter().any(|s| s == server) {
+            return Err("the tool server is not switched on for this chat");
+        }
+        let Some(s) = self.sessions.get(session) else { return Err("no prompt turn is running") };
+        if s.purpose != Some(Purpose::Chat) {
+            return Err("no prompt turn is running");
+        }
+        // a turn is running: between the user's send and the turn's end, and not stopped
+        let Some(turn) = self.turn_of(session).filter(|t| self.turn(*t).is_some_and(|x| !x.cancelling)) else {
+            return Err("no prompt turn is running");
+        };
+        // bounded: the chat's local calls (pending and held), and everything Pause holds
+        let held_local = self.held.iter().filter(|g| matches!(g, Gated::Mcp { id: McpFrom::Local(_), req, .. } if req.session_id == session)).count();
+        let pending_local = self.mcp.calls.values().filter(|c| c.id.is_none() && c.session == session).count();
+        if held_local + pending_local >= MAX_MCP_PENDING {
+            return Err("too many tool calls of this chat are waiting");
+        }
+        let message = json!({ "jsonrpc": "2.0", "id": rpc_id, "method": "tools/call" });
+        let mut bytes = 0;
+        if self.run == RunState::Paused {
+            bytes = compact_len(&message, MAX_MCP_MESSAGE).unwrap_or(usize::MAX);
+            let (n, b) = self.held.iter().fold((0usize, 0usize), |(n, b), g| match g {
+                Gated::Mcp { bytes, .. } => (n + 1, b.saturating_add(*bytes)),
+                _ => (n, b),
+            });
+            if n >= MAX_MCP_HELD || b.saturating_add(bytes) > MAX_MCP_HELD_BYTES {
+                return Err("too many tool calls are waiting while the agent is paused");
+            }
+        }
+        let r = McpReqId(NEXT_REQ.fetch_add(1, Ordering::Relaxed));
+        let req = McpRequest { session_id: session.to_string(), server: server.to_string(), tool_use: None, message };
+        let g = Gated::Mcp { id: McpFrom::Local(r), req, received: self.now(), turn, bytes };
+        // the run control (`gate`'s for a tools/call: no host is needed)
+        match self.run {
+            RunState::Paused => self.held.push_back(g),
+            RunState::Step => {
+                self.run = RunState::Paused;
+                self.release(g);
+            }
+            RunState::Running => self.release(g),
+        }
+        Ok(r)
+    }
+
+    /// A local call let through by the run control.
+    fn release(&mut self, g: Gated) {
+        if let Gated::Mcp { id, req, received, turn, .. } = g {
+            self.mcp_pass(id, req, received, turn);
+        }
+    }
+
+    /// [`Self::mcp_pass`] for a local call `r`: the same checks again, ending it for the app
+    /// (never answering the agent) when one fails.
+    fn local_pass(&mut self, r: McpReqId, req: McpRequest, received: u64, turn: TurnId) {
+        if self.turn_of(&req.session_id) != Some(turn) || self.turn(turn).is_some_and(|t| t.cancelling) {
+            return self.out.push(RuntimeEvent::McpCancelled { req: r, why: McpEnd::TurnEnded });
+        }
+        if !self.cfg.local_servers.contains(&req.server) {
+            return self.out.push(RuntimeEvent::McpCancelled { req: r, why: McpEnd::Stopped });
+        }
+        let Some(key) = rpc_key(&req.message) else {
+            return self.out.push(RuntimeEvent::McpCancelled { req: r, why: McpEnd::Stopped });
+        };
+        self.mcp.calls.insert(r, Call { id: None, key, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
+        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, received, turn, server: req.server, local: true, tool_use: None, message: req.message });
+    }
+
+    /// The endpoint's client of local call `req` went away: what `notifications/cancelled`
+    /// runs for an MCP call (the app ends it: [`RuntimeEvent::McpNotification`]); one Pause
+    /// still holds ends here ([`McpEnd::AgentStoppedWaiting`]). `false`: no such local call.
+    pub fn cancel_local(&mut self, req: McpReqId) -> bool {
+        if let Some(i) = self.held.iter().position(|g| matches!(g, Gated::Mcp { id: McpFrom::Local(r), .. } if *r == req)) {
+            self.held.remove(i);
+            self.out.push(RuntimeEvent::McpCancelled { req, why: McpEnd::AgentStoppedWaiting });
+            return true;
+        }
+        let Some(c) = self.mcp.calls.get(&req).filter(|c| c.id.is_none()) else { return false };
+        let message = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": c.key.to_value() } });
+        self.out.push(RuntimeEvent::McpNotification { session: c.session.clone(), server: c.server.clone(), message });
+        true
+    }
+
+    /// Replace the servers local calls may reach (the app switched the local door on or off
+    /// for this connection). Local calls of a removed server end as on Stop.
+    pub fn set_local_servers(&mut self, names: Vec<String>) {
+        self.cfg.local_servers = names;
+        let gone: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| c.id.is_none() && !self.cfg.local_servers.contains(&c.server)).map(|(k, _)| *k).collect();
+        for r in gone {
+            self.end_call(r, McpEnd::Stopped, true);
+        }
+        let servers = self.cfg.local_servers.clone();
+        self.end_held_local(|req, _| !servers.contains(&req.server), McpEnd::Stopped);
+    }
+
+    /// Local calls Pause holds that `which` names end ([`RuntimeEvent::McpCancelled`] `why`).
+    fn end_held_local(&mut self, which: impl Fn(&McpRequest, TurnId) -> bool, why: McpEnd) {
+        let mut ended = Vec::new();
+        self.held.retain(|g| match g {
+            Gated::Mcp { id: McpFrom::Local(r), req, turn, .. } if which(req, *turn) => {
+                ended.push(*r);
+                false
+            }
+            _ => true,
+        });
+        for r in ended {
+            self.out.push(RuntimeEvent::McpCancelled { req: r, why });
+        }
     }
 
     /// Answer the pending `tools/call` `req` with the server's `message` (once). A card
@@ -200,7 +354,10 @@ impl AgentRuntime {
         if let Some(pid) = c.card {
             self.end_card(pid, None);
         }
-        self.conn.respond(&c.id, Ok(json!({ "message": message })));
+        // a local call answers nobody here: the app answers its endpoint
+        if let Some(id) = &c.id {
+            self.conn.respond(id, Ok(json!({ "message": message })));
+        }
         true
     }
 
@@ -219,11 +376,12 @@ impl AgentRuntime {
             return None;
         }
         let (session, turn, rid, key) = (c.session.clone(), c.turn, c.id.clone(), c.key.clone());
+        // the same door only: a local call never supersedes an agent's call, nor the other way
         let older: Vec<(McpReqId, PromptId)> = self
             .mcp
             .calls
             .iter()
-            .filter(|(k, x)| **k != req && x.session == session && x.key == key)
+            .filter(|(k, x)| **k != req && x.session == session && x.key == key && x.id.is_some() == rid.is_some())
             .filter_map(|(k, x)| x.card.filter(|pid| self.parked.contains_key(pid)).map(|pid| (*k, pid)))
             .collect();
         let title = if card.limit { "Continue sending requests?".to_string() } else { format!("Send a request to {}?", card.reference) };
@@ -345,13 +503,13 @@ impl AgentRuntime {
     /// Replace the servers this connection accepts (Vault, Agents or trust changed). Pending calls of a removed server end as on Stop.
     pub fn set_mcp_servers(&mut self, names: Vec<String>) {
         self.cfg.mcp_servers = names;
-        let gone: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| !self.cfg.mcp_servers.contains(&c.server)).map(|(k, _)| *k).collect();
+        let gone: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| c.id.is_some() && !self.cfg.mcp_servers.contains(&c.server)).map(|(k, _)| *k).collect();
         for r in gone {
             self.end_call(r, McpEnd::Stopped, true);
         }
         let servers = &self.cfg.mcp_servers;
-        let held: Vec<Gated> = self.held.iter().filter(|g| matches!(g, Gated::Mcp { req, .. } if !servers.contains(&req.server))).cloned().collect();
-        self.held.retain(|g| !matches!(g, Gated::Mcp { req, .. } if !servers.contains(&req.server)));
+        let held: Vec<Gated> = self.held.iter().filter(|g| matches!(g, Gated::Mcp { id: McpFrom::Agent(_), req, .. } if !servers.contains(&req.server))).cloned().collect();
+        self.held.retain(|g| !matches!(g, Gated::Mcp { id: McpFrom::Agent(_), req, .. } if !servers.contains(&req.server)));
         for g in held {
             self.reply_cancelled(&g);
         }
@@ -366,6 +524,8 @@ impl AgentRuntime {
         for r in mine {
             self.end_call(r, why, true);
         }
+        // a local call Pause holds ends with its turn too (its client is waiting)
+        self.end_held_local(|_, t| t == turn, why);
     }
 
     /// Stop (`cancel`): every pending call of `session` ends, answered cancelled.
@@ -383,19 +543,20 @@ impl AgentRuntime {
 
     /// The agent withdrew request `id` (`$/cancel_request`): a pending call ends unanswered.
     pub(super) fn mcp_withdrawn(&mut self, id: &Id) {
-        let mine: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| c.id == *id).map(|(k, _)| *k).collect();
+        let mine: Vec<McpReqId> = self.mcp.calls.iter().filter(|(_, c)| c.id.as_ref() == Some(id)).map(|(k, _)| *k).collect();
         for r in mine {
             self.end_call(r, McpEnd::AgentStoppedWaiting, false);
         }
-        self.held.retain(|g| !matches!(g, Gated::Mcp { id: h, .. } if h == id));
+        self.held.retain(|g| !matches!(g, Gated::Mcp { id: McpFrom::Agent(h), .. } if h == id));
     }
 
-    /// The agent exited: every pending call ends.
+    /// The agent exited: every pending call ends, and every local call Pause holds.
     pub(super) fn mcp_exited(&mut self) {
         let all: Vec<McpReqId> = self.mcp.calls.keys().copied().collect();
         for r in all {
             self.end_call(r, McpEnd::Exited, true);
         }
+        self.end_held_local(|_, _| true, McpEnd::Exited);
     }
 
     /// End pending call `req`: its card ends, the agent is answered cancelled (unless it
@@ -405,8 +566,8 @@ impl AgentRuntime {
         if let Some(pid) = c.card {
             self.end_card(pid, Some(why));
         }
-        if respond {
-            self.conn.respond(&c.id, Err(RpcError::new(codes::REQUEST_CANCELLED, format!("the tool call was cancelled: {}", why.text()))));
+        if respond && let Some(id) = &c.id {
+            self.conn.respond(id, Err(RpcError::new(codes::REQUEST_CANCELLED, format!("the tool call was cancelled: {}", why.text()))));
         }
         self.out.push(RuntimeEvent::McpCancelled { req, why });
     }
@@ -456,10 +617,12 @@ impl Drop for AgentRuntime {
     fn drop(&mut self) {
         let why = Err(RpcError::new(codes::REQUEST_CANCELLED, "the tool call was cancelled: the connection closed"));
         for c in std::mem::take(&mut self.mcp.calls).into_values() {
-            self.conn.respond(&c.id, why.clone());
+            if let Some(id) = &c.id {
+                self.conn.respond(id, why.clone());
+            }
         }
         for g in &self.held {
-            if let Gated::Mcp { id, .. } = g {
+            if let Gated::Mcp { id: McpFrom::Agent(id), .. } = g {
                 self.conn.respond(id, why.clone());
             }
         }

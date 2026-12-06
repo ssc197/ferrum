@@ -254,7 +254,7 @@ fn not_logged_in_asks_to_run_codex_login() {
     let root = h.root.clone();
     h.rt.new_session(&root, Purpose::Chat).unwrap();
     match h.until("fail", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionFailed { error } => assert!(error.contains("sign in"), "{error}"),
+        RuntimeEvent::SessionFailed { error, .. } => assert!(error.contains("sign in"), "{error}"), // (the session's events name their extras)
         _ => unreachable!(),
     }
     assert!(native_log(&h).iter().all(|v| v["method"] != "thread/start"));
@@ -315,7 +315,7 @@ fn version_outside_the_tested_range() {
     let root = h.root.clone();
     h.rt.new_session(&root, Purpose::Chat).unwrap();
     match h.until("fail", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionFailed { error } => assert!(error.contains("does not support `thread/start`"), "{error}"),
+        RuntimeEvent::SessionFailed { error, .. } => assert!(error.contains("does not support `thread/start`"), "{error}"), // (the session's events name their extras)
         _ => unreachable!(),
     }
 }
@@ -460,7 +460,7 @@ fn history_list_read_resume_delete() {
     let root = h.root.clone();
     h.rt.resume_session(&root, Purpose::Chat, prior).unwrap();
     let sid = match h.until("resumed", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionReady { session } => session,
+        RuntimeEvent::SessionReady { session, .. } => session, // (the session's events name their extras)
         e => panic!("{e:?}"),
     };
     assert_eq!(sid, OLD);

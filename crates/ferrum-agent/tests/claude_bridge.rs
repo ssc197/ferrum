@@ -116,7 +116,7 @@ impl H {
         let root = self.root.clone();
         self.rt.new_session(&root, purpose).unwrap();
         match self.until("session", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
-            RuntimeEvent::SessionReady { session } => session,
+            RuntimeEvent::SessionReady { session, .. } => session, // (the session's events name their extras)
             other => panic!("{other:?}"),
         }
     }
@@ -377,7 +377,7 @@ fn exit_while_starting_fails_the_session() {
     let root = h.root.clone();
     h.rt.new_session(&root, Purpose::Chat).unwrap();
     match h.until("fail", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionFailed { error } => assert!(error.contains("exited while starting") && error.contains("/login"), "{error}"),
+        RuntimeEvent::SessionFailed { error, .. } => assert!(error.contains("exited while starting") && error.contains("/login"), "{error}"), // (the session's events name their extras)
         _ => unreachable!(),
     }
 }
@@ -520,7 +520,7 @@ fn live_conformance_with_the_installed_claude() {
     let t0 = Instant::now();
     h.rt.new_session(&root, Purpose::Chat).unwrap();
     let sid = match h.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionReady { session } => session,
+        RuntimeEvent::SessionReady { session, .. } => session, // (the session's events name their extras)
         other => panic!("{other:?}"),
     };
     let ready = t0.elapsed();
@@ -649,8 +649,8 @@ fn session_result(h: &mut H, purpose: Purpose) -> Result<String, String> {
     let root = h.root.clone();
     h.rt.new_session(&root, purpose).unwrap();
     match h.until("session", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
-        RuntimeEvent::SessionReady { session } => Ok(session),
-        RuntimeEvent::SessionFailed { error } => Err(error),
+        RuntimeEvent::SessionReady { session, .. } => Ok(session), // (the session's events name their extras)
+        RuntimeEvent::SessionFailed { error, .. } => Err(error), // (the session's events name their extras)
         _ => unreachable!(),
     }
 }
