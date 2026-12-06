@@ -23,6 +23,11 @@ pub enum Answer<T> {
 pub enum HostTermEvent {
     Title(String),
     Bell,
+    /// Only from a terminal started with `notify` (a terminal agent): the program's
+    /// notification, raw text the app reveals and bounds.
+    Notify { title: String, body: String },
+    /// Only from a terminal started with `notify`: a progress state, when it changed.
+    Progress(ferrum_term::Progress),
     Exit(Option<i32>),
     CwdChanged(HostPath),
     ClipboardStore(String),
@@ -84,17 +89,15 @@ impl HostTerminal {
             HostTerminal::Local(t) => t
                 .poll()
                 .into_iter()
-                .filter_map(|e| {
-                    Some(match e {
-                        TermEvent::Title(s) => HostTermEvent::Title(s),
-                        TermEvent::Bell => HostTermEvent::Bell,
-                        TermEvent::Exit(c) => HostTermEvent::Exit(c),
-                        TermEvent::ClipboardStore(s) => HostTermEvent::ClipboardStore(s),
-                        TermEvent::ClipboardStoreBlocked { .. } => HostTermEvent::ClipboardStoreBlocked,
-                        TermEvent::CwdChanged(p) => HostTermEvent::CwdChanged(HostPath::Local(p)),
-                        // Not mapped yet
-                        TermEvent::Notify { .. } | TermEvent::Progress(_) => return None,
-                    })
+                .map(|e| match e {
+                    TermEvent::Title(s) => HostTermEvent::Title(s),
+                    TermEvent::Bell => HostTermEvent::Bell,
+                    TermEvent::Notify { title, body } => HostTermEvent::Notify { title, body },
+                    TermEvent::Progress(p) => HostTermEvent::Progress(p),
+                    TermEvent::Exit(c) => HostTermEvent::Exit(c),
+                    TermEvent::ClipboardStore(s) => HostTermEvent::ClipboardStore(s),
+                    TermEvent::ClipboardStoreBlocked { .. } => HostTermEvent::ClipboardStoreBlocked,
+                    TermEvent::CwdChanged(p) => HostTermEvent::CwdChanged(HostPath::Local(p)),
                 })
                 .collect(),
             HostTerminal::Remote { t, frames, started } => {
@@ -110,6 +113,8 @@ impl HostTerminal {
                             }
                             RemoteTermEvent::Title(s) => HostTermEvent::Title(s),
                             RemoteTermEvent::Bell => HostTermEvent::Bell,
+                            RemoteTermEvent::Notify { title, body } => HostTermEvent::Notify { title, body },
+                            RemoteTermEvent::Progress(p) => HostTermEvent::Progress(p),
                             RemoteTermEvent::Exit(c) => HostTermEvent::Exit(c),
                             RemoteTermEvent::ClipboardStore(s) => HostTermEvent::ClipboardStore(s),
                             RemoteTermEvent::ClipboardStoreBlocked { .. } => HostTermEvent::ClipboardStoreBlocked,
@@ -143,6 +148,15 @@ impl HostTerminal {
         match self {
             HostTerminal::Local(t) => t.set_visibility(v),
             HostTerminal::Remote { t, .. } => t.set_visibility(v),
+        }
+    }
+
+    /// A terminal with `notify`: whether it wakes the window for a title while hidden
+    /// (while a list showing its row is on screen). An ordinary terminal ignores it.
+    pub fn set_title_wakes(&mut self, on: bool) {
+        match self {
+            HostTerminal::Local(t) => t.set_title_wakes(on),
+            HostTerminal::Remote { t, .. } => t.set_title_wakes(on),
         }
     }
 
@@ -310,5 +324,74 @@ impl HostTerminal {
                 true
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    /// Kills the child when a test fails half way.
+    struct H(HostTerminal, Arc<AtomicUsize>);
+    impl Drop for H {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("kill").arg("-9").arg(self.0.pid().to_string()).stderr(std::process::Stdio::null()).status();
+        }
+    }
+
+    fn spawn(script: &str, notify: bool) -> H {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        let cfg = ferrum_term::TerminalConfig { shell: Some("/bin/sh".into()), args: vec!["-c".into(), script.into()], notify, ..Default::default() };
+        let t = HostTerminal::spawn_local(cfg, Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("spawn");
+        H(t, wakes)
+    }
+
+    /// Waits for the program to end without polling, then takes everything it reported.
+    fn run(h: &mut H) -> Vec<HostTermEvent> {
+        let HostTerminal::Local(t) = &h.0 else { unreachable!() };
+        let end = Instant::now() + Duration::from_secs(20);
+        while !t.is_exited() {
+            assert!(Instant::now() < end, "timeout waiting for the exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut out = Vec::new();
+        while !out.iter().any(|e| matches!(e, HostTermEvent::Exit(_))) {
+            assert!(Instant::now() < end, "no exit event: {out:?}");
+            out.extend(h.0.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        out
+    }
+
+    const SIGNALS: &str = r"printf 'hello\n\033]9;zq7canary-screen\007\033]9;4;1;50\007\033]777;notify;T;zq7canary-screen\007\033]2;a title\007'";
+
+    /// The integrated terminal (no `notify`) reports what it always reported: no
+    /// notification, no progress; a hidden one wakes the window no more than for plain output.
+    #[test]
+    fn an_ordinary_local_terminal_reports_no_notification_and_no_extra_wake() {
+        let mut plain = spawn(r"printf 'hello\n\033]2;a title\007'", false);
+        plain.0.set_visibility(Visibility::Hidden);
+        let mut signals = spawn(SIGNALS, false);
+        signals.0.set_visibility(Visibility::Hidden);
+        let (a, b) = (run(&mut plain), run(&mut signals));
+        assert_eq!(a, vec![HostTermEvent::Title("a title".into()), HostTermEvent::Exit(Some(0))]);
+        assert_eq!(b, a);
+        assert!(signals.1.load(Ordering::SeqCst) <= plain.1.load(Ordering::SeqCst), "{:?} {:?}", signals.1, plain.1);
+    }
+
+    /// A terminal that asked for `notify` (a terminal agent) passes both through `poll`.
+    #[test]
+    fn a_notify_terminal_reports_notify_and_progress() {
+        let mut h = spawn(SIGNALS, true);
+        let ev = run(&mut h);
+        assert!(ev.contains(&HostTermEvent::Notify { title: "T".into(), body: "zq7canary-screen".into() }), "{ev:?}");
+        assert!(ev.contains(&HostTermEvent::Progress(ferrum_term::Progress::Working)), "{ev:?}");
     }
 }

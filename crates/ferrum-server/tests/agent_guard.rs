@@ -90,7 +90,8 @@ fn empty_gate() -> Option<AgentGateW> {
 
 fn open(t: &T, name: &str, user: bool, args: &[&str], gate: Option<AgentGateW>) -> OpenAgentChild {
     OpenAgentChild {
-        program: AgentProgramW { name: name.into(), user_defined: user },
+        // `terminal` added: a new trailing field of `AgentProgramW` (terminal agents)
+        program: AgentProgramW { name: name.into(), user_defined: user, terminal: false },
         expect: None,
         args: args.iter().map(|a| Bytes(a.as_bytes().to_vec())).collect(),
         env: vec![],
@@ -202,7 +203,8 @@ fn only_allow_listed_environment_variables_reach_the_agent() {
         ("BASH_ENV".into(), "/tmp/x.sh".into()),
         ("FOO".into(), "bar".into()),
     ];
-    o.env_programs = vec![("CODEX_PATH".into(), AgentProgramW { name: "codex".into(), user_defined: false }), ("LD_PRELOAD".into(), AgentProgramW { name: "codex".into(), user_defined: false })];
+    // `terminal` added: a new trailing field of `AgentProgramW` (terminal agents)
+    o.env_programs = vec![("CODEX_PATH".into(), AgentProgramW { name: "codex".into(), user_defined: false, terminal: false }), ("LD_PRELOAD".into(), AgentProgramW { name: "codex".into(), user_defined: false, terminal: false })];
     let out = run(&h, o).unwrap();
     assert_eq!(out.trim(), format!("LD= NO= PS= BE= FOO= CX={}", t.bin.join("codex").display()), "{out}");
     drop(h);
@@ -224,7 +226,8 @@ fn a_user_defined_program_must_be_an_absolute_path_outside_the_folder() {
     assert!(r.is_err(), "inside the folder: {r:?}");
     assert_eq!(run(&h, open(&t, "/bin/sh", true, &["-c", "echo ok"], empty_gate())).unwrap().trim(), "ok");
     // the resolve request follows the same rule
-    let res = h.resolve(&AgentProgramW { name: "sh".into(), user_defined: true });
+    // `terminal` added: a new trailing field of `AgentProgramW` (terminal agents)
+    let res = h.resolve(&AgentProgramW { name: "sh".into(), user_defined: true, terminal: false });
     assert!(res.as_ref().is_err_and(|e| e.0), "refused: {res:?}");
     drop(h);
     t.e.finish();

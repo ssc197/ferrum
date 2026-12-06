@@ -83,7 +83,12 @@
 /// `GitWorktreesDone` on the git channel carry one JSON request of
 /// `ferrum_workspace::git::worktrees::ops` and its answer. Without it the section says to
 /// reconnect to update the server.
-pub const PROTOCOL_VERSION: u16 = 16;
+/// 17 = terminal agents (additive, behind [`CAP_TERMINAL_AGENTS`]): `OpenTerminal.agent_host` /
+/// `expect` / `gate` / `notify`, `AgentProgramW.terminal`, `TermEventW` kinds 6 (notification,
+/// with `TermEventW.title`) and 7 (progress), `TermVisibility` values 3 / 4 (hidden with /
+/// without title wakes). Nothing branches on this number: the client checks the capability,
+/// the server the fields.
+pub const PROTOCOL_VERSION: u16 = 17;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -122,6 +127,13 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_SCRATCH,
     CAP_GIT_WORKTREES,
 ];
+
+/// Terminal agents (see [`PROTOCOL_VERSION`]): the server applies the agent rules to an `OpenTerminal` with
+/// `agent_host`, sends notification and progress events for one with `notify`, and resolves
+/// `AgentProgramW { terminal: true }`. Not in [`CAPABILITIES`] until the server applies those
+/// rules: a client sends none of
+/// the new fields or values to a server that does not list it.
+pub const CAP_TERMINAL_AGENTS: &str = "terminal-agents";
 
 /// The git channel runs worktree requests (`GitWorktrees`, protocol 16).
 pub const CAP_GIT_WORKTREES: &str = "git-worktrees";

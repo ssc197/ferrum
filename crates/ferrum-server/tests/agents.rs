@@ -60,7 +60,8 @@ fn rp_of(p: &Path) -> RemotePath {
 }
 
 fn prog(name: &str, user: bool) -> AgentProgramW {
-    AgentProgramW { name: name.into(), user_defined: user }
+    // `terminal` added: a new trailing field of `AgentProgramW` (terminal agents)
+    AgentProgramW { name: name.into(), user_defined: user, terminal: false }
 }
 
 fn sh(t: &T, code: &str, gate: Option<AgentGateW>) -> OpenAgentChild {

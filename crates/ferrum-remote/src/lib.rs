@@ -50,7 +50,7 @@ pub use ferrum_remote_proto::msg::Msg;
 pub use finder::{RemoteFileMatches, RemoteFinder, RemoteLineMatch, RemoteMatch, RemoteReplace, RemoteReplaceOutcome, RemoteSearch, RemoteSearchEvent, RemoteSearchHandle};
 pub use git::{RemoteGit, RemoteGitEvent, RemoteGitStatus, RemoteRepoInfo, RemoteRepoState};
 pub use lsp::{RemoteLsp, RemoteManagerEvent, RemoteServerKey, RemoteSupervisionEvent};
-pub use term::{RemoteTermEvent, RemoteTerminal, RemoteTerminalConfig};
+pub use term::{RemoteTermAgent, RemoteTermEvent, RemoteTerminal, RemoteTerminalConfig};
 pub use tree::{RemoteEntry, RemoteFileTree, RemoteOpOutcome};
 pub use watch::{RemoteFsEvent, RemoteWatcher};
 

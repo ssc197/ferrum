@@ -627,6 +627,8 @@ impl TerminalView {
                     HostTermEvent::CwdChanged(p) => tab.cwd = Some(p),
                     HostTermEvent::ClipboardStoreBlocked => surface::clipboard_blocked(wb, &mut self.osc52_notified),
                     HostTermEvent::ClipboardStore(_) => {}
+                    // the panel's terminals never set `notify`; a terminal agent's chat reads these
+                    HostTermEvent::Notify { .. } | HostTermEvent::Progress(_) => {}
                 }
             }
         }

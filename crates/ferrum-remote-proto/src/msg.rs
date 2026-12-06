@@ -136,10 +136,22 @@ record! {
     }
 }
 record! { pub struct LspServerStatusW { server: ServerKeyW, status: u8, reason: u8 } }
+/// The most bytes of program text one terminal event carries to the UI: a title, or a
+/// notification's title and body together. The bound of the local path (`ferrum-term` keeps
+/// titles of at most 4096 bytes and drops a longer notification whole); a client holds a
+/// server to it.
+pub const TERM_TEXT_MAX: usize = 4096;
 record! {
     /// `kind`: 0 title, 1 bell, 2 exit (`code`), 3 clipboard store (`text`),
-    /// 4 clipboard blocked (`bytes`), 5 cwd changed (`path`).
+    /// 4 clipboard blocked (`bytes`), 5 cwd changed (`path`); with the capability
+    /// `terminal-agents`, only for an `OpenTerminal` with `notify`: 6 notification (`text`
+    /// the body, `title`), 7 progress (`bytes`: 0 clear, 1 working, 2 error, 4 paused).
+    /// An older client skips the kinds it does not know.
     pub struct TermEventW { kind: u8, text: String, code: Option<i32>, bytes: u64, path: Option<RemotePath> }
+    ext {
+        /// Kind 6: the notification's title (may be empty).
+        title: String = String::new(),
+    }
 }
 record! {
     /// One changed viewport row: `cells` is the run encoding of `ferrum-remote-proto::term`.
@@ -323,6 +335,20 @@ record! {
         scrollback: u32,
         osc52: u8,
         visibility: u8,
+    }
+    ext {
+        /// Capability `terminal-agents`: the agent host channel of this connection whose
+        /// folder and trust a terminal agent gets; non-zero makes this terminal a terminal
+        /// agent, started only under the server's agent rules.
+        /// A client sends it only to a server with the capability: an older one
+        /// ignores the field and would start a plain terminal.
+        agent_host: u32 = 0,
+        /// The real program the user was shown; a different resolution is refused.
+        expect: Option<RemotePath> = None,
+        /// The project-configuration decision for this start (required with `agent_host`).
+        gate: Option<AgentGateW> = None,
+        /// Report notifications and progress (event kinds 6 and 7).
+        notify: bool = false,
     }
 }
 record! { pub struct Opened { pid: u32, info: String } }
@@ -646,6 +672,11 @@ record! {
     /// accepts only the names it knows) or the `command` of a user-defined agent, which
     /// the client took from the USER settings layer (never a workspace's).
     pub struct AgentProgramW { name: String, user_defined: bool }
+    ext {
+        /// Capability `terminal-agents`: a terminal agent's `command`; `AgentResolve`
+        /// resolves a bare name with the terminal-agent policy. Nothing is run.
+        terminal: bool = false,
+    }
 }
 record! {
     /// The project-configuration decision the client holds for a spawn: the launch

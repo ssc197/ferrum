@@ -34,7 +34,8 @@ fn the_new_requests_round_trip_and_carry_their_id() {
     assert_eq!(q.request_id(), Some(4));
     let a = Msg::ScratchMade(msg::ScratchMade { id: 4, path: Some(p("/home/u/.local/share/ferrum/scratch/20261201-0a1b2c")), error: String::new() });
     assert_eq!(Msg::decode(&a.encode()), a);
-    let q = Msg::AgentFind(msg::AgentFind { id: 5, programs: vec![msg::AgentProgramW { name: "claude".into(), user_defined: false }] });
+    // `terminal` added (terminal agents: a new trailing field of `AgentProgramW`)
+    let q = Msg::AgentFind(msg::AgentFind { id: 5, programs: vec![msg::AgentProgramW { name: "claude".into(), user_defined: false, terminal: false }] });
     assert_eq!(Msg::decode(&q.encode()), q);
     assert_eq!(q.request_id(), Some(5));
     let a = Msg::AgentFound(msg::AgentFound { id: 5, found: vec![true] });

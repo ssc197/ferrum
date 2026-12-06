@@ -454,7 +454,7 @@ fn routine(sh: &HostShared, json: &str, stop: &AtomicBool) -> serde_json::Value 
         ferrum_agent::routines::AgentKind::Claude => "claude",
         ferrum_agent::routines::AgentKind::Codex => "codex",
     };
-    let found = match resolve_program(&AgentProgramW { name: name.to_string(), user_defined: false }, std::slice::from_ref(&sh.root)) {
+    let found = match resolve_program(&AgentProgramW { name: name.to_string(), user_defined: false, terminal: false }, std::slice::from_ref(&sh.root)) {
         Ok(f) => f,
         Err((_, e)) => return fail(e),
     };
@@ -496,7 +496,7 @@ fn routine(sh: &HostShared, json: &str, stop: &AtomicBool) -> serde_json::Value 
 fn customize(sh: &HostShared, req: &ferrum_agent::customize::ops::Request) -> serde_json::Value {
     let resolve = |name: &str, roots: &[PathBuf]| -> Result<Vec<OsString>, (bool, String)> {
         let builtin = ferrum_agent::registry::BUILTIN_PROGRAMS.contains(&name);
-        let p = AgentProgramW { name: name.to_string(), user_defined: false };
+        let p = AgentProgramW { name: name.to_string(), user_defined: false, terminal: false };
         if builtin {
             return resolve_program(&p, roots).map(|f| f.launch);
         }

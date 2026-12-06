@@ -815,6 +815,17 @@ impl Chan {
         Chan { conn: conn.clone(), id, link, q, closed: AtomicBool::new(false), sent: AtomicU64::new(0) }
     }
 
+    /// A channel that was never opened (nothing is sent, nothing registered, nothing
+    /// arrives): for a proxy that refuses to open on this server.
+    pub fn detached(conn: &Connection, waker: Waker) -> Chan {
+        let q = Arc::new(ChanQueue { q: Mutex::new(QState::default()), waker });
+        Chan { conn: conn.clone(), id: u32::MAX, link: None, q, closed: AtomicBool::new(true), sent: AtomicU64::new(0) }
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.id == u32::MAX && self.link.is_none()
+    }
+
     pub fn new_queue(waker: Waker) -> Arc<ChanQueue> {
         Arc::new(ChanQueue { q: Mutex::new(QState::default()), waker })
     }

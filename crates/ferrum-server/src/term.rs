@@ -148,7 +148,7 @@ impl TermSvc {
             .poll()
             .into_iter()
             .filter_map(|e| {
-                let mut w = TermEventW { kind: 0, text: String::new(), code: None, bytes: 0, path: None };
+                let mut w = TermEventW { kind: 0, text: String::new(), code: None, bytes: 0, path: None, title: String::new() };
                 match e {
                     TermEvent::Title(s) => w.text = s,
                     TermEvent::Bell => w.kind = 1,

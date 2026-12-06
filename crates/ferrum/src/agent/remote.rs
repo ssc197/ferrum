@@ -83,7 +83,7 @@ fn stamp_in(s: &AgentStampW) -> Stamp {
 }
 
 fn program_w(p: &ProgramRef) -> AgentProgramW {
-    AgentProgramW { name: p.name.clone(), user_defined: p.user_defined }
+    AgentProgramW { name: p.name.clone(), user_defined: p.user_defined, terminal: false }
 }
 
 /// What the server said about one path.

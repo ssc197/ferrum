@@ -10,13 +10,13 @@
 
 use crate::conn::{Chan, Connection};
 use crate::Waker;
-use ferrum_remote_proto::msg::{self, Msg};
+use ferrum_remote_proto::msg::{self, Msg, TERM_TEXT_MAX};
 use ferrum_remote_proto::term::{ColorW, decode_row};
 use ferrum_remote_proto::wire::Bytes;
 use ferrum_remote_proto::RemotePath;
 use ferrum_term::{
-    Cell, CellFlags, CursorShape, KeyModes, MouseButton, MouseEvent, MouseKind, Osc52Policy, Palette, RenderBuf, SearchDirection, SelectionKind,
-    TermColor, TermKey, TermMods, Visibility, encode_key,
+    Cell, CellFlags, CursorShape, KeyModes, MouseButton, MouseEvent, MouseKind, Osc52Policy, Palette, Progress, RenderBuf, SearchDirection,
+    SelectionKind, TermColor, TermKey, TermMods, Visibility, encode_key,
 };
 
 /// Input queued beyond this is refused by `try_write` (the local terminal's cap).
@@ -28,17 +28,48 @@ pub struct RemoteTerminalConfig {
     pub args: Vec<String>,
     pub cwd: Option<RemotePath>,
     pub env: Vec<(String, String)>,
+    /// Ask the server for notifications and progress ([`RemoteTermEvent::Notify`],
+    /// [`RemoteTermEvent::Progress`]; capability `terminal-agents`). Only a terminal that asked
+    /// reports them.
+    pub notify: bool,
+    /// Start a terminal agent under the server's agent rules (capability `terminal-agents`).
+    pub agent: Option<RemoteTermAgent>,
     pub cols: u16,
     pub rows: u16,
     pub scrollback_lines: usize,
     pub osc52: Osc52Policy,
 }
 
+/// What makes a remote terminal a terminal agent
+#[derive(Clone, Debug)]
+pub struct RemoteTermAgent {
+    /// The agent host channel whose folder and trust the program gets.
+    pub host: u32,
+    /// The real program the user was shown.
+    pub expect: Option<RemotePath>,
+    pub gate: msg::AgentGateW,
+}
+
+/// Why a terminal agent or a terminal with `notify` does not start on a server without the
+/// capability `terminal-agents` (nothing is sent to it).
+pub const NO_CAPABILITY: &str = "Reconnect to update the Ferrum server to use terminal agents here.";
+
 impl Default for RemoteTerminalConfig {
     /// As `TerminalConfig::default()`: the server's default shell, 80x24, 10 000 lines of
     /// scrollback, OSC 52 denied.
     fn default() -> Self {
-        RemoteTerminalConfig { shell: None, args: Vec::new(), cwd: None, env: Vec::new(), cols: 80, rows: 24, scrollback_lines: 10_000, osc52: Osc52Policy::Deny }
+        RemoteTerminalConfig {
+            shell: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            notify: false,
+            agent: None,
+            cols: 80,
+            rows: 24,
+            scrollback_lines: 10_000,
+            osc52: Osc52Policy::Deny,
+        }
     }
 }
 
@@ -48,6 +79,12 @@ pub enum RemoteTermEvent {
     Started { pid: u32 },
     Title(String),
     Bell,
+    /// Only for a terminal started with `notify`: the program's notification (at most
+    /// [`TERM_TEXT_MAX`] bytes together; a longer one is dropped). At most one per poll, the
+    /// newest.
+    Notify { title: String, body: String },
+    /// Only for a terminal started with `notify`: a progress state, when it changed.
+    Progress(Progress),
     Exit(Option<i32>),
     ClipboardStore(String),
     ClipboardStoreBlocked { bytes: usize },
@@ -68,6 +105,90 @@ pub struct RemoteTerminal {
     osc52: Osc52Policy,
     visibility: Visibility,
     failed: bool,
+    events: EventMap,
+    /// Hidden with title wakes (`set_title_wakes`; only for a terminal with `notify`).
+    title_wakes: bool,
+    /// Not opened (a server without the capability): why, until reported once by `poll`.
+    refused: Option<String>,
+}
+
+/// How the events of `TermEvents` become [`RemoteTermEvent`]s: bounded, and kinds 6 and 7
+/// only for a terminal that asked for them.
+#[derive(Debug, Default)]
+struct EventMap {
+    notify: bool,
+    last_progress: Option<Progress>,
+    /// Where this poll's notification is in its output (a newer one replaces it).
+    note_at: Option<usize>,
+}
+
+impl EventMap {
+    fn begin(&mut self) {
+        self.note_at = None;
+    }
+
+    /// Appends one `TermEvents`' events to `out`; true when one of them was the exit.
+    fn take(&mut self, events: Vec<msg::TermEventW>, out: &mut Vec<RemoteTermEvent>) -> bool {
+        let mut exited = false;
+        for e in events {
+            out.push(match e.kind {
+                0 => RemoteTermEvent::Title(cut(e.text, TERM_TEXT_MAX)),
+                1 => RemoteTermEvent::Bell,
+                6 if self.notify => {
+                    if e.title.len() + e.text.len() > TERM_TEXT_MAX {
+                        continue;
+                    }
+                    let n = RemoteTermEvent::Notify { title: e.title, body: e.text };
+                    match self.note_at {
+                        Some(i) => out[i] = n,
+                        None => {
+                            self.note_at = Some(out.len());
+                            out.push(n);
+                        }
+                    }
+                    continue;
+                }
+                7 if self.notify => {
+                    let p = match e.bytes {
+                        0 => Progress::Clear,
+                        1 => Progress::Working,
+                        2 => Progress::Error,
+                        4 => Progress::Paused,
+                        _ => continue,
+                    };
+                    if self.last_progress == Some(p) {
+                        continue;
+                    }
+                    self.last_progress = Some(p);
+                    RemoteTermEvent::Progress(p)
+                }
+                2 => {
+                    exited = true;
+                    RemoteTermEvent::Exit(e.code)
+                }
+                3 => RemoteTermEvent::ClipboardStore(e.text),
+                4 => RemoteTermEvent::ClipboardStoreBlocked { bytes: e.bytes.min(usize::MAX as u64) as usize },
+                5 => match e.path {
+                    Some(p) => RemoteTermEvent::CwdChanged(p),
+                    None => continue,
+                },
+                _ => continue,
+            });
+        }
+        exited
+    }
+}
+
+/// `s` cut to at most `max` bytes at a character boundary.
+fn cut(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut at = max;
+        while !s.is_char_boundary(at) {
+            at -= 1;
+        }
+        s.truncate(at);
+    }
+    s
 }
 
 fn color(c: ColorW) -> TermColor {
@@ -93,7 +214,16 @@ fn button_out(b: MouseButton) -> u8 {
 }
 
 impl RemoteTerminal {
+    /// A terminal agent or a terminal with `notify` opens only on a server that lists
+    /// `terminal-agents`; on any other (also one not connected yet) nothing is sent and the
+    /// first `poll` reports [`RemoteTermEvent::Failed`] with [`NO_CAPABILITY`].
     pub fn spawn(conn: &Connection, cfg: RemoteTerminalConfig, waker: Waker) -> RemoteTerminal {
+        let wants = cfg.notify || cfg.agent.is_some();
+        let refused = (wants && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_AGENTS)).then(|| NO_CAPABILITY.to_string());
+        let (agent_host, expect, gate) = match cfg.agent {
+            Some(a) => (a.host, a.expect, Some(a.gate)),
+            None => (0, None, None),
+        };
         let open = msg::OpenTerminal {
             shell: cfg.shell,
             args: cfg.args,
@@ -104,11 +234,27 @@ impl RemoteTerminal {
             scrollback: cfg.scrollback_lines.min(u32::MAX as usize) as u32,
             osc52: cfg.osc52 as u8,
             visibility: 0,
+            agent_host,
+            expect,
+            gate,
+            notify: cfg.notify,
         };
-        let chan = Chan::open(conn, Msg::OpenTerminal(open), waker, None);
+        let chan = if refused.is_some() { Chan::detached(conn, waker) } else { Chan::open(conn, Msg::OpenTerminal(open), waker, None) };
         let mut mirror = RenderBuf::new();
         resize_buf(&mut mirror, cfg.cols.max(2) as usize, cfg.rows.max(1) as usize);
-        RemoteTerminal { chan, mirror, pid: 0, exited: false, frame_gen: 0, osc52: cfg.osc52, visibility: Visibility::Visible, failed: false }
+        RemoteTerminal {
+            chan,
+            mirror,
+            pid: 0,
+            exited: false,
+            frame_gen: 0,
+            osc52: cfg.osc52,
+            visibility: Visibility::Visible,
+            failed: false,
+            events: EventMap { notify: cfg.notify, ..EventMap::default() },
+            title_wakes: false,
+            refused,
+        }
     }
 
     /// Shell pid inside the distro (0 until [`RemoteTermEvent::Started`]).
@@ -125,7 +271,36 @@ impl RemoteTerminal {
     pub fn set_visibility(&mut self, v: Visibility) {
         if v != self.visibility {
             self.visibility = v;
-            self.chan.send(msg::TermVisibility { v: v as u8 });
+            self.chan.send(msg::TermVisibility { v: self.visibility_value() });
+        }
+    }
+
+    /// `TermVisibility`'s value: 0 to 2 as [`Visibility`]; for a terminal with `notify`
+    /// (opened only on a server with `terminal-agents`), hidden is 3 with title wakes and 4
+    /// without.
+    fn visibility_value(&self) -> u8 {
+        match self.visibility {
+            Visibility::Hidden if self.events.notify => {
+                if self.title_wakes {
+                    3
+                } else {
+                    4
+                }
+            }
+            v => v as u8,
+        }
+    }
+
+    /// Whether a hidden terminal wakes the window for a title (`Terminal::set_title_wakes`):
+    /// for a terminal with `notify` only (an ordinary terminal sends nothing); sent while
+    /// hidden, otherwise kept for the next hide.
+    pub fn set_title_wakes(&mut self, on: bool) {
+        if !self.events.notify || on == self.title_wakes {
+            return;
+        }
+        self.title_wakes = on;
+        if self.visibility == Visibility::Hidden {
+            self.chan.send(msg::TermVisibility { v: self.visibility_value() });
         }
     }
     pub fn visibility(&self) -> Visibility {
@@ -149,7 +324,13 @@ impl RemoteTerminal {
     /// Apply received frames to the mirror; return the events. Acknowledges each frame.
     pub fn poll(&mut self) -> Vec<RemoteTermEvent> {
         let mut out = Vec::new();
+        if let Some(why) = self.refused.take() {
+            self.failed = true;
+            self.exited = true;
+            out.push(RemoteTermEvent::Failed(why));
+        }
         let mut last_seq = None;
+        self.events.begin();
         for m in self.chan.drain() {
             match m {
                 Msg::Opened(o) => {
@@ -161,22 +342,8 @@ impl RemoteTerminal {
                     self.apply(f);
                 }
                 Msg::TermEvents(e) => {
-                    for e in e.events {
-                        out.push(match e.kind {
-                            0 => RemoteTermEvent::Title(e.text),
-                            1 => RemoteTermEvent::Bell,
-                            2 => {
-                                self.exited = true;
-                                RemoteTermEvent::Exit(e.code)
-                            }
-                            3 => RemoteTermEvent::ClipboardStore(e.text),
-                            4 => RemoteTermEvent::ClipboardStoreBlocked { bytes: e.bytes.min(usize::MAX as u64) as usize },
-                            5 => match e.path {
-                                Some(p) => RemoteTermEvent::CwdChanged(p),
-                                None => continue,
-                            },
-                            _ => continue,
-                        });
+                    if self.events.take(e.events, &mut out) {
+                        self.exited = true;
                     }
                 }
                 Msg::TermQueryReply(r) => {
@@ -397,6 +564,10 @@ impl RemoteTerminal {
 
     fn query(&self, kind: u8, row: usize, col: usize, text: &str, backward: bool) -> u64 {
         let id = self.chan.conn.next_id();
+        if self.chan.is_detached() {
+            // never opened: no deadline armed on a channel that does not exist (no answer)
+            return id;
+        }
         self.chan.request(id, msg::TermQuery { id, kind, row: row as u32, col: col as u32, text: text.to_string(), backward });
         id
     }
@@ -430,4 +601,260 @@ fn resize_buf(b: &mut RenderBuf, cols: usize, rows: usize) {
     b.dirty = vec![true; rows];
     b.selection = vec![None; rows];
     b.all_dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_remote_proto::frame::CONTROL;
+    use ferrum_remote_proto::msg::TermEventW;
+    use ferrum_remote_proto::version::{CAP_TERMINAL_AGENTS, MIN_COMPATIBLE, PROTOCOL_VERSION};
+    use ferrum_remote_proto::{Handler, Link, LinkOptions};
+    use ferrum_term::Progress;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn ev(kind: u8, text: &str, bytes: u64, title: &str) -> TermEventW {
+        TermEventW { kind, text: text.into(), code: None, bytes, path: None, title: title.into() }
+    }
+
+    fn map(notify: bool, events: Vec<TermEventW>) -> Vec<RemoteTermEvent> {
+        let mut m = EventMap { notify, ..EventMap::default() };
+        let mut out = Vec::new();
+        m.begin();
+        m.take(events, &mut out);
+        out
+    }
+
+    #[test]
+    fn an_unknown_event_kind_is_skipped() {
+        let out = map(true, vec![ev(0, "t", 0, ""), ev(9, "zq7canary-screen", 0, "x"), ev(8, "", 0, ""), ev(255, "", 0, ""), ev(1, "", 0, "")]);
+        assert_eq!(out, vec![RemoteTermEvent::Title("t".into()), RemoteTermEvent::Bell]);
+    }
+
+    #[test]
+    fn kind_6_becomes_notify() {
+        let out = map(true, vec![ev(6, "build finished, waiting for input", 0, "Gemini")]);
+        assert_eq!(out, vec![RemoteTermEvent::Notify { title: "Gemini".into(), body: "build finished, waiting for input".into() }]);
+    }
+
+    /// An ordinary terminal (it did not ask for `notify`) never reports a notification or a
+    /// progress state, whatever the server sends.
+    #[test]
+    fn kinds_6_and_7_are_skipped_for_a_terminal_that_did_not_ask() {
+        let out = map(false, vec![ev(6, "zq7canary-screen", 0, "t"), ev(7, "", 1, ""), ev(0, "title", 0, "")]);
+        assert_eq!(out, vec![RemoteTermEvent::Title("title".into())]);
+    }
+
+    #[test]
+    fn kind_7_becomes_progress_on_change_only() {
+        let out = map(true, vec![ev(7, "", 1, ""), ev(7, "", 1, ""), ev(7, "", 2, ""), ev(7, "", 4, ""), ev(7, "", 4, ""), ev(7, "", 0, ""), ev(7, "", 3, ""), ev(7, "", 1 << 40, "")]);
+        assert_eq!(
+            out,
+            vec![
+                RemoteTermEvent::Progress(Progress::Working),
+                RemoteTermEvent::Progress(Progress::Error),
+                RemoteTermEvent::Progress(Progress::Paused),
+                RemoteTermEvent::Progress(Progress::Clear),
+            ]
+        );
+    }
+
+    /// A flood of notifications in one poll is one event, the newest (as `ferrum-term` keeps one
+    /// pending), also across several `TermEvents` messages.
+    #[test]
+    fn a_flood_of_notifications_is_one_notify() {
+        let mut m = EventMap { notify: true, ..EventMap::default() };
+        let mut out = Vec::new();
+        m.begin();
+        m.take((0..10_000).map(|i| ev(6, &format!("n{i}"), 0, "")).collect(), &mut out);
+        m.take(vec![ev(1, "", 0, ""), ev(6, "last", 0, "T")], &mut out);
+        assert_eq!(out, vec![RemoteTermEvent::Notify { title: "T".into(), body: "last".into() }, RemoteTermEvent::Bell]);
+        // the next poll starts afresh
+        let mut out = Vec::new();
+        m.begin();
+        m.take(vec![ev(6, "again", 0, "")], &mut out);
+        assert_eq!(out, vec![RemoteTermEvent::Notify { title: String::new(), body: "again".into() }]);
+    }
+
+    /// The local path's bound (`ferrum-term`: at most 4096 bytes of title and body together)
+    /// holds on the wire: a longer notification is dropped whole, never cut and shown.
+    #[test]
+    fn an_oversized_notification_is_dropped_whole() {
+        let ok = "a".repeat(TERM_TEXT_MAX - 1);
+        let out = map(true, vec![ev(6, &ok, 0, "t")]);
+        assert_eq!(out, vec![RemoteTermEvent::Notify { title: "t".into(), body: ok.clone() }]);
+        let out = map(true, vec![ev(6, &ok, 0, "tt"), ev(6, &"b".repeat(1 << 20), 0, ""), ev(6, "", 0, &"c".repeat(TERM_TEXT_MAX + 1))]);
+        // 2 + 4095, a mebibyte of body, 4097 of title: each dropped
+        assert_eq!(out, Vec::new());
+    }
+
+    /// A title longer than the local path keeps (4096 bytes) is cut there, at a character
+    /// boundary.
+    #[test]
+    fn a_long_title_is_cut_at_the_local_bound() {
+        let long = format!("{}é{}", "a".repeat(TERM_TEXT_MAX - 1), "z".repeat(1 << 16));
+        let out = map(false, vec![ev(0, &long, 0, "")]);
+        assert_eq!(out, vec![RemoteTermEvent::Title("a".repeat(TERM_TEXT_MAX - 1))]);
+        let short = "é".repeat(10);
+        assert_eq!(map(false, vec![ev(0, &short, 0, "")]), vec![RemoteTermEvent::Title(short)]);
+    }
+
+    // ---- against a minimal server: what each kind of server receives ----------------------
+
+    /// Answers `Hello` with `Welcome` (announcing `caps`) and records every message of a
+    /// service channel.
+    struct MiniServer {
+        caps: Vec<String>,
+        got: Mutex<Vec<Msg>>,
+    }
+
+    impl Handler for MiniServer {
+        fn message(&self, link: &Link, chan: u32, m: Msg, size: u32) {
+            link.consumed(chan, size);
+            match m {
+                Msg::Hello(_) => {
+                    link.send(
+                        CONTROL,
+                        &Msg::Welcome(msg::Welcome {
+                            proto: PROTOCOL_VERSION,
+                            min_compat: MIN_COMPATIBLE,
+                            build_id: "mini".into(),
+                            version: "0".into(),
+                            caps: self.caps.clone(),
+                            pid: 0,
+                            arch: "x86_64".into(),
+                            os: "test".into(),
+                        }),
+                    );
+                }
+                Msg::Ping(p) => {
+                    link.send(chan, &Msg::Pong(msg::Pong { id: p.id, payload: p.payload }));
+                }
+                m if chan != CONTROL => self.got.lock().unwrap().push(m),
+                _ => {}
+            }
+        }
+        fn closed(&self, _reason: &str) {}
+    }
+
+    struct Pair {
+        conn: Connection,
+        server: Arc<MiniServer>,
+        _link: Link,
+    }
+
+    fn connect(caps: &[&str]) -> Pair {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let server = Arc::new(MiniServer { caps: caps.iter().map(|c| c.to_string()).collect(), got: Mutex::new(Vec::new()) });
+        let link = Link::start(s.try_clone().unwrap(), s, server.clone(), LinkOptions::default()).unwrap();
+        let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "mini").unwrap();
+        let t = Instant::now();
+        while !conn.is_connected() {
+            conn.poll();
+            assert!(t.elapsed() < Duration::from_secs(10), "no handshake");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Pair { conn, server, _link: link }
+    }
+
+    /// Waits until the server got `n` messages (and a little more, to see nothing else comes).
+    fn got(p: &Pair, n: usize) -> Vec<Msg> {
+        let t = Instant::now();
+        while p.server.got.lock().unwrap().len() < n {
+            assert!(t.elapsed() < Duration::from_secs(10), "server got {:?}", p.server.got.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // a ping round trip: everything sent before it has arrived
+        assert!(p.conn.ping_blocking(1, Duration::from_secs(5)).is_some());
+        p.server.got.lock().unwrap().clone()
+    }
+
+    fn agent_cfg() -> RemoteTerminalConfig {
+        RemoteTerminalConfig {
+            shell: Some("gemini".into()),
+            cwd: Some(RemotePath::parse("/home/u/p").unwrap()),
+            notify: true,
+            agent: Some(RemoteTermAgent {
+                host: 3,
+                expect: Some(RemotePath::parse("/usr/bin/gemini").unwrap()),
+                gate: msg::AgentGateW { tag: "term:gemini terminal 00".into(), accepted: Some(Bytes(vec![1; 32])), once: false, decision: 0 },
+            }),
+            ..RemoteTerminalConfig::default()
+        }
+    }
+
+    /// A server without the capability never receives a terminal agent: an older server would
+    /// read the record without the trailing fields and start `shell` as a plain terminal, with
+    /// none of the agent rules. Nothing is sent; the terminal fails with the reason.
+    #[test]
+    fn an_agent_terminal_is_never_sent_to_a_server_without_the_capability() {
+        let p = connect(&["terminal"]);
+        for cfg in [agent_cfg(), RemoteTerminalConfig { agent: None, ..agent_cfg() }] {
+            let mut t = RemoteTerminal::spawn(&p.conn, cfg, Arc::new(|| {}));
+            t.set_visibility(Visibility::Hidden);
+            t.set_title_wakes(true);
+            t.write(b"x");
+            t.request_selection_text();
+            let evs = t.poll();
+            assert_eq!(evs, vec![RemoteTermEvent::Failed(NO_CAPABILITY.into())]);
+            assert!(t.is_exited());
+            assert!(t.poll().is_empty(), "reported once");
+        }
+        assert_eq!(got(&p, 0), Vec::<Msg>::new());
+        assert_eq!(NO_CAPABILITY, "Reconnect to update the Ferrum server to use terminal agents here.");
+    }
+
+    #[test]
+    fn a_server_with_the_capability_receives_the_agent_fields() {
+        let p = connect(&["terminal", CAP_TERMINAL_AGENTS]);
+        let t = RemoteTerminal::spawn(&p.conn, agent_cfg(), Arc::new(|| {}));
+        let m = got(&p, 1);
+        let Msg::OpenTerminal(o) = &m[0] else { panic!("{m:?}") };
+        assert_eq!((o.agent_host, o.notify), (3, true));
+        assert_eq!(o.expect, Some(RemotePath::parse("/usr/bin/gemini").unwrap()));
+        assert_eq!(o.gate.as_ref().map(|g| g.tag.as_str()), Some("term:gemini terminal 00"));
+        drop(t);
+    }
+
+    /// An ordinary terminal sends what it sent before, on any server: no agent fields, no
+    /// `notify`, and only the visibility values 0 to 2 (`set_title_wakes` sends nothing).
+    #[test]
+    fn a_plain_terminal_sends_what_it_sent_before() {
+        for caps in [&["terminal"][..], &["terminal", CAP_TERMINAL_AGENTS][..]] {
+            let p = connect(caps);
+            let mut t = RemoteTerminal::spawn(&p.conn, RemoteTerminalConfig::default(), Arc::new(|| {}));
+            t.set_visibility(Visibility::Hidden);
+            t.set_title_wakes(true);
+            t.set_visibility(Visibility::Throttled);
+            t.set_title_wakes(false);
+            t.set_visibility(Visibility::Hidden);
+            let m = got(&p, 4);
+            let Msg::OpenTerminal(o) = &m[0] else { panic!("{m:?}") };
+            assert_eq!((o.agent_host, &o.expect, &o.gate, o.notify), (0, &None, &None, false));
+            let vis: Vec<u8> = m[1..].iter().map(|m| if let Msg::TermVisibility(v) = m { v.v } else { panic!("{m:?}") }).collect();
+            assert_eq!(vis, vec![2, 1, 2], "{caps:?}");
+        }
+    }
+
+    /// A terminal agent's title wakes travel as `TermVisibility` 3 / 4 (hidden with / without
+    /// title wakes), only while it is hidden; shown, the value is kept for the next hide.
+    #[test]
+    fn title_wakes_are_sent_as_hidden_with_or_without() {
+        let p = connect(&["terminal", CAP_TERMINAL_AGENTS]);
+        let mut t = RemoteTerminal::spawn(&p.conn, agent_cfg(), Arc::new(|| {}));
+        t.set_visibility(Visibility::Hidden);
+        t.set_title_wakes(true);
+        t.set_title_wakes(true);
+        t.set_title_wakes(false);
+        t.set_visibility(Visibility::Visible);
+        t.set_title_wakes(true);
+        t.set_visibility(Visibility::Hidden);
+        let m = got(&p, 6);
+        let vis: Vec<u8> = m[1..].iter().map(|m| if let Msg::TermVisibility(v) = m { v.v } else { panic!("{m:?}") }).collect();
+        assert_eq!(vis, vec![4, 3, 4, 0, 3]);
+    }
 }

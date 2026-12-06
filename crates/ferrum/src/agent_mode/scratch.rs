@@ -213,7 +213,7 @@ fn added_programs(wb: &Workbench) -> Vec<ferrum_remote::msg_types::AgentProgramW
         };
         for n in names {
             let r = ferrum_agent::registry::program_ref(n, false);
-            out.push(ferrum_remote::msg_types::AgentProgramW { name: r.name, user_defined: r.user_defined });
+            out.push(ferrum_remote::msg_types::AgentProgramW { name: r.name, user_defined: r.user_defined, terminal: false });
         }
     }
     out
