@@ -67,6 +67,41 @@
 //! such file (`check_key_item`), and keep it otherwise. The kept file is removed by the next
 //! "on" and at the first store open of a later run.
 //!
+//! # Every state a crash or a lost write leaves (crash, kill, power loss)
+//!
+//! Mirrored row by row by `every_state_and_what_each_entry_point_does` in
+//! `tests/protection.rs`. "Store" is an open with the store's item, "passphrase" an open with
+//! the passphrase; "load rule" is [`VaultFile::clear_pending_beside_passphrase`], which every
+//! open of a kind-2 `vault.bin` also runs; "recovery" is [`VaultFile::recover_with_passphrase`].
+//!
+//! | State: `vault.bin` / pending / kept / store item | How it arises | Store | Passphrase | Load rule | Recovery |
+//! |---|---|---|---|---|---|
+//! | kind 2 / none / none / none | a passphrase vault | `WrongKind` | opens | nothing | `Refused` |
+//! | kind 1 / none / none / K | a key-store vault | opens | `WrongKind` | nothing | `Refused` (the store opens it) |
+//! | kind 1 / kind 2 / none / K | "on" stopped before its commit | opens; that open removes the pending file | `WrongKind` | nothing | `Refused`: never promoted while the store opens the vault |
+//! | kind 1 / kind 2 / none / none | "on": the store delete reached the disk, the commit did not | `NoKey` | `WrongKind` | nothing | the pending file becomes `vault.bin`, the old one `vault.bin.damaged-<date>` |
+//! | kind 2 / kind 1 / kept / K2 | "off" stopped before its commit, or its commit lost | `WrongKind` | opens; removes the pending file and the (stale) kept file | removes the pending file (K2 then opens nothing; the mark removes its item at the Unlock) | `Refused` |
+//! | kind 1 / none / kept / K2 | "off" done | opens | `WrongKind` | nothing | `Refused` |
+//! | kind 1 / none / kept / none | "off": the commit reached the disk, K2's item did not | `NoKey` | `WrongKind` | nothing | the kept file becomes `vault.bin` (the vault as at the switch: keys saved after it are lost), the old one moved aside |
+//! | absent / kind 2 / none / any | a kill inside "on"'s replace | "no vault file" | "no vault file" | nothing | the pending file becomes `vault.bin`; no new vault is made meanwhile |
+//! | absent / none / kept / any | the kept file left alone (vault.bin lost) | "no vault file" | "no vault file" | nothing | the kept file becomes `vault.bin`; no new vault is made meanwhile |
+//! | kind 2 / kind 1 (planted) / none / X | a same-user program | `WrongKind` | opens; removes the planted file | removes it | `Refused` |
+//! | kind 1 / kind 1 / none / K' | a key rotation stopped after the store write | opens; finishes the rotation | `WrongKind` | nothing | `Refused` (the store opens the pending file) |
+//!
+//! Start Over ([`VaultFile::start_new`]) moves `vault.bin`, the pending and the kept file aside
+//! (`<name>.damaged-<date>`, one counter); it never deletes or reads them, and the caller asks
+//! [`VaultFile::unfinished`] first so that recovery is offered before it. `create_sealed`
+//! refuses while a passphrase pending file or a kept file is there.
+//!
+//! **When the kept file goes.** It is the only copy the passphrase opens after an "off" whose
+//! store write was lost, so it stays until one of these: (1) a store open of the new file
+//! succeeded in a **later run** (the service calls [`VaultFile::drop_kept`] then: by then the
+//! store write is known to have survived a restart); (2) a later "on" (its step 5); (3) a
+//! passphrase open of a kind-2 `vault.bin` of which it is an older copy (same header and key,
+//! same id, generation no higher: what a crash of "off" before its commit leaves); (4) Start
+//! Over moves it aside; (5) recovery makes it `vault.bin`. A kept file that is anything else
+//! (another vault's, another key, newer) is never removed by an open.
+//!
 //! ## For the later tasks
 //!
 //! * The service, for "off": run `settle_leftover` before "off" when
@@ -105,6 +140,7 @@ use std::io;
 use std::path::Path;
 
 use std::io::Read;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::{
@@ -119,6 +155,104 @@ use crate::secret::SecretValue;
 
 /// The passphrase form kept past the commit of "off".
 pub const KEPT_PASSPHRASE_FILE: &str = "vault.bin.passphrase-kept";
+
+/// `create_sealed`'s refusal beside an unfinished switch.
+pub(crate) const UNFINISHED: &str = "An unfinished change of the vault's protection is in the vault folder. Unlock with your passphrase to finish it, or choose Start Over.";
+
+/// Files of an unfinished switch beside `vault.bin` (headers only; no key, no store).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Unfinished {
+    /// `vault.bin.rekey` is there and is a passphrase file.
+    pub pending_passphrase: bool,
+    /// `vault.bin.rekey` is there and is a key-store file.
+    pub pending_key_store: bool,
+    /// `vault.bin.passphrase-kept` is there.
+    pub kept: bool,
+}
+
+/// The header of the vault-like file at `path` (no link followed; only the header's bytes
+/// read). `Ok(None)`: no such file; `Damaged`: not a vault header.
+fn header_at(path: &Path) -> Result<Option<Header>, VaultFileError> {
+    let mut f = match ferrum_platform::private::open_private_read(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut b = Vec::with_capacity(64);
+    (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b)?;
+    Header::parse(&b).map(|(h, _)| Some(h))
+}
+
+/// Move each of `names` (present in `dir`) aside as `<name>.damaged-<today>`, with one
+/// counter for all (`-2`, `-3`, ...) chosen so that no target exists; never replacing,
+/// never reading. Returns the new paths in the order of `names`. The lock is held.
+pub(crate) fn move_aside(dir: &Path, names: &[&str], today: &str, _held: &WriteLock) -> Result<Vec<PathBuf>, VaultFileError> {
+    for n in 1..1000 {
+        let suffix = if n == 1 { format!(".damaged-{today}") } else { format!(".damaged-{today}-{n}") };
+        let targets: Vec<PathBuf> = names.iter().map(|f| dir.join(format!("{f}{suffix}"))).collect();
+        if targets.iter().any(|t| std::fs::symlink_metadata(t).is_ok()) {
+            continue;
+        }
+        for (f, t) in names.iter().zip(&targets) {
+            ferrum_platform::fsx::rename_noreplace(&dir.join(f), t)?;
+            log::info!("vault: {f} moved aside as {}", t.display());
+        }
+        ferrum_platform::private::sync_dir(dir);
+        return Ok(targets);
+    }
+    Err(VaultFileError::Refused("too many damaged vault files are kept; remove some".into()))
+}
+
+/// Does the store item `item` open `vault.bin` or a key-store pending file in `dir`?
+/// Absent files do not; one that cannot be read is an error (no answer).
+fn item_opens_here(dir: &Path, item: &[u8]) -> Result<bool, VaultFileError> {
+    let Ok(key) = key_from_item(item) else { return Ok(false) };
+    for f in [VAULT_FILE, PENDING_REKEY_FILE] {
+        match read_file(&dir.join(f)) {
+            Ok((b, _)) => {
+                if let Ok((h, hlen)) = Header::parse(&b)
+                    && h.kind == KeyKind::KeyStore
+                    && unseal(&key, &b, hlen).is_ok()
+                {
+                    return Ok(true);
+                }
+            }
+            Err(VaultFileError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(VaultFileError::Damaged(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+/// Does the store item `item` open a key-store vault file in `dir` (one moved aside
+/// included) of another vault than `id`? A settle never deletes such an item: it may be the
+/// only key of that vault. An older copy of this same vault does not count. A folder that
+/// cannot be listed answers yes (the item is kept).
+fn opens_another_vault_here(dir: &Path, item: &[u8], id: Option<&str>) -> bool {
+    let Ok(key) = key_from_item(item) else { return false };
+    let Ok(rd) = std::fs::read_dir(dir) else { return true };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(VAULT_FILE) {
+            continue;
+        }
+        let path = dir.join(name);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+        let Ok((b, _)) = read_file(&path) else { continue };
+        if let Ok((h, hlen)) = Header::parse(&b)
+            && h.kind == KeyKind::KeyStore
+            && let Ok(p) = unseal(&key, &b, hlen)
+            && p.id.as_deref() != id
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// How a conversion ended when the file is already in its new form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +491,137 @@ enum End {
 }
 
 impl VaultFile {
+    /// Files of an unfinished switch beside `vault.bin` (headers only; no key, no store). A
+    /// pending file whose header does not read counts as neither kind.
+    pub fn unfinished(dir: &Path) -> Result<Unfinished, VaultFileError> {
+        let (pending_passphrase, pending_key_store) = match header_at(&dir.join(PENDING_REKEY_FILE)) {
+            Ok(Some(h)) => (h.kind == KeyKind::Passphrase, h.kind == KeyKind::KeyStore),
+            Ok(None) | Err(VaultFileError::Damaged(_)) => (false, false),
+            Err(e) => return Err(e),
+        };
+        let kept = std::fs::symlink_metadata(dir.join(KEPT_PASSPHRASE_FILE)).is_ok();
+        Ok(Unfinished { pending_passphrase, pending_key_store, kept })
+    }
+
+    /// 5.6 load rule: under `vault.lock`, read `vault.bin`'s header again; if it is kind 2, remove a pending file.
+    /// No key, no store. True when one was removed.
+    ///
+    /// Only a key-store (kind 1) pending file is removed: what a crashed "off" or a planted
+    /// file leaves, which must not stay readable through the store while the vault shows as
+    /// locked. A passphrase pending file is never removed here (it may be the only copy that
+    /// opens; Start Over moves it aside). The header is read only under the lock, so an "off"
+    /// that another process finishes meanwhile is seen.
+    pub fn clear_pending_beside_passphrase(dir: &Path) -> Result<bool, VaultFileError> {
+        let _held = WriteLock::take(dir)?;
+        #[cfg(feature = "test-hooks")]
+        test_hooks::run_after_lock();
+        if !matches!(header_at(&dir.join(VAULT_FILE)), Ok(Some(h)) if h.kind == KeyKind::Passphrase) {
+            return Ok(false);
+        }
+        let pending = dir.join(PENDING_REKEY_FILE);
+        if !matches!(header_at(&pending), Ok(Some(h)) if h.kind == KeyKind::KeyStore) {
+            return Ok(false);
+        }
+        std::fs::remove_file(&pending)?;
+        log::info!("vault: removed a key-store pending file beside a passphrase vault");
+        Ok(true)
+    }
+
+    /// Recovery. Only when `vault.bin` is absent, does not parse, or is kind 1, and no
+    /// store item (`ks`, and its legacy name) opens it or a key-store pending file (such a
+    /// vault is the store's, and a passphrase pending file beside it is what a crash before
+    /// "on"'s commit leaves; never promoted): open the kind-2 pending file, else the kept
+    /// file, with `pass` (both open: the higher generation); move a `vault.bin` that is there
+    /// aside as `vault.bin.damaged-<today>`; `replace_durable` the opened file to `vault.bin`;
+    /// read it back. `WrongKey` when neither opens: nothing moved. A kind-2 `vault.bin`, or
+    /// one the store opens: `Refused`.
+    ///
+    /// A file is taken only for what it is: a passphrase header (never a key-store file,
+    /// whatever its name), key derivation settings no heavier than a new vault's (checked
+    /// before deriving), and a decryption with the key derived from `pass`. Nothing is
+    /// settled here: the recovered file's mark is settled by the user's next Unlock, which
+    /// never deletes an item that opens another vault's file in the folder. Blocks
+    /// (Argon2): the vault service thread only.
+    pub fn recover_with_passphrase(dir: &Path, pass: &SecretValue, ks: &dyn KeyStore, today: &str) -> Result<VaultFile, VaultFileError> {
+        let held = WriteLock::take(dir)?;
+        let vault = dir.join(VAULT_FILE);
+        match header_at(&vault) {
+            Ok(Some(h)) if h.kind == KeyKind::Passphrase => return Err(VaultFileError::Refused("vault.bin is a passphrase vault: unlock it".into())),
+            Ok(_) | Err(VaultFileError::Damaged(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let items = [Some(ks.load()), ks.legacy().map(|l| l.load())];
+        for item in items.into_iter().flatten() {
+            match item {
+                Ok(Some(it)) => {
+                    if !matches!(item_opens_here(dir, &it), Ok(false)) {
+                        return Err(VaultFileError::Refused("the system keyring opens the vault: open it from there".into()));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => log::info!("vault: the keyring did not answer before a recovery ({e}); nothing there opens the vault now"),
+            }
+        }
+        let mut best: Option<(&str, Key, Header, Plain)> = None;
+        for name in [PENDING_REKEY_FILE, KEPT_PASSPHRASE_FILE] {
+            let Ok((bytes, _)) = read_file(&dir.join(name)) else { continue };
+            let Ok((header, hlen)) = Header::parse(&bytes) else { continue };
+            let Some((salt, p)) = header.kdf else { continue };
+            let d = KdfParams::DEFAULT;
+            if p.m_kib > d.m_kib || p.t > d.t || p.p > d.p {
+                log::warn!("vault: {name} asks for heavier key derivation than a new vault; it is not tried");
+                continue;
+            }
+            let key = derive(pass, &salt, p)?;
+            let Ok(plain) = unseal(&key, &bytes, hlen) else { continue };
+            if best.as_ref().is_none_or(|b| plain.generation > b.3.generation) {
+                best = Some((name, key, header, plain));
+            }
+        }
+        let Some((name, key, header, plain)) = best else { return Err(VaultFileError::WrongKey) };
+        if std::fs::symlink_metadata(&vault).is_ok() {
+            move_aside(dir, &[VAULT_FILE], today, &held)?;
+        }
+        ferrum_platform::fsx::replace_durable(&dir.join(name), &vault)?;
+        let stamp = read_back(dir, &key, &header, &plain).map_err(|_| VaultFileError::Refused("the vault was recovered but could not be read back: unlock it again".into()))?;
+        log::info!("vault: recovered {name} as vault.bin");
+        if matches!(header_at(&dir.join(PENDING_REKEY_FILE)), Ok(Some(h)) if h.kind == KeyKind::KeyStore) {
+            remove_pending(&dir.join(PENDING_REKEY_FILE));
+        }
+        let v = VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, stale: false, legacy: None };
+        v.remove_stale_kept(&held);
+        Ok(v)
+    }
+
+    /// Remove the kept file (the first store open of a later run). True when it was there.
+    pub fn drop_kept(dir: &Path) -> Result<bool, VaultFileError> {
+        let _held = WriteLock::take(dir)?;
+        match std::fs::remove_file(dir.join(KEPT_PASSPHRASE_FILE)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// After a passphrase open: remove a kept file that is an older copy of this vault (the
+    /// same header, so the same key; the same id; a generation no higher). Any other kept
+    /// file stays (logged). The lock is held.
+    pub(crate) fn remove_stale_kept(&self, _held: &WriteLock) {
+        let path = self.dir.join(KEPT_PASSPHRASE_FILE);
+        let stale = match read_file(&path) {
+            Ok((b, _)) => match Header::parse(&b) {
+                Ok((h, hlen)) if h == self.header => unseal(&self.key, &b, hlen).is_ok_and(|p| p.id == self.plain.id && p.generation <= self.plain.generation),
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        if stale {
+            remove_kept(&self.dir);
+        } else {
+            log::info!("vault: {KEPT_PASSPHRASE_FILE} is not an older copy of this vault; it is kept");
+        }
+    }
+
     /// Is a mark recorded (an old store item may still be there)?
     pub fn has_leftover(&self) -> bool {
         !self.plain.store_leftover.is_empty()
@@ -733,6 +998,10 @@ impl VaultFile {
                     } else if !marked(&marks, &fp) {
                         foreign = true;
                         log::info!("vault: the keyring item {} holds a key this vault does not record; it is left as it is", item.name());
+                        End::Present(fp)
+                    } else if opens_another_vault_here(&self.dir, &value, self.plain.id.as_deref()) {
+                        log::warn!("vault: the keyring item {} is recorded as an old key but opens another vault's file in the vault folder; it is kept", item.name());
+                        why.get_or_insert_with(|| format!("the keyring item {} opens another vault's file in the vault folder", item.name()));
                         End::Present(fp)
                     } else if is_own {
                         log::warn!("vault: the keyring item {} is recorded as an old key but opens this vault; it is kept", item.name());

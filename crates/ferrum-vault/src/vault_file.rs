@@ -70,7 +70,7 @@ use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_val
 
 mod protect;
 
-pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Switched};
+pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Switched, Unfinished};
 #[cfg(feature = "test-hooks")]
 pub use protect::test_hooks;
 
@@ -673,6 +673,12 @@ impl VaultFile {
         if dir.join(VAULT_FILE).exists() {
             return Err(VaultFileError::Refused("a vault file exists already".into()));
         }
+        // A pending or kept passphrase file may be the only copy that opens:
+        // 5.6): no new vault beside it; a new vault's first open would remove it.
+        let u = Self::unfinished(dir)?;
+        if u.pending_passphrase || u.kept {
+            return Err(VaultFileError::Refused(protect::UNFINISHED.into()));
+        }
         let mut stored: Option<&dyn KeyStore> = None;
         let (k, header) = match key {
             NewKey::KeyStore(ks) => {
@@ -719,6 +725,12 @@ impl VaultFile {
             r => r?,
         };
         let (header, hlen) = Header::parse(&bytes)?;
+        if header.kind == KeyKind::Passphrase && std::fs::symlink_metadata(dir.join(PENDING_REKEY_FILE)).is_ok() {
+            // The load rule: a key-store pending file beside a passphrase
+            // vault goes at any load, whatever the key offered; the header is read again under
+            // the lock. Without a pending file no lock is taken (an open never needs one).
+            Self::clear_pending_beside_passphrase(dir)?;
+        }
         let file = Loaded { bytes: &bytes, header, hlen, stamp };
         match (&unlock, header.kdf) {
             (Unlock::KeyStore(ks), None) => Self::open_keystore(dir, *ks, &file, keep_legacy),
@@ -865,7 +877,12 @@ impl VaultFile {
                     let _lock = WriteLock::take(dir)?;
                     let _ = std::fs::remove_file(&pending);
                 }
-                Ok(VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, stale: false, legacy: None })
+                let v = VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, stale: false, legacy: None };
+                if header.kind == KeyKind::Passphrase && std::fs::symlink_metadata(dir.join(protect::KEPT_PASSPHRASE_FILE)).is_ok() {
+                    let held = WriteLock::take(dir)?;
+                    v.remove_stale_kept(&held);
+                }
+                Ok(v)
             }
             Err(VaultFileError::WrongKey) if header.kind == KeyKind::KeyStore && pending.exists() => {
                 // A rotation that stopped after the store got the new key: finish it.
@@ -886,25 +903,21 @@ impl VaultFile {
         }
     }
 
-    /// Start Over...: move `vault.bin` aside as `vault.bin.damaged-<date>` (a
-    /// counter is added when that name exists). Returns the new path.
+    /// Start Over...: move `vault.bin`, and a pending (`vault.bin.rekey`) or kept
+    /// (`vault.bin.passphrase-kept`) file of an unfinished switch, aside as
+    /// `<name>.damaged-<date>` (one counter for all, added when a name exists). None of them is
+    /// deleted or read: a pending or kept file may be the only copy the passphrase opens
+    /// and the caller offers recovery first ([`VaultFile::unfinished`]).
+    /// Works when only a pending or kept file is there. Returns the new path of `vault.bin`, or
+    /// of the first file moved when there was none.
     pub fn start_new(dir: &Path, today: &str) -> Result<PathBuf, VaultFileError> {
-        let _lock = WriteLock::take(dir)?;
-        let from = dir.join(VAULT_FILE);
-        for n in 1..1000 {
-            let name = if n == 1 { format!("{VAULT_FILE}.damaged-{today}") } else { format!("{VAULT_FILE}.damaged-{today}-{n}") };
-            let to = dir.join(name);
-            match ferrum_platform::fsx::rename_noreplace(&from, &to) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(dir.join(PENDING_REKEY_FILE));
-                    ferrum_platform::private::sync_dir(dir);
-                    return Ok(to);
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
+        let held = WriteLock::take(dir)?;
+        let present: Vec<&str> = [VAULT_FILE, PENDING_REKEY_FILE, protect::KEPT_PASSPHRASE_FILE].into_iter().filter(|f| std::fs::symlink_metadata(dir.join(f)).is_ok()).collect();
+        if present.is_empty() {
+            return Err(VaultFileError::Io(io::Error::new(io::ErrorKind::NotFound, "there is no vault file to move aside")));
         }
-        Err(VaultFileError::Refused("too many damaged vault files are kept; remove some".into()))
+        let moved = protect::move_aside(dir, &present, today, &held)?;
+        Ok(moved[0].clone())
     }
 
     /// Whether, and how, this vault was opened with the key of before the rename.
