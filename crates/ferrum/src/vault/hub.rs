@@ -38,9 +38,10 @@ use std::time::Duration;
 /// The test-only switch: honoured only in a debug build in scripted test mode.
 pub const TEST_OVERRIDE_ENV: &str = "FERRUM_TEST_VAULT_HUB";
 
-/// The rule, pure: verified, or (debug && test_mode && env == Some("1")).
+/// The rule, pure: verified (never in a scripted run of a release build), or (debug && test_mode && env == Some("1")).
 pub fn enabled(verified: bool, debug: bool, test_mode: bool, env: Option<&str>) -> bool {
-    verified || (debug && test_mode && env == Some("1"))
+    // a release build driven by a script never attaches
+    (verified && (debug || !test_mode)) || (debug && test_mode && env == Some("1"))
 }
 
 /// [`enabled`] for this window: `VAULT_HUB_VERIFIED`, this build, the command registry's
@@ -1209,13 +1210,24 @@ pub fn dump(wb: &Workbench) -> Value {
 mod tests {
     use super::*;
 
+    /// a release build run with `--script` fails closed: no hub even once the
+    /// attachment is verified, and no OS key store.
+    #[test]
+    fn a_scripted_release_run_never_attaches_or_reads_the_key_store() {
+        assert!(!enabled(true, false, true, None) && !enabled(true, false, true, Some("1")));
+        assert!(enabled(true, false, false, None) && enabled(true, true, true, None));
+        assert!(!crate::vault::os_keystore_allowed(true, false));
+        assert!(crate::vault::os_keystore_allowed(false, false) && crate::vault::os_keystore_allowed(true, true));
+    }
+
     #[test]
     fn the_override_needs_debug_and_scripted_test_mode() {
         for verified in [false, true] {
             for debug in [false, true] {
                 for test_mode in [false, true] {
                     for env in [Some("1"), None] {
-                        let want = verified || (debug && test_mode && env == Some("1"));
+                        // A release build under --script never attaches
+                        let want = (verified && (debug || !test_mode)) || (debug && test_mode && env == Some("1"));
                         assert_eq!(enabled(verified, debug, test_mode, env), want, "verified {verified}, debug {debug}, test mode {test_mode}, env {env:?}");
                     }
                 }

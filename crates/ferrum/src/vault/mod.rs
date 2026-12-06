@@ -160,16 +160,28 @@ fn ui(wb: &Workbench) -> &VaultUi {
 /// `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's bytes as given so tests and
 /// development builds never touch the real vault's key). The item the builds before the
 /// rename kept under `Ferrum Connections` is moved to it when it opens the vault
-fn config() -> ServiceConfig {
+fn config(test_mode: bool) -> ServiceConfig {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
+    // A release build driven by a script never reads the OS key store (a
+    // key-store vault stays closed; a passphrase vault needs its passphrase as always)
+    let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = if os_keystore_allowed(test_mode, cfg!(debug_assertions)) {
+        Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref())))
+    } else {
+        Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store"))
+    };
     ServiceConfig {
         config_dir: ferrum_workspace::settings::config_dir(),
-        keystore: Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
+        keystore,
         clock: Arc::new(SystemClock::new()),
         kdf: KdfParams::DEFAULT,
         os_roots: true,
         version: env!("CARGO_PKG_VERSION").into(),
     }
+}
+
+/// The OS key store may be used: not in a scripted run (`--script`) of a release build.
+pub fn os_keystore_allowed(test_mode: bool, debug: bool) -> bool {
+    debug || !test_mode
 }
 
 /// Start the service (once per window) and send `Load`. Spawning the thread is the only
@@ -183,7 +195,7 @@ pub fn ensure_started(wb: &mut Workbench) {
     if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
-    let (svc, rx) = Service::start(config(), wb.waker.clone());
+    let (svc, rx) = Service::start(config(wb.commands.test_mode), wb.waker.clone());
     let c = st(wb);
     c.svc = Some(svc);
     c.rx = Some(rx);
