@@ -3613,3 +3613,78 @@ fn an_instance_deleted_while_locked_asks_first_when_added_again() {
     assert!(f.covered("/w", "open/*/tst").is_empty(), "{:?}", f.copy().folders);
     assert!(f.read_card("open/catalog/tst").added_after_grant);
 }
+
+
+/// The grant's references in the copy, and the old instance reading without a card while the
+/// new one asks with the "added after" fact.
+fn only_the_old_instance_is_covered(f: &mut Fx, new: &str, when: &str) {
+    assert_eq!(f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]), "{when}");
+    assert!(f.reads_without_card(TST), "{when}");
+    assert!(f.read_card(new).added_after_grant, "{when}");
+}
+
+/// Then the same after a lock and an unlock, and after a restart and an unlock.
+fn still_after_reopening(r: &mut Rig, new: &str) {
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    only_the_old_instance_is_covered(&mut r.f, new, "after lock and unlock");
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    only_the_old_instance_is_covered(&mut r.f, new, "after restart and unlock");
+}
+
+/// A write never covers an instance it adds itself: the record of an older build's grants fails
+/// at the open and again before the user's next command, which saves a new instance; that write
+/// records the grants (from the copy BEFORE it) without the new instance.
+#[test]
+fn a_save_while_the_record_fails_never_covers_the_instance_it_adds() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    test_fail_deferred_writes(&r.f.root(), 2);
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders["/w"].covered.is_empty(), "the record failed at the open");
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    only_the_old_instance_is_covered(&mut r.f, BILLING, "after the save");
+    still_after_reopening(&mut r, BILLING);
+}
+
+/// The same with an import of a new project as the write (the parse is the command whose retry
+/// fails the second time; the apply's fails the third).
+#[test]
+fn an_import_while_the_record_fails_never_covers_the_instances_it_adds() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    test_fail_deferred_writes(&r.f.root(), 3);
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let p = r.f.import_csv("project,env,public_key,secret_key\nbilling,tst,pk-zq7canary-3-0123456789,sk-zq7canary-3-0123456789\n");
+    r.f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    assert!(r.f.copy().instances.contains_key(BILLING), "imported");
+    only_the_old_instance_is_covered(&mut r.f, BILLING, "after the import");
+    still_after_reopening(&mut r, BILLING);
+}
+
+/// A record the disk keeps refusing is told once per open, not at every command; a new open
+/// that fails again tells it again.
+#[test]
+fn a_failing_record_is_told_once_per_open() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    // the open, two commands, the lock's own retry, the next open
+    test_fail_deferred_writes(&r.f.root(), 5);
+    let told = |f: &Fx| f.notices().iter().filter(|n| n.starts_with(GRANTS_NOT_RECORDED)).count();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(told(&r.f), 1);
+    r.f.run(Command::Load).unwrap();
+    r.f.run(Command::Load).unwrap();
+    assert_eq!(told(&r.f), 1, "{:?}", r.f.notices());
+    assert!(r.f.copy().folders["/w"].covered.is_empty(), "still refused");
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(told(&r.f), 2, "a new open that fails says so again");
+    r.f.run(Command::Load).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]), "recorded once the disk takes it");
+    assert_eq!(told(&r.f), 2);
+}

@@ -1466,6 +1466,9 @@ struct State {
     /// recorded, the oldest); None: no vault yet in this run. Kept across Start Over: a
     /// vault with another id is newer only when it was made later than this one.
     last_created: Option<u64>,
+    /// `GRANTS_NOT_RECORDED` was told since the vault last opened:
+    /// a record that keeps failing at each command is told once, not at every command.
+    grants_told: bool,
     /// The deferred list did not reach `vault.bin` (why): no other vault write until it did.
     deferred_failed: Option<String>,
     /// Tests: saves are not refused while an entry is changed (`test-hooks` only).
@@ -1567,6 +1570,7 @@ impl State {
             elsewhere: false,
             probe_pending: false,
             last_created: None,
+            grants_told: false,
             deferred_failed: None,
             #[cfg(feature = "test-hooks")]
             skip_changed: false,
@@ -2704,6 +2708,8 @@ impl State {
         self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
         self.dirty = true;
         self.remembered.clear();
+        // a new open: a record of old grants that fails again is told again
+        self.grants_told = false;
         // what was removed while locked first; a failure is shown and retried, the open stands
         let _ = self.apply_deferred();
         Ok(())
@@ -3647,8 +3653,11 @@ impl State {
                 Ok(())
             }
             Err(e) => {
-                if recording {
-                    self.notice(format!("{GRANTS_NOT_RECORDED} {}", e.message));
+                // told once per open, not at every command the disk keeps refusing it
+                if recording && !self.grants_told {
+                    self.grants_told = true;
+                    self.notices.push(format!("{GRANTS_NOT_RECORDED} {}", e.message));
+                    self.dirty = true;
                 }
                 if deferred.is_empty() && self.deferred.is_empty() {
                     // only the grants' lists: tried again at the user's next command (and any

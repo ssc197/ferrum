@@ -1863,3 +1863,28 @@ fn a_renamed_template_keeps_what_its_grant_covers() {
     assert!(card(f.fetch(get("towns/billing/tst", "/prompts"))).added_after_grant);
     assert_eq!(f.server.requests().len(), sent + 1);
 }
+
+/// A grant without a list (another window running an older build rewrote the
+/// copy while this one has it open) covers nothing: an agent's read asks (and an agent's call
+/// records nothing); the user's next command records the list, and the read runs.
+#[test]
+fn a_grant_without_a_list_covers_nothing() {
+    let mut f = granted();
+    let mut v = f.vault();
+    v.edit_sealed(|s| {
+        for x in s.folders.values_mut() {
+            x.covered.clear();
+        }
+    })
+    .unwrap();
+    drop(v);
+    let sent = f.server.requests().len();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(!c.added_after_grant, "not recorded is not \"added later\": {c:?}");
+    assert!(f.copy().folders["/w"].covered.is_empty(), "an agent's call writes nothing");
+    assert_eq!(f.server.requests().len(), sent);
+    f.run(Command::Load).unwrap();
+    assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], std::collections::BTreeSet::from([TST.to_string()]));
+    ok(f.fetch(get(TST, "/prompts")));
+    assert_eq!(f.server.requests().len(), sent + 1);
+}

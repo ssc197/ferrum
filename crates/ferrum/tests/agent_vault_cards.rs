@@ -25,7 +25,7 @@ const PAST_GUARD: &str = "wait 100\nadvance 500\n";
 const NOT_APPROVED: &str = "the user did not approve this request in Ferrum; nothing was sent";
 const FOUR_WAITING: &str = "four requests are already waiting for you";
 const STOPPED: &str = "the agent stopped waiting for the user's answer; nothing was sent";
-const GRANT: &str = "Always Allow Reads of catalogs tst in This Folder (Every Project)";
+const GRANT: &str = "Always Allow Reads of catalogs tst in This Folder (Every Project Now)"; // (the grant covers the projects there are now; was "(Every Project)")
 /// The JSON body of the writes: six lines pretty-printed.
 fn body() -> Value {
     json!({"name": "a", "prompt": "b", "type": "text", "labels": "x"})

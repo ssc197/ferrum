@@ -277,7 +277,7 @@ fn the_reads_grant_is_per_folder_and_never_protected() {
     );
     go(&e, &s);
     let g = state(&e, "g.json");
-    assert_eq!(card(&g, 0)["options"], json!(["Deny", "Allow Once", "Always Allow Reads of catalogs tst in This Folder (Every Project)"]));
+    assert_eq!(card(&g, 0)["options"], json!(["Deny", "Allow Once", "Always Allow Reads of catalogs tst in This Folder (Every Project Now)"])); // (the grant covers the projects there are now; was "(Every Project)")
     assert_eq!(answer_to(&e, 42).0["status"], 200, "the second read ran by the grant");
     let a = state(&e, "a.json");
     let prod = card(&a, 1);

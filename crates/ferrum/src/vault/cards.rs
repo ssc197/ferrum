@@ -97,7 +97,7 @@ fn body_lines(body: &str) -> (Vec<String>, Option<String>) {
 /// "Deletes", "Protected environment: <env>", the auth fact, "<n> bytes", "Treated as a read by
 /// this template's rule". `typed_env` is Some(env) only for a protected write; the reads grant
 /// only when the service offers it, its label saying it covers every project of the template's
-/// environment in this folder. The agent's reason is one labelled quote on one line, cut at
+/// environment in this folder that there is now. The agent's reason is one labelled quote on one line, cut at
 /// [`REASON_CHARS`] with a fact; a body that is not text is counted and said not shown.
 pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionCard {
     let env = one_line(&facts.environment);
@@ -141,7 +141,8 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     let projects = facts.reference.split('/').count() == 3;
     let reads_grant_label = facts.offer_reads_grant.then(|| {
         if projects {
-            format!("Always Allow Reads of {template} {env} in This Folder (Every Project)")
+            // A grant covers the projects there are when it is given
+            format!("Always Allow Reads of {template} {env} in This Folder (Every Project Now)")
         } else {
             format!("Always Allow Reads of {template} {env} in This Folder")
         }
@@ -1072,7 +1073,7 @@ mod tests {
         f.body_bytes = 0;
         assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label, None);
         f.offer_reads_grant = true;
-        assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label.as_deref(), Some("Always Allow Reads of catalogs tst in This Folder (Every Project)"));
+        assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label.as_deref(), Some("Always Allow Reads of catalogs tst in This Folder (Every Project Now)")); // (the grant covers the projects there are now; was "(Every Project)")
         f.reference = "plain/tst".into();
         f.template = "plain".into();
         assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label.as_deref(), Some("Always Allow Reads of plain tst in This Folder"));
