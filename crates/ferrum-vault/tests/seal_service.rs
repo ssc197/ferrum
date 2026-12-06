@@ -2807,7 +2807,7 @@ fn the_choice_is_written_in_a_safe_order() {
     };
     between(&r, &seen);
     r.f.run(agent_mode(true)).unwrap();
-    assert_eq!(seen.lock().unwrap().pop(), Some((true, false)), "on: the copy, then the file");
+    assert_eq!(seen.lock().unwrap().pop(), Some((false, true)), "on: the file, then the copy");
     between(&r, &seen);
     r.f.run(agent_mode(false)).unwrap();
     assert_eq!(seen.lock().unwrap().pop(), Some((true, false)), "off: the file, then the copy");
@@ -2906,10 +2906,10 @@ fn a_failed_turn_on_whose_copy_cannot_be_put_back_is_off_until_the_open() {
     let mut r = rig();
     r.f.run(folder("catalogs", true)).unwrap();
     let root = r.f.root();
-    test_fail_connections_write(&root, true);
+    test_fail_agent_mode_copy(&root, Some(true));
     test_fail_agent_mode_take_back(&root, true);
     assert!(r.f.run(agent_mode(true)).is_err());
-    test_fail_connections_write(&root, false);
+    test_fail_agent_mode_copy(&root, None);
     test_fail_agent_mode_take_back(&root, false);
     assert!(r.f.copy().agent_mode, "the copy could not be written back");
     r.f.edit_files(|c| c.agent_mode = true);
@@ -2923,16 +2923,17 @@ fn a_failed_turn_on_whose_copy_cannot_be_put_back_is_off_until_the_open() {
     assert!(r.a.requests().is_empty());
 }
 
-/// A turn-on whose file write failed and whose copy could not be written back off: the off is
-/// recorded (`Deferred::AgentModeOff`) and waits for the next vault write.
+/// A turn-on whose copy write reported a failure although it landed, and whose copy could not be
+/// written back off: the off is recorded (`Deferred::AgentModeOff`) and waits for the next vault
+/// write. (The file is written first.)
 fn an_off_waits() -> Rig {
     let mut r = rig();
     r.f.run(folder("catalogs", true)).unwrap();
     let root = r.f.root();
-    test_fail_connections_write(&root, true);
+    test_fail_agent_mode_copy(&root, Some(true));
     test_fail_agent_mode_take_back(&root, true);
     assert!(r.f.run(agent_mode(true)).is_err());
-    test_fail_connections_write(&root, false);
+    test_fail_agent_mode_copy(&root, None);
     assert!(r.f.copy().agent_mode, "the copy could not be written back");
     assert!(!r.f.file_agent_mode());
     // (no Load here: its reprobe applies the recorded off before the next command)
@@ -2981,6 +2982,199 @@ fn a_turn_on_whose_waiting_off_cannot_be_written_is_off() {
     assert_eq!(r.f.agent_mode_now(), Some(false), "the file's on completes nothing");
     agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
     assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+// --- a turn-on writes the file first, then the copy ------------------------
+
+/// The Vault in Agent Mode row of `d`, with its two values.
+fn mode_row(d: &[Drift]) -> &Drift {
+    let row = row(d, seal::AGENT_MODE_ROW);
+    assert_eq!((row.was.as_str(), row.now.as_str()), ("off", "on"), "{row:#?}");
+    assert!(row.changed, "{row:#?}");
+    row
+}
+
+/// The file write fails and so would the take-back; after
+/// a restart, a file edited to on finds the copy off: off for agents, a row, and Confirm writes
+/// the file off.
+#[test]
+fn a_failed_turn_on_is_off_after_a_restart_whatever_the_file_says() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_connections_write(&root, true);
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_connections_write(&root, false);
+    test_fail_agent_mode_take_back(&root, false);
+    assert!(!r.f.copy().agent_mode, "nothing on in the copy");
+    r.f.restart();
+    r.f.edit_files(|c| c.agent_mode = true);
+    r.f.unlock();
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    let d = r.f.drift();
+    mode_row(&d);
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.file_agent_mode(), "Confirm writes the file off");
+    assert!(!r.f.copy().agent_mode);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// The copy write fails and so does the file's write back: file on and copy off, off for
+/// agents now and after a restart, the row shown; Confirm writes the file off.
+#[test]
+fn a_turn_on_whose_copy_and_file_put_back_fail_is_off() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(false));
+    let hook_root = root.clone();
+    test_between_agent_mode_writes(&root, Box::new(move || test_fail_connections_write(&hook_root, true)));
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_copy(&root, None);
+    test_fail_connections_write(&root, false);
+    assert!(r.f.file_agent_mode() && !r.f.copy().agent_mode, "file on, copy off");
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(false), "{when}");
+        agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+        mode_row(&r.f.drift());
+    };
+    check(&mut r, "at once");
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+    let d = r.f.drift();
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.file_agent_mode(), "Confirm writes the file off");
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// Copy everything under `from` into `to` (the state on disk at one moment).
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// Ferrum stopped between the two writes of a turn-on (the files as they were at that
+/// moment, opened by a new run): off, the row shown, and nothing turns it on.
+#[test]
+fn a_turn_on_stopped_between_its_writes_is_off() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let at = tempfile::tempdir().unwrap();
+    let (cfg, to) = (r.f.cfg.clone(), at.path().join("config"));
+    let dst = to.clone();
+    test_between_agent_mode_writes(&r.f.root(), Box::new(move || copy_tree(&cfg, &dst)));
+    r.f.run(agent_mode(true)).unwrap();
+    // a new run on the files as the stop left them
+    let ks = Arc::new(MemoryKeyStore::unavailable("no keyring"));
+    let (s, rx) = Service::start(Fx::config(&to, &ks), Arc::new(|| {}));
+    let mut f = Fx { _d: at, cfg: to, ks, s, rx, last: None };
+    f.run(Command::Load).unwrap();
+    assert!(f.file_agent_mode() && !f.copy().agent_mode, "file on, copy off");
+    f.unlock();
+    assert_eq!(f.agent_mode_now(), Some(false));
+    agent_mode_refused(f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    mode_row(&f.drift());
+    f.run(Command::Lock).unwrap();
+    f.unlock();
+    assert_eq!(f.agent_mode_now(), Some(false), "an open never adopts the file's on");
+    assert!(!f.copy().agent_mode);
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// A turn-on that works: on, no row, no notice, and still on after a lock and a restart.
+#[test]
+fn a_turn_on_that_works_shows_no_row() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(agent_mode(true)).unwrap();
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}");
+        assert!(r.f.copy().agent_mode && r.f.file_agent_mode(), "{when}");
+        assert!(r.f.drift().is_empty(), "{when}: no row: {:#?}", r.f.drift());
+        assert!(r.f.notices().is_empty(), "{when}: no notice: {:?}", r.f.notices());
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// The copy write fails and the file is written back off: off everywhere, no row, and
+/// the error is returned.
+#[test]
+fn a_turn_on_whose_copy_write_fails_puts_the_file_back() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(false));
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_copy(&root, None);
+    assert!(!r.f.file_agent_mode(), "the file is back off");
+    assert!(!r.f.copy().agent_mode);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.drift().is_empty(), "no row: {:#?}", r.f.drift());
+}
+
+/// A copy write that reported a failure although it landed: taken back from vault.bin as
+/// it is now (no record), so off at once and after a restart, with no row.
+#[test]
+fn a_copy_write_that_landed_is_taken_back() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(true));
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_copy(&root, None);
+    let check = |r: &mut Rig, when: &str| {
+        assert!(!r.f.copy().agent_mode && !r.f.file_agent_mode(), "{when}: both off");
+        assert_eq!(r.f.agent_mode_now(), Some(false), "{when}");
+        assert!(r.f.drift().is_empty(), "{when}: no row: {:#?}", r.f.drift());
+    };
+    check(&mut r, "at once");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// That landed write, its take-back failing too: the off is recorded and the file was
+/// written back off, so the open after a restart adopts the file's off.
+#[test]
+fn a_landed_copy_whose_take_back_fails_is_off_after_a_restart() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(true));
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_agent_mode_copy(&root, None);
+    test_fail_agent_mode_take_back(&root, false);
+    assert!(r.f.copy().agent_mode && !r.f.file_agent_mode(), "copy on, file back off");
+    r.f.restart();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the open adopts the file's off");
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty());
 }
 
 // --- a vault write never brings back what a record took away -------------

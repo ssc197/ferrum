@@ -219,9 +219,10 @@ pub enum Command {
     SetFolder { folder: String, template: String, seen: Option<String>, on: bool },
     /// Turn Vault in Agent Mode on or off: the sealed choice and its plain
     /// reflection `agent_mode` in `connections.json`. On: the vault open (else
-    /// [`UNLOCK_TO_CHANGE`]), a copy there
-    /// no changed drift row (else [`CHANGED`]); the copy is
-    /// written first, then the file, so a stop between them leaves it off in effect. Off: never
+    /// [`UNLOCK_TO_CHANGE`]), a copy there (else [`NOTHING_CONFIRMED`]: a vault written before
+    /// the sealed copy existed keeps its first-use review), no changed drift row (else [`CHANGED`]); the file is
+    /// written first, then the copy, so a stop between them leaves it off in effect and never
+    /// adopted as on (file on and copy off is a changed row). Off: never
     /// refused; the file first (off for agents at once), then the copy, at once when the vault is
     /// open, else at its next open in this run (and by any open: the open adopts a file's off).
     /// Off ends the waiting cards and running calls of Agent Mode windows.
@@ -728,6 +729,21 @@ pub fn test_fail_agent_mode_take_back(root: &Path, on: bool) {
 
 #[cfg(feature = "test-hooks")]
 static FAIL_TAKE_BACK: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): make the copy's write of a turn-on of Vault in Agent Mode fail in
+/// the vault folder `root` (`landed`: written, then reported as failed), or no longer (`None`).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_agent_mode_copy(root: &Path, landed: Option<bool>) {
+    let mut g = FAIL_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, _)| r != root);
+    if let Some(l) = landed {
+        g.push((root.to_path_buf(), l));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_COPY: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests (`test-hooks` only): make the next `n` vault writes of the recorded removals and offs
 /// (`Deferred`, written at the open, before the user's next command, and before any other vault
@@ -4851,8 +4867,9 @@ impl State {
     }
 
     /// `SetAgentMode`. The write order makes a stop between the two writes
-    /// leave it off in effect (on needs both): on writes the copy, then the file; off writes the
-    /// file, then the copy.
+    /// leave it off in effect (on needs both): on writes the file, then the copy (file
+    /// on and copy off is never adopted as on, so nothing is left a file edit could
+    /// complete); off writes the file, then the copy.
     fn set_agent_mode(&mut self, on: bool) -> Result<(), Failure> {
         let root = self.dir.as_ref().map(|d| d.root().to_path_buf());
         if on {
@@ -4863,22 +4880,32 @@ impl State {
             let Some(mut copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
             self.writable()?;
             // A recorded off waits (a failed turn-on whose copy could not be written back): the
-            // copy read here is off (`copy_now`), and the write below writes the off first and
-            // drops it only once it is written (`with_vault`); if that fails, this turn-on fails
-            // and the choice stays off.
+            // copy read here is off (`copy_now`), and the copy's write below writes the off first
+            // and drops it only once it is written (`with_vault`); if that fails, this turn-on
+            // fails and the choice stays off.
             copy.agent_mode = true;
-            self.write_copy(copy)?;
-            between_agent_mode_writes(root.as_deref());
+            // The file first: a failure here writes nothing.
             if !self.conns.agent_mode {
                 let mut next = self.conns.clone();
                 next.agent_mode = true;
-                if let Err(e) = self.save_connections(next) {
-                    // The user is told it failed: nothing may be left on that a later edit of the
-                    // file could complete. The copy goes back off now, or the off
-                    // is recorded (off for agents at once; the next vault write or open applies it).
-                    self.take_back_agent_mode();
-                    return Err(e);
+                self.save_connections(next)?;
+            }
+            between_agent_mode_writes(root.as_deref());
+            if let Err(e) = self.write_agent_mode_copy(copy) {
+                // The user is told it failed. The file goes back off (if that fails too, file on
+                // and copy off is off for agents and a changed row, never adopted as on). A copy
+                // write that failed may still have landed: it is taken back from vault.bin as it is
+                // now, or the off is recorded (off for agents at once; the next vault write or
+                // open applies it).
+                if self.conns.agent_mode {
+                    let mut next = self.conns.clone();
+                    next.agent_mode = false;
+                    if let Err(f) = self.save_connections(next) {
+                        log::warn!("vault: Vault in Agent Mode could not be written back off in connections.json: {}", f.message);
+                    }
                 }
+                self.take_back_agent_mode();
+                return Err(e);
             }
             return Ok(());
         }
@@ -4914,12 +4941,28 @@ impl State {
         file
     }
 
-    /// A turn-on whose file write failed: the copy is written back off; if that fails too,
-    /// `Deferred::AgentModeOff` is recorded.
+    /// The copy's write of a turn-on (`write_copy`; tests can make it fail, or land and then
+    /// report a failure).
+    fn write_agent_mode_copy(&mut self, copy: Sealed) -> Result<(), Failure> {
+        #[cfg(feature = "test-hooks")]
+        if let Some(landed) = self.dir.as_ref().and_then(|d| FAIL_COPY.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == d.root()).map(|(_, l)| *l)) {
+            if landed {
+                self.write_copy(copy)?;
+            }
+            return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
+        }
+        self.write_copy(copy)
+    }
+
+    /// A turn-on whose copy write failed: the copy in `vault.bin` as it is NOW (read again under
+    /// the write lock: a write that reported a failure may have landed) is written off when it
+    /// says on; if that fails, `Deferred::AgentModeOff` is recorded.
     fn take_back_agent_mode(&mut self) {
-        let Some(mut copy) = self.copy_now().filter(|c| c.agent_mode) else { return };
-        copy.agent_mode = false;
-        let written = if self.agent_mode_off_refused() { Err(fail(FailureCode::Io, "vault.bin: refused by the test")) } else { self.write_copy(copy) };
+        let written = if self.agent_mode_off_refused() {
+            Err(fail(FailureCode::Io, "vault.bin: refused by the test"))
+        } else {
+            self.with_vault(|v| v.edit_sealed(|s| s.agent_mode = false))
+        };
         if let Err(e) = written {
             log::warn!("vault: Vault in Agent Mode could not be written back off: {}", e.message);
             if !self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
