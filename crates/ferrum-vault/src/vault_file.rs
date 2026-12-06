@@ -155,6 +155,10 @@ pub enum VaultFileError {
     /// The key does not open the vault: a wrong passphrase, a replaced store item, or a
     /// damaged file (the cipher cannot tell these apart).
     WrongKey,
+    /// Turning the passphrase off: the key store holds an item that is not this vault's
+    /// (it matches no fingerprint of the mark), under the current name or, `legacy`, under
+    /// the name of before the rename. Nothing was written; the item is left as it is.
+    ForeignItem { legacy: bool },
     /// The file is not a vault of this version, is cut short, or has impossible values.
     Damaged(String),
     /// The file on disk has a lower generation than the one this handle holds: an older
@@ -173,6 +177,7 @@ impl fmt::Display for VaultFileError {
             VaultFileError::NoKey => f.write_str("the vault key is not in the system keyring"),
             VaultFileError::WrongKind => f.write_str("the vault is protected another way"),
             VaultFileError::WrongKey => f.write_str("the key does not open the vault (a wrong passphrase or key, or a damaged file)"),
+            VaultFileError::ForeignItem { .. } => f.write_str("the system keyring holds an entry that is not this vault's"),
             VaultFileError::Damaged(s) => write!(f, "the vault file is damaged: {s}"),
             VaultFileError::Replaced => f.write_str("vault.bin was replaced by an older copy"),
             VaultFileError::KeyStore(e) => write!(f, "{e}"),

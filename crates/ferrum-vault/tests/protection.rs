@@ -1,3 +1,4 @@
+//! (`stop_requiring_passphrase`); turning it on
 //! (`require_passphrase`), its crash points and faults; the pieces: the leftover mark
 //! (`store_leftover`, a set of at most two fingerprints) and its settling, the members of
 //! the plaintext this build does not know, stale temporary files, and the re-check before a
@@ -1111,4 +1112,600 @@ fn on_refuses_an_empty_passphrase() {
     assert!(matches!(v.require_passphrase(&sv(""), fast(), &ks, &FakeClock::new()), Err(VaultFileError::Refused(_))));
     assert!(vault_bytes(d.path()) == before && holds(&ks, &item));
     assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+}
+
+// ---------------------------------------------------------------------------------------
+// turning the passphrase off
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// A passphrase vault with the content of `store_vault`.
+fn pass_vault(dir: &Path) -> VaultFile {
+    let mut v = VaultFile::create(dir, NewKey::Passphrase(&pass(), fast())).unwrap();
+    v.apply(vec![Change::Set { id: id(), value: sv(PREVIOUS), keep_previous: false, changed: "2026-12-05".into() }]).unwrap();
+    v.apply(vec![Change::Set { id: id(), value: sv(SECRET), keep_previous: true, changed: "2026-12-06".into() }]).unwrap();
+    v.set_sealed(sealed()).unwrap();
+    v
+}
+
+fn off(v: &mut VaultFile, ks: &dyn KeyStore) -> Result<Switched, VaultFileError> {
+    v.stop_requiring_passphrase(&pass(), ks, false, &FakeClock::new())
+}
+
+fn open_store(dir: &Path, ks: &dyn KeyStore) -> Result<VaultFile, VaultFileError> {
+    VaultFile::open(dir, Unlock::KeyStore(ks))
+}
+
+/// A store whose `store` keeps another value than it was given.
+#[derive(Default)]
+struct Garbling(MemoryKeyStore);
+
+impl KeyStore for Garbling {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.0.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        let mut g = value.to_vec();
+        g.reverse();
+        self.0.store(&g)
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.0.delete()
+    }
+}
+
+/// A store whose loads fail once something was stored, until `heal`.
+#[derive(Default)]
+struct ReadBackFails {
+    inner: MemoryKeyStore,
+    failing: AtomicBool,
+}
+
+impl ReadBackFails {
+    fn heal(&self) {
+        self.failing.store(false, Ordering::SeqCst);
+    }
+}
+
+impl KeyStore for ReadBackFails {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(KeyStoreError::Failed("cannot read (test)".into()));
+        }
+        self.inner.load()
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.inner.store(value)?;
+        self.failing.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.inner.delete()
+    }
+}
+
+/// What a scripted load does: given the load's number (from 1) and the item, maybe answer
+/// something else (and maybe change the item).
+type LoadScript = Box<dyn FnMut(usize, &MemoryKeyStore) -> Option<Option<Vec<u8>>> + Send>;
+
+/// A store whose loads follow a script.
+struct Scripted {
+    inner: MemoryKeyStore,
+    n: AtomicUsize,
+    script: Mutex<LoadScript>,
+}
+
+impl Scripted {
+    fn new(script: LoadScript) -> Self {
+        Scripted { inner: MemoryKeyStore::new(), n: AtomicUsize::new(0), script: Mutex::new(script) }
+    }
+}
+
+impl KeyStore for Scripted {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        let n = self.n.fetch_add(1, Ordering::SeqCst) + 1;
+        match (self.script.lock().unwrap())(n, &self.inner) {
+            Some(v) => Ok(v.map(Zeroizing::new)),
+            None => self.inner.load(),
+        }
+    }
+    fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
+        self.inner.store(value)
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.inner.delete()
+    }
+}
+
+#[test]
+fn off_keeps_every_secret_and_the_sealed_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Done(Leftover::None));
+    assert_eq!(v.kind(), KeyKind::KeyStore);
+    intact(&v, &w);
+    assert!(!v.has_leftover());
+    assert!(ks.raw().is_some());
+    v.apply(vec![Change::ForgetPrevious(SecretId::parse("mcp:other").unwrap())]).unwrap();
+    drop(v);
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.bin.passphrase-kept", "vault.lock"]);
+    let v = open_store(d.path(), &ks).unwrap();
+    intact(&v, &w);
+    assert!(!v.has_leftover(), "the key-store file has no mark");
+    assert!(matches!(open_pass(d.path()), Err(VaultFileError::WrongKind)));
+}
+
+#[test]
+fn off_the_kept_file_opens_with_the_passphrase_and_is_the_vault_at_the_switch() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    off(&mut v, &ks).unwrap();
+    let k2 = ks.raw().unwrap();
+    drop(v);
+    let kept = std::fs::read(d.path().join(KEPT_PASSPHRASE_FILE)).unwrap();
+    let e = tempfile::tempdir().unwrap();
+    std::fs::write(e.path().join(VAULT_FILE), &kept).unwrap();
+    let kv = open_pass(e.path()).unwrap();
+    intact(&kv, &w);
+    assert_eq!(kv.kind(), KeyKind::Passphrase);
+    // The kept copy does not ask for the store key to be deleted.
+    assert!(!test_hooks::is_marked(&kv, &k2), "no fingerprint of K2 in the kept file");
+    assert!(!kv.has_leftover());
+}
+
+#[test]
+fn off_a_wrong_passphrase_writes_nothing_and_reads_no_store() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let before = vault_bytes(d.path());
+    let ks = MemoryKeyStore::new();
+    let r = v.stop_requiring_passphrase(&sv(PASS2), &ks, false, &FakeClock::new());
+    assert!(matches!(r, Err(VaultFileError::WrongKey)), "{r:?}");
+    assert!(vault_bytes(d.path()) == before);
+    assert_eq!(ks.loads(), 0);
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+    assert!(!format!("{r:?}").contains("zq7canary"));
+    // The handle is still usable.
+    v.apply(vec![Change::ForgetPrevious(SecretId::parse("mcp:other").unwrap())]).unwrap();
+}
+
+#[test]
+fn off_a_crash_at_each_step_leaves_the_passphrase_until_the_commit() {
+    for stop in [Stop::OffMarked, Stop::OffKept, Stop::OffPending, Stop::OffStored, Stop::OffVerified] {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = pass_vault(d.path());
+        let w = was(&v);
+        let ks = MemoryKeyStore::new();
+        test_hooks::stop_at(Some(stop));
+        stopped(off(&mut v, &ks));
+        drop(v);
+        assert!(matches!(open_store(d.path(), &ks), Err(VaultFileError::WrongKind)), "{stop:?}: the store opens nothing");
+        let mut v = open_pass(d.path()).unwrap();
+        intact(&v, &w);
+        assert!(!d.path().join(PENDING_REKEY_FILE).exists(), "{stop:?}: the passphrase's open removed the pending file");
+        assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed, "{stop:?}");
+        assert!(ks.raw().is_none(), "{stop:?}: K2's item is gone");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    test_hooks::stop_at(Some(Stop::OffCommitted));
+    stopped(off(&mut v, &ks));
+    drop(v);
+    intact(&open_store(d.path(), &ks).unwrap(), &w);
+    assert!(matches!(open_pass(d.path()), Err(VaultFileError::WrongKind)), "OffCommitted: the passphrase opens nothing");
+}
+
+/// After a refused "off": still a passphrase vault, its handle usable, no pending or kept file.
+fn refused_and_clean(d: &Path, v: &mut VaultFile, w: &Was, case: &str) {
+    assert_eq!(v.kind(), KeyKind::Passphrase, "{case}");
+    assert_eq!(files(d), vec!["vault.bin", "vault.lock"], "{case}: no pending, no kept file");
+    v.apply(vec![Change::ForgetPrevious(SecretId::parse("mcp:other").unwrap())]).unwrap();
+    assert_eq!(VaultFile::probe(d).unwrap(), Some(KeyKind::Passphrase), "{case}");
+    intact(&open_pass(d).unwrap(), w);
+}
+
+#[test]
+fn off_a_store_that_fails_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    ks.fail_store(true);
+    assert!(off(&mut v, &ks).is_err());
+    assert!(ks.raw().is_none());
+    refused_and_clean(d.path(), &mut v, &w, "fail_store");
+}
+
+#[test]
+fn off_a_store_that_garbles_is_refused_and_cleaned() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = Garbling::default();
+    assert!(off(&mut v, &ks).is_err());
+    assert!(ks.0.raw().is_none(), "what the store made of this switch's write is removed");
+    refused_and_clean(d.path(), &mut v, &w, "garbling");
+}
+
+#[test]
+fn off_a_store_that_cannot_be_read_back_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = ReadBackFails::default();
+    assert!(off(&mut v, &ks).is_err());
+    assert!(v.has_leftover(), "the mark stays");
+    refused_and_clean(d.path(), &mut v, &w, "read back fails");
+    ks.heal();
+    let mut v = open_pass(d.path()).unwrap();
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(ks.inner.raw().is_none());
+}
+
+#[test]
+fn off_a_corrupted_pending_file_is_refused_and_cleaned() {
+    for case in ["flipped", "second load differs"] {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = pass_vault(d.path());
+        let w = was(&v);
+        // The verify decrypts with the key read from the store again, not K2 in hand.
+        let ks = Scripted::new(Box::new(|n, _| (n == 3).then(|| Some(FOREIGN.to_vec()))));
+        if case == "flipped" {
+            *ks.script.lock().unwrap() = Box::new(|_, _| None);
+            test_hooks::after_pending(Some(Box::new(flip)));
+        }
+        assert!(off(&mut v, &ks).is_err(), "{case}");
+        assert!(ks.inner.raw().is_none(), "{case}: the item this switch wrote is removed");
+        refused_and_clean(d.path(), &mut v, &w, case);
+    }
+}
+
+/// A pending file with the right key and header but other content is refused, for
+/// every part the verify compares.
+#[test]
+fn off_a_pending_file_with_other_content_is_refused_and_cleaned() {
+    for alter in ALTERS {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = pass_vault(d.path());
+        let w = was(&v);
+        let ks = MemoryKeyStore::new();
+        test_hooks::alter_pending(Some(alter));
+        assert!(matches!(off(&mut v, &ks), Err(VaultFileError::Refused(_))), "{alter:?}");
+        assert!(ks.raw().is_none(), "{alter:?}");
+        refused_and_clean(d.path(), &mut v, &w, &format!("{alter:?}"));
+    }
+}
+
+/// A committed file with other content is not read back: `Reopen`.
+#[test]
+fn off_a_committed_file_with_other_content_asks_to_reopen() {
+    for alter in ALTERS {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = pass_vault(d.path());
+        let ks = MemoryKeyStore::new();
+        test_hooks::alter_committed(Some(alter));
+        assert_eq!(off(&mut v, &ks).unwrap(), Switched::Reopen, "{alter:?}");
+        assert!(v.apply(vec![Change::ForgetPrevious(id())]).is_err(), "{alter:?}");
+    }
+}
+
+#[test]
+fn off_a_failed_commit_is_refused_and_cleaned() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    test_hooks::fail_commit(true);
+    assert!(off(&mut v, &ks).is_err());
+    assert!(ks.raw().is_none());
+    refused_and_clean(d.path(), &mut v, &w, "failed commit");
+}
+
+/// A commit error after the rename is judged by the pending file: `Reopen`, the store
+/// opens the vault.
+#[test]
+fn off_a_commit_error_after_the_rename_asks_to_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    test_hooks::commit_reports_failure(true);
+    test_hooks::fail_read_back(3);
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Reopen);
+    drop(v);
+    intact(&open_store(d.path(), &ks).unwrap(), &w);
+}
+
+#[test]
+fn off_cleanup_leaves_an_item_another_process_changed() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    // Loads: 1 the check, 2 the read-back, 3 the verify; right after the verify another
+    // process puts another value there.
+    let ks = Scripted::new(Box::new(|n, inner| {
+        if n == 3 {
+            let now = inner.raw();
+            inner.store(FOREIGN).unwrap();
+            return Some(now);
+        }
+        None
+    }));
+    test_hooks::fail_commit(true);
+    assert!(off(&mut v, &ks).is_err());
+    assert!(holds(&ks.inner, FOREIGN), "kept byte for byte");
+    refused_and_clean(d.path(), &mut v, &w, "changed by another process");
+}
+
+#[test]
+fn off_a_failed_read_back_asks_to_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    let clock = FakeClock::new();
+    test_hooks::fail_read_back(3);
+    assert_eq!(v.stop_requiring_passphrase(&pass(), &ks, false, &clock).unwrap(), Switched::Reopen);
+    assert_eq!(clock.slept(), vec![std::time::Duration::from_millis(100); 2]);
+    assert!(v.apply(vec![Change::ForgetPrevious(id())]).is_err());
+    drop(v);
+    intact(&open_store(d.path(), &ks).unwrap(), &w);
+}
+
+#[test]
+fn off_refuses_a_foreign_current_item() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let before = vault_bytes(d.path());
+    let ks = MemoryKeyStore::new();
+    ks.store(FOREIGN).unwrap();
+    assert!(matches!(off(&mut v, &ks), Err(VaultFileError::ForeignItem { legacy: false })));
+    assert!(holds(&ks, FOREIGN), "kept byte for byte");
+    assert!(vault_bytes(d.path()) == before);
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"], "no kept file");
+}
+
+#[test]
+fn off_with_both_names_refuses_a_foreign_legacy_item() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let before = vault_bytes(d.path());
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    old.store(FOREIGN).unwrap();
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    assert!(matches!(v.stop_requiring_passphrase(&pass(), &ks, true, &FakeClock::new()), Err(VaultFileError::ForeignItem { legacy: true })));
+    assert!(cur.raw().is_none() && holds(&old, FOREIGN), "both unchanged");
+    assert!(vault_bytes(d.path()) == before);
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+}
+
+#[test]
+fn off_without_both_names_never_reads_or_writes_the_legacy_item() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    old.store(FOREIGN).unwrap();
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Done(Leftover::None));
+    assert_eq!(old.loads(), 0);
+    assert!(holds(&old, FOREIGN));
+    assert!(cur.raw().is_some());
+}
+
+#[test]
+fn off_keeps_an_earlier_mark_until_its_item_is_gone() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let k = ks.raw().unwrap();
+    ks.fail_delete(true);
+    assert!(matches!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Kept(_))));
+    test_hooks::stop_at(Some(Stop::OffMarked));
+    stopped(off(&mut v, &ks));
+    drop(v);
+    let mut v = open_pass(d.path()).unwrap();
+    assert!(test_hooks::is_marked(&v, &k), "the earlier mark stays");
+    assert!(matches!(v.settle_leftover(&ks).unwrap(), Leftover::Kept(_)));
+    assert!(v.has_leftover());
+    ks.fail_delete(false);
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(ks.raw().is_none());
+}
+
+#[test]
+fn off_replaces_its_own_leftover() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let k = ks.raw().unwrap();
+    ks.fail_delete(true);
+    assert!(matches!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Kept(_))));
+    ks.fail_delete(false);
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Done(Leftover::None));
+    let k2 = ks.raw().unwrap();
+    assert!(k2 != k, "K2 replaced K");
+    assert_eq!(test_hooks::mark_len(&v), 0, "the key-store file has no mark");
+    drop(v);
+    assert!(!open_store(d.path(), &ks).unwrap().has_leftover());
+}
+
+#[test]
+fn off_in_the_legacy_folder_stores_under_both_names() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    assert_eq!(v.stop_requiring_passphrase(&pass(), &ks, true, &FakeClock::new()).unwrap(), Switched::Done(Leftover::None));
+    let k2 = cur.raw().unwrap();
+    assert!(holds(&old, &k2), "both names hold K2");
+    // A failure after the store puts both back as they were (empty).
+    let e = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(e.path());
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    test_hooks::fail_commit(true);
+    assert!(v.stop_requiring_passphrase(&pass(), &ks, true, &FakeClock::new()).is_err());
+    assert!(cur.raw().is_none() && old.raw().is_none(), "both back to empty");
+    assert_eq!(files(e.path()), vec!["vault.bin", "vault.lock"]);
+}
+
+#[test]
+fn off_an_unavailable_store_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let before = vault_bytes(d.path());
+    let ks = MemoryKeyStore::unavailable("no keyring (test)");
+    assert!(matches!(off(&mut v, &ks), Err(VaultFileError::KeyStore(_))));
+    assert!(vault_bytes(d.path()) == before);
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+}
+
+/// From a cold start: an attacker's kind-1 pending file and its key in the store beside a
+/// passphrase vault. Nothing opens with the planted key; the passphrase opens the real vault
+/// and that open removes the pending file.
+#[test]
+fn a_planted_pending_file_and_store_item_never_replace_a_passphrase_vault() {
+    let d = tempfile::tempdir().unwrap();
+    let w = was(&pass_vault(d.path()));
+    let e = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut planted = VaultFile::create(e.path(), NewKey::KeyStore(&ks)).unwrap();
+    planted.apply(vec![Change::Set { id: id(), value: sv("sk-planted-0123456789"), keep_previous: false, changed: "2026-12-06".into() }]).unwrap();
+    drop(planted);
+    std::fs::copy(e.path().join(VAULT_FILE), d.path().join(PENDING_REKEY_FILE)).unwrap();
+    let before = vault_bytes(d.path());
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
+    assert!(matches!(open_store(d.path(), &ks), Err(VaultFileError::WrongKind)));
+    assert!(vault_bytes(d.path()) == before, "vault.bin unchanged");
+    let v = open_pass(d.path()).unwrap();
+    intact(&v, &w);
+    assert!(!d.path().join(PENDING_REKEY_FILE).exists(), "the passphrase's open removed the planted file");
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
+}
+
+#[test]
+fn on_then_off_then_on_round_trips() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let w = was(&v);
+    let mut g = v.generation();
+    for step in ["on", "off", "on again"] {
+        let r = if step == "off" { off(&mut v, &ks) } else { on(&mut v, &ks) };
+        assert!(matches!(r, Ok(Switched::Done(_))), "{step}: {r:?}");
+        intact(&v, &w);
+        assert!(v.generation() > g, "{step}: the generation only grows");
+        g = v.generation();
+    }
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"], "after the second on no kept file");
+    assert!(ks.raw().is_none());
+    drop(v);
+    intact(&open_pass(d.path()).unwrap(), &w);
+}
+
+#[test]
+fn a_second_handle_sees_the_switch_as_a_stale_key() {
+    // on
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut a = store_vault(d.path(), &ks);
+    let mut b = open_store(d.path(), &ks).unwrap();
+    on(&mut a, &ks).unwrap();
+    let before = vault_bytes(d.path());
+    assert!(matches!(b.apply(vec![Change::ForgetPrevious(id())]), Err(VaultFileError::WrongKey)), "after on");
+    assert!(vault_bytes(d.path()) == before);
+    // off
+    let mut b = open_pass(d.path()).unwrap();
+    off(&mut a, &ks).unwrap();
+    let before = vault_bytes(d.path());
+    assert!(matches!(b.apply(vec![Change::ForgetPrevious(id())]), Err(VaultFileError::WrongKey)), "after off");
+    assert!(vault_bytes(d.path()) == before);
+}
+
+/// Two windows (threads stand in for processes: `vault.lock` is a lock per open file) turn
+/// the passphrase off at once: both return, one form on disk, intact.
+#[test]
+fn two_processes_switching_at_once_end_in_one_form() {
+    for _ in 0..5 {
+        let d = tempfile::tempdir().unwrap();
+        let w = was(&pass_vault(d.path()));
+        let ks = Arc::new(MemoryKeyStore::new());
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                let (dir, ks, go) = (d.path().to_path_buf(), ks.clone(), go.clone());
+                std::thread::spawn(move || {
+                    let mut v = open_pass(&dir).unwrap();
+                    go.wait();
+                    v.stop_requiring_passphrase(&pass(), &*ks, false, &FakeClock::new()).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        let answers: Vec<_> = runs.into_iter().map(|r| r.join().unwrap()).collect();
+        assert_eq!(answers.iter().filter(|a| matches!(a, Ok(Switched::Done(_)))).count(), 1, "{answers:?}");
+        assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::KeyStore));
+        intact(&open_store(d.path(), &*ks).unwrap(), &w);
+        assert!(!d.path().join(PENDING_REKEY_FILE).exists());
+    }
+}
+
+#[test]
+fn off_holds_the_lock_from_the_first_write_to_the_last() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let ks = MemoryKeyStore::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (dir, s) = (d.path().to_path_buf(), seen.clone());
+    test_hooks::after_lock(Some(Box::new(move || s.lock().unwrap().push(("after_lock", lock_held(&dir))))));
+    let (dir, s) = (d.path().to_path_buf(), seen.clone());
+    test_hooks::after_pending(Some(Box::new(move |_| s.lock().unwrap().push(("after_pending", lock_held(&dir))))));
+    let (dir, s) = (d.path().to_path_buf(), seen.clone());
+    test_hooks::after_deleted(Some(Box::new(move |_| s.lock().unwrap().push(("before_the_return", lock_held(&dir))))));
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Done(Leftover::None));
+    assert_eq!(*seen.lock().unwrap(), vec![("after_lock", true), ("after_pending", true), ("before_the_return", true)]);
+    assert!(!lock_held(d.path()), "free after the return");
+}
+
+/// In a key-store vault a settle never calls the vault's own key foreign (an earlier mark
+/// kept by "off" when the old name could not be checked).
+#[test]
+fn settle_in_a_key_store_vault_never_calls_its_own_key_foreign() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    test_hooks::set_mark(&mut v, &[ITEM_A]).unwrap();
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(ks.raw().is_some(), "the vault's own key kept");
+}
+
+/// Without both names the old name is not written by "off", so a mark for a key that may
+/// still be there stays in the key-store file; its settle then removes it under the old name
+/// and keeps the vault's own key.
+#[test]
+fn off_without_both_names_keeps_the_mark_for_the_old_name() {
+    let d = tempfile::tempdir().unwrap();
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let mut v = store_vault(d.path(), &*cur);
+    let k = cur.raw().unwrap();
+    old.store(&k).unwrap();
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    cur.fail_delete(true);
+    old.fail_delete(true);
+    assert!(matches!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Kept(_))));
+    cur.fail_delete(false);
+    old.fail_delete(false);
+    assert_eq!(v.stop_requiring_passphrase(&pass(), &ks, false, &FakeClock::new()).unwrap(), Switched::Done(Leftover::None));
+    let k2 = cur.raw().unwrap();
+    assert!(holds(&old, &k), "the old name still holds K");
+    assert!(test_hooks::is_marked(&v, &k), "so its mark stays");
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(old.raw().is_none(), "K removed under the old name");
+    assert!(holds(&cur, &k2), "the vault's own key kept");
+    assert!(!v.has_leftover());
 }

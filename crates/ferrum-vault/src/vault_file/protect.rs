@@ -27,6 +27,46 @@
 //! `Zeroizing`); no log line, error or `Debug` output carries them. The KDF runs on the
 //! caller's thread (the vault service thread), never the UI thread.
 //!
+//! # Turning the passphrase off ([`VaultFile::stop_requiring_passphrase`])
+//!
+//! `vault.lock` is held from step 0 to step 7. P is the passphrase's key (the handle's), K2 a
+//! new random key from the OS random source. What opens the vault if Ferrum stops at each
+//! point (each row is a stop point of `tests/protection.rs` that tries both means; each failure
+//! has a test that injects it):
+//!
+//! | Step | Done | Stops here: what opens `vault.bin` | Fails here (not a crash) |
+//! |---|---|---|---|
+//! | 0 | reload; the passphrase derived with the file's own salt and parameters must equal the key in hand and decrypt the file on disk; then the current item (and with both names the legacy one) must be absent or match the mark | the passphrase (nothing written) | `WrongKey` before any store read; a store that does not answer: `KeyStore`; a foreign item: `ForeignItem { legacy }`, nothing written, the item untouched |
+//! | 1 | K2's fingerprint **added** to the mark, one write under P | the passphrase; its settle finds no item and clears the mark (`OffMarked`) | a full mark: `Refused`, nothing written |
+//! | 2 | the kept file `vault.bin.passphrase-kept`: this vault under P, its mark without K2's fingerprint | the passphrase (`OffKept`) | `Err`; the mark stays (cleared by the next settle) |
+//! | 3 | the next generation under K2 (kind 1) as `vault.bin.rekey`: the mark without K2's fingerprint, and without earlier ones when step 4 writes over every name that could hold their items | the passphrase; its open removes the pending file (`OffPending`) | the kept file removed, `Err` |
+//! | 4 | store K2 (with both names through `BothItems`); read it back; compare | the passphrase; its open removes the pending file; K2's item opens nothing (the file's kind decides) and is removed by that Unlock's settle, the mark naming it (`OffStored`) | the undo below, `Err` |
+//! | 5 | verify: read the pending file from disk, its header the one written; load the item again and decrypt with that value (never K2 in hand); compare everything | as 4 (`OffVerified`) | the undo below, `Err` |
+//! | 6 | commit: [`ferrum_platform::fsx::replace_durable`] | the store only (K2); the passphrase gives `WrongKind` (`OffCommitted`) | the pending file still there: the undo below, `Err`; gone: step 7 confirms it or answers `Reopen` |
+//! | 7 | read `vault.bin` back and decrypt it with the key read from the store (three tries, 100 ms apart); the handle becomes kind 1; remove stale temporary files; the kept file stays | the store only | `Ok(Switched::Reopen)`: the handle refuses writes; the store opens the vault |
+//!
+//! The undo (a failure in 4, 5 or of the commit): the store item is deleted only while it
+//! still holds K2 or what the store gave back right after this switch's write (a store that
+//! changed the value; with both names `BothItems::abandon`, which puts each name back as it
+//! was, only while it still holds K2). An item another program changed meanwhile is left and
+//! named in the log. Reading the item and deleting it are two calls to the OS store, not one
+//! atomic step: another program can change it in between (a stated residual). Then the
+//! pending and the kept file are removed; the mark (K2's fingerprint) stays in `vault.bin`, so
+//! the next settle removes an item the undo could not, and finds nothing otherwise. The handle
+//! stays a usable passphrase handle. The passphrase opens the vault until the commit, the
+//! store after it; never neither. A kind-1 pending file beside a kind-2 `vault.bin` is never
+//! promoted by an open from the store (the file's kind decides: `WrongKind`); the
+//! passphrase's open removes it (any other load).
+//!
+//! **The kept file.** The kept copy's mark never holds K2's fingerprint, so
+//! a kept file restored as `vault.bin` (recovery of a lost store write) never asks for the
+//! store key of "off" to be deleted, even if that key now opens another vault. It may hold an
+//! earlier mark (a key of before "on" whose deletion failed). Recovery must also never
+//! settle a restored or recovered file's mark against an item that opens a `vault.bin` it can
+//! read (the live one, or one moved aside): before deleting a marked item, check it opens no
+//! such file (`check_key_item`), and keep it otherwise. The kept file is removed by the next
+//! "on" and at the first store open of a later run.
+//!
 //! ## For the later tasks
 //!
 //! * Turning it off: reuse this structure: the lock token held throughout, the
@@ -62,11 +102,13 @@ use std::io::Read;
 use std::time::Duration;
 
 use super::{
-    Entry, Header, Key, KeyKind, KdfParams, MAGIC, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
+    Entry, Header, Key, KeyKind, KdfParams, key_from_item, MAGIC, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
     write_atomic,
 };
+use zeroize::Zeroizing;
+
 use crate::engine::Clock;
-use crate::keystore::KeyStore;
+use crate::keystore::{BothItems, KeyStore};
 use crate::secret::SecretValue;
 
 /// The passphrase form kept past the commit of "off".
@@ -137,6 +179,46 @@ fn verify_pending(pending: &Path, pass: &SecretValue, written: &Header, next: &P
         return Err(refused());
     }
     Ok((key, header))
+}
+
+/// "Off" step 5: read `pending` from disk; refuse unless its header is `written`; decrypt it
+/// with `key` (read from the store, never the key in hand); compare with `next`.
+fn verify_with(pending: &Path, key: Key, written: &Header, next: &Plain) -> Result<(Key, Header), VaultFileError> {
+    let refused = || VaultFileError::Refused("the new vault file did not verify; nothing was changed".into());
+    let (bytes, _) = read_file(pending).map_err(|_| refused())?;
+    let (header, hlen) = Header::parse(&bytes).map_err(|_| refused())?;
+    if header != *written {
+        return Err(refused());
+    }
+    let plain = unseal(&key, &bytes, hlen).map_err(|_| refused())?;
+    if !same_plain(&plain, next) {
+        return Err(refused());
+    }
+    Ok((key, header))
+}
+
+/// After a failure of "off" in step 4, 5 or the commit: the store item this switch wrote is
+/// deleted only while it still holds K2 (`item`) or what the store gave back right after
+/// this switch's write (`back`, a store that changed the value). An item another process
+/// changed meanwhile is left and named in the log. Reading and deleting are two calls to the
+/// store, not one atomic step (a stated residual). With both names, `BothItems::abandon`
+/// puts each name back as it was, again only while it still holds K2. Then the pending and
+/// the kept file are removed; the mark stays in `vault.bin` for the next Unlock.
+fn undo_off(dir: &Path, ks: &dyn KeyStore, both: Option<&BothItems>, item: &[u8], back: Option<&[u8]>) {
+    match both {
+        Some(b) => b.abandon(),
+        None => match ks.load() {
+            Ok(Some(now)) if same(&now, item) || back.is_some_and(|b| same(&now, b)) => match ks.delete() {
+                Ok(_) => log::info!("vault: the keyring item {} written by the refused switch was deleted", ks.name()),
+                Err(e) => log::warn!("vault: the keyring item {} written by the refused switch could not be deleted ({e}); the next Unlock deletes it", ks.name()),
+            },
+            Ok(Some(_)) => log::warn!("vault: the keyring item {} was changed by another program; it is left as it is", ks.name()),
+            Ok(None) => {}
+            Err(e) => log::warn!("vault: the keyring item {} could not be read to undo the refused switch ({e}); the next Unlock deletes it", ks.name()),
+        },
+    }
+    remove_pending(&dir.join(PENDING_REKEY_FILE));
+    remove_kept(dir);
 }
 
 /// Step 4: read `vault.bin` back (no link followed: `read_file` opens with
@@ -246,7 +328,7 @@ pub(crate) fn add_mark(marks: &mut Vec<String>, fp: String) -> Result<(), VaultF
         return Ok(());
     }
     if marks.len() >= MAX_MARKS {
-        return Err(VaultFileError::Refused("the vault already records two old keys to remove; remove them first".into()));
+        return Err(VaultFileError::Refused("the vault already records two old keyring entries to remove; remove the old key first".into()));
     }
     marks.push(fp);
     Ok(())
@@ -397,6 +479,179 @@ impl VaultFile {
         self.settle_locked(&held, ks)
     }
 
+    /// "Turning it off", steps 0 to 7. `self` must be a passphrase vault (else `WrongKind`). `current` must
+    /// derive (with this file's salt and parameters) to the key in hand, else `WrongKey` before anything is read
+    /// from the store or written. `both_names`: the folder in use is the one of before the rename.
+    ///
+    /// See the module docs for the steps and what opens the vault after each. Blocks (Argon2,
+    /// file IO, store calls, up to 200 ms of read-back pauses on `clock`): the vault service
+    /// thread only.
+    pub fn stop_requiring_passphrase(&mut self, current: &SecretValue, ks: &dyn KeyStore, both_names: bool, clock: &dyn Clock) -> Result<Switched, VaultFileError> {
+        if self.header.kind != KeyKind::Passphrase {
+            return Err(VaultFileError::WrongKind);
+        }
+        let held = WriteLock::take(&self.dir)?;
+        #[cfg(feature = "test-hooks")]
+        test_hooks::run_after_lock();
+        self.reload_if_changed()?;
+        if self.header.kind != KeyKind::Passphrase {
+            return Err(VaultFileError::WrongKind);
+        }
+        // 0. The passphrase against the file on disk, before any store read; then the items.
+        self.check_passphrase(current)?;
+        let cur = ks.load().map_err(VaultFileError::KeyStore)?;
+        if cur.as_ref().is_some_and(|v| !marked(&self.plain.store_leftover, &fingerprint(v))) {
+            log::warn!("vault: the keyring item {} holds a key that is not this vault's; the passphrase stays", ks.name());
+            return Err(VaultFileError::ForeignItem { legacy: false });
+        }
+        drop(cur);
+        let legacy = if both_names { ks.legacy() } else { None };
+        if let Some(l) = legacy {
+            let old = l.load().map_err(VaultFileError::KeyStore)?;
+            if old.as_ref().is_some_and(|v| !marked(&self.plain.store_leftover, &fingerprint(v))) {
+                log::warn!("vault: the keyring item {} holds a key that is not this vault's; the passphrase stays", l.name());
+                return Err(VaultFileError::ForeignItem { legacy: true });
+            }
+        }
+        // 1. K2's fingerprint added to the mark (an earlier one stays), still under P.
+        let k2: Key = Zeroizing::new(random()?);
+        let item = key_to_item(&k2);
+        let fp2 = fingerprint(item.as_bytes());
+        let mut marked_plain = self.plain.clone();
+        add_mark(&mut marked_plain.store_leftover, fp2.clone())?;
+        self.write_next(marked_plain)?;
+        stop_point!(OffMarked);
+        // 2. The kept copy: this passphrase vault, its mark without K2's fingerprint (a
+        // restored kept file never asks for the new store key to be deleted).
+        let mut kept = self.plain.clone();
+        kept.store_leftover.retain(|m| !same(m.as_bytes(), fp2.as_bytes()));
+        write_atomic(&self.dir, KEPT_PASSPHRASE_FILE, &seal(&self.key, &self.header, &kept)?)?;
+        stop_point!(OffKept);
+        // 3. The next generation under K2 as the pending file: the mark without K2's
+        // fingerprint, and without the earlier ones when step 4 writes over every name
+        // that could hold their items.
+        let mut next = self.plain.clone();
+        next.generation += 1;
+        next.store_leftover.retain(|m| !same(m.as_bytes(), fp2.as_bytes()));
+        if both_names || ks.legacy().is_none() {
+            next.store_leftover.clear();
+        }
+        let written = Header { kind: KeyKind::KeyStore, kdf: None };
+        let bytes = seal(&k2, &written, &next)?;
+        #[cfg(feature = "test-hooks")]
+        let bytes = match test_hooks::take_alter_pending() {
+            Some(a) => seal(&k2, &written, &test_hooks::altered(&next, a))?,
+            None => bytes,
+        };
+        drop(k2);
+        let pending = self.dir.join(PENDING_REKEY_FILE);
+        if let Err(e) = write_atomic(&self.dir, PENDING_REKEY_FILE, &bytes) {
+            remove_kept(&self.dir);
+            return Err(e.into());
+        }
+        stop_point!(OffPending);
+        #[cfg(feature = "test-hooks")]
+        test_hooks::run_after_pending(&pending);
+        // 4. Store K2 (both names in the folder of before the rename), read it back, compare.
+        let both = both_names.then(|| BothItems::new(ks));
+        let store: &dyn KeyStore = match &both {
+            Some(b) => b,
+            None => ks,
+        };
+        let undo = |back: Option<&[u8]>| undo_off(&self.dir, ks, both.as_ref(), item.as_bytes(), back);
+        if let Err(e) = store.store(item.as_bytes()) {
+            undo(None);
+            return Err(VaultFileError::KeyStore(e));
+        }
+        match store.load() {
+            Ok(Some(back)) if same(&back, item.as_bytes()) => {}
+            Ok(back) => {
+                undo(back.as_deref().map(|b| &b[..]));
+                return Err(VaultFileError::Refused(format!("the new key did not read back the same from the keyring item {}", ks.name())));
+            }
+            Err(e) => {
+                undo(None);
+                return Err(VaultFileError::KeyStore(e));
+            }
+        }
+        stop_point!(OffStored);
+        // 5. Verify by opening: the pending file from disk, its header the one written,
+        // decrypted with the key read from the store again (never K2 in hand).
+        let (key, header) = match store.load() {
+            Ok(Some(again)) => match key_from_item(&again).and_then(|k| verify_with(&pending, k, &written, &next)) {
+                Ok(v) => v,
+                Err(e) => {
+                    undo(None);
+                    return Err(e);
+                }
+            },
+            Ok(None) => {
+                undo(None);
+                return Err(VaultFileError::Refused(format!("the keyring item {} was gone before the new vault file was verified", ks.name())));
+            }
+            Err(e) => {
+                undo(None);
+                return Err(VaultFileError::KeyStore(e));
+            }
+        };
+        stop_point!(OffVerified);
+        // 6. The commit; after an error, the pending file says whether it happened.
+        if let Err(e) = commit(&pending, &self.dir.join(VAULT_FILE)) {
+            if std::fs::symlink_metadata(&pending).is_ok() {
+                undo(None);
+                return Err(VaultFileError::Io(e));
+            }
+            log::warn!("vault: the commit answered an error ({e}) but the new file left its pending name; it is read back");
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(a) = test_hooks::take_alter_committed() {
+            write_atomic(&self.dir, VAULT_FILE, &seal(&key, &header, &test_hooks::altered(&next, a))?)?;
+        }
+        stop_point!(OffCommitted);
+        // 7. Read back, three tries; then the handle is a key-store vault's.
+        let mut read = None;
+        for i in 0..READ_BACK_TRIES {
+            if read.is_some() {
+                break;
+            }
+            if i > 0 {
+                clock.sleep(READ_BACK_PAUSE);
+            }
+            read = read_back(&self.dir, &key, &header, &next).ok();
+        }
+        let Some(stamp) = read else {
+            log::warn!("vault: the vault's key is now in the keyring, but the new file could not be read back; it must be opened again");
+            self.stale = true;
+            return Ok(Switched::Reopen);
+        };
+        self.key = key;
+        self.header = header;
+        self.plain = next;
+        self.stamp = stamp;
+        self.writes += 1;
+        remove_stale_temporaries(&self.dir, &held);
+        #[cfg(feature = "test-hooks")]
+        test_hooks::run_after_deleted(&self.dir);
+        Ok(Switched::Done(Leftover::None))
+    }
+
+    /// Does `current` open this passphrase vault as it is on disk: derived with the file's own
+    /// salt and parameters, it equals the key in hand (no early exit) and decrypts the file?
+    /// Reads no store item. `WrongKey` otherwise.
+    fn check_passphrase(&self, current: &SecretValue) -> Result<(), VaultFileError> {
+        let (bytes, _) = read_file(&self.dir.join(VAULT_FILE))?;
+        let (header, hlen) = Header::parse(&bytes)?;
+        let Some((salt, p)) = header.kdf else { return Err(VaultFileError::WrongKind) };
+        if header != self.header {
+            return Err(VaultFileError::WrongKey);
+        }
+        let key = derive(current, &salt, p)?;
+        if !same(&key[..], &self.key[..]) || unseal(&key, &bytes, hlen).is_err() {
+            return Err(VaultFileError::WrongKey);
+        }
+        Ok(())
+    }
+
     /// [`VaultFile::settle_leftover`] with `vault.lock` held by the caller (a conversion):
     /// `_held` is the proof.
     pub(crate) fn settle_locked(&mut self, _held: &WriteLock, ks: &dyn KeyStore) -> Result<Leftover, VaultFileError> {
@@ -440,11 +695,16 @@ impl VaultFile {
                 Ok(None) => End::Absent,
                 Ok(Some(value)) => {
                     let fp = fingerprint(&value);
-                    if !marked(&marks, &fp) {
+                    let is_own = own.as_ref().is_some_and(|o| same(o.as_bytes(), fp.as_bytes()));
+                    if !marked(&marks, &fp) && is_own {
+                        // This key-store vault's own key, not recorded as old: neither deleted
+                        // nor foreign.
+                        End::Present(fp)
+                    } else if !marked(&marks, &fp) {
                         foreign = true;
                         log::info!("vault: the keyring item {} holds a key this vault does not record; it is left as it is", item.name());
                         End::Present(fp)
-                    } else if own.as_ref().is_some_and(|o| same(o.as_bytes(), fp.as_bytes())) {
+                    } else if is_own {
                         log::warn!("vault: the keyring item {} is recorded as an old key but opens this vault; it is kept", item.name());
                         why.get_or_insert_with(|| format!("the keyring item {} opens this vault", item.name()));
                         End::Present(fp)
@@ -834,7 +1094,13 @@ pub mod test_hooks {
                 x.secrets.pop_first();
             }
             Alter::Sealed => x.sealed = Some(crate::seal::Sealed::default()),
-            Alter::Mark => x.store_leftover.clear(),
+            Alter::Mark => {
+                if x.store_leftover.is_empty() {
+                    x.store_leftover.push("0".repeat(64));
+                } else {
+                    x.store_leftover.clear();
+                }
+            }
             Alter::Other => {
                 x.other.insert("future_member".into(), serde_json::json!(2));
             }
