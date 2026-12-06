@@ -33,8 +33,10 @@ use serde_json::{Value, json};
 mod ask;
 pub(crate) mod at_files;
 mod centre;
+mod select;
 
 use super::{CardId, Extra, VIEW_ID};
+use select::{RowKey, SelLine, SelPress, SelRow, Sel, Span, Src};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
 use crate::lsp::markdown;
@@ -151,6 +153,11 @@ impl Act {
     }
 }
 
+/// The conversation's selection commands (`select.rs`).
+pub(crate) const COPY_SELECTION: &str = "workbench.action.chat.copySelection";
+pub(crate) const COPY_MESSAGE: &str = "workbench.action.chat.copyMessage";
+pub(crate) const SELECT_ALL: &str = "workbench.action.chat.selectAll";
+
 /// Context attached to the next prompt.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Attachment {
@@ -223,6 +230,26 @@ pub struct ChatView {
     activity_open: bool,
     activity_scroll: f32,
     cache: HashMap<(String, usize), MdLayout>,
+    /// The conversation's selection (`select.rs`): two positions in the transcript model, the
+    /// press that may become a drag, whether the transcript (not the box) has the keys.
+    sel: Option<Sel>,
+    sel_press: Option<SelPress>,
+    text_focus: bool,
+    /// What the last paint recorded: the visible lines of selectable text, each row's key
+    /// (None: not selectable) and the selectable rows in order; the rows' sources only while a
+    /// selection exists (`rows_valid`: they are those of the selection as it is).
+    sel_lines: Vec<SelLine>,
+    sel_keys: Vec<Option<(usize, RowKey)>>,
+    row_keys: Vec<RowKey>,
+    sel_rows: Vec<SelRow>,
+    span: Option<Span>,
+    rows_valid: bool,
+    /// A copy asked for before the paint that knows the selection's rows.
+    copy_pending: bool,
+    /// The code blocks on screen (their copy button shows under the pointer) and the pointer.
+    code_blocks: Vec<Rect>,
+    pointer: Option<Point>,
+    code_hover: Option<usize>,
     /// This paint may lay out new chat text (a chat frame; never a key's frame), and the
     /// thread-CPU time after which it starts no further unit.
     layout_now: bool,
@@ -311,6 +338,8 @@ struct Painted {
     /// The tool rows as painted: whose account each is (`source`: `ferrum`
     /// from a record, `agent`), what its status column holds and the texts it painted.
     tools: Vec<Value>,
+    /// The text the conversation's selection covers (test mode only).
+    sel_text: String,
     /// The Activity rows as painted: text, label, column mark.
     activity: Vec<Value>,
     /// The catch-up banner and its open list's lines as painted.
@@ -349,6 +378,19 @@ impl ChatView {
             activity_open: true,
             activity_scroll: 0.0,
             cache: HashMap::new(),
+            sel: None,
+            sel_press: None,
+            text_focus: false,
+            sel_lines: Vec::new(),
+            sel_keys: Vec::new(),
+            row_keys: Vec::new(),
+            sel_rows: Vec::new(),
+            span: None,
+            rows_valid: false,
+            copy_pending: false,
+            code_blocks: Vec::new(),
+            pointer: None,
+            code_hover: None,
             layout_now: true,
             deadline: None,
             shown_items: None,
@@ -874,19 +916,27 @@ impl ChatView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &MdLayout, x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect) {
+    fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &MdLayout, x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect, hl: Option<(&[SelLine], &Range<usize>, Color)>) {
         let th = &wb.theme;
         for (l, code) in parts.blocks() {
+            let top = y;
+            let shade = |scene: &mut Scene, h: f32| {
+                if let Some((lines, r, c)) = &hl {
+                    select::highlight(scene, lines.iter().filter(|ln| ln.rect.y >= top - 0.5 && ln.rect.bottom() <= top + h + 0.5), r, *c);
+                }
+            };
             if *code {
                 let r = Rect::new(x, y, w, l.height + pad * 2.0);
                 if r.bottom() >= clip.y && r.y <= clip.bottom() {
                     scene.fill_rounded(r, wb.m.px(8.0), th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
                     scene.border(r, 1.0, wb.m.px(8.0), th.widget_border.fade(0.6));
+                    shade(scene, r.h);
                     markdown::paint(scene, l, Point::new(x + pad, y + pad), 0.0, clip.intersect(&r));
                 }
                 y += l.height + pad * 2.0 + gap;
             } else {
                 if y + l.height >= clip.y && y <= clip.bottom() {
+                    shade(scene, l.height);
                     markdown::paint(scene, l, Point::new(x, y), 0.0, clip);
                 }
                 y += l.height + gap;
@@ -911,7 +961,7 @@ impl SidebarView for ChatView {
         if focused && wb.agent.focus_input {
             self.focus = None;
         }
-        self.input.set_focused(focused && self.focus.is_none());
+        self.input.set_focused(focused && self.focus.is_none() && !self.text_focus);
     }
 
     fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
@@ -940,7 +990,7 @@ impl SidebarView for ChatView {
             self.focus = None;
         }
         self.take_back(wb);
-        self.input.set_focused(focused && self.focus.is_none());
+        self.input.set_focused(focused && self.focus.is_none() && !self.text_focus);
         let th = wb.theme.clone();
         let m = wb.m;
         let now = wb.clock.now();
@@ -1546,6 +1596,16 @@ impl SidebarView for ChatView {
                 if self.input.is_dragging() {
                     self.input.event(ev, cx);
                 }
+                self.pointer = Some(*pos);
+                // a press on text that moves is a selection (past the edge the chat scrolls)
+                if self.sel_press.is_some() {
+                    self.sel_drag(wb, *pos);
+                    cx.request_redraw();
+                }
+                // a code block's copy button shows while the pointer is over the block
+                if self.code_hover_at(*pos) {
+                    cx.request_redraw();
+                }
                 let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
                 if h != self.hover {
                     self.hover = h;
@@ -1572,19 +1632,39 @@ impl SidebarView for ChatView {
                     return true;
                 }
                 let hit = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                // text of the conversation (a tool row too: its click still toggles it when the
+                // pointer does not move): a selection starts; a press on any other action, or
+                // on nothing, clears it
+                let on_text_act = hit.is_some_and(|i| matches!(self.acts[i].1, Act::ToggleTool(_)));
+                let in_view = self.transcript_rect.contains(*pos) && !(self.gauge_pop && self.painted.gauge_pop.is_some_and(|r| r.contains(*pos)));
+                let (clicks, shift) = match ev {
+                    Event::MouseDown { click_count, mods, .. } => (*click_count, mods.shift),
+                    _ => (1, false),
+                };
+                let text_down = in_view && (hit.is_none() || on_text_act) && self.sel_down(wb, *pos, clicks, shift, on_text_act);
+                if !text_down {
+                    self.clear_sel();
+                    if hit.is_some() || in_view {
+                        self.text_focus = false;
+                    }
+                }
                 if self.gauge_pop && !self.painted.gauge_pop.is_some_and(|r| r.contains(*pos)) && !hit.is_some_and(|i| self.acts[i].1 == Act::Gauge) {
                     self.gauge_pop = false;
                 }
                 match hit {
+                    _ if text_down && hit.is_none() => {}
                     Some(i) if self.acts[i].1 == Act::Input => {
+                        self.text_focus = false;
                         self.focus = None;
                         self.input.set_focused(true);
                         self.input.event(ev, cx);
                     }
                     Some(i) => {
                         self.pressed = Some((i, now));
-                        self.focus_at(Some(i));
-                        self.input.set_focused(false);
+                        if !text_down {
+                            self.focus_at(Some(i));
+                            self.input.set_focused(false);
+                        }
                     }
                     None => {}
                 }
@@ -1594,6 +1674,12 @@ impl SidebarView for ChatView {
             Event::MouseUp { button: MouseButton::Left, pos, .. } => {
                 if self.input.is_dragging() {
                     self.input.event(ev, cx);
+                }
+                // the end of a drag over text: no button acts on the release
+                if self.sel_up() {
+                    self.pressed = None;
+                    cx.request_redraw();
+                    return true;
                 }
                 if let Some((i, at)) = self.pressed.take()
                     && self.acts.get(i).is_some_and(|(r, _)| r.contains(*pos))
@@ -1638,6 +1724,9 @@ impl SidebarView for ChatView {
                     cx.request_redraw();
                     return true;
                 }
+                if self.transcript_rect.contains(*pos) {
+                    return self.sel_menu(wb, cx, *pos);
+                }
                 false
             }
             Event::KeyDown { key: Key::F(2), .. } if centre::is_agent(wb) && !self.welcome_showing => {
@@ -1645,6 +1734,10 @@ impl SidebarView for ChatView {
                 true
             }
             Event::KeyDown { key, mods, text, .. } => {
+                // a click on the conversation's text gave it the keys: Ctrl+A, Ctrl+C, Escape
+                if self.text_focus && self.focus.is_none() && !self.welcome_showing && self.sel_key(cx, key, mods) {
+                    return true;
+                }
                 // a request card's field for the environment's name: text and paste type into
                 // it, Backspace deletes, Enter never answers, Escape denies; Tab and the arrows
                 // move the focus as from any card control
@@ -1927,6 +2020,7 @@ impl SidebarView for ChatView {
                 if self.focus.is_some() || self.welcome_showing {
                     return true;
                 }
+                self.text_focus = false;
                 self.input.set_focused(true);
                 // (what precedes the text: before a selection it replaces, not before the caret)
                 let before = self.input.text()[..self.input.selection().start].to_string();
@@ -2276,12 +2370,12 @@ impl ChatView {
             "welcome": welcome.map(|s| s.name()),
             "inputShown": welcome.is_none(),
             "meter": self.meter.map(|(u, s, p)| json!({"used": u, "size": s, "percent": p})),
-            "forge": self.forge_dump(welcome.is_none()),
+            "forge": self.forge_dump(welcome.is_none(), wb.commands.test_mode),
         });
     }
 
     /// dump-state `/chat`: what the Forge chat painted.
-    fn forge_dump(&self, composer: bool) -> Value {
+    fn forge_dump(&self, composer: bool, test: bool) -> Value {
         let p = &self.painted;
         let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
         let k = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
@@ -2307,6 +2401,7 @@ impl ChatView {
                 "stop": p.stop.map(|r| json!({"rect": rj(r)})),
             })),
             "pending": p.pending,
+            "transcript": test.then(|| self.sel_dump()),
             "choice": p.choice,
             "notices": p.notices,
             "tools": p.tools,
@@ -3003,6 +3098,8 @@ impl ChatView {
             self.session_seen = Some(sid.clone());
             self.link_ok.clear();
             self.cache.clear();
+            self.clear_sel();
+            self.text_focus = false;
             self.scroll = 0.0;
             self.stick_bottom = true;
         }
@@ -3120,6 +3217,14 @@ impl ChatView {
         let code_pad = m.px(8.0);
         let mut prev_agent = false;
         let mut header_for: HashSet<usize> = HashSet::new();
+        // the selection's rows: each row's key (the rows that hold text) and, while a selection
+        // exists, their sources; the lines are recorded as the rows are painted
+        self.sel_lines.clear();
+        self.sel_keys.clear();
+        self.row_keys.clear();
+        self.sel_rows.clear();
+        self.code_blocks.clear();
+        let want_rows = self.sel.is_some();
         for (ri, r) in rows.iter().enumerate() {
             let h = match r {
                 Row::Banner => m.px(30.0) + if self.catchup_open { m.px(22.0) * 6.0 } else { 0.0 },
@@ -3195,7 +3300,34 @@ impl ChatView {
                 }
             };
             heights.push(h);
+            let key = match r {
+                Row::Item(i) => match &sess.transcript[*i] {
+                    TranscriptItem::User(_) | TranscriptItem::Agent { .. } => Some(RowKey::Item(*i)),
+                    TranscriptItem::Thought { .. } if self.expanded_thoughts.contains(i) => Some(RowKey::Item(*i)),
+                    _ => None,
+                },
+                Row::Extra(Extra::Error(t)) => Some(RowKey::note(b'e', t)),
+                Row::Extra(Extra::Notice(t)) => Some(RowKey::note(b'n', t)),
+                Row::Extra(Extra::Link { text, .. }) => Some(RowKey::note(b'l', text)),
+                _ => None,
+            };
+            match (key, laid.get(&ri)) {
+                (Some(k), Some(l)) => {
+                    self.sel_keys.push(Some((self.row_keys.len(), k)));
+                    self.row_keys.push(k);
+                    if want_rows {
+                        self.sel_rows.push(SelRow { key: k, src: Src::Md(l.clone()) });
+                    }
+                }
+                _ => self.sel_keys.push(None),
+            }
         }
+        // a selection whose row is gone (the chat was cleared) goes; else the span of the rows
+        self.span = self.sel.as_ref().and_then(|s| select::span_of(s, &self.row_keys));
+        if self.sel.is_some() && self.span.is_none() {
+            self.sel = None;
+        }
+        self.rows_valid = self.sel.is_some();
         let total: f32 = heights.iter().sum::<f32>() + m.px(36.0);
         self.content_h = total;
         // How much of the session's text is not laid out yet (measurements, dump-state).
@@ -3280,7 +3412,7 @@ impl ChatView {
                                 let r14 = m.px(14.0);
                                 scene.fill_rounded(bubble, r14, th.surface_chip);
                                 scene.fill_rounded(Rect::new(bubble.right() - r14, bubble.bottom() - r14, r14, r14), m.px(4.0), th.surface_chip);
-                                Self::paint_md(scene, wb, l, bubble.x + m.px(14.0), bubble.y + m.px(10.0), bw - m.px(28.0), gap, code_pad, tr);
+                                self.md_row(scene, wb, ri, l, bubble.x + m.px(14.0), bubble.y + m.px(10.0), bw - m.px(28.0), gap, code_pad, tr, bubble.right());
                             }
                         }
                         TranscriptItem::Agent { text, .. } => {
@@ -3296,7 +3428,7 @@ impl ChatView {
                                 yy += m.px(28.0);
                             }
                             if let Some(l) = laid.get(&ri) {
-                                Self::paint_md(scene, wb, l, x, yy, cw, gap, code_pad, tr);
+                                self.md_row(scene, wb, ri, l, x, yy, cw, gap, code_pad, tr, x + cw);
                             }
                         }
                         TranscriptItem::Thought { text, .. } => {
@@ -3315,7 +3447,7 @@ impl ChatView {
                             scene.draw_text_line(&l, Point::new(rr.x + m.px(18.0), rr.y), rr.h);
                             if open && let Some(l) = laid.get(&ri) {
                                 scene.fill_rect(Rect::new(x + m.px(4.0), y + m.px(24.0), 2.0, h - m.px(28.0)), th.widget_border);
-                                Self::paint_md(scene, wb, l, x + m.px(12.0), y + m.px(24.0), cw - m.px(12.0), gap, code_pad, tr);
+                                self.md_row(scene, wb, ri, l, x + m.px(12.0), y + m.px(24.0), cw - m.px(12.0), gap, code_pad, tr, x + cw);
                             }
                         }
                         TranscriptItem::Tool(id) => {
@@ -3407,7 +3539,7 @@ impl ChatView {
                         scene.fill_rounded(rr, m.px(4.0), th.desc_fg.fade(0.08));
                         scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), th.widget_border);
                         if let Some(l) = laid.get(&ri) {
-                            Self::paint_md(scene, wb, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr);
+                            self.md_row(scene, wb, ri, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr, x + cw);
                         }
                         let ll = shape(cx, label, m.ui_small + 1.0, th.link_fg);
                         let lr = Rect::new(x + m.px(12.0), rr.bottom() - m.px(24.0), (ll.width() + m.px(4.0)).min(cw - m.px(24.0)), m.px(20.0));
@@ -3429,7 +3561,7 @@ impl ChatView {
                         scene.fill_rounded(rr, m.px(4.0), c.fade(0.12));
                         scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), c);
                         if let Some(l) = laid.get(&ri) {
-                            Self::paint_md(scene, wb, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr);
+                            self.md_row(scene, wb, ri, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr, x + cw);
                         }
                     }
                     Row::Plan => {
@@ -3483,6 +3615,18 @@ impl ChatView {
             && rearm.contains(pid)
         {
             self.card_moved = None;
+        }
+        if let Some(s) = self.sel
+            && self.rows_valid
+        {
+            if wb.commands.test_mode {
+                self.painted.sel_text = select::selected_text(&s, &self.sel_rows);
+            }
+            if std::mem::take(&mut self.copy_pending) {
+                self.copy_sel(cx);
+            }
+        } else {
+            self.copy_pending = false;
         }
     }
 
@@ -4672,6 +4816,27 @@ pub fn attach_selection(wb: &mut Workbench, cx: &mut Cx) {
     let att = Attachment { label, path, lines: Some(a..z + 1), text, ..Default::default() };
     crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.attachments.push(att));
     super::open_chat(wb, cx);
+}
+
+/// Copy the conversation's selection as plain text (Chat: Copy).
+pub fn copy_selection(wb: &mut Workbench, cx: &mut Cx) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.copy_sel(cx));
+}
+
+/// Copy a message: the text given (the message under the pointer of a right click), else the
+/// last reply as its Markdown source.
+pub fn copy_message(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+    if let Some(t) = text.or_else(|| ChatView::last_reply(wb)).filter(|t| !t.is_empty()) {
+        cx.clipboard_set(t);
+    }
+}
+
+/// Select the whole conversation's text (Chat: Select All).
+pub fn select_all(wb: &mut Workbench, cx: &mut Cx) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, cx2| {
+        let _ = cx2;
+        v.select_all(cx)
+    });
 }
 
 /// "Learn more": the full statement of what Ferrum does and does not control, what the

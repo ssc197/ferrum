@@ -2628,6 +2628,9 @@ fn register_commands(wb: &mut Workbench) {
         })
         .hidden(),
     );
+    c.register(Command::new(chat::COPY_SELECTION, "Copy", |wb, cx, _| chat::copy_selection(wb, cx)).category("Chat"));
+    c.register(Command::new(chat::COPY_MESSAGE, "Copy Message", |wb, cx, a| chat::copy_message(wb, cx, a.get("text").and_then(Value::as_str).map(str::to_string))).category("Chat"));
+    c.register(Command::new(chat::SELECT_ALL, "Select All", |wb, cx, _| chat::select_all(wb, cx)).category("Chat"));
     c.register(
         Command::new("agent.copyText", "Copy", |_wb, cx, a| {
             if let Some(t) = a.get("text").and_then(Value::as_str) {

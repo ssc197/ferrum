@@ -270,3 +270,281 @@ fn a_selection_costs_no_wake_no_redraw_and_no_timer_while_idle() {
     assert_eq!(a["redraws"], b["redraws"], "the selection (or its caret) redraws on its own");
     assert_eq!(b["timers"], a["timers"], "a timer is armed: {}", b["timers"]);
 }
+
+// ------------------------------------------------------------------ the conversation
+
+const HELLO: &str = "cmd workbench.action.chat.submit {\"text\": \"hello user\"}\n";
+
+/// A chat with the user's "hello user" answered by `reply`, laid out.
+fn chat_env(reply: &str) -> Env {
+    claude_env(json!({"turns": [[{"text": reply}]]}))
+}
+
+fn chat_setup() -> String {
+    format!("{OPEN_CLAUDE}{HELLO}{}settle\nwait 400\nsettle\n", turn_done(0))
+}
+
+/// The painted lines of selectable text after `setup`: (row, text, x of each char boundary, y).
+fn lines_of(st: &Value) -> Vec<(String, String, Vec<f64>, f64)> {
+    st["chat"]["transcript"]["lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no painted lines: {}", st["chat"]["transcript"]))
+        .iter()
+        .map(|l| (l["row"].as_str().unwrap().to_string(), l["text"].as_str().unwrap().to_string(), l["xs"].as_array().unwrap().iter().map(f).collect(), f(&l["rect"][1]) + f(&l["rect"][3]) / 2.0))
+        .collect()
+}
+
+fn find<'a>(ls: &'a [(String, String, Vec<f64>, f64)], text: &str) -> &'a (String, String, Vec<f64>, f64) {
+    ls.iter().find(|l| l.1 == text).unwrap_or_else(|| panic!("no line {text:?} in {:?}", ls.iter().map(|l| &l.1).collect::<Vec<_>>()))
+}
+
+/// The point of byte `i` of a line (a little to its right, inside the glyph).
+fn pt(l: &(String, String, Vec<f64>, f64), byte: usize) -> String {
+    let k = l.1.char_indices().position(|(b, _)| b == byte).unwrap_or(l.1.chars().count());
+    let x = l.2[k] + if k + 1 < l.2.len() { 1.0 } else { 0.0 };
+    format!("{} {}", x, l.3)
+}
+
+fn tsel(st: &Value) -> Value {
+    st["chat"]["transcript"]["selection"].clone()
+}
+
+fn seltext(st: &Value) -> String {
+    tsel(st)["text"].as_str().unwrap_or("").to_string()
+}
+
+#[test]
+fn a_drag_inside_one_reply_selects_its_text() {
+    let e = chat_env("alpha beta gamma delta");
+    let setup = chat_setup();
+    let ls = lines_of(&go(&e, &setup));
+    let r = find(&ls, "alpha beta gamma delta");
+    let st = go(&e, &format!("{setup}drag {} {}\n", pt(r, 6), pt(r, 16)));
+    assert_eq!(seltext(&st), "beta gamma", "{}", tsel(&st));
+    // a click without movement clears it
+    let st = go(&e, &format!("{setup}drag {} {}\nclick {}\n", pt(r, 6), pt(r, 16), pt(r, 2)));
+    assert_eq!(tsel(&st), Value::Null);
+}
+
+#[test]
+fn a_drag_across_a_user_message_and_a_reply_selects_both() {
+    let e = chat_env("alpha beta gamma delta");
+    let setup = chat_setup();
+    let ls = lines_of(&go(&e, &setup));
+    let (u, r) = (find(&ls, "hello user"), find(&ls, "alpha beta gamma delta"));
+    let st = go(&e, &format!("{setup}drag {} {}\n", pt(u, 6), pt(r, 5)));
+    assert_eq!(seltext(&st), "user\n\nalpha", "{}", tsel(&st));
+    // backwards too
+    let st = go(&e, &format!("{setup}drag {} {}\n", pt(r, 5), pt(u, 6)));
+    assert_eq!(seltext(&st), "user\n\nalpha");
+}
+
+#[test]
+fn double_click_selects_a_word_and_triple_click_a_paragraph() {
+    let e = chat_env("first para here\n\nsecond para there");
+    let setup = chat_setup();
+    let ls = lines_of(&go(&e, &setup));
+    let a = find(&ls, "first para here");
+    let st = go(&e, &format!("{setup}dblclick {}\n", pt(a, 7)));
+    assert_eq!(seltext(&st), "para");
+    let st = go(&e, &format!("{setup}tripleclick {}\n", pt(a, 7)));
+    assert_eq!(seltext(&st), "first para here");
+}
+
+#[test]
+fn ctrl_c_copies_exactly_the_shown_text_and_ctrl_a_selects_the_conversation() {
+    let e = chat_env("- one\n- two\n\n# Head\n\n```\nfn a() {\n    b();\n}\n```");
+    let setup = chat_setup();
+    let ls = lines_of(&go(&e, &setup));
+    let u = find(&ls, "hello user");
+    let want = "hello user\n\n\u{2022} one\n\u{2022} two\n\nHead\n\nfn a() {\n    b();\n}";
+    // a click on the text gives the conversation the keys; Ctrl+A selects all of it
+    let all = format!("{setup}click {}\nkey ctrl+a\n", pt(u, 2));
+    let st = go(&e, &all);
+    assert_eq!(seltext(&st), want, "{}", tsel(&st));
+    assert_eq!(pasted(&e, &format!("{all}key ctrl+c\n")), want);
+    // a drag over part of it
+    let r = find(&ls, "fn a() {");
+    let l2 = find(&ls, "    b();");
+    assert_eq!(pasted(&e, &format!("{setup}drag {} {}\nkey ctrl+c\n", pt(r, 3), pt(l2, 8))), "a() {\n    b();");
+    // Escape clears
+    let st = go(&e, &format!("{all}key escape\n"));
+    assert_eq!(tsel(&st), Value::Null);
+}
+
+#[test]
+fn what_is_copied_is_what_is_shown_hidden_characters_stay_revealed() {
+    let e = chat_env("abc\u{202e}def");
+    let setup = chat_setup();
+    let st = go(&e, &setup);
+    let ls = lines_of(&st);
+    let shown = ls.iter().find(|l| l.1.starts_with("abc") && l.1 != "hello user").unwrap().clone();
+    assert!(!shown.1.contains('\u{202e}'), "the chat shows the character as a code: {:?}", shown.1);
+    let u = find(&ls, "hello user");
+    let copied = pasted(&e, &format!("{setup}click {}\nkey ctrl+a\nkey ctrl+c\n", pt(u, 2)));
+    assert!(!copied.contains('\u{202e}'), "{copied:?}");
+    assert_eq!(copied, format!("hello user\n\n{}", shown.1));
+}
+
+#[test]
+fn a_width_change_keeps_the_selection_on_the_same_text() {
+    let e = chat_env("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau");
+    let setup = chat_setup();
+    let ls = lines_of(&go(&e, &setup));
+    let r = ls.iter().find(|l| l.1.starts_with("alpha")).unwrap();
+    let st = go(&e, &format!("{setup}drag {} {}\n", pt(r, 6), pt(r, 16)));
+    let before = seltext(&st);
+    assert_eq!(before, "beta gamma");
+    let st = go(&e, &format!("{setup}drag {} {}\nresize 700 700\nsettle\nwait 300\nsettle\n", pt(r, 6), pt(r, 16)));
+    assert_eq!(seltext(&st), before, "{}", tsel(&st));
+    assert_eq!(tsel(&st)["anchor"], tsel(&go(&e, &format!("{setup}drag {} {}\n", pt(r, 6), pt(r, 16))))["anchor"], "the same positions in the model");
+}
+
+#[test]
+fn a_code_block_has_a_copy_button_under_the_pointer_that_copies_its_exact_text() {
+    let e = chat_env("```\nfn a() {\n    b();\n}\n```");
+    let setup = chat_setup();
+    let st = go(&e, &setup);
+    let b = &st["chat"]["transcript"]["codeBlocks"][0];
+    let (cx, cy) = (f(&b[0]) + f(&b[2]) / 2.0, f(&b[1]) + f(&b[3]) / 2.0);
+    let has_copy = |st: &Value| st["agent"]["view"]["acts"].as_array().unwrap().iter().filter(|a| a["act"].as_str().unwrap().starts_with("Copy(\"fn a()")).count();
+    assert_eq!(has_copy(&st), 0, "no button until the pointer is over the block");
+    let hover = format!("{setup}move {cx} {cy}\nsettle\n");
+    let st = go(&e, &hover);
+    assert_eq!(has_copy(&st), 1, "the button shows under the pointer");
+    let i = st["agent"]["view"]["acts"].as_array().unwrap().iter().position(|a| a["act"].as_str().unwrap().starts_with("Copy(\"fn a()")).unwrap();
+    assert_eq!(pasted(&e, &format!("{hover}click-at /agent/view/acts/{i}/rect\n")), "fn a() {\n    b();\n}");
+}
+
+#[test]
+fn the_right_click_menu_has_copy_copy_message_and_select_all() {
+    let e = chat_env("alpha **beta** gamma");
+    let setup = chat_setup();
+    let ls = lines_of(&go(&e, &setup));
+    let r = find(&ls, "alpha beta gamma");
+    let st = go(&e, &format!("{setup}rclick {}\n", pt(r, 3)));
+    assert_eq!(st["contextMenu"], json!(["Copy", "Copy message", "Select all"]));
+    assert_eq!(st["popupMenu"]["disabled"], json!([0]), "Copy is dimmed with nothing selected");
+    // with a selection it is enabled
+    let sel = format!("{setup}drag {} {}\n", pt(r, 6), pt(r, 10));
+    let st = go(&e, &format!("{sel}rclick {}\n", pt(r, 3)));
+    assert_eq!(st["popupMenu"]["disabled"], json!([]));
+    assert_eq!(pasted(&e, &format!("{sel}rclick {}\nclick-at /popupMenu/rows/0\n", pt(r, 3))), "beta");
+    // Copy message: the reply as its Markdown source
+    assert_eq!(pasted(&e, &format!("{setup}rclick {}\nclick-at /popupMenu/rows/1\n", pt(r, 3))), "alpha **beta** gamma");
+    // Select all
+    let st = go(&e, &format!("{setup}rclick {}\nclick-at /popupMenu/rows/2\n", pt(r, 3)));
+    assert_eq!(seltext(&st), "hello user\n\nalpha beta gamma");
+    // a dimmed Copy does nothing when clicked
+    let st = go(&e, &format!("{setup}rclick {}\nclick-at /popupMenu/rows/0\n", pt(r, 3)));
+    assert!(!st["contextMenu"].is_null(), "the menu stays open on a dimmed item");
+}
+
+#[test]
+fn a_click_without_movement_on_a_tool_row_toggles_it_and_a_drag_from_it_does_not() {
+    let tool = json!({"emit": {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}]}, "parent_tool_use_id": null, "session_id": "$SID"}});
+    let e = claude_env(json!({"turns": [[{"text": "before the tool"}, tool, {"text": "after the tool"}]]}));
+    let setup = chat_setup();
+    let st = go(&e, &setup);
+    let row = st["chat"]["tools"][0]["row"].clone();
+    assert_eq!(st["chat"]["tools"][0]["expanded"], false);
+    let (x, y) = (f(&row[0]) + 30.0, f(&row[1]) + f(&row[3]) / 2.0);
+    let st = go(&e, &format!("{setup}click {x} {y}\n"));
+    assert_eq!(st["chat"]["tools"][0]["expanded"], true, "a click toggles it");
+    let ls = lines_of(&go(&e, &setup));
+    let a = find(&ls, "after the tool");
+    let st = go(&e, &format!("{setup}drag {x} {y} {}\n", pt(a, 5)));
+    assert_eq!(st["chat"]["tools"][0]["expanded"], false, "a drag from the row does not toggle it");
+}
+
+#[test]
+fn a_drag_over_a_permission_card_never_presses_its_buttons() {
+    let ask = json!({"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "tb", "input": {"command": "ls"}});
+    let e = claude_env(json!({"turns": [[{"text": "alpha beta gamma"}, {"ask": ask, "id": "r1", "allow": [{"text": "allowed"}], "deny": [{"text": "refused"}]}]]}));
+    let setup = format!("{OPEN_CLAUDE}{HELLO}wait-for 20000 /agent/cards >= 1\nsettle\nwait 400\nadvance 600\nsettle\n");
+    let st = go(&e, &setup);
+    let acts = st["agent"]["view"]["acts"].as_array().unwrap();
+    let allow = acts.iter().find(|a| a["act"].as_str().unwrap().contains("AllowOnce")).unwrap_or_else(|| panic!("no allow button: {acts:?}"))["rect"].clone();
+    let (bx, by) = (f(&allow[0]) + f(&allow[2]) / 2.0, f(&allow[1]) + f(&allow[3]) / 2.0);
+    let ls = lines_of(&st);
+    let a = find(&ls, "alpha beta gamma");
+    // from text onto Allow: selects the text, presses nothing
+    let st = go(&e, &format!("{setup}drag {} {bx} {by}\nwait 300\n", pt(a, 6)));
+    assert_eq!(st["agent"]["cards"].as_array().unwrap().len(), 1, "the card still waits");
+    assert!(st["agent"]["cards"][0]["answer"].is_null(), "{}", st["agent"]["cards"][0]);
+    assert!(seltext(&st).starts_with("beta"), "{}", tsel(&st));
+    // from Allow onto text: selects nothing, presses nothing
+    let st = go(&e, &format!("{setup}drag {bx} {by} {}\nwait 300\n", pt(a, 6)));
+    assert!(st["agent"]["cards"][0]["answer"].is_null(), "{}", st["agent"]["cards"][0]);
+    assert_eq!(tsel(&st), Value::Null);
+}
+
+#[test]
+fn a_selection_in_the_conversation_costs_no_wake_no_redraw_and_no_timer_while_idle() {
+    let e = chat_env("alpha beta gamma");
+    // idle = after the turn and its grace period (the folder comparison of the turn ran)
+    let setup = format!("{}wait-for 10000 /agent/conns/0/turns/0/scanned == true\nsettle\nwait 500\n", chat_setup());
+    let ls = lines_of(&go(&e, &setup));
+    let r = find(&ls, "alpha beta gamma");
+    let s = format!("{setup}drag {} {}\nsettle\nwait 500\n{}wait 3000\n{}", pt(r, 0), pt(r, 10), dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s, &[&p(&e.ws)]);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(seltext(&b), "alpha beta");
+    assert_eq!(a["wakes"], b["wakes"]);
+    assert_eq!(a["redraws"], b["redraws"]);
+    assert_eq!(b["timers"], a["timers"], "{}", b["timers"]);
+}
+
+/// With `FERRUM_SHOTS=dir` set: PNGs of the selection (box, conversation, menu, code block's
+/// button) in both themes at 1x and 2x. Without it this test does nothing.
+#[test]
+fn screenshots_when_asked_for() {
+    let Some(dir) = std::env::var_os("FERRUM_SHOTS").map(std::path::PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, tag) in [("Default Dark Modern", "dark"), ("Default Light Modern", "light")] {
+        let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "workbench.colorTheme": theme}));
+        let bin = e.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+        let reply = "Here is the plan. I will change the greeting and keep the rest as it is.\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n\nThat is all.";
+        std::fs::write(bin.join("claude.json"), json!({"turns": [[{"text": reply}]]}).to_string()).unwrap();
+        let setup = chat_setup();
+        let st = {
+            let s = format!("{setup}{}", dump(&e, "end.json"));
+            let (code, out) = run(&e, &s, &[&p(&e.ws), "--size", "900x720"]);
+            assert_eq!(code, 0, "{out}");
+            state(&e, "end.json")
+        };
+        let ls = lines_of(&st);
+        let (u, a, z) = (find(&ls, "hello user"), find(&ls, "Here is the plan. I will change the greeting and keep"), find(&ls, "That is all."));
+        let b = &st["chat"]["transcript"]["codeBlocks"][0];
+        let (bx, by) = (f(&b[0]) + f(&b[2]) / 2.0, f(&b[1]) + f(&b[3]) / 2.0);
+        let boxr = &st["chat"]["composer"]["textRect"];
+        let (tx, ty) = (f(&boxr[0]) + 40.0, f(&boxr[1]) + 9.0);
+        for scale in ["1", "2"] {
+            let shots = [
+                ("box", format!("click {tx} {ty}\ntext some words in the message box\nkey ctrl+shift+left\nkey ctrl+shift+left\n")),
+                ("conversation", format!("drag {} {}\n", pt(u, 6), pt(z, 7))),
+                ("menu", format!("drag {} {}\nrclick {}\n", pt(a, 8), pt(a, 40), pt(a, 20))),
+                ("code", format!("move {bx} {by}\n")),
+            ];
+            for (name, steps) in shots {
+                let out = dir.join(format!("{tag}-{scale}x-{name}.png"));
+                let script = format!("{setup}{steps}settle\nwait 200\nshot {}\n", out.display());
+                std::fs::write(e.root.join("shots.txt"), &script).unwrap();
+                let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+                    .args(["--size", "900x720", "--scale", scale, "--script"])
+                    .arg(e.root.join("shots.txt"))
+                    .arg(&e.ws)
+                    .env("FERRUM_CONFIG_DIR", &e.cfg)
+                    .env("FERRUM_STATE_DIR", e.root.join("state"))
+                    .env("FERRUM_LOG", "warn")
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            }
+        }
+    }
+}

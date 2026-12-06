@@ -627,6 +627,15 @@ impl Workbench {
         self.context_menu = Some(m);
     }
 
+    /// [`Workbench::open_context_menu`] with the items labelled in `disabled` dimmed: they do
+    /// nothing when chosen (Copy with nothing selected).
+    pub fn open_context_menu_with(&mut self, pos: Point, entries: Vec<MenuEntry>, disabled: &[&str]) {
+        self.open_context_menu(pos, entries);
+        if let Some(m) = self.context_menu.as_mut() {
+            m.disabled = m.entries.iter().enumerate().filter(|(_, e)| matches!(e, MenuEntry::Item { label, .. } if disabled.contains(&label.as_str()))).map(|(i, _)| i).collect();
+        }
+    }
+
     fn entry_key(&self, e: &MenuEntry) -> Option<String> {
         match e {
             MenuEntry::Item { command, key, .. } => key.clone().or_else(|| self.keymap.label_for(command)),
@@ -724,6 +733,10 @@ impl Workbench {
                 }
                 Event::MouseDown { pos, .. } => {
                     if let Some(i) = menu.hit(*pos) {
+                        if menu.disabled.contains(&i) {
+                            // a dimmed item: the menu stays, nothing runs
+                            return true;
+                        }
                         run = match &menu.entries[i] {
                             MenuEntry::Item { command, args, .. } => Some((command.clone(), args.clone())),
                             _ => None,
