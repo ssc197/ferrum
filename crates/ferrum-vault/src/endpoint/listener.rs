@@ -1,4 +1,797 @@
-//! The loopback listener of the local endpoint: one accept
+//! The loopback listener of the local endpoint: one
+//! accept thread on `127.0.0.1`, at most [`MAX_CONNECTIONS`] handler threads, per-chat
+//! tokens. Built on [`super::http`]. It knows nothing of the vault: an
+//! authenticated request goes out as [`Incoming::Request`], and its answer comes back through
+//! [`Endpoint::answer`].
 //!
-//! `http` sets no write deadline, so the listener sets
-//! a write timeout on every accepted socket, and calls `read_body` once per request.
+//! **Threads**, all blocking, none with a timer:
+//!
+//! * `vault-endpoint-accept` (one): blocked in `accept`. Idle, it is the only thread and
+//!   nothing wakes (`Stats::accept_returns` stays 0). A connection beyond
+//!   [`MAX_CONNECTIONS`] is answered `503` on this thread (a fresh socket's send buffer
+//!   takes it without blocking; the write has a deadline anyway) and closed.
+//! * `vault-endpoint-conn` (one per accepted connection, at most [`MAX_CONNECTIONS`]): the
+//!   checks below, then a `recv` for its answer, the write, a bounded linger, the end.
+//!
+//! **Order of checks per connection**: `read_head` (checks 1 to 5 and the head's
+//! framing; the browser checks among them, so no answer before the token depends on it) →
+//! the caller's user ([`ferrum_platform::loopback_peer`]) → the bad-token lockout → the
+//! token (check 6) → `read_body` (the rest of 7) → the request is handed on. Every refusal
+//! before the token, and every unknown token, is answered **before any byte of the body is
+//! read**; a caller of another user, one whose user cannot be told on Linux, a target of the
+//! wrong shape and an unknown token all get the same bytes ([`not_found`]).
+//!
+//! **Tokens**: 32 bytes from the OS random source (`getrandom`, as the vault's own key
+//! material), 43 base64url characters, kept only in memory. The table holds each token's
+//! SHA-256, never the token; a lookup hashes the presented text and compares it with
+//! **every** live entry through a constant-time comparison without an early exit
+//! (`Stats::token_compares` counts the comparisons, so a test sees the shape). A failed
+//! lookup counts toward a lockout: [`BAD_TOKEN_LIMIT`] failures within [`BAD_TOKEN_WINDOW_SECS`]
+//! answer every request `429` for [`LOCKOUT_SECS`], measured when the next request comes (no
+//! timer), without looking at its token.
+//!
+//! **Sockets**: `std`'s `TcpListener::bind("127.0.0.1:0")`. On Unix `std` sets
+//! `SO_REUSEADDR` (it does not let another socket listen on a port in use; `SO_REUSEPORT` is
+//! never set) and creates the socket with `SOCK_CLOEXEC`, accepting with `accept4(...,
+//! SOCK_CLOEXEC)`; on Windows `std` sets no `SO_REUSEADDR` (it would allow hijacking) and
+//! creates the socket with `WSA_FLAG_NO_HANDLE_INHERIT`. Each accepted socket gets a write
+//! deadline ([`WRITE_SECS`]: a peer that never reads cannot pin a handler) and `TCP_NODELAY`
+//! (the one response is written in one call; nothing to coalesce). Read deadlines are
+//! `http`'s. After the response: `shutdown(Write)`, then at most [`LINGER_MS`] and 64 KiB of
+//! whatever the peer still sends are read and dropped (so the close is a FIN, not a reset
+//! that could destroy the response), then the socket is closed.
+//!
+//! **Stopping** ([`Endpoint::stop`]): a flag, one self-connect that wakes `accept` (its
+//! thread is joined there), then every open connection is shut down both ways (a handler in
+//! a socket read or write returns at once) and every waiting request's answer channel is
+//! dropped. `stop` returns the handlers' join handles.
+//!
+//! A handler's panic is caught at the thread's edge and counted; its slot is given back by a
+//! guard. (In the app's release build `panic = "abort"`: there a panic ends the process.)
+//!
+//! Nothing from the socket and no token is ever logged, put in an error or a `Debug` output.
+
+use super::http::{self, Method, Response};
+use crate::service::Waker;
+use base64::Engine as _;
+use ferrum_platform::loopback_peer::{self, Owner};
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, ErrorKind, Read};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Connections handled at once; the next one is answered `503` and closed.
+pub const MAX_CONNECTIONS: usize = 8;
+/// The write deadline of every accepted socket.
+pub const WRITE_SECS: u64 = 10;
+/// After the response, how long the peer's leftover bytes are read and dropped.
+pub const LINGER_MS: u64 = 500;
+/// Unknown tokens within [`BAD_TOKEN_WINDOW_SECS`] that start a lockout.
+pub const BAD_TOKEN_LIMIT: u32 = 32;
+pub const BAD_TOKEN_WINDOW_SECS: u64 = 60;
+/// How long every request is answered `429` once the limit is reached.
+pub const LOCKOUT_SECS: u64 = 60;
+
+const NOT_FOUND: &str = r#"{"ferrum_error":{"code":"not_found","message":"no such address"}}"#;
+const BUSY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 8 requests already; nothing was sent; try again"}}"#;
+const LOCKED: &str = r#"{"ferrum_error":{"code":"rate_limited","message":"too many requests with an unknown address; nothing was sent; try again in a minute"}}"#;
+const STOPPED: &str = r#"{"ferrum_error":{"code":"cancelled","message":"Ferrum stopped answering this request; nothing more can be said about it"}}"#;
+
+fn refused(status: u16, body: &str) -> Response {
+    Response {
+        status,
+        content_type: Some("application/json".to_string()),
+        extra: vec![("Ferrum-Vault", "refused".to_string())],
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+/// Check 6's answer: an unknown token, and everything answered as one (another
+/// user's connection, a target of another shape, a removed chat's waiting request).
+pub fn not_found() -> Response {
+    refused(404, NOT_FOUND)
+}
+
+/// A chat's token. No `Display`; `Debug` prints `Token(..)`; wiped when dropped.
+pub struct Token(String);
+
+impl Token {
+    /// The text, for [`Endpoint::url`] only.
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+/// The chat a token belongs to (the app's number for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Slot(pub u64);
+
+#[derive(Debug)]
+pub enum Incoming {
+    Request(Box<Request>),
+    /// A request handed on earlier ended without an answer (its chat was removed).
+    Gone { id: u64 },
+}
+
+/// An authenticated request: its token was a live chat's. Answer it with
+/// [`Endpoint::answer`] and `id`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Request {
+    pub id: u64,
+    pub slot: Slot,
+    pub method: Method,
+    pub name: Option<String>,
+    /// After the name, with its leading `/`, as received.
+    pub rest: Option<String>,
+    pub raw_query: Option<String>,
+    /// Names lower-cased, in the order received (`http::Head::headers`).
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// The shape only: the rest, the query and the body by length, the headers by name.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(n, _)| n.as_str()).collect();
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .field("slot", &self.slot)
+            .field("method", &self.method)
+            .field("name", &self.name.as_ref().map(String::len))
+            .field("rest", &self.rest.as_ref().map(String::len))
+            .field("raw_query", &self.raw_query.as_ref().map(String::len))
+            .field("headers", &names.len())
+            .field("body", &self.body.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// Counts only (for `dump` and the tests); nothing of any request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Returns of `accept`, the stop's self-connect included (0 while idle).
+    pub accept_returns: u64,
+    pub accepts: u64,
+    /// Connections answered `503` because [`MAX_CONNECTIONS`] were open.
+    pub busy: u64,
+    /// Open now (a handler holds each).
+    pub connections_open: u64,
+    pub handlers_started: u64,
+    pub handlers_ended: u64,
+    /// The accept thread and the handlers running now.
+    pub threads_live: u64,
+    /// Refused by `read_head` (checks 1 to 5 and the head's framing).
+    pub refused_head: u64,
+    /// The caller's user was another (Linux).
+    pub peer_other: u64,
+    /// The caller's user could not be told (Linux: refused; elsewhere: no check, allowed).
+    pub peer_unknown: u64,
+    /// Answered `429` by the lockout, the token not looked at.
+    pub locked_out: u64,
+    /// A target that is not `/k/<43 characters>[/<name>[...]]`.
+    pub bad_targets: u64,
+    /// Tokens looked up and not found.
+    pub bad_tokens: u64,
+    /// Constant-time comparisons of a token's digest with a table entry.
+    pub token_compares: u64,
+    /// Refused by `read_body`.
+    pub refused_body: u64,
+    /// Handed on as [`Incoming::Request`].
+    pub requests: u64,
+    /// Answered through [`Endpoint::answer`].
+    pub served: u64,
+    /// Handed on, then ended without an answer (chat removed, stop).
+    pub ended_unanswered: u64,
+    pub write_failed: u64,
+    pub panics: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    accept_returns: AtomicU64,
+    accepts: AtomicU64,
+    busy: AtomicU64,
+    connections_open: AtomicU64,
+    handlers_started: AtomicU64,
+    handlers_ended: AtomicU64,
+    threads_live: AtomicU64,
+    refused_head: AtomicU64,
+    peer_other: AtomicU64,
+    peer_unknown: AtomicU64,
+    locked_out: AtomicU64,
+    bad_targets: AtomicU64,
+    bad_tokens: AtomicU64,
+    token_compares: AtomicU64,
+    refused_body: AtomicU64,
+    requests: AtomicU64,
+    served: AtomicU64,
+    ended_unanswered: AtomicU64,
+    write_failed: AtomicU64,
+    panics: AtomicU64,
+}
+
+fn add(c: &AtomicU64) {
+    c.fetch_add(1, Ordering::SeqCst);
+}
+
+fn sub(c: &AtomicU64) {
+    c.fetch_sub(1, Ordering::SeqCst);
+}
+
+struct Chat {
+    slot: Slot,
+    digest: [u8; 32],
+}
+
+struct Pending {
+    slot: Slot,
+    /// `Some`: the app's answer; `None`: the chat was removed (answered as unknown).
+    tx: SyncSender<Option<Response>>,
+}
+
+/// Unknown tokens counted toward the lockout.
+struct BadTokens {
+    count: u32,
+    since: Option<Instant>,
+    locked_until: Option<Instant>,
+}
+
+struct State {
+    chats: Vec<Chat>,
+    pending: HashMap<u64, Pending>,
+    /// A handle of every open connection, to shut it down on `stop`.
+    conns: HashMap<u64, TcpStream>,
+    handlers: Vec<JoinHandle<()>>,
+    next_id: u64,
+    next_conn: u64,
+    bad: BadTokens,
+}
+
+struct Shared {
+    addr: SocketAddr,
+    host: String,
+    waker: Waker,
+    incoming: Sender<Incoming>,
+    stopping: AtomicBool,
+    st: Mutex<State>,
+    n: Counters,
+    write_ms: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    hooks: Hooks,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+struct Hooks {
+    owner: Mutex<Option<Owner>>,
+    panic_next: AtomicBool,
+    clock_ms: AtomicU64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Equal 32-byte digests, every byte compared (no early exit); counted.
+fn digest_eq(a: &[u8; 32], b: &[u8; 32], count: &AtomicU64) -> bool {
+    add(count);
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn digest(token: &str) -> [u8; 32] {
+    let d = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+impl Shared {
+    /// The clock of the lockout (a test can move it forward).
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(feature = "test-hooks")]
+        let now = now + Duration::from_millis(self.hooks.clock_ms.load(Ordering::SeqCst));
+        now
+    }
+
+    fn owner(&self, peer: SocketAddr) -> Owner {
+        #[cfg(feature = "test-hooks")]
+        if let Some(o) = *lock(&self.hooks.owner) {
+            return o;
+        }
+        loopback_peer::owner_of(peer, self.addr)
+    }
+
+    /// The chat of `token`, comparing with every live entry.
+    fn lookup(&self, token: &str) -> Option<Slot> {
+        let d = digest(token);
+        let st = lock(&self.st);
+        let mut found = None;
+        for c in &st.chats {
+            if digest_eq(&d, &c.digest, &self.n.token_compares) {
+                found = Some(c.slot);
+            }
+        }
+        found
+    }
+
+    fn locked(&self, now: Instant) -> bool {
+        lock(&self.st).bad.locked_until.is_some_and(|until| now < until)
+    }
+
+    fn bad_token(&self, now: Instant) {
+        add(&self.n.bad_tokens);
+        let mut st = lock(&self.st);
+        let b = &mut st.bad;
+        let window = Duration::from_secs(BAD_TOKEN_WINDOW_SECS);
+        if b.since.is_none_or(|s| now.saturating_duration_since(s) >= window) {
+            b.count = 0;
+            b.since = Some(now);
+        }
+        b.count += 1;
+        if b.count >= BAD_TOKEN_LIMIT {
+            b.count = 0;
+            b.since = None;
+            b.locked_until = Some(now + Duration::from_secs(LOCKOUT_SECS));
+        }
+    }
+
+    fn insert_chat(&self, slot: Slot, digest: [u8; 32]) {
+        let mut st = lock(&self.st);
+        st.chats.retain(|c| c.slot != slot);
+        st.chats.push(Chat { slot, digest });
+    }
+
+    fn write_timeout(&self) -> Duration {
+        Duration::from_millis(self.write_ms.load(Ordering::SeqCst).max(1))
+    }
+}
+
+/// The listener: started by the first chat that gets the address, stopped with Vault or the
+/// process ([`Endpoint::stop`], also on drop).
+pub struct Endpoint {
+    shared: Arc<Shared>,
+    accept: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let st = lock(&self.shared.st);
+        f.debug_struct("Endpoint")
+            .field("port", &self.shared.addr.port())
+            .field("chats", &st.chats.len())
+            .field("pending", &st.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Endpoint {
+    /// Binds `127.0.0.1` on a port the OS chooses and starts `vault-endpoint-accept`.
+    /// `waker` is called after each [`Incoming`] is sent.
+    pub fn start(waker: Waker) -> io::Result<(Endpoint, Receiver<Incoming>)> {
+        let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let addr = l.local_addr()?;
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            addr,
+            host: format!("127.0.0.1:{}", addr.port()),
+            waker,
+            incoming: tx,
+            stopping: AtomicBool::new(false),
+            st: Mutex::new(State {
+                chats: Vec::new(),
+                pending: HashMap::new(),
+                conns: HashMap::new(),
+                handlers: Vec::new(),
+                next_id: 1,
+                next_conn: 1,
+                bad: BadTokens { count: 0, since: None, locked_until: None },
+            }),
+            n: Counters::default(),
+            write_ms: AtomicU64::new(WRITE_SECS * 1000),
+            #[cfg(feature = "test-hooks")]
+            hooks: Hooks::default(),
+        });
+        let sh = shared.clone();
+        add(&shared.n.threads_live);
+        let spawned = std::thread::Builder::new().name("vault-endpoint-accept".into()).spawn(move || {
+            accept_loop(&sh, &l);
+            sub(&sh.n.threads_live);
+        });
+        let h = match spawned {
+            Ok(h) => h,
+            Err(e) => {
+                sub(&shared.n.threads_live);
+                return Err(e);
+            }
+        };
+        log::info!("vault endpoint: listening on {addr}");
+        Ok((Endpoint { shared, accept: Mutex::new(Some(h)) }, rx))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.shared.addr.port()
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.shared.addr
+    }
+
+    /// A new token for `slot` (replacing the chat's earlier one, if any). An error only when
+    /// the OS gives no random bytes: then no token exists.
+    pub fn add_chat(&self, slot: Slot) -> io::Result<Token> {
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|_| io::Error::other("no random numbers for the endpoint's token"))?;
+        let token = Token(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
+        zeroize::Zeroize::zeroize(&mut raw);
+        self.shared.insert_chat(slot, digest(token.expose()));
+        Ok(token)
+    }
+
+    /// The address the agent gets: `http://127.0.0.1:<port>/k/<token>`.
+    pub fn url(&self, t: &Token) -> String {
+        format!("http://127.0.0.1:{}/k/{}", self.port(), t.expose())
+    }
+
+    /// The chat's token stops working at once; its requests still waiting are answered with
+    /// the unknown-token `404`, closed, and reported as [`Incoming::Gone`].
+    pub fn remove_chat(&self, slot: Slot) {
+        let mut gone = Vec::new();
+        {
+            let mut st = lock(&self.shared.st);
+            st.chats.retain(|c| c.slot != slot);
+            let ids: Vec<u64> = st.pending.iter().filter(|(_, p)| p.slot == slot).map(|(id, _)| *id).collect();
+            for id in ids {
+                if let Some(p) = st.pending.remove(&id) {
+                    let _ = p.tx.try_send(None);
+                    gone.push(id);
+                }
+            }
+        }
+        for id in &gone {
+            add(&self.shared.n.ended_unanswered);
+            let _ = self.shared.incoming.send(Incoming::Gone { id: *id });
+        }
+        if !gone.is_empty() {
+            (self.shared.waker)();
+        }
+    }
+
+    /// The answer to request `id`. Once: a later answer, or one to a request that ended,
+    /// is ignored.
+    pub fn answer(&self, id: u64, r: Response) {
+        if let Some(p) = lock(&self.shared.st).pending.remove(&id) {
+            let _ = p.tx.try_send(Some(r));
+        }
+    }
+
+    /// Stops listening (the accept thread is woken and joined here), closes every open
+    /// connection and every waiting request. Returns the handlers' join handles (each ends
+    /// at once); empty after the first call.
+    pub fn stop(&self) -> Vec<JoinHandle<()>> {
+        let sh = &self.shared;
+        if !sh.stopping.swap(true, Ordering::SeqCst) {
+            // Wake `accept`: connect to ourselves once.
+            match TcpStream::connect_timeout(&sh.addr, Duration::from_secs(2)) {
+                Ok(s) => {
+                    drop(s);
+                    if let Some(h) = lock(&self.accept).take() {
+                        let _ = h.join();
+                    }
+                }
+                Err(e) => log::warn!("vault endpoint: cannot wake the accept thread: {}", e.kind()),
+            }
+            log::info!("vault endpoint: stopped");
+        }
+        let mut st = lock(&sh.st);
+        for s in st.conns.values() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        st.pending.clear();
+        std::mem::take(&mut st.handlers)
+    }
+
+    pub fn stats(&self) -> Stats {
+        let n = &self.shared.n;
+        let g = |c: &AtomicU64| c.load(Ordering::SeqCst);
+        Stats {
+            accept_returns: g(&n.accept_returns),
+            accepts: g(&n.accepts),
+            busy: g(&n.busy),
+            connections_open: g(&n.connections_open),
+            handlers_started: g(&n.handlers_started),
+            handlers_ended: g(&n.handlers_ended),
+            threads_live: g(&n.threads_live),
+            refused_head: g(&n.refused_head),
+            peer_other: g(&n.peer_other),
+            peer_unknown: g(&n.peer_unknown),
+            locked_out: g(&n.locked_out),
+            bad_targets: g(&n.bad_targets),
+            bad_tokens: g(&n.bad_tokens),
+            token_compares: g(&n.token_compares),
+            refused_body: g(&n.refused_body),
+            requests: g(&n.requests),
+            served: g(&n.served),
+            ended_unanswered: g(&n.ended_unanswered),
+            write_failed: g(&n.write_failed),
+            panics: g(&n.panics),
+        }
+    }
+
+    /// Test hook: `token` (43 base64url characters) becomes `slot`'s token.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_fixed_token(&self, slot: Slot, token: &str) {
+        self.shared.insert_chat(slot, digest(token));
+    }
+
+    /// Test hook: the caller's user as given, instead of `loopback_peer::owner_of`.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_peer_owner(&self, o: Option<Owner>) {
+        *lock(&self.shared.hooks.owner) = o;
+    }
+
+    /// Test hook: the write deadline of the sockets accepted from now on.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_write_timeout(&self, d: Duration) {
+        self.shared.write_ms.store(u64::try_from(d.as_millis()).unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+
+    /// Test hook: the next handler panics after reading the head.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_panic_next_handler(&self) {
+        self.shared.hooks.panic_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Test hook: the lockout's clock moves forward by `d`.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_advance_clock(&self, d: Duration) {
+        self.shared.hooks.clock_ms.fetch_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX), Ordering::SeqCst);
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        for h in self.stop() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
+    loop {
+        let r = l.accept();
+        add(&sh.n.accept_returns);
+        if sh.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let (s, peer) = match r {
+            Ok(x) => x,
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset) => continue,
+            Err(e) => {
+                // Out of descriptors and the like: back off a little, only while failing.
+                log::warn!("vault endpoint: accept failed: {}", e.kind());
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        add(&sh.n.accepts);
+        // The write deadline before anything is written, the 503 included.
+        if s.set_write_timeout(Some(sh.write_timeout())).is_err() || s.set_nodelay(true).is_err() {
+            continue;
+        }
+        let Ok(handle) = s.try_clone() else { continue };
+        let conn = {
+            let mut st = lock(&sh.st);
+            st.handlers.retain(|h| !h.is_finished());
+            if st.conns.len() >= MAX_CONNECTIONS {
+                None
+            } else {
+                let id = st.next_conn;
+                st.next_conn += 1;
+                st.conns.insert(id, handle);
+                Some(id)
+            }
+        };
+        let Some(conn) = conn else {
+            add(&sh.n.busy);
+            refuse_busy(s);
+            continue;
+        };
+        add(&sh.n.connections_open);
+        add(&sh.n.threads_live);
+        add(&sh.n.handlers_started);
+        let sh2 = sh.clone();
+        let spawned = std::thread::Builder::new().name("vault-endpoint-conn".into()).spawn(move || {
+            let _guard = ConnGuard { sh: sh2.clone(), conn };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, s, peer))).is_err() {
+                add(&sh2.n.panics);
+                log::warn!("vault endpoint: a connection's handler panicked");
+            }
+        });
+        match spawned {
+            Ok(h) => lock(&sh.st).handlers.push(h),
+            Err(_) => {
+                // The closure (and the guard it would have made) is gone: give the slot back.
+                drop(ConnGuard { sh: sh.clone(), conn });
+            }
+        }
+    }
+}
+
+/// Gives the connection's slot back when its handler ends, however it ends.
+struct ConnGuard {
+    sh: Arc<Shared>,
+    conn: u64,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        lock(&self.sh.st).conns.remove(&self.conn);
+        sub(&self.sh.n.connections_open);
+        add(&self.sh.n.handlers_ended);
+        sub(&self.sh.n.threads_live);
+    }
+}
+
+/// The ninth connection, on the accept thread: `503`, then what already arrived is dropped
+/// without waiting (so the close is not a reset), then the close.
+fn refuse_busy(mut s: TcpStream) {
+    let _ = http::write_response(&mut s, &refused(503, BUSY), false);
+    let _ = s.shutdown(Shutdown::Write);
+    if s.set_nonblocking(true).is_ok() {
+        let mut buf = [0u8; 4096];
+        let mut left = 16 * 1024usize;
+        while left > 0 {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => left = left.saturating_sub(n),
+                _ => break,
+            }
+        }
+    }
+}
+
+/// Writes `r`, then a bounded linger, then the close (on drop).
+fn finish(sh: &Shared, s: &mut TcpStream, r: &Response, head_only: bool) {
+    if http::write_response(s, r, head_only).is_err() {
+        add(&sh.n.write_failed);
+        return;
+    }
+    let _ = s.shutdown(Shutdown::Write);
+    let until = Instant::now() + Duration::from_millis(LINGER_MS);
+    let mut buf = [0u8; 4096];
+    let mut left = 64 * 1024usize;
+    while left > 0 {
+        let Some(t) = until.checked_duration_since(Instant::now()).filter(|t| !t.is_zero()) else { break };
+        if s.set_read_timeout(Some(t)).is_err() {
+            break;
+        }
+        match s.read(&mut buf) {
+            Ok(n) if n > 0 => left = left.saturating_sub(n),
+            _ => break,
+        }
+    }
+}
+
+fn handle_one(sh: &Shared, mut s: TcpStream, peer: SocketAddr) {
+    let now = Instant::now;
+    // Checks 1 to 5 and the head's framing; the browser checks before any token.
+    let head = match http::read_head(&mut s, &now, &sh.host) {
+        Ok(h) => h,
+        Err(r) => {
+            add(&sh.n.refused_head);
+            // A 408 after a read timeout may fail to write on Windows: ignored.
+            finish(sh, &mut s, &r.response(), false);
+            return;
+        }
+    };
+    #[cfg(feature = "test-hooks")]
+    if sh.hooks.panic_next.swap(false, Ordering::SeqCst) {
+        panic!("test hook: a handler panics");
+    }
+    // The caller's user, before the token. Linux fails closed when it cannot tell.
+    match sh.owner(peer) {
+        Owner::Me => {}
+        Owner::Other => {
+            add(&sh.n.peer_other);
+            finish(sh, &mut s, &not_found(), false);
+            return;
+        }
+        Owner::Unknown => {
+            add(&sh.n.peer_unknown);
+            if cfg!(target_os = "linux") {
+                finish(sh, &mut s, &not_found(), false);
+                return;
+            }
+        }
+    }
+    if sh.locked(sh.now()) {
+        add(&sh.n.locked_out);
+        finish(sh, &mut s, &refused(429, LOCKED), false);
+        return;
+    }
+    // Check 6.
+    let Some(target) = http::split_target(&head.target) else {
+        add(&sh.n.bad_targets);
+        finish(sh, &mut s, &not_found(), false);
+        return;
+    };
+    let Some(slot) = sh.lookup(target.token) else {
+        sh.bad_token(sh.now());
+        finish(sh, &mut s, &not_found(), false);
+        return;
+    };
+    // The rest of 7: only now is the body read.
+    let body = match http::read_body(&mut s, &head, &now) {
+        Ok(b) => b,
+        Err(r) => {
+            add(&sh.n.refused_body);
+            finish(sh, &mut s, &r.response(), false);
+            return;
+        }
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    let id = {
+        let mut st = lock(&sh.st);
+        // The chat may have been removed while the body arrived.
+        if sh.stopping.load(Ordering::SeqCst) || !st.chats.iter().any(|c| c.slot == slot) {
+            None
+        } else {
+            let id = st.next_id;
+            st.next_id += 1;
+            st.pending.insert(id, Pending { slot, tx });
+            Some(id)
+        }
+    };
+    let Some(id) = id else {
+        finish(sh, &mut s, &not_found(), false);
+        return;
+    };
+    let req = Request {
+        id,
+        slot,
+        method: head.method,
+        name: target.name.map(str::to_string),
+        rest: target.rest.map(str::to_string),
+        raw_query: target.raw_query.map(str::to_string),
+        headers: head.headers.clone(),
+        body,
+    };
+    add(&sh.n.requests);
+    if sh.incoming.send(Incoming::Request(Box::new(req))).is_err() {
+        lock(&sh.st).pending.remove(&id);
+        finish(sh, &mut s, &refused(503, STOPPED), false);
+        return;
+    }
+    (sh.waker)();
+    // Refusals are written whole, as before the token (a `HEAD` gets the same bytes).
+    let (r, head_only) = match rx.recv() {
+        Ok(Some(r)) => {
+            add(&sh.n.served);
+            (r, head.method == Method::Head)
+        }
+        // The chat was removed (counted there): the unknown-token answer.
+        Ok(None) => (not_found(), false),
+        Err(_) => {
+            add(&sh.n.ended_unanswered);
+            (refused(503, STOPPED), false)
+        }
+    };
+    finish(sh, &mut s, &r, head_only);
+}
