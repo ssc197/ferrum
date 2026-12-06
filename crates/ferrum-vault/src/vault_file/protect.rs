@@ -62,7 +62,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use super::{
-    Header, Key, KeyKind, KdfParams, MAGIC, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
+    Entry, Header, Key, KeyKind, KdfParams, MAGIC, PENDING_REKEY_FILE, Plain, SALT_LEN, Stamp, VAULT_FILE, VaultFile, VaultFileError, WriteLock, derive, key_to_item, new_id, random, read_file, seal, unseal,
     write_atomic,
 };
 use crate::engine::Clock;
@@ -103,15 +103,19 @@ macro_rules! stop_point {
 /// Are the two plaintexts the same in everything a conversion must keep: id, generation,
 /// `created`, every entry (value, previous value, date), the sealed copy, the mark and the
 /// members this build does not know?
+///
+/// Both structs are taken apart whole (no `..`): a member added later does not compile here
+/// until it is compared.
 fn same_plain(a: &Plain, b: &Plain) -> bool {
-    let entries = a.secrets.len() == b.secrets.len()
-        && a.secrets.iter().zip(&b.secrets).all(|((ka, ea), (kb, eb))| {
-            ka == kb
-                && ea.v.expose() == eb.v.expose()
-                && ea.prev.as_ref().map(|p| p.expose()) == eb.prev.as_ref().map(|p| p.expose())
-                && ea.changed == eb.changed
+    let Plain { generation, id, created, store_leftover, sealed, other, secrets } = a;
+    let Plain { generation: generation_b, id: id_b, created: created_b, store_leftover: store_leftover_b, sealed: sealed_b, other: other_b, secrets: secrets_b } = b;
+    let entries = secrets.len() == secrets_b.len()
+        && secrets.iter().zip(secrets_b).all(|((ka, ea), (kb, eb))| {
+            let Entry { v, prev, changed } = ea;
+            let Entry { v: v_b, prev: prev_b, changed: changed_b } = eb;
+            ka == kb && v.expose() == v_b.expose() && prev.as_ref().map(|p| p.expose()) == prev_b.as_ref().map(|p| p.expose()) && changed == changed_b
         });
-    entries && a.generation == b.generation && a.id == b.id && a.created == b.created && a.sealed == b.sealed && a.store_leftover == b.store_leftover && a.other == b.other
+    entries && generation == generation_b && id == id_b && created == created_b && sealed == sealed_b && store_leftover == store_leftover_b && other == other_b
 }
 
 /// Step 2: read `pending` from disk; refuse unless its header is `written` (the one this
@@ -746,6 +750,9 @@ pub mod test_hooks {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Alter {
         Value,
+        RenamedEntry,
+        Previous,
+        Changed,
         MissingEntry,
         Sealed,
         Mark,
@@ -806,6 +813,21 @@ pub mod test_hooks {
             Alter::Value => {
                 if let Some(e) = x.secrets.values_mut().next() {
                     e.v = crate::secret::SecretValue::from_str_copy("altered-0123456789");
+                }
+            }
+            Alter::RenamedEntry => {
+                if let Some((k, e)) = x.secrets.pop_first() {
+                    x.secrets.insert(format!("{k}-renamed"), e);
+                }
+            }
+            Alter::Previous => {
+                if let Some(e) = x.secrets.values_mut().next() {
+                    e.prev = Some(crate::secret::SecretValue::from_str_copy("altered-previous-0123456789"));
+                }
+            }
+            Alter::Changed => {
+                if let Some(e) = x.secrets.values_mut().next() {
+                    e.changed = "1999-01-01".into();
                 }
             }
             Alter::MissingEntry => {

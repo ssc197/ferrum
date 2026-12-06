@@ -986,7 +986,8 @@ fn require_passphrase_secrets_stay_out_of_debug() {
 
 use ferrum_vault::vault_file::test_hooks::Alter;
 
-const ALTERS: [Alter; 8] = [Alter::Value, Alter::MissingEntry, Alter::Sealed, Alter::Mark, Alter::Other, Alter::Generation, Alter::Id, Alter::Created];
+// The entry's name, its previous value and its date added
+const ALTERS: [Alter; 11] = [Alter::Value, Alter::RenamedEntry, Alter::Previous, Alter::Changed, Alter::MissingEntry, Alter::Sealed, Alter::Mark, Alter::Other, Alter::Generation, Alter::Id, Alter::Created];
 
 /// A pending file sealed with the right key and header but other content is refused
 /// with nothing changed, for each part the verify compares.
@@ -1094,7 +1095,7 @@ fn a_key_item_is_never_stored_over_a_current_item() {
     assert!(!test_hooks::store_key_item_for(d.path(), &ks, ITEM_A).unwrap());
     assert!(holds(&ks, FOREIGN), "kept byte for byte");
     ks.fail_load(true);
-    assert!(!test_hooks::store_key_item_for(d.path(), &ks, ITEM_A).unwrap_or(false));
+    assert!(matches!(test_hooks::store_key_item_for(d.path(), &ks, ITEM_A), Err(VaultFileError::KeyStore(_)))); // The exact answer to a read error
     ks.fail_load(false);
     assert!(holds(&ks, FOREIGN));
 }
