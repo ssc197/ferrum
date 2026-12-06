@@ -1811,7 +1811,7 @@ fn off_a_commit_error_with_the_new_file_in_place_deletes_nothing() {
 const TODAY: &str = "2026-12-06";
 
 fn recover(dir: &Path, ks: &dyn KeyStore) -> Result<VaultFile, VaultFileError> {
-    VaultFile::recover_with_passphrase(dir, &pass(), ks, TODAY)
+    VaultFile::recover_with_passphrase(dir, &pass(), ks, TODAY).map(|r| r.vault) // Recovery now says which copy it took
 }
 
 /// Every file of `dir` with its bytes.
@@ -1907,7 +1907,7 @@ fn recovery_with_a_wrong_passphrase_moves_nothing() {
     let d = tempfile::tempdir().unwrap();
     let (ks, _) = on_lost_commit(d.path());
     let before = snapshot(d.path());
-    assert!(matches!(VaultFile::recover_with_passphrase(d.path(), &sv(PASS2), &ks, TODAY), Err(VaultFileError::WrongKey)));
+    assert!(matches!(VaultFile::recover_with_passphrase(d.path(), &sv(PASS2), &ks, TODAY).map(|r| r.vault), Err(VaultFileError::WrongKey))); // Recovery now says which copy it took
     assert!(snapshot(d.path()) == before, "every file byte-equal");
 }
 
@@ -2339,4 +2339,121 @@ fn the_load_rule_never_removes_a_passphrase_pending_file() {
     std::fs::write(d.path().join(VAULT_FILE), &pending).unwrap();
     assert!(!VaultFile::clear_pending_beside_passphrase(d.path()).unwrap());
     assert!(std::fs::read(d.path().join(PENDING_REKEY_FILE)).unwrap() == pending, "kept byte for byte");
+}
+
+// ---------------------------------------------------------------------------------------
+
+/// A store that answers a read with an error may be what opens the kind-1 vault.bin:
+/// recovery refuses and moves nothing.
+#[test]
+fn recovery_refuses_while_the_store_does_not_answer() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let ks = MemoryKeyStore::new();
+    off(&mut v, &ks).unwrap();
+    drop(v);
+    let before = snapshot(d.path());
+    ks.fail_load(true);
+    assert!(matches!(recover(d.path(), &ks), Err(VaultFileError::KeyStore(_))));
+    assert!(snapshot(d.path()) == before, "every file byte-equal");
+}
+
+/// The sequence: "off", a secret saved after it, one failed store read:
+/// the healthy key-store vault stays, with the secret.
+#[test]
+fn recovery_never_replaces_a_healthy_key_store_vault_on_a_store_error() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let ks = MemoryKeyStore::new();
+    off(&mut v, &ks).unwrap();
+    let later = SecretId::parse("mcp:later").unwrap();
+    v.apply(vec![Change::Set { id: later.clone(), value: sv("sk-zq7canary-later-0123456789"), keep_previous: false, changed: "2026-12-06".into() }]).unwrap();
+    drop(v);
+    ks.fail_load(true);
+    assert!(recover(d.path(), &ks).is_err());
+    ks.fail_load(false);
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::KeyStore));
+    assert_eq!(open_store(d.path(), &ks).unwrap().get(&later).unwrap().expose(), "sk-zq7canary-later-0123456789");
+}
+
+/// With nothing the store could open (no kind-1 vault.bin, no key-store pending
+/// file), an erroring or absent store does not stop recovery.
+#[test]
+fn recovery_goes_on_when_nothing_here_could_open_with_the_store() {
+    for case in ["erroring", "unavailable"] {
+        let d = tempfile::tempdir().unwrap();
+        let (_, w) = on_lost_commit(d.path());
+        std::fs::remove_file(d.path().join(VAULT_FILE)).unwrap();
+        let erroring = MemoryKeyStore::new();
+        erroring.fail_load(true);
+        let none = MemoryKeyStore::unavailable("no keyring (test)");
+        let ks: &dyn KeyStore = if case == "erroring" { &erroring } else { &none };
+        intact(&recover(d.path(), ks).unwrap(), &w);
+    }
+}
+
+/// A lock that cannot be taken skips the open's cleanups; the passphrase still opens
+/// the vault and the files wait for the next load.
+#[cfg(unix)]
+#[test]
+fn a_passphrase_open_works_when_the_lock_cannot_be_taken() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    test_hooks::stop_at(Some(Stop::OffVerified));
+    stopped(off(&mut v, &ks));
+    drop(v);
+    let lock = d.path().join(LOCK_FILE);
+    std::fs::remove_file(&lock).unwrap();
+    std::os::unix::fs::symlink(d.path().join("elsewhere"), &lock).unwrap();
+    intact(&open_pass(d.path()).unwrap(), &w);
+    assert!(d.path().join(PENDING_REKEY_FILE).exists() && d.path().join(KEPT_PASSPHRASE_FILE).exists(), "left for the next load");
+    std::fs::remove_file(&lock).unwrap();
+    open_pass(d.path()).unwrap();
+    assert!(!d.path().join(PENDING_REKEY_FILE).exists() && !d.path().join(KEPT_PASSPHRASE_FILE).exists(), "the next load cleans up");
+}
+
+/// The check for other vaults' files reads at most a bounded number of files; more
+/// than that keeps the item, with a true reason.
+#[test]
+fn settle_with_too_many_vault_files_to_check_keeps_the_item() {
+    for (n, kept) in [(3, false), (65, true)] {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = pass_vault(d.path());
+        for i in 0..n {
+            std::fs::write(d.path().join(format!("vault.bin.damaged-2026-01-01-{i}")), b"FRVT\x01\x01not a vault").unwrap();
+        }
+        let ks = MemoryKeyStore::new();
+        ks.store(ITEM_A).unwrap();
+        test_hooks::set_mark(&mut v, &[ITEM_A]).unwrap();
+        let r = v.settle_leftover(&ks).unwrap();
+        if kept {
+            let Leftover::Kept(why) = r else { panic!("{n}: {r:?}") };
+            assert!(why.contains("too many"), "{why}");
+            assert!(holds(&ks, ITEM_A), "{n}: kept");
+        } else {
+            assert_eq!(r, Leftover::Removed, "{n}");
+        }
+    }
+}
+
+/// For the app: recovery says which copy it took, its generation, and where the vault.bin
+/// it replaced went.
+#[test]
+fn recovery_says_which_copy_it_took() {
+    let d = tempfile::tempdir().unwrap();
+    let (ks, _) = on_lost_commit(d.path());
+    let r = VaultFile::recover_with_passphrase(d.path(), &pass(), &ks, TODAY).unwrap();
+    assert_eq!(r.from, RecoveredFrom::Pending);
+    assert_eq!(r.generation, r.vault.generation());
+    assert_eq!(r.moved_aside.as_deref(), Some(d.path().join("vault.bin.damaged-2026-12-06").as_path()));
+    let e = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(e.path());
+    let ks = MemoryKeyStore::new();
+    off(&mut v, &ks).unwrap();
+    drop(v);
+    ks.delete().unwrap();
+    let r = VaultFile::recover_with_passphrase(e.path(), &pass(), &ks, TODAY).unwrap();
+    assert_eq!(r.from, RecoveredFrom::Kept);
 }

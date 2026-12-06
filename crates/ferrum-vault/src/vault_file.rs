@@ -70,7 +70,7 @@ use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_val
 
 mod protect;
 
-pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Switched, Unfinished};
+pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Recovered, RecoveredFrom, Switched, Unfinished};
 #[cfg(feature = "test-hooks")]
 pub use protect::test_hooks;
 
@@ -728,8 +728,12 @@ impl VaultFile {
         if header.kind == KeyKind::Passphrase && std::fs::symlink_metadata(dir.join(PENDING_REKEY_FILE)).is_ok() {
             // The load rule: a key-store pending file beside a passphrase
             // vault goes at any load, whatever the key offered; the header is read again under
-            // the lock. Without a pending file no lock is taken (an open never needs one).
-            Self::clear_pending_beside_passphrase(dir)?;
+            // the lock. Without a pending file no lock is taken (an open never needs one). The
+            // cleanup is optional here: when it cannot run (a lock that cannot be taken), the
+            // open goes on and a later load tries again.
+            if let Err(e) = Self::clear_pending_beside_passphrase(dir) {
+                log::warn!("vault: the pending file beside the passphrase vault was left for a later load ({e})");
+            }
         }
         let file = Loaded { bytes: &bytes, header, hlen, stamp };
         match (&unlock, header.kdf) {
@@ -873,14 +877,21 @@ impl VaultFile {
         match unseal(&key, file.bytes, file.hlen) {
             Ok(plain) => {
                 if pending.exists() {
-                    // A rotation that stopped before its key reached the store.
-                    let _lock = WriteLock::take(dir)?;
-                    let _ = std::fs::remove_file(&pending);
+                    // A rotation that stopped before its key reached the store. Optional at
+                    // open: a lock that cannot be taken leaves it for a later open.
+                    match WriteLock::take(dir) {
+                        Ok(_lock) => {
+                            let _ = std::fs::remove_file(&pending);
+                        }
+                        Err(e) => log::warn!("vault: the pending file was left for a later open; vault.lock could not be taken ({e})"),
+                    }
                 }
                 let v = VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, stale: false, legacy: None };
                 if header.kind == KeyKind::Passphrase && std::fs::symlink_metadata(dir.join(protect::KEPT_PASSPHRASE_FILE)).is_ok() {
-                    let held = WriteLock::take(dir)?;
-                    v.remove_stale_kept(&held);
+                    match WriteLock::take(dir) {
+                        Ok(held) => v.remove_stale_kept(&held),
+                        Err(e) => log::warn!("vault: the kept file was left for a later open; vault.lock could not be taken ({e})"),
+                    }
                 }
                 Ok(v)
             }
