@@ -1571,11 +1571,10 @@ fn vault_on_registers_its_commands() {
     let st = dump("{}");
     assert_eq!(st["features"]["vault"]["on"], true);
     let registered = st["features"]["vault"]["registered"].as_u64().unwrap();
-    // vault.restoreSettings
-    assert!(registered >= 48, "the 48 vault commands (and the test-only ones): {registered}"); // 41 -> 42 -> 46 -> 47 -> 48
+    assert!(registered >= 49, "the 49 vault commands (and the test-only ones): {registered}"); // 41 -> 42 -> 46 -> 47 -> 48 (vault.restoreSettings) -> 49 (vault.setAgentMode)
     assert_eq!(st["features"]["vault"]["commands"], registered);
     let pinned = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/commands.txt")).unwrap();
-    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 48); // 41 -> 42 -> 46 -> 47 -> 48
+    assert_eq!(pinned.lines().filter(|l| l.starts_with("vault.") && l.ends_with(" vault")).count(), 49); // 41 -> 42 -> 46 -> 47 -> 48 -> 49
     assert!(!pinned.lines().any(|l| l.starts_with("vault.") && !l.ends_with(" vault")), "every vault command is tagged vault");
 }
 

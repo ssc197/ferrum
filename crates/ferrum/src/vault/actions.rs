@@ -30,6 +30,8 @@ pub enum SwitchState {
     /// Agents is off: nothing could use the connections the switch turns on.
     AgentsOff,
     NoFolder,
+    /// A scratch folder of Agent Mode (a chat without a project): never a switch
+    Scratch,
     Restricted,
 }
 
@@ -51,7 +53,12 @@ pub fn switch_state_of(has_folder: bool, guest: bool, trusted: bool, agents: boo
 
 /// [`switch_state_of`] for this window.
 pub fn switch_state(wb: &Workbench) -> SwitchState {
-    switch_state_of(super::folder_key(wb).is_some(), wb.collab.guest.is_some() || wb.host.is_collab(), wb.agents_trusted(), wb.features.on(crate::features::Feature::Agents))
+    match switch_state_of(super::folder_key(wb).is_some(), wb.collab.guest.is_some() || wb.host.is_collab(), wb.agents_trusted(), wb.features.on(crate::features::Feature::Agents)) {
+        // a scratch folder (agents may run there, the Vault never): after no folder, before
+        // Restricted Mode
+        SwitchState::Enabled | SwitchState::Restricted if wb.trust.scratch => SwitchState::Scratch,
+        s => s,
+    }
 }
 
 impl SwitchState {
@@ -62,6 +69,7 @@ impl SwitchState {
             SwitchState::Guest => "Agents run on the host.",
             SwitchState::AgentsOff => "Agents is turned off.",
             SwitchState::NoFolder => "Open a folder to turn connections on for it.",
+            SwitchState::Scratch => super::view::IN_SCRATCH_DETAILS,
             SwitchState::Restricted => "This folder is in Restricted Mode.",
         }
     }
@@ -73,13 +81,14 @@ impl SwitchState {
             SwitchState::Guest => "guest",
             SwitchState::AgentsOff => "agentsOff",
             SwitchState::NoFolder => "noFolder",
+            SwitchState::Scratch => "scratch",
             SwitchState::Restricted => "restricted",
         }
     }
 }
 
 /// `/vault/folder`: the folder's key, the templates turned on for it, and the switch's
-/// state (`enabled`, `guest`, `noFolder`, `restricted`).
+/// state (`enabled`, `guest`, `agentsOff`, `noFolder`, `scratch`, `restricted`).
 pub fn dump_folder(wb: &Workbench) -> Value {
     let key = super::folder_key(wb);
     let on: Vec<String> = match (&key, wb.agent.custom.vault.snap.as_ref()) {
@@ -506,6 +515,10 @@ pub fn list_rows(drift: &[Drift], boxes: bool, answers: Answers) -> (Vec<DetailR
         rows.push(head);
         if answers == Answers::Confirm {
             rows.push(DetailRow::line(format!("{} \u{2192} {}", shown_text(&d.was), shown_text(&d.now)), Tone::Normal));
+            // "→ on" is the file's value: Confirm never adopts it
+            if row_kind(d) == RowKind::AgentMode {
+                rows.push(DetailRow::answer(CONFIRM_TURNED_OFF, Tone::Normal));
+            }
             if d.removes_keys {
                 rows.push(DetailRow::line(REMOVES_KEYS, Tone::Warning));
             } else if d.has_keys {
@@ -563,6 +576,9 @@ enum File {
 enum RowKind {
     /// `<file> could not be read` (`seal::UNREADABLE_ROW`).
     Unreadable(File),
+    /// `Vault in Agent Mode` (`seal::AGENT_MODE_ROW`): on in `connections.json`, off in the
+    /// copy. Neither answer adopts it.
+    AgentMode,
     /// `folders.json is missing` (`seal::MISSING_ROW`).
     Missing,
     /// `N more differences not shown`.
@@ -593,6 +609,10 @@ fn sealed_name<'a>(what: &'a str, suffix: &str) -> Option<&'a str> {
 
 fn row_kind(d: &Drift) -> RowKind {
     use ferrum_vault::store::{CONNECTIONS_FILE, FOLDERS_FILE};
+    // the service's fixed field text (no template, project or folder row has this name)
+    if d.what == seal::AGENT_MODE_ROW {
+        return RowKind::AgentMode;
+    }
     if d.changed && d.what == format!("{CONNECTIONS_FILE} {}", seal::UNREADABLE_ROW) {
         return RowKind::Unreadable(File::Connections);
     }
@@ -656,6 +676,10 @@ pub const CONFIRM_VALUE: &str = "Confirm: the value in the files (right of the a
 pub const RESTORE_VALUE: &str = "Restore: the confirmed value (left of the arrow) is written back.";
 /// A value row whose confirmed side is `(none)`: the confirmed settings did not have it.
 pub const RESTORE_VALUE_NEW: &str = "Restore: removed from the files (the confirmed settings do not have it).";
+/// What each answer does to the Vault in Agent Mode row: both end with it off
+/// 7.5; the row exists only while the file says on).
+pub const CONFIRM_TURNED_OFF: &str = "Confirm: turned off.";
+pub const RESTORE_TURNED_OFF: &str = "Restore: turned off.";
 
 impl RowKind {
     /// The row's two fixed lines: what Confirm does, what Restore does.
@@ -663,11 +687,13 @@ impl RowKind {
         let (c, r): (std::borrow::Cow<str>, &str) = match self {
             RowKind::Unreadable(File::Connections) => (CONFIRM_UNREADABLE.into(), RESTORE_UNREADABLE_CONNECTIONS),
             RowKind::Unreadable(File::Folders) => (CONFIRM_UNREADABLE.into(), RESTORE_UNREADABLE_FOLDERS),
+            RowKind::AgentMode => (CONFIRM_TURNED_OFF.into(), RESTORE_TURNED_OFF),
             RowKind::Missing => (CONFIRM_MISSING.into(), RESTORE_MISSING),
             RowKind::Summing => (CONFIRM_NOT_SHOWN.into(), RESTORE_NOT_SHOWN),
             RowKind::FilesOnly => (CONFIRM_ADOPTED.into(), RESTORE_REMOVED_FROM_FILES),
             RowKind::AddedOutside => (CONFIRM_REMOVED.into(), RESTORE_REMOVED),
-            RowKind::MovedBase(t) => (format!("Confirm: switches for {t} turned off.").into(), RESTORE_UNCHANGED),
+            // a moved base keeps no previous keys
+            RowKind::MovedBase(t) => (format!("Confirm: switches for {t} turned off, and the previous keys of the connections it moves are forgotten.").into(), RESTORE_UNCHANGED),
             RowKind::GrantMissing => (CONFIRM_REMOVED.into(), RESTORE_WRITTEN_BACK),
             RowKind::Removed => (if d.has_keys { CONFIRM_REMOVES_KEYS } else { CONFIRM_REMOVED }.into(), RESTORE_WRITTEN_BACK),
             RowKind::CaContent => (CONFIRM_CA.into(), RESTORE_CA),
@@ -715,6 +741,11 @@ fn unreadable(drift: &[Drift]) -> Vec<&Drift> {
 /// the environments, a template); 4 cosmetic (description, notes, label).
 pub fn danger(d: &Drift) -> u8 {
     if d.what.ends_with(" more differences not shown") {
+        return 0;
+    }
+    // Vault in Agent Mode: it decides whether a whole kind of window gets the hub
+    // by the service's fixed field text
+    if row_kind(d) == RowKind::AgentMode {
         return 0;
     }
     // a file that cannot be read or is missing: first, as the service puts it
@@ -1142,6 +1173,81 @@ fn turn_on_for_folder_as(wb: &mut Workbench, cx: &mut Cx, a: &Value, ask: bool) 
     super::pick(wb, "Turn on connections for this folder", items, move |wb, cx, item| set_folder(wb, cx, item.id.clone(), on, confirmed, ask));
 }
 
+// --- Vault in Agent Mode --------------------------------
+
+/// The question before Vault in Agent Mode turns on.
+pub const AGENT_MODE_QUESTION: &str = "Let Agent Mode chats use the Vault?";
+const AGENT_MODE_DETAIL: &str = "Agent Mode chats on a trusted project folder can then use the connections turned on for that folder, as in the editor: changes and protected reads still ask you on a card, and agents never get the keys. Chats without a project never use the Vault.";
+/// Said when a turn-on was answered but the vault does not read it as on (an off it recorded
+/// earlier waits for the next vault write: the row shows what agents get).
+pub const AGENT_MODE_STILL_OFF: &str = "Vault in Agent Mode is still off.";
+
+/// The row's own switch: a click on it, or Space on the row (the user's gesture on Ferrum's UI,
+/// which no keybinding can make). On: turned off at once, nothing asked. Off: the unlock (or
+/// set-up) step, then the question (Cancel the default, Turn On behind the input guard); no
+/// argument answers it. What the row shows is what the vault reads ([`super::hub::agent_mode_allowed`]),
+/// never what was sent.
+pub fn agent_mode_clicked(wb: &mut Workbench, cx: &mut Cx) {
+    if super::hub::agent_mode_allowed(wb) {
+        agent_mode_off(wb);
+        return;
+    }
+    super::unlock::with_vault(wb, cx, |wb, _| ask_agent_mode(wb));
+}
+
+/// The question of [`agent_mode_clicked`] once the vault is open.
+fn ask_agent_mode(wb: &mut Workbench) {
+    // on already (the vault just opened says so): nothing to ask
+    if super::hub::agent_mode_allowed(wb) {
+        return;
+    }
+    let m = Modal::new(AGENT_MODE_QUESTION, AGENT_MODE_DETAIL, &["Turn On", "Cancel"], 1, |wb, _cx, c| {
+        if c != 0 {
+            return;
+        }
+        send(wb, Command::SetAgentMode { on: true }, |wb, _cx, r| match r {
+            // the snapshot came before this answer: the row shows it as it is
+            Ok(_) if !super::hub::agent_mode_allowed(wb) => wb.notify(Level::Warning, AGENT_MODE_STILL_OFF),
+            Ok(_) => {}
+            Err(f) => fail(wb, &f),
+        });
+    });
+    super::show_modal(wb, m);
+}
+
+/// Turn Vault in Agent Mode off: never refused, nothing asked (a locked vault takes it at its next
+/// open; agents lose it at once).
+fn agent_mode_off(wb: &mut Workbench) {
+    send(wb, Command::SetAgentMode { on: false }, |wb, _cx, r| {
+        if let Err(f) = r {
+            fail(wb, &f);
+        }
+    });
+}
+
+/// `vault.setAgentMode`: `{"on": false}` turns it off. Anything else (an on, a "confirmed", no
+/// argument) only shows the Vault view, whose top row holds the switch, and asks nothing: a
+/// keybinding, which an agent can write, never raises the question.
+fn set_agent_mode(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
+    if a.get("on").and_then(Value::as_bool) == Some(false) {
+        agent_mode_off(wb);
+        return;
+    }
+    super::show(wb, cx);
+}
+
+/// `/vault/agentMode`: what agents in Agent Mode get as this window judges it (`on`), the last
+/// value an open vault gave in this run (`seen`, null before), and the row as last painted.
+pub fn dump_agent_mode(wb: &Workbench) -> Value {
+    let c = &wb.agent.custom.vault;
+    let rj = |r: ferrum_gfx::Rect| json!([r.x, r.y, r.w, r.h]);
+    let (row, switch, selected) = match c.agent_mode_painted {
+        Some((r, s, sel)) => (rj(r), rj(s), sel),
+        None => (Value::Null, Value::Null, false),
+    };
+    json!({"on": super::hub::agent_mode_allowed(wb), "seen": c.agent_mode_seen, "row": row, "switch": switch, "selected": selected})
+}
+
 /// Register this part's commands (row actions: hidden from the palette, they act on a row).
 pub fn register(wb: &mut Workbench) {
     use crate::commands::Command as Cmd;
@@ -1159,6 +1265,8 @@ pub fn register(wb: &mut Workbench) {
     wb.commands.register(Cmd::new("vault.confirmSettings", "Review and Confirm Connection Settings...", confirm_settings).hidden());
     // the row's second link; never an external caller's
     wb.commands.register(Cmd::new("vault.restoreSettings", "Restore Confirmed Connection Settings...", restore_settings).hidden());
+    // turns Vault in Agent Mode off; never on
+    wb.commands.register(Cmd::new("vault.setAgentMode", "Set Vault in Agent Mode", set_agent_mode).hidden());
     // scripted tests: run a vault command with its question answered by its arguments
     wb.commands.register(Cmd::new("vault.test.confirmed", "Test Run Vault Command Confirmed", test_confirmed).test_only());
     wb.commands.register(Cmd::new("vault.test.confirmSettings", "Test Confirm Connection Settings", test_confirm_settings).test_only());

@@ -871,7 +871,7 @@ fn a_bound_turn_on_only_opens_the_guarded_question() {
 /// do not.
 #[test]
 fn the_template_details_say_agent_mode_cannot_use_connections() {
-    const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections.";
+    const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it."; // (the sentence says how to allow it)
     let template_details = |e: &Env, name: &str| -> Vec<String> {
         rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
     };
@@ -1233,7 +1233,7 @@ fn each_kind(e: &Env) -> Vec<(String, String, String)> {
         ("catalogs/catalog/tst: instance", "Confirm: removed, with its saved keys.", "Restore: written back."),
         ("towns: base URL", "Confirm: adopted.", "Restore: removed from the files."),
         ("folder \"/elsewhere\": catalogs switch", "Confirm: removed.", "Restore: removed."),
-        ("catalogs: folder switches", "Confirm: switches for catalogs turned off.", "Restore: the switches stay as they are."),
+        ("catalogs: folder switches", "Confirm: switches for catalogs turned off, and the previous keys of the connections it moves are forgotten.", "Restore: the switches stay as they are."), // (the moved-base Restore line says what stays) (the Confirm line says the previous keys go)
         (grant.as_str(), "Confirm: removed.", "Restore: written back."),
         ("orders: CA file content", "Confirm: the CA file as it is now is trusted.", "Restore: cannot bring this file back. Put the file back, or confirm it."),
         ("orders: OpenAPI document", "Confirm: the document with the new digest is used.", "Restore: the confirmed digest is written back. It cannot bring the document back: one that does not match is not used until it is attached again."),
@@ -1595,4 +1595,109 @@ fn assert_lines_stay_in_the_column(e: &Env, name: &str) {
         assert!(x >= col[0], "{} starts in the gutter: {l}", row["text"]);
         assert!(clip[0] >= col[0] - 0.01 && clip[0] + clip[2] <= col[0] + col[2] + 0.01, "{} is drawn under a clip that reaches the gutter: {l} (column {col:?})", row["text"]);
     }
+}
+
+// ------------------------------------------------------------------ Vault in Agent Mode
+
+/// `ferrum --no-render --script` in Agent Mode on `folder` with the scratch root `root`.
+#[cfg(unix)]
+fn run_agent_mode_in(e: &Env, script: &str, folder: &std::path::Path, root: &std::path::Path) -> (i32, String) {
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    c.arg("--no-render").arg("--script").arg(&script_path).arg("--agent").arg(folder);
+    c.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("FERRUM_SCRATCH_DIR", root)
+        .env("XDG_DATA_HOME", e.root.join("xdg"));
+    let out = crate::vault_env::common::output(&mut c);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// The selected template's details in an Agent Mode window: with Vault in
+/// Agent Mode off they say how to allow it; on, on a trusted project folder, they add nothing; in
+/// a scratch folder they say chats without a project cannot use connections (and never point
+/// to the choice, which would not change that).
+#[cfg(unix)]
+#[test]
+fn the_template_details_say_what_agent_mode_allows() {
+    const OFF: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
+    const SCRATCH: &str = "Chats without a project cannot use connections.";
+    let template_details = |e: &Env, name: &str| -> Vec<String> {
+        rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let select = format!("{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
+    let agent = "cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\ncmd workbench.view.vault\nsettle\n";
+    let turned_on = |e: &Env| {
+        reseal(e, |c| c.agent_mode = true);
+        edit_conns(e, |c| c["agent_mode"] = json!(true));
+    };
+    // off
+    let e = env();
+    seed_stage(&e);
+    let (code, out) = run(&e, &format!("{SHOWN}{}{PAINTED}{agent}{PAINTED}{select}{}", unlock(), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let d = template_details(&e, "a.json");
+    assert!(d.iter().any(|l| l == OFF) && !d.iter().any(|l| l == SCRATCH), "off: {d:?}");
+    // on, a trusted project folder
+    let e = env();
+    seed_stage(&e);
+    turned_on(&e);
+    let (code, out) = run(&e, &format!("{SHOWN}{}{PAINTED}{agent}{PAINTED}{select}{}", unlock(), dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "b.json")["vault"]["agentMode"]["on"], true, "{}", state(&e, "b.json")["vault"]["agentMode"]);
+    let d = template_details(&e, "b.json");
+    assert!(!d.iter().any(|l| l.starts_with("Agents in Agent Mode") || l == SCRATCH), "on: {d:?}");
+    // on, a scratch folder
+    let e = env();
+    seed_stage(&e);
+    turned_on(&e);
+    let root = e.root.join("scratch");
+    let folder = ferrum_agent::scratch::create_in(&root, &ferrum_agent::scratch::today()).expect("a scratch folder");
+    let (code, out) = run_agent_mode_in(&e, &format!("{SHOWN}{}{PAINTED}{select}{}", unlock(), dump(&e, "c.json")), &folder, &root);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "c.json");
+    assert_eq!((c["mode"].clone(), c["vault"]["folder"]["switch"].clone()), (json!("agent"), json!("scratch")), "{}", c["vault"]["folder"]);
+    let d = template_details(&e, "c.json");
+    assert!(d.iter().any(|l| l == SCRATCH) && !d.iter().any(|l| l.starts_with("Agents in Agent Mode")), "scratch: {d:?}");
+}
+
+/// `connections.json` says Vault in Agent Mode is on (an outside edit) among 30 base-URL edits:
+/// its row is the first of the Review (it decides whether a whole kind of window gets the hub),
+/// with Ferrum's own lines for both answers.
+#[test]
+fn an_outside_agent_mode_edit_is_the_first_review_row() {
+    let e = env();
+    let templates: Vec<Template> = (0..30)
+        .map(|i| {
+            let mut t = catalogs_template(ORIGIN);
+            t.name = format!("b{i:02}");
+            t
+        })
+        .collect();
+    seed(&e, &templates, &[]);
+    edit_conns(&e, |c| {
+        for t in c["templates"].as_array_mut().unwrap() {
+            t["base_url"] = json!("http://127.0.0.1:7/p/{project}/{env}");
+        }
+        c["agent_mode"] = json!(true);
+    });
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["message"], "31 settings changed outside Ferrum: 31 change where keys are sent or what is allowed");
+    let details = a["modal"]["summary"]["details"].as_array().cloned().unwrap_or_default();
+    let heads: Vec<&str> = details.iter().filter(|d| d["heading"] == true).filter_map(|d| d["text"].as_str()).collect();
+    assert_eq!(heads.first().copied(), Some("Vault in Agent Mode"), "first among the base-URL rows: {heads:?}");
+    assert_eq!(heads.len(), 31, "{heads:?}");
+    let end = details.iter().skip(1).position(|d| d["heading"] == true).map_or(details.len(), |n| 1 + n);
+    let lines: Vec<(&str, bool)> = details[1..end].iter().map(|d| (d["text"].as_str().unwrap_or_default(), d["answer"] == true)).collect();
+    assert_eq!(lines, vec![("off \u{2192} on", false), ("Confirm: turned off.", true), ("Restore: turned off.", true)], "{lines:?}");
+    assert_eq!(painted_rows(&e, "a.json").first().map(|r| r.1.as_str()), Some("Vault in Agent Mode"), "painted first");
 }

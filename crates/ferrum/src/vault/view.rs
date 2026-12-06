@@ -26,6 +26,9 @@ pub enum CHit {
     /// A row (its key).
     Row(String),
     Twistie(String),
+    /// The Vault in Agent Mode row at the top of the view (it selects it), and its switch
+    AgentModeRow,
+    AgentModeSwitch,
     Act(String, CAct),
     Switch(String),
     Link(&'static str, Value),
@@ -115,9 +118,11 @@ pub const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet:
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
 
-/// A template's details in an Agent Mode window: its switch is not for
-/// agents there.
-pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections.";
+/// A template's details in an Agent Mode window while Vault in Agent Mode is off
+/// its switch is not for agents there until the user allows it.
+pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
+/// A template's details in a scratch folder (a chat without a project), and its switch's reason.
+pub const IN_SCRATCH_DETAILS: &str = "Chats without a project cannot use connections.";
 
 /// The lines under the selected row: names, lengths, dates and rules; never a value (nor
 /// anything of `Instance.extra`, which is not the model's to show).
@@ -140,7 +145,8 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         if !super::hub::safe_launch(wb) {
             d.push(NEEDS_SAFE_LAUNCH.to_string());
         }
-        if crate::agent_mode::is_agent(wb) {
+        // (a scratch folder says so above: turning the choice on would not change it)
+        if crate::agent_mode::is_agent(wb) && state != super::actions::SwitchState::Scratch && !super::hub::agent_mode_allowed(wb) {
             d.push(IN_AGENT_MODE.to_string());
         }
         d
@@ -325,6 +331,7 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
             Some(if on { "On for this folder" } else { "Off for this folder" }.into())
         }
         CHit::HeaderAct(_) => tooltip_of(None, h).map(str::to_string),
+        CHit::AgentModeSwitch => Some(if super::hub::agent_mode_allowed(wb) { "On for Agent Mode chats" } else { "Off for Agent Mode chats" }.into()),
         _ => None,
     }
 }
@@ -683,10 +690,63 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &CHit, pos: Point, clicks: u32,
             super::actions::switch_clicked(wb, cx, &json!({"key": k}));
         }
         CHit::Switch(k) => *selected = Some(k.clone()),
+        CHit::AgentModeRow => *selected = Some(AGENT_MODE_KEY.into()),
+        // the one gesture that may turn Vault in Agent Mode on
+        CHit::AgentModeSwitch => {
+            *selected = Some(AGENT_MODE_KEY.into());
+            super::actions::agent_mode_clicked(wb, cx);
+        }
         CHit::Link(cmd, args) => {
             wb.run_command(cx, cmd, args);
         }
     }
+}
+
+/// The view's selection key of the Vault in Agent Mode row (not a row of the tree).
+pub const AGENT_MODE_KEY: &str = "agentMode";
+/// The row's name and its line.
+pub const AGENT_MODE_LABEL: &str = "Vault in Agent Mode";
+pub const AGENT_MODE_LINE: &str = "Let Agent Mode chats on a trusted project folder use the connections turned on for that folder.";
+
+/// Paint the Vault in Agent Mode row at the top of the view in `area` (its width; from its top):
+/// the name, the ON / OFF switch at the right (what agents get as this window judges it) and the
+/// line under them, wrapped. Returns its height and hits (the row, then its switch).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_agent_mode_row(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, hover: Option<&CHit>, selected: bool, focused: bool) -> (f32, Vec<(Rect, CHit)>) {
+    let (m, th) = (wb.m, wb.theme.clone());
+    let (row_h, line_h) = (m.px(22.0), m.px(18.0));
+    let (pad, sw_w) = (m.px(8.0), m.px(32.0));
+    let text_w = (area.w - pad * 2.0).max(0.0);
+    let lines = view_kit::wrap_detail(AGENT_MODE_LINE, text_w, |t| cx.text().shape(t, FontId::UI, m.ui_small, th.desc_fg).width());
+    let h = row_h + lines.len() as f32 * line_h + m.px(4.0);
+    let rr = Rect::new(area.x, area.y, area.w, h);
+    if selected {
+        scene.fill_rect(rr, if focused { th.list_active_bg } else { th.list_inactive_bg });
+        if focused {
+            scene.stroke_rect(rr, m.px(1.0).max(1.0), th.list_focus_outline);
+        }
+    } else if matches!(hover, Some(CHit::AgentModeRow | CHit::AgentModeSwitch)) {
+        scene.fill_rect(rr, th.list_hover_bg);
+    }
+    let on = super::hub::agent_mode_allowed(wb);
+    let sw = Rect::new(area.right() - pad - sw_w, area.y + (row_h - m.px(18.0)) * 0.5, sw_w, m.px(18.0));
+    view_kit::paint_switch(scene, &th, &m, sw, on);
+    let fg = if selected && focused { th.list_active_fg } else { th.sidebar_fg };
+    fit(scene, cx, AGENT_MODE_LABEL, FontId::UI, m.ui, fg, Point::new(area.x + pad, area.y), sw.x - m.px(8.0) - area.x - pad, row_h);
+    for (n, l) in lines.iter().enumerate() {
+        let y = area.y + row_h + n as f32 * line_h;
+        fit(scene, cx, l, FontId::UI, m.ui_small, th.desc_fg, Point::new(area.x + pad, y), text_w, line_h);
+    }
+    (h, vec![(rr, CHit::AgentModeRow), (sw.inset(-m.px(2.0)), CHit::AgentModeSwitch)])
+}
+
+/// A key on the selected Vault in Agent Mode row: Space is its switch (as a click on it).
+pub fn agent_mode_key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers) -> bool {
+    if key == Key::Space && mods == Modifiers::NONE {
+        super::actions::agent_mode_clicked(wb, cx);
+        return true;
+    }
+    false
 }
 
 /// Expand or collapse the row `key` when it has children (Enter, a double click).
@@ -776,6 +836,7 @@ pub fn right_click(wb: &mut Workbench, h: &CHit, pos: Point, selected: &mut Opti
             *selected = Some(k.clone());
             open_menu(wb, pos, k);
         }
+        CHit::AgentModeRow | CHit::AgentModeSwitch => *selected = Some(AGENT_MODE_KEY.into()),
         CHit::Link(..) => {}
     }
 }
