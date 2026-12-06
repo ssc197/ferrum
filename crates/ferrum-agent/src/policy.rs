@@ -817,7 +817,7 @@ pub fn loader_env(name: &str) -> bool {
         "GRADLE_OPTS", "GRADLE_USER_HOME", "ANT_OPTS", "SBT_OPTS", "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE", "__PSLOCKDOWNPOLICY",
         "__COMPAT_LAYER",
         // shells and what they run
-        "SHELL", "SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "FPATH", "BASH_LOADABLES_PATH",
+        "SHELL", "SHELLOPTS", "BASHOPTS", "IFS", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "FPATH", "BASH_LOADABLES_PATH",
         // programs that Git, SSH and other tools start, and Git's configuration
         "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_EXTERNAL_DIFF",
         "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR", "GIT_DIR", "GIT_COMMON_DIR", "GIT_ALLOW_PROTOCOL", "GIT_CONFIG_GLOBAL",
@@ -848,7 +848,7 @@ pub fn flagged_env(name: &str) -> Option<&'static str> {
         "VIRTUAL_ENV", "CONDA_PREFIX", "CONDARC", "PYTHONINSPECT", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_CACHE_HOME", "XDG_STATE_HOME",
         "XDG_RUNTIME_DIR", "TEMP", "TMP", "TMPDIR", "PROGRAMFILES", "PROGRAMW6432", "COMMONPROGRAMFILES", "MSYS", "MSYSTEM", "CYGWIN",
         "CDPATH", "INPUTRC", "TERMINFO", "TERMINFO_DIRS", "TERMCAP", "MANPATH", "PKG_CONFIG_PATH", "HISTFILE", "NVM_DIR",
-        "NODE_COMPILE_CACHE", "CURL_HOME",
+        "NODE_COMPILE_CACHE", "CURL_HOME", "GIT_CONFIG",
     ];
     Some(match u {
         "NO_PROXY" => "lets its traffic bypass the proxy",
@@ -863,7 +863,15 @@ pub fn flagged_env(name: &str) -> Option<&'static str> {
             "changes where it downloads code from"
         }
         "LOCALDOMAIN" | "RES_OPTIONS" | "HOSTALIASES" => "changes how it looks up host names",
-        _ if PLACES.contains(&u) || u.starts_with("UV_") || u.starts_with("GIT_TRACE") || u.starts_with("CCACHE_") => {
+        "TERM" => "changes how it talks to the terminal",
+        "DEBUG" => "makes it print debugging output, which may include your key",
+        "CI" => "makes it act as in automation, with fewer questions",
+        _ if PLACES.contains(&u)
+            || (u.starts_with("UV_") && u != "UV_THREADPOOL_SIZE") // libuv's thread count, not uv's: plain
+            || u.starts_with("GIT_TRACE")
+            || u.starts_with("CCACHE_")
+            || u.starts_with("MALLOC_") =>
+        {
             "changes where it finds or writes files, settings or programs"
         }
         _ => return None,
@@ -871,19 +879,30 @@ pub fn flagged_env(name: &str) -> Option<&'static str> {
 }
 
 /// A short stated list of environment names known to be plain data for common command-line
-/// agents (keys, model and region choices, colours, locale): shown without comment. Compared
-/// without case. Every name that is neither refused ([`loader_env`]), flagged
-/// ([`flagged_env`]) nor on this list is flagged as unknown, because no deny-list is complete.
+/// agents (keys, model, region and project choices, colours, locale, time zone): shown without
+/// comment. Compared without case, except the `_API_KEY` / `_MODEL` pattern, which needs
+/// capitals. A locale name ([`locale_env`]) is plain only while its value holds no path; the
+/// caller refuses the other values. Every name that is neither refused ([`loader_env`]),
+/// flagged ([`flagged_env`], which wins over this list) nor on this list is flagged as
+/// unknown, because no deny-list is complete.
 pub fn plain_env(name: &str) -> bool {
     let u = name.to_ascii_uppercase();
     const NAMES: &[&str] = &[
-        "NO_COLOR", "FORCE_COLOR", "TERM", "COLORTERM", "COLUMNS", "LINES", "LANG", "LANGUAGE", "TZ", "CI", "DEBUG", "IFS", "GIT_CONFIG",
-        "UV_THREADPOOL_SIZE",
+        "NO_COLOR", "FORCE_COLOR", "COLORTERM", "COLUMNS", "LINES", "TZ", "UV_THREADPOOL_SIZE", "AWS_REGION", "AWS_DEFAULT_REGION",
+        "CLOUD_ML_REGION", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_REGION", "ANTHROPIC_VERTEX_PROJECT_ID",
+        "GCLOUD_PROJECT",
     ];
-    const SUFFIXES: &[&str] = &["_API_KEY", "_MODEL", "_REGION", "_PROJECT", "_LOCATION"];
-    let pattern = u.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    const SUFFIXES: &[&str] = &["_API_KEY", "_MODEL"];
+    let pattern = name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         && SUFFIXES.iter().any(|s| u.len() > s.len() && u.ends_with(s));
-    NAMES.contains(&u.as_str()) || u.starts_with("LC_") || u.starts_with("CLICOLOR") || u.starts_with("MALLOC_") || pattern
+    NAMES.contains(&u.as_str()) || u.starts_with("CLICOLOR") || locale_env(name) || pattern
+}
+
+/// The locale names (`LANG`, `LANGUAGE`, `LC_*`), compared without case. glibc reads a value
+/// that holds `/` as a path to locale data (as `LOCPATH`), so such a value is refused.
+pub fn locale_env(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    u == "LANG" || u == "LANGUAGE" || u.starts_with("LC_")
 }
 
 /// The fixed note on every reported command: Ferrum only classifies the text.

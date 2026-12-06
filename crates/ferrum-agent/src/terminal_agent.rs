@@ -7,7 +7,9 @@
 //! * The name rule: ASCII letters, digits, space and `. _ - + ( )` only, so no look-alike
 //!   letter of another script; a name whose [`skeleton`] equals a built-in agent's, a
 //!   reserved name's or another configured agent's is refused (the earlier entry wins).
-//!   `icon` is never `C` or `X`, the built-in agents' letters.
+//!   `icon` is never `C` or `X`, the built-in agents' letters. The look-alike table cannot
+//!   be complete: the lasting defence against impersonation is the mark shape that only
+//!   Ferrum draws and "(terminal)" on every printed name.
 //! * The environment rule: names that load code or choose the program
 //!   ([`policy::loader_env`]) and names that differ only by case are refused; sizes are
 //!   bounded. Environment values are never in a [`Rejected`] reason or in `Debug`.
@@ -57,15 +59,25 @@ pub const NOTICE_MAX: usize = 200;
 /// At most this many [`Rejected`] entries: one per entry of the first [`MAX_AGENTS`], and one
 /// summary for every entry after them.
 pub const REJECTED_MAX: usize = MAX_AGENTS + 1;
+/// The words for a refused environment name (never shown for a parsed definition, which
+/// rejects it; a definition built by hand gets them).
+pub const REFUSED_ENV: &str = "Ferrum refuses this variable: it loads code or chooses which program runs.";
 /// The words beside an environment name that is on none of Ferrum's lists.
 pub const UNKNOWN_ENV: &str = "Ferrum does not know this variable.";
 /// Names no other agent may take or imitate (compared by [`skeleton`]).
 pub const RESERVED_NAMES: &[&str] = &["Claude Code", "Claude", "Codex", "Ferrum"];
 /// No other agent's name may START with this name (compared as [`confusable`] compares).
 pub const RESERVED_PREFIXES: &[&str] = &["Claude Code"];
-/// No other agent's name may contain one of these words (compared as [`confusable`] compares):
-/// a name may not claim to be official, built in, or made by Anthropic, OpenAI or Ferrum.
-pub const PROVENANCE_WORDS: &[&str] = &["official", "builtin", "anthropic", "openai", "ferrum", "vault", "verified", "native"];
+/// Ferrum's words: no terminal or custom agent's name may hold one as a whole word (see
+/// [`passes_for_reserved`]): a name may not claim to be official, built in, verified or
+/// Ferrum's own.
+pub const FERRUM_WORDS: &[&str] = &["official", "builtin", "verified", "ferrum", "vault", "native"];
+/// The vendors' words: no terminal agent's name may hold one as a whole word. A custom ACP
+/// agent may ("OpenAI Agent").
+pub const VENDOR_WORDS: &[&str] = &["anthropic", "openai"];
+/// The words of [`FERRUM_WORDS`] and [`VENDOR_WORDS`] that may not be followed by more letters
+/// of the same word ("Vaulted", "Nativescript" pass); the others may be followed by `ly` or `s`.
+const SHORT_WORDS: &[&str] = &["vault", "native"];
 
 /// What a bell from the program means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -261,6 +273,9 @@ fn env_of(v: Option<&Value>) -> Result<Vec<(String, String)>, String> {
         if policy::loader_env(name) {
             return Err(format!("{name} cannot be set for a terminal agent: it loads code or chooses which program runs."));
         }
+        if policy::locale_env(name) && value.contains(['/', '\\']) {
+            return Err(format!("{name} cannot hold a path for a terminal agent: a locale value with / or \\ loads locale data from there."));
+        }
         if !seen.insert(name.to_ascii_uppercase()) {
             return Err(format!("{name} is set twice (names that differ only by case are the same variable on Windows)."));
         }
@@ -288,7 +303,7 @@ fn entry(v: &Value, earlier: &[TerminalAgent], other_names: &[String]) -> Result
     if sk.is_empty() {
         return Err("The name must hold a letter or a digit.".into());
     }
-    if !passes_for_reserved(name, &[]) {
+    if !passes_for_reserved(name, &[], true) {
         return Err("The name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's.".into());
     }
     if other_names.iter().any(|o| confusable(name, o)) || earlier.iter().any(|a| confusable(name, &a.name)) {
@@ -354,19 +369,35 @@ fn base(name: &str, paren_is_c: bool) -> String {
     let mut out = String::new();
     let mut buf = [0u8; 4];
     for c in name.nfkd() {
-        if unicode_normalization::char::is_combining_mark(c) || c.is_control() || reveal(c.encode_utf8(&mut buf)).chars().count() > 1 {
+        if invisible(c, &mut buf) {
             continue;
         }
-        let c = look_alike(c).unwrap_or(c);
-        if c.is_ascii_alphanumeric() {
-            out.push(fold(c));
-        } else if c == '(' && paren_is_c {
-            out.push('c');
-        } else if !c.is_ascii() && c.is_alphanumeric() {
-            out.extend(c.to_lowercase());
+        if let Some(l) = letter(c, paren_is_c) {
+            out.extend(l);
         }
     }
     out
+}
+
+/// A character that shows nothing: a combining or enclosing mark, a control character, or one
+/// that [`reveal`] makes visible (format characters and the like). Dropped without a trace.
+fn invisible(c: char, buf: &mut [u8; 4]) -> bool {
+    unicode_normalization::char::is_combining_mark(c) || c.is_control() || reveal(c.encode_utf8(buf)).chars().count() > 1
+}
+
+/// What a visible character adds to a skeleton: its folded letter or digit, or `None` for
+/// a space, punctuation or a symbol (a word boundary).
+fn letter(c: char, paren_is_c: bool) -> Option<std::char::ToLowercase> {
+    let c = look_alike(c).unwrap_or(c);
+    if c.is_ascii_alphanumeric() {
+        Some(fold(c).to_lowercase())
+    } else if c == '(' && paren_is_c {
+        Some('c'.to_lowercase())
+    } else if !c.is_ascii() && c.is_alphanumeric() {
+        Some(c.to_lowercase())
+    } else {
+        None
+    }
 }
 
 fn fold(c: char) -> char {
@@ -378,28 +409,38 @@ fn fold(c: char) -> char {
 }
 
 /// Cyrillic and Greek letters that look like an ASCII letter, as that letter.
+///
+/// Also Latin small capitals, IPA letters, letters with a stroke (which NFKD keeps), Cherokee,
+/// Armenian and Coptic look-alikes, zeros of other scripts, regional indicator symbols, and
+/// the ASCII marks `|`, `!` (as `l`) and `@` (as `a`), which only a custom agent's name can
+/// hold. The table cannot be complete: the lasting defence is the mark only Ferrum draws and
+/// "(terminal)" on every printed name.
 fn look_alike(c: char) -> Option<char> {
+    if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c) {
+        // regional indicator symbols A to Z
+        return char::from_u32('a' as u32 + (c as u32 - 0x1F1E6));
+    }
     Some(match c {
-        'а' | 'А' | 'α' | 'Α' => 'a',
+        'а' | 'А' | 'α' | 'Α' | '@' | 'ɑ' | 'ᴀ' | 'Ꭺ' => 'a',
         'В' | 'Β' => 'b',
-        'с' | 'С' | 'ϲ' | 'Ϲ' => 'c',
-        'ԁ' | 'Ԁ' | 'д' | 'Д' => 'd',
-        'е' | 'Е' | 'ε' | 'Ε' => 'e',
-        'һ' | 'Һ' | 'Н' | 'Η' => 'h',
+        'с' | 'С' | 'ϲ' | 'Ϲ' | 'ᴄ' | 'Ꮯ' | 'ⲥ' => 'c',
+        'ԁ' | 'Ԁ' | 'д' | 'Д' | 'ᴅ' | 'đ' | 'Ꭰ' => 'd',
+        'е' | 'Е' | 'ε' | 'Ε' | 'ᴇ' | 'Ꭼ' | 'ҽ' => 'e',
+        'һ' | 'Һ' | 'Н' | 'Η' | 'հ' => 'h',
         'і' | 'І' | 'ι' | 'Ι' => 'i',
         'ј' | 'Ј' => 'j',
         'к' | 'К' | 'κ' | 'Κ' => 'k',
-        'ӏ' | 'Ӏ' => 'l',
+        'ӏ' | 'Ӏ' | '|' | '!' | 'ǀ' | 'ı' | 'ɩ' | 'ł' | 'ʟ' => 'l',
         'М' | 'Μ' => 'm',
         'Ν' => 'n',
-        'о' | 'О' | 'ο' | 'Ο' => 'o',
+        'о' | 'О' | 'ο' | 'Ο' | 'ᴏ' | 'օ' | 'ⲟ' | 'ø' | '૦' | '०' | '๐' | '໐' => 'o',
         'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
         'ԛ' | 'Ԛ' => 'q',
         'ѕ' | 'Ѕ' => 's',
         'Т' | 'τ' | 'Τ' => 't',
-        'υ' => 'u',
-        'ν' => 'v',
-        'ԝ' | 'Ԝ' => 'w',
+        'υ' | 'ᴜ' | 'ս' => 'u',
+        'ν' | 'ᴠ' => 'v',
+        'ԝ' | 'Ԝ' | 'ᴡ' | 'Ꮃ' => 'w',
         'х' | 'Х' | 'χ' | 'Χ' => 'x',
         'у' | 'У' | 'Υ' => 'y',
         'Ζ' => 'z',
@@ -445,27 +486,109 @@ pub fn confusable(a: &str, b: &str) -> bool {
     keys(a).iter().any(|k| kb.contains(k))
 }
 
-/// Does a form of `name` start with one of [`RESERVED_PREFIXES`] or contain one of
-/// [`PROVENANCE_WORDS`]?
-fn claims(name: &str) -> bool {
-    let forms: Vec<(String, String)> = [false, true].iter().map(|p| base(name, *p)).map(|b| (pairs(&b), b)).collect();
-    let prefixed = RESERVED_PREFIXES.iter().any(|r| keys(r).iter().any(|k| forms.iter().any(|(f, _)| f.starts_with(k.as_str()))));
-    prefixed
-        || PROVENANCE_WORDS.iter().any(|w| {
-            let raw = base(w, false);
-            let folded = pairs(&raw);
-            forms.iter().any(|(f, b)| b.contains(raw.as_str()) || f.contains(folded.as_str()))
+/// `name` as words: the characters of its [`skeleton`], cut where a word ends: at a space,
+/// punctuation or a symbol, at a lower-case letter followed by a capital ("ClaudeNative"), at
+/// the last capital of a run followed by a lower-case letter ("OpenAIAgent"), and between a
+/// letter and a digit. Characters that show nothing are dropped WITHOUT a cut, so an invisible
+/// character cannot split a word.
+fn words(name: &str, paren_is_c: bool) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut buf = [0u8; 4];
+    let chars: Vec<char> = name.nfkd().filter(|c| !invisible(*c, &mut buf)).collect();
+    let mut out: Vec<String> = vec![String::new()];
+    let mut prev: Option<char> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        let Some(l) = letter(c, paren_is_c) else {
+            prev = None;
+            out.push(String::new());
+            continue;
+        };
+        if let Some(p) = prev {
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            let cut = (p.is_lowercase() && c.is_uppercase())
+                || (p.is_uppercase() && c.is_uppercase() && next_lower)
+                || (p.is_numeric() != c.is_numeric());
+            if cut {
+                out.push(String::new());
+            }
+        }
+        out.last_mut().expect("never empty").extend(l);
+        prev = Some(c);
+    }
+    out.retain(|w| !w.is_empty());
+    out
+}
+
+/// The words joined, and whether a word starts at each position (`len + 1` entries).
+fn joined(words: &[String]) -> (Vec<char>, Vec<bool>) {
+    let text: Vec<char> = words.iter().flat_map(|w| w.chars()).collect();
+    let mut cut = vec![false; text.len() + 1];
+    let mut at = 0;
+    cut[0] = true;
+    for w in words {
+        at += w.chars().count();
+        cut[at] = true;
+    }
+    (text, cut)
+}
+
+/// Does `word` start at a word start of `text` and end at a word end? A long word (not in
+/// [`SHORT_WORDS`]) may also end inside a word whose rest is `ly` or `s` ("Officially").
+fn has_word(text: &[char], cut: &[bool], word: &[char], short: bool) -> bool {
+    (0..text.len()).filter(|p| cut[*p]).any(|p| {
+        let e = p + word.len();
+        if e > text.len() || text[p..e] != *word {
+            return false;
+        }
+        if cut[e] {
+            return true;
+        }
+        let next = (e..=text.len()).find(|k| cut[*k]).unwrap_or(text.len());
+        let rest: String = text[e..next].iter().collect();
+        !short && (rest == "ly" || rest == "s")
+    })
+}
+
+/// Does `name` start with one of [`RESERVED_PREFIXES`] (in a form of [`confusable`]), or hold
+/// one of [`FERRUM_WORDS`] (and, with `vendor_words`, [`VENDOR_WORDS`]) as a whole word? A word
+/// is looked for in the words as they are and with the letter pairs folded within each word.
+fn claims(name: &str, vendor_words: bool) -> bool {
+    let forms: Vec<String> = [false, true].iter().map(|p| pairs(&base(name, *p))).collect();
+    let prefixed = RESERVED_PREFIXES.iter().any(|r| keys(r).iter().any(|k| forms.iter().any(|f| f.starts_with(k.as_str()))));
+    if prefixed {
+        return true;
+    }
+    let texts: Vec<(Vec<char>, Vec<bool>, bool)> = [false, true]
+        .iter()
+        .flat_map(|p| {
+            let w = words(name, *p);
+            let folded: Vec<String> = w.iter().map(|x| pairs(x)).collect();
+            let (a, ac) = joined(&w);
+            let (b, bc) = joined(&folded);
+            [(a, ac, false), (b, bc, true)]
         })
+        .collect();
+    let list = FERRUM_WORDS.iter().chain(if vendor_words { VENDOR_WORDS } else { &[] });
+    list.into_iter().any(|w| {
+        let raw = base(w, false);
+        let folded = pairs(&raw);
+        let short = SHORT_WORDS.contains(w);
+        texts.iter().any(|(t, c, is_folded)| {
+            let word: Vec<char> = if *is_folded { folded.chars().collect() } else { raw.chars().collect() };
+            has_word(t, c, &word, short)
+        })
+    })
 }
 
 /// May `name` (a terminal agent's or a custom ACP agent's) stand beside the built-in agents?
 ///
 /// `false` when it looks like one of [`RESERVED_NAMES`] or `builtin_names` ([`confusable`]:
 /// look-alike letters of other scripts, invisible characters, digits and letter pairs that
-/// read as another letter), starts with one of [`RESERVED_PREFIXES`], or contains one of
-/// [`PROVENANCE_WORDS`]. A name in another script that looks like none of them passes.
-pub fn passes_for_reserved(name: &str, builtin_names: &[String]) -> bool {
-    !(RESERVED_NAMES.iter().any(|r| confusable(name, r)) || builtin_names.iter().any(|r| confusable(name, r)) || claims(name))
+/// read as another letter), starts with one of [`RESERVED_PREFIXES`], or holds one of
+/// [`FERRUM_WORDS`] as a whole word; with `vendor_words` (terminal agents) also one of
+/// [`VENDOR_WORDS`]. A name in another script that looks like none of them passes.
+pub fn passes_for_reserved(name: &str, builtin_names: &[String], vendor_words: bool) -> bool {
+    !(RESERVED_NAMES.iter().any(|r| confusable(name, r)) || builtin_names.iter().any(|r| confusable(name, r)) || claims(name, vendor_words))
 }
 
 /// Fingerprint input: a length, then the bytes.
@@ -580,16 +703,24 @@ impl TerminalAgent {
     }
 }
 
-/// The words beside an allowed environment name, in three tiers: `None` for a name known to
-/// be plain data ([`policy::plain_env`]); Ferrum's sentence for a name that redirects the
-/// program's traffic, trust or files ([`policy::flagged_env`]); [`UNKNOWN_ENV`] for every
-/// other name, because no list of dangerous names is complete. (Refused names never get
-/// here: [`policy::loader_env`].)
+/// The words beside an allowed environment name, in three tiers, the stricter tier first:
+/// Ferrum's sentence for a name that redirects the program's traffic, trust or files
+/// ([`policy::flagged_env`]); `None` for a name known to be plain data ([`policy::plain_env`]);
+/// [`UNKNOWN_ENV`] for every other name, because no list of dangerous names is complete. A
+/// refused name ([`policy::loader_env`]) never gets here from [`parse`]; one built by hand
+/// gets [`REFUSED_ENV`].
 fn flag(name: &str) -> Option<&'static str> {
+    // the stricter tier wins: refused, then flagged, then plain
+    if policy::loader_env(name) {
+        return Some(REFUSED_ENV);
+    }
+    if let Some(words) = policy::flagged_env(name) {
+        return Some(words);
+    }
     if policy::plain_env(name) {
         return None;
     }
-    Some(policy::flagged_env(name).unwrap_or(UNKNOWN_ENV))
+    Some(UNKNOWN_ENV)
 }
 
 /// A new valid id for `name` that is not in `taken`.
@@ -1210,8 +1341,8 @@ mod tests {
             let (a, r) = try_name(name);
             assert!(a.is_empty() && r.len() == 1, "{name:?} was accepted");
         }
-        assert!(passes_for_reserved("Codex (work)", &[]) && !passes_for_reserved("Claude Code 2", &[]));
-        assert!(!passes_for_reserved("Gemini (official)", &[]));
+        assert!(passes_for_reserved("Codex (work)", &[], true) && !passes_for_reserved("Claude Code 2", &[], true)); // The vendor-words flag
+        assert!(!passes_for_reserved("Gemini (official)", &[], true)); // The vendor-words flag
     }
 
     /// What the resolver would refuse is refused when the settings are read.
@@ -1277,11 +1408,17 @@ mod tests {
             ("TMPDIR", "changes where it finds or writes files, settings or programs"),
             ("GIT_TRACE_PACKET", "changes where it finds or writes files, settings or programs"),
             ("UV_CACHE_DIR", "changes where it finds or writes files, settings or programs"),
+            // Moved here from the plain list
+            ("TERM", "changes how it talks to the terminal"),
+            ("CI", "makes it act as in automation, with fewer questions"),
+            ("DEBUG", "makes it print debugging output, which may include your key"),
+            ("GIT_CONFIG", "changes where it finds or writes files, settings or programs"),
         ];
         let unknown = ["MY_TOOL_SETTING", "GEMINI_SANDBOX", "XYZ"];
+        // TERM, CI, DEBUG and GIT_CONFIG moved from the plain list to the flagged rows
         let plain = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_MODEL", "ANTHROPIC_MODEL", "AWS_REGION",
-            "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "NO_COLOR", "FORCE_COLOR", "CLICOLOR_FORCE", "TERM", "COLORTERM", "LANG", "LC_ALL",
-            "lc_ctype", "TZ", "CI", "DEBUG", "COLUMNS", "GIT_CONFIG"];
+            "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "NO_COLOR", "FORCE_COLOR", "CLICOLOR_FORCE", "COLORTERM", "LANG", "LC_ALL",
+            "lc_ctype", "TZ", "COLUMNS"];
         let mut env = serde_json::Map::new();
         for (n, _) in flagged {
             env.insert(n.to_string(), json!("v"));
@@ -1306,6 +1443,89 @@ mod tests {
         }
         for n in plain {
             assert_eq!(flag_of(n), None, "{n}");
+        }
+    }
+
+    /// A name that matches two tiers gets the stricter one: refused, then
+    /// flagged, then plain.
+    #[test]
+    fn a_name_in_two_tiers_gets_the_stricter_one() {
+        // refused and flagged, refused and plain, all three: the entry is rejected
+        for n in ["CARGO_HTTP_PROXY", "PIP_API_KEY", "CARGO_MODEL", "npm_config_https_proxy", "CARGO_HTTPS_PROXY_API_KEY"] {
+            let (a, r) = one(json!({"id": "a", "name": "A", "command": "a", "env": {n: "x"}}));
+            assert!(a.is_empty() && r.len() == 1, "{n}");
+        }
+        // flagged and plain: flagged
+        let (a, r) = one(json!({"id": "a", "name": "A", "command": "a", "env": {"UV_PROJECT": "x", "UV_API_KEY": "x", "CCACHE_MODEL": "x", "GIT_TRACE_MODEL": "x"}}));
+        assert!(r.is_empty(), "{r:?}");
+        for (n, _, words) in a[0].env_rows() {
+            assert_eq!(words, Some("changes where it finds or writes files, settings or programs"), "{n}");
+        }
+        // a definition built by hand: a refused name is never shown as plain or flagged
+        let mut h = a[0].clone();
+        h.env = vec![("CARGO_HTTP_PROXY".into(), "x".into()), ("PIP_API_KEY".into(), "x".into())];
+        for (n, _, words) in h.env_rows() {
+            assert_eq!(words, Some(REFUSED_ENV), "{n}");
+        }
+    }
+
+    /// The tier moves, the locale rule and the exact plain names.
+    #[test]
+    fn the_tier_moves() {
+        for (n, v) in [("IFS", "zq7canary-a"), ("ifs", "zq7canary-b"), ("LANG", "/tmp/x"), ("LC_ALL", "..\\x"), ("language", "en/../../tmp"), ("LC_CTYPE", "C/x")] {
+            let (a, r) = one(json!({"id": "a", "name": "A", "command": "a", "env": {n: v}}));
+            assert!(a.is_empty() && r.len() == 1, "{n}");
+            assert!(r[0].reason.contains(n) && !r[0].reason.contains(v), "{:?}", r[0].reason);
+        }
+        let (a, r) = one(json!({"id": "a", "name": "A", "command": "a",
+            "env": {"LANG": "en_US.UTF-8", "LC_ALL": "C", "LANGUAGE": "de:en", "TZ": "/usr/share/zoneinfo/UTC", "COLUMNS": "80", "MALLOC_CONF": "x",
+                "SPRING_CONFIG_LOCATION": "x", "COMPOSE_PROJECT_NAME": "x", "MY_REGION": "x", "AWS_DEFAULT_REGION": "x", "CLOUD_ML_REGION": "x",
+                "GOOGLE_CLOUD_REGION": "x", "ANTHROPIC_VERTEX_PROJECT_ID": "x", "GCLOUD_PROJECT": "x", "UV_THREADPOOL_SIZE": "4"}}));
+        assert!(r.is_empty(), "{r:?}");
+        let rows = a[0].env_rows();
+        let words = |n: &str| rows.iter().find(|r| r.0 == n).unwrap().2;
+        for n in ["LANG", "LC_ALL", "LANGUAGE", "TZ", "COLUMNS", "AWS_DEFAULT_REGION", "CLOUD_ML_REGION", "GOOGLE_CLOUD_REGION",
+            "ANTHROPIC_VERTEX_PROJECT_ID", "GCLOUD_PROJECT", "UV_THREADPOOL_SIZE"]
+        {
+            assert_eq!(words(n), None, "{n}");
+        }
+        assert_eq!(words("MALLOC_CONF"), Some("changes where it finds or writes files, settings or programs"));
+        for n in ["SPRING_CONFIG_LOCATION", "COMPOSE_PROJECT_NAME", "MY_REGION"] {
+            assert_eq!(words(n), Some(UNKNOWN_ENV), "{n}");
+        }
+    }
+
+    /// Provenance words are whole words.
+    #[test]
+    fn provenance_words_are_whole_words() {
+        let try_name = |name: &str| parse(Some(&json!([{"id": "x", "name": name, "command": "x"}])), &[]);
+        for name in ["Native", "Claude native", "ClaudeNative", "Native Codex", "Officially Codex", "Open AI Agent", "Built-in", "Built in",
+            "0penAI", "OpenAIAgent", "Off icial", "Officials", "My Vault", "Gemini (verified)", "FerrumBot", "Na-tive"]
+        {
+            let (a, r) = try_name(name);
+            assert!(a.is_empty() && r.len() == 1, "{name:?} was accepted");
+        }
+        for name in ["Alternative Agent", "Imaginative", "Innovative", "Nativescript", "Vaulted", "Unofficial Helper", "Openair",
+            "Claudenative", "Vaultage"]
+        {
+            let (a, r) = try_name(name);
+            assert!(r.is_empty() && a.len() == 1, "{name:?}: {r:?}");
+        }
+        // an invisible character does not split a word
+        assert!(!passes_for_reserved("Na\u{200B}tive", &[], false));
+    }
+
+    /// Vendor words refuse a terminal agent, not a custom ACP agent.
+    #[test]
+    fn vendor_words_are_for_terminal_agents_only() {
+        for name in ["OpenAI Agent", "Anthropic proxy"] {
+            assert!(!passes_for_reserved(name, &[], true), "{name}");
+            assert!(passes_for_reserved(name, &[], false), "{name}");
+            assert!(parse(Some(&json!([{"id": "x", "name": name, "command": "x"}])), &[]).0.is_empty(), "{name}");
+        }
+        // Ferrum's own words refuse both kinds
+        for name in ["Official Helper", "Vault", "Ferrum Bot", "Native Claude"] {
+            assert!(!passes_for_reserved(name, &[], false), "{name}");
         }
     }
 }
