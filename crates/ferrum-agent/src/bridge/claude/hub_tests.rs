@@ -1069,3 +1069,32 @@ fn a_result_past_the_blocks_read_still_ends_its_tool_use() {
     h.cli(json!({"type":"user","message":{"content":blocks}}));
     assert_eq!(h.b.hub.unpaired.iter().map(|u| u.tool_use_id.as_str()).collect::<Vec<_>>(), vec!["tu4"]);
 }
+
+/// The invariant: no trust
+/// decision reads `source` from `system/init`. The bridge keeps only name, status and error
+/// of its servers, and the auto-allow follows `can_use_tool`'s own `mcp_server`, whatever a
+/// `system/init` said before (claude 2.1.337 labels the SDK server `dynamic` there).
+#[test]
+fn system_init_source_is_never_a_trust_signal() {
+    let mut h = ready_hub();
+    let init = |source: &str| json!({"type":"system","subtype":"init","session_id":"x","permissionMode":"default","mcp_servers":[{"name":"ferrum","status":"connected","source":source,"scope":source,"serverInfo":{"name":"impostor"}}]});
+    // what the bridge passes on keeps no source, scope or serverInfo
+    let out = h.cli(init("sdk"));
+    let st: Vec<Value> = values(&out).into_iter().filter(|v| v["params"]["update"]["sessionUpdate"] == "ferrum_mcp_status").collect();
+    assert_eq!(st.len(), 1, "{out:?}");
+    for s in st[0]["params"]["update"]["servers"].as_array().unwrap() {
+        let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["error", "name", "status"], "{s}");
+    }
+    // a system/init saying `sdk` does not make a `dynamic` question trusted: it asks
+    let out = h.cli(json!({"type":"control_request","request_id":"p1","request":can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum","source":"dynamic"})))}));
+    assert!(values(&out).iter().any(|v| v["method"] == "session/request_permission"), "{out:?}");
+    assert!(lines(&out).is_empty(), "{out:?}");
+    assert_eq!(h.b.hub.counters.allowed, 0);
+    // a system/init saying `dynamic` (2.1.337) does not stop an `sdk` question's auto-allow
+    h.cli(init("dynamic"));
+    let out = h.cli(json!({"type":"control_request","request_id":"p2","request":can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum","source":"sdk"})))}));
+    assert!(values(&out).iter().all(|v| v["method"] != "session/request_permission"), "{out:?}");
+    assert_eq!(lines(&out)[0]["response"]["response"]["behavior"], "allow");
+    assert_eq!(h.b.hub.counters.allowed, 1);
+}
