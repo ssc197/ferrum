@@ -223,9 +223,13 @@ pub struct Summary {
     wrapped: Option<(u32, Vec<Option<Vec<String>>>)>,
     /// Lines the list showed in the last paint, and its rectangle.
     visible: usize,
-    /// Every row has been laid out and the list's last line painted in view: a list
-    /// that fits at its first paint, a longer one once scrolled to its end. Never unset.
+    /// Every line of every row has been painted inside the list's view at least once since the
+    /// dialog opened (the end alone is not enough, nor a jump past rows): a list
+    /// that fits at its first paint, a longer one once scrolled through. Never unset.
     pub seen_end: bool,
+    /// Per row, per wrapped line: painted in view. A row whose layout changes (a new
+    /// width, another line count) starts again.
+    seen: Vec<Vec<bool>>,
     /// The end was shown at the list's first paint (a list that fits): the first button's
     /// guard is the dialog's own.
     seen_at_first_paint: bool,
@@ -273,9 +277,17 @@ impl Summary {
     fn lay_out_visible(&mut self, width: u32, visible: usize, wrap: &dyn Fn(usize) -> Vec<String>) -> Vec<WrappedLine> {
         if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
             self.wrapped = Some((width, vec![None; self.details.len()]));
+            // a new layout: what was seen of it starts again
+            self.seen = Vec::new();
+        }
+        // (the rows of `details` may be lent to the layout: count the laid-out slots)
+        let n = self.wrapped.as_ref().map_or(0, |w| w.1.len());
+        if self.seen.len() != n {
+            self.seen = vec![Vec::new(); n];
         }
         self.scroll = self.scroll.min(self.max_scroll_for(visible));
         let Some((_, rows)) = self.wrapped.as_mut() else { return Vec::new() };
+        let seen = &mut self.seen;
         let mut out = Vec::new();
         let mut line = 0usize;
         for (i, r) in rows.iter_mut().enumerate() {
@@ -291,9 +303,13 @@ impl Summary {
             if lines.is_empty() {
                 lines.push(String::new());
             }
+            if seen[i].len() != lines.len() {
+                seen[i] = vec![false; lines.len()];
+            }
             for (k, l) in lines.iter().enumerate() {
                 if line >= self.scroll && out.len() < visible {
                     out.push((i, l.clone(), k == 0));
+                    seen[i][k] = true;
                 }
                 line += 1;
             }
@@ -361,6 +377,34 @@ impl Summary {
         lines.len()
     }
 
+    /// Every line of every row painted in view at least once.
+    fn all_seen(&self) -> bool {
+        let Some((_, rows)) = self.wrapped.as_ref() else { return false };
+        self.seen.len() == rows.len() && rows.iter().zip(&self.seen).all(|(r, s)| r.as_ref().is_some_and(|l| s.len() == l.len().max(1) && s.iter().all(|x| *x)))
+    }
+
+    /// (settings seen whole, settings): a setting is a heading row and the rows under it (every
+    /// row its own setting in a list without headings).
+    fn seen_settings(&self) -> (usize, usize) {
+        let row_seen = |i: usize| self.seen.get(i).is_some_and(|s| !s.is_empty() && s.iter().all(|x| *x));
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let headed = self.details.iter().any(|d| d.strong);
+        for (i, d) in self.details.iter().enumerate() {
+            if !headed || d.strong || groups.is_empty() {
+                groups.push(vec![i]);
+            } else if let Some(g) = groups.last_mut() {
+                g.push(i);
+            }
+        }
+        (groups.iter().filter(|g| g.iter().all(|i| row_seen(*i))).count(), groups.len())
+    }
+
+    /// The line by the buttons while the first button waits for the list to be read.
+    pub fn progress(&self) -> String {
+        let (n, m) = self.seen_settings();
+        format!("Read to the end to confirm: {n} of {m} {} seen.", if m == 1 { "setting" } else { "settings" })
+    }
+
     /// [`Summary::max_scroll`] for `visible` lines.
     fn max_scroll_for(&self, visible: usize) -> usize {
         self.total_lines().saturating_sub(visible.max(1))
@@ -384,6 +428,7 @@ impl Summary {
             "maxScroll": self.max_scroll(),
             "visibleLines": self.visible,
             "seenEnd": self.seen_end,
+            "progress": (!self.seen_end).then(|| self.progress()),
             "paintedRows": self.painted,
             "details": self
                 .details
@@ -947,7 +992,9 @@ impl Modal {
         let bullets_h: f32 = bullets.iter().map(|b| lh * b.0.len().max(1) as f32).sum::<f32>() + if bullets.is_empty() { 0.0 } else { m.px(4.0) };
         let footer_h = if footer.is_empty() { 0.0 } else { m.px(6.0) + lh * footer.len() as f32 };
         let bh = m.px(34.0);
-        let buttons_h = pad + bh + pad + self.check_h(m);
+        // One line above the buttons while the first button waits for the list
+        let progress_h = if self.read_first { lh + m.px(6.0) } else { 0.0 };
+        let buttons_h = pad + bh + pad + self.check_h(m) + progress_h;
         let fixed = head_h + bullets_h + footer_h + buttons_h;
         let room = if sum.expanded { ((area.h - m.px(60.0) - fixed - m.px(12.0) - list_pad * 2.0) / row_h).floor().max(3.0) as usize } else { 0 };
         // the focused check box is in view
@@ -969,9 +1016,8 @@ impl Modal {
             };
             let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
             sum.details = details;
-            // the end of the list is on screen, every row laid out
-            let all = sum.wrapped.as_ref().is_some_and(|w| w.1.iter().all(Option::is_some));
-            if all && sum.scroll + out.0 >= sum.total_lines() {
+            // every line of every row has been painted in view
+            if sum.all_seen() {
                 if !sum.seen_end && !sum.painted_once {
                     sum.seen_at_first_paint = true;
                 }
@@ -1080,6 +1126,10 @@ impl Modal {
         }
         // buttons: the disclosure at the left, the choices at the right
         let by = r.bottom() - bh - pad;
+        if self.read_first && !sum.seen_end {
+            let pl = cx.text().shape(&sum.progress(), FontId::UI, m.ui, th.desc_fg);
+            scene.draw_text_line(&pl, Point::new(tx, by - self.check_h(m) - progress_h), lh);
+        }
         let slot = self.buttons.len();
         let tl = cx.text().shape(sum.toggle_label(), FontId::UI, m.ui, th.button_secondary_fg);
         let tb = Rect::new(tx, by, (tl.width() + m.px(32.0)).ceil(), bh);

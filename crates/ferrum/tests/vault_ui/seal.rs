@@ -25,7 +25,7 @@ const REVIEW: &str = "cmd vault.confirmSettings {}\nwait-for 5000 /modal/message
 /// The first-turn-on dialog or the review step answered with its first button (a focus move
 /// past the input guard, then Enter).
 /// A review list read to its end, then its first button clicked past its own guard
-const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey end\nsettle\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\n";
+const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nadvance 500\nclick-at /modal/rects/0\n"; // Every row is paged through (End alone no longer enables Confirm)
 const FIRST_BUTTON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
 /// Waits for the drift list of the open vault.
 const DRIFTED: &str = "wait-for 15000 /vault/drift/0 != null\n";
@@ -270,7 +270,7 @@ fn a_copyless_vault_asks_to_confirm_once() {
     no_mark(&e, &["a.json", "b.json"], &out);
     // tick the workspace's row only, then Confirm (a click on each)
     let s = format!(
-        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nclick-at /modal/summary/details/{ws_row}/checkRect\n{}advance 500\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\nsettle\n{}", // Confirm answers once the list was scrolled to its end
+        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nclick-at /modal/summary/details/{ws_row}/checkRect\n{}advance 500\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nadvance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\nsettle\n{}", // Confirm answers once the list was scrolled to its end: paged through, End alone is not enough
         unlock(),
         dump(&e, "c.json"),
         dump(&e, "d.json")
@@ -566,7 +566,7 @@ fn confirming_a_removal_says_so_and_is_not_the_default() {
     assert!(!drift(&e, "b.json").is_empty());
     assert_eq!(vault_ids(&e).len(), 2, "the keys are still there");
     // a deliberate click does
-    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\n{}", unlock(), dump(&e, "c.json")); // Confirm answers once the list was scrolled to its end
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nadvance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\n{}", unlock(), dump(&e, "c.json")); // Confirm answers once the list was scrolled to its end: paged through, End alone is not enough
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert!(vault_ids(&e).is_empty(), "the keys are gone");
@@ -989,4 +989,59 @@ fn a_form_opened_on_a_put_back_edit_offers_to_close() {
     assert_eq!(a["modal"]["default"], "Keep Editing");
     assert_eq!(a["vault"]["drift"], json!([]), "nothing to review");
     assert_eq!(copy_of(&e).unwrap().templates["catalogs"].description, "Catalog services", "nothing was saved");
+}
+
+
+/// 20 templates, each base URL edited in the file: 20 dangerous rows, more than one screen.
+fn twenty_edited_bases(e: &Env) {
+    let templates: Vec<Template> = (0..20)
+        .map(|i| {
+            let mut t = catalogs_template(ORIGIN);
+            t.name = format!("a{i:02}");
+            t
+        })
+        .collect();
+    seed(e, &templates, &[]);
+    edit_conns(e, |c| {
+        for t in c["templates"].as_array_mut().unwrap() {
+            t["base_url"] = json!("http://127.0.0.1:7/p/{project}/{env}");
+        }
+    });
+}
+
+/// One End key paints the last lines only; the rows in the middle
+/// were never painted, so Confirm stays disabled and Tab, Enter confirms nothing; the progress
+/// line says how many settings were seen.
+#[test]
+fn the_end_key_alone_does_not_enable_confirm() {
+    let e = env();
+    twenty_edited_bases(&e);
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\nkey end\nsettle\n{}advance 500\nkey tab\nadvance 500\nkey enter\nsettle\n{}", unlock(), dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["summary"]["seenEnd"], false, "the middle was never painted");
+    assert_eq!(a["modal"]["enabled"], json!([false, true]));
+    let p = a["modal"]["summary"]["progress"].as_str().unwrap_or_default().to_string();
+    assert!(p.starts_with("Read to the end to confirm: ") && p.ends_with(" of 20 settings seen."), "{p}");
+    let b = state(&e, "b.json");
+    assert!(b["modal"].is_object(), "nothing was confirmed");
+    assert_ne!(b["vault"]["drift"], json!([]));
+}
+
+/// Scrolling through every row enables Confirm: by keys (Down to the end) then Tab, Enter after
+/// the guard; and by the wheel, then a click.
+#[test]
+fn scrolling_through_every_row_enables_confirm() {
+    for by_keys in [true, false] {
+        let e = env();
+        twenty_edited_bases(&e);
+        let walk: String = if by_keys { "key down\nsettle\n".repeat(30) } else { "scroll-at /modal/summary/listRect 20\nsettle\n".repeat(40) };
+        let answer = if by_keys { "advance 500\nkey tab\nadvance 500\nkey enter\n" } else { "advance 500\nclick-at /modal/rects/0\n" };
+        let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\n{walk}{}{answer}wait-for 15000 /vault/drift == []\n", unlock(), dump(&e, "a.json"));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "by keys {by_keys}: {out}");
+        let a = state(&e, "a.json");
+        assert_eq!((a["modal"]["summary"]["seenEnd"].clone(), a["modal"]["enabled"].clone()), (json!(true), json!([true, true])), "by keys {by_keys}");
+    }
 }

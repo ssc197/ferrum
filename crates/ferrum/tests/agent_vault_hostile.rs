@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 const STOP: &str = "cmd workbench.action.chat.cancel\n";
 /// The first button of the open dialog, by a deliberate move past its input guard.
 /// A review list read to its end, then its first button clicked past its own guard
-const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey end\nsettle\nkey end\nsettle\nkey end\nsettle\nadvance 500\nclick-at /modal/rects/0\n";
+const READ_AND_CONFIRM: &str = "wait-for 5000 /modal != null\nadvance 500\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nkey pagedown\nsettle\nadvance 500\nclick-at /modal/rects/0\n"; // Every row is paged through (End alone no longer enables Confirm)
 const FIRST_BUTTON: &str = "wait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\n";
 /// Shows the Vault view and waits for its rows (the service reads the files again).
 const VAULT_VIEW: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/loaded == true\ncmd vault.refresh\nwait-for 15000 /vault/tree/painted > 0\n";
