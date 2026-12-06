@@ -89,6 +89,7 @@ fn connect(dir: tempfile::TempDir, root: PathBuf, transport: ferrum_agent::trans
     let mut rc = RuntimeConfig::new(AgentId(7), "Claude Code");
     rc.preferred_mode = Some("default".into());
     rc.restrictive_modes = vec!["plan".into(), "default".into()];
+    rc.session_env = true; // (a native Claude Code connection, as the app marks it)
     let rt = AgentRuntime::new(conn, Policy::new(pc), Box::new(StdFs), rc);
     H { dir, root, rt, host: MemHost::default(), wakes, events: vec![], stats, log }
 }

@@ -238,7 +238,8 @@ impl AgentRuntime {
         if !self.alive {
             return Err("the agent is not running");
         }
-        if !self.cfg.local_servers.iter().any(|s| s == server) {
+        // only a connection the app marked for the chat's environment, and a server it named
+        if !self.cfg.session_env || !self.cfg.local_servers.iter().any(|s| s == server) {
             return Err("the tool server is not switched on for this chat");
         }
         let Some(s) = self.sessions.get(session) else { return Err("no prompt turn is running") };
@@ -292,7 +293,11 @@ impl AgentRuntime {
     /// [`Self::mcp_pass`] for a local call `r`: the same checks again, ending it for the app
     /// (never answering the agent) when one fails.
     fn local_pass(&mut self, r: McpReqId, req: McpRequest, received: u64, turn: TurnId) {
+        // defence in depth, unreachable as built: `local_call` checks the turn when it accepts
+        // a call, and a held local call is ended at its turn's end (`mcp_turn_ended`) and on
+        // Stop (`mcp_end_session`), so none is released into another or a stopped turn
         if self.turn_of(&req.session_id) != Some(turn) || self.turn(turn).is_some_and(|t| t.cancelling) {
+            debug_assert!(false, "a local call reached the run control outside its running turn");
             return self.out.push(RuntimeEvent::McpCancelled { req: r, why: McpEnd::TurnEnded });
         }
         if !self.cfg.local_servers.contains(&req.server) {
@@ -305,18 +310,21 @@ impl AgentRuntime {
         self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, received, turn, server: req.server, local: true, tool_use: None, message: req.message });
     }
 
-    /// The endpoint's client of local call `req` went away: what `notifications/cancelled`
-    /// runs for an MCP call (the app ends it: [`RuntimeEvent::McpNotification`]); one Pause
-    /// still holds ends here ([`McpEnd::AgentStoppedWaiting`]). `false`: no such local call.
+    /// The endpoint's client of local call `req` went away: the call ends by its own id
+    /// ([`RuntimeEvent::McpCancelled`] [`McpEnd::AgentStoppedWaiting`]; its card ends; the app
+    /// cancels its service call), held by Pause or pending. Never a session-wide
+    /// `notifications/cancelled`: that matches by JSON-RPC id, which the agent's own calls of
+    /// the chat may share. `false`: no such local call.
     pub fn cancel_local(&mut self, req: McpReqId) -> bool {
         if let Some(i) = self.held.iter().position(|g| matches!(g, Gated::Mcp { id: McpFrom::Local(r), .. } if *r == req)) {
             self.held.remove(i);
             self.out.push(RuntimeEvent::McpCancelled { req, why: McpEnd::AgentStoppedWaiting });
             return true;
         }
-        let Some(c) = self.mcp.calls.get(&req).filter(|c| c.id.is_none()) else { return false };
-        let message = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": c.key.to_value() } });
-        self.out.push(RuntimeEvent::McpNotification { session: c.session.clone(), server: c.server.clone(), message });
+        if !self.mcp.calls.get(&req).is_some_and(|c| c.id.is_none()) {
+            return false;
+        }
+        self.end_call(req, McpEnd::AgentStoppedWaiting, false);
         true
     }
 

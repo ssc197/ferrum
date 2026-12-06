@@ -76,6 +76,12 @@ pub struct RuntimeConfig {
     /// `ferrum` for a connection it gave the address to). Empty (the default): every local
     /// call is refused.
     pub local_servers: Vec<String>,
+    /// The app marked this connection to receive a chat's environment and note
+    /// ([`SessionExtras`]): only a native Claude Code bridge connection, whose bridge takes
+    /// the Vault address in its exact shape and keeps it off the wire.
+    /// False (the default): extras are never sent and every local call is refused, whatever
+    /// the app asks per session (two independent decisions must both be wrong to leak).
+    pub session_env: bool,
     pub clock: Clock,
     /// Resolve a bare program name for `terminal/create` (PATH search).
     pub resolve_program: ProgramResolver,
@@ -97,6 +103,7 @@ impl RuntimeConfig {
             uses_client_fs: true,
             mcp_servers: Vec::new(),
             local_servers: Vec::new(),
+            session_env: false,
             clock: Arc::new(crate::util::now_ms),
             resolve_program: Arc::new(crate::registry::resolve_on_path),
             max_transcript_bytes: 4 << 20,
@@ -601,7 +608,7 @@ impl AgentRuntime {
     /// [`Self::new_session`] with `extras` for this request only (none for
     /// [`Purpose::InlineEdit`]: dropped). The session's event names `extras.id`.
     pub fn new_session_with(&mut self, cwd: &Path, purpose: Purpose, extras: Option<SessionExtras>) -> Result<ReqId, String> {
-        let extras = extras.filter(|_| purpose == Purpose::Chat);
+        let extras = extras.filter(|_| purpose == Purpose::Chat && self.cfg.session_env);
         let params = self.session_params(cwd, purpose, extras.as_ref())?;
         let id = self.conn.request("session/new", params, Some(Duration::from_secs(120)));
         self.pending.insert(id, Pending::NewSession { purpose, cwd: cwd.to_path_buf(), extras: extras.map(|e| e.id), prior: None });
@@ -619,7 +626,7 @@ impl AgentRuntime {
     /// [`Self::resume_session`] with `extras` for this request only (as
     /// [`Self::new_session_with`]).
     pub fn resume_session_with(&mut self, cwd: &Path, purpose: Purpose, prior: SessionState, extras: Option<SessionExtras>) -> Result<ReqId, String> {
-        let extras = extras.filter(|_| purpose == Purpose::Chat);
+        let extras = extras.filter(|_| purpose == Purpose::Chat && self.cfg.session_env);
         let mut params = self.session_params(cwd, purpose, extras.as_ref())?;
         if !self.init.as_ref().is_some_and(|i| i.session_resume) {
             return Err(format!("{} cannot continue a past chat (it does not offer `session/resume`).", self.cfg.agent_name));
@@ -644,7 +651,7 @@ impl AgentRuntime {
     fn session_params(&self, cwd: &Path, purpose: Purpose, extras: Option<&SessionExtras>) -> Result<Value, String> {
         // never for an inline session; nothing at all when the note could show what the
         // variables hold (the app's mistake: fail closed)
-        let extras = extras.filter(|e| purpose == Purpose::Chat && e.note.as_deref().is_none_or(|n| note_is_safe(n, &e.env)));
+        let extras = extras.filter(|e| purpose == Purpose::Chat && self.cfg.session_env && e.note.as_deref().is_none_or(|n| note_is_safe(n, &e.env)));
         if !self.policy.config().trusted {
             return Err("Agents are not available in Restricted Mode: trust this folder first.".into());
         }

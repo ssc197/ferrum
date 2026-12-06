@@ -1312,7 +1312,7 @@ fn extras(id: u64) -> SessionExtras {
 
 /// An agent that offers `systemPrompt` and `resume` (as the Claude bridge does).
 fn note_wire() -> Wire {
-    Wire::start_caps(&[], |_| {}, json!({"sessionCapabilities": {"systemPrompt": {}, "resume": {}}}))
+    Wire::start_caps(&[], |c| c.session_env = true, json!({"sessionCapabilities": {"systemPrompt": {}, "resume": {}}}))
 }
 
 /// The system prompt text a `session/new` carried (`None`: none).
@@ -1348,7 +1348,7 @@ fn the_note_follows_the_buffer_note() {
     let p2 = w.next_from_client("session/new")["params"].clone();
     assert_eq!(prompt_text(&p2), prompt_text(&p));
     // an agent without the client file system: the note alone
-    let mut w = Wire::start_caps(&[], |c| c.uses_client_fs = false, json!({"sessionCapabilities": {"systemPrompt": {}}}));
+    let mut w = Wire::start_caps(&[], |c| { c.uses_client_fs = false; c.session_env = true }, json!({"sessionCapabilities": {"systemPrompt": {}}}));
     let root = w.root.clone();
     w.rt.new_session_with(&root, Purpose::Chat, Some(extras(3))).unwrap();
     let p = w.next_from_client("session/new")["params"].clone();
@@ -1424,7 +1424,7 @@ fn the_session_s_event_names_the_extras_it_used() {
     let ev = w.until("a", |e| matches!(e, RuntimeEvent::SessionReady { .. }));
     assert_eq!(ev, RuntimeEvent::SessionReady { extras: Some(7), session: "a".into() });
     // ready only after the preferred mode was set: the event still names them
-    let mut w = Wire::start_caps(&[], |c| c.preferred_mode = Some("ask".into()), json!({"sessionCapabilities": {"systemPrompt": {}, "resume": {}}}));
+    let mut w = Wire::start_caps(&[], |c| { c.preferred_mode = Some("ask".into()); c.session_env = true }, json!({"sessionCapabilities": {"systemPrompt": {}, "resume": {}}}));
     let root = w.root.clone();
     w.rt.new_session_with(&root, Purpose::Chat, Some(extras(9))).unwrap();
     let r = w.next_from_client("session/new");
@@ -1478,7 +1478,7 @@ fn no_debug_output_of_a_spawn_holds_the_address() {
 
 /// A turn of `s` is running in `w` (local calls to `ferrum` accepted).
 fn local_wire() -> (Wire, String, Value) {
-    let mut w = Wire::start_with(&[], |c| c.local_servers = vec!["ferrum".into()]);
+    let mut w = Wire::start_with(&[], |c| { c.local_servers = vec!["ferrum".into()]; c.session_env = true });
     let s = w.session();
     w.rt.prompt(&s, "go").unwrap();
     let prompt = w.next_from_client("session/prompt");
@@ -1503,7 +1503,7 @@ fn written_since(w: &mut Wire, from: usize) -> Vec<Value> {
 
 #[test]
 fn a_local_call_needs_a_running_turn() {
-    let mut w = Wire::start_with(&[], |c| c.local_servers = vec!["ferrum".into()]);
+    let mut w = Wire::start_with(&[], |c| { c.local_servers = vec!["ferrum".into()]; c.session_env = true });
     let s = w.session();
     // idle
     assert_eq!(w.rt.local_call(&s, "ferrum", 1), Err("no prompt turn is running"));
@@ -1530,7 +1530,7 @@ fn a_local_call_needs_a_running_turn() {
     // after the turn's end
     assert_eq!(w.rt.local_call(&s, "ferrum", 8), Err("no prompt turn is running"));
     // an inline session's turn is never one
-    let mut w = Wire::start_caps(&[], |c| { c.local_servers = vec!["ferrum".into()]; c.restrictive_modes = vec![] }, json!({}));
+    let mut w = Wire::start_caps(&[], |c| { c.local_servers = vec!["ferrum".into()]; c.restrictive_modes = vec![]; c.session_env = true }, json!({}));
     w.session_with(Purpose::InlineEdit, "inl");
     w.rt.prompt("inl", "x").unwrap();
     w.next_from_client("session/prompt");
@@ -1633,8 +1633,8 @@ fn answering_a_local_call_writes_nothing_to_the_agent() {
     let req = w.rt.local_call(&s, "ferrum", 4).unwrap();
     local_request(&mut w, req);
     assert!(w.rt.cancel_local(req));
-    let ev = w.until("cancelled", |e| matches!(e, RuntimeEvent::McpNotification { .. }));
-    assert_eq!(ev, RuntimeEvent::McpNotification { session: s.clone(), server: "ferrum".into(), message: json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}}) });
+    assert_eq!(cancelled(&mut w, req), McpEnd::AgentStoppedWaiting); // (ended by its own id, no notification)
+    assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::McpNotification { .. })), "no notification"); // (ended by its own id, no notification)
     // and for one Pause holds: it ends there
     w.rt.pause();
     let held = w.rt.local_call(&s, "ferrum", 5).unwrap();
@@ -1658,7 +1658,7 @@ fn answering_a_local_call_writes_nothing_to_the_agent() {
     assert!(sent.iter().all(|v| v.get("method").is_some()), "{sent:?}");
     assert!(sent.iter().all(|v| v["method"] == "session/cancel"), "{sent:?}");
     // a mixed id: an agent's tools/call with the same JSON-RPC id is answered to the agent only
-    let mut w = Wire::start_with(&["ferrum"], |c| c.local_servers = vec!["ferrum".into()]);
+    let mut w = Wire::start_with(&["ferrum"], |c| { c.local_servers = vec!["ferrum".into()]; c.session_env = true });
     let s = w.turn();
     let (mreq, acp) = w.pending_call(&s, json!(9));
     let lreq = w.rt.local_call(&s, "ferrum", 9).unwrap();
@@ -1696,4 +1696,86 @@ fn a_local_call_for_a_server_not_switched_on_is_refused() {
     let (mut w, s, _) = local_wire();
     w.rt.set_mcp_servers(Vec::new());
     assert!(w.rt.local_call(&s, "ferrum", 5).is_ok());
+}
+
+
+#[test]
+fn the_two_doors_never_cancel_each_other() {
+    let mut w = Wire::start_with(&["ferrum"], |c| {
+        c.local_servers = vec!["ferrum".into()];
+        c.session_env = true;
+    });
+    let s = w.turn();
+    // the agent's call 3 and the endpoint's local call 3, in one chat, each with a card
+    let (mreq, acp) = w.pending_call(&s, json!(3));
+    let lreq = w.rt.local_call(&s, "ferrum", 3).unwrap();
+    local_request(&mut w, lreq);
+    let pm = w.park(mreq, card("3"));
+    let pl = w.park(lreq, card("3"));
+    // the endpoint's client goes away: the local call ends by its own id, nothing else
+    assert!(w.rt.cancel_local(lreq));
+    assert_eq!(cancelled(&mut w, lreq), McpEnd::AgentStoppedWaiting);
+    assert!(!w.live(pl.id), "the local call's card ended");
+    w.barrier();
+    let evs = w.mcp_events();
+    assert!(!evs.iter().any(|e| matches!(e, RuntimeEvent::McpNotification { .. })), "no session-wide notification: {evs:?}");
+    assert!(!evs.iter().any(|e| matches!(e, RuntimeEvent::McpCancelled { req, .. } if *req == mreq)), "{evs:?}");
+    assert!(w.live(pm.id), "the agent's card stays");
+    assert_eq!(w.rt.mcp_pending(&s), 1);
+    assert!(!w.answered(acp));
+    // the agent cancels its own id 4 while a local call 4 waits: the local call stays
+    let lreq4 = w.rt.local_call(&s, "ferrum", 4).unwrap();
+    local_request(&mut w, lreq4);
+    let r = w.call("_ferrum/mcp", Wire::mcp_params(&s, "ferrum", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}})));
+    assert!(r.get("result").is_some(), "{r}");
+    w.barrier();
+    assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::McpCancelled { req, .. } if *req == lreq4)));
+    assert_eq!(w.rt.mcp_pending(&s), 2, "the local call 4 still waits");
+    assert!(w.rt.answer_mcp(lreq4, json!({"jsonrpc": "2.0", "id": 4, "result": {}})));
+    // the agent's call is answered to the agent, once
+    assert!(w.rt.answer_mcp(mreq, json!({"jsonrpc": "2.0", "id": 3, "result": {}})));
+    assert_eq!(w.response(acp)["result"]["message"]["id"], 3);
+}
+
+#[test]
+fn a_connection_not_marked_gets_no_address_and_no_local_calls() {
+    // the default: off
+    assert!(!RuntimeConfig::new(AgentId(1), "x").session_env);
+    // an ACP / Codex-style connection given extras by mistake
+    let mut w = Wire::start_caps(&[], |c| c.local_servers = vec!["ferrum".into()], json!({"sessionCapabilities": {"systemPrompt": {}, "resume": {}}}));
+    let root = w.root.clone();
+    w.rt.new_session_with(&root, Purpose::Chat, Some(extras(77))).unwrap();
+    let req = w.next_from_client("session/new");
+    let raw = req.to_string();
+    assert!(!raw.contains("zq7") && !raw.contains("FERRUM_VAULT_URL") && !raw.contains("127.0.0.1"), "{raw}");
+    assert_eq!(vault_env(&req["params"]), None);
+    assert_eq!(prompt_text(&req["params"]).unwrap(), BUFFER_NOTE, "no extras note");
+    w.send(json!({"jsonrpc": "2.0", "id": req["id"], "result": {"sessionId": "s1"}}));
+    let ev = w.until("ready", |e| matches!(e, RuntimeEvent::SessionReady { .. }));
+    assert_eq!(ev, RuntimeEvent::SessionReady { extras: None, session: "s1".into() });
+    let prior = ferrum_agent::runtime::SessionState::restored("past", &root, None, &[], 1 << 20);
+    w.rt.resume_session_with(&root, Purpose::Chat, prior, Some(extras(78))).unwrap();
+    let r = w.next_from_client("session/resume");
+    assert!(!r.to_string().contains("zq7"), "{r}");
+    // no local call, even with a turn running and the server named
+    w.rt.prompt("s1", "go").unwrap();
+    w.next_from_client("session/prompt");
+    assert_eq!(w.rt.local_call("s1", "ferrum", 1), Err("the tool server is not switched on for this chat"));
+    // the same connection marked: as before
+    let mut w = note_wire();
+    let root = w.root.clone();
+    w.rt.new_session_with(&root, Purpose::Chat, Some(extras(79))).unwrap();
+    let req = w.next_from_client("session/new");
+    assert!(vault_env(&req["params"]).is_some());
+}
+
+#[test]
+fn a_held_local_call_ends_when_the_agent_exits() {
+    let (mut w, s, _) = local_wire();
+    w.rt.pause();
+    let held = w.rt.local_call(&s, "ferrum", 1).unwrap();
+    w.out = None;
+    w.until("exited", |e| matches!(e, RuntimeEvent::AgentExited { .. }));
+    let evs = w.mcp_events();
+    assert!(evs.contains(&RuntimeEvent::McpCancelled { req: held, why: McpEnd::Exited }), "{evs:?}");
 }
