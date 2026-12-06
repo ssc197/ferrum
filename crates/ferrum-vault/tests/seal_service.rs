@@ -3155,6 +3155,28 @@ fn a_copy_write_that_landed_is_taken_back() {
     check(&mut r, "after a restart");
 }
 
+/// The copy's write of a turn-on landed and its stamp could not be read: that
+/// is a write that worked (on, no row, on after a restart), never a failure to take back.
+#[test]
+fn a_turn_on_whose_stamp_read_fails_is_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    // the next vault write of the service is the turn-on's copy (the file is not vault.bin)
+    ferrum_vault::vault_file::test_after_landing(&r.f.root(), Some(ferrum_vault::vault_file::AfterLanding::StampUnreadable));
+    r.f.run(agent_mode(true)).expect("the turn-on");
+    ferrum_vault::vault_file::test_after_landing(&r.f.root(), None);
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}");
+        assert!(r.f.copy().agent_mode && r.f.file_agent_mode(), "{when}");
+        assert!(r.f.drift().is_empty(), "{when}: no row: {:#?}", r.f.drift());
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
 /// That landed write, its take-back failing too: the off is recorded and the file was
 /// written back off, so the open after a restart adopts the file's off.
 #[test]

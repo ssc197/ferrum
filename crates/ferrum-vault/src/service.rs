@@ -4945,11 +4945,15 @@ impl State {
     /// report a failure).
     fn write_agent_mode_copy(&mut self, copy: Sealed) -> Result<(), Failure> {
         #[cfg(feature = "test-hooks")]
-        if let Some(landed) = self.dir.as_ref().and_then(|d| FAIL_COPY.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == d.root()).map(|(_, l)| *l)) {
-            if landed {
-                self.write_copy(copy)?;
+        if let Some((root, landed)) = self.dir.as_ref().and_then(|d| FAIL_COPY.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == d.root()).cloned()) {
+            if !landed {
+                return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
             }
-            return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
+            // written, then reported as failed: this handle keeps the copy it had (off)
+            crate::vault_file::test_after_landing(&root, Some(crate::vault_file::AfterLanding::ReportFailure));
+            let r = self.write_copy(copy);
+            crate::vault_file::test_after_landing(&root, None);
+            return r.and(Err(fail(FailureCode::Io, "vault.bin: refused by the test")));
         }
         self.write_copy(copy)
     }
