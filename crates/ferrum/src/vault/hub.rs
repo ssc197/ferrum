@@ -24,15 +24,24 @@
 //!   user's) and never opens the vault: with the vault not open here the call is answered
 //!   `vault_locked` with a sentence that is true for the state (no vault, locked, nothing on for
 //!   the folder, could not be opened).
+//! * **The row is Ferrum's account**. Every call the
+//!   service answers comes with its [`CallRecord`] (`Event::HubRecord`); a call the app answers
+//!   itself gets a record built from its own answer. The record is kept under the `tool_use` id
+//!   the bridge paired the call with, and the tool row of that id is painted from it (the Vault
+//!   mark in the status-glyph column), never from what the agent reported; a record no row
+//!   can take gets a row of its own ([`crate::agent::Extra::VaultCall`]). Only for Claude Code
+//!   through Ferrum's bridge with the hub attached ([`record_for`]).
 
 use crate::workbench::Workbench;
 use ferrum_agent::activity::TurnId;
 use ferrum_agent::bridge::claude::hub::{HubCell, HubServer, RESERVED_SERVER, VAULT_HUB_VERIFIED};
 use ferrum_agent::runtime::{McpEnd, McpReqId, PromptId};
 use ferrum_vault::hub::{self as vhub, Notice, Route, ToolCall};
-use ferrum_vault::service::{CardFacts, ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, VaultState};
+use ferrum_vault::service::{CallRecord, CardFacts, ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, RecordTool, VaultState};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The test-only switch: honoured only in a debug build in scripted test mode.
@@ -157,6 +166,14 @@ impl Tool {
             ToolCall::Fetch(_) => Tool::Fetch,
         }
     }
+
+    fn record(self) -> RecordTool {
+        match self {
+            Tool::List => RecordTool::List,
+            Tool::Describe => RecordTool::Describe,
+            Tool::Fetch => RecordTool::Fetch,
+        }
+    }
 }
 
 /// A call sent to the service and not answered yet.
@@ -275,6 +292,197 @@ pub struct HubUi {
     chats_closed: u64,
     /// [`refresh_attachments`] runs, in all.
     refreshes: u64,
+    /// The records of each chat (connection, session), at most [`MAX_RECORDS`] each: they die
+    /// with the chat.
+    records: BTreeMap<String, BTreeMap<String, ChatRecords>>,
+    /// The hub calls not answered yet, by (connection, the runtime's request id): what their
+    /// record needs (at most [`MAX_RECORDS`]).
+    owners: BTreeMap<(String, u64), Owner>,
+    /// The next [`Owner::seq`].
+    owner_seq: u64,
+    /// Records the service sent that named a call of this window, and records the app built
+    /// from its own answer, in all.
+    records_in: u64,
+    app_records: u64,
+    /// Records shown on a row of their own ([`crate::agent::Extra::VaultCall`]), in all.
+    record_rows: u64,
+}
+
+/// Records held per chat (oldest dropped), and rows of their own per chat (oldest dropped).
+pub const MAX_RECORDS: usize = 1024;
+
+/// A hub call whose record has not come yet: its chat and the `tool_use` id the bridge paired
+/// it with (`McpRequest.tool_use`, never the CLI's own text), where its record is kept.
+struct Owner {
+    seq: u64,
+    session: String,
+    tool_use: Option<String>,
+    tool: Tool,
+    /// The `HubCall` it was sent as, and the service's generation then (None: not sent).
+    svc: Option<(u64, u64)>,
+    /// Its request changes something (as its card said).
+    write: bool,
+}
+
+/// What a record row ends with, drawn after the outcome (never a glyph of text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The service sent it and the server answered 2xx or 3xx (or a read tool answered).
+    Check,
+    /// Refused, failed, cancelled, or the server's answer was 4xx or 5xx.
+    Cross,
+    /// A write that may have been sent: Ferrum could not confirm it.
+    Unsure,
+}
+
+/// The app's copy of the service's record of one hub call ([`CallRecord`]), or one the app
+/// built from its own answer (`ferrum`): what its row paints, built once when it arrives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub call: CallRecord,
+    /// Built by the app from its own answer (the call never reached the service, or ended in
+    /// Ferrum first).
+    pub ferrum: bool,
+    /// The facts, revealed, on one line ("POST catalogs/catalog/tst /prompts").
+    pub facts: String,
+    /// The outcome after them ("· 201 · 240 ms", "· denied").
+    pub outcome: String,
+    pub end: End,
+    /// The fields of the expanded row, Ferrum's own, revealed.
+    pub fields: Vec<String>,
+    /// The row's own key for its expansion (`ferrum-record-<n>`): a row of its own has no tool id.
+    pub key: String,
+}
+
+/// What a write that may have been sent says: the card's words for the same ending.
+pub const NOT_CONFIRMED: &str = "Ferrum could not confirm whether it was sent or applied";
+
+/// Facts at most this long on a row (the outcome is never cut).
+const FACT_CHARS: usize = 200;
+
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
+impl Record {
+    /// The row of `call`: built once (revealed, one line); `ferrum`: the app built it.
+    pub fn of(call: CallRecord, ferrum: bool) -> Record {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let one = |s: &str| super::cards::one_line(s);
+        let (conn, path) = (cut(&one(&call.connection), FACT_CHARS), cut(&one(&call.path), FACT_CHARS));
+        let method = cut(&one(&call.method), 16);
+        let facts = match call.tool {
+            RecordTool::Fetch => {
+                // the service's own judgement of access: a read method it treated as a write says so
+                let method = if call.write && matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") { format!("{method} (as a write)") } else { method.clone() };
+                let parts: Vec<&str> = [method.as_str(), conn.as_str(), path.as_str()].into_iter().filter(|p| !p.is_empty()).collect();
+                if parts.is_empty() { "Request".to_string() } else { parts.join(" ") }
+            }
+            RecordTool::List if conn.is_empty() => "List connections".to_string(),
+            RecordTool::List => format!("List connections ({conn})"),
+            RecordTool::Describe if conn.is_empty() => "Describe a connection".to_string(),
+            RecordTool::Describe => format!("Describe {conn}"),
+        };
+        let code = cut(&one(&call.outcome), 40);
+        let unsure = call.write && call.outcome == "connection_lost";
+        let ok = call.outcome == "ok" && match call.tool {
+            RecordTool::Fetch => call.status.is_some_and(|s| (200..400).contains(&s)),
+            RecordTool::List | RecordTool::Describe => true,
+        };
+        let mut said: Vec<String> = Vec::new();
+        if unsure {
+            said.push(format!("{NOT_CONFIRMED} ({code})"));
+        } else if call.outcome != "ok" {
+            said.push(code.clone());
+        }
+        if let Some(s) = call.status {
+            said.push(s.to_string());
+        }
+        if let Some(ms) = call.ms {
+            said.push(format!("{ms} ms"));
+        }
+        if let Some(n) = call.count {
+            said.push(format!("{n} answered"));
+        }
+        let outcome = said.iter().map(|t| format!("\u{b7} {t}")).collect::<Vec<_>>().join(" ");
+        let end = if ok { End::Check } else if unsure { End::Unsure } else { End::Cross };
+        let tool = match call.tool {
+            RecordTool::Fetch => "fetch",
+            RecordTool::List => "list_connections",
+            RecordTool::Describe => "describe_connection",
+        };
+        let mut fields = vec![if ferrum { "Recorded by Ferrum from its own answer".to_string() } else { "Recorded by Ferrum's vault service".to_string() }, format!("Tool: {tool}")];
+        if !conn.is_empty() {
+            fields.push(format!("Connection: {conn}"));
+        }
+        if !method.is_empty() {
+            fields.push(format!("Method: {method}"));
+        }
+        if call.tool == RecordTool::Fetch && !method.is_empty() {
+            fields.push(format!("Access: {}", if call.write { "write" } else { "read" }));
+        }
+        if !path.is_empty() {
+            fields.push(format!("Path: {path}"));
+        }
+        if let Some(s) = call.status {
+            fields.push(format!("Status: {s}"));
+        }
+        if let Some(ms) = call.ms {
+            fields.push(format!("Time: {ms} ms"));
+        }
+        if let Some(n) = call.count {
+            fields.push(format!("Connections answered: {n}"));
+        }
+        if call.masked > 0 {
+            fields.push(format!("Values masked: {}", call.masked));
+        }
+        fields.push(if unsure { format!("Outcome: {code}: {NOT_CONFIRMED}") } else { format!("Outcome: {code}") });
+        let key = format!("ferrum-record-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        Record { call, ferrum, facts, outcome, end, fields, key }
+    }
+
+    /// The end as the dump names it.
+    pub fn end_name(&self) -> &'static str {
+        match self.end {
+            End::Check => "check",
+            End::Cross => "cross",
+            End::Unsure => "unsure",
+        }
+    }
+}
+
+/// A record kept under its `tool_use` id: the first tool row painted with that id takes it
+/// (`claimed`: that row's place in the transcript); any later row of the same id is a claim.
+struct Held {
+    record: Arc<Record>,
+    claimed: Cell<Option<usize>>,
+}
+
+impl Held {
+    /// The record for the tool row at transcript place `at`: the first row asking takes it. A
+    /// row asking from an earlier place is the same row moved up (the transcript drops its
+    /// oldest items), so it keeps it; a row from a later place is another row: none.
+    fn claim(&self, at: usize) -> Option<Arc<Record>> {
+        match self.claimed.get() {
+            Some(c) if at > c => None,
+            _ => {
+                self.claimed.set(Some(at));
+                Some(self.record.clone())
+            }
+        }
+    }
+}
+
+/// One chat's records by `tool_use` id, oldest first in `order`.
+#[derive(Default)]
+struct ChatRecords {
+    by_id: HashMap<String, Held>,
+    order: VecDeque<String>,
 }
 
 fn hub(wb: &mut Workbench) -> &mut HubUi {
@@ -315,8 +523,138 @@ fn rpc_error(message: &Value, why: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": why}})
 }
 
+/// Answer call `req`. A hub call the app answers itself (its record has not come from the
+/// service) gets a record built from this answer.
 fn answer(wb: &mut Workbench, conn: &str, req: McpReqId, message: Value) -> bool {
+    if let Some(o) = hub(wb).owners.remove(&(conn.to_string(), req.0)) {
+        let mut call = bare_record(o.tool.record());
+        (call.outcome, call.write) = (code_of(&message), o.write);
+        hub(wb).app_records += 1;
+        store_record(wb, conn, &o.session, o.tool_use, Record::of(call, true));
+    }
     crate::agent::with_rt(wb, conn, |rt, _| rt.answer_mcp(req, message)).unwrap_or(false)
+}
+
+/// A record with no facts (the app's own: nothing of the agent's arguments is in it).
+fn bare_record(tool: RecordTool) -> CallRecord {
+    CallRecord { tool, connection: String::new(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
+}
+
+/// The code of an answer the app gives: `ok`, a tool error's code, or `refused` (a JSON-RPC
+/// error: the call never reached a tool).
+fn code_of(message: &Value) -> String {
+    let r = &message["result"];
+    if r.is_null() {
+        return "refused".to_string();
+    }
+    if r.get("isError").and_then(Value::as_bool) != Some(true) {
+        return "ok".to_string();
+    }
+    r["content"][0]["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| v["error"]["code"].as_str().map(str::to_string)).unwrap_or_else(|| "refused".to_string())
+}
+
+/// Claude Code through Ferrum's bridge, with the hub's cell: the one connection whose rows a
+/// record may paint.
+fn has_hub(wb: &Workbench, conn: &str) -> bool {
+    claude_native(wb, conn) && super::ui(wb).hub.attached.contains_key(conn)
+}
+
+/// Call `req` of chat `<conn>/<session>` is a hub tool call (`tool_use`: the id the bridge
+/// paired it with): its record is owed from now on, by the service or by the app's answer.
+fn owe_record(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, tool_use: Option<String>, tool: Tool) {
+    if !has_hub(wb, conn) {
+        return;
+    }
+    let h = hub(wb);
+    if h.owners.len() >= MAX_RECORDS
+        && let Some(k) = h.owners.iter().min_by_key(|(_, o)| o.seq).map(|(k, _)| k.clone())
+    {
+        h.owners.remove(&k);
+    }
+    h.owner_seq += 1;
+    let seq = h.owner_seq;
+    h.owners.insert((conn.to_string(), req.0), Owner { seq, session: session.to_string(), tool_use, tool, svc: None, write: false });
+}
+
+/// The service's record of `HubCall` `call` (`Event::HubRecord`, before that call's answer): kept
+/// for the row of the call's `tool_use` (a call the app ended already has its own record; one
+/// of another service's generation names nothing here).
+pub fn on_record(wb: &mut Workbench, call: u64, record: CallRecord) {
+    let epoch = super::ui(wb).svc_epoch;
+    let key = hub(wb).owners.iter().find(|(_, o)| o.svc == Some((epoch, call))).map(|(k, _)| k.clone());
+    let Some(o) = key.and_then(|k| hub(wb).owners.remove(&k).map(|o| (k.0, o))) else { return };
+    let (conn, o) = o;
+    hub(wb).records_in += 1;
+    store_record(wb, &conn, &o.session, o.tool_use, Record::of(record, false));
+}
+
+/// Keep `rec` for the tool row of `tool_use` in chat `<conn>/<session>`, or show it on a row of
+/// its own: when the call had no `tool_use`, no tool row of the chat has that id, or the id
+/// holds a record already. Nothing for a connection without the hub ([`has_hub`]).
+fn store_record(wb: &mut Workbench, conn: &str, session: &str, tool_use: Option<String>, rec: Record) {
+    if !has_hub(wb, conn) {
+        return;
+    }
+    let rec = Arc::new(rec);
+    let row = |id: &str| wb.agent.rt(conn).and_then(|rt| rt.session(session)).is_some_and(|s| s.tool_calls.contains_key(id));
+    let held = |id: &str| super::ui(wb).hub.records.get(conn).and_then(|c| c.get(session)).is_some_and(|c| c.by_id.contains_key(id));
+    match tool_use.filter(|id| row(id) && !held(id)) {
+        Some(id) => {
+            let c = hub(wb).records.entry(conn.to_string()).or_default().entry(session.to_string()).or_default();
+            if c.order.len() >= MAX_RECORDS
+                && let Some(old) = c.order.pop_front()
+            {
+                c.by_id.remove(&old);
+            }
+            c.order.push_back(id.clone());
+            c.by_id.insert(id, Held { record: rec, claimed: Cell::new(None) });
+            wb.agent.chat_dirty = true;
+        }
+        None => {
+            hub(wb).record_rows += 1;
+            // at most MAX_RECORDS of these rows per chat: the oldest goes
+            let key = crate::agent::extras_key(conn, session);
+            if let Some(list) = wb.agent.extras.get_mut(&key)
+                && list.iter().filter(|(_, e)| matches!(e, crate::agent::Extra::VaultCall(_))).count() >= MAX_RECORDS
+                && let Some(i) = list.iter().position(|(_, e)| matches!(e, crate::agent::Extra::VaultCall(_)))
+            {
+                list.remove(i);
+            }
+            crate::agent::push_extra_in(wb, conn, session, crate::agent::Extra::VaultCall(rec));
+        }
+    }
+}
+
+/// The record held for the tool row `tool_call_id` of chat `<conn>/<session>`: only for Claude
+/// Code through Ferrum's bridge with the hub attached; any other connection has none, whatever
+/// its rows are named.
+pub fn record_for<'a>(wb: &'a Workbench, conn: &str, session: &str, tool_call_id: &str) -> Option<&'a Record> {
+    held_for(wb, conn, session, tool_call_id).map(|h| &*h.record)
+}
+
+fn held_for<'a>(wb: &'a Workbench, conn: &str, session: &str, tool_call_id: &str) -> Option<&'a Held> {
+    if !has_hub(wb, conn) {
+        return None;
+    }
+    super::ui(wb).hub.records.get(conn)?.get(session)?.by_id.get(tool_call_id)
+}
+
+/// The record painted on the tool row `tool_call_id` at transcript place `at` ([`record_for`]):
+/// the first row asking takes it, a later row of the same id gets none (it is the agent's claim).
+pub fn claim(wb: &Workbench, conn: &str, session: &str, tool_call_id: &str, at: usize) -> Option<Arc<Record>> {
+    held_for(wb, conn, session, tool_call_id)?.claim(at)
+}
+
+/// Chat `<conn>/<session>`'s records go with it.
+fn drop_records(wb: &mut Workbench, conn: &str, session: &str) {
+    let h = hub(wb);
+    if let Some(c) = h.records.get_mut(conn) {
+        c.remove(session);
+        if c.is_empty() {
+            h.records.remove(conn);
+        }
+    }
+    h.owners.retain(|(c, _), o| !(c == conn && o.session == session));
 }
 
 /// The connection's agent is Claude Code through Ferrum's own bridge.
@@ -349,14 +687,19 @@ fn refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
 /// A `tools/call` for a server Ferrum hosts passed the runtime's run control, `held` after the
 /// runtime received it (Pause held it that long).
 #[allow(clippy::too_many_arguments)]
-pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, turn: TurnId, server: &str, message: Value) {
+pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, turn: TurnId, server: &str, tool_use: Option<String>, message: Value) {
+    let route = vhub::route(&message);
+    // a tool call: its record is owed from here (a refusal below is the app's answer)
+    if let Route::Call { call, .. } = &route {
+        owe_record(wb, conn, req, session, tool_use, Tool::of(call));
+    }
     let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
     if let Some(why) = refusal(wb, conn, server).or(ended.then_some(CHAT_ENDED)) {
         hub(wb).refused += 1;
         answer(wb, conn, req, rpc_error(&message, why));
         return;
     }
-    match vhub::route(&message) {
+    match route {
         Route::Reply(r) => {
             answer(wb, conn, req, r);
         }
@@ -437,6 +780,10 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
     }
     let epoch = super::ui(wb).svc_epoch;
     let h = hub(wb);
+    // its record now comes from this service (the `tool_use` stays with the owed record)
+    if let Some(o) = h.owners.get_mut(&(conn.to_string(), req.0)) {
+        o.svc = Some((epoch, svc));
+    }
     h.sent += 1;
     *h.turn_calls.entry((conn.to_string(), turn.0)).or_default() += 1;
     if tool == Tool::Fetch {
@@ -756,6 +1103,9 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
     };
     call.card = Some(pid);
     call.write = f.write || f.deletes;
+    if let Some(o) = hub(wb).owners.get_mut(&key) {
+        o.write = call.write;
+    }
     call.request = Some(std::sync::Arc::from(super::cards::request_text(f)));
     let h = hub(wb);
     h.cards += 1;
@@ -908,9 +1258,19 @@ pub fn on_mcp_notification(wb: &mut Workbench, conn: &str, session: &str, messag
 pub fn on_mcp_cancelled(wb: &mut Workbench, conn: &str, req: McpReqId, why: McpEnd) {
     let key = (conn.to_string(), req.0);
     let mut card = None;
+    // a request the service runs (or decides) sends its own record when it ends; anything else
+    // (a waiting card, a held call, one never sent) is recorded here as cancelled
+    let mut running = false;
     if let Some(call) = hub(wb).calls.remove(&key) {
         card = call.card;
+        running = call.card.is_none() && call.epoch == super::ui(wb).svc_epoch && service_runs(wb);
         cancel_in_service(wb, call.svc, call.epoch);
+    }
+    if !running && let Some(o) = hub(wb).owners.remove(&key) {
+        let mut c = bare_record(o.tool.record());
+        (c.outcome, c.write) = ("cancelled".to_string(), o.write);
+        hub(wb).app_records += 1;
+        store_record(wb, conn, &o.session, o.tool_use, Record::of(c, true));
     }
     if let Some(l) = hub(wb).limits.remove(&key) {
         card = l.card;
@@ -1089,6 +1449,8 @@ fn card_ends(wb: &mut Workbench, conn: &str, pid: PromptId, text: &str) {
 pub fn service_gone(wb: &mut Workbench) {
     end_calls(wb, ENDED, |_, _, _| true);
     hub(wb).chats.clear();
+    // no record comes from a service that is gone
+    hub(wb).owners.retain(|_, o| o.svc.is_none());
 }
 
 /// One chat ended in Ferrum (another chat took its place on the connection, or it was
@@ -1098,6 +1460,7 @@ pub fn service_gone(wb: &mut Workbench) {
 pub fn end_session(wb: &mut Workbench, conn: &str, session: &str) {
     hub(wb).ended.insert(format!("{conn}/{session}"));
     close_session(wb, conn, session);
+    drop_records(wb, conn, session);
 }
 
 /// The chat's own process is gone ([`session_lost`]): what it waited for ends, but the chat
@@ -1230,6 +1593,9 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     h.key_noticed.retain(|(chat, _)| !chat.starts_with(&prefix));
     h.turn_fetches.retain(|(c, _), _| c != conn);
     h.limits.retain(|(c, _), _| c != conn);
+    // its chats' records go with them
+    h.records.remove(conn);
+    h.owners.retain(|(c, _), _| c != conn);
     let gone: Vec<String> = h.chats.iter().filter(|c| c.starts_with(&prefix)).cloned().collect();
     for chat in gone {
         hub(wb).chats.remove(&chat);
@@ -1285,6 +1651,11 @@ pub fn dump(wb: &Workbench) -> Value {
         "sent": h.sent,
         "refused": h.refused,
         "chatsClosed": h.chats_closed,
+        "records": h.records.values().flat_map(|c| c.values()).map(|c| c.by_id.len()).sum::<usize>(),
+        "recordsIn": h.records_in,
+        "appRecords": h.app_records,
+        "recordRows": h.record_rows,
+        "owed": h.owners.len(),
     })
 }
 
@@ -1454,6 +1825,56 @@ mod tests {
         let m = decided_answer(&id, Ok(Outcome::Hub(HubReply::Result(json!({"status": 201})))), LOCKED);
         assert!(m["result"].get("isError").is_none(), "{m}");
         assert_eq!(m["id"], id);
+    }
+
+    fn fetched(method: &str, write: bool, status: Option<u16>, outcome: &str) -> CallRecord {
+        CallRecord { method: method.into(), write, status, ms: Some(240), outcome: outcome.into(), connection: "catalogs/catalog/tst".into(), path: "/prompts".into(), ..bare_record(RecordTool::Fetch) }
+    }
+
+    /// A record is used once. The first tool row asking takes it; a row of
+    /// the same id from a later place in the transcript is the agent's claim; the same row moved
+    /// up (the transcript drops its oldest items) keeps it.
+    #[test]
+    fn a_record_is_claimed_by_its_first_row_only() {
+        let h = Held { record: Arc::new(Record::of(fetched("GET", false, Some(200), "ok"), false)), claimed: Cell::new(None) };
+        assert!(h.claim(5).is_some(), "the first row asking");
+        assert!(h.claim(5).is_some(), "the same row, painted again");
+        assert!(h.claim(9).is_none(), "a later row of the same id is a claim");
+        assert!(h.claim(3).is_some(), "the row, moved up");
+        assert!(h.claim(5).is_none(), "now later than the row");
+    }
+
+    /// The check only for `ok` with a 2xx or 3xx status; `ok` with a
+    /// 4xx or 5xx is a cross; a write ended `connection_lost` may have been sent (the card's
+    /// sentence, never a cross); the access is the service's own judgement, never the method's.
+    #[test]
+    fn a_record_row_says_what_the_service_saw() {
+        let r = Record::of(fetched("POST", true, Some(201), "ok"), false);
+        assert_eq!((r.facts.as_str(), r.outcome.as_str(), r.end), ("POST catalogs/catalog/tst /prompts", "\u{b7} 201 \u{b7} 240 ms", End::Check));
+        for s in [302, 399] {
+            assert_eq!(Record::of(fetched("GET", false, Some(s), "ok"), false).end, End::Check, "{s}");
+        }
+        for s in [400, 404, 500, 503] {
+            assert_eq!(Record::of(fetched("GET", false, Some(s), "ok"), false).end, End::Cross, "{s}");
+        }
+        assert_eq!(Record::of(fetched("GET", false, None, "ok"), false).end, End::Cross, "a fetch answered without a status");
+        let lost = Record::of(fetched("POST", true, None, "connection_lost"), false);
+        assert_eq!(lost.end, End::Unsure);
+        assert_eq!(lost.outcome, format!("\u{b7} {NOT_CONFIRMED} (connection_lost) \u{b7} 240 ms"));
+        assert_eq!(Record::of(fetched("GET", false, None, "connection_lost"), false).end, End::Cross, "a read that was lost changed nothing");
+        let d = Record::of(fetched("POST", false, None, "denied"), true);
+        assert_eq!((d.outcome.as_str(), d.end), ("\u{b7} denied \u{b7} 240 ms", End::Cross));
+        assert_eq!(d.fields[0], "Recorded by Ferrum from its own answer");
+        // a GET the service judged a write (a method-override header) says so
+        let o = Record::of(fetched("GET", true, Some(200), "ok"), false);
+        assert!(o.facts.starts_with("GET (as a write) ") && o.fields.contains(&"Access: write".to_string()), "{o:?}");
+        // the read tools: answered is a check
+        let l = Record::of(CallRecord { count: Some(3), outcome: "ok".into(), ..bare_record(RecordTool::List) }, false);
+        assert_eq!((l.facts.as_str(), l.outcome.as_str(), l.end), ("List connections", "\u{b7} 3 answered", End::Check));
+        // every string revealed on one line
+        let h = Record::of(CallRecord { path: "/a\u{202e}b\nc".into(), connection: "x\u{200b}y".into(), ..fetched("GET", false, Some(200), "ok") }, false);
+        assert!(!h.facts.contains('\u{202e}') && !h.facts.contains('\u{200b}') && !h.facts.contains('\n'), "{}", h.facts);
+        assert!(h.fields.iter().all(|f| !f.contains('\u{202e}') && !f.contains('\n')), "{:?}", h.fields);
     }
 
     /// "the user did not approve" is said only after the user's

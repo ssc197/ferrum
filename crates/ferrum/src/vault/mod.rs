@@ -311,7 +311,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     then(wb, cx, result);
                 }
             }
-            Event::HubRecord { .. } => {}
+            // the service's own account of a hub call, before its answer: the call's row is
+            // painted from it
+            Event::HubRecord { call, record } => hub::on_record(wb, call, *record),
             Event::TestProgress { run, done, total, failed } => testing::on_progress(wb, run, done, total, failed),
         }
     }

@@ -170,6 +170,10 @@ pub enum Extra {
     /// A notice with a link that runs one of Ferrum's own commands at the user's click (the
     /// Vault's notice rows: never a command named by an agent).
     Link { text: String, label: &'static str, command: &'static str },
+    /// A Vault call's record that no tool row took (the call had no `tool_use`, no row of the
+    /// chat has its id, or that id holds a record already): a row of its own, Ferrum's
+    /// Shared, so a paint copies no record.
+    VaultCall(std::sync::Arc<crate::vault::hub::Record>),
     Card(CardId),
     /// The card a Ferrum slash command shows (`/usage`, `/status`:).
     Command(Box<ferrum_agent::slash::Card>),
@@ -2289,10 +2293,10 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
-            RuntimeEvent::McpRequest { req, session, received, turn, server, tool_use: _, message } => {
+            RuntimeEvent::McpRequest { req, session, received, turn, server, tool_use, message } => {
                 // how long Pause held it: the agent's wait began when the runtime received it
                 let held = wb.agent.rt(id).map_or(0, |rt| rt.now_ms().saturating_sub(received));
-                crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, message)
+                crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, tool_use, message)
             }
             RuntimeEvent::McpNotification { session, message, .. } => crate::vault::hub::on_mcp_notification(wb, id, &session, &message),
             RuntimeEvent::McpCancelled { req, why } => crate::vault::hub::on_mcp_cancelled(wb, id, req, why),
@@ -2774,11 +2778,13 @@ pub fn dump(wb: &Workbench) -> Value {
                 "mode": sess.and_then(|s| s.mode.clone()),
                 "modes": sess.map(|s| s.modes.clone()),
                 "configOptions": sess.map(|s| s.config_options.iter().map(|o| json!({"id": o.id, "current": o.current, "values": o.values.iter().map(|v| v.0.clone()).collect::<Vec<_>>()})).collect::<Vec<_>>()),
-                "transcript": sess.map(|s| s.transcript.iter().map(|t| match t {
+                "transcript": sess.map(|s| s.transcript.iter().enumerate().map(|(i, t)| match t {
                     ferrum_agent::runtime::TranscriptItem::User(x) => json!({"user": x}),
                     ferrum_agent::runtime::TranscriptItem::Agent { text, .. } => json!({"agent": text.chars().take(4000).collect::<String>()}),
                     ferrum_agent::runtime::TranscriptItem::Thought { text, .. } => json!({"thought": text.chars().take(400).collect::<String>()}),
-                    ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": id, "title": s.tool_calls.get(id).and_then(|t| t.title.as_deref()).map(crate::vault::cards::one_line), "status": s.tool_calls.get(id).and_then(|t| t.status.as_ref()).map(|x| format!("{x:?}"))}),
+                    // `source`: the row is painted from Ferrum's record of the call, or it is the agent's report
+                    ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": id, "title": s.tool_calls.get(id).and_then(|t| t.title.as_deref()).map(crate::vault::cards::one_line), "status": s.tool_calls.get(id).and_then(|t| t.status.as_ref()).map(|x| format!("{x:?}")),
+                        "source": if c.session.as_deref().and_then(|sid| crate::vault::hub::claim(wb, &c.id, sid, id, i)).is_some() { "ferrum" } else { "agent" }}),
                 }).collect::<Vec<_>>()),
                 "usage": sess.and_then(|s| s.usage),
                 "plan": sess.map(|s| s.plan.iter().map(|p| json!([p.content, p.status])).collect::<Vec<_>>()),
