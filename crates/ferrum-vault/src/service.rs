@@ -456,7 +456,8 @@ fn check_secrets(t: &Template, r: &Reference, secrets: &[(String, SecretValue)])
     let mut seen = BTreeSet::new();
     for (f, v) in secrets {
         if !fields.contains(&f.as_str()) {
-            return Err(invalid(format!("{r}: the template {} has no secret field '{f}'", t.name)));
+            // (never the name given: it may be a key put in the wrong place)
+            return Err(invalid(format!("{r}: the template {} has no such secret field", t.name)));
         }
         if !seen.insert(f.as_str()) {
             return Err(invalid(format!("{r}: the field {f} is given twice")));
@@ -3023,7 +3024,8 @@ impl State {
         }
         let ca = match ca {
             Some((p, Ok(d))) => Some((p, d)),
-            Some((p, Err(e))) => return Err(invalid(format!("The CA file {p} cannot be read: {e}."))),
+            // (not the path: the box's text is never repeated; the row shows it)
+            Some((_, Err(e))) => return Err(invalid(format!("The CA file cannot be read: {e}."))),
             None => None,
         };
         let mut sealed_t = sealable(&t);
@@ -5221,7 +5223,7 @@ impl State {
         }
         check_template_name(to).map_err(invalid)?;
         if self.conns.template(to).is_some() {
-            return Err(invalid(format!("a template named '{to}' exists")));
+            return Err(invalid("a template with this name exists"));
         }
         self.writable()?;
         self.need_existing_vault()?;
@@ -5321,7 +5323,7 @@ impl State {
         }
         check_project_name(to).map_err(invalid)?;
         if self.conns.instances_of(template).any(|i| i.project.as_deref() == Some(to)) {
-            return Err(invalid(format!("{template} has a project '{to}' already")));
+            return Err(invalid(format!("{template} has a project of this name already")));
         }
         self.writable()?;
         self.need_existing_vault()?;

@@ -480,7 +480,7 @@ pub fn rows_from_table(t: &Template, table: &Table, m: &Mapping) -> Vec<Row> {
                 }
             }
             if let (Some(text), Some(p)) = (title_text, &title) {
-                split_title(t, &mut r, &text, p, m);
+                split_title(t, &mut r, &text, p);
             }
             r
         })
@@ -490,7 +490,7 @@ pub fn rows_from_table(t: &Template, table: &Table, m: &Mapping) -> Vec<Row> {
 /// Split a title cell with the mapping's pattern into the row's project and environment.
 /// A title that does not match is an error that does not repeat it (it may be a secret
 /// column mapped by mistake).
-fn split_title(t: &Template, r: &mut Row, text: &str, pattern: &Result<Vec<Tok>, ImportError>, m: &Mapping) {
+fn split_title(t: &Template, r: &mut Row, text: &str, pattern: &Result<Vec<Tok>, ImportError>) {
     match pattern {
         Err(e) => r.error = Some(e.to_string()),
         Ok(toks) => match unique(match_pattern(toks, text, &|k, s| accept(t, k, s, true))) {
@@ -503,7 +503,7 @@ fn split_title(t: &Template, r: &mut Row, text: &str, pattern: &Result<Vec<Tok>,
                     r.env = c.env;
                 }
             }
-            None => r.error = Some(format!("the title does not match {}", m.title_pattern.as_deref().unwrap_or(""))),
+            None => r.error = Some("the title does not match the pattern".into()),
         },
     }
 }
@@ -610,7 +610,7 @@ pub fn json_rows(t: &Template, src: &Source, mapping: Option<&Mapping>) -> Resul
             }
         }
         if let (Some(text), Some(p)) = (title_text, &title) {
-            split_title(t, r, &text, p, &m);
+            split_title(t, r, &text, p);
         }
     };
     let mut rows = Vec::new();
@@ -772,16 +772,18 @@ fn parse_pattern(p: &str, with_field: bool) -> Result<Vec<Tok>, ImportError> {
         if i > 0 {
             toks.push(Tok::Lit(s[..i].to_string()));
         }
-        let j = s[i..].find('}').ok_or_else(|| ImportError::Pattern(format!("'{p}' has an unclosed {{")))?;
+        // (no message repeats the typed pattern)
+        let j = s[i..].find('}').ok_or_else(|| ImportError::Pattern("the pattern has an unclosed {".into()))?;
         let name = s[i + 1..i + j].to_ascii_lowercase();
         let tok = match name.as_str() {
             "project" => Tok::Project,
             "env" | "environment" => Tok::Env,
             "field" if with_field => Tok::Field,
-            _ => return Err(ImportError::Pattern(format!("'{{{}}}' is not a placeholder here", &s[i + 1..i + j]))),
+            _ if crate::model::check_field_name(&name).is_ok() => return Err(ImportError::Pattern(format!("'{{{name}}}' is not a placeholder here"))),
+            _ => return Err(ImportError::Pattern("the pattern has a placeholder that is not {project}, {env} or {field}".into())),
         };
         if !seen.insert(name.clone()) {
-            return Err(ImportError::Pattern(format!("'{p}' names {{{name}}} twice")));
+            return Err(ImportError::Pattern(format!("the pattern names {{{name}}} twice")));
         }
         toks.push(tok);
         s = &s[i + j + 1..];

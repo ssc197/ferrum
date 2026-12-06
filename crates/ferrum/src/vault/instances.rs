@@ -19,7 +19,7 @@ use crate::notify::Level;
 use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
 use ferrum_vault::seal;
-use ferrum_vault::model::{Instance, LastTest, Reference, Template, check_project_name, normalise_name};
+use ferrum_vault::model::{Instance, LastTest, Reference, Template, check_project_name, looks_like_a_key, normalise_name, project_name_byte};
 use ferrum_vault::secret::{SecretValue, check_secret_value};
 use ferrum_vault::service::{Command, Failure, Outcome, Snapshot};
 use ferrum_gfx::Cx;
@@ -28,6 +28,9 @@ use std::collections::BTreeMap;
 
 /// The project pick's last item.
 const NEW_PROJECT: &str = "New project...";
+/// The project name step again, after text that looks like a key (form fix): emptied, and
+/// where the key goes.
+pub const KEY_AS_PROJECT: &str = "That looks like a key. This box is the project's name (for example catalog). The key is asked for in a later step.";
 const SAVE_AND_TEST: &str = "Save and Test";
 const SAVE: &str = "Save";
 const CANCEL: &str = "Cancel";
@@ -246,7 +249,7 @@ fn step(wb: &mut Workbench, mut d: Draft) {
     let r = match Reference::new(&t.name, project.as_deref(), &environment) {
         Ok(r) if t.environment(&environment).is_some() => r,
         Ok(_) => {
-            wb.notify(Level::Error, &format!("{} has no environment '{environment}'.", t.name));
+            wb.notify(Level::Error, &format!("{} has no such environment.", t.name));
             return;
         }
         Err(e) => {
@@ -372,14 +375,18 @@ fn pick_project(wb: &mut Workbench, snap: &Snapshot, d: Draft) {
 }
 
 /// "Project name": the typed text is the label, its normal form the name. A refused name
-/// asks again with the reason.
+/// asks again with the reason; text that looks like a key (form fix) is not put back.
 fn ask_project_name(wb: &mut Workbench, d: Draft, message: &str, initial: &str) {
     super::prompt(wb, message, initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
         let Some(snap) = st(wb).snap.clone() else { return };
         let mut d = d;
         let name = normalise_name(&text);
         if let Err(e) = check_project_name(&name) {
-            ask_project_name(wb, d, &sentence(&e.0), text.trim());
+            if looks_like_a_key(&text, 64, project_name_byte) {
+                ask_project_name(wb, d, KEY_AS_PROJECT, "");
+            } else {
+                ask_project_name(wb, d, &sentence(&e.0), text.trim());
+            }
             return;
         }
         d.label = project_label(&snap, &d.template, &name).or_else(|| Some(text.trim().to_string()));

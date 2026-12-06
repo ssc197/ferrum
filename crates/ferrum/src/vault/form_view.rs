@@ -10,7 +10,10 @@
 //!   so `vault.form.set` can stay test-only); the `.add` rows set on Enter.
 //! * The OpenAPI row: its value and note as text, its four buttons on a wrapped line.
 //! * No timer: the caret is the `TextInput` / `TextArea` one, as everywhere in the view.
-//! * Auth rows are field NAMES; no secret is ever in the form.
+//! * Auth rows are field NAMES; no secret is ever in the form. A key pasted into a name box
+//!   leaves the live control too (form fix): the control is emptied when the focus moves
+//!   (the row's value is loaded again on focus), and an `.add` row refused for a key is
+//!   emptied, undo history included.
 
 use super::forms::{self, FieldKind, FormRow, TemplateForm};
 use super::st;
@@ -412,6 +415,8 @@ fn set_focus(wb: &mut Workbench, id: Option<String>) {
     v.focus = id;
     v.armed = false;
     v.loaded = None;
+    // (the next `sync` loads the focused row's value; nothing typed stays behind, nor in undo)
+    v.input.set_text("");
     v.input.set_focused(false);
     v.area.set_focused(false);
 }
@@ -726,6 +731,11 @@ fn refused(wb: &Workbench, field: &str) -> bool {
     form(wb).and_then(|f| f.error.as_ref()).is_some_and(|(e, _)| e == field)
 }
 
+/// The form's error says what was typed looks like a key (the box is to be emptied).
+fn refused_as_key(wb: &Workbench) -> bool {
+    form(wb).and_then(|f| f.error.as_ref()).is_some_and(|(_, m)| m.starts_with(forms::KEY_IN_NAME_BOX))
+}
+
 /// Act on a row: toggle a switch or check, open a pick, press a button (text rows: none).
 fn act(wb: &mut Workbench, cx: &mut Cx, r: &FormRow) {
     if r.read_only || form(wb).is_some_and(|f| f.saving) {
@@ -883,7 +893,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                 let t = fv(wb).input.text().to_string();
                 if !t.trim().is_empty() && !saving {
                     set(wb, cx, &r.id, json!(t));
-                    if !refused(wb, &r.id) {
+                    if !refused(wb, &r.id) || refused_as_key(wb) {
                         fv(wb).input.set_text("");
                     }
                 }

@@ -4,7 +4,11 @@
 //! * The form edits a draft [`Template`]; [`TemplateForm::rows`] lists its fields in a
 //!   fixed order, each with a field id that `vault.form.set` takes.
 //! * The `auth.*` rows hold the NAMES of the auth fields (`token`, `secret_key`), never a
-//!   value: no secret ever enters the form or its dump.
+//!   value: no secret ever enters the form or its dump. Their labels and hints say so, and
+//!   where the key goes (Add Instance...).
+//! * No refusal repeats what was typed. A name box whose text is
+//!   refused and looks like a key (`model::looks_like_a_key`) is emptied (an auth field name
+//!   goes back to its default) by [`TemplateForm::clear_key`], and says so.
 //! * [`TemplateForm::validate`] is `Template::validate` plus the form's own rules, and names
 //!   the field a refusal belongs to. Names use the model's `check_*` functions.
 //! * Save sends `SaveTemplate`; nothing is sent to any network.
@@ -16,7 +20,8 @@ use crate::workbench::Workbench;
 use ferrum_vault::engine::url::{document_url, parse_base, substitute};
 use ferrum_vault::model::{
     Auth, Environment, ExtraSecretHeader, Instance, Limits, MAX_ENVIRONMENTS, MAX_EXTRA_SECRET_HEADERS, MAX_NOTES, METHODS, ModelError, OpenApiRef, Reads, Reference, Template,
-    TestRequest, check_environment_name, check_field_name, check_template_name,
+    TestRequest, check_environment_name, check_field_name, check_template_name, env_name_byte, field_name_byte, header_name_byte, key_in_name_box,
+    looks_like_a_key, query_param_byte,
 };
 use ferrum_vault::service::{Command, OpenApiSource, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
@@ -103,6 +108,25 @@ fn security_row(id: &str) -> bool {
 pub const VARS_HINT: &str = "Not secret. Shown in the UI and given to the agent.";
 /// The refusal of notes longer than [`MAX_NOTES`].
 pub const NOTES_LIMIT: &str = "Notes are limited to 32 KiB.";
+
+/// The hint under an auth field's name (`token`, `value`): the box is a label for the key, and
+/// the key is entered elsewhere (form fix: a key was pasted into "Token field").
+pub fn field_hint(example: &str) -> String {
+    format!("A label for the key, like {example}. The key itself is entered when you add a connection.")
+}
+/// The hint under the Header row (the header's name; its value is the key, entered later).
+pub const HEADER_HINT: &str = "The header's name, like X-API-Key. Its value is the key, entered when you add a connection.";
+/// The hint under the Query parameter row.
+pub const PARAM_HINT: &str = "The parameter's name, like api_key. Its value is the key, entered when you add a connection.";
+/// The start of every refusal of a name box that was emptied because it held a key
+/// ([`ferrum_vault::model::key_in_name_box`]).
+pub const KEY_IN_NAME_BOX: &str = "That looks like a key.";
+/// (what the box is, a name it could hold) for [`key_in_name_box`].
+const NAME_BOX: (&str, &str) = ("the template's name", "orders");
+const ENV_BOX: (&str, &str) = ("the environment's name", "stage");
+const EXTRA_BOX: (&str, &str) = ("a header and a field name", "X-Org-Key: org_key");
+const VARS_BOX: (&str, &str) = ("a list of variable names", "region");
+const AGENT_HEADERS_BOX: (&str, &str) = ("a list of header names", "X-Request-Id");
 
 /// The row of the template's OpenAPI document and its buttons.
 pub const DOC_ROW: &str = "openapi";
@@ -301,6 +325,35 @@ fn scheme(word: &str) -> Option<Auth> {
     })
 }
 
+/// The name box `field` (`auth.token`, `auth.header`...) of `a`, if its scheme has it.
+fn auth_slot<'a>(a: &'a mut Auth, field: &str) -> Option<&'a mut String> {
+    match (a, field) {
+        (Auth::Bearer { token }, "auth.token") => Some(token),
+        (Auth::Basic { username, .. }, "auth.username") => Some(username),
+        (Auth::Basic { password, .. }, "auth.password") => Some(password),
+        (Auth::Header { header, .. }, "auth.header") => Some(header),
+        (Auth::Header { value, .. } | Auth::Query { value, .. }, "auth.value") => Some(value),
+        (Auth::Query { param, .. }, "auth.param") => Some(param),
+        _ => None,
+    }
+}
+
+/// Empty `slot` when its text looks like a key (true).
+fn empty_if_key(slot: &mut String, max: usize, alphabet: fn(u8) -> bool) -> bool {
+    let key = looks_like_a_key(slot, max, alphabet);
+    if key {
+        slot.clear();
+    }
+    key
+}
+
+/// Drop the items of `list` that look like keys (true: one did).
+fn drop_keys(list: &mut Vec<String>, max: usize, alphabet: fn(u8) -> bool) -> bool {
+    let n = list.len();
+    list.retain(|s| !looks_like_a_key(s, max, alphabet));
+    list.len() != n
+}
+
 /// A template that passes `Template::validate`, to check one part of a draft alone.
 fn sample() -> Template {
     let mut t = TemplateForm::new().draft;
@@ -431,22 +484,21 @@ impl TemplateForm {
         add.read_only = n >= MAX_ENVIRONMENTS;
         v.push(add);
         v.push(row("auth.scheme", "Auth", pick(&SCHEMES), scheme_word(&t.auth), "", 0));
-        let field = "The field's name, not its value";
         match &t.auth {
-            Auth::Bearer { token } => v.push(row("auth.token", "Token field", FieldKind::Text, token, field, 1)),
+            Auth::Bearer { token } => v.push(row("auth.token", "Token field name", FieldKind::Text, token, &field_hint("token"), 1)),
             Auth::Basic { username, password, username_is_secret } => {
-                v.push(row("auth.username", "User name field", FieldKind::Text, username, field, 1));
-                v.push(row("auth.password", "Password field", FieldKind::Text, password, field, 1));
+                v.push(row("auth.username", "User name field name", FieldKind::Text, username, &field_hint("username"), 1));
+                v.push(row("auth.password", "Password field name", FieldKind::Text, password, &field_hint("password"), 1));
                 v.push(row("auth.username_is_secret", "User name is secret", FieldKind::Check, b(*username_is_secret), "", 1));
             }
             Auth::Header { header, prefix, value } => {
-                v.push(row("auth.header", "Header", FieldKind::Text, header, "", 1));
+                v.push(row("auth.header", "Header", FieldKind::Text, header, HEADER_HINT, 1));
                 v.push(row("auth.prefix", "Prefix", FieldKind::Text, prefix.clone().unwrap_or_default(), "Text before the value, like Token", 1));
-                v.push(row("auth.value", "Value field", FieldKind::Text, value, field, 1));
+                v.push(row("auth.value", "Value field name", FieldKind::Text, value, &field_hint("value"), 1));
             }
             Auth::Query { param, value } => {
-                v.push(row("auth.param", "Query parameter", FieldKind::Text, param, "", 1));
-                v.push(row("auth.value", "Value field", FieldKind::Text, value, field, 1));
+                v.push(row("auth.param", "Query parameter", FieldKind::Text, param, PARAM_HINT, 1));
+                v.push(row("auth.value", "Value field name", FieldKind::Text, value, &field_hint("value"), 1));
             }
             Auth::None => {}
         }
@@ -569,9 +621,12 @@ impl TemplateForm {
             "has_projects" => t.has_projects = flag(value)?,
             "env.add" => {
                 let name = text(value)?.trim().to_string();
-                check_environment_name(&name).map_err(|e| sentence(&e.0))?;
+                if let Err(e) = check_environment_name(&name) {
+                    // (the row's text is in the view's control only: `form_view` empties it)
+                    return Err(if looks_like_a_key(&name, 32, env_name_byte) { key_in_name_box(ENV_BOX.0, ENV_BOX.1) } else { sentence(&e.0) });
+                }
                 if t.environment(&name).is_some() {
-                    return Err(format!("The environment '{name}' is listed already."));
+                    return Err("This environment is listed already.".into());
                 }
                 if t.environments.len() >= MAX_ENVIRONMENTS {
                     return Err(format!("At most {MAX_ENVIRONMENTS} environments."));
@@ -580,33 +635,27 @@ impl TemplateForm {
             }
             "auth.scheme" => {
                 let w = text(value)?;
-                let a = scheme(&w).ok_or_else(|| format!("'{w}' is not an auth scheme."))?;
+                let a = scheme(&w).ok_or("That is not an auth scheme.")?;
                 if scheme_word(&t.auth) != w {
                     t.auth = a;
                 }
             }
             "auth.token" | "auth.username" | "auth.password" | "auth.username_is_secret" | "auth.header" | "auth.prefix" | "auth.value" | "auth.param" => {
                 let scheme = scheme_word(&t.auth);
-                let slot: Option<&mut String> = match (&mut t.auth, field) {
-                    (Auth::Bearer { token }, "auth.token") => Some(token),
-                    (Auth::Basic { username, .. }, "auth.username") => Some(username),
-                    (Auth::Basic { password, .. }, "auth.password") => Some(password),
+                match (&mut t.auth, field) {
                     (Auth::Basic { username_is_secret, .. }, "auth.username_is_secret") => {
                         *username_is_secret = flag(value)?;
                         return Ok(());
                     }
-                    (Auth::Header { header, .. }, "auth.header") => Some(header),
                     (Auth::Header { prefix, .. }, "auth.prefix") => {
                         // the prefix keeps its spaces ("Token ")
                         let p = text(value)?;
                         *prefix = (!p.is_empty()).then_some(p);
                         return Ok(());
                     }
-                    (Auth::Header { value: v, .. } | Auth::Query { value: v, .. }, "auth.value") => Some(v),
-                    (Auth::Query { param, .. }, "auth.param") => Some(param),
-                    _ => None,
-                };
-                let slot = slot.ok_or_else(|| format!("The {scheme} scheme has no {field}."))?;
+                    _ => {}
+                }
+                let slot = auth_slot(&mut t.auth, field).ok_or_else(|| format!("The {scheme} scheme has no {field}."))?;
                 *slot = text(value)?.trim().to_string();
             }
             "test.method" => {
@@ -658,7 +707,11 @@ impl TemplateForm {
                 if t.extra_secret_headers.len() >= MAX_EXTRA_SECRET_HEADERS {
                     return Err(format!("At most {MAX_EXTRA_SECRET_HEADERS} extra secret headers."));
                 }
-                alone(|p| p.extra_secret_headers = vec![h.clone()]).map_err(|e| sentence(&e.0))?;
+                alone(|p| p.extra_secret_headers = vec![h.clone()]).map_err(|e| {
+                    // (as `env.add`: the view empties its control)
+                    let key = looks_like_a_key(&h.header, 64, header_name_byte) || looks_like_a_key(&h.field, 32, field_name_byte);
+                    if key { key_in_name_box(EXTRA_BOX.0, EXTRA_BOX.1) } else { sentence(&e.0) }
+                })?;
                 t.extra_secret_headers.push(h);
             }
             "read_posts" => t.read_posts = text(value)?.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
@@ -739,7 +792,7 @@ impl TemplateForm {
         let c = &snap.connections;
         check_template_name(&t.name).or_else(|e| refuse("name", e.0))?;
         if self.original.as_deref() != Some(t.name.as_str()) && c.template(&t.name).is_some() {
-            return refuse("name", format!("A template named '{}' exists", t.name));
+            return refuse("name", "A template with this name exists");
         }
         alone(|p| p.description = t.description.clone()).or_else(|e| refuse("description", e.0))?;
         alone(|p| p.vars = t.vars.clone()).or_else(|e| refuse("vars", e.0))?;
@@ -763,7 +816,7 @@ impl TemplateForm {
         for (i, e) in t.environments.iter().enumerate() {
             check_environment_name(&e.name).or_else(|x| refuse(format!("env.{i}.name"), x.0))?;
             if t.environments[..i].iter().any(|o| o.name == e.name) {
-                return refuse(format!("env.{i}.name"), format!("The environment '{}' is listed twice", e.name));
+                return refuse(format!("env.{i}.name"), "This environment is listed twice");
             }
             if let Some(u) = &e.base_url {
                 check_url(t, u, &e.name).or_else(|m| refuse(format!("env.{i}.base_url"), m))?;
@@ -831,7 +884,7 @@ impl TemplateForm {
         for (i, (id, n)) in names.iter().enumerate() {
             check_field_name(n).or_else(|e| refuse(*id, e.0))?;
             if names[..i].iter().any(|(_, o)| o == n) {
-                return refuse(*id, format!("The field '{n}' is used twice"));
+                return refuse(*id, "This field name is used twice");
             }
         }
         match a {
@@ -843,6 +896,43 @@ impl TemplateForm {
             Auth::Query { .. } => alone(|p| p.auth = a.clone()).or_else(|e| refuse("auth.param", e.0)),
             _ => alone(|p| p.auth = a.clone()).or_else(|e| refuse("auth.scheme", e.0)),
         }
+    }
+
+    /// Form fix: `field` was refused at Save. When it is a name box whose text
+    /// looks like a key ([`looks_like_a_key`]), the text leaves the draft (an auth field name
+    /// goes back to its scheme's default, a list loses the items that look like keys, another
+    /// box is emptied) and the refusal to show is returned; `rev` moves, so the view's control
+    /// takes the new value and drops its undo history (`TextInput::set_text`).
+    pub fn clear_key(&mut self, field: &str) -> Option<String> {
+        let t = &mut self.draft;
+        let says = |b: (&str, &str)| key_in_name_box(b.0, b.1);
+        let env = field.strip_prefix("env.").and_then(|r| r.strip_suffix(".name")).and_then(|i| i.parse::<usize>().ok());
+        let cleared = if field == "name" {
+            empty_if_key(&mut t.name, 32, env_name_byte).then(|| says(NAME_BOX))
+        } else if let Some(e) = env.and_then(|i| t.environments.get_mut(i)) {
+            empty_if_key(&mut e.name, 32, env_name_byte).then(|| says(ENV_BOX))
+        } else if field == "vars" {
+            drop_keys(&mut t.vars, 32, field_name_byte).then(|| says(VARS_BOX))
+        } else if field == "agent_headers" {
+            drop_keys(&mut t.agent_headers, 64, header_name_byte).then(|| says(AGENT_HEADERS_BOX))
+        } else {
+            let mut fresh = scheme(scheme_word(&t.auth))?;
+            let default = auth_slot(&mut fresh, field)?.clone();
+            let (max, alphabet, what): (usize, fn(u8) -> bool, &str) = match field {
+                "auth.header" => (64, header_name_byte, "the header's name"),
+                "auth.param" => (64, query_param_byte, "the query parameter's name"),
+                _ => (32, field_name_byte, "the field's name"),
+            };
+            let slot = auth_slot(&mut t.auth, field)?;
+            looks_like_a_key(slot, max, alphabet).then(|| {
+                *slot = default.clone();
+                key_in_name_box(what, &default)
+            })
+        };
+        if cleared.is_some() {
+            self.rev += 1;
+        }
+        cleared
     }
 
     /// `/vault/form`: the rows, the refusal shown, whether More is open, the name
@@ -1058,8 +1148,10 @@ pub(super) fn save(wb: &mut Workbench) {
     let Some(f) = st(wb).form.as_mut() else { return };
     let mut template = match checked {
         Ok(t) => t,
-        Err(e) => {
-            f.error = Some(e);
+        Err((field, m)) => {
+            // a key pasted into a name box leaves the form, and the refusal says so
+            let m = f.clear_key(&field).unwrap_or(m);
+            f.error = Some((field, m));
             return;
         }
     };
@@ -1628,7 +1720,7 @@ mod tests {
         let s = snap(std::slice::from_ref(&t), &[]);
         let (id, m) = filled().validate(&s).unwrap_err();
         assert_eq!(id, "name");
-        assert!(m.contains("orders"), "{m}");
+        assert_eq!(m, "A template with this name exists."); // (form fix: the message no longer echoes the value; was assert!(m.contains("orders"), "{m}");)
         assert!(TemplateForm::edit(&t).validate(&s).is_ok());
         // the other fields name themselves
         let mut f = filled();
@@ -1799,5 +1891,100 @@ mod tests {
         f.set("description", &json!(t.description.clone())).unwrap();
         assert!(!f.changed(), "an attach is not a change of the form");
         assert!(f.set("openapi", &json!(null)).is_err(), "no field sets it");
+    }
+
+    /// Each auth name box says it is a name, what a name looks like and where the key goes;
+    /// each scheme prefills its defaults.
+    #[test]
+    fn the_auth_boxes_say_they_are_names_and_where_the_key_goes() {
+        let rows = |scheme: &str| -> Vec<(String, String, String, String)> {
+            let mut f = filled();
+            f.set("auth.scheme", &json!(scheme)).unwrap();
+            f.rows().into_iter().filter(|r| r.id.starts_with("auth.") && r.id != "auth.scheme").map(|r| (r.id, r.label, r.value, r.hint)).collect()
+        };
+        let own = |id: &str, label: &str, value: &str, hint: &str| (id.to_string(), label.to_string(), value.to_string(), hint.to_string());
+        let named = |example: &str| format!("A label for the key, like {example}. The key itself is entered when you add a connection.");
+        assert_eq!(rows("bearer"), [own("auth.token", "Token field name", "token", &named("token"))]);
+        assert_eq!(
+            rows("basic"),
+            [
+                own("auth.username", "User name field name", "username", &named("username")),
+                own("auth.password", "Password field name", "password", &named("password")),
+                own("auth.username_is_secret", "User name is secret", "true", ""),
+            ]
+        );
+        assert_eq!(
+            rows("header"),
+            [
+                own("auth.header", "Header", "X-API-Key", "The header's name, like X-API-Key. Its value is the key, entered when you add a connection."),
+                own("auth.prefix", "Prefix", "", "Text before the value, like Token"),
+                own("auth.value", "Value field name", "value", &named("value")),
+            ]
+        );
+        assert_eq!(
+            rows("query"),
+            [
+                own("auth.param", "Query parameter", "api_key", "The parameter's name, like api_key. Its value is the key, entered when you add a connection."),
+                own("auth.value", "Value field name", "value", &named("value")),
+            ]
+        );
+        assert!(rows("none").is_empty());
+        // a new form starts on Bearer with `token` filled in
+        assert_eq!(TemplateForm::new().rows().into_iter().find(|r| r.id == "auth.token").map(|r| r.value), Some("token".to_string()));
+    }
+
+    /// The form fix: a key pasted into a name box leaves the draft at Save, and the refusal
+    /// says what the box is; a mistyped name is kept for the user to fix, and never repeated.
+    #[test]
+    fn a_key_in_a_name_box_leaves_the_draft_and_a_mistyped_name_stays() {
+        const CANARY: &str = "zq7canary";
+        let key = format!("ifk_test_{CANARY}AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdEfGhIjKl");
+        let s = empty();
+        let field_box = |example: &str| format!("That looks like a key. This box is the field's name (for example {example}). The key itself is entered when you add a connection (Add Instance...).");
+        // (scheme, field, value after, message)
+        let cases: Vec<(&str, &str, &str, String)> = vec![
+            ("bearer", "auth.token", "token", field_box("token")),
+            ("basic", "auth.username", "username", field_box("username")),
+            ("basic", "auth.password", "password", field_box("password")),
+            ("header", "auth.value", "value", field_box("value")),
+            ("header", "auth.header", "X-API-Key", key_in_name_box("the header's name", "X-API-Key")),
+            ("query", "auth.value", "value", field_box("value")),
+            ("query", "auth.param", "api_key", key_in_name_box("the query parameter's name", "api_key")),
+            ("bearer", "name", "", key_in_name_box("the template's name", "orders")),
+            ("bearer", "env.0.name", "", key_in_name_box("the environment's name", "stage")),
+        ];
+        for (scheme, field, after, message) in cases {
+            let mut f = filled();
+            f.set("auth.scheme", &json!(scheme)).unwrap();
+            f.set(field, &json!(key)).unwrap();
+            let (id, m) = f.validate(&s).unwrap_err();
+            assert_eq!(id, field, "{field}: the refusal is on the box");
+            assert!(!m.contains(CANARY), "{field}: the plain refusal does not repeat the value: {m}");
+            let rev = f.rev;
+            assert_eq!(f.clear_key(&id).as_deref(), Some(message.as_str()), "{field}");
+            assert!(f.rev > rev, "{field}: the view's control follows");
+            let row = f.rows().into_iter().find(|r| r.id == field).unwrap();
+            assert_eq!(row.value, after, "{field}: emptied or back to its default");
+            assert!(!f.dump().to_string().contains(CANARY), "{field}: not in the dump");
+        }
+        // a name the user can fix: refused without its text, and kept
+        let mut f = filled();
+        f.set("auth.token", &json!("My Token")).unwrap();
+        let (id, m) = f.validate(&s).unwrap_err();
+        assert_eq!((id.as_str(), m.as_str()), ("auth.token", "This field name is not valid: a-z, 0-9 and _, starting with a letter, at most 32."));
+        assert_eq!(f.clear_key(&id), None, "a short name is not taken for a key");
+        assert_eq!(f.rows().into_iter().find(|r| r.id == "auth.token").unwrap().value, "My Token", "kept for the user to fix");
+        // the lists lose only the items that look like keys
+        let mut f = filled();
+        f.set("vars", &json!(format!("region, {key}"))).unwrap();
+        let (id, _) = f.validate(&s).unwrap_err();
+        assert_eq!(id, "vars");
+        assert!(f.clear_key(&id).is_some_and(|m| m.starts_with(KEY_IN_NAME_BOX)));
+        assert_eq!(f.draft.vars, ["region"]);
+        // an Add environment row refused for a key says so (the view empties its control)
+        let mut f = filled();
+        let m = f.set("env.add", &json!(key)).unwrap_err();
+        assert_eq!(m, key_in_name_box("the environment's name", "stage"));
+        assert_eq!(f.set("env.add", &json!("Stage One")).unwrap_err(), "This environment name is not valid: a-z, 0-9 and -, starting with a letter, at most 32.");
     }
 }

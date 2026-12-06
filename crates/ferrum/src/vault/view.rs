@@ -121,6 +121,9 @@ pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude
 /// A template's details in an Agent Mode window while Vault in Agent Mode is off
 /// its switch is not for agents there until the user allows it.
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
+/// A template's details while it has no instance: where the key goes (form fix: after the
+/// first Save nothing said so).
+pub const NO_INSTANCE_YET: &str = "No connection yet. Add one, with its key, with + on this row (Add Instance...).";
 /// A template's details in a scratch folder (a chat without a project), and its switch's reason.
 pub const IN_SCRATCH_DETAILS: &str = "Chats without a project cannot use connections.";
 
@@ -193,6 +196,9 @@ fn template_details(snap: &Snapshot, name: &str) -> Vec<String> {
     ];
     if let Some(first) = t.notes.lines().map(str::trim).find(|l| !l.is_empty()) {
         out.push(format!("Notes: {first}"));
+    }
+    if snap.connections.instances_of(name).next().is_none() {
+        out.push(NO_INSTANCE_YET.to_string());
     }
     out
 }
