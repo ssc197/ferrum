@@ -13,9 +13,14 @@
 //!   that did not allow deletion, or briefly held by an indexer / virus scanner) are retried
 //!   for about 300 ms and then reported as [`ReplaceError::Busy`].
 //! * [`replace_durable`]: the commit of a vault's change of form. The
-//!   `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` whether or not the target exists (not
-//!   `ReplaceFileW`, which is neither one step nor written through), with no retry: a
-//!   target held open by another program fails the call.
+//!   new file is flushed (opened without following a link), then Unix `rename(2)` and the
+//!   directory's fsync (a failed fsync is logged; the rename happened, so it is still `Ok`);
+//!   Windows `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` whether or not the target
+//!   exists (not `ReplaceFileW`, which is neither one step nor written through). A sharing
+//!   or lock violation or an access denial (a scanner holding the new file for a moment) is
+//!   tried again up to 4 times, 25, 50, 100 and 200 ms apart (375 ms in all); a failed
+//!   `MoveFileExW` on one volume changes nothing, so the source stays until a try succeeds.
+//!   Anything else, or the last failure, is returned.
 
 use std::fs::File;
 use std::io;
@@ -63,7 +68,19 @@ pub fn replace(tmp: &Path, target: &Path) -> Result<(), ReplaceError> {
 /// Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` (not `ReplaceFileW`).
 /// `tmp` (a fully written file in the same directory) is flushed first.
 pub fn replace_durable(tmp: &Path, target: &Path) -> io::Result<()> {
-    std::fs::OpenOptions::new().write(true).open(tmp)?.sync_all()?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    o.open(tmp)?.sync_all()?;
     imp::replace_durable(tmp, target)
 }
 
@@ -174,7 +191,9 @@ mod imp {
     pub fn replace_durable(tmp: &Path, target: &Path) -> io::Result<()> {
         std::fs::rename(tmp, target)?;
         let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        crate::private::sync_dir(dir);
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            log::warn!("{} replaced, but its folder could not be synced to disk ({e}); a power loss now may undo the replacement", target.display());
+        }
         Ok(())
     }
 
@@ -276,8 +295,19 @@ mod imp {
         }
     }
 
-    /// See [`super::replace_durable`]: one `MoveFileExW`, written through, no retry.
+    /// See [`super::replace_durable`]: `MoveFileExW`, written through; tried again only on a
+    /// sharing or lock violation or an access denial, 4 times at most.
     pub fn replace_durable(tmp: &Path, target: &Path) -> io::Result<()> {
+        let mut delay = Duration::from_millis(25);
+        for _ in 0..4 {
+            match move_replace(tmp, target) {
+                // SHARING_VIOLATION, LOCK_VIOLATION, ACCESS_DENIED
+                Err(e) if matches!(e.raw_os_error(), Some(32 | 33 | 5)) => {}
+                r => return r,
+            }
+            std::thread::sleep(delay);
+            delay *= 2;
+        }
         move_replace(tmp, target)
     }
 

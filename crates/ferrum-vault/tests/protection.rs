@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use ferrum_vault::keystore::{KeyStore, KeyStoreError, MemoryKeyStore, MigratingKeyStore};
 use ferrum_vault::seal::Sealed;
-use ferrum_vault::secret::{SecretId, SecretSource, SecretValue};
+use ferrum_vault::secret::{SecretId, SecretValue}; // SecretSource no longer used (the race test returns the error)
 use ferrum_vault::vault_file::*;
 use zeroize::Zeroizing;
 
@@ -317,7 +317,7 @@ fn stale_temporaries_are_removed_and_nothing_else() {
     drop(v);
     let vault = vault_bytes(d.path());
     for f in [".vault.bin.tmp-1-ab", ".vault.bin.rekey.tmp-2-cd", "~RF12ab.TMP"] {
-        std::fs::write(d.path().join(f), b"an older copy").unwrap();
+        std::fs::write(d.path().join(f), b"FRVT\x01\x02an older copy").unwrap(); // A stale copy is a vault file (it starts with the magic)
     }
     let keep = ["vault.bin.damaged-2026-01-01", "vault.bin.rekey", "vault.bin.passphrase-kept", "connections.json", ".vault.bin.tmp-", "vault.bin.tmp-3-ef", ".vault.bin.tmp-4-zz", "~RF.TMP", "x~RF12ab.TMP"];
     for f in keep {
@@ -337,6 +337,57 @@ fn stale_temporaries_are_removed_and_nothing_else() {
     assert_eq!(std::fs::read(outside.path().join("target")).unwrap(), b"keep", "a link is not followed");
     assert!(std::fs::symlink_metadata(d.path().join(".vault.bin.tmp-6-ab")).unwrap().file_type().is_symlink());
     assert!(d.path().join(".vault.bin.tmp-5-ab").join("inside").exists(), "not recursive");
+    VaultFile::open(d.path(), Unlock::Passphrase(&sv(PASS))).unwrap();
+}
+
+/// A file with a temporary's name that is not a vault file (a `~RF*.TMP` that
+/// is the only copy of `connections.json` after a half-failed `ReplaceFileW`) is kept.
+#[test]
+fn stale_temporaries_that_are_not_vault_files_are_kept() {
+    let d = tempfile::tempdir().unwrap();
+    drop(passphrase_vault(d.path()));
+    let vault = vault_bytes(d.path());
+    for (f, bytes) in [("~RF34ab.TMP", &b"{\"json\": 1}"[..]), (".vault.bin.tmp-7-ab", b"{\"templates\": []}"), ("~RF77ee.TMP", b"FRV"), (".vault.bin.tmp-8-ee", b"")] {
+        std::fs::write(d.path().join(f), bytes).unwrap();
+    }
+    std::fs::write(d.path().join("~RF56cd.TMP"), &vault).unwrap();
+    std::fs::write(d.path().join(".vault.bin.rekey.tmp-9-cd"), &vault).unwrap();
+    assert_eq!(test_hooks::remove_stale_temporaries(d.path()), 2, "only the two vault copies");
+    assert_eq!(files(d.path()), vec![".vault.bin.tmp-7-ab", ".vault.bin.tmp-8-ee", "vault.bin", "vault.lock", "~RF34ab.TMP", "~RF77ee.TMP"]);
+    assert_eq!(std::fs::read(d.path().join("~RF34ab.TMP")).unwrap(), b"{\"json\": 1}", "kept byte for byte");
+}
+
+/// A handle whose file changed form in another window settles nothing: no
+/// store read, nothing deleted, nothing written.
+#[test]
+fn settling_a_stale_handle_after_the_form_changed_deletes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = passphrase_vault(d.path());
+    test_hooks::set_mark(&mut v, &[ITEM_A]).unwrap();
+    let ks = MemoryKeyStore::new();
+    ks.store(ITEM_A).unwrap();
+    let mut other = VaultFile::open(d.path(), Unlock::Passphrase(&sv(PASS))).unwrap();
+    let elsewhere = MemoryKeyStore::new();
+    other.rekey(NewKey::KeyStore(&elsewhere)).unwrap();
+    let before = vault_bytes(d.path());
+    assert!(matches!(v.settle_leftover(&ks), Err(VaultFileError::WrongKey)));
+    assert_eq!(ks.loads(), 0, "no store read");
+    assert!(holds(&ks, ITEM_A), "nothing deleted");
+    assert!(vault_bytes(d.path()) == before, "nothing written");
+}
+
+/// A test-written member may not take a known member's name (the file would
+/// hold the name twice and open by no means).
+#[test]
+fn an_unknown_member_may_not_take_a_known_name() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = passphrase_vault(d.path());
+    let before = vault_bytes(d.path());
+    for name in ["generation", "id", "created", "store_leftover", "sealed", "secrets"] {
+        assert!(matches!(test_hooks::write_member(&mut v, name, serde_json::json!(1)), Err(VaultFileError::Refused(_))), "{name}");
+    }
+    assert!(vault_bytes(d.path()) == before, "nothing written");
+    drop(v);
     VaultFile::open(d.path(), Unlock::Passphrase(&sv(PASS))).unwrap();
 }
 
@@ -383,7 +434,7 @@ fn a_legacy_key_open_that_lost_the_race_copies_nothing() {
         let (cur, dir) = (cur.clone(), d.path().to_path_buf());
         std::thread::spawn(move || {
             let ks = MigratingKeyStore::new(cur, gate);
-            VaultFile::open(&dir, Unlock::KeyStore(&ks)).map(|v| v.generation()).map_err(|e| e.to_string())
+            matches!(VaultFile::open(&dir, Unlock::KeyStore(&ks)), Err(VaultFileError::WrongKey)) // The exact error
         })
     };
     reached_rx.recv().unwrap(); // B read the current item (absent) and the legacy item (the key)
@@ -393,7 +444,7 @@ fn a_legacy_key_open_that_lost_the_race_copies_nothing() {
     old.delete().unwrap();
     drop(a);
     go_tx.send(()).unwrap();
-    assert!(b.join().unwrap().is_err(), "B's open is an error");
+    assert!(b.join().unwrap(), "B's open is WrongKey"); // The exact error
     assert!(cur.raw().is_none(), "the current item stays absent");
     assert!(old.raw().is_none());
     assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
@@ -412,4 +463,59 @@ fn a_legacy_key_open_without_a_race_still_moves_the_key() {
     let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
     assert_eq!(v.legacy_key(), Some(LegacyKey::Moved));
     assert!(holds(&cur, &key) && old.raw().is_none());
+}
+
+/// A key-store vault keyed only under the legacy name; process B opens it with the legacy
+/// key and is held right after reading that item while `during` runs (process A). Returns B's
+/// answer, the directory, and the two items.
+#[allow(clippy::type_complexity)]
+fn legacy_open_racing(during: impl FnOnce(&Path, &Arc<MemoryKeyStore>, &Arc<MemoryKeyStore>)) -> (Result<Option<LegacyKey>, VaultFileError>, tempfile::TempDir, Arc<MemoryKeyStore>, Arc<MemoryKeyStore>) {
+    let d = tempfile::tempdir().unwrap();
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let mut v = VaultFile::create(d.path(), NewKey::KeyStore(&*old)).unwrap();
+    v.apply(vec![Change::Set { id: id(), value: sv(SECRET), keep_previous: false, changed: "2026-12-06".into() }]).unwrap();
+    drop(v);
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let gate = Arc::new(ReadThenWait { inner: old.clone(), reached: Mutex::new(Some(reached_tx)), go: Mutex::new(Some(go_rx)) });
+    let b = {
+        let (cur, dir) = (cur.clone(), d.path().to_path_buf());
+        std::thread::spawn(move || {
+            let ks = MigratingKeyStore::new(cur, gate);
+            VaultFile::open(&dir, Unlock::KeyStore(&ks)).map(|v| {
+                assert_eq!(v.get(&id()).unwrap().expose(), SECRET);
+                v.legacy_key()
+            })
+        })
+    };
+    reached_rx.recv().unwrap();
+    during(d.path(), &cur, &old);
+    go_tx.send(()).unwrap();
+    (b.join().unwrap(), d, cur, old)
+}
+
+/// Another window's harmless write (the file still kind 1) does not fail the
+/// open: it opens, copies nothing, and a later open moves the key.
+#[test]
+fn a_legacy_key_open_after_a_harmless_write_opens_and_moves_later() {
+    let (r, d, cur, old) = legacy_open_racing(|dir, _, old| {
+        let mut a = VaultFile::open(dir, Unlock::KeyStore(&**old)).unwrap();
+        a.apply(vec![Change::ForgetPrevious(id())]).unwrap();
+    });
+    assert_eq!(r.unwrap(), Some(LegacyKey::NotCopied));
+    assert!(cur.raw().is_none(), "nothing copied");
+    let key = old.raw().unwrap();
+    let v = VaultFile::open(d.path(), Unlock::KeyStore(&MigratingKeyStore::new(cur.clone(), old.clone()))).unwrap();
+    assert_eq!(v.legacy_key(), Some(LegacyKey::Moved));
+    assert!(holds(&cur, &key) && old.raw().is_none());
+}
+
+/// An item that appeared under the current name meanwhile (written without the
+/// lock, as the folder move does) is never overwritten by the legacy key.
+#[test]
+fn a_legacy_key_open_never_overwrites_a_current_item_that_appeared() {
+    let (r, _d, cur, old) = legacy_open_racing(|_, cur, _| cur.store(FOREIGN).unwrap());
+    assert_eq!(r.unwrap(), Some(LegacyKey::NotCopied));
+    assert!(holds(&cur, FOREIGN), "kept byte for byte");
+    assert!(old.raw().is_some(), "the legacy item is kept");
 }

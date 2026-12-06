@@ -39,8 +39,11 @@
 //!   unchanged and never interprets (a later build's, so they survive this build's writes).
 //!   Neither is written when empty, so an older build reads the file as before; one that
 //!   writes it drops both. Residual, stated: an unknown member's value passes through
-//!   `serde_json::Value`, which is not wiped. Stale temporary files of a write are removed
-//!   only by name (`.vault.bin*.tmp-<pid>-<hex>`, `~RF<hex>.TMP`), regular files only.
+//!   `serde_json::Value`, which is not wiped, so a later build puts no secret material in a
+//!   new top-level member; and a number outside the exact range of i64, u64 or f64 is not
+//!   kept byte for byte (a later build keeps such values in strings). Stale temporary files of a write are removed
+//!   only by name (`.vault.bin*.tmp-<pid>-<hex>`, `~RF<hex>.TMP`) and content (the vault
+//!   file's magic), regular files only.
 //! * The key's item of before the rename to Vault ([`crate::keystore::MigratingKeyStore`]):
 //!   [`VaultFile::open`] tries it when the current item is missing or does not open the
 //!   vault, and moves it to the current item once it opened the vault.
@@ -256,6 +259,10 @@ struct Plain {
     secrets: BTreeMap<String, Entry>,
 }
 
+/// `Plain`'s own member names: never a key of `Plain::other` (a name twice in the file makes
+/// it open by no means).
+const KNOWN_MEMBERS: [&str; 6] = ["generation", "id", "created", "store_leftover", "sealed", "secrets"];
+
 /// A byte buffer that is wiped on drop and wipes its old allocation whenever it grows.
 struct ZBuf(Vec<u8>);
 
@@ -382,6 +389,7 @@ fn key_from_item(item: &[u8]) -> Result<Key, VaultFileError> {
 
 /// Encrypt `plain` under `key` with `header`: the whole file's bytes.
 fn seal(key: &Key, header: &Header, plain: &Plain) -> Result<Vec<u8>, VaultFileError> {
+    debug_assert!(!KNOWN_MEMBERS.iter().any(|k| plain.other.contains_key(*k)), "an unknown member with a known name");
     let est = 64 + plain.secrets.iter().map(|(k, e)| k.len() + 2 * (e.v.len() + e.prev.as_ref().map_or(0, |p| p.len())) + 64).sum::<usize>();
     let mut buf = ZBuf::with_capacity(est + TAG_LEN);
     serde_json::to_writer(&mut buf, plain).map_err(|e| VaultFileError::Refused(format!("could not encode the vault file: {e}")))?;
@@ -461,11 +469,29 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<(
     res
 }
 
-/// The advisory lock taken around every write (`vault.lock`), released on drop.
-struct WriteLock(File);
+/// The advisory lock taken around every write (`vault.lock`), released on drop. A function
+/// that must run under it takes `&WriteLock` (a proof the caller holds it). Taking it again
+/// on the thread that holds it would block for ever (a second open file of one process):
+/// debug builds panic instead ([`WriteLock::take`]). So, while holding it, never call
+/// [`VaultFile::open`], `open_with_legacy`, [`VaultFile::settle_leftover`] or anything else
+/// that takes it; the conversions verify a pending
+/// file by `read_file`, `Header::parse` and `unseal`, not by opening it.
+pub(crate) struct WriteLock {
+    file: File,
+    #[cfg(debug_assertions)]
+    dir: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// The directories whose `vault.lock` this thread holds (debug builds: the guard above).
+    static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 impl WriteLock {
     fn take(dir: &Path) -> io::Result<WriteLock> {
+        #[cfg(debug_assertions)]
+        assert!(!HELD.with(|h| h.borrow().iter().any(|d| d == dir)), "vault.lock taken twice on one thread: it would block for ever");
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -482,7 +508,13 @@ impl WriteLock {
             let f = o.open(&path)?;
             f.lock()?;
             if names_same_file(&f, &path) {
-                return Ok(WriteLock(f));
+                #[cfg(debug_assertions)]
+                HELD.with(|h| h.borrow_mut().push(dir.to_path_buf()));
+                return Ok(WriteLock {
+                    file: f,
+                    #[cfg(debug_assertions)]
+                    dir: dir.to_path_buf(),
+                });
             }
         }
         Err(io::Error::other("the vault lock file keeps being replaced"))
@@ -519,7 +551,14 @@ pub(crate) fn names_same_file(f: &File, path: &Path) -> bool {
 
 impl Drop for WriteLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.file.unlock();
+        #[cfg(debug_assertions)]
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(i) = h.iter().position(|d| *d == self.dir) {
+                h.swap_remove(i);
+            }
+        });
     }
 }
 
@@ -550,6 +589,16 @@ pub enum LegacyKey {
     /// It opened the vault; the item under the new service exists, does not open it, and
     /// was left as it is (so was the legacy one).
     Mismatch,
+}
+
+/// [`VaultFile::on_disk_now`]'s answer.
+enum OnDisk {
+    /// The file this handle loaded.
+    Same,
+    /// Written since, still a key-store vault.
+    Written,
+    /// Another kind, gone, or unreadable.
+    Other,
 }
 
 /// A vault file as read by [`VaultFile::open`]: its bytes, parsed header and stamp.
@@ -718,13 +767,28 @@ impl VaultFile {
                     v.legacy = Some(LegacyKey::Mismatch);
                     return Ok(v);
                 }
-                // Under the lock, the file read again: another process may have turned this
-                // vault into a passphrase vault (and deleted the old items) since it was read.
-                // The key is copied only to the vault it opened.
+                // Under the lock, the file and the current item read again:
+                // another process may have turned this vault into a passphrase vault (and
+                // deleted the old items) since it was read: fail closed. Another write that
+                // left it a key-store vault, or an item now under the current name (the folder
+                // move writes it without this lock): open, copy nothing; a later open moves it.
                 let _lock = WriteLock::take(dir)?;
-                if !v.unchanged_on_disk() {
-                    log::info!("vault: the vault file changed while it was opened with the keyring item \"{}\"; nothing is copied", crate::keystore::LEGACY_SERVICE);
-                    return Err(VaultFileError::WrongKey);
+                match v.on_disk_now() {
+                    OnDisk::Same => {}
+                    OnDisk::Written => {
+                        log::info!("vault: the vault file was written by another process while it was opened with the keyring item \"{}\"; the key is copied at a later open", crate::keystore::LEGACY_SERVICE);
+                        v.legacy = Some(LegacyKey::NotCopied);
+                        return Ok(v);
+                    }
+                    OnDisk::Other => {
+                        log::info!("vault: the vault file changed while it was opened with the keyring item \"{}\"; nothing is copied", crate::keystore::LEGACY_SERVICE);
+                        return Err(VaultFileError::WrongKey);
+                    }
+                }
+                if !matches!(ks.load(), Ok(None)) {
+                    log::info!("vault: the keyring item \"{}\" was written or could not be read while the vault was opened with \"{}\"; nothing is copied", crate::keystore::SERVICE, crate::keystore::LEGACY_SERVICE);
+                    v.legacy = Some(LegacyKey::NotCopied);
+                    return Ok(v);
                 }
                 v.legacy = Some(if crate::keystore::move_legacy(ks, legacy, &old, !keep_legacy) {
                     if keep_legacy { LegacyKey::Copied } else { LegacyKey::Moved }
@@ -737,18 +801,21 @@ impl VaultFile {
         }
     }
 
-    /// Is `vault.bin` still the file this handle loaded, a key-store vault? Any doubt (gone,
-    /// unreadable, another stamp, another header) is no.
-    fn unchanged_on_disk(&self) -> bool {
-        let Ok(mut f) = ferrum_platform::private::open_private_read(&self.dir.join(VAULT_FILE)) else { return false };
-        if stamp_of(&f).ok() != Some(self.stamp) {
-            return false;
-        }
+    /// `vault.bin` now, against what this key-store handle loaded. Any doubt (gone,
+    /// unreadable, another header) is [`OnDisk::Other`].
+    fn on_disk_now(&self) -> OnDisk {
+        let Ok(mut f) = ferrum_platform::private::open_private_read(&self.dir.join(VAULT_FILE)) else { return OnDisk::Other };
+        let Ok(stamp) = stamp_of(&f) else { return OnDisk::Other };
         let mut b = Vec::with_capacity(64);
         if (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b).is_err() {
-            return false;
+            return OnDisk::Other;
         }
-        matches!(Header::parse(&b), Ok((h, _)) if h.kind == KeyKind::KeyStore && h == self.header)
+        match Header::parse(&b) {
+            Ok((h, _)) if h.kind == KeyKind::KeyStore && h == self.header => {
+                if stamp == self.stamp { OnDisk::Same } else { OnDisk::Written }
+            }
+            _ => OnDisk::Other,
+        }
     }
 
     /// Does the key-store item `item` open the vault file in `dir`, or its pending
@@ -1105,7 +1172,7 @@ mod tests {
         let dir = d.path().to_path_buf();
         let waiter = std::thread::spawn(move || {
             let l = WriteLock::take(&dir).unwrap();
-            let held = l.0.metadata().unwrap();
+            let held = l.file.metadata().unwrap(); // The field is named now
             let now = std::fs::symlink_metadata(dir.join(LOCK_FILE));
             now.is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()))
         });
@@ -1152,5 +1219,24 @@ mod abandon_tests {
         std::fs::write(d.path().join(VAULT_FILE), b"x").unwrap();
         abandon_if_absent(d.path(), &ks);
         assert!(!ks.0.load(Ordering::SeqCst), "there: kept");
+    }
+
+    /// Taking `vault.lock` a second time on one thread (which would block for
+    /// ever) is caught in debug builds instead.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn taking_the_vault_lock_twice_on_one_thread_is_caught() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _held = WriteLock::take(&dir).unwrap();
+            let second = std::panic::catch_unwind(|| WriteLock::take(&dir).map(drop));
+            let _ = tx.send(second.is_err());
+        });
+        let caught = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(caught, Ok(true), "a second take panics instead of blocking");
+        // Another thread (another window, in tests) still takes it once the first is dropped.
+        let _again = WriteLock::take(d.path()).unwrap();
     }
 }

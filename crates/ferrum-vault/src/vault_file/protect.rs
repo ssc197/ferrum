@@ -4,11 +4,19 @@
 //! stale temporary files. The mark lives only inside the ciphertext; no log line, error or
 //! `Debug` output carries a fingerprint or an item's value: items are named by
 //! [`KeyStore::name`].
+//!
+//! `vault.lock`: the functions that run under it take `&WriteLock` (proof the caller holds
+//! it); [`VaultFile::settle_leftover`] takes it itself, so it must not be called while it is
+//! held (debug builds panic, see `WriteLock`). For the conversions: the
+//! "verify by opening" step reads the pending file with `read_file`, `Header::parse` and
+//! `unseal` under the lock; it never calls `VaultFile::open` or `open_with`, which take it.
 
 use std::io;
 use std::path::Path;
 
-use super::{KeyKind, VaultFile, VaultFileError, WriteLock, key_to_item};
+use std::io::Read;
+
+use super::{KeyKind, MAGIC, VaultFile, VaultFileError, WriteLock, key_to_item};
 use crate::keystore::KeyStore;
 
 /// The most fingerprints a mark holds: an earlier one and the one "off" adds.
@@ -88,12 +96,13 @@ impl VaultFile {
         if !self.has_leftover() {
             return Ok(Leftover::None);
         }
-        let _lock = WriteLock::take(&self.dir)?;
-        self.settle_locked(ks)
+        let held = WriteLock::take(&self.dir)?;
+        self.settle_locked(&held, ks)
     }
 
-    /// [`VaultFile::settle_leftover`] with `vault.lock` held by the caller (a conversion).
-    pub(crate) fn settle_locked(&mut self, ks: &dyn KeyStore) -> Result<Leftover, VaultFileError> {
+    /// [`VaultFile::settle_leftover`] with `vault.lock` held by the caller (a conversion):
+    /// `_held` is the proof.
+    pub(crate) fn settle_locked(&mut self, _held: &WriteLock, ks: &dyn KeyStore) -> Result<Leftover, VaultFileError> {
         self.reload_if_changed()?;
         if !self.has_leftover() {
             return Ok(Leftover::None);
@@ -174,6 +183,14 @@ impl VaultFile {
     }
 }
 
+/// Does the regular file at `path` (opened without following a link, checked on the open
+/// handle) begin with the vault file's magic? Only those four bytes are read.
+fn starts_with_magic(path: &Path) -> bool {
+    let Ok(f) = ferrum_platform::private::open_private_read(path) else { return false };
+    let mut b = Vec::with_capacity(MAGIC.len());
+    f.take(MAGIC.len() as u64).read_to_end(&mut b).is_ok() && b == MAGIC
+}
+
 /// Is `name` one of Ferrum's own temporary names: `.vault.bin<.suffix>?.tmp-<pid>-<hex>`
 /// ([`super::write_atomic`]) or `~RF<hex>.TMP` (`ReplaceFileW`'s backup)?
 fn is_stale_name(name: &str) -> bool {
@@ -193,11 +210,13 @@ fn is_stale_name(name: &str) -> bool {
     digits(pid, |b| b.is_ascii_digit()) && digits(rnd, |b| b.is_ascii_hexdigit())
 }
 
-/// Under `vault.lock` (held by the caller): remove `.vault.bin*.tmp-*` and `~RF*.TMP` regular files in `dir`
-/// (not followed, not recursive). Returns how many. One written before "on" is an older
-/// copy under the old key. A file that cannot be removed is logged and left.
+/// Under `vault.lock` (`_held`: the caller holds it): remove `.vault.bin*.tmp-*` and `~RF*.TMP` regular files in `dir`
+/// (not followed, not recursive) whose first four bytes are the vault file's magic. Returns how many. One written before "on" is an older
+/// copy under the old key. Any other file with such a name is kept: `connections.json`
+/// and `folders.json` are written without this lock, and a half-failed `ReplaceFileW` can
+/// leave the only copy of one under a `~RF` name. A file that cannot be removed is logged and left.
 #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] // the conversions of 5.6 use it
-pub(crate) fn remove_stale_temporaries(dir: &Path) -> usize {
+pub(crate) fn remove_stale_temporaries(dir: &Path, _held: &WriteLock) -> usize {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     let mut n = 0;
     for e in rd.flatten() {
@@ -210,6 +229,10 @@ pub(crate) fn remove_stale_temporaries(dir: &Path) -> usize {
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_file() => {}
             _ => continue,
+        }
+        if !starts_with_magic(&path) {
+            log::info!("vault: {name} has a temporary file's name but is not a vault file; it is kept");
+            continue;
         }
         match std::fs::remove_file(&path) {
             Ok(()) => n += 1,
@@ -250,8 +273,12 @@ pub mod test_hooks {
         super::marked(&v.plain.store_leftover, &super::fingerprint(item))
     }
 
-    /// Write `value` as the plaintext member `name` (what a newer build would write).
+    /// Write `value` as the plaintext member `name` (what a newer build would write). A
+    /// known member's name is refused: the file would hold it twice and open by no means.
     pub fn write_member(v: &mut VaultFile, name: &str, value: serde_json::Value) -> Result<(), VaultFileError> {
+        if super::super::KNOWN_MEMBERS.contains(&name) {
+            return Err(VaultFileError::Refused(format!("{name} is a known member")));
+        }
         let _lock = WriteLock::take(&v.dir)?;
         v.reload_if_changed()?;
         let mut next = v.plain.clone();
@@ -269,7 +296,7 @@ pub mod test_hooks {
 
     /// [`super::remove_stale_temporaries`] under `vault.lock`.
     pub fn remove_stale_temporaries(dir: &Path) -> usize {
-        let _lock = WriteLock::take(dir).expect("lock");
-        super::remove_stale_temporaries(dir)
+        let held = WriteLock::take(dir).expect("lock");
+        super::remove_stale_temporaries(dir, &held)
     }
 }
