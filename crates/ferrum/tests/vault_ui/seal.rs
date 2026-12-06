@@ -1210,7 +1210,7 @@ fn each_kind(e: &Env) -> Vec<(String, String, String)> {
     let ws2 = ws.clone();
     reseal(e, move |c| {
         c.ca.insert(ca_path, ferrum_vault::openapi::sha256_hex(b"the CA the user confirmed"));
-        c.folders.insert(ws2, seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+        c.folders.insert(ws2, seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: vec!["catalogs/*/stage".into()] }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
     });
     // folders.json: the switch, not the grant; a switch only the file has
     let mut f = Folders::default();
@@ -1288,7 +1288,7 @@ fn the_missing_file_row_says_what_each_answer_does() {
     seed_stage(&e);
     let ws = e.ws.to_string_lossy().to_string();
     reseal(&e, move |c| {
-        c.folders.insert(ws, seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+        c.folders.insert(ws, seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: vec!["catalogs/*/stage".into()] }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
     });
     let _ = std::fs::remove_file(folders_path(&e));
     let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}", unlock(), dump(&e, "a.json"));
@@ -1485,7 +1485,7 @@ fn an_unreadable_folders_file_says_its_grants_are_written_back() {
     let ws = e.ws.to_string_lossy().to_string();
     let w = ws.clone();
     reseal(&e, move |c| {
-        c.folders.insert(w, seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+        c.folders.insert(w, seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: vec!["catalogs/*/stage".into()] }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
     });
     std::fs::write(folders_path(&e), b"[1,").unwrap();
     let s = format!(

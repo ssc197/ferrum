@@ -1914,6 +1914,7 @@ mod tests {
             treated_as_read: false,
             auth_fact: "zz-card-auth".into(),
             reason: Some("zz-card-reason".into()),
+            added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
         }
     }

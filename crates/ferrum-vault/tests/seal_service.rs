@@ -881,14 +881,15 @@ fn a_read_grant_on_in_the_copy_but_off_in_folders_json_is_off() {
     };
     let mut copy = Sealed::default();
     copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
-    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    copy.instances.insert(STAGE.into(), Default::default()); // (a grant covers the instances it was given for; was no instance)
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], covered: [("catalogs/*/stage".to_string(), [STAGE.to_string()].into())].into(), grants: vec!["catalogs/*/stage".into()] }); // (a grant covers the instances it was given for; was no covered member)
     let mut folders = Folders::default();
     folders.set_on("/w", "catalogs", true);
     let (_, eff) = seal::effective(&copy, &files, &folders);
     assert!(eff.0["/w"].reads.is_empty(), "{eff:?}");
     folders.0.get_mut("/w").unwrap().reads.insert("catalogs/*/stage".into(), Reads::Allow);
     let (_, eff) = seal::effective(&copy, &files, &folders);
-    assert_eq!(eff.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "on where both say on");
+    assert_eq!(eff.read_grant("/w", &reference(STAGE)), Some(Reads::Allow), "on where both say on"); // (a grant covers the instances it was given for; was eff.0["/w"].reads.get("catalogs/*/stage"): the model now holds the covered references, not the pattern)
 }
 
 /// Without any vault, a connection that needs no key is tested from the files as in 0.1.
@@ -993,7 +994,7 @@ fn a_sealed_folder_with_an_oversized_file_entry_is_off() {
     };
     let mut copy = Sealed::default();
     copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
-    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: vec!["catalogs/*/stage".into()] }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
     let mut folders = Folders::default();
     folders.set_on("/w", "catalogs", true);
     folders.0.get_mut("/w").unwrap().reads.insert("catalogs/*/stage".into(), Reads::Allow);
@@ -1525,7 +1526,7 @@ fn restore_writes_back_a_grant_its_row_listed() {
     let files = f.folders();
     assert_eq!(files.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "{files:?}");
     assert!(files.is_on("/w", "catalogs"));
-    assert_eq!(f.effective().1.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow));
+    assert_eq!(f.effective().1.read_grant("/w", &reference(STAGE)), Some(Reads::Allow)); // (a grant covers the instances it was given for; was f.effective().1.0["/w"].reads.get("catalogs/*/stage"): the model now holds the covered references, not the pattern)
     assert!(f.drift().is_empty());
 }
 
@@ -2146,7 +2147,7 @@ fn a_missing_folders_file_is_listed_and_restore_says_what_it_left_off() {
     let files = f.folders();
     assert_eq!(files.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "written back by its row: {files:?}");
     assert!(!files.is_on("/w", "catalogs"), "the switch has no row: written off");
-    assert_eq!(f.effective().1.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow));
+    assert_eq!(f.effective().1.read_grant("/w", &reference(STAGE)), Some(Reads::Allow)); // (a grant covers the instances it was given for; was f.effective().1.0["/w"].reads.get("catalogs/*/stage"): the model now holds the covered references, not the pattern)
     let notices = f.notices();
     assert_eq!(notices.iter().filter(|n| n.contains("were not restored") || n.contains("was not restored")).cloned().collect::<Vec<_>>(), [left_off(1)], "{notices:?}");
     assert!(notices.iter().any(|n| n == RESTORED), "nothing left to review: {notices:?}");
@@ -3429,4 +3430,186 @@ fn the_open_never_takes_an_on_from_the_file() {
     r.f.unlock();
     check(&mut r, "after a restart");
     assert!(r.a.requests().is_empty());
+}
+
+// ------------------------------------------- a grant covers what it was given for
+
+const TST: &str = "catalogs/catalog/tst";
+const BILLING: &str = "catalogs/billing/tst";
+const LEGAL: &str = "catalogs/legal/tst";
+const PAIR2: [(&str, &str); 2] = [("public_key", "pk-zq7canary-2-0123456789"), ("secret_key", "sk-zq7canary-2-0123456789")];
+
+impl Fx {
+    /// A `fetch` GET of `conn` by the agent in "/w".
+    fn agent_read(&mut self, conn: &str) -> HubReply {
+        static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5_000_000);
+        let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": {"connection": conn, "method": "GET", "path": "/echo"}}});
+        let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call };
+        match self.run(Command::HubCall(Box::new(c))) {
+            Ok(Outcome::Hub(r)) => r,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// The read of `conn` asks: its card.
+    fn read_card(&mut self, conn: &str) -> CardFacts {
+        match self.agent_read(conn) {
+            HubReply::NeedsCard(c) => *c,
+            o => panic!("{conn}: expected a card, got {o:?}"),
+        }
+    }
+
+    /// The read of `conn` runs without a card (whatever the fake server answers).
+    fn reads_without_card(&mut self, conn: &str) -> bool {
+        matches!(self.agent_read(conn), HubReply::Result(_))
+    }
+
+    fn covered(&self, folder: &str, pattern: &str) -> std::collections::BTreeSet<String> {
+        self.copy().folders.get(folder).and_then(|f| f.covered.get(pattern)).cloned().unwrap_or_default()
+    }
+}
+
+/// The rig with `catalogs/catalog/tst` sealed and keyed, on for "/w", and its reads allowed on a
+/// card (the grant `catalogs/*/tst`, covering that instance).
+fn tst_granted() -> Rig {
+    let mut r = rig();
+    r.f.run(save_i(TST, &PAIR2)).unwrap();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let c = r.f.read_card(TST);
+    r.f.run(Command::HubDecide { call: c.call, decision: CardDecision::AllowReadsInFolder }).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]));
+    r
+}
+
+/// The copy as an earlier build wrote it: read grants without covered lists.
+fn as_an_older_build_wrote_it(f: &Fx) {
+    let mut v = f.vault();
+    v.edit_sealed(|s| {
+        for x in s.folders.values_mut() {
+            x.covered.clear();
+        }
+    })
+    .unwrap();
+    assert!(f.copy().folders["/w"].covered.is_empty());
+}
+
+/// A grant of a copy written before this build covers the instances sealed when this build first
+/// opens the copy (one vault write at the open), whatever is sealed then accepted as it is (here
+/// an instance the older build added after the grant); an instance added after that asks first.
+#[test]
+fn an_old_grant_covers_what_existed_at_the_first_open() {
+    let mut r = tst_granted();
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let want: std::collections::BTreeSet<String> = [TST, BILLING].iter().map(|s| s.to_string()).collect();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), want, "recorded at the open");
+    r.f.run(save_i(LEGAL, &PAIR2)).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), want, "the next write adds nothing");
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.reads_without_card(BILLING), "sealed at the first open: accepted as it is");
+    assert!(r.f.read_card(LEGAL).added_after_grant, "added after the first open: asks first");
+}
+
+/// The write that records the old grants' lists fails: they cover nothing until it is written
+/// (fail closed), the user is told, and the user's next command writes it; nothing added in
+/// between is covered.
+#[test]
+fn a_failed_record_of_old_grants_asks_first_until_written() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    test_fail_deferred_writes(&r.f.root(), 1);
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders["/w"].covered.is_empty(), "nothing recorded");
+    let c = r.f.read_card(TST);
+    assert!(!c.added_after_grant, "not recorded is not \"added later\": {c:?}");
+    assert!(r.f.notices().iter().any(|n| n.starts_with(GRANTS_NOT_RECORDED)), "{:?}", r.f.notices());
+    // an agent's call writes nothing: still not recorded
+    assert!(r.f.copy().folders["/w"].covered.is_empty());
+    // the user's next command records them, then adds an instance: not covered
+    r.f.run(Command::Load).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]));
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.read_card(BILLING).added_after_grant);
+}
+
+/// Restore writes `folders.json` (and `connections.json`) only: the lists stay in the copy.
+#[test]
+fn restore_keeps_the_covered_lists() {
+    let mut r = tst_granted();
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    let before = r.f.copy();
+    r.f.edit_files(|c| c.instance_mut(&reference(TST)).unwrap().label = Some("edited".into()));
+    r.f.edit_folders(|f| {
+        f.0.get_mut("/w").unwrap().reads.insert(BILLING.into(), Reads::Allow);
+    });
+    let d = r.f.drift();
+    assert!(!d.is_empty());
+    r.f.run(Command::RestoreSettings { seen: seal::drift_digest(&d) }).unwrap();
+    assert_eq!(r.f.copy(), before, "the copy is not written by Restore");
+    assert!(!r.f.folders().0["/w"].reads.contains_key(BILLING), "{:?}", r.f.folders());
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.read_card(BILLING).added_after_grant);
+}
+
+/// Confirm keeps each kept grant's list: an instance it seals now is not in it.
+#[test]
+fn confirm_keeps_the_covered_lists() {
+    let mut r = tst_granted();
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    r.f.edit_files(|c| {
+        c.instance_mut(&reference(TST)).unwrap().label = Some("edited".into());
+        c.upsert_instance(Instance::new(&reference(LEGAL))).unwrap();
+    });
+    r.f.confirm_shown();
+    assert!(r.f.copy().instances.contains_key(LEGAL), "confirmed");
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]));
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.read_card(BILLING).added_after_grant);
+}
+
+/// An instance removed from `connections.json` outside Ferrum and confirmed gone leaves the
+/// grant's list in that write; added again under the same name, it is a new instance and asks.
+#[test]
+fn an_instance_confirmed_gone_asks_first_when_added_again() {
+    let mut r = tst_granted();
+    r.f.edit_files(|c| {
+        c.remove_instance(&reference(TST));
+    });
+    r.f.confirm_shown();
+    assert!(!r.f.copy().instances.contains_key(TST));
+    assert!(r.f.covered("/w", "catalogs/*/tst").is_empty(), "{:?}", r.f.copy().folders);
+    r.f.run(save_i(TST, &PAIR2)).unwrap();
+    assert!(r.f.read_card(TST).added_after_grant);
+}
+
+/// The same through the recorded removal: a keyless instance deleted while the vault is locked
+/// (recorded, written at the open), the write of that record failing, then added again (the
+/// command's copy has the record taken out): a new instance, which asks.
+#[test]
+fn an_instance_deleted_while_locked_asks_first_when_added_again() {
+    let a = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    let mut t = catalogs(&a.origin());
+    t.name = "open".into();
+    t.auth = ferrum_vault::model::Auth::None;
+    f.run(save_t(t)).unwrap();
+    f.run(save_i("open/catalog/tst", &[])).unwrap();
+    f.run(folder("open", true)).unwrap();
+    let c = f.read_card("open/catalog/tst");
+    f.run(Command::HubDecide { call: c.call, decision: CardDecision::AllowReadsInFolder }).unwrap();
+    assert!(f.reads_without_card("open/catalog/tst"));
+    f.run(Command::Lock).unwrap();
+    f.run(Command::DeleteInstances { references: vec![reference("open/catalog/tst")] }).unwrap();
+    test_fail_deferred_writes(&f.root(), 1);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(f.copy().instances.contains_key("open/catalog/tst"), "the removal is not written yet");
+    f.run(save_i("open/catalog/tst", &[])).unwrap();
+    assert!(f.covered("/w", "open/*/tst").is_empty(), "{:?}", f.copy().folders);
+    assert!(f.read_card("open/catalog/tst").added_after_grant);
 }

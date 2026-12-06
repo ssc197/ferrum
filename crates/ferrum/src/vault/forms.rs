@@ -1638,7 +1638,7 @@ mod tests {
         for r in refs {
             connections.upsert_instance(Instance::new(&Reference::parse(r).unwrap())).unwrap();
         }
-        Snapshot { rev: 1, connections, folders: Folders::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // The new Snapshot field
+        Snapshot { rev: 1, connections, folders: Folders::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // The new Snapshot field //
     }
 
     fn empty() -> Snapshot {

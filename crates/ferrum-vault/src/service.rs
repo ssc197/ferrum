@@ -95,6 +95,10 @@ pub struct Snapshot {
     pub rev: u64,
     pub connections: Connections,
     pub folders: Folders,
+    /// Each read grant on in both the copy and `folders.json`, by folder: the references it
+    /// reads without asking (`seal::covered_lists`). Empty while the vault is
+    /// not open.
+    pub covered: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     pub vault: VaultState,
     pub kind: Option<KeyKind>,
     /// A vault made by Start Over in another window waits for the user's Unlock (the vault is
@@ -673,6 +677,9 @@ pub struct CardFacts {
     pub auth_fact: String,
     /// The agent's words, as given and masked (the app reveals them).
     pub reason: Option<String>,
+    /// A read that asks only because this instance was added after the folder's reads grant
+    /// was given (a grant covers the instances it was given for).
+    pub added_after_grant: bool,
     /// "Always Allow Reads" is offered: a read in an environment that is not protected.
     pub offer_reads_grant: bool,
 }
@@ -910,7 +917,7 @@ fn read_by_rule(p: &Prepared, folders: &Folders, folder: &str, r: &Reference) ->
 /// The request card's facts of the prepared request `p`, the `HubCall`
 /// `call`. Every text that can hold the agent's words (the headers it set, the body, the reason)
 /// goes through the engine's masker, though the secret check refused any key in the request.
-fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArgs, engine: &Engine) -> CardFacts {
+fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArgs, engine: &Engine, added_after_grant: bool) -> CardFacts {
     let masker = engine.masker();
     let mask = |s: &str| masker.mask_text(s).0;
     let reference = r.to_string();
@@ -960,6 +967,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         treated_as_read: read && p.method == "POST",
         auth_fact,
         reason: a.reason.as_deref().map(mask),
+        added_after_grant: added_after_grant && read && !p.protected,
         offer_reads_grant: read && !p.protected,
     }
 }
@@ -1499,9 +1507,8 @@ fn take_recorded(c: &mut Sealed, deferred: &[Deferred]) {
                 }
             }
             Deferred::AgentModeOff => c.agent_mode = false,
-            Deferred::Instance(r) => {
-                c.instances.remove(&r.to_string());
-            }
+            // out of every grant's covered list too
+            Deferred::Instance(r) => c.remove_instance(&r.to_string()),
         }
     }
     c.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
@@ -2121,6 +2128,7 @@ impl State {
         let mut previous = BTreeSet::new();
         let mut drift = Vec::new();
         let mut agent_mode = None;
+        let mut covered = BTreeMap::new();
         // the copy as commands read it (the records taken out), so the list a Confirm or a
         // Restore is checked against is the one shown
         let view = self.copy_now();
@@ -2133,11 +2141,15 @@ impl State {
             }
             let keyed: BTreeSet<String> = v.ids().filter_map(|id| id.conn_parts().map(|(r, _)| r.to_string())).collect();
             drift = self.drift_now(view.as_ref(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok()).rows;
+            if let Some(c) = &view {
+                covered = seal::covered_lists(c, &self.folders);
+            }
         }
         Snapshot {
             rev: self.rev,
             connections: self.conns.clone(),
             folders: self.folders.clone(),
+            covered,
             vault: self.vault_state(),
             kind: self.kind,
             elsewhere: self.elsewhere,
@@ -2494,7 +2506,7 @@ impl State {
             Ok(Some((id, generation, created))) => {
                 if self.accept(id, generation, created, false).is_err() {
                     self.close_vault();
-                } else if !self.deferred.is_empty() && !self.agent_call {
+                } else if (!self.deferred.is_empty() || self.grants_to_record()) && !self.agent_call {
                     // never on an agent's command: the user's next one writes it
                     let _ = self.apply_deferred();
                 }
@@ -2620,7 +2632,7 @@ impl State {
         self.probe_if_pending();
         // A deferred list that did not reach vault.bin is tried again at every command of the
         // user's (never an agent's: no vault write it did not ask for).
-        if self.deferred_failed.is_some() && !self.deferred.is_empty() && !self.agent_call {
+        if ((self.deferred_failed.is_some() && !self.deferred.is_empty()) || self.grants_to_record()) && !self.agent_call {
             let _ = self.apply_deferred();
         }
     }
@@ -3213,7 +3225,9 @@ impl State {
         match copy {
             Some(Some(mut c)) => {
                 for r in refs {
-                    c.instances.remove(&r.to_string());
+                    // out of every grant's covered list too: the same reference added again is a
+                    // new instance
+                    c.remove_instance(&r.to_string());
                 }
                 self.remove_secrets_sealed(refs, Some(c))
             }
@@ -3324,6 +3338,11 @@ fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>,
                 *g = n;
             }
         }
+        // a grant's covered list follows its pattern and its instances
+        f.covered = std::mem::take(&mut f.covered)
+            .into_iter()
+            .map(|(g, refs)| (renamed_pattern(&g, template, project, to_template).unwrap_or(g), refs.into_iter().map(renamed).collect()))
+            .collect();
     }
 }
 
@@ -3339,6 +3358,13 @@ impl State {
             take_recorded(c, &self.deferred);
         }
         copy
+    }
+
+    /// The open vault's copy has read grants whose covered list is not recorded yet (a copy
+    /// written by an earlier build, or by an older build since): `apply_deferred` records
+    /// them.
+    fn grants_to_record(&self) -> bool {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed()).is_some_and(Sealed::has_uncovered_grants)
     }
 
     /// The copy as `vault.bin` holds it, without the records still waiting for it (only the
@@ -3584,6 +3610,13 @@ impl State {
         if let Some(c) = &mut copy {
             take_recorded(c, &deferred);
         }
+        // The read grants of a copy written before this build get their covered
+        // list in this write: the instances sealed now (after the records above). Until it is
+        // written they cover nothing (`seal::effective`), so a failed write asks first.
+        let recording = copy.as_ref().is_some_and(Sealed::has_uncovered_grants);
+        if let Some(c) = &mut copy {
+            c.cover_old_grants();
+        }
         let ids: Vec<SecretId> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
             g.vault
@@ -3614,6 +3647,14 @@ impl State {
                 Ok(())
             }
             Err(e) => {
+                if recording {
+                    self.notice(format!("{GRANTS_NOT_RECORDED} {}", e.message));
+                }
+                if deferred.is_empty() && self.deferred.is_empty() {
+                    // only the grants' lists: tried again at the user's next command (and any
+                    // vault write records them: `seal::keep_covered`)
+                    return Err(fail(e.code, format!("{GRANTS_NOT_RECORDED} {}", e.message)));
+                }
                 // Kept whole, shown, and tried again before any other vault write.
                 let mut back = deferred;
                 back.append(&mut self.deferred);
@@ -4007,7 +4048,7 @@ impl State {
             if self.cards.len() >= MAX_CARDS {
                 return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
             }
-            let facts = card_facts(id, &prepared, &r, t, a, &engine);
+            let facts = card_facts(id, &prepared, &r, t, a, &engine, seal::added_after_grant(copy, &self.folders, folder, &r));
             let credentials = credentials(&target);
             let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
             self.cards.insert(id, waiting);
@@ -4121,11 +4162,10 @@ impl State {
                 return err(ToolCode::Denied, NO_GRANT);
             }
             let mut c = copy;
-            let f = c.folders.entry(w.folder.clone()).or_default();
-            let added = !f.grants.contains(&pattern);
-            if added {
-                f.grants.push(pattern.clone());
-            }
+            let added = !c.folders.get(&w.folder).is_some_and(|f| f.grants.contains(&pattern));
+            // Given, or given again: it covers every instance it matches now, those added since
+            // it was first given included.
+            c.give_grant(&w.folder, &pattern);
             // The copy first: a grant only folders.json holds is never honoured anyway, and one
             // only the copy holds is off (effective needs both) and goes back out of it.
             if let Err(e) = self.write_copy(c) {
@@ -4146,6 +4186,7 @@ impl State {
                         v.edit_sealed(|s| {
                             if let Some(f) = s.folders.get_mut(&folder) {
                                 f.grants.retain(|g| *g != pattern);
+                                f.covered.remove(&pattern);
                                 if f.on.is_empty() && f.grants.is_empty() {
                                     s.folders.remove(&folder);
                                 }
@@ -4274,6 +4315,9 @@ fn discard_stamp(root: &Path) -> String {
 
 /// The deferred list did not reach `vault.bin`.
 const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not written yet; Ferrum tries again before the next change:";
+/// The vault write that records which instances the read grants of a vault written before
+/// earlier build cover failed: until it is written, those reads ask on a card.
+pub const GRANTS_NOT_RECORDED: &str = "Reads you allowed for a folder before this version ask first until Ferrum records them in the vault; it tries again at your next action:";
 /// A vault with another id than the one this run had open.
 pub const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
 /// `vault.bin` disappeared while this run had it.
