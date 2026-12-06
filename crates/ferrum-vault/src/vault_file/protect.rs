@@ -69,6 +69,12 @@
 //!
 //! ## For the later tasks
 //!
+//! * The service, for "off": run `settle_leftover` before "off" when
+//!   `has_leftover()` (it clears records of items that are gone, which "off" itself can do
+//!   only when it reads every name); map `ForeignItem { legacy }` and a wrong passphrase
+//!   (`WrongKey` from step 0) to the app's texts; on `Reopen` after "off", open again from the
+//!   store (the file's header decides); pass `both_names` exactly when the folder in use is
+//!   `connections/`.
 //! * Turning it off: reuse this structure: the lock token held throughout, the
 //!   verify of `verify_pending` with its header check, the pending-file test after a commit
 //!   error, the read-back with `Reopen`. Its cleanup deletes the store item the command wrote
@@ -199,7 +205,8 @@ fn verify_with(pending: &Path, key: Key, written: &Header, next: &Plain) -> Resu
 
 /// After a failure of "off" in step 4, 5 or the commit: the store item this switch wrote is
 /// deleted only while it still holds K2 (`item`) or what the store gave back right after
-/// this switch's write (`back`, a store that changed the value). An item another process
+/// this switch's write (`back`, a store that changed the value) when that is not a valid
+/// vault key (a garbled write; a valid key is another vault's and is left). An item another process
 /// changed meanwhile is left and named in the log. Reading and deleting are two calls to the
 /// store, not one atomic step (a stated residual). With both names, `BothItems::abandon`
 /// puts each name back as it was, again only while it still holds K2. Then the pending and
@@ -208,7 +215,7 @@ fn undo_off(dir: &Path, ks: &dyn KeyStore, both: Option<&BothItems>, item: &[u8]
     match both {
         Some(b) => b.abandon(),
         None => match ks.load() {
-            Ok(Some(now)) if same(&now, item) || back.is_some_and(|b| same(&now, b)) => match ks.delete() {
+            Ok(Some(now)) if same(&now, item) || back.is_some_and(|b| same(&now, b) && key_from_item(b).is_err()) => match ks.delete() {
                 Ok(_) => log::info!("vault: the keyring item {} written by the refused switch was deleted", ks.name()),
                 Err(e) => log::warn!("vault: the keyring item {} written by the refused switch could not be deleted ({e}); the next Unlock deletes it", ks.name()),
             },
@@ -251,6 +258,11 @@ fn commit(pending: &Path, target: &Path) -> std::io::Result<()> {
         if test_hooks::take_commit_reports_failure() {
             ferrum_platform::fsx::replace_durable(pending, target)?;
             return Err(std::io::Error::other("the commit answered a failure after it happened (test)"));
+        }
+        if test_hooks::take_commit_recreates_pending() {
+            ferrum_platform::fsx::replace_durable(pending, target)?;
+            std::fs::write(pending, b"not a vault file")?;
+            return Err(std::io::Error::other("the commit answered a failure; a file took the pending name (test)"));
         }
     }
     ferrum_platform::fsx::replace_durable(pending, target)
@@ -504,6 +516,7 @@ impl VaultFile {
             log::warn!("vault: the keyring item {} holds a key that is not this vault's; the passphrase stays", ks.name());
             return Err(VaultFileError::ForeignItem { legacy: false });
         }
+        let mut held_now: Vec<String> = cur.as_ref().map(|v| fingerprint(v)).into_iter().collect();
         drop(cur);
         let legacy = if both_names { ks.legacy() } else { None };
         if let Some(l) = legacy {
@@ -512,13 +525,23 @@ impl VaultFile {
                 log::warn!("vault: the keyring item {} holds a key that is not this vault's; the passphrase stays", l.name());
                 return Err(VaultFileError::ForeignItem { legacy: true });
             }
+            held_now.extend(old.as_ref().map(|v| fingerprint(v)));
         }
-        // 1. K2's fingerprint added to the mark (an earlier one stays), still under P.
+        // 1. K2's fingerprint added to the mark (an earlier one stays), still under P. When step
+        // 0 read every name that could hold a marked item (both names, or no legacy name), a
+        // fingerprint that no item read holds records an item that is gone (settle's rule): it
+        // is dropped in this same write.
+        let every_name_read = both_names || ks.legacy().is_none();
         let k2: Key = Zeroizing::new(random()?);
         let item = key_to_item(&k2);
         let fp2 = fingerprint(item.as_bytes());
         let mut marked_plain = self.plain.clone();
-        add_mark(&mut marked_plain.store_leftover, fp2.clone())?;
+        if every_name_read {
+            marked_plain.store_leftover.retain(|m| held_now.iter().fold(false, |hit, h| hit | same(h.as_bytes(), m.as_bytes())));
+        }
+        add_mark(&mut marked_plain.store_leftover, fp2.clone()).map_err(|_| {
+            VaultFileError::Refused("the vault still records two old keyring entries to remove; Unlock the vault again (or choose Try Again) to clear the record, then try again".into())
+        })?;
         self.write_next(marked_plain)?;
         stop_point!(OffMarked);
         // 2. The kept copy: this passphrase vault, its mark without K2's fingerprint (a
@@ -567,6 +590,10 @@ impl VaultFile {
             Ok(Some(back)) if same(&back, item.as_bytes()) => {}
             Ok(back) => {
                 undo(back.as_deref().map(|b| &b[..]));
+                if back.as_ref().is_some_and(|b| key_from_item(b).is_ok()) {
+                    // Another vault key, not a garbled copy of this switch's write: left alone.
+                    return Err(VaultFileError::ForeignItem { legacy: false });
+                }
                 return Err(VaultFileError::Refused(format!("the new key did not read back the same from the keyring item {}", ks.name())));
             }
             Err(e) => {
@@ -597,7 +624,10 @@ impl VaultFile {
         stop_point!(OffVerified);
         // 6. The commit; after an error, the pending file says whether it happened.
         if let Err(e) = commit(&pending, &self.dir.join(VAULT_FILE)) {
-            if std::fs::symlink_metadata(&pending).is_ok() {
+            // Undo only while `vault.bin` is still this passphrase vault: if it is already the
+            // new key-store file, deleting K2 would leave neither means (the read-back decides).
+            let still_passphrase = matches!(VaultFile::probe(&self.dir), Ok(Some(KeyKind::Passphrase)));
+            if std::fs::symlink_metadata(&pending).is_ok() && still_passphrase {
                 undo(None);
                 return Err(VaultFileError::Io(e));
             }
@@ -917,6 +947,7 @@ pub mod test_hooks {
         static AFTER_LOCK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static FAIL_COMMIT: Cell<bool> = const { Cell::new(false) };
         static COMMIT_REPORTS_FAILURE: Cell<bool> = const { Cell::new(false) };
+        static COMMIT_RECREATES_PENDING: Cell<bool> = const { Cell::new(false) };
         static READ_BACK_FAILURES: Cell<u32> = const { Cell::new(0) };
         static RESALT: Cell<bool> = const { Cell::new(false) };
     }
@@ -949,6 +980,16 @@ pub mod test_hooks {
     /// The next commit renames, then answers an error (one shot).
     pub fn commit_reports_failure(on: bool) {
         COMMIT_REPORTS_FAILURE.with(|c| c.set(on));
+    }
+
+    /// The next commit renames, then a file takes the pending name and the commit answers an
+    /// error (one shot).
+    pub fn commit_recreates_pending(on: bool) {
+        COMMIT_RECREATES_PENDING.with(|c| c.set(on));
+    }
+
+    pub(super) fn take_commit_recreates_pending() -> bool {
+        COMMIT_RECREATES_PENDING.with(|c| c.replace(false))
     }
 
     /// The next `times` read-backs fail.

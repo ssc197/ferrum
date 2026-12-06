@@ -1709,3 +1709,95 @@ fn off_without_both_names_keeps_the_mark_for_the_old_name() {
     assert!(holds(&cur, &k2), "the vault's own key kept");
     assert!(!v.has_leftover());
 }
+
+// ---------------------------------------------------------------------------------------
+
+/// "on" whose delete failed (mark {K}), then an "off" that failed after its store write
+/// (the undo deleted K2, which had overwritten K): the store is empty and the mark records
+/// {K, K2}. The next "off" drops the fingerprints no item holds and succeeds.
+#[test]
+fn off_after_a_failed_off_is_not_stopped_by_records_of_gone_items() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let w = was(&v);
+    ks.fail_delete(true);
+    assert!(matches!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Kept(_))));
+    ks.fail_delete(false);
+    test_hooks::fail_commit(true);
+    assert!(off(&mut v, &ks).is_err());
+    assert!(ks.raw().is_none(), "the store is empty");
+    assert_eq!(test_hooks::mark_len(&v), 2, "{{K, K2}} recorded");
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Done(Leftover::None));
+    drop(v);
+    intact(&open_store(d.path(), &ks).unwrap(), &w);
+}
+
+/// Without both names while a legacy name exists (that name was not read): the marks stay
+/// and the refusal says to unlock again, not to remove a key.
+#[test]
+fn off_with_a_full_record_and_an_unread_old_name_says_to_unlock_again() {
+    let d = tempfile::tempdir().unwrap();
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    let mut v = store_vault(d.path(), &*cur);
+    cur.fail_delete(true);
+    assert!(matches!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Kept(_))));
+    cur.fail_delete(false);
+    test_hooks::fail_commit(true);
+    assert!(off(&mut v, &ks).is_err());
+    let before = vault_bytes(d.path());
+    let Err(VaultFileError::Refused(why)) = off(&mut v, &ks) else { panic!("not refused") };
+    assert!(!why.contains("remove the old key"), "{why}");
+    assert!(why.contains("Unlock"), "{why}");
+    assert!(vault_bytes(d.path()) == before, "nothing written");
+    // An Unlock's settle clears the record; then "off" works.
+    drop(v);
+    let mut v = open_pass(d.path()).unwrap();
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(matches!(off(&mut v, &ks).unwrap(), Switched::Done(_)));
+}
+
+/// A store whose `store` keeps another valid key than it was given.
+#[derive(Default)]
+struct Substituting(MemoryKeyStore);
+
+impl KeyStore for Substituting {
+    fn load(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        self.0.load()
+    }
+    fn store(&self, _: &[u8]) -> Result<(), KeyStoreError> {
+        self.0.store(FOREIGN)
+    }
+    fn delete(&self) -> Result<bool, KeyStoreError> {
+        self.0.delete()
+    }
+}
+
+/// A read-back that is a valid vault key other than K2 is not this switch's garbled
+/// write: it is left alone and reported as foreign.
+#[test]
+fn off_never_deletes_a_valid_key_it_did_not_write() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = Substituting::default();
+    assert!(matches!(off(&mut v, &ks), Err(VaultFileError::ForeignItem { legacy: false })));
+    assert!(holds(&ks.0, FOREIGN), "kept byte for byte");
+    refused_and_clean(d.path(), &mut v, &w, "substituted");
+}
+
+/// A commit error with a pending file present although `vault.bin` is already the new
+/// key-store file: no undo (it would leave neither means); the read-back finishes.
+#[test]
+fn off_a_commit_error_with_the_new_file_in_place_deletes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = pass_vault(d.path());
+    let w = was(&v);
+    let ks = MemoryKeyStore::new();
+    test_hooks::commit_recreates_pending(true);
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Done(Leftover::None));
+    assert!(ks.raw().is_some(), "K2 kept");
+    drop(v);
+    intact(&open_store(d.path(), &ks).unwrap(), &w);
+}
