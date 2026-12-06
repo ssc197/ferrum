@@ -33,6 +33,14 @@
 //!   vault. A crash between the last two steps is finished by the next [`VaultFile::open`]: the
 //!   store's key no longer opens `vault.bin` but opens the pending file, which then replaces
 //!   it.
+//! * The plaintext may also hold `store_leftover`
+//! and
+//!   members this build does not know, which every write, rekey and conversion writes back
+//!   unchanged and never interprets (a later build's, so they survive this build's writes).
+//!   Neither is written when empty, so an older build reads the file as before; one that
+//!   writes it drops both. Residual, stated: an unknown member's value passes through
+//!   `serde_json::Value`, which is not wiped. Stale temporary files of a write are removed
+//!   only by name (`.vault.bin*.tmp-<pid>-<hex>`, `~RF<hex>.TMP`), regular files only.
 //! * The key's item of before the rename to Vault ([`crate::keystore::MigratingKeyStore`]):
 //!   [`VaultFile::open`] tries it when the current item is missing or does not open the
 //!   vault, and moves it to the current item once it opened the vault.
@@ -56,6 +64,12 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::keystore::{KeyStore, KeyStoreError};
 use crate::seal::Sealed;
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
+
+mod protect;
+
+pub use protect::Leftover;
+#[cfg(feature = "test-hooks")]
+pub use protect::test_hooks;
 
 pub const VAULT_FILE: &str = "vault.bin";
 pub const LOCK_FILE: &str = "vault.lock";
@@ -228,9 +242,17 @@ struct Plain {
     /// with other ids, the one made later is the newer; a vault without it is the oldest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created: Option<u64>,
+    /// The mark: hex SHA-256 fingerprints of the store items this vault
+    /// is responsible for deleting, at most [`protect::MAX_MARKS`]. Absent when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    store_leftover: Vec<String>,
     /// The copy of the security model; None: written before the sealed copy existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sealed: Option<Sealed>,
+    /// Members this build does not know (a later build's), written back unchanged by every
+    /// write, rekey and conversion and never interpreted. Absent when empty.
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
     secrets: BTreeMap<String, Entry>,
 }
 
@@ -687,14 +709,24 @@ impl VaultFile {
         };
         match key_from_item(&old).and_then(|key| Self::open_with(dir, key, file)) {
             Ok(mut v) => {
-                v.legacy = Some(if current.is_some() {
+                if current.is_some() {
                     log::warn!(
                         "vault: the keyring item \"{}\" does not open the vault and \"{}\" does: it is used, and both are kept",
                         crate::keystore::SERVICE,
                         crate::keystore::LEGACY_SERVICE
                     );
-                    LegacyKey::Mismatch
-                } else if crate::keystore::move_legacy(ks, legacy, &old, !keep_legacy) {
+                    v.legacy = Some(LegacyKey::Mismatch);
+                    return Ok(v);
+                }
+                // Under the lock, the file read again: another process may have turned this
+                // vault into a passphrase vault (and deleted the old items) since it was read.
+                // The key is copied only to the vault it opened.
+                let _lock = WriteLock::take(dir)?;
+                if !v.unchanged_on_disk() {
+                    log::info!("vault: the vault file changed while it was opened with the keyring item \"{}\"; nothing is copied", crate::keystore::LEGACY_SERVICE);
+                    return Err(VaultFileError::WrongKey);
+                }
+                v.legacy = Some(if crate::keystore::move_legacy(ks, legacy, &old, !keep_legacy) {
                     if keep_legacy { LegacyKey::Copied } else { LegacyKey::Moved }
                 } else {
                     LegacyKey::NotCopied
@@ -703,6 +735,20 @@ impl VaultFile {
             }
             Err(e) => Err(first.unwrap_or(e)),
         }
+    }
+
+    /// Is `vault.bin` still the file this handle loaded, a key-store vault? Any doubt (gone,
+    /// unreadable, another stamp, another header) is no.
+    fn unchanged_on_disk(&self) -> bool {
+        let Ok(mut f) = ferrum_platform::private::open_private_read(&self.dir.join(VAULT_FILE)) else { return false };
+        if stamp_of(&f).ok() != Some(self.stamp) {
+            return false;
+        }
+        let mut b = Vec::with_capacity(64);
+        if (&mut f).take(6 + SALT_LEN as u64 + 12).read_to_end(&mut b).is_err() {
+            return false;
+        }
+        matches!(Header::parse(&b), Ok((h, _)) if h.kind == KeyKind::KeyStore && h == self.header)
     }
 
     /// Does the key-store item `item` open the vault file in `dir`, or its pending
