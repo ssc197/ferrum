@@ -389,6 +389,12 @@ impl ChatView {
         self.focus = None;
     }
 
+    /// The message box's selection for the dump: byte range and the selected text.
+    fn input_selection(&self) -> Value {
+        let r = self.input.selection();
+        json!({"start": r.start, "end": r.end, "text": self.input.selected_text()})
+    }
+
     /// A message that could not be sent comes back into the input box (before anything
     /// typed since), with its attachments.
     fn take_back(&mut self, wb: &mut Workbench) {
@@ -1536,6 +1542,10 @@ impl SidebarView for ChatView {
         }
         match ev {
             Event::MouseMove { pos, .. } => {
+                // a drag that started in the message box goes on selecting wherever the pointer is
+                if self.input.is_dragging() {
+                    self.input.event(ev, cx);
+                }
                 let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
                 if h != self.hover {
                     self.hover = h;
@@ -1582,6 +1592,9 @@ impl SidebarView for ChatView {
                 true
             }
             Event::MouseUp { button: MouseButton::Left, pos, .. } => {
+                if self.input.is_dragging() {
+                    self.input.event(ev, cx);
+                }
                 if let Some((i, at)) = self.pressed.take()
                     && self.acts.get(i).is_some_and(|(r, _)| r.contains(*pos))
                 {
@@ -1708,6 +1721,12 @@ impl SidebarView for ChatView {
                     Key::Escape if self.gauge_pop => {
                         self.gauge_pop = false;
                         self.focus = Some(Act::Gauge);
+                        cx.request_redraw();
+                        return true;
+                    }
+                    // a selection in the message box: Escape drops it (the turn goes on)
+                    Key::Escape if self.focus.is_none() && !self.input.selection().is_empty() => {
+                        self.input.collapse();
                         cx.request_redraw();
                         return true;
                     }
@@ -1857,7 +1876,7 @@ impl SidebarView for ChatView {
                         let _ = r;
                         true
                     }
-                    Key::Up if !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
+                    Key::Up if !mods.shift && self.input.selection().is_empty() && !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
                         let i = match self.hist_pos {
                             None => self.history.len() - 1,
                             Some(0) => 0,
@@ -1869,7 +1888,7 @@ impl SidebarView for ChatView {
                         cx.request_redraw();
                         true
                     }
-                    Key::Down if self.hist_pos.is_some() && !self.input.text()[self.input.cursor()..].contains('\n') => {
+                    Key::Down if !mods.shift && self.input.selection().is_empty() && self.hist_pos.is_some() && !self.input.text()[self.input.cursor()..].contains('\n') => {
                         let p = self.hist_pos.unwrap_or(0) + 1;
                         if p >= self.history.len() {
                             self.hist_pos = None;
@@ -1909,7 +1928,8 @@ impl SidebarView for ChatView {
                     return true;
                 }
                 self.input.set_focused(true);
-                let before = self.input.text()[..self.input.cursor()].to_string();
+                // (what precedes the text: before a selection it replaces, not before the caret)
+                let before = self.input.text()[..self.input.selection().start].to_string();
                 self.input.event(ev, cx);
                 // the folder snapshot the next message needs walks now if it must walk
                 super::guard::warm(wb);
@@ -1970,7 +1990,7 @@ impl SidebarView for ChatView {
     }
 
     fn dump_state(&self) -> Value {
-        json!({ "input": self.input.text(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump() })
+        json!({ "input": self.input.text(), "inputSelection": self.input_selection(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump() })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -2244,6 +2264,7 @@ impl ChatView {
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
             "input": self.input.text(),
+            "inputSelection": self.input_selection(),
             "attachmentKinds": self.attachments.iter().map(|a| json!({"label": a.label, "path": a.path.display().to_string(), "dir": a.dir, "outside": a.outside, "image": a.image.as_ref().map(|i| json!({"mime": i.mime, "bytes": i.bytes.len(), "thumb": i.thumb.as_ref().map(|t| [t.width(), t.height()])})), "content": a.text.is_some()})).collect::<Vec<_>>(),
             "dropHover": self.drop_hover,
             "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
@@ -2278,6 +2299,9 @@ impl ChatView {
                 "rect": rj(p.composer),
                 "placeholder": p.placeholder,
                 "inputFocused": self.input.is_focused(),
+                "textRect": rj(self.input.rect()),
+                "lineHeight": self.input.line_h(),
+                "selection": self.input_selection(),
                 "chips": p.chips.iter().map(|(a, r)| json!({"act": a, "rect": rj(*r)})).collect::<Vec<_>>(),
                 "send": p.send.map(|(r, en)| json!({"rect": rj(r), "enabled": en})),
                 "stop": p.stop.map(|r| json!({"rect": rj(r)})),

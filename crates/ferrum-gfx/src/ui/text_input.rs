@@ -108,6 +108,94 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// The start of the word before byte `i` of `text` (words, punctuation runs; the shared
+/// word rule of every text control, `TextArea` included).
+pub fn prev_word_in(text: &str, i: usize) -> usize {
+    let mut it = text[..i].char_indices().rev().peekable();
+    // Skip whitespace, then a run of word or punctuation chars.
+    while let Some(&(_, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first)) = it.peek() else {
+        return 0;
+    };
+    let word = is_word(first);
+    let mut pos = i;
+    while let Some(&(o, c)) = it.peek() {
+        if !c.is_whitespace() && is_word(c) == word {
+            pos = o;
+            it.next();
+        } else {
+            break;
+        }
+    }
+    if pos == i { 0 } else { pos }
+}
+
+/// The end of the word after byte `i` of `text`.
+pub fn next_word_in(text: &str, i: usize) -> usize {
+    let s = &text[i..];
+    let mut it = s.char_indices().peekable();
+    while let Some(&(_, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first)) = it.peek() else {
+        return text.len();
+    };
+    let word = is_word(first);
+    while let Some(&(_, c)) = it.peek() {
+        if !c.is_whitespace() && is_word(c) == word {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    it.peek().map(|&(o, _)| i + o).unwrap_or(text.len())
+}
+
+/// The word (or whitespace / punctuation run) at byte `i` of `text`; `i` is a char boundary.
+pub fn word_range_in(text: &str, i: usize) -> Range<usize> {
+    let c = text[i..]
+        .chars()
+        .next()
+        .or_else(|| text[..i].chars().next_back());
+    let Some(c) = c else { return 0..0 };
+    let class = |ch: char| {
+        if ch.is_whitespace() {
+            0
+        } else if is_word(ch) {
+            1
+        } else {
+            2
+        }
+    };
+    let k = class(c);
+    let mut start = i;
+    for (o, ch) in text[..i].char_indices().rev() {
+        if class(ch) != k {
+            break;
+        }
+        start = o;
+    }
+    let mut end = i;
+    for (o, ch) in text[i..].char_indices() {
+        if class(ch) != k {
+            break;
+        }
+        end = i + o + ch.len_utf8();
+    }
+    start..end
+}
+
+
 impl TextInput {
     pub fn new() -> Self {
         Self {
@@ -201,85 +289,13 @@ impl TextInput {
             .unwrap_or(self.text.len())
     }
     fn prev_word(&self, i: usize) -> usize {
-        let mut it = self.text[..i].char_indices().rev().peekable();
-        // Skip whitespace, then a run of word or punctuation chars.
-        while let Some(&(_, c)) = it.peek() {
-            if c.is_whitespace() {
-                it.next();
-            } else {
-                break;
-            }
-        }
-        let Some(&(_, first)) = it.peek() else {
-            return 0;
-        };
-        let word = is_word(first);
-        let mut pos = i;
-        while let Some(&(o, c)) = it.peek() {
-            if !c.is_whitespace() && is_word(c) == word {
-                pos = o;
-                it.next();
-            } else {
-                break;
-            }
-        }
-        if pos == i { 0 } else { pos }
+        prev_word_in(&self.text, i)
     }
     fn next_word(&self, i: usize) -> usize {
-        let s = &self.text[i..];
-        let mut it = s.char_indices().peekable();
-        while let Some(&(_, c)) = it.peek() {
-            if c.is_whitespace() {
-                it.next();
-            } else {
-                break;
-            }
-        }
-        let Some(&(_, first)) = it.peek() else {
-            return self.text.len();
-        };
-        let word = is_word(first);
-        while let Some(&(_, c)) = it.peek() {
-            if !c.is_whitespace() && is_word(c) == word {
-                it.next();
-            } else {
-                break;
-            }
-        }
-        it.peek().map(|&(o, _)| i + o).unwrap_or(self.text.len())
+        next_word_in(&self.text, i)
     }
     fn word_at(&self, i: usize) -> Range<usize> {
-        let i = self.clamp_boundary(i);
-        let c = self.text[i..]
-            .chars()
-            .next()
-            .or_else(|| self.text[..i].chars().next_back());
-        let Some(c) = c else { return 0..0 };
-        let class = |ch: char| {
-            if ch.is_whitespace() {
-                0
-            } else if is_word(ch) {
-                1
-            } else {
-                2
-            }
-        };
-        let k = class(c);
-        let mut start = i;
-        for (o, ch) in self.text[..i].char_indices().rev() {
-            if class(ch) != k {
-                break;
-            }
-            start = o;
-        }
-        let mut end = i;
-        for (o, ch) in self.text[i..].char_indices() {
-            if class(ch) != k {
-                break;
-            }
-            end = i + o + ch.len_utf8();
-        }
-        start..end
+        word_range_in(&self.text, self.clamp_boundary(i))
     }
 
     fn snapshot(&mut self) {
