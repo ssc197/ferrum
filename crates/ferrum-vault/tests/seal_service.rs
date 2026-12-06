@@ -1883,6 +1883,7 @@ fn a_failed_second_move_leaves_both_files_in_place() {
 
 #[test]
 fn a_failed_write_says_what_happened_and_never_restored() {
+    // (a regular file is backed up by a link and replaced in one rename, so a failed place leaves it where it was)
     for (step, written, kept) in [("place connections.json", None, ["connections.json", "folders.json"]), ("place folders.json", Some("connections.json"), ["folders.json", "folders.json"])] { // (the files kept in place, not missing)
         let mut r = rig();
         r.f.run(folder("catalogs", true)).unwrap();
@@ -2015,8 +2016,8 @@ fn restore_waits_for_the_removals_still_waiting_for_vault_bin() {
 
 
 /// The sentence of the switches Restore could not write back (`folders.json` missing).
-fn left_off(switches: usize, grants: usize) -> String {
-    format!("{switches} folder switches and {grants} read grants were not restored because folders.json was missing. Turn them on again in the Vault view.")
+fn left_off(switches: usize) -> String { // (read grants are written back by their own rows; only switches are counted)
+    if switches == 1 { "1 folder switch was not restored because folders.json was missing. Turn it on again in the Vault view.".to_string() } else { format!("{switches} folder switches were not restored because folders.json was missing. Turn them on again in the Vault view.") }
 }
 
 /// A regular file is never missing during a Restore: the backup is a hard link of it, and the
@@ -2093,11 +2094,11 @@ fn a_missing_folders_file_is_listed_and_restore_says_what_it_left_off() {
     r.f.run(folder("catalogs", true)).unwrap();
     std::fs::remove_file(r.f.root().join("folders.json")).unwrap();
     let d = r.f.drift();
-    let row = row(&d, &format!("folders.json {}", seal::MISSING_ROW));
-    assert!(row.changed, "{row:?}");
-    assert_eq!(row.now, "1 folder switches and 0 read grants are off");
+    let missing = row(&d, &format!("folders.json {}", seal::MISSING_ROW));
+    assert!(missing.changed, "{missing:?}");
+    assert_eq!(missing.now, "1 folder switches and 0 read grants are off");
     r.f.restore(&seal::drift_digest(&d)).unwrap();
-    assert!(r.f.notices().iter().any(|n| *n == left_off(1, 0)), "{:?}", r.f.notices());
+    assert!(r.f.notices().iter().any(|n| *n == left_off(1)), "{:?}", r.f.notices()); // (only switches are counted)
     assert!(!r.f.folders().is_on("/w", "catalogs"));
     r.f.restart();
     r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
@@ -2107,5 +2108,69 @@ fn a_missing_folders_file_is_listed_and_restore_says_what_it_left_off() {
     let d = r.f.drift();
     assert!(d.is_empty(), "{d:#?}");
     r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.drift().is_empty());
+    // // (a read grant has its own row: the first Restore writes it back)
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let (w, g) = (row(&d, "folder \"/w\": catalogs switch").clone(), row(&d, "folder \"/w\": read grant catalogs/*/stage").clone());
+    f.confirm_ticked(&d, &[&w, &g]).unwrap();
+    std::fs::remove_file(f.root().join("folders.json")).unwrap();
+    let d = f.drift();
+    assert_eq!(row(&d, &format!("folders.json {}", seal::MISSING_ROW)).now, "1 folder switches and 1 read grants are off", "the fact before either answer");
+    assert!(row(&d, "folder \"/w\": read grant catalogs/*/stage").changed);
+    f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = f.folders();
+    assert_eq!(files.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "written back by its row: {files:?}");
+    assert!(!files.is_on("/w", "catalogs"), "the switch has no row: written off");
+    assert_eq!(f.effective().1.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow));
+    let notices = f.notices();
+    assert_eq!(notices.iter().filter(|n| n.contains("were not restored") || n.contains("was not restored")).cloned().collect::<Vec<_>>(), [left_off(1)], "{notices:?}");
+    assert!(notices.iter().any(|n| n == RESTORED), "nothing left to review: {notices:?}");
+    assert!(f.drift().is_empty(), "{:#?}", f.drift());
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(!f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", f.notices());
+    assert!(f.notices().iter().any(|n| n == "catalogs is no longer on for /w."), "{:?}", f.notices());
+    assert!(f.drift().is_empty(), "{:#?}", f.drift());
+}
+
+/// A Restore stopped right after its backups (a kill): on Unix both live files are still in
+/// their places with their old bytes, and each backup is the old file itself.
+#[cfg(unix)]
+#[test]
+fn a_restore_stopped_after_the_backups_leaves_both_files_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let old: Vec<(u64, Vec<u8>)> = ["connections.json", "folders.json"].iter().map(|f| (std::fs::metadata(root.join(f)).unwrap().ino(), std::fs::read(root.join(f)).unwrap())).collect();
+    test_fail_restore(&root, Some("stop after backups"));
+    let _ = r.f.restore_shown();
+    test_fail_restore(&root, None);
+    for (f, (ino, bytes)) in ["connections.json", "folders.json"].iter().zip(&old) {
+        assert_eq!(&std::fs::read(root.join(f)).unwrap_or_else(|e| panic!("{f} is missing: {e}")), bytes, "{f}");
+        let kind = f.trim_end_matches(".json");
+        let backup = r.f.discarded().into_iter().find(|n| n.starts_with(&format!("{kind}-"))).unwrap_or_else(|| panic!("a backup of {f}"));
+        assert_eq!(std::fs::metadata(root.join("discarded").join(backup)).unwrap().ino(), *ino, "{f}: the backup is the old file");
+    }
+}
+
+/// Where a hard link cannot be made (another device, a file system without links), that file is
+/// moved aside and placed instead: Restore still works.
+#[test]
+fn a_file_that_cannot_be_linked_is_moved_aside_instead() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let old = std::fs::read(root.join("connections.json")).unwrap();
+    test_fail_restore(&root, Some("link connections.json"));
+    let out = r.f.restore_shown();
+    test_fail_restore(&root, None);
+    out.unwrap();
+    let backup = r.f.discarded().into_iter().find(|n| n.starts_with("connections-")).expect("a backup");
+    assert_eq!(std::fs::read(root.join("discarded").join(backup)).unwrap(), old);
+    assert_eq!(r.f.files().template("catalogs").unwrap().notes, "Call stage first.");
     assert!(r.f.drift().is_empty());
 }

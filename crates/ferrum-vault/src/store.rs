@@ -477,8 +477,9 @@ impl VaultDir {
     /// name taken exclusively). Nothing is read or followed:
     /// * a regular file, on Unix: a hard link of it is made under its backup name (the file stays
     ///   in place until the new one replaces it in one rename: the name never goes missing);
-    /// * anything else at the name (a directory, a FIFO, a link, a device), and a regular file
-    ///   where links are not used (Windows): it is renamed into `discarded/`.
+    /// * anything else at the name (a directory, a FIFO, a link, a device), a regular file where
+    ///   links are not used (Windows), and one whose link fails (another device, a file system
+    ///   without links): it is renamed into `discarded/`, and its name is missing until placed.
     ///
     /// A name that is not there is left alone. `discarded/` is made 0700; one that is a link or
     /// not a directory is refused before anything is done. A failure on the second undoes the
@@ -496,9 +497,22 @@ impl VaultDir {
                 Ok(m) => {
                     let kind = file.trim_end_matches(".json");
                     let regular = m.file_type().is_file();
-                    let link = regular && cfg!(unix);
+                    let mut link = regular && cfg!(unix);
                     injected(&self.root, &format!("move {file}"))
-                        .and_then(|()| if link { link_exclusive(&from, &dir, kind, stamp) } else { move_exclusive(&from, &dir, kind, stamp) })
+                        .and_then(|()| {
+                            if link {
+                                // no link here (another device, a file system without links):
+                                // this file is moved aside instead, and placed with undo
+                                match injected(&self.root, &format!("link {file}")).and_then(|()| link_exclusive(&from, &dir, kind, stamp)) {
+                                    Ok(x) => return Ok(x),
+                                    Err(e) => {
+                                        log::info!("vault: Restore moves {file} aside: no hard link ({e})");
+                                        link = false;
+                                    }
+                                }
+                            }
+                            move_exclusive(&from, &dir, kind, stamp)
+                        })
                         .map(|(n, name)| {
                             if regular {
                                 private_mode(&dir.join(&name));
@@ -577,6 +591,11 @@ impl VaultDir {
                 return Err(e);
             }
         };
+        // Tests: Ferrum stopped here (a kill): no undo, no place.
+        if injected(&self.root, "stop after backups").is_err() {
+            drop_temps(&temps);
+            return Err("stopped by the test".into());
+        }
         let mut written: Vec<&str> = Vec::new();
         for (i, (file, t)) in temps.iter().enumerate() {
             let live = self.root.join(file);
@@ -656,6 +675,8 @@ impl VaultDir {
 /// Tests (`test-hooks` only): make Restore's step `step` fail in the vault folder `root`
 /// (`"temporaries"`, `"move folders.json"`, `"place connections.json"`, `"place folders.json"`;
 /// `"plant <file>"` writes a file at that name just before it is placed, as an agent could;
+/// `"link <file>"` makes its hard link fail; `"stop after backups"` returns right after the
+/// backups with no undo and no place, as a kill would;
 /// None: no failure). For the failure paths no fixture can reach reliably.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

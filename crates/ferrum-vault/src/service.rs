@@ -3350,11 +3350,13 @@ impl State {
             m
         };
         let files = self.conns_error.is_none().then_some(&self.conns);
-        // A missing folders.json counts as empty, as an unreadable one: nothing is turned on from
-        // the copy alone (switches and grants are written off, and the notice says how many).
+        // A missing folders.json is an empty one: copy-AND-file writes no switch (a switch the file
+        // lacks has no row; the notice says how many were left off) and every read grant of the
+        // copy (each has its own row). An unreadable one: nothing is taken from it.
         let missing = self.folders_missing();
-        let left_off = if missing { held(&copy) } else { (0, 0) };
-        let folders = (self.folders_error.is_none() && !missing).then_some(&self.folders);
+        let left_off = if missing { held(&copy).0 } else { 0 };
+        let empty = Folders::default();
+        let folders = if missing { Some(&empty) } else { self.folders_error.is_none().then_some(&self.folders) };
         let (conns, folders) = seal::restored(&copy, files, folders, &|r| fields.get(&r.to_string()).cloned().unwrap_or_default());
         // Checked before anything is written or moved: a model the next load would refuse.
         conns.validate().map_err(invalid)?;
@@ -3387,8 +3389,10 @@ impl State {
                 let left = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows.len();
                 log::info!("{}", restored_line(&list.rows));
                 self.notices.push(restored_notice(left));
-                if left_off.0 + left_off.1 > 0 {
-                    self.notices.push(format!("{} folder switches and {} read grants were not restored because {FOLDERS_FILE} was missing. Turn them on again in the Vault view.", left_off.0, left_off.1));
+                match left_off {
+                    0 => {}
+                    1 => self.notices.push(format!("1 folder switch was not restored because {FOLDERS_FILE} was missing. Turn it on again in the Vault view.")),
+                    n => self.notices.push(format!("{n} folder switches were not restored because {FOLDERS_FILE} was missing. Turn them on again in the Vault view.")),
                 }
                 Ok(())
             }
