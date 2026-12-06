@@ -1171,7 +1171,6 @@ dependencies = [
  "libc",
  "log",
  "polling",
- "vte",
 ]
 
 [[package]]

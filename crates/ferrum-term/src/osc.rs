@@ -511,18 +511,26 @@ mod notify_tests {
         assert_eq!(outs(&[b"\x1b]9;x\x18\x1b]9;y\x07"]), vec![n("", "y")]);
     }
 
-    // ---- the scanner against the emulator's own parser
+    // ---- the scanner against the emulator's own parser: `alacritty_terminal`'s re-export of
+    // `vte`, so the test always runs against the version the emulator uses
 
-    /// What `vte` dispatched, with the byte index of the terminating byte.
+    use alacritty_terminal::vte;
+
+    /// What `vte` dispatched, with the byte index of the terminating byte, and every
+    /// `esc_dispatch` (its final byte and whether it had intermediates).
     #[derive(Default)]
     struct Rec {
         at: usize,
         got: Vec<(usize, bool, Vec<Vec<u8>>)>,
+        esc: Vec<(u8, bool)>,
     }
 
     impl vte::Perform for Rec {
         fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
             self.got.push((self.at, bell_terminated, params.iter().map(|p| p.to_vec()).collect()));
+        }
+        fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+            self.esc.push((byte, !intermediates.is_empty()));
         }
     }
 
@@ -530,13 +538,42 @@ mod notify_tests {
         matches!(p.first().map(Vec::as_slice), Some(b"7" | b"9" | b"777" | b"99"))
     }
 
-    /// vte's Escape state (`advance_esc`): these bytes leave it in Escape.
-    fn stays_in_escape(b: u8) -> bool {
-        matches!(b, 0x00..=0x17 | 0x19 | 0x1b..=0x1f | 0x7f..=0xff)
+    /// The `esc_dispatch` events of a fresh `vte` parser fed `bytes`.
+    fn escapes(bytes: &[u8]) -> Vec<(u8, bool)> {
+        let mut parser = vte::Parser::new();
+        let mut rec = Rec::default();
+        parser.advance(&mut rec, bytes);
+        rec.esc
+    }
+
+    /// Did `vte` read the ESC at `stream[at]` (which ended an OSC) as a string terminator?
+    /// Decided by `vte` alone: after that ESC the parser is in its Escape state, as a fresh
+    /// parser is after an ESC. Byte by byte, a probe (a fresh parser fed ESC, the bytes so
+    /// far and `0`) tells whether it is still in Escape (`0` then dispatches as `ESC 0`); the
+    /// ESC was ST when, still in Escape, the next escape dispatch is `\` without intermediates.
+    fn ended_by_st(stream: &[u8], at: usize) -> bool {
+        if stream[at] != 0x1b {
+            return false;
+        }
+        for k in at + 1..stream.len() {
+            let mut prefix = vec![0x1b];
+            prefix.extend_from_slice(&stream[at + 1..k]);
+            let before = escapes(&prefix).len();
+            // still in Escape (not in an intermediate, CSI, DCS, OSC or string state)?
+            let probe = escapes(&[&prefix[..], b"0"].concat());
+            if probe.len() != before + 1 || probe.last() != Some(&(b'0', false)) {
+                return false;
+            }
+            let with = escapes(&[&prefix[..], &stream[k..=k]].concat());
+            if with.len() == before + 1 {
+                return with.last() == Some(&(b'\\', false));
+            }
+        }
+        false
     }
 
     /// The OSC 7 / 9 / 777 / 99 parameter lists `vte` dispatches for `stream` and that end
-    /// with BEL, or with ESC that the emulator then reads as ST (`ESC \`), at most
+    /// with BEL, or with an ESC that `vte` then reads as ST (`ESC \\`), at most
     /// `MAX_PAYLOAD` bytes of parameters.
     fn reference(stream: &[u8]) -> Vec<Vec<Vec<u8>>> {
         let mut parser = vte::Parser::new();
@@ -548,8 +585,7 @@ mod notify_tests {
         rec.got
             .into_iter()
             .filter(|(at, bell, p)| {
-                let st = stream[*at] == 0x1b && stream[at + 1..].iter().find(|b| !stays_in_escape(**b)) == Some(&b'\\');
-                (*bell || st) && interesting(p) && p.iter().map(Vec::len).sum::<usize>() <= MAX_PAYLOAD
+                interesting(p) && p.iter().map(Vec::len).sum::<usize>() <= MAX_PAYLOAD && (*bell || ended_by_st(stream, *at))
             })
             .map(|(_, _, p)| p)
             .collect()
@@ -626,6 +662,11 @@ mod notify_tests {
             b"\x1b]9",
             b"\x1b]9;unterminated",
             b"\x1b]9;x\x1b",
+            // After the OSC's ESC, a string state then `ESC \\` is not its terminator
+            b"\x1b]9;x\x1b_junk\x1b\\",
+            b"\x1b]9;x\x1bPq\x1b\\",
+            b"\x1b]9;x\x1b\x1b_\x1b\\",
+            b"\x1b]9;x\x1b\n\\",
         ]
         .iter()
         .map(|s| s.to_vec())
@@ -680,13 +721,27 @@ mod notify_tests {
             b"\x1b", b"]", b";", b"\x07", b"\\", b"\x18", b"\x1a", b"P", b"_", b"^", b"X", b"[", b"(", b"9", b"7", b"4", b"1", b"0", b"a", b"z",
             b" ", b"\x01", b"\x9c", b"\x9d", b"\xe2", b"\x1b]9;", b"\x1b]777;notify;", b"\x1b]99;", b"\x1b]9;4;", b"\x1b\\", b"i=1:d=0",
             b"p=body",
+            // More single bytes (C0, DEL, UTF-8 continuation and lead bytes, 0xff,
+            // the base64 and OSC 99 metadata characters) and OSC 99 keys
+            b"\x00", b"\n", b"\x1c", b"\x1f", b"\x7f", b"\x80", b"\xbf", b"\xc3", b"\xff", b"=", b"+", b"/", b":", b"e=1", b"d=0",
+            b"p=title",
         ];
+        // A rare run long enough that random streams also cross the 4096 bound
+        let long_run = vec![b'z'; 4090];
         let mut rng = Rng(0x5eed_f00d_cafe_d00d);
         let mut chunks_fed = 0usize;
-        while chunks_fed < 200_000 {
+        let mut streams = 0usize;
+        // at least 200 000 chunks and at least 2 000 random streams (the rare long
+        // runs make streams longer, so the stream count is held up as well)
+        while chunks_fed < 200_000 || streams < 2_000 {
+            streams += 1;
             let mut stream = Vec::new();
             for _ in 0..rng.below(120) + 1 {
-                stream.extend_from_slice(TOKENS[rng.below(TOKENS.len())]);
+                if rng.below(200) == 0 {
+                    stream.extend_from_slice(&long_run);
+                } else {
+                    stream.extend_from_slice(TOKENS[rng.below(TOKENS.len())]);
+                }
             }
             let mut chunks = Vec::new();
             let mut at = 0;
