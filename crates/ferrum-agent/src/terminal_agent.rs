@@ -487,8 +487,9 @@ pub fn confusable(a: &str, b: &str) -> bool {
 }
 
 /// `name` as words: the characters of its [`skeleton`], cut where a word ends: at a space,
-/// punctuation or a symbol, at a lower-case letter followed by a capital ("ClaudeNative"), at
-/// the last capital of a run followed by a lower-case letter ("OpenAIAgent"), and between a
+/// punctuation or a symbol, at a lower-case letter followed by a capital ("ClaudeNative"),
+/// before AND after the last capital of a run followed by a lower-case letter ("OpenAIAgent",
+/// "OFFICIALcodex": extra cuts only add refusals), and between a
 /// letter and a digit. Characters that show nothing are dropped WITHOUT a cut, so an invisible
 /// character cannot split a word.
 fn words(name: &str, paren_is_c: bool) -> Vec<String> {
@@ -497,6 +498,8 @@ fn words(name: &str, paren_is_c: bool) -> Vec<String> {
     let chars: Vec<char> = name.nfkd().filter(|c| !invisible(*c, &mut buf)).collect();
     let mut out: Vec<String> = vec![String::new()];
     let mut prev: Option<char> = None;
+    // set at the last capital of a run before a lower-case letter: a cut after it too
+    let mut cut_after = false;
     for (i, &c) in chars.iter().enumerate() {
         let Some(l) = letter(c, paren_is_c) else {
             prev = None;
@@ -505,9 +508,9 @@ fn words(name: &str, paren_is_c: bool) -> Vec<String> {
         };
         if let Some(p) = prev {
             let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
-            let cut = (p.is_lowercase() && c.is_uppercase())
-                || (p.is_uppercase() && c.is_uppercase() && next_lower)
-                || (p.is_numeric() != c.is_numeric());
+            let last_capital = p.is_uppercase() && c.is_uppercase() && next_lower;
+            let cut = (p.is_lowercase() && c.is_uppercase()) || last_capital || cut_after || (p.is_numeric() != c.is_numeric());
+            cut_after = last_capital;
             if cut {
                 out.push(String::new());
             }
@@ -1526,6 +1529,21 @@ mod tests {
         // Ferrum's own words refuse both kinds
         for name in ["Official Helper", "Vault", "Ferrum Bot", "Native Claude"] {
             assert!(!passes_for_reserved(name, &[], false), "{name}");
+        }
+    }
+
+    /// A run of capitals followed by lower-case letters is cut before AND after
+    /// its last capital, so a word that ends the run is still a whole word.
+    #[test]
+    fn a_word_that_ends_a_run_of_capitals_is_a_whole_word() {
+        for name in ["OFFICIALcodex", "VAULTkeeper", "OpenAIAgent"] {
+            assert!(!passes_for_reserved(name, &[], false) || name == "OpenAIAgent", "{name}");
+            assert!(!passes_for_reserved(name, &[], true), "{name}");
+        }
+        assert!(!passes_for_reserved("ANTHROPICbot", &[], true), "a terminal agent");
+        assert!(passes_for_reserved("ANTHROPICbot", &[], false), "a custom agent: vendor words do not refuse it");
+        for name in ["Alternative", "Vaulted", "Nativescript", "Openair"] {
+            assert!(passes_for_reserved(name, &[], true), "{name}");
         }
     }
 }
