@@ -318,6 +318,16 @@ fn a_bare_lf_a_folded_line_a_nul_and_a_non_ascii_byte_are_malformed() {
         format!("GET  / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1 x\r\n{host}\r\n\r\n").into_bytes(),
         format!("GET /\tHTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
+        // Every control byte is refused, HTAB included: in a value, as OWS, in the request line.
+        format!("GET / HTTP/1.1\r\n{host}\r\nX-A: a\tb\r\n\r\n").into_bytes(),
+        format!("GET / HTTP/1.1\r\nHost:\t{HOST}\r\n\r\n").into_bytes(),
+        format!("GET / HTTP/1.1\r\nHost: {HOST}\t\r\n\r\n").into_bytes(),
+        format!("GET\t/ HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
+        format!("GET /a\tb HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
+        format!("GET / HTTP/1.1\t\r\n{host}\r\n\r\n").into_bytes(),
+        format!("GET / HTTP/1.1\r\n{host}\r\nContent-Length:\t0\r\n\r\n").into_bytes(),
+        format!("GET / HTTP/1.1 \r\n{host}\r\n\r\n").into_bytes(),
+        format!("GET /  HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
         format!("GET /\r\n{host}\r\n\r\n").into_bytes(),
         format!(" GET / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
         format!("\r\nGET / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
@@ -373,8 +383,7 @@ fn an_absolute_url_or_an_authority_is_never_a_target() {
 #[test]
 fn a_request_from_a_browser_is_refused_before_the_token() {
     // Check 4: no `Origin`, no `Sec-Fetch-*`, no `Access-Control-Request-*`, no
-    // `Referer` (403, the fixed body). The answer is the same for a target holding a token of
-    // the right shape, an unknown one, one of the wrong shape and no token at all.
+    // `Referer` (403, the fixed body), whatever the target holds. The reader looks no token up:
     let t = token();
     let targets = [format!("/k/{t}/stage-azure/items"), format!("/k/{}", "B".repeat(43)), format!("/k/{}", "B".repeat(42)), "/".to_string()];
     let browser = [
@@ -389,13 +398,9 @@ fn a_request_from_a_browser_is_refused_before_the_token() {
         "Access-Control-Request-Headers: x-a",
     ];
     for b in browser {
-        let mut answers = Vec::new();
         for target in &targets {
-            let r = head_of(&get(target, &[b]));
-            assert_eq!(r, Err(Refusal::NotForAgents), "{b}");
-            answers.push(written(&r.unwrap_err().response(), false));
+            assert_eq!(head_of(&get(target, &[b])), Err(Refusal::NotForAgents), "{b}");
         }
-        assert!(answers.windows(2).all(|w| w[0] == w[1]), "the answer depends on the target for {b}");
         // Before the method (check 5) and the framing (check 7) too.
         let bytes = req(&[&format!("OPTIONS {} HTTP/1.1", targets[0]), &format!("Host: {HOST}"), b, "Transfer-Encoding: chunked"]);
         assert_eq!(head_of(&bytes), Err(Refusal::NotForAgents), "{b}");
@@ -430,7 +435,7 @@ fn the_host_must_be_the_literal_address_and_port() {
     assert_eq!(head_of(&req(&[&line, &host, "host: evil.example"])), Err(Refusal::NotForAgents), "two Host lines");
     assert_eq!(head_of(&req(&[&line, "Accept: */*"])), Err(Refusal::NotForAgents), "no Host");
     // The name is case-insensitive and OWS around the value is not part of it.
-    for host in [format!("host: {HOST}"), format!("HOST:{HOST}"), format!("Host: \t{HOST} \t")] {
+    for host in [format!("host: {HOST}"), format!("HOST:{HOST}"), format!("Host:  {HOST}  ")] {
         assert!(head_of(&req(&[&line, &host])).is_ok(), "{host}");
     }
     // The value is compared byte for byte (a relay's expected address could hold letters).
@@ -498,7 +503,6 @@ fn two_content_lengths_a_signed_or_spaced_one_and_one_over_1_mib_are_refused() {
         &["Content-Length:  5 "],
         &["Content-Length: 5 "],
         &["Content-Length:  5"],
-        &["Content-Length:\t5"],
         &["Content-Length: 0x5"],
         &["Content-Length: 5.0"],
         &["Content-Length: 5e0"],
@@ -1042,7 +1046,7 @@ fn random_and_mutated_heads_never_panic_overrun_or_outlive_the_deadline() {
         "User-Agent: curl/8.5.0".to_string(),
         "Accept: */*".to_string(),
         "Accept: application/json".to_string(),
-        format!("X-Trace: {CANARY} a\tb:c"),
+        format!("X-Trace: {CANARY} a b:c"),
         "Accept: */*".to_string(),
         format!("Authorization: Bearer {CANARY}"),
         format!("X-{CANARY}: {CANARY}"),
@@ -1150,4 +1154,50 @@ fn random_and_mutated_heads_never_panic_overrun_or_outlive_the_deadline() {
     eprintln!("fuzz: {accepted} of 6000 heads accepted; refused: {refused:?}");
     assert!(accepted > 300, "the generator must reach the accepting paths too: {accepted}");
     assert_eq!(refused.len(), 11, "every refusal of the head is reached: {refused:?}");
+}
+
+#[test]
+fn conn_is_used_as_a_trait_object() {
+    // `Conn` stays object-safe (later tasks add default methods to it), and
+    // every function here takes `&mut dyn Conn`.
+    let bytes = get(&ok_target(), &[]);
+    let mut boxed: Box<dyn Conn> = Box::new(Pipe::of(&bytes));
+    let clock = Instant::now();
+    let now = move || clock;
+    let c: &mut dyn Conn = boxed.as_mut();
+    c.limit_read(Some(Duration::from_secs(1))).unwrap();
+    let h = read_head(c, &now, HOST).unwrap();
+    assert_eq!(read_body(c, &h, &now), Ok(None));
+    write_response(c, &Refusal::Method.response(), false).unwrap();
+}
+
+#[test]
+fn only_the_writer_s_own_content_length_and_connection_are_written() {
+    // A service's own `content-length`, `connection` or `transfer-encoding`
+    // among the headers it returns is dropped, whatever its case; two lengths would break curl.
+    let body = b"{\"runs\":[]}".to_vec();
+    let r = Response {
+        status: 200,
+        content_type: Some("application/json".to_string()),
+        extra: vec![
+            ("content-length", "99999".to_string()),
+            ("CONTENT-LENGTH", "1".to_string()),
+            ("Content-length", body.len().to_string()),
+            ("connection", "keep-alive".to_string()),
+            ("CONNECTION", "upgrade".to_string()),
+            ("transfer-encoding", "chunked".to_string()),
+            ("TRANSFER-ENCODING", "identity".to_string()),
+            ("Ferrum-Vault", "response".to_string()),
+        ],
+        body: body.clone(),
+    };
+    for head_only in [false, true] {
+        let s = text(&written(&r, head_only)).to_ascii_lowercase();
+        assert_eq!(s.matches("\r\ncontent-length: ").count(), 1, "{s}");
+        assert!(s.contains(&format!("\r\ncontent-length: {}\r\n", body.len())), "{s}");
+        assert_eq!(s.matches("\r\nconnection: ").count(), 1, "{s}");
+        assert!(s.contains("\r\nconnection: close\r\n"), "{s}");
+        assert!(!s.contains("transfer-encoding"), "{s}");
+        assert!(s.contains("\r\nferrum-vault: response\r\n"), "{s}");
+    }
 }

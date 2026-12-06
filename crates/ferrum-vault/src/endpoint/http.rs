@@ -5,10 +5,11 @@
 //! [`Refusal`] of the first check that fails, in this order:
 //!
 //! 1. the head arrives within [`HEAD_SECS`] (`Slow`), is at most [`MAX_HEAD`] bytes and
-//!    [`MAX_HEADERS`] header lines (`HeadTooLarge`), ASCII without NUL or other controls
-//!    (HTAB only), every line ends `\r\n`, no folded line, a request line of three parts
-//!    separated by one space each, header lines `name ":" OWS value OWS` with a name of
-//!    `[A-Za-z0-9-]` (`Malformed`); these are checked byte by byte as the head arrives;
+//!    [`MAX_HEADERS`] header lines (`HeadTooLarge`), visible ASCII and space only (every
+//!    control byte, HTAB and DEL included, is refused), every line ends `\r\n`, no folded
+//!    line, a request line of three parts separated by exactly two single spaces, header
+//!    lines `name ":" OWS value OWS` (OWS: spaces) with a name of `[A-Za-z0-9-]`
+//!    (`Malformed`); the bytes are checked one by one as the head arrives;
 //! 2. the version is exactly `HTTP/1.1` (`Version`);
 //! 3. the target is origin-form: starts with `/`, no `#` (`Target`);
 //! 4. no `Origin`, `Referer`, `Sec-Fetch-*` or `Access-Control-Request-*`, and exactly one
@@ -47,7 +48,9 @@ pub const HEAD_SECS: u64 = 5;
 pub const BODY_SECS: u64 = 30;
 
 /// A connection: bytes both ways and a read deadline. A socket's is `SO_RCVTIMEO`; a read
-/// that reaches it fails with `WouldBlock` or `TimedOut`.
+/// that reaches it fails with `WouldBlock` or `TimedOut`. Used as `&mut dyn Conn`: it stays
+/// object-safe (no generic method, no `Self: Sized`), so later tasks can add default methods
+/// (`try_clone`, `shutdown`) for held and relayed connections.
 pub trait Conn: Read + Write {
     /// The next reads wait at most `within` (`None`: no limit; never used by this module).
     fn limit_read(&mut self, within: Option<Duration>) -> io::Result<()>;
@@ -246,7 +249,7 @@ fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant) -> Result<Vec<u8
         let mut one = [0u8; 1];
         read_some(c, now, deadline, &mut one)?;
         let b = one[0];
-        if !(b == b'\t' || b == b'\r' || b == b'\n' || (0x20..0x7f).contains(&b)) {
+        if !(b == b'\r' || b == b'\n' || (0x20..0x7f).contains(&b)) {
             return Err(Refusal::Malformed);
         }
         let prev = buf.last().copied();
@@ -256,13 +259,13 @@ fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant) -> Result<Vec<u8
         if b == b'\n' && prev != Some(b'\r') {
             return Err(Refusal::Malformed);
         }
-        if buf.is_empty() && (b == b'\r' || b == b' ' || b == b'\t') {
+        if buf.is_empty() && (b == b'\r' || b == b' ') {
             // An empty or indented request line.
             return Err(Refusal::Malformed);
         }
         if prev == Some(b'\n') {
             match b {
-                b' ' | b'\t' => return Err(Refusal::Malformed),
+                b' ' => return Err(Refusal::Malformed),
                 b'\r' => {}
                 _ => {
                     if header_lines == MAX_HEADERS {
@@ -310,12 +313,13 @@ fn check_head(bytes: &[u8], expected_host: &str) -> Result<Head, Refusal> {
     let mut lines = text.split("\r\n");
     let request_line = lines.next().ok_or(Refusal::Malformed)?;
 
-    // 1: `method SP target SP version`, one space each, no tab.
+    // 1: `method SP target SP version`, exactly two single spaces (no byte here is a tab or
+    // another control: refused as it arrived).
     let mut parts = request_line.split(' ');
     let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Err(Refusal::Malformed);
     };
-    if method.is_empty() || !method.bytes().all(is_tchar) || target.is_empty() || target.contains('\t') || version.is_empty() || version.contains('\t') {
+    if method.is_empty() || !method.bytes().all(is_tchar) || target.is_empty() || version.is_empty() {
         return Err(Refusal::Malformed);
     }
     // 1: header lines. `raw` keeps the value as sent, for `Content-Length` only.
@@ -330,7 +334,7 @@ fn check_head(bytes: &[u8], expected_host: &str) -> Result<Head, Refusal> {
         if name == "content-length" {
             raw_lengths.push(raw);
         }
-        let value = raw.trim_matches([' ', '\t']);
+        let value = raw.trim_matches(' ');
         headers.push((name, value.to_string()));
     }
 
@@ -495,7 +499,9 @@ pub fn write_response(c: &mut dyn Conn, r: &Response, head_only: bool) -> io::Re
     c.flush()
 }
 
-/// The headers this module writes itself, and the ones it never writes.
+/// The headers this module writes itself, and the ones it never writes. This is the only
+/// writer of `Content-Length` and `Connection`: a caller's (a service's own
+/// `content-length` among its response headers) is dropped, never written beside ours.
 const FIXED: [&str; 6] = ["content-type", "content-length", "cache-control", "x-content-type-options", "connection", "transfer-encoding"];
 
 fn name_ok(name: &str) -> bool {
