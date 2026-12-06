@@ -999,6 +999,9 @@ pub struct PreviewRow {
     /// for none. Shown for review; applying a moved base turns the template's folder switches
     /// and read grants off, as a manual change does.
     pub base_url: Option<(String, String)>,
+    /// The variables the row changes that the base URL holds ("port: 8080 → 9090"), shown
+    /// with the address they move.
+    pub vars_changed: Vec<String>,
     pub status: Status,
 }
 
@@ -1093,9 +1096,8 @@ impl Preview {
     /// the template `t`?
     pub fn moves_a_base(&self, t: &Template, current: impl Fn(&Reference) -> Option<Instance>) -> bool {
         self.pending.iter().flatten().any(|p| {
-            let (Some(url), Some(old)) = (&p.base_url, current(&p.reference)) else { return false };
-            let mut new = old.clone();
-            new.base_url = Some(url.clone());
+            let Some(old) = current(&p.reference) else { return false };
+            let new = self.planned(&p.reference, Some(&old)).unwrap_or_else(|| old.clone());
             crate::seal::bound_of(t, &old) != crate::seal::bound_of(t, &new)
         })
     }
@@ -1252,13 +1254,32 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
             }
             (None, None) => Status::Error("no connection name".into()),
         };
-        // The base URL the row sets, when it is not the instance's now.
-        let base_url = match (&status, &reference, &row.base_url) {
-            (Status::New | Status::Replaces, Some(r), Some(now)) => {
-                let was = conns.instance(r).and_then(|i| i.base_url.clone());
-                (was.as_deref() != Some(now.as_str())).then(|| (was.unwrap_or_else(|| TEMPLATES_BASE.to_string()), now.clone()))
-            }
-            _ => None,
+        // The address the row moves the instance to: its whole base as it will be
+        // written (the base URL column, the variables, against the template and environment),
+        // resolved, compared with the instance's now; and the base's variables it changes.
+        let (base_url, vars_changed) = match (&status, &reference) {
+            (Status::New | Status::Replaces, Some(r)) => match conns.instance(r) {
+                Some(old) => {
+                    let mut new = old.clone();
+                    if let Some(u) = &row.base_url {
+                        new.base_url = Some(u.clone());
+                    }
+                    new.vars.extend(row.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    let shown = |i: &Instance| t.effective_base_url(i).unwrap_or_else(|e| format!("(no address: {})", e.0));
+                    let moved = crate::seal::bound_of(t, old) != crate::seal::bound_of(t, &new);
+                    let raw = new.base_url.clone().or_else(|| t.environment(&new.environment).and_then(|e| e.base_url.clone())).unwrap_or_else(|| t.base_url.clone());
+                    let vars: Vec<String> = row
+                        .vars
+                        .iter()
+                        .filter(|(k, v)| raw.contains(&format!("{{{k}}}")) && old.vars.get(*k) != Some(*v))
+                        .map(|(k, v)| format!("{k}: {} \u{2192} {v}", old.vars.get(k).map_or("none", String::as_str)))
+                        .collect();
+                    (moved.then(|| (shown(old), shown(&new))), vars)
+                }
+                // a new instance: the base URL it sets, if any
+                None => (row.base_url.clone().map(|u| (TEMPLATES_BASE.to_string(), u)), Vec::new()),
+            },
+            _ => (None, Vec::new()),
         };
         let p = match (&status, &reference) {
             (Status::New | Status::Replaces, Some(r)) => {
@@ -1266,7 +1287,7 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
             }
             _ => None,
         };
-        out_rows.push(PreviewRow { line: row.line, reference, display, label, fields, base_url, status });
+        out_rows.push(PreviewRow { line: row.line, reference, display, label, fields, base_url, vars_changed, status });
         pending.push(p);
     }
     Ok(Preview { template: template.into(), rows: out_rows, pending })

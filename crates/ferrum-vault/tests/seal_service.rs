@@ -1226,3 +1226,121 @@ fn an_edit_from_the_copys_entry_is_saved_and_an_older_form_is_refused() {
     edited.label = Some("Other".into());
     assert_eq!(refused(r.f.run(Command::SaveInstance { instance: edited, based_on, secrets: vec![], keep_previous: false, seen: None, test_first: false })), CHANGED);
 }
+
+
+/// A bearer template whose base holds a variable at `at` (`{port}` or a path segment).
+fn by_var(base: &str) -> Template {
+    serde_json::from_value(serde_json::json!({
+        "name": "catalogs",
+        "base_url": base,
+        "has_projects": true,
+        "vars": ["port", "region"],
+        "environments": [{"name": "stage", "reads": "ask"}],
+        "auth": {"scheme": "bearer", "token": "token"},
+        "test": {"method": "GET", "path": "/echo", "expect": "200-299"}
+    }))
+    .unwrap()
+}
+
+impl Fx {
+    /// A `fetch` of the agent's in folder "/w".
+    fn agent_get(&mut self, turn: u64) -> HubReply {
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": {"connection": STAGE, "method": "GET", "path": "/echo"}}});
+        let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        match self.run(Command::HubCall(Box::new(c))) {
+            Ok(Outcome::Hub(r)) => r,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// The template `t` sealed, stage keyed with `vars`, on for "/w" with the reads grant.
+    fn var_rig(&mut self, t: Template, vars: &[(&str, &str)]) {
+        self.run(save_t(t)).unwrap();
+        let mut i = Instance::new(&reference(STAGE));
+        i.vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.run(Command::SaveInstance { instance: i, based_on: None, secrets: vec![("token".into(), sv("tok-old-0123456789"))], keep_previous: false, seen: None, test_first: false }).unwrap();
+        self.run(folder("catalogs", true)).unwrap();
+        let HubReply::NeedsCard(c) = self.agent_get(1) else { panic!("a card") };
+        self.run(Command::HubDecide { call: c.call, decision: CardDecision::AllowReadsInFolder }).unwrap();
+        assert!(!self.copy().folders.is_empty(), "the switch and the grant are on");
+    }
+
+    fn import_csv(&mut self, csv: &str) -> ImportPreview {
+        let source = ImportSource::Bytes(ferrum_vault::import::Source::from_bytes(csv.as_bytes().to_vec()));
+        match self.run(Command::ImportParse { template: "catalogs".into(), source, format: None, mapping: None, env_pattern: None }) {
+            Ok(Outcome::Preview(p)) => *p,
+            o => panic!("{o:?}"),
+        }
+    }
+}
+
+/// A `var.port` column moves the sealed base to another server. The
+/// preview shows the resolved address was → now and the variable; Apply drops the switch and
+/// the grant, and the agent's next read gets no answer from the other server.
+#[test]
+fn an_import_that_moves_the_base_by_a_variable_drops_switches_and_grants() {
+    let good = FakeServer::start(Script::default()).unwrap();
+    let other = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    f.var_rig(by_var("http://127.0.0.1:{port}/p/{project}/{env}"), &[("port", &good.port().to_string())]);
+    let p = f.import_csv(&format!("project,env,token,var.port\ncatalog,stage,tok-imp-0123456789,{}\n", other.port()));
+    let row = p.rows.iter().find(|r| r.reference.as_ref().is_some_and(|r| r.to_string() == STAGE)).unwrap();
+    assert_eq!(row.base_url, Some((format!("http://127.0.0.1:{}/p/catalog/stage", good.port()), format!("http://127.0.0.1:{}/p/catalog/stage", other.port()))));
+    assert_eq!(row.vars_changed, vec![format!("port: {} \u{2192} {}", good.port(), other.port())]);
+    f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    assert!(f.copy().folders.is_empty(), "{:?}", f.copy().folders);
+    assert!(f.folders().0.get("/w").is_none_or(|x| x.on.is_empty() && x.reads.is_empty()), "{:?}", f.folders());
+    assert!(!matches!(f.agent_get(2), HubReply::Result(_)), "no read without the user");
+    assert!(other.requests().is_empty(), "the other server got nothing");
+}
+
+/// The same through a variable in the path.
+#[test]
+fn an_import_that_moves_the_base_path_by_a_variable_drops_switches_and_grants() {
+    let good = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    f.var_rig(by_var(&format!("{}/{{region}}/p/{{project}}/{{env}}", good.origin())), &[("region", "eu")]);
+    let p = f.import_csv("project,env,token,var.region\ncatalog,stage,tok-imp-0123456789,us\n");
+    let row = p.rows.iter().find(|r| r.reference.is_some()).unwrap();
+    assert!(row.base_url.as_ref().is_some_and(|(a, b)| a.contains("/eu/") && b.contains("/us/")), "{:?}", row.base_url);
+    f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    assert!(f.copy().folders.is_empty(), "{:?}", f.copy().folders);
+}
+
+/// A variable the base does not use, or the same value, moves nothing: the switch and the
+/// grant stay, and the preview shows no address change.
+#[test]
+fn an_import_that_keeps_the_bound_keeps_switches_and_grants() {
+    let good = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    f.var_rig(by_var(&format!("{}/{{region}}/p/{{project}}/{{env}}", good.origin())), &[("region", "eu")]);
+    let before = f.copy().folders;
+    let p = f.import_csv("project,env,token,var.region,var.port\ncatalog,stage,tok-imp-0123456789,eu,8080\n");
+    assert!(p.rows.iter().all(|r| r.base_url.is_none()), "no address change to show");
+    f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    assert_eq!(f.copy().folders, before);
+}
+
+/// The other paths that change a bound, checked by the same rule: an Edit of a variable the
+/// base holds, and an environment override added through the template form, each drop the
+/// switch and the grant.
+#[test]
+fn an_edited_variable_or_environment_override_drops_switches_and_grants() {
+    let good = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    f.var_rig(by_var(&format!("{}/{{region}}/p/{{project}}/{{env}}", good.origin())), &[("region", "eu")]);
+    let start = f.files().instance(&reference(STAGE)).unwrap().clone();
+    let mut i = start.clone();
+    i.vars.insert("region".into(), "us".into());
+    f.run(Command::SaveInstance { based_on: Some(seal::instance_digest(&start)), instance: i, secrets: vec![], keep_previous: false, seen: None, test_first: false }).unwrap();
+    assert!(f.copy().folders.is_empty(), "an Edit of the variable: {:?}", f.copy().folders);
+    // on again, the grant again; then an environment override through the template form
+    let mut g = Fx::passphrase();
+    g.var_rig(by_var(&format!("{}/{{region}}/p/{{project}}/{{env}}", good.origin())), &[("region", "eu")]);
+    let start = g.files().template("catalogs").unwrap().clone();
+    let mut t = start.clone();
+    t.environments[0].base_url = Some(format!("{}/other/{{env}}", good.origin()));
+    g.run(Command::SaveTemplate { based_on: Some(seal::template_digest(&start)), template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    assert!(g.copy().folders.is_empty(), "an environment override: {:?}", g.copy().folders);
+}

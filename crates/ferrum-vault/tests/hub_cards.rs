@@ -1249,7 +1249,7 @@ fn an_import_that_moves_a_base_drops_switches_and_grants() {
     let p = import_rows(&mut f, &csv);
     // the preview shows the move for review
     let row = p.rows.iter().find(|r| r.reference.as_ref().is_some_and(|r| r.to_string() == STAGE)).unwrap();
-    assert_eq!(row.base_url, Some((ferrum_vault::import::TEMPLATES_BASE.to_string(), format!("{}/p/catalog/stage", f.other.origin()))));
+    assert_eq!(row.base_url, Some((format!("{}/p/catalog/stage", f.server.origin()), format!("{}/p/catalog/stage", f.other.origin())))); // The resolved address was → now
     f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
     assert_eq!(f.copy().instances[STAGE].base_url, Some(format!("{}/p/catalog/stage", f.other.origin())));
     assert!(!f.folders().is_on("/w", "catalogs"), "{:?}", f.folders());

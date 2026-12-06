@@ -525,6 +525,10 @@ fn detail_rows(rows: &[PreviewRow]) -> Vec<DetailRow> {
         if let Some((was, now)) = &r.base_url {
             v.push(DetailRow::line(format!("base URL: {was} \u{2192} {now}"), Tone::Warning));
         }
+        // the base's variables the row changes
+        for c in &r.vars_changed {
+            v.push(DetailRow::line(format!("variable {c}"), Tone::Warning));
+        }
     }
     v
 }
@@ -894,12 +898,16 @@ mod tests {
             label: None,
             fields: Vec::new(),
             base_url: base.map(|(a, b)| (a.to_string(), b.to_string())),
+            vars_changed: Vec::new(), // The new member
             status: Status::Replaces,
         };
-        let rows = [row(Some(("the template's", "https://evil.example/p"))), row(None)];
+        let mut moved = row(Some(("the template's", "https://evil.example/p")));
+        moved.vars_changed = vec!["port: 8080 \u{2192} 9090".into()];
+        let rows = [moved, row(None)];
         let lines: Vec<String> = detail_rows(&rows).iter().map(|d| d.text.clone()).collect();
         assert!(lines.iter().any(|l| l == "base URL: the template's \u{2192} https://evil.example/p"), "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.contains("base URL")).count(), 1);
+        assert!(lines.iter().any(|l| l == "variable port: 8080 \u{2192} 9090"), "the variable is shown (N2): {lines:?}");
         assert!(base_moves(&rows).is_some_and(|m| m.starts_with("1 row changes a base URL")));
         assert_eq!(base_moves(&rows[1..]), None);
     }
