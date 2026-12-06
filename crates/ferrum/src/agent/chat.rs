@@ -212,6 +212,12 @@ pub struct ChatView {
     input: TextArea,
     /// `/` suggestions (slash commands and skills).
     slash: super::customize::slash::Slash,
+    /// The message box as painted, while the `/` suggestions may show: they are painted last,
+    /// above the conversation (and so below no row of it).
+    slash_anchor: Option<Rect>,
+    /// Popups over the chat as painted: (how many actions were pushed before the popup, its
+    /// rect). What lies under a popup is not hit: no hover, press, selection or tooltip.
+    covers: Vec<(usize, Rect)>,
     scroll: f32,
     stick_bottom: bool,
     content_h: f32,
@@ -402,6 +408,8 @@ impl ChatView {
             history: Vec::new(),
             hist_pos: None,
             slash: Default::default(),
+            slash_anchor: None,
+            covers: Vec::new(),
             attachments: Vec::new(),
             card_moved: None,
             drop_hover: false,
@@ -995,6 +1003,8 @@ impl SidebarView for ChatView {
         let m = wb.m;
         let now = wb.clock.now();
         self.acts.clear();
+        self.covers.clear();
+        self.slash_anchor = None;
         let w = rect.w;
         if (w - self.last_width).abs() > 0.5 {
             self.cache.clear();
@@ -1228,10 +1238,11 @@ impl SidebarView for ChatView {
         self.input.style = style;
         self.input.paint(scene, cx, ta, lh);
         if self.focus.is_none() {
-            let txt = self.input.text().to_string();
-            self.slash.paint(wb, scene, cx, input_box, &txt);
+            // (painted after the conversation, see the end of this paint)
+            self.slash_anchor = Some(input_box);
         } else {
             self.slash.shown.clear();
+            self.slash.rect = None;
             self.slash.hits.clear();
         }
         // footer (as in Zed): left `+` (attach) and the context gauge; right,
@@ -1416,6 +1427,7 @@ impl SidebarView for ChatView {
             self.transcript_rect = rect;
             self.content_h = 0.0;
             self.paint_empty(wb, scene, cx, rect, input_box);
+            self.paint_slash(wb, scene, cx);
             if self.focus.is_some() && self.focus_index().is_none() {
                 self.focus = None;
                 self.input.set_focused(focused);
@@ -1522,6 +1534,8 @@ impl SidebarView for ChatView {
         }
         scene.pop_clip();
         self.paint_gauge_popover(wb, scene, cx, rect);
+        // the `/` suggestions: the last thing painted, an opaque box above everything else
+        self.paint_slash(wb, scene, cx);
 
         // focus requested from outside (toast "Show Request")
         if let Some(pid) = wb.agent.focus_card
@@ -1603,10 +1617,10 @@ impl SidebarView for ChatView {
                     cx.request_redraw();
                 }
                 // a code block's copy button shows while the pointer is over the block
-                if self.code_hover_at(*pos) {
+                if !self.under_popup(*pos) && self.code_hover_at(*pos) {
                     cx.request_redraw();
                 }
-                let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                let h = self.act_at(*pos);
                 if h != self.hover {
                     self.hover = h;
                     cx.request_redraw();
@@ -1620,23 +1634,28 @@ impl SidebarView for ChatView {
                 false
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
+                if self.slash.rect.is_some_and(|r| r.contains(*pos)) && !self.slash.hits.iter().any(|(r, _)| r.contains(*pos)) {
+                    // the box's border or padding: the popup owns the click
+                    return true;
+                }
                 if let Some(k) = self.slash.hits.iter().find(|(r, _)| r.contains(*pos)).map(|(_, k)| *k) {
                     self.slash.selected = k;
                     if let Some(t) = self.slash.accept() {
                         self.input.set_text(&t);
                     }
                     self.slash.shown.clear();
+                    self.slash.rect = None;
                     self.slash.hits.clear();
                     self.input.set_focused(true);
                     cx.request_redraw();
                     return true;
                 }
-                let hit = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                let hit = self.act_at(*pos);
                 // text of the conversation (a tool row too: its click still toggles it when the
                 // pointer does not move): a selection starts; a press on any other action, or
                 // on nothing, clears it
                 let on_text_act = hit.is_some_and(|i| matches!(self.acts[i].1, Act::ToggleTool(_)));
-                let in_view = self.transcript_rect.contains(*pos) && !(self.gauge_pop && self.painted.gauge_pop.is_some_and(|r| r.contains(*pos)));
+                let in_view = self.transcript_rect.contains(*pos) && !self.under_popup(*pos);
                 let (clicks, shift) = match ev {
                     Event::MouseDown { click_count, mods, .. } => (*click_count, mods.shift),
                     _ => (1, false),
@@ -1717,11 +1736,14 @@ impl SidebarView for ChatView {
             }
             Event::MouseDown { button: MouseButton::Right, pos, .. } => {
                 // a change card's file row: Open in Editor, Copy path
-                if let Some(Act::ChangeFile(_, p)) = self.acts.iter().rposition(|(r, _)| r.contains(*pos)).map(|i| self.acts[i].1.clone()) {
+                if let Some(Act::ChangeFile(_, p)) = self.act_at(*pos).map(|i| self.acts[i].1.clone()) {
                     use crate::menu::MenuEntry;
                     let f = p.to_string_lossy().into_owned();
                     wb.open_context_menu(*pos, vec![MenuEntry::with_args("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR, json!({"file": f})), MenuEntry::with_args("Copy Path", "agent.copyText", json!({"text": f}))]);
                     cx.request_redraw();
+                    return true;
+                }
+                if self.under_popup(*pos) {
                     return true;
                 }
                 if self.transcript_rect.contains(*pos) {
@@ -1796,6 +1818,7 @@ impl SidebarView for ChatView {
                                 self.input.set_text(&t);
                             }
                             self.slash.shown.clear();
+                            self.slash.rect = None;
                             cx.request_redraw();
                             return true;
                         }
@@ -2058,7 +2081,7 @@ impl SidebarView for ChatView {
         if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
             return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
         }
-        let (r, a) = self.acts.iter().find(|(r, _)| r.contains(pos))?;
+        let (r, a) = self.acts.iter().enumerate().find(|(i, (r, _))| r.contains(pos) && !self.covered(*i, pos)).map(|(_, x)| x)?;
         let t = match a {
             Act::More => "More Actions...".to_string(),
             Act::NewChat => wb.tip_with_key("New Chat", "workbench.action.chat.newChat"),
@@ -2123,6 +2146,34 @@ fn prune_card_maps<V>(layout: &mut HashMap<CardId, V>, frame: &mut HashMap<CardI
 impl ChatView {
     /// A request card's header row and request line were each fully in view since it was
     /// armed; other cards: always.
+    /// The `/` suggestions, painted after everything else of the panel.
+    fn paint_slash(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx) {
+        if let Some(anchor) = self.slash_anchor.take() {
+            let txt = self.input.text().to_string();
+            self.slash.paint(wb, scene, cx, anchor, &txt);
+            if let Some(r) = self.slash.rect {
+                self.covers.push((self.acts.len(), r));
+            }
+        } else {
+            self.slash.rect = None;
+        }
+    }
+
+    /// A popup painted over the chat is at `pos`.
+    fn under_popup(&self, pos: Point) -> bool {
+        self.covers.iter().any(|(_, r)| r.contains(pos))
+    }
+
+    /// Action `i` (pushed before a popup that is at `pos`) lies under that popup.
+    fn covered(&self, i: usize, pos: Point) -> bool {
+        self.covers.iter().any(|(from, r)| i < *from && r.contains(pos))
+    }
+
+    /// The topmost action at `pos`, never one a popup covers there.
+    fn act_at(&self, pos: Point) -> Option<usize> {
+        (0..self.acts.len()).rev().find(|&i| self.acts[i].0.contains(pos) && !self.covered(i, pos))
+    }
+
     fn request_seen(&self, pid: &CardId) -> bool {
         self.card_seen.get(pid).is_none_or(|(h, l)| *h && *l)
     }
@@ -2399,6 +2450,7 @@ impl ChatView {
                 "chips": p.chips.iter().map(|(a, r)| json!({"act": a, "rect": rj(*r)})).collect::<Vec<_>>(),
                 "send": p.send.map(|(r, en)| json!({"rect": rj(r), "enabled": en})),
                 "stop": p.stop.map(|r| json!({"rect": rj(r)})),
+                "slash": self.slash.dump(),
             })),
             "pending": p.pending,
             "transcript": test.then(|| self.sel_dump()),
@@ -2998,6 +3050,7 @@ impl ChatView {
         let x = g.x.max(area.x + m.px(8.0)).min(area.right() - w - m.px(8.0));
         let y = (g.y - h - m.px(6.0)).max(area.y + m.px(4.0));
         let r = Rect::new(x, y, w, h);
+        self.covers.push((self.acts.len(), r));
         crate::view_kit::popup_box(scene, th, &m, r, m.px(10.0), th.surface_raised, th.popup_border, 1);
         let mut cy = r.y + pad;
         scene.draw_text_line(&title, Point::new(r.x + pad, cy), m.px(20.0));

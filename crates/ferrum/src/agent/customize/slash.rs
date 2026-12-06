@@ -237,6 +237,8 @@ pub struct Slash {
     pub dismissed: Option<String>,
     pub hits: Vec<(Rect, usize)>,
     pub shown: Vec<Suggestion>,
+    /// The popup's box as last painted (`None` while it is not shown).
+    pub rect: Option<Rect>,
 }
 
 impl Slash {
@@ -248,6 +250,7 @@ impl Slash {
     /// Paint above `anchor` (the input box); at most 8 rows.
     pub fn paint(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, anchor: Rect, text: &str) {
         self.hits.clear();
+        self.rect = None;
         if self.dismissed.as_deref().is_some_and(|d| d != text) {
             // a new text: Escape's dismissal was for the old one
             self.dismissed = None;
@@ -265,8 +268,11 @@ impl Slash {
         let first = self.selected.saturating_sub(n - 1);
         let h = n as f32 * row + m.px(4.0);
         let r = Rect::new(anchor.x, anchor.y - h - m.px(2.0), anchor.w, h);
-        scene.fill_rounded(r, 4.0, th.get("editorSuggestWidget.background", th.input_bg));
-        scene.border(r, 1.0, 4.0, th.get("editorSuggestWidget.border", th.input_border));
+        // a layer of its own above everything painted so far, an opaque box: nothing of the
+        // conversation behind it shows through
+        scene.push_layer();
+        crate::view_kit::popup_box(scene, th, &m, r, m.px(6.0), th.menu_bg, th.menu_border, 1);
+        self.rect = Some(r);
         for (k, s) in self.shown.iter().enumerate().skip(first).take(n) {
             let y = r.y + m.px(2.0) + (k - first) as f32 * row;
             let rr = Rect::new(r.x + 1.0, y, r.w - 2.0, row);
@@ -288,6 +294,7 @@ impl Slash {
             }
             self.hits.push((rr, k));
         }
+        scene.pop_layer();
     }
 
     /// The text that accepting the selection gives.
@@ -296,6 +303,12 @@ impl Slash {
     }
 
     pub fn dump(&self) -> Value {
-        json!({ "items": self.shown.iter().map(|s| json!({"name": s.name, "description": s.description, "source": s.source})).collect::<Vec<_>>(), "selected": self.selected })
+        let j = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        json!({
+            "items": self.shown.iter().map(|s| json!({"name": s.name, "description": s.description, "source": s.source})).collect::<Vec<_>>(),
+            "selected": self.selected,
+            "rect": self.rect.map(j),
+            "rows": self.hits.iter().map(|(r, k)| json!({"rect": j(*r), "index": k})).collect::<Vec<_>>(),
+        })
     }
 }
