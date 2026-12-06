@@ -178,7 +178,9 @@ fn name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || " ._-+()".contains(c)
 }
 
-fn valid_env_name(n: &str) -> bool {
+/// An environment name a terminal agent may set: letters, digits and `_`, not starting with a
+/// digit, at most [`ENV_NAME_MAX`] bytes (also the server's check of a remote start).
+pub fn valid_env_name(n: &str) -> bool {
     let b = n.as_bytes();
     !b.is_empty()
         && b.len() <= ENV_NAME_MAX

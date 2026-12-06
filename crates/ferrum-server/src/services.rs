@@ -41,9 +41,10 @@ pub fn open(cx: &Cx, m: Msg) -> OpenResult {
         Msg::OpenGit(o) => (Box::new(GitSvc::open(cx, o)), 0),
         Msg::OpenLsp(_) => (Box::new(crate::lsp::LspSvc::open(cx)), 0),
         Msg::OpenTerminal(o) => {
+            // `Opened.info`: a terminal agent's real program (empty for an ordinary terminal)
             let t = crate::term::TermSvc::open(cx, o)?;
-            let pid = t.pid();
-            (Box::new(t), pid)
+            cx.send(msg::Opened { pid: t.pid(), info: t.info().to_string() });
+            return Ok(Box::new(t));
         }
         Msg::OpenAgentHost(_) | Msg::OpenAgentChild(_) if std::env::var("FERRUM_SERVER_WITHOUT_CAPS").is_ok_and(|w| w.split(',').any(|c| c == "agents")) => {
             return Err((code::UNSUPPORTED, "this server does not host agents".into()));

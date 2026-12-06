@@ -126,12 +126,13 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_PATHS,
     CAP_AGENT_SCRATCH,
     CAP_GIT_WORKTREES,
+    CAP_TERMINAL_AGENTS,
 ];
 
 /// Terminal agents (see [`PROTOCOL_VERSION`]): the server applies the agent rules to an `OpenTerminal` with
 /// `agent_host`, sends notification and progress events for one with `notify`, and resolves
-/// `AgentProgramW { terminal: true }`. Not in [`CAPABILITIES`] until the server applies those
-/// rules: a client sends none of
+/// `AgentProgramW { terminal: true }` (`ferrum-server`'s `agent::check_terminal_agent`;
+/// announced only together with those rules, never without them): a client sends none of
 /// the new fields or values to a server that does not list it.
 pub const CAP_TERMINAL_AGENTS: &str = "terminal-agents";
 

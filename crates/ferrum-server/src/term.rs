@@ -5,24 +5,43 @@
 //! encoded) is taken only while fewer than two frames are unacknowledged by the client:
 //! under a flood (`yes`) the grid absorbs everything in between, so nothing queues and
 //! the client gets the newest screen as fast as it can paint, never a backlog.
+//!
+//! A terminal agent (`OpenTerminal.agent_host`, capability `terminal-agents`;
+//! starts only after the server's own checks
+//! (`agent::check_terminal_agent`): its real program in the agent host channel's folder,
+//! the client's arguments and environment as sent, the login `PATH` without empty, relative
+//! and in-folder entries, OSC 52 denied whatever the client asks, `die_with_parent` (a
+//! watcher kills it if the server dies). Notifications and progress (event kinds 6 and 7) and
+//! the visibility values 3 / 4 only for a terminal opened with `notify`, agent or not.
 
 use crate::host::{Cx, Service};
 use ferrum_remote_proto::msg::{self, Msg, TermEventW, TermRowW, code};
 use ferrum_remote_proto::term::{CellRef, ColorW, encode_row};
 use ferrum_remote_proto::wire::Bytes;
 use ferrum_term::{
-    CursorShape, MouseButton, MouseEvent, MouseKind, Osc52Policy, Palette, RenderBuf, SearchDirection, SelectionKind, TermColor, TermEvent,
-    TermMods, Terminal, TerminalConfig, Visibility,
+    CursorShape, MouseButton, MouseEvent, MouseKind, Osc52Policy, Palette, Progress, RenderBuf, SearchDirection, SelectionKind, TermColor,
+    TermEvent, TermMods, Terminal, TerminalConfig, Visibility,
 };
 use std::time::Duration;
 
 const MAX_UNACKED: u64 = 2;
+
+/// A terminal agent that cannot start because this system cannot make sure it stops with the
+/// server (`die_with_parent`: Linux before 5.3, no `/proc`, a sandbox that refuses
+/// `pidfd_open`): the sentence the client shows instead of the raw error.
+pub const NO_WATCHER: &str = "This system cannot make sure a terminal agent stops when Ferrum stops (Linux 5.3 or later is needed), so terminal agents are not started.";
 
 pub struct TermSvc {
     t: Option<Terminal>,
     buf: RenderBuf,
     seq: u64,
     acked: u64,
+    /// `OpenTerminal.notify`: events of kinds 6 and 7, and the visibility values 3 / 4.
+    notify: bool,
+    /// A terminal agent: OSC 52 stays denied whatever `TermOsc52` asks.
+    agent: bool,
+    /// `Opened.info`: a terminal agent's real program, `exec` then `pre`, one per line.
+    info: String,
 }
 
 pub fn color(c: TermColor) -> ColorW {
@@ -43,6 +62,30 @@ fn visibility(v: u8) -> Visibility {
     }
 }
 
+/// `TermVisibility` / `OpenTerminal.visibility`: 0 to 2 as before; for a terminal with
+/// `notify`, 3 is hidden with title wakes and 4 hidden without (`Terminal::set_title_wakes`).
+/// A terminal without `notify` takes 3 / 4 as it always did.
+fn apply_visibility(t: &Terminal, v: u8, notify: bool) {
+    match v {
+        3 | 4 if notify => {
+            t.set_title_wakes(v == 3);
+            t.set_visibility(Visibility::Hidden);
+        }
+        _ => t.set_visibility(visibility(v)),
+    }
+}
+
+/// The failure text of a terminal that did not start: a terminal agent without its watcher
+/// gets [`NO_WATCHER`], never the raw error.
+fn spawn_error(e: &anyhow::Error, agent: bool) -> String {
+    let raw = format!("{e:#}");
+    match agent {
+        true if raw.contains("die_with_parent") => NO_WATCHER.to_string(),
+        true => format!("cannot start the terminal agent: {raw}"),
+        false => format!("cannot start the shell: {raw}"),
+    }
+}
+
 fn mods(m: u8) -> TermMods {
     TermMods { shift: m & 1 != 0, ctrl: m & 2 != 0, alt: m & 4 != 0 }
 }
@@ -57,6 +100,9 @@ fn button(b: u8) -> MouseButton {
 
 impl TermSvc {
     pub fn open(cx: &Cx, o: msg::OpenTerminal) -> Result<TermSvc, (u16, String)> {
+        if o.agent_host != 0 {
+            return TermSvc::open_agent(cx, o);
+        }
         let cwd = o.cwd.as_ref().map(|c| c.to_native()).filter(|c| c.is_dir());
         // The login environment is the base (when already captured: a terminal runs the
         // user's shell, which reads the rc files itself); the client's variables win.
@@ -69,20 +115,60 @@ impl TermSvc {
             args: o.args.clone(),
             cwd,
             env,
-            notify: false,
+            notify: o.notify,
             die_with_parent: false,
             cols: o.cols,
             rows: o.rows,
             scrollback_lines: (o.scrollback as usize).min(100_000),
             osc52: if o.osc52 == 1 { Osc52Policy::Allow } else { Osc52Policy::Deny },
         };
-        let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, format!("cannot start the shell: {e:#}")))?;
-        t.set_visibility(visibility(o.visibility));
-        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0 })
+        let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, spawn_error(&e, false)))?;
+        apply_visibility(&t, o.visibility, o.notify);
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, agent: false, info: String::new() })
+    }
+
+    /// A terminal agent: the server's checks (`agent::check_terminal_agent`), then the real
+    /// program in the folder with the client's arguments after its leading ones, the login
+    /// environment (waited for, as the resolution's `PATH` was) under the client's variables,
+    /// the sanitized `PATH` last; OSC 52 denied; killed by a watcher if the server dies.
+    fn open_agent(cx: &Cx, o: msg::OpenTerminal) -> Result<TermSvc, (u16, String)> {
+        let start = crate::agent::check_terminal_agent(&cx.host.agent_hosts, &o)?;
+        // UTF-8 checked by `check_terminal_agent`
+        let text = |a: &std::ffi::OsStr| a.to_string_lossy().into_owned();
+        let exec = text(start.program.exec.as_os_str());
+        let pre: Vec<String> = start.program.pre.iter().map(|a| text(a)).collect();
+        let info = std::iter::once(exec.clone()).chain(pre.iter().cloned()).collect::<Vec<_>>().join("\n");
+        let mut args = pre;
+        args.extend(o.args.iter().cloned());
+        let login = crate::loginenv::vars();
+        let mut env: Vec<(String, String)> = login.iter().filter(|(k, _)| k != "PATH" && !o.env.iter().any(|(c, _)| c == k)).cloned().collect();
+        env.extend(o.env.iter().cloned());
+        env.push(("PATH".into(), start.path));
+        let cfg = TerminalConfig {
+            shell: Some(exec),
+            args,
+            cwd: Some(start.cwd),
+            env,
+            notify: o.notify,
+            die_with_parent: true,
+            cols: o.cols,
+            rows: o.rows,
+            scrollback_lines: (o.scrollback as usize).min(100_000),
+            osc52: Osc52Policy::Deny,
+        };
+        let t = Terminal::spawn(cfg, cx.waker.clone()).map_err(|e| (code::IO, spawn_error(&e, true)))?;
+        apply_visibility(&t, o.visibility, o.notify);
+        Ok(TermSvc { t: Some(t), buf: RenderBuf::new(), seq: 0, acked: 0, notify: o.notify, agent: true, info })
     }
 
     pub fn pid(&self) -> u32 {
         self.t.as_ref().map_or(0, |t| t.pid())
+    }
+
+    /// `Opened.info`: a terminal agent's real program, `exec` then `pre`, one per line; empty
+    /// for an ordinary terminal.
+    pub fn info(&self) -> &str {
+        &self.info
     }
 
     fn frame(&mut self, cx: &Cx) {
@@ -144,6 +230,7 @@ impl TermSvc {
 
     fn events(&mut self, cx: &Cx) {
         let Some(t) = &self.t else { return };
+        let notify = self.notify;
         let evs: Vec<TermEventW> = t
             .poll()
             .into_iter()
@@ -168,8 +255,23 @@ impl TermSvc {
                         w.kind = 5;
                         w.path = Some(crate::conv::rp(&p));
                     }
-                    // Not sent yet (this terminal never sets `notify`); skipped, never
-                    // sent as a record of another kind
+                    // only for a terminal that asked (`ferrum-term` reports them only then, and
+                    // keeps one pending: no queue here), at most `TERM_TEXT_MAX` bytes
+                    TermEvent::Notify { title, body } if notify && title.len() + body.len() <= msg::TERM_TEXT_MAX => {
+                        w.kind = 6;
+                        w.text = body;
+                        w.title = title;
+                    }
+                    TermEvent::Progress(p) if notify => {
+                        w.kind = 7;
+                        w.bytes = match p {
+                            Progress::Clear => 0,
+                            Progress::Working => 1,
+                            Progress::Error => 2,
+                            Progress::Paused => 4,
+                        };
+                    }
+                    // never sent as a record of another kind
                     TermEvent::Notify { .. } | TermEvent::Progress(_) => return None,
                 }
                 Some(w)
@@ -193,7 +295,7 @@ impl Service for TermSvc {
             }
             Msg::TermPaste(p) => t.paste(&p.text),
             Msg::TermResize(r) => t.resize_px(r.cols, r.rows, r.cell_w, r.cell_h),
-            Msg::TermVisibility(v) => t.set_visibility(visibility(v.v)),
+            Msg::TermVisibility(v) => apply_visibility(t, v.v, self.notify),
             Msg::TermScroll(s) => match s.mode {
                 1 => t.scroll_to_bottom(),
                 2 => t.scroll_to_top(),
@@ -228,7 +330,8 @@ impl Service for TermSvc {
                 }
                 t.set_palette(pal);
             }
-            Msg::TermOsc52(o) => t.set_osc52_policy(if o.policy == 1 { Osc52Policy::Allow } else { Osc52Policy::Deny }),
+            // a terminal agent's OSC 52 stays denied
+            Msg::TermOsc52(o) if !self.agent => t.set_osc52_policy(if o.policy == 1 { Osc52Policy::Allow } else { Osc52Policy::Deny }),
             Msg::TermMouse(me) => {
                 let kind = match me.kind {
                     0 => MouseKind::Press(button(me.button)),
@@ -282,5 +385,24 @@ impl Service for TermSvc {
         if let Some(t) = self.t.take() {
             t.shutdown_blocking(Duration::from_secs(2));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A terminal agent whose watcher cannot start (Linux before 5.3,
+    /// no `/proc`, a sandbox that refuses `pidfd_open`) fails with a plain sentence, never the
+    /// raw error; an ordinary terminal's failure text is as before.
+    #[test]
+    fn a_terminal_agent_without_its_watcher_fails_with_a_plain_sentence() {
+        let e = anyhow::anyhow!("die_with_parent: pidfd_open: Function not implemented (os error 38)");
+        assert_eq!(spawn_error(&e, true), NO_WATCHER);
+        let e = anyhow::anyhow!("die_with_parent: cannot start the watcher: No such file or directory (os error 2)");
+        assert_eq!(spawn_error(&e, true), NO_WATCHER);
+        let e = anyhow::anyhow!("No such file or directory (os error 2)");
+        assert_eq!(spawn_error(&e, true), "cannot start the terminal agent: No such file or directory (os error 2)");
+        assert_eq!(spawn_error(&e, false), "cannot start the shell: No such file or directory (os error 2)");
     }
 }

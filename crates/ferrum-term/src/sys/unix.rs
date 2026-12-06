@@ -163,6 +163,10 @@ fn pidfd_open(pid: libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd> {
 impl ParentWatch {
     fn start(child: u32) -> anyhow::Result<Option<ParentWatch>> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // the watcher is this binary run again: without the hook it would run its `main`
+        if !crate::ptywatch_entered() {
+            anyhow::bail!("die_with_parent: this program does not call ferrum_term::ptywatch_main_if_requested first in main");
+        }
         let last = || std::io::Error::last_os_error();
         let child_pidfd = pidfd_open(child as libc::pid_t).map_err(|e| anyhow::anyhow!("die_with_parent: pidfd_open: {e}"))?;
         let mut fds = [0 as libc::c_int; 2];

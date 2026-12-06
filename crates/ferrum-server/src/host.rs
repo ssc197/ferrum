@@ -102,7 +102,7 @@ pub struct Host {
     fs_subs: Mutex<Vec<FsSub>>,
     /// The open agent host channels of this connection (channel -> its folder, trust and
     /// once-only decisions used): an agent child channel names one and gets its folder.
-    pub agent_hosts: Mutex<HashMap<u32, Arc<crate::agent::HostShared>>>,
+    pub agent_hosts: crate::agent::AgentHosts,
 }
 
 /// One server-side subscriber to watcher events: its queue and its worker's waker.

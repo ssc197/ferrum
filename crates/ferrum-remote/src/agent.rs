@@ -172,6 +172,13 @@ impl RemoteAgentHost {
         self.inner.trusted
     }
 
+    /// The channel id a terminal agent names (`OpenTerminal.agent_host`; capability
+    /// `terminal-agents`): the program gets this channel's folder and trust. The server knows
+    /// the channel once it answered a request on it.
+    pub fn channel(&self) -> u32 {
+        self.inner.chan
+    }
+
     /// Why the channel is dead, if it is.
     pub fn dead(&self) -> Option<String> {
         if self.inner.link.is_none() {

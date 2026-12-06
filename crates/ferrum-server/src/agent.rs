@@ -145,6 +145,12 @@ pub fn resolve_program(p: &AgentProgramW, roots: &[PathBuf]) -> Result<Found, (b
     if name.is_empty() || name.contains('\0') {
         return Err((true, "refused: empty program name".into()));
     }
+    // a terminal agent's command is resolved by `AgentResolve` (and its own start) only:
+    // never probed, found or spawned as an agent child (a bare name would get round the
+    // absolute-path rule of user-defined agents below)
+    if p.terminal {
+        return Err((true, "refused: a terminal agent's program is not run here".into()));
+    }
     if !p.user_defined && !ferrum_agent::registry::BUILTIN_PROGRAMS.contains(&name) {
         return Err((true, format!("refused: `{name}` is not a built-in agent program")));
     }
@@ -159,9 +165,29 @@ pub fn resolve_program(p: &AgentProgramW, roots: &[PathBuf]) -> Result<Found, (b
     // the shared program rule (`ferrum_platform::cli`): an `env` script's interpreter by the
     // same policy
     let launch = ferrum_platform::cli::Program::of_path(path.clone(), roots, &resolve).map_err(|e| (e.contains("refus") || e.contains("workspace"), e))?.launch();
+    Ok(found(path, launch))
+}
+
+fn found(path: PathBuf, launch: Vec<OsString>) -> Found {
     let md = std::fs::metadata(&path).ok();
     let mtime = md.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| (d.as_secs() as i64, d.subsec_nanos()));
-    Ok(Found { len: md.map_or(0, |m| m.len()), mtime, path, launch })
+    Found { len: md.map_or(0, |m| m.len()), mtime, path, launch }
+}
+
+/// A terminal agent's `command` (`AgentResolve` of `AgentProgramW { terminal: true }`, and
+/// the start of an `OpenTerminal` with `agent_host`): a bare name or an absolute path, by the
+/// program policy of [`resolve_command`] (the login `PATH`'s absolute Linux entries, never
+/// through a relative or empty entry, never inside the folder, also after resolving links),
+/// then its `env` interpreter by the same policy (`registry::launch_of`). Nothing is run.
+pub fn resolve_terminal(command: &str, roots: &[PathBuf]) -> Result<Found, (bool, String)> {
+    let name = command.trim();
+    if name.is_empty() || name.contains('\0') {
+        return Err((true, "refused: empty program name".into()));
+    }
+    let path = resolve_command(name, roots)?;
+    let resolve = |n: &str, r: &[PathBuf]| resolve_command(n, r).map_err(|e| e.1);
+    let launch = ferrum_agent::registry::launch_of(path.clone(), roots, &resolve).map_err(|e| (e.contains("refus") || e.contains("workspace"), e))?.launch();
+    Ok(found(path, launch))
 }
 
 /// The environment of agent processes and probes: the server's own with the captured login
@@ -216,6 +242,10 @@ pub struct HostShared {
     tracker: Mutex<manifest::Tracker>,
 }
 
+/// The open agent host channels of one connection (channel -> its folder, trust and the
+/// once-only decisions used): an agent child or a terminal agent names one.
+pub type AgentHosts = Mutex<HashMap<u32, Arc<HostShared>>>;
+
 pub struct AgentHost {
     sh: Arc<HostShared>,
 }
@@ -251,7 +281,7 @@ impl AgentHost {
 fn answer(sh: &HostShared, m: Msg) -> Msg {
     let roots = std::slice::from_ref(&sh.root);
     match m {
-        Msg::AgentResolve(q) => match resolve_program(&q.program, roots) {
+        Msg::AgentResolve(q) => match if q.program.terminal { resolve_terminal(&q.program.name, roots) } else { resolve_program(&q.program, roots) } {
             Ok(f) => msg::AgentResolved { id: q.id, path: Some(rp(&f.path)), refused: false, error: String::new(), launch: f.launch.iter().map(|a| Bytes(a.as_bytes().to_vec())).collect(), len: f.len, mtime: f.mtime }.into(),
             Err((refused, error)) => msg::AgentResolved { id: q.id, path: None, refused, error, launch: Vec::new(), len: 0, mtime: None }.into(),
         },
@@ -611,6 +641,139 @@ pub fn routine_profile_for(agent: ferrum_agent::routines::AgentKind, client_tag:
     }
 }
 
+/// The project-configuration gate of one start on host channel `sh`: a fresh scan of its
+/// folder compared with what the user accepted (`g`). A once-only decision passes ONE start
+/// per decision id on this host channel (a replay, or `once` without an id: refused).
+/// `Ok(true)`: a once-only decision was used; `Err`: the gate's refusal text.
+fn pass_gate(sh: &HostShared, g: &msg::AgentGateW) -> Result<bool, String> {
+    let accepted = match &g.accepted {
+        Some(Bytes(b)) => match <[u8; 32]>::try_from(b.as_slice()) {
+            Ok(k) => Some(k),
+            Err(_) => return Err(format!("{}: the accepted key is malformed", project_config::GATE_CHANGED)),
+        },
+        None => None,
+    };
+    let mut once_used = lock(&sh.once_used);
+    let once = g.once && g.decision != 0 && !once_used.contains(&g.decision);
+    let scan = sh.walks.scan(&sh.root, &LaunchProfile { tag: g.tag.clone() });
+    let (ok, used_once) = project_config::decide(&scan, accepted, once);
+    if !ok {
+        return Err(project_config::SpawnGate::refusal());
+    }
+    if used_once {
+        once_used.insert(g.decision);
+    }
+    Ok(used_once)
+}
+
+// ---------------------------------------------------------------- a terminal agent (protocol 17)
+
+/// The refusal of a terminal agent whose program, as the server resolves it now, is not
+/// exactly what the user was shown (`OpenTerminal.expect` / `expect_launch`). Fixed: no
+/// path of the server's and no value of the client's.
+pub const PROGRAM_CHANGED: &str = "The program changed since it was shown.";
+
+/// What a terminal agent starts with, as [`check_terminal_agent`] decided it.
+pub struct TerminalStart {
+    /// The real program: `exec`, and `pre` before the client's arguments (valid UTF-8).
+    pub program: ferrum_platform::cli::Program,
+    /// The agent host channel's folder (canonical): the working directory.
+    pub cwd: PathBuf,
+    /// The child's `PATH`: the login `PATH` without empty, relative and in-folder entries
+    /// (`cli::sanitize_path`, the rule of every program Ferrum starts); never empty.
+    pub path: String,
+}
+
+/// The agent rules of a terminal agent (`OpenTerminal` with `agent_host`;
+/// checked by the server itself, in this order, each
+/// refusal a fixed sentence (only an environment NAME is ever quoted, never a value):
+///
+/// 1. `agent_host` names an open agent host channel of this connection;
+/// 2. that channel is trusted;
+/// 3. `cwd` is exactly its folder, by the real path;
+/// 4. the start carries a gate;
+/// 5. it names a program (`shell`);
+/// 6. no argument holds a NUL; every environment name is valid, none loads code or chooses
+///    the program (`policy::loader_env`, any case), no locale value holds a path, no two
+///    names differ only by case, no value holds a NUL;
+/// 7. it carries what the user was shown: `expect` and a non-empty `expect_launch`;
+/// 8. the program resolves by the server's own policy ([`resolve_terminal`]);
+/// 9. that resolution is `expect` and, item by item and byte for byte, `expect_launch`;
+/// 10. the program's paths are UTF-8 (the terminal takes text);
+/// 11. the sanitized login `PATH` keeps an entry;
+/// 12. last, right before the start: the gate (a fresh scan against the accepted key; a
+///     once-only decision used here).
+///
+/// `args` and `env` are what the client sent (what the user approved): taken as they are,
+/// nothing added, nothing reordered.
+pub fn check_terminal_agent(hosts: &AgentHosts, o: &msg::OpenTerminal) -> Result<TerminalStart, (u16, String)> {
+    let refuse = |m: &str| (code::REFUSED, m.to_string());
+    let Some(sh) = (o.agent_host != 0).then(|| lock(hosts).get(&o.agent_host).cloned()).flatten() else {
+        return Err(refuse("refused: the terminal agent names no open agent host channel of this connection"));
+    };
+    if !sh.trusted {
+        return Err(refuse("refused: the folder is not trusted"));
+    }
+    let cwd_ok = o.cwd.as_ref().map(np).is_some_and(|c| c.is_absolute() && std::fs::canonicalize(&c).is_ok_and(|r| r == sh.root));
+    if !cwd_ok {
+        return Err(refuse("refused: the working directory is not the folder of this agent host channel"));
+    }
+    let Some(g) = &o.gate else {
+        return Err(refuse(&format!("{}: the start carries no project-configuration check; nothing was started", project_config::GATE_CHANGED)));
+    };
+    let Some(command) = o.shell.as_deref().filter(|c| !c.trim().is_empty()) else {
+        return Err(refuse("refused: the terminal agent names no program"));
+    };
+    if o.args.iter().any(|a| a.contains('\0')) {
+        return Err(refuse("refused: an argument holds a NUL character"));
+    }
+    terminal_env_refusal(&o.env).map_err(|m| (code::REFUSED, m))?;
+    let Some(expect) = o.expect.as_ref().filter(|_| !o.expect_launch.0.is_empty()) else {
+        return Err(refuse("refused: the start does not carry the program that was shown; nothing was started"));
+    };
+    let roots = std::slice::from_ref(&sh.root);
+    let found = resolve_terminal(command, roots).map_err(|(_, why)| (code::REFUSED, why))?;
+    let same = np(expect) == found.path && found.launch.len() == o.expect_launch.0.len() && found.launch.iter().zip(&o.expect_launch.0).all(|(a, b)| a.as_bytes() == b.0.as_slice());
+    if !same {
+        return Err(refuse(PROGRAM_CHANGED));
+    }
+    let program = ferrum_platform::cli::Program::from_launch(&found.launch).expect("launch is never empty");
+    if program.exec.to_str().is_none() || program.pre.iter().any(|a| a.to_str().is_none()) {
+        return Err(refuse("refused: the program's path is not valid UTF-8"));
+    }
+    let path = ferrum_platform::cli::sanitize_path(std::ffi::OsStr::new(&crate::loginenv::path()), roots).and_then(|p| p.into_string().ok()).filter(|p| !p.is_empty());
+    let Some(path) = path else {
+        return Err(refuse("refused: the login PATH has no absolute entry outside the folder"));
+    };
+    pass_gate(&sh, g).map_err(|m| (code::REFUSED, m))?;
+    Ok(TerminalStart { program, cwd: sh.root.clone(), path })
+}
+
+/// The refused environment of a terminal agent, as the
+/// client's definition reader refuses it: the refusal names the variable, never its value.
+fn terminal_env_refusal(env: &[(String, String)]) -> Result<(), String> {
+    use ferrum_agent::policy;
+    let mut seen = std::collections::HashSet::new();
+    for (name, value) in env {
+        if !ferrum_agent::terminal_agent::valid_env_name(name) {
+            return Err("refused: an environment variable name is not valid (letters, digits and _, not starting with a digit)".into());
+        }
+        if value.contains('\0') {
+            return Err(format!("refused: the value of {name} holds a NUL character"));
+        }
+        if policy::loader_env(name) {
+            return Err(format!("refused: {name} cannot be set for a terminal agent: it loads code or chooses which program runs"));
+        }
+        if policy::locale_env(name) && value.contains(['/', '\\']) {
+            return Err(format!("refused: {name} cannot hold a path for a terminal agent"));
+        }
+        if !seen.insert(name.to_ascii_uppercase()) {
+            return Err(format!("refused: {name} is set twice (names that differ only by case are the same variable on Windows)"));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- one agent process
 
 struct ExitState {
@@ -695,27 +858,12 @@ impl AgentChild {
             log::info!("agent spawn: environment variables dropped (not allow-listed): {}", dropped.join(", "));
         }
         env_extra.extend(o.env.iter().filter(|(k, _)| allowed(k)).cloned());
-        // The project-configuration gate: a fresh scan compared with what the user accepted,
-        // right here, right before the spawn (same thread, nothing in between). A once-only
-        // decision passes ONE spawn per decision id on this host channel (a replay: refused).
-        let accepted = match &g.accepted {
-            Some(Bytes(b)) => match <[u8; 32]>::try_from(b.as_slice()) {
-                Ok(k) => Some(k),
-                Err(_) => return Err(refuse(cx, true, format!("{}: the accepted key is malformed", project_config::GATE_CHANGED))),
-            },
-            None => None,
+        // The project-configuration gate, right here, right before the spawn (same thread,
+        // nothing in between).
+        let used_once = match pass_gate(&sh, g) {
+            Ok(u) => u,
+            Err(m) => return Err(refuse(cx, true, m)),
         };
-        let mut once_used = lock(&sh.once_used);
-        let once = g.once && g.decision != 0 && !once_used.contains(&g.decision);
-        let scan = sh.walks.scan(&root, &LaunchProfile { tag: g.tag.clone() });
-        let (ok, used_once) = project_config::decide(&scan, accepted, once);
-        if !ok {
-            return Err(refuse(cx, true, project_config::SpawnGate::refusal()));
-        }
-        if used_once {
-            once_used.insert(g.decision);
-        }
-        drop(once_used);
         let (program, pre) = found.launch.split_first().expect("launch is never empty");
         let mut args: Vec<OsString> = pre.to_vec();
         args.extend(o.args.iter().map(|a| OsString::from_vec(a.0.clone())));

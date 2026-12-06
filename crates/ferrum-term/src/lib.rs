@@ -159,12 +159,23 @@ pub const PTYWATCH_ARG: &str = "--ferrum-ptywatch";
 /// fds it needs), it runs the watcher and never returns; otherwise it returns at once.
 /// Started by hand, or without the two fds, the watcher exits with status 2 and prints
 /// nothing. Test binaries that use the flag call it from an `.init_array` function (before
-/// the test harness parses its arguments).
+/// the test harness parses its arguments). A binary that never called it cannot start a
+/// `die_with_parent` terminal: [`Terminal::spawn`] fails (its watcher would be that binary's
+/// own `main` run again).
 pub fn ptywatch_main_if_requested() {
     let mut args = std::env::args_os();
     if args.nth(1).is_some_and(|a| a == PTYWATCH_ARG) {
         sys::ptywatch_main(args.next());
     }
+    PTYWATCH_ENTERED.store(true, Ordering::SeqCst);
+}
+
+/// [`ptywatch_main_if_requested`] ran in this process.
+static PTYWATCH_ENTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this binary enters the watcher first ([`ptywatch_main_if_requested`] was called).
+pub(crate) fn ptywatch_entered() -> bool {
+    PTYWATCH_ENTERED.load(Ordering::SeqCst)
 }
 
 impl Default for TerminalConfig {
@@ -1050,5 +1061,23 @@ impl Drop for Terminal {
             }
             self.sender.send(Msg::Shutdown);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ptywatch_hook_tests {
+    use super::*;
+
+    /// This test binary never calls `ptywatch_main_if_requested`, so a
+    /// `die_with_parent` terminal is refused (the flag cannot be used in a binary that forgot
+    /// the hook); one without the flag starts.
+    #[test]
+    fn a_binary_without_the_watcher_hook_cannot_set_die_with_parent() {
+        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let cfg = |die_with_parent| TerminalConfig { shell: Some("/bin/sh".into()), args: vec!["-c".into(), "exit 0".into()], die_with_parent, ..Default::default() };
+        let e = Terminal::spawn(cfg(true), waker.clone()).err().expect("refused without the hook");
+        assert!(format!("{e:#}").contains("die_with_parent") && format!("{e:#}").contains("ptywatch_main_if_requested"), "{e:#}");
+        let t = Terminal::spawn(cfg(false), waker).expect("a plain terminal starts");
+        assert!(t.shutdown_blocking(Duration::from_secs(5)));
     }
 }

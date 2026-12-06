@@ -113,6 +113,9 @@ pub struct RemoteTerminal {
     title_wakes: bool,
     /// Not opened (a server without the capability): why, until reported once by `poll`.
     refused: Option<String>,
+    /// `Opened.info`: for a terminal agent the real program the server started (`exec`, then
+    /// the leading arguments, one per line); empty otherwise.
+    info: String,
 }
 
 /// How the events of `TermEvents` become [`RemoteTermEvent`]s: bounded, and kinds 6 and 7
@@ -221,8 +224,6 @@ impl RemoteTerminal {
     /// `terminal-agents`; on any other (also one not connected yet) nothing is sent and the
     /// first `poll` reports [`RemoteTermEvent::Failed`] with [`NO_CAPABILITY`].
     pub fn spawn(conn: &Connection, cfg: RemoteTerminalConfig, waker: Waker) -> RemoteTerminal {
-        let wants = cfg.notify || cfg.agent.is_some();
-        let refused = (wants && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_AGENTS)).then(|| NO_CAPABILITY.to_string());
         let (agent_host, expect, gate, expect_launch) = match cfg.agent {
             Some(a) => (a.host, a.expect, Some(a.gate), msg::LaunchW(a.expect_launch)),
             None => (0, None, None, msg::LaunchW::default()),
@@ -243,27 +244,47 @@ impl RemoteTerminal {
             notify: cfg.notify,
             expect_launch,
         };
+        RemoteTerminal::open(conn, open, waker)
+    }
+
+    /// The terminal of an `OpenTerminal` message exactly as given ([`RemoteTerminal::spawn`]
+    /// builds it from a config; the server's own checks are tested with messages a confused
+    /// client could send). The capability rule of [`RemoteTerminal::spawn`] holds: a message
+    /// with any terminal-agent field or `notify` is not sent to a server without
+    /// `terminal-agents`.
+    pub fn open(conn: &Connection, open: msg::OpenTerminal, waker: Waker) -> RemoteTerminal {
+        let wants = open.notify || open.agent_host != 0 || open.expect.is_some() || open.gate.is_some() || !open.expect_launch.0.is_empty();
+        let refused = (wants && !conn.server_has(ferrum_remote_proto::version::CAP_TERMINAL_AGENTS)).then(|| NO_CAPABILITY.to_string());
+        let (cols, rows, notify) = (open.cols.max(2), open.rows.max(1), open.notify);
+        let osc52 = if open.osc52 == Osc52Policy::Allow as u8 { Osc52Policy::Allow } else { Osc52Policy::Deny };
         let chan = if refused.is_some() { Chan::detached(conn, waker) } else { Chan::open(conn, Msg::OpenTerminal(open), waker, None) };
         let mut mirror = RenderBuf::new();
-        resize_buf(&mut mirror, cfg.cols.max(2) as usize, cfg.rows.max(1) as usize);
+        resize_buf(&mut mirror, cols as usize, rows as usize);
         RemoteTerminal {
             chan,
             mirror,
             pid: 0,
             exited: false,
             frame_gen: 0,
-            osc52: cfg.osc52,
+            osc52,
             visibility: Visibility::Visible,
             failed: false,
-            events: EventMap { notify: cfg.notify, ..EventMap::default() },
+            events: EventMap { notify, ..EventMap::default() },
             title_wakes: false,
             refused,
+            info: String::new(),
         }
     }
 
     /// Shell pid inside the distro (0 until [`RemoteTermEvent::Started`]).
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+    /// What the server reported it started (`Opened.info`, from [`RemoteTermEvent::Started`]
+    /// on): for a terminal agent the real program, `exec` then the leading arguments, one per
+    /// line; empty for an ordinary terminal.
+    pub fn info(&self) -> &str {
+        &self.info
     }
     pub fn is_exited(&self) -> bool {
         self.exited
@@ -339,6 +360,7 @@ impl RemoteTerminal {
             match m {
                 Msg::Opened(o) => {
                     self.pid = o.pid;
+                    self.info = o.info;
                     out.push(RemoteTermEvent::Started { pid: o.pid });
                 }
                 Msg::TermFrame(f) => {
