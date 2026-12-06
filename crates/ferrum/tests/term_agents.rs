@@ -162,18 +162,69 @@ fn the_fake_survives_hangup_when_told_to_and_the_guard_still_ends_it() {
     let d = e.dir.path();
     let (pidf, hupf, gcf, gcpid) = (d.join("pid"), d.join("hup"), d.join("gc.script"), d.join("gcpid"));
     std::fs::write(&gcf, "block\n").unwrap();
-    let script = script_file(&e, &format!("pid-to {}\nignore-hup\nspawn {} {}\nwait-hup\nblock\n", pidf.display(), gcpid.display(), gcf.display()));
+    // `ignore-hup` comes first; the read is interrupted by the signal (it prints key:eof) and
+    // `wait-hup` finds the hangup already seen. Without `ignore-hup` the signal kills the fake.
+    let script = script_file(&e, &format!("ignore-hup\npid-to {}\nspawn {} {}\nread-key\nwait-hup\nblock\n", pidf.display(), gcpid.display(), gcf.display()));
     let t = start(&e, &script, vec![("FAKE_TERM_HUP".into(), hupf.to_string_lossy().into_owned())]);
     let pid: u32 = wait_file(&pidf).expect("pid").trim().parse().unwrap();
     let gc: u32 = wait_file(&gcpid).expect("grandchild pid").trim().parse().unwrap();
     assert!(!pid_gone(pid, Duration::from_millis(100)) && !pid_gone(gc, Duration::from_millis(100)));
-    // Dropping the guard hangs up, then kills: the fake got the hangup
+    // SAFETY: SIGHUP to the fake this test started.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) }, 0);
+    assert_eq!(wait_file(&hupf).as_deref(), Some("hup"), "wait-hup did not see the hangup (or the fake died of it)");
+    assert!(!pid_gone(pid, Duration::from_millis(200)), "the fake did not survive the hangup");
+    // the guard ends it; the grandchild was in the group, so the terminal's kill reaches it,
+    // otherwise the world's clean-up does
     drop(t);
     assert!(pid_gone(pid, DEADLINE));
-    // the grandchild ignores nothing and was in the group: the terminal's kill reaches it,
-    // otherwise the world's clean-up does
     drop(e);
     assert!(pid_gone(gc, DEADLINE));
+}
+
+/// The notifications and progress states a fake's script produces, until it exits.
+fn osc_events(e: &Env, steps: &str) -> (Vec<(String, String)>, Vec<ferrum_term::Progress>) {
+    let t = start(e, &script_file(e, &format!("{steps}exit 0\n")), Vec::new());
+    let (mut notes, mut progress) = (Vec::new(), Vec::new());
+    wait_event(&t, |ev| match ev {
+        TermEvent::Notify { title, body } => {
+            notes.push((title, body));
+            None
+        }
+        TermEvent::Progress(p) => {
+            progress.push(p);
+            None
+        }
+        TermEvent::Exit(_) => Some(()),
+        _ => None,
+    });
+    (notes, progress)
+}
+
+#[test]
+fn an_st_ended_osc_reaches_the_terminal_as_a_bel_ended_one_does_and_an_open_one_does_not() {
+    let e = env();
+    let want = vec![(String::new(), "build finished".to_string())];
+    let (bel, bel_p) = osc_events(&e, "osc 9;build finished\n");
+    assert_eq!(bel, want);
+    assert!(bel_p.is_empty());
+    // (one progress per run: the terminal keeps only the newest pending state)
+    let working = [ferrum_term::Progress::Working];
+    assert_eq!(osc_events(&e, "osc 9;4;1;50\n"), (vec![], working.to_vec()));
+    let (st, st_p) = osc_events(&e, "osc-st 9;build finished\n");
+    assert_eq!(st, want);
+    assert!(st_p.is_empty());
+    assert_eq!(osc_events(&e, "osc-st 9;4;1;50\n"), (vec![], working.to_vec()));
+    // the exact bytes of each ending (the emulator treats BEL and ST alike, so only the bytes tell)
+    let bytes = |steps: &str| {
+        let out = std::process::Command::new(FAKE_TERM).arg(script_file(&e, steps)).stdin(std::process::Stdio::null()).output().unwrap();
+        out.stdout
+    };
+    assert_eq!(bytes("osc 9;x\n"), b"\x1b]9;x\x07");
+    assert_eq!(bytes("osc-st 9;x\n"), b"\x1b]9;x\x1b\\");
+    assert_eq!(bytes("osc-open 9;x\n"), b"\x1b]9;x");
+    // unterminated: nothing is reported, not even text that follows it
+    let (open, open_p) = osc_events(&e, "osc-open 9;never finished\nprint more\n");
+    assert!(open.is_empty() && open_p.is_empty(), "{open:?} {open_p:?}");
 }
 
 #[test]
