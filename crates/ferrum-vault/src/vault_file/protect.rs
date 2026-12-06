@@ -15,8 +15,8 @@
 //! | Step | Done | Stops here: what opens `vault.bin` | Fails here (not a crash) |
 //! |---|---|---|---|
 //! | 1 | reload; derive P (new salt); seal the next generation, K's fingerprint added to the mark; write `vault.bin.rekey` | the store (K); that open removes the pending file (`OnPending`) | a full mark or any error: nothing written, `Err` |
-//! | 2 | verify: read the pending file from disk, derive again from **its** header, decrypt, compare everything | the store (K), as 1 (`OnVerified`) | the pending file removed, `Err`; nothing changed |
-//! | 3 | commit: [`ferrum_platform::fsx::replace_durable`] | the passphrase only; the mark makes its first Unlock do 5 and 6 (`OnCommitted`) | `vault.bin` is read back: if it is the new file the commit happened and 4 to 6 follow; else the pending file is removed, `Err`, nothing changed |
+//! | 2 | verify: read the pending file from disk; its header must be the one written (checked before any derivation); derive again from the passphrase and that header, decrypt, compare everything (id, generation, `created`, every entry, the sealed copy, the mark, unknown members) | the store (K), as 1 (`OnVerified`) | the pending file removed, `Err`; nothing changed |
+//! | 3 | commit: [`ferrum_platform::fsx::replace_durable`] | the passphrase only; the mark makes its first Unlock do 5 and 6 (`OnCommitted`) | the pending file still there: it is removed, `Err`, nothing changed; gone: the commit is in place, and 4 confirms it or answers `Reopen` |
 //! | 4 | read `vault.bin` back (refusing a link) and decrypt it with P: three tries, 100 ms apart; the handle becomes kind 2 | the passphrase only, as 3 (`OnReadBack`) | `Ok(Switched::Reopen)`: nothing deleted, the handle refuses writes, the passphrase opens the vault and its Unlock settles |
 //! | 5 | delete each store item matching the mark (current, then legacy), read each back; remove `vault.bin.passphrase-kept` and stale temporary files | the passphrase only (`OnDeleted`); the mark is still there and the next settle clears it | a failed delete: `Done(Kept(why))`, the mark stays |
 //! | 6 | clear the fingerprints whose items are gone: one write under P | the passphrase only | logged; the mark stays on disk and the next settle clears it; the answer of 5 stands |
@@ -26,6 +26,28 @@
 //! read back from there (4). The passphrase and P live only in wiped buffers (`SecretValue`,
 //! `Zeroizing`); no log line, error or `Debug` output carries them. The KDF runs on the
 //! caller's thread (the vault service thread), never the UI thread.
+//!
+//! ## For the later tasks
+//!
+//! * Turning it off: reuse this structure: the lock token held throughout, the
+//!   verify of `verify_pending` with its header check, the pending-file test after a commit
+//!   error, the read-back with `Reopen`. Its cleanup deletes the store item the command wrote
+//!   only after reading that it still holds K2; that read and the delete are two calls to the
+//!   OS store, not one atomic step: another program can change the item between them (a
+//!   stated residual).
+//! * The service: on [`Switched::Reopen`] drop the handle at once (no agent read
+//!   is served from it), show the vault locked with a passphrase; the user's next Unlock settles.
+//! * The service: pass [`KdfParams::DEFAULT`] and check the new passphrase
+//!   (`check_secret_value`, the length rules) before calling. This library refuses only an
+//!   empty passphrase; it accepts key derivation settings down to the minimum a header may
+//!   carry (the tests use them), so a floor for a new passphrase vault is the service's.
+//! * Deriving P before taking the lock (it does not depend on the file) would halve the
+//!   time other windows wait; optional. The verify's derivation stays under the lock.
+//! * Recovery: a kind-2 pending file beside a kind-1 `vault.bin` that the store
+//!   opens is what a crash in steps 1 and 2 leaves: the store open removes it, and passphrase
+//!   recovery never promotes it. Recovery from a kind-2 pending file applies only when no
+//!   store item opens `vault.bin`, or `vault.bin` is absent.
+//! * `store_key_item_for` is wired into `store::secure_the_key`.
 //!
 //! `vault.lock`: the functions that run under it take `&WriteLock` (proof the caller holds
 //! it); [`VaultFile::settle_leftover`] takes it itself, so it must not be called while it is
@@ -92,13 +114,18 @@ fn same_plain(a: &Plain, b: &Plain) -> bool {
     entries && a.generation == b.generation && a.id == b.id && a.created == b.created && a.sealed == b.sealed && a.store_leftover == b.store_leftover && a.other == b.other
 }
 
-/// Step 2: read `pending` from disk, derive the key again from the passphrase and **its**
-/// header's salt and parameters (never the key in hand), decrypt, compare with `next`.
-/// Returns that key and header.
-fn verify_pending(pending: &Path, pass: &SecretValue, next: &Plain) -> Result<(Key, Header), VaultFileError> {
+/// Step 2: read `pending` from disk; refuse unless its header is `written` (the one this
+/// switch wrote), before any derivation, so a planted header cannot make Argon2 run with
+/// settings of its choosing under the lock; derive the key again from the passphrase and the
+/// file's header (never the key in hand), decrypt, compare with `next`. Returns that key and
+/// header.
+fn verify_pending(pending: &Path, pass: &SecretValue, written: &Header, next: &Plain) -> Result<(Key, Header), VaultFileError> {
     let refused = || VaultFileError::Refused("the new vault file did not verify; nothing was changed".into());
     let (bytes, _) = read_file(pending).map_err(|_| refused())?;
     let (header, hlen) = Header::parse(&bytes).map_err(|_| refused())?;
+    if header != *written {
+        return Err(refused());
+    }
     let Some((salt, p)) = header.kdf else { return Err(refused()) };
     let key = derive(pass, &salt, p)?;
     let plain = unseal(&key, &bytes, hlen).map_err(|_| refused())?;
@@ -144,7 +171,8 @@ fn commit(pending: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Store `item` as the key of the vault in
-/// `dir` only while `dir/vault.bin` is a key-store vault, checked under `vault.lock`. A
+/// `dir` only while `dir/vault.bin` is a key-store vault and the current item is absent, both
+/// checked under `vault.lock`. A
 /// passphrase vault, no vault, or a header that does not read: nothing is stored, `Ok(false)`.
 /// For the copy of a legacy item before a folder move (`store::secure_the_key`), which today
 /// probes without the lock.
@@ -154,6 +182,16 @@ pub(crate) fn store_key_item_for(dir: &Path, ks: &dyn KeyStore, item: &[u8]) -> 
     if !matches!(VaultFile::probe(dir), Ok(Some(KeyKind::KeyStore))) {
         log::info!("vault: {} is not a key-store vault; no keyring item is written for it", dir.join(VAULT_FILE).display());
         return Ok(false);
+    }
+    // The current name was read empty before the lock (by the caller): read it again under it,
+    // and never write over an item that is there now (or that cannot be read).
+    match ks.load() {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            log::info!("vault: the keyring item {} is there already; it is left as it is", ks.name());
+            return Ok(false);
+        }
+        Err(e) => return Err(VaultFileError::KeyStore(e)),
     }
     ks.store(item).map_err(VaultFileError::KeyStore)?;
     match ks.load() {
@@ -237,6 +275,9 @@ impl VaultFile {
         if self.header.kind != KeyKind::KeyStore {
             return Err(VaultFileError::WrongKind);
         }
+        if new.is_empty() {
+            return Err(VaultFileError::Refused("the passphrase is empty".into()));
+        }
         kdf.check()?;
         let held = WriteLock::take(&self.dir)?;
         #[cfg(feature = "test-hooks")]
@@ -255,9 +296,21 @@ impl VaultFile {
         let salt: [u8; SALT_LEN] = random()?;
         let key = derive(new, &salt, kdf)?;
         let header = Header { kind: KeyKind::Passphrase, kdf: Some((salt, kdf)) };
+        let written = header;
         #[cfg(feature = "test-hooks")]
-        let header = if test_hooks::take_resalt() { Header { kind: KeyKind::Passphrase, kdf: Some((random()?, kdf)) } } else { header };
+        let header = if test_hooks::take_resalt() {
+            Header { kind: KeyKind::Passphrase, kdf: Some((random()?, kdf)) }
+        } else if test_hooks::take_heavier() {
+            Header { kind: KeyKind::Passphrase, kdf: Some((salt, KdfParams { m_kib: kdf.m_kib * 2, ..kdf })) }
+        } else {
+            header
+        };
         let bytes = seal(&key, &header, &next)?;
+        #[cfg(feature = "test-hooks")]
+        let bytes = match test_hooks::take_alter_pending() {
+            Some(a) => seal(&key, &header, &test_hooks::altered(&next, a))?,
+            None => bytes,
+        };
         drop(key);
         write_atomic(&self.dir, PENDING_REKEY_FILE, &bytes)?;
         let pending = self.dir.join(PENDING_REKEY_FILE);
@@ -265,7 +318,7 @@ impl VaultFile {
         #[cfg(feature = "test-hooks")]
         test_hooks::run_after_pending(&pending);
         // 2. Verify by opening, with what the user typed and the file's own header.
-        let (key, header) = match verify_pending(&pending, new, &next) {
+        let (key, header) = match verify_pending(&pending, new, &written, &next) {
             Ok(v) => v,
             Err(e) => {
                 remove_pending(&pending);
@@ -273,22 +326,23 @@ impl VaultFile {
             }
         };
         stop_point!(OnVerified);
-        // 3. The commit. After a failure, the disk says whether it happened.
-        let mut read = None;
+        // 3. The commit. After an error, the pending file says whether it happened: still
+        // there, nothing changed; gone, the commit is in place and step 4 confirms it (or
+        // answers `Reopen`, never "nothing changed").
         if let Err(e) = commit(&pending, &self.dir.join(VAULT_FILE)) {
-            match read_back(&self.dir, &key, &header, &next) {
-                Ok(stamp) => {
-                    log::warn!("vault: the new vault file is in place although its commit answered an error ({e})");
-                    read = Some(stamp);
-                }
-                Err(_) => {
-                    remove_pending(&pending);
-                    return Err(VaultFileError::Io(e));
-                }
+            if std::fs::symlink_metadata(&pending).is_ok() {
+                remove_pending(&pending);
+                return Err(VaultFileError::Io(e));
             }
+            log::warn!("vault: the commit answered an error ({e}) but the new file left its pending name; it is read back");
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(a) = test_hooks::take_alter_committed() {
+            write_atomic(&self.dir, VAULT_FILE, &seal(&key, &header, &test_hooks::altered(&next, a))?)?;
         }
         stop_point!(OnCommitted);
         // 4. Read back, three tries; nothing is deleted unless it worked.
+        let mut read = None;
         for i in 0..READ_BACK_TRIES {
             if read.is_some() {
                 break;
@@ -686,6 +740,87 @@ pub mod test_hooks {
 
     pub(super) fn take_resalt() -> bool {
         RESALT.with(|c| c.replace(false))
+    }
+
+    /// One part of a plaintext that the verify and the read-back compare.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Alter {
+        Value,
+        MissingEntry,
+        Sealed,
+        Mark,
+        Other,
+        Generation,
+        Id,
+        Created,
+    }
+
+    thread_local! {
+        static ALTER_PENDING: Cell<Option<Alter>> = const { Cell::new(None) };
+        static ALTER_COMMITTED: Cell<Option<Alter>> = const { Cell::new(None) };
+        static HEAVIER: Cell<bool> = const { Cell::new(false) };
+        static DERIVATIONS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The next pending file is sealed with the right key and header but `a` changed (one shot).
+    pub fn alter_pending(a: Option<Alter>) {
+        ALTER_PENDING.with(|c| c.set(a));
+    }
+
+    /// Right after the next commit, `vault.bin` is written again with the right key and header
+    /// but `a` changed (one shot).
+    pub fn alter_committed(a: Option<Alter>) {
+        ALTER_COMMITTED.with(|c| c.set(a));
+    }
+
+    /// The next pending file's header asks for twice the memory (one shot).
+    pub fn heavier_pending(on: bool) {
+        HEAVIER.with(|c| c.set(on));
+    }
+
+    /// Key derivations (Argon2) run on this thread so far.
+    pub fn derivations() -> u32 {
+        DERIVATIONS.with(|c| c.get())
+    }
+
+    pub(in super::super) fn count_derivation() {
+        DERIVATIONS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn take_heavier() -> bool {
+        HEAVIER.with(|c| c.replace(false))
+    }
+
+    pub(super) fn take_alter_pending() -> Option<Alter> {
+        ALTER_PENDING.with(|c| c.take())
+    }
+
+    pub(super) fn take_alter_committed() -> Option<Alter> {
+        ALTER_COMMITTED.with(|c| c.take())
+    }
+
+    /// `p` with `a` changed.
+    pub(super) fn altered(p: &super::Plain, a: Alter) -> super::Plain {
+        let mut x = p.clone();
+        match a {
+            Alter::Value => {
+                if let Some(e) = x.secrets.values_mut().next() {
+                    e.v = crate::secret::SecretValue::from_str_copy("altered-0123456789");
+                }
+            }
+            Alter::MissingEntry => {
+                x.secrets.pop_first();
+            }
+            Alter::Sealed => x.sealed = Some(crate::seal::Sealed::default()),
+            Alter::Mark => x.store_leftover.clear(),
+            Alter::Other => {
+                x.other.insert("future_member".into(), serde_json::json!(2));
+            }
+            Alter::Generation => x.generation += 1,
+            Alter::Id => x.id = Some("0".repeat(32)),
+            Alter::Created => x.created = x.created.map(|c| c + 1),
+        }
+        x
     }
 
     /// [`super::remove_stale_temporaries`] under `vault.lock`.

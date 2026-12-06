@@ -362,6 +362,8 @@ fn random<const N: usize>() -> Result<[u8; N], VaultFileError> {
 
 fn derive(pass: &SecretValue, salt: &[u8; SALT_LEN], p: KdfParams) -> Result<Key, VaultFileError> {
     p.check()?;
+    #[cfg(feature = "test-hooks")]
+    protect::test_hooks::count_derivation();
     let params = argon2::Params::new(p.m_kib, p.t, p.p, Some(32)).map_err(|e| VaultFileError::Damaged(format!("key derivation parameters: {e}")))?;
     let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut key: Key = Zeroizing::new([0u8; 32]);

@@ -978,3 +978,136 @@ fn require_passphrase_secrets_stay_out_of_debug() {
     assert!(!dbg.contains("zq7canary"));
     let _ = (v.generation(), FakeClock::new().now());
 }
+
+// ---------------------------------------------------------------------------------------
+// the verify and the read-back compare everything; the pending header
+// is the one written, checked before any derivation; a commit error is judged by the
+// pending file; the guard of a folder move's copy; an empty passphrase.
+
+use ferrum_vault::vault_file::test_hooks::Alter;
+
+const ALTERS: [Alter; 8] = [Alter::Value, Alter::MissingEntry, Alter::Sealed, Alter::Mark, Alter::Other, Alter::Generation, Alter::Id, Alter::Created];
+
+/// A pending file sealed with the right key and header but other content is refused
+/// with nothing changed, for each part the verify compares.
+#[test]
+fn on_a_pending_file_with_other_content_changes_nothing() {
+    for alter in ALTERS {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        test_hooks::write_member(&mut v, "future_member", serde_json::json!({"a": 1})).unwrap();
+        let w = was(&v);
+        let before = vault_bytes(d.path());
+        let item = ks.raw().unwrap();
+        test_hooks::alter_pending(Some(alter));
+        assert!(matches!(on(&mut v, &ks), Err(VaultFileError::Refused(_))), "{alter:?}");
+        assert!(vault_bytes(d.path()) == before, "{alter:?}: vault.bin untouched");
+        assert!(holds(&ks, &item), "{alter:?}: the store key present");
+        assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"], "{alter:?}: the pending file removed");
+        assert_eq!(v.kind(), KeyKind::KeyStore);
+        drop(v);
+        intact(&VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap(), &w);
+    }
+}
+
+/// A committed file that decrypts with the new key but holds other content is not read
+/// back: `Reopen`, nothing deleted.
+#[test]
+fn on_a_committed_file_with_other_content_deletes_nothing() {
+    for alter in ALTERS {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        test_hooks::write_member(&mut v, "future_member", serde_json::json!({"a": 1})).unwrap();
+        let item = ks.raw().unwrap();
+        test_hooks::alter_committed(Some(alter));
+        assert_eq!(on(&mut v, &ks).unwrap(), Switched::Reopen, "{alter:?}");
+        assert!(holds(&ks, &item), "{alter:?}: nothing deleted");
+        assert!(v.apply(vec![Change::ForgetPrevious(id())]).is_err(), "{alter:?}: the handle writes nothing");
+    }
+}
+
+/// A pending file whose header is not the one this switch wrote (another salt, heavier
+/// key derivation settings) is refused before any key derivation.
+#[test]
+fn on_a_pending_file_with_another_header_runs_no_derivation() {
+    for case in ["resalted", "heavier"] {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        let before = vault_bytes(d.path());
+        let item = ks.raw().unwrap();
+        if case == "resalted" {
+            test_hooks::resalt_pending(true);
+        } else {
+            test_hooks::heavier_pending(true);
+        }
+        let n = test_hooks::derivations();
+        assert!(matches!(on(&mut v, &ks), Err(VaultFileError::Refused(_))), "{case}");
+        assert_eq!(test_hooks::derivations() - n, 1, "{case}: only the switch's own derivation ran");
+        assert!(vault_bytes(d.path()) == before && holds(&ks, &item), "{case}: nothing changed");
+        assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"], "{case}");
+    }
+}
+
+/// The verify derives the key again from the passphrase (never the key in
+/// hand): a switch derives exactly twice.
+#[test]
+fn on_derives_the_key_again_to_verify() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let n = test_hooks::derivations();
+    assert_eq!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Removed));
+    assert_eq!(test_hooks::derivations() - n, 2);
+}
+
+/// A commit that happened but answered an error, then cannot be read back: `Reopen`,
+/// never "nothing changed"; nothing deleted.
+#[test]
+fn on_a_commit_error_after_the_rename_that_cannot_be_read_back_asks_to_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let w = was(&v);
+    let item = ks.raw().unwrap();
+    test_hooks::commit_reports_failure(true);
+    test_hooks::fail_read_back(3);
+    assert_eq!(on(&mut v, &ks).unwrap(), Switched::Reopen);
+    assert!(holds(&ks, &item), "nothing deleted");
+    drop(v);
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
+    let mut v = open_pass(d.path()).unwrap();
+    intact(&v, &w);
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+}
+
+/// The copy before a folder move never overwrites an item already under the current name.
+#[test]
+fn a_key_item_is_never_stored_over_a_current_item() {
+    let d = tempfile::tempdir().unwrap();
+    let other = MemoryKeyStore::new();
+    drop(store_vault(d.path(), &other));
+    let ks = MemoryKeyStore::new();
+    ks.store(FOREIGN).unwrap();
+    assert!(!test_hooks::store_key_item_for(d.path(), &ks, ITEM_A).unwrap());
+    assert!(holds(&ks, FOREIGN), "kept byte for byte");
+    ks.fail_load(true);
+    assert!(!test_hooks::store_key_item_for(d.path(), &ks, ITEM_A).unwrap_or(false));
+    ks.fail_load(false);
+    assert!(holds(&ks, FOREIGN));
+}
+
+/// An empty passphrase is refused before anything is written or read.
+#[test]
+fn on_refuses_an_empty_passphrase() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let before = vault_bytes(d.path());
+    let item = ks.raw().unwrap();
+    assert!(matches!(v.require_passphrase(&sv(""), fast(), &ks, &FakeClock::new()), Err(VaultFileError::Refused(_))));
+    assert!(vault_bytes(d.path()) == before && holds(&ks, &item));
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+}
