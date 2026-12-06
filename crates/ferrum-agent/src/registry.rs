@@ -390,6 +390,11 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
     let Some(list) = list.and_then(Value::as_array) else { return entries };
     for v in list.iter().take(64) {
         let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
+        if crate::terminal_agent::is_terminal_id(id) {
+            // the two kinds of user-defined agent never share an id
+            log::warn!("A custom agent is skipped: ids starting with \"{}\" belong to terminal agents.", crate::terminal_agent::ID_PREFIX);
+            continue;
+        }
         let command = v.get("command").and_then(Value::as_str).map(str::to_string);
         let args: Option<Vec<String>> = v.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
         let env: Vec<(String, String)> = v
@@ -415,9 +420,15 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
             continue;
         }
         let Some(command) = command else { continue };
+        let display_name = v.get("name").and_then(Value::as_str).unwrap_or(id);
+        let builtin_names: Vec<String> = entries.iter().filter(|e| e.builtin).map(|e| e.display_name.clone()).collect();
+        if !crate::terminal_agent::passes_for_reserved(display_name, &builtin_names) {
+            log::warn!("A custom agent is skipped: its name is a built-in agent's name or looks like one.");
+            continue;
+        }
         entries.push(AgentEntry {
             id: id.into(),
-            display_name: v.get("name").and_then(Value::as_str).unwrap_or(id).into(),
+            display_name: display_name.into(),
             programs: vec![command],
             args: args.unwrap_or_default(),
             env_programs: vec![],
@@ -893,6 +904,48 @@ mod tests {
         assert_eq!(r.iter().find(|e| e.id == "codex").unwrap().programs, vec!["/opt/codex-acp".to_string()]);
         let mine = r.iter().find(|e| e.id == "my").unwrap();
         assert!(!mine.builtin && mine.quirks.uses_client_fs);
+    }
+
+    /// Terminal agents own the `term:` ids: a custom ACP agent cannot take one.
+    #[test]
+    fn a_custom_acp_id_starting_with_term_is_skipped() {
+        let v = serde_json::json!({"agent.customAgents": [
+            {"id": "term:gemini", "name": "Gemini", "command": "/opt/gemini"},
+            {"id": "term:", "name": "Empty", "command": "/opt/x"},
+            {"id": "gemini", "name": "Gemini", "command": "/opt/gemini"}
+        ]});
+        let r = with_user_agents(builtin(), &v);
+        assert!(!r.iter().any(|e| e.id.starts_with("term:")), "{:?}", r.iter().map(|e| &e.id).collect::<Vec<_>>());
+        assert!(r.iter().any(|e| e.id == "gemini"));
+        assert_eq!(r.len(), builtin().len() + 1);
+    }
+
+    /// A custom ACP agent's name may hold any script, so against the reserved names a
+    /// character outside ASCII matches any one character.
+    #[test]
+    fn a_custom_acp_agent_cannot_take_a_builtin_name() {
+        for name in ["Claude Code", "claude code", "\u{0421}laude Code", "Codex", "CODEX", "C0dex", "Claude", "Ferrum", "Cl\u{0430}ude C\u{043E}de",
+            "Claude\u{200B} Code"]
+        {
+            let v = serde_json::json!({"agent.customAgents": [{"id": "mine", "name": name, "command": "/opt/mine"}]});
+            let r = with_user_agents(builtin(), &v);
+            assert!(!r.iter().any(|e| e.id == "mine"), "{name:?} was added");
+        }
+        // no name: the id is the name
+        let r = with_user_agents(builtin(), &serde_json::json!({"agent.customAgents": [{"id": "claude", "command": "/opt/c"}]}));
+        assert!(!r.iter().any(|e| e.id == "claude"));
+        for name in ["Claude Proxy", "Gemini", "\u{65e5}\u{672c}\u{8a9e}", "Mine"] {
+            let v = serde_json::json!({"agent.customAgents": [{"id": "mine", "name": name, "command": "/opt/mine"}]});
+            let r = with_user_agents(builtin(), &v);
+            assert!(r.iter().any(|e| e.id == "mine" && e.display_name == name), "{name:?} was skipped");
+        }
+        // the built-in ids keep their own names when the user points them at a program
+        let r = with_user_agents(builtin(), &serde_json::json!({"agent.customAgents": [{"id": "codex", "name": "Codex", "command": "/opt/codex"}]}));
+        assert_eq!(r.len(), builtin().len());
+        assert_eq!(r.iter().find(|e| e.id == "codex").unwrap().programs, vec!["/opt/codex".to_string()]);
+        assert!(crate::terminal_agent::passes_for_reserved("Claude Proxy", &[]));
+        assert!(!crate::terminal_agent::passes_for_reserved("\u{0421}laude Code", &[]));
+        assert!(!crate::terminal_agent::passes_for_reserved("Gemini", &["Gemini".to_string()]));
     }
 
     #[test]

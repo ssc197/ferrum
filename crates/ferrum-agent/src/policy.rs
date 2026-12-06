@@ -768,7 +768,10 @@ pub fn reveal_text(s: &str) -> String {
     out
 }
 
-pub(crate) fn dangerous_env(k: &str) -> bool {
+/// Environment names that load code into a program, redirect it or change what it trusts
+/// (search paths, interpreter options, proxies, certificate files). Commands that set one
+/// are dangerous; a terminal agent's dialog flags the ones [`loader_env`] does not refuse.
+pub fn dangerous_env(k: &str) -> bool {
     let u = k.to_ascii_uppercase();
     matches!(
         u.as_str(),
@@ -777,6 +780,34 @@ pub(crate) fn dangerous_env(k: &str) -> bool {
             | "NODE_EXTRA_CA_CERTS" | "RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC_WRAPPER" | "PROMPT_COMMAND" | "COMSPEC" | "PATHEXT"
     ) || u.starts_with("LD_")
         || u.starts_with("DYLD_")
+}
+
+/// Environment names that load code or choose which program runs
+/// compared without case. A terminal agent's definition that
+/// sets one is refused as a whole.
+///
+/// This is a DENY-LIST: it names the variables known to load code or choose a program
+/// (dynamic loaders, search paths, interpreter start-up hooks, Git's helper programs and
+/// configuration, editors and pagers, compiler wrappers). A particular program may honour a
+/// variable that is not on it; that is why every value that is allowed is shown to the user
+/// before the first run, and why this function is not a guarantee that an allowed name is
+/// harmless.
+pub fn loader_env(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    const PREFIXES: &[&str] = &["FERRUM_", "LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"];
+    const NAMES: &[&str] = &[
+        // search paths and the shell / home folders a program reads its start-up files from
+        "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "NODEFAULTCURRENTDIRECTORYINEXEPATH", "HOME", "USERPROFILE", "XDG_CONFIG_HOME",
+        "ZDOTDIR",
+        // interpreter start-up hooks and module paths
+        "NODE_OPTIONS", "NODE_PATH", "ELECTRON_RUN_AS_NODE", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP", "PYTHONPATH",
+        "PYTHONHOME", "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "DOTNET_STARTUP_HOOKS",
+        // programs that Git, SSH and other tools start
+        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_EDITOR", "GIT_PAGER", "GIT_EXTERNAL_DIFF",
+        "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "SSH_ASKPASS", "EDITOR", "VISUAL", "PAGER", "RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+    ];
+    PREFIXES.iter().any(|p| u.starts_with(p)) || NAMES.contains(&u.as_str())
 }
 
 /// The fixed note on every reported command: Ferrum only classifies the text.
@@ -1117,5 +1148,42 @@ mod tests {
             assert!(!r.contains(c) && r.contains("\\u{"), "{c:?}: {r}");
         }
         assert_eq!(reveal("plain ascii, äöü, 日本"), "plain ascii, äöü, 日本");
+    }
+
+    /// Terminal agents: the list of refused environment names, written out here
+    /// in full. Every entry is refused, in any case; names outside it are not.
+    #[test]
+    fn loader_env_is_a_subset_decision_of_the_stated_list() {
+        const STATED: &[&str] = &[
+            "FERRUM_X", "FERRUM_STATE_DIR", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "PATH", "PATHEXT", "COMSPEC",
+            "SystemRoot", "NoDefaultCurrentDirectoryInExePath", "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "ZDOTDIR", "NODE_OPTIONS",
+            "NODE_PATH", "ELECTRON_RUN_AS_NODE", "BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME",
+            "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "DOTNET_STARTUP_HOOKS", "GIT_SSH",
+            "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_EDITOR", "GIT_PAGER", "GIT_EXTERNAL_DIFF", "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_12", "SSH_ASKPASS", "EDITOR", "VISUAL",
+            "PAGER", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
+        ];
+        for n in STATED {
+            assert!(loader_env(n), "{n}");
+            assert!(loader_env(&n.to_ascii_lowercase()), "{n} in lower case");
+            assert!(loader_env(&n.to_ascii_uppercase()), "{n} in upper case");
+        }
+        for n in ["Path", "ld_preload", "Node_Options", "systemroot", "git_config_key_3"] {
+            assert!(loader_env(n), "{n}");
+        }
+        for n in ["NO_COLOR", "HTTPS_PROXY", "SSL_CERT_FILE", "TERM", "GEMINI_MODEL", "PATHS", "MYPATH", "GIT_CONFIG", "HOMEDIR"] {
+            assert!(!loader_env(n), "{n}");
+        }
+        // the loader names of `dangerous_env` are all refused; what it flags beside them is
+        // network and certificate redirection, which a terminal agent may set (and is shown)
+        for n in ["PATH", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "BASH_ENV", "ENV", "ZDOTDIR", "PERL5OPT", "RUBYOPT",
+            "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "PROMPT_COMMAND", "COMSPEC", "PATHEXT",
+            "LD_AUDIT", "DYLD_LIBRARY_PATH"]
+        {
+            assert!(dangerous_env(n) && loader_env(n), "{n}");
+        }
+        for n in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"] {
+            assert!(dangerous_env(n) && !loader_env(n), "{n}");
+        }
     }
 }
