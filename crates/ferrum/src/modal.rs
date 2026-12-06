@@ -1075,6 +1075,12 @@ impl Modal {
             // guard again (E1); one that fit at its first paint no longer did at this width
             if std::mem::take(&mut sum.relaid) {
                 self.enabled_at = [None; 2];
+                // the focus on a button that is disabled now goes back to the default: an Enter
+                // answers only a button the user moved to after it was enabled
+                if self.gated(self.selected) {
+                    self.selected = self.default;
+                    self.focus_moved = false;
+                }
                 if sum.painted_once {
                     sum.seen_at_first_paint = false;
                 }
@@ -1550,6 +1556,115 @@ mod tests {
         assert_eq!(click(&mut m, t2 + Duration::from_millis(100)), (None, None), "its own guard starts again");
         let (down, up) = click(&mut m, t2 + INPUT_GUARD);
         assert_eq!((down, up), (None, Some(0)), "past it the click answers");
+    }
+
+    /// A list that fit at its first paint (its end shown at once, the
+    /// dialog's own guard long past) still fits at a new width, but it was laid out and read again
+    /// there: the buttons wait their own guard again from the first event after, not the old one.
+    #[test]
+    fn a_list_that_still_fits_at_a_new_width_waits_its_guard_again() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let metrics = Metrics::new(0.0, 14.0, &mut cx);
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..3).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(sum).after_reading());
+        let paint = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, w, 700.0), &th, &metrics);
+            (m.summary.as_ref().unwrap().dump()["seenEnd"].as_bool().unwrap(), m.button_enabled(0))
+        };
+        let click = |m: &mut Modal, at: Duration| {
+            let r = m.button_rects()[0];
+            let p = Point::new(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            let down = chosen_at(m, Event::MouseDown { button: MouseButton::Left, pos: p, click_count: 1, mods: Modifiers::NONE }, at);
+            (down, chosen_at(m, Event::MouseUp { button: MouseButton::Left, pos: p, mods: Modifiers::NONE }, at))
+        };
+        let away = Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE };
+        assert_eq!(paint(&mut m, &mut cx, 800.0), (true, true), "the list fits: read at its first paint");
+        assert_eq!(chosen_at(&mut m, away.clone(), LATER), None);
+        assert_eq!(click(&mut m, LATER).1, Some(0), "past the dialog's own guard Confirm answers");
+        // a new width, the list still fits
+        assert_eq!(paint(&mut m, &mut cx, 580.0), (true, true), "read again at once");
+        let t = LATER * 5;
+        assert_eq!(chosen_at(&mut m, away, t), None);
+        assert_eq!(click(&mut m, t + Duration::from_millis(100)), (None, None), "inside the new guard");
+        assert_eq!(click(&mut m, t + INPUT_GUARD).1, Some(0), "past it");
+    }
+
+    /// The focus on a gated button that a new width disabled goes
+    /// back to the default; once the list is read again an Enter answers the default, not Confirm.
+    #[test]
+    fn a_new_width_takes_the_focus_off_a_disabled_button() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let metrics = Metrics::new(0.0, 14.0, &mut cx);
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..40).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(sum).after_reading());
+        let paint = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, w, 700.0), &th, &metrics);
+            m.summary.as_ref().unwrap().dump()["seenEnd"].as_bool().unwrap()
+        };
+        let read = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            m.summary.as_mut().unwrap().scroll = 0;
+            let mut done = paint(m, cx, w);
+            for _ in 0..80 {
+                if done {
+                    break;
+                }
+                let s = m.summary.as_mut().unwrap();
+                s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+                done = paint(m, cx, w);
+            }
+            assert!(done, "read to the end at {w}");
+        };
+        read(&mut m, &mut cx, 800.0);
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), LATER), None);
+        assert_eq!(m.selected, 0, "Tab reached the enabled Confirm");
+        assert!(!paint(&mut m, &mut cx, 580.0), "a new width: not read");
+        assert_eq!(m.selected, m.default, "the focus left the disabled Confirm");
+        read(&mut m, &mut cx, 580.0);
+        let t = LATER * 5;
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t), None);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), t + INPUT_GUARD), Some(1), "Enter answers Cancel, the default, not Confirm");
+    }
+
+    /// What the wrap depends on besides the area is the
+    /// metrics (zoom scales the font and every pad); a zoom change at the same area is a new
+    /// wrap width, so it lays the list out again and the count starts again.
+    #[test]
+    fn a_zoom_change_at_the_same_area_restarts_the_count() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let (m0, m1) = (Metrics::new(0.0, 14.0, &mut cx), Metrics::new(1.0, 14.0, &mut cx));
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..40).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(sum).after_reading());
+        let paint = |m: &mut Modal, cx: &mut Cx, mt: &Metrics| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, 1000.0, 700.0), &th, mt);
+            m.summary.as_ref().unwrap().dump()["seenEnd"].as_bool().unwrap()
+        };
+        let mut done = paint(&mut m, &mut cx, &m0);
+        for _ in 0..80 {
+            if done {
+                break;
+            }
+            let s = m.summary.as_mut().unwrap();
+            s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+            done = paint(&mut m, &mut cx, &m0);
+        }
+        assert!(done && m.button_enabled(0), "read at zoom 0");
+        assert!(!paint(&mut m, &mut cx, &m1), "a zoom change: not read");
+        assert!(!m.button_enabled(0), "Confirm is disabled again");
     }
 
     /// Confirm · Restore · Cancel over one list. The
