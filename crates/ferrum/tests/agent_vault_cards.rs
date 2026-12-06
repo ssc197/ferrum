@@ -1296,7 +1296,7 @@ fn a_tall_protected_card_is_allowed_after_its_request_was_seen() {
         dump(&e, "a.json"),
         dump(&e, "k.json"),
         dump(&e, "b.json"),
-        // a change of the card's content (the typed name) arms it anew: what was seen is forgotten
+        // typing the name re-arms the guard but keeps what was seen
         cmd("agent.test.typeConfirm", json!({"id": 1, "text": "pro"})),
         cmd("agent.test.typeConfirm", json!({"id": 1, "text": "prod"})),
         dump(&e, "d.json"),
@@ -1315,9 +1315,81 @@ fn a_tall_protected_card_is_allowed_after_its_request_was_seen() {
     let v = view_card(&b, 1);
     assert_eq!((v["requestSeen"].clone(), allow(&v)["enabled"].clone(), v["waitLine"].clone()), (json!(true), json!(true), Value::Null), "{v}");
     let d = view_card(&state(&e, "d.json"), 1);
-    assert_eq!((d["requestSeen"].clone(), allow(&d)["enabled"].clone(), d["waitLine"].clone()), (json!(false), json!(false), json!(SCROLL_UP)), "armed anew: {d}");
+    // typing keeps the marks (the request is unchanged), so Allow stays enabled and no wait line (the dump is past the guard)
+    assert_eq!((d["requestSeen"].clone(), allow(&d)["enabled"].clone(), d["waitLine"].clone()), (json!(true), json!(true), Value::Null), "typed: marks kept: {d}");
     assert_eq!(srv.requests().len(), 1, "exactly one request");
     assert_eq!(card(&state(&e, "c.json"), 0)["answer"], "Allowed once and sent");
+}
+
+/// On a tall protected card the name is typed after the request was seen: what was seen
+/// is kept (no scrolling up again), the guard restarts on every typed character, Allow needs the
+/// exact name, and a content change or a return after frames without the card still forgets.
+#[test]
+fn typing_the_name_keeps_what_was_seen_and_rearms_the_guard() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("prod", "POST", "/prompts", Some(body_of_lines(20)), 41)]]}), &srv.origin());
+    // real keys into the painted field (the typing path a user has)
+    let field = "click-at /agent/view/cards/0/field/rect\nsettle\n";
+    let click = "click-at /agent/view/cards/0/options/1/rect\n";
+    let s = format!(
+        "{}{}settle\n{PAST_GUARD}settle\nscroll 1000 300 -20000\nsettle\nscroll 1000 300 20000\nsettle\n{PAST_GUARD}settle\n{}{field}type pro\nsettle\n{}type d\nsettle\n{}{click}settle\n{}{PAST_GUARD}settle\n{}{click}wait-for 20000 /agent/cards/0/answer != null\nsettle\n{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "s.json"),
+        dump(&e, "w.json"),
+        dump(&e, "typed.json"),
+        dump(&e, "early.json"),
+        dump(&e, "e1.json"),
+        turn_done(0),
+        dump(&e, "c.json")
+    );
+    go(&e, &s);
+    let allow = |v: &Value| v["options"].as_array().unwrap().iter().find(|o| o["label"] == "Allow Once").cloned().unwrap();
+    let v = view_card(&state(&e, "s.json"), 1);
+    assert_eq!((v["requestSeen"].clone(), allow(&v)["enabled"].clone()), (json!(true), json!(false)), "seen, but the name is not typed: {v}");
+    let v = view_card(&state(&e, "w.json"), 1);
+    assert_eq!((v["requestSeen"].clone(), allow(&v)["enabled"].clone()), (json!(true), json!(false)), "a wrong name keeps the marks, Allow stays disabled: {v}");
+    let v = view_card(&state(&e, "typed.json"), 1);
+    assert_eq!((v["requestSeen"].clone(), v["guarded"].clone()), (json!(true), json!(true)), "typed: marks kept, guard restarted: {v}");
+    assert_eq!(card(&state(&e, "early.json"), 0)["answer"], Value::Null, "a click right after the last character answers nothing");
+    let v = view_card(&state(&e, "e1.json"), 1);
+    assert_eq!((v["requestSeen"].clone(), allow(&v)["enabled"].clone(), v["waitLine"].clone()), (json!(true), json!(true), Value::Null), "after the guard, without scrolling up again: {v}");
+    assert_eq!(srv.requests().len(), 1, "exactly one request");
+    assert_eq!(card(&state(&e, "c.json"), 0)["answer"], "Allowed once and sent");
+}
+
+/// A seen card that was not painted for some frames (another
+/// agent's chat) and is back has to be seen again.
+#[test]
+fn a_seen_card_back_after_frames_without_it_has_to_be_seen_again() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("prod", "POST", "/prompts", Some(body_of_lines(20)), 41)]]}), &srv.origin());
+    let bin = e.root.join("bin");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ferrum-fake-codex"), bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), json!({"turns": [[{"text": "codex here"}]]}).to_string()).unwrap();
+    let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    settings["ferrum.agent.addedAgents"] = json!(["claude-code", "codex"]);
+    std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+    let pick = |name: &str| format!("cmd workbench.action.chat.selectAgent\nwait 200\ntype {name}\nwait 200\nkey enter\n");
+    let s = format!(
+        "{}{OPEN_CLAUDE}wait-for 15000 /agent/availKind/codex == \"ready\"\n{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\n{}settle\n{PAST_GUARD}settle\nscroll 1000 300 -20000\nsettle\nscroll 1000 300 20000\nsettle\n{PAST_GUARD}settle\n{}{}settle\nadvance 2000\nsettle\n{}{}{}settle\n{PAST_GUARD}settle\n{}{}{}",
+        unlock_lines(),
+        cmd("agent.showPermission", json!({"id": 1})),
+        dump(&e, "s.json"),
+        pick("Codex"),
+        dump(&e, "o.json"),
+        cmd("agent.showPermission", json!({"id": 1})),
+        cmd("agent.test.typeConfirm", json!({"id": 1, "text": "prod"})),
+        dump(&e, "b.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    assert_eq!(view_card(&state(&e, "s.json"), 1)["requestSeen"], true);
+    assert_eq!(state(&e, "o.json")["agent"]["selected"], "codex", "the card was hidden");
+    let v = view_card(&state(&e, "b.json"), 1);
+    assert_eq!((v["requestSeen"].clone(), v["waitLine"].clone()), (json!(false), json!(SCROLL_UP)), "back after frames without it: seen is forgotten: {v}");
+    assert!(srv.requests().is_empty());
 }
 
 /// The header row in view is not the request line in view: scrolled down in

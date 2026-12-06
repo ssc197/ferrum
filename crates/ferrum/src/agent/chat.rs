@@ -235,9 +235,9 @@ pub struct ChatView {
     card_moved: Option<Act>,
     /// Files dragged from the Explorer are over the chat (the drop target is shown).
     drop_hover: bool,
-    /// What each card looked like when last painted (content signature, place on screen):
-    /// any change re-arms its input guard.
-    card_layout: HashMap<CardId, (u64, [i32; 4])>,
+    /// What each card looked like when last painted (content signature, typed-name hash, place
+    /// on screen): any change re-arms its input guard.
+    card_layout: HashMap<CardId, (u64, u64, [i32; 4])>,
     /// The window frame each card was last painted in: a card not painted in the frame
     /// before (another agent's chat, another view, scrolled away) is armed again when it is
     /// back, at the same place too.
@@ -1867,7 +1867,7 @@ fn typed_hash(t: &str) -> u64 {
 /// Keep only the entries of the cards still waiting (`waiting`) in the view's per-card maps:
 /// an answered or removed card is never painted as waiting again, so its entries would only
 /// grow the maps (one per card ever shown).
-fn prune_card_maps(layout: &mut HashMap<CardId, (u64, [i32; 4])>, frame: &mut HashMap<CardId, u64>, waiting: impl Fn(&CardId) -> bool) {
+fn prune_card_maps<V>(layout: &mut HashMap<CardId, V>, frame: &mut HashMap<CardId, u64>, waiting: impl Fn(&CardId) -> bool) {
     layout.retain(|k, _| waiting(k));
     frame.retain(|k, _| waiting(k));
 }
@@ -3083,7 +3083,7 @@ impl ChatView {
                             // "Other" field opening: that is not a move under the pointer)
                             let hh = if c.prompt.questions.is_empty() { h.round() as i32 } else { 0 };
                             // (a request card's typed name too: typing into its field re-arms it)
-                            let key = (c.prompt.sig ^ typed_hash(&c.typed), [x.round() as i32, y.round() as i32, cw.round() as i32, hh]);
+                            let key = (c.prompt.sig, typed_hash(&c.typed), [x.round() as i32, y.round() as i32, cw.round() as i32, hh]);
                             let old = self.card_layout.insert(*pid, key);
                             if c.answer.is_none() && old.is_some_and(|old| old != key) {
                                 rearm.push(*pid);
@@ -3095,7 +3095,9 @@ impl ChatView {
                                 rearm.push(*pid);
                             }
                             // What was seen of a request card counts until it is armed
-                            // anew: it appeared, its content changed, or it came back
+                            // anew: it appeared, its content changed, or it came back (typing
+                            // its name re-arms the guard but keeps what was seen: the marks are
+                            // about the request, which typing does not change)
                             if old.is_none_or(|o| o.0 != key.0) || gone {
                                 self.card_seen.remove(pid);
                             }
