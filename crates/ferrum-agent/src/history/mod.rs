@@ -44,6 +44,10 @@ pub const TEXT_MAX: usize = 64 * 1024;
 pub struct Summary {
     /// Registry id of the agent ([`CLAUDE`], [`CODEX`], ...).
     pub agent: String,
+    /// The name the agent had when the chat was used (see `index::Entry::agent_name`).
+    /// Untrusted text from a file: pass through `policy::reveal` (or `mark::mark_for`)
+    /// before painting, i.e. use [`Summary::agent_name_shown`]; never paint raw.
+    pub agent_name: Option<String>,
     /// The agent's session id (Claude Code session uuid, Codex thread id).
     pub id: String,
     /// The agent's session title, else the first user message (one line, capped).
@@ -56,6 +60,12 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// The stored agent name made safe to paint (control, bidirectional and invisible
+    /// characters shown as escapes). Every painter uses this, never the raw field.
+    pub fn agent_name_shown(&self) -> Option<String> {
+        self.agent_name.as_deref().map(crate::policy::reveal)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({ "agent": self.agent, "id": self.id, "title": self.title, "created": self.created_ms, "updated": self.updated_ms, "messages": self.messages })
     }
@@ -63,6 +73,7 @@ impl Summary {
     pub fn from_json(v: &Value) -> Option<Summary> {
         Some(Summary {
             agent: v.get("agent")?.as_str()?.to_string(),
+            agent_name: None,
             id: v.get("id")?.as_str()?.to_string(),
             title: v.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
             created_ms: v.get("created").and_then(Value::as_i64).unwrap_or(0),
@@ -254,7 +265,7 @@ mod tests {
 
     #[test]
     fn json_round_trips() {
-        let s = Summary { agent: CLAUDE.into(), id: "x".into(), title: "T".into(), created_ms: 1, updated_ms: 2, messages: Some(3) };
+        let s = Summary { agent: CLAUDE.into(), agent_name: None, id: "x".into(), title: "T".into(), created_ms: 1, updated_ms: 2, messages: Some(3) };
         assert_eq!(Summary::from_json(&s.to_json()), Some(s));
         let t = Transcript {
             items: vec![Item::User("hi".into()), Item::Tool { id: "1".into(), title: "Run ls".into(), kind: "execute".into(), status: "completed".into(), output: "a".into() }],

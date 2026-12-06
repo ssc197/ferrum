@@ -240,7 +240,7 @@ fn summarize(path: &Path, id: &str, len: u64, mtime_ms: i64, folder: &str) -> Re
         // nothing in the file says which folder it belongs to
         return Err(Skip::Empty);
     }
-    Ok(Summary { agent: super::CLAUDE.into(), id: id.to_string(), title, created_ms: facts.first_ms.unwrap_or(mtime_ms), updated_ms: mtime_ms, messages: whole.then_some(facts.users) })
+    Ok(Summary { agent: super::CLAUDE.into(), agent_name: None, id: id.to_string(), title, created_ms: facts.first_ms.unwrap_or(mtime_ms), updated_ms: mtime_ms, messages: whole.then_some(facts.users) })
 }
 
 fn mtime_ms(m: &std::fs::Metadata) -> i64 {

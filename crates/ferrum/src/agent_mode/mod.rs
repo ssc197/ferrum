@@ -162,6 +162,7 @@ fn restore_last(wb: &mut Workbench, cx: &mut Cx) {
     crate::agent::history::skip_reopen(wb);
     let s = ferrum_agent::history::Summary {
         agent,
+        agent_name: None,
         id,
         title: entry.as_ref().map(|e| e.renamed.clone().unwrap_or_else(|| e.title.clone())).unwrap_or_default(),
         created_ms: entry.as_ref().map_or(0, |e| e.created_ms),

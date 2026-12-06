@@ -39,7 +39,7 @@ pub fn listing(result: &Value, folder: &str) -> Listing {
         let name = t.get("name").and_then(Value::as_str).map(|s| one_line(s, TITLE_MAX)).filter(|s| !s.is_empty());
         let preview = t.get("preview").and_then(Value::as_str).map(|s| one_line(s, TITLE_MAX)).filter(|s| !s.is_empty());
         let Some(title) = name.or(preview) else { continue };
-        out.items.push(Summary { agent: CODEX.into(), id: id.to_string(), title, created_ms: secs_ms(t.get("createdAt")), updated_ms: secs_ms(t.get("updatedAt")), messages: None });
+        out.items.push(Summary { agent: CODEX.into(), agent_name: None, id: id.to_string(), title, created_ms: secs_ms(t.get("createdAt")), updated_ms: secs_ms(t.get("updatedAt")), messages: None });
     }
     if result.get("nextCursor").and_then(Value::as_str).is_some() {
         out.notes.push(format!("Codex: only the newest {LIST_MAX} chats are listed."));

@@ -1205,7 +1205,7 @@ pub(crate) fn projects_pick(wb: &mut Workbench) {
 // ---------------------------------------------------------------------------- actions
 
 fn summary(r: &Row) -> Summary {
-    Summary { agent: r.agent.clone(), id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
+    Summary { agent: r.agent.clone(), agent_name: None, id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
 }
 
 fn rename_row(wb: &mut Workbench, r: Row) {

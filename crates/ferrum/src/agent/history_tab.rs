@@ -188,7 +188,7 @@ pub fn is_open(wb: &Workbench) -> bool {
 // ---------------------------------------------------------------------------- model
 
 fn summary(r: &Row) -> Summary {
-    Summary { agent: r.agent.clone(), id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
+    Summary { agent: r.agent.clone(), agent_name: None, id: r.id.clone(), title: r.title.clone(), created_ms: 0, updated_ms: r.updated_ms, messages: r.messages }
 }
 
 fn current_ids(wb: &Workbench) -> Option<(String, String)> {
@@ -717,7 +717,7 @@ fn row_menu(wb: &mut Workbench, pos: Point, r: &Row, untitled: bool) {
 /// action (the confirmation of the delete dialog).
 pub fn action(wb: &mut Workbench, _cx: &mut Cx, a: &Value) {
     let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let sum = Summary { agent: s("agent"), id: s("id"), title: s("title"), created_ms: 0, updated_ms: a.get("updated").and_then(Value::as_i64).unwrap_or(0), messages: None };
+    let sum = Summary { agent: s("agent"), agent_name: None, id: s("id"), title: s("title"), created_ms: 0, updated_ms: a.get("updated").and_then(Value::as_i64).unwrap_or(0), messages: None };
     match s("do").as_str() {
         "rename" => match wb.agent.history.tab.as_mut() {
             // in the tab: an edit field in the row, prefilled with the real title
