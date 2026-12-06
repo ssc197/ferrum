@@ -6,6 +6,18 @@ use std::time::{Duration, Instant};
 
 use ferrum_term::*;
 
+/// A `die_with_parent` terminal's watcher is this binary run again with `PTYWATCH_ARG`:
+/// enter it before the test harness parses the arguments.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PTYWATCH_HOOK: extern "C" fn() = {
+    extern "C" fn hook() {
+        ferrum_term::ptywatch_main_if_requested();
+    }
+    hook
+};
+
 // fd counting is process-wide: keep the two tests from overlapping.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -95,6 +107,22 @@ fn watcher_of(leader: u32) -> Option<i32> {
     })
 }
 
+/// A watcher found by a test: SIGKILLed through its pidfd on drop (a no-op once it exited),
+/// so a broken watcher cannot outlive the test.
+#[cfg(target_os = "linux")]
+struct WatcherGuard(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: plain syscall on a pidfd we own.
+        unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, self.0.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0 as libc::c_uint);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn die_with_parent_leaves_no_process_thread_or_fd() {
@@ -129,9 +157,10 @@ fn die_with_parent_leaves_no_process_thread_or_fd() {
         assert!(fd >= 0);
         // SAFETY: a fresh fd from the kernel.
         let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let guard = WatcherGuard(fd);
         assert_eq!(watcher_of(t.pid()), Some(w), "the pidfd names the watcher");
         pids.push(t.pid());
-        watchers.push(fd);
+        watchers.push(guard);
         t.write(b"sleep 100 &\n");
         drop(t);
     }
@@ -142,11 +171,12 @@ fn die_with_parent_leaves_no_process_thread_or_fd() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    for w in watchers {
-        let mut p = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    for w in &watchers {
+        let mut p = libc::pollfd { fd: w.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd.
         assert_eq!(unsafe { libc::poll(&mut p, 1, 10_000) }, 1, "a watcher outlived its terminal");
     }
+    drop(watchers);
     let end = Instant::now() + Duration::from_secs(10);
     while (fd_count() > fds || thread_count() > threads) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));

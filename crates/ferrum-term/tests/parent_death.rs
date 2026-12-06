@@ -7,24 +7,40 @@
 //! until the script printed `READY <pids>`, reports `PIDS <pids>` on its stdout and then
 //! blocks reading stdin. The test kills it with SIGKILL and watches the pids through pidfds
 //! (an exit is an event; the deadlines are failure timeouts only). Every process a test
-//! signals is one it started (the helper, a bystander) or one in a process group its helper
-//! created, signalled through a pidfd (no pid is reused under it).
+//! signals is one it started (the helper, a bystander, a watcher its terminal started) or
+//! one in a process group its helper created, signalled through a pidfd (no pid is reused
+//! under it). Guards kill all of them on every exit path, so a failing run (or broken code
+//! under test) ends and leaves nothing behind.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferrum_term::*;
 
+/// The watcher a `die_with_parent` terminal starts is this binary run again with
+/// `PTYWATCH_ARG`: enter it before the test harness parses the arguments.
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PTYWATCH_HOOK: extern "C" fn() = {
+    extern "C" fn hook() {
+        ferrum_term::ptywatch_main_if_requested();
+    }
+    hook
+};
+
 /// Failure timeout for an exit or a file to appear (the machine may be heavily loaded).
 const DEADLINE: Duration = Duration::from_secs(20);
 const HELPER: &str = "FERRUM_TERM_PD_HELPER";
 const SCRIPT: &str = "FERRUM_TERM_PD_SCRIPT";
-/// `pidfd_send_signal` flag: signal the process group of the pidfd's process (Linux 6.9).
+/// Set: the helper prints `WAITING` and reads one line before it starts the terminal.
+const WAIT_GO: &str = "FERRUM_TERM_PD_WAIT_GO";
+/// `pidfd_send_signal` flag: signal the process group whose id is the pidfd's pid.
 const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 
 /// Not a test of its own: the helper process's body (a no-op when the variable is unset).
@@ -32,6 +48,12 @@ const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 fn helper_process() {
     let Ok(flag) = std::env::var(HELPER) else { return };
     let script = std::env::var(SCRIPT).expect("script");
+    let mut stdin = std::io::stdin().lock();
+    if std::env::var_os(WAIT_GO).is_some() {
+        println!("WAITING");
+        std::io::stdout().flush().unwrap();
+        stdin.read_line(&mut String::new()).unwrap();
+    }
     let t = Terminal::spawn(
         TerminalConfig {
             shell: Some("/bin/sh".into()),
@@ -57,35 +79,66 @@ fn helper_process() {
     writeln!(out, "PIDS {} {pids}", t.pid()).unwrap();
     out.flush().unwrap();
     // Until the test kills us (or goes away: stdin then closes and the terminal is dropped).
-    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    let _ = stdin.read_to_end(&mut Vec::new());
     t.shutdown_blocking(Duration::from_secs(5));
 }
 
+/// The helper process; killed (SIGKILL) and reaped on drop.
 struct Helper {
     child: Child,
+    stdin: Option<ChildStdin>,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
     /// The terminal's child first, then the pids the script printed after `READY`.
     pids: Vec<i32>,
 }
 
-fn helper(die_with_parent: bool, script: &str) -> Helper {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "helper_process", "--nocapture", "--test-threads=1", "--quiet"])
-        .env(HELPER, if die_with_parent { "1" } else { "0" })
-        .env(SCRIPT, script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    // The helper exits (closing stdout) if it fails, so this read ends either way.
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let pids = loop {
-        let line = lines.next().expect("the helper exited before reporting").unwrap();
-        if let Some(rest) = line.strip_prefix("PIDS ") {
-            break rest.split_whitespace().map(|p| p.parse::<i32>().unwrap()).collect::<Vec<_>>();
+impl Helper {
+    fn start(exe: &Path, die_with_parent: bool, script: &str, wait_go: bool) -> Helper {
+        let mut cmd = Command::new(exe);
+        cmd.args(["--exact", "helper_process", "--nocapture", "--test-threads=1", "--quiet"])
+            .env(HELPER, if die_with_parent { "1" } else { "0" })
+            .env(SCRIPT, script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if wait_go {
+            cmd.env(WAIT_GO, "1");
         }
-    };
-    Helper { child, pids }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Helper { child, stdin, lines, pids: Vec::new() }
+    }
+    /// The next line starting with `prefix` (the helper exits, closing stdout, if it fails,
+    /// so this ends either way).
+    fn line(&mut self, prefix: &str) -> String {
+        loop {
+            let line = self.lines.next().expect("the helper exited early").unwrap();
+            if let Some(rest) = line.strip_prefix(prefix) {
+                return rest.to_string();
+            }
+        }
+    }
+    fn read_pids(&mut self) {
+        self.pids = self.line("PIDS ").split_whitespace().map(|p| p.parse::<i32>().unwrap()).collect();
+    }
+    /// SIGKILL the helper (our own unreaped child) and reap it.
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn helper(die_with_parent: bool, script: &str) -> Helper {
+    let mut h = Helper::start(&std::env::current_exe().unwrap(), die_with_parent, script, false);
+    h.read_pids();
+    h
 }
 
 fn ppid(pid: i32) -> i32 {
@@ -93,16 +146,24 @@ fn ppid(pid: i32) -> i32 {
     stat[stat.rfind(')').unwrap() + 2..].split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
+fn pidfd_open(pid: i32) -> Option<OwnedFd> {
+    // SAFETY: plain syscall; the returned fd is owned below.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    // SAFETY: a fresh fd from the kernel.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
 /// A pidfd for `pid`, checked to be the process we mean: `pid`'s parent is `parent`, read
 /// AFTER the pidfd was opened (so the pidfd cannot name a recycled pid).
 fn pidfd(pid: i32, parent: i32) -> OwnedFd {
-    // SAFETY: plain syscall; the returned fd is owned below.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    assert!(fd >= 0, "pidfd_open({pid}): {}", std::io::Error::last_os_error());
-    // SAFETY: a fresh fd returned by the kernel.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let fd = pidfd_open(pid).unwrap_or_else(|| panic!("pidfd_open({pid}): {}", std::io::Error::last_os_error()));
     assert_eq!(ppid(pid), parent, "pid {pid} is not the child of {parent}");
     fd
+}
+
+fn send(fd: &OwnedFd, sig: libc::c_int, flags: libc::c_uint) -> bool {
+    // SAFETY: plain syscall on a pidfd we own.
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), flags) == 0 }
 }
 
 /// Waits (up to `timeout`) until the process behind `fd` has exited.
@@ -124,82 +185,111 @@ fn exited_within(fd: &OwnedFd, timeout: Duration) -> bool {
 }
 
 /// SIGKILL to the process group whose leader is the process behind `fd` (one our helper
-/// created).
-fn kill_group(fd: &OwnedFd) {
-    // SAFETY: plain syscall on a pidfd we own.
-    unsafe {
-        libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), PIDFD_SIGNAL_PROCESS_GROUP);
+/// created); before Linux 6.9 by number, only while the leader is unreaped.
+fn kill_group(fd: &OwnedFd, leader: i32) {
+    if !send(fd, libc::SIGKILL, PIDFD_SIGNAL_PROCESS_GROUP) && send(fd, 0, 0) {
+        // SAFETY: plain signal syscall; the leader is unreaped, so its number names its group.
+        unsafe {
+            libc::kill(-leader, libc::SIGKILL);
+        }
     }
 }
 
-impl Helper {
-    /// SIGKILL the helper (our own unreaped child) and reap it.
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+/// The watcher of the terminal whose child is `leader`: named `ferrum-ptywatch`, holding a
+/// pidfd for `leader` (its fdinfo says `Pid: <leader>`).
+fn watcher_of(leader: i32) -> Option<i32> {
+    std::fs::read_dir("/proc").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()).find(|pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "ferrum-ptywatch")
+            && std::fs::read_dir(format!("/proc/{pid}/fdinfo")).is_ok_and(|d| {
+                d.flatten().any(|f| std::fs::read_to_string(f.path()).is_ok_and(|s| s.lines().any(|l| l.split_whitespace().eq(["Pid:".to_string(), leader.to_string()]))))
+            })
+    })
+}
+
+/// A watcher found for a test: SIGKILLed through its pidfd on drop (a no-op when it exited).
+struct Watcher {
+    pid: i32,
+    fd: OwnedFd,
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        send(&self.fd, libc::SIGKILL, 0);
     }
 }
 
-/// Leaves nothing behind whatever the outcome (also when an assertion fails or the code
-/// under test is broken): on drop, kills the helper, the terminal child's process group
-/// (through the LEADER's pidfd: the group flag names the group whose id is that process's
-/// pid), every process it tracks (each through its own pidfd) and the watcher.
+/// Finds the watcher of `leader` (failing after [`DEADLINE`]) and holds it in a guard.
+fn watcher(leader: i32) -> Watcher {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        if let Some(pid) = watcher_of(leader)
+            && let Some(fd) = pidfd_open(pid)
+            && watcher_of(leader) == Some(pid)
+        {
+            return Watcher { pid, fd };
+        }
+        assert!(Instant::now() < end, "no watcher for {leader}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Leaves nothing behind whatever the outcome: on drop, kills the helper, the terminal
+/// child's process group (through the LEADER's pidfd: the group flag names the group whose
+/// id is that process's pid), every process it tracks (each through its own pidfd) and the
+/// watcher (its guard).
 struct Cleanup {
     helper: Option<Helper>,
     leader: Option<OwnedFd>,
+    leader_pid: i32,
     others: Vec<OwnedFd>,
-    watcher: Option<OwnedFd>,
+    watcher: Option<Watcher>,
 }
 
 impl Cleanup {
-    fn new(helper: Helper) -> Cleanup {
-        let leader = pidfd(helper.pids[0], helper.child.id() as i32);
-        let watcher = watcher_of(helper.pids[0]).and_then(|w| {
-            // SAFETY: plain syscall; owned below.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, w, 0) };
-            // SAFETY: a fresh fd from the kernel.
-            (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) }).filter(|_| watcher_of(helper.pids[0]) == Some(w))
-        });
-        Cleanup { helper: Some(helper), leader: Some(leader), others: Vec::new(), watcher }
+    fn new(helper: Helper, with_watcher: bool) -> Cleanup {
+        let leader_pid = helper.pids[0];
+        let leader = pidfd(leader_pid, helper.child.id() as i32);
+        let mut c = Cleanup { helper: Some(helper), leader: Some(leader), leader_pid, others: Vec::new(), watcher: None };
+        if with_watcher {
+            c.watcher = Some(watcher(leader_pid));
+        }
+        c
     }
     fn leader(&self) -> &OwnedFd {
         self.leader.as_ref().unwrap()
+    }
+    fn kill_helper(&mut self) {
+        self.helper.as_mut().unwrap().kill();
     }
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        if let Some(mut h) = self.helper.take() {
-            h.kill();
-        }
-        let kill = |fd: &OwnedFd, flags: libc::c_uint| {
-            // SAFETY: plain syscall on a pidfd we own.
-            unsafe {
-                libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), flags);
-            }
-        };
+        self.helper.take();
         if let Some(l) = &self.leader {
-            kill(l, PIDFD_SIGNAL_PROCESS_GROUP);
-            kill(l, 0);
+            kill_group(l, self.leader_pid);
+            send(l, libc::SIGKILL, 0);
         }
-        for fd in self.others.iter().chain(&self.watcher) {
-            kill(fd, 0);
+        for fd in &self.others {
+            send(fd, libc::SIGKILL, 0);
         }
+        self.watcher.take();
     }
 }
 
 #[test]
 fn a_cooperative_child_dies_when_its_parent_is_killed() {
-    let mut c = Cleanup::new(helper(true, "echo READY; sleep 1000"));
-    c.helper.as_mut().unwrap().kill();
+    let mut c = Cleanup::new(helper(true, "echo READY; sleep 1000"), true);
+    c.kill_helper();
     assert!(exited_within(c.leader(), DEADLINE), "the terminal's child outlived its parent");
+    assert!(exited_within(&c.watcher.as_ref().unwrap().fd, DEADLINE), "the watcher did not exit after its work");
 }
 
 #[test]
 fn a_child_that_ignores_hangup_dies_when_its_parent_is_killed() {
     let mut bystander = Command::new("/bin/sleep").arg("1000").process_group(0).spawn().unwrap();
-    let mut c = Cleanup::new(helper(true, "trap '' HUP; echo READY; sleep 1000"));
-    c.helper.as_mut().unwrap().kill();
+    let mut c = Cleanup::new(helper(true, "trap '' HUP; echo READY; sleep 1000"), true);
+    c.kill_helper();
     let gone = exited_within(c.leader(), DEADLINE);
     // Nothing else was killed: a process of ours in its own group still runs.
     let bystander_ran = bystander.try_wait().unwrap().is_none();
@@ -212,13 +302,13 @@ fn a_child_that_ignores_hangup_dies_when_its_parent_is_killed() {
 
 #[test]
 fn a_grandchild_in_the_group_dies_too() {
-    let mut c = Cleanup::new(helper(true, "trap '' HUP; sleep 1000 & echo READY $!; wait"));
+    let mut c = Cleanup::new(helper(true, "trap '' HUP; sleep 1000 & echo READY $!; wait"), true);
     let (leader, grandchild) = {
         let h = c.helper.as_ref().unwrap();
         (h.pids[0], h.pids[1])
     };
     c.others.push(pidfd(grandchild, leader));
-    c.helper.as_mut().unwrap().kill();
+    c.kill_helper();
     assert!(exited_within(&c.others[0], DEADLINE), "a grandchild in the terminal's process group outlived its parent");
     assert!(exited_within(c.leader(), DEADLINE), "the terminal's child outlived its parent");
 }
@@ -226,24 +316,25 @@ fn a_grandchild_in_the_group_dies_too() {
 #[test]
 fn without_the_flag_nothing_changes() {
     // The existing behaviour: the parent's death hangs the pty up (the script records the
-    // SIGHUP) and a program that handles it keeps running.
+    // SIGHUP) and a program that handles it keeps running. No watcher is started.
     let dir = std::env::temp_dir().join(format!("ferrum-term-parent-death-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mark = dir.join("hup");
     let _ = std::fs::remove_file(&mark);
     let script = format!("trap 'echo hup > \"{}\"' HUP; echo READY; while :; do sleep 1; done", mark.display());
-    let mut c = Cleanup::new(helper(false, &script));
-    c.helper.as_mut().unwrap().kill();
-    let leader = c.leader.take().unwrap();
+    let mut c = Cleanup::new(helper(false, &script), false);
+    let no_watcher = watcher_of(c.leader_pid).is_none();
+    c.kill_helper();
     let end = Instant::now() + DEADLINE;
     while !mark.exists() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
     }
     let hung_up = mark.exists();
-    let alive = !exited_within(&leader, Duration::ZERO);
-    kill_group(&leader);
-    let cleaned = exited_within(&leader, DEADLINE);
+    let alive = !exited_within(c.leader(), Duration::ZERO);
+    kill_group(c.leader(), c.leader_pid);
+    let cleaned = exited_within(c.leader(), DEADLINE);
     let _ = std::fs::remove_dir_all(&dir);
+    assert!(no_watcher, "a watcher was started without the flag");
     assert!(hung_up, "the parent's death did not hang the pty up");
     assert!(alive, "without die_with_parent a program that handles hangup must keep running");
     assert!(cleaned, "cleanup: the test's own process group did not die");
@@ -261,6 +352,7 @@ fn the_terminal_still_works_under_the_flag() {
         Arc::new(|| {}),
     )
     .unwrap();
+    let _w = watcher(t.pid() as i32);
     let mut buf = RenderBuf::new();
     let mut events = Vec::new();
     let mut wait = |what: &str, pred: &dyn Fn(&RenderBuf, &[TermEvent]) -> bool| {
@@ -287,17 +379,6 @@ fn the_terminal_still_works_under_the_flag() {
     assert!(t.shutdown_blocking(Duration::from_secs(10)));
 }
 
-/// The watcher process `die_with_parent` starts for the terminal whose child is `leader`:
-/// named `ferrum-ptywatch`, holding a pidfd for `leader` (its fdinfo says `Pid: <leader>`).
-fn watcher_of(leader: i32) -> Option<i32> {
-    std::fs::read_dir("/proc").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()).find(|pid| {
-        std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "ferrum-ptywatch")
-            && std::fs::read_dir(format!("/proc/{pid}/fdinfo")).is_ok_and(|d| {
-                d.flatten().any(|f| std::fs::read_to_string(f.path()).is_ok_and(|s| s.lines().any(|l| l.split_whitespace().eq(["Pid:".to_string(), leader.to_string()]))))
-            })
-    })
-}
-
 fn switches(pid: i32) -> u64 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     s.lines().filter(|l| l.contains("ctxt_switches:")).map(|l| l.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap()).sum()
@@ -310,27 +391,13 @@ fn the_watcher_sleeps_while_idle_and_leaves_with_the_terminal() {
         Arc::new(|| {}),
     )
     .unwrap();
-    let leader = t.pid() as i32;
-    let end = Instant::now() + DEADLINE;
-    let w = loop {
-        if let Some(w) = watcher_of(leader) {
-            break w;
-        }
-        assert!(Instant::now() < end, "no watcher for {leader}");
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    // SAFETY: plain syscall; owned below.
-    let wfd = unsafe { libc::syscall(libc::SYS_pidfd_open, w, 0) };
-    assert!(wfd >= 0);
-    // SAFETY: a fresh fd from the kernel.
-    let wfd = unsafe { OwnedFd::from_raw_fd(wfd as i32) };
-    assert_eq!(watcher_of(leader), Some(w), "the pidfd names the watcher");
+    let w = watcher(t.pid() as i32);
     // Settle (the watcher has just started), then measure a quiet second.
-    let mut before = switches(w);
+    let mut before = switches(w.pid);
     let end = Instant::now() + DEADLINE;
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        let now = switches(w);
+        let now = switches(w.pid);
         if now == before {
             break;
         }
@@ -338,9 +405,113 @@ fn the_watcher_sleeps_while_idle_and_leaves_with_the_terminal() {
         before = now;
     }
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(switches(w), before, "the watcher woke while idle");
-    assert!(!exited_within(&wfd, Duration::ZERO));
+    assert_eq!(switches(w.pid), before, "the watcher woke while idle");
+    assert!(!exited_within(&w.fd, Duration::ZERO));
     // A normal close: the watcher leaves, and the closing is the plain one (hangup).
     assert!(t.shutdown_blocking(Duration::from_secs(10)));
-    assert!(exited_within(&wfd, DEADLINE), "the watcher outlived its terminal");
+    assert!(exited_within(&w.fd, DEADLINE), "the watcher outlived its terminal");
+}
+
+fn kb(pid: i32, field: &str) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
+    s.lines().find(|l| l.starts_with(field)).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[test]
+fn the_watcher_holds_only_its_two_fds_and_little_memory() {
+    // An fd left open across exec by its owner (not close-on-exec): the watcher must not keep
+    // it (nor stdin, stdout, stderr).
+    // SAFETY: plain dup (the copy has no close-on-exec), closed below.
+    let stray = unsafe { libc::dup(2) };
+    assert!(stray >= 0);
+    // SAFETY: a fresh fd we own.
+    let stray = unsafe { OwnedFd::from_raw_fd(stray) };
+    let t = Terminal::spawn(
+        TerminalConfig { shell: Some("/bin/sh".into()), args: vec!["-c".into(), "sleep 1000".into()], die_with_parent: true, ..Default::default() },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    drop(stray);
+    let leader = t.pid() as i32;
+    let w = watcher(leader);
+    let mut fds: Vec<String> = std::fs::read_dir(format!("/proc/{}/fd", w.pid)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    fds.sort();
+    assert_eq!(fds, ["3", "4"], "the watcher's fds");
+    let pipe = std::fs::read_link(format!("/proc/{}/fd/3", w.pid)).unwrap();
+    assert!(pipe.to_string_lossy().starts_with("pipe:"), "fd 3: {pipe:?}");
+    let info = std::fs::read_to_string(format!("/proc/{}/fdinfo/4", w.pid)).unwrap();
+    assert!(info.lines().any(|l| l.split_whitespace().eq(["Pid:".to_string(), leader.to_string()])), "fd 4: {info}");
+    // Its own session, every signal blocked, an empty environment.
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", w.pid)).unwrap();
+    let sid: i32 = stat[stat.rfind(')').unwrap() + 2..].split_whitespace().nth(3).unwrap().parse().unwrap();
+    assert_eq!(sid, w.pid, "the watcher leads its own session");
+    let status = std::fs::read_to_string(format!("/proc/{}/status", w.pid)).unwrap();
+    let blocked = status.lines().find(|l| l.starts_with("SigBlk:")).unwrap().split_whitespace().nth(1).unwrap().to_string();
+    let mask = u64::from_str_radix(&blocked, 16).unwrap();
+    for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGUSR1, libc::SIGPIPE, libc::SIGTSTP] {
+        assert!(mask & (1 << (sig - 1)) != 0, "signal {sig} not blocked: SigBlk {blocked}");
+    }
+    assert_eq!(std::fs::read(format!("/proc/{}/environ", w.pid)).unwrap(), b"", "the watcher's environment");
+    // Its own memory: a fresh exec of this binary that ran only the hook.
+    let private = kb(w.pid, "Private_Clean:") + kb(w.pid, "Private_Dirty:");
+    eprintln!("ferrum-ptywatch private memory: {private} kB (Rss {} kB)", kb(w.pid, "Rss:"));
+    assert!(private < 2048, "the watcher holds {private} kB of private memory");
+    assert!(t.shutdown_blocking(Duration::from_secs(10)));
+    assert!(exited_within(&w.fd, DEADLINE), "the watcher outlived its terminal");
+}
+
+#[test]
+fn a_replaced_binary_still_starts_its_watcher() {
+    // Ferrum updated on disk while it runs: `/proc/self/exe` still execs the running inode.
+    let dir = std::env::temp_dir().join(format!("ferrum-term-replaced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("old-binary");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let mut h = Helper::start(&exe, true, "trap '' HUP; echo READY; sleep 1000", true);
+    h.line("WAITING");
+    std::fs::remove_file(&exe).unwrap();
+    std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    writeln!(h.stdin.as_mut().unwrap(), "go").unwrap();
+    h.read_pids();
+    let mut c = Cleanup::new(h, true);
+    let w = c.watcher.as_ref().unwrap().pid;
+    let image = std::fs::read_link(format!("/proc/{w}/exe")).unwrap();
+    c.kill_helper();
+    let gone = exited_within(c.leader(), DEADLINE);
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(image.to_string_lossy().ends_with("old-binary (deleted)"), "the watcher runs {image:?}");
+    assert!(gone, "a child that ignores hangup outlived its parent");
+}
+
+#[test]
+fn started_by_hand_the_watcher_does_nothing() {
+    // Without the pipe and the pidfd it was meant to inherit: status 2, no output, at once.
+    for args in [vec![PTYWATCH_ARG], vec![PTYWATCH_ARG, "1"], vec![PTYWATCH_ARG, "12345"]] {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + DEADLINE;
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if Instant::now() > end {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (mut out, mut err) = (String::new(), String::new());
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        assert_eq!(status.and_then(|s| s.code()), Some(2), "{args:?}: {out}{err}");
+        assert_eq!((out.as_str(), err.as_str()), ("", ""), "{args:?}");
+    }
 }

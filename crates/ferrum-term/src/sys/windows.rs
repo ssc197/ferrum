@@ -114,6 +114,12 @@ impl ChildControl {
     }
 }
 
+/// No watcher on Windows (the Job Object does its work): started by hand, exit with
+/// status 2 and no output.
+pub(crate) fn ptywatch_main(_pid_arg: Option<std::ffi::OsString>) -> ! {
+    std::process::exit(2)
+}
+
 /// OSC 7 path bytes (percent-decoded, `/C:/x`) -> `C:\x`.
 pub(crate) fn path_from_url_path(bytes: Vec<u8>) -> Option<PathBuf> {
     super::windows_path_from_url_path(&bytes).map(PathBuf::from)

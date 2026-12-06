@@ -898,3 +898,39 @@ fn typing_or_pasting_into_an_exited_tab_sends_nothing() {
     assert!(got.is_empty(), "bytes reached the program after it exited: {:?}", String::from_utf8_lossy(&got));
     assert!(o.tab(0)["scrollOffset"].as_u64().unwrap() > 0, "the paste reached the exited terminal (it scrolled to the bottom)");
 }
+
+/// `ferrum --ferrum-ptywatch <pid>` is the die_with_parent watcher's entry (`ferrum_term`),
+/// checked first thing in `main`. Started by hand (without the pipe and the pidfd it is
+/// meant to inherit) it does nothing: status 2, no output, at once, and nothing else of
+/// the binary runs (an empty environment and a fresh HOME, should it not be wired).
+#[test]
+fn the_ptywatch_entry_comes_first_and_does_nothing_by_hand() {
+    use std::io::Read;
+    let home = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+        .args([ferrum_term::PTYWATCH_ARG, "12345"])
+        .env_clear()
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break Some(s);
+        }
+        if std::time::Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let (mut out, mut err) = (String::new(), String::new());
+    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert_eq!(status.and_then(|s| s.code()), Some(2), "{out}{err}");
+    assert_eq!((out.as_str(), err.as_str()), ("", ""));
+}

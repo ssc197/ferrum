@@ -99,8 +99,8 @@ impl ChildControl {
     }
 }
 
-/// `die_with_parent` (Linux): a watcher process, forked without exec (`ferrum-ptywatch`),
-/// that kills the terminal child's process group when this process dies.
+/// `die_with_parent` (Linux): a small watcher process, `ferrum-ptywatch`, that kills the
+/// terminal child's process group when this process dies.
 ///
 /// `alacritty_terminal::tty` builds the child's `Command` itself (no `pre_exec` hook), so
 /// nothing can run in the child before it execs; and a parent-death signal on the child
@@ -108,43 +108,63 @@ impl ChildControl {
 /// * a pidfd of the child is opened while the child is ours and unreaped (the pty thread
 ///   that reaps it has not started), so it names exactly this child;
 /// * a pipe: this process keeps the write end (close-on-exec, so programs started later do
-///   not hold it); the watcher blocks reading the other end: no timer, no wakeup;
-/// * the watcher is started by a double fork (an intermediate process, reaped here at once,
-///   calls `setsid` and forks it), so it is nobody's zombie, not in our process group (a
-///   signal to the editor's group or a hangup of its terminal does not reach it), and it
-///   closes every inherited fd but the two it needs and blocks every signal;
-/// * end of file on the pipe means every write end is closed: this process died (also by
-///   SIGKILL); the watcher then sends SIGKILL to the child's process group through the
-///   pidfd (`PIDFD_SIGNAL_PROCESS_GROUP`, Linux 6.9: the group is named by the kernel's pid
-///   object, never by a number that could be reused; it also reaches members left after the
-///   child itself exited) and exits. A byte on the pipe ([`Drop`]: a normal close) makes
-///   it exit without signalling anything.
+///   not hold it);
+/// * the watcher is this process's own binary executed afresh (`/proc/self/exe`
+///   [`crate::PTYWATCH_ARG`] `<child pid>`, entered through
+///   [`crate::ptywatch_main_if_requested`] first thing in `main`), started with
+///   `posix_spawn` (a vfork-style clone: no copy of this process's page tables, no fork
+///   handlers, nothing of its memory kept): in its own session, every signal blocked, an
+///   empty environment, the pipe's read end as fd 3 and the pidfd as fd 4, nothing else
+///   (everything else here is close-on-exec, and the watcher closes any other fd it finds);
+/// * the watcher blocks in `read()`: no timer, no wakeup. End of file means every write end
+///   is closed: this process died (also by SIGKILL); it then sends SIGKILL to the child's
+///   process group through the pidfd (`PIDFD_SIGNAL_PROCESS_GROUP`, Linux 6.9: the group is
+///   named by the kernel's pid object, never by a number that could be reused; it also
+///   reaches members left after the child itself exited) and exits. A byte on the pipe
+///   ([`Drop`]: a normal close) makes it exit without signalling anything; [`Drop`] then
+///   reaps it (at most a one-second wait, then SIGKILL through its pidfd).
 ///
 /// Kernels before 6.9 (no group flag): the group is signalled by number only while the
 /// child is still unreaped (checked through the pidfd just before): its number is then
 /// still in use and cannot name another group, except if the child is reaped, its whole
-/// group empties and the pid space wraps around within the microseconds between the
-/// check and the signal. Kernels before 5.3 (no pidfd): the spawn fails.
+/// group empties and the pid space wraps around within the microseconds between the check
+/// and the signal. Kernels before 5.3 (no pidfd), no `/proc`, or a watcher that cannot be
+/// started: the spawn fails.
 #[cfg(target_os = "linux")]
 struct ParentWatch {
     stand_down: std::os::fd::OwnedFd,
+    /// The watcher (our child until [`Drop`] reaps it).
+    pid: libc::pid_t,
+    pidfd: std::os::fd::OwnedFd,
 }
 
 #[cfg(target_os = "linux")]
 const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
+
+/// The watcher's fds: the pipe's read end and the child's pidfd.
+#[cfg(target_os = "linux")]
+const WATCH_READ_FD: libc::c_int = 3;
+#[cfg(target_os = "linux")]
+const WATCH_PIDFD: libc::c_int = 4;
+
+#[cfg(target_os = "linux")]
+fn pidfd_open(pid: libc::pid_t) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain syscall (the pidfd is close-on-exec); the fd is owned right below.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh fd from the kernel, owned by nothing else.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
 
 #[cfg(target_os = "linux")]
 impl ParentWatch {
     fn start(child: u32) -> anyhow::Result<Option<ParentWatch>> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let last = || std::io::Error::last_os_error();
-        // SAFETY: plain syscall; the fd is owned right below.
-        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child as libc::pid_t, 0) };
-        if pidfd < 0 {
-            anyhow::bail!("die_with_parent: pidfd_open: {}", last());
-        }
-        // SAFETY: a fresh fd from the kernel, owned by nothing else.
-        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as libc::c_int) };
+        let child_pidfd = pidfd_open(child as libc::pid_t).map_err(|e| anyhow::anyhow!("die_with_parent: pidfd_open: {e}"))?;
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: plain syscall writing two fds into `fds`.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -152,77 +172,135 @@ impl ParentWatch {
         }
         // SAFETY: fresh fds from the kernel, each owned once.
         let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let (r, p) = (read.as_raw_fd(), pidfd.as_raw_fd());
-        // SAFETY: the forked child only runs `watcher`, which makes async-signal-safe
-        // syscalls and never returns (no allocation, no lock, no Rust runtime).
-        let mid = unsafe { libc::fork() };
-        if mid < 0 {
-            anyhow::bail!("die_with_parent: fork: {}", last());
-        }
-        if mid == 0 {
-            // SAFETY: see the fork above.
-            unsafe { watcher(r, p, child as libc::pid_t) }
-        }
-        drop(read);
-        drop(pidfd);
-        // The intermediate process exits as soon as it forked the watcher.
-        let mut st = 0;
-        loop {
-            // SAFETY: plain waitpid on our own child.
-            let got = unsafe { libc::waitpid(mid, &mut st, 0) };
-            if got == mid {
-                break;
+        // Copies above the target numbers, so the two dup2 actions cannot overwrite each
+        // other's source, and a source is never already its target (dup2 to itself would
+        // keep close-on-exec).
+        let high = |fd: &OwnedFd| -> anyhow::Result<OwnedFd> {
+            // SAFETY: plain fcntl; the new fd is owned right below.
+            let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, WATCH_PIDFD + 1) };
+            if n < 0 {
+                anyhow::bail!("die_with_parent: fcntl: {}", last());
             }
-            if got < 0 && last().raw_os_error() == Some(libc::EINTR) {
-                continue;
+            // SAFETY: a fresh fd from the kernel.
+            Ok(unsafe { OwnedFd::from_raw_fd(n) })
+        };
+        let (read, child_pidfd) = (high(&read)?, high(&child_pidfd)?);
+        let pid_arg = std::ffi::CString::new(child.to_string()).expect("digits");
+        let arg0 = c"ferrum-ptywatch";
+        let hook = std::ffi::CString::new(crate::PTYWATCH_ARG).expect("no NUL");
+        let argv = [arg0.as_ptr() as *mut libc::c_char, hook.as_ptr() as *mut _, pid_arg.as_ptr() as *mut _, std::ptr::null_mut()];
+        let envp = [std::ptr::null_mut::<libc::c_char>()];
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: the attribute and file-action objects are initialised before use and
+        // destroyed after; every pointer passed lives until `posix_spawn` returns.
+        let rc = unsafe {
+            let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+            let mut at: libc::posix_spawnattr_t = std::mem::zeroed();
+            libc::posix_spawn_file_actions_init(&mut fa);
+            libc::posix_spawnattr_init(&mut at);
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            let mut rc = libc::posix_spawn_file_actions_adddup2(&mut fa, read.as_raw_fd(), WATCH_READ_FD);
+            if rc == 0 {
+                rc = libc::posix_spawn_file_actions_adddup2(&mut fa, child_pidfd.as_raw_fd(), WATCH_PIDFD);
             }
-            anyhow::bail!("die_with_parent: waitpid: {}", last());
+            if rc == 0 {
+                rc = libc::posix_spawnattr_setsigmask(&mut at, &all);
+            }
+            if rc == 0 {
+                rc = libc::posix_spawnattr_setflags(&mut at, (libc::POSIX_SPAWN_SETSIGMASK as libc::c_short) | libc::POSIX_SPAWN_SETSID);
+            }
+            if rc == 0 {
+                rc = libc::posix_spawn(&mut pid, c"/proc/self/exe".as_ptr(), &fa, &at, argv.as_ptr(), envp.as_ptr());
+            }
+            libc::posix_spawn_file_actions_destroy(&mut fa);
+            libc::posix_spawnattr_destroy(&mut at);
+            rc
+        };
+        if rc != 0 {
+            anyhow::bail!("die_with_parent: cannot start the watcher: {}", std::io::Error::from_raw_os_error(rc));
         }
-        if !(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0) {
-            anyhow::bail!("die_with_parent: the watcher could not be started");
-        }
-        Ok(Some(ParentWatch { stand_down: write }))
+        // Our unreaped child: the pidfd names it.
+        let pidfd = match pidfd_open(pid) {
+            Ok(fd) => fd,
+            Err(e) => {
+                // SAFETY: plain signal / wait syscalls on our own unreaped child.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+                anyhow::bail!("die_with_parent: pidfd_open: {e}");
+            }
+        };
+        Ok(Some(ParentWatch { stand_down: write, pid, pidfd }))
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for ParentWatch {
-    /// A normal close (after the child was reaped or killed): the watcher exits quietly.
+    /// A normal close (after the child was reaped or killed): the watcher exits quietly and
+    /// is reaped here (normally within microseconds; a stopped or stuck watcher is killed
+    /// after a second).
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
-        // SAFETY: a one-byte write to a pipe we own (cannot block: the pipe is empty).
+        // SAFETY: a one-byte write to a pipe we own (cannot block: the pipe is empty), a
+        // poll on one valid pollfd, a signal through the watcher's pidfd, and a wait for our
+        // own child (it cannot be reaped by anyone else).
         unsafe {
             libc::write(self.stand_down.as_raw_fd(), b"q".as_ptr().cast(), 1);
+            let mut p = libc::pollfd { fd: self.pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut r;
+            loop {
+                r = libc::poll(&mut p, 1, 1000);
+                if !(r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)) {
+                    break;
+                }
+            }
+            if r != 1 {
+                libc::syscall(libc::SYS_pidfd_send_signal, self.pidfd.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0 as libc::c_uint);
+            }
+            while libc::waitpid(self.pid, std::ptr::null_mut(), 0) < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
         }
     }
 }
 
-/// The intermediate process, then the watcher (see [`ParentWatch`]). Runs in a child forked
-/// from a multi-threaded process: async-signal-safe syscalls only. Never returns.
+/// The watcher's body (see [`ParentWatch`]); `pid_arg`: the terminal child's pid. Checks it
+/// was started as `ParentWatch` starts it (fd 3 a pipe's read end, fd 4 a pidfd), otherwise
+/// exits with status 2 and no output: run by hand it does nothing, and handed a pipe and a
+/// pidfd of its caller's choosing it can only kill a group its caller could kill itself.
+/// Opens nothing, reads no configuration, allocates nothing. Never returns.
 #[cfg(target_os = "linux")]
-unsafe fn watcher(read: libc::c_int, pidfd: libc::c_int, child: libc::pid_t) -> ! {
-    // SAFETY (whole body): sigfillset / sigprocmask / setsid / close_range / close / fork /
-    // prctl / read / syscall / kill / _exit are async-signal-safe; the pointers are to
-    // locals; errno is read through its thread-local location, which fork preserved.
+pub(crate) fn ptywatch_main(pid_arg: Option<std::ffi::OsString>) -> ! {
+    use std::os::unix::ffi::OsStrExt;
+    let child = pid_arg
+        .as_deref()
+        .and_then(|a| std::str::from_utf8(a.as_bytes()).ok())
+        .and_then(|a| a.parse::<libc::pid_t>().ok())
+        .filter(|p| *p > 1);
+    // SAFETY (whole body): plain syscalls on fds this process holds and on locals.
     unsafe {
         let errno = || *libc::__errno_location();
-        // No inherited handler may run here (all signals stay pending; SIGKILL still works).
+        // Already blocked by the spawn; also when started some other way.
         let mut all: libc::sigset_t = std::mem::zeroed();
         libc::sigfillset(&mut all);
         libc::sigprocmask(libc::SIG_SETMASK, &all, std::ptr::null_mut());
-        libc::setsid();
-        // Keep only the pipe and the pidfd (also no copy of the pipe's write end, whose
-        // closing is the signal).
-        let (lo, hi) = if read < pidfd { (read, pidfd) } else { (pidfd, read) };
-        let ranges = [(0, lo - 1), (lo + 1, hi - 1), (hi + 1, libc::c_int::MAX)];
-        for (a, b) in ranges {
-            if a > b {
-                continue;
-            }
+        let Some(child) = child else { libc::_exit(2) };
+        let mut st: libc::stat = std::mem::zeroed();
+        let is_pipe_reader = libc::fstat(WATCH_READ_FD, &mut st) == 0
+            && st.st_mode & libc::S_IFMT == libc::S_IFIFO
+            && libc::fcntl(WATCH_READ_FD, libc::F_GETFL) & libc::O_ACCMODE == libc::O_RDONLY;
+        // A signal 0 through a pidfd: 0 (alive) or ESRCH (gone); EBADF for any other fd.
+        let none = std::ptr::null::<libc::siginfo_t>();
+        let is_pidfd = libc::syscall(libc::SYS_pidfd_send_signal, WATCH_PIDFD, 0, none, 0 as libc::c_uint) == 0 || errno() == libc::ESRCH;
+        if !is_pipe_reader || !is_pidfd {
+            libc::_exit(2);
+        }
+        // Hold exactly fds 3 and 4: also nothing a careless parent left open.
+        for (a, b) in [(0, WATCH_READ_FD - 1), (WATCH_PIDFD + 1, libc::c_int::MAX)] {
             if libc::syscall(libc::SYS_close_range, a as libc::c_uint, b as libc::c_uint, 0 as libc::c_uint) != 0 {
-                // before Linux 5.9: one by one, up to the fd limit
+                // before Linux 5.9: one by one, up to the hard fd limit
                 let mut lim: libc::rlimit = std::mem::zeroed();
-                let max = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 { lim.rlim_cur.min(1 << 20) as libc::c_int } else { 1 << 16 };
+                let max = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 { lim.rlim_max.min(1 << 20) as libc::c_int } else { 1 << 20 };
                 let mut fd = a;
                 while fd <= b && fd < max {
                     libc::close(fd);
@@ -230,15 +308,13 @@ unsafe fn watcher(read: libc::c_int, pidfd: libc::c_int, child: libc::pid_t) -> 
                 }
             }
         }
-        match libc::fork() {
-            0 => {}
-            n if n > 0 => libc::_exit(0),
-            _ => libc::_exit(1),
+        if libc::getsid(0) != libc::getpid() {
+            libc::setsid();
         }
         libc::prctl(libc::PR_SET_NAME, c"ferrum-ptywatch".as_ptr() as libc::c_ulong, 0, 0, 0);
         let mut byte = 0u8;
         loop {
-            let n = libc::read(read, (&mut byte as *mut u8).cast(), 1);
+            let n = libc::read(WATCH_READ_FD, (&mut byte as *mut u8).cast(), 1);
             if n == 1 {
                 libc::_exit(0); // stand down
             }
@@ -247,10 +323,9 @@ unsafe fn watcher(read: libc::c_int, pidfd: libc::c_int, child: libc::pid_t) -> 
             }
             break; // end of file: the spawning process is gone
         }
-        let none = std::ptr::null::<libc::siginfo_t>();
-        if libc::syscall(libc::SYS_pidfd_send_signal, pidfd, libc::SIGKILL, none, PIDFD_SIGNAL_PROCESS_GROUP) != 0
+        if libc::syscall(libc::SYS_pidfd_send_signal, WATCH_PIDFD, libc::SIGKILL, none, PIDFD_SIGNAL_PROCESS_GROUP) != 0
             && errno() == libc::EINVAL
-            && libc::syscall(libc::SYS_pidfd_send_signal, pidfd, 0, none, 0 as libc::c_uint) == 0
+            && libc::syscall(libc::SYS_pidfd_send_signal, WATCH_PIDFD, 0, none, 0 as libc::c_uint) == 0
         {
             // before Linux 6.9: the child is unreaped, so its number still names its group
             libc::kill(-child, libc::SIGKILL);
@@ -269,6 +344,12 @@ impl ParentWatch {
         log::warn!("die_with_parent has no effect on this system: only the hangup reaches the terminal's program when Ferrum dies");
         Ok(None)
     }
+}
+
+/// Other Unix systems: no watcher; started by hand, exit with status 2 and no output.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn ptywatch_main(_pid_arg: Option<std::ffi::OsString>) -> ! {
+    std::process::exit(2)
 }
 
 /// OSC 7 path bytes (percent-decoded) -> path.

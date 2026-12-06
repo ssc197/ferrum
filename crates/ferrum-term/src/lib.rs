@@ -70,14 +70,26 @@ pub struct TerminalConfig {
     /// Linux: when the process that spawned the terminal dies for any reason (also SIGKILL
     /// or a crash: no code of it runs), the terminal's child and every process still in its
     /// process group get SIGKILL, also ones that ignore hangup. A small watcher process
-    /// (`ferrum-ptywatch`, forked without exec) blocks reading a pipe only the spawning
-    /// process writes; at end of file it signals the group through a pidfd of the child (no
-    /// pid reuse race), then exits. A normal close tells it to stand down first, so closing
-    /// is unchanged (hangup, then kill). NOT covered: a descendant that left the group
-    /// (`setsid`, `setpgid`, a job-control shell's jobs, a daemon) or became another user
-    /// (set-uid). Other Unix systems (macOS): no effect, only the kernel's hangup remains,
-    /// so a program that ignores hangup survives a crash there. Windows: no effect needed
-    /// (every terminal's tree is in a kill-on-close Job Object). Default false: the
+    /// (`ferrum-ptywatch`: this binary executed afresh with [`PTYWATCH_ARG`], so every
+    /// binary that sets this flag must call [`ptywatch_main_if_requested`] first thing in
+    /// `main`) blocks reading a pipe only the spawning process writes; at end of file it
+    /// signals the group through a pidfd of the child (no pid reuse race), then exits. A
+    /// normal close tells it to stand down first, so closing is unchanged (hangup, then
+    /// kill; members left in the group after the child exited stay, as today).
+    ///
+    /// What it guarantees: a program that ignores hangup still dies with Ferrum. It is NOT a
+    /// barrier against a program that wants to survive: running as the user, it can leave
+    /// the group (`setsid`, `setpgid`, a double fork into a new session), kill or stop the
+    /// watcher, or reopen the pipe through `/proc` and write the stand-down byte. Also not
+    /// covered: descendants that left the group for ordinary reasons (a job-control shell's
+    /// jobs, daemons) or became another user (set-uid). Before Linux 6.9 the group is only
+    /// reached while the child itself is unreaped: when the child dies of the hangup and is
+    /// reaped first, members that ignore hangup survive. Before Linux 5.3 (no pidfd), without
+    /// `/proc`, or when the watcher cannot be started, [`Terminal::spawn`] fails.
+    ///
+    /// Other Unix systems (macOS): no effect (a warning is logged), only the kernel's hangup
+    /// remains, so a program that ignores hangup survives a crash there. Windows: no effect
+    /// needed (every terminal's tree is in a kill-on-close Job Object). Default false: the
     /// integrated terminal is unchanged.
     pub die_with_parent: bool,
     pub cols: u16,
@@ -135,6 +147,24 @@ pub struct LinkInfo {
     pub is_osc8: bool,
     /// The text shown on screen for this link (same row only).
     pub visible_text: String,
+}
+
+/// The argument that runs a binary as a `die_with_parent` watcher (see
+/// [`ptywatch_main_if_requested`]).
+pub const PTYWATCH_ARG: &str = "--ferrum-ptywatch";
+
+/// Call first thing in `main` (before any thread, configuration or argument parsing) of
+/// every binary that starts terminals with [`TerminalConfig::die_with_parent`]: when this
+/// process was started as such a watcher (`<exe>` [`PTYWATCH_ARG`] `<pid>`, with the two
+/// fds it needs), it runs the watcher and never returns; otherwise it returns at once.
+/// Started by hand, or without the two fds, the watcher exits with status 2 and prints
+/// nothing. Test binaries that use the flag call it from an `.init_array` function (before
+/// the test harness parses its arguments).
+pub fn ptywatch_main_if_requested() {
+    let mut args = std::env::args_os();
+    if args.nth(1).is_some_and(|a| a == PTYWATCH_ARG) {
+        sys::ptywatch_main(args.next());
+    }
 }
 
 impl Default for TerminalConfig {

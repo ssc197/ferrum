@@ -51,6 +51,9 @@ fn info_flag(argv: &[std::ffi::OsString]) -> Option<String> {
 }
 
 fn main() {
+    // `<exe> --ferrum-ptywatch <pid>`: a terminal's die_with_parent watcher (`ferrum_term`);
+    // before anything else runs. Returns at once otherwise.
+    ferrum_term::ptywatch_main_if_requested();
     // `ferrum --ferrum-agent-reaper <agent> <args>...`: the small supervisor every agent is
     // started through (Linux; `ferrum_agent::transport` module docs). Nothing else runs.
     {

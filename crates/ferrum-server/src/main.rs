@@ -69,6 +69,9 @@ impl log::Log for StderrLog {
 }
 
 fn main() {
+    // `<exe> --ferrum-ptywatch <pid>`: a terminal's die_with_parent watcher (`ferrum_term`);
+    // before anything else runs. Returns at once otherwise.
+    ferrum_term::ptywatch_main_if_requested();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
