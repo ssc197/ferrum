@@ -54,6 +54,10 @@ pub const NOT_SHOWN: &str = "not shown: Confirm leaves them unconfirmed and remo
 /// says why). Changed: Confirm cannot succeed then, Restore can. The rest
 /// of the list is built against an empty model of that file, never the last one read.
 pub const UNREADABLE_ROW: &str = "could not be read";
+/// The field text of the row of a `folders.json` that is not there while the copy holds a
+/// switch or a read grant (`folders.json is missing`, [`missing_row`]): changed, its `now`
+/// counts what is off for agents meanwhile. A missing file is never read as "every switch off".
+pub const MISSING_ROW: &str = "is missing";
 /// The `now` of the one row of a `folders.json` entry over a bound (see `model::MAX_FOLDERS`).
 pub const OUTSIDE_REMOVED: &str = "added outside Ferrum; will be removed";
 
@@ -1097,6 +1101,15 @@ pub fn unreadable_row(file: &str, why: &str) -> Drift {
     let what = format!("{file} {UNREADABLE_ROW}");
     let hash = row_hash(&what, &serde_json::json!([why]));
     Drift { what: escape(&what), was: NONE.into(), now: cut(why), hash, changed: true, grants_access: false, has_keys: false, removes_keys: false }
+}
+
+/// The row [`MISSING_ROW`] of `file`: `switches` switches and `grants` read grants of the copy
+/// are off for agents while it is missing (a fact for either answer; what each answer does is
+/// the app's text). Changed; its hash covers the counts.
+pub fn missing_row(file: &str, switches: usize, grants: usize) -> Drift {
+    let what = format!("{file} {MISSING_ROW}");
+    let hash = row_hash(&what, &serde_json::json!([switches, grants]));
+    Drift { what: escape(&what), was: "present".into(), now: format!("{switches} folder switches and {grants} read grants are off"), hash, changed: true, grants_access: false, has_keys: false, removes_keys: false }
 }
 
 /// Restore the confirmed settings: `connections.json` and `folders.json` as

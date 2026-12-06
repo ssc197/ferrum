@@ -371,6 +371,11 @@ pub fn restored_notice(left: usize) -> String {
     if left == 0 { RESTORED.to_string() } else { format!("{RESTORED} {left} settings still differ; review them.") }
 }
 
+/// The copy's folder switches and read grants (counts).
+fn held(c: &Sealed) -> (usize, usize) {
+    c.folders.values().fold((0, 0), |(s, g), f| (s + f.on.len(), g + f.grants.len()))
+}
+
 /// Why `connections.json` or `folders.json` did not read, without the file's name.
 fn unreadable_why(e: &StoreError) -> String {
     match e {
@@ -2059,6 +2064,11 @@ impl State {
         }
     }
 
+    /// `folders.json` is not there (and so says nothing: neither on nor off).
+    fn folders_missing(&self) -> bool {
+        self.folders_error.is_none() && self.path(FOLDERS_FILE).is_none_or(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    }
+
     /// The files as the drift list compares them: an empty model of a file that cannot be read
     /// (never the last one read, so the list and its digest change with it).
     fn files_seen(&self) -> (std::borrow::Cow<'_, Connections>, &Folders) {
@@ -2077,6 +2087,14 @@ impl State {
         }
         if let Some(why) = &self.folders_error {
             first.push(seal::unreadable_row(FOLDERS_FILE, why));
+        } else if let Some(c) = copy
+            && self.folders_missing()
+        {
+            // not there while the copy holds switches or grants: said, never read as "all off"
+            let (switches, grants) = held(c);
+            if switches + grants > 0 {
+                first.push(seal::missing_row(FOLDERS_FILE, switches, grants));
+            }
         }
         if !first.is_empty() {
             first.append(&mut list.rows);
@@ -3140,7 +3158,7 @@ impl State {
         let mut outside: Vec<(String, String)> = Vec::new();
         // A folders.json that is not there (a Restore that failed or stopped half way, or a
         // hand removal) says nothing either: it is never read as "every switch off".
-        let missing = self.path(FOLDERS_FILE).is_none_or(|p| std::fs::symlink_metadata(p).is_err());
+        let missing = self.folders_missing();
         if let Some(copy) = &mut copy
             && self.folders_error.is_none()
             && !missing
@@ -3279,14 +3297,15 @@ impl State {
     }
 
     /// The copy took a switch off that `folders.json` had off and this run did not turn off:
-    /// "<template> was turned off for <folder> outside Ferrum.", once each (at most
+    /// "<template> is no longer on for <folder>.", once each (true whoever wrote the off: another
+    /// window, a hand edit, or a Restore that found `folders.json` missing) (at most
     /// [`TOLD_OFF`], then one line for the rest).
     fn tell_turned_off(&mut self, outside: &[(String, String)]) {
         for (folder, t) in outside.iter().take(TOLD_OFF) {
-            self.notice(format!("{} was turned off for {} outside Ferrum.", seal::escape(t), seal::escape(folder)));
+            self.notice(format!("{} is no longer on for {}.", seal::escape(t), seal::escape(folder)));
         }
         if outside.len() > TOLD_OFF {
-            self.notice(format!("{} more switches were turned off outside Ferrum.", outside.len() - TOLD_OFF));
+            self.notice(format!("{} more switches are no longer on.", outside.len() - TOLD_OFF));
         }
         if !outside.is_empty() {
             self.dirty = true;
@@ -3331,7 +3350,11 @@ impl State {
             m
         };
         let files = self.conns_error.is_none().then_some(&self.conns);
-        let folders = self.folders_error.is_none().then_some(&self.folders);
+        // A missing folders.json counts as empty, as an unreadable one: nothing is turned on from
+        // the copy alone (switches and grants are written off, and the notice says how many).
+        let missing = self.folders_missing();
+        let left_off = if missing { held(&copy) } else { (0, 0) };
+        let folders = (self.folders_error.is_none() && !missing).then_some(&self.folders);
         let (conns, folders) = seal::restored(&copy, files, folders, &|r| fields.get(&r.to_string()).cloned().unwrap_or_default());
         // Checked before anything is written or moved: a model the next load would refuse.
         conns.validate().map_err(invalid)?;
@@ -3364,6 +3387,9 @@ impl State {
                 let left = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows.len();
                 log::info!("{}", restored_line(&list.rows));
                 self.notices.push(restored_notice(left));
+                if left_off.0 + left_off.1 > 0 {
+                    self.notices.push(format!("{} folder switches and {} read grants were not restored because {FOLDERS_FILE} was missing. Turn them on again in the Vault view.", left_off.0, left_off.1));
+                }
                 Ok(())
             }
             Err(why) => {

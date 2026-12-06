@@ -1649,7 +1649,7 @@ fn restore_with_an_unreadable_folders_file_turns_nothing_on() {
     r.f.restart();
     r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     assert!(r.f.copy().folders.is_empty(), "{:?}", r.f.copy().folders);
-    assert!(r.f.notices().iter().any(|n| n == "catalogs was turned off for /w outside Ferrum."), "{:?}", r.f.notices());
+    assert!(r.f.notices().iter().any(|n| n == "catalogs is no longer on for /w."), "{:?}", r.f.notices()); // (the adoption sentence is true whoever wrote the off)
 }
 
 #[cfg(unix)]
@@ -1786,10 +1786,10 @@ fn a_switch_turned_off_in_another_window_is_adopted_at_open() {
     let mut b = r.f.second();
     b.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     assert!(r.f.copy().folders.get("/w").is_none_or(|x| x.on.is_empty()), "{:?}", r.f.copy().folders);
-    assert!(b.notices().iter().any(|n| n == "catalogs was turned off for /w outside Ferrum."), "{:?}", b.notices());
+    assert!(b.notices().iter().any(|n| n == "catalogs is no longer on for /w."), "{:?}", b.notices()); // (the adoption sentence is true whoever wrote the off)
     // the window that turned it off says nothing of it
     r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
-    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum") || n.contains("no longer on")), "{:?}", r.f.notices()); // (the adoption sentence changed)
 }
 
 fn hub_fetch(f: &mut Fx, args: serde_json::Value) -> HubReply {
@@ -1883,11 +1883,12 @@ fn a_failed_second_move_leaves_both_files_in_place() {
 
 #[test]
 fn a_failed_write_says_what_happened_and_never_restored() {
-    for (step, written, missing) in [("place connections.json", None, ["connections.json", "folders.json"]), ("place folders.json", Some("connections.json"), ["folders.json", "folders.json"])] {
+    for (step, written, kept) in [("place connections.json", None, ["connections.json", "folders.json"]), ("place folders.json", Some("connections.json"), ["folders.json", "folders.json"])] { // (the files kept in place, not missing)
         let mut r = rig();
         r.f.run(folder("catalogs", true)).unwrap();
         r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
         let root = r.f.root();
+        let before: Vec<Vec<u8>> = kept.iter().map(|f| std::fs::read(root.join(f)).unwrap()).collect();
         test_fail_restore(&root, Some(step));
         let e = r.f.restore_shown().unwrap_err();
         test_fail_restore(&root, None);
@@ -1896,23 +1897,26 @@ fn a_failed_write_says_what_happened_and_never_restored() {
         if let Some(w) = written {
             assert!(m.contains(&format!("{w} was written")), "{m}");
         }
-        assert!(m.contains(&format!("{} could not be written", missing[0])), "{m}");
+        assert!(m.contains(&format!("{} could not be written", kept[0])), "{m}");
         for n in r.f.discarded() {
             assert!(m.contains(&n), "names {n}: {m}");
         }
-        assert_eq!(r.f.discarded().len(), 2, "{:?}", r.f.discarded());
-        for f in missing {
-            assert!(!root.join(f).exists(), "{f}");
+        assert_eq!(r.f.discarded().len(), usize::from(written.is_some()), "{:?}", r.f.discarded()); // (a backup only of the file that was written)
+        for (f, b) in kept.iter().zip(&before) { // (as above)
+            assert_eq!(&std::fs::read(root.join(f)).unwrap(), b, "{f} is as it was"); // (as above)
         }
+        if written.is_none() { // (as above)
+            assert!(m.ends_with("Nothing was changed."), "{m}"); // (as above)
+        } // (as above)
         assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)), "{:?}", r.f.notices());
         // the next snapshot is true: what is on disk now
         let snap = r.f.last.clone().unwrap();
-        assert!(snap.folders.0.is_empty(), "{:?}", snap.folders);
-        // and the switch is not taken out of the copy at the next open (folders.json is missing)
+        assert!(snap.folders.is_on("/w", "catalogs"), "{:?}", snap.folders); // (folders.json is still in place)
+        // and the switch is not taken out of the copy at the next open
         r.f.restart();
         r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
         assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "{:?}", r.f.copy().folders);
-        assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+        assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum") || n.contains("no longer on")), "{:?}", r.f.notices()); // (the adoption sentence changed)
     }
 }
 
@@ -1935,7 +1939,7 @@ fn a_crash_before_the_files_are_placed_changes_nothing_or_turns_nothing_off() {
     r.f.restart();
     r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "a missing folders.json is not an off");
-    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum") || n.contains("no longer on")), "{:?}", r.f.notices()); // (the adoption sentence changed)
     assert!(!r.f.effective().1.is_on("/w", "catalogs"), "and the switch is off for agents");
 }
 
@@ -2007,4 +2011,101 @@ fn restore_waits_for_the_removals_still_waiting_for_vault_bin() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert!(r.f.discarded().is_empty());
     let _ = std::fs::remove_file(&lock);
+}
+
+
+/// The sentence of the switches Restore could not write back (`folders.json` missing).
+fn left_off(switches: usize, grants: usize) -> String {
+    format!("{switches} folder switches and {grants} read grants were not restored because folders.json was missing. Turn them on again in the Vault view.")
+}
+
+/// A regular file is never missing during a Restore: the backup is a hard link of it, and the
+/// new file replaces it in one rename.
+#[cfg(unix)]
+#[test]
+fn the_live_file_never_goes_missing_and_its_backup_is_the_old_file() {
+    use std::os::unix::fs::MetadataExt;
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let (ino, bytes) = (std::fs::metadata(root.join("connections.json")).unwrap().ino(), std::fs::read(root.join("connections.json")).unwrap());
+    r.f.restore_shown().unwrap();
+    let names = r.f.discarded();
+    let backup = names.iter().find(|n| n.starts_with("connections-")).expect("a backup");
+    let m = std::fs::metadata(root.join("discarded").join(backup)).unwrap();
+    assert_eq!(m.ino(), ino, "the backup is the old file itself");
+    assert_eq!(std::fs::read(root.join("discarded").join(backup)).unwrap(), bytes);
+    assert_ne!(std::fs::metadata(root.join("connections.json")).unwrap().ino(), ino, "a new file in its place");
+}
+
+/// Something that is not a regular file is moved aside; when the new file cannot be placed, it
+/// is put back where it was.
+#[cfg(unix)]
+#[test]
+fn a_failed_place_puts_a_moved_entry_back() {
+    for (file, step, nothing) in [("connections.json", "place connections.json", true), ("folders.json", "place folders.json", false)] {
+        let mut r = rig();
+        r.f.run(folder("catalogs", true)).unwrap();
+        let root = r.f.root();
+        let path = root.join(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        let d = r.f.drift_any();
+        test_fail_restore(&root, Some(step));
+        let e = r.f.restore(&seal::drift_digest(&d)).unwrap_err();
+        test_fail_restore(&root, None);
+        assert_eq!(std::fs::read(path.join("inside")).unwrap(), b"x", "{file} is back where it was: {}", e.message);
+        assert!(!r.f.discarded().iter().any(|n| n.starts_with(file.trim_end_matches(".json"))), "{:?}", r.f.discarded());
+        assert_eq!(e.message.ends_with("Nothing was changed."), nothing, "{}", e.message);
+    }
+}
+
+/// An entry made at the name between the move and the place (an agent): the place fails, the
+/// moved entry cannot go back, and the refusal says where it is.
+#[cfg(unix)]
+#[test]
+fn an_entry_planted_between_the_move_and_the_place_is_reported() {
+    let mut r = rig();
+    let root = r.f.root();
+    let path = root.join("connections.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("inside"), b"x").unwrap();
+    let d = r.f.drift_any();
+    test_fail_restore(&root, Some("plant connections.json"));
+    let e = r.f.restore(&seal::drift_digest(&d)).unwrap_err();
+    test_fail_restore(&root, None);
+    let moved: Vec<String> = r.f.discarded().into_iter().filter(|n| n.starts_with("connections-")).collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(std::fs::read(root.join("discarded").join(&moved[0]).join("inside")).unwrap(), b"x");
+    assert!(e.message.contains("connections.json could not be written") && e.message.contains(&moved[0]), "{}", e.message);
+    assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)));
+}
+
+/// `folders.json` missing (a stopped Restore, or removed): the list says so; Restore writes no
+/// switch and no grant (nothing on from the copy alone) and says how many it left off; the next
+/// open's sentence is true; a second Restore has nothing to do.
+#[test]
+fn a_missing_folders_file_is_listed_and_restore_says_what_it_left_off() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    std::fs::remove_file(r.f.root().join("folders.json")).unwrap();
+    let d = r.f.drift();
+    let row = row(&d, &format!("folders.json {}", seal::MISSING_ROW));
+    assert!(row.changed, "{row:?}");
+    assert_eq!(row.now, "1 folder switches and 0 read grants are off");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.notices().iter().any(|n| *n == left_off(1, 0)), "{:?}", r.f.notices());
+    assert!(!r.f.folders().is_on("/w", "catalogs"));
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+    assert!(r.f.copy().folders.get("/w").is_none_or(|x| x.on.is_empty()), "the copy and the file agree: {:?}", r.f.copy().folders);
+    assert!(!r.f.folders().is_on("/w", "catalogs"));
+    let d = r.f.drift();
+    assert!(d.is_empty(), "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.drift().is_empty());
 }

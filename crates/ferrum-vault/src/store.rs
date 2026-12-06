@@ -471,16 +471,19 @@ impl VaultDir {
         Ok(f)
     }
 
-    /// Restore's backup: move whatever is at `connections.json` and at
-    /// `folders.json` (a regular file, a directory, a FIFO, a link: a rename never reads or
-    /// follows it) into `discarded/` as `<kind>-<stamp>-<n>.json`, both or neither. `n` is one
-    /// more than the largest counter of that kind and stamp already there (so a pruned name is
-    /// never used again), each name taken exclusively. A regular file moved is made 0600. A
-    /// name that is not there is left alone. `discarded/` is made 0700; one that is a link or
-    /// not a directory is refused before anything moves. When the second move fails, the first
-    /// is renamed back: Err then means nothing moved (or, when even that fails, says where the
-    /// file is). Pruning is left to [`VaultDir::restore_files`], after the new files are in
-    /// place. Blocks: the vault service thread only.
+    /// Restore's backup of `connections.json` and `folders.json`, both or
+    /// neither, into `discarded/` as `<kind>-<stamp>-<n>.json` (`n` one more than the largest
+    /// counter of that kind and stamp already there, so a pruned name is never used again; each
+    /// name taken exclusively). Nothing is read or followed:
+    /// * a regular file, on Unix: a hard link of it is made under its backup name (the file stays
+    ///   in place until the new one replaces it in one rename: the name never goes missing);
+    /// * anything else at the name (a directory, a FIFO, a link, a device), and a regular file
+    ///   where links are not used (Windows): it is renamed into `discarded/`.
+    ///
+    /// A name that is not there is left alone. `discarded/` is made 0700; one that is a link or
+    /// not a directory is refused before anything is done. A failure on the second undoes the
+    /// first (the link removed, or the entry renamed back): Err then says "Nothing was changed."
+    /// (or where an entry that could not go back is). Blocks: the vault service thread only.
     pub fn move_to_discarded(&self, stamp: &str) -> Result<Vec<Moved>, String> {
         let dir = self.root.join(DISCARDED_DIR);
         ferrum_platform::private::ensure_private_dir(&dir).map_err(|e| format!("The {DISCARDED_DIR} folder could not be used ({e}). Nothing was changed."))?;
@@ -492,18 +495,22 @@ impl VaultDir {
                 Err(e) => Err(e),
                 Ok(m) => {
                     let kind = file.trim_end_matches(".json");
-                    injected(&self.root, &format!("move {file}")).and_then(|()| move_exclusive(&from, &dir, kind, stamp)).map(|(n, name)| {
-                        if m.file_type().is_file() {
-                            private_mode(&dir.join(&name));
-                        }
-                        Moved { file, name, n, regular: m.file_type().is_file() }
-                    })
+                    let regular = m.file_type().is_file();
+                    let link = regular && cfg!(unix);
+                    injected(&self.root, &format!("move {file}"))
+                        .and_then(|()| if link { link_exclusive(&from, &dir, kind, stamp) } else { move_exclusive(&from, &dir, kind, stamp) })
+                        .map(|(n, name)| {
+                            if regular {
+                                private_mode(&dir.join(&name));
+                            }
+                            Moved { file, name, n, linked: link, regular }
+                        })
                 }
             };
             match step {
                 Ok(m) => moved.push(m),
                 Err(e) => {
-                    let back = self.put_back(&moved);
+                    let back = self.undo(&moved);
                     return Err(format!("{file} could not be moved to the {DISCARDED_DIR} folder ({e}). {back}"));
                 }
             }
@@ -513,29 +520,36 @@ impl VaultDir {
         Ok(moved)
     }
 
-    /// Rename what [`VaultDir::move_to_discarded`] moved back to its own name. The sentence
-    /// that says where things are now.
-    fn put_back(&self, moved: &[Moved]) -> String {
+    /// Undo backups whose new file was not placed: a link is removed (its file never left its
+    /// place), a moved entry is renamed back without replacing anything. The sentence that says
+    /// where things are now ("Nothing was changed." when all are back).
+    fn undo(&self, moved: &[Moved]) -> String {
         let dir = self.root.join(DISCARDED_DIR);
         let mut lost = Vec::new();
         for m in moved {
+            if m.linked {
+                let _ = std::fs::remove_file(dir.join(&m.name));
+                continue;
+            }
             if ferrum_platform::fsx::rename_noreplace_native(&dir.join(&m.name), &self.root.join(m.file)).or_else(|e| if e.kind() == io::ErrorKind::Unsupported { std::fs::rename(dir.join(&m.name), self.root.join(m.file)) } else { Err(e) }).is_err() {
-                lost.push(format!("{} is in the {DISCARDED_DIR} folder as {}", m.file, m.name));
+                lost.push(format!("what was at {} is in the {DISCARDED_DIR} folder as {}", m.file, m.name));
             }
         }
         ferrum_platform::private::sync_dir(&self.root);
+        ferrum_platform::private::sync_dir(&dir);
         if lost.is_empty() { "Nothing was changed.".into() } else { format!("Nothing was written, but {}.", lost.join(" and ")) }
     }
 
     /// Restore: put `conns` and `folders` in place of the two files, the
-    /// files as they were moved into `discarded/` (never read). In order: both new files are
+    /// files as they were kept in `discarded/` (never read). In order: both new files are
     /// written to temporary names in the vault folder and synced (a failure: nothing changed);
-    /// both old ones are moved aside, both or neither ([`VaultDir::move_to_discarded`]); the
-    /// temporaries are renamed to `connections.json`, then `folders.json`; then the oldest of
-    /// Restore's own backups are pruned. A crash leaves the old pair, or an old file moved aside
-    /// with its new one not yet in place (a missing `folders.json` is never read as "off": see
-    /// `service`), never a half-written file. Err: the sentence saying what happened (which
-    /// file was written, which was not, and the names of the moved files).
+    /// both old ones are backed up ([`VaultDir::move_to_discarded`]: a hard link of a regular
+    /// file on Unix, else moved aside), both or neither; the temporaries are renamed to
+    /// `connections.json`, then `folders.json` (over a linked file: one atomic replace; into a
+    /// name moved aside: never replacing what appeared there). When one cannot be placed, every
+    /// backup whose new file was not placed is undone, and the Err says which file was written,
+    /// which was not, and where anything that could not go back is. Then the oldest of Restore's
+    /// own backups are pruned.
     pub fn restore_files(&self, stamp: &str, conns: &Connections, folders: &Folders) -> Result<Vec<Moved>, String> {
         conns.validate().map_err(|e| format!("{CONNECTIONS_FILE} would not be valid ({e}). Nothing was changed."))?;
         if let Some(why) = folders.over_a_count() {
@@ -563,23 +577,42 @@ impl VaultDir {
                 return Err(e);
             }
         };
-        let names = || {
-            let n: Vec<String> = moved.iter().map(|m| format!("{} as {}", m.file, m.name)).collect();
-            if n.is_empty() { String::new() } else { format!(" The files as they were are in the {DISCARDED_DIR} folder: {}.", n.join(", ")) }
-        };
         let mut written: Vec<&str> = Vec::new();
         for (i, (file, t)) in temps.iter().enumerate() {
-            let placed = injected(&self.root, &format!("place {file}")).and_then(|()| match ferrum_platform::fsx::rename_noreplace_native(t, &self.root.join(file)) {
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => std::fs::rename(t, self.root.join(file)),
-                r => r,
+            let live = self.root.join(file);
+            let linked = moved.iter().any(|m| m.file == *file && m.linked);
+            #[cfg(feature = "test-hooks")]
+            if FAIL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(r, s)| *r == self.root && s.strip_prefix("plant ") == Some(file)) {
+                let _ = std::fs::write(&live, b"{}");
+            }
+            let placed = injected(&self.root, &format!("place {file}")).and_then(|()| {
+                if linked {
+                    // one rename over the old file: its name is never missing (the backup is its link)
+                    std::fs::rename(t, &live)
+                } else {
+                    match ferrum_platform::fsx::rename_noreplace_native(t, &live) {
+                        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                            if std::fs::symlink_metadata(&live).is_ok() { Err(io::Error::from(io::ErrorKind::AlreadyExists)) } else { std::fs::rename(t, &live) }
+                        }
+                        r => r,
+                    }
+                }
             });
             if let Err(e) = placed {
                 drop_temps(&temps[i..]);
-                ferrum_platform::private::sync_dir(&self.root);
-                let rest: Vec<&str> = temps[i + 1..].iter().map(|(f, _)| *f).collect();
+                let not_placed: Vec<Moved> = moved.iter().filter(|m| !written.contains(&m.file)).cloned().collect();
+                let back = self.undo(&not_placed);
+                let kept: Vec<String> = moved.iter().filter(|m| written.contains(&m.file)).map(|m| format!("{} as {}", m.file, m.name)).collect();
                 let was = written.iter().map(|w| format!("{w} was written; ")).collect::<String>();
+                let rest: Vec<&str> = temps[i + 1..].iter().map(|(f, _)| *f).collect();
                 let not = if rest.is_empty() { String::new() } else { format!(" {} was not written either.", rest.join(", ")) };
-                return Err(format!("{was}{file} could not be written ({e}).{not}{}", names()));
+                let state = if written.is_empty() {
+                    format!(" {back}")
+                } else {
+                    let back = if back == "Nothing was changed." { String::new() } else { format!(" {back}") };
+                    format!(" The rest is as it was.{back} What was replaced is in the {DISCARDED_DIR} folder: {}.", kept.join(", "))
+                };
+                return Err(format!("{was}{file} could not be written ({e}).{not}{state}"));
             }
             written.push(file);
         }
@@ -622,6 +655,7 @@ impl VaultDir {
 
 /// Tests (`test-hooks` only): make Restore's step `step` fail in the vault folder `root`
 /// (`"temporaries"`, `"move folders.json"`, `"place connections.json"`, `"place folders.json"`;
+/// `"plant <file>"` writes a file at that name just before it is placed, as an agent could;
 /// None: no failure). For the failure paths no fixture can reach reliably.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
@@ -653,6 +687,8 @@ pub struct Moved {
     pub name: String,
     /// The counter in `name`.
     pub n: u32,
+    /// The backup is a hard link of the file, which stays in place until the new one replaces it.
+    pub linked: bool,
     /// It was a regular file (else a directory, FIFO, link or device, moved unread).
     pub regular: bool,
 }
@@ -672,14 +708,7 @@ const MAX_TRIES: u32 = 10_000;
 /// where it has none, a name checked absent: a regular file gets an exclusive empty file first,
 /// renamed over). Never a copy, never a read. Returns (`n`, the name).
 fn move_exclusive(from: &Path, dir: &Path, kind: &str, stamp: &str) -> io::Result<(u32, String)> {
-    let first = std::fs::read_dir(dir)?
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().and_then(|s| backup_key(s, kind)))
-        .filter(|(st, _)| st == stamp)
-        .map(|(_, n)| n)
-        .max()
-        .map_or(Some(0), |n| n.checked_add(1));
-    let Some(first) = first else { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free backup name")) };
+    let first = first_counter(dir, kind, stamp)?;
     let regular = std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_file());
     for n in (first..=u32::MAX).take(MAX_TRIES as usize) {
         let name = format!("{kind}-{stamp}-{n}.json");
@@ -697,6 +726,34 @@ fn move_exclusive(from: &Path, dir: &Path, kind: &str, stamp: &str) -> io::Resul
             r => r,
         };
         match r {
+            Ok(()) => return Ok((n, name)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free backup name"))
+}
+
+/// One more than the largest counter of `kind` and `stamp` in `dir` (0 when none).
+fn first_counter(dir: &Path, kind: &str, stamp: &str) -> io::Result<u32> {
+    let first = std::fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|s| backup_key(s, kind)))
+        .filter(|(st, _)| st == stamp)
+        .map(|(_, n)| n)
+        .max()
+        .map_or(Some(0), |n| n.checked_add(1));
+    first.ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "no free backup name"))
+}
+
+/// Hard-link the regular file `from` as `<dir>/<kind>-<stamp>-<n>.json` (`link(2)` never
+/// replaces a name and does not follow a link at `from`); `n` as [`move_exclusive`]. Nothing is
+/// read. Returns (`n`, the name).
+fn link_exclusive(from: &Path, dir: &Path, kind: &str, stamp: &str) -> io::Result<(u32, String)> {
+    let first = first_counter(dir, kind, stamp)?;
+    for n in (first..=u32::MAX).take(MAX_TRIES as usize) {
+        let name = format!("{kind}-{stamp}-{n}.json");
+        match std::fs::hard_link(from, dir.join(&name)) {
             Ok(()) => return Ok((n, name)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
