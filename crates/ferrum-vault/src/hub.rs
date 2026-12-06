@@ -452,7 +452,7 @@ fn fetch_args(args: &Map<String, Value>) -> Result<FetchArgs, String> {
     let reason = opt_string(args, "reason", 300)?;
     Ok(FetchArgs {
         connection,
-        request: AgentRequest { method, path, query, headers, body, body_text, max_response_bytes },
+        request: AgentRequest { method, path, query, headers, lenient_headers: false, body, body_text, max_response_bytes },
         reason,
     })
 }

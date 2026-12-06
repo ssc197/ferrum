@@ -184,6 +184,103 @@ pub fn normalise_name(s: &str) -> String {
     s.trim().chars().map(|c| if c == ' ' || c == '_' { '-' } else { c.to_ascii_lowercase() }).collect()
 }
 
+// ---------------------------------------------------------------------------------------
+// Quick keys
+
+/// Names a quick key may not have (the local address's own words).
+pub const RESERVED_QUICK_NAMES: [&str; 1] = ["vault"];
+
+/// A quick key's name or address that has a key's shape (the form fix's sentence).
+pub const KEY_SHAPED: &str = "That looks like a key.";
+
+/// A quick key's reserved name.
+pub const QUICK_RESERVED: &str = "That name is used by Ferrum.";
+
+/// An address whose path holds a key's shape.
+pub const ADDRESS_PATH_KEY: &str = "This address holds a key in its path. Ferrum cannot keep that path; type the address without it.";
+
+/// A quick key's template has one environment and no projects.
+pub const QUICK_NOT_SINGLE: &str = "A key added this way is one connection: one environment, no projects.";
+
+/// The name typed in Add key as the form shows it: lower case, spaces and `_` to `-`; no
+/// other change (the template name rule then judges it).
+pub fn quick_name(typed: &str) -> String {
+    typed.chars().flat_map(|c| if c == ' ' || c == '_' { vec!['-'] } else { c.to_lowercase().collect() }).collect()
+}
+
+/// A single connection: a template without projects that has exactly one environment
+/// (derived, never stored).
+pub fn is_single(t: &Template) -> bool {
+    !t.has_projects && t.environments.len() == 1
+}
+
+/// A quick key's name: a key's shape first (the name box's rule; the text is never repeated),
+/// then Ferrum's own words, then the template name rule. The sentences are fixed.
+pub fn check_quick_name(name: &str) -> Result<(), String> {
+    if looks_like_a_key(name, 32, env_name_byte) {
+        return Err(KEY_SHAPED.into());
+    }
+    if RESERVED_QUICK_NAMES.contains(&name) {
+        return Err(QUICK_RESERVED.into());
+    }
+    check_template_name(name).map_err(|e| e.0)
+}
+
+/// A quick key's address: a key's shape typed alone, then the base URL rule as the
+/// engine applies it (no user name or password, no query or fragment, no `.` or `..`, https
+/// unless loopback), then any path segment (or `name=value` part of one) with a key's shape.
+/// The sentences are fixed: the text is never repeated (it may hold a key).
+pub fn check_quick_address(url: &str, allow_http: bool) -> Result<(), String> {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") && looks_like_a_key(url, 2048, |b| b.is_ascii_graphic()) {
+        return Err(KEY_SHAPED.into());
+    }
+    let base = crate::engine::url::parse_base(url, allow_http).map_err(|e| e.reason().to_string())?;
+    let keyed = base.prefix().split('/').any(|seg| looks_like_key(seg) || seg.split([';', '=', ',', '&']).any(looks_like_key));
+    if keyed {
+        return Err(ADDRESS_PATH_KEY.into());
+    }
+    Ok(())
+}
+
+/// The template a quick key is: no projects, one environment
+/// `default`
+/// methods GET HEAD POST PUT PATCH, limits 5 per second, 4 at once, 30 s, no test
+/// request, https only. The errors are fixed sentences.
+pub fn quick_template(name: &str, base_url: &str, auth: Auth, reads_allow: bool) -> Result<Template, String> {
+    check_quick_name(name)?;
+    check_quick_address(base_url, false)?;
+    let mut env = Environment::new("default");
+    env.reads = if reads_allow { Reads::Allow } else { Reads::Ask };
+    let t = Template {
+        name: name.to_string(),
+        description: String::new(),
+        base_url: base_url.to_string(),
+        has_projects: false,
+        environments: vec![env],
+        auth,
+        extra_secret_headers: Vec::new(),
+        methods: d_methods(),
+        read_posts: Vec::new(),
+        fixed_headers: BTreeMap::new(),
+        agent_headers: Vec::new(),
+        test: None,
+        limits: Limits::default(),
+        notes: String::new(),
+        openapi: None,
+        allow_http: false,
+        allow_encoded_slash: false,
+        ca_file: None,
+        log_bodies: false,
+        log_query_values: false,
+        allow_in_routines: false,
+        vars: Vec::new(),
+        extra: Map::new(),
+    };
+    t.validate().map_err(|e| e.0)?;
+    Ok(t)
+}
+
 /// Header names a template may never set.
 fn header_forbidden_for_template(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
