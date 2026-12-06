@@ -1338,7 +1338,7 @@ fn restore_with_a_locked_vault_unlocks_first() {
     seed_stage(&e);
     edit_conns(&e, |c| c["templates"][0]["base_url"] = json!("http://127.0.0.1:8/p/{project}/{env}"));
     let s = format!(
-        "{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}advance 500\nclick-at /modal/rects/0\n{}wait-for 15000 /vault/drift == []\nsettle\n{}",
+        "{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}advance 500\nclick-at /modal/rects/0\n{}wait-for 15000 /vault/file/state == \"open\"\nwait-for 15000 /notifications contains \"Restored the confirmed settings.\"\nsettle\n{}", // (the drift list is empty while locked; wait for the open and the notice instead)
         unlock(),
         dump(&e, "a.json"),
         answer_unlock(),
@@ -1513,6 +1513,7 @@ fn a_value_cannot_imitate_the_dialogs_own_lines() {
     assert_eq!(code, 0, "{out}");
     let a = painted_marks(&e, "a.json");
     assert_marks_are_the_dialogs(&a);
+    assert_lines_stay_in_the_column(&e, "a.json");
     let at = a.iter().position(|r| r.0 == "catalogs: description").unwrap_or_else(|| panic!("{a:#?}"));
     assert!(a[at + 1].0.contains("\\u{258e} Restore: unchanged.") && !a[at + 1].1, "escaped, a value: {:#?}", &a[at..]);
     // its own lines follow, marked
@@ -1532,4 +1533,26 @@ fn a_value_cannot_imitate_the_dialogs_own_lines() {
     let b = painted_marks(&e, "b.json");
     assert_eq!(b.first().map(|r| r.0.as_str()), Some("connections.json could not be read"), "{b:#?}");
     assert_marks_are_the_dialogs(&b);
+    assert_lines_stay_in_the_column(&e, "b.json");
+}
+
+/// Every painted line of the dump `name`'s list is drawn inside the text column,
+/// under a clip that starts at the column (the scene's clip when it was drawn), so no value's
+/// text reaches the gutter where the dialog's mark is. The harness sees each line's origin,
+/// shaped width and the clip in effect, not the glyphs' own pixels.
+fn assert_lines_stay_in_the_column(e: &Env, name: &str) {
+    let sum = &state(e, name)["modal"]["summary"];
+    let col = sum["column"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let list = sum["listRect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(col[0] > list[0] + 8.0, "a gutter is kept left of the column: {col:?} in {list:?}");
+    let details = sum["details"].as_array().unwrap();
+    let lines = sum["lines"].as_array().unwrap();
+    assert!(!lines.is_empty());
+    for l in lines {
+        let x = l["rect"][0].as_f64().unwrap();
+        let clip = l["clip"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        let row = &details[l["row"].as_u64().unwrap() as usize];
+        assert!(x >= col[0], "{} starts in the gutter: {l}", row["text"]);
+        assert!(clip[0] >= col[0] - 0.01 && clip[0] + clip[2] <= col[0] + col[2] + 0.01, "{} is drawn under a clip that reaches the gutter: {l} (column {col:?})", row["text"]);
+    }
 }

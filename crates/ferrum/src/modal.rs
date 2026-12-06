@@ -254,6 +254,11 @@ pub struct Summary {
     /// (a test asserts that no value line has either).
     marked: Vec<usize>,
     banded: Vec<usize>,
+    /// The text column of the last paint (right of the gutter), and each painted line's text:
+    /// (row, the line's rect, the clip in effect when it was drawn), from the scene itself
+    /// (a test asserts no line can reach the gutter).
+    column: Rect,
+    lines: Vec<(usize, Rect, Rect)>,
     /// Where each row's check box (and its first line) was painted: (row index, rect).
     check_rects: Vec<(usize, Rect)>,
     toggle_rect: Rect,
@@ -441,6 +446,8 @@ impl Summary {
             "toggle": self.toggle_label(),
             "toggleRect": [self.toggle_rect.x, self.toggle_rect.y, self.toggle_rect.w, self.toggle_rect.h],
             "listRect": [self.list_rect.x, self.list_rect.y, self.list_rect.w, self.list_rect.h],
+            "column": [self.column.x, self.column.y, self.column.w, self.column.h],
+            "lines": self.lines.iter().map(|(i, r, c)| serde_json::json!({"row": i, "rect": [r.x, r.y, r.w, r.h], "clip": [c.x, c.y, c.w, c.h]})).collect::<Vec<_>>(),
             "scroll": self.scroll,
             "maxScroll": self.max_scroll(),
             "visibleLines": self.visible,
@@ -1114,11 +1121,13 @@ impl Modal {
             scene.push_clip(lr.inset(1.0));
             sum.marked.clear();
             sum.banded.clear();
+            sum.lines.clear();
             {
                 let mut ly = lr.y + list_pad;
                 // the text column: every row's text is painted inside it, never in the gutter
                 let col_x = lr.x + list_pad + gutter;
                 let column = Rect::new(col_x, lr.y, (lr.right() - col_x).max(0.0), lr.h);
+                sum.column = column;
                 for (i, text, first) in shown.iter() {
                     let row = &sum.details[*i];
                     let mut x = col_x + row.indent as f32 * m.px(14.0);
@@ -1156,6 +1165,7 @@ impl Modal {
                     }
                     let sl = cx.text().shape(text, FontId::UI, m.ui_small + 1.0, col);
                     scene.draw_text_line(&sl, Point::new(x, ly), row_h);
+                    sum.lines.push((*i, Rect::new(x, ly, sl.width(), row_h), scene.current_clip()));
                     if *first && let Some((tag, tone)) = &row.tag {
                         let tl = cx.text().shape(tag, FontId::UI, m.ui_small, tone.color(th));
                         let tr = Rect::new(lr.right() - list_pad - m.px(8.0) - tl.width() - m.px(10.0), ly + m.px(1.0), tl.width() + m.px(10.0), row_h - m.px(2.0));
