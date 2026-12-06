@@ -316,6 +316,8 @@ pub const MAX_RECORDS: usize = 1024;
 struct Owner {
     seq: u64,
     session: String,
+    /// The prompt turn it came in (its Activity line's turn).
+    turn: u64,
     tool_use: Option<String>,
     tool: Tool,
     /// The `HubCall` it was sent as, and the service's generation then (None: not sent).
@@ -340,6 +342,8 @@ pub enum End {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Record {
     pub call: CallRecord,
+    /// The prompt turn of the call (its Activity line's turn); set when it is kept.
+    pub turn: u64,
     /// Built by the app from its own answer (the call never reached the service, or ended in
     /// Ferrum first).
     pub ferrum: bool,
@@ -356,6 +360,41 @@ pub struct Record {
 
 /// What a write that may have been sent says: the card's words for the same ending.
 pub const NOT_CONFIRMED: &str = "Ferrum could not confirm whether it was sent or applied";
+/// What a write that was sent but whose answer could not be used says.
+pub const SENT_UNUSABLE: &str = "the request was sent; its answer could not be shown";
+/// What a Vault row shows of the agent's own report under, and how a call only the agent
+/// reports is labelled.
+pub const REPORTED: &str = "Reported by the agent";
+
+/// The codes that say a request never left Ferrum (a refusal before sending, a card not
+/// allowed, a call ended before it was sent). Any other code of a write (a lost or timed-out
+/// connection, an answer that could not be used, a code this build does not know) may mean
+/// the write was applied.
+const NOT_SENT_CODES: &[&str] = &[
+    "unknown_connection", "off_in_this_folder", "no_keys", "vault_locked", "not_allowed", "bad_path", "bad_header", "bad_request", "secret_in_request", "denied",
+    "read_only_mode", "rate_limited", "cancelled", "plan_too_large", "unknown_plan", "plan_changed", "refused",
+];
+
+/// The one rule for the mark a call's account ends with, on every surface that shows one (the
+/// tool row, the Activity list, the request card's ending line): Ferrum's check only for `ok`
+/// and a 2xx or 3xx status (a read tool answered: `ok`); the warning for a write that may have
+/// been applied (sent, or not known not to be sent, and no usable answer); the cross for
+/// everything else (refused, not sent, a failed read, a 4xx or 5xx).
+pub fn end_of(tool: RecordTool, write: bool, outcome: &str, status: Option<u16>) -> End {
+    if outcome == "ok" {
+        return match tool {
+            RecordTool::Fetch if status.is_some_and(|s| (200..400).contains(&s)) => End::Check,
+            RecordTool::Fetch => End::Cross,
+            RecordTool::List | RecordTool::Describe => End::Check,
+        };
+    }
+    if write && !NOT_SENT_CODES.contains(&outcome) { End::Unsure } else { End::Cross }
+}
+
+/// A write's answer that came but could not be used: the request was sent.
+fn sent_unusable(outcome: &str) -> bool {
+    matches!(outcome, "too_large" | "unsupported_encoding")
+}
 
 /// Facts at most this long on a row (the outcome is never cut).
 const FACT_CHARS: usize = 200;
@@ -389,14 +428,13 @@ impl Record {
             RecordTool::Describe => format!("Describe {conn}"),
         };
         let code = cut(&one(&call.outcome), 40);
-        let unsure = call.write && call.outcome == "connection_lost";
-        let ok = call.outcome == "ok" && match call.tool {
-            RecordTool::Fetch => call.status.is_some_and(|s| (200..400).contains(&s)),
-            RecordTool::List | RecordTool::Describe => true,
-        };
+        let end = end_of(call.tool, call.write, &call.outcome, call.status);
+        let unsure = end == End::Unsure;
+        // the warning's true sentence: sent with an answer that could not be shown, or not known
+        let sentence = if sent_unusable(&call.outcome) { SENT_UNUSABLE } else { NOT_CONFIRMED };
         let mut said: Vec<String> = Vec::new();
         if unsure {
-            said.push(format!("{NOT_CONFIRMED} ({code})"));
+            said.push(format!("{sentence} ({code})"));
         } else if call.outcome != "ok" {
             said.push(code.clone());
         }
@@ -410,7 +448,6 @@ impl Record {
             said.push(format!("{n} answered"));
         }
         let outcome = said.iter().map(|t| format!("\u{b7} {t}")).collect::<Vec<_>>().join(" ");
-        let end = if ok { End::Check } else if unsure { End::Unsure } else { End::Cross };
         let tool = match call.tool {
             RecordTool::Fetch => "fetch",
             RecordTool::List => "list_connections",
@@ -441,14 +478,19 @@ impl Record {
         if call.masked > 0 {
             fields.push(format!("Values masked: {}", call.masked));
         }
-        fields.push(if unsure { format!("Outcome: {code}: {NOT_CONFIRMED}") } else { format!("Outcome: {code}") });
+        fields.push(if unsure { format!("Outcome: {code}: {sentence}") } else { format!("Outcome: {code}") });
         let key = format!("ferrum-record-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        Record { call, ferrum, facts, outcome, end, fields, key }
+        Record { call, turn: 0, ferrum, facts, outcome, end, fields, key }
     }
 
     /// The end as the dump names it.
     pub fn end_name(&self) -> &'static str {
-        match self.end {
+        Record::end_label(self.end)
+    }
+
+    /// An end as the dump names it.
+    pub fn end_label(end: End) -> &'static str {
+        match end {
             End::Check => "check",
             End::Cross => "cross",
             End::Unsure => "unsure",
@@ -483,6 +525,8 @@ impl Held {
 struct ChatRecords {
     by_id: HashMap<String, Held>,
     order: VecDeque<String>,
+    /// A record or a row of its own was dropped at the bound (the notice was shown).
+    dropped: bool,
 }
 
 fn hub(wb: &mut Workbench) -> &mut HubUi {
@@ -530,7 +574,7 @@ fn answer(wb: &mut Workbench, conn: &str, req: McpReqId, message: Value) -> bool
         let mut call = bare_record(o.tool.record());
         (call.outcome, call.write) = (code_of(&message), o.write);
         hub(wb).app_records += 1;
-        store_record(wb, conn, &o.session, o.tool_use, Record::of(call, true));
+        store_record(wb, conn, &o.session, o.tool_use, Record::of(call, true), o.turn);
     }
     crate::agent::with_rt(wb, conn, |rt, _| rt.answer_mcp(req, message)).unwrap_or(false)
 }
@@ -561,7 +605,7 @@ fn has_hub(wb: &Workbench, conn: &str) -> bool {
 
 /// Call `req` of chat `<conn>/<session>` is a hub tool call (`tool_use`: the id the bridge
 /// paired it with): its record is owed from now on, by the service or by the app's answer.
-fn owe_record(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, tool_use: Option<String>, tool: Tool) {
+fn owe_record(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, turn: u64, tool_use: Option<String>, tool: Tool) {
     if !has_hub(wb, conn) {
         return;
     }
@@ -573,7 +617,7 @@ fn owe_record(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, tool
     }
     h.owner_seq += 1;
     let seq = h.owner_seq;
-    h.owners.insert((conn.to_string(), req.0), Owner { seq, session: session.to_string(), tool_use, tool, svc: None, write: false });
+    h.owners.insert((conn.to_string(), req.0), Owner { seq, session: session.to_string(), turn, tool_use, tool, svc: None, write: false });
 }
 
 /// The service's record of `HubCall` `call` (`Event::HubRecord`, before that call's answer): kept
@@ -585,26 +629,32 @@ pub fn on_record(wb: &mut Workbench, call: u64, record: CallRecord) {
     let Some(o) = key.and_then(|k| hub(wb).owners.remove(&k).map(|o| (k.0, o))) else { return };
     let (conn, o) = o;
     hub(wb).records_in += 1;
-    store_record(wb, &conn, &o.session, o.tool_use, Record::of(record, false));
+    store_record(wb, &conn, &o.session, o.tool_use, Record::of(record, false), o.turn);
 }
 
 /// Keep `rec` for the tool row of `tool_use` in chat `<conn>/<session>`, or show it on a row of
 /// its own: when the call had no `tool_use`, no tool row of the chat has that id, or the id
 /// holds a record already. Nothing for a connection without the hub ([`has_hub`]).
-fn store_record(wb: &mut Workbench, conn: &str, session: &str, tool_use: Option<String>, rec: Record) {
+fn store_record(wb: &mut Workbench, conn: &str, session: &str, tool_use: Option<String>, mut rec: Record, turn: u64) {
     if !has_hub(wb, conn) {
         return;
     }
+    rec.turn = turn;
     let rec = Arc::new(rec);
-    let row = |id: &str| wb.agent.rt(conn).and_then(|rt| rt.session(session)).is_some_and(|s| s.tool_calls.contains_key(id));
+    // a tool row of the chat now: in its transcript (an id the transcript dropped has no row,
+    // whatever the runtime still keeps of it)
+    let row = |id: &str| wb.agent.rt(conn).and_then(|rt| rt.session(session)).is_some_and(|s| in_transcript(s, id));
     let held = |id: &str| super::ui(wb).hub.records.get(conn).and_then(|c| c.get(session)).is_some_and(|c| c.by_id.contains_key(id));
+    let mut dropped = false;
     match tool_use.filter(|id| row(id) && !held(id)) {
         Some(id) => {
             let c = hub(wb).records.entry(conn.to_string()).or_default().entry(session.to_string()).or_default();
             if c.order.len() >= MAX_RECORDS
-                && let Some(old) = c.order.pop_front()
+                && let Some(i) = drop_choice(c.order.iter().map(|k| c.by_id.get(k).is_some_and(|h| h.record.call.write)))
+                && let Some(old) = c.order.remove(i)
             {
                 c.by_id.remove(&old);
+                dropped = true;
             }
             c.order.push_back(id.clone());
             c.by_id.insert(id, Held { record: rec, claimed: Cell::new(None) });
@@ -612,16 +662,91 @@ fn store_record(wb: &mut Workbench, conn: &str, session: &str, tool_use: Option<
         }
         None => {
             hub(wb).record_rows += 1;
-            // at most MAX_RECORDS of these rows per chat: the oldest goes
+            // at most MAX_RECORDS of these rows per chat: the oldest read goes first
             let key = crate::agent::extras_key(conn, session);
-            if let Some(list) = wb.agent.extras.get_mut(&key)
-                && list.iter().filter(|(_, e)| matches!(e, crate::agent::Extra::VaultCall(_))).count() >= MAX_RECORDS
-                && let Some(i) = list.iter().position(|(_, e)| matches!(e, crate::agent::Extra::VaultCall(_)))
-            {
-                list.remove(i);
+            if let Some(list) = wb.agent.extras.get_mut(&key) {
+                let rows: Vec<usize> = list.iter().enumerate().filter(|(_, (_, e))| matches!(e, crate::agent::Extra::VaultCall(_))).map(|(i, _)| i).collect();
+                if rows.len() >= MAX_RECORDS
+                    && let Some(i) = drop_choice(rows.iter().map(|i| matches!(&list[*i].1, crate::agent::Extra::VaultCall(r) if r.call.write)))
+                {
+                    list.remove(rows[i]);
+                    dropped = true;
+                }
             }
             crate::agent::push_extra_in(wb, conn, session, crate::agent::Extra::VaultCall(rec));
         }
+    }
+    // the first record a chat could not keep: said once, never silently
+    if dropped {
+        let c = hub(wb).records.entry(conn.to_string()).or_default().entry(session.to_string()).or_default();
+        if !std::mem::replace(&mut c.dropped, true) {
+            crate::agent::push_extra_in(wb, conn, session, crate::agent::Extra::Notice(DROPPED.to_string()));
+        }
+    }
+}
+
+/// The notice of a chat that could not keep every Vault call it showed (the oldest reads go
+/// first, then the oldest writes).
+pub const DROPPED: &str = "Some earlier Vault calls of this chat are no longer shown here (Ferrum keeps 1 024 of them per chat). The call log in the Vault view has every call.";
+
+/// Which of the kept items (oldest first; `writes`: each is a write) goes when the bound is
+/// reached: the oldest read, else the oldest write.
+fn drop_choice(writes: impl Iterator<Item = bool>) -> Option<usize> {
+    let mut first = None;
+    for (i, w) in writes.enumerate() {
+        if !w {
+            return Some(i);
+        }
+        first.get_or_insert(i);
+    }
+    first
+}
+
+/// Tool `id` has a row in the session's transcript.
+fn in_transcript(s: &ferrum_agent::runtime::SessionState, id: &str) -> bool {
+    s.transcript.iter().any(|t| matches!(t, ferrum_agent::runtime::TranscriptItem::Tool(k) if k == id))
+}
+
+/// The records held in chat `<conn>/<session>`.
+pub fn held_count(wb: &Workbench, conn: &str, session: &str) -> usize {
+    super::ui(wb).hub.records.get(conn).and_then(|c| c.get(session)).map_or(0, |c| c.by_id.len())
+}
+
+/// The held records of chat `<conn>/<session>` whose row is no longer (or not yet ever) in
+/// `s`'s transcript, oldest first: each is shown on a row of its own, so a call that was made
+/// never goes unseen.
+pub fn unshown(wb: &Workbench, conn: &str, s: &ferrum_agent::runtime::SessionState) -> Vec<Arc<Record>> {
+    if !has_hub(wb, conn) {
+        return Vec::new();
+    }
+    let Some(c) = super::ui(wb).hub.records.get(conn).and_then(|c| c.get(&s.id)) else { return Vec::new() };
+    c.order.iter().filter(|id| !in_transcript(s, id)).filter_map(|id| c.by_id.get(id)).map(|h| h.record.clone()).collect()
+}
+
+/// Whose account a tool call is, on every surface that shows one (the tool row, the Activity
+/// list, the catch-up popover, the Review replay): Ferrum's record of it, or the agent's claim
+/// of a Vault call (a tool named like Ferrum's, `mcp__ferrum__*`, with no record).
+#[derive(Clone, Debug)]
+pub enum Account {
+    Ferrum(Arc<Record>),
+    Claim,
+}
+
+/// The account of the agent's tool call `tool_call_id` named `name` in chat `<conn>/<session>`
+/// (None: neither: an ordinary tool call). Never claims a record (the tool row does).
+pub fn account(wb: &Workbench, conn: &str, session: &str, tool_call_id: &str, name: Option<&str>) -> Option<Account> {
+    if let Some(h) = held_for(wb, conn, session, tool_call_id) {
+        return Some(Account::Ferrum(h.record.clone()));
+    }
+    name.is_some_and(|n| n.starts_with("mcp__ferrum__")).then_some(Account::Claim)
+}
+
+/// An account as one line of text: the record's facts and outcome, or the label and the
+/// agent's title (revealed, on one line).
+pub fn account_text(a: &Account, title: &str) -> String {
+    match a {
+        Account::Ferrum(r) => format!("{} {}", r.facts, r.outcome),
+        Account::Claim => format!("{REPORTED}: {}", super::cards::one_line(title)),
     }
 }
 
@@ -691,7 +816,7 @@ pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &s
     let route = vhub::route(&message);
     // a tool call: its record is owed from here (a refusal below is the app's answer)
     if let Route::Call { call, .. } = &route {
-        owe_record(wb, conn, req, session, tool_use, Tool::of(call));
+        owe_record(wb, conn, req, session, turn.0, tool_use, Tool::of(call));
     }
     let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
     if let Some(why) = refusal(wb, conn, server).or(ended.then_some(CHAT_ENDED)) {
@@ -1270,7 +1395,7 @@ pub fn on_mcp_cancelled(wb: &mut Workbench, conn: &str, req: McpReqId, why: McpE
         let mut c = bare_record(o.tool.record());
         (c.outcome, c.write) = ("cancelled".to_string(), o.write);
         hub(wb).app_records += 1;
-        store_record(wb, conn, &o.session, o.tool_use, Record::of(c, true));
+        store_record(wb, conn, &o.session, o.tool_use, Record::of(c, true), o.turn);
     }
     if let Some(l) = hub(wb).limits.remove(&key) {
         card = l.card;
@@ -1875,6 +2000,37 @@ mod tests {
         let h = Record::of(CallRecord { path: "/a\u{202e}b\nc".into(), connection: "x\u{200b}y".into(), ..fetched("GET", false, Some(200), "ok") }, false);
         assert!(!h.facts.contains('\u{202e}') && !h.facts.contains('\u{200b}') && !h.facts.contains('\n'), "{}", h.facts);
         assert!(h.fields.iter().all(|f| !f.contains('\u{202e}') && !f.contains('\n')), "{:?}", h.fields);
+    }
+
+    /// One rule for the end of every surface. A write that was sent but whose
+    /// answer could not be used, or that may have been sent, is the warning with a true sentence;
+    /// a write the server answered 5xx stays a cross; a code that says nothing left Ferrum is a
+    /// cross; a code this build does not know, for a write, is the warning.
+    #[test]
+    fn the_end_rule_is_one_for_every_surface() {
+        use RecordTool::Fetch;
+        assert_eq!(end_of(Fetch, true, "ok", Some(201)), End::Check);
+        assert_eq!(end_of(Fetch, true, "ok", Some(500)), End::Cross);
+        for code in ["too_large", "unsupported_encoding", "connection_lost", "timeout", "connect_failed", "tls_failed", "zz-new-code"] {
+            assert_eq!(end_of(Fetch, true, code, None), End::Unsure, "{code}");
+            assert_eq!(end_of(Fetch, false, code, None), End::Cross, "a read: {code}");
+        }
+        for code in ["denied", "cancelled", "vault_locked", "read_only_mode", "rate_limited", "refused", "secret_in_request"] {
+            assert_eq!(end_of(Fetch, true, code, None), End::Cross, "not sent: {code}");
+        }
+        let r = Record::of(fetched("POST", true, Some(201), "too_large"), false);
+        assert_eq!(r.end, End::Unsure);
+        assert!(r.outcome.starts_with(&format!("\u{b7} {SENT_UNUSABLE} (too_large)")), "{}", r.outcome);
+    }
+
+    /// At the bound the oldest read goes first; only when every kept one is a
+    /// write does the oldest write go.
+    #[test]
+    fn at_the_bound_the_oldest_read_goes_first() {
+        assert_eq!(drop_choice([true, true, false, true, false].into_iter()), Some(2));
+        assert_eq!(drop_choice([false, true].into_iter()), Some(0));
+        assert_eq!(drop_choice([true, true].into_iter()), Some(0));
+        assert_eq!(drop_choice(std::iter::empty()), None);
     }
 
     /// "the user did not approve" is said only after the user's

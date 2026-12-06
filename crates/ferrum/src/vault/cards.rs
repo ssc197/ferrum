@@ -659,16 +659,28 @@ pub fn ended_height(m: &Metrics) -> f32 {
     m.px(32.0)
 }
 
-/// Paint an ended card's row in `r`: a painted mark (sent, or not), its label, the request.
-pub fn paint_ended(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, c: &ConnectionCard, label: &str) {
+/// Paint an ended card's row in `r`: its mark, chosen from the outcome (`end`: the check, the
+/// warning of a write that may have been applied, the cross of one not sent; the same rule as
+/// the call's tool row, `hub::end_of`), its label, the request.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_ended(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect, c: &ConnectionCard, label: &str, end: super::hub::End) {
+    use super::hub::End;
     let row = Rect::new(r.x, r.y + m.px(4.0), r.w, m.px(24.0));
     let mark = Rect::new(row.x + m.px(3.0), row.y + m.px(6.0), m.px(12.0), m.px(12.0));
-    if label == SENT || label.starts_with(GRANT) && label.ends_with("sent") {
-        check(scene, mark, th.state_success);
-    } else {
-        let (cx0, cy0, z) = (mark.x + mark.w * 0.5, mark.y + mark.h * 0.5, mark.w * 0.25);
-        scene.line(Point::new(cx0 - z, cy0 - z), Point::new(cx0 + z, cy0 + z), 1.2, th.desc_fg);
-        scene.line(Point::new(cx0 + z, cy0 - z), Point::new(cx0 - z, cy0 + z), 1.2, th.desc_fg);
+    match end {
+        End::Check => check(scene, mark, th.state_success),
+        End::Unsure => {
+            let (cx0, cy0, z) = (mark.x + mark.w * 0.5, mark.y + mark.h * 0.5, mark.w.min(mark.h));
+            let lw = (z / 10.0).max(1.2);
+            scene.line(Point::new(cx0, cy0 - 0.32 * z), Point::new(cx0, cy0 + 0.08 * z), lw, th.state_warning);
+            let d = lw * 1.4;
+            scene.fill_rounded(Rect::new(cx0 - d * 0.5, cy0 + 0.22 * z, d, d), d * 0.5, th.state_warning);
+        }
+        End::Cross => {
+            let (cx0, cy0, z) = (mark.x + mark.w * 0.5, mark.y + mark.h * 0.5, mark.w * 0.25);
+            scene.line(Point::new(cx0 - z, cy0 - z), Point::new(cx0 + z, cy0 + z), 1.2, th.desc_fg);
+            scene.line(Point::new(cx0 + z, cy0 - z), Point::new(cx0 - z, cy0 + z), 1.2, th.desc_fg);
+        }
     }
     let what = if c.limit { "this turn's requests".to_string() } else { format!("{} {}", c.method, c.reference) };
     let t = crate::view_kit::ellipsize(cx, &format!("{label} \u{b7} {what}"), FontId::UI, m.ui_small + 1.0, row.w - m.px(22.0), th.desc_fg);
@@ -687,6 +699,27 @@ pub fn answered_label(c: &ConnectionCard, choice: &Choice) -> Option<String> {
         Choice::AllowReadsInFolder => "Allowing reads in this folder: sending\u{2026}".to_string(),
         _ => SENDING.to_string(),
     })
+}
+
+/// The mark of a card as soon as the user answered it: an allow on its way is not confirmed
+/// yet (the warning: it may be sent) until the service's answer sets it; a Deny or a limit
+/// card's answer is no request sent (the cross, None).
+pub fn answered_end(c: &ConnectionCard, choice: &Choice) -> Option<super::hub::End> {
+    (choice.allows() && !c.limit).then_some(super::hub::End::Unsure)
+}
+
+/// The mark of an allowed card once the service answered its decision: `hub::end_of` (the tool
+/// row's rule) of the answer: the check for a 2xx or 3xx sent, the warning for a write that may
+/// have been applied (lost, timed out, an answer that could not be used, a code this build does
+/// not know), the cross for everything else.
+fn decided_end(write: bool, r: &Result<Outcome, Failure>) -> super::hub::End {
+    use ferrum_vault::service::RecordTool;
+    match r {
+        Ok(Outcome::Hub(HubReply::Result(v))) => super::hub::end_of(RecordTool::Fetch, write, "ok", v.get("status").and_then(serde_json::Value::as_u64).and_then(|s| u16::try_from(s).ok())),
+        Ok(Outcome::Hub(HubReply::Error { code, .. })) => super::hub::end_of(RecordTool::Fetch, write, code, None),
+        // not known whether anything left Ferrum
+        _ => super::hub::end_of(RecordTool::Fetch, write, "unknown", None),
+    }
 }
 
 /// The words of an allowed card once the service answered its decision:
@@ -739,10 +772,11 @@ fn not_sent_label(choice: &Choice) -> String {
 }
 
 /// Card `prompt` of connection `conn` now says `text` (its answer's true words).
-fn relabel(wb: &mut Workbench, conn: &str, prompt: PromptId, text: String) {
+fn relabel(wb: &mut Workbench, conn: &str, prompt: PromptId, text: String, end: Option<super::hub::End>) {
     let id = crate::agent::card_id(wb, conn, prompt);
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(text);
+        c.answer_end = end;
     }
     wb.agent.chat_dirty = true;
 }
@@ -829,7 +863,7 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
         // not a card the app parked or still holds: nothing is sent (the runtime ends a call
         // it still holds with its turn, answered `cancelled`)
         if unsent {
-            relabel(wb, conn, prompt, not_sent_label(choice));
+            relabel(wb, conn, prompt, not_sent_label(choice), None);
         }
         return;
     };
@@ -837,7 +871,7 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     let Some(decision) = decision.filter(|d| *d == CardDecision::Deny || hub::still_served(wb, conn, &call.session)) else {
         hub::drop_card_call(wb, conn, req, &call, None);
         if unsent {
-            relabel(wb, conn, prompt, not_sent_label(choice));
+            relabel(wb, conn, prompt, not_sent_label(choice), None);
         }
         return;
     };
@@ -865,7 +899,7 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     if !hub::service_runs(wb) {
         hub::drop_card_call(wb, conn, req, &call, None);
         if unsent {
-            relabel(wb, conn, prompt, not_sent_label(choice));
+            relabel(wb, conn, prompt, not_sent_label(choice), None);
         }
         return;
     }
@@ -874,10 +908,10 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
     let (c, rpc, ch, write) = (conn.to_string(), call.rpc_id.clone(), choice.clone(), card.write);
     super::send(wb, Command::HubDecide { call: call.svc, decision }, move |wb, _cx, r| {
         // what happened, from the service's own answer (also when the call ended meanwhile)
-        let label = unsent.then(|| decided_label(&ch, write, &r));
+        let label = unsent.then(|| (decided_label(&ch, write, &r), decided_end(write, &r)));
         hub::decided(wb, &c, req, &rpc, r);
-        if let Some(l) = label {
-            relabel(wb, &c, prompt, l);
+        if let Some((l, end)) = label {
+            relabel(wb, &c, prompt, l, Some(end));
         }
     });
 }

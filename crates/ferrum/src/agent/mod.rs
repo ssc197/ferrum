@@ -149,6 +149,9 @@ pub struct Card {
     /// When the card first became visible (the input guard starts then).
     pub shown_at: Option<Duration>,
     pub answer: Option<String>,
+    /// A request card's ending mark, from the outcome (never from the label's words): the check,
+    /// the warning of a write that may have been applied, or (None) the cross of one not sent
+    pub answer_end: Option<crate::vault::hub::End>,
     /// A connection card of a protected write: what the user typed into its field (Allow Once
     /// is answered only when it equals the environment's name exactly).
     pub typed: String,
@@ -1489,11 +1492,16 @@ fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u
     }
     // a request card says what happened (Denied; an allow on its way until the service
     // answers), never an allow button's label
-    if let Some(l) = card.prompt.connection.as_deref().and_then(|k| crate::vault::cards::answered_label(k, choice)) {
+    let mut end = None;
+    if let Some(k) = card.prompt.connection.as_deref()
+        && let Some(l) = crate::vault::cards::answered_label(k, choice)
+    {
         label = l;
+        end = crate::vault::cards::answered_end(k, choice);
     }
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(label);
+        c.answer_end = end;
     }
     wb.toasts.dismiss_key(&id.toast_key());
     wb.agent.chat_dirty = true;
@@ -2253,7 +2261,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 let elsewhere = p.connection.is_some() && wb.agent.selected != id;
                 // a limit card's Deny stops the whole chat: its toast says so
                 let deny = if p.connection.as_ref().is_some_and(|c| c.limit) { "Stop" } else { "Deny" };
-                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
+                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, answer_end: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
                 note_attention(wb, &pid.toast_key(), Some(pid));
                 if asking && (!chat_visible(wb) || !wb.window_focused) {
