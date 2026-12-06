@@ -583,7 +583,8 @@ impl Modal {
     }
 
     /// One edit of the field by a key press (`text`: a character; None: Backspace). The first
-    /// button's guard starts again and a focus move onto it is forgotten.
+    /// button's guard starts again, a focus move onto it is forgotten, and a press held on a
+    /// button answers nothing when released.
     fn edit_phrase(&mut self, text: Option<&str>, now: Duration) {
         let Some(f) = self.field.as_mut() else { return };
         match text {
@@ -597,6 +598,7 @@ impl Modal {
         }
         f.edited_at = Some(now);
         self.focus_moved = false;
+        self.pressed = None;
         if self.phrase_gated(self.selected) {
             self.selected = self.cancel;
         }
@@ -2414,5 +2416,33 @@ mod tests {
         assert_eq!(dump["details"][0]["check"], true);
         assert_eq!(dump["details"][1]["check"], serde_json::Value::Null);
         assert_eq!(dump["details"][2]["check"], false);
+    }
+
+    /// A press held on the typed confirmation's
+    /// button across an edit of the field answers nothing when it is released (the edit starts
+    /// that button's guard again; only a new press after it counts).
+    #[test]
+    fn an_edit_of_the_typed_phrase_drops_a_held_press() {
+        let mut m = shown(Modal::new("q", "", &["Turn On", "Cancel"], 1, |_, _, _| {}).with_phrase("Type yes", "yes"));
+        let ch = |c: char| Event::KeyDown { key: Key::Char(c), mods: Modifiers::NONE, text: Some(c.to_string()), repeat: false };
+        for c in "yes".chars() {
+            assert_eq!(chosen(&mut m, ch(c)), None);
+        }
+        let r = Rect::new(10.0, 10.0, 80.0, 20.0);
+        let at = Point::new(20.0, 20.0);
+        let down = Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE };
+        let up = Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE };
+        m.hits = vec![(r, 0)];
+        let t = LATER + INPUT_GUARD;
+        assert_eq!(chosen_at(&mut m, down.clone(), t), None);
+        assert_eq!(m.pressed, Some(0), "the press counts: the phrase is typed, past its guard");
+        // the field edited while the button is held (a character out, then back: the phrase again)
+        assert_eq!(chosen_at(&mut m, key(Key::Backspace), t), None);
+        assert_eq!(chosen_at(&mut m, ch('s'), t), None);
+        assert!(m.phrase_typed());
+        assert_eq!(chosen_at(&mut m, up.clone(), t + INPUT_GUARD), None, "the release of a press held across an edit answers nothing");
+        // a new press after the edit's guard answers
+        assert_eq!(chosen_at(&mut m, down, t + INPUT_GUARD * 2), None);
+        assert_eq!(chosen_at(&mut m, up, t + INPUT_GUARD * 2), Some(0));
     }
 }
