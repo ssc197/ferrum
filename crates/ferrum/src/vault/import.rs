@@ -522,15 +522,31 @@ fn detail_rows(rows: &[PreviewRow]) -> Vec<DetailRow> {
         v.push(DetailRow::head(r.display.clone(), Some((tag.as_str(), tone))));
         v.push(DetailRow::line(r.fields_text(), Tone::Muted));
         // a base URL the row changes, for review
+        // the file's text revealed and bounded, as every such text in the view
         if let Some((was, now)) = &r.base_url {
-            v.push(DetailRow::line(format!("base URL: {was} \u{2192} {now}"), Tone::Warning));
+            v.push(DetailRow::line(format!("base URL: {} \u{2192} {}", file_text(was), file_text(now)), Tone::Warning));
         }
         // the base's variables the row changes
         for c in &r.vars_changed {
-            v.push(DetailRow::line(format!("variable {c}"), Tone::Warning));
+            v.push(DetailRow::line(format!("variable {}", file_text(c)), Tone::Warning));
         }
     }
     v
+}
+
+/// Characters of one value of the import file a preview line shows; the rest is cut with "…".
+const VALUE_CHARS: usize = 200;
+
+/// A value of the import file as a preview line shows it: control, bidi and zero-width
+/// characters and line breaks made visible (`actions::shown_text`), at most [`VALUE_CHARS`].
+fn file_text(s: &str) -> String {
+    let t = super::actions::shown_text(s);
+    if t.chars().count() <= VALUE_CHARS {
+        return t;
+    }
+    let mut out: String = t.chars().take(VALUE_CHARS).collect();
+    out.push('\u{2026}');
+    out
 }
 
 /// The preview's line about rows that change a base URL: None when none does.
@@ -886,6 +902,29 @@ pub fn dump(wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The address and variable lines pass the import file's text revealed and
+    /// bounded, as every other file- or agent-supplied text in the view.
+    #[test]
+    fn a_base_url_change_is_revealed_and_bounded() {
+        let row = PreviewRow {
+            line: 2,
+            reference: None,
+            display: "catalog / stage".into(),
+            label: None,
+            fields: Vec::new(),
+            base_url: Some(("https://a.example/\u{202e}x".into(), format!("https://b.example/{}", "p".repeat(5000)))),
+            vars_changed: vec!["region: eu \u{2192} u\u{200b}s\n".into()],
+            status: Status::Replaces,
+        };
+        let lines: Vec<String> = detail_rows(&[row]).iter().map(|d| d.text.clone()).collect();
+        let joined = lines.join("\n");
+        assert!(!joined.contains('\u{202e}') && !joined.contains('\u{200b}'), "control characters are revealed: {joined:?}");
+        let base = lines.iter().find(|l| l.starts_with("base URL")).unwrap();
+        assert!(base.chars().count() < 600, "the value is bounded: {} characters", base.chars().count());
+        let var = lines.iter().find(|l| l.starts_with("variable")).unwrap();
+        assert!(!var.contains('\n'), "{var:?}");
+    }
 
     /// A row that changes a base URL shows it (old and new) in the details,
     /// and the preview says what applying it does.
