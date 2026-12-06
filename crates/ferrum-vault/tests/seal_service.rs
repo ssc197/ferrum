@@ -2923,6 +2923,66 @@ fn a_failed_turn_on_whose_copy_cannot_be_put_back_is_off_until_the_open() {
     assert!(r.a.requests().is_empty());
 }
 
+/// A turn-on whose file write failed and whose copy could not be written back off: the off is
+/// recorded (`Deferred::AgentModeOff`) and waits for the next vault write.
+fn an_off_waits() -> Rig {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_connections_write(&root, true);
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_connections_write(&root, false);
+    assert!(r.f.copy().agent_mode, "the copy could not be written back");
+    assert!(!r.f.file_agent_mode());
+    // (no Load here: its reprobe applies the recorded off before the next command)
+    r
+}
+
+/// A turn-on while a recorded off waits makes the off real first, then turns
+/// on: Ok means on (copy and file), never an Ok that reads off and a row from the user's own
+/// turn-on at the next vault write.
+#[test]
+fn a_turn_on_while_an_off_waits_is_on() {
+    let mut r = an_off_waits();
+    test_fail_agent_mode_take_back(&r.f.root(), false);
+    r.f.run(agent_mode(true)).expect("the turn-on");
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}: Ok means on");
+        assert!(r.f.copy().agent_mode, "{when}: the copy");
+        assert!(r.f.file_agent_mode(), "{when}: the file");
+        assert!(r.f.drift().iter().all(|d| d.what != seal::AGENT_MODE_ROW), "{when}: no row: {:?}", r.f.drift());
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1, "the Agent Mode call was sent");
+    // a vault write of the user's (the off is not waiting any more to be applied by it)
+    r.f.run(folder("catalogs", false)).unwrap();
+    check(&mut r, "after a vault write");
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// A turn-on while a recorded off waits, and the off cannot be written: an
+/// error, the choice stays off, and a later edit of the file to on changes nothing.
+#[test]
+fn a_turn_on_whose_waiting_off_cannot_be_written_is_off() {
+    let mut r = an_off_waits();
+    let root = r.f.root();
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_take_back(&root, false);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false), "the file's on completes nothing");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
 /// The open adopts an off from the file, never an on: copy off and the file on stays
 /// a row across a lock and a restart, and Agent Mode calls stay refused.
 #[test]

@@ -714,7 +714,8 @@ pub fn test_fail_connections_write(root: &Path, on: bool) {
 static FAIL_JSON: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests (`test-hooks` only): make the vault write that takes a failed turn-on of Vault in Agent
-/// Mode back off fail in the vault folder `root` (`on`), or no longer.
+/// Mode back off (and the one a later turn-on makes first while that off waits) fail in the vault
+/// folder `root` (`on`), or no longer.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn test_fail_agent_mode_take_back(root: &Path, on: bool) {
@@ -4811,8 +4812,23 @@ impl State {
             let Some(_) = self.copy_to_change(true)? else { return Err(invalid(NOTHING_CONFIRMED)) };
             // A vault written by an older version: a copy holding only this choice would replace the
             // first-use review. Nothing is written.
-            let Some(mut copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
+            if self.copy_now().is_none() {
+                return Err(invalid(NOTHING_CONFIRMED));
+            }
             self.writable()?;
+            // A recorded off waits (a failed turn-on whose copy could not be written back): it
+            // reaches the copy first, and is dropped only once it is there; if it cannot be
+            // written, this turn-on fails and the choice stays off.
+            if self.agent_mode_off_waits() {
+                if self.agent_mode_off_refused() {
+                    return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
+                }
+                self.apply_deferred()?;
+                if self.agent_mode_off_waits() {
+                    return Err(fail(FailureCode::Io, "Vault in Agent Mode could not be written off first; it stays off"));
+                }
+            }
+            let Some(mut copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
             copy.agent_mode = true;
             self.write_copy(copy)?;
             between_agent_mode_writes(root.as_deref());
@@ -4866,17 +4882,25 @@ impl State {
     fn take_back_agent_mode(&mut self) {
         let Some(mut copy) = self.copy_now().filter(|c| c.agent_mode) else { return };
         copy.agent_mode = false;
-        #[cfg(feature = "test-hooks")]
-        let refused = self.dir.as_ref().is_some_and(|d| FAIL_TAKE_BACK.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root()));
-        #[cfg(not(feature = "test-hooks"))]
-        let refused = false;
-        let written = if refused { Err(fail(FailureCode::Io, "vault.bin: refused by the test")) } else { self.write_copy(copy) };
+        let written = if self.agent_mode_off_refused() { Err(fail(FailureCode::Io, "vault.bin: refused by the test")) } else { self.write_copy(copy) };
         if let Err(e) = written {
             log::warn!("vault: Vault in Agent Mode could not be written back off: {}", e.message);
             if !self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
                 self.deferred.push(Deferred::AgentModeOff);
             }
         }
+    }
+
+    /// Tests (`test-hooks` only): the vault write that turns Vault in Agent Mode back off (the
+    /// take-back, and the recorded off a turn-on makes real first) is refused in this folder.
+    #[cfg(feature = "test-hooks")]
+    fn agent_mode_off_refused(&self) -> bool {
+        self.dir.as_ref().is_some_and(|d| FAIL_TAKE_BACK.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root()))
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn agent_mode_off_refused(&self) -> bool {
+        false
     }
 
     /// One switch, in the copy and in `folders.json`, and nothing else. Turning one off is
