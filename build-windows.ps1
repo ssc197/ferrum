@@ -58,6 +58,27 @@ $ferrumFeatures = if ($GrammarsAsComponents) { "gpu" } else { "gpu,bundled-gramm
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+# The wsl.exe steps below run `bash -l script`. Under wsl.exe a login shell starts with SHLVL=1, and a Debian/Ubuntu
+# ~/.bash_logout then runs `/usr/bin/clear_console -q`, which fails in WSL; the login shell's exit status becomes
+# that failure, so a script that ends with `exit 0` (or has `set -e`) reports 1 after it printed success. Handing
+# SHLVL=5 across (WSLENV `/u` = Windows to WSL) makes the logout file's `[ "$SHLVL" = 1 ]` false, whatever the file says.
+# Per process only: the previous values are put back by Restore-WslEnv, at the end of the packaging steps and by the trap.
+$script:SavedShlvl = $env:SHLVL
+$script:SavedWslenv = $env:WSLENV
+$script:WslEnvSet = $false
+function Set-WslEnv {
+    $env:SHLVL = "5"
+    $env:WSLENV = if ($script:SavedWslenv) { "SHLVL/u:" + $script:SavedWslenv } else { "SHLVL/u" }
+    $script:WslEnvSet = $true
+}
+function Restore-WslEnv {
+    if (-not $script:WslEnvSet) { return }
+    if ($null -eq $script:SavedShlvl) { Remove-Item Env:SHLVL -ErrorAction SilentlyContinue } else { $env:SHLVL = $script:SavedShlvl }
+    if ($null -eq $script:SavedWslenv) { Remove-Item Env:WSLENV -ErrorAction SilentlyContinue } else { $env:WSLENV = $script:SavedWslenv }
+    $script:WslEnvSet = $false
+}
+trap { Restore-WslEnv; break }
+
 # Every file under $srcDir into a new zip, with forward-slash entry names relative to $srcDir. Written with
 # System.IO.Compression: Windows PowerShell 5.1's Compress-Archive writes backslashes, which Python's zipfile and
 # bsdtar on Linux keep as part of the name. Used for the portable zip and the offline components zip.
@@ -74,11 +95,42 @@ function Write-ZipFromDirectory([string]$srcDir, [string]$zipPath) {
     } finally { $zw.Dispose() }
 }
 
-# The imports of a DLL, by dumpbin /dependents, or llvm-objdump -p when dumpbin is not on PATH.
+# dumpbin.exe without a Developer PowerShell: on PATH if it is there, else the newest one in the Visual Studio Build
+# Tools that vswhere.exe names, else in the standard install directories. Nothing is added to PATH or changed on the
+# machine: the path is only used by this process. Returns $null when there is none.
+function Find-Dumpbin {
+    $c = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if ($c) { return [pscustomobject]@{ Path = $c.Source; How = "on PATH" } }
+    $roots = @()
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) {
+        $vswhere = Join-Path $pf86 "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path -LiteralPath $vswhere) {
+            $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            foreach ($f in @($found)) { if ($f) { $roots += [pscustomobject]@{ Dir = "$f"; How = "found with vswhere.exe" } } }
+        }
+        $roots += [pscustomobject]@{ Dir = (Join-Path $pf86 "Microsoft Visual Studio\2022\BuildTools"); How = "standard Build Tools location" }
+    }
+    if ($env:ProgramFiles) {
+        $roots += [pscustomobject]@{ Dir = (Join-Path $env:ProgramFiles "Microsoft Visual Studio\2022\BuildTools"); How = "standard Build Tools location" }
+    }
+    foreach ($r in $roots) {
+        $msvc = Join-Path $r.Dir "VC\Tools\MSVC"
+        if (-not (Test-Path -LiteralPath $msvc)) { continue }
+        $d = Get-ChildItem -LiteralPath $msvc -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName "bin\Hostx64\x64\dumpbin.exe" } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if ($d) { return [pscustomobject]@{ Path = $d; How = $r.How } }
+    }
+    return $null
+}
+$script:DumpbinNoticeShown = $false
+
+# The imports of a DLL, by dumpbin /dependents, or llvm-objdump -p when dumpbin cannot be found.
 function Get-DllImports([string]$dll) {
-    $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    $dumpbin = Find-Dumpbin
     if ($dumpbin) {
-        $text = & $dumpbin.Source /dependents $dll
+        if (-not $script:DumpbinNoticeShown) { Write-Host "dumpbin: $($dumpbin.Path) ($($dumpbin.How))"; $script:DumpbinNoticeShown = $true }
+        $text = & $dumpbin.Path /dependents $dll
         if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed for $dll" }
         return @($text | ForEach-Object { if ($_ -match '^\s+(\S+\.dll)\s*$') { $Matches[1] } })
     }
@@ -89,7 +141,7 @@ function Get-DllImports([string]$dll) {
         # Case-sensitive and anchored: the export table prints "DLL name: <this dll>" (lower-case n), which is not an import.
         return @($text | ForEach-Object { if ($_ -cmatch '^\s+DLL Name:\s*(\S+)') { $Matches[1] } })
     }
-    throw "neither dumpbin.exe nor llvm-objdump.exe is on PATH: cannot check the imports of $dll (use a Developer PowerShell for VS, or add the rustup toolchain's lib\rustlib\x86_64-pc-windows-msvc\bin, which holds llvm-objdump.exe once `rustup component add llvm-tools` is done, to PATH)"
+    throw "neither dumpbin.exe nor llvm-objdump.exe is on PATH (and dumpbin.exe was not found with vswhere.exe or in the standard Build Tools location either): cannot check the imports of $dll (use a Developer PowerShell for VS, or add the rustup toolchain's lib\rustlib\x86_64-pc-windows-msvc\bin, which holds llvm-objdump.exe once `rustup component add llvm-tools` is done, to PATH)"
 }
 
 if (-not $Version) {
@@ -179,6 +231,7 @@ if ($Package) {
         throw "-Package needs WSL: the components (the Linux server) are built there with scripts/release-components.sh. Install WSL, or build without -Package."
     }
     $manifest = Join-Path $PSScriptRoot "dist\components\components.tsv"
+    Set-WslEnv   # see Set-WslEnv: the login shells of the wsl.exe steps must not run the user's logout file's failing command
     Step "building the components and their manifest in WSL (scripts/release-components.sh)"
     # No `bash -c '...'` string and no embedded quotes: --cd takes the Windows checkout path as one
     # argument (spaces are fine on Windows PowerShell 5.1), and `bash -l` is a login shell, so
@@ -298,6 +351,7 @@ if ($Package) {
     Step "checking the licences of every crate and THIRD-PARTY-NOTICES.txt (scripts/check-licenses.sh)"
     wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/check-licenses.sh
     if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh failed in WSL (see its output above)" }
+    Restore-WslEnv   # the last wsl.exe step
     try {
         $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
         # No bundled symbols font: it is the component `symbols-font`, installed beside the exe by the
@@ -502,9 +556,24 @@ if ($Package) {
     if (@($entries | Where-Object { $_.StartsWith("SymbolsNerdFont-") }).Count -ne 0) { throw "the font's licences must sit with the font (components/symbols-font/), not at the zip's root" }
     Write-Host ("zip: {0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
 
-    $wix = Get-Command wix -ErrorAction SilentlyContinue
-    if ($wix) {
-        Step "MSI (WiX)"
+    # wix on PATH, else a local copy under this checkout's tools\ (never part of the mirror: sync-to-windows.sh leaves
+    # tools\ alone): tools\wix.exe, tools\wix5\wix.exe, then any tools\wix*\wix.exe. Nothing is installed or put on PATH.
+    $wixExe = $null; $wixHow = $null
+    $wixCmd = Get-Command wix -ErrorAction SilentlyContinue
+    if ($wixCmd) { $wixExe = $wixCmd.Source; $wixHow = "on PATH" }
+    else {
+        $toolsDir = Join-Path $PSScriptRoot "tools"
+        $cands = @((Join-Path $toolsDir "wix.exe"), (Join-Path $toolsDir "wix5\wix.exe"))
+        if (Test-Path -LiteralPath $toolsDir) {
+            $cands += @(Get-ChildItem -LiteralPath $toolsDir -Directory -Filter "wix*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "wix.exe" })
+        }
+        foreach ($c in $cands) { if (Test-Path -LiteralPath $c) { $wixExe = $c; $wixHow = "local copy under tools\"; break } }
+    }
+    if ($wixExe) {
+        # `wix` below is this one, whether it is on PATH or the copy under tools\ (a function shadows PATH for this process only)
+        $script:WixExe = $wixExe
+        function wix { & $script:WixExe @args }
+        Step "MSI (WiX: $wixExe, $wixHow)"
         $msi = Join-Path $dist "Ferrum-$Version-x64$nameSuffix.msi"
         Remove-Item -Force $msi -ErrorAction SilentlyContinue
         $wixArgs = @("-d", "BinDir=$bin", "-d", "Version=$Version")
@@ -515,7 +584,7 @@ if ($Package) {
         Remove-Item -Force (Join-Path $dist "Ferrum-$Version-x64$nameSuffix.wixpdb") -ErrorAction SilentlyContinue
         Write-Host ("msi: {0} ({1:N1} MB)" -f $msi, ((Get-Item $msi).Length / 1MB))
     } else {
-        Write-Warning "WiX not found: skipping the MSI. User-level install: dotnet tool install --global wix --version 5.0.2"
+        Write-Warning "WiX not found (not on PATH, and no wix.exe under tools\): skipping the MSI. User-level install: dotnet tool install --global wix --version 5.0.2"
     }
     Remove-Item -Recurse -Force $bin
 }
