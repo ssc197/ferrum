@@ -3352,11 +3352,12 @@ impl State {
         let files = self.conns_error.is_none().then_some(&self.conns);
         // A missing folders.json is an empty one: copy-AND-file writes no switch (a switch the file
         // lacks has no row; the notice says how many were left off) and every read grant of the
-        // copy (each has its own row). An unreadable one: nothing is taken from it.
-        let missing = self.folders_missing();
+        // copy (each has its own row). An unreadable one is restored the same way, and nothing is
+        // ever read from it.
+        let missing = self.folders_missing() || self.folders_error.is_some();
         let left_off = if missing { held(&copy).0 } else { 0 };
         let empty = Folders::default();
-        let folders = if missing { Some(&empty) } else { self.folders_error.is_none().then_some(&self.folders) };
+        let folders = if missing { Some(&empty) } else { Some(&self.folders) };
         let (conns, folders) = seal::restored(&copy, files, folders, &|r| fields.get(&r.to_string()).cloned().unwrap_or_default());
         // Checked before anything is written or moved: a model the next load would refuse.
         conns.validate().map_err(invalid)?;
@@ -3391,8 +3392,8 @@ impl State {
                 self.notices.push(restored_notice(left));
                 match left_off {
                     0 => {}
-                    1 => self.notices.push(format!("1 folder switch was not restored because {FOLDERS_FILE} was missing. Turn it on again in the Vault view.")),
-                    n => self.notices.push(format!("{n} folder switches were not restored because {FOLDERS_FILE} was missing. Turn them on again in the Vault view.")),
+                    1 => self.notices.push(format!("1 folder switch was not restored because {FOLDERS_FILE} was missing or could not be read. Turn it on again in the Vault view.")),
+                    n => self.notices.push(format!("{n} folder switches were not restored because {FOLDERS_FILE} was missing or could not be read. Turn them on again in the Vault view.")),
                 }
                 Ok(())
             }

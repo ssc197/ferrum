@@ -2017,7 +2017,31 @@ fn restore_waits_for_the_removals_still_waiting_for_vault_bin() {
 
 /// The sentence of the switches Restore could not write back (`folders.json` missing).
 fn left_off(switches: usize) -> String { // (read grants are written back by their own rows; only switches are counted)
-    if switches == 1 { "1 folder switch was not restored because folders.json was missing. Turn it on again in the Vault view.".to_string() } else { format!("{switches} folder switches were not restored because folders.json was missing. Turn them on again in the Vault view.") }
+    if switches == 1 { "1 folder switch was not restored because folders.json was missing or could not be read. Turn it on again in the Vault view.".to_string() } else { format!("{switches} folder switches were not restored because folders.json was missing or could not be read. Turn them on again in the Vault view.") } // (the sentence is true for an unreadable file too)
+}
+
+/// An unreadable `folders.json` is restored as a missing one is:
+/// nothing is read from it, no switch is written (a switch has no row) and every read grant of
+/// the copy is written back (each has its own row, "allow → (none)"); the notice counts the
+/// switch left off, and the list has no grant row left.
+#[test]
+fn restore_of_an_unreadable_folders_file_writes_the_grants_back() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let (w, g) = (row(&d, "folder \"/w\": catalogs switch").clone(), row(&d, "folder \"/w\": read grant catalogs/*/stage").clone());
+    f.confirm_ticked(&d, &[&w, &g]).unwrap();
+    std::fs::write(f.root().join("folders.json"), b"[1,").unwrap();
+    let d = f.drift_any();
+    assert!(d[0].what == format!("folders.json {}", seal::UNREADABLE_ROW) && d[0].changed, "{d:#?}");
+    assert!(row(&d, "folder \"/w\": read grant catalogs/*/stage").changed, "the grant has its own row");
+    f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = f.folders();
+    assert_eq!(files.0.get("/w").and_then(|x| x.reads.get("catalogs/*/stage")), Some(&Reads::Allow), "written back by its row: {files:?}");
+    assert!(!files.is_on("/w", "catalogs"), "the switch has no row: written off");
+    let notices = f.notices();
+    assert_eq!(notices.iter().filter(|n| n.contains("not restored")).cloned().collect::<Vec<_>>(), [left_off(1)], "{notices:?}");
+    let d = f.drift();
+    assert!(!d.iter().any(|r| r.what.contains(": read grant ")), "no grant row is left: {d:#?}");
 }
 
 /// A regular file is never missing during a Restore: the backup is a hard link of it, and the

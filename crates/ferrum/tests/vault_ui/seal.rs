@@ -1193,7 +1193,7 @@ fn each_kind(e: &Env) -> Vec<(String, String, String)> {
         ("catalogs/catalog/tst: instance", "Confirm: removed, with its saved keys.", "Restore: written back."),
         ("towns: base URL", "Confirm: adopted.", "Restore: removed from the files."),
         ("folder \"/elsewhere\": catalogs switch", "Confirm: removed.", "Restore: removed."),
-        ("catalogs: folder switches", "Confirm: switches for catalogs turned off.", "Restore: unchanged."),
+        ("catalogs: folder switches", "Confirm: switches for catalogs turned off.", "Restore: the switches stay as they are."),
         (grant.as_str(), "Confirm: removed.", "Restore: written back."),
         ("orders: CA file content", "Confirm: the CA file as it is now is trusted.", "Restore: cannot bring this file back. Put the file back, or confirm it."),
         ("orders: OpenAPI document", "Confirm: the document with the new digest is used.", "Restore: the confirmed digest is written back. It cannot bring the document back: one that does not match is not used until it is attached again."),
@@ -1429,4 +1429,107 @@ fn a_failed_restore_says_why_beside_the_list() {
     assert!(!n.iter().any(|x| x.starts_with(RESTORED)), "{n:?}");
     assert_eq!(a["modal"]["buttons"], json!(["Restore", "Cancel"]));
     assert_eq!(connections_json(&e)["templates"][0]["base_url"], "http://127.0.0.1:8/p/{project}/{env}");
+}
+
+// ------------------------------------------------------------------ The Agent Mode question
+
+/// With `folders.json` unreadable, the unreadable row and each grant row say what
+/// Restore does, and it does it: the grant is written back, the switch is left off.
+#[cfg(not(windows))]
+#[test]
+fn an_unreadable_folders_file_says_its_grants_are_written_back() {
+    let e = env();
+    seed_stage(&e);
+    let ws = e.ws.to_string_lossy().to_string();
+    let w = ws.clone();
+    reseal(&e, move |c| {
+        c.folders.insert(w, seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    });
+    std::fs::write(folders_path(&e), b"[1,").unwrap();
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}cmd vault.confirmSettings {{}}\nwait-for 5000 /modal != null\nsettle\n{}advance 500\n{}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /notifications contains \"not restored\"\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json"),
+        pages(5),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["buttons"], json!(["Restore", "Cancel"]));
+    let p: Vec<String> = painted_rows(&e, "a.json").into_iter().map(|(_, t)| t).collect();
+    assert_eq!(p.first().map(String::as_str), Some("folders.json could not be read"), "{p:#?}");
+    assert!(p.contains(&"Restore: written again with no folder switch; the read grants are written back (each has its own row).".to_string()), "{p:#?}");
+    let grant = format!("folder \"{ws}\": read grant catalogs/*/stage");
+    let at = p.iter().position(|t| *t == grant).unwrap_or_else(|| panic!("{p:#?}"));
+    assert!(p[at..].contains(&"Restore: written back.".to_string()), "{p:#?}");
+    let files = std::fs::read_to_string(folders_path(&e)).unwrap();
+    let f: Folders = serde_json::from_str(&files).unwrap();
+    assert_eq!(f.0.get(&ws).and_then(|x| x.reads.get("catalogs/*/stage")), Some(&Reads::Allow), "written back: {files}");
+    assert!(!f.is_on(&ws, "catalogs"), "the switch has no row: off");
+    let b = state(&e, "b.json");
+    let n: Vec<&str> = b["notifications"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(n.contains(&"1 folder switch was not restored because folders.json was missing or could not be read. Turn it on again in the Vault view."), "{n:?}");
+    assert!(!drift(&e, "b.json").iter().any(|r| r.what.contains(": read grant ")), "no grant row is left");
+}
+
+/// The painted rows of the dump `name`'s dialog: (text, the dialog's own line, mark, band).
+fn painted_marks(e: &Env, name: &str) -> Vec<(String, bool, bool, bool)> {
+    let m = &state(e, name)["modal"];
+    let d = m["summary"]["details"].as_array().cloned().unwrap_or_default();
+    m["summary"]["paintedRows"].as_array().into_iter().flatten().filter_map(|i| d.get(i.as_u64()? as usize)).map(|r| (r["text"].as_str().unwrap_or_default().to_string(), r["answer"] == true, r["mark"] == true, r["band"] == true)).collect()
+}
+
+/// Every painted row: a value line carries neither the gutter mark nor the band and holds no
+/// bar character; every line of the dialog's own carries both.
+fn assert_marks_are_the_dialogs(rows: &[(String, bool, bool, bool)]) {
+    assert!(!rows.is_empty());
+    for (t, answer, mark, band) in rows {
+        if *answer {
+            assert!(*mark && *band, "the dialog's line keeps its mark and band: {t}");
+        } else {
+            assert!(!*mark && !*band, "a value line has no mark or band: {t}");
+            assert!(!t.contains('\u{258e}') && !t.contains('\u{2502}'), "a bar character is shown escaped: {t}");
+        }
+    }
+}
+
+/// A value of the files that draws a bar and writes an answer's words (the
+/// description and an instance's label, since a header value must be visible ASCII; a template
+/// name, which makes the file unreadable) is shown escaped, in
+/// the text column, with no mark and no band; the dialog's own lines after it keep theirs.
+#[test]
+fn a_value_cannot_imitate_the_dialogs_own_lines() {
+    let e = env();
+    seed_stage(&e);
+    let fake = format!("x \u{258e} Restore: unchanged. {} \u{2502} Confirm: adopted.", "w".repeat(60));
+    let f2 = fake.clone();
+    edit_conns(&e, move |c| {
+        c["templates"][0]["description"] = json!(f2.clone());
+        c["instances"][0]["label"] = json!("\u{2502} Confirm: adopted.");
+    });
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = painted_marks(&e, "a.json");
+    assert_marks_are_the_dialogs(&a);
+    let at = a.iter().position(|r| r.0 == "catalogs: description").unwrap_or_else(|| panic!("{a:#?}"));
+    assert!(a[at + 1].0.contains("\\u{258e} Restore: unchanged.") && !a[at + 1].1, "escaped, a value: {:#?}", &a[at..]);
+    // its own lines follow, marked
+    assert!(a[at + 2..at + 4].iter().all(|r| r.1 && r.2 && r.3), "{:#?}", &a[at..]);
+    let at = a.iter().position(|r| r.0 == format!("{STAGE}: label")).unwrap_or_else(|| panic!("{a:#?}"));
+    assert!(a[at + 1].0.contains("\\u{2502} Confirm: adopted.") && !a[at + 1].1, "escaped, a value: {:#?}", &a[at..]);
+    // the confirmed side was (none): Restore removes it (after the "has saved keys" line)
+    assert!(a[at + 3..at + 5].iter().all(|r| r.1 && r.2 && r.3), "{:#?}", &a[at..]);
+    assert_eq!(a[at + 4].0, "Restore: removed from the files (the confirmed settings do not have it).");
+    // a template name with the bars: the file cannot be read, its reason is shown escaped
+    let mut c = connections_json(&e);
+    c["templates"][0]["name"] = json!("x\u{258e} Restore: unchanged.");
+    write_connections_json(&e, &c);
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}{}", unlock(), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = painted_marks(&e, "b.json");
+    assert_eq!(b.first().map(|r| r.0.as_str()), Some("connections.json could not be read"), "{b:#?}");
+    assert_marks_are_the_dialogs(&b);
 }

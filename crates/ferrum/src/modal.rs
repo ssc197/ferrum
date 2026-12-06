@@ -173,7 +173,8 @@ pub struct DetailRow {
     /// time; ticking chooses nothing and re-arms the input guard.
     pub check: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     /// The dialog's own sentence about the row (what an answer does to it):
-    /// painted after a mark no text of the row can draw, so a value never passes as one.
+    /// painted on a tinted band with a mark in the list's gutter, which no row's text reaches
+    /// (every text is clipped to the column right of it), so a value never passes as one.
     pub answer: bool,
     pub indent: u8,
     pub strong: bool,
@@ -249,6 +250,10 @@ pub struct Summary {
     /// visible, not the list's model).
     painted: Vec<usize>,
     list_rect: Rect,
+    /// The rows painted with the dialog's gutter mark, and with its band, in the last paint
+    /// (a test asserts that no value line has either).
+    marked: Vec<usize>,
+    banded: Vec<usize>,
     /// Where each row's check box (and its first line) was painted: (row index, rect).
     check_rects: Vec<(usize, Rect)>,
     toggle_rect: Rect,
@@ -448,7 +453,7 @@ impl Summary {
                 .enumerate()
                 .map(|(i, r)| {
                     let rect = self.check_rects.iter().find(|(k, _)| *k == i).map(|(_, b)| serde_json::json!([b.x, b.y, b.w, b.h]));
-                    serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "check": r.check.as_ref().map(|c| c.get()), "answer": r.answer, "checkRect": rect, "indent": r.indent, "heading": r.strong})
+                    serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "check": r.check.as_ref().map(|c| c.get()), "answer": r.answer, "mark": self.marked.contains(&i), "band": self.banded.contains(&i), "checkRect": rect, "indent": r.indent, "heading": r.strong})
                 })
                 .collect::<Vec<_>>(),
         })
@@ -1014,6 +1019,9 @@ impl Modal {
         let list_pad = m.px(8.0);
         let list_w = text_w;
         let inner_w = list_w - list_pad * 2.0 - m.px(8.0);
+        // A list with the dialog's own lines keeps a gutter at its
+        // left that only the dialog paints into (no row's text starts in it or reaches it)
+        let gutter = if sum.details.iter().any(|d| d.answer) { m.px(10.0) } else { 0.0 };
         if sum.expanded && sum.wrapped.as_ref().is_none_or(|c| c.0 != inner_w as u32) {
             sum.wrapped = Some((inner_w as u32, vec![None; sum.details.len()]));
         }
@@ -1040,8 +1048,7 @@ impl Modal {
                 let row = &details[i];
                 let tag_w = row.tag.as_ref().map_or(0.0, |(t, _)| text.borrow_mut().shape(t, FontId::UI, m.ui_small, th.fg).width() + m.px(14.0));
                 let box_w = if row.check.is_some() { m.px(20.0) } else { 0.0 };
-                let mark_w = if row.answer { m.px(10.0) } else { 0.0 };
-                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w - mark_w).max(m.px(80.0));
+                let avail = (inner_w - gutter - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
                 wrap_detail(&row.text, avail, |t| text.borrow_mut().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width())
             };
             let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
@@ -1105,17 +1112,26 @@ impl Modal {
             sum.list_rect = lr;
             scene.rect(lr, RectStyle { fill: th.editor_bg, border_color: th.popup_border, border_width: 1.0, radius: m.px(8.0) });
             scene.push_clip(lr.inset(1.0));
+            sum.marked.clear();
+            sum.banded.clear();
             {
                 let mut ly = lr.y + list_pad;
+                // the text column: every row's text is painted inside it, never in the gutter
+                let col_x = lr.x + list_pad + gutter;
+                let column = Rect::new(col_x, lr.y, (lr.right() - col_x).max(0.0), lr.h);
                 for (i, text, first) in shown.iter() {
                     let row = &sum.details[*i];
-                    let mut x = lr.x + list_pad + row.indent as f32 * m.px(14.0);
+                    let mut x = col_x + row.indent as f32 * m.px(14.0);
                     let col = if row.strong { th.fg } else { row.tone.color(th) };
                     if row.answer {
-                        // the dialog's own line: a bar by every line of it, which no value draws
-                        scene.fill_rounded(Rect::new(x, ly + m.px(3.0), m.px(3.0), row_h - m.px(6.0)), m.px(1.5), th.desc_fg);
-                        x += m.px(10.0);
+                        // the dialog's own line: a tinted band across the list and a mark in the
+                        // gutter, where no text of a row can paint
+                        scene.fill_rect(Rect::new(lr.x + m.px(1.0), ly, lr.w - m.px(2.0), row_h), th.list_inactive_bg);
+                        scene.fill_rounded(Rect::new(lr.x + list_pad, ly + m.px(3.0), m.px(3.0), row_h - m.px(6.0)), m.px(1.5), th.desc_fg);
+                        sum.banded.push(*i);
+                        sum.marked.push(*i);
                     }
+                    scene.push_clip(column);
                     if let Some(c) = &row.check {
                         // a 14 px box before the first line; the row's lines all start after it
                         let bs = m.px(14.0);
@@ -1146,6 +1162,7 @@ impl Modal {
                         scene.fill_rounded(tr, m.px(4.0), tone.color(th).fade(0.14));
                         scene.draw_text_line(&tl, Point::new(tr.x + m.px(5.0), tr.y), tr.h);
                     }
+                    scene.pop_clip();
                     ly += row_h;
                 }
             }

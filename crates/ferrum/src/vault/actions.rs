@@ -455,12 +455,28 @@ pub fn shown_text(s: &str) -> String {
             ' ' if i == 0 || i + 1 == c.len() || c[i - 1] == ' ' || c[i + 1] == ' ' => out.push('\u{2423}'),
             ' ' => out.push(' '),
             // any other whitespace (no-break, ideographic, thin, ...) would split or vanish in
-            // the wrapped list: written as its code
-            ch if ch.is_whitespace() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
+            // the wrapped list: written as its code; so is a character that draws a
+            // bar or a block like the dialog's own mark
+            ch if ch.is_whitespace() || draws_a_bar(ch) => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
             _ => out.push(ch),
         }
     }
     out
+}
+
+/// A character that draws a line or a block a reader could take for the dialog's mark: box
+/// drawing, block elements and the vertical bars outside ASCII (the ASCII `|` is shown as it is:
+/// values hold it, and no value reaches the list's gutter).
+pub fn draws_a_bar(c: char) -> bool {
+    matches!(c as u32,
+        0x2500..=0x259F // box drawing, block elements
+        | 0x1FB00..=0x1FBFF // symbols for legacy computing (more blocks and bars)
+        | 0x23B8..=0x23B9 | 0x23D0 | 0x239C..=0x23AF // bracket and line pieces, vertical line extension
+        | 0x2758..=0x275A // light, medium and heavy vertical bars
+        | 0x2223..=0x2226 | 0x2016 // divides, parallel, double vertical line
+        | 0x01C0 | 0x05C0 | 0x07CA | 0x16C1 | 0x2160 | 0x217C | 0x2D4F | 0xA4F2 // letters drawn as a bar
+        | 0xFF5C | 0xFFE8 | 0xFE31 | 0xFE33 | 0xFE34 // fullwidth and vertical forms
+    )
 }
 
 /// A row's box in the list, with the row's hash (what Confirm sends when it is ticked).
@@ -624,7 +640,7 @@ pub const RESTORE_WRITTEN_BACK: &str = "Restore: written back.";
 pub const CONFIRM_ADOPTED: &str = "Confirm: adopted.";
 pub const RESTORE_REMOVED_FROM_FILES: &str = "Restore: removed from the files.";
 pub const RESTORE_REMOVED: &str = "Restore: removed.";
-pub const RESTORE_UNCHANGED: &str = "Restore: unchanged.";
+pub const RESTORE_UNCHANGED: &str = "Restore: the switches stay as they are.";
 pub const CONFIRM_NOT_SHOWN: &str = "Confirm: they stay unconfirmed, and their switches and grants are removed.";
 pub const RESTORE_NOT_SHOWN: &str = "Restore: their confirmed values are written back, read grants included; a folder switch only where the files still have it on.";
 pub const CONFIRM_CA: &str = "Confirm: the CA file as it is now is trusted.";
@@ -633,11 +649,13 @@ pub const CONFIRM_OPENAPI: &str = "Confirm: the document with the new digest is 
 pub const RESTORE_OPENAPI: &str = "Restore: the confirmed digest is written back. It cannot bring the document back: one that does not match is not used until it is attached again.";
 pub const CONFIRM_UNREADABLE: &str = "Confirm: not offered while the file cannot be read.";
 pub const RESTORE_UNREADABLE_CONNECTIONS: &str = "Restore: written again from the confirmed settings; limits, test results and OpenAPI dates and counts go back to their defaults.";
-pub const RESTORE_UNREADABLE_FOLDERS: &str = "Restore: written again with no folder switch and no read grant.";
+pub const RESTORE_UNREADABLE_FOLDERS: &str = "Restore: written again with no folder switch; the read grants are written back (each has its own row).";
 pub const CONFIRM_MISSING: &str = "Confirm: every folder switch and read grant is removed.";
 pub const RESTORE_MISSING: &str = "Restore: the read grants are written back (each has its own row); the folder switches stay off until you turn them on again.";
 pub const CONFIRM_VALUE: &str = "Confirm: the value in the files (right of the arrow) is used.";
 pub const RESTORE_VALUE: &str = "Restore: the confirmed value (left of the arrow) is written back.";
+/// A value row whose confirmed side is `(none)`: the confirmed settings did not have it.
+pub const RESTORE_VALUE_NEW: &str = "Restore: removed from the files (the confirmed settings do not have it).";
 
 impl RowKind {
     /// The row's two fixed lines: what Confirm does, what Restore does.
@@ -654,6 +672,7 @@ impl RowKind {
             RowKind::Removed => (if d.has_keys { CONFIRM_REMOVES_KEYS } else { CONFIRM_REMOVED }.into(), RESTORE_WRITTEN_BACK),
             RowKind::CaContent => (CONFIRM_CA.into(), RESTORE_CA),
             RowKind::OpenApi => (CONFIRM_OPENAPI.into(), RESTORE_OPENAPI),
+            RowKind::Value if d.was == seal::NONE => (CONFIRM_VALUE.into(), RESTORE_VALUE_NEW),
             RowKind::Value => (CONFIRM_VALUE.into(), RESTORE_VALUE),
         };
         (c.into_owned(), r.to_string())
@@ -665,9 +684,17 @@ impl RowKind {
     }
 }
 
-/// The rows Restore would change (every row but those it cannot undo).
+/// The settings Restore would change: every row but those it cannot undo, the summing row
+/// counted as the settings it sums up.
 pub fn restorable(drift: &[Drift]) -> usize {
-    drift.iter().filter(|d| !row_kind(d).restore_cannot()).count()
+    drift
+        .iter()
+        .map(|d| match row_kind(d) {
+            k if k.restore_cannot() => 0,
+            RowKind::Summing => d.what.strip_suffix(" more differences not shown").and_then(|n| n.parse::<usize>().ok()).unwrap_or(1),
+            _ => 1,
+        })
+        .sum()
 }
 
 /// The list holds a vault of before the sealed copy existed's first row: nothing is confirmed, Restore is not offered.
@@ -897,8 +924,8 @@ const RESTORE_KEYS: [&str; 5] = ["vault.restore.0", "vault.restore.1", "vault.re
 /// A notice the service gives for a Restore that was written.
 pub fn is_restore_notice(n: &str) -> bool {
     n.starts_with(ferrum_vault::service::RESTORED)
-        || n.ends_with(" was missing. Turn it on again in the Vault view.")
-        || n.ends_with(" was missing. Turn them on again in the Vault view.")
+        || n.ends_with(" was missing or could not be read. Turn it on again in the Vault view.")
+        || n.ends_with(" was missing or could not be read. Turn them on again in the Vault view.")
         || n.contains(" was not a regular file; it was moved to the ")
 }
 
@@ -1256,6 +1283,26 @@ mod tests {
         // what Restore cannot change does not count
         assert_eq!(restorable(&[d("t: CA file content", "a", "b", true), d("t: notes", "a", "b", true)]), 1);
         assert!(copyless(&[d(seal::CONFIRM_ONCE, seal::NOT_CONFIRMED, seal::CONFIRM_ONCE_NOW, false)]));
+    }
+
+    /// Bars and blocks are escaped; a summing row
+    /// counts the settings it sums up; a value the confirmed settings did not have says so; the
+    /// moved base keeps its switches.
+    #[test]
+    fn bars_are_escaped_and_the_minor_sentences_are_true() {
+        for c in ['\u{2502}', '\u{258e}', '\u{258f}', '\u{2588}', '\u{2500}', '\u{2759}', '\u{ff5c}', '\u{23d0}', '\u{01c0}', '\u{2223}', '\u{1fb70}'] {
+            assert!(draws_a_bar(c), "{c:?}");
+            assert_eq!(shown_text(&format!("a{c}b")), format!("a\\u{{{:x}}}b", c as u32), "{c:?}");
+        }
+        for c in ['|', 'l', 'I', '1', '/', '-', '\u{2192}'] {
+            assert!(!draws_a_bar(c), "{c:?}");
+        }
+        let d = |what: &str, was: &str, now: &str| Drift { what: what.into(), was: was.into(), now: now.into(), hash: String::new(), changed: true, grants_access: false, has_keys: false, removes_keys: false };
+        assert_eq!(restorable(&[d("1234 more differences not shown", seal::NOT_CONFIRMED, seal::NOT_SHOWN), d("t: notes", "a", "b"), d("t: CA file content", "a", "b")]), 1235);
+        let rows = list_rows(&[d("t: fixed headers X", seal::NONE, "v")], false, Answers::Both).0;
+        assert_eq!(rows.last().map(|r| r.text.as_str()), Some(RESTORE_VALUE_NEW));
+        let rows = list_rows(&[d("t: folder switches", "on", "switches for t will be turned off")], false, Answers::Both).0;
+        assert_eq!(rows.last().map(|r| r.text.as_str()), Some("Restore: the switches stay as they are."));
     }
 
     #[test]
