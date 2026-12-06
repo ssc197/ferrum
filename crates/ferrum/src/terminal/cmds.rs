@@ -1,6 +1,7 @@
 //! Terminal commands, default keybindings and scripted-mode helpers.
 
-use super::{ID, Tab, TerminalView};
+use super::surface::Surface;
+use super::{ID, TerminalView};
 use crate::commands::{Command, CommandRegistry};
 use crate::keymap::Keymap;
 use crate::workbench::{Focus, Workbench};
@@ -81,8 +82,8 @@ pub fn register_commands(r: &mut CommandRegistry) {
             if let Some(t) = v.active_tab()
                 && t.exited.is_none()
             {
-                t.term.scroll_to_bottom();
-                t.term.write(b"\x0c");
+                t.surface.scroll_to_bottom();
+                t.surface.term.write(b"\x0c");
             }
         });
     }));
@@ -121,32 +122,32 @@ pub fn register_commands(r: &mut CommandRegistry) {
         show(wb, cx);
         with_view(wb, |v, _| v.run_text(text));
     }));
-    let scroll = |r: &mut CommandRegistry, id: &str, title: &str, f: fn(&Tab)| {
+    let scroll = |r: &mut CommandRegistry, id: &str, title: &str, f: fn(&mut Surface)| {
         r.register(cmd(id, title, move |wb, cx, _| {
             with_view(wb, |v, _| {
                 if let Some(t) = v.active_tab() {
-                    f(t);
+                    f(&mut t.surface);
                 }
             });
             cx.request_redraw();
         }));
     };
-    scroll(r, "workbench.action.terminal.scrollToTop", "Scroll to Top", |t| t.term.scroll_to_top());
-    scroll(r, "workbench.action.terminal.scrollToBottom", "Scroll to Bottom", |t| t.term.scroll_to_bottom());
-    scroll(r, "workbench.action.terminal.scrollUp", "Scroll Up", |t| t.term.scroll(1));
-    scroll(r, "workbench.action.terminal.scrollDown", "Scroll Down", |t| t.term.scroll(-1));
-    scroll(r, "workbench.action.terminal.scrollUpPage", "Scroll Up (Page)", |t| t.term.scroll(t.buf.rows.saturating_sub(1).max(1) as i32));
-    scroll(r, "workbench.action.terminal.scrollDownPage", "Scroll Down (Page)", |t| t.term.scroll(-(t.buf.rows.saturating_sub(1).max(1) as i32)));
+    scroll(r, "workbench.action.terminal.scrollToTop", "Scroll to Top", |t| t.scroll_to_top());
+    scroll(r, "workbench.action.terminal.scrollToBottom", "Scroll to Bottom", |t| t.scroll_to_bottom());
+    scroll(r, "workbench.action.terminal.scrollUp", "Scroll Up", |t| t.scroll(1));
+    scroll(r, "workbench.action.terminal.scrollDown", "Scroll Down", |t| t.scroll(-1));
+    scroll(r, "workbench.action.terminal.scrollUpPage", "Scroll Up (Page)", |t| t.scroll(t.buf.rows.saturating_sub(1).max(1) as i32));
+    scroll(r, "workbench.action.terminal.scrollDownPage", "Scroll Down (Page)", |t| t.scroll(-(t.buf.rows.saturating_sub(1).max(1) as i32)));
     r.register(cmd("workbench.action.terminal.copySelection", "Copy Selection", |wb, cx, _| {
-        with_view(wb, |v, _| v.copy_selection(cx));
+        with_view(wb, |v, wb| v.copy_selection(wb, cx));
     }));
     r.register(cmd("workbench.action.terminal.paste", "Paste into Active Terminal", |wb, cx, _| {
-        with_view(wb, |v, _| v.paste_clipboard(cx));
+        with_view(wb, |v, wb| v.paste_clipboard(wb, cx));
     }));
     r.register(cmd("workbench.action.terminal.selectAll", "Select All", |wb, _, _| {
         with_view(wb, |v, _| {
             if let Some(t) = v.active_tab() {
-                t.term.select_all();
+                t.surface.select_all();
             }
         });
     }));
@@ -253,15 +254,15 @@ pub fn skip_shell_filter(wb: &Workbench) -> impl Fn(&str) -> bool + use<> {
 pub fn screen_text(wb: &mut Workbench) -> Option<String> {
     with_view(wb, |v, _| {
         let t = v.active_tab()?;
-        t.snapshot();
-        let mut lines: Vec<String> = (0..t.buf.rows).map(|r| t.buf.row_text(r)).collect();
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
+        t.surface.snapshot();
+        let mut text = t.surface.screen_text();
         if let Some(code) = t.exited {
-            lines.push(format!("[Process exited with code {}]", code.unwrap_or(-1)));
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("[Process exited with code {}]", code.unwrap_or(-1)));
         }
-        Some(lines.join("\n"))
+        Some(text)
     })
     .flatten()
 }
@@ -284,7 +285,7 @@ pub fn invalidate_rows(wb: &mut Workbench) {
 /// App quit: take every shell out of the view so they can be shut down concurrently
 /// ([`Workbench::shutdown_services`]).
 pub fn take_terminals(wb: &mut Workbench) -> Vec<crate::host::term::HostTerminal> {
-    with_view(wb, |v, _| v.tabs.drain(..).map(|t| t.term).collect()).unwrap_or_default()
+    with_view(wb, |v, _| v.tabs.drain(..).map(|t| t.surface.term).collect()).unwrap_or_default()
 }
 
 /// Terminals with a shell (Agent Mode's title bar and dump-state: they keep running hidden).
