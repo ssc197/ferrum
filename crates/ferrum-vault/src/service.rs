@@ -2543,7 +2543,7 @@ impl State {
     /// `folders.json` may be written: it read (Restore excepted, which moves it aside first).
     fn folders_writable(&self) -> Result<(), Failure> {
         match &self.folders_error {
-            Some(why) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE} {UNREADABLE_ROW}: {why}; it is left as it is"))),
+            Some(why) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE} {UNREADABLE_ROW}: {why}. It is left as it is. Fix or remove the file."))),
             None => Ok(()),
         }
     }
@@ -2956,6 +2956,12 @@ impl State {
         if self.skip_changed {
             return Ok(());
         }
+        // A vault of before the sealed copy existed has no copy: nothing is restorable and no row of it is changed, so
+        // an unreadable file is not a reason here; its own write refuses with its own sentence
+        // (`writable`, `folders_writable`), as before.
+        if copy.is_none() {
+            return Ok(());
+        }
         let drift = self.drift_now(copy, self.keyed().as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows;
         if drift.iter().any(|d| d.changed) { Err(invalid(CHANGED)) } else { Ok(()) }
     }
@@ -3129,10 +3135,15 @@ impl State {
         // A switch off in folders.json (turned off while locked, in this run or an earlier
         // one, in another window, or by hand) leaves the copy too, whatever the deferred list
         // holds: a switch is on only where both say on, and nothing (Restore included) turns it
-        // on again from the copy alone. A folders.json that cannot be read says nothing.
+        // on again from the copy alone. A folders.json that cannot be read says nothing, nor
+        // does one that is not there.
         let mut outside: Vec<(String, String)> = Vec::new();
+        // A folders.json that is not there (a Restore that failed or stopped half way, or a
+        // hand removal) says nothing either: it is never read as "every switch off".
+        let missing = self.path(FOLDERS_FILE).is_none_or(|p| std::fs::symlink_metadata(p).is_err());
         if let Some(copy) = &mut copy
             && self.folders_error.is_none()
+            && !missing
         {
             for (folder, f) in copy.folders.iter_mut() {
                 f.on.retain(|t| {
@@ -3292,6 +3303,10 @@ impl State {
         if self.attaching.is_some() {
             return Err(invalid(WAIT_FOR_ATTACH));
         }
+        // No file is written from a copy that removals made while locked have not reached yet.
+        if let Some(why) = &self.deferred_failed {
+            return Err(fail(FailureCode::Io, format!("{DEFERRED_FAILED} {why}")));
+        }
         let keyed = self.keyed();
         let list = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok());
         if seal::drift_digest(&list.rows) != seen {
@@ -3318,46 +3333,47 @@ impl State {
         let files = self.conns_error.is_none().then_some(&self.conns);
         let folders = self.folders_error.is_none().then_some(&self.folders);
         let (conns, folders) = seal::restored(&copy, files, folders, &|r| fields.get(&r.to_string()).cloned().unwrap_or_default());
-        // Checked before anything is moved: a model the next load would refuse is not written.
+        // Checked before anything is written or moved: a model the next load would refuse.
         conns.validate().map_err(invalid)?;
         if let Some(why) = folders.over_a_count() {
             return Err(invalid(format!("{FOLDERS_FILE} would be over a limit: {why}")));
         }
         let dir = self.dir()?.clone();
-        let removed = dir.move_to_discarded(&discard_stamp()).map_err(|e| fail(FailureCode::Io, format!("The files could not be moved to the {} folder, so nothing was restored: {e}", crate::store::DISCARDED_DIR)))?;
-        for name in removed {
-            self.notices.push(format!("{name} was not a regular file; Restore removed it."));
-        }
+        // Both new files written aside first, then both old ones moved (both or neither), then
+        // the new ones put in place (`store::VaultDir::restore_files`).
+        let done = dir.restore_files(&discard_stamp(dir.root()), &conns, &folders);
         self.dirty = true;
         for i in &conns.instances {
             self.touch(&i.reference());
         }
-        // Each file's model follows the disk: a write that fails leaves that file missing (its
-        // rows say so: fails closed, the copy is unchanged).
-        let wrote = dir.save_connections(&conns);
-        self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
-        if wrote.is_ok() {
-            self.conns = conns;
-            self.conns_error = None;
-            #[cfg(test)]
-            {
-                self.json_writes += 1;
+        match done {
+            Ok(moved) => {
+                self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+                self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
+                self.conns = conns;
+                self.conns_error = None;
+                self.folders = folders;
+                self.folders_error = None;
+                #[cfg(test)]
+                {
+                    self.json_writes += 1;
+                }
+                for m in moved.iter().filter(|m| !m.regular) {
+                    self.notices.push(format!("{} was not a regular file; it was moved to the {} folder as {}.", m.file, crate::store::DISCARDED_DIR, m.name));
+                }
+                let left = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows.len();
+                log::info!("{}", restored_line(&list.rows));
+                self.notices.push(restored_notice(left));
+                Ok(())
             }
-        } else {
-            let _ = self.reload_connections();
+            Err(why) => {
+                // The snapshot shows the disk as it is now; never "Restored".
+                let _ = self.reload_connections();
+                let _ = self.reload_folders();
+                log::warn!("vault: Restore failed: {why}");
+                Err(fail(FailureCode::Io, why))
+            }
         }
-        let wrote_folders = if wrote.is_ok() { dir.save_folders(&folders) } else { Ok(()) };
-        self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
-        if wrote.is_ok() && wrote_folders.is_ok() {
-            self.folders = folders;
-            self.folders_error = None;
-        } else {
-            let _ = self.reload_folders();
-        }
-        let left = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows.len();
-        log::info!("{}", restored_line(&list.rows));
-        self.notices.push(restored_notice(left));
-        wrote.and(wrote_folders).map_err(|e| fail(FailureCode::Io, e.to_string()))
     }
 
     /// An agent's tool call, against the sealed copy's effective model
@@ -3687,8 +3703,10 @@ impl State {
                 }
             }
         }
-        let templates: BTreeMap<&str, bool> = copy.templates.iter().map(|(n, t)| (n.as_str(), self.conns.template(n).is_none_or(|f| !seal::same_as_sealed(f, t)))).collect();
-        let files: BTreeMap<String, &Instance> = self.conns.instances.iter().map(|i| (i.reference().to_string(), i)).collect();
+        // the files as the drift list sees them: an unreadable connections.json is empty here
+        let (conns, _) = self.files_seen();
+        let templates: BTreeMap<&str, bool> = copy.templates.iter().map(|(n, t)| (n.as_str(), conns.template(n).is_none_or(|f| !seal::same_as_sealed(f, t)))).collect();
+        let files: BTreeMap<String, &Instance> = conns.instances.iter().map(|i| (i.reference().to_string(), i)).collect();
         for (r, s) in &copy.instances {
             let template_changed = r.split('/').next().and_then(|t| templates.get(t)).copied().unwrap_or(true);
             if template_changed || files.get(r).is_none_or(|f| SealedInstance::of(f) != *s) {
@@ -3749,8 +3767,29 @@ impl State {
 /// The switches turned off outside Ferrum told one by one at an open; the rest in one line.
 const TOLD_OFF: usize = 20;
 
+/// Tests (`test-hooks` only): Restore's backups in the vault folder `root` use `stamp` (None:
+/// the clock again), so several Restores fall in one second for sure.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_discard_stamp(root: &Path, stamp: Option<&str>) {
+    let mut g = DISCARD_STAMP.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, _)| r != root);
+    if let Some(st) = stamp {
+        g.push((root.to_path_buf(), st.to_string()));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static DISCARD_STAMP: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
 /// The `<stamp>` of Restore's backups: the UTC time as `YYYYMMDD-HHMMSS`.
-fn discard_stamp() -> String {
+fn discard_stamp(root: &Path) -> String {
+    #[cfg(feature = "test-hooks")]
+    if let Some((_, st)) = DISCARD_STAMP.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == root) {
+        return st.clone();
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = root;
     let secs = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (y, m, d) = crate::civil_from_days((secs / 86_400) as i64);
     let t = secs % 86_400;

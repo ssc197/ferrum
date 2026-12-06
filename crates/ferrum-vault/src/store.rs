@@ -471,44 +471,144 @@ impl VaultDir {
         Ok(f)
     }
 
-    /// Restore's backup: move `connections.json` and `folders.json` into
-    /// `discarded/` as `<kind>-<stamp>-<n>.json` (`stamp`: `YYYYMMDD-HHMMSS`; `n` counts up
-    /// from 0 within that second), each name created exclusively, by rename: NOTHING is read.
-    /// Only a regular file is moved (and made 0600); anything else at the name (a FIFO, a
-    /// device, a link, an empty directory) is removed, and its file name is in the result. A
+    /// Restore's backup: move whatever is at `connections.json` and at
+    /// `folders.json` (a regular file, a directory, a FIFO, a link: a rename never reads or
+    /// follows it) into `discarded/` as `<kind>-<stamp>-<n>.json`, both or neither. `n` is one
+    /// more than the largest counter of that kind and stamp already there (so a pruned name is
+    /// never used again), each name taken exclusively. A regular file moved is made 0600. A
     /// name that is not there is left alone. `discarded/` is made 0700; one that is a link or
-    /// not a directory is refused (Err) before anything is moved. Then the oldest of Restore's
-    /// own backups of each kind are removed, so that 5 are kept: the one just written is never
-    /// a candidate, and neither is a name whose stamp is later than it (it was not written by
-    /// an earlier Restore: a planted name never evicts a new backup). Blocks: the vault
-    /// service thread only.
-    pub fn move_to_discarded(&self, stamp: &str) -> io::Result<Vec<String>> {
+    /// not a directory is refused before anything moves. When the second move fails, the first
+    /// is renamed back: Err then means nothing moved (or, when even that fails, says where the
+    /// file is). Pruning is left to [`VaultDir::restore_files`], after the new files are in
+    /// place. Blocks: the vault service thread only.
+    pub fn move_to_discarded(&self, stamp: &str) -> Result<Vec<Moved>, String> {
         let dir = self.root.join(DISCARDED_DIR);
-        ferrum_platform::private::ensure_private_dir(&dir)?;
-        let mut removed = Vec::new();
+        ferrum_platform::private::ensure_private_dir(&dir).map_err(|e| format!("The {DISCARDED_DIR} folder could not be used ({e}). Nothing was changed."))?;
+        let mut moved: Vec<Moved> = Vec::new();
         for file in [CONNECTIONS_FILE, FOLDERS_FILE] {
             let from = self.root.join(file);
-            let m = match std::fs::symlink_metadata(&from) {
-                Ok(m) => m,
+            let step = match std::fs::symlink_metadata(&from) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let kind = file.trim_end_matches(".json");
-            if m.file_type().is_file() {
-                let n = move_exclusive(&from, &dir, kind, stamp)?;
-                prune(&dir, kind, stamp, n);
-            } else {
-                // a link to a directory is removed as a directory entry on Windows
-                match std::fs::remove_file(&from) {
-                    Err(_) if m.is_dir() || (cfg!(windows) && m.file_type().is_symlink()) => std::fs::remove_dir(&from)?,
-                    r => r?,
+                Err(e) => Err(e),
+                Ok(m) => {
+                    let kind = file.trim_end_matches(".json");
+                    injected(&self.root, &format!("move {file}")).and_then(|()| move_exclusive(&from, &dir, kind, stamp)).map(|(n, name)| {
+                        if m.file_type().is_file() {
+                            private_mode(&dir.join(&name));
+                        }
+                        Moved { file, name, n, regular: m.file_type().is_file() }
+                    })
                 }
-                removed.push(file.to_string());
+            };
+            match step {
+                Ok(m) => moved.push(m),
+                Err(e) => {
+                    let back = self.put_back(&moved);
+                    return Err(format!("{file} could not be moved to the {DISCARDED_DIR} folder ({e}). {back}"));
+                }
             }
         }
         ferrum_platform::private::sync_dir(&dir);
         ferrum_platform::private::sync_dir(&self.root);
-        Ok(removed)
+        Ok(moved)
+    }
+
+    /// Rename what [`VaultDir::move_to_discarded`] moved back to its own name. The sentence
+    /// that says where things are now.
+    fn put_back(&self, moved: &[Moved]) -> String {
+        let dir = self.root.join(DISCARDED_DIR);
+        let mut lost = Vec::new();
+        for m in moved {
+            if ferrum_platform::fsx::rename_noreplace_native(&dir.join(&m.name), &self.root.join(m.file)).or_else(|e| if e.kind() == io::ErrorKind::Unsupported { std::fs::rename(dir.join(&m.name), self.root.join(m.file)) } else { Err(e) }).is_err() {
+                lost.push(format!("{} is in the {DISCARDED_DIR} folder as {}", m.file, m.name));
+            }
+        }
+        ferrum_platform::private::sync_dir(&self.root);
+        if lost.is_empty() { "Nothing was changed.".into() } else { format!("Nothing was written, but {}.", lost.join(" and ")) }
+    }
+
+    /// Restore: put `conns` and `folders` in place of the two files, the
+    /// files as they were moved into `discarded/` (never read). In order: both new files are
+    /// written to temporary names in the vault folder and synced (a failure: nothing changed);
+    /// both old ones are moved aside, both or neither ([`VaultDir::move_to_discarded`]); the
+    /// temporaries are renamed to `connections.json`, then `folders.json`; then the oldest of
+    /// Restore's own backups are pruned. A crash leaves the old pair, or an old file moved aside
+    /// with its new one not yet in place (a missing `folders.json` is never read as "off": see
+    /// `service`), never a half-written file. Err: the sentence saying what happened (which
+    /// file was written, which was not, and the names of the moved files).
+    pub fn restore_files(&self, stamp: &str, conns: &Connections, folders: &Folders) -> Result<Vec<Moved>, String> {
+        conns.validate().map_err(|e| format!("{CONNECTIONS_FILE} would not be valid ({e}). Nothing was changed."))?;
+        if let Some(why) = folders.over_a_count() {
+            return Err(format!("{FOLDERS_FILE} would be over a limit: {why}. Nothing was changed."));
+        }
+        let mut temps: Vec<(&'static str, PathBuf)> = Vec::new();
+        let drop_temps = |temps: &[(&'static str, PathBuf)]| {
+            for (_, t) in temps {
+                let _ = std::fs::remove_file(t);
+            }
+        };
+        for (file, bytes) in [(CONNECTIONS_FILE, json_bytes(conns)), (FOLDERS_FILE, json_bytes(folders))] {
+            match bytes.and_then(|b| injected(&self.root, "temporaries").and_then(|()| self.temporary(file, &b))) {
+                Ok(t) => temps.push((file, t)),
+                Err(e) => {
+                    drop_temps(&temps);
+                    return Err(format!("{file} could not be written ({e}). Nothing was changed."));
+                }
+            }
+        }
+        let moved = match self.move_to_discarded(stamp) {
+            Ok(m) => m,
+            Err(e) => {
+                drop_temps(&temps);
+                return Err(e);
+            }
+        };
+        let names = || {
+            let n: Vec<String> = moved.iter().map(|m| format!("{} as {}", m.file, m.name)).collect();
+            if n.is_empty() { String::new() } else { format!(" The files as they were are in the {DISCARDED_DIR} folder: {}.", n.join(", ")) }
+        };
+        let mut written: Vec<&str> = Vec::new();
+        for (i, (file, t)) in temps.iter().enumerate() {
+            let placed = injected(&self.root, &format!("place {file}")).and_then(|()| match ferrum_platform::fsx::rename_noreplace_native(t, &self.root.join(file)) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => std::fs::rename(t, self.root.join(file)),
+                r => r,
+            });
+            if let Err(e) = placed {
+                drop_temps(&temps[i..]);
+                ferrum_platform::private::sync_dir(&self.root);
+                let rest: Vec<&str> = temps[i + 1..].iter().map(|(f, _)| *f).collect();
+                let was = written.iter().map(|w| format!("{w} was written; ")).collect::<String>();
+                let not = if rest.is_empty() { String::new() } else { format!(" {} was not written either.", rest.join(", ")) };
+                return Err(format!("{was}{file} could not be written ({e}).{not}{}", names()));
+            }
+            written.push(file);
+        }
+        ferrum_platform::private::sync_dir(&self.root);
+        let dir = self.root.join(DISCARDED_DIR);
+        for m in &moved {
+            prune(&dir, m.file.trim_end_matches(".json"), stamp, m.n);
+        }
+        Ok(moved)
+    }
+
+    /// A new private file `.<file>.restore-<pid>-<n>` in the vault folder holding `bytes`, synced.
+    fn temporary(&self, file: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        use std::io::Write;
+        for n in 0..64u32 {
+            let p = self.root.join(format!(".{file}.restore-{}-{n}", std::process::id()));
+            match ferrum_platform::private::create_new_private(&p) {
+                Ok(mut f) => {
+                    let r = f.write_all(bytes).and_then(|()| f.sync_all());
+                    if r.is_err() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    return r.map(|()| p);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary name"))
     }
 
     /// Write `folders.json`; refused over an item count (the next load would refuse it).
@@ -520,33 +620,89 @@ impl VaultDir {
     }
 }
 
-/// The largest counter tried within one second.
-const MAX_IN_A_SECOND: u32 = 10_000;
+/// Tests (`test-hooks` only): make Restore's step `step` fail in the vault folder `root`
+/// (`"temporaries"`, `"move folders.json"`, `"place connections.json"`, `"place folders.json"`;
+/// None: no failure). For the failure paths no fixture can reach reliably.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_restore(root: &Path, step: Option<&'static str>) {
+    let mut g = FAIL_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, _)| r != root);
+    if let Some(st) = step {
+        g.push((root.to_path_buf(), st));
+    }
+}
 
-/// Rename `from` to `<dir>/<kind>-<stamp>-<n>.json` for the first `n` free, never replacing a
-/// name (the platform's no-replace rename; where it has none, an exclusive empty file is made
-/// first and renamed over). Never a copy. The moved file is made 0600 through a handle opened
-/// without following a link and without blocking (no byte is read). Returns `n`.
-fn move_exclusive(from: &Path, dir: &Path, kind: &str, stamp: &str) -> io::Result<u32> {
-    for n in 0..MAX_IN_A_SECOND {
-        let to = dir.join(format!("{kind}-{stamp}-{n}.json"));
+#[cfg(feature = "test-hooks")]
+static FAIL_RESTORE: std::sync::Mutex<Vec<(PathBuf, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// Err when the test hook names `step` for `root`.
+#[allow(unused_variables)]
+fn injected(root: &Path, step: &str) -> io::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if FAIL_RESTORE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(r, s)| r == root && *s == step) {
+        return Err(io::Error::other("refused by the test"));
+    }
+    Ok(())
+}
+
+/// One file Restore moved aside: its name in the vault folder, its name in `discarded/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Moved {
+    pub file: &'static str,
+    pub name: String,
+    /// The counter in `name`.
+    pub n: u32,
+    /// It was a regular file (else a directory, FIFO, link or device, moved unread).
+    pub regular: bool,
+}
+
+/// A model as its file holds it.
+fn json_bytes<T: serde::Serialize>(v: &T) -> io::Result<Vec<u8>> {
+    let mut b = serde_json::to_vec_pretty(v).map_err(io::Error::other)?;
+    b.push(b'\n');
+    Ok(b)
+}
+
+/// The counters tried after the first free one.
+const MAX_TRIES: u32 = 10_000;
+
+/// Rename `from` to `<dir>/<kind>-<stamp>-<n>.json`, `n` from one more than the largest counter
+/// of that kind and stamp in `dir`, never replacing a name (the platform's no-replace rename;
+/// where it has none, a name checked absent: a regular file gets an exclusive empty file first,
+/// renamed over). Never a copy, never a read. Returns (`n`, the name).
+fn move_exclusive(from: &Path, dir: &Path, kind: &str, stamp: &str) -> io::Result<(u32, String)> {
+    let first = std::fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|s| backup_key(s, kind)))
+        .filter(|(st, _)| st == stamp)
+        .map(|(_, n)| n)
+        .max()
+        .map_or(Some(0), |n| n.checked_add(1));
+    let Some(first) = first else { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free backup name")) };
+    let regular = std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_file());
+    for n in (first..=u32::MAX).take(MAX_TRIES as usize) {
+        let name = format!("{kind}-{stamp}-{n}.json");
+        let to = dir.join(&name);
         let r = match ferrum_platform::fsx::rename_noreplace_native(from, &to) {
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => match ferrum_platform::private::create_new_private(&to) {
-                Ok(_) => std::fs::rename(from, &to),
-                Err(e) => Err(e),
-            },
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                if regular {
+                    ferrum_platform::private::create_new_private(&to).and_then(|_| std::fs::rename(from, &to))
+                } else if std::fs::symlink_metadata(&to).is_ok() {
+                    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                } else {
+                    std::fs::rename(from, &to)
+                }
+            }
             r => r,
         };
         match r {
-            Ok(()) => {
-                private_mode(&to);
-                return Ok(n);
-            }
+            Ok(()) => return Ok((n, name)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "too many backups in one second"))
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free backup name"))
 }
 
 /// Make the moved file 0600 (Unix), through a handle: never follows a link, never waits.
@@ -569,7 +725,7 @@ fn backup_key(name: &str, kind: &str) -> Option<(String, u32)> {
     let rest = name.strip_prefix(kind)?.strip_prefix('-')?.strip_suffix(".json")?;
     let (stamp, n) = rest.rsplit_once('-')?;
     let ok = stamp.len() == 15 && stamp.bytes().enumerate().all(|(i, b)| if i == 8 { b == b'-' } else { b.is_ascii_digit() });
-    let n = (!n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()?;
+    let n = (!n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()?;
     ok.then(|| (stamp.to_string(), n))
 }
 

@@ -17,7 +17,7 @@ use ferrum_vault::openapi::sha256_hex;
 use ferrum_vault::seal::{self, Drift, Sealed, sealable};
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::*;
-use ferrum_vault::store::VaultDir;
+use ferrum_vault::store::{VaultDir, test_fail_restore};
 use ferrum_vault::vault_file::{KdfParams, Unlock, VAULT_FILE, VaultFile};
 
 const PASS: &str = "correct horse battery staple";
@@ -1676,8 +1676,9 @@ fn a_huge_or_special_file_is_moved_aside_not_read() {
     assert_eq!(moved.len(), 1, "{names:?}");
     let m = std::fs::symlink_metadata(root.join("discarded").join(moved[0])).unwrap();
     assert_eq!((m.ino(), m.len()), (ino, 40 << 20), "moved, not copied");
-    assert!(!names.iter().any(|n| n.starts_with("folders-")), "the FIFO is not kept: {names:?}");
-    assert!(r.f.notices().iter().any(|n| n.contains("folders.json") && n.contains("removed")), "{:?}", r.f.notices());
+    let fifo_moved: Vec<&String> = names.iter().filter(|n| n.starts_with("folders-")).collect(); // (anything at the name is moved aside by rename, never removed)
+    assert!(fifo_moved.len() == 1 && std::os::unix::fs::FileTypeExt::is_fifo(&std::fs::symlink_metadata(root.join("discarded").join(fifo_moved[0])).unwrap().file_type()), "the FIFO is moved, not opened: {names:?}");
+    assert!(r.f.notices().iter().any(|n| n.contains("folders.json") && n.contains("not a regular file")), "{:?}", r.f.notices());
     assert!(std::fs::symlink_metadata(&fifo).unwrap().is_file(), "folders.json is a file again");
     assert!(r.f.drift().is_empty());
 }
@@ -1690,6 +1691,7 @@ fn restore_backs_up_by_moving_and_keeps_five() {
     r.f.run(folder("catalogs", true)).unwrap();
     let disc = r.f.root().join("discarded");
     let planted = "connections-99999999-999999-0.json";
+    test_discard_stamp(&r.f.root(), Some("20261206-120000")); // (all seven Restores in one second, every run)
     let mut written: Vec<String> = Vec::new();
     for i in 0..7 {
         if i == 6 {
@@ -1717,6 +1719,7 @@ fn restore_backs_up_by_moving_and_keeps_five() {
     for n in names.iter().filter(|n| n.as_str() != planted) {
         assert_eq!(mode(&disc.join(n)), 0o600, "{n}");
     }
+    test_discard_stamp(&r.f.root(), None); // (the clock again)
 }
 
 #[cfg(unix)]
@@ -1834,4 +1837,174 @@ fn the_saving_refusal_offers_both_answers() {
     towns.name = "towns".into();
     assert_eq!(refused(r.f.run(save_t(towns))), CHANGED_BOTH);
     assert_eq!(ferrum_vault::service::CHANGED, CHANGED_BOTH);
+}
+
+
+#[cfg(unix)]
+#[test]
+fn a_directory_at_either_file_is_moved_aside_whole() {
+    for file in ["folders.json", "connections.json"] {
+        let mut r = rig();
+        r.f.run(folder("catalogs", true)).unwrap();
+        let path = r.f.root().join(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        let d = r.f.drift_any();
+        assert!(d[0].what.starts_with(file), "{d:#?}");
+        r.f.restore(&seal::drift_digest(&d)).unwrap_or_else(|e| panic!("{file}: {}", e.message));
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file(), "{file} is a file again");
+        let kind = file.trim_end_matches(".json");
+        let moved: Vec<String> = r.f.discarded().into_iter().filter(|n| n.starts_with(&format!("{kind}-"))).collect();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!(std::fs::read(r.f.root().join("discarded").join(&moved[0]).join("inside")).unwrap(), b"x", "moved whole");
+        assert!(r.f.files().template("catalogs").is_some());
+        assert!(r.f.drift().is_empty(), "{file}: {:#?}", r.f.drift());
+    }
+}
+
+#[test]
+fn a_failed_second_move_leaves_both_files_in_place() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let (conns, folders) = (std::fs::read(root.join("connections.json")).unwrap(), std::fs::read(root.join("folders.json")).unwrap());
+    test_fail_restore(&root, Some("move folders.json"));
+    let e = r.f.restore_shown().unwrap_err();
+    test_fail_restore(&root, None);
+    assert!(e.message.contains("Nothing was changed"), "{}", e.message);
+    assert_eq!(std::fs::read(root.join("connections.json")).unwrap(), conns, "connections.json is back in its place");
+    assert_eq!(std::fs::read(root.join("folders.json")).unwrap(), folders);
+    assert!(r.f.discarded().is_empty(), "{:?}", r.f.discarded());
+    assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)), "{:?}", r.f.notices());
+    assert!(std::fs::read_dir(&root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".restore")), "no temporary file is left");
+}
+
+#[test]
+fn a_failed_write_says_what_happened_and_never_restored() {
+    for (step, written, missing) in [("place connections.json", None, ["connections.json", "folders.json"]), ("place folders.json", Some("connections.json"), ["folders.json", "folders.json"])] {
+        let mut r = rig();
+        r.f.run(folder("catalogs", true)).unwrap();
+        r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+        let root = r.f.root();
+        test_fail_restore(&root, Some(step));
+        let e = r.f.restore_shown().unwrap_err();
+        test_fail_restore(&root, None);
+        let m = e.message;
+        assert!(!m.contains(RESTORED), "{m}");
+        if let Some(w) = written {
+            assert!(m.contains(&format!("{w} was written")), "{m}");
+        }
+        assert!(m.contains(&format!("{} could not be written", missing[0])), "{m}");
+        for n in r.f.discarded() {
+            assert!(m.contains(&n), "names {n}: {m}");
+        }
+        assert_eq!(r.f.discarded().len(), 2, "{:?}", r.f.discarded());
+        for f in missing {
+            assert!(!root.join(f).exists(), "{f}");
+        }
+        assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)), "{:?}", r.f.notices());
+        // the next snapshot is true: what is on disk now
+        let snap = r.f.last.clone().unwrap();
+        assert!(snap.folders.0.is_empty(), "{:?}", snap.folders);
+        // and the switch is not taken out of the copy at the next open (folders.json is missing)
+        r.f.restart();
+        r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+        assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "{:?}", r.f.copy().folders);
+        assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+    }
+}
+
+#[test]
+fn a_crash_before_the_files_are_placed_changes_nothing_or_turns_nothing_off() {
+    // the temporaries cannot be written: nothing is moved
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let conns = std::fs::read(root.join("connections.json")).unwrap();
+    test_fail_restore(&root, Some("temporaries"));
+    let e = r.f.restore_shown().unwrap_err();
+    test_fail_restore(&root, None);
+    assert!(e.message.contains("Nothing was changed"), "{}", e.message);
+    assert_eq!(std::fs::read(root.join("connections.json")).unwrap(), conns);
+    assert!(r.f.discarded().is_empty());
+    // folders.json gone (a crash after the moves): the copy keeps its switch at the next open
+    std::fs::remove_file(root.join("folders.json")).unwrap();
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "a missing folders.json is not an off");
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+    assert!(!r.f.effective().1.is_on("/w", "catalogs"), "and the switch is off for agents");
+}
+
+#[test]
+fn a_copyless_vault_with_an_unreadable_folders_file_names_the_file() {
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let mut files = Connections::default();
+    files.add_template(catalogs(&a.origin())).unwrap();
+    files.upsert_instance(Instance::new(&reference(STAGE))).unwrap();
+    let mut f = Fx::with(Some(&files));
+    copyless_passphrase_vault(&f.root(), &stage_secrets(&stage_key(&keys)));
+    std::fs::write(f.root().join("folders.json"), b"[1, 2").unwrap();
+    let _ = f.run(Command::Load);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    // Confirm, and a save that writes folders.json, are refused with the file's own sentence
+    let sentence = |m: &str| m.starts_with("folders.json could not be read") && m.ends_with("Fix or remove the file.");
+    let d = f.drift_any();
+    let e = f.confirm(&seal::drift_digest(&d)).unwrap_err();
+    assert!(sentence(&e.message), "{}", e.message);
+    assert_eq!(f.vault().sealed(), None);
+    // a save that does not write folders.json works as before this task
+    let mut towns = catalogs(&a.origin());
+    towns.name = "towns".into();
+    let out = f.run(save_t(towns));
+    assert!(!matches!(&out, Err(e) if e.message == CHANGED_BOTH), "{out:?}");
+    assert_eq!(std::fs::read(f.root().join("folders.json")).unwrap(), b"[1, 2", "left as it is");
+}
+
+#[test]
+fn an_unreadable_connections_file_tells_agents_the_connection_changed() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let list = |f: &mut Fx| {
+        let call = match ferrum_vault::hub::route(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_connections", "arguments": {"project": "catalog"}}})) {
+            ferrum_vault::hub::Route::Call { call, .. } => call,
+            other => panic!("{other:?}"),
+        };
+        let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        match f.run(Command::HubCall(Box::new(c))) {
+            Ok(Outcome::Hub(HubReply::Result(v))) => v,
+            o => panic!("{o:?}"),
+        }
+    };
+    let row = |v: &serde_json::Value| v["instances"].as_array().unwrap().iter().find(|i| i["connection"] == STAGE).cloned().unwrap();
+    assert_eq!(row(&list(&mut r.f))["ready"], serde_json::json!(true));
+    std::fs::write(r.f.root().join("connections.json"), b"{not json").unwrap();
+    let v = row(&list(&mut r.f));
+    assert_eq!((v["ready"].clone(), v["why"].clone()), (serde_json::json!(false), serde_json::json!("it changed since you last confirmed it")));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_waits_for_the_removals_still_waiting_for_vault_bin() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(folder("catalogs", false)).unwrap();
+    // the vault's write at the open fails: a link planted at its lock file
+    let lock = r.f.root().join(ferrum_vault::vault_file::LOCK_FILE);
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(r.f.root().join("elsewhere"), &lock).unwrap();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let path = r.f.root().join("connections.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let e = r.f.restore_shown().unwrap_err();
+    assert!(e.message.starts_with("Changes made while the vault was locked are not written yet"), "{}", e.message);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(r.f.discarded().is_empty());
+    let _ = std::fs::remove_file(&lock);
 }
