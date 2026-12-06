@@ -12,6 +12,8 @@ pub enum Icon {
     Extensions,
     Output,
     Terminal,
+    /// The prompt chevron `>` alone (a terminal agent's mark, `crate::mark`).
+    Prompt,
     Problems,
     Gear,
     ChevronRight,
@@ -152,6 +154,10 @@ pub fn draw(scene: &mut Scene, icon: Icon, r: Rect, c: Color) {
             scene.line(p(-0.22, -0.1), p(-0.08, 0.02), lw, c);
             scene.line(p(-0.08, 0.02), p(-0.22, 0.14), lw, c);
             scene.line(p(0.0, 0.15), p(0.2, 0.15), lw, c);
+        }
+        Icon::Prompt => {
+            scene.line(p(-0.26, -0.4), p(0.22, 0.0), lw, c);
+            scene.line(p(0.22, 0.0), p(-0.26, 0.4), lw, c);
         }
         Icon::Problems | Icon::Error => {
             let rr = 0.36 * s;

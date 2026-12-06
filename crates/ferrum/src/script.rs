@@ -21,6 +21,8 @@
 //! all input for `modal::INPUT_GUARD` after they appear, measured on that clock),
 //! `dialog pick <path>... | pick-noconfirm <path>... | cancel | unavailable` (answer the fake
 //! system file dialog: scripted runs never open a real one).
+//! `mark-sheet [theme]` (debug builds only): the screen becomes the agent mark sheet
+//! (`mark::sheet`) in that theme (a built-in name, `High Contrast`, or the window's).
 
 use crate::workbench::{Focus, Hit, StartOptions, TIMER_AUTOSCROLL, Workbench};
 use anyhow::{Context as _, Result, bail};
@@ -66,6 +68,10 @@ struct Runner {
     scale: f32,
     render: bool,
     scene: Scene,
+    /// `mark-sheet [theme]` ran: the screenshot is the mark sheet in that theme ("" = the
+    /// window's), not the workbench (debug builds only).
+    #[cfg(debug_assertions)]
+    mark_sheet: Option<String>,
 }
 
 /// Text a key would insert (US layout), like winit's `KeyEvent::text`.
@@ -138,6 +144,11 @@ impl Runner {
         self.wb.size = self.size;
         self.scene.clear(self.size, self.scale);
         let cx = self.h.cx();
+        #[cfg(debug_assertions)]
+        if let Some(theme) = &self.mark_sheet {
+            crate::mark::sheet(&mut self.scene, cx, &self.wb.theme, &self.wb.m, self.size, theme);
+            return;
+        }
         self.wb.paint(&mut self.scene, cx);
     }
 
@@ -207,6 +218,15 @@ impl Runner {
         let (size, scale) = (self.size, self.scale);
         self.wb.size = size;
         let wb = &mut self.wb;
+        #[cfg(debug_assertions)]
+        let img = match &self.mark_sheet {
+            Some(theme) => {
+                let (th, m) = (wb.theme.clone(), wb.m);
+                self.h.render(size, scale, |scene, cx| crate::mark::sheet(scene, cx, &th, &m, size, theme))?
+            }
+            None => self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?,
+        };
+        #[cfg(not(debug_assertions))]
         let img = self.h.render(size, scale, |scene, cx| wb.paint(scene, cx))?;
         if let Some(p) = std::path::Path::new(path).parent() {
             let _ = std::fs::create_dir_all(p);
@@ -946,6 +966,12 @@ impl Runner {
                 }
             }
             "dialog" => self.dialog_step(rest)?,
+            // mark-sheet [theme]: from here on the screen is the agent mark sheet (debug builds)
+            #[cfg(debug_assertions)]
+            "mark-sheet" => {
+                self.mark_sheet = Some(rest.to_string());
+                self.layout_pass();
+            }
             "blur" => self.event(Event::Focus(false)),
             // crash: end the process like a kill (no quit, no shutdown, no journal close).
             "crash" => crate::journal::faults::crash("script"),
@@ -1206,6 +1232,8 @@ pub fn run(opts: ScriptOptions, mut start: StartOptions) -> Result<i32> {
         scale: opts.scale,
         render: opts.render,
         scene: Scene::new(opts.size, opts.scale),
+        #[cfg(debug_assertions)]
+        mark_sheet: None,
     };
     let _ = r.cx();
     r.layout_pass();

@@ -28,6 +28,7 @@ pub mod journal;
 pub mod keymap;
 pub mod lsp;
 pub mod menu;
+pub mod mark;
 pub mod modal;
 pub mod notify;
 pub mod output;

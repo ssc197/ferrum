@@ -506,14 +506,9 @@ pub fn busy(wb: &Workbench) -> bool {
         || wb.agent.conns.values().any(|c| c.queued.is_some())
 }
 
-/// The agent colour of a chat.
-pub(crate) fn agent_colour(th: &UiTheme, agent: &str) -> Color {
-    match agent {
-        ferrum_agent::history::CLAUDE => th.participants[3],
-        ferrum_agent::history::CODEX => th.participants[2],
-        _ => th.participants[7],
-    }
-}
+/// The agent colour of a chat (the chat header's agent square); it lives with the
+/// marks.
+pub(crate) use crate::mark::agent_colour;
 
 // ---------------------------------------------------------------------------- layout
 
