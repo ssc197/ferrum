@@ -454,6 +454,10 @@ impl Surface {
     pub(crate) fn key_event(&mut self, ev: &Event) -> bool {
         match ev {
             Event::KeyDown { key, mods, text, .. } => {
+                // the panel closes an exited tab on its first key before asking the surface
+                if self.exited {
+                    return false;
+                }
                 self.term.selection_clear();
                 send_key(&self.term, *key, *mods, text.as_deref())
             }
@@ -870,9 +874,12 @@ mod tests {
         // Sent text is a paste: the line goes as typed (the program did not ask for brackets).
         s.send_text("sent-text\n");
         wait_for(&mut s, &mut scene, &mut cx, "sent-text\nsent-text");
-        // An exited surface takes no typed text.
+        // An exited surface takes no typed text and no key press.
         s.exited = true;
         assert!(!s.key_event(&Event::TextInput("late".into())));
+        assert!(!s.key_event(&enter));
+        let a = Event::KeyDown { key: Key::Char('a'), mods: Modifiers::NONE, text: Some("a".into()), repeat: false };
+        assert!(!s.key_event(&a));
         let Surface { term, .. } = s;
         term.shutdown_blocking(Duration::from_millis(300));
     }

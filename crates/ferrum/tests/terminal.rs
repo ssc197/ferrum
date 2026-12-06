@@ -281,6 +281,9 @@ fn osc8_hover_shows_the_real_target_and_foreign_schemes_are_refused() {
     ok(&o);
 }
 
+// This test cannot fail when a notice is shown on every OSC 52 write: identical
+// notices merge into one toast. It is superseded by `the_osc52_notice_is_shown_once`, which
+// clears the toasts between two writes; kept as it was.
 #[test]
 fn osc52_is_blocked_with_a_single_notification() {
     let e = env();
@@ -865,4 +868,33 @@ fn a_resize_is_debounced() {
     assert!(screen.contains("WINCH-COUNT=2"), "{screen}");
     // The pty has the last size.
     assert_eq!((o.tab(0)["cols"].clone(), o.tab(0)["rows"].clone()), (o.tab(0)["ptyCols"].clone(), o.tab(0)["ptyRows"].clone()));
+}
+
+/// Pin (terminal agents): an exited tab sends nothing more to the terminal.
+/// Two observations: (1) a process started with `setsid` keeps the pty open after the shell
+/// exits and records every byte it reads: it gets nothing (the emulator also stops writing once
+/// its child exited); (2) the view stays scrolled into the history: a paste that reached the
+/// terminal would scroll it to the bottom first, so this one catches a paste the surface let
+/// through. Typed text is refused by the view before the surface.
+#[test]
+fn typing_or_pasting_into_an_exited_tab_sends_nothing() {
+    let e = env();
+    let out = e.root.join("after-exit.bin");
+    let o = run(
+        &e,
+        &format!(
+            "cmd workbench.action.toggleMaximizedPanel\n\
+             cmd workbench.action.files.newUntitledFile\ntext PASTE-AFTER-EXIT\nkey ctrl+a\nkey ctrl+c\n\
+             {PRELUDE}type (setsid sh -c 'stty raw -echo; exec cat > {}' &); seq 1 200; sleep 0.5; exit 3\\n\n\
+             wait-term 20000 [Process exited with code 3]\nkey ctrl+home\n\
+             wait-for 5000 /panelViews/1/state/tabs/0/scrollOffset > 0\n\
+             key ctrl+shift+v\ntext typed-after-exit\nwait 800\nassert-state /panelViews/1/state/tabs/0/exited 3",
+            out.display()
+        ),
+        &["--no-render", "--size", "1000x600"],
+    );
+    ok(&o);
+    let got = std::fs::read(&out).expect("the reader started");
+    assert!(got.is_empty(), "bytes reached the program after it exited: {:?}", String::from_utf8_lossy(&got));
+    assert!(o.tab(0)["scrollOffset"].as_u64().unwrap() > 0, "the paste reached the exited terminal (it scrolled to the bottom)");
 }
