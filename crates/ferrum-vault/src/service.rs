@@ -582,6 +582,10 @@ pub struct CallRecord {
     pub connection: String,
     /// As the call log holds it; empty for the two read tools and a refusal before a request.
     pub method: String,
+    /// The service treated the request as a write (the decision its card and its read-only
+    /// check take: the method, `read_posts`, a method-override header or `_method` parameter);
+    /// false when no request was built.
+    pub write: bool,
     pub path: String,
     pub status: Option<u16>,
     pub ms: Option<u64>,
@@ -595,12 +599,14 @@ pub struct CallRecord {
 
 impl CallRecord {
     /// A `fetch`'s record: the facts of its call-log entry, as built (masked, query values
-    /// elided, no path for a request refused for holding a key).
-    fn of_entry(e: &crate::log::LogEntry) -> CallRecord {
+    /// elided, no path for a request refused for holding a key); `write`: the service's own
+    /// judgement of the request.
+    fn of_entry(e: &crate::log::LogEntry, write: bool) -> CallRecord {
         CallRecord {
             tool: RecordTool::Fetch,
             connection: e.connection.clone(),
             method: e.method.clone(),
+            write,
             path: e.path.clone(),
             status: e.status,
             ms: e.ms,
@@ -613,7 +619,7 @@ impl CallRecord {
     /// A record with no facts but `connection` (a name the service holds, never the agent's)
     /// and the outcome (empty: the answer's code).
     fn bare(tool: RecordTool, connection: &str) -> CallRecord {
-        CallRecord { tool, connection: connection.to_string(), method: String::new(), path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
+        CallRecord { tool, connection: connection.to_string(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
     }
 }
 
@@ -1796,8 +1802,13 @@ impl State {
             Err(e) => engine_error(&e, running.write),
         };
         // the record first, under the call it answers, from the call log's
-        // entry whether or not its line was written
-        self.out.push(Event::HubRecord { call: running.call, record: Box::new(CallRecord::of_entry(entry)) });
+        // entry whether or not its line was written; never saying less than the answer does (a
+        // write that timed out or failed to connect is `connection_lost`: it may have been applied)
+        let mut record = CallRecord::of_entry(entry, running.write);
+        if let HubReply::Error { code, .. } = &reply {
+            record.outcome = code.clone();
+        }
+        self.out.push(Event::HubRecord { call: running.call, record: Box::new(record) });
         self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
         let before = (self.vault_state(), self.kind);
         if self.emit(before) {
@@ -3940,21 +3951,23 @@ impl State {
             Ok(target) => target,
             Err(e) => return err(ToolCode::BadRequest, clean(&e)),
         };
-        // the record from here on names the connection (the copy's reference)
-        self.hub_record = Some(CallRecord::bare(RecordTool::Fetch, &target.reference));
+        // the record from here on names the connection (the copy's reference) and says whether
+        // the request is a write, as the read-only check below judges it
+        let access = Engine::access_of(&target, &a.request) == Access::Write;
+        self.hub_record = Some(CallRecord { write: access, ..CallRecord::bare(RecordTool::Fetch, &target.reference) });
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED.to_string()) };
         let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, ..CallContext::default() };
         // A write in a chat that changes nothing is refused first, from the request as the
         // agent gave it, so the answer is the same whatever its arguments hold
         if call.mode == ChatMode::ReadOnly && Engine::access_of(&target, &a.request) == Access::Write {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
-            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e)));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), access));
             return Some(engine_error(&e, true));
         }
         // Then every string the agent gave, before the request is built from it
         if engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
             let e = CallError::new(Code::SecretInRequest, crate::engine::SECRET_IN_REQUEST);
-            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e)));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
             self.spent.insert(call.chat.clone(), call.turn);
             return Some(engine_error(&e, false));
         }
@@ -3963,11 +3976,11 @@ impl State {
         let prepared = match engine.check_in(&target, &a.request, call.mode == ChatMode::ReadOnly) {
             Ok(p) => p,
             Err(e) if e.code == Code::ReadOnlyMode => {
-                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e)));
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), access));
                 return Some(engine_error(&e, true));
             }
             Err(e) => {
-                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e)));
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
                 // A key in the request: the rest of the turn sends nothing; the app tells
                 // the user once per turn.
                 if e.code == Code::SecretInRequest {
@@ -3977,10 +3990,14 @@ impl State {
             }
         };
         let write = prepared.access == Access::Write;
+        // from here the record says what the prepared request is (the card's judgement)
+        if let Some(r) = self.hub_record.as_mut() {
+            r.write = write;
+        }
         // 4. A write in a chat that changes nothing.
         if write && call.mode == ChatMode::ReadOnly {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
-            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e)));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), write));
             return Some(engine_error(&e, true));
         }
         // 6. Everything but a read the sealed rule allows waits for the user's card.
@@ -4006,7 +4023,7 @@ impl State {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish")))));
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_record = Box::new(CallRecord::of_entry(&engine.entry_of(&target, &request, &approved.path_and_query, &CallError::new(Code::Cancelled, CANCELLED))));
+        let cancel_record = Box::new(CallRecord::of_entry(&engine.entry_of(&target, &request, &approved.path_and_query, &CallError::new(Code::Cancelled, CANCELLED)), approved.access == Access::Write));
         self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write, cancel_record });
         let ctx = CallContext { cancel: Some(cancel), ..ctx };
         let me = self.me.clone();
@@ -4028,10 +4045,11 @@ impl State {
         let Some(w) = self.cards.remove(&call) else { return err(ToolCode::Cancelled, NOT_WAITING) };
         let ctx = |why: &str| CallContext { who: clean(&w.who), why: why.to_string(), single_fetch: true, ..CallContext::default() };
         // the record names the connection the card showed (the copy's reference)
-        self.hub_record = Some(CallRecord::bare(RecordTool::Fetch, &w.reference.to_string()));
+        let w_write = w.approved.access == Access::Write;
+        self.hub_record = Some(CallRecord { write: w_write, ..CallRecord::bare(RecordTool::Fetch, &w.reference.to_string()) });
         if decision == CardDecision::Deny {
             if let Some(e) = self.engine.clone() {
-                self.hub_record = Some(CallRecord::of_entry(&e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER))));
+                self.hub_record = Some(CallRecord::of_entry(&e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER)), w_write));
             }
             return err(ToolCode::Denied, DENIED_BY_USER);
         }
@@ -4068,19 +4086,19 @@ impl State {
         // The card said how the credentials go ("Ferrum adds the Basic credentials of ..."):
         // another scheme, header, parameter or CA since then is another request.
         if credentials(&target) != w.credentials {
-            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE))));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE)), w_write));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
         let prepared = match engine.check(&target, &w.request) {
             Ok(p) => p,
             Err(e) => {
-                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("refused"), &e)));
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("refused"), &e), w_write));
                 // the check before anything is sent: a write's CA failure here was not sent
                 return Some(engine_error(&e, false));
             }
         };
         if prepared != w.approved {
-            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE))));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE)), w_write));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
         if self.fetches.len() >= MAX_FETCHES {

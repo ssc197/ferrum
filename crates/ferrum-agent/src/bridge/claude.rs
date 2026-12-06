@@ -1946,6 +1946,10 @@ impl ClaudeBridge {
         let Some(blocks) = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else { return };
         let results = blocks.iter().filter(|b| str_of(b, "type") == Some("tool_result")).count();
         let structured = if results == 1 { v.get("tool_use_result").filter(|x| x.is_object()) } else { None };
+        // results past the blocks read below end no tool use one by one: all of them end
+        if blocks.len() > 512 {
+            self.hub.drop_unpaired(sid);
+        }
         let Some(s) = self.sessions.get(sid) else { return };
         for b in blocks.iter().take(512) {
             if str_of(b, "type") != Some("tool_result") {

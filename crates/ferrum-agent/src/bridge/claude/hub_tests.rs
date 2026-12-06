@@ -986,3 +986,86 @@ fn the_cli_cannot_name_the_tool_use() {
     let out = h.b.on_child_line(c, &forged("m3"));
     assert!(params(&out).get("toolUseId").is_none());
 }
+
+
+/// Only a `tools/call` is paired; a message of another method with the same name
+/// and arguments takes no entry (and the bridge answers it itself).
+#[test]
+fn only_a_tools_call_is_paired() {
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    let sid = h.sid.clone();
+    let other = json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"name":"fetch","arguments":args()}});
+    assert_eq!(h.b.hub.pair(&sid, "ferrum", &other), None);
+    let none = json!({"jsonrpc":"2.0","id":5,"params":{"name":"fetch","arguments":args()}});
+    assert_eq!(h.b.hub.pair(&sid, "ferrum", &none), None);
+    let out = h.mcp("r1", "ferrum", other);
+    assert!(mcp_requests(&out).is_empty(), "answered by the bridge: {out:?}");
+    assert_eq!(h.b.hub.unpaired.len(), 1, "the entry is kept");
+    assert_eq!(h.paired("m1", "fetch", ARGS).as_deref(), Some("tu1"));
+}
+
+/// The digest is of a canonical form (object members sorted by name, at every
+/// depth, compact): the same arguments in another member order pair; `1` and `1.0` still
+/// differ; a repeated member counts as serde_json reads it (the last one).
+#[test]
+fn the_digest_ignores_member_order_only() {
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1,"m":[{"b":2,"a":1}]}}));
+    assert_eq!(h.paired("m1", "fetch", r#"{"query":{"m":[{"a":1,"b":2}],"n":1},"path":"/x","method":"GET","connection":"c/p/e"}"#).as_deref(), Some("tu1"));
+    h.tool_use("tu2", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1}}));
+    assert_eq!(h.paired("m2", "fetch", r#"{"query":{"n":1.0},"path":"/x","method":"GET","connection":"c/p/e"}"#), None);
+    // arrays keep their order
+    h.tool_use("tu3", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/x","query":{"q":[1,2]}}));
+    assert_eq!(h.paired("m3", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/x","query":{"q":[2,1]}}"#), None);
+    assert_eq!(h.paired("m4", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1}}"#).as_deref(), Some("tu2"));
+    // a repeated member: the last one is the value on both sides
+    h.tool_use("tu4", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/y"}));
+    assert_eq!(h.paired("m5", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/x","path":"/y"}"#).as_deref(), Some("tu4"));
+    assert_eq!(canonical_digest(&json!({"b":1,"a":2})), canonical_digest(&json!({"a":2,"b":1})));
+    assert_ne!(canonical_digest(&json!({"a":"1"})), canonical_digest(&json!({"a":1})));
+}
+
+/// A tool use whose id the runtime would refuse (empty, or longer than
+/// `caps::SHORT`) or whose input could never fit a `tools/call` is never queued: its call goes
+/// through, unpaired.
+#[test]
+fn an_unusable_tool_use_is_never_queued() {
+    let mut h = ready_hub();
+    h.tool_use("", "fetch", &args());
+    assert!(h.b.hub.unpaired.is_empty());
+    let p = h.call_raw("m1", "fetch", ARGS);
+    assert!(p.get("toolUseId").is_none(), "{p}");
+    let sid = h.sid.clone();
+    let long = "t".repeat(crate::protocol::caps::SHORT + 1);
+    assert!(h.b.hub.row_for(&sid, &long, "mcp__ferrum__fetch", &args()).is_some(), "the row is still shown");
+    assert!(h.b.hub.unpaired.is_empty());
+    let longest = "t".repeat(crate::protocol::caps::SHORT);
+    h.b.hub.row_for(&sid, &longest, "mcp__ferrum__fetch", &args());
+    assert_eq!(h.b.hub.unpaired.len(), 1);
+    let big = json!({"connection":"c/p/e","method":"GET","path":"/x","body":"x".repeat(crate::protocol::MAX_MCP_MESSAGE)});
+    h.b.hub.row_for(&sid, "tu-big", "mcp__ferrum__fetch", &big);
+    assert_eq!(h.b.hub.unpaired.len(), 1, "an input no tools/call can carry is not queued");
+}
+
+/// A `tool_result` past the 512 blocks a user message is read for still ends its
+/// tool use: a message with more blocks than that drops every unpaired tool use of its
+/// session (fail closed: their calls go unpaired).
+#[test]
+fn a_result_past_the_blocks_read_still_ends_its_tool_use() {
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    h.tool_use("tu2", "list_connections", &json!({}));
+    let mut blocks: Vec<Value> = (0..600).map(|_| json!({"type":"text","text":"x"})).collect();
+    blocks.push(json!({"type":"tool_result","tool_use_id":"tu1","content":[{"type":"text","text":"{}"}]}));
+    h.cli(json!({"type":"user","message":{"content":blocks}}));
+    assert!(h.b.hub.unpaired.is_empty());
+    assert_eq!(h.paired("m1", "fetch", ARGS), None);
+    // a message of 512 blocks or fewer ends only the tool uses it answers
+    h.tool_use("tu3", "fetch", &args());
+    h.tool_use("tu4", "list_connections", &json!({}));
+    let mut blocks: Vec<Value> = (0..511).map(|_| json!({"type":"text","text":"x"})).collect();
+    blocks.push(json!({"type":"tool_result","tool_use_id":"tu3","content":[{"type":"text","text":"{}"}]}));
+    h.cli(json!({"type":"user","message":{"content":blocks}}));
+    assert_eq!(h.b.hub.unpaired.iter().map(|u| u.tool_use_id.as_str()).collect::<Vec<_>>(), vec!["tu4"]);
+}

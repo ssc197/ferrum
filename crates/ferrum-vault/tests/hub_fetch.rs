@@ -199,6 +199,8 @@ struct Fx {
     others: usize,
     /// Every `HubRecord` seen, in order.
     records: Vec<(u64, CallRecord)>,
+    /// The `HubRecord`s seen by the last `wait`.
+    recs: usize,
 }
 
 impl Fx {
@@ -223,7 +225,7 @@ impl Fx {
         let ks = Arc::new(if key_store { MemoryKeyStore::new() } else { MemoryKeyStore::unavailable("no keyring") });
         let wakes = Arc::new(AtomicUsize::new(0));
         let (s, rx) = Fx::service(&cfg, &ks, &wakes);
-        let mut f = Fx { _g: g, _d: d, cfg, ks, server, other, s, rx, wakes, snaps: 0, last: None, others: 0, records: Vec::new() };
+        let mut f = Fx { _g: g, _d: d, cfg, ks, server, other, s, rx, wakes, snaps: 0, last: None, others: 0, records: Vec::new(), recs: 0 }; // (the records seen)
         f.run(Command::Load).unwrap();
         if !key_store {
             f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
@@ -260,7 +262,7 @@ impl Fx {
     }
 
     fn wait(&mut self, id: u64) -> Result<Outcome, Failure> {
-        (self.snaps, self.others) = (0, 0);
+        (self.snaps, self.others, self.recs) = (0, 0, 0); // (the records of this wait are counted too)
         loop {
             match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
                 Event::Snapshot(snap) => {
@@ -268,7 +270,11 @@ impl Fx {
                     self.last = Some(snap);
                 }
                 Event::Finished { id: got, result } if got == id => return result,
-                Event::HubRecord { call, record } => self.records.push((call, *record)),
+                Event::HubRecord { call, record } => {
+                    // (a hub call's record is kept apart, not another event)
+                    self.records.push((call, *record));
+                    self.recs += 1;
+                }
                 _ => self.others += 1,
             }
         }
@@ -465,6 +471,7 @@ fn a_locked_vault_answers_without_touching_the_key_store() {
     for _ in 0..2 {
         assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "vault_locked");
         assert_eq!((f.snaps, f.others), (0, 0), "no snapshot, no unlock request, no other event");
+        assert_eq!(f.recs, 1, "one record for the answer, no other");
     }
     assert_eq!(f.ks.loads(), before, "an agent's call reached the key store");
     // The waker runs after the answer was sent: wait (bounded) for the second one, then
@@ -488,6 +495,7 @@ fn a_locked_vault_answers_without_touching_the_key_store() {
     let before = f.ks.loads();
     assert_eq!(err(f.fetch(get(STAGE, "/prompts"))).0, "vault_locked");
     assert_eq!((f.snaps, f.others), (0, 0));
+    assert_eq!(f.recs, 1, "one record for the answer, no other");
     assert_eq!(f.ks.loads(), before);
     // Locked again after use.
     f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();

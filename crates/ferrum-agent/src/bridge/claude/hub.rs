@@ -254,12 +254,14 @@ impl State {
         }
         self.rows.insert((sid.to_string(), tool_use_id.to_string()), json!({ "name": name, "input": row_input(input) }));
         // the link: queued once per (session, id); a full queue drops its
-        // oldest entry, never the rest
-        if !self.unpaired.iter().any(|u| u.sid == sid && u.tool_use_id == tool_use_id) {
+        // oldest entry, never the rest. An id the runtime would refuse, or an input no
+        // `tools/call` message can carry, is never queued (its call goes through unpaired).
+        let usable = (1..=crate::protocol::caps::SHORT).contains(&tool_use_id.len()) && compact_len(input, MAX_MCP_MESSAGE).is_some_and(|n| n <= MAX_MCP_MESSAGE);
+        if usable && !self.unpaired.iter().any(|u| u.sid == sid && u.tool_use_id == tool_use_id) {
             if self.unpaired.len() >= MAX_ROWS {
                 self.unpaired.pop_front();
             }
-            self.unpaired.push_back(Unpaired { sid: sid.to_string(), tool: name.to_string(), input_sha: digest(input), tool_use_id: tool_use_id.to_string() });
+            self.unpaired.push_back(Unpaired { sid: sid.to_string(), tool: name.to_string(), input_sha: canonical_digest(input), tool_use_id: tool_use_id.to_string() });
         }
         Some(row)
     }
@@ -272,22 +274,70 @@ impl State {
         tool_row_done(str_of(&v, "name")?, &v["input"], result_text)
     }
 
+    /// A user message with more blocks than the bridge reads: a result past them could answer
+    /// any of the session's tool uses, so none of them is paired any more (fail closed).
+    pub(super) fn drop_unpaired(&mut self, sid: &str) {
+        self.unpaired.retain(|u| u.sid != sid);
+    }
+
     /// The tool use a `tools/call` of `server` in session `sid` is paired with: the earliest
     /// unpaired one of the same session whose tool is `mcp__<server>__<params.name>` and whose
     /// input's digest is that of `params.arguments`; it leaves the queue. Only the name and the
     /// arguments are read from the message: nothing in it names a tool use.
     pub(super) fn pair(&mut self, sid: &str, server: &str, message: &Value) -> Option<String> {
+        if message.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return None;
+        }
         let params = message.get("params")?;
         let tool = format!("mcp__{server}__{}", params.get("name")?.as_str()?);
-        let sha = digest(params.get("arguments")?);
+        let sha = canonical_digest(params.get("arguments")?);
         let at = self.unpaired.iter().position(|u| u.sid == sid && u.tool == tool && u.input_sha == sha)?;
         self.unpaired.remove(at).map(|u| u.tool_use_id)
     }
 }
 
-/// SHA-256 of `v`'s compact JSON (`1` and `1.0` differ).
-fn digest(v: &Value) -> [u8; 32] {
-    crate::sha256::sha256(&serde_json::to_vec(v).unwrap_or_default())
+/// SHA-256 of `v`'s canonical JSON: compact, every object's members sorted by name at every
+/// depth, arrays in their order, numbers and strings as serde_json writes them (`1` and `1.0`
+/// differ). Member order then never matters, whatever serde_json's `Map` keeps. A member named
+/// twice in the text was read once by serde_json (the last value), on both sides alike. Only
+/// for inputs of at most [`MAX_MCP_MESSAGE`] compact bytes (`row_for` checks; a `tools/call`'s
+/// message is bounded before it gets here): the work is O(n log n) in that size, the memory
+/// one buffer of it.
+pub(super) fn canonical_digest(v: &Value) -> [u8; 32] {
+    fn write(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Object(m) => {
+                let mut members: Vec<(&String, &Value)> = m.iter().collect();
+                members.sort_by(|a, b| a.0.cmp(b.0));
+                out.push(b'{');
+                for (i, (k, v)) in members.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    let _ = serde_json::to_writer(&mut *out, k);
+                    out.push(b':');
+                    write(v, out);
+                }
+                out.push(b'}');
+            }
+            Value::Array(a) => {
+                out.push(b'[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write(v, out);
+                }
+                out.push(b']');
+            }
+            other => {
+                let _ = serde_json::to_writer(&mut *out, other);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    write(v, &mut out);
+    crate::sha256::sha256(&out)
 }
 
 /// Are the hub's servers given to this launch? Only with Claude Code's safe launch

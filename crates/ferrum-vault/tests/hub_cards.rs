@@ -1374,14 +1374,14 @@ impl Fx {
     }
 }
 
-/// The record a `fetch` gets from its call-log entry.
-fn from_entry(e: &ferrum_vault::log::LogEntry) -> CallRecord {
-    CallRecord { tool: RecordTool::Fetch, connection: e.connection.clone(), method: e.method.clone(), path: e.path.clone(), status: e.status, ms: e.ms, masked: e.masked, outcome: e.outcome.clone(), count: None }
+/// The record a `fetch` gets from its call-log entry (`write`: the service judged it a write).
+fn from_entry(e: &ferrum_vault::log::LogEntry, write: bool) -> CallRecord {
+    CallRecord { tool: RecordTool::Fetch, connection: e.connection.clone(), method: e.method.clone(), write, path: e.path.clone(), status: e.status, ms: e.ms, masked: e.masked, outcome: e.outcome.clone(), count: None }
 }
 
 /// A record with no request facts (a list, a describe, a refusal before any request was built).
 fn bare(tool: RecordTool, connection: &str, outcome: &str, count: Option<usize>) -> CallRecord {
-    CallRecord { tool, connection: connection.into(), method: String::new(), path: String::new(), status: None, ms: None, masked: 0, outcome: outcome.into(), count }
+    CallRecord { tool, connection: connection.into(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: outcome.into(), count }
 }
 
 /// Every call the service answers sends one
@@ -1395,7 +1395,7 @@ fn every_answered_call_sends_its_record() {
     let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": {"page": 2}})));
     assert_eq!(ok(r)["status"], 200);
     let e = f.entries().pop().unwrap();
-    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    assert_eq!(recs, vec![(id, from_entry(&e, false))]); // (the record says whether the service judged it a write)
     let rec = &recs[0].1;
     assert_eq!((rec.connection.as_str(), rec.method.as_str(), rec.status, rec.outcome.as_str()), (STAGE, "GET", Some(200), "ok"));
     assert!(rec.path.ends_with("/prompts?page=…"), "query values elided as in the log: {}", rec.path);
@@ -1410,7 +1410,7 @@ fn every_answered_call_sends_its_record() {
     assert_eq!(ok(r)["status"], 201);
     assert_ne!(did, id);
     let e = f.entries().pop().unwrap();
-    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    assert_eq!(recs, vec![(id, from_entry(&e, true))]); // (the record says whether the service judged it a write)
     assert_eq!((recs[0].1.method.as_str(), recs[0].1.status, recs[0].1.outcome.as_str()), ("POST", Some(201), "ok"));
     // a carded write, denied
     let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "DELETE", "path": "/items/1"})));
@@ -1418,7 +1418,7 @@ fn every_answered_call_sends_its_record() {
     let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::Deny });
     assert_eq!(err(r).0, "denied");
     let e = f.entries().pop().unwrap();
-    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    assert_eq!(recs, vec![(id, from_entry(&e, true))]); // (the record says whether the service judged it a write)
     assert_eq!((recs[0].1.connection.as_str(), recs[0].1.method.as_str(), recs[0].1.status, recs[0].1.outcome.as_str()), (TST, "DELETE", None, "denied"));
     // a decision for a call that no longer waits: cancelled, recorded under that call
     let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
@@ -1429,7 +1429,7 @@ fn every_answered_call_sends_its_record() {
     let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {"q": sk}})));
     assert_eq!(err(r).0, "secret_in_request");
     let e = f.entries().pop().unwrap();
-    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    assert_eq!(recs, vec![(id, from_entry(&e, false))]); // (the record says whether the service judged it a write)
     assert_eq!((recs[0].1.path.as_str(), recs[0].1.outcome.as_str()), (ferrum_vault::engine::REFUSED_PATH, "secret_in_request"));
     // a connection that is not on: refused before any request; the agent's name is not kept
     let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get("nope/x/y", "/prompts")));
@@ -1489,4 +1489,222 @@ fn the_record_is_sent_when_the_log_cannot_be_written() {
     assert_eq!(err(r).0, "denied");
     assert_eq!(recs.iter().map(|(c, r)| (*c, r.connection.as_str(), r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, TST, "denied")]);
     assert!(std::fs::metadata(&dir).unwrap().is_file(), "nothing was written to the log");
+}
+
+
+/// What `collect` saw: a record, or a `Finished` (the error code of its hub answer; None for a
+/// result or another outcome).
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Rec(u64, CallRecord),
+    Fin(u64, Option<String>),
+}
+
+impl Fx {
+    /// Every record and `Finished` until the `Finished` of `id`, in the order sent.
+    fn collect(&mut self, id: u64) -> Vec<Seen> {
+        let mut seen = Vec::new();
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::HubRecord { call, record } => seen.push(Seen::Rec(call, *record)),
+                Event::Finished { id: got, result } => {
+                    let code = match &result {
+                        Ok(Outcome::Hub(HubReply::Error { code, .. })) => Some(code.clone()),
+                        _ => None,
+                    };
+                    seen.push(Seen::Fin(got, code));
+                    if got == id {
+                        return seen;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A carded write allowed: the original call's id and the decision's (sent, not waited for).
+    fn allowed_write(&mut self, c: Command) -> (u64, u64) {
+        let (id, r, _) = self.traced(c);
+        card(r);
+        (id, self.s.send(Command::HubDecide { call: id, decision: CardDecision::AllowOnce }))
+    }
+}
+
+fn records(seen: &[Seen]) -> Vec<(u64, &CallRecord)> {
+    seen.iter().filter_map(|s| if let Seen::Rec(c, r) = s { Some((*c, r)) } else { None }).collect()
+}
+
+/// The record of `call` comes before the `Finished` of `fin`.
+fn record_first(seen: &[Seen], call: u64, fin: u64) {
+    let r = seen.iter().position(|s| matches!(s, Seen::Rec(c, _) if *c == call)).unwrap_or_else(|| panic!("no record of {call}: {seen:?}"));
+    let f = seen.iter().position(|s| matches!(s, Seen::Fin(i, _) if *i == fin)).unwrap_or_else(|| panic!("no Finished of {fin}: {seen:?}"));
+    assert!(r < f, "the record comes first: {seen:?}");
+}
+
+/// A write that timed out, lost its connection or failed to connect is answered
+/// `connection_lost` ("it may have been applied"): its record says the same, never less. A
+/// read keeps the engine's code. In every case the record's outcome is the answer's code.
+#[test]
+fn a_record_never_says_less_than_the_agent_was_told() {
+    let slow = |o: &str| {
+        let mut t = catalogs(o);
+        t["limits"]["timeout_secs"] = json!(1);
+        t
+    };
+    let mut f = Fx::with(false, slow);
+    let mut s = script(&f.other);
+    s.faults.insert("catalog".into(), Fault { delay_ms: 2500, ..Fault::default() });
+    f.server.set_script(s);
+    let mut cases: Vec<(&str, String, CallRecord)> = Vec::new();
+    // a write that timed out
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    cases.push(("write, timed out", err(r).0, recs[0].1.clone()));
+    // a read that timed out
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    cases.push(("read, timed out", err(r).0, recs[0].1.clone()));
+    // a write whose connection closed after it was sent
+    let mut s = script(&f.other);
+    s.faults.insert("catalog".into(), Fault { drop_after_send: true, ..Fault::default() });
+    f.server.set_script(s);
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "PUT", "path": "/items/1", "body": {"a": 1}})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    cases.push(("write, connection lost", err(r).0, recs[0].1.clone()));
+    drop(f);
+    // a write and a read that could not connect
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut f = Fx::with(false, |_| catalogs(&format!("http://127.0.0.1:{port}")));
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    cases.push(("write, could not connect", err(r).0, recs[0].1.clone()));
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    cases.push(("read, could not connect", err(r).0, recs[0].1.clone()));
+    for (what, code, rec) in &cases {
+        assert_eq!(&rec.outcome, code, "{what}: the record says what the agent was told: {rec:?}");
+    }
+    let codes: Vec<&str> = cases.iter().map(|(_, c, _)| c.as_str()).collect();
+    assert_eq!(codes, ["connection_lost", "timeout", "connection_lost", "connection_lost", "connect_failed"]);
+}
+
+/// A running `fetch` the service ends (HubCancel, a closed chat, Lock, Vault in Agent
+/// Mode off, the service's end) sends exactly one record, under the ORIGINAL call's id, before
+/// the `Finished` that ends it: `cancelled` for a read, `connection_lost` for a write (it may have
+/// been applied); the path as the log holds it. The worker's late result sends nothing more.
+#[test]
+fn a_running_call_the_service_ends_sends_one_record() {
+    let mut f = Fx::new();
+    let slow_read = |ms: u64| Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/slow", "query": {"ms": ms}}));
+    let slow_write = |window: HubWindow| Fx::window_call("chat-1", window, Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/slow", "query": {"ms": 1500}, "body": {"a": 1}}));
+    // HubCancel of a running read
+    let id = f.s.send(slow_read(1500));
+    let cancel = f.s.send(Command::HubCancel { call: id });
+    let seen = f.collect(cancel);
+    let recs = records(&seen);
+    assert_eq!(recs.len(), 1, "{seen:?}");
+    let (call, rec) = recs[0];
+    assert_eq!(call, id);
+    assert_eq!((rec.tool, rec.connection.as_str(), rec.method.as_str(), rec.write, rec.path.as_str(), rec.status, rec.outcome.as_str()), (RecordTool::Fetch, STAGE, "GET", false, "/slow?ms=…", None, "cancelled"));
+    assert!(seen.contains(&Seen::Fin(id, Some("cancelled".into()))), "{seen:?}");
+    record_first(&seen, id, id);
+    // the worker's result arrives later: no second record
+    std::thread::sleep(Duration::from_millis(2000));
+    let (lid, _, recs) = f.traced(f.tool_call("list_connections", json!({})));
+    assert_eq!(recs.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![lid], "only the list's record");
+    // a closed chat
+    let id = f.s.send(slow_read(1500));
+    let closed = f.s.send(Command::HubChatClosed { chat: "chat-1".into() });
+    let seen = f.collect(closed);
+    assert_eq!(records(&seen).iter().map(|(c, r)| (*c, r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, "cancelled")], "{seen:?}");
+    record_first(&seen, id, id);
+    // Lock ends a running carded write: connection_lost, under the original call
+    let (id, did) = f.allowed_write(slow_write(HubWindow::Editor));
+    std::thread::sleep(Duration::from_millis(300));
+    let lock = f.s.send(Command::Lock);
+    let seen = f.collect(lock);
+    let recs = records(&seen);
+    assert_eq!(recs.len(), 1, "{seen:?}");
+    assert_eq!((recs[0].0, recs[0].1.connection.as_str(), recs[0].1.method.as_str(), recs[0].1.write, recs[0].1.outcome.as_str()), (id, TST, "POST", true, "connection_lost"));
+    assert!(seen.contains(&Seen::Fin(did, Some("connection_lost".into()))), "{seen:?}");
+    record_first(&seen, id, did);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    // Vault in Agent Mode turned off ends an Agent Mode window's running write
+    f.run(Command::SetAgentMode { on: true }).unwrap();
+    let (id, did) = f.allowed_write(slow_write(HubWindow::AgentMode));
+    std::thread::sleep(Duration::from_millis(300));
+    let off = f.s.send(Command::SetAgentMode { on: false });
+    let seen = f.collect(off);
+    assert_eq!(records(&seen).iter().map(|(c, r)| (*c, r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, "connection_lost")], "{seen:?}");
+    record_first(&seen, id, did);
+    // the service's end: the running read is answered with its record
+    let id = f.s.send(slow_read(3000));
+    std::thread::sleep(Duration::from_millis(300));
+    let (s2, rx2) = Fx::service(&f.cfg, &f.ks, &f.wakes);
+    drop(std::mem::replace(&mut f.s, s2));
+    let old = std::mem::replace(&mut f.rx, rx2);
+    let mut seen = Vec::new();
+    while let Ok(e) = old.try_recv() {
+        match e {
+            Event::HubRecord { call, record } => seen.push(Seen::Rec(call, *record)),
+            Event::Finished { id: got, .. } => seen.push(Seen::Fin(got, None)),
+            _ => {}
+        }
+    }
+    assert_eq!(records(&seen).iter().map(|(c, r)| (*c, r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, "cancelled")], "{seen:?}");
+    record_first(&seen, id, id);
+}
+
+/// A record carries only its own call's facts: after a read by rule (submitted, its
+/// record sent by the worker's end), a call refused before any request names no connection.
+#[test]
+fn a_record_never_carries_an_earlier_calls_facts() {
+    let mut f = Fx::new();
+    let (_, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    ok(r);
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get("nope/x/y", "/prompts")));
+    assert_eq!(err(r).0, "unknown_connection");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Fetch, "", "unknown_connection", None))]);
+    let (_, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    ok(r);
+    f.run(Command::Lock).unwrap();
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({})));
+    assert_eq!(err(r).0, "vault_locked");
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "", "vault_locked", None))]);
+}
+
+/// `write` is the service's own judgement (the card's, the read-only check's), not
+/// the method's name: a GET with a method-override header is a write; a POST listed in
+/// `read_posts` is a read.
+#[test]
+fn a_record_says_whether_the_call_was_a_write() {
+    let mut f = Fx::new();
+    let w = |r: &CallRecord| (r.method.clone(), r.write);
+    // a GET the server acts on as DELETE: a card (a write), allowed and denied
+    let over = json!({"connection": STAGE, "method": "GET", "path": "/items/1", "headers": {"x-http-method-override": "DELETE"}});
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, over.clone()));
+    assert!(card(r).write);
+    let (_, _, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(w(&recs[0].1), ("GET".into(), true));
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, over.clone()));
+    card(r);
+    let (_, _, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::Deny });
+    assert_eq!(w(&recs[0].1), ("GET".into(), true));
+    // refused in a chat that changes nothing: still a write
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::ReadOnly, over));
+    assert_eq!(err(r).0, "read_only_mode");
+    assert_eq!(w(&recs[0].1), ("GET".into(), true));
+    // a read by rule, and a POST the template lists as a read
+    let (_, _, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    assert_eq!(w(&recs[0].1), ("GET".into(), false));
+    let (_, _, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {"q": 1}})));
+    assert_eq!(w(&recs[0].1), ("POST".into(), false));
+    // a write refused for a key in it
+    let [(_, _), (_, sk)] = keys(1);
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "PUT", "path": "/items", "body": {"k": sk}})));
+    assert_eq!(err(r).0, "secret_in_request");
+    assert_eq!(w(&recs[0].1), ("PUT".into(), true));
 }

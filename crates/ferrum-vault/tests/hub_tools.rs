@@ -142,6 +142,8 @@ struct Fx {
     snaps: usize,
     /// Every event other than the last command's `Finished` and snapshots.
     others: usize,
+    /// The `HubRecord`s seen by the last `run`.
+    recs: usize,
 }
 
 impl Fx {
@@ -152,7 +154,7 @@ impl Fx {
         std::fs::create_dir_all(&cfg).unwrap();
         prepare(&cfg);
         let (s, rx) = Service::start(config(&cfg, ks.clone()), Arc::new(|| {}));
-        Fx { _d: d, cfg, ks, s, rx, snaps: 0, others: 0 }
+        Fx { _d: d, cfg, ks, s, rx, snaps: 0, others: 0, recs: 0 }
     }
 
     /// A passphrase vault, unlocked, with `catalogs` (3 projects × 3 environments, keys for
@@ -188,12 +190,12 @@ impl Fx {
         // A save is sent as a form opened on the files as they are now
         let c = opened::opened(&self.cfg, c);
         let id = self.s.send(c);
-        (self.snaps, self.others) = (0, 0);
+        (self.snaps, self.others, self.recs) = (0, 0, 0); // (the records of this run are counted too)
         loop {
             match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
                 Event::Snapshot(_) => self.snaps += 1,
                 Event::Finished { id: got, result } if got == id => return result,
-                Event::HubRecord { .. } => {}
+                Event::HubRecord { .. } => self.recs += 1, // (a hub call's record is not another event; counted in `recs`)
                 _ => self.others += 1,
             }
         }
@@ -545,6 +547,7 @@ fn a_locked_vault_answers_vault_locked() {
         let (code, _) = err(f.hub(Some("/w"), t));
         assert_eq!(code, "vault_locked");
         assert_eq!((f.snaps, f.others), (0, 0), "no prompt, no snapshot, no other event");
+        assert_eq!(f.recs, 1, "one record for the answer, no other");
     }
     f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     assert_eq!(ok(f.list(json!({})))["templates"].as_array().unwrap().len(), 1);
