@@ -2983,6 +2983,216 @@ fn a_turn_on_whose_waiting_off_cannot_be_written_is_off() {
     assert!(r.a.requests().is_empty(), "nothing was sent");
 }
 
+// --- a vault write never brings back what a record took away -------------
+
+/// What was recorded while the vault was locked (and not written at the open).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rec {
+    /// `towns` deleted (its instance `towns/hill/tst` has no keys)
+    Template,
+    /// the switch of `catalogs` for "/w" turned off
+    Switch,
+    /// Vault in Agent Mode turned off
+    AgentMode,
+    /// `catalogs/harbour/tst` deleted (no keys)
+    Instance,
+}
+
+const TOWNS_I: &str = "towns/hill/tst";
+const HARBOUR: &str = "catalogs/harbour/tst";
+
+fn towns(origin: &str) -> Template {
+    let mut t = catalogs(origin);
+    t.name = "towns".into();
+    t
+}
+
+fn set_folder(folder: &str, template: &str, on: bool) -> Command {
+    Command::SetFolder { folder: folder.into(), template: template.into(), seen: None, on }
+}
+
+/// `catalogs` (STAGE keyed, `catalogs/harbour/tst` without keys) and `towns` (one instance
+/// without keys), both on for "/w"; `catalogs` on for "/v" (the unrelated write turns it off);
+/// Vault in Agent Mode on. Then, locked, each of `recs` is recorded, and the next `fails` writes
+/// of the records fail (the first at the unlock).
+fn recorded(recs: &[Rec], fails: usize) -> Rig {
+    let mut r = rig();
+    let origin = r.a.origin();
+    r.f.run(save_t(towns(&origin))).unwrap();
+    r.f.run(save_i(TOWNS_I, &[])).unwrap();
+    r.f.run(save_i(HARBOUR, &[])).unwrap();
+    for (f, t) in [("/w", "catalogs"), ("/w", "towns"), ("/v", "catalogs")] {
+        r.f.run(set_folder(f, t, true)).unwrap();
+    }
+    r.f.run(agent_mode(true)).unwrap();
+    let c = r.f.copy();
+    assert!(c.templates.contains_key("towns") && c.instances.contains_key(HARBOUR) && c.agent_mode, "the start");
+    r.f.run(Command::Lock).unwrap();
+    for rec in recs {
+        match rec {
+            Rec::Template => r.f.run(Command::DeleteTemplate { name: "towns".into() }).unwrap(),
+            Rec::Instance => r.f.run(Command::DeleteInstance { reference: reference(HARBOUR) }).unwrap(),
+            Rec::Switch => r.f.run(folder("catalogs", false)).unwrap(),
+            Rec::AgentMode => r.f.run(agent_mode(false)).unwrap(),
+        };
+    }
+    test_fail_deferred_writes(&r.f.root(), fails);
+    r.f.unlock();
+    r
+}
+
+/// What the copy in `vault.bin` holds of `rec` (true: it is back).
+fn holds(c: &Sealed, rec: Rec) -> bool {
+    match rec {
+        Rec::Template => c.templates.contains_key("towns") || c.instances.contains_key(TOWNS_I),
+        Rec::Instance => c.instances.contains_key(HARBOUR),
+        Rec::Switch => c.folders.get("/w").is_some_and(|f| f.on.iter().any(|t| t == "catalogs")),
+        Rec::AgentMode => c.agent_mode,
+    }
+}
+
+/// The copy on disk does not hold `rec`, and putting it back in the plain files gives an agent
+/// nothing: no call reaches it, no key of it is in the vault.
+fn stays_gone(r: &mut Rig, rec: Rec, when: &str) {
+    assert!(!holds(&r.f.copy(), rec), "{when}: the copy does not hold {rec:?} again");
+    match rec {
+        Rec::AgentMode => {
+            r.f.edit_files(|c| c.agent_mode = true);
+            assert_eq!(r.f.agent_mode_now(), Some(false), "{when}: the file's on completes nothing");
+            agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+            r.f.edit_files(|c| c.agent_mode = false);
+        }
+        Rec::Switch => {
+            r.f.edit_folders(|f| f.set_on("/w", "catalogs", true));
+            let reply = r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_get()));
+            assert!(matches!(reply, HubReply::Error { .. }), "{when}: a call reached the switch the user turned off: {reply:?}");
+            r.f.edit_folders(|f| f.set_on("/w", "catalogs", false));
+        }
+        Rec::Template => {
+            let origin = r.a.origin();
+            r.f.edit_files(|c| {
+                c.add_template(towns(&origin)).unwrap();
+                c.upsert_instance(Instance::new(&reference(TOWNS_I))).unwrap();
+            });
+            unknown(r.f.test(TOWNS_I));
+            assert!(r.f.keyed().iter().all(|k| !k.starts_with("towns/")), "{when}: no key of towns");
+            r.f.edit_files(|c| {
+                c.remove_template("towns");
+            });
+        }
+        Rec::Instance => {
+            r.f.edit_files(|c| c.upsert_instance(Instance::new(&reference(HARBOUR))).unwrap());
+            unknown(r.f.test(HARBOUR));
+            assert!(!r.f.keyed().contains(HARBOUR), "{when}: no key of it");
+            r.f.edit_files(|c| {
+                c.remove_instance(&reference(HARBOUR));
+            });
+        }
+    }
+}
+
+/// Record `recs`, let the unlock's write of them fail and the retry before the next command
+/// fail too, then an unrelated vault write (a switch of another folder off): it writes the
+/// records with it and never the copy as it was before them.
+fn a_write_keeps_the_records(recs: &[Rec]) {
+    let mut r = recorded(recs, 2);
+    r.f.run(set_folder("/v", "catalogs", false)).unwrap();
+    let c = r.f.copy();
+    assert!(!c.folders.get("/v").is_some_and(|f| f.on.iter().any(|t| t == "catalogs")), "the unrelated write");
+    for rec in recs {
+        assert!(!holds(&c, *rec), "the unrelated write brought back {rec:?}");
+    }
+    for rec in recs {
+        stays_gone(&mut r, *rec, "after the write");
+    }
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    for rec in recs {
+        stays_gone(&mut r, *rec, "after a lock");
+    }
+    r.f.restart();
+    r.f.unlock();
+    for rec in recs {
+        stays_gone(&mut r, *rec, "after a restart");
+    }
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_write_never_brings_back_a_deleted_template() {
+    a_write_keeps_the_records(&[Rec::Template]);
+}
+
+#[test]
+fn a_write_never_brings_back_a_deleted_instance() {
+    a_write_keeps_the_records(&[Rec::Instance]);
+}
+
+#[test]
+fn a_write_never_brings_back_a_switch_turned_off() {
+    a_write_keeps_the_records(&[Rec::Switch]);
+}
+
+#[test]
+fn a_write_never_brings_back_agent_mode_turned_off() {
+    a_write_keeps_the_records(&[Rec::AgentMode]);
+}
+
+#[test]
+fn a_write_never_brings_back_any_record() {
+    a_write_keeps_the_records(&[Rec::Template, Rec::Switch, Rec::AgentMode, Rec::Instance]);
+}
+
+/// The other writes of the user's: a save of another template, Confirm, and a turn-off of a
+/// grant-free switch, each with the records still waiting (their writes keep failing until then).
+#[test]
+fn every_kind_of_write_keeps_the_records() {
+    let all = [Rec::Template, Rec::Switch, Rec::AgentMode, Rec::Instance];
+    // a save of another template
+    let mut r = recorded(&all, 2);
+    let mut t = catalogs(&r.a.origin());
+    t.name = "harbours".into();
+    r.f.run(save_t(t)).unwrap();
+    assert!(r.f.copy().templates.contains_key("harbours"), "the save");
+    for rec in all {
+        assert!(!holds(&r.f.copy(), rec), "a template save brought back {rec:?}");
+    }
+    // Confirm of a changed row (the template's notes edited in the files)
+    let mut r = recorded(&all, 2);
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "Edited.".into());
+    r.f.confirm_shown();
+    assert_eq!(r.f.copy().templates["catalogs"].notes, "Edited.", "the confirm");
+    for rec in all {
+        assert!(!holds(&r.f.copy(), rec), "a confirm brought back {rec:?}");
+    }
+}
+
+/// The user's own later choice wins over a record: a switch turned on again is on, a template
+/// saved again under the removed name exists, Vault in Agent Mode turned on again is on.
+#[test]
+fn the_users_later_choice_wins_over_a_record() {
+    let mut r = recorded(&[Rec::Switch, Rec::Template, Rec::AgentMode], 2);
+    r.f.run(folder("catalogs", true)).unwrap();
+    let origin = r.a.origin();
+    r.f.run(save_t(towns(&origin))).unwrap();
+    r.f.run(agent_mode(true)).unwrap();
+    let check = |r: &mut Rig, when: &str| {
+        let c = r.f.copy();
+        assert!(holds(&c, Rec::Switch), "{when}: the switch is on");
+        assert!(c.templates.contains_key("towns"), "{when}: towns exists again");
+        assert!(r.f.files().template("towns").is_some(), "{when}: in the file too");
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}: Agent Mode is on");
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
 /// The open adopts an off from the file, never an on: copy off and the file on stays
 /// a row across a lock and a restart, and Agent Mode calls stay refused.
 #[test]

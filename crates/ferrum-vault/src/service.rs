@@ -714,8 +714,8 @@ pub fn test_fail_connections_write(root: &Path, on: bool) {
 static FAIL_JSON: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests (`test-hooks` only): make the vault write that takes a failed turn-on of Vault in Agent
-/// Mode back off (and the one a later turn-on makes first while that off waits) fail in the vault
-/// folder `root` (`on`), or no longer.
+/// Mode back off (and the write of that off once it is recorded) fail in the vault folder `root`
+/// (`on`), or no longer.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn test_fail_agent_mode_take_back(root: &Path, on: bool) {
@@ -728,6 +728,22 @@ pub fn test_fail_agent_mode_take_back(root: &Path, on: bool) {
 
 #[cfg(feature = "test-hooks")]
 static FAIL_TAKE_BACK: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): make the next `n` vault writes of the recorded removals and offs
+/// (`Deferred`, written at the open, before the user's next command, and before any other vault
+/// write) fail in the vault folder `root` (0: no longer).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_deferred_writes(root: &Path, n: usize) {
+    let mut g = FAIL_DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, _)| r != root);
+    if n > 0 {
+        g.push((root.to_path_buf(), n));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_DEFERRED: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests (`test-hooks` only): run `f` once between the two writes of the next `SetAgentMode` in
 /// the vault folder `root` (to see which one went first).
@@ -1447,6 +1463,27 @@ enum Deferred {
     Instance(Reference),
 }
 
+/// What the records `deferred` took away, out of `c`: every copy a command
+/// reads ([`State::copy_now`]) and the write of the records ([`State::apply_deferred`]) use this,
+/// so a write can never carry what a record says is gone.
+fn take_recorded(c: &mut Sealed, deferred: &[Deferred]) {
+    for d in deferred {
+        match d {
+            Deferred::Template(n) => c.remove_template(n),
+            Deferred::SwitchOff(folder, t) => {
+                if let Some(f) = c.folders.get_mut(folder) {
+                    f.on.retain(|x| x != t);
+                }
+            }
+            Deferred::AgentModeOff => c.agent_mode = false,
+            Deferred::Instance(r) => {
+                c.instances.remove(&r.to_string());
+            }
+        }
+    }
+    c.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+}
+
 impl State {
     fn new(cfg: ServiceConfig, events: Sender<Event>, waker: Waker, me: Sender<Msg>) -> State {
         State {
@@ -2056,6 +2093,9 @@ impl State {
         let mut previous = BTreeSet::new();
         let mut drift = Vec::new();
         let mut agent_mode = None;
+        // the copy as commands read it (the records taken out), so the list a Confirm or a
+        // Restore is checked against is the one shown
+        let view = self.copy_now();
         if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
             agent_mode = Some(!self.agent_mode_off_waits() && v.sealed().is_some_and(|s| seal::agent_mode_on(s, &self.files_seen().0)));
             for id in v.ids() {
@@ -2064,7 +2104,7 @@ impl State {
                 }
             }
             let keyed: BTreeSet<String> = v.ids().filter_map(|id| id.conn_parts().map(|(r, _)| r.to_string())).collect();
-            drift = self.drift_now(v.sealed(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok()).rows;
+            drift = self.drift_now(view.as_ref(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok()).rows;
         }
         Snapshot {
             rev: self.rev,
@@ -3261,6 +3301,20 @@ fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>,
 impl State {
     /// The open vault's copy (None: a vault written before the sealed copy existed, or none open).
     fn copy_now(&self) -> Option<Sealed> {
+        let mut copy = self.copy_on_disk();
+        // What a record took away is gone from every copy a command reads,
+        // so no copy written later (after `with_vault` wrote the records) can bring it back.
+        if let Some(c) = &mut copy
+            && !self.deferred.is_empty()
+        {
+            take_recorded(c, &self.deferred);
+        }
+        copy
+    }
+
+    /// The copy as `vault.bin` holds it, without the records still waiting for it (only the
+    /// write of the records compares against this).
+    fn copy_on_disk(&self) -> Option<Sealed> {
         self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed().cloned())
     }
 
@@ -3444,7 +3498,7 @@ impl State {
         }
         let deferred = std::mem::take(&mut self.deferred);
         // A vault of before the sealed copy existed has no copy: the keys still go (nothing is sealed silently).
-        let now = self.copy_now();
+        let now = self.copy_on_disk();
         let mut copy = now.clone();
         // A switch off in folders.json (turned off while locked, in this run or an earlier
         // one, in another window, or by hand) leaves the copy too, whatever the deferred list
@@ -3490,28 +3544,16 @@ impl State {
         for d in &deferred {
             match d {
                 Deferred::Template(n) => {
-                    if let Some(c) = &mut copy {
-                        c.remove_template(n);
-                    }
                     names.insert(n.clone());
                 }
-                Deferred::SwitchOff(folder, t) => {
-                    if let Some(f) = copy.as_mut().and_then(|c| c.folders.get_mut(folder)) {
-                        f.on.retain(|x| x != t);
-                    }
-                }
-                // taken above
-                Deferred::AgentModeOff => {}
                 Deferred::Instance(r) => {
-                    if let Some(c) = &mut copy {
-                        c.instances.remove(&r.to_string());
-                    }
                     refs.insert(r.to_string());
                 }
+                Deferred::SwitchOff(..) | Deferred::AgentModeOff => {}
             }
         }
         if let Some(c) = &mut copy {
-            c.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+            take_recorded(c, &deferred);
         }
         let ids: Vec<SecretId> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
@@ -3525,7 +3567,13 @@ impl State {
             self.deferred_failed = None;
             return Ok(());
         }
-        match self.write_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), copy)) {
+        let off_refused = now.as_ref().is_some_and(|c| c.agent_mode) && deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) && self.agent_mode_off_refused();
+        let written = if self.deferred_write_refused() || off_refused {
+            Err(fail(FailureCode::Io, "vault.bin: refused by the test"))
+        } else {
+            self.write_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), copy))
+        };
+        match written {
             Ok(()) => {
                 self.deferred_failed = None;
                 self.tell_turned_off(&outside);
@@ -4812,23 +4860,12 @@ impl State {
             let Some(_) = self.copy_to_change(true)? else { return Err(invalid(NOTHING_CONFIRMED)) };
             // A vault written by an older version: a copy holding only this choice would replace the
             // first-use review. Nothing is written.
-            if self.copy_now().is_none() {
-                return Err(invalid(NOTHING_CONFIRMED));
-            }
-            self.writable()?;
-            // A recorded off waits (a failed turn-on whose copy could not be written back): it
-            // reaches the copy first, and is dropped only once it is there; if it cannot be
-            // written, this turn-on fails and the choice stays off.
-            if self.agent_mode_off_waits() {
-                if self.agent_mode_off_refused() {
-                    return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
-                }
-                self.apply_deferred()?;
-                if self.agent_mode_off_waits() {
-                    return Err(fail(FailureCode::Io, "Vault in Agent Mode could not be written off first; it stays off"));
-                }
-            }
             let Some(mut copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
+            self.writable()?;
+            // A recorded off waits (a failed turn-on whose copy could not be written back): the
+            // copy read here is off (`copy_now`), and the write below writes the off first and
+            // drops it only once it is written (`with_vault`); if that fails, this turn-on fails
+            // and the choice stays off.
             copy.agent_mode = true;
             self.write_copy(copy)?;
             between_agent_mode_writes(root.as_deref());
@@ -4891,8 +4928,25 @@ impl State {
         }
     }
 
+    /// Tests (`test-hooks` only): this write of the recorded list is refused
+    /// ([`test_fail_deferred_writes`]).
+    #[cfg(feature = "test-hooks")]
+    fn deferred_write_refused(&self) -> bool {
+        let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) else { return false };
+        let mut g = FAIL_DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(n) = g.iter_mut().find(|(r, _)| *r == root).map(|(_, n)| n) else { return false };
+        *n -= 1;
+        g.retain(|(_, n)| *n > 0);
+        true
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn deferred_write_refused(&self) -> bool {
+        false
+    }
+
     /// Tests (`test-hooks` only): the vault write that turns Vault in Agent Mode back off (the
-    /// take-back, and the recorded off a turn-on makes real first) is refused in this folder.
+    /// take-back, and the write of a recorded off) is refused in this folder.
     #[cfg(feature = "test-hooks")]
     fn agent_mode_off_refused(&self) -> bool {
         self.dir.as_ref().is_some_and(|d| FAIL_TAKE_BACK.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root()))
