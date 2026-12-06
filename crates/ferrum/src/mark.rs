@@ -149,25 +149,42 @@ pub fn paint(scene: &mut Scene, cx: &mut Cx, th: &UiTheme, m: &Metrics, r: Rect,
     let ink = if mark.shape == Shape::FilledSquare { legible(th, bg, col) } else { col };
     let lw = m.px(1.0).max(1.0);
     frame(scene, r, mark, col, ink, lw);
-    if let Some((g, size)) = letter(r, mark, lw) {
-        let l = cx.text().shape(mark.glyph.encode_utf8(&mut [0; 4]), FontId::UI_SEMIBOLD, size, ink);
+    if let Some((g, room, size)) = letter(r, mark, lw) {
+        let text = mark.glyph.encode_utf8(&mut [0; 4]).to_string();
+        let mut size = size;
+        let mut l = cx.text().shape(&text, FontId::UI_SEMIBOLD, size, ink);
+        // a wide letter (`W`, `M`) is set smaller until it fits inside the frame, so it never
+        // touches the outline; the clip below is only a guard
+        while l.width() > room.w && size > 1.0 {
+            size = (size - 1.0).max(1.0);
+            l = cx.text().shape(&text, FontId::UI_SEMIBOLD, size, ink);
+        }
         // centred on the cap height (about 0.72 of the size), not the line box
         let y = (g.y + g.h * 0.5 + size * 0.36).round();
-        scene.draw_text(&l, Point::new((g.x + (g.w - l.width()) * 0.5).round(), y));
+        let x = (g.x + (g.w - l.width()) * 0.5).round().clamp(room.x, (room.right() - l.width()).max(room.x));
+        scene.push_clip(room);
+        scene.draw_text_color(&l, Point::new(x, y), ink);
+        scene.pop_clip();
     }
 }
 
-/// Where the letter goes in `r` and its font size; `None` for a terminal mark's `_` (a
-/// stroke, painted by [`frame`]).
-fn letter(r: Rect, mark: &Mark, lw: f32) -> Option<(Rect, f32)> {
+/// Where the letter is centred in `r`, the room it must stay inside (within the frame's
+/// outline) and its font size; `None` for a terminal mark's `_` (a stroke, painted by
+/// [`frame`]).
+fn letter(r: Rect, mark: &Mark, lw: f32) -> Option<(Rect, Rect, f32)> {
     let s = r.w.min(r.h);
     match mark.shape {
-        Shape::FilledSquare => Some((r, (s * 0.72).round())),
-        Shape::Circle => Some((r, (s * 0.62).round())),
+        Shape::FilledSquare => Some((r, r.inset(lw), (s * 0.72).round())),
+        Shape::Circle => {
+            // the square inside the circle's stroke
+            let side = ((s - lw * 2.0) * std::f32::consts::FRAC_1_SQRT_2).floor();
+            let room = Rect::new(r.x + ((r.w - side) * 0.5).round(), r.y + ((r.h - side) * 0.5).round(), side, side);
+            Some((r, room, (s * 0.62).round()))
+        }
         Shape::TerminalWindow if mark.glyph != '_' => {
             let body = window_body(r, lw);
             let (_, right) = halves(body);
-            Some((right, (body.h * 0.9).round().max(1.0)))
+            Some((right, right, (body.h * 0.9).round().max(1.0)))
         }
         Shape::TerminalWindow => None,
     }
@@ -234,9 +251,11 @@ pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, siz
     };
     scene.fill_rect(Rect::new(0.0, 0.0, size.w, size.h), th.sidebar_bg);
     // (id, configured name, icon); a built-in agent's name is its own whatever this says
-    let rows: [(&str, &str, Option<char>); 8] = [
+    let rows: [(&str, &str, Option<char>); 10] = [
         (CLAUDE, "", None),
+        ("cobalt", "Cobalt", None),
         (CODEX, "", None),
+        ("xenon", "Xenon", None),
         ("zeta", "Zeta", None),
         ("gamma", "Gamma", None),
         ("seven", "7 Seas", None),
@@ -251,8 +270,8 @@ pub fn sheet(scene: &mut Scene, cx: &mut Cx, current: &UiTheme, m: &Metrics, siz
     scene.draw_text_line(&head, Point::new(m.px(8.0), 0.0), row_h);
     for (i, &(agent, name, icon)) in rows.iter().enumerate() {
         let mark = mark_for(agent, None, Some((name, icon)));
-        let x0 = (i / 4) as f32 * col_w + m.px(8.0);
-        let y = row_h * (1 + i % 4) as f32 + m.px(4.0);
+        let x0 = (i / 5) as f32 * col_w + m.px(8.0);
+        let y = row_h * (1 + i % 5) as f32 + m.px(4.0);
         for (j, (px, selected)) in [(SIZE, false), (18.0, false), (SIZE, true), (18.0, true)].into_iter().enumerate() {
             let x = x0 + cell * j as f32;
             if selected {
@@ -464,6 +483,100 @@ mod tests {
         assert_eq!(agent_colour(&th, "zeta"), th.participants[7]);
         // the nav's name for it is the same function
         assert_eq!(crate::agent_mode::nav::agent_colour(&th, CLAUDE), agent_colour(&th, CLAUDE));
+    }
+
+    /// A dark theme with the given side bar, `ferrum.text.strong` and participant 4 and 8
+    /// colours.
+    fn theme(side: &str, strong: &str, p4: &str, p8: &str) -> UiTheme {
+        let src = format!(
+            r##"{{ "name": "T", "type": "dark", "colors": {{ "editor.background": "{side}", "sideBar.background": "{side}",
+                "ferrum.text.strong": "{strong}", "ferrum.collab.participant4": "{p4}", "ferrum.collab.participant8": "{p8}" }} }}"##
+        );
+        UiTheme::new(ferrum_syntax::Theme::from_json_str(&src).expect("theme"))
+    }
+
+    /// Everything [`paint`] paints for `k` in `r`, at scale 1, zoom 1.
+    fn painted(th: &UiTheme, r: Rect, k: &Mark, agent: &str) -> Vec<Painted> {
+        let mut h = ferrum_gfx::Headless::new(ferrum_gfx::TextConfig::default()).expect("headless");
+        let cx = h.cx();
+        let m = Metrics::new(0.0, 14.0, cx);
+        let mut scene = Scene::new(Size::new(200.0, 200.0), 1.0);
+        paint(&mut scene, cx, th, &m, r, k, agent);
+        scene.inspect()
+    }
+
+    /// Every colour painted, by what painted it: (shapes and strokes, letters).
+    fn colours(p: &[Painted]) -> (Vec<Color>, Vec<Color>) {
+        let mut shapes = Vec::new();
+        let mut text = Vec::new();
+        for q in p {
+            match q {
+                Painted::Rect { style, .. } => shapes.extend([style.fill, style.border_color].into_iter().filter(|c| c.a > 0.0)),
+                Painted::Line { color, .. } => shapes.push(*color),
+                Painted::Text { color, .. } => text.push(color.expect("a coloured letter")),
+                Painted::Shadow { .. } => {}
+            }
+        }
+        (shapes, text)
+    }
+
+    #[test]
+    fn a_mark_under_3_to_1_on_the_side_bar_uses_the_strong_text_colour() {
+        let strong = Color::rgb(0xF0F0F0);
+        // participant 8 at about 1.2:1 on the side bar: outline, bar, chevron and letter turn strong
+        let low = theme("#202020", "#F0F0F0", "#E0C060", "#303030");
+        assert!(contrast(low.participants[7], low.sidebar_bg) < 3.0);
+        for k in [mark_for("term:g", None, Some(("Gemini CLI", Some('G')))), mark_for("term:g", None, Some(("Gemini CLI", None))), mark_for("zeta", None, Some(("Zeta", None)))] {
+            let (shapes, text) = colours(&painted(&low, rect(), &k, "term:g"));
+            assert!(!shapes.is_empty() && shapes.iter().all(|c| *c == strong), "{k:?}: {shapes:?}");
+            assert!(text.iter().all(|c| *c == strong), "{k:?}: {text:?}");
+            assert_eq!(text.len(), usize::from(k.glyph != '_'), "{k:?}");
+        }
+        // the same at 3:1 or more keeps participant 8
+        let ok = theme("#202020", "#F0F0F0", "#E0C060", "#A0A0C0");
+        assert!(contrast(ok.participants[7], ok.sidebar_bg) >= 3.0);
+        let k = mark_for("term:g", None, Some(("Gemini CLI", Some('G'))));
+        let (shapes, text) = colours(&painted(&ok, rect(), &k, "term:g"));
+        assert!(!shapes.is_empty() && shapes.iter().chain(&text).all(|c| *c == ok.participants[7]), "{shapes:?} {text:?}");
+        // a built-in square at 3:1 or more keeps its colour, its letter cut out in the side bar's
+        let c = mark_for(CLAUDE, None, None);
+        let (shapes, text) = colours(&painted(&ok, rect(), &c, CLAUDE));
+        assert_eq!((shapes, text), (vec![ok.participants[3]], vec![ok.sidebar_bg]));
+        // under 3:1 the square turns strong, and the letter stays legible on it
+        let dim = theme("#202020", "#F0F0F0", "#2A2A2A", "#A0A0C0");
+        let (shapes, text) = colours(&painted(&dim, rect(), &c, CLAUDE));
+        assert_eq!(shapes, vec![strong]);
+        assert!(contrast(text[0], strong) >= 3.0, "{text:?}");
+    }
+
+    #[test]
+    fn a_wide_letter_stays_inside_the_frame() {
+        let th = UiTheme::new(ferrum_syntax::Theme::ferrum_forge());
+        let r = rect();
+        for g in ['W', 'M', '8'] {
+            let marks = [
+                mark_for("acp", None, Some((&g.to_string(), None))),
+                mark_for("term:a", None, Some(("A", Some(g)))),
+                Mark { kind: MarkKind::ClaudeCode, shape: Shape::FilledSquare, glyph: g, name: "x".into() },
+            ];
+            for k in marks {
+                assert_eq!(k.glyph, g);
+                let p = painted(&th, r, &k, "acp");
+                let texts: Vec<_> = p.iter().filter_map(|q| if let Painted::Text { origin, width, clip, size, .. } = q { Some((*origin, *width, *clip, *size)) } else { None }).collect();
+                assert_eq!(texts.len(), 1, "{k:?}");
+                let (o, w, clip, size) = texts[0];
+                // inside the outline's stroke (1 px at scale 1): the ink, and the clip guarding it
+                let inner = r.inset(1.0);
+                assert!(o.x >= inner.x && o.x + w <= inner.right(), "{g} {:?}: x {} + {w} outside {inner:?}", k.shape, o.x);
+                assert!(o.y - size * 0.72 >= inner.y - 0.5 && o.y <= inner.bottom(), "{g} {:?}: baseline {} size {size}", k.shape, o.y);
+                assert!(clip.x >= inner.x && clip.right() <= inner.right() && clip.y >= inner.y && clip.bottom() <= inner.bottom(), "{g} {:?}: clip {clip:?}", k.shape);
+                if k.shape == Shape::Circle {
+                    // a circle's letter stays in the square inside its ring
+                    let side = (SIZE - 2.0) * std::f32::consts::FRAC_1_SQRT_2;
+                    assert!(w <= side + 0.01, "{g}: {w} wider than {side}");
+                }
+            }
+        }
     }
 
     fn rect() -> Rect {

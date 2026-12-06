@@ -679,6 +679,10 @@ pub const CONTRAST_PAIRS: &[(&str, &str, f32)] = &[
     ("ferrum.collab.participant8", "list.hoverBackground", 3.0),
     ("ferrum.collab.participant4", "list.activeSelectionBackground", 3.0),
     ("ferrum.collab.participant3", "list.activeSelectionBackground", 3.0),
+    ("ferrum.collab.participant4", "list.inactiveSelectionBackground", 3.0),
+    ("ferrum.collab.participant3", "list.inactiveSelectionBackground", 3.0),
+    ("ferrum.collab.participant4", "list.hoverBackground", 3.0),
+    ("ferrum.collab.participant3", "list.hoverBackground", 3.0),
 ];
 
 #[cfg(test)]
