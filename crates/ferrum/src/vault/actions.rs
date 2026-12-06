@@ -1177,15 +1177,19 @@ fn turn_on_for_folder_as(wb: &mut Workbench, cx: &mut Cx, a: &Value, ask: bool) 
 
 /// The question before Vault in Agent Mode turns on.
 pub const AGENT_MODE_QUESTION: &str = "Let Agent Mode chats use the Vault?";
+/// The typed confirmation: the phrase, and the line that asks for
+/// it, in the protected card's form ("Type <env> to allow").
+pub const AGENT_MODE_PHRASE: &str = "agent mode";
+pub const AGENT_MODE_PHRASE_LINE: &str = "Type agent mode to turn it on.";
 const AGENT_MODE_DETAIL: &str = "Agent Mode chats on a trusted project folder can then use the connections turned on for that folder, as in the editor: changes and protected reads still ask you on a card, and agents never get the keys. Chats without a project never use the Vault.";
 /// Said when a turn-on was answered but the vault does not read it as on (an off it recorded
 /// earlier waits for the next vault write: the row shows what agents get).
 pub const AGENT_MODE_STILL_OFF: &str = "Vault in Agent Mode is still off.";
 
-/// The row's own switch: a click on it, or Space on the row (the user's gesture on Ferrum's UI,
-/// which no keybinding can make). On: turned off at once, nothing asked. Off: the unlock (or
-/// set-up) step, then the question (Cancel the default, Turn On behind the input guard); no
-/// argument answers it. What the row shows is what the vault reads ([`super::hub::agent_mode_allowed`]),
+/// The row's own switch: a click on it, or Space on the row; either only opens the question. On:
+/// turned off at once, nothing asked. Off: the unlock (or set-up) step, then the question (Cancel
+/// the default; Turn On disabled until the user types "agent mode", then behind the guard of the
+/// last character typed); no argument, command or key binding answers it. What the row shows is what the vault reads ([`super::hub::agent_mode_allowed`]),
 /// never what was sent.
 pub fn agent_mode_clicked(wb: &mut Workbench, cx: &mut Cx) {
     if super::hub::agent_mode_allowed(wb) {
@@ -1201,6 +1205,8 @@ fn ask_agent_mode(wb: &mut Workbench) {
     if super::hub::agent_mode_allowed(wb) {
         return;
     }
+    // Turn On waits for the typed phrase and its own guard (a bound command and the
+    // keys a user types while editing never answer it)
     let m = Modal::new(AGENT_MODE_QUESTION, AGENT_MODE_DETAIL, &["Turn On", "Cancel"], 1, |wb, _cx, c| {
         if c != 0 {
             return;
@@ -1211,7 +1217,8 @@ fn ask_agent_mode(wb: &mut Workbench) {
             Ok(_) => {}
             Err(f) => fail(wb, &f),
         });
-    });
+    })
+    .with_phrase(AGENT_MODE_PHRASE_LINE, AGENT_MODE_PHRASE);
     super::show_modal(wb, m);
 }
 

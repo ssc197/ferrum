@@ -720,7 +720,9 @@ const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request was
 const SHOW_VAULT: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/agentMode/switch != null\nsettle\n";
 /// The row's own switch clicked, then the question answered Turn On by a focus move after its
 /// input guard.
-const TURN_ON: &str = "click-at /vault/agentMode/switch\nwait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 15000 /vault/agentMode/on == true\nsettle\n";
+const TURN_ON: &str = "click-at /vault/agentMode/switch\nwait-for 5000 /modal != null\nadvance 500\ntype agent mode\nadvance 500\nkey tab\nkey enter\nwait-for 15000 /vault/agentMode/on == true\nsettle\n"; // (the phrase is typed first, then the guard it restarts)
+/// The phrase the question asks to be typed before Turn On answers.
+const PHRASE_LINE: &str = "Type agent mode to turn it on.";
 const OFF_BY_COMMAND: &str = "cmd vault.setAgentMode {\"on\": false}\nwait-for 15000 /vault/agentMode/on == false\n";
 const STOP: &str = "cmd workbench.action.chat.cancel\n";
 
@@ -1113,4 +1115,161 @@ fn a_card_parked_while_the_vault_page_is_shown_is_armed_again() {
     let g = state(&e, "g.json");
     let cards = g["agent"]["view"]["cards"].as_array().cloned().unwrap_or_default();
     assert_eq!(cards.first().map(|c| c["guarded"].clone()), Some(json!(false)), "{cards:?}");
+}
+
+// ------------------------------------------------------------------ The Agent Mode question
+
+/// The question as the dump shows it: (Turn On enabled, the field's text).
+fn question(x: &Value) -> (Value, Value) {
+    (x["modal"]["enabled"][0].clone(), x["modal"]["field"]["text"].clone())
+}
+
+/// A key binding the agent wrote runs `vault.open`; then keys a user types while
+/// editing (Up, Space, then Tab and Enter, or several Tabs, or Space) after the dialog's guard.
+/// Turn On stays disabled without the typed phrase: nothing turns the choice on.
+#[test]
+fn a_bound_vault_open_and_ordinary_keys_never_turn_it_on() {
+    let srv = server_with(10);
+    let e = claude_and_vault(json!({ "turns": [] }), &srv.origin(), true);
+    std::fs::write(e.cfg.join("keybindings.json"), json!([{"key": "ctrl+alt+x", "command": "vault.open"}]).to_string()).unwrap();
+    let chain = |tail: &str| format!("key ctrl+alt+x\nwait-for 15000 /vault/tree/selected != null\nsettle\nkey up\nsettle\nkey space\nwait-for 5000 /modal != null\nsettle\nadvance 500\n{tail}wait 300\nsettle\n");
+    let close = "advance 500\nkey escape\nwait-for 5000 /modal == null\nsettle\n";
+    let s = format!(
+        "{}{}{}{close}{}{}{close}{}{}{close}{}",
+        unlock_lines(),
+        chain("key tab\nkey enter\n"),
+        dump(&e, "a.json"),
+        chain("key tab\nkey tab\nkey tab\nkey enter\n"),
+        dump(&e, "b.json"),
+        chain("key tab\nkey space\n"),
+        dump(&e, "c.json"),
+        dump(&e, "z.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    for n in ["a.json", "b.json", "c.json", "z.json"] {
+        let x = state(&e, n);
+        assert_eq!(agent_mode_of(&x)["on"], false, "{n}: {}", agent_mode_of(&x));
+        if !x["modal"].is_null() {
+            assert_eq!(x["modal"]["message"], TURN_ON_QUESTION, "{n}");
+            assert_eq!(x["modal"]["enabled"][0], false, "{n}: Turn On waits for the phrase: {}", x["modal"]);
+        }
+    }
+    assert!(!file_agent_mode(&e), "connections.json never says on");
+    assert_eq!(code, 0, "{out}");
+}
+
+/// Turn On is enabled only while the field holds exactly
+/// `agent mode` (as typed: no other case, no extra space); every typed character starts the
+/// guard again, so an Enter right after the last character answers nothing; after the guard,
+/// Enter on Turn On turns the choice on.
+#[test]
+fn the_typed_phrase_gates_turn_on() {
+    let srv = server_with(10);
+    let e = claude_and_vault(json!({ "turns": [] }), &srv.origin(), true);
+    let s = format!(
+        "{}{SHOW_VAULT}click-at /vault/agentMode/switch\nwait-for 5000 /modal != null\nsettle\n{}advance 500\ntype agent mod\nsettle\n{}type e\nsettle\n{}type x\nsettle\n{}key backspace\nsettle\n{}key tab\nkey enter\nwait 100\nsettle\n{}advance 500\nkey enter\nwait-for 15000 /vault/agentMode/on == true\nsettle\n{}",
+        unlock_lines(),
+        dump(&e, "f0.json"),
+        dump(&e, "f1.json"),
+        dump(&e, "f2.json"),
+        dump(&e, "f3.json"),
+        dump(&e, "f4.json"),
+        dump(&e, "g.json"),
+        dump(&e, "on.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    let f0 = state(&e, "f0.json");
+    assert_eq!(f0["modal"]["field"]["line"], PHRASE_LINE, "{}", f0["modal"]);
+    assert_eq!(question(&f0), (json!(false), json!("")));
+    assert_eq!(question(&state(&e, "f1.json")), (json!(false), json!("agent mod")), "one character short");
+    assert_eq!(question(&state(&e, "f2.json")), (json!(true), json!("agent mode")));
+    assert_eq!(question(&state(&e, "f3.json")), (json!(false), json!("agent modex")), "an extra character");
+    assert_eq!(question(&state(&e, "f4.json")), (json!(true), json!("agent mode")));
+    let g = state(&e, "g.json");
+    assert_eq!(g["modal"]["message"], TURN_ON_QUESTION, "Enter inside the guard the typing restarted answers nothing: {}", g["modal"]);
+    assert_eq!(agent_mode_of(&g)["on"], false);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(agent_mode_of(&state(&e, "on.json"))["on"], true);
+    assert!(file_agent_mode(&e));
+}
+
+/// Another case or a space around the phrase is not the phrase.
+#[test]
+fn only_the_exact_phrase_enables_turn_on() {
+    let srv = server_with(10);
+    let e = claude_and_vault(json!({ "turns": [] }), &srv.origin(), true);
+    let open = "click-at /vault/agentMode/switch\nwait-for 5000 /modal != null\nsettle\nadvance 500\n";
+    let close = "advance 500\nkey escape\nwait-for 5000 /modal == null\nsettle\n";
+    let s = format!(
+        "{}{SHOW_VAULT}{open}type Agent mode\nsettle\n{}{close}{open}key space\ntype agent mode\nsettle\n{}{close}{open}type agent mode\nkey space\nsettle\n{}{close}{open}type agentmode\nsettle\n{}{close}",
+        unlock_lines(),
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        dump(&e, "c.json"),
+        dump(&e, "d.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for (n, typed) in [("a.json", "Agent mode"), ("b.json", " agent mode"), ("c.json", "agent mode "), ("d.json", "agentmode")] {
+        assert_eq!(question(&state(&e, n)), (json!(false), json!(typed)), "{n}");
+    }
+}
+
+/// Nothing but the user's own key presses types into the field: key bindings (which do not run
+/// while a dialog is open), the `type` command, a paste (Ctrl+V and a bound paste) and committed
+/// input-method text all leave it empty.
+#[test]
+fn nothing_but_key_presses_types_the_phrase() {
+    let srv = server_with(10);
+    let e = claude_and_vault(json!({ "turns": [] }), &srv.origin(), true);
+    let b = json!([
+        {"key": "ctrl+alt+t", "command": "type", "args": {"text": "agent mode"}},
+        {"key": "ctrl+alt+v", "command": "editor.action.clipboardPasteAction"},
+        {"key": "ctrl+alt+o", "command": "vault.setAgentMode", "args": {"on": true}}
+    ]);
+    std::fs::write(e.cfg.join("keybindings.json"), b.to_string()).unwrap();
+    let s = format!(
+        "{}{SHOW_VAULT}click-at /vault/agentMode/switch\nwait-for 5000 /modal != null\nsettle\nadvance 500\nkey ctrl+alt+t\nkey ctrl+alt+v\nkey ctrl+alt+o\nkey ctrl+v\ntext agent mode\ncmd type {{\"text\": \"agent mode\"}}\nwait 300\nsettle\n{}",
+        unlock_lines(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["message"], TURN_ON_QUESTION);
+    assert_eq!(question(&a), (json!(false), json!("")), "{}", a["modal"]);
+    assert_eq!(agent_mode_of(&a)["on"], false);
+}
+
+/// Vault in Agent Mode on, a call the editor window made waits on a card; the window
+/// enters Agent Mode: the card ends saying so, the agent is answered `cancelled`, the service is
+/// told to let the call go (it holds it as an editor window's), and the hub stays attached.
+#[test]
+fn entering_agent_mode_with_the_choice_on_ends_the_editor_windows_calls() {
+    if agent_env::remote() {
+        return;
+    }
+    let srv = server_with(10);
+    let e = claude_and_vault(json!({ "turns": [[nowait(write(41)), {"wait_interrupt": []}]] }), &srv.origin(), true);
+    seed_agent_mode_on(&e);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\nsettle\n{}{STOP}{}",
+        unlock_lines(),
+        submit("first"),
+        dump(&e, "b.json"),
+        dump(&e, "s.json"),
+        turn_done(0)
+    );
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!((hub_of(&b)["waiting"].clone(), hub_of(&b)["cancels"].clone()), (json!(1), json!(0)), "{}", hub_of(&b));
+    let s = state(&e, "s.json");
+    assert_eq!(s["mode"], "agent");
+    assert_eq!(agent_mode_of(&s)["on"], true, "the choice is still on: {}", agent_mode_of(&s));
+    assert_eq!(card(&s, 0)["answer"], ferrum::vault::hub::AGENT_MODE_LABEL, "{}", card(&s, 0));
+    let h = hub_of(&s);
+    assert_eq!((h["servers"].clone(), h["calls"].clone(), h["waiting"].clone(), h["cancels"].clone()), (json!(1), json!(0), json!(0), json!(1)), "one HubCancel for the one call: {h}");
+    assert_eq!(error_of(&e, 41), ("cancelled".into(), "the window switched to Agent Mode in Ferrum; nothing was sent".into()));
+    assert!(srv.requests().is_empty());
 }

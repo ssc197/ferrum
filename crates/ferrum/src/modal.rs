@@ -28,7 +28,9 @@
 //!   after the guard (a double-click's second press on a dialog that just appeared under
 //!   the pointer does nothing).
 //! * Space and printable keys never activate anything; text typed while a dialog is up
-//!   is discarded (the dialog consumes every event).
+//!   is discarded (the dialog consumes every event), except into a typed-confirmation field
+//!   ([`Modal::with_phrase`]): only key presses type there (no paste, no input-method text,
+//!   no command), and Turn On waits for the exact phrase and its own guard after each edit.
 //! * Painting: the FOCUSED button carries the filled primary style and a 2 px focus ring;
 //!   every other button (the default included, once focus left it) is secondary.
 //!
@@ -116,9 +118,26 @@ pub struct Modal {
     /// When the event loop first saw each of those buttons enabled: its own input guard runs
     /// from then, for a click and for a key alike (set at the first event after it).
     enabled_at: [Option<Duration>; 2],
+    /// A typed confirmation above the buttons (Vault in Agent Mode): the first button is
+    /// disabled until it holds the phrase exactly.
+    field: Option<PhraseField>,
     /// A check box row above the buttons (the import preview's "Replace existing").
     check: Option<CheckRow>,
 }
+
+/// The typed confirmation of a dialog: the line that asks for it, the phrase, what the user's own
+/// key presses typed, when that last changed (the first button's guard runs from then), and where
+/// the field was painted.
+struct PhraseField {
+    line: String,
+    phrase: String,
+    text: String,
+    edited_at: Option<Duration>,
+    rect: Rect,
+}
+
+/// The most characters the field takes (the phrase is short).
+const PHRASE_CHARS: usize = 64;
 
 /// The optional check row of a dialog: its label, the state its owner reads, whether it
 /// answers, and where it was painted.
@@ -533,7 +552,61 @@ impl Modal {
             rect: Rect::ZERO,
             read_first: 0,
             enabled_at: [None; 2],
+            field: None,
             check: None,
+        }
+    }
+
+    /// A typed confirmation (as a protected card's "Type <env> to allow"): `line` above a field,
+    /// and the first button disabled until the field holds exactly `phrase` (as typed: case and
+    /// spaces count). Only the user's key presses type into it (a paste, input-method text or a
+    /// command never do), and every edit starts that button's input guard again: it answers a
+    /// click, or Enter once the user moved the focus onto it, only after that guard.
+    pub fn with_phrase(mut self, line: &str, phrase: &str) -> Modal {
+        self.field = Some(PhraseField { line: line.to_string(), phrase: phrase.to_string(), text: String::new(), edited_at: None, rect: Rect::ZERO });
+        self
+    }
+
+    /// Button `i` waits for the typed phrase (the first button of a dialog with a field).
+    fn phrase_gated(&self, i: usize) -> bool {
+        self.field.is_some() && i == 0 && i != self.cancel
+    }
+
+    /// The field holds the phrase exactly.
+    fn phrase_typed(&self) -> bool {
+        self.field.as_ref().is_some_and(|f| f.text == f.phrase)
+    }
+
+    /// The phrase is typed and the guard of its last edit is over at `now`.
+    fn phrase_answers(&self, now: Duration) -> bool {
+        self.phrase_typed() && self.field.as_ref().and_then(|f| f.edited_at).is_some_and(|t| now >= t + INPUT_GUARD)
+    }
+
+    /// One edit of the field by a key press (`text`: a character; None: Backspace). The first
+    /// button's guard starts again and a focus move onto it is forgotten.
+    fn edit_phrase(&mut self, text: Option<&str>, now: Duration) {
+        let Some(f) = self.field.as_mut() else { return };
+        match text {
+            Some(t) if f.text.chars().count() + t.chars().count() > PHRASE_CHARS => return,
+            Some(t) => f.text.push_str(t),
+            None => {
+                if f.text.pop().is_none() {
+                    return;
+                }
+            }
+        }
+        f.edited_at = Some(now);
+        self.focus_moved = false;
+        if self.phrase_gated(self.selected) {
+            self.selected = self.cancel;
+        }
+    }
+
+    /// The field for the dump: its line, its text and where it was painted.
+    pub fn dump_field(&self) -> serde_json::Value {
+        match &self.field {
+            Some(f) => serde_json::json!({"line": f.line, "text": f.text, "rect": [f.rect.x, f.rect.y, f.rect.w, f.rect.h]}),
+            None => serde_json::Value::Null,
         }
     }
 
@@ -604,9 +677,32 @@ impl Modal {
         }
     }
 
-    /// Height the check row adds above the buttons.
+    /// Height the check row (or the typed confirmation) adds above the buttons.
     fn check_h(&self, m: &Metrics) -> f32 {
-        if self.check.is_some() { m.px(12.0) + m.px(20.0) } else { 0.0 }
+        let field = if self.field.is_some() { m.px(12.0) + m.px(20.0) + m.px(4.0) + m.px(28.0) } else { 0.0 };
+        field + if self.check.is_some() { m.px(12.0) + m.px(20.0) } else { 0.0 }
+    }
+
+    /// The typed confirmation above the buttons (and the check row): its line, then a 28 px field
+    /// with the text and a still caret (no blink timer), its border the focus colour (typing goes
+    /// there wherever the focus is).
+    fn paint_field(&mut self, scene: &mut Scene, cx: &mut Cx, r: Rect, bottom: f32, th: &UiTheme, m: &Metrics) {
+        let Some(f) = self.field.as_mut() else { return };
+        let (lh, fh) = (m.px(20.0), m.px(28.0));
+        let (x, w) = (r.x + m.px(20.0), r.w - m.px(40.0));
+        let fy = bottom - m.px(12.0) - fh;
+        let line = crate::view_kit::ellipsize(cx, &f.line, FontId::UI, m.ui, w, th.fg);
+        scene.draw_text_line(&line, Point::new(x, fy - m.px(4.0) - lh), lh);
+        let fr = Rect::new(x, fy, w, fh);
+        scene.rect(fr, RectStyle { fill: th.input_bg, border_color: th.focus_border, border_width: 1.0, radius: m.px(4.0) });
+        let t = cx.text().shape(&f.text, FontId::UI, m.ui, th.input_fg);
+        let tx = fr.x + m.px(8.0);
+        scene.push_clip(fr.inset(1.0));
+        scene.draw_text_line(&t, Point::new(tx, fr.y), fh);
+        let cx_ = (tx + t.width()).min(fr.right() - m.px(4.0));
+        scene.fill_rect(Rect::new(cx_, fr.y + m.px(6.0), m.px(1.0).max(1.0), fh - m.px(12.0)), th.input_fg);
+        scene.pop_clip();
+        f.rect = fr;
     }
 
     /// Replace what runs with the chosen button (a dialog built by a pure function gets its
@@ -825,6 +921,26 @@ impl Modal {
             }
             return ModalOutcome::None;
         }
+        // the typed confirmation: only the user's own key presses (one printable character, or
+        // Backspace) type into it; a paste (Ctrl+V has no text, and a clipboard answer is not
+        // taken), input-method text and every other event never do
+        if self.field.is_some()
+            && let Event::KeyDown { key, mods, text, repeat: false } = ev
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.meta
+        {
+            if *key == Key::Backspace {
+                self.edit_phrase(None, now);
+                return ModalOutcome::None;
+            }
+            if let Some(t) = text.as_deref().filter(|t| t.chars().count() == 1 && !t.chars().any(char::is_control))
+                && !matches!(key, Key::Enter | Key::Tab | Key::Escape)
+            {
+                self.edit_phrase(Some(t), now);
+                return ModalOutcome::None;
+            }
+        }
         match ev {
             Event::KeyDown { repeat: true, .. } => {}
             Event::KeyDown { key, mods, .. } => match key {
@@ -854,6 +970,10 @@ impl Modal {
                     // focused by the user's own move, and past its guard since it was enabled
                     if self.gated(self.selected) {
                         return if self.gated_answers(self.selected, now) && self.focus_moved { ModalOutcome::Chosen(self.selected) } else { ModalOutcome::None };
+                    }
+                    // the typed confirmation's button: the phrase, its guard, the user's move
+                    if self.phrase_gated(self.selected) {
+                        return if self.phrase_answers(now) && self.focus_moved { ModalOutcome::Chosen(self.selected) } else { ModalOutcome::None };
                     }
                     if !self.is_dangerous(self.selected) || self.focus_moved {
                         return ModalOutcome::Chosen(self.selected);
@@ -935,6 +1055,10 @@ impl Modal {
                 if self.pressed.is_some_and(|i| self.gated(i) && !self.gated_answers(i, now)) {
                     self.pressed = None;
                 }
+                // and on the typed confirmation's button only with the phrase, past its guard
+                if self.pressed.is_some_and(|i| self.phrase_gated(i) && !self.phrase_answers(now)) {
+                    self.pressed = None;
+                }
             }
             Event::MouseUp { button: MouseButton::Left, pos, .. } => {
                 let pressed = self.pressed.take();
@@ -987,7 +1111,7 @@ impl Modal {
     /// Button `i` takes the focus and answers: a gated button only once the details list was
     /// shown to its end.
     pub fn button_enabled(&self, i: usize) -> bool {
-        !self.gated(i) || self.summary.as_ref().is_some_and(|s| s.seen_end)
+        (!self.gated(i) || self.summary.as_ref().is_some_and(|s| s.seen_end)) && (!self.phrase_gated(i) || self.phrase_typed())
     }
 
     /// The first button is disabled (no focus, no answer) until the details list was shown to
@@ -1266,6 +1390,8 @@ impl Modal {
         let mut bx = r.right() - m.px(20.0);
         let by = r.bottom() - bh - m.px(20.0);
         self.paint_check(scene, cx, r, by, th, m);
+        let above = if self.check.is_some() { m.px(12.0) + m.px(20.0) } else { 0.0 };
+        self.paint_field(scene, cx, r, by - above, th, m);
         for i in (0..self.buttons.len()).rev() {
             let focused = i == self.selected;
             let (bg, hover_bg, fg) = if !self.button_enabled(i) {
