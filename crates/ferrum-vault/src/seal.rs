@@ -162,15 +162,62 @@ impl Sealed {
 // ---------------------------------------------------------------------------------------
 // Previous keys
 
-/// The sentence of a Restore Previous Keys refused by [`previous_restorable`].
-pub const PREVIOUS_ELSEWHERE: &str = "These previous keys were stored for another address, or before Ferrum recorded their address, and were not restored.";
+/// Why the previous values of an instance cannot be restored (see [`previous_refused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviousRefused {
+    /// The copy records another address for them (or the instance has no sealed address now).
+    Elsewhere,
+    /// No record: stored before Ferrum recorded it (an older vault), or no copy at all.
+    Unrecorded,
+}
 
 /// Can the previous values of `reference` be restored? Only when the copy records the address
 /// they were stored for ([`Sealed::prev_bounds`]) and that is the instance's sealed bound now:
-/// no record (a vault written before it was kept) or another address is refused (fail closed).
-pub fn previous_restorable(copy: Option<&Sealed>, reference: &str) -> bool {
-    let Some(c) = copy else { return false };
-    matches!((c.prev_bounds.get(reference), c.bound(reference)), (Some(e), Bound::Sealed { base }) if *e == base)
+/// None. Else why not (fail closed).
+pub fn previous_refused(copy: Option<&Sealed>, reference: &str) -> Option<PreviousRefused> {
+    let Some(c) = copy else { return Some(PreviousRefused::Unrecorded) };
+    match (c.prev_bounds.get(reference), c.bound(reference)) {
+        (Some(e), Bound::Sealed { base }) if *e == base => None,
+        (Some(_), _) => Some(PreviousRefused::Elsewhere),
+        (None, _) => Some(PreviousRefused::Unrecorded),
+    }
+}
+
+/// Connections a refusal names; the rest are counted.
+const REFUSAL_NAMES: usize = 3;
+
+/// The refusal of Restore Previous Keys: one sentence per case, each naming its connections as the
+/// Vault view shows them (`template / project / environment`, escaped; the first
+/// [`REFUSAL_NAMES`], then "and N more"), never an address. None when nothing is refused.
+pub fn previous_refusal(refused: &[(Reference, PreviousRefused)]) -> Option<String> {
+    let names = |why: PreviousRefused| -> Option<String> {
+        let all: Vec<String> = refused
+            .iter()
+            .filter(|(_, w)| *w == why)
+            .map(|(r, _)| {
+                let mut parts = vec![escape(&r.template)];
+                parts.extend(r.project.as_deref().map(escape));
+                parts.push(escape(&r.environment));
+                parts.join(" / ")
+            })
+            .collect();
+        if all.is_empty() {
+            return None;
+        }
+        let mut s = all.iter().take(REFUSAL_NAMES).cloned().collect::<Vec<_>>().join(", ");
+        if all.len() > REFUSAL_NAMES {
+            s.push_str(&format!(" and {} more", all.len() - REFUSAL_NAMES));
+        }
+        Some(s)
+    };
+    let mut out = Vec::new();
+    if let Some(n) = names(PreviousRefused::Elsewhere) {
+        out.push(format!("These previous keys were stored for another address and were not restored: {n}."));
+    }
+    if let Some(n) = names(PreviousRefused::Unrecorded) {
+        out.push(format!("These previous keys were stored before Ferrum recorded where they belong (an older vault) and were not restored: {n}. Rotate the key again or forget the previous keys."));
+    }
+    (!out.is_empty()).then(|| out.join(" "))
 }
 
 /// One rule, applied to every vault write that carries the copy ([`write_sealed`]):
@@ -188,6 +235,14 @@ pub fn previous_restorable(copy: Option<&Sealed>, reference: &str) -> bool {
 /// * Records whose instance has no sealed bound now, or another one, go.
 pub(crate) fn previous_rule(vault: &VaultFile, changes: &mut Vec<Change>, new: &mut Sealed) {
     let old = vault.sealed();
+    // The records are the vault's, not the caller's: a copy built from the files
+    // (Confirm) or from scratch has none. Each is then checked like any other below: a record the
+    // caller renamed wins; one that no longer applies goes.
+    if let Some(o) = old {
+        for (r, e) in &o.prev_bounds {
+            new.prev_bounds.entry(r.clone()).or_insert_with(|| e.clone());
+        }
+    }
     let mut fresh: BTreeMap<String, String> = BTreeMap::new();
     for c in changes.iter_mut() {
         let Change::Set { id, keep_previous: keep @ true, .. } = c else { continue };

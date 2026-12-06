@@ -2201,8 +2201,16 @@ fn a_file_that_cannot_be_linked_is_moved_aside_instead() {
 
 // ------------------------------------------------- a moved base keeps no previous keys
 
-/// Restore Previous Keys refused.
-const PREV_ELSEWHERE: &str = "These previous keys were stored for another address, or before Ferrum recorded their address, and were not restored.";
+/// Restore Previous Keys refused: stored for another address (the
+/// two cases told apart, the connections named).
+fn prev_elsewhere(refs: &str) -> String {
+    format!("These previous keys were stored for another address and were not restored: {refs}.")
+}
+
+/// ... or stored before the address was recorded (an older vault).
+fn prev_unrecorded(refs: &str) -> String {
+    format!("These previous keys were stored before Ferrum recorded where they belong (an older vault) and were not restored: {refs}. Rotate the key again or forget the previous keys.")
+}
 const K1: &str = "pk-zq7canary-41-0123456789";
 const K2: &str = "pk-zq7canary-42-0123456789";
 const K3: &str = "pk-zq7canary-43-0123456789";
@@ -2360,11 +2368,12 @@ fn restore_previous_refuses_keys_of_another_address() {
         })
         .unwrap();
     };
-    for (what, record) in [("the old format", None), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"))] {
+    let shown = "catalogs / catalog / stage";
+    for (what, record, want) in [("the old format", None, prev_unrecorded(shown)), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"), prev_elsewhere(shown))] {
         set_record(&f, record);
         f.run(Command::Load).unwrap();
         let before = f.vault_bytes();
-        assert_eq!(refused(f.restore_all()), PREV_ELSEWHERE, "{what}");
+        assert_eq!(refused(f.restore_all()), want, "{what}"); // (the sentence names the connection)
         assert_eq!(f.vault_bytes(), before, "{what}: nothing written");
         assert_eq!(f.token(STAGE), (Some(K2.into()), Some(K1.into())), "{what}");
     }
@@ -2396,4 +2405,72 @@ fn the_preview_flags_the_rows_the_service_will_treat_as_moves() {
         [("catalog / stage".to_string(), true, false), ("other / stage".to_string(), false, true), ("third / stage".to_string(), false, false)],
         "the flag follows the copy, and its rows come first"
     );
+}
+
+
+/// The records of the previous keys are the vault's, not the caller's copy: a Confirm (whose
+/// copy is built from the files) of an outside edit that moves nothing keeps them restorable.
+#[test]
+fn a_confirm_that_moves_nothing_keeps_previous_keys_restorable() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.rotate();
+    f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited outside".into());
+    f.confirm_shown();
+    assert!(f.drift().is_empty());
+    assert!(f.copy().prev_bounds.contains_key(STAGE), "{:?}", f.copy().prev_bounds);
+    assert_eq!(f.restored(), 1);
+    assert_eq!(f.token(STAGE), (Some(K1.into()), Some(K2.into())));
+}
+
+/// The control: a Confirm of an outside edit that MOVES the base still forgets the previous keys,
+/// and the record goes.
+#[test]
+fn a_confirm_that_moves_a_base_still_forgets_previous_keys() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.rotate();
+    f.edit_files(|c| _ = c.instance_mut(&reference(STAGE)).unwrap().vars.insert("port".into(), "2222".into()));
+    f.confirm_shown();
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None));
+    assert!(f.copy().prev_bounds.is_empty(), "{:?}", f.copy().prev_bounds);
+    assert_eq!(f.restored(), 0);
+}
+
+/// A rename's renamed record wins over the vault's record of the old reference, which is swept:
+/// kept when the rename moves nothing, forgotten with the keys' previous values when it does.
+#[test]
+fn a_renamed_record_wins_and_the_old_one_is_swept() {
+    for (base, moves) in [("http://127.0.0.1:{port}/p/{env}", false), (BY_PORT, true)] {
+        let mut f = Fx::passphrase();
+        f.key_one(base, STAGE, &[("port", "1111")]);
+        f.rotate();
+        f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
+        let records: Vec<String> = f.copy().prev_bounds.keys().cloned().collect();
+        if moves {
+            assert!(records.is_empty(), "{records:?}");
+            assert_eq!(f.token("catalogs/borough/stage"), (Some(K2.into()), None));
+        } else {
+            assert_eq!(records, ["catalogs/borough/stage"]);
+            assert_eq!(f.restored(), 1);
+        }
+    }
+}
+
+/// The refusal names the blocking connections (escaped, bounded: the first three, then how
+/// many more), and no address.
+#[test]
+fn the_refusal_names_the_blocking_connections_bounded() {
+    let mut f = Fx::passphrase();
+    let refs: Vec<String> = (1..=5).map(|n| format!("catalogs/p{n}/stage")).collect();
+    for r in &refs {
+        f.key_one(BY_PORT, r, &[("port", "1111")]);
+        let secrets = vec![("token".to_string(), sv(K2))];
+        f.run(Command::SetKeys { reference: reference(r), secrets, keep_previous: true, seen: None, test_first: false }).unwrap();
+    }
+    f.vault().edit_sealed(|s| s.prev_bounds.clear()).unwrap();
+    f.run(Command::Load).unwrap();
+    let got = refused(f.restore_all());
+    assert_eq!(got, prev_unrecorded("catalogs / p1 / stage, catalogs / p2 / stage, catalogs / p3 / stage and 2 more"));
+    assert!(!got.contains("127.0.0.1"), "{got}");
 }

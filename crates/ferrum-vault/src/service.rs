@@ -4384,11 +4384,14 @@ impl State {
             let t = self.template_or_gone(template)?;
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
             let v = g.vault.as_ref().expect("opened above");
-            let elsewhere = self.scope(template, project, environment).iter().any(|r| {
-                t.secret_fields().into_iter().any(|f| v.previous(&SecretId::conn(r, f)).is_some()) && !seal::previous_restorable(v.sealed(), &r.to_string())
-            });
-            if elsewhere {
-                return Err(invalid(seal::PREVIOUS_ELSEWHERE));
+            let refused: Vec<(Reference, seal::PreviousRefused)> = self
+                .scope(template, project, environment)
+                .into_iter()
+                .filter(|r| t.secret_fields().into_iter().any(|f| v.previous(&SecretId::conn(r, f)).is_some()))
+                .filter_map(|r| seal::previous_refused(v.sealed(), &r.to_string()).map(|why| (r, why)))
+                .collect();
+            if let Some(why) = seal::previous_refusal(&refused) {
+                return Err(invalid(why));
             }
         }
         let mut next = self.conns.clone();
