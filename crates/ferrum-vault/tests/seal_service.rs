@@ -2780,11 +2780,12 @@ fn the_choice_is_written_in_a_safe_order() {
     let mut r = rig();
     r.f.run(folder("catalogs", true)).unwrap();
     let root = r.f.root();
-    // a connections.json write that fails after the copy was written: off in effect, no row
+    // a connections.json write that fails after the copy was written: the copy is written back
+    // off, so nothing is left that a later file edit could complete
     test_fail_connections_write(&root, true);
     assert!(r.f.run(agent_mode(true)).is_err());
     test_fail_connections_write(&root, false);
-    assert!(r.f.copy().agent_mode, "the copy first");
+    assert!(!r.f.copy().agent_mode, "the copy is off again after the failed turn-on");
     assert!(!r.f.file_agent_mode(), "the file was not written");
     assert_eq!(r.f.agent_mode_now(), Some(false));
     assert!(r.f.drift().iter().all(|d| d.what != seal::AGENT_MODE_ROW), "never \"turned on outside\": {:?}", r.f.drift());
@@ -2876,4 +2877,70 @@ fn agent_mode_off_in_another_window_denies_at_once() {
         o => panic!("{o:?}"),
     }
     assert_eq!(r.a.requests().len(), 1);
+}
+
+/// A turn-on whose file write failed leaves nothing on. The copy is written back
+/// off in the same command, so an outside write of the file's on afterwards (an agent can cause the
+/// failed write and then write the file) is a row, and Agent Mode calls stay refused.
+#[test]
+fn a_failed_turn_on_cannot_be_completed_by_a_file_edit() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_connections_write(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_connections_write(&root, false);
+    assert!(!r.f.copy().agent_mode);
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    let d = r.f.drift();
+    assert_eq!(d[0].what, seal::AGENT_MODE_ROW, "the file's on is a row: {d:#?}");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// When writing the copy back off fails too, the off is recorded: off for agents
+/// at once (whatever the file says), and the copy turns off at the next open.
+#[test]
+fn a_failed_turn_on_whose_copy_cannot_be_put_back_is_off_until_the_open() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_connections_write(&root, true);
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_connections_write(&root, false);
+    test_fail_agent_mode_take_back(&root, false);
+    assert!(r.f.copy().agent_mode, "the copy could not be written back");
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false), "the recorded off holds whatever the file says");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the deferred off applied at the open");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty());
+}
+
+/// The open adopts an off from the file, never an on: copy off and the file on stays
+/// a row across a lock and a restart, and Agent Mode calls stay refused.
+#[test]
+fn the_open_never_takes_an_on_from_the_file() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.agent_mode = true);
+    let check = |r: &mut Rig, when: &str| {
+        assert!(!r.f.copy().agent_mode, "{when}: the copy is still off");
+        assert_eq!(r.f.agent_mode_now(), Some(false), "{when}");
+        assert_eq!(r.f.drift()[0].what, seal::AGENT_MODE_ROW, "{when}: the row is shown");
+        agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    };
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+    assert!(r.a.requests().is_empty());
 }
