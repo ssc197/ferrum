@@ -25,7 +25,7 @@
 //! `SDKControlInitializeRequest.sdkMcpServers` / `sdkMcpServerConfigs`,
 //! `SDKControlMcpMessageRequest`, `McpSdkServerConfig`, `McpServerProvenance`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
@@ -125,6 +125,17 @@ struct Waiting {
     mcp_id: Value,
 }
 
+/// A hub tool's `tool_use` the CLI showed and no `tools/call` was paired with yet
+/// Only a digest of the input is kept.
+pub(super) struct Unpaired {
+    pub(super) sid: String,
+    /// `mcp__ferrum__<tool>`, as the CLI named it.
+    pub(super) tool: String,
+    /// SHA-256 of the input's compact JSON.
+    pub(super) input_sha: [u8; 32],
+    pub(super) tool_use_id: String,
+}
+
 /// Per-session state, held in one field `ClaudeBridge.hub`, keyed by session id (never in `Sess`).
 #[derive(Default)]
 pub struct State {
@@ -136,6 +147,9 @@ pub struct State {
     waiting: HashMap<String, Waiting>,
     /// (session, tool use id) → the display members of a hub tool's input.
     rows: HashMap<(String, String), Value>,
+    /// The hub tools' `tool_use`s not paired yet, oldest first: one per (session, id), at most
+    /// [`MAX_ROWS`] (the oldest dropped).
+    pub(super) unpaired: VecDeque<Unpaired>,
     next: u64,
     pub counters: HubCounters,
 }
@@ -167,6 +181,7 @@ impl State {
         self.eligible.remove(sid);
         self.attached.remove(sid);
         self.rows.retain(|(s, _), _| s != sid);
+        self.unpaired.retain(|u| u.sid != sid);
     }
 
     /// The servers the session's process is told about at this spawn (and keeps until the
@@ -190,12 +205,14 @@ impl State {
     /// client (their answers then reach nobody).
     pub(super) fn end_session(&mut self, sid: &str, out: &mut Vec<ClaudeOut>) {
         self.withdraw(|w| w.sid == sid, out);
+        self.unpaired.retain(|u| u.sid != sid);
     }
 
-    /// A process is gone: the calls it made are withdrawn (also when the bridge had
-    /// already let go of it).
-    pub(super) fn end_child(&mut self, child: ChildId, out: &mut Vec<ClaudeOut>) {
+    /// A process of session `sid` is gone: the calls it made are withdrawn (also when the
+    /// bridge had already let go of it), and the session's unpaired tool uses dropped.
+    pub(super) fn end_child(&mut self, child: ChildId, sid: &str, out: &mut Vec<ClaudeOut>) {
         self.withdraw(|w| w.child == child, out);
+        self.unpaired.retain(|u| u.sid != sid);
     }
 
     /// The session's CLI, still running (`live`: its current process), switched into a mode
@@ -224,8 +241,9 @@ impl State {
         calls
     }
 
-    /// The title of a hub tool's call, remembering what its result row needs. `None`: not
-    /// a hub tool of an attached `ferrum`.
+    /// The title of a hub tool's call, remembering what its result row needs and queueing
+    /// the tool use for its `tools/call`. `None`: not a hub tool of an
+    /// attached `ferrum`.
     pub(super) fn row_for(&mut self, sid: &str, tool_use_id: &str, name: &str, input: &Value) -> Option<String> {
         if !self.attached(sid).iter().any(|s| s.name == RESERVED_SERVER) {
             return None;
@@ -235,14 +253,91 @@ impl State {
             self.rows.clear();
         }
         self.rows.insert((sid.to_string(), tool_use_id.to_string()), json!({ "name": name, "input": row_input(input) }));
+        // the link: queued once per (session, id); a full queue drops its
+        // oldest entry, never the rest. An id the runtime would refuse, or an input no
+        // `tools/call` message can carry, is never queued (its call goes through unpaired).
+        let usable = (1..=crate::protocol::caps::SHORT).contains(&tool_use_id.len()) && compact_len(input, MAX_MCP_MESSAGE).is_some_and(|n| n <= MAX_MCP_MESSAGE);
+        if usable && !self.unpaired.iter().any(|u| u.sid == sid && u.tool_use_id == tool_use_id) {
+            if self.unpaired.len() >= MAX_ROWS {
+                self.unpaired.pop_front();
+            }
+            self.unpaired.push_back(Unpaired { sid: sid.to_string(), tool: name.to_string(), input_sha: canonical_digest(input), tool_use_id: tool_use_id.to_string() });
+        }
         Some(row)
     }
 
-    /// The title of a hub tool's result.
+    /// The title of a hub tool's result. A tool use answered without a call paired with it
+    /// is never paired later.
     pub(super) fn row_done(&mut self, sid: &str, tool_use_id: &str, result_text: &str) -> Option<String> {
+        self.unpaired.retain(|u| !(u.sid == sid && u.tool_use_id == tool_use_id));
         let v = self.rows.remove(&(sid.to_string(), tool_use_id.to_string()))?;
         tool_row_done(str_of(&v, "name")?, &v["input"], result_text)
     }
+
+    /// A user message with more blocks than the bridge reads: a result past them could answer
+    /// any of the session's tool uses, so none of them is paired any more (fail closed).
+    pub(super) fn drop_unpaired(&mut self, sid: &str) {
+        self.unpaired.retain(|u| u.sid != sid);
+    }
+
+    /// The tool use a `tools/call` of `server` in session `sid` is paired with: the earliest
+    /// unpaired one of the same session whose tool is `mcp__<server>__<params.name>` and whose
+    /// input's digest is that of `params.arguments`; it leaves the queue. Only the name and the
+    /// arguments are read from the message: nothing in it names a tool use.
+    pub(super) fn pair(&mut self, sid: &str, server: &str, message: &Value) -> Option<String> {
+        if message.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return None;
+        }
+        let params = message.get("params")?;
+        let tool = format!("mcp__{server}__{}", params.get("name")?.as_str()?);
+        let sha = canonical_digest(params.get("arguments")?);
+        let at = self.unpaired.iter().position(|u| u.sid == sid && u.tool == tool && u.input_sha == sha)?;
+        self.unpaired.remove(at).map(|u| u.tool_use_id)
+    }
+}
+
+/// SHA-256 of `v`'s canonical JSON: compact, every object's members sorted by name at every
+/// depth, arrays in their order, numbers and strings as serde_json writes them (`1` and `1.0`
+/// differ). Member order then never matters, whatever serde_json's `Map` keeps. A member named
+/// twice in the text was read once by serde_json (the last value), on both sides alike. Only
+/// for inputs of at most [`MAX_MCP_MESSAGE`] compact bytes (`row_for` checks; a `tools/call`'s
+/// message is bounded before it gets here): the work is O(n log n) in that size, the memory
+/// one buffer of it.
+pub(super) fn canonical_digest(v: &Value) -> [u8; 32] {
+    fn write(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Object(m) => {
+                let mut members: Vec<(&String, &Value)> = m.iter().collect();
+                members.sort_by(|a, b| a.0.cmp(b.0));
+                out.push(b'{');
+                for (i, (k, v)) in members.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    let _ = serde_json::to_writer(&mut *out, k);
+                    out.push(b':');
+                    write(v, out);
+                }
+                out.push(b'}');
+            }
+            Value::Array(a) => {
+                out.push(b'[');
+                for (i, v) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write(v, out);
+                }
+                out.push(b']');
+            }
+            other => {
+                let _ = serde_json::to_writer(&mut *out, other);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    write(v, &mut out);
+    crate::sha256::sha256(&out)
 }
 
 /// Are the hub's servers given to this launch? Only with Claude Code's safe launch
@@ -375,9 +470,14 @@ pub fn refuses_reconnect(server: &str) -> bool {
     is_reserved_mcp_name(server)
 }
 
-/// The `_ferrum/mcp` params for one message.
-pub fn to_client(sid: &str, server: &str, message: &Value) -> Value {
-    json!({ "sessionId": sid, "server": server, "message": message })
+/// The `_ferrum/mcp` params for one message, with `toolUseId` when the bridge paired it with
+/// a tool use (never from the message).
+pub fn to_client(sid: &str, server: &str, message: &Value, tool_use: Option<&str>) -> Value {
+    let mut p = json!({ "sessionId": sid, "server": server, "message": message });
+    if let Some(t) = tool_use {
+        p["toolUseId"] = json!(t);
+    }
+    p
 }
 
 /// The control response body for a forwarded call: `{"mcp_response": message}` when the
@@ -475,14 +575,15 @@ fn member<'a>(text: &'a str, path: &[&str]) -> Option<&'a str> {
     super::raw::raw_member(text, path).filter(|r| r.len() <= 512)
 }
 
-/// Display only: the row of a hub tool's result (`"✓ GET … · 200 · 240 ms"`, `"✕ … · denied"`),
-/// from the hub's compact JSON (`status`, `elapsed_ms`, or `error.code`). At most 200
-/// characters; the outcome is never cut off.
+/// Display only: the row of a hub tool's result (`"GET … · 200 · 240 ms"`, `"… · denied"`),
+/// from the hub's compact JSON as the agent passed it on (`status`, `elapsed_ms`, or
+/// `error.code`). No check or cross: those are Ferrum's, drawn only from the service's record
+/// At most 200 characters; the outcome is never cut off.
 pub fn tool_row_done(tool_name: &str, input: &Value, result_text: &str) -> Option<String> {
     let row = tool_row(tool_name, input)?;
     let code = member(result_text, &["error", "code"]).and_then(|r| serde_json::from_str::<String>(r).ok());
-    let (mark, tail) = match code {
-        Some(c) => ("✕", vec![shown(Some(&json!(c)), 40)]),
+    let tail = match code {
+        Some(c) => vec![shown(Some(&json!(c)), 40)],
         None => {
             let num = |k: &str| member(result_text, &[k]).and_then(|r| r.parse::<u64>().ok());
             let mut t = Vec::new();
@@ -492,12 +593,12 @@ pub fn tool_row_done(tool_name: &str, input: &Value, result_text: &str) -> Optio
             if let Some(ms) = num("elapsed_ms") {
                 t.push(format!("{ms} ms"));
             }
-            ("✓", t)
+            t
         }
     };
     let suffix: String = tail.iter().map(|t| format!(" · {t}")).collect();
-    let room = ROW_CHARS.saturating_sub(2 + suffix.chars().count());
-    Some(format!("{mark} {}{suffix}", fit(&row, room)))
+    let room = ROW_CHARS.saturating_sub(suffix.chars().count());
+    Some(format!("{}{suffix}", fit(&row, room)))
 }
 
 // ---------------------------------------------------------------- the bridge's call sites
@@ -535,7 +636,7 @@ impl ClaudeBridge {
             self.hub.counters.local += 1;
             out.push(ClaudeOut::ToChild { child, line: control_answer(rid, notification_ack()) });
             if ready {
-                self.hub_forward(Waiting { sid: sid.to_string(), rid: None, child, mcp_id: Value::Null }, &server.name, message, out);
+                self.hub_forward(Waiting { sid: sid.to_string(), rid: None, child, mcp_id: Value::Null }, &server.name, message, None, out);
             }
             return;
         }
@@ -559,13 +660,15 @@ impl ClaudeBridge {
             self.hub.counters.refused += 1;
             return out.push(ClaudeOut::ToChild { child, line: control_error(rid, "too many tool calls are waiting") });
         }
-        self.hub_forward(Waiting { sid: sid.to_string(), rid: Some(rid.to_string()), child, mcp_id: id }, &server.name, message, out);
+        // the link: paired only once the call is forwarded
+        let tool_use = self.hub.pair(sid, &server.name, message);
+        self.hub_forward(Waiting { sid: sid.to_string(), rid: Some(rid.to_string()), child, mcp_id: id }, &server.name, message, tool_use.as_deref(), out);
     }
 
-    fn hub_forward(&mut self, w: Waiting, server: &str, message: &Value, out: &mut Vec<ClaudeOut>) {
+    fn hub_forward(&mut self, w: Waiting, server: &str, message: &Value, tool_use: Option<&str>, out: &mut Vec<ClaudeOut>) {
         self.hub.next += 1;
         let client_id = format!("claude-mcp-{}", self.hub.next);
-        let params = to_client(&w.sid, server, message);
+        let params = to_client(&w.sid, server, message, tool_use);
         self.hub.waiting.insert(client_id.clone(), w);
         self.hub.counters.forwarded += 1;
         out.push(ClaudeOut::ToClient(json!({ "jsonrpc": "2.0", "id": client_id, "method": MCP_METHOD, "params": params })));

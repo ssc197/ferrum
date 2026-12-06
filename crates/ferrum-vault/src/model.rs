@@ -739,6 +739,11 @@ pub struct Connections {
     pub version: u32,
     #[serde(default)]
     pub templates: Vec<Template>,
+    /// Vault in Agent Mode as the file says it: the plain reflection of
+    /// `seal::Sealed::agent_mode`, shown and compared like every sealed setting. On only where
+    /// the sealed copy says on too (`seal::agent_mode_on`); absent: off (off is not written).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_mode: bool,
     #[serde(default)]
     pub instances: Vec<Instance>,
     #[serde(flatten)]
@@ -751,7 +756,7 @@ fn d_version() -> u32 {
 
 impl Default for Connections {
     fn default() -> Self {
-        Connections { version: 1, templates: Vec::new(), instances: Vec::new(), extra: Map::new() }
+        Connections { version: 1, templates: Vec::new(), agent_mode: false, instances: Vec::new(), extra: Map::new() }
     }
 }
 

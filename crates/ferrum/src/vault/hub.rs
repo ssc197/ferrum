@@ -30,7 +30,7 @@ use ferrum_agent::activity::TurnId;
 use ferrum_agent::bridge::claude::hub::{HubCell, HubServer, RESERVED_SERVER, VAULT_HUB_VERIFIED};
 use ferrum_agent::runtime::{McpEnd, McpReqId, PromptId};
 use ferrum_vault::hub::{self as vhub, Notice, Route, ToolCall};
-use ferrum_vault::service::{CardFacts, ChatMode, Command, Failure, HubCall, HubReply, Outcome, VaultState};
+use ferrum_vault::service::{CardFacts, ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, VaultState};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -83,9 +83,19 @@ fn why_not(wb: &Workbench) -> Option<&'static str> {
     if super::unlock::guest(wb) || wb.collab.host.is_some() {
         return Some(NOT_AVAILABLE);
     }
-    // Agent Mode: never, whatever the folder's trust
-    if crate::agent_mode::is_agent(wb) {
+    // Agent Mode: only while the user's Vault in Agent Mode is on, whatever the folder's trust
+    // The service checks it again at every call.
+    if crate::agent_mode::is_agent(wb) && !agent_mode_allowed(wb) {
         return Some(IN_AGENT_MODE);
+    }
+    // a chat without a project: never (connections are switched on per trusted folder, and a
+    // scratch folder is never trusted)
+    if wb.trust.scratch {
+        return Some(IN_SCRATCH);
+    }
+    // no folder: nothing could be on for it
+    if wb.workspace.is_none() {
+        return Some(NOT_AVAILABLE);
     }
     if !wb.is_trusted() {
         return Some(NOT_TRUSTED);
@@ -105,16 +115,28 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 }
 
 const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
-/// Why an Agent Mode window has no hub
+/// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
 pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
+/// Why a chat without a project (its scratch folder) has no hub.
+pub const IN_SCRATCH: &str = "chats without a project cannot use Ferrum's tools";
 const VAULT_OFF: &str = "Vault is turned off in Ferrum; the user can turn it on in the Extensions view";
 const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
 const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
 const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
 
+/// Vault in Agent Mode is on for this window's judgement: the last value an
+/// open vault gave in this run (`VaultUi::agent_mode_seen`) AND `connections.json` as the last
+/// snapshot read it. Nothing before the vault was first opened in this run. The service decides
+/// again at every call from the sealed copy and the file as they are then.
+pub fn agent_mode_allowed(wb: &Workbench) -> bool {
+    let c = super::ui(wb);
+    c.agent_mode_seen == Some(true) && c.snap.as_deref().is_some_and(|s| s.connections.agent_mode)
+}
+
 /// The servers a new Claude Code process gets: the `ferrum` server when [`attachment_enabled`],
-/// Vault on, Agents on, not a guest or collaboration window, not Agent Mode, the folder trusted, and Claude
-/// Code's safe launch in force; else none.
+/// Vault on, Agents on, not a guest or collaboration window, not Agent Mode unless Vault in Agent
+/// Mode is on, not a scratch folder, a folder open and trusted, and Claude Code's safe launch in
+/// force; else none.
 pub fn servers_for(wb: &Workbench) -> Vec<HubServer> {
     if why_not(wb).is_none() { vec![hub_server()] } else { Vec::new() }
 }
@@ -162,6 +184,9 @@ struct Call {
     /// The generation of the service it was sent to (`VaultUi::svc_epoch`): `svc` names a
     /// call only there.
     epoch: u64,
+    /// The window's mode when it was sent (the service holds it as that): an editor window's call
+    /// ends when the window enters Agent Mode.
+    window: HubWindow,
     /// The `HubCall`'s command id (what `HubCancel` names).
     svc: u64,
 }
@@ -260,6 +285,8 @@ fn hub(wb: &mut Workbench) -> &mut HubUi {
 /// `servers` what it was given, `folder` the key of the folder it was started in (kept also
 /// when the server is off: [`refresh_attachments`] may turn it on later).
 pub fn started(wb: &mut Workbench, conn: &str, cell: Option<HubCell>, servers: &[HubServer], folder: Option<String>) {
+    // a scratch folder has no key of its own for the hub: nothing is ever on for it
+    let folder = folder.filter(|_| !wb.trust.scratch);
     let h = hub(wb);
     match cell {
         Some(cell) => {
@@ -372,8 +399,9 @@ pub const TURN_LIMIT: u32 = 200;
 #[allow(clippy::too_many_arguments)]
 fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, arrived: Duration, turn: TurnId, id: Value, call: ToolCall) {
     let tool = Tool::of(&call);
-    // the key taken when the connection started (`started`), never the agent's
-    let folder = hub(wb).attached.get(conn).and_then(|a| a.folder.clone());
+    // the key taken when the connection started (`started`), never the agent's; none in a
+    // scratch folder
+    let folder = hub(wb).attached.get(conn).and_then(|a| a.folder.clone()).filter(|_| !wb.trust.scratch);
     // The vault is not open here: answered now, without starting the service (its `Load` is
     // the user's: an agent's call never reaches the key store) and without a prompt.
     let open = super::ui(wb).svc.is_some() && super::ui(wb).snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::Open));
@@ -396,7 +424,11 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
     }
     let mode = wb.agent.rt(conn).and_then(|rt| rt.session(session)).and_then(|s| s.mode.clone());
     let chat = format!("{conn}/{session}");
-    let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), turn: turn.0, folder: folder.clone(), mode: chat_mode(mode.as_deref()), tool: call };
+    // The window's mode now, when the call is sent (the one place a `HubCall` is built; never
+    // from the agent): the service refuses an Agent Mode window's call unless Vault in Agent Mode
+    // is on at that moment.
+    let window = if crate::agent_mode::is_agent(wb) { HubWindow::AgentMode } else { HubWindow::Editor };
+    let hc = HubCall { chat: chat.clone(), who: who(wb, conn, session), turn: turn.0, folder: folder.clone(), window, mode: chat_mode(mode.as_deref()), tool: call };
     let (c, s, rpc) = (conn.to_string(), session.to_string(), id.clone());
     let svc = super::send(wb, Command::HubCall(Box::new(hc)), move |wb, _cx, r| finished(wb, &c, &s, req, &rpc, tool, folder.as_deref(), turn.0, r));
     if svc == 0 {
@@ -411,7 +443,7 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
         h.turn_fetches.entry((conn.to_string(), turn.0)).or_insert((0, TURN_LIMIT)).0 += 1;
     }
     h.chats.insert(chat.clone());
-    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, write: false, request: None, epoch, svc });
+    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, write: false, request: None, epoch, window, svc });
 }
 
 /// The chat's notice row when a request of the agent held a stored key: no
@@ -936,6 +968,10 @@ const ENDED: Ending = Ending { label: CARD_ENDED, code: "cancelled", message: CA
 pub const AGENT_MODE_LABEL: &str = "Cancelled (the window switched to Agent Mode)";
 /// The window switched to Agent Mode: nothing of its card was sent.
 const AGENT_MODE_ENDING: Ending = Ending { label: AGENT_MODE_LABEL, code: "cancelled", message: "the window switched to Agent Mode in Ferrum; nothing was sent" };
+/// What a waiting card of an Agent Mode window says when Vault in Agent Mode went off
+pub const AGENT_MODE_OFF_LABEL: &str = "Cancelled (Vault was turned off for Agent Mode)";
+/// Vault in Agent Mode went off: nothing of its card was sent.
+const AGENT_MODE_OFF_ENDING: Ending = Ending { label: AGENT_MODE_OFF_LABEL, code: "cancelled", message: "Vault was turned off for Agent Mode in Ferrum; nothing was sent" };
 /// The user's Stop.
 const STOPPED: Ending = Ending { label: STOPPED_LABEL, code: "denied", message: STOPPED_BY_USER };
 /// The vault locked.
@@ -960,18 +996,9 @@ fn end_calls(wb: &mut Workbench, how: Ending, hit: impl Fn(&str, &str, bool) -> 
         keys.into_iter().filter_map(|k| h.calls.remove(&k).map(|c| (k, c))).collect()
     };
     for ((conn, req), call) in gone {
-        let message = match call.card {
-            // a waiting card ends with its call: answered here, never answerable again
-            Some(pid) => {
-                card_ends(wb, &conn, pid, how.label);
-                vhub::tool_error(&call.rpc_id, how.code, how.message)
-            }
-            None if call.write => vhub::tool_error(&call.rpc_id, "connection_lost", MAY_HAVE_BEEN_SENT),
-            None => cancelled(&call.rpc_id),
-        };
         // (also when the chat was never recorded: the service lets go of this call)
         cancel_in_service(wb, call.svc, call.epoch);
-        answer(wb, &conn, McpReqId(req), message);
+        end_one(wb, &conn, req, &call, how);
     }
     // the calls the turn's limit holds (never sent to the service)
     let held: Vec<((String, u64), Limited)> = {
@@ -984,6 +1011,37 @@ fn end_calls(wb: &mut Workbench, how: Ending, hit: impl Fn(&str, &str, bool) -> 
             card_ends(wb, &conn, pid, how.label);
         }
         answer(wb, &conn, McpReqId(req), vhub::tool_error(&l.rpc_id, how.code, how.message));
+    }
+}
+
+/// Answer call `req` of `call` (removed from `calls` already) as ended in Ferrum by `how`: its
+/// waiting card ends saying `how.label`; a call being decided or running is answered for what may
+/// have happened (an allowed write `connection_lost`, anything else `cancelled`).
+fn end_one(wb: &mut Workbench, conn: &str, req: u64, call: &Call, how: Ending) {
+    let message = match call.card {
+        // a waiting card ends with its call: answered here, never answerable again
+        Some(pid) => {
+            card_ends(wb, conn, pid, how.label);
+            vhub::tool_error(&call.rpc_id, how.code, how.message)
+        }
+        None if call.write => vhub::tool_error(&call.rpc_id, "connection_lost", MAY_HAVE_BEEN_SENT),
+        None => cancelled(&call.rpc_id),
+    };
+    answer(wb, conn, McpReqId(req), message);
+}
+
+/// The window is in Agent Mode: every call it sent while it was an editor window ends (a waiting
+/// card says the window switched to Agent Mode) and the service lets go of each (it holds them as
+/// an editor window's, and would judge them so). Its Agent Mode calls stay.
+fn end_editor_calls(wb: &mut Workbench) {
+    let gone: Vec<((String, u64), Call)> = {
+        let h = hub(wb);
+        let keys: Vec<(String, u64)> = h.calls.iter().filter(|(_, call)| call.window == HubWindow::Editor).map(|(k, _)| k.clone()).collect();
+        keys.into_iter().filter_map(|k| h.calls.remove(&k).map(|c| (k, c))).collect()
+    };
+    for ((conn, req), call) in gone {
+        cancel_in_service(wb, call.svc, call.epoch);
+        end_one(wb, &conn, req, &call, AGENT_MODE_ENDING);
     }
 }
 
@@ -1088,8 +1146,25 @@ pub fn vault_closed(wb: &mut Workbench) {
 /// then the runtime ends the rest (the ones Pause holds); a process told about it before keeps
 /// its messages carried to the app, which refuses each with the sentence that is true now.
 /// Runs on the UI thread before any later message is handled, so no call is answered under
-/// the old state.
+/// the old state. In Agent Mode no call the window sent as an editor window stays
+/// ([`end_editor_calls`]).
 pub fn refresh_attachments(wb: &mut Workbench) {
+    refresh(wb, false);
+}
+
+/// What agents get of Vault in Agent Mode changed ([`agent_mode_allowed`], from the snapshot hook
+/// of `vault::on_wake`): [`refresh_attachments`], and an Agent Mode window that loses the server
+/// because it went off ends its calls saying so. The service ends its own
+/// Agent Mode calls too; its waiting cards it drops silently, so the app's end them here.
+pub fn agent_mode_changed(wb: &mut Workbench) {
+    refresh(wb, true);
+}
+
+fn refresh(wb: &mut Workbench, choice: bool) {
+    let agent = crate::agent_mode::is_agent(wb);
+    if agent {
+        end_editor_calls(wb);
+    }
     let servers = servers_for(wb);
     let conns: Vec<String> = hub(wb).attached.keys().cloned().collect();
     for conn in conns {
@@ -1103,8 +1178,13 @@ pub fn refresh_attachments(wb: &mut Workbench) {
         };
         let names: Vec<String> = if told { vec![RESERVED_SERVER.to_string()] } else { Vec::new() };
         if lost {
-            // the window switched to Agent Mode: said so; anything else as Vault off
-            let how = if crate::agent_mode::is_agent(wb) { AGENT_MODE_ENDING } else { ENDED };
+            // Vault in Agent Mode went off: said so; the window switched to Agent Mode: said so;
+            // anything else as Vault off
+            let how = match (agent, choice && !agent_mode_allowed(wb)) {
+                (true, true) => AGENT_MODE_OFF_ENDING,
+                (true, false) => AGENT_MODE_ENDING,
+                (false, _) => ENDED,
+            };
             end_calls(wb, how, |c, _, _| c == conn);
         }
         crate::agent::with_rt(wb, &conn, |rt, _| {
@@ -1182,6 +1262,8 @@ pub fn dump(wb: &Workbench) -> Value {
     json!({
         "enabled": attachment_enabled(wb),
         "servers": servers_for(wb).len(),
+        // why none is attached now (a fixed sentence; null: it is)
+        "why": why_not(wb),
         "attached": h.attached.iter().filter(|(_, a)| a.on).map(|(k, _)| k).collect::<Vec<_>>(),
         "told": h.attached.iter().filter(|(_, a)| a.told).map(|(k, _)| k).collect::<Vec<_>>(),
         "notices": h.noticed.len(),

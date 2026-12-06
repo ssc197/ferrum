@@ -371,7 +371,8 @@ impl Default for EngineConfig {
 // ---------------------------------------------------------------------------------------
 // The engine.
 
-type Done = Box<dyn FnOnce(Result<Response, CallError>) + Send>;
+/// A call's result and its call-log entry (built whether or not the line was written).
+type Done = Box<dyn FnOnce(Result<Response, CallError>, LogEntry) + Send>;
 
 /// Work for a worker: one call, or a task of the vault service's (an OpenAPI document fetched
 /// or reduced: nothing slow on the service thread). Moved once: the size does not matter.
@@ -390,7 +391,10 @@ impl Job {
 
     fn run(self, engine: &Engine) {
         match self {
-            Job::Call { target, req, ctx, gate, done } => done(engine.call(&target, &req, &ctx, &*gate)),
+            Job::Call { target, req, ctx, gate, done } => {
+                let (result, entry) = engine.call_logged(&target, &req, &ctx, &*gate);
+                done(result, entry)
+            }
             Job::Task(f) => f(),
         }
     }
@@ -525,6 +529,12 @@ impl Engine {
 
     /// Run one call on this thread (a worker's; never the UI thread).
     pub fn call(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, gate: &dyn Gate) -> Result<Response, CallError> {
+        self.call_logged(target, req, ctx, gate).0
+    }
+
+    /// [`Engine::call`], with the call-log entry of the call (the vault service's record of a
+    /// hub call is built from it).
+    pub fn call_logged(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, gate: &dyn Gate) -> (Result<Response, CallError>, LogEntry) {
         let started = std::time::Instant::now();
         let mut logged_path = None;
         // The binding first: a target whose keys are not bound to its base reads none of
@@ -542,8 +552,8 @@ impl Engine {
         if let Err(e) = &mut result {
             masks.mask_error(e);
         }
-        self.write_log(target, req, ctx, &masks, logged_path, &result, started);
-        result
+        let entry = self.write_log(target, req, ctx, &masks, logged_path, &result, started);
+        (result, entry)
     }
 
     /// 6.2, the secret check and the sealed-base-URL and CA check, with no network: the
@@ -611,15 +621,29 @@ impl Engine {
 
     /// Write the call-log line of a call refused before it reached a worker (the answer of
     /// [`Engine::check`], or the caller's own refusal of the prepared request), as
-    /// [`Engine::call`] writes its own: the outcome's code, the path masked, never a body.
-    pub fn log_refused(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, e: &CallError) {
+    /// [`Engine::call`] writes its own: the outcome's code, the path masked, never a body. The
+    /// entry is returned, written or not.
+    pub fn log_refused(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, e: &CallError) -> LogEntry {
         let masks = match self.binding(target) {
             Ok(()) => self.masks(target),
             Err(_) => Masks { vault: self.masker(), pair: None },
         };
         let mut e = e.clone();
         masks.mask_error(&mut e);
-        self.write_log(target, req, ctx, &masks, None, &Err(e), std::time::Instant::now());
+        self.write_log(target, req, ctx, &masks, None, &Err(e), std::time::Instant::now())
+    }
+
+    /// The call-log entry [`Engine::log_refused`] would write for a call that ends with `e`
+    /// after its request was prepared (`path_and_query`), NOT written: the record of a hub call
+    /// the vault service ends itself (a cancel).
+    pub fn entry_of(&self, target: &Target, req: &AgentRequest, path_and_query: &str, e: &CallError) -> LogEntry {
+        let masks = match self.binding(target) {
+            Ok(()) => self.masks(target),
+            Err(_) => Masks { vault: self.masker(), pair: None },
+        };
+        let mut e = e.clone();
+        masks.mask_error(&mut e);
+        self.entry(target, req, &CallContext::default(), &masks, Some(path_and_query.to_string()), &Err(e), std::time::Instant::now())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -632,8 +656,32 @@ impl Engine {
         logged_path: Option<String>,
         result: &Result<Response, CallError>,
         started: std::time::Instant,
-    ) {
-        let Some(log) = &self.log else { return };
+    ) -> LogEntry {
+        let entry = self.entry(target, req, ctx, masks, logged_path, result, started);
+        let Some(log) = &self.log else { return entry };
+        // The call is not held back by its log line: the failure is kept
+        // for the Vault view, in words with no path, until a write succeeds again.
+        let failed = log.append(&target.template, &entry).err().map(|e| {
+            log::warn!("vault: the call log could not be written: {e}");
+            log_failure(&e)
+        });
+        *self.log_error.lock().unwrap_or_else(|p| p.into_inner()) = failed;
+        entry
+    }
+
+    /// The call-log entry of a call: every text masked, query values elided unless the
+    /// template keeps them, no path for a request refused for carrying a key.
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        &self,
+        target: &Target,
+        req: &AgentRequest,
+        ctx: &CallContext,
+        masks: &Masks,
+        logged_path: Option<String>,
+        result: &Result<Response, CallError>,
+        started: std::time::Instant,
+    ) -> LogEntry {
         // A request refused for carrying a key logs no path and no query: Ferrum's encoding of
         // the agent's text (base64's `+` and `/` as `%2B`, `%2F`) can hide a key from the mask.
         let path = if result.as_ref().is_err_and(|e| e.code == Code::SecretInRequest) {
@@ -648,7 +696,7 @@ impl Engine {
             Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
         };
         let reached = result.is_ok() || result.as_ref().is_err_and(|e| e.status.is_some());
-        let entry = LogEntry {
+        LogEntry {
             at: crate::log::now_utc(),
             connection: target.reference.clone(),
             method: request::printable(&req.method),
@@ -660,14 +708,7 @@ impl Engine {
             masked,
             who: masks.mask_text(&ctx.who).0,
             why: masks.mask_text(&ctx.why).0,
-        };
-        // The call is not held back by its log line: the failure is kept
-        // for the Vault view, in words with no path, until a write succeeds again.
-        let failed = log.append(&target.template, &entry).err().map(|e| {
-            log::warn!("vault: the call log could not be written: {e}");
-            log_failure(&e)
-        });
-        *self.log_error.lock().unwrap_or_else(|p| p.into_inner()) = failed;
+        }
     }
 
     /// The checks [`Engine::check`] and [`Engine::call`] share (one grammar): the prepared
@@ -934,6 +975,18 @@ impl Engine {
         ctx: CallContext,
         gate: Arc<dyn Gate>,
         done: impl FnOnce(Result<Response, CallError>) + Send + 'static,
+    ) {
+        self.submit_logged(target, req, ctx, gate, move |r, _| done(r));
+    }
+
+    /// [`Engine::submit`], `done` getting the call's call-log entry too.
+    pub fn submit_logged(
+        self: &Arc<Self>,
+        target: Target,
+        req: AgentRequest,
+        ctx: CallContext,
+        gate: Arc<dyn Gate>,
+        done: impl FnOnce(Result<Response, CallError>, LogEntry) + Send + 'static,
     ) {
         self.queue(Job::Call { target, req, ctx, gate, done: Box::new(done) });
     }

@@ -36,7 +36,7 @@ const STAGE: &str = "catalogs/catalog/stage";
 const NOT_UNDER: &str = "the document URL is not under this connection's base URL";
 const TOO_LARGE: &str = "The OpenAPI document is larger than 16 MiB.";
 const NOT_JSON: &str = "Ferrum reads OpenAPI documents in JSON. Convert this one to JSON first.";
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 const USERINFO: &str = "the document URL may not contain a user name or password";
 const PLAIN_HTTP: &str = "plain http is allowed only for localhost or a loopback address, unless the template allows it";
 const SECRET_IN_URL: &str = "the document URL contains a stored secret";
@@ -232,7 +232,7 @@ impl Fx {
     }
 
     fn hub(&mut self, name: &str, args: Value) -> HubReply {
-        let call = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool(name, args) }; // The new turn member
+        let call = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool(name, args) }; // The new turn member (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(call))) {
             Ok(Outcome::Hub(r)) => r,
             other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),

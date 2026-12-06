@@ -67,6 +67,15 @@ pub struct VaultUi {
     /// The vault was replaced by Start Over in another window and has not opened here since
     /// (the banner says so instead of "The vault is locked.").
     pub elsewhere: bool,
+    /// Vault in Agent Mode as the last snapshot of an open vault gave it in this run
+    /// (`Snapshot::agent_mode` when `Some`): None until the
+    /// vault was first open, and again once the service that gave it stopped. What the app judges
+    /// Agent Mode windows by ([`hub::agent_mode_allowed`]), with the file now; the service checks
+    /// the copy and the file again at every call.
+    pub agent_mode_seen: Option<bool>,
+    /// Where the Vault in Agent Mode row and its switch were painted last, and whether the row was
+    /// the view's selection (the dump's `/vault/agentMode`).
+    pub agent_mode_painted: Option<(ferrum_gfx::Rect, ferrum_gfx::Rect, bool)>,
     /// Switches turned off while the vault was locked: (folder, template). Their copy follows
     /// at the next unlock; until then the template says so. Cleared when the vault opens.
     pub off_locked: std::collections::BTreeSet<(String, String)>,
@@ -259,6 +268,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         st(wb).events += 1;
         match ev {
             Event::Snapshot(s) => {
+                // what agents in Agent Mode get, before this snapshot
+                let allowed = hub::agent_mode_allowed(wb);
                 // Each notice once per run (the service's list only grows).
                 let new: Vec<String> = s.notices.iter().skip(st(wb).notices_shown).cloned().collect();
                 let c = st(wb);
@@ -269,14 +280,30 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 }
                 let was_open = c.snap.as_deref().is_some_and(|o| matches!(o.vault, VaultState::Open));
                 let closed = was_open && !matches!(s.vault, VaultState::Open);
+                // the choice as an open vault gives it (a locked one says nothing about it)
+                if s.agent_mode.is_some() {
+                    c.agent_mode_seen = s.agent_mode;
+                }
                 c.snap = Some(s);
                 // locked (or closed): the cards waiting for the user end, truthfully
                 if closed {
                     hub::vault_closed(wb);
                 }
+                // Vault in Agent Mode turned on or off for agents (here, in another window, by
+                // an edit of the file): the attachments follow at once, and an Agent Mode window's
+                // calls end when it went off
+                if hub::agent_mode_allowed(wb) != allowed {
+                    hub::agent_mode_changed(wb);
+                }
                 forms::on_snapshot(wb);
-                for n in new {
+                // a Restore's notices replace the last Restore's, as written
+                let restored = new.iter().any(|n| n.starts_with(ferrum_vault::service::RESTORED));
+                let (theirs, rest): (Vec<String>, Vec<String>) = new.into_iter().partition(|n| restored && actions::is_restore_notice(n));
+                for n in rest {
                     wb.notify(Level::Warning, &n);
+                }
+                if restored {
+                    actions::show_restore_notices(wb, &theirs);
                 }
             }
             Event::Finished { id, result } => {
@@ -284,6 +311,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     then(wb, cx, result);
                 }
             }
+            Event::HubRecord { .. } => {}
             Event::TestProgress { run, done, total, failed } => testing::on_progress(wb, run, done, total, failed),
         }
     }
@@ -633,6 +661,7 @@ fn stopped() -> Failure {
 /// it once, and end every command in flight with that failure so no run, import or prompt
 /// stays in progress.
 fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
+    let allowed = hub::agent_mode_allowed(wb);
     let waiting = stop(st(wb));
     fail(wb, &stopped());
     for then in waiting {
@@ -640,6 +669,10 @@ fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
     }
     // what still waits for the user (cards) ends with it: nothing goes to the next service
     hub::service_gone(wb);
+    // Vault in Agent Mode is not known any more (the next service's open vault says it again)
+    if allowed {
+        hub::agent_mode_changed(wb);
+    }
 }
 
 /// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
@@ -650,6 +683,8 @@ fn stop(c: &mut VaultUi) -> Vec<Pending> {
     // The next service starts from what its own `Load` says: an old `Open` must not let a
     // command skip the unlock prompt.
     c.snap = None;
+    // nor an old Vault in Agent Mode let an Agent Mode window have the hub before its vault opens
+    c.agent_mode_seen = None;
     c.loaded = false;
     c.stop_shown = false;
     let mut waiting: Vec<(u64, Pending)> = c.pending.drain().collect();
@@ -733,6 +768,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "logError": snap.and_then(|s| s.log_error.clone()),
         "counts": counts_json(snap),
         "folder": actions::dump_folder(wb),
+        "agentMode": actions::dump_agent_mode(wb),
         "error": c.error,
         "tree": tree::dump(wb),
         "form": forms::dump(wb),
@@ -803,7 +839,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -815,7 +851,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices }; // The new Snapshot field
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // The new Snapshot field
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -837,7 +873,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }

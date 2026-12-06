@@ -310,6 +310,41 @@ fn nonce_changes_on_every_write() {
     }
 }
 
+/// A write whose file landed but whose stamp cannot be read afterwards is a
+/// write that worked: Ok, this handle holds what the file holds, its next write and reload behave
+/// as after any write, and a change another process makes right after is still seen and kept.
+#[test]
+fn a_landed_write_whose_stamp_cannot_be_read_is_a_write() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut a = VaultFile::create(d.path(), NewKey::KeyStore(&ks)).unwrap();
+    test_after_landing(d.path(), Some(AfterLanding::StampUnreadable));
+    a.apply(vec![set("mcp:first", "value-one")]).expect("a landed write is a write");
+    let on_disk = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    assert_eq!(a.generation(), on_disk.generation(), "the handle holds what the file holds");
+    assert_eq!(a.get(&id("mcp:first")).unwrap().expose(), "value-one");
+    // the unknown stamp: the next reload reads the file again, and finds its own write
+    assert!(a.reload_if_changed().unwrap(), "read again, never taken as unchanged");
+    assert_eq!(a.generation(), on_disk.generation());
+    assert!(!a.reload_if_changed().unwrap(), "known again after that read");
+    // another stamp failure, then a change by another process right after: seen, and kept by
+    // this handle's next write
+    test_after_landing(d.path(), Some(AfterLanding::StampUnreadable));
+    a.apply(vec![set("mcp:second", "value-two")]).unwrap();
+    let mut b = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    b.apply(vec![set("mcp:from-b", "value-by-b")]).unwrap();
+    assert!(a.reload_if_changed().unwrap(), "the other process's change is seen");
+    assert_eq!(a.get(&id("mcp:from-b")).unwrap().expose(), "value-by-b");
+    test_after_landing(d.path(), Some(AfterLanding::StampUnreadable));
+    a.apply(vec![set("mcp:third", "value-three")]).unwrap();
+    b.apply(vec![set("mcp:from-b-2", "second-by-b")]).unwrap();
+    a.apply(vec![set("mcp:fourth", "value-four")]).unwrap();
+    let c = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+    for k in ["mcp:first", "mcp:second", "mcp:from-b", "mcp:third", "mcp:from-b-2", "mcp:fourth"] {
+        assert!(c.get(&id(k)).is_some(), "{k} lost");
+    }
+}
+
 #[test]
 fn reload_on_a_changed_file() {
     let d = tempfile::tempdir().unwrap();

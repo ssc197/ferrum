@@ -1946,6 +1946,10 @@ impl ClaudeBridge {
         let Some(blocks) = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else { return };
         let results = blocks.iter().filter(|b| str_of(b, "type") == Some("tool_result")).count();
         let structured = if results == 1 { v.get("tool_use_result").filter(|x| x.is_object()) } else { None };
+        // results past the blocks read below end no tool use one by one: all of them end
+        if blocks.len() > 512 {
+            self.hub.drop_unpaired(sid);
+        }
         let Some(s) = self.sessions.get(sid) else { return };
         for b in blocks.iter().take(512) {
             if str_of(b, "type") != Some("tool_result") {
@@ -2053,7 +2057,7 @@ impl ClaudeBridge {
     fn child_gone(&mut self, child: ChildId, why: String) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let Some(sid) = self.children.remove(&child) else { return out };
-        self.hub.end_child(child, &mut out);
+        self.hub.end_child(child, &sid, &mut out);
         if self.closing.remove(&child).is_some() {
             // a closed process is gone (expected): its slot is free, its session may resume
             self.start_waiting(&mut out);

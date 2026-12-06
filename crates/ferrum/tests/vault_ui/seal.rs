@@ -145,7 +145,7 @@ fn the_row_names_settings_and_the_review_shows_both_values() {
         assert!(!text.contains("://") && !text.contains("example"), "a row shows a URL: {text}");
     }
     let b = state(&e, "b.json");
-    assert_eq!(b["modal"]["buttons"], json!(["Confirm", "Cancel"]));
+    assert_eq!(b["modal"]["buttons"], json!(["Confirm", "Restore", "Cancel"])); // (Restore is offered beside Confirm)
     assert_eq!(b["modal"]["default"], "Cancel");
     let d = details(&e, "b.json");
     let at = d.iter().position(|t| t == "catalogs: base URL").unwrap_or_else(|| panic!("{d:#?}"));
@@ -557,7 +557,7 @@ fn confirming_a_removal_says_so_and_is_not_the_default() {
     let a = state(&e, "a.json");
     let d = details(&e, "a.json");
     let at = d.iter().position(|t| t.starts_with(STAGE)).unwrap_or_else(|| panic!("{d:#?}"));
-    assert!(d[at..].iter().any(|t| t == "its saved keys will be removed"), "{d:#?}");
+    assert!(d[at..].iter().any(|t| t == "Confirm: removed, with its saved keys."), "{d:#?}"); // (what Confirm does is the dialog's own line beside Restore's)
     assert_eq!(a["modal"]["default"], "Cancel");
     assert!(a["modal"]["irreversible"].as_array().unwrap().iter().any(|b| b == "Confirm"), "{}", a["modal"]);
     // Enter did not confirm
@@ -673,7 +673,7 @@ fn a_bound_confirm_with_a_digest_opens_the_list_and_confirms_nothing() {
     );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(state(&e, "b.json")["modal"]["buttons"], json!(["Confirm", "Cancel"]), "the list is shown");
+    assert_eq!(state(&e, "b.json")["modal"]["buttons"], json!(["Confirm", "Restore", "Cancel"]), "the list is shown"); // (Restore is offered beside Confirm)
     assert_eq!(drift(&e, "c.json"), shown, "nothing was confirmed");
     assert_eq!(drift_row(&e, "c.json"), CHANGED_ROW);
     #[cfg(not(windows))]
@@ -871,7 +871,7 @@ fn a_bound_turn_on_only_opens_the_guarded_question() {
 /// do not.
 #[test]
 fn the_template_details_say_agent_mode_cannot_use_connections() {
-    const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections.";
+    const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it."; // (the sentence says how to allow it)
     let template_details = |e: &Env, name: &str| -> Vec<String> {
         rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
     };
@@ -912,10 +912,11 @@ fn review_shows_the_dangerous_rows_first_and_confirms_only_after_its_end() {
         }
     });
     let s = format!(
-        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}advance 500\nkey tab\nkey enter\nsettle\n{}advance 500\nkey tab\nkey enter\nsettle\nadvance 500\nkey end\nsettle\nkey end\nsettle\n{}advance 500\nkey tab\nsettle\n{}key enter\nwait-for 15000 /vault/drift == []\n",
+        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}advance 500\nkey tab\nkey enter\nsettle\n{}advance 500\nkey tab\nkey enter\nsettle\nadvance 500\n{}{}advance 500\nkey tab\nsettle\n{}key enter\nwait-for 15000 /vault/drift == []\n", // (each row has two more lines, so the list is paged through instead of End twice)
         unlock(),
         dump(&e, "a.json"),
         dump(&e, "b.json"),
+        pages(10), // (the list is paged through)
         dump(&e, "c.json"),
         dump(&e, "d.json")
     );
@@ -930,7 +931,7 @@ fn review_shows_the_dangerous_rows_first_and_confirms_only_after_its_end() {
     assert_eq!(a["modal"]["message"], "10 settings changed outside Ferrum: 1 changes where keys are sent or what is allowed");
     assert_eq!(painted("a.json").first().map(String::as_str), Some("zeta: base URL"), "the base URL row is painted first: {:?}", painted("a.json"));
     assert!(a["modal"]["summary"]["maxScroll"].as_u64().unwrap() > 0, "the list does not fit: the test needs a scroll");
-    assert_eq!(a["modal"]["enabled"], json!([false, true]), "Confirm is disabled before the end");
+    assert_eq!(a["modal"]["enabled"], json!([false, false, true]), "Confirm is disabled before the end"); // (Restore is offered beside Confirm)
     // Tab + Enter before the end: nothing (the dialog stays, nothing sealed)
     let b = state(&e, "b.json");
     assert!(b["modal"].is_object(), "the dialog is still open");
@@ -940,7 +941,7 @@ fn review_shows_the_dangerous_rows_first_and_confirms_only_after_its_end() {
     assert_ne!(b["vault"]["drift"], json!([]));
     // scrolled to the end: enabled, still never by Enter
     let c = state(&e, "c.json");
-    assert_eq!((c["modal"]["summary"]["seenEnd"].clone(), c["modal"]["enabled"].clone()), (json!(true), json!([true, true])));
+    assert_eq!((c["modal"]["summary"]["seenEnd"].clone(), c["modal"]["enabled"].clone()), (json!(true), json!([true, true, true]))); // (Restore is offered beside Confirm)
     // the keyboard path: Tab reaches the enabled Confirm, and Enter (after the guard) confirms
     // (the coordinator's ruling: a keyboard-only user can confirm once the end was shown)
     let d = state(&e, "d.json");
@@ -991,6 +992,46 @@ fn a_form_opened_on_a_put_back_edit_offers_to_close() {
     assert_eq!(copy_of(&e).unwrap().templates["catalogs"].description, "Catalog services", "nothing was saved");
 }
 
+/// A Quick Input flow has no form to close. Its save, refused because
+/// the copy's entry changed while the step was open, says the settings changed and to start
+/// again; never the sentence written for forms.
+#[cfg(not(windows))]
+#[test]
+fn a_stale_quick_input_save_says_to_start_again() {
+    const FLOW_STALE: &str = "The settings of this connection changed while this step was open. Nothing was saved; start again.";
+    const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
+    let edited = |e: &Env| {
+        let mut c = connections_json(e);
+        c["instances"][0]["label"] = json!("Edited outside");
+        c
+    };
+    // the list the outside edit makes (the same files in a second environment), for its digest
+    let first = env();
+    seed_stage(&first);
+    edit_conns(&first, |c| c["instances"][0]["label"] = json!("Edited outside"));
+    let (code, out) = run(&first, &format!("{SHOWN}{}{PAINTED}{DRIFTED}settle\n{}", unlock(), dump(&first, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let shown = drift(&first, "a.json");
+    assert!(!shown.is_empty(), "the label edit is a change");
+    let e = env();
+    seed_stage(&e);
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"pick\"\n{}cmd vault.refresh\n{DRIFTED}{}wait-for 15000 /vault/drift == []\nsettle\nwait-for 5000 /quickInput/mode == \"pick\"\ntext Done\nkey enter\nwait-for 15000 /notifications/0 != null\nsettle\n{}",
+        unlock(),
+        cmd("vault.edit", json!({"key": format!("i:{STAGE}")})),
+        write_conns_line(&e, &edited(&e)),
+        cmd("vault.test.confirmSettings", json!({"seen": seal::drift_digest(&shown)})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let notes: Vec<String> = a["notifications"].as_array().into_iter().flatten().map(|n| n.as_str().unwrap_or_default().to_string()).collect();
+    assert!(notes.iter().any(|n| n == FLOW_STALE), "the flow's own sentence: {notes:?}");
+    assert!(!notes.iter().any(|n| n == FORM_STALE), "never the form's: {notes:?}");
+    assert_eq!(a["modal"], Value::Null, "no Close Form question: there is no form");
+}
+
 
 /// 20 templates, each base URL edited in the file: 20 dangerous rows, more than one screen.
 fn twenty_edited_bases(e: &Env) {
@@ -1021,9 +1062,9 @@ fn the_end_key_alone_does_not_enable_confirm() {
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(a["modal"]["summary"]["seenEnd"], false, "the middle was never painted");
-    assert_eq!(a["modal"]["enabled"], json!([false, true]));
+    assert_eq!(a["modal"]["enabled"], json!([false, false, true])); // (Restore is offered beside Confirm)
     let p = a["modal"]["summary"]["progress"].as_str().unwrap_or_default().to_string();
-    assert!(p.starts_with("Read to the end to confirm: ") && p.ends_with(" of 20 settings seen."), "{p}");
+    assert!(p.starts_with("Read to the end to confirm or restore: ") && p.ends_with(" of 20 settings seen."), "{p}"); // (the line names both answers)
     let b = state(&e, "b.json");
     assert!(b["modal"].is_object(), "nothing was confirmed");
     assert_ne!(b["vault"]["drift"], json!([]));
@@ -1036,12 +1077,627 @@ fn scrolling_through_every_row_enables_confirm() {
     for by_keys in [true, false] {
         let e = env();
         twenty_edited_bases(&e);
-        let walk: String = if by_keys { "key down\nsettle\n".repeat(30) } else { "scroll-at /modal/summary/listRect 20\nsettle\n".repeat(40) };
+        let walk: String = if by_keys { "key down\nsettle\n".repeat(70) } else { "scroll-at /modal/summary/listRect 20\nsettle\n".repeat(80) }; // (each row has two more lines, the answers')
         let answer = if by_keys { "advance 500\nkey tab\nadvance 500\nkey enter\n" } else { "advance 500\nclick-at /modal/rects/0\n" };
         let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\n{walk}{}{answer}wait-for 15000 /vault/drift == []\n", unlock(), dump(&e, "a.json"));
         let (code, out) = run(&e, &s);
         assert_eq!(code, 0, "by keys {by_keys}: {out}");
         let a = state(&e, "a.json");
-        assert_eq!((a["modal"]["summary"]["seenEnd"].clone(), a["modal"]["enabled"].clone()), (json!(true), json!([true, true])), "by keys {by_keys}");
+        assert_eq!((a["modal"]["summary"]["seenEnd"].clone(), a["modal"]["enabled"].clone()), (json!(true), json!([true, true, true])), "by keys {by_keys}"); // (Restore is offered beside Confirm)
     }
+}
+
+// ------------------------------------------------------------------ Restore
+
+const RESTORED: &str = "Restored the confirmed settings.";
+const STALE: &str = "The files changed again. Review them once more.";
+/// Opens the view's Restore list (what its second link runs) and waits for it.
+const RESTORE_LIST: &str = "cmd vault.restoreSettings {}\nwait-for 5000 /modal/message contains \"Restore the confirmed settings?\"\nsettle\n";
+/// Pages through a list of up to about 300 lines.
+fn pages(n: usize) -> String {
+    "key pagedown\nsettle\n".repeat(n)
+}
+
+/// The rows of the dump `name`'s dialog that were painted in its last paint: (index, text).
+fn painted_rows(e: &Env, name: &str) -> Vec<(usize, String)> {
+    let m = &state(e, name)["modal"];
+    let d = m["summary"]["details"].as_array().cloned().unwrap_or_default();
+    m["summary"]["paintedRows"].as_array().into_iter().flatten().filter_map(|i| i.as_u64()).map(|i| (i as usize, d.get(i as usize).and_then(|r| r["text"].as_str()).unwrap_or_default().to_string())).collect()
+}
+
+/// The vault's copy changed with the library (outside Windows), as the app would have sealed it.
+#[cfg(not(windows))]
+fn reseal(e: &Env, f: impl FnOnce(&mut Sealed)) {
+    use ferrum_vault::secret::SecretValue;
+    use ferrum_vault::vault_file::{Unlock, VaultFile};
+    let dir = VaultDir::open(&e.cfg, &MemoryKeyStore::new()).expect("the vault directory");
+    let pass = SecretValue::from_str_copy(PASS);
+    let mut v = VaultFile::open(dir.root(), Unlock::Passphrase(&pass)).expect("open the vault");
+    let mut c = v.sealed().cloned().unwrap_or_default();
+    f(&mut c);
+    v.apply_sealed(Vec::new(), Some(c)).expect("the vault write");
+}
+
+/// The base URLs `connections.json` holds, by template.
+fn bases(e: &Env) -> Vec<String> {
+    connections_json(e)["templates"].as_array().unwrap().iter().map(|t| t["base_url"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// The view's second link restores: 20 base-URL edits; Restore is disabled until every row was
+/// painted (End alone does not), then a click after its guard writes the confirmed bases back.
+#[test]
+fn restore_from_the_view_discards_the_outside_edit() {
+    let e = env();
+    twenty_edited_bases(&e);
+    let (code, out) = run(&e, &format!("{SHOWN}{}{PAINTED}{DRIFTED}settle\n{}", unlock(), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let list = rows(&e, "a.json");
+    let at = list.iter().position(|r| r["key"] == "link:vault.restoreSettings").unwrap_or_else(|| panic!("the second link: {list:#?}"));
+    assert_eq!(list[at]["label"], "Restore Confirmed Settings...");
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}settle\nclick-at /vault/tree/list/{at}/rect\nwait-for 5000 /modal/message contains \"Restore the confirmed settings?\"\nsettle\nadvance 500\nkey end\nsettle\n{}advance 500\nclick-at /modal/rects/0\nsettle\n{}key home\nsettle\n{}{}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\nsettle\n{}",
+        unlock(),
+        dump(&e, "b.json"),
+        dump(&e, "c.json"),
+        pages(30),
+        dump(&e, "d.json"),
+        dump(&e, "f.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!(b["modal"]["message"], "Restore the confirmed settings? 20 settings changed outside Ferrum will be discarded.");
+    assert_eq!(b["modal"]["buttons"], json!(["Restore", "Cancel"]));
+    assert_eq!(b["modal"]["default"], "Cancel");
+    assert_eq!(b["modal"]["enabled"], json!([false, true]), "End alone does not enable Restore");
+    let p = b["modal"]["summary"]["progress"].as_str().unwrap_or_default();
+    assert!(p.starts_with("Read to the end to restore: ") && p.ends_with(" of 20 settings seen."), "{p}");
+    assert!(state(&e, "c.json")["modal"].is_object(), "a click on the disabled Restore answers nothing");
+    assert_eq!(state(&e, "d.json")["modal"]["enabled"], json!([true, true]), "every row painted");
+    let f = state(&e, "f.json");
+    assert!(f["notifications"].as_array().unwrap().iter().any(|n| n == RESTORED), "{}", f["notifications"]);
+    assert!(bases(&e).iter().all(|b| *b == format!("{ORIGIN}/p/{{project}}/{{env}}")), "the confirmed bases: {:?}", bases(&e));
+    assert!(drift_row(&e, "f.json").is_empty(), "the row is gone");
+    let backups: Vec<String> = std::fs::read_dir(vault_dir(&e).join("discarded")).unwrap().flatten().map(|d| d.file_name().to_string_lossy().to_string()).collect();
+    assert!(backups.iter().any(|n| n.starts_with("connections-")), "the files as they were are kept: {backups:?}");
+}
+
+/// Review and confirm offers Restore beside Confirm: both wait for the list, Cancel is the
+/// default, and Restore answers it.
+#[test]
+fn the_review_offers_restore_beside_confirm() {
+    let e = env();
+    twenty_edited_bases(&e);
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}advance 500\n{}{}advance 500\nclick-at /modal/rects/1\nwait-for 15000 /vault/drift == []\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json"),
+        pages(30),
+        dump(&e, "b.json"),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["buttons"], json!(["Confirm", "Restore", "Cancel"]));
+    assert_eq!(a["modal"]["default"], "Cancel");
+    assert_eq!(a["modal"]["enabled"], json!([false, false, true]), "both wait for the list");
+    assert!(a["modal"]["irreversible"].as_array().unwrap().is_empty(), "{}", a["modal"]);
+    let p = a["modal"]["summary"]["progress"].as_str().unwrap_or_default();
+    assert!(p.starts_with("Read to the end to confirm or restore: "), "{p}");
+    assert_eq!(state(&e, "b.json")["modal"]["enabled"], json!([true, true, true]));
+    assert!(state(&e, "c.json")["notifications"].as_array().unwrap().iter().any(|n| n == RESTORED));
+    assert!(bases(&e).iter().all(|b| *b == format!("{ORIGIN}/p/{{project}}/{{env}}")), "Restore answered: {:?}", bases(&e));
+    #[cfg(not(windows))]
+    assert_eq!(copy_of(&e).unwrap().templates["a00"].base_url, format!("{ORIGIN}/p/{{project}}/{{env}}"), "the copy is unchanged");
+}
+
+/// The fixed lines every row kind of a drift list gets in the Review: (row, Confirm, Restore).
+#[cfg(not(windows))]
+fn each_kind(e: &Env) -> Vec<(String, String, String)> {
+    let ws = e.ws.to_string_lossy().to_string();
+    let ca = e.root.join("ca.pem");
+    std::fs::write(&ca, b"the CA the user confirmed").unwrap();
+    let mut orders = catalogs_template(ORIGIN);
+    orders.name = "orders".into();
+    orders.has_projects = false;
+    orders.base_url = format!("{ORIGIN}/o/{{env}}");
+    orders.ca_file = Some(ca.display().to_string());
+    seed(e, &[catalogs_template(ORIGIN), orders], &[(STAGE, &PAIR), ("catalogs/catalog/tst", &PAIR)]);
+    let ca_path = ca.display().to_string();
+    let ws2 = ws.clone();
+    reseal(e, move |c| {
+        c.ca.insert(ca_path, ferrum_vault::openapi::sha256_hex(b"the CA the user confirmed"));
+        c.folders.insert(ws2, seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    });
+    // folders.json: the switch, not the grant; a switch only the file has
+    let mut f = Folders::default();
+    f.set_on(&ws, "catalogs", true);
+    f.set_on("/elsewhere", "catalogs", true);
+    VaultDir::open(&e.cfg, &MemoryKeyStore::new()).unwrap().save_folders(&f).unwrap();
+    std::fs::write(&ca, b"the CA an attacker put there").unwrap();
+    edit_conns(e, |c| {
+        let t = c["templates"].as_array_mut().unwrap();
+        t[0]["base_url"] = json!("http://127.0.0.1:7/p/{project}/{env}");
+        t[1]["openapi"] = json!({"source": "", "sha256": "ab".repeat(32)});
+        let mut towns = t[1].clone();
+        towns["name"] = json!("towns");
+        towns["ca_file"] = Value::Null;
+        towns["openapi"] = Value::Null;
+        t.push(towns);
+        let i = c["instances"].as_array_mut().unwrap();
+        i.retain(|x| !x.to_string().contains("\"tst\""));
+    });
+    let grant = format!("folder \"{ws}\": read grant catalogs/*/stage");
+    [
+        ("catalogs/catalog/tst: instance", "Confirm: removed, with its saved keys.", "Restore: written back."),
+        ("towns: base URL", "Confirm: adopted.", "Restore: removed from the files."),
+        ("folder \"/elsewhere\": catalogs switch", "Confirm: removed.", "Restore: removed."),
+        ("catalogs: folder switches", "Confirm: switches for catalogs turned off, and the previous keys of the connections it moves are forgotten.", "Restore: the switches stay as they are."), // (the moved-base Restore line says what stays) (the Confirm line says the previous keys go)
+        (grant.as_str(), "Confirm: removed.", "Restore: written back."),
+        ("orders: CA file content", "Confirm: the CA file as it is now is trusted.", "Restore: cannot bring this file back. Put the file back, or confirm it."),
+        ("orders: OpenAPI document", "Confirm: the document with the new digest is used.", "Restore: the confirmed digest is written back. It cannot bring the document back: one that does not match is not used until it is attached again."),
+        ("catalogs: base URL", "Confirm: the value in the files (right of the arrow) is used.", "Restore: the confirmed value (left of the arrow) is written back."),
+    ]
+    .iter()
+    .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+    .collect()
+}
+
+/// Each row of the Review says, in Ferrum's own marked lines, what Confirm does and what
+/// Restore does to it, read from what was painted.
+#[cfg(not(windows))]
+#[test]
+fn every_row_says_what_each_answer_does() {
+    let e = env();
+    let want = each_kind(&e);
+    let mut s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}advance 500\n", unlock());
+    for k in 0..12 {
+        s += &dump(&e, &format!("p{k}.json"));
+        s += &pages(1);
+    }
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let details = state(&e, "p0.json")["modal"]["summary"]["details"].as_array().cloned().unwrap();
+    let mut painted = std::collections::BTreeSet::new();
+    for k in 0..12 {
+        painted.extend(painted_rows(&e, &format!("p{k}.json")).into_iter().map(|(i, _)| i));
+    }
+    for (row, confirm, restore) in &want {
+        let at = details.iter().position(|d| d["text"] == row.as_str() && d["heading"] == true).unwrap_or_else(|| panic!("no row {row}: {details:#?}"));
+        let end = details.iter().skip(at + 1).position(|d| d["heading"] == true).map_or(details.len(), |n| at + 1 + n);
+        let lines: Vec<(&str, bool)> = details[at + 1..end].iter().map(|d| (d["text"].as_str().unwrap_or_default(), d["answer"] == true)).collect();
+        assert!((at..end).all(|i| painted.contains(&i)), "{row} ({at}..{end} of {}) was painted whole: {painted:?}", details.len());
+        assert!(lines.contains(&(confirm.as_str(), true)), "{row}: {confirm} as the dialog's own line: {lines:#?}");
+        assert!(lines.contains(&(restore.as_str(), true)), "{row}: {restore} as the dialog's own line: {lines:#?}");
+        assert_eq!(lines.iter().filter(|l| l.1).count(), 2, "{row}: one line per answer: {lines:#?}");
+        // no sentence of one answer is shown as a fact of the row
+        assert!(!lines.iter().any(|l| !l.1 && (l.0 == "its saved keys will be removed" || l.0.contains("will be turned off"))), "{row}: {lines:#?}");
+    }
+    // a value of the files is never the dialog's line, whatever it says
+    assert!(details.iter().filter(|d| d["answer"] == true).all(|d| d["indent"] == 1 && d["heading"] == false));
+}
+
+/// A missing folders.json (the copy holds a switch and a grant): its row says both answers.
+#[cfg(not(windows))]
+#[test]
+fn the_missing_file_row_says_what_each_answer_does() {
+    let e = env();
+    seed_stage(&e);
+    let ws = e.ws.to_string_lossy().to_string();
+    reseal(&e, move |c| {
+        c.folders.insert(ws, seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    });
+    let _ = std::fs::remove_file(folders_path(&e));
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let p: Vec<String> = painted_rows(&e, "a.json").into_iter().map(|(_, t)| t).collect();
+    let at = p.iter().position(|t| t == "folders.json is missing").unwrap_or_else(|| panic!("{p:#?}"));
+    assert_eq!(at, 0, "first: {p:#?}");
+    assert!(p.contains(&"Confirm: every folder switch and read grant is removed.".to_string()), "{p:#?}");
+    assert!(p.contains(&"Restore: the read grants are written back (each has its own row); the folder switches stay off until you turn them on again.".to_string()), "{p:#?}");
+}
+
+/// A file that cannot be read: Confirm cannot succeed, so the list offers Restore · Cancel only;
+/// its row comes first and says what Restore writes; Restore writes the file again.
+#[test]
+fn an_unreadable_file_offers_restore_only() {
+    let e = env();
+    seed_stage(&e);
+    std::fs::write(vault_dir(&e).join("connections.json"), b"{ not json").unwrap();
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}settle\n{}cmd vault.confirmSettings {{}}\nwait-for 5000 /modal != null\nsettle\n{}{}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        pages(10),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = rows(&e, "a.json");
+    assert!(a.iter().any(|r| r["key"] == "link:vault.restoreSettings"), "{a:#?}");
+    let b = state(&e, "b.json");
+    assert_eq!(b["modal"]["buttons"], json!(["Restore", "Cancel"]), "Confirm is not offered");
+    assert!(b["modal"]["message"].as_str().unwrap().starts_with("Restore the confirmed settings? "), "{}", b["modal"]["message"]);
+    let p: Vec<String> = painted_rows(&e, "b.json").into_iter().map(|(_, t)| t).collect();
+    assert_eq!(p.first().map(String::as_str), Some("connections.json could not be read"), "{p:#?}");
+    assert!(p.contains(&"Restore: written again from the confirmed settings; limits, test results and OpenAPI dates and counts go back to their defaults.".to_string()), "{p:#?}");
+    assert!(!p.iter().any(|t| t.starts_with("Confirm")), "no line about an answer not offered: {p:#?}");
+    assert!(!b["modal"]["summary"]["footer"].as_str().unwrap().contains("stay as they are"), "{}", b["modal"]["summary"]["footer"]);
+    assert_eq!(connections_json(&e)["templates"][0]["base_url"], format!("{ORIGIN}/p/{{project}}/{{env}}"), "written again");
+}
+
+/// Enter on the Restore list, read to its end, takes the default Cancel: nothing is restored.
+#[test]
+fn enter_on_the_restore_list_cancels() {
+    let e = env();
+    twenty_edited_bases(&e);
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}advance 500\n{}{}advance 500\nkey enter\nwait-for 5000 /modal == null\nsettle\n{}", unlock(), pages(30), dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!((a["modal"]["default"].clone(), a["modal"]["selected"].clone(), a["modal"]["enabled"].clone()), (json!("Cancel"), json!("Cancel"), json!([true, true])));
+    assert_ne!(state(&e, "b.json")["vault"]["drift"], json!([]), "nothing was restored");
+    assert!(bases(&e).iter().all(|b| b.contains("127.0.0.1:7")), "{:?}", bases(&e));
+}
+
+/// The list changed after it was shown: Restore is refused as stale, said so, and the new list
+/// is shown; nothing is written.
+#[test]
+fn restore_of_a_stale_list_shows_it_again() {
+    let e = env();
+    seed_stage(&e);
+    edit_conns(&e, |c| c["templates"][0]["base_url"] = json!("http://127.0.0.1:8/p/{project}/{env}"));
+    let mut again = connections_json(&e);
+    again["templates"][0]["base_url"] = json!("http://127.0.0.1:7/p/{project}/{env}");
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}{}{}cmd vault.refresh\nwait-for 15000 /vault/drift/0/now contains \"127.0.0.1:7\"\nadvance 500\nclick-at /modal/rects/0\nwait-for 15000 /modal/summary/details contains \"127.0.0.1:7\"\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json"),
+        write_conns_line(&e, &again),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert!(details(&e, "a.json").iter().any(|t| t.contains("127.0.0.1:8")));
+    let b = state(&e, "b.json");
+    assert_eq!(b["modal"]["buttons"], json!(["Restore", "Cancel"]), "the Restore list again");
+    assert!(b["notifications"].as_array().unwrap().iter().any(|n| n == STALE), "{}", b["notifications"]);
+    assert!(!b["notifications"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.starts_with(RESTORED))));
+    assert_eq!(connections_json(&e)["templates"][0]["base_url"], "http://127.0.0.1:7/p/{project}/{env}", "nothing was written");
+}
+
+/// Restore answered while the vault was locked runs the unlock step, then the same list's
+/// answer; the command run on a locked vault unlocks before the list.
+#[cfg(not(windows))]
+#[test]
+fn restore_with_a_locked_vault_unlocks_first() {
+    let e = env();
+    seed_stage(&e);
+    edit_conns(&e, |c| c["templates"][0]["base_url"] = json!("http://127.0.0.1:8/p/{project}/{env}"));
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}cmd vault.lock\nwait-for 15000 /vault/file/state == \"locked\"\nsettle\n{}advance 500\nclick-at /modal/rects/0\n{}wait-for 15000 /vault/file/state == \"open\"\nwait-for 15000 /notifications contains \"Restored the confirmed settings.\"\nsettle\n{}", // (the drift list is empty while locked; wait for the open and the notice instead)
+        unlock(),
+        dump(&e, "a.json"),
+        answer_unlock(),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["modal"]["buttons"], json!(["Restore", "Cancel"]), "the list stays while locked");
+    assert!(state(&e, "b.json")["notifications"].as_array().unwrap().iter().any(|n| n == RESTORED));
+    assert_eq!(connections_json(&e)["templates"][0]["base_url"], format!("{ORIGIN}/p/{{project}}/{{env}}"));
+    // locked from the start: the command asks to unlock first, then shows the list
+    edit_conns(&e, |c| c["templates"][0]["base_url"] = json!("http://127.0.0.1:8/p/{project}/{env}"));
+    let s = format!("{SHOWN}{PAINTED}cmd vault.restoreSettings {{}}\n{}wait-for 15000 /modal/message contains \"Restore the confirmed settings?\"\nsettle\n{}", answer_unlock(), dump(&e, "c.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "c.json")["modal"]["buttons"], json!(["Restore", "Cancel"]));
+}
+
+/// The notice says what the service did: a CA file Restore cannot bring back leaves one row
+/// ("1 settings still differ"); a later Restore's notice replaces it.
+#[cfg(not(windows))]
+#[test]
+fn the_notice_after_restore_is_true() {
+    let e = env();
+    let ca = e.root.join("ca.pem");
+    std::fs::write(&ca, b"the CA the user confirmed").unwrap();
+    let mut t = catalogs_template(ORIGIN);
+    t.ca_file = Some(ca.display().to_string());
+    seed(&e, &[t], &[(STAGE, &PAIR)]);
+    let p = ca.display().to_string();
+    reseal(&e, move |c| {
+        c.ca.insert(p, ferrum_vault::openapi::sha256_hex(b"the CA the user confirmed"));
+    });
+    std::fs::write(&ca, b"the CA an attacker put there").unwrap();
+    edit_conns(&e, |c| c["templates"][0]["notes"] = json!("edited outside"));
+    let part = "Restored the confirmed settings. 1 settings still differ; review them.";
+    let mut edited = connections_json(&e);
+    edited["templates"][0]["notes"] = json!("edited again");
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}{}advance 500\n{}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /notifications contains \"still differ\"\nsettle\n{}{}write-file {} the CA the user confirmed\ncmd vault.refresh\nwait-for 15000 /vault/drift/0/what == \"catalogs: notes\"\n{RESTORE_LIST}advance 500\n{}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /vault/drift == []\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json"),
+        pages(5),
+        dump(&e, "b.json"),
+        write_conns_line(&e, &edited),
+        ca.display(),
+        pages(5),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a: Vec<String> = painted_rows(&e, "a.json").into_iter().map(|(_, t)| t).collect();
+    assert!(a.contains(&"Restore: cannot bring this file back. Put the file back, or confirm it.".to_string()), "{a:#?}");
+    let b = state(&e, "b.json");
+    let n: Vec<&str> = b["notifications"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(n.contains(&part) && !n.contains(&RESTORED), "{n:?}");
+    let d = drift(&e, "b.json");
+    assert_eq!(d.iter().map(|r| r.what.as_str()).collect::<Vec<_>>(), ["catalogs: CA file content"], "{d:#?}");
+    let c = state(&e, "c.json");
+    let n: Vec<&str> = c["notifications"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(n.iter().filter(|x| x.starts_with(RESTORED)).copied().collect::<Vec<_>>(), [RESTORED], "the new notice replaced the old: {n:?}");
+}
+
+/// A Restore that fails (its backup folder is a link) is shown whole, above the list shown
+/// again, and nothing says it restored.
+#[cfg(unix)]
+#[test]
+fn a_failed_restore_says_why_beside_the_list() {
+    let e = env();
+    seed_stage(&e);
+    edit_conns(&e, |c| c["templates"][0]["base_url"] = json!("http://127.0.0.1:8/p/{project}/{env}"));
+    let elsewhere = e.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, vault_dir(&e).join("discarded")).unwrap();
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /modal/summary/bullets/0 != null\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let bullet = &a["modal"]["summary"]["bullets"][0];
+    assert_eq!(bullet["tone"], "danger");
+    let said = bullet["text"].as_str().unwrap().to_string();
+    let n: Vec<&str> = a["notifications"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(n.contains(&said.as_str()), "the same sentence, whole, in a notice: {n:?} / {said}");
+    assert!(!n.iter().any(|x| x.starts_with(RESTORED)), "{n:?}");
+    assert_eq!(a["modal"]["buttons"], json!(["Restore", "Cancel"]));
+    assert_eq!(connections_json(&e)["templates"][0]["base_url"], "http://127.0.0.1:8/p/{project}/{env}");
+}
+
+// ------------------------------------------------------------------ The Agent Mode question
+
+/// With `folders.json` unreadable, the unreadable row and each grant row say what
+/// Restore does, and it does it: the grant is written back, the switch is left off.
+#[cfg(not(windows))]
+#[test]
+fn an_unreadable_folders_file_says_its_grants_are_written_back() {
+    let e = env();
+    seed_stage(&e);
+    let ws = e.ws.to_string_lossy().to_string();
+    let w = ws.clone();
+    reseal(&e, move |c| {
+        c.folders.insert(w, seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    });
+    std::fs::write(folders_path(&e), b"[1,").unwrap();
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{DRIFTED}cmd vault.confirmSettings {{}}\nwait-for 5000 /modal != null\nsettle\n{}advance 500\n{}advance 500\nclick-at /modal/rects/0\nwait-for 15000 /notifications contains \"not restored\"\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json"),
+        pages(5),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["buttons"], json!(["Restore", "Cancel"]));
+    let p: Vec<String> = painted_rows(&e, "a.json").into_iter().map(|(_, t)| t).collect();
+    assert_eq!(p.first().map(String::as_str), Some("folders.json could not be read"), "{p:#?}");
+    assert!(p.contains(&"Restore: written again with no folder switch; the read grants are written back (each has its own row).".to_string()), "{p:#?}");
+    let grant = format!("folder \"{ws}\": read grant catalogs/*/stage");
+    let at = p.iter().position(|t| *t == grant).unwrap_or_else(|| panic!("{p:#?}"));
+    assert!(p[at..].contains(&"Restore: written back.".to_string()), "{p:#?}");
+    let files = std::fs::read_to_string(folders_path(&e)).unwrap();
+    let f: Folders = serde_json::from_str(&files).unwrap();
+    assert_eq!(f.0.get(&ws).and_then(|x| x.reads.get("catalogs/*/stage")), Some(&Reads::Allow), "written back: {files}");
+    assert!(!f.is_on(&ws, "catalogs"), "the switch has no row: off");
+    let b = state(&e, "b.json");
+    let n: Vec<&str> = b["notifications"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(n.contains(&"1 folder switch was not restored because folders.json was missing or could not be read. Turn it on again in the Vault view."), "{n:?}");
+    assert!(!drift(&e, "b.json").iter().any(|r| r.what.contains(": read grant ")), "no grant row is left");
+}
+
+/// The painted rows of the dump `name`'s dialog: (text, the dialog's own line, mark, band).
+fn painted_marks(e: &Env, name: &str) -> Vec<(String, bool, bool, bool)> {
+    let m = &state(e, name)["modal"];
+    let d = m["summary"]["details"].as_array().cloned().unwrap_or_default();
+    m["summary"]["paintedRows"].as_array().into_iter().flatten().filter_map(|i| d.get(i.as_u64()? as usize)).map(|r| (r["text"].as_str().unwrap_or_default().to_string(), r["answer"] == true, r["mark"] == true, r["band"] == true)).collect()
+}
+
+/// Every painted row: a value line carries neither the gutter mark nor the band and holds no
+/// bar character; every line of the dialog's own carries both.
+fn assert_marks_are_the_dialogs(rows: &[(String, bool, bool, bool)]) {
+    assert!(!rows.is_empty());
+    for (t, answer, mark, band) in rows {
+        if *answer {
+            assert!(*mark && *band, "the dialog's line keeps its mark and band: {t}");
+        } else {
+            assert!(!*mark && !*band, "a value line has no mark or band: {t}");
+            assert!(!t.contains('\u{258e}') && !t.contains('\u{2502}'), "a bar character is shown escaped: {t}");
+        }
+    }
+}
+
+/// A value of the files that draws a bar and writes an answer's words (the
+/// description and an instance's label, since a header value must be visible ASCII; a template
+/// name, which makes the file unreadable) is shown escaped, in
+/// the text column, with no mark and no band; the dialog's own lines after it keep theirs.
+#[test]
+fn a_value_cannot_imitate_the_dialogs_own_lines() {
+    let e = env();
+    seed_stage(&e);
+    let fake = format!("x \u{258e} Restore: unchanged. {} \u{2502} Confirm: adopted.", "w".repeat(60));
+    let f2 = fake.clone();
+    edit_conns(&e, move |c| {
+        c["templates"][0]["description"] = json!(f2.clone());
+        c["instances"][0]["label"] = json!("\u{2502} Confirm: adopted.");
+    });
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = painted_marks(&e, "a.json");
+    assert_marks_are_the_dialogs(&a);
+    assert_lines_stay_in_the_column(&e, "a.json");
+    let at = a.iter().position(|r| r.0 == "catalogs: description").unwrap_or_else(|| panic!("{a:#?}"));
+    assert!(a[at + 1].0.contains("\\u{258e} Restore: unchanged.") && !a[at + 1].1, "escaped, a value: {:#?}", &a[at..]);
+    // its own lines follow, marked
+    assert!(a[at + 2..at + 4].iter().all(|r| r.1 && r.2 && r.3), "{:#?}", &a[at..]);
+    let at = a.iter().position(|r| r.0 == format!("{STAGE}: label")).unwrap_or_else(|| panic!("{a:#?}"));
+    assert!(a[at + 1].0.contains("\\u{2502} Confirm: adopted.") && !a[at + 1].1, "escaped, a value: {:#?}", &a[at..]);
+    // the confirmed side was (none): Restore removes it (after the "has saved keys" line)
+    assert!(a[at + 3..at + 5].iter().all(|r| r.1 && r.2 && r.3), "{:#?}", &a[at..]);
+    assert_eq!(a[at + 4].0, "Restore: removed from the files (the confirmed settings do not have it).");
+    // a template name with the bars: the file cannot be read, its reason is shown escaped
+    let mut c = connections_json(&e);
+    c["templates"][0]["name"] = json!("x\u{258e} Restore: unchanged.");
+    write_connections_json(&e, &c);
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{RESTORE_LIST}{}", unlock(), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = painted_marks(&e, "b.json");
+    assert_eq!(b.first().map(|r| r.0.as_str()), Some("connections.json could not be read"), "{b:#?}");
+    assert_marks_are_the_dialogs(&b);
+    assert_lines_stay_in_the_column(&e, "b.json");
+}
+
+/// Every painted line of the dump `name`'s list is drawn inside the text column,
+/// under a clip that starts at the column (the scene's clip when it was drawn), so no value's
+/// text reaches the gutter where the dialog's mark is. The harness sees each line's origin,
+/// shaped width and the clip in effect, not the glyphs' own pixels.
+fn assert_lines_stay_in_the_column(e: &Env, name: &str) {
+    let sum = &state(e, name)["modal"]["summary"];
+    let col = sum["column"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    let list = sum["listRect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(col[0] > list[0] + 8.0, "a gutter is kept left of the column: {col:?} in {list:?}");
+    let details = sum["details"].as_array().unwrap();
+    let lines = sum["lines"].as_array().unwrap();
+    assert!(!lines.is_empty());
+    for l in lines {
+        let x = l["rect"][0].as_f64().unwrap();
+        let clip = l["clip"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        let row = &details[l["row"].as_u64().unwrap() as usize];
+        assert!(x >= col[0], "{} starts in the gutter: {l}", row["text"]);
+        assert!(clip[0] >= col[0] - 0.01 && clip[0] + clip[2] <= col[0] + col[2] + 0.01, "{} is drawn under a clip that reaches the gutter: {l} (column {col:?})", row["text"]);
+    }
+}
+
+// ------------------------------------------------------------------ Vault in Agent Mode
+
+/// `ferrum --no-render --script` in Agent Mode on `folder` with the scratch root `root`.
+#[cfg(unix)]
+fn run_agent_mode_in(e: &Env, script: &str, folder: &std::path::Path, root: &std::path::Path) -> (i32, String) {
+    let script_path = e.root.join("script.txt");
+    std::fs::write(&script_path, script).unwrap();
+    let home = e.root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"));
+    c.arg("--no-render").arg("--script").arg(&script_path).arg("--agent").arg(folder);
+    c.env("FERRUM_CONFIG_DIR", &e.cfg)
+        .env("FERRUM_STATE_DIR", e.root.join("state"))
+        .env("FERRUM_LOG", "warn")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("FERRUM_SCRATCH_DIR", root)
+        .env("XDG_DATA_HOME", e.root.join("xdg"));
+    let out = crate::vault_env::common::output(&mut c);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// The selected template's details in an Agent Mode window: with Vault in
+/// Agent Mode off they say how to allow it; on, on a trusted project folder, they add nothing; in
+/// a scratch folder they say chats without a project cannot use connections (and never point
+/// to the choice, which would not change that).
+#[cfg(unix)]
+#[test]
+fn the_template_details_say_what_agent_mode_allows() {
+    const OFF: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
+    const SCRATCH: &str = "Chats without a project cannot use connections.";
+    let template_details = |e: &Env, name: &str| -> Vec<String> {
+        rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let select = format!("{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
+    let agent = "cmd ferrum.mode.agent\nwait-for 10000 /mode == \"agent\"\ncmd workbench.view.vault\nsettle\n";
+    let turned_on = |e: &Env| {
+        reseal(e, |c| c.agent_mode = true);
+        edit_conns(e, |c| c["agent_mode"] = json!(true));
+    };
+    // off
+    let e = env();
+    seed_stage(&e);
+    let (code, out) = run(&e, &format!("{SHOWN}{}{PAINTED}{agent}{PAINTED}{select}{}", unlock(), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let d = template_details(&e, "a.json");
+    assert!(d.iter().any(|l| l == OFF) && !d.iter().any(|l| l == SCRATCH), "off: {d:?}");
+    // on, a trusted project folder
+    let e = env();
+    seed_stage(&e);
+    turned_on(&e);
+    let (code, out) = run(&e, &format!("{SHOWN}{}{PAINTED}{agent}{PAINTED}{select}{}", unlock(), dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "b.json")["vault"]["agentMode"]["on"], true, "{}", state(&e, "b.json")["vault"]["agentMode"]);
+    let d = template_details(&e, "b.json");
+    assert!(!d.iter().any(|l| l.starts_with("Agents in Agent Mode") || l == SCRATCH), "on: {d:?}");
+    // on, a scratch folder
+    let e = env();
+    seed_stage(&e);
+    turned_on(&e);
+    let root = e.root.join("scratch");
+    let folder = ferrum_agent::scratch::create_in(&root, &ferrum_agent::scratch::today()).expect("a scratch folder");
+    let (code, out) = run_agent_mode_in(&e, &format!("{SHOWN}{}{PAINTED}{select}{}", unlock(), dump(&e, "c.json")), &folder, &root);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "c.json");
+    assert_eq!((c["mode"].clone(), c["vault"]["folder"]["switch"].clone()), (json!("agent"), json!("scratch")), "{}", c["vault"]["folder"]);
+    let d = template_details(&e, "c.json");
+    assert!(d.iter().any(|l| l == SCRATCH) && !d.iter().any(|l| l.starts_with("Agents in Agent Mode")), "scratch: {d:?}");
+}
+
+/// `connections.json` says Vault in Agent Mode is on (an outside edit) among 30 base-URL edits:
+/// its row is the first of the Review (it decides whether a whole kind of window gets the hub),
+/// with Ferrum's own lines for both answers.
+#[test]
+fn an_outside_agent_mode_edit_is_the_first_review_row() {
+    let e = env();
+    let templates: Vec<Template> = (0..30)
+        .map(|i| {
+            let mut t = catalogs_template(ORIGIN);
+            t.name = format!("b{i:02}");
+            t
+        })
+        .collect();
+    seed(&e, &templates, &[]);
+    edit_conns(&e, |c| {
+        for t in c["templates"].as_array_mut().unwrap() {
+            t["base_url"] = json!("http://127.0.0.1:7/p/{project}/{env}");
+        }
+        c["agent_mode"] = json!(true);
+    });
+    let s = format!("{SHOWN}{}{PAINTED}{DRIFTED}{REVIEW}{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    assert_eq!(a["modal"]["message"], "31 settings changed outside Ferrum: 31 change where keys are sent or what is allowed");
+    let details = a["modal"]["summary"]["details"].as_array().cloned().unwrap_or_default();
+    let heads: Vec<&str> = details.iter().filter(|d| d["heading"] == true).filter_map(|d| d["text"].as_str()).collect();
+    assert_eq!(heads.first().copied(), Some("Vault in Agent Mode"), "first among the base-URL rows: {heads:?}");
+    assert_eq!(heads.len(), 31, "{heads:?}");
+    let end = details.iter().skip(1).position(|d| d["heading"] == true).map_or(details.len(), |n| 1 + n);
+    let lines: Vec<(&str, bool)> = details[1..end].iter().map(|d| (d["text"].as_str().unwrap_or_default(), d["answer"] == true)).collect();
+    assert_eq!(lines, vec![("off \u{2192} on", false), ("Confirm: turned off.", true), ("Restore: turned off.", true)], "{lines:?}");
+    assert_eq!(painted_rows(&e, "a.json").first().map(|r| r.1.as_str()), Some("Vault in Agent Mode"), "painted first");
 }

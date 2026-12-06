@@ -108,7 +108,7 @@ impl VaultView {
     /// the form); the view's action buttons sit above the list.
     fn live(&self, h: &Hit, pos: Point) -> bool {
         match h {
-            Hit::C(i) => self.list_rect.contains(pos) || matches!(self.chits.get(*i as usize), Some(view::CHit::HeaderAct(_))),
+            Hit::C(i) => self.list_rect.contains(pos) || matches!(self.chits.get(*i as usize), Some(view::CHit::HeaderAct(_) | view::CHit::AgentModeRow | view::CHit::AgentModeSwitch)),
             _ => true,
         }
     }
@@ -203,6 +203,26 @@ impl SidebarView for VaultView {
         self.filter.paint(scene, cx, fr);
         self.hits.push((fr, Hit::Filter));
         y = fr.bottom() + m.px(6.0);
+        let chover = match self.hover {
+            Some(Hit::C(i)) => self.chits.get(i as usize).cloned(),
+            _ => None,
+        };
+        self.chits.clear();
+        // ---- Vault in Agent Mode: the view's top row, above the form and the list (always in
+        // view)
+        let agent_sel = self.selected.as_deref() == Some(view::AGENT_MODE_KEY);
+        let agent_focus = focused && !self.filter_focus && !self.form_keys;
+        let (ah, ahits) = view::paint_agent_mode_row(wb, scene, cx, Rect::new(rect.x, y, rect.w - m.px(10.0), 0.0), chover.as_ref(), agent_sel, agent_focus);
+        let rects = (ahits.first().map(|h| h.0), ahits.get(1).map(|h| h.0));
+        for (r, h) in ahits {
+            self.hits.push((r, Hit::C(self.chits.len() as u16)));
+            self.chits.push(h);
+        }
+        if let (Some(r), Some(sw)) = rects {
+            super::st(wb).agent_mode_painted = Some((r, sw, agent_sel));
+        }
+        y += ah + m.px(6.0);
+        scene.fill_rect(Rect::new(rect.x, y - m.px(4.0), rect.w, m.px(1.0)), th.input_border);
         // ---- the template form (at most 60 % of the view; it scrolls by itself)
         let fhover = match self.hover {
             Some(Hit::F(i)) => self.fhits.get(i as usize).cloned(),
@@ -258,11 +278,6 @@ impl SidebarView for VaultView {
                 self.selected = Self::selectable(wb).first().and_then(|i| view::key_of(wb, *i));
             }
         }
-        let chover = match self.hover {
-            Some(Hit::C(i)) => self.chits.get(i as usize).cloned(),
-            _ => None,
-        };
-        self.chits.clear();
         let acts = Rect::new((row.right() - acts_w).max(row.x), row.y, acts_w.min(row.w), row.h);
         for (r, h) in view::paint_actions(wb, scene, acts, chover.as_ref()) {
             self.hits.push((r, Hit::C(self.chits.len() as u16)));
@@ -373,6 +388,17 @@ impl SidebarView for VaultView {
                 if self.filter_focus || form_view::has_focus(wb) {
                     return false;
                 }
+                // the Vault in Agent Mode row: Space is its switch; Down goes to the first row
+                // of the list, Up stays
+                if self.selected.as_deref() == Some(view::AGENT_MODE_KEY) {
+                    if view::agent_mode_key(wb, cx, *key, *mods) {
+                        cx.request_redraw();
+                        return true;
+                    }
+                    if *key == Key::Up && !mods.has_command_mods() {
+                        return true;
+                    }
+                }
                 // a selected row: its own keys first (Right, Left, Enter, Space, F2, Delete,
                 // Shift+F10, Ctrl+C)
                 if self.selected.as_deref().is_some_and(view::is_row_key) && view::key(wb, cx, *key, *mods, &mut self.selected) {
@@ -386,6 +412,12 @@ impl SidebarView for VaultView {
                 let sel = Self::selectable(wb);
                 let Some(last) = sel.len().checked_sub(1) else { return false };
                 let cur = self.selected.as_ref().and_then(|k| sel.iter().position(|r| view::key_of(wb, *r).as_ref() == Some(k)));
+                // Up from the first row of the list: the Vault in Agent Mode row above it
+                if *key == Key::Up && cur == Some(0) {
+                    self.selected = Some(view::AGENT_MODE_KEY.into());
+                    cx.request_redraw();
+                    return true;
+                }
                 let i = match (key, cur) {
                     (Key::Down, Some(c)) => (c + 1).min(last),
                     (Key::Up, Some(c)) => c.saturating_sub(1),

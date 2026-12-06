@@ -437,6 +437,36 @@ struct Stamp {
     id: Option<ferrum_platform::fsid::FileId>,
 }
 
+/// A stamp no file has: set when the stamp of this handle's own write could not
+/// be read, so the next use reads the file again (never taken as unchanged).
+const UNKNOWN_STAMP: Stamp = Stamp { len: u64::MAX, modified: None, id: None };
+
+/// Tests (`test-hooks` only): what the next write in `dir` meets once its file has landed.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AfterLanding {
+    /// The stamp of the new file cannot be read.
+    StampUnreadable,
+    /// The write reports a failure (this handle keeps what it had before the write).
+    ReportFailure,
+}
+
+/// Tests (`test-hooks` only): set what the next write in the vault folder `dir` meets once its
+/// file has landed, or nothing (`None`).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_after_landing(dir: &Path, what: Option<AfterLanding>) {
+    let mut g = AFTER_LANDING.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(d, _)| d != dir);
+    if let Some(w) = what {
+        g.push((dir.to_path_buf(), w));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static AFTER_LANDING: std::sync::Mutex<Vec<(PathBuf, AfterLanding)>> = std::sync::Mutex::new(Vec::new());
+
 fn stamp_of(f: &File) -> io::Result<Stamp> {
     let m = f.metadata()?;
     Ok(Stamp { len: m.len(), modified: m.modified().ok(), id: ferrum_platform::fsid::file_id(f).ok() })
@@ -1098,7 +1128,24 @@ impl VaultFile {
         next.generation = self.plain.generation + 1;
         let bytes = seal(&self.key, &self.header, &next)?;
         write_atomic(&self.dir, VAULT_FILE, &bytes)?;
-        self.stamp = read_file(&self.dir.join(VAULT_FILE))?.1;
+        #[cfg(feature = "test-hooks")]
+        let hook = {
+            let mut g = AFTER_LANDING.lock().unwrap_or_else(|e| e.into_inner());
+            let w = g.iter().find(|(d, _)| *d == self.dir).map(|(_, w)| *w);
+            g.retain(|(d, _)| *d != self.dir);
+            w
+        };
+        #[cfg(feature = "test-hooks")]
+        if hook == Some(AfterLanding::ReportFailure) {
+            return Err(VaultFileError::Io(io::Error::other("refused by the test after the write landed")));
+        }
+        // The file landed: the write succeeded. A stamp that cannot be read is unknown, so the
+        // next use reads the file again (an error here would report a written
+        // file as not written, and leave this handle with the old contents).
+        let stamp = read_file(&self.dir.join(VAULT_FILE)).map(|r| r.1);
+        #[cfg(feature = "test-hooks")]
+        let stamp = if hook == Some(AfterLanding::StampUnreadable) { Err(VaultFileError::Io(io::Error::other("refused by the test"))) } else { stamp };
+        self.stamp = stamp.unwrap_or(UNKNOWN_STAMP);
         self.plain = next;
         self.writes += 1;
         Ok(())

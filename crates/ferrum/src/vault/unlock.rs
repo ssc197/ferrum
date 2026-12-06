@@ -525,6 +525,8 @@ pub fn log_error_text(why: &str) -> String {
 pub const CHANGED_ROW: &str = "Some settings were changed outside Ferrum. Agents use the confirmed values until you review them.";
 pub const UNCONFIRMED_ROW: &str = "Some connections are not confirmed for agents yet.";
 pub const REVIEW_LINK: &str = "Review and confirm";
+/// The row's second link: the list with Restore · Cancel.
+pub const RESTORE_LINK: &str = "Restore Confirmed Settings...";
 
 fn drift_sentence(drift: &[ferrum_vault::seal::Drift]) -> Option<&'static str> {
     if drift.is_empty() {
@@ -554,7 +556,15 @@ fn banner_of(v: Option<(VaultState, Option<KeyKind>)>, elsewhere: bool, drift: &
             link(START_OVER_LINK, "vault.startOver"),
         ],
         Some((VaultState::Open, _)) => match drift_sentence(drift) {
-            Some(t) => vec![row(CKind::Banner, "drift".into(), t.into(), None), link(REVIEW_LINK, "vault.confirmSettings")],
+            Some(t) => {
+                let mut rows = vec![row(CKind::Banner, "drift".into(), t.into(), None), link(REVIEW_LINK, "vault.confirmSettings")];
+                // the second answer: never for a vault of before the sealed copy existed (nothing
+                // is confirmed), nor when Restore would change nothing
+                if !super::actions::copyless(drift) && super::actions::restorable(drift) > 0 {
+                    rows.push(link(RESTORE_LINK, "vault.restoreSettings"));
+                }
+                rows
+            }
             None => Vec::new(),
         },
         _ => Vec::new(),
@@ -621,10 +631,11 @@ mod tests {
         let open = Some((VaultState::Open, Some(KeyKind::Passphrase)));
         assert!(banner_of(open.clone(), false, &[]).is_empty());
         let r = banner_of(open.clone(), false, &[d("a: base URL", false)]);
-        assert_eq!(labels(&r), [UNCONFIRMED_ROW, REVIEW_LINK]);
+        assert_eq!(labels(&r), [UNCONFIRMED_ROW, REVIEW_LINK, RESTORE_LINK]); // (the row's second link)
         assert_eq!((r[0].key.as_str(), r[1].key.as_str()), ("drift", "link:vault.confirmSettings"));
+        assert_eq!(r[2].key, "link:vault.restoreSettings"); // (the row's second link)
         let r = banner_of(open.clone(), false, &[d("a: base URL", false), d("b: base URL", true)]);
-        assert_eq!(labels(&r), [CHANGED_ROW, REVIEW_LINK]);
+        assert_eq!(labels(&r), [CHANGED_ROW, REVIEW_LINK, RESTORE_LINK]); // (the row's second link)
         let r = banner_of(open, false, &[d(ferrum_vault::seal::CONFIRM_ONCE, false), d("b: base URL", true)]);
         assert_eq!(labels(&r), [ferrum_vault::seal::CONFIRM_ONCE_NOW, REVIEW_LINK]);
         // a locked vault has no list, so no row

@@ -25,7 +25,7 @@ use ferrum_vault::store::{FOLDERS_FILE, VaultDir};
 use ferrum_vault::vault_file::{KdfParams, KeyKind, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
 
 const PASS: &str = "correct horse battery staple";
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 const UNLOCK: &str = "Unlock the vault to change this setting.";
 const CSV: &str = include_str!("fixtures/catalogs-keys.csv");
 const KDF: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
@@ -1520,7 +1520,7 @@ fn an_agent_call_after_a_start_over_elsewhere_never_reads_the_key_store() {
         ferrum_vault::hub::Route::Call { call, .. } => call,
         other => panic!("not a call: {other:?}"),
     };
-    let hub = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call }; // The new turn member
+    let hub = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // The new turn member (every call states its window; an editor window here)
     let _ = a.run(Command::HubCall(Box::new(hub)));
     assert_eq!(a.ks.loads(), before, "the agent's call reached the key store");
     // the user's next command does the probe
@@ -1609,4 +1609,89 @@ fn a_path_with_a_scheme_like_part_is_shown_whole() {
     let d = seal::drift(&files_with(&[with_document(planted, &sha)]), &Folders::default(), Some(&copy), None, &|_| None);
     let r = row(&d, "catalogs: OpenAPI document");
     assert!(r.changed && r.now.ends_with(&format!("from {planted}")), "{r:#?}");
+}
+
+/// `seal::restored` writes the copy back. A switch is written only where the
+/// file still has it on (never on from the copy alone); the copy's grants are written back (their
+/// rows said so); an unreadable `folders.json` (None) counts as empty; `limits` and `last_test`
+/// come from the files, `fields_set` from the keys; entries only in the files are dropped.
+#[test]
+fn restored_takes_the_copy_and_turns_nothing_on() {
+    use ferrum_vault::model::{FieldInfo, Reads};
+    let r = reference("catalogs/catalog/stage");
+    let mut copy = Sealed::default();
+    copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
+    copy.instances.insert(r.to_string(), seal::SealedInstance { base_url: Some("https://api.example/x".into()), ..Default::default() });
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    copy.folders.insert("/v".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: Vec::new() });
+    let mut files = Connections::default();
+    let mut t = catalogs("https://evil.example");
+    t.limits.per_second = 2;
+    files.add_template(t).unwrap();
+    files.add_template(named("planted")).unwrap();
+    let mut i = Instance::new(&r);
+    i.base_url = Some("https://evil.example/x".into());
+    i.last_test = Some(ferrum_vault::model::LastTest { at: "then".into(), status: Some(200), ms: None, ok: true, error: None });
+    files.upsert_instance(i).unwrap();
+    let mut folders = Folders::default();
+    folders.set_on("/w", "catalogs", true);
+    folders.set_on("/x", "catalogs", true);
+    let keys = |_: &Reference| std::collections::BTreeMap::from([("public_key".to_string(), FieldInfo { len: 9, changed: "2026-12-01".into() })]);
+    let (c, f) = seal::restored(&copy, Some(&files), Some(&folders), &keys);
+    let t = c.template("catalogs").unwrap();
+    assert_eq!((t.base_url.as_str(), t.limits.per_second), ("https://api.example/p/{project}/{env}", 2));
+    assert!(c.template("planted").is_none());
+    let i = c.instance(&r).unwrap();
+    assert_eq!(i.base_url.as_deref(), Some("https://api.example/x"));
+    assert_eq!(i.last_test.as_ref().map(|l| l.at.as_str()), Some("then"));
+    assert_eq!(i.fields_set.keys().collect::<Vec<_>>(), ["public_key"]);
+    assert!(f.is_on("/w", "catalogs"), "on in both");
+    assert!(!f.is_on("/v", "catalogs"), "off in the file stays off");
+    assert!(!f.is_on("/x", "catalogs"), "on only in the file is dropped");
+    assert_eq!(f.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "the copy's grant is written back");
+    // folders.json unreadable: no switch and no grant
+    let (c, f) = seal::restored(&copy, None, None, &keys);
+    assert!(f.0.values().all(|x| x.on.is_empty() && x.reads.is_empty()), "{f:?}");
+    assert_eq!(c.template("catalogs").unwrap().limits, ferrum_vault::model::Limits::default());
+    assert!(c.instance(&r).unwrap().last_test.is_none());
+}
+
+/// A copy written with a sealed copy has no `agent_mode` member and reads as off. The
+/// choice is on only where the copy AND `connections.json` say so: a file on with the copy off is
+/// the first drift row (its `now` the plain value, no answer text); a copy on with the file off has
+/// no row; Confirm (`of_files`) and Restore (`restored`) never write it on from either side alone.
+#[test]
+fn a_copy_without_agent_mode_reads_as_off() {
+    let c4: Sealed = serde_json::from_value(serde_json::json!({"templates": {}, "instances": {}, "folders": {}, "ca": {}})).unwrap();
+    assert!(!c4.agent_mode);
+    let on = Sealed { agent_mode: true, ..Sealed::default() };
+    let back: Sealed = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+    assert!(back.agent_mode, "the copy keeps it");
+    let file_on: Connections = serde_json::from_value(serde_json::json!({"version": 1, "agent_mode": true})).unwrap();
+    let file_off = Connections::default();
+    assert!(file_on.agent_mode && !file_off.agent_mode);
+    assert!(!serde_json::to_string(&file_off).unwrap().contains("agent_mode"), "off is not written");
+    assert!(!seal::agent_mode_on(&c4, &file_on), "never from the file alone");
+    assert!(!seal::agent_mode_on(&on, &file_off), "never from the copy alone");
+    assert!(seal::agent_mode_on(&on, &file_on));
+    let none = |_: &str| None;
+    let d = seal::drift(&file_on, &Folders::default(), Some(&c4), None, &none);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert_eq!((d[0].what.as_str(), d[0].was.as_str(), d[0].now.as_str(), d[0].changed), (seal::AGENT_MODE_ROW, "off", "on", true));
+    assert!(!d[0].grants_access, "never ticked into the copy");
+    assert!(seal::drift(&file_off, &Folders::default(), Some(&on), None, &none).is_empty(), "an off has no row");
+    assert!(seal::drift(&file_on, &Folders::default(), Some(&on), None, &none).is_empty());
+    // Confirm: copy AND file
+    let list = seal::drift_list(&file_on, &Folders::default(), Some(&c4), None, &none);
+    let (s, _) = seal::of_files(&file_on, &Folders::default(), Some(&c4), &list, &Default::default(), &none);
+    assert!(!s.agent_mode, "Confirm never adopts the file's on");
+    let list = seal::drift_list(&file_off, &Folders::default(), Some(&on), None, &none);
+    let (s, _) = seal::of_files(&file_off, &Folders::default(), Some(&on), &list, &Default::default(), &none);
+    assert!(!s.agent_mode, "Confirm takes the file's off");
+    // Restore: copy AND file; a file that is missing or cannot be read is off
+    let keys = |_: &Reference| Default::default();
+    assert!(!seal::restored(&c4, Some(&file_on), Some(&Folders::default()), &keys).0.agent_mode);
+    assert!(!seal::restored(&on, Some(&file_off), Some(&Folders::default()), &keys).0.agent_mode);
+    assert!(!seal::restored(&on, None, None, &keys).0.agent_mode);
+    assert!(seal::restored(&on, Some(&file_on), Some(&Folders::default()), &keys).0.agent_mode);
 }

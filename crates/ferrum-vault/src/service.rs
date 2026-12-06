@@ -38,7 +38,7 @@ use crate::keystore::{ACCOUNT, KeyStore, Setup, setup};
 use crate::log::{CallLog, format_line};
 use crate::model::{self, Connections, FieldInfo, Folders, Instance, LastTest, OpenApiRef, Reference, Reads, Template, TestRequest, check_project_name, check_template_name};
 use crate::openapi::{self, OpenApiError, Reduced};
-use crate::seal::{self, Drift, Sealed, SealedInstance, sealable};
+use crate::seal::{self, Drift, Sealed, SealedInstance, UNREADABLE_ROW, sealable};
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
 use crate::vault_file::{Change, KdfParams, KeyKind, LegacyKey, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
@@ -104,9 +104,15 @@ pub struct Snapshot {
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
     /// "changed outside Ferrum" row and Review and confirm (`Command::ConfirmSettings` takes
-    /// `seal::drift_digest` of the list shown). Empty while the vault is not open: the copy
-    /// cannot be read (agents get `vault_locked` anyway).
+    /// `seal::drift_digest` of the list shown; so does `RestoreSettings`). While
+    /// `connections.json` or `folders.json` cannot be read, the list starts with that file's
+    /// `seal::UNREADABLE_ROW` and is built against an empty model of it. Empty while the vault
+    /// is not open: the copy cannot be read (agents get `vault_locked` anyway).
     pub drift: Vec<Drift>,
+    /// Vault in Agent Mode as agents get it now (`seal::agent_mode_on`: the copy AND
+    /// `connections.json`, an unreadable file counted as off) while the vault is open; None
+    /// while it is not (the copy cannot be read).
+    pub agent_mode: Option<bool>,
     /// The last call-log write failed: why, in words with no path. Calls
     /// still go; the Vault view says they are not being recorded. None again after the next
     /// write that succeeds.
@@ -211,6 +217,16 @@ pub enum Command {
     ForgetPrevious { template: String, project: Option<String>, environment: Option<String> },
     /// Turn a template on or off for a folder (`folders.json`).
     SetFolder { folder: String, template: String, seen: Option<String>, on: bool },
+    /// Turn Vault in Agent Mode on or off: the sealed choice and its plain
+    /// reflection `agent_mode` in `connections.json`. On: the vault open (else
+    /// [`UNLOCK_TO_CHANGE`]), a copy there (else [`NOTHING_CONFIRMED`]: a vault written before
+    /// the sealed copy existed keeps its first-use review), no changed drift row (else [`CHANGED`]); the file is
+    /// written first, then the copy, so a stop between them leaves it off in effect and never
+    /// adopted as on (file on and copy off is a changed row). Off: never
+    /// refused; the file first (off for agents at once), then the copy, at once when the vault is
+    /// open, else at its next open in this run (and by any open: the open adopts a file's off).
+    /// Off ends the waiting cards and running calls of Agent Mode windows.
+    SetAgentMode { on: bool },
     /// An agent's tool call: answered from the sealed copy for the call's
     /// folder only, with `Outcome::Hub`. It never opens the vault, never asks for anything and
     /// never reaches the key store: with the vault key not in memory every tool answers
@@ -239,6 +255,16 @@ pub enum Command {
     /// `allow`: the hashes of the rows with `grants_access` the user ticked (a vault written
     /// before the sealed copy only); an empty list adopts no switch and no grant.
     ConfirmSettings { allow: Vec<String>, seen: String },
+    /// Restore the confirmed settings: write `connections.json` and
+    /// `folders.json` again from the sealed copy (`seal::restored`: nothing is turned on that
+    /// `folders.json` has off) for the drift list the user was shown (`seen`: its
+    /// `seal::drift_digest`, the unreadable-file row included). The files as they were are first
+    /// moved into `discarded/` (never read); a backup that fails writes nothing. `vault.bin` is
+    /// not written: no key is added or removed. Refused when the list is no longer the same
+    /// (`STALE_REVIEW`), locked (`UNLOCK_TO_CHANGE`), for a vault with no copy
+    /// ([`NOTHING_CONFIRMED`]) and while an OpenAPI document is being attached; never for a file
+    /// that cannot be read. Adds a notice ([`RESTORED`], or how many settings still differ).
+    RestoreSettings { seen: String },
     /// The last `last` entries of a template's call log (filtered by project and
     /// environment), oldest first.
     ReadLog { template: String, project: Option<String>, environment: Option<String>, last: usize },
@@ -343,7 +369,34 @@ fn fail(code: FailureCode, message: impl Into<String>) -> Failure {
 /// A change to the sealed copy while the vault is locked (the app runs the unlock step, then
 /// sends the command again).
 pub const UNLOCK_TO_CHANGE: &str = "Unlock the vault to change this setting.";
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+/// The saving commands' refusal while an entry the copy holds differs in the files: both
+/// answers are offered.
+pub const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings.";
+/// `RestoreSettings` of a vault with no copy (written before the sealed copy existed): there is nothing to restore.
+pub const NOTHING_CONFIRMED: &str = "Nothing is confirmed yet. Review and confirm the settings once.";
+/// `RestoreSettings` while an `AttachOpenApi` runs.
+const WAIT_FOR_ATTACH: &str = "Wait for the OpenAPI document to finish attaching.";
+/// The notice after a Restore that left no row ([`restored_notice`]).
+pub const RESTORED: &str = "Restored the confirmed settings.";
+
+/// The notice after a Restore: [`RESTORED`], or how many rows are left (a CA file's content, an
+/// OpenAPI document, a file it could not write).
+pub fn restored_notice(left: usize) -> String {
+    if left == 0 { RESTORED.to_string() } else { format!("{RESTORED} {left} settings still differ; review them.") }
+}
+
+/// The copy's folder switches and read grants (counts).
+fn held(c: &Sealed) -> (usize, usize) {
+    c.folders.values().fold((0, 0), |(s, g), f| (s + f.on.len(), g + f.grants.len()))
+}
+
+/// Why `connections.json` or `folders.json` did not read, without the file's name.
+fn unreadable_why(e: &StoreError) -> String {
+    match e {
+        StoreError::Damaged { why, .. } => why.clone(),
+        e => e.to_string(),
+    }
+}
 /// A save whose form was opened on settings the copy no longer holds, with no drift left to
 /// review (an outside edit put back, another window's save): the form must be opened again
 /// (the drift refusal CHANGED runs first while the files differ).
@@ -454,6 +507,29 @@ pub enum ChatMode {
     ReadOnly,
 }
 
+/// The kind of window a hub call came from. No default:
+/// the app states it for every call, in one place (`vault::hub::call_service`), from the
+/// window's mode when the call is sent, never from the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubWindow {
+    Editor,
+    /// A window in Agent Mode: refused ([`AGENT_MODE_OFF`]) unless Vault in Agent Mode is on
+    /// (`seal::agent_mode_on`) at the call and again at its card's answer.
+    AgentMode,
+}
+
+/// The service's answer (`denied`) to a call of an Agent Mode window while Vault in Agent Mode is
+/// not on.
+pub const AGENT_MODE_OFF: &str = "Vault is not turned on for Agent Mode in Ferrum";
+
+/// The open's notice when the copy took an off of Vault in Agent Mode that this run did not make
+/// (true whoever wrote it: another window, a hand edit, Restore of a missing file).
+pub const AGENT_MODE_NO_LONGER: &str = "Vault in Agent Mode is no longer on.";
+
+/// Restore's notice when the copy has Vault in Agent Mode on and `connections.json` was missing or
+/// could not be read: written off (copy AND file).
+pub const AGENT_MODE_LEFT_OFF: &str = "Vault in Agent Mode was not restored because connections.json was missing or could not be read. Turn it on again in the Vault view.";
+
 /// One tool call of an agent. `folder`: the chat's folder key (None: the chat has none, and
 /// nothing is on for it).
 #[derive(Debug)]
@@ -464,6 +540,8 @@ pub struct HubCall {
     /// turn's `fetch` calls.
     pub turn: u64,
     pub folder: Option<String>,
+    /// The window the call came from (no default).
+    pub window: HubWindow,
     pub mode: ChatMode,
     pub tool: ToolCall,
 }
@@ -477,6 +555,80 @@ pub enum HubReply {
     /// [`MAX_CARDS`] over all chats) for [`Command::HubDecide`] naming `CardFacts::call`.
     NeedsCard(Box<CardFacts>),
     Error { code: String, message: String },
+}
+
+/// Which hub tool a [`CallRecord`] is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordTool {
+    List,
+    Describe,
+    Fetch,
+}
+
+/// The service's own account of one hub call it answered,
+/// 11.5), sent to the app as [`Event::HubRecord`]: nothing in it comes from the agent's report
+/// of the call. A `fetch`'s facts are its call-log line's (`LogEntry`: the reference, the method
+/// and the path as sent, query values elided and masked as the log holds them, or no path for a
+/// request refused for holding a key; status, elapsed ms, the masked count, the outcome), built
+/// whether or not the line could be written. `list_connections`: the number of connections
+/// answered; `describe_connection`: the template described, a name from the sealed copy. A call
+/// refused before any request was built (or before a template was found) has empty facts and
+/// its refusal's code in `outcome`. Never a key or a form of one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallRecord {
+    pub tool: RecordTool,
+    /// The reference (`fetch`), or a template name from the copy (`describe_connection`, a
+    /// `list_connections` of one template); empty when none was found.
+    pub connection: String,
+    /// As the call log holds it; empty for the two read tools and a refusal before a request.
+    pub method: String,
+    /// The service treated the request as a write (the decision its card and its read-only
+    /// check take: the method, `read_posts`, a method-override header or `_method` parameter);
+    /// false when no request was built.
+    pub write: bool,
+    pub path: String,
+    pub status: Option<u16>,
+    pub ms: Option<u64>,
+    /// Matches the masker replaced (a count, never what).
+    pub masked: usize,
+    /// `ok`, or the error code.
+    pub outcome: String,
+    /// `list_connections`: the connections (or templates) answered.
+    pub count: Option<usize>,
+}
+
+impl CallRecord {
+    /// A `fetch`'s record: the facts of its call-log entry, as built (masked, query values
+    /// elided, no path for a request refused for holding a key); `write`: the service's own
+    /// judgement of the request.
+    fn of_entry(e: &crate::log::LogEntry, write: bool) -> CallRecord {
+        CallRecord {
+            tool: RecordTool::Fetch,
+            connection: e.connection.clone(),
+            method: e.method.clone(),
+            write,
+            path: e.path.clone(),
+            status: e.status,
+            ms: e.ms,
+            masked: e.masked,
+            outcome: e.outcome.clone(),
+            count: None,
+        }
+    }
+
+    /// A record with no facts but `connection` (a name the service holds, never the agent's)
+    /// and the outcome (empty: the answer's code).
+    fn bare(tool: RecordTool, connection: &str) -> CallRecord {
+        CallRecord { tool, connection: connection.to_string(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
+    }
+}
+
+fn record_tool(t: &ToolCall) -> RecordTool {
+    match t {
+        ToolCall::List(_) => RecordTool::List,
+        ToolCall::Describe(_) => RecordTool::Describe,
+        ToolCall::Fetch(_) => RecordTool::Fetch,
+    }
 }
 
 /// The user's answer on a request card.
@@ -550,6 +702,94 @@ fn run_after_grant_written() {
     let f = AFTER_GRANT.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(f) = f {
         f();
+    }
+}
+
+/// Tests (`test-hooks` only): make every `connections.json` write of the service in the vault
+/// folder `root` fail (`on`), or no longer.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_connections_write(root: &Path, on: bool) {
+    let mut g = FAIL_JSON.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|r| r != root);
+    if on {
+        g.push(root.to_path_buf());
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_JSON: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): make the vault write that takes a failed turn-on of Vault in Agent
+/// Mode back off (and the write of that off once it is recorded) fail in the vault folder `root`
+/// (`on`), or no longer.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_agent_mode_take_back(root: &Path, on: bool) {
+    let mut g = FAIL_TAKE_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|r| r != root);
+    if on {
+        g.push(root.to_path_buf());
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_TAKE_BACK: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): make the copy's write of a turn-on of Vault in Agent Mode fail in
+/// the vault folder `root` (`landed`: written, then reported as failed), or no longer (`None`).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_agent_mode_copy(root: &Path, landed: Option<bool>) {
+    let mut g = FAIL_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, _)| r != root);
+    if let Some(l) = landed {
+        g.push((root.to_path_buf(), l));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_COPY: std::sync::Mutex<Vec<(PathBuf, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): make the next `n` vault writes of the recorded removals and offs
+/// (`Deferred`, written at the open, before the user's next command, and before any other vault
+/// write) fail in the vault folder `root` (0: no longer).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_deferred_writes(root: &Path, n: usize) {
+    let mut g = FAIL_DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, _)| r != root);
+    if n > 0 {
+        g.push((root.to_path_buf(), n));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_DEFERRED: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): run `f` once between the two writes of the next `SetAgentMode` in
+/// the vault folder `root` (to see which one went first).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_between_agent_mode_writes(root: &Path, f: Box<dyn FnOnce() + Send>) {
+    BETWEEN.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), f));
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::type_complexity)]
+static BETWEEN: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(Vec::new());
+
+#[allow(unused_variables)]
+fn between_agent_mode_writes(root: Option<&Path>) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let f = {
+            let mut g = BETWEEN.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter().position(|(r, _)| Some(r.as_path()) == root).map(|i| g.remove(i).1)
+        };
+        if let Some(f) = f {
+            f();
+        }
     }
 }
 
@@ -723,9 +963,9 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
     }
 }
 
-/// `v` with every string, object member names included, masked.
-fn mask_strings(v: Value, masker: &crate::engine::Masker) -> Value {
-    masker.mask_json(v).0
+/// `v` with every string, object member names included, masked; and the matches replaced.
+fn mask_strings(v: Value, masker: &crate::engine::Masker) -> (Value, usize) {
+    masker.mask_json(v)
 }
 
 /// A response as the agent gets it: labelled as data, the listed headers (masked by
@@ -786,6 +1026,10 @@ fn of_agent(c: &Command) -> bool {
 pub enum Event {
     Snapshot(Arc<Snapshot>),
     Finished { id: u64, result: Result<Outcome, Failure> },
+    /// The record of a hub call the service answered: `call` is the
+    /// `HubCall`'s command id (for a card, the original call's, sent when the decided request
+    /// ends). Sent before the `Finished` that answers it; wakes nothing on its own.
+    HubRecord { call: u64, record: Box<CallRecord> },
     /// A test run's progress: at most every 100 ms, and once at its end.
     TestProgress { run: u64, done: usize, total: usize, failed: usize },
 }
@@ -863,8 +1107,9 @@ enum Msg {
     /// The document of `AttachOpenApi` `id`, masked and reduced on a worker (the reduced
     /// document and its JSON bytes), or why not.
     DocumentReduced { id: u64, result: Result<Box<(Reduced, Vec<u8>)>, Failure> },
-    /// The `fetch` of `HubCall` `id` ended on its worker (masked; no secret).
-    Fetched { id: u64, reference: String, result: Result<Response, CallError> },
+    /// The `fetch` of `HubCall` `id` ended on its worker (masked; no secret), with its
+    /// call-log entry (written or not).
+    Fetched { id: u64, reference: String, result: Result<Response, CallError>, entry: Box<crate::log::LogEntry> },
 }
 
 /// The handle the app keeps. Dropping it stops the thread (and wipes the open vault).
@@ -889,7 +1134,7 @@ impl Service {
                         Msg::Command(id, c) => st.handle(id, c),
                         Msg::Tested { run, reference, result } => st.tested(run, reference, result),
                         Msg::DocumentReduced { id, result } => st.document_reduced(id, result),
-                        Msg::Fetched { id, reference, result } => st.fetched(id, &reference, result),
+                        Msg::Fetched { id, reference, result, entry } => st.fetched(id, &reference, result, &entry),
                     }
                 }
                 st.shutdown();
@@ -1027,7 +1272,12 @@ struct Running {
     /// The `HubCall` it came from (`HubCancel` names it).
     call: u64,
     chat: String,
+    /// Its call's window: an Agent Mode window's ends when Vault in Agent Mode goes off.
+    window: HubWindow,
     write: bool,
+    /// Its record should the service end it (a cancel): the request as prepared, the outcome
+    /// left to the answer.
+    cancel_record: Box<CallRecord>,
 }
 
 /// A `fetch` waiting for its card, under its `HubCall`'s id. No secret: the request passed
@@ -1035,6 +1285,9 @@ struct Running {
 struct Waiting {
     chat: String,
     who: String,
+    /// Its call's window: checked again at the decision, and an Agent Mode window's card ends
+    /// when Vault in Agent Mode goes off.
+    window: HubWindow,
     folder: String,
     reference: Reference,
     request: AgentRequest,
@@ -1099,8 +1352,12 @@ struct State {
     dir: Option<VaultDir>,
     conns: Connections,
     folders: Folders,
-    /// `connections.json` did not read: it is shown as empty and not written over.
+    /// `connections.json` did not read (why): it is shown as empty and not written over, except
+    /// by Restore. The drift list starts with its row and is built against an empty model.
     conns_error: Option<String>,
+    /// `folders.json` did not read (why): its model is empty (nothing is on), it is not written
+    /// over except by Restore, and the drift list starts with its row.
+    folders_error: Option<String>,
     /// The stamps of `connections.json`, `folders.json` and `vault.bin` as last read or
     /// written by this thread.
     stamps: [Stamp; 3],
@@ -1141,6 +1398,9 @@ struct State {
     /// sends nothing, so each answer about a guessed key costs a turn the user sees. Dropped
     /// with the chat.
     spent: BTreeMap<String, u64>,
+    /// The record facts the hub command running now gathered: sent with its
+    /// answer by `send_record`, and cleared before every hub command.
+    hub_record: Option<CallRecord>,
     /// The `AttachOpenApi` whose document is being fetched or reduced on a worker (at most one).
     attaching: Option<Attaching>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
@@ -1218,7 +1478,32 @@ enum Deferred {
     Template(String),
     /// A folder's switch turned off (folder, template): off in the copy at the open.
     SwitchOff(String, String),
+    /// Vault in Agent Mode turned off, or a failed turn-on whose copy could not
+    /// be written back off: off for agents while it waits, and off in the copy at the
+    /// next vault write or open, whatever the file says by then.
+    AgentModeOff,
     Instance(Reference),
+}
+
+/// What the records `deferred` took away, out of `c`: every copy a command
+/// reads ([`State::copy_now`]) and the write of the records ([`State::apply_deferred`]) use this,
+/// so a write can never carry what a record says is gone.
+fn take_recorded(c: &mut Sealed, deferred: &[Deferred]) {
+    for d in deferred {
+        match d {
+            Deferred::Template(n) => c.remove_template(n),
+            Deferred::SwitchOff(folder, t) => {
+                if let Some(f) = c.folders.get_mut(folder) {
+                    f.on.retain(|x| x != t);
+                }
+            }
+            Deferred::AgentModeOff => c.agent_mode = false,
+            Deferred::Instance(r) => {
+                c.instances.remove(&r.to_string());
+            }
+        }
+    }
+    c.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
 }
 
 impl State {
@@ -1231,6 +1516,7 @@ impl State {
             conns: Connections::default(),
             folders: Folders::default(),
             conns_error: None,
+            folders_error: None,
             stamps: [None, None, None],
             slot: Arc::default(),
             kind: None,
@@ -1251,6 +1537,7 @@ impl State {
             fetches: BTreeMap::new(),
             cards: BTreeMap::new(),
             spent: BTreeMap::new(),
+            hub_record: None,
             attaching: None,
             out: Vec::new(),
             edits: BTreeMap::new(),
@@ -1290,8 +1577,12 @@ impl State {
                 let _ = self.load();
             }
         }
+        // Vault in Agent Mode off by now (another window, an outside edit, a reload): the calls
+        // of Agent Mode windows end before the command runs, and again after it.
+        self.end_agent_mode_calls();
         // None: the command finishes later (a test run, a Save and Test).
         let result = self.run(id, c);
+        self.end_agent_mode_calls();
         if self.kind.is_none() && self.setup.is_none() && !self.agent_call {
             self.setup = Some(setup(&*self.cfg.keystore));
         }
@@ -1386,9 +1677,25 @@ impl State {
             }
             Command::ForgetPrevious { template, project, environment } => done(self.forget_previous(&template, project.as_deref(), environment.as_deref())),
             Command::SetFolder { folder, template, seen, on } => Some(self.set_folder(&folder, &template, on, seen.as_deref()).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::SetAgentMode { on } => done(self.set_agent_mode(on)),
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
-            Command::HubCall(call) => self.hub_call(id, &call).map(|r| Ok(Outcome::Hub(r))),
-            Command::HubDecide { call, decision } => self.hub_decide(id, call, decision).map(|r| Ok(Outcome::Hub(r))),
+            Command::RestoreSettings { seen } => done(self.restore_settings(&seen)),
+            Command::HubCall(call) => {
+                self.hub_record = None;
+                let r = self.hub_call(id, &call);
+                if let Some(reply) = &r {
+                    self.send_record(id, record_tool(&call.tool), reply);
+                }
+                r.map(|r| Ok(Outcome::Hub(r)))
+            }
+            Command::HubDecide { call, decision } => {
+                self.hub_record = None;
+                let r = self.hub_decide(id, call, decision);
+                if let Some(reply) = &r {
+                    self.send_record(call, RecordTool::Fetch, reply);
+                }
+                r.map(|r| Ok(Outcome::Hub(r)))
+            }
             Command::HubCancel { call } => {
                 self.hub_cancel(|c, _| c == call);
                 done(Ok(()))
@@ -1434,11 +1741,42 @@ impl State {
     /// worker's result, when it comes, is dropped. True when there was one.
     fn cancel_fetches(&mut self) -> bool {
         let running = std::mem::take(&mut self.fetches);
-        for (id, r) in &running {
-            r.cancel.store(true, Ordering::SeqCst);
-            self.out.push(Event::Finished { id: *id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
+        let any = !running.is_empty();
+        for (id, r) in running {
+            self.end_running(id, r);
         }
-        !running.is_empty()
+        any
+    }
+
+    /// A running `fetch` ended by the service: its cancel flag set, its record and its answer
+    /// (`cancelled`, or `connection_lost` for a write) sent now; its worker's result, when it
+    /// comes, is dropped.
+    fn end_running(&mut self, id: u64, r: Running) {
+        r.cancel.store(true, Ordering::SeqCst);
+        let reply = cancelled_running(r.write);
+        let mut record = r.cancel_record;
+        if let HubReply::Error { code, .. } = &reply {
+            record.outcome = code.clone();
+        }
+        self.out.push(Event::HubRecord { call: r.call, record });
+        self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
+    }
+
+    /// The record of hub call `call`, sent before the `Finished` that carries `reply`: the facts
+    /// this command gathered (`hub_record`), or none, with the reply's code as the outcome when
+    /// the facts have none. A card that waits has no record yet.
+    fn send_record(&mut self, call: u64, tool: RecordTool, reply: &HubReply) {
+        let facts = self.hub_record.take();
+        let code = match reply {
+            HubReply::NeedsCard(_) => return,
+            HubReply::Result(_) => "ok",
+            HubReply::Error { code, .. } => code.as_str(),
+        };
+        let mut record = facts.unwrap_or_else(|| CallRecord::bare(tool, ""));
+        if record.outcome.is_empty() {
+            record.outcome = code.to_string();
+        }
+        self.out.push(Event::HubRecord { call, record: Box::new(record) });
     }
 
     /// `HubCancel` and a closed chat: the waiting calls that `hit` (`HubCall` id, chat) are
@@ -1449,14 +1787,13 @@ impl State {
         let ids: Vec<u64> = self.fetches.iter().filter(|(_, r)| hit(r.call, &r.chat)).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some(r) = self.fetches.remove(&id) {
-                r.cancel.store(true, Ordering::SeqCst);
-                self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
+                self.end_running(id, r);
             }
         }
     }
 
     /// A `fetch`'s worker ended: answer its command, unless it was cancelled already.
-    fn fetched(&mut self, id: u64, reference: &str, result: Result<Response, CallError>) {
+    fn fetched(&mut self, id: u64, reference: &str, result: Result<Response, CallError>, entry: &crate::log::LogEntry) {
         let Some(running) = self.fetches.remove(&id) else {
             return;
         };
@@ -1464,6 +1801,14 @@ impl State {
             Ok(r) => HubReply::Result(fetch_result(reference, &r)),
             Err(e) => engine_error(&e, running.write),
         };
+        // the record first, under the call it answers, from the call log's
+        // entry whether or not its line was written; never saying less than the answer does (a
+        // write that timed out or failed to connect is `connection_lost`: it may have been applied)
+        let mut record = CallRecord::of_entry(entry, running.write);
+        if let HubReply::Error { code, .. } = &reply {
+            record.outcome = code.clone();
+        }
+        self.out.push(Event::HubRecord { call: running.call, record: Box::new(record) });
         self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
         let before = (self.vault_state(), self.kind);
         if self.emit(before) {
@@ -1774,14 +2119,19 @@ impl State {
     fn snapshot(&self) -> Snapshot {
         let mut previous = BTreeSet::new();
         let mut drift = Vec::new();
+        let mut agent_mode = None;
+        // the copy as commands read it (the records taken out), so the list a Confirm or a
+        // Restore is checked against is the one shown
+        let view = self.copy_now();
         if let Some(v) = &self.slot.read().unwrap_or_else(|e| e.into_inner()).vault {
+            agent_mode = Some(!self.agent_mode_off_waits() && v.sealed().is_some_and(|s| seal::agent_mode_on(s, &self.files_seen().0)));
             for id in v.ids() {
                 if let (Some(_), Some((r, _))) = (v.previous(&id), id.conn_parts()) {
                     previous.insert(r.to_string());
                 }
             }
             let keyed: BTreeSet<String> = v.ids().filter_map(|id| id.conn_parts().map(|(r, _)| r.to_string())).collect();
-            drift = seal::drift(&self.conns, &self.folders, v.sealed(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok());
+            drift = self.drift_now(view.as_ref(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok()).rows;
         }
         Snapshot {
             rev: self.rev,
@@ -1792,6 +2142,7 @@ impl State {
             elsewhere: self.elsewhere,
             previous,
             drift,
+            agent_mode,
             log_error: self.log_error.clone(),
             dir: self.dir.as_ref().map(|d| d.root().to_path_buf()),
             notices: self.notices.clone(),
@@ -1991,9 +2342,9 @@ impl State {
                 Ok(())
             }
             Err(e) => {
-                let why = format!("{CONNECTIONS_FILE}: {e}");
+                let why = unreadable_why(&e);
                 self.conns_error = Some(why.clone());
-                Err(fail(FailureCode::Io, why))
+                Err(fail(FailureCode::Io, format!("{CONNECTIONS_FILE} {UNREADABLE_ROW}: {why}")))
             }
         }
     }
@@ -2005,10 +2356,96 @@ impl State {
         match dir.load_folders() {
             Ok(f) => {
                 self.folders = f;
+                self.folders_error = None;
                 Ok(())
             }
-            Err(e) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}"))),
+            Err(e) => {
+                // Nothing is on while it cannot be read (fail closed), and the stale model is
+                // never written back over it.
+                let why = unreadable_why(&e);
+                self.folders = Folders::default();
+                self.folders_error = Some(why.clone());
+                Err(fail(FailureCode::Io, format!("{FOLDERS_FILE} {UNREADABLE_ROW}: {why}")))
+            }
         }
+    }
+
+    /// `folders.json` is not there (and so says nothing: neither on nor off).
+    fn folders_missing(&self) -> bool {
+        self.folders_error.is_none() && self.path(FOLDERS_FILE).is_none_or(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    }
+
+    /// `connections.json` is not there (and so says nothing about Vault in Agent Mode).
+    fn conns_missing(&self) -> bool {
+        self.conns_error.is_none() && self.path(CONNECTIONS_FILE).is_none_or(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    }
+
+    /// Vault in Agent Mode is on for agents now: the open vault's copy AND `connections.json` as
+    /// seen (one that cannot be read is empty: off). False while the vault is not open.
+    fn agent_mode_now(&self) -> bool {
+        if self.agent_mode_off_waits() {
+            return false;
+        }
+        let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+        g.vault.as_ref().and_then(|v| v.sealed()).is_some_and(|s| seal::agent_mode_on(s, &self.files_seen().0))
+    }
+
+    /// An off of Vault in Agent Mode is recorded and has not reached the copy yet: off for agents,
+    /// whatever the copy and the file say.
+    fn agent_mode_off_waits(&self) -> bool {
+        self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff))
+    }
+
+    /// Vault in Agent Mode is not on: the waiting cards of Agent Mode windows are dropped (their
+    /// `HubDecide` answers `cancelled`) and their running calls cancelled, as Vault off and Lock
+    /// end them (a running write is `connection_lost`: it may have been applied). A call an
+    /// editor window made before it switched to Agent Mode is the app's to end (`HubCancel`).
+    fn end_agent_mode_calls(&mut self) {
+        let any = self.cards.values().any(|w| w.window == HubWindow::AgentMode) || self.fetches.values().any(|r| r.window == HubWindow::AgentMode);
+        if !any || self.agent_mode_now() {
+            return;
+        }
+        self.cards.retain(|_, w| w.window != HubWindow::AgentMode);
+        let ids: Vec<u64> = self.fetches.iter().filter(|(_, r)| r.window == HubWindow::AgentMode).map(|(id, _)| *id).collect();
+        for id in ids {
+            if let Some(r) = self.fetches.remove(&id) {
+                self.end_running(id, r);
+            }
+        }
+    }
+
+    /// The files as the drift list compares them: an empty model of a file that cannot be read
+    /// (never the last one read, so the list and its digest change with it).
+    fn files_seen(&self) -> (std::borrow::Cow<'_, Connections>, &Folders) {
+        let conns = if self.conns_error.is_some() { std::borrow::Cow::Owned(Connections::default()) } else { std::borrow::Cow::Borrowed(&self.conns) };
+        (conns, &self.folders)
+    }
+
+    /// `seal::drift_list` of the files as they are seen ([`State::files_seen`]) against `copy`,
+    /// the row of each file that cannot be read first.
+    fn drift_now(&self, copy: Option<&Sealed>, keyed: Option<&BTreeSet<String>>, ca: &dyn Fn(&str) -> Option<Vec<u8>>) -> seal::DriftList {
+        let (conns, folders) = self.files_seen();
+        let mut list = seal::drift_list(&conns, folders, copy, keyed, ca);
+        let mut first: Vec<Drift> = Vec::new();
+        if let Some(why) = &self.conns_error {
+            first.push(seal::unreadable_row(CONNECTIONS_FILE, why));
+        }
+        if let Some(why) = &self.folders_error {
+            first.push(seal::unreadable_row(FOLDERS_FILE, why));
+        } else if let Some(c) = copy
+            && self.folders_missing()
+        {
+            // not there while the copy holds switches or grants: said, never read as "all off"
+            let (switches, grants) = held(c);
+            if switches + grants > 0 {
+                first.push(seal::missing_row(FOLDERS_FILE, switches, grants));
+            }
+        }
+        if !first.is_empty() {
+            first.append(&mut list.rows);
+            list.rows = first;
+        }
+        list
     }
 
     /// Read `vault.bin` again after it changed on disk: its kind, and the open vault's
@@ -2123,6 +2560,8 @@ impl State {
                     Deferred::Template(n) => conns.template(n).is_none(),
                     Deferred::Instance(r) => conns.instance(r).is_none(),
                     Deferred::SwitchOff(f, t) => !folders.is_on(f, t),
+                    // an off is never wrong to apply
+                    Deferred::AgentModeOff => true,
                 });
             }
         }
@@ -2410,12 +2849,16 @@ impl State {
         self.setup = Some(setup(&*self.cfg.keystore));
         self.stamps[2] = stamp(&root.join(VAULT_FILE));
         self.dirty = true;
-        // The keys went with the old vault.
-        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) {
+        // The keys went with the old vault, and so did Vault in Agent Mode: the new vault's copy is
+        // off, and the file must not say on (a new vault never inherits an old file's on, and its
+        // row would say "turned on outside Ferrum").
+        let mode_on = self.conns_error.is_none() && self.conns.agent_mode;
+        if self.conns.instances.iter().any(|i| !i.fields_set.is_empty()) || mode_on {
             let mut next = self.conns.clone();
             for i in &mut next.instances {
                 i.fields_set.clear();
             }
+            next.agent_mode = false;
             self.save_connections(next)?;
         }
         Ok(())
@@ -2454,14 +2897,22 @@ impl State {
         if ids.is_empty() && copy.is_none() {
             return Ok(());
         }
-        self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy))
+        self.with_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), copy))
     }
 
     // --- connections.json --------------------------------------------------------------
 
     fn writable(&self) -> Result<(), Failure> {
         match &self.conns_error {
-            Some(why) => Err(fail(FailureCode::Io, format!("{why}; it is left as it is"))),
+            Some(why) => Err(fail(FailureCode::Io, format!("{CONNECTIONS_FILE} {UNREADABLE_ROW}: {why}; it is left as it is"))),
+            None => Ok(()),
+        }
+    }
+
+    /// `folders.json` may be written: it read (Restore excepted, which moves it aside first).
+    fn folders_writable(&self) -> Result<(), Failure> {
+        match &self.folders_error {
+            Some(why) => Err(fail(FailureCode::Io, format!("{FOLDERS_FILE} {UNREADABLE_ROW}: {why}. It is left as it is. Fix or remove the file."))),
             None => Ok(()),
         }
     }
@@ -2470,6 +2921,10 @@ impl State {
         self.writable()?;
         #[cfg(test)]
         if self.fail_json {
+            return Err(fail(FailureCode::Io, "connections.json: refused by the test"));
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.dir.as_ref().is_some_and(|d| FAIL_JSON.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root())) {
             return Err(fail(FailureCode::Io, "connections.json: refused by the test"));
         }
         let dir = self.dir()?.clone();
@@ -2691,7 +3146,7 @@ impl State {
             self.need_vault(true)?;
             let changes = secrets.into_iter().map(|(f, value)| Change::Set { id: SecretId::conn(&r, &f), value, keep_previous, changed: today.clone() }).collect();
             // The keys and the copy in ONE write.
-            self.with_vault(|v| v.apply_sealed(changes, copy))?;
+            self.with_vault(|v| seal::write_sealed(v, changes, copy))?;
             self.save_connections(next)?;
         } else {
             self.save_connections(next)?;
@@ -2779,6 +3234,15 @@ const LOGGED_NAME_CHARS: usize = 200;
 /// The log line of a Review and confirm: the count and the first [`LOGGED_NAMES`] row names,
 /// each cut at [`LOGGED_NAME_CHARS`] (an attacker-sized list never makes a huge line).
 fn confirmed_line(rows: &[Drift]) -> String {
+    answered_line("Confirmed", rows)
+}
+
+/// The log line of a Restore, bounded as [`confirmed_line`].
+fn restored_line(rows: &[Drift]) -> String {
+    answered_line("Restored the confirmed values of", rows)
+}
+
+fn answered_line(verb: &str, rows: &[Drift]) -> String {
     let names: Vec<String> = rows
         .iter()
         .take(LOGGED_NAMES)
@@ -2787,7 +3251,7 @@ fn confirmed_line(rows: &[Drift]) -> String {
             None => d.what.clone(),
         })
         .collect();
-    let mut line = format!("vault: Confirmed {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
+    let mut line = format!("vault: {verb} {} settings changed outside Ferrum: {}", rows.len(), names.join("; "));
     if rows.len() > LOGGED_NAMES {
         line.push_str(&format!(" and {} more", rows.len() - LOGGED_NAMES));
     }
@@ -2817,6 +3281,14 @@ fn bases_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
     })
 }
 
+/// The preview's rows as shown: those that move a sealed address first (`moves`, Apply's own
+/// test), the others in the file's order.
+fn moves_first(rows: &[import::PreviewRow]) -> Vec<import::PreviewRow> {
+    let mut v = rows.to_vec();
+    v.sort_by_key(|r| !r.moves);
+    v
+}
+
 /// Move the copy's own entries of a renamed template (or project).
 fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>, to_template: &str) {
     if project.is_none()
@@ -2825,20 +3297,20 @@ fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>,
         t.name = to_template.to_string();
         c.templates.insert(to_template.to_string(), t);
     }
-    let instances = std::mem::take(&mut c.instances);
-    for (r, i) in instances {
-        let key = match Reference::parse(&r) {
-            Ok(mut x) if x.template == template && project.is_none_or(|(from, _)| x.project.as_deref() == Some(from)) => {
-                x.template = to_template.to_string();
-                if let Some((_, to)) = project {
-                    x.project = Some(to.to_string());
-                }
-                x.to_string()
+    let renamed = |r: String| match Reference::parse(&r) {
+        Ok(mut x) if x.template == template && project.is_none_or(|(from, _)| x.project.as_deref() == Some(from)) => {
+            x.template = to_template.to_string();
+            if let Some((_, to)) = project {
+                x.project = Some(to.to_string());
             }
-            _ => r,
-        };
-        c.instances.insert(key, i);
-    }
+            x.to_string()
+        }
+        _ => r,
+    };
+    // the records of the previous keys follow their instances (a moved bound is then forgotten
+    // by the write: `seal::previous_rule`)
+    c.prev_bounds = std::mem::take(&mut c.prev_bounds).into_iter().map(|(r, b)| (renamed(r), b)).collect();
+    c.instances = std::mem::take(&mut c.instances).into_iter().map(|(r, i)| (renamed(r), i)).collect();
     for f in c.folders.values_mut() {
         if project.is_none() {
             for t in f.on.iter_mut().filter(|t| *t == template) {
@@ -2856,6 +3328,20 @@ fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>,
 impl State {
     /// The open vault's copy (None: a vault written before the sealed copy existed, or none open).
     fn copy_now(&self) -> Option<Sealed> {
+        let mut copy = self.copy_on_disk();
+        // What a record took away is gone from every copy a command reads,
+        // so no copy written later (after `with_vault` wrote the records) can bring it back.
+        if let Some(c) = &mut copy
+            && !self.deferred.is_empty()
+        {
+            take_recorded(c, &self.deferred);
+        }
+        copy
+    }
+
+    /// The copy as `vault.bin` holds it, without the records still waiting for it (only the
+    /// write of the records compares against this).
+    fn copy_on_disk(&self) -> Option<Sealed> {
         self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed().cloned())
     }
 
@@ -2865,7 +3351,13 @@ impl State {
         if self.skip_changed {
             return Ok(());
         }
-        let drift = seal::drift(&self.conns, &self.folders, copy, self.keyed().as_ref(), &|p| seal::read_ca(Path::new(p)).ok());
+        // A vault of before the sealed copy existed has no copy: nothing is restorable and no row of it is changed, so
+        // an unreadable file is not a reason here; its own write refuses with its own sentence
+        // (`writable`, `folders_writable`), as before.
+        if copy.is_none() {
+            return Ok(());
+        }
+        let drift = self.drift_now(copy, self.keyed().as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows;
         if drift.iter().any(|d| d.changed) { Err(invalid(CHANGED)) } else { Ok(()) }
     }
 
@@ -2992,7 +3484,8 @@ impl State {
     fn reviewed(&self, copy: &mut Sealed, template: &str, instances: &[Reference], seen: Option<&str>) -> Option<Outcome> {
         let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
         let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
-        let rows = seal::review(&self.conns, &self.folders, Some(copy), self.keyed().as_ref(), &ca, template, instances);
+        let (conns, folders) = self.files_seen();
+        let rows = seal::review(&conns, folders, Some(copy), self.keyed().as_ref(), &ca, template, instances);
         if rows.is_empty() {
             return None;
         }
@@ -3020,7 +3513,7 @@ impl State {
         if now.as_ref() == Some(&copy) || (now.is_none() && copy == Sealed::default()) {
             return Ok(());
         }
-        self.with_vault(|v| v.set_sealed(copy))
+        self.with_vault(|v| seal::write_sealed(v, Vec::new(), Some(copy)))
     }
 
     /// When the vault opens: the removals made while it was locked reach the copy (one
@@ -3032,13 +3525,43 @@ impl State {
         }
         let deferred = std::mem::take(&mut self.deferred);
         // A vault of before the sealed copy existed has no copy: the keys still go (nothing is sealed silently).
-        let now = self.copy_now();
+        let now = self.copy_on_disk();
         let mut copy = now.clone();
-        if let Some(copy) = &mut copy {
-            // A switch off in folders.json (turned off while locked, in this run or an
-            // earlier one) leaves the copy too: a switch is on only where both say on.
+        // A switch off in folders.json (turned off while locked, in this run or an earlier
+        // one, in another window, or by hand) leaves the copy too, whatever the deferred list
+        // holds: a switch is on only where both say on, and nothing (Restore included) turns it
+        // on again from the copy alone. A folders.json that cannot be read says nothing, nor
+        // does one that is not there.
+        let mut outside: Vec<(String, String)> = Vec::new();
+        // A folders.json that is not there (a Restore that failed or stopped half way, or a
+        // hand removal) says nothing either: it is never read as "every switch off".
+        let missing = self.folders_missing();
+        // Vault in Agent Mode the same way: off in connections.json turns the
+        // copy off, whoever wrote the off; a connections.json that is missing or cannot be read
+        // says nothing. An off this run made while locked goes whatever the file says by now.
+        let mut mode_outside = false;
+        if let Some(copy) = &mut copy
+            && copy.agent_mode
+        {
+            if deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
+                copy.agent_mode = false;
+            } else if self.conns_error.is_none() && !self.conns_missing() && !self.conns.agent_mode {
+                copy.agent_mode = false;
+                mode_outside = true;
+            }
+        }
+        if let Some(copy) = &mut copy
+            && self.folders_error.is_none()
+            && !missing
+        {
             for (folder, f) in copy.folders.iter_mut() {
-                f.on.retain(|t| self.folders.is_on(folder, t));
+                f.on.retain(|t| {
+                    let on = self.folders.is_on(folder, t);
+                    if !on && !deferred.iter().any(|d| matches!(d, Deferred::SwitchOff(x, y) if x == folder && y == t)) {
+                        outside.push((folder.clone(), t.clone()));
+                    }
+                    on
+                });
             }
         }
         // What the user removed while the vault was locked goes whatever the files say by
@@ -3048,26 +3571,16 @@ impl State {
         for d in &deferred {
             match d {
                 Deferred::Template(n) => {
-                    if let Some(c) = &mut copy {
-                        c.remove_template(n);
-                    }
                     names.insert(n.clone());
                 }
-                Deferred::SwitchOff(folder, t) => {
-                    if let Some(f) = copy.as_mut().and_then(|c| c.folders.get_mut(folder)) {
-                        f.on.retain(|x| x != t);
-                    }
-                }
                 Deferred::Instance(r) => {
-                    if let Some(c) = &mut copy {
-                        c.instances.remove(&r.to_string());
-                    }
                     refs.insert(r.to_string());
                 }
+                Deferred::SwitchOff(..) | Deferred::AgentModeOff => {}
             }
         }
         if let Some(c) = &mut copy {
-            c.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
+            take_recorded(c, &deferred);
         }
         let ids: Vec<SecretId> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
@@ -3081,9 +3594,21 @@ impl State {
             self.deferred_failed = None;
             return Ok(());
         }
-        match self.write_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy)) {
+        let off_refused = now.as_ref().is_some_and(|c| c.agent_mode) && deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) && self.agent_mode_off_refused();
+        let written = if self.deferred_write_refused() || off_refused {
+            Err(fail(FailureCode::Io, "vault.bin: refused by the test"))
+        } else {
+            self.write_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), copy))
+        };
+        match written {
             Ok(()) => {
                 self.deferred_failed = None;
+                self.tell_turned_off(&outside);
+                if mode_outside {
+                    // true whoever wrote the off (another window, a hand edit, a Restore that
+                    // found connections.json missing)
+                    self.notice(AGENT_MODE_NO_LONGER.into());
+                }
                 Ok(())
             }
             Err(e) => {
@@ -3115,7 +3640,9 @@ impl State {
     /// `ConfirmSettings`: the copy becomes the files for every row of the drift list the
     /// user saw, in ONE vault write with the removed entries' keys.
     fn confirm_settings(&mut self, seen: &str, allow: &[String]) -> Result<(), Failure> {
+        // A file that cannot be read cannot be confirmed (Restore can write it again).
         self.writable()?;
+        self.folders_writable()?;
         if self.copy_to_change(false)?.is_none() {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
         }
@@ -3123,7 +3650,7 @@ impl State {
         // Each CA file is read ONCE: its digest is the one the list holds and the one sealed.
         let reads: std::cell::RefCell<BTreeMap<String, Option<Vec<u8>>>> = Default::default();
         let ca = |p: &str| reads.borrow_mut().entry(p.to_string()).or_insert_with(|| seal::read_ca(Path::new(p)).ok()).clone();
-        let list = seal::drift_list(&self.conns, &self.folders, old.as_ref(), self.keyed().as_ref(), &ca);
+        let list = self.drift_now(old.as_ref(), self.keyed().as_ref(), &ca);
         let rows = &list.rows;
         if seal::drift_digest(rows) != seen {
             // the answer comes after a snapshot with the list as it is now (a CA file's
@@ -3138,6 +3665,7 @@ impl State {
         // Only rows of this list that grant access can be ticked (`list.access`).
         let allow: BTreeSet<String> = allow.iter().cloned().collect();
         let (copy, folders) = seal::of_files(&self.conns, &self.folders, old.as_ref(), &list, &allow, &read);
+        let mode = copy.agent_mode;
         let old = old.unwrap_or_default();
         // What left the copy takes its keys along: removed instances, and every key of a
         // removed template.
@@ -3153,12 +3681,136 @@ impl State {
         for r in gone_refs.iter().filter_map(|r| Reference::parse(r).ok()) {
             self.touch(&r);
         }
-        self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), Some(copy)))?;
+        self.with_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), Some(copy)))?;
         if folders != self.folders {
             self.save_folders(folders)?;
         }
+        // Vault in Agent Mode: copy AND file, so the file can only go from on to off here (the
+        // copy, off, was written first).
+        if self.conns.agent_mode != mode {
+            let mut next = self.conns.clone();
+            next.agent_mode = mode;
+            self.save_connections(next)?;
+        }
         log::info!("{}", confirmed_line(rows));
         Ok(())
+    }
+
+    /// The copy took a switch off that `folders.json` had off and this run did not turn off:
+    /// "<template> is no longer on for <folder>.", once each (true whoever wrote the off: another
+    /// window, a hand edit, or a Restore that found `folders.json` missing) (at most
+    /// [`TOLD_OFF`], then one line for the rest).
+    fn tell_turned_off(&mut self, outside: &[(String, String)]) {
+        for (folder, t) in outside.iter().take(TOLD_OFF) {
+            self.notice(format!("{} is no longer on for {}.", seal::escape(t), seal::escape(folder)));
+        }
+        if outside.len() > TOLD_OFF {
+            self.notice(format!("{} more switches are no longer on.", outside.len() - TOLD_OFF));
+        }
+        if !outside.is_empty() {
+            self.dirty = true;
+        }
+    }
+
+    /// `RestoreSettings`: the files written again from the copy for the
+    /// drift list the user saw. In order: the digest, the backup (moved, never read; a failure
+    /// writes nothing), `connections.json`, `folders.json`. `vault.bin` is not written.
+    fn restore_settings(&mut self, seen: &str) -> Result<(), Failure> {
+        // Not `writable`: a file that cannot be read is what Restore writes again.
+        let Some(_) = self.copy_to_change(false)? else { return Err(invalid(NOTHING_CONFIRMED)) };
+        let Some(copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
+        if self.attaching.is_some() {
+            return Err(invalid(WAIT_FOR_ATTACH));
+        }
+        // No file is written from a copy that removals made while locked have not reached yet.
+        if let Some(why) = &self.deferred_failed {
+            return Err(fail(FailureCode::Io, format!("{DEFERRED_FAILED} {why}")));
+        }
+        let keyed = self.keyed();
+        let list = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok());
+        if seal::drift_digest(&list.rows) != seen {
+            self.dirty = true;
+            return Err(invalid(STALE_REVIEW));
+        }
+        if list.rows.is_empty() {
+            return Ok(());
+        }
+        // The keys as vault.bin holds them: each field's length and date.
+        let fields: BTreeMap<String, BTreeMap<String, FieldInfo>> = {
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let mut m: BTreeMap<String, BTreeMap<String, FieldInfo>> = BTreeMap::new();
+            if let Some(v) = g.vault.as_ref() {
+                for id in v.ids() {
+                    if let (Some((r, field)), Some(value)) = (id.conn_parts(), v.get(&id)) {
+                        let changed = v.changed(&id).unwrap_or_default().to_string();
+                        m.entry(r.to_string()).or_default().insert(field.to_string(), FieldInfo { len: value.len(), changed });
+                    }
+                }
+            }
+            m
+        };
+        let files = self.conns_error.is_none().then_some(&self.conns);
+        // A missing folders.json is an empty one: copy-AND-file writes no switch (a switch the file
+        // lacks has no row; the notice says how many were left off) and every read grant of the
+        // copy (each has its own row). An unreadable one is restored the same way, and nothing is
+        // ever read from it.
+        let missing = self.folders_missing() || self.folders_error.is_some();
+        let left_off = if missing { held(&copy).0 } else { 0 };
+        // Vault in Agent Mode the same way: a connections.json missing or unreadable is off
+        // (`seal::restored`), and the notice says it was not restored.
+        let mode_left_off = copy.agent_mode && (self.conns_error.is_some() || self.conns_missing());
+        let empty = Folders::default();
+        let folders = if missing { Some(&empty) } else { Some(&self.folders) };
+        let (conns, folders) = seal::restored(&copy, files, folders, &|r| fields.get(&r.to_string()).cloned().unwrap_or_default());
+        // Checked before anything is written or moved: a model the next load would refuse.
+        conns.validate().map_err(invalid)?;
+        if let Some(why) = folders.over_a_count() {
+            return Err(invalid(format!("{FOLDERS_FILE} would be over a limit: {why}")));
+        }
+        let dir = self.dir()?.clone();
+        // Both new files written aside first, then both old ones moved (both or neither), then
+        // the new ones put in place (`store::VaultDir::restore_files`).
+        let done = dir.restore_files(&discard_stamp(dir.root()), &conns, &folders);
+        self.dirty = true;
+        for i in &conns.instances {
+            self.touch(&i.reference());
+        }
+        match done {
+            Ok(moved) => {
+                self.stamps[0] = stamp(&dir.root().join(CONNECTIONS_FILE));
+                self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
+                self.conns = conns;
+                self.conns_error = None;
+                self.folders = folders;
+                self.folders_error = None;
+                #[cfg(test)]
+                {
+                    self.json_writes += 1;
+                }
+                for m in moved.iter().filter(|m| !m.regular) {
+                    self.notices.push(format!("{} was not a regular file; it was moved to the {} folder as {}.", m.file, crate::store::DISCARDED_DIR, m.name));
+                }
+                let left = self.drift_now(Some(&copy), keyed.as_ref(), &|p| seal::read_ca(Path::new(p)).ok()).rows.len();
+                log::info!("{}", restored_line(&list.rows));
+                self.notices.push(restored_notice(left));
+                match left_off {
+                    0 => {}
+                    1 => self.notices.push(format!("1 folder switch was not restored because {FOLDERS_FILE} was missing or could not be read. Turn it on again in the Vault view.")),
+                    n => self.notices.push(format!("{n} folder switches were not restored because {FOLDERS_FILE} was missing or could not be read. Turn them on again in the Vault view.")),
+                }
+                if mode_left_off {
+                    self.notices.push(AGENT_MODE_LEFT_OFF.into());
+                }
+                Ok(())
+            }
+            Err(why) => {
+                // The snapshot shows the disk as it is now; never "Restored".
+                let _ = self.reload_connections();
+                let _ = self.reload_folders();
+                log::warn!("vault: Restore failed: {why}");
+                Err(fail(FailureCode::Io, why))
+            }
+        }
     }
 
     /// An agent's tool call, against the sealed copy's effective model
@@ -3168,6 +3820,11 @@ impl State {
     fn hub_call(&mut self, id: u64, call: &HubCall) -> Option<HubReply> {
         if !self.is_open() {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED))));
+        }
+        // An Agent Mode window's call only while Vault in Agent Mode is on: the copy AND the file
+        // as they are at this call (the app's value can be stale; this check is not).
+        if call.window == HubWindow::AgentMode && !self.agent_mode_now() {
+            return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::Denied, AGENT_MODE_OFF))));
         }
         // A turn whose request held a stored key answers nothing more, whatever the tool.
         if self.spent.get(&call.chat) == Some(&call.turn) {
@@ -3214,7 +3871,22 @@ impl State {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED))));
         }
         Some(HubReply::of(match answer {
-            Ok(v) => Ok(mask_strings(v, &masker)),
+            Ok(v) => {
+                let (v, masked) = mask_strings(v, &masker);
+                // the record: the count answered, or the template described (a name from the copy)
+                let (connection, count) = match &call.tool {
+                    ToolCall::List(a) => {
+                        let n = v.get("instances").or_else(|| v.get("templates")).and_then(Value::as_array).map(Vec::len);
+                        (a.template.as_deref().and_then(|t| model.template(t)).map(|t| t.name.clone()), n)
+                    }
+                    ToolCall::Describe(a) => (model.template(&a.template).map(|t| t.name.clone()), None),
+                    ToolCall::Fetch(_) => (None, None),
+                };
+                let mut record = CallRecord::bare(record_tool(&call.tool), connection.as_deref().unwrap_or(""));
+                (record.masked, record.count) = (masked, count);
+                self.hub_record = Some(record);
+                Ok(v)
+            }
             // A message the masker would change echoes the agent's text with a key:
             // never a mask label, and answered as a key in the request (the turn is spent)
             Err((code, message)) => match masker.mask_text(&message) {
@@ -3279,19 +3951,23 @@ impl State {
             Ok(target) => target,
             Err(e) => return err(ToolCode::BadRequest, clean(&e)),
         };
+        // the record from here on names the connection (the copy's reference) and says whether
+        // the request is a write, as the read-only check below judges it
+        let access = Engine::access_of(&target, &a.request) == Access::Write;
+        self.hub_record = Some(CallRecord { write: access, ..CallRecord::bare(RecordTool::Fetch, &target.reference) });
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED.to_string()) };
         let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, ..CallContext::default() };
         // A write in a chat that changes nothing is refused first, from the request as the
         // agent gave it, so the answer is the same whatever its arguments hold
         if call.mode == ChatMode::ReadOnly && Engine::access_of(&target, &a.request) == Access::Write {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
-            engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), access));
             return Some(engine_error(&e, true));
         }
         // Then every string the agent gave, before the request is built from it
         if engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
             let e = CallError::new(Code::SecretInRequest, crate::engine::SECRET_IN_REQUEST);
-            engine.log_refused(&target, &a.request, &why("refused"), &e);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
             self.spent.insert(call.chat.clone(), call.turn);
             return Some(engine_error(&e, false));
         }
@@ -3300,11 +3976,11 @@ impl State {
         let prepared = match engine.check_in(&target, &a.request, call.mode == ChatMode::ReadOnly) {
             Ok(p) => p,
             Err(e) if e.code == Code::ReadOnlyMode => {
-                engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), access));
                 return Some(engine_error(&e, true));
             }
             Err(e) => {
-                engine.log_refused(&target, &a.request, &why("refused"), &e);
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e), access));
                 // A key in the request: the rest of the turn sends nothing; the app tells
                 // the user once per turn.
                 if e.code == Code::SecretInRequest {
@@ -3314,10 +3990,14 @@ impl State {
             }
         };
         let write = prepared.access == Access::Write;
+        // from here the record says what the prepared request is (the card's judgement)
+        if let Some(r) = self.hub_record.as_mut() {
+            r.write = write;
+        }
         // 4. A write in a chat that changes nothing.
         if write && call.mode == ChatMode::ReadOnly {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
-            engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e), write));
             return Some(engine_error(&e, true));
         }
         // 6. Everything but a read the sealed rule allows waits for the user's card.
@@ -3327,28 +4007,29 @@ impl State {
             }
             let facts = card_facts(id, &prepared, &r, t, a, &engine);
             let credentials = credentials(&target);
-            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
+            let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
             self.cards.insert(id, waiting);
             return Some(HubReply::NeedsCard(Box::new(facts)));
         }
         // 5. A read the sealed rule allows runs now.
-        self.submit_fetch(id, id, call.chat.clone(), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared)
+        self.submit_fetch(id, id, (call.chat.clone(), call.window), &engine, target, a.request.clone(), why(READ_BY_RULE), prepared)
     }
 
     /// Run `request` on a worker through an [`ExactGate`] of `approved`; `id` (the command it
     /// answers) finishes when the worker does. None: submitted; Some: refused.
     #[allow(clippy::too_many_arguments)]
-    fn submit_fetch(&mut self, id: u64, call: u64, chat: String, engine: &Arc<Engine>, target: Target, request: AgentRequest, ctx: CallContext, approved: Prepared) -> Option<HubReply> {
+    fn submit_fetch(&mut self, id: u64, call: u64, (chat, window): (String, HubWindow), engine: &Arc<Engine>, target: Target, request: AgentRequest, ctx: CallContext, approved: Prepared) -> Option<HubReply> {
         if self.fetches.len() >= MAX_FETCHES {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish")))));
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, write: approved.access == Access::Write });
+        let cancel_record = Box::new(CallRecord::of_entry(&engine.entry_of(&target, &request, &approved.path_and_query, &CallError::new(Code::Cancelled, CANCELLED)), approved.access == Access::Write));
+        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write, cancel_record });
         let ctx = CallContext { cancel: Some(cancel), ..ctx };
         let me = self.me.clone();
         let reference = approved.reference.clone();
-        engine.submit(target, request, ctx, Arc::new(ExactGate { approved }), move |result| {
-            let _ = me.send(Msg::Fetched { id, reference, result });
+        engine.submit_logged(target, request, ctx, Arc::new(ExactGate { approved }), move |result, entry| {
+            let _ = me.send(Msg::Fetched { id, reference, result, entry: Box::new(entry) });
         });
         None
     }
@@ -3363,14 +4044,22 @@ impl State {
         let err = |code: ToolCode, message: &str| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
         let Some(w) = self.cards.remove(&call) else { return err(ToolCode::Cancelled, NOT_WAITING) };
         let ctx = |why: &str| CallContext { who: clean(&w.who), why: why.to_string(), single_fetch: true, ..CallContext::default() };
+        // the record names the connection the card showed (the copy's reference)
+        let w_write = w.approved.access == Access::Write;
+        self.hub_record = Some(CallRecord { write: w_write, ..CallRecord::bare(RecordTool::Fetch, &w.reference.to_string()) });
         if decision == CardDecision::Deny {
             if let Some(e) = self.engine.clone() {
-                e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER));
+                self.hub_record = Some(CallRecord::of_entry(&e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER)), w_write));
             }
             return err(ToolCode::Denied, DENIED_BY_USER);
         }
         if !self.is_open() {
             return err(ToolCode::VaultLocked, HUB_LOCKED);
+        }
+        // Checked again at the user's click, from the stored call: Vault in Agent Mode can have
+        // gone off since the card was shown (another window, an outside edit of the file).
+        if w.window == HubWindow::AgentMode && !self.agent_mode_now() {
+            return err(ToolCode::Denied, AGENT_MODE_OFF);
         }
         let grant = decision == CardDecision::AllowReadsInFolder;
         if grant && (w.approved.access == Access::Write || w.approved.protected) {
@@ -3397,19 +4086,19 @@ impl State {
         // The card said how the credentials go ("Ferrum adds the Basic credentials of ..."):
         // another scheme, header, parameter or CA since then is another request.
         if credentials(&target) != w.credentials {
-            engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE)), w_write));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
         let prepared = match engine.check(&target, &w.request) {
             Ok(p) => p,
             Err(e) => {
-                engine.log_refused(&target, &w.request, &ctx("refused"), &e);
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("refused"), &e), w_write));
                 // the check before anything is sent: a write's CA failure here was not sent
                 return Some(engine_error(&e, false));
             }
         };
         if prepared != w.approved {
-            engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE)), w_write));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
         if self.fetches.len() >= MAX_FETCHES {
@@ -3473,7 +4162,7 @@ impl State {
         // check above lets through, the worker sends only what the card showed.
         let approved_ctx = ctx(APPROVED);
         drop(prepared);
-        self.submit_fetch(id, call, w.chat, &engine, target, w.request, approved_ctx, w.approved)
+        self.submit_fetch(id, call, (w.chat, w.window), &engine, target, w.request, approved_ctx, w.approved)
     }
 
     /// What `ready` needs and the effective model does not say: the secret fields stored in
@@ -3488,8 +4177,10 @@ impl State {
                 }
             }
         }
-        let templates: BTreeMap<&str, bool> = copy.templates.iter().map(|(n, t)| (n.as_str(), self.conns.template(n).is_none_or(|f| !seal::same_as_sealed(f, t)))).collect();
-        let files: BTreeMap<String, &Instance> = self.conns.instances.iter().map(|i| (i.reference().to_string(), i)).collect();
+        // the files as the drift list sees them: an unreadable connections.json is empty here
+        let (conns, _) = self.files_seen();
+        let templates: BTreeMap<&str, bool> = copy.templates.iter().map(|(n, t)| (n.as_str(), conns.template(n).is_none_or(|f| !seal::same_as_sealed(f, t)))).collect();
+        let files: BTreeMap<String, &Instance> = conns.instances.iter().map(|i| (i.reference().to_string(), i)).collect();
         for (r, s) in &copy.instances {
             let template_changed = r.split('/').next().and_then(|t| templates.get(t)).copied().unwrap_or(true);
             if template_changed || files.get(r).is_none_or(|f| SealedInstance::of(f) != *s) {
@@ -3546,6 +4237,38 @@ impl State {
 
 // ---------------------------------------------------------------------------------------
 // Import, previous keys, folders, the log, export, rename
+
+/// The switches turned off outside Ferrum told one by one at an open; the rest in one line.
+const TOLD_OFF: usize = 20;
+
+/// Tests (`test-hooks` only): Restore's backups in the vault folder `root` use `stamp` (None:
+/// the clock again), so several Restores fall in one second for sure.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_discard_stamp(root: &Path, stamp: Option<&str>) {
+    let mut g = DISCARD_STAMP.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, _)| r != root);
+    if let Some(st) = stamp {
+        g.push((root.to_path_buf(), st.to_string()));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static DISCARD_STAMP: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The `<stamp>` of Restore's backups: the UTC time as `YYYYMMDD-HHMMSS`.
+fn discard_stamp(root: &Path) -> String {
+    #[cfg(feature = "test-hooks")]
+    if let Some((_, st)) = DISCARD_STAMP.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == root) {
+        return st.clone();
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = root;
+    let secs = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (y, m, d) = crate::civil_from_days((secs / 86_400) as i64);
+    let t = secs % 86_400;
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", t / 3600, t / 60 % 60, t % 60)
+}
 
 /// The deferred list did not reach `vault.bin`.
 const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not written yet; Ferrum tries again before the next change:";
@@ -3781,7 +4504,13 @@ impl State {
         let mut parsed = parse_source(t, src, name, format, mapping, env_pattern)?;
         let rows = std::mem::take(&mut parsed.rows);
         let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        let preview = import::preview(&self.conns, &*g, &t.name, rows).map_err(import_failure)?;
+        let mut preview = import::preview(&self.conns, &*g, &t.name, rows).map_err(import_failure)?;
+        // Which rows move a sealed address is Apply's own test, against the
+        // copy (never the files the preview was built from).
+        let copy = g.vault.as_ref().and_then(|v| v.sealed()).cloned().unwrap_or_default();
+        if let Some(ct) = copy.templates.get(&t.name) {
+            preview.mark_moves(ct, |r| copy.instance(r));
+        }
         Ok((parsed, preview))
     }
 
@@ -3830,7 +4559,7 @@ impl State {
             mapping: i.mapping.clone(),
             missing: i.missing.clone(),
             env_pattern: i.env_pattern.clone(),
-            rows: i.preview.rows().to_vec(),
+            rows: moves_first(i.preview.rows()),
             summary: i.preview.summary(),
             can_test: t.test.is_some(),
             path: i.path.clone(),
@@ -4085,6 +4814,21 @@ impl State {
         for r in self.scope(template, project, environment) {
             self.touch(&r);
         }
+        // Previous keys are restored only for the address they were stored for.
+        {
+            let t = self.template_or_gone(template)?;
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let v = g.vault.as_ref().expect("opened above");
+            let refused: Vec<(Reference, seal::PreviousRefused)> = self
+                .scope(template, project, environment)
+                .into_iter()
+                .filter(|r| t.secret_fields().into_iter().any(|f| v.previous(&SecretId::conn(r, f)).is_some()))
+                .filter_map(|r| seal::previous_refused(v.sealed(), &r.to_string()).map(|why| (r, why)))
+                .collect();
+            if let Some(why) = seal::previous_refusal(&refused) {
+                return Err(invalid(why));
+            }
+        }
         let mut next = self.conns.clone();
         let today = crate::today_utc();
         let (mut n, mut other) = (0, None);
@@ -4131,12 +4875,151 @@ impl State {
     // --- folders and the log -----------------------------------------------------------
 
     fn save_folders(&mut self, next: Folders) -> Result<(), Failure> {
+        self.folders_writable()?;
         let dir = self.dir()?.clone();
         dir.save_folders(&next).map_err(|e| fail(FailureCode::Io, format!("{FOLDERS_FILE}: {e}")))?;
         self.stamps[1] = stamp(&dir.root().join(FOLDERS_FILE));
         self.folders = next;
         self.dirty = true;
         Ok(())
+    }
+
+    /// `SetAgentMode`. The write order makes a stop between the two writes
+    /// leave it off in effect (on needs both): on writes the file, then the copy (file
+    /// on and copy off is never adopted as on, so nothing is left a file edit could
+    /// complete); off writes the file, then the copy.
+    fn set_agent_mode(&mut self, on: bool) -> Result<(), Failure> {
+        let root = self.dir.as_ref().map(|d| d.root().to_path_buf());
+        if on {
+            // the vault open (the unlock step), and no changed row
+            let Some(_) = self.copy_to_change(true)? else { return Err(invalid(NOTHING_CONFIRMED)) };
+            // A vault written by an older version: a copy holding only this choice would replace the
+            // first-use review. Nothing is written.
+            let Some(mut copy) = self.copy_now() else { return Err(invalid(NOTHING_CONFIRMED)) };
+            self.writable()?;
+            // A recorded off waits (a failed turn-on whose copy could not be written back): the
+            // copy read here is off (`copy_now`), and the copy's write below writes the off first
+            // and drops it only once it is written (`with_vault`); if that fails, this turn-on
+            // fails and the choice stays off.
+            copy.agent_mode = true;
+            // The file first: a failure here writes nothing.
+            if !self.conns.agent_mode {
+                let mut next = self.conns.clone();
+                next.agent_mode = true;
+                self.save_connections(next)?;
+            }
+            between_agent_mode_writes(root.as_deref());
+            if let Err(e) = self.write_agent_mode_copy(copy) {
+                // The user is told it failed. The file goes back off (if that fails too, file on
+                // and copy off is off for agents and a changed row, never adopted as on). A copy
+                // write that failed may still have landed: it is taken back from vault.bin as it is
+                // now, or the off is recorded (off for agents at once; the next vault write or
+                // open applies it).
+                if self.conns.agent_mode {
+                    let mut next = self.conns.clone();
+                    next.agent_mode = false;
+                    if let Err(f) = self.save_connections(next) {
+                        log::warn!("vault: Vault in Agent Mode could not be written back off in connections.json: {}", f.message);
+                    }
+                }
+                self.take_back_agent_mode();
+                return Err(e);
+            }
+            return Ok(());
+        }
+        // Off: the file first (off for agents at once). One that cannot be read is already off
+        // for agents and is never written over; a missing one says nothing.
+        let mut file = Ok(());
+        if self.conns_error.is_none() && self.conns.agent_mode {
+            let mut next = self.conns.clone();
+            next.agent_mode = false;
+            file = self.save_connections(next);
+        }
+        between_agent_mode_writes(root.as_deref());
+        // Then the copy: at once when the vault is open (a key-store vault opens), else at the
+        // next open in this run (the open also adopts the file's off in any run).
+        // (Recorded before the open below, so a key-store vault opening here takes this run's off
+        // without the "no longer on" notice.)
+        if self.kind.is_some() && !self.is_open() && !self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
+            self.deferred.push(Deferred::AgentModeOff);
+        }
+        if let Some(Some(mut copy)) = self.copy_for_removal_unchecked()?
+            && copy.agent_mode
+        {
+            copy.agent_mode = false;
+            if let Err(e) = self.write_copy(copy) {
+                // tried again before the next vault write and at the next open
+                if !self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
+                    self.deferred.push(Deferred::AgentModeOff);
+                }
+                return Err(e);
+            }
+        }
+        self.end_agent_mode_calls();
+        file
+    }
+
+    /// The copy's write of a turn-on (`write_copy`; tests can make it fail, or land and then
+    /// report a failure).
+    fn write_agent_mode_copy(&mut self, copy: Sealed) -> Result<(), Failure> {
+        #[cfg(feature = "test-hooks")]
+        if let Some((root, landed)) = self.dir.as_ref().and_then(|d| FAIL_COPY.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(r, _)| r == d.root()).cloned()) {
+            if !landed {
+                return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
+            }
+            // written, then reported as failed: this handle keeps the copy it had (off)
+            crate::vault_file::test_after_landing(&root, Some(crate::vault_file::AfterLanding::ReportFailure));
+            let r = self.write_copy(copy);
+            crate::vault_file::test_after_landing(&root, None);
+            return r.and(Err(fail(FailureCode::Io, "vault.bin: refused by the test")));
+        }
+        self.write_copy(copy)
+    }
+
+    /// A turn-on whose copy write failed: the copy in `vault.bin` as it is NOW (read again under
+    /// the write lock: a write that reported a failure may have landed) is written off when it
+    /// says on; if that fails, `Deferred::AgentModeOff` is recorded.
+    fn take_back_agent_mode(&mut self) {
+        let written = if self.agent_mode_off_refused() {
+            Err(fail(FailureCode::Io, "vault.bin: refused by the test"))
+        } else {
+            self.with_vault(|v| v.edit_sealed(|s| s.agent_mode = false))
+        };
+        if let Err(e) = written {
+            log::warn!("vault: Vault in Agent Mode could not be written back off: {}", e.message);
+            if !self.deferred.iter().any(|d| matches!(d, Deferred::AgentModeOff)) {
+                self.deferred.push(Deferred::AgentModeOff);
+            }
+        }
+    }
+
+    /// Tests (`test-hooks` only): this write of the recorded list is refused
+    /// ([`test_fail_deferred_writes`]).
+    #[cfg(feature = "test-hooks")]
+    fn deferred_write_refused(&self) -> bool {
+        let Some(root) = self.dir.as_ref().map(|d| d.root().to_path_buf()) else { return false };
+        let mut g = FAIL_DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(n) = g.iter_mut().find(|(r, _)| *r == root).map(|(_, n)| n) else { return false };
+        *n -= 1;
+        g.retain(|(_, n)| *n > 0);
+        true
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn deferred_write_refused(&self) -> bool {
+        false
+    }
+
+    /// Tests (`test-hooks` only): the vault write that turns Vault in Agent Mode back off (the
+    /// take-back, and the write of a recorded off) is refused in this folder.
+    #[cfg(feature = "test-hooks")]
+    fn agent_mode_off_refused(&self) -> bool {
+        self.dir.as_ref().is_some_and(|d| FAIL_TAKE_BACK.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root()))
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn agent_mode_off_refused(&self) -> bool {
+        false
     }
 
     /// One switch, in the copy and in `folders.json`, and nothing else. Turning one off is

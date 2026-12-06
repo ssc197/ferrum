@@ -258,7 +258,9 @@ pub enum RuntimeEvent {
     /// control: the app answers it with [`AgentRuntime::answer_mcp`].
     /// `received`: the runtime's clock ([`AgentRuntime::now_ms`]) when the call first reached
     /// it, before Pause held it (the agent's own wait began then).
-    McpRequest { req: McpReqId, session: String, received: u64, turn: TurnId, server: String, message: Value },
+    /// `tool_use`: the `tool_use` id the Claude bridge paired the call with (`_ferrum/mcp`'s
+    /// `toolUseId`); None when it has none (another agent, or no pairing).
+    McpRequest { req: McpReqId, session: String, received: u64, turn: TurnId, server: String, tool_use: Option<String>, message: Value },
     /// An MCP `notifications/cancelled` (already acknowledged to the agent).
     McpNotification { session: String, server: String, message: Value },
     /// The user decided a connection card; the runtime sent nothing to the agent. `card` is

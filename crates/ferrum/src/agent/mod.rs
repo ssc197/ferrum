@@ -2289,7 +2289,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
-            RuntimeEvent::McpRequest { req, session, received, turn, server, message } => {
+            RuntimeEvent::McpRequest { req, session, received, turn, server, tool_use: _, message } => {
                 // how long Pause held it: the agent's wait began when the runtime received it
                 let held = wb.agent.rt(id).map_or(0, |rt| rt.now_ms().saturating_sub(received));
                 crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, message)

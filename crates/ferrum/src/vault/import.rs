@@ -514,10 +514,14 @@ fn status_tag(s: &Status) -> (String, Tone) {
     }
 }
 
-/// The rows of the details: per row its name and status, then its fields by length.
+/// The rows of the details: per row its name and status, then its fields by length. The rows
+/// that move a sealed address (the service's own `moves`) come first, the others in the file's
+/// order.
 fn detail_rows(rows: &[PreviewRow]) -> Vec<DetailRow> {
     let mut v = Vec::with_capacity(rows.len() * 2);
-    for r in rows {
+    let mut order: Vec<&PreviewRow> = rows.iter().collect();
+    order.sort_by_key(|r| !r.moves);
+    for r in order {
         let (tag, tone) = status_tag(&r.status);
         v.push(DetailRow::head(r.display.clone(), Some((tag.as_str(), tone))));
         v.push(DetailRow::line(r.fields_text(), Tone::Muted));
@@ -914,6 +918,7 @@ mod tests {
             label: None,
             fields: Vec::new(),
             base_url: Some(("https://a.example/\u{202e}x".into(), format!("https://b.example/{}", "p".repeat(5000)))),
+            moves: true, // (the new member)
             vars_changed: vec!["region: eu \u{2192} u\u{200b}s\n".into()],
             status: Status::Replaces,
         };
@@ -937,6 +942,7 @@ mod tests {
             label: None,
             fields: Vec::new(),
             base_url: base.map(|(a, b)| (a.to_string(), b.to_string())),
+            moves: base.is_some(), // (the new member)
             vars_changed: Vec::new(), // The new member
             status: Status::Replaces,
         };
@@ -949,6 +955,30 @@ mod tests {
         assert!(lines.iter().any(|l| l == "variable port: 8080 \u{2192} 9090"), "the variable is shown (N2): {lines:?}");
         assert!(base_moves(&rows).is_some_and(|m| m.starts_with("1 row changes a base URL")));
         assert_eq!(base_moves(&rows[1..]), None);
+    }
+
+    /// The rows that move a sealed address (the service's `moves`) come first
+    /// in the details, with their address line, however far down the file they are.
+    #[test]
+    fn rows_that_move_an_address_come_first() {
+        let rows: Vec<PreviewRow> = (1..=30)
+            .map(|n| PreviewRow {
+                line: n + 1,
+                reference: None,
+                display: format!("catalog-{n} / stage"),
+                label: None,
+                fields: Vec::new(),
+                base_url: (n == 25).then(|| ("https://a.example/p".to_string(), "https://b.example/p".to_string())),
+                moves: n == 25,
+                vars_changed: Vec::new(),
+                status: Status::Replaces,
+            })
+            .collect();
+        let lines: Vec<String> = detail_rows(&rows).iter().map(|d| d.text.clone()).collect();
+        assert_eq!(lines[0], "catalog-25 / stage", "{lines:?}");
+        assert_eq!(lines[2], "base URL: https://a.example/p \u{2192} https://b.example/p", "{lines:?}");
+        assert_eq!(lines[3], "catalog-1 / stage", "the others keep their order: {lines:?}");
+        assert!(base_moves(&rows).is_some_and(|m| m.starts_with("1 row changes a base URL")), "the top bullet stays");
     }
 
     #[test]

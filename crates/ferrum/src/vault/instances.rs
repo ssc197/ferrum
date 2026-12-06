@@ -34,6 +34,9 @@ const CANCEL: &str = "Cancel";
 const DONE: &str = "Done";
 /// The detail of the dialog after a failed Save and Test.
 pub const NOTHING_SAVED: &str = "Nothing was saved yet.";
+/// What a Quick Input flow's save refused as stale says: the sentence the
+/// service gives is written for forms (Close it and open it again); a flow has no form to close.
+pub const FLOW_STALE: &str = "The settings of this connection changed while this step was open. Nothing was saved; start again.";
 /// The key of a row's note in the view's notes: this prefix and the row key.
 const NOTE_PREFIX: &str = "vault.note:";
 
@@ -112,7 +115,16 @@ fn key_arg(wb: &Workbench, a: &Value) -> Option<String> {
 /// A command's answer: a failure is shown; success shows itself in the next snapshot.
 fn shown(wb: &mut Workbench, _cx: &mut Cx, r: Result<Outcome, Failure>) {
     if let Err(f) = r {
-        fail(wb, &f);
+        flow_fail(wb, &f);
+    }
+}
+
+/// A failure of a Quick Input flow's command: the form's stale sentence becomes [`FLOW_STALE`].
+fn flow_fail(wb: &mut Workbench, f: &Failure) {
+    if f.message == ferrum_vault::service::FORM_STALE {
+        fail(wb, &Failure { code: f.code, message: FLOW_STALE.to_string() });
+    } else {
+        fail(wb, f);
     }
 }
 
@@ -468,7 +480,7 @@ fn save(wb: &mut Workbench, snap: &Snapshot, d: Draft, r: &Reference, test_first
         match r {
             Ok(Outcome::TestFailed { pending, test }) => test_failed(wb, pending, &test, again),
             Ok(_) => {}
-            Err(f) => fail(wb, &f),
+            Err(f) => flow_fail(wb, &f),
         }
     }).on_answer(|wb| {
         let c = super::st(wb);
