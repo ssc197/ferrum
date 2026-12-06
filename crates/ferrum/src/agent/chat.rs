@@ -3499,11 +3499,9 @@ impl ChatView {
         // One line above the buttons, reserved on every waiting request card, says why the
         // allows wait (Ferrum's own text, never the agent's)
         let note_y = hits.buttons_y;
-        if !k.limit {
-            if !ready {
-                let l = shape(cx, SCROLL_UP, m.ui_small + 1.0, th.desc_fg);
-                scene.draw_text_line(&l, Point::new(x, note_y), m.px(18.0));
-            }
+        if !k.limit && !ready {
+            let l = shape(cx, SCROLL_UP, m.ui_small + 1.0, th.desc_fg);
+            scene.draw_text_line(&l, Point::new(x, note_y), m.px(18.0));
         }
         let note_h = if k.limit { 0.0 } else { CARD_NOTE_H };
         let (mut bx, mut by) = (x, hits.buttons_y + m.px(note_h));
