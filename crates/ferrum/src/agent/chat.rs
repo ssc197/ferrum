@@ -242,10 +242,13 @@ pub struct ChatView {
     /// before (another agent's chat, another view, scrolled away) is armed again when it is
     /// back, at the same place too.
     card_frame: HashMap<CardId, u64>,
-    /// Vault request cards whose header row (the connection) is not painted inside the
-    /// transcript now: their allow buttons are disabled, and the input guard
-    /// starts again when the header comes into view.
-    card_head_hidden: std::collections::HashSet<CardId>,
+    /// Per Vault request card: (its header row, its whole request line) each fully painted
+    /// inside the transcript at some paint since the card was last armed (it appeared, its
+    /// content changed, it came back after frames without it). Its allows wait for both
+    /// a move still re-arms the input guard.
+    card_seen: HashMap<CardId, (bool, bool)>,
+    /// The transcript's visible rect of the paint under way (what "in view" means).
+    card_view: Rect,
     catchup_open: bool,
     last_width: f32,
     session_seen: Option<String>,
@@ -343,7 +346,8 @@ impl ChatView {
             drop_hover: false,
             card_layout: HashMap::new(),
             card_frame: HashMap::new(),
-            card_head_hidden: std::collections::HashSet::new(),
+            card_seen: HashMap::new(),
+            card_view: Rect::ZERO,
             catchup_open: false,
             last_width: 0.0,
             session_seen: None,
@@ -1454,10 +1458,10 @@ impl SidebarView for ChatView {
                     {
                         return true;
                     }
-                    // No allow while the card's header row is out of view
+                    // No allow before the card's header and request line were seen
                     if let Act::Card(pid, choice) = &act
                         && *choice != Choice::Deny
-                        && self.card_head_hidden.contains(pid)
+                        && !self.request_seen(pid)
                     {
                         return true;
                     }
@@ -1676,7 +1680,7 @@ impl SidebarView for ChatView {
                                     return true;
                                 }
                                 if let Act::Card(pid, choice) = &act
-                                    && (!card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&act), now) || (*choice != Choice::Deny && self.card_head_hidden.contains(pid)))
+                                    && (!card_key_ok(wb, *pid, choice, self.card_moved.as_ref() == Some(&act), now) || (*choice != Choice::Deny && !self.request_seen(pid)))
                                 {
                                     return true;
                                 }
@@ -1869,6 +1873,14 @@ fn prune_card_maps(layout: &mut HashMap<CardId, (u64, [i32; 4])>, frame: &mut Ha
 }
 
 /// A click on a card option counts only when its press came after the guard.
+impl ChatView {
+    /// A request card's header row and request line were each fully in view since it was
+    /// armed; other cards: always.
+    fn request_seen(&self, pid: &CardId) -> bool {
+        self.card_seen.get(pid).is_none_or(|(h, l)| *h && *l)
+    }
+}
+
 fn card_press_ok(wb: &Workbench, pid: CardId, pressed_at: Duration) -> bool {
     let Some(c) = wb.agent.cards.get(&pid) else { return false };
     c.answer.is_none() && c.shown_at.is_some_and(|s| pressed_at >= s + crate::modal::INPUT_GUARD)
@@ -2965,6 +2977,7 @@ impl ChatView {
         self.shown_cards.clear();
         // what is kept per card is kept only while it waits (B)
         prune_card_maps(&mut self.card_layout, &mut self.card_frame, |id| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
+        self.card_seen.retain(|id, _| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
         let mut newly_shown: Vec<CardId> = Vec::new();
         let mut rearm: Vec<CardId> = Vec::new();
         for (ri, r) in rows.iter().enumerate() {
@@ -3071,19 +3084,9 @@ impl ChatView {
                             let hh = if c.prompt.questions.is_empty() { h.round() as i32 } else { 0 };
                             // (a request card's typed name too: typing into its field re-arms it)
                             let key = (c.prompt.sig ^ typed_hash(&c.typed), [x.round() as i32, y.round() as i32, cw.round() as i32, hh]);
-                            if c.answer.is_none() && self.card_layout.insert(*pid, key).is_some_and(|old| old != key) {
+                            let old = self.card_layout.insert(*pid, key);
+                            if c.answer.is_none() && old.is_some_and(|old| old != key) {
                                 rearm.push(*pid);
-                            }
-                            // A request card's header row (the connection, the question) out
-                            // of the transcript's view disables its allows; coming into view arms
-                            // the guard again
-                            if c.prompt.connection.is_some() && c.answer.is_none() {
-                                let (top, bottom) = (y + m.px(4.0) + m.px(14.0), y + m.px(4.0) + m.px(34.0));
-                                if top < tr.y || bottom > tr.bottom() {
-                                    self.card_head_hidden.insert(*pid);
-                                } else if self.card_head_hidden.remove(pid) && !rearm.contains(pid) {
-                                    rearm.push(*pid);
-                                }
                             }
                             // (back on screen after frames without it: armed again)
                             let frame = wb.frame_count;
@@ -3091,6 +3094,12 @@ impl ChatView {
                             if c.answer.is_none() && gone && !rearm.contains(pid) {
                                 rearm.push(*pid);
                             }
+                            // What was seen of a request card counts until it is armed
+                            // anew: it appeared, its content changed, or it came back
+                            if old.is_none_or(|o| o.0 != key.0) || gone {
+                                self.card_seen.remove(pid);
+                            }
+                            self.card_view = tr;
                             let mut c = c;
                             c.shown_at = c.shown_at.or(Some(now));
                             if rearm.contains(pid) {
@@ -3472,12 +3481,32 @@ impl ChatView {
         }
         let guarded = c.shown_at.is_none_or(|s| now < s + crate::modal::INPUT_GUARD);
         let named = k.typed_env.as_ref().is_none_or(|e| *e == c.typed);
-        let head_hidden = self.card_head_hidden.contains(&cid);
+        // The header row and the whole request line, each fully in view at some paint
+        // since the card was armed
+        let view = self.card_view;
+        let in_view = |r: Rect| r.h > 0.0 && r.y >= view.y && r.bottom() <= view.bottom();
+        let head = Rect::new(card.x, card.y + m.px(14.0), card.w, m.px(20.0));
+        let head_in_view = in_view(head);
+        let seen = self.card_seen.entry(cid).or_default();
+        // the turn's limit card holds no request: nothing to see first
+        seen.0 |= head_in_view || k.limit;
+        seen.1 |= in_view(hits.request_line) || k.limit;
+        let ready = seen.0 && seen.1;
         let name = wb.agent.display_name(&c.conn);
         let (bh, bgap) = (m.px(32.0), m.px(8.0));
         let x = card.x + m.px(14.0);
         let inner = card.w - m.px(28.0);
-        let (mut bx, mut by) = (x, hits.buttons_y);
+        // One line above the buttons, reserved on every waiting request card, says why the
+        // allows wait (Ferrum's own text, never the agent's)
+        let note_y = hits.buttons_y;
+        if !k.limit {
+            if !ready {
+                let l = shape(cx, SCROLL_UP, m.ui_small + 1.0, th.desc_fg);
+                scene.draw_text_line(&l, Point::new(x, note_y), m.px(18.0));
+            }
+        }
+        let note_h = if k.limit { 0.0 } else { CARD_NOTE_H };
+        let (mut bx, mut by) = (x, hits.buttons_y + m.px(note_h));
         let mut shown: Vec<Value> = Vec::new();
         for (label, choice, _) in card_options(&c.prompt, &name) {
             let w = shape(cx, &label, m.ui, th.fg).width() + m.px(28.0);
@@ -3488,8 +3517,8 @@ impl ChatView {
             let br = Rect::new(bx, by, w.min(inner), bh);
             let deny = choice == Choice::Deny;
             // an allow waits for the exact name of a protected environment, and for the card's
-            // header row in view
-            let enabled = !guarded && (deny || (named && !head_hidden));
+            // header row and request line to have been seen
+            let enabled = !guarded && (deny || (named && ready));
             self.button(scene, cx, wb, br, &label, Act::Card(cid, choice), if deny { Btn::Ghost } else { Btn::Secondary }, enabled);
             let kind = if deny { "ghost" } else { "secondary" };
             shown.push(json!({"label": label, "kind": kind, "role": if enabled { kind } else { "disabled" }, "enabled": enabled, "primary": false, "ghost": deny, "rect": rj(br)}));
@@ -3497,7 +3526,9 @@ impl ChatView {
         }
         v["options"] = json!(shown);
         v["guarded"] = json!(guarded);
-        v["headInView"] = json!(!head_hidden);
+        v["headInView"] = json!(head_in_view);
+        v["requestSeen"] = json!(ready);
+        v["waitLine"] = json!((!ready).then_some(SCROLL_UP));
         self.shown_cards.push(v);
     }
 }
@@ -3521,8 +3552,15 @@ fn connection_card_height(cx: &mut Cx, wb: &Workbench, c: &super::Card, k: &ferr
         }
         bx += w + m.px(8.0);
     }
-    m.px(4.0) + content + rows * m.px(32.0) + (rows - 1.0) * m.px(8.0) + m.px(14.0) + m.px(4.0)
+    let note = if k.limit { 0.0 } else { m.px(CARD_NOTE_H) };
+    m.px(4.0) + content + note + rows * m.px(32.0) + (rows - 1.0) * m.px(8.0) + m.px(14.0) + m.px(4.0)
 }
+
+/// The line a waiting request card shows above its buttons until its header row and request
+/// line were seen.
+pub const SCROLL_UP: &str = "Scroll up to see the whole request before allowing.";
+/// The height (before scaling) reserved for that line on every waiting request card.
+const CARD_NOTE_H: f32 = 22.0;
 
 /// A card text's colour and weight.
 fn card_text_style(th: &crate::theme::UiTheme, text: &str, kind: TextKind) -> (Color, bool) {

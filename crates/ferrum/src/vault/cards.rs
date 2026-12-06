@@ -288,6 +288,8 @@ pub struct CardHits {
     /// The agent's text: the request block and the reason's quote (no click target is there).
     pub block: Rect,
     pub quote: Option<Rect>,
+    /// The request line's rows (method, host, the bounded URL) inside the block.
+    pub request_line: Rect,
     /// The Ferrum facts as painted: by the body, and the others.
     pub body_facts: Vec<String>,
     pub facts: Vec<String>,
@@ -458,6 +460,7 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
     // with a mark, and a fact outside the block says how much and where to see it
     let line = format!("{} {}", c.method, c.url);
     let (url_rows, url_cut) = cut_middle(fit_rows(cx, wrap_mono(&line, per_row), code, room), URL_HEAD_ROWS, URL_TAIL_ROWS);
+    let url_rows_n = url_rows.len();
     let mut rows: Vec<(String, u8)> = url_rows.into_iter().map(|(t, mark)| (t, if mark { 3 } else { 0 })).collect();
     let mut header_cut = 0;
     for (k, v) in &c.headers {
@@ -470,6 +473,7 @@ fn walk(cx: &mut Cx, m: &Metrics, r: Rect, c: &ConnectionCard, typed: &str, focu
     }
     let block = Rect::new(x, y, inner, rows.len() as f32 * lh + m.px(16.0));
     hits.block = block;
+    hits.request_line = Rect::new(block.x, block.y + m.px(8.0), block.w, url_rows_n as f32 * lh);
     if let Some((scene, th)) = out.as_mut() {
         scene.fill_rounded(block, m.px(8.0), th.editor_bg);
         let clip = scene.current_clip();

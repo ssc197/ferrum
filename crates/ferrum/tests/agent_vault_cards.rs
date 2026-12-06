@@ -802,7 +802,9 @@ fn a_wide_body_line_is_never_clipped_out_of_sight() {
     for (st, painted) in [("c.json", "p.json"), ("x.json", "q.json")] {
         let block = rect(&view_card(&state(&e, st), 1)["block"]);
         let all: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join(painted)).unwrap()).unwrap();
-        let inside: Vec<&Value> = all.iter().filter(|i| i["kind"] == "text" && rect(&i["clip"]) == block).collect();
+        // The block's clip, cut by the transcript's when the card is partly above it
+        let within = |c: [f64; 4]| c[0] >= block[0] - 0.5 && c[0] + c[2] <= block[0] + block[2] + 0.5 && c[1] >= block[1] - 0.5 && c[1] + c[3] <= block[1] + block[3] + 0.5 && c[2] > 0.0;
+        let inside: Vec<&Value> = all.iter().filter(|i| i["kind"] == "text" && within(rect(&i["clip"]))).collect();
         assert!(!inside.is_empty(), "{painted}: no text in the block {block:?}");
         for t in &inside {
             let right = t["x"].as_f64().unwrap() + t["width"].as_f64().unwrap();
@@ -1272,5 +1274,91 @@ fn allows_are_disabled_while_the_cards_header_is_out_of_view() {
     let b = state(&e, "b.json");
     let v = view_card(&b, 1);
     assert_eq!((v["headInView"].clone(), v["guarded"].clone()), (json!(true), json!(true)), "in view: the guard starts again: {v}");
+    assert!(srv.requests().is_empty());
+}
+
+
+const SCROLL_UP: &str = "Scroll up to see the whole request before allowing.";
+
+/// A POST to the protected environment with a 20-line body, taller
+/// than the transcript in the default window. Without the header ever in view the allows are
+/// disabled and the card says why; scrolled to the top and back down, Allow Once is enabled and a
+/// click after the guard sends exactly one request. The keyboard path obeys the same rule.
+#[test]
+fn a_tall_protected_card_is_allowed_after_its_request_was_seen() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("prod", "POST", "/prompts", Some(body_of_lines(20)), 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{}settle\n{}{PAST_GUARD}settle\n{}key right\nkey enter\nsettle\n{}scroll 1000 300 -20000\nsettle\nscroll 1000 300 20000\nsettle\n{PAST_GUARD}settle\n{}{}{}{PAST_GUARD}settle\n{}scroll 1000 300 -20000\nsettle\nscroll 1000 300 20000\nsettle\n{PAST_GUARD}settle\nclick-at /agent/view/cards/0/options/1/rect\nwait-for 20000 /agent/cards/0/answer != null\nsettle\n{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        cmd("agent.test.typeConfirm", json!({"id": 1, "text": "prod"})),
+        dump(&e, "a.json"),
+        dump(&e, "k.json"),
+        dump(&e, "b.json"),
+        // a change of the card's content (the typed name) arms it anew: what was seen is forgotten
+        cmd("agent.test.typeConfirm", json!({"id": 1, "text": "pro"})),
+        cmd("agent.test.typeConfirm", json!({"id": 1, "text": "prod"})),
+        dump(&e, "d.json"),
+        turn_done(0),
+        dump(&e, "c.json")
+    );
+    go(&e, &s);
+    let a = state(&e, "a.json");
+    let v = view_card(&a, 1);
+    assert_eq!(v["headInView"], false, "the probe's card starts with its header above the view: {}", v["rect"]);
+    let allow = |v: &Value| v["options"].as_array().unwrap().iter().find(|o| o["label"] == "Allow Once").cloned().unwrap();
+    assert_eq!(allow(&v)["enabled"], false, "{v}");
+    assert_eq!(v["waitLine"], SCROLL_UP);
+    assert_eq!(card(&state(&e, "k.json"), 0)["answer"], Value::Null, "Tab, Enter before the request was seen answers nothing");
+    let b = state(&e, "b.json");
+    let v = view_card(&b, 1);
+    assert_eq!((v["requestSeen"].clone(), allow(&v)["enabled"].clone(), v["waitLine"].clone()), (json!(true), json!(true), Value::Null), "{v}");
+    let d = view_card(&state(&e, "d.json"), 1);
+    assert_eq!((d["requestSeen"].clone(), allow(&d)["enabled"].clone(), d["waitLine"].clone()), (json!(false), json!(false), json!(SCROLL_UP)), "armed anew: {d}");
+    assert_eq!(srv.requests().len(), 1, "exactly one request");
+    assert_eq!(card(&state(&e, "c.json"), 0)["answer"], "Allowed once and sent");
+}
+
+/// The header row in view is not the request line in view: scrolled down in
+/// small steps from below the card, there is a moment when the header is in view and the
+/// request line is not, and the allows are disabled then.
+#[test]
+fn the_header_alone_in_view_does_not_enable_allow() {
+    let srv = server();
+    let long = (0..24).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n\n");
+    let e = claude_and_vault(json!({"turns": [[{"text": long}, fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
+    let steps: String = (0..70).map(|i| format!("scroll 1000 300 10\nsettle\n{}", dump(&e, &format!("s{i}.json")))).collect();
+    let s = format!("{}{}settle\nscroll 1000 300 -40000\nsettle\n{steps}{}{}", until_cards(1), cmd("agent.showPermission", json!({"id": 1})), cmd("agent.denyPermission", json!({"id": 1})), turn_done(0));
+    go(&e, &s);
+    let states: Vec<Value> = (0..70).map(|i| view_card(&state(&e, &format!("s{i}.json")), 1)).collect();
+    let mid = states.iter().find(|v| v["headInView"] == true && v["requestSeen"] == false);
+    let mid = mid.unwrap_or_else(|| panic!("no step with the header in view and the request line not yet: {:?}", states.iter().map(|v| (v["rect"].clone(), v["headInView"].clone(), v["requestSeen"].clone())).collect::<Vec<_>>()));
+    let allows: Vec<&Value> = mid["options"].as_array().unwrap().iter().filter(|o| o["ghost"] == false).collect();
+    assert!(allows.iter().all(|o| o["enabled"] == false), "{allows:?}");
+    assert!(states.iter().any(|v| v["requestSeen"] == true), "scrolled further, the request is seen");
+    assert!(srv.requests().is_empty());
+}
+
+/// After Show All the same rule holds: seen once since armed is enough, not at the click.
+#[test]
+fn after_show_all_the_request_seen_once_enables_allow() {
+    let srv = server();
+    let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body_of_lines(100)), 41)]]}), &srv.origin());
+    let s = format!(
+        "{}{}settle\n{}{}settle\nscroll 1000 300 -20000\nsettle\nscroll 1000 300 20000\nsettle\n{PAST_GUARD}settle\n{}{}{}",
+        until_cards(1),
+        cmd("agent.showPermission", json!({"id": 1})),
+        PAST_GUARD,
+        cmd("agent.test.expandCard", json!({"id": 1})),
+        dump(&e, "a.json"),
+        cmd("agent.denyPermission", json!({"id": 1})),
+        turn_done(0)
+    );
+    go(&e, &s);
+    let v = view_card(&state(&e, "a.json"), 1);
+    assert_eq!(v["headInView"], false, "scrolled to the buttons: {}", v["rect"]);
+    let allows: Vec<&Value> = v["options"].as_array().unwrap().iter().filter(|o| o["ghost"] == false).collect();
+    assert!(!allows.is_empty() && allows.iter().all(|o| o["enabled"] == true), "{allows:?}");
     assert!(srv.requests().is_empty());
 }
