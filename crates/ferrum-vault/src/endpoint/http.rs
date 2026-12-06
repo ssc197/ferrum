@@ -172,7 +172,7 @@ impl Refusal {
             Refusal::Malformed => r#"{"ferrum_error":{"code":"bad_request","message":"the request is not strict HTTP/1.1; nothing was sent"}}"#,
             Refusal::Version => r#"{"ferrum_error":{"code":"bad_request","message":"only HTTP/1.1 is served here; nothing was sent"}}"#,
             Refusal::Target => r#"{"ferrum_error":{"code":"bad_request","message":"the address must be a path that starts with /; nothing was sent"}}"#,
-            Refusal::NotForAgents => r#"{"ferrum_error":{"code":"denied","message":"this address is for the agent's tools only"}}"#,
+            Refusal::NotForAgents => r#"{"ferrum_error":{"code":"denied","message":"this address is for the agent's command-line tools only; use curl"}}"#,
             Refusal::Method => r#"{"ferrum_error":{"code":"not_allowed","message":"only GET, HEAD, POST, PUT, PATCH and DELETE are served; nothing was sent"}}"#,
             Refusal::Chunked => r#"{"ferrum_error":{"code":"bad_request","message":"send a Content-Length"}}"#,
             Refusal::Length => r#"{"ferrum_error":{"code":"bad_request","message":"the Content-Length must be one plain number, and a GET or HEAD has no body; nothing was sent"}}"#,
@@ -217,11 +217,12 @@ pub struct Target<'a> {
     pub raw_query: Option<&'a str>,
 }
 
-/// The name only: the token, the rest and the query are never printed.
+/// Lengths only: the token, the name (a 32-character hex key fits its rule), the rest and
+/// the query are never printed.
 impl fmt::Debug for Target<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Target")
-            .field("name", &self.name)
+            .field("name", &self.name.map(str::len))
             .field("rest", &self.rest.is_some())
             .field("raw_query", &self.raw_query.is_some())
             .finish_non_exhaustive()
@@ -467,7 +468,9 @@ pub fn read_body(c: &mut dyn Conn, head: &Head, now: &dyn Fn() -> Instant) -> Re
 /// `Access-Control-*`. `content_type` and `extra` are checked: a name that is not
 /// `[A-Za-z0-9-]+`, one of the fixed headers, `Transfer-Encoding` or `Access-Control-*`, or a
 /// value with a byte outside visible ASCII and space (so no `\r`, `\n`, tab, NUL), is dropped,
-/// never written. `head_only` (a `HEAD` request): the same headers, no body. A status a final
+/// never written. `head_only` (a `HEAD` request): the same headers, no body; its
+/// `Content-Length` is the length a GET would get (RFC 9110 8.6), 0 for a forwarded HEAD,
+/// whose body is empty. A status a final
 /// answer cannot have (outside 200 to 599) is an error and nothing is written.
 pub fn write_response(c: &mut dyn Conn, r: &Response, head_only: bool) -> io::Result<()> {
     if !(200..=599).contains(&r.status) {

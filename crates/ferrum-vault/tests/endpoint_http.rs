@@ -47,6 +47,8 @@ struct Pipe {
     read_at_first_write: Option<usize>,
     written: Vec<u8>,
     max_chunk: usize,
+    /// `limit_read` fails (a socket whose timeout cannot be set).
+    fail_limit: bool,
 }
 
 impl Pipe {
@@ -65,6 +67,7 @@ impl Pipe {
             read_at_first_write: None,
             written: Vec::new(),
             max_chunk: usize::MAX,
+            fail_limit: false,
         }
     }
 
@@ -152,6 +155,9 @@ impl Write for Pipe {
 impl Conn for Pipe {
     fn limit_read(&mut self, within: Option<Duration>) -> io::Result<()> {
         assert!(within.is_none_or(|d| !d.is_zero()), "a zero read timeout is an error on a socket");
+        if self.fail_limit {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         self.limit = within;
         self.fresh = true;
         self.limits.push((self.clock.get(), within));
@@ -304,32 +310,11 @@ fn a_bare_lf_a_folded_line_a_nul_and_a_non_ascii_byte_are_malformed() {
         format!("GET / HTTP/1.1\r\n{host}\r\n X-Folded: y\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1\r\n{host}\r\n\tX-Folded: y\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1\r\n{host}\r\nX-A: a\0b\r\n\r\n").into_bytes(),
-        format!("GET /a\0 HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1\r\n{host}\r\nX-A: caf\u{e9}\r\n\r\n").into_bytes(),
-        [b"GET / HTTP/1.1\r\nX-\x80: a\r\n".as_slice(), host.as_bytes(), b"\r\n\r\n"].concat(),
-        [b"GET /\xff HTTP/1.1\r\n".as_slice(), host.as_bytes(), b"\r\n\r\n"].concat(),
-        format!("GET / HTTP/1.1\r\n{host}\r\nX-A: a\x7fb\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1\r\n{host}\r\nX-A: a\x01b\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1\r\nHost : {HOST}\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1\r\nHost\t: {HOST}\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1\r\n{host}\r\nNo-Colon\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1\r\n{host}\r\n: empty-name\r\n\r\n").into_bytes(),
         format!("GET / HTTP/1.1\r\n{host}\r\nX_Under: a\r\n\r\n").into_bytes(),
-        format!("GET  / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1 x\r\n{host}\r\n\r\n").into_bytes(),
-        format!("GET /\tHTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
-        // Every control byte is refused, HTAB included: in a value, as OWS, in the request line.
-        format!("GET / HTTP/1.1\r\n{host}\r\nX-A: a\tb\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1\r\nHost:\t{HOST}\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1\r\nHost: {HOST}\t\r\n\r\n").into_bytes(),
-        format!("GET\t/ HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
-        format!("GET /a\tb HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1\t\r\n{host}\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1\r\n{host}\r\nContent-Length:\t0\r\n\r\n").into_bytes(),
-        format!("GET / HTTP/1.1 \r\n{host}\r\n\r\n").into_bytes(),
-        format!("GET /  HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
-        format!("GET /\r\n{host}\r\n\r\n").into_bytes(),
-        format!(" GET / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
         format!("\r\nGET / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
         format!("G@T / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(),
     ];
@@ -343,6 +328,57 @@ fn a_bare_lf_a_folded_line_a_nul_and_a_non_ascii_byte_are_malformed() {
     let mut p = Pipe::new(vec![Step::Data(b"GET / HT".to_vec()), Step::Fail(io::ErrorKind::ConnectionReset)]);
     assert_eq!(read(&mut p), Err(Refusal::Malformed));
     assert_eq!(Refusal::Malformed.status(), 400);
+}
+
+#[test]
+fn every_control_byte_in_the_head_is_refused() {
+    // Check 1: no control byte at all (0x00-0x1F, tab included, and 0x7F; CR and LF only
+    // as the `\r\n` line ends) and nothing outside ASCII (0x80-0xFF), at every position of
+    // the request line and of a header line (400). 161 bytes at 8 positions.
+    let host = format!("Host: {HOST}");
+    type Line = fn(u8) -> Vec<u8>;
+    let positions: [(&str, Line); 8] = [
+        ("method", |b| [b"G".as_slice(), &[b], b"ET / HTTP/1.1"].concat()),
+        ("target", |b| [b"GET /a".as_slice(), &[b], b"b HTTP/1.1"].concat()),
+        ("version", |b| [b"GET / HTTP/1".as_slice(), &[b], b".1"].concat()),
+        ("header name", |b| [b"GET / HTTP/1.1\r\nX-".as_slice(), &[b], b"A: v"].concat()),
+        ("before the colon", |b| [b"GET / HTTP/1.1\r\nX-A".as_slice(), &[b], b": v"].concat()),
+        ("value start", |b| [b"GET / HTTP/1.1\r\nX-A: ".as_slice(), &[b], b"v"].concat()),
+        ("value middle", |b| [b"GET / HTTP/1.1\r\nX-A: v".as_slice(), &[b], b"w"].concat()),
+        ("value end", |b| [b"GET / HTTP/1.1\r\nX-A: vw".as_slice(), &[b]].concat()),
+    ];
+    let bytes: Vec<u8> = (0x00..=0x1f).chain([0x7f]).chain(0x80..=0xff).collect();
+    assert_eq!(bytes.len(), 161);
+    for (place, line) in positions {
+        for &b in &bytes {
+            let head = [line(b).as_slice(), b"\r\n", host.as_bytes(), b"\r\n\r\n"].concat();
+            assert_eq!(head_of(&head), Err(Refusal::Malformed), "byte {b:#04x} in the {place}");
+        }
+        // The same line with a visible byte there is not malformed (the position is fine).
+        let head = [line(b'z').as_slice(), b"\r\n", host.as_bytes(), b"\r\n\r\n"].concat();
+        assert_ne!(head_of(&head), Err(Refusal::Malformed), "{place}");
+    }
+}
+
+#[test]
+fn the_request_line_has_exactly_two_single_spaces() {
+    // Check 1: `method SP target SP version`, one space each (400).
+    let host = format!("Host: {HOST}");
+    for line in [
+        "GET  / HTTP/1.1",
+        "GET /  HTTP/1.1",
+        " GET / HTTP/1.1",
+        "GET / HTTP/1.1 ",
+        "GET\t/ HTTP/1.1",
+        "GET /\tHTTP/1.1",
+        "GET / HTTP/1.1 extra",
+        "GET /a b HTTP/1.1",
+        "GET /",
+        "GET",
+    ] {
+        assert_eq!(head_of(&req(&[line, &host])), Err(Refusal::Malformed), "{line:?}");
+    }
+    assert!(head_of(&req(&["GET / HTTP/1.1", &host])).is_ok());
 }
 
 #[test]
@@ -381,7 +417,7 @@ fn an_absolute_url_or_an_authority_is_never_a_target() {
 }
 
 #[test]
-fn a_request_from_a_browser_is_refused_before_the_token() {
+fn a_request_from_a_browser_is_refused() {
     // Check 4: no `Origin`, no `Sec-Fetch-*`, no `Access-Control-Request-*`, no
     // `Referer` (403, the fixed body), whatever the target holds. The reader looks no token up:
     let t = token();
@@ -407,7 +443,7 @@ fn a_request_from_a_browser_is_refused_before_the_token() {
     }
     let r = Refusal::NotForAgents.response();
     assert_eq!(r.status, 403);
-    assert_eq!(r.body, br#"{"ferrum_error":{"code":"denied","message":"this address is for the agent's tools only"}}"#);
+    assert_eq!(r.body, br#"{"ferrum_error":{"code":"denied","message":"this address is for the agent's command-line tools only; use curl"}}"#);
 }
 
 #[test]
@@ -890,7 +926,7 @@ fn every_refusal_has_its_status_and_fixed_body() {
         (Refusal::Malformed, 400, r#"{"ferrum_error":{"code":"bad_request","message":"the request is not strict HTTP/1.1; nothing was sent"}}"#),
         (Refusal::Version, 505, r#"{"ferrum_error":{"code":"bad_request","message":"only HTTP/1.1 is served here; nothing was sent"}}"#),
         (Refusal::Target, 400, r#"{"ferrum_error":{"code":"bad_request","message":"the address must be a path that starts with /; nothing was sent"}}"#),
-        (Refusal::NotForAgents, 403, r#"{"ferrum_error":{"code":"denied","message":"this address is for the agent's tools only"}}"#),
+        (Refusal::NotForAgents, 403, r#"{"ferrum_error":{"code":"denied","message":"this address is for the agent's command-line tools only; use curl"}}"#),
         (Refusal::Method, 405, r#"{"ferrum_error":{"code":"not_allowed","message":"only GET, HEAD, POST, PUT, PATCH and DELETE are served; nothing was sent"}}"#),
         (Refusal::Chunked, 501, r#"{"ferrum_error":{"code":"bad_request","message":"send a Content-Length"}}"#),
         (Refusal::Length, 400, r#"{"ferrum_error":{"code":"bad_request","message":"the Content-Length must be one plain number, and a GET or HEAD has no body; nothing was sent"}}"#),
@@ -913,7 +949,7 @@ fn no_part_of_the_request_is_in_a_refusal_or_a_debug_output() {
     // The token is a secret of the chat: the reader never puts the target, a header value or
     // the body in what it returns other than the `Head` itself, and `Head`'s `Debug` hides them.
     let t = token();
-    let line = format!("POST /k/{t}/a/{CANARY}?{CANARY}=1 HTTP/1.1");
+    let line = format!("POST /k/{t}/{CANARY}/{CANARY}?{CANARY}=1 HTTP/1.1");
     let host = format!("Host: {HOST}");
     let canary_header = format!("X-{CANARY}: {CANARY}");
     let mut bytes = req(&[&line, &host, &canary_header, "Content-Length: 9"]);
@@ -923,7 +959,8 @@ fn no_part_of_the_request_is_in_a_refusal_or_a_debug_output() {
     let shown = format!("{h:?} {h:#?}");
     assert!(!shown.contains(CANARY), "{shown}");
     let split = split_target(&h.target).unwrap();
-    let shown = format!("{split:?}");
+    assert_eq!(split.name, Some(CANARY), "the name holds the canary");
+    let shown = format!("{split:?} {split:#?}");
     assert!(!shown.contains(CANARY), "{shown}");
     let now = p.now();
     let body = read_body(&mut p, &h, &now).unwrap().unwrap();
@@ -1172,7 +1209,7 @@ fn conn_is_used_as_a_trait_object() {
 }
 
 #[test]
-fn only_the_writer_s_own_content_length_and_connection_are_written() {
+fn a_caller_s_content_length_connection_or_transfer_encoding_is_never_written() {
     // A service's own `content-length`, `connection` or `transfer-encoding`
     // among the headers it returns is dropped, whatever its case; two lengths would break curl.
     let body = b"{\"runs\":[]}".to_vec();
@@ -1200,4 +1237,49 @@ fn only_the_writer_s_own_content_length_and_connection_are_written() {
         assert!(!s.contains("transfer-encoding"), "{s}");
         assert!(s.contains("\r\nferrum-vault: response\r\n"), "{s}");
     }
+}
+
+#[test]
+fn a_head_answer_carries_the_length_a_get_would_get() {
+    // RFC 9110 8.6: a HEAD answer's Content-Length is the GET's; a forwarded HEAD has an
+    // empty body, so it is 0. No body byte is written either way.
+    let r = Response { status: 200, content_type: None, extra: vec![("content-length", "7".to_string())], body: b"abcdefghij".to_vec() };
+    let s = text(&written(&r, true));
+    assert!(s.ends_with("\r\nContent-Length: 10\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"), "{s:?}");
+    assert_eq!(s.to_ascii_lowercase().matches("\r\ncontent-length: ").count(), 1, "{s:?}");
+    let forwarded = Response { status: 200, content_type: None, extra: vec![("content-length", "4096".to_string())], body: vec![] };
+    let s = text(&written(&forwarded, true));
+    assert!(s.contains("\r\nContent-Length: 0\r\n") && !s.contains("4096"), "{s:?}");
+}
+
+#[test]
+fn a_deadline_that_cannot_be_set_refuses_before_any_read() {
+    // Fail closed: without a deadline a read could wait for ever.
+    let mut p = Pipe::of(&get(&ok_target(), &[]));
+    p.fail_limit = true;
+    assert_eq!(read(&mut p), Err(Refusal::Slow));
+    assert_eq!(p.reads, 0);
+    let line = format!("POST {} HTTP/1.1", ok_target());
+    let mut bytes = req(&[&line, &format!("Host: {HOST}"), "Content-Length: 3"]);
+    bytes.extend_from_slice(b"abc");
+    let mut p = Pipe::of(&bytes);
+    let h = read(&mut p).unwrap();
+    let reads = p.reads;
+    p.fail_limit = true;
+    let now = p.now();
+    assert_eq!(read_body(&mut p, &h, &now), Err(Refusal::Slow));
+    assert_eq!(p.reads, reads, "no body read without a deadline");
+}
+
+#[test]
+fn eight_interrupted_reads_in_a_row_are_retried_and_a_ninth_is_not() {
+    let bytes = get(&ok_target(), &[]);
+    let with = |n: usize| {
+        let mut steps: Vec<Step> = (0..n).map(|_| Step::Fail(io::ErrorKind::Interrupted)).collect();
+        steps.push(Step::Data(bytes.clone()));
+        let mut p = Pipe::new(steps);
+        read(&mut p)
+    };
+    assert!(with(8).is_ok());
+    assert_eq!(with(9), Err(Refusal::Malformed));
 }
