@@ -193,6 +193,7 @@ impl Fx {
             match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
                 Event::Snapshot(_) => self.snaps += 1,
                 Event::Finished { id: got, result } if got == id => return result,
+                Event::HubRecord { .. } => {}
                 _ => self.others += 1,
             }
         }

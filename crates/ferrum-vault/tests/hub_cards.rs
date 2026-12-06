@@ -1341,3 +1341,152 @@ fn lock_ends_the_waiting_cards_in_the_service() {
     assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
     assert!(f.server.requests().is_empty(), "nothing was sent");
 }
+
+// ------------------------------------------------------------------ the record
+
+impl Fx {
+    /// Send `c` and collect every `HubRecord` until its `Finished`: (the command's id, its
+    /// answer, the records in the order sent). A record sent after the `Finished` is not here.
+    fn traced(&mut self, c: Command) -> (u64, HubReply, Vec<(u64, CallRecord)>) {
+        let id = self.s.send(c);
+        let mut records = Vec::new();
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::HubRecord { call, record } => records.push((call, *record)),
+                Event::Finished { id: got, result } if got == id => match result {
+                    Ok(Outcome::Hub(r)) => return (id, r, records),
+                    other => panic!("a hub command answers with Outcome::Hub, got {other:?}"),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn tool_call(&self, name: &str, args: Value) -> Command {
+        let call = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool(name, args) };
+        Command::HubCall(Box::new(call))
+    }
+
+    /// The call log's entries of `catalogs`, oldest first (read from the file, as written).
+    fn entries(&self) -> Vec<ferrum_vault::log::LogEntry> {
+        let text = std::fs::read_to_string(self.file("log").join("catalogs.jsonl")).unwrap_or_default();
+        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+}
+
+/// The record a `fetch` gets from its call-log entry.
+fn from_entry(e: &ferrum_vault::log::LogEntry) -> CallRecord {
+    CallRecord { tool: RecordTool::Fetch, connection: e.connection.clone(), method: e.method.clone(), path: e.path.clone(), status: e.status, ms: e.ms, masked: e.masked, outcome: e.outcome.clone(), count: None }
+}
+
+/// A record with no request facts (a list, a describe, a refusal before any request was built).
+fn bare(tool: RecordTool, connection: &str, outcome: &str, count: Option<usize>) -> CallRecord {
+    CallRecord { tool, connection: connection.into(), method: String::new(), path: String::new(), status: None, ms: None, masked: 0, outcome: outcome.into(), count }
+}
+
+/// Every call the service answers sends one
+/// `HubRecord` under the `HubCall`'s id before its `Finished`, with the call log's facts for a
+/// `fetch` (as sent), the count for `list_connections`, the template for `describe_connection`
+/// and the refusal's code. A card's record comes when the decided request ends.
+#[test]
+fn every_answered_call_sends_its_record() {
+    let mut f = Fx::new();
+    // a read by rule: the facts of the request as sent, as the call log holds them
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": {"page": 2}})));
+    assert_eq!(ok(r)["status"], 200);
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    let rec = &recs[0].1;
+    assert_eq!((rec.connection.as_str(), rec.method.as_str(), rec.status, rec.outcome.as_str()), (STAGE, "GET", Some(200), "ok"));
+    assert!(rec.path.ends_with("/prompts?page=…"), "query values elided as in the log: {}", rec.path);
+    assert!(rec.ms.is_some());
+    assert_eq!(f.server.requests()[0].target, "/p/catalog/stage/prompts?page=2", "the request as sent");
+    // a carded write, allowed: no record with the card; one under the ORIGINAL call when it ends
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    let c = card(r);
+    assert_eq!(c.call, id);
+    assert!(recs.is_empty(), "a waiting call has no record yet: {recs:?}");
+    let (did, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(ok(r)["status"], 201);
+    assert_ne!(did, id);
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    assert_eq!((recs[0].1.method.as_str(), recs[0].1.status, recs[0].1.outcome.as_str()), ("POST", Some(201), "ok"));
+    // a carded write, denied
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "DELETE", "path": "/items/1"})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::Deny });
+    assert_eq!(err(r).0, "denied");
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    assert_eq!((recs[0].1.connection.as_str(), recs[0].1.method.as_str(), recs[0].1.status, recs[0].1.outcome.as_str()), (TST, "DELETE", None, "denied"));
+    // a decision for a call that no longer waits: cancelled, recorded under that call
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(err(r).0, "cancelled");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Fetch, "", "cancelled", None))]);
+    // a key in the request: refused, no path, no query
+    let [(_, _), (_, sk)] = keys(1);
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {"q": sk}})));
+    assert_eq!(err(r).0, "secret_in_request");
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e))]);
+    assert_eq!((recs[0].1.path.as_str(), recs[0].1.outcome.as_str()), (ferrum_vault::engine::REFUSED_PATH, "secret_in_request"));
+    // a connection that is not on: refused before any request; the agent's name is not kept
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get("nope/x/y", "/prompts")));
+    assert_eq!(err(r).0, "unknown_connection");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Fetch, "", "unknown_connection", None))]);
+    // list_connections: the number of connections answered
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({})));
+    assert_eq!(ok(r)["templates"].as_array().unwrap().len(), 1);
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "", "ok", Some(1)))]);
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({"template": "catalogs", "environment": "stage"})));
+    assert_eq!(ok(r)["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "catalogs", "ok", Some(1)))]);
+    // describe_connection: the template described, a name from the copy
+    let (id, r, recs) = f.traced(f.tool_call("describe_connection", json!({"template": "catalogs"})));
+    assert_eq!(ok(r)["template"], "catalogs");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Describe, "catalogs", "ok", None))]);
+    let (id, r, recs) = f.traced(f.tool_call("describe_connection", json!({"template": "elsewhere"})));
+    let code = err(r).0;
+    assert_eq!(recs, vec![(id, bare(RecordTool::Describe, "", &code, None))]);
+    // a key in a read tool's arguments: refused, nothing of it kept
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({"query": sk})));
+    assert_eq!(err(r).0, "secret_in_request");
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "", "secret_in_request", None))]);
+    // locked: every tool answers vault_locked, each with its record
+    f.run(Command::Lock).unwrap();
+    for (name, args, t) in [("list_connections", json!({}), RecordTool::List), ("describe_connection", json!({"template": "catalogs"}), RecordTool::Describe), ("fetch", get(STAGE, "/prompts"), RecordTool::Fetch)] {
+        let (id, r, recs) = f.traced(f.tool_call(name, args));
+        assert_eq!(err(r).0, "vault_locked");
+        assert_eq!(recs, vec![(id, bare(t, "", "vault_locked", None))]);
+    }
+}
+
+/// The record does not wait for the call log; a log that cannot be
+/// written changes nothing in it.
+#[test]
+fn the_record_is_sent_when_the_log_cannot_be_written() {
+    let mut f = Fx::new();
+    // the log folder is a file: no line can be written
+    let dir = f.file("log");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    assert_eq!(ok(r)["status"], 200);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let (call, rec) = &recs[0];
+    assert_eq!(*call, id);
+    assert_eq!((rec.tool, rec.connection.as_str(), rec.method.as_str(), rec.status, rec.outcome.as_str()), (RecordTool::Fetch, STAGE, "GET", Some(200), "ok"));
+    assert!(rec.path.ends_with("/prompts"), "{rec:?}");
+    // a refusal the log would have held, and a card's decision
+    let [(_, _), (_, sk)] = keys(1);
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/x", "headers": {"x-trace": sk}})));
+    assert_eq!(err(r).0, "secret_in_request");
+    assert_eq!(recs.iter().map(|(c, r)| (*c, r.outcome.as_str(), r.path.as_str())).collect::<Vec<_>>(), vec![(id, "secret_in_request", ferrum_vault::engine::REFUSED_PATH)]);
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(TST, "/prompts")));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::Deny });
+    assert_eq!(err(r).0, "denied");
+    assert_eq!(recs.iter().map(|(c, r)| (*c, r.connection.as_str(), r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, TST, "denied")]);
+    assert!(std::fs::metadata(&dir).unwrap().is_file(), "nothing was written to the log");
+}

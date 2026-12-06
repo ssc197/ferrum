@@ -556,6 +556,74 @@ pub enum HubReply {
     Error { code: String, message: String },
 }
 
+/// Which hub tool a [`CallRecord`] is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordTool {
+    List,
+    Describe,
+    Fetch,
+}
+
+/// The service's own account of one hub call it answered,
+/// 11.5), sent to the app as [`Event::HubRecord`]: nothing in it comes from the agent's report
+/// of the call. A `fetch`'s facts are its call-log line's (`LogEntry`: the reference, the method
+/// and the path as sent, query values elided and masked as the log holds them, or no path for a
+/// request refused for holding a key; status, elapsed ms, the masked count, the outcome), built
+/// whether or not the line could be written. `list_connections`: the number of connections
+/// answered; `describe_connection`: the template described, a name from the sealed copy. A call
+/// refused before any request was built (or before a template was found) has empty facts and
+/// its refusal's code in `outcome`. Never a key or a form of one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallRecord {
+    pub tool: RecordTool,
+    /// The reference (`fetch`), or a template name from the copy (`describe_connection`, a
+    /// `list_connections` of one template); empty when none was found.
+    pub connection: String,
+    /// As the call log holds it; empty for the two read tools and a refusal before a request.
+    pub method: String,
+    pub path: String,
+    pub status: Option<u16>,
+    pub ms: Option<u64>,
+    /// Matches the masker replaced (a count, never what).
+    pub masked: usize,
+    /// `ok`, or the error code.
+    pub outcome: String,
+    /// `list_connections`: the connections (or templates) answered.
+    pub count: Option<usize>,
+}
+
+impl CallRecord {
+    /// A `fetch`'s record: the facts of its call-log entry, as built (masked, query values
+    /// elided, no path for a request refused for holding a key).
+    fn of_entry(e: &crate::log::LogEntry) -> CallRecord {
+        CallRecord {
+            tool: RecordTool::Fetch,
+            connection: e.connection.clone(),
+            method: e.method.clone(),
+            path: e.path.clone(),
+            status: e.status,
+            ms: e.ms,
+            masked: e.masked,
+            outcome: e.outcome.clone(),
+            count: None,
+        }
+    }
+
+    /// A record with no facts but `connection` (a name the service holds, never the agent's)
+    /// and the outcome (empty: the answer's code).
+    fn bare(tool: RecordTool, connection: &str) -> CallRecord {
+        CallRecord { tool, connection: connection.to_string(), method: String::new(), path: String::new(), status: None, ms: None, masked: 0, outcome: String::new(), count: None }
+    }
+}
+
+fn record_tool(t: &ToolCall) -> RecordTool {
+    match t {
+        ToolCall::List(_) => RecordTool::List,
+        ToolCall::Describe(_) => RecordTool::Describe,
+        ToolCall::Fetch(_) => RecordTool::Fetch,
+    }
+}
+
 /// The user's answer on a request card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardDecision {
@@ -856,9 +924,9 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
     }
 }
 
-/// `v` with every string, object member names included, masked.
-fn mask_strings(v: Value, masker: &crate::engine::Masker) -> Value {
-    masker.mask_json(v).0
+/// `v` with every string, object member names included, masked; and the matches replaced.
+fn mask_strings(v: Value, masker: &crate::engine::Masker) -> (Value, usize) {
+    masker.mask_json(v)
 }
 
 /// A response as the agent gets it: labelled as data, the listed headers (masked by
@@ -919,6 +987,10 @@ fn of_agent(c: &Command) -> bool {
 pub enum Event {
     Snapshot(Arc<Snapshot>),
     Finished { id: u64, result: Result<Outcome, Failure> },
+    /// The record of a hub call the service answered: `call` is the
+    /// `HubCall`'s command id (for a card, the original call's, sent when the decided request
+    /// ends). Sent before the `Finished` that answers it; wakes nothing on its own.
+    HubRecord { call: u64, record: Box<CallRecord> },
     /// A test run's progress: at most every 100 ms, and once at its end.
     TestProgress { run: u64, done: usize, total: usize, failed: usize },
 }
@@ -996,8 +1068,9 @@ enum Msg {
     /// The document of `AttachOpenApi` `id`, masked and reduced on a worker (the reduced
     /// document and its JSON bytes), or why not.
     DocumentReduced { id: u64, result: Result<Box<(Reduced, Vec<u8>)>, Failure> },
-    /// The `fetch` of `HubCall` `id` ended on its worker (masked; no secret).
-    Fetched { id: u64, reference: String, result: Result<Response, CallError> },
+    /// The `fetch` of `HubCall` `id` ended on its worker (masked; no secret), with its
+    /// call-log entry (written or not).
+    Fetched { id: u64, reference: String, result: Result<Response, CallError>, entry: Box<crate::log::LogEntry> },
 }
 
 /// The handle the app keeps. Dropping it stops the thread (and wipes the open vault).
@@ -1022,7 +1095,7 @@ impl Service {
                         Msg::Command(id, c) => st.handle(id, c),
                         Msg::Tested { run, reference, result } => st.tested(run, reference, result),
                         Msg::DocumentReduced { id, result } => st.document_reduced(id, result),
-                        Msg::Fetched { id, reference, result } => st.fetched(id, &reference, result),
+                        Msg::Fetched { id, reference, result, entry } => st.fetched(id, &reference, result, &entry),
                     }
                 }
                 st.shutdown();
@@ -1163,6 +1236,9 @@ struct Running {
     /// Its call's window: an Agent Mode window's ends when Vault in Agent Mode goes off.
     window: HubWindow,
     write: bool,
+    /// Its record should the service end it (a cancel): the request as prepared, the outcome
+    /// left to the answer.
+    cancel_record: Box<CallRecord>,
 }
 
 /// A `fetch` waiting for its card, under its `HubCall`'s id. No secret: the request passed
@@ -1283,6 +1359,9 @@ struct State {
     /// sends nothing, so each answer about a guessed key costs a turn the user sees. Dropped
     /// with the chat.
     spent: BTreeMap<String, u64>,
+    /// The record facts the hub command running now gathered: sent with its
+    /// answer by `send_record`, and cleared before every hub command.
+    hub_record: Option<CallRecord>,
     /// The `AttachOpenApi` whose document is being fetched or reduced on a worker (at most one).
     attaching: Option<Attaching>,
     /// Events to send after this step's snapshot (progress, other ids' `Finished`).
@@ -1398,6 +1477,7 @@ impl State {
             fetches: BTreeMap::new(),
             cards: BTreeMap::new(),
             spent: BTreeMap::new(),
+            hub_record: None,
             attaching: None,
             out: Vec::new(),
             edits: BTreeMap::new(),
@@ -1540,8 +1620,22 @@ impl State {
             Command::SetAgentMode { on } => done(self.set_agent_mode(on)),
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
             Command::RestoreSettings { seen } => done(self.restore_settings(&seen)),
-            Command::HubCall(call) => self.hub_call(id, &call).map(|r| Ok(Outcome::Hub(r))),
-            Command::HubDecide { call, decision } => self.hub_decide(id, call, decision).map(|r| Ok(Outcome::Hub(r))),
+            Command::HubCall(call) => {
+                self.hub_record = None;
+                let r = self.hub_call(id, &call);
+                if let Some(reply) = &r {
+                    self.send_record(id, record_tool(&call.tool), reply);
+                }
+                r.map(|r| Ok(Outcome::Hub(r)))
+            }
+            Command::HubDecide { call, decision } => {
+                self.hub_record = None;
+                let r = self.hub_decide(id, call, decision);
+                if let Some(reply) = &r {
+                    self.send_record(call, RecordTool::Fetch, reply);
+                }
+                r.map(|r| Ok(Outcome::Hub(r)))
+            }
             Command::HubCancel { call } => {
                 self.hub_cancel(|c, _| c == call);
                 done(Ok(()))
@@ -1587,11 +1681,42 @@ impl State {
     /// worker's result, when it comes, is dropped. True when there was one.
     fn cancel_fetches(&mut self) -> bool {
         let running = std::mem::take(&mut self.fetches);
-        for (id, r) in &running {
-            r.cancel.store(true, Ordering::SeqCst);
-            self.out.push(Event::Finished { id: *id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
+        let any = !running.is_empty();
+        for (id, r) in running {
+            self.end_running(id, r);
         }
-        !running.is_empty()
+        any
+    }
+
+    /// A running `fetch` ended by the service: its cancel flag set, its record and its answer
+    /// (`cancelled`, or `connection_lost` for a write) sent now; its worker's result, when it
+    /// comes, is dropped.
+    fn end_running(&mut self, id: u64, r: Running) {
+        r.cancel.store(true, Ordering::SeqCst);
+        let reply = cancelled_running(r.write);
+        let mut record = r.cancel_record;
+        if let HubReply::Error { code, .. } = &reply {
+            record.outcome = code.clone();
+        }
+        self.out.push(Event::HubRecord { call: r.call, record });
+        self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
+    }
+
+    /// The record of hub call `call`, sent before the `Finished` that carries `reply`: the facts
+    /// this command gathered (`hub_record`), or none, with the reply's code as the outcome when
+    /// the facts have none. A card that waits has no record yet.
+    fn send_record(&mut self, call: u64, tool: RecordTool, reply: &HubReply) {
+        let facts = self.hub_record.take();
+        let code = match reply {
+            HubReply::NeedsCard(_) => return,
+            HubReply::Result(_) => "ok",
+            HubReply::Error { code, .. } => code.as_str(),
+        };
+        let mut record = facts.unwrap_or_else(|| CallRecord::bare(tool, ""));
+        if record.outcome.is_empty() {
+            record.outcome = code.to_string();
+        }
+        self.out.push(Event::HubRecord { call, record: Box::new(record) });
     }
 
     /// `HubCancel` and a closed chat: the waiting calls that `hit` (`HubCall` id, chat) are
@@ -1602,14 +1727,13 @@ impl State {
         let ids: Vec<u64> = self.fetches.iter().filter(|(_, r)| hit(r.call, &r.chat)).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some(r) = self.fetches.remove(&id) {
-                r.cancel.store(true, Ordering::SeqCst);
-                self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
+                self.end_running(id, r);
             }
         }
     }
 
     /// A `fetch`'s worker ended: answer its command, unless it was cancelled already.
-    fn fetched(&mut self, id: u64, reference: &str, result: Result<Response, CallError>) {
+    fn fetched(&mut self, id: u64, reference: &str, result: Result<Response, CallError>, entry: &crate::log::LogEntry) {
         let Some(running) = self.fetches.remove(&id) else {
             return;
         };
@@ -1617,6 +1741,9 @@ impl State {
             Ok(r) => HubReply::Result(fetch_result(reference, &r)),
             Err(e) => engine_error(&e, running.write),
         };
+        // the record first, under the call it answers, from the call log's
+        // entry whether or not its line was written
+        self.out.push(Event::HubRecord { call: running.call, record: Box::new(CallRecord::of_entry(entry)) });
         self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(reply)) });
         let before = (self.vault_state(), self.kind);
         if self.emit(before) {
@@ -2214,8 +2341,7 @@ impl State {
         let ids: Vec<u64> = self.fetches.iter().filter(|(_, r)| r.window == HubWindow::AgentMode).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some(r) = self.fetches.remove(&id) {
-                r.cancel.store(true, Ordering::SeqCst);
-                self.out.push(Event::Finished { id, result: Ok(Outcome::Hub(cancelled_running(r.write))) });
+                self.end_running(id, r);
             }
         }
     }
@@ -3669,7 +3795,22 @@ impl State {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::VaultLocked, HUB_LOCKED))));
         }
         Some(HubReply::of(match answer {
-            Ok(v) => Ok(mask_strings(v, &masker)),
+            Ok(v) => {
+                let (v, masked) = mask_strings(v, &masker);
+                // the record: the count answered, or the template described (a name from the copy)
+                let (connection, count) = match &call.tool {
+                    ToolCall::List(a) => {
+                        let n = v.get("instances").or_else(|| v.get("templates")).and_then(Value::as_array).map(Vec::len);
+                        (a.template.as_deref().and_then(|t| model.template(t)).map(|t| t.name.clone()), n)
+                    }
+                    ToolCall::Describe(a) => (model.template(&a.template).map(|t| t.name.clone()), None),
+                    ToolCall::Fetch(_) => (None, None),
+                };
+                let mut record = CallRecord::bare(record_tool(&call.tool), connection.as_deref().unwrap_or(""));
+                (record.masked, record.count) = (masked, count);
+                self.hub_record = Some(record);
+                Ok(v)
+            }
             // A message the masker would change echoes the agent's text with a key:
             // never a mask label, and answered as a key in the request (the turn is spent)
             Err((code, message)) => match masker.mask_text(&message) {
@@ -3734,19 +3875,21 @@ impl State {
             Ok(target) => target,
             Err(e) => return err(ToolCode::BadRequest, clean(&e)),
         };
+        // the record from here on names the connection (the copy's reference)
+        self.hub_record = Some(CallRecord::bare(RecordTool::Fetch, &target.reference));
         let Ok(engine) = self.engine() else { return err(ToolCode::VaultLocked, HUB_LOCKED.to_string()) };
         let why = |w: &str| CallContext { who: clean(&call.who), why: w.to_string(), single_fetch: true, ..CallContext::default() };
         // A write in a chat that changes nothing is refused first, from the request as the
         // agent gave it, so the answer is the same whatever its arguments hold
         if call.mode == ChatMode::ReadOnly && Engine::access_of(&target, &a.request) == Access::Write {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
-            engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e)));
             return Some(engine_error(&e, true));
         }
         // Then every string the agent gave, before the request is built from it
         if engine.holds_secret(Some(&a.request), &[a.connection.as_str(), a.reason.as_deref().unwrap_or("")]) {
             let e = CallError::new(Code::SecretInRequest, crate::engine::SECRET_IN_REQUEST);
-            engine.log_refused(&target, &a.request, &why("refused"), &e);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e)));
             self.spent.insert(call.chat.clone(), call.turn);
             return Some(engine_error(&e, false));
         }
@@ -3755,11 +3898,11 @@ impl State {
         let prepared = match engine.check_in(&target, &a.request, call.mode == ChatMode::ReadOnly) {
             Ok(p) => p,
             Err(e) if e.code == Code::ReadOnlyMode => {
-                engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e)));
                 return Some(engine_error(&e, true));
             }
             Err(e) => {
-                engine.log_refused(&target, &a.request, &why("refused"), &e);
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("refused"), &e)));
                 // A key in the request: the rest of the turn sends nothing; the app tells
                 // the user once per turn.
                 if e.code == Code::SecretInRequest {
@@ -3772,7 +3915,7 @@ impl State {
         // 4. A write in a chat that changes nothing.
         if write && call.mode == ChatMode::ReadOnly {
             let e = CallError::new(Code::ReadOnlyMode, READ_ONLY);
-            engine.log_refused(&target, &a.request, &why("read-only mode"), &e);
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &a.request, &why("read-only mode"), &e)));
             return Some(engine_error(&e, true));
         }
         // 6. Everything but a read the sealed rule allows waits for the user's card.
@@ -3798,12 +3941,13 @@ impl State {
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::RateLimited, format!("{MAX_FETCHES} requests are already running; wait for one to finish")))));
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write });
+        let cancel_record = Box::new(CallRecord::of_entry(&engine.entry_of(&target, &request, &approved.path_and_query, &CallError::new(Code::Cancelled, CANCELLED))));
+        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write, cancel_record });
         let ctx = CallContext { cancel: Some(cancel), ..ctx };
         let me = self.me.clone();
         let reference = approved.reference.clone();
-        engine.submit(target, request, ctx, Arc::new(ExactGate { approved }), move |result| {
-            let _ = me.send(Msg::Fetched { id, reference, result });
+        engine.submit_logged(target, request, ctx, Arc::new(ExactGate { approved }), move |result, entry| {
+            let _ = me.send(Msg::Fetched { id, reference, result, entry: Box::new(entry) });
         });
         None
     }
@@ -3818,9 +3962,11 @@ impl State {
         let err = |code: ToolCode, message: &str| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
         let Some(w) = self.cards.remove(&call) else { return err(ToolCode::Cancelled, NOT_WAITING) };
         let ctx = |why: &str| CallContext { who: clean(&w.who), why: why.to_string(), single_fetch: true, ..CallContext::default() };
+        // the record names the connection the card showed (the copy's reference)
+        self.hub_record = Some(CallRecord::bare(RecordTool::Fetch, &w.reference.to_string()));
         if decision == CardDecision::Deny {
             if let Some(e) = self.engine.clone() {
-                e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER));
+                self.hub_record = Some(CallRecord::of_entry(&e.log_refused(&w.target, &w.request, &ctx("denied by you"), &CallError::new(Code::Denied, DENIED_BY_USER))));
             }
             return err(ToolCode::Denied, DENIED_BY_USER);
         }
@@ -3857,19 +4003,19 @@ impl State {
         // The card said how the credentials go ("Ferrum adds the Basic credentials of ..."):
         // another scheme, header, parameter or CA since then is another request.
         if credentials(&target) != w.credentials {
-            engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE))));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
         let prepared = match engine.check(&target, &w.request) {
             Ok(p) => p,
             Err(e) => {
-                engine.log_refused(&target, &w.request, &ctx("refused"), &e);
+                self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("refused"), &e)));
                 // the check before anything is sent: a write's CA failure here was not sent
                 return Some(engine_error(&e, false));
             }
         };
         if prepared != w.approved {
-            engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE));
+            self.hub_record = Some(CallRecord::of_entry(&engine.log_refused(&target, &w.request, &ctx("changed since approved"), &CallError::new(Code::Denied, CHANGED_SINCE))));
             return err(ToolCode::Denied, CHANGED_SINCE);
         }
         if self.fetches.len() >= MAX_FETCHES {

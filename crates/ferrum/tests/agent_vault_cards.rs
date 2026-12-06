@@ -1014,7 +1014,7 @@ fn the_card_collapses_to_a_tool_row() {
     let a = state(&e, "a.json");
     assert_eq!(card(&a, 0)["answer"], "Allowed once and sent");
     let titles = tool_titles(&a);
-    assert!(titles.iter().any(|t| t.starts_with("✓ POST catalogs/catalog/tst /prompts · 201")), "{titles:?}");
+    assert!(titles.iter().any(|t| t.starts_with("POST catalogs/catalog/tst /prompts · 201")), "{titles:?}"); // (the bridge's title no longer starts with ✓)
     let v = view_card(&a, 1);
     assert_eq!(v["collapsed"], true, "{v}");
     assert!(v.get("options").is_none(), "no button on an ended card: {v}");
@@ -1029,7 +1029,7 @@ fn a_read_by_rule_shows_its_tool_row() {
     let a = state(&e, "a.json");
     assert_eq!(a["agent"]["cards"].as_array().map(Vec::len), Some(0), "no card");
     let titles = tool_titles(&a);
-    assert!(titles.iter().any(|t| t.starts_with("✓ GET catalogs/catalog/stage /prompts · 200")), "{titles:?}");
+    assert!(titles.iter().any(|t| t.starts_with("GET catalogs/catalog/stage /prompts · 200")), "{titles:?}"); // (the bridge's title no longer starts with ✓)
     assert!(painted_texts(&e, "p.json").iter().any(|t| t.contains("GET catalogs/catalog/stage /prompts · 200")), "the row is painted");
     assert_eq!(srv.requests().len(), 1);
 }

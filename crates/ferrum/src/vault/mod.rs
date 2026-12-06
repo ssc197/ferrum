@@ -311,6 +311,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     then(wb, cx, result);
                 }
             }
+            Event::HubRecord { .. } => {}
             Event::TestProgress { run, done, total, failed } => testing::on_progress(wb, run, done, total, failed),
         }
     }

@@ -331,7 +331,7 @@ fn a_tool_message_reaches_the_app_and_its_answer_the_agent() {
     let s = w.turn();
     let acp = w.tool_call(&s, json!(7));
     let ev = w.until("McpRequest", |e| matches!(e, RuntimeEvent::McpRequest { .. }));
-    let RuntimeEvent::McpRequest { req, session, received: _, turn, server, message } = ev else { unreachable!() }; // The event carries `received`
+    let RuntimeEvent::McpRequest { req, session, received: _, turn, server, tool_use: _, message } = ev else { unreachable!() }; // The event carries `received`
     assert_eq!(session, s);
     assert_eq!(Some(turn), w.rt.running_turn().map(|t| t.id));
     assert_eq!(server, "ferrum");
@@ -1243,4 +1243,49 @@ fn the_activity_log_records_the_decision_not_the_button() {
         let got = got.unwrap_or_default();
         assert!(!got.contains("Allow Once") && !got.contains("sent") && !got.contains("loremapi"), "case {n}: {got}");
     }
+}
+
+/// The bridge's `toolUseId` (its pairing of the call with the CLI's
+/// `tool_use`) reaches the app on `RuntimeEvent::McpRequest`; a call without one has none. The
+/// member is optional: params without it parse as before (an older bridge), unknown members are
+/// ignored (a newer one), and a malformed one refuses the params (never cut).
+#[test]
+fn an_mcp_request_carries_its_tool_use_id() {
+    // the parser
+    let parse = |extra: Value| {
+        let mut p = json!({"sessionId": "s", "server": "ferrum", "message": {}});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        McpRequest::parse(&p)
+    };
+    assert_eq!(parse(json!({})).unwrap().tool_use, None);
+    assert_eq!(parse(json!({"toolUseId": "toolu_1"})).unwrap().tool_use.as_deref(), Some("toolu_1"));
+    assert_eq!(parse(json!({"toolUseId": "toolu_1", "later": {"x": 1}})).unwrap().tool_use.as_deref(), Some("toolu_1"));
+    let long = "t".repeat(4096);
+    assert_eq!(parse(json!({"toolUseId": long})).unwrap().tool_use.as_deref(), Some(long.as_str()));
+    for bad in [json!(""), json!("t".repeat(4097)), json!(7), json!(null), json!(["toolu_1"]), json!({"id": "toolu_1"})] {
+        assert!(parse(json!({"toolUseId": bad})).is_none(), "{bad}");
+    }
+    // through the runtime
+    let mut w = Wire::start(&["ferrum"]);
+    let s = w.turn();
+    let mut p = Wire::mcp_params(&s, "ferrum", tool_message(json!(1)));
+    p["toolUseId"] = json!("toolu_1");
+    w.request("_ferrum/mcp", p);
+    let ev = w.until("McpRequest", |e| matches!(e, RuntimeEvent::McpRequest { message, .. } if message["id"] == 1));
+    let RuntimeEvent::McpRequest { tool_use, message, .. } = ev else { unreachable!() };
+    assert_eq!(tool_use.as_deref(), Some("toolu_1"));
+    assert_eq!(message, tool_message(json!(1)));
+    w.tool_call(&s, json!(2));
+    let ev = w.until("McpRequest", |e| matches!(e, RuntimeEvent::McpRequest { message, .. } if message["id"] == 2));
+    let RuntimeEvent::McpRequest { tool_use, .. } = ev else { unreachable!() };
+    assert_eq!(tool_use, None);
+    // a malformed one: refused, nothing reaches the app
+    let mut p = Wire::mcp_params(&s, "ferrum", tool_message(json!(3)));
+    p["toolUseId"] = json!(3);
+    let r = w.call("_ferrum/mcp", p);
+    assert_eq!(code(&r), codes::INVALID_PARAMS, "{r}");
+    w.barrier();
+    assert!(!w.mcp_events().iter().any(|e| matches!(e, RuntimeEvent::McpRequest { message, .. } if message["id"] == 3)));
 }

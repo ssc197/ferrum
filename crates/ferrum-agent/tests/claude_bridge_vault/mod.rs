@@ -694,3 +694,31 @@ fn vault_the_hub_adds_nothing_to_argv_or_environment() {
     }
     assert_eq!(seen[0], seen[1], "argv and environment names with the hub == without it");
 }
+
+/// The CLI shows its `tool_use`, then sends the
+/// `tools/call` it causes; the bridge pairs them and the app gets the `tool_use` id on the
+/// `McpRequest`. A call the CLI showed no tool_use for gets none.
+#[test]
+fn vault_the_tool_use_id_reaches_the_client() {
+    let args = json!({"connection": "catalogs/catalog/stage", "method": "GET", "path": "/prompts"});
+    let mut h = hub_start(json!({"turns": [[
+        {"mcp_call": {"name": "fetch", "arguments": args}, "tool_use": "toolu_7", "id": 7},
+        {"mcp_call": {"name": "list_connections", "arguments": {}}, "id": 8},
+        {"mcp_call": {"name": "fetch", "arguments": args}, "tool_use": "toolu_9", "id": 9}
+    ]]}));
+    let sid = h.session();
+    h.rt.prompt(&sid, "go").unwrap();
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        match h.until("McpRequest", Duration::from_secs(30), |e| matches!(e, RuntimeEvent::McpRequest { .. })) {
+            RuntimeEvent::McpRequest { req, session, tool_use, message, .. } => {
+                assert_eq!(session, sid);
+                got.push((message["id"].clone(), tool_use));
+                assert!(h.rt.answer_mcp(req, result(&message["id"], "{}")));
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
+    assert_eq!(got, vec![(json!(7), Some("toolu_7".to_string())), (json!(8), None), (json!(9), Some("toolu_9".to_string()))]);
+}

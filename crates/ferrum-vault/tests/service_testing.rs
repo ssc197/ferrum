@@ -119,6 +119,7 @@ impl Fixture {
                 Event::TestProgress { run, done, total, failed } => self.progress.push((run, done, total, failed)),
                 Event::Finished { id: got, result } if got == id => return result,
                 Event::Finished { id: got, result } => self.early.push((got, result)),
+                Event::HubRecord { .. } => {} // (the new event; no hub call here)
             }
         }
     }

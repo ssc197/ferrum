@@ -190,7 +190,7 @@ impl AgentRuntime {
         }
         let r = McpReqId(NEXT_REQ.fetch_add(1, Ordering::Relaxed));
         self.mcp.calls.insert(r, Call { id, key, session: req.session_id.clone(), server: req.server.clone(), turn, card: None });
-        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, received, turn, server: req.server, message: req.message });
+        self.out.push(RuntimeEvent::McpRequest { req: r, session: req.session_id, received, turn, server: req.server, tool_use: req.tool_use, message: req.message });
     }
 
     /// Answer the pending `tools/call` `req` with the server's `message` (once). A card

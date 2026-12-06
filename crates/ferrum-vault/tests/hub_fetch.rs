@@ -197,6 +197,8 @@ struct Fx {
     /// The last snapshot seen.
     last: Option<Arc<Snapshot>>,
     others: usize,
+    /// Every `HubRecord` seen, in order.
+    records: Vec<(u64, CallRecord)>,
 }
 
 impl Fx {
@@ -221,7 +223,7 @@ impl Fx {
         let ks = Arc::new(if key_store { MemoryKeyStore::new() } else { MemoryKeyStore::unavailable("no keyring") });
         let wakes = Arc::new(AtomicUsize::new(0));
         let (s, rx) = Fx::service(&cfg, &ks, &wakes);
-        let mut f = Fx { _g: g, _d: d, cfg, ks, server, other, s, rx, wakes, snaps: 0, last: None, others: 0 };
+        let mut f = Fx { _g: g, _d: d, cfg, ks, server, other, s, rx, wakes, snaps: 0, last: None, others: 0, records: Vec::new() };
         f.run(Command::Load).unwrap();
         if !key_store {
             f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
@@ -266,6 +268,7 @@ impl Fx {
                     self.last = Some(snap);
                 }
                 Event::Finished { id: got, result } if got == id => return result,
+                Event::HubRecord { call, record } => self.records.push((call, *record)),
                 _ => self.others += 1,
             }
         }
@@ -1298,4 +1301,53 @@ fn a_key_in_any_tool_argument_is_refused_and_spends_the_turn() {
     let log = f.log();
     assert!(log.iter().filter(|l| l.contains("secret_in_request")).count() >= 6, "{log:?}");
     assert_log_clean(&log);
+}
+
+
+/// A call's record is built from the same masked values
+/// as its call-log line, so it holds no form of any key: not one the request carried (in a
+/// query name, a header, a query value, a body member or its name; refused, no path kept) and
+/// not one the response held (`masked` is a count).
+#[test]
+fn a_record_holds_no_form_of_a_key() {
+    let mut f = Fx::new();
+    let [(_, pk), (_, sk)] = keys(1);
+    let cases = vec![
+        json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {sk.clone(): "1"}}),
+        json!({"connection": STAGE, "method": "GET", "path": "/x", "headers": {"x-trace": sk}}),
+        json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {"q": pk}}),
+        json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {"k": sk}}),
+        json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {sk.clone(): 1}}),
+        json!({"connection": "catalogs/catalog/tst", "method": "PUT", "path": "/items", "query": {"q": sk}}),
+    ];
+    for (n, args) in cases.into_iter().enumerate() {
+        let before = f.records.len();
+        assert_eq!(err(f.fetch(args)).0, "secret_in_request", "case {n}");
+        assert_eq!(f.records.len(), before + 1, "case {n}: one record");
+        let rec = &f.records[before].1;
+        assert_eq!((rec.path.as_str(), rec.outcome.as_str()), (ferrum_vault::engine::REFUSED_PATH, "secret_in_request"), "case {n}");
+    }
+    assert!(f.server.requests().is_empty(), "nothing was sent");
+    // a response that reflects every credential: masked, and counted in the record
+    let before = f.records.len();
+    let v = ok(f.fetch(get(STAGE, "/echo")));
+    assert!(v["masked"].as_u64().unwrap() > 0, "{v}");
+    let rec = &f.records[before].1;
+    assert_eq!(rec.masked as u64, v["masked"].as_u64().unwrap());
+    assert_eq!((rec.status, rec.outcome.as_str()), (Some(200), "ok"));
+    // a query value that is no key: elided as the log elides it
+    let before = f.records.len();
+    ok(f.fetch(json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": {"q": "zq7canary-not-a-key"}})));
+    assert!(f.records[before].1.path.ends_with("/prompts?q=…"), "{:?}", f.records[before]);
+    let text = format!("{:?}", f.records);
+    for n in 1..=3 {
+        let [(_, u), (_, p)] = keys(n);
+        for s in [u.clone(), p.clone(), format!("{u}:{p}")] {
+            for needle in log_needles(&s) {
+                assert!(!text.contains(&needle), "a record holds a form of a key ({needle}): {text}");
+            }
+        }
+    }
+    assert!(!text.contains("zq7canary"), "a record holds the canary: {text}");
+    assert_log_clean(&f.log());
 }

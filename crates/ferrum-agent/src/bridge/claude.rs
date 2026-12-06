@@ -2053,7 +2053,7 @@ impl ClaudeBridge {
     fn child_gone(&mut self, child: ChildId, why: String) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let Some(sid) = self.children.remove(&child) else { return out };
-        self.hub.end_child(child, &mut out);
+        self.hub.end_child(child, &sid, &mut out);
         if self.closing.remove(&child).is_some() {
             // a closed process is gone (expected): its slot is free, its session may resume
             self.start_waiting(&mut out);
