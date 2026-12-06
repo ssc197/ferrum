@@ -1344,3 +1344,45 @@ fn an_edited_variable_or_environment_override_drops_switches_and_grants() {
     g.run(Command::SaveTemplate { based_on: Some(seal::template_digest(&start)), template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
     assert!(g.copy().folders.is_empty(), "an environment override: {:?}", g.copy().folders);
 }
+
+
+impl Fx {
+    /// A `fetch` of the agent's in folder "/w", chat "chat-1", turn `turn`.
+    fn agent_fetch(&mut self, turn: u64, args: serde_json::Value) -> HubReply {
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": args}});
+        let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        match self.run(Command::HubCall(Box::new(c))) {
+            Ok(Outcome::Hub(r)) => r,
+            o => panic!("{o:?}"),
+        }
+    }
+}
+
+/// The connection's whole Basic credential in a form only the call's
+/// own pair masker knows (hex of the sent `base64(user:password)`), as a header name. The right
+/// pair answers like a key in the request (the turn spent, the row shown, the line logged), never
+/// with a sentence that differs from a wrong pair's at no cost.
+#[test]
+fn the_calls_own_pair_in_a_header_name_spends_the_turn() {
+    let srv = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    let mut t = catalogs(&srv.origin());
+    t.auth = serde_json::from_value(serde_json::json!({"scheme": "basic", "username": "public_key", "password": "secret_key"})).unwrap();
+    f.run(save_t(t)).unwrap();
+    f.run(save_i(STAGE, &[("public_key", "admin123"), ("secret_key", "Summer2026!")])).unwrap();
+    f.run(folder("catalogs", true)).unwrap();
+    use base64::Engine as _;
+    let pair_hex = |u: &str, p: &str| base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}")).bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let h = |name: String| serde_json::json!({"connection": STAGE, "method": "GET", "path": "/x", "headers": {name: "1"}});
+    let code = |r: HubReply| match r {
+        HubReply::Error { code, message } => (code, message),
+        o => panic!("{o:?}"),
+    };
+    let miss = code(f.agent_fetch(1, h(pair_hex("admin123", "Winter00"))));
+    assert_eq!(miss.0, "bad_header", "{miss:?}");
+    let hit = code(f.agent_fetch(2, h(pair_hex("admin123", "Summer2026!"))));
+    assert_eq!(hit.0, "secret_in_request", "{hit:?}");
+    assert_eq!(code(f.agent_fetch(2, serde_json::json!({"connection": STAGE, "method": "GET", "path": "/x"}))), ("denied".to_string(), TURN_SPENT.to_string()), "the turn is spent");
+    assert!(srv.requests().is_empty());
+}

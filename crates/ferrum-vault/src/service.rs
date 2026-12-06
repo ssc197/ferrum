@@ -3211,10 +3211,16 @@ impl State {
         }
         Some(HubReply::of(match answer {
             Ok(v) => Ok(mask_strings(v, &masker)),
-            // A message the masker would change echoes the agent's text: never a mask label
+            // A message the masker would change echoes the agent's text with a key:
+            // never a mask label, and answered as a key in the request (the turn is spent)
             Err((code, message)) => match masker.mask_text(&message) {
                 (_, 0) => Err((code, message)),
-                _ => Err((code, crate::engine::ARGUMENTS_REFUSED.to_string())),
+                _ => {
+                    let tool = if matches!(call.tool, ToolCall::List(_)) { "list_connections" } else { "describe_connection" };
+                    let on: Vec<String> = folder.and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
+                    self.key_in_arguments(call, tool, &on);
+                    Err((hub_tools::ToolCode::SecretInRequest.as_str().to_string(), crate::engine::SECRET_IN_REQUEST.to_string()))
+                }
             },
         }))
     }

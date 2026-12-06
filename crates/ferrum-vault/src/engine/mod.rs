@@ -597,10 +597,13 @@ impl Engine {
         result.map_err(|mut e| {
             let before = e.message.clone();
             masks.mask_error(&mut e);
-            // A message the masker changed echoed the agent's own text with a key in it: a
-            // mask label would answer the guess, so the fixed sentence is given instead
-            if e.message != before && e.code != Code::SecretInRequest {
-                e.message = ARGUMENTS_REFUSED.to_string();
+            // A message the masker changed (the vault's masks or this call's own pair
+            // masks) echoed the agent's own text with a key in it: that is a key in the request,
+            // answered as one (the service spends the turn, the app shows its row), never by a
+            // sentence that would differ from a miss's at no cost
+            if e.message != before {
+                e.code = Code::SecretInRequest;
+                e.message = SECRET_IN_REQUEST.to_string();
             }
             e
         })
