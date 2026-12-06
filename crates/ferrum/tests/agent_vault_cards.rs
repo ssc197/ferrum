@@ -94,7 +94,7 @@ fn error_of(e: &agent_env::Env, id: u64) -> (String, String) {
     (v["error"]["code"].as_str().unwrap_or("?").to_string(), v["error"]["message"].as_str().unwrap_or("?").to_string())
 }
 
-/// Run `s` (the test switch on) and expect a clean exit.
+/// Run `s` (the hub verified) and expect a clean exit.
 fn go(e: &agent_env::Env, s: &str) -> String {
     let (code, out) = run_vault(e, s);
     assert_eq!(code, 0, "{out}");
@@ -504,7 +504,7 @@ fn ended_with_a_waiting_card(script: Value, end: &str, vars: &[(&str, &str)]) ->
         cmd("agent.test.answer", json!({"id": 1, "option": 1})),
         dump(&e, "a.json")
     );
-    let mut env = vec![OVERRIDE];
+    let mut env: Vec<(&str, &str)> = Vec::new();
     env.extend_from_slice(vars);
     let (code, out) = run_vault_env(&e, &s, &env);
     assert_eq!(code, 0, "{out}");
@@ -1625,7 +1625,7 @@ fn a_custom_agents_ferrum_row_is_a_claim() {
     let turns = json!([[{"tool": {"id": "call-zz", "name": "mcp__ferrum__fetch", "title": "GET catalogs/catalog/stage /prompts \u{b7} 200", "kind": "fetch", "status": "completed"}}, {"text": "done"}]]);
     let e = agent_env::env(true, "generic", turns);
     let s = format!("{}{SUBMIT}{}{}{}", agent_env::OPEN, turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json"));
-    let (code, out) = run_vault_env(&e, &s, &[OVERRIDE]);
+    let (code, out) = run_vault_env(&e, &s, &[]);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     let t = tool_row(&a, "call-zz");

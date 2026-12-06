@@ -1,6 +1,7 @@
 //! The app routes Claude Code's `ferrum` tools to
-//! the vault service, for Claude Code only, off unless verified (the test switch
-//! `FERRUM_TEST_VAULT_HUB=1` in a debug build in scripted test mode). The real `ferrum` in
+//! the vault service, for Claude Code only, on because verified (since the live check of
+//! test switch) and off when any other
+//! condition fails (here: Claude Code's safe launch off). The real `ferrum` in
 //! scripted headless mode with the fake `claude`, the fake ACP agent and the fake `codex`;
 //! every HTTP peer is `ferrum_vault::fake_http::FakeServer` on `127.0.0.1`. `HOME` is the
 //! test's own directory.
@@ -65,10 +66,12 @@ fn no_canary(e: &agent_env::Env, out: &str, authorization: Option<&str>) {
     assert_eq!(found(out.as_bytes(), &n), None, "the app's output holds a key");
 }
 
-// ------------------------------------------------------------------ off unless verified
+// ------------------------------------------------------------------ on because verified
 
+/// without the test switch.) With no variable at all the hub is attached: the attachment is
+/// verified.
 #[test]
-fn off_by_default_without_the_override() {
+fn on_when_verified_without_any_variable() {
     let srv = server();
     let e = claude_and_vault(json!([[{"text": "hi"}]]), &srv.origin());
     let (code, out) = run_vault_env(&e, &one_turn(&e), &[]);
@@ -77,17 +80,50 @@ fn off_by_default_without_the_override() {
     let inits = initializes(&e);
     assert!(!inits.is_empty(), "the fake was started: {out}");
     for i in &inits {
-        let servers = i.pointer("/request/sdkMcpServers").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
-        assert_eq!(servers, 0, "no hub server without the test switch: {i}");
+        let servers = i.pointer("/request/sdkMcpServers").cloned().unwrap_or(Value::Null);
+        assert_eq!(servers, json!(["ferrum"]), "the hub server, with no test switch: {i}");
     }
-    assert_eq!(hub_of(&a)["enabled"], false, "{}", hub_of(&a));
-    assert_eq!(hub_of(&a)["attached"], json!([]));
+    assert_eq!(hub_of(&a)["enabled"], true, "{}", hub_of(&a));
+    assert_eq!(hub_of(&a)["why"], Value::Null, "{}", hub_of(&a));
 }
 
+/// Claude Code's safe launch off (`ferrum.agent.claude.projectSettings`): the project's own
+/// settings could add a server or an allow rule.
+fn claude_and_vault_unsafe(turns: Value, origin: &str) -> agent_env::Env {
+    let e = agent_env::env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.agent.claude.projectSettings": true}));
+    claude_with(&e, json!({ "turns": turns }));
+    let (pk, sk) = canary(1);
+    seed_vault(&e.cfg, &[catalogs(origin)], &[("catalogs/catalog/stage", &[("public_key", &pk), ("secret_key", &sk)])], &[(&folder(&e), "catalogs")]);
+    e
+}
+
+/// Verified, but Claude Code's safe launch is not in force: nothing
+/// is attached and the hub says why (the Vault view's sentence: `vault_ui` seal tests).
 #[test]
-fn off_by_default_a_tool_message_is_refused() {
+fn verified_but_without_the_safe_launch_nothing_is_attached() {
     let srv = server();
-    let e = claude_and_vault(json!([[call("list_connections", json!({}), 41)]]), &srv.origin());
+    let e = claude_and_vault_unsafe(json!([[{"text": "hi"}]]), &srv.origin());
+    let (code, out) = run_vault_env(&e, &one_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let inits = initializes(&e);
+    assert!(!inits.is_empty(), "the fake was started: {out}");
+    for i in &inits {
+        let servers = i.pointer("/request/sdkMcpServers").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        assert_eq!(servers, 0, "no hub server without the safe launch: {i}");
+    }
+    let h = hub_of(&a);
+    assert_eq!((h["enabled"].clone(), h["servers"].clone(), h["attached"].clone()), (json!(true), json!(0), json!([])), "verified, yet nothing attached: {h}");
+    assert_eq!(h["why"], "Ferrum's tools are not available in this window", "{h}");
+    assert!(srv.requests().is_empty());
+}
+
+/// want of the test switch; now off for want of the safe launch.) A tool message that reaches
+/// a session without the hub is refused and nothing reaches the service or the network.
+#[test]
+fn without_the_safe_launch_a_tool_message_is_refused() {
+    let srv = server();
+    let e = claude_and_vault_unsafe(json!([[call("list_connections", json!({}), 41)]]), &srv.origin());
     let (code, out) = run_vault_env(&e, &one_turn(&e), &[]);
     assert_eq!(code, 0, "{out}");
     let r = mcp_response(&e, &json!(41)).unwrap_or_else(|| panic!("no answer to the call: {out}"));
@@ -127,10 +163,10 @@ fn a_custom_acp_agent_gets_no_hub() {
     let log = e.root.join("acp.log");
     let l = log.to_string_lossy().into_owned();
     let s = format!("{}{}{SUBMIT}{}{}", unlock_lines(), agent_env::OPEN, turn_done(0), dump(&e, "a.json"));
-    let (code, out) = run_vault_env(&e, &s, &[OVERRIDE, ("FAKE_ACP_LOG", &l)]);
+    let (code, out) = run_vault_env(&e, &s, &[("FAKE_ACP_LOG", &l)]);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
-    assert_eq!(hub_of(&a)["enabled"], true, "the switch is on: {}", hub_of(&a));
+    assert_eq!(hub_of(&a)["enabled"], true, "verified: {}", hub_of(&a));
     let got = answers_to(&log, 900);
     assert!(!got.is_empty() && got.iter().all(|v| v.get("error").is_some()), "refused: {got:?}");
     assert_eq!(hub_of(&a)["sent"], 0, "no HubCall: {}", hub_of(&a));
@@ -156,7 +192,7 @@ fn a_codex_chat_gets_no_hub() {
         turn_done(0),
         dump(&e, "a.json")
     );
-    let (code, out) = run_vault_env(&e, &s, &[OVERRIDE, ("FAKE_CODEX_LOG", &l)]);
+    let (code, out) = run_vault_env(&e, &s, &[("FAKE_CODEX_LOG", &l)]);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     assert_eq!(hub_of(&a)["enabled"], true, "{}", hub_of(&a));

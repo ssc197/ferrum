@@ -132,7 +132,7 @@ fn error_of(e: &agent_env::Env, id: u64) -> (String, String) {
     (v["error"]["code"].as_str().unwrap_or("?").to_string(), v["error"]["message"].as_str().unwrap_or("?").to_string())
 }
 
-/// Run `s` (the test switch on) and expect a clean exit.
+/// Run `s` (the hub verified) and expect a clean exit.
 fn go(e: &agent_env::Env, s: &str) -> String {
     let (code, out) = run_vault(e, s);
     assert_eq!(code, 0, "{out}");
@@ -298,7 +298,7 @@ fn the_reads_grant_is_per_folder_and_never_protected() {
     );
     // in a remote suite the other folder opens on the remote host too, so its switch (keyed for that window) applies
     let window = if agent_env::remote() { agent_env::run_remote } else { agent_env::run_local_env };
-    let (code, out) = window(&e, &s, &[&agent_env::p(&ws2)], &[("HOME", hs.as_str()), ("USERPROFILE", hs.as_str()), OVERRIDE]);
+    let (code, out) = window(&e, &s, &[&agent_env::p(&ws2)], &[("HOME", hs.as_str()), ("USERPROFILE", hs.as_str())]);
     assert_eq!(code, 0, "{out}");
     let b = state(&e, "b.json");
     assert_eq!(card(&b, 0)["connection"]["reference"], "catalogs/catalog/tst", "the other folder's read asks: {}", card(&b, 0));

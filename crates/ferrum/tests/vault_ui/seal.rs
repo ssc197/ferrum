@@ -792,12 +792,13 @@ fn bound_keys_never_answer_a_vault_question() {
     assert_eq!(http["value"], "false", "unchanged: {http}");
 }
 
-/// The selected template's details say why agents cannot use it
-/// while Claude Code's attachment is not verified (this build: always), and, while Claude
-/// Code's safe launch is off (`ferrum.agent.claude.projectSettings`), that agents need it.
+/// The selected template's details say why agents cannot use it.
+/// cannot use connections in this build; was: they said so always.) While Claude Code's safe
+/// launch is off (`ferrum.agent.claude.projectSettings`) they still say that agents need it.
 #[test]
 fn the_template_details_say_why_agents_cannot_use_connections() {
     const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet: Claude Code's attachment is not verified.";
+    const SCRIPTED_RELEASE: &str = "Agents cannot use connections in a scripted run of a release build.";
     const SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
     let template_details = |e: &Env, name: &str| -> Vec<String> {
         rows(e, name).iter().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
@@ -808,7 +809,8 @@ fn the_template_details_say_why_agents_cannot_use_connections() {
     let (code, out) = run(&e, &format!("{SHOWN}{PAINTED}{select}{}", dump(&e, "a.json")));
     assert_eq!(code, 0, "{out}");
     let d = template_details(&e, "a.json");
-    assert!(d.iter().any(|l| l == NOT_VERIFIED), "{d:?}");
+    assert!(!d.iter().any(|l| l == NOT_VERIFIED || l == SCRIPTED_RELEASE), "{d:?}");
+    assert!(!d.iter().any(|l| l.starts_with("Agents cannot use connections")), "nothing says agents cannot use it: {d:?}");
     assert!(!d.iter().any(|l| l == SAFE_LAUNCH), "the safe launch is on by default: {d:?}");
     let e = env();
     seed_stage(&e);
@@ -816,7 +818,7 @@ fn the_template_details_say_why_agents_cannot_use_connections() {
     let (code, out) = run(&e, &format!("{SHOWN}{PAINTED}{select}{}", dump(&e, "b.json")));
     assert_eq!(code, 0, "{out}");
     let d = template_details(&e, "b.json");
-    assert!(d.iter().any(|l| l == NOT_VERIFIED) && d.iter().any(|l| l == SAFE_LAUNCH), "{d:?}");
+    assert!(!d.iter().any(|l| l == NOT_VERIFIED) && d.iter().any(|l| l == SAFE_LAUNCH), "{d:?}");
 }
 
 /// With the vault locked the template form's security fields say a

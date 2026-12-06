@@ -155,7 +155,7 @@ fn card(a: &Value, i: usize) -> &Value {
     &a["agent"]["cards"][i]
 }
 
-/// Run `s` (the test switch on) and expect a clean exit.
+/// Run `s` (the hub verified) and expect a clean exit.
 fn go(e: &agent_env::Env, s: &str) -> String {
     let (code, out) = run_vault(e, s);
     assert_eq!(code, 0, "{}", found(out.as_bytes(), &needles(1, None)).map_or(out.clone(), |_| "(the output holds a key)".into()));
@@ -889,7 +889,7 @@ fn the_canary_is_in_no_launch_file_argv_or_environment() {
         turn_done(0),
         dump(&e, "a.json")
     );
-    let (code, out) = run_vault_env(&e, &s, &[OVERRIDE, ("FERRUM_LOG", "debug"), ("FAKE_CLAUDE_ENV_NEEDLES", &needles_env)]);
+    let (code, out) = run_vault_env(&e, &s, &[("FERRUM_LOG", "debug"), ("FAKE_CLAUDE_ENV_NEEDLES", &needles_env)]);
     let auth = recorded_auth(&srv).expect("the reads carried the key");
     let n = needles(1, Some(&auth));
     assert_eq!(code, 0, "{}", found(out.as_bytes(), &n).map_or(out.clone(), |_| "(the output holds a key)".into()));
@@ -1119,7 +1119,7 @@ fn no_redirect_is_followed() {
 // ------------------------------------------------------------------ a collaboration guest
 
 /// A scripted `ferrum` of the collaboration test (its own config directory, the collab and
-/// hub test switches on); its stderr goes to `<name>.err`.
+/// collab test switch on; the hub needs none); its stderr goes to `<name>.err`.
 fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str], log: &str) -> std::process::Child {
     use std::process::{Command, Stdio};
     let sp = e.root.join(format!("{name}.txt"));
@@ -1134,7 +1134,6 @@ fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str]
         .env("FERRUM_CONFIG_DIR", cfg)
         .env("FERRUM_STATE_DIR", cfg.join("state"))
         .env("FERRUM_TEST_COLLAB", "1")
-        .env(OVERRIDE.0, OVERRIDE.1)
         .env("HOME", &home)
         .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()))
         .env("FERRUM_LOG", log)

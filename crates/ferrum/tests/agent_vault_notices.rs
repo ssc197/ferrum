@@ -284,7 +284,7 @@ fn hosting_a_collaboration_session_takes_the_hub_and_gives_it_back() {
         turn_done(3),
         dump(&e, "a.json")
     );
-    let (code, out) = run_vault_env(&e, &s, &[OVERRIDE, ("FERRUM_TEST_COLLAB", "1")]);
+    let (code, out) = run_vault_env(&e, &s, &[("FERRUM_TEST_COLLAB", "1")]);
     assert_eq!(code, 0, "{out}");
     ok_answer(&e, 41);
     let r = mcp_response(&e, &json!(44)).unwrap_or_else(|| panic!("no answer to 44"));
@@ -312,7 +312,6 @@ fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str]
         .env("FERRUM_CONFIG_DIR", cfg)
         .env("FERRUM_STATE_DIR", cfg.join("state"))
         .env("FERRUM_TEST_COLLAB", "1")
-        .env("FERRUM_TEST_VAULT_HUB", "1")
         .env("HOME", &home)
         .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()))
         .env("FERRUM_LOG", "warn")
@@ -340,7 +339,7 @@ fn finish(mut c: Child, what: &str, e: &agent_env::Env) {
     assert_eq!(code, 0, "{what}:\n{}", err.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"));
 }
 
-/// A collaboration guest window (with the test switch on): no server for its agents, nothing
+/// A collaboration guest window (the hub verified): no server for its agents, nothing
 /// attached, nothing sent, and Claude Code cannot be started to call anyway.
 #[test]
 fn a_guest_window_has_no_hub() {
@@ -390,7 +389,7 @@ fn a_guest_window_has_no_hub() {
     finish(h, "host", &e);
     let g = state(&e, "g.json");
     let hub = hub_of(&g);
-    assert_eq!(hub["enabled"], true, "the switch is on: {hub}");
+    assert_eq!(hub["enabled"], true, "verified: {hub}");
     assert_eq!((hub["servers"].clone(), hub["attached"].clone(), hub["sent"].clone()), (json!(0), json!([]), json!(0)), "{hub}");
     assert!(initializes(&e).is_empty(), "no claude process in the guest window");
     assert!(srv.requests().is_empty());
@@ -738,9 +737,9 @@ fn nowait(mut v: Value) -> Value {
     v
 }
 
-/// `HOME` and `USERPROFILE` in the test's directory, the test switch on, and `more`.
+/// `HOME` and `USERPROFILE` in the test's directory, and `more`.
 fn vars<'a>(home: &'a str, more: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-    let mut v = vec![("HOME", home), ("USERPROFILE", home), OVERRIDE];
+    let mut v = vec![("HOME", home), ("USERPROFILE", home)];
     v.extend_from_slice(more);
     v
 }

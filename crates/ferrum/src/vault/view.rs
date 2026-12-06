@@ -113,8 +113,10 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
     super::st(wb).tree.select_request.take()
 }
 
-/// A template's details while Claude Code's attachment is off (`VAULT_HUB_VERIFIED` false and
-pub const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet: Claude Code's attachment is not verified.";
+/// A template's details while Claude Code's attachment is off in the whole run: since the
+/// attachment was verified only a scripted run of a release build.
+/// Claude Code's attachment is not verified.", no longer true of any build.)
+pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a scripted run of a release build.";
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
 
@@ -143,7 +145,7 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         }
         // why agents cannot use it in this window (the switch still works)
         if !super::hub::attachment_enabled(wb) {
-            d.push(NOT_VERIFIED.to_string());
+            d.push(NOT_ATTACHED_IN_RUN.to_string());
         }
         if !super::hub::safe_launch(wb) {
             d.push(NEEDS_SAFE_LAUNCH.to_string());
