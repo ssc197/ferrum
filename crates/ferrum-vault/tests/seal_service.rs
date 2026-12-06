@@ -2198,3 +2198,202 @@ fn a_file_that_cannot_be_linked_is_moved_aside_instead() {
     assert_eq!(r.f.files().template("catalogs").unwrap().notes, "Call stage first.");
     assert!(r.f.drift().is_empty());
 }
+
+// ------------------------------------------------- a moved base keeps no previous keys
+
+/// Restore Previous Keys refused.
+const PREV_ELSEWHERE: &str = "These previous keys were stored for another address, or before Ferrum recorded their address, and were not restored.";
+const K1: &str = "pk-zq7canary-41-0123456789";
+const K2: &str = "pk-zq7canary-42-0123456789";
+const K3: &str = "pk-zq7canary-43-0123456789";
+/// A base whose address holds the port variable and the project.
+const BY_PORT: &str = "http://127.0.0.1:{port}/p/{project}/{env}";
+
+fn token_of(r: &str) -> ferrum_vault::secret::SecretId {
+    ferrum_vault::secret::SecretId::conn(&reference(r), "token")
+}
+
+impl Fx {
+    /// `by_var(base)` sealed; `r` keyed K1 with `vars` (no switch, no grant).
+    fn key_one(&mut self, base: &str, r: &str, vars: &[(&str, &str)]) {
+        if self.files().template("catalogs").is_none() {
+            self.run(save_t(by_var(base))).unwrap();
+        }
+        let mut i = Instance::new(&reference(r));
+        i.vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.run(Command::SaveInstance { instance: i, based_on: None, secrets: vec![("token".into(), sv(K1))], keep_previous: false, seen: None, test_first: false }).unwrap();
+    }
+
+    /// The current and the previous value of `r`'s token.
+    fn token(&self, r: &str) -> (Option<String>, Option<String>) {
+        let v = self.vault();
+        let id = token_of(r);
+        (v.get(&id).map(|s| s.expose().to_string()), v.previous(&id).map(|s| s.expose().to_string()))
+    }
+
+    /// Replace Keys of stage with K2, keeping K1 as its previous value (the base unchanged).
+    fn rotate(&mut self) {
+        let secrets = vec![("token".to_string(), sv(K2))];
+        self.run(Command::SetKeys { reference: reference(STAGE), secrets, keep_previous: true, seen: None, test_first: false }).unwrap();
+        assert_eq!(self.token(STAGE), (Some(K2.into()), Some(K1.into())), "the rotation kept the previous key");
+    }
+
+    fn vault_bytes(&self) -> Vec<u8> {
+        std::fs::read(self.root().join(VAULT_FILE)).unwrap()
+    }
+
+    fn restore_all(&mut self) -> Result<Outcome, Failure> {
+        self.run(Command::RestorePrevious { template: "catalogs".into(), project: None, environment: None })
+    }
+
+    fn restored(&mut self) -> usize {
+        match self.restore_all() {
+            Ok(Outcome::Restored(n)) => n,
+            o => panic!("{o:?}"),
+        }
+    }
+}
+
+/// An import that rotates the key and moves the sealed base, by the base URL
+/// column or by a variable the base holds, keeps no previous value; Restore Previous Keys then
+/// restores nothing. The same import without the move keeps it.
+#[test]
+fn a_moved_base_keeps_no_previous_keys() {
+    for (form, header, moved) in [("column", "base_url", "http://127.0.0.1:2222/p/{project}/{env}"), ("variable", "var.port", "2222")] {
+        let mut f = Fx::passphrase();
+        f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+        // the same base: the previous value is kept (rotation, as before)
+        let same = if form == "column" { "http://127.0.0.1:1111/p/{project}/{env}" } else { "1111" };
+        let p = f.import_csv(&format!("project,env,token,{header}\ncatalog,stage,{K2},{same}\n"));
+        f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+        assert_eq!(f.token(STAGE), (Some(K2.into()), Some(K1.into())), "{form}: an import on the same address keeps the previous key");
+        // a moved base: no previous value of any field
+        let p = f.import_csv(&format!("project,env,token,{header}\ncatalog,stage,{K3},{moved}\n"));
+        assert!(p.rows[0].moves, "{form}: the row is flagged");
+        f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+        assert_eq!(f.token(STAGE), (Some(K3.into()), None), "{form}: the previous key followed the moved address");
+        assert!(!f.copy().prev_bounds.contains_key(STAGE), "{form}: {:?}", f.copy().prev_bounds);
+        assert_eq!(f.restored(), 0, "{form}");
+        assert_eq!(f.token(STAGE).0.as_deref(), Some(K3), "{form}: the key is the imported one");
+    }
+}
+
+/// Every other path that moves a sealed base forgets the previous keys of the instances it moves:
+/// an Edit of a variable the base holds, an Edit of the base URL that also replaces the key, the
+/// template's base, an environment override, a project renamed whose name is in the base. A
+/// rename that moves nothing keeps them, and Restore still finds them under the new name.
+#[test]
+fn an_edit_that_moves_a_base_forgets_previous_keys() {
+    let fresh = || {
+        let mut f = Fx::passphrase();
+        f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+        f.rotate();
+        f
+    };
+    let edit_instance = |f: &mut Fx, edit: &dyn Fn(&mut Instance), secrets: Vec<(String, SecretValue)>| {
+        let start = f.files().instance(&reference(STAGE)).unwrap().clone();
+        let mut i = start.clone();
+        edit(&mut i);
+        f.run(Command::SaveInstance { based_on: Some(seal::instance_digest(&start)), instance: i, secrets, keep_previous: true, seen: None, test_first: false }).unwrap();
+    };
+    let edit_template = |f: &mut Fx, edit: &dyn Fn(&mut Template)| {
+        let start = f.files().template("catalogs").unwrap().clone();
+        let mut t = start.clone();
+        edit(&mut t);
+        f.run(Command::SaveTemplate { based_on: Some(seal::template_digest(&start)), template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    };
+
+    // control: an Edit that keeps the address keeps the previous key
+    let mut f = fresh();
+    edit_instance(&mut f, &|i| i.label = Some("Stage".into()), vec![]);
+    assert_eq!(f.token(STAGE), (Some(K2.into()), Some(K1.into())), "a label edit");
+
+    let mut f = fresh();
+    edit_instance(&mut f, &|i| _ = i.vars.insert("port".into(), "2222".into()), vec![]);
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None), "an Edit of the variable");
+
+    let mut f = fresh();
+    edit_instance(&mut f, &|i| i.base_url = Some("http://127.0.0.1:2222/p/{project}/{env}".into()), vec![("token".into(), sv(K3))]);
+    assert_eq!(f.token(STAGE), (Some(K3.into()), None), "an Edit of the base URL with a new key, Replace Keys kept");
+
+    let mut f = fresh();
+    edit_template(&mut f, &|t| t.base_url = "http://127.0.0.1:{port}/q/{project}/{env}".into());
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None), "the template's base");
+
+    let mut f = fresh();
+    edit_template(&mut f, &|t| t.environments[0].base_url = Some("http://127.0.0.1:3333/{env}".into()));
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None), "an environment override");
+
+    let mut f = fresh();
+    f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
+    assert_eq!(f.token("catalogs/borough/stage"), (Some(K2.into()), None), "a renamed project in the base");
+    assert_eq!(f.restored(), 0);
+
+    // control: a project rename the base does not hold moves nothing
+    let mut f = Fx::passphrase();
+    f.key_one("http://127.0.0.1:{port}/p/{env}", STAGE, &[("port", "1111")]);
+    f.rotate();
+    f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
+    assert_eq!(f.token("catalogs/borough/stage"), (Some(K2.into()), Some(K1.into())), "a rename that moves nothing");
+    assert_eq!(f.restored(), 1);
+    assert_eq!(f.token("catalogs/borough/stage"), (Some(K1.into()), Some(K2.into())));
+}
+
+/// Restore Previous Keys checks the address the previous keys were stored for against the
+/// instance's sealed bound now: a vault without that record (the old format) and one whose record
+/// is another address are each refused with the sentence, and nothing changes.
+#[test]
+fn restore_previous_refuses_keys_of_another_address() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.rotate();
+    let bound = match f.copy().bound(STAGE) {
+        ferrum_vault::secret::Bound::Sealed { base } => base,
+        b => panic!("{b:?}"),
+    };
+    assert_eq!(f.copy().prev_bounds.get(STAGE), Some(&bound), "recorded with the keys");
+    let set_record = |f: &Fx, to: Option<&str>| {
+        let mut v = f.vault();
+        v.edit_sealed(|s| match to {
+            Some(b) => _ = s.prev_bounds.insert(STAGE.into(), b.into()),
+            None => s.prev_bounds.clear(),
+        })
+        .unwrap();
+    };
+    for (what, record) in [("the old format", None), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"))] {
+        set_record(&f, record);
+        f.run(Command::Load).unwrap();
+        let before = f.vault_bytes();
+        assert_eq!(refused(f.restore_all()), PREV_ELSEWHERE, "{what}");
+        assert_eq!(f.vault_bytes(), before, "{what}: nothing written");
+        assert_eq!(f.token(STAGE), (Some(K2.into()), Some(K1.into())), "{what}");
+    }
+    // control: the record of the address now restores
+    set_record(&f, Some(&bound));
+    f.run(Command::Load).unwrap();
+    assert_eq!(f.restored(), 1);
+    assert_eq!(f.token(STAGE), (Some(K1.into()), Some(K2.into())));
+}
+
+/// The preview's `moves` flag is the service's own test against the copy, whatever the files
+/// held when the preview was taken (an outside edit of the variable): a row the files show as no
+/// change but the copy as a move is flagged and listed first; a row the files show as a move but
+/// the copy as none is not flagged. The other rows keep their order.
+#[test]
+fn the_preview_flags_the_rows_the_service_will_treat_as_moves() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.key_one(BY_PORT, "catalogs/other/stage", &[("port", "1111")]);
+    f.edit_files(|c| {
+        for r in [STAGE, "catalogs/other/stage"] {
+            c.instance_mut(&reference(r)).unwrap().vars.insert("port".into(), "2222".into());
+        }
+    });
+    let p = f.import_csv(&format!("project,env,token,var.port\nother,stage,{K2},1111\ncatalog,stage,{K2},2222\nthird,stage,{K2},1111\n"));
+    let shown: Vec<(String, bool, bool)> = p.rows.iter().map(|r| (r.display.clone(), r.moves, r.base_url.is_some())).collect();
+    assert_eq!(
+        shown,
+        [("catalog / stage".to_string(), true, false), ("other / stage".to_string(), false, true), ("third / stage".to_string(), false, false)],
+        "the flag follows the copy, and its rows come first"
+    );
+}

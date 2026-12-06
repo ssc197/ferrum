@@ -2546,7 +2546,7 @@ impl State {
         if ids.is_empty() && copy.is_none() {
             return Ok(());
         }
-        self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy))
+        self.with_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), copy))
     }
 
     // --- connections.json --------------------------------------------------------------
@@ -2791,7 +2791,7 @@ impl State {
             self.need_vault(true)?;
             let changes = secrets.into_iter().map(|(f, value)| Change::Set { id: SecretId::conn(&r, &f), value, keep_previous, changed: today.clone() }).collect();
             // The keys and the copy in ONE write.
-            self.with_vault(|v| v.apply_sealed(changes, copy))?;
+            self.with_vault(|v| seal::write_sealed(v, changes, copy))?;
             self.save_connections(next)?;
         } else {
             self.save_connections(next)?;
@@ -2926,6 +2926,14 @@ fn bases_moved(copy: &Sealed, old: Option<&Template>, new: &Template) -> bool {
     })
 }
 
+/// The preview's rows as shown: those that move a sealed address first (`moves`, Apply's own
+/// test), the others in the file's order.
+fn moves_first(rows: &[import::PreviewRow]) -> Vec<import::PreviewRow> {
+    let mut v = rows.to_vec();
+    v.sort_by_key(|r| !r.moves);
+    v
+}
+
 /// Move the copy's own entries of a renamed template (or project).
 fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>, to_template: &str) {
     if project.is_none()
@@ -2934,20 +2942,20 @@ fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>,
         t.name = to_template.to_string();
         c.templates.insert(to_template.to_string(), t);
     }
-    let instances = std::mem::take(&mut c.instances);
-    for (r, i) in instances {
-        let key = match Reference::parse(&r) {
-            Ok(mut x) if x.template == template && project.is_none_or(|(from, _)| x.project.as_deref() == Some(from)) => {
-                x.template = to_template.to_string();
-                if let Some((_, to)) = project {
-                    x.project = Some(to.to_string());
-                }
-                x.to_string()
+    let renamed = |r: String| match Reference::parse(&r) {
+        Ok(mut x) if x.template == template && project.is_none_or(|(from, _)| x.project.as_deref() == Some(from)) => {
+            x.template = to_template.to_string();
+            if let Some((_, to)) = project {
+                x.project = Some(to.to_string());
             }
-            _ => r,
-        };
-        c.instances.insert(key, i);
-    }
+            x.to_string()
+        }
+        _ => r,
+    };
+    // the records of the previous keys follow their instances (a moved bound is then forgotten
+    // by the write: `seal::previous_rule`)
+    c.prev_bounds = std::mem::take(&mut c.prev_bounds).into_iter().map(|(r, b)| (renamed(r), b)).collect();
+    c.instances = std::mem::take(&mut c.instances).into_iter().map(|(r, i)| (renamed(r), i)).collect();
     for f in c.folders.values_mut() {
         if project.is_none() {
             for t in f.on.iter_mut().filter(|t| *t == template) {
@@ -3136,7 +3144,7 @@ impl State {
         if now.as_ref() == Some(&copy) || (now.is_none() && copy == Sealed::default()) {
             return Ok(());
         }
-        self.with_vault(|v| v.set_sealed(copy))
+        self.with_vault(|v| seal::write_sealed(v, Vec::new(), Some(copy)))
     }
 
     /// When the vault opens: the removals made while it was locked reach the copy (one
@@ -3213,7 +3221,7 @@ impl State {
             self.deferred_failed = None;
             return Ok(());
         }
-        match self.write_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), copy)) {
+        match self.write_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), copy)) {
             Ok(()) => {
                 self.deferred_failed = None;
                 self.tell_turned_off(&outside);
@@ -3288,7 +3296,7 @@ impl State {
         for r in gone_refs.iter().filter_map(|r| Reference::parse(r).ok()) {
             self.touch(&r);
         }
-        self.with_vault(|v| v.apply_sealed(ids.into_iter().map(Change::Remove).collect(), Some(copy)))?;
+        self.with_vault(|v| seal::write_sealed(v, ids.into_iter().map(Change::Remove).collect(), Some(copy)))?;
         if folders != self.folders {
             self.save_folders(folders)?;
         }
@@ -4061,7 +4069,13 @@ impl State {
         let mut parsed = parse_source(t, src, name, format, mapping, env_pattern)?;
         let rows = std::mem::take(&mut parsed.rows);
         let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
-        let preview = import::preview(&self.conns, &*g, &t.name, rows).map_err(import_failure)?;
+        let mut preview = import::preview(&self.conns, &*g, &t.name, rows).map_err(import_failure)?;
+        // Which rows move a sealed address is Apply's own test, against the
+        // copy (never the files the preview was built from).
+        let copy = g.vault.as_ref().and_then(|v| v.sealed()).cloned().unwrap_or_default();
+        if let Some(ct) = copy.templates.get(&t.name) {
+            preview.mark_moves(ct, |r| copy.instance(r));
+        }
         Ok((parsed, preview))
     }
 
@@ -4110,7 +4124,7 @@ impl State {
             mapping: i.mapping.clone(),
             missing: i.missing.clone(),
             env_pattern: i.env_pattern.clone(),
-            rows: i.preview.rows().to_vec(),
+            rows: moves_first(i.preview.rows()),
             summary: i.preview.summary(),
             can_test: t.test.is_some(),
             path: i.path.clone(),
@@ -4364,6 +4378,18 @@ impl State {
         self.check_unchanged()?;
         for r in self.scope(template, project, environment) {
             self.touch(&r);
+        }
+        // Previous keys are restored only for the address they were stored for.
+        {
+            let t = self.template_or_gone(template)?;
+            let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
+            let v = g.vault.as_ref().expect("opened above");
+            let elsewhere = self.scope(template, project, environment).iter().any(|r| {
+                t.secret_fields().into_iter().any(|f| v.previous(&SecretId::conn(r, f)).is_some()) && !seal::previous_restorable(v.sealed(), &r.to_string())
+            });
+            if elsewhere {
+                return Err(invalid(seal::PREVIOUS_ELSEWHERE));
+            }
         }
         let mut next = self.conns.clone();
         let today = crate::today_utc();

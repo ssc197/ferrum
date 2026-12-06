@@ -999,6 +999,10 @@ pub struct PreviewRow {
     /// for none. Shown for review; applying a moved base turns the template's folder switches
     /// and read grants off, as a manual change does.
     pub base_url: Option<(String, String)>,
+    /// The row moves the sealed address of an instance the copy holds: the service's own test
+    /// ([`Preview::moves_a_base`], the one Apply uses), against the copy, never the files
+    /// These rows are listed first.
+    pub moves: bool,
     /// The variables the row changes that the base URL holds ("port: 8080 → 9090"), shown
     /// with the address they move.
     pub vars_changed: Vec<String>,
@@ -1095,25 +1099,20 @@ impl Preview {
     /// Does a row move the base (origin or path) of an instance that `current` holds, against
     /// the template `t`?
     pub fn moves_a_base(&self, t: &Template, current: impl Fn(&Reference) -> Option<Instance>) -> bool {
-        self.pending.iter().flatten().any(|p| {
-            let Some(old) = current(&p.reference) else { return false };
-            let new = self.planned(&p.reference, Some(&old)).unwrap_or_else(|| old.clone());
-            crate::seal::bound_of(t, &old) != crate::seal::bound_of(t, &new)
-        })
+        self.pending.iter().flatten().any(|p| moves(p, t, &current))
+    }
+
+    /// Set each row's [`PreviewRow::moves`] by the test of [`Preview::moves_a_base`] (the one
+    /// Apply uses), against the copy's template `t` and instances `current`.
+    pub fn mark_moves(&mut self, t: &Template, current: impl Fn(&Reference) -> Option<Instance>) {
+        for (row, p) in self.rows.iter_mut().zip(&self.pending) {
+            row.moves = p.as_ref().is_some_and(|p| moves(p, t, &current));
+        }
     }
 
     pub fn planned(&self, r: &Reference, current: Option<&Instance>) -> Option<Instance> {
         let p = self.pending.iter().flatten().find(|p| &p.reference == r)?;
-        let mut inst = current.cloned().unwrap_or_else(|| Instance::new(r));
-        inst.plain.extend(p.plain.iter().map(|(k, v)| (k.clone(), v.clone())));
-        if p.label.is_some() {
-            inst.label = p.label.clone();
-        }
-        if p.base_url.is_some() {
-            inst.base_url = p.base_url.clone();
-        }
-        inst.vars.extend(p.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
-        Some(inst)
+        Some(planned(p, current))
     }
 
     /// Keep only the importable rows `keep` accepts (the ones whose test passed); the others
@@ -1128,6 +1127,27 @@ impl Preview {
             }
         }
     }
+}
+
+/// The instance [`apply`] writes for the row `p` over `current`.
+fn planned(p: &Pending, current: Option<&Instance>) -> Instance {
+    let mut inst = current.cloned().unwrap_or_else(|| Instance::new(&p.reference));
+    inst.plain.extend(p.plain.iter().map(|(k, v)| (k.clone(), v.clone())));
+    if p.label.is_some() {
+        inst.label = p.label.clone();
+    }
+    if p.base_url.is_some() {
+        inst.base_url = p.base_url.clone();
+    }
+    inst.vars.extend(p.vars.iter().map(|(k, v)| (k.clone(), v.clone())));
+    inst
+}
+
+/// Does the row `p` move the bound of an instance `current` holds, against `t`?
+fn moves(p: &Pending, t: &Template, current: &impl Fn(&Reference) -> Option<Instance>) -> bool {
+    let Some(old) = current(&p.reference) else { return false };
+    // the instance exactly as `apply` writes it (base URL, variables, plain values)
+    crate::seal::bound_of(t, &old) != crate::seal::bound_of(t, &planned(p, Some(&old)))
 }
 
 /// Key prefixes a name never starts with.
@@ -1287,7 +1307,7 @@ pub fn preview(conns: &Connections, secrets: &dyn SecretSource, template: &str, 
             }
             _ => None,
         };
-        out_rows.push(PreviewRow { line: row.line, reference, display, label, fields, base_url, vars_changed, status });
+        out_rows.push(PreviewRow { line: row.line, reference, display, label, fields, base_url, moves: false, vars_changed, status });
         pending.push(p);
     }
     Ok(Preview { template: template.into(), rows: out_rows, pending })
@@ -1349,7 +1369,8 @@ fn apply_inner(preview: Preview, conns: &mut Connections, vault: &mut VaultFile,
         next.upsert_instance(inst).map_err(ImportError::Model)?;
     }
     match copy {
-        Some(c) => vault.apply_sealed(changes, Some(c.clone())).map_err(ImportError::VaultFile)?,
+        // The previous keys of a moved base are forgotten in this same write
+        Some(c) => crate::seal::write_sealed(vault, changes, Some(c.clone())).map_err(ImportError::VaultFile)?,
         None if !changes.is_empty() => vault.apply(changes).map_err(ImportError::VaultFile)?,
         None => {}
     }

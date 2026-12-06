@@ -27,6 +27,7 @@ use serde_json::{Map, Value};
 use crate::model::{Connections, FolderState, Folders, Instance, LastTest, Limits, MAX_FOLDERS, OpenApiRef, Reads, Reference, Template};
 use crate::openapi::sha256_hex;
 use crate::secret::Bound;
+use crate::vault_file::{Change, VaultFile, VaultFileError};
 
 /// The largest CA file read (larger is refused, never cut).
 pub const MAX_CA_FILE: u64 = 1024 * 1024;
@@ -75,6 +76,12 @@ pub struct Sealed {
     /// Folder key → its switches and read grants.
     #[serde(default)]
     pub folders: BTreeMap<String, FolderSeal>,
+    /// Reference (as text) → the normalised bound its keys had when their previous values were
+    /// stored. Restore Previous Keys refuses an instance whose
+    /// entry is missing (a vault written before this was recorded) or is not its bound now.
+    /// Written in the same vault write as the keys; outside every digest of a form.
+    #[serde(default)]
+    pub prev_bounds: BTreeMap<String, String>,
     /// CA path → SHA-256 (hex) of its bytes when sealed.
     #[serde(default)]
     pub ca: BTreeMap<String, String>,
@@ -150,6 +157,80 @@ impl Sealed {
         }
         self.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Previous keys
+
+/// The sentence of a Restore Previous Keys refused by [`previous_restorable`].
+pub const PREVIOUS_ELSEWHERE: &str = "These previous keys were stored for another address, or before Ferrum recorded their address, and were not restored.";
+
+/// Can the previous values of `reference` be restored? Only when the copy records the address
+/// they were stored for ([`Sealed::prev_bounds`]) and that is the instance's sealed bound now:
+/// no record (a vault written before it was kept) or another address is refused (fail closed).
+pub fn previous_restorable(copy: Option<&Sealed>, reference: &str) -> bool {
+    let Some(c) = copy else { return false };
+    matches!((c.prev_bounds.get(reference), c.bound(reference)), (Some(e), Bound::Sealed { base }) if *e == base)
+}
+
+/// One rule, applied to every vault write that carries the copy ([`write_sealed`]):
+/// a key's previous value is kept only for the address it was stored for.
+///
+/// * A `Set` that keeps the current value as the previous one keeps it only when the instance's
+///   sealed bound is the same before (`vault`'s copy) and after (`new`); that bound is recorded in
+///   `new.prev_bounds`. Else nothing is kept.
+/// * A previous value already stored is forgotten (first in the write, so a `Set` of the same
+///   write can keep a fresh one) when its instance's record is not the bound `new` gives it (a
+///   moved base: an import, an Edit, the template's base or an environment, a renamed project in
+///   the base, a confirmed outside edit, an instance gone). Without a record (a vault written
+///   before this was kept) it is forgotten when the bound moves, or when a fresh previous value of
+///   the same instance is recorded; else it stays, and Restore refuses it.
+/// * Records whose instance has no sealed bound now, or another one, go.
+pub(crate) fn previous_rule(vault: &VaultFile, changes: &mut Vec<Change>, new: &mut Sealed) {
+    let old = vault.sealed();
+    let mut fresh: BTreeMap<String, String> = BTreeMap::new();
+    for c in changes.iter_mut() {
+        let Change::Set { id, keep_previous: keep @ true, .. } = c else { continue };
+        let Some((r, _)) = id.conn_parts() else { continue };
+        match (old.map(|o| o.bound(r)), new.bound(r)) {
+            (Some(Bound::Sealed { base: was }), Bound::Sealed { base }) if was == base => {
+                fresh.insert(r.to_string(), base);
+            }
+            _ => *keep = false,
+        }
+    }
+    let mut forget = Vec::new();
+    for id in vault.ids() {
+        if vault.previous(&id).is_none() {
+            continue;
+        }
+        let Some((r, _)) = id.conn_parts() else { continue };
+        let now = new.bound(r);
+        let keep = match new.prev_bounds.get(r) {
+            Some(e) => matches!(&now, Bound::Sealed { base } if base == e),
+            None => !fresh.contains_key(r) && old.is_none_or(|o| o.bound(r) == now),
+        };
+        if !keep {
+            forget.push(Change::ForgetPrevious(id.clone()));
+        }
+    }
+    let stale: Vec<String> = new.prev_bounds.iter().filter(|(r, e)| !matches!(new.bound(r), Bound::Sealed { base } if base == **e)).map(|(r, _)| r.clone()).collect();
+    for r in stale {
+        new.prev_bounds.remove(&r);
+    }
+    new.prev_bounds.extend(fresh);
+    changes.splice(0..0, forget);
+}
+
+/// The one way the vault service and the import write keys with the copy: [`previous_rule`],
+/// then ONE vault write. Without a copy to write, the vault's own copy carries the records (a
+/// vault without one, written before the sealed copy existed, is written as it is).
+pub(crate) fn write_sealed(vault: &mut VaultFile, mut changes: Vec<Change>, copy: Option<Sealed>) -> Result<(), VaultFileError> {
+    let copy = copy.or_else(|| vault.sealed().cloned()).map(|mut c| {
+        previous_rule(vault, &mut changes, &mut c);
+        c
+    });
+    vault.apply_sealed(changes, copy)
 }
 
 /// [`Sealed::bound`] of the instance `i` against the template `t`.
