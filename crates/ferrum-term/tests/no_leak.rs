@@ -77,3 +77,80 @@ fn drop_kills_sighup_ignoring_child() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[cfg(target_os = "linux")]
+fn thread_count() -> usize {
+    std::fs::read_dir("/proc/self/task").unwrap().count()
+}
+
+/// The watcher process a `die_with_parent` terminal starts (Linux): named `ferrum-ptywatch`,
+/// holding a pidfd for the terminal's child (`Pid: <leader>` in its fdinfo).
+#[cfg(target_os = "linux")]
+fn watcher_of(leader: u32) -> Option<i32> {
+    std::fs::read_dir("/proc").ok()?.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()).find(|pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "ferrum-ptywatch")
+            && std::fs::read_dir(format!("/proc/{pid}/fdinfo")).is_ok_and(|d| {
+                d.flatten().any(|f| std::fs::read_to_string(f.path()).is_ok_and(|s| s.lines().any(|l| l.split_whitespace().eq(["Pid:".to_string(), leader.to_string()]))))
+            })
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn die_with_parent_leaves_no_process_thread_or_fd() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let waker: Waker = Arc::new(|| {});
+    let cfg = || TerminalConfig { shell: Some("/bin/sh".into()), die_with_parent: true, ..Default::default() };
+    assert!(Terminal::spawn(cfg(), waker.clone()).unwrap().shutdown_blocking(Duration::from_secs(10)));
+    let end = Instant::now() + Duration::from_secs(10);
+    let (fds, threads) = loop {
+        // the warm-up's detached teardown is over once the counts are stable
+        let (f, t) = (fd_count(), thread_count());
+        std::thread::sleep(Duration::from_millis(50));
+        if (f, t) == (fd_count(), thread_count()) || Instant::now() > end {
+            break (f, t);
+        }
+    };
+    let mut pids = vec![];
+    let mut watchers = vec![];
+    for _ in 0..5 {
+        let t = Terminal::spawn(cfg(), waker.clone()).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let w = loop {
+            if let Some(w) = watcher_of(t.pid()) {
+                break w;
+            }
+            assert!(Instant::now() < end, "no watcher for {}", t.pid());
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // SAFETY: plain syscall; owned below.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, w, 0) };
+        assert!(fd >= 0);
+        // SAFETY: a fresh fd from the kernel.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        assert_eq!(watcher_of(t.pid()), Some(w), "the pidfd names the watcher");
+        pids.push(t.pid());
+        watchers.push(fd);
+        t.write(b"sleep 100 &\n");
+        drop(t);
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    for pid in pids {
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(Instant::now() < end, "pid {pid} not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    for w in watchers {
+        let mut p = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        assert_eq!(unsafe { libc::poll(&mut p, 1, 10_000) }, 1, "a watcher outlived its terminal");
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while (fd_count() > fds || thread_count() > threads) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fd_count(), fds, "fd leak");
+    assert_eq!(thread_count(), threads, "thread leak");
+}

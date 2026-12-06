@@ -70,6 +70,7 @@ impl TermSvc {
             cwd,
             env,
             notify: false,
+            die_with_parent: false,
             cols: o.cols,
             rows: o.rows,
             scrollback_lines: (o.scrollback as usize).min(100_000),

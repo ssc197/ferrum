@@ -67,6 +67,19 @@ pub struct TerminalConfig {
     /// [`Terminal::set_title_wakes`] is on). Default false: the integrated terminal's
     /// behaviour is unchanged.
     pub notify: bool,
+    /// Linux: when the process that spawned the terminal dies for any reason (also SIGKILL
+    /// or a crash: no code of it runs), the terminal's child and every process still in its
+    /// process group get SIGKILL, also ones that ignore hangup. A small watcher process
+    /// (`ferrum-ptywatch`, forked without exec) blocks reading a pipe only the spawning
+    /// process writes; at end of file it signals the group through a pidfd of the child (no
+    /// pid reuse race), then exits. A normal close tells it to stand down first, so closing
+    /// is unchanged (hangup, then kill). NOT covered: a descendant that left the group
+    /// (`setsid`, `setpgid`, a job-control shell's jobs, a daemon) or became another user
+    /// (set-uid). Other Unix systems (macOS): no effect, only the kernel's hangup remains,
+    /// so a program that ignores hangup survives a crash there. Windows: no effect needed
+    /// (every terminal's tree is in a kill-on-close Job Object). Default false: the
+    /// integrated terminal is unchanged.
+    pub die_with_parent: bool,
     pub cols: u16,
     pub rows: u16,
     pub scrollback_lines: usize,
@@ -132,6 +145,7 @@ impl Default for TerminalConfig {
             cwd: None,
             env: Vec::new(),
             notify: false,
+            die_with_parent: false,
             cols: 80,
             rows: 24,
             scrollback_lines: 10_000,
@@ -279,7 +293,7 @@ impl Terminal {
         let (cols, rows) = clamp_dims(cfg.cols, cfg.rows);
         let ws = window_size(cols, rows, 0, 0);
         let pty = tty::new(&opts, ws, 0)?;
-        let child = Arc::new(sys::ChildControl::new(&pty));
+        let child = Arc::new(sys::ChildControl::new(&pty, cfg.die_with_parent)?);
 
         let shared = Arc::new(Shared::new(waker, ws));
         let osc52 = cfg.osc52;

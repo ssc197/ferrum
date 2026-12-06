@@ -88,12 +88,14 @@ pub(crate) struct ChildControl {
 }
 
 impl ChildControl {
-    pub(crate) fn new(pty: &tty::Pty) -> ChildControl {
+    /// `die_with_parent` needs nothing here: every terminal's tree is in a Job Object with
+    /// kill-on-close, which ends it when Ferrum dies.
+    pub(crate) fn new(pty: &tty::Pty, _die_with_parent: bool) -> anyhow::Result<ChildControl> {
         let w = pty.child_watcher();
         // The watcher owns the process handle until the pty is dropped; the job takes its
         // own reference to the process during assignment.
         let tree = ProcessTree::attach_raw(w.raw_handle());
-        ChildControl { pid: w.pid().map_or(0, |p| p.get()), tree }
+        Ok(ChildControl { pid: w.pid().map_or(0, |p| p.get()), tree })
     }
     pub(crate) fn pid(&self) -> u32 {
         self.pid
