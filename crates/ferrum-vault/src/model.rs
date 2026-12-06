@@ -228,7 +228,8 @@ pub fn check_quick_name(name: &str) -> Result<(), String> {
 
 /// A quick key's address: a key's shape typed alone, then the base URL rule as the
 /// engine applies it (no user name or password, no query or fragment, no `.` or `..`, https
-/// unless loopback), then any path segment (or `name=value` part of one) with a key's shape.
+/// unless loopback), then a host label or any path segment (or `name=value` part of one) with
+/// a key's shape.
 /// The sentences are fixed: the text is never repeated (it may hold a key).
 pub fn check_quick_address(url: &str, allow_http: bool) -> Result<(), String> {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
@@ -236,11 +237,20 @@ pub fn check_quick_address(url: &str, allow_http: bool) -> Result<(), String> {
         return Err(KEY_SHAPED.into());
     }
     let base = crate::engine::url::parse_base(url, allow_http).map_err(|e| e.reason().to_string())?;
+    if base.host().split('.').any(looks_like_key) {
+        return Err(KEY_SHAPED.into());
+    }
     let keyed = base.prefix().split('/').any(|seg| looks_like_key(seg) || seg.split([';', '=', ',', '&']).any(looks_like_key));
     if keyed {
         return Err(ADDRESS_PATH_KEY.into());
     }
     Ok(())
+}
+
+/// A quick key's plain value (the Basic user name), written unsealed where agents can read
+/// it: a key's shape is refused with a fixed sentence.
+pub fn check_quick_user(name: &str) -> Result<(), String> {
+    if looks_like_key(name) { Err(KEY_SHAPED.into()) } else { Ok(()) }
 }
 
 /// The template a quick key is: no projects, one environment

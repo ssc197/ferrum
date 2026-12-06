@@ -1461,7 +1461,14 @@ fn one_access_rule_for_both_doors() {
         ("PUT", post("/items", &[]).tap_method("PUT")),
         ("GET + dropped", with_headers(AgentRequest::get("/x"), &[("Cookie", "a")])),
     ];
-    for target in [&r.target, &override_listed] {
+    // A template's fixed override header: a write for both functions.
+    let override_fixed = {
+        let mut t = r.target.clone();
+        t.fixed_headers = vec![("X-HTTP-Method-Override".into(), "GET".into())];
+        t
+    };
+    assert_eq!(Engine::access_of(&override_fixed, &AgentRequest::get("/x")), Access::Write);
+    for target in [&r.target, &override_listed, &override_fixed] {
         for (what, req) in &table {
             let given = Engine::access_of(target, req);
             let strict = r.engine.check(target, req);
@@ -1480,7 +1487,7 @@ fn one_access_rule_for_both_doors() {
             }
             // A request with an override the connection does not list never reaches a read.
             let has_override = req.headers.iter().any(|(k, _)| ferrum_vault::engine::METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o)));
-            if has_override && target.agent_headers.is_empty() {
+            if has_override && target.agent_headers.is_empty() && target.fixed_headers.is_empty() {
                 assert!(local.is_err(), "{what}: refused");
             }
         }

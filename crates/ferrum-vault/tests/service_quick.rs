@@ -376,6 +376,7 @@ fn quick_add_checks_the_base_url_the_name_and_the_key_as_the_forms_do() {
         format!("https://api.example.com/v1?key={KEY}"),
         format!("https://api.example.com/{KEY}/v1"),
         format!("https://api.example.com/v1;token={KEY}"),
+        "https://zq7canary0123456789abcdef01.example.com/v1".to_string(),
         KEY.to_string(),
         "ftp://api.example.com".to_string(),
     ];
@@ -407,8 +408,11 @@ fn quick_add_checks_the_base_url_the_name_and_the_key_as_the_forms_do() {
     f.assert_no_key_anywhere();
 }
 
+/// `QuickAdd` never answers `NeedsReview` in practice: its template is new (a name the files
+/// hold is `QUICK_EXISTS`) and a planted instance is `FORM_STALE`; with a changed entry it is
+/// refused `CHANGED`, as a template save is.
 #[test]
-fn quick_add_with_drifted_files_needs_review_as_save_template_does() {
+fn quick_add_with_drifted_files_is_refused_as_changed_as_save_template_is() {
     let mut f = Fx::new();
     f.orders();
     // An outside edit of a sealed template: a changed row.
@@ -564,7 +568,8 @@ fn a_stored_key_in_a_dropped_header_is_still_refused_and_spends_the_turn() {
     for (k, v) in [("Authorization", format!("Bearer {KEY}")), ("X-Unknown", KEY.to_string()), ("Cookie", format!("s={KEY}")), (KEY, "1".to_string())] {
         let turn = next_turn();
         let mut req = AgentRequest::get("/v1/items");
-        req.headers = vec![(k.to_string(), v.clone())];
+        // with a header that is never dropped: the secret refusal still wins
+        req.headers = vec![(k.to_string(), v.clone()), ("Content-Range".into(), "bytes 0-1/2".into())];
         let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, local_fetch(NAME, req)));
         assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST));
         // The rest of the turn sends nothing.
@@ -672,4 +677,185 @@ fn quick_add_with_a_test_writes_only_after_it_passes() {
     let e = refused(f.run(Command::QuickAdd { template: t, secrets: vec![("token".into(), sv(KEY))], plain: BTreeMap::new(), folder: None, seen: None, test_first: true }));
     assert_eq!(e.message, "This template has no test request.");
     assert_eq!(f.bytes(), before);
+}
+
+
+/// Make `p` unreadable (Unix permissions); false when it stays readable (run as root).
+#[cfg(unix)]
+fn unreadable(p: &Path, on: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(if on { 0o000 } else { 0o600 })).unwrap();
+    !on || std::fs::read(p).is_err()
+}
+
+/// A failed `QuickAdd` with no folder never touches
+/// `folders.json`, even when it cannot be read.
+#[cfg(unix)]
+#[test]
+fn a_failed_quick_add_never_touches_a_file_it_did_not_write() {
+    let mut f = Fx::new();
+    f.orders();
+    let before = f.bytes();
+    let folders = f.root().join("folders.json");
+    if !unreadable(&folders, true) {
+        unreadable(&folders, false);
+        return; // (root reads every file: nothing to show)
+    }
+    let root = f.root();
+    test_fail_vault_writes(&root, true);
+    let e = refused(f.quick(None));
+    test_fail_vault_writes(&root, false);
+    unreadable(&folders, false);
+    assert_eq!(e.code, FailureCode::Io, "{e:?}");
+    assert!(folders.exists(), "folders.json is still there");
+    assert_eq!(f.bytes(), before, "every file as it was");
+    f.assert_no_key_anywhere();
+}
+
+/// A file `QuickAdd` would write (and may have to put back) that cannot
+/// be read refuses it before anything is written, with a true sentence.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_refuses_quick_add_before_anything() {
+    let mut f = Fx::new();
+    f.orders();
+    let before = f.bytes();
+    let folders = f.root().join("folders.json");
+    if !unreadable(&folders, true) {
+        unreadable(&folders, false);
+        return;
+    }
+    let e = refused(f.quick(Some("/w")));
+    unreadable(&folders, false);
+    assert_eq!(e.message, "folders.json cannot be read now; nothing was saved.");
+    assert_eq!(f.bytes(), before, "nothing written");
+    assert!(f.files().template(NAME).is_none());
+}
+
+/// A file another window wrote after this command's write
+/// is left as that window wrote it (the later write wins: putting ours back would undo it);
+/// a file only this command wrote is put back. The answer says which.
+#[test]
+fn another_window_s_write_after_ours_is_not_reverted() {
+    let mut f = Fx::new();
+    f.orders();
+    let before = f.bytes();
+    let root = f.root();
+    let cfg = f.cfg.clone();
+    let base = f.base();
+    test_before_vault_write(&root, Box::new(move || {
+        let d = VaultDir::open(&cfg, &MemoryKeyStore::new()).unwrap();
+        let mut c = d.load_connections().unwrap();
+        c.add_template(raw("theirs", &base)).unwrap();
+        d.save_connections(&c).unwrap();
+    }));
+    test_fail_vault_writes(&root, true);
+    let e = refused(f.quick(Some("/w")));
+    test_fail_vault_writes(&root, false);
+    assert!(e.message.contains("connections.json was changed by another window meanwhile and was left as it is"), "{}", e.message);
+    let c = f.files();
+    assert!(c.template("theirs").is_some(), "their write stands");
+    assert_eq!(f.bytes()[1], before[1], "folders.json, written only by this command, is put back");
+    assert_eq!(f.bytes()[2], before[2], "vault.bin unchanged");
+    // What stands is unconfirmed and holds no key: no agent can use it.
+    assert!(!f.copy().templates.contains_key(NAME));
+    let (code, _) = err(f.mcp(ChatMode::Asking, get(NAME, "/v1/items")));
+    assert_eq!(code, "unknown_connection");
+    assert!(f.server.requests().is_empty());
+    f.assert_no_key_anywhere();
+}
+
+fn basic_quick(f: &Fx, plain: &[(&str, &str)], secrets: &[(&str, &str)]) -> Command {
+    let auth = Auth::Basic { username: "username".into(), password: "password".into(), username_is_secret: false };
+    let t = model::quick_template(NAME, &f.base(), auth, true).unwrap();
+    Command::QuickAdd {
+        template: t,
+        secrets: secrets.iter().map(|(k, v)| (k.to_string(), sv(v))).collect(),
+        plain: plain.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        folder: Some("/w".into()),
+        seen: None,
+        test_first: false,
+    }
+}
+
+/// `plain` is written unsealed (agents can read it): it holds exactly
+/// the template's plain fields, so a password can never be one.
+#[test]
+fn a_basic_quick_key_keeps_only_the_user_name_in_plain_text() {
+    let mut f = Fx::new();
+    let before = f.bytes();
+    type Pairs<'a> = &'a [(&'a str, &'a str)];
+    let refusals: [(Pairs, Pairs, &str); 6] = [
+        (&[("username", "alice"), ("password", KEY)], &[("password", KEY)], QUICK_PLAIN),
+        (&[("username", "alice"), ("other", "x")], &[("password", KEY)], QUICK_PLAIN),
+        (&[], &[("password", KEY)], QUICK_PLAIN),
+        (&[("username", KEY)], &[("password", KEY2)], model::KEY_SHAPED),
+        (&[("username", "alice")], &[], QUICK_NEEDS_KEY),
+        (&[("username", "alice")], &[("password", KEY), ("username", KEY2)], "stage-azure/default: the template stage-azure has no such secret field"),
+    ];
+    for (n, (plain, secrets, sentence)) in refusals.into_iter().enumerate() {
+        let e = refused(f.run(basic_quick(&f, plain, secrets)));
+        assert_eq!(e.message, sentence, "case {n}");
+        assert_eq!(f.bytes(), before, "case {n}: nothing written");
+    }
+    f.run(basic_quick(&f, &[("username", "alice")], &[("password", KEY)])).unwrap();
+    let r = Reference::parse("stage-azure/default").unwrap();
+    assert_eq!(f.files().instance(&r).unwrap().plain, BTreeMap::from([("username".to_string(), "alice".to_string())]));
+    ok(f.mcp(ChatMode::Asking, get(NAME, "/v1/items")));
+    use base64::Engine as _;
+    let want = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("alice:{KEY}")));
+    assert_eq!(f.server.requests().pop().unwrap().header("authorization"), Some(want.as_str()));
+    let log = f.log(NAME);
+    f.said.extend(log);
+    f.assert_no_key_anywhere();
+}
+
+/// An instance of the name the sealed copy still holds (planted, or left
+/// by an old template) is refused `FORM_STALE`; nothing is written and its values are never
+/// sealed again by this command.
+#[test]
+fn a_planted_instance_of_the_name_is_refused_and_nothing_is_sealed() {
+    let mut f = Fx::new();
+    {
+        let mut v = f.vault();
+        let mut copy = v.sealed().cloned().unwrap_or_default();
+        let mut i = Instance::new(&Reference::parse("stage-azure/default").unwrap());
+        i.label = Some("planted".into());
+        copy.instances.insert("stage-azure/default".into(), seal::SealedInstance::of(&i));
+        v.apply_sealed(Vec::new(), Some(copy)).unwrap();
+    }
+    let before = f.bytes();
+    // The copy's instance with no template is a changed row: the drift refusal comes first.
+    assert_eq!(refused(f.quick(Some("/w"))).message, CHANGED);
+    assert_eq!(f.bytes(), before, "nothing written");
+    // Without the drift refusal (the test hook), the instance check refuses it all the same.
+    f.run(Command::TestSkipChangedCheck { on: true }).unwrap();
+    let e = refused(f.quick(Some("/w")));
+    f.run(Command::TestSkipChangedCheck { on: false }).unwrap();
+    assert_eq!(e.message, FORM_STALE);
+    assert_eq!(f.bytes(), before, "nothing written");
+    let copy = f.copy();
+    assert!(!copy.templates.contains_key(NAME));
+    assert_eq!(copy.instances.get("stage-azure/default").and_then(|i| i.label.as_deref()), Some("planted"), "the planted entry is not sealed over or along");
+}
+
+/// A stored key sent as the connection's name is a key in the request on both
+/// doors: the turn is spent and the name is never repeated.
+#[test]
+fn a_stored_key_as_the_connection_name_spends_the_turn() {
+    let mut f = Fx::new();
+    f.quick(Some("/w")).unwrap();
+    for local in [false, true] {
+        let turn = next_turn();
+        let tool = if local { local_fetch(KEY, AgentRequest::get("/v1/items")) } else { mcp_fetch(get(KEY, "/v1/items")) };
+        let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, tool));
+        assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST), "local {local}");
+        let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, mcp_fetch(get(NAME, "/v1/items"))));
+        assert_eq!((code.as_str(), message.as_str()), ("denied", TURN_SPENT), "local {local}");
+    }
+    assert!(f.server.requests().is_empty());
+    let log = f.log(NAME);
+    assert!(log.iter().filter(|l| l.contains("secret_in_request")).count() >= 2, "{log:?}");
+    f.said.extend(log);
+    f.assert_no_key_anywhere();
 }

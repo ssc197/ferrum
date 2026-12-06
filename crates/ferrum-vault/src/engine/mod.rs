@@ -584,11 +584,13 @@ impl Engine {
     }
 
     /// The request's access as the agent gave it, before it is built: the
-    /// method and path against the template's read POSTs, a method-override header or a
-    /// `_method` parameter making it a write. A Plan chat's write is refused on this, before
+    /// method and path against the template's read POSTs, a method-override header (the
+    /// agent's or a fixed one) or a `_method` parameter making it a write. A Plan chat's write is refused on this, before
     /// any other check, so its answer is the same whatever the arguments hold.
     pub fn access_of(target: &Target, req: &AgentRequest) -> Access {
-        if req.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req) {
+        let overrides = |k: &String| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o));
+        // the template's fixed headers too, as `checked` reads them
+        if req.headers.iter().any(|(k, _)| overrides(k)) || target.fixed_headers.iter().any(|(k, _)| overrides(k)) || method_parameter(req) {
             return Access::Write;
         }
         request::classify(&req.method, &req.path, &target.read_posts)

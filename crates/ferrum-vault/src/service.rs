@@ -407,9 +407,6 @@ fn unreadable_why(e: &StoreError) -> String {
         e => e.to_string(),
     }
 }
-/// A save whose form was opened on settings the copy no longer holds, with no drift left to
-/// review (an outside edit put back, another window's save): the form must be opened again
-/// (the drift refusal CHANGED runs first while the files differ).
 /// `QuickAdd` of a name a template (or a quick key) already has; `{name}` is the checked name.
 pub const QUICK_EXISTS: &str = "A connection named {name} already exists.";
 
@@ -419,13 +416,17 @@ pub const QUICK_NO_CA: &str = "A key added this way has no CA file. Use Advanced
 /// `QuickAdd` without a value for every secret field of its template.
 pub const QUICK_NEEDS_KEY: &str = "Type the key.";
 
-/// `QuickAdd` whose plain values are not exactly its template's plain fields.
-pub const QUICK_PLAIN: &str = "The user name is missing.";
+/// `QuickAdd` whose plain values are not exactly its template's plain fields (they are written
+/// unsealed to `connections.json`, which agents can read: a password is never one).
+pub const QUICK_PLAIN: &str = "Give the user name, and only the user name, as plain text; the key goes in the Key box.";
 
 /// A one-segment connection name of a template on for the folder that has two or more
 /// environments; `{name}` is the template's.
 pub const ONE_ENVIRONMENT_ONLY: &str = "{name} has more than one environment; the local address reaches connections that have one";
 
+/// A save whose form was opened on settings the copy no longer holds, with no drift left to
+/// review (an outside edit put back, another window's save): the form must be opened again
+/// (the drift refusal CHANGED runs first while the files differ).
 pub const FORM_STALE: &str = "This form was opened on settings that have changed since. Close it and open it again.";
 const CA_CHANGED: &str = "The CA file changed since the form showed it. Check it and save again.";
 /// A review answered with the digest of a list the files no longer show.
@@ -762,6 +763,18 @@ pub fn test_fail_vault_writes(root: &Path, on: bool) {
 
 #[cfg(feature = "test-hooks")]
 static FAIL_VAULT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): run `f` once right before the next vault write of the service in
+/// the vault folder `root` (another window's write landing in between).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_before_vault_write(root: &Path, f: Box<dyn FnOnce() + Send>) {
+    BEFORE_VAULT.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), f));
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::type_complexity)]
+static BEFORE_VAULT: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests (`test-hooks` only): make the vault write that takes a failed turn-on of Vault in Agent
 /// Mode back off (and the write of that off once it is recorded) fail in the vault folder `root`
@@ -1310,6 +1323,10 @@ struct Pending {
     cancel: Arc<AtomicBool>,
     failed: Option<LastTest>,
 }
+
+/// A file a failed `QuickAdd` may put back: its name, what it held before (None: not there),
+/// and what this command wrote (None: not written; `Some(None)`: written but not readable).
+type Undo = (&'static str, Option<Vec<u8>>, Option<Option<Vec<u8>>>);
 
 /// What a `QuickAdd` with `test_first` keeps besides the instance and its keys.
 struct QuickPending {
@@ -2814,6 +2831,17 @@ impl State {
     /// [`State::with_vault`] without the deferred list first (its own write).
     fn write_vault(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
         #[cfg(feature = "test-hooks")]
+        {
+            let root = self.dir.as_ref().map(|d| d.root().to_path_buf());
+            let f = {
+                let mut g = BEFORE_VAULT.lock().unwrap_or_else(|e| e.into_inner());
+                g.iter().position(|(r, _)| Some(r) == root.as_ref()).map(|i| g.remove(i).1)
+            };
+            if let Some(f) = f {
+                f();
+            }
+        }
+        #[cfg(feature = "test-hooks")]
         if self.dir.as_ref().is_some_and(|d| FAIL_VAULT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root())) {
             return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
         }
@@ -3265,6 +3293,9 @@ impl State {
         if plain.keys().any(|k| !fields.contains(&k.as_str())) || fields.iter().any(|f| !plain.contains_key(*f)) {
             return Err(invalid(QUICK_PLAIN));
         }
+        for v in plain.values() {
+            model::check_quick_user(v).map_err(invalid)?;
+        }
         let mut inst = Instance::new(&r);
         inst.plain = plain.clone();
         let today = crate::today_utc();
@@ -3311,18 +3342,24 @@ impl State {
         });
         let today = crate::today_utc();
         let changes: Vec<Change> = secrets.into_iter().map(|(f, value)| Change::Set { id: SecretId::conn(&r, &f), value, keep_previous: false, changed: today.clone() }).collect();
-        // What the two plain files hold now, to put back should a later write fail.
-        let before = self.plain_bytes();
+        // What the files this command writes hold now, to put back should a later write fail;
+        // one that cannot be read refuses the command here, before anything is written.
+        let folders = folders.filter(|n| *n != self.folders);
+        let mut undo = vec![(CONNECTIONS_FILE, self.before_write(CONNECTIONS_FILE)?, None)];
+        if folders.is_some() {
+            undo.push((FOLDERS_FILE, self.before_write(FOLDERS_FILE)?, None));
+        }
         self.save_connections(next)?;
+        undo[0].2 = Some(self.read_plain(CONNECTIONS_FILE));
         let written = match folders {
-            Some(n) if n != self.folders => self.save_folders(n),
-            _ => Ok(()),
+            Some(n) => self.save_folders(n).map(|()| undo[1].2 = Some(self.read_plain(FOLDERS_FILE))),
+            None => Ok(()),
         }
         .and_then(|()| if creating { self.need_vault(true) } else { Ok(()) })
         .and_then(|()| self.with_vault(|v| seal::write_sealed(v, changes, Some(copy))));
         if let Err(e) = written {
-            self.put_back(before);
-            return Err(e);
+            let notes = self.put_back(undo);
+            return Err(if notes.is_empty() { e } else { fail(e.code, format!("{}. {notes}", e.message.trim_end_matches('.'))) });
         }
         Ok(None)
     }
@@ -3377,32 +3414,53 @@ impl State {
         Ok(None)
     }
 
-    /// The bytes `connections.json` and `folders.json` hold now (None: not there).
-    fn plain_bytes(&mut self) -> [Option<Vec<u8>>; 2] {
-        let root = self.dir().ok().map(|d| d.root().to_path_buf());
-        [CONNECTIONS_FILE, FOLDERS_FILE].map(|f| root.as_ref().and_then(|r| std::fs::read(r.join(f)).ok()))
+    /// The bytes `file` holds before this command writes it: None when it is not there; any
+    /// other failure to read it refuses the command (nothing was written yet), since a file
+    /// that cannot be read could not be put back.
+    fn before_write(&mut self, file: &str) -> Result<Option<Vec<u8>>, Failure> {
+        let root = self.dir()?.root().to_path_buf();
+        match std::fs::read(root.join(file)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(fail(FailureCode::Io, format!("{file} cannot be read now; nothing was saved."))),
+        }
     }
 
-    /// Put the two plain files back as `before` held them (a file that was not there is
-    /// removed), then read them again. A failure here leaves what the files then hold: a
-    /// template only the files have is unconfirmed, never used by an agent, and holds no key.
-    fn put_back(&mut self, before: [Option<Vec<u8>>; 2]) {
-        if let Ok(root) = self.dir().map(|d| d.root().to_path_buf()) {
-            for (file, bytes) in [CONNECTIONS_FILE, FOLDERS_FILE].into_iter().zip(before) {
-                let r = match bytes {
-                    Some(b) => crate::vault_file::write_atomic(&root, file, &b),
-                    None => match std::fs::remove_file(root.join(file)) {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                        _ => Ok(()),
-                    },
-                };
-                if let Err(e) = r {
-                    log::warn!("vault: {file} could not be put back after a failed save: {}", e.kind());
-                }
+    /// What `file` holds now (None: it cannot be read or is not there).
+    fn read_plain(&mut self, file: &str) -> Option<Vec<u8>> {
+        let root = self.dir().ok()?.root().to_path_buf();
+        std::fs::read(root.join(file)).ok()
+    }
+
+    /// After a failed `QuickAdd`: each file this command wrote (`undo`: the file, what it held
+    /// before, what this command wrote) is put back, atomically as every write is (a file
+    /// that was not there is removed), but only while it still holds exactly what this command
+    /// wrote. A file another window wrote since is left as it is: the later write wins, and
+    /// what it holds of this command (if anything) is an unconfirmed template without its
+    /// key, which no agent can use. Then both files are read again. Returns what the user must
+    /// be told (empty: everything was put back).
+    fn put_back(&mut self, undo: Vec<Undo>) -> String {
+        let mut notes: Vec<String> = Vec::new();
+        let root = self.dir().ok().map(|d| d.root().to_path_buf());
+        for (file, before, ours) in undo {
+            let Some(ours) = ours else { continue };
+            let Some(root) = root.as_ref() else { continue };
+            if std::fs::read(root.join(file)).ok() != ours {
+                notes.push(format!("{file} was changed by another window meanwhile and was left as it is."));
+                continue;
+            }
+            let r = match before {
+                Some(b) => crate::vault_file::write_atomic(root, file, &b),
+                None => std::fs::remove_file(root.join(file)),
+            };
+            if let Err(e) = r {
+                log::warn!("vault: {file} could not be put back after a failed save: {}", e.kind());
+                notes.push(format!("{file} could not be put back: it holds the new connection, not confirmed and without its key."));
             }
         }
         let _ = self.reload_connections();
         let _ = self.reload_folders();
+        notes.join(" ")
     }
 
     /// Every reference names an instance; else nothing changes (the first gone one is named).
@@ -4184,6 +4242,16 @@ impl State {
         // (1. a spent turn was refused in `hub_call`, for every tool)
         // 2. The connection: a template on for the folder in the copy, and its instance.
         let unknown = || format!("{} is not a connection turned on for this folder.", shown(&a.connection));
+        // A stored key sent as the connection's name is a key in
+        // the request, before an answer could repeat it (the name only: a Plan chat's write is
+        // still refused first, whatever its other arguments hold).
+        if let Ok(engine) = self.engine()
+            && engine.holds_secret(None, &[a.connection.as_str()])
+        {
+            let on: Vec<String> = call.folder.as_deref().and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
+            self.key_in_arguments(call, "fetch", &on);
+            return err(ToolCode::SecretInRequest, crate::engine::SECRET_IN_REQUEST.to_string());
+        }
         let Some(folder) = call.folder.as_deref() else { return err(ToolCode::UnknownConnection, unknown()) };
         // A one-segment name names a single connection only: never
         // a guess among environments. A template on for the folder that has more says why; one
@@ -4708,7 +4776,6 @@ fn inside_dir(p: &Path, root: &Path) -> bool {
     lp.starts_with(&lr) || real(p).starts_with(real(root))
 }
 
-/// Move `from/...` (or `template/from/...`) in a folder grant pattern.
 /// `SetFolder`'s check of the folder key (and `QuickAdd`'s): a folder key turned on is one of
 /// the app's own forms (`model::folder_key_ok`); a switch that exists can always be turned off,
 /// whatever its key looks like.
@@ -4734,6 +4801,7 @@ fn switch_in_copy(copy: &mut Sealed, folder: &str, template: &str, on: bool) {
     }
 }
 
+/// Move `from/...` (or `template/from/...`) in a folder grant pattern.
 fn renamed_pattern(pat: &str, template: &str, project: Option<(&str, &str)>, to_template: &str) -> Option<String> {
     let mut segs: Vec<&str> = pat.split('/').collect();
     if segs.first() != Some(&template) {
