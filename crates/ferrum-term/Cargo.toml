@@ -14,3 +14,7 @@ ferrum-platform = { path = "../ferrum-platform" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# the emulator's own parser, for the differential test of the OSC scanner only (the locked version)
+vte = { version = "=0.15.0", default-features = false, features = ["std"] }

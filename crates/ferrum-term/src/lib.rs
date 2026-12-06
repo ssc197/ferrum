@@ -61,6 +61,12 @@ pub struct TerminalConfig {
     /// Extra environment; applied after the defaults (`TERM`, `COLORTERM`,
     /// `TERM_PROGRAM`), so it can override them.
     pub env: Vec<(String, String)>,
+    /// Report OSC 9 / 777 / 99 notifications ([`TermEvent::Notify`]) and OSC 9;4 progress
+    /// ([`TermEvent::Progress`]), and coalesce titles (one pending, the newest, at most
+    /// 4096 bytes; a [`Visibility::Hidden`] terminal wakes the UI for a title only while
+    /// [`Terminal::set_title_wakes`] is on). Default false: the integrated terminal's
+    /// behaviour is unchanged.
+    pub notify: bool,
     pub cols: u16,
     pub rows: u16,
     pub scrollback_lines: usize,
@@ -125,6 +131,7 @@ impl Default for TerminalConfig {
             args: Vec::new(),
             cwd: None,
             env: Vec::new(),
+            notify: false,
             cols: 80,
             rows: 24,
             scrollback_lines: 10_000,
@@ -138,6 +145,14 @@ pub enum TermEvent {
     /// Window title set by the application (empty string = reset).
     Title(String),
     Bell,
+    /// A notification the program sent (OSC 9 message, OSC 777 `notify`, OSC 99), only with
+    /// [`TerminalConfig::notify`]: raw text, at most 4096 bytes together before lossy UTF-8
+    /// decoding. The app reveals and bounds it; it is never markup. One is pending at a
+    /// time (the newest).
+    Notify { title: String, body: String },
+    /// A progress state (OSC 9;4), only with [`TerminalConfig::notify`], and only when it
+    /// differs from the last one reported (the percentage is ignored).
+    Progress(Progress),
     /// Shell exited; exit code (128 + signal if killed by a signal).
     Exit(Option<i32>),
     /// OSC 52 clipboard write. Only emitted when the terminal's [`Osc52Policy`] is
@@ -150,6 +165,19 @@ pub enum TermEvent {
     ClipboardStoreBlocked { bytes: usize },
     /// OSC 7 working directory report.
     CwdChanged(PathBuf),
+}
+
+/// The state of an OSC 9;4 progress report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// `0`: no progress shown.
+    Clear,
+    /// `1` (a percentage) or `3` (indeterminate).
+    Working,
+    /// `2`.
+    Error,
+    /// `4`.
+    Paused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +294,7 @@ impl Terminal {
         let sender = lp.sender();
         let _ = shared.input.set(sender.clone());
         shared.set_osc52_policy(osc52);
+        shared.set_notify(cfg.notify);
         let thread = lp.spawn()?;
 
         Ok(Terminal {
@@ -305,6 +334,14 @@ impl Terminal {
     /// Sets the theme used to answer OSC 4/10/11 color queries.
     pub fn set_palette(&self, palette: Palette) {
         *self.shared.palette.lock().unwrap_or_else(|e| e.into_inner()) = palette;
+    }
+
+    /// With [`TerminalConfig::notify`]: whether a [`Visibility::Hidden`] terminal wakes the
+    /// UI for a title (set while a list showing this terminal's row is on screen). Off by
+    /// default: a hidden terminal's title is picked up with the next wake for any other
+    /// reason. Cheap (an atomic store).
+    pub fn set_title_wakes(&self, on: bool) {
+        self.shared.set_title_wakes(on);
     }
 
     /// Current OSC 52 policy.

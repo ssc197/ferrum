@@ -69,6 +69,7 @@ impl TermSvc {
             args: o.args.clone(),
             cwd,
             env,
+            notify: false,
             cols: o.cols,
             rows: o.rows,
             scrollback_lines: (o.scrollback as usize).min(100_000),
@@ -145,7 +146,7 @@ impl TermSvc {
         let evs: Vec<TermEventW> = t
             .poll()
             .into_iter()
-            .map(|e| {
+            .filter_map(|e| {
                 let mut w = TermEventW { kind: 0, text: String::new(), code: None, bytes: 0, path: None };
                 match e {
                     TermEvent::Title(s) => w.text = s,
@@ -166,8 +167,11 @@ impl TermSvc {
                         w.kind = 5;
                         w.path = Some(crate::conv::rp(&p));
                     }
+                    // Not sent yet (this terminal never sets `notify`); skipped, never
+                    // sent as a record of another kind
+                    TermEvent::Notify { .. } | TermEvent::Progress(_) => return None,
                 }
-                w
+                Some(w)
             })
             .collect();
         if !evs.is_empty() {

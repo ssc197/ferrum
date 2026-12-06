@@ -7,9 +7,11 @@ use alacritty_terminal::term::ClipboardType;
 
 use crate::pty_loop::LoopSender;
 use crate::render::Palette;
-use crate::{Osc52Policy, TermEvent, Visibility, Waker};
+use crate::{Osc52Policy, Progress, TermEvent, Visibility, Waker};
 
 const MAX_QUEUED_EVENTS: usize = 1024;
+/// With `notify`: the longest title kept (bytes, cut at a character boundary).
+pub(crate) const MAX_TITLE_BYTES: usize = 4096;
 /// Largest decoded OSC 52 payload that is ever forwarded (1 MiB).
 pub(crate) const MAX_OSC52_BYTES: usize = 1024 * 1024;
 
@@ -20,6 +22,13 @@ struct EventQueue {
     bell_pending: bool,
     /// Same for `ClipboardStoreBlocked`.
     blocked_pending: bool,
+    /// With `notify`: the pending title (one, the newest).
+    title: Option<String>,
+    /// With `notify`: the pending notification (one, the newest).
+    note: Option<(String, String)>,
+    /// With `notify`: the pending progress state, and the last one queued.
+    progress: Option<Progress>,
+    last_progress: Option<Progress>,
 }
 
 /// State shared between the UI-facing `Terminal`, the pty thread and the emulator's
@@ -38,6 +47,11 @@ pub(crate) struct Shared {
     pub(crate) palette: Mutex<Palette>,
     pub(crate) window: Mutex<WindowSize>,
     pub(crate) exited: AtomicBool,
+    /// [`crate::TerminalConfig::notify`]: notifications and progress are reported, titles
+    /// coalesced.
+    notify: AtomicBool,
+    /// With `notify`: a hidden terminal wakes the UI for a title only while this is set.
+    title_wakes: AtomicBool,
     /// [`crate::Visibility`] as u8; set by the UI, read by the pty thread.
     visibility: AtomicU8,
 }
@@ -55,6 +69,8 @@ impl Shared {
             palette: Mutex::new(Palette::default()),
             window: Mutex::new(window),
             exited: AtomicBool::new(false),
+            notify: AtomicBool::new(false),
+            title_wakes: AtomicBool::new(false),
             visibility: AtomicU8::new(Visibility::Visible as u8),
         }
     }
@@ -65,6 +81,60 @@ impl Shared {
 
     pub(crate) fn set_visibility(&self, v: Visibility) {
         self.visibility.store(v as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_notify(&self, on: bool) {
+        self.notify.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn notify(&self) -> bool {
+        self.notify.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_title_wakes(&self, on: bool) {
+        self.title_wakes.store(on, Ordering::Relaxed);
+    }
+
+    /// With `notify`: keeps the newest title (cut to [`MAX_TITLE_BYTES`]) and asks for a wake
+    /// unless the terminal is hidden and no list showing it is on screen.
+    fn push_title(&self, mut t: String) {
+        if t.len() > MAX_TITLE_BYTES {
+            let mut cut = MAX_TITLE_BYTES;
+            while !t.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            t.truncate(cut);
+        }
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).title = Some(t);
+        if self.visibility() != Visibility::Hidden || self.title_wakes.load(Ordering::Relaxed) {
+            self.wake_requested.store(true, Ordering::Release);
+        }
+    }
+
+    /// With `notify`: keeps the newest notification and asks for a wake.
+    pub(crate) fn push_notify(&self, title: String, body: String) {
+        if !self.notify() {
+            return;
+        }
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).note = Some((title, body));
+        self.wake_requested.store(true, Ordering::Release);
+    }
+
+    /// With `notify`: queues a progress state only when it differs from the last one queued,
+    /// and only then asks for a wake.
+    pub(crate) fn push_progress(&self, p: Progress) {
+        if !self.notify() {
+            return;
+        }
+        {
+            let mut e = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            if e.last_progress == Some(p) {
+                return;
+            }
+            e.last_progress = Some(p);
+            e.progress = Some(p);
+        }
+        self.wake_requested.store(true, Ordering::Release);
     }
 
     /// Calls the waker unless a previous wake is still unconsumed.
@@ -83,6 +153,10 @@ impl Shared {
     /// Queues an event and asks for a wake. Safe to call with the terminal mutex held:
     /// it never invokes the waker itself (the pty loop does, after unlocking).
     pub(crate) fn push_event(&self, ev: TermEvent) {
+        let ev = match ev {
+            TermEvent::Title(t) if self.notify() => return self.push_title(t),
+            ev => ev,
+        };
         {
             let mut e = self.events.lock().unwrap_or_else(|e| e.into_inner());
             match ev {
@@ -122,7 +196,12 @@ impl Shared {
         let mut e = self.events.lock().unwrap_or_else(|e| e.into_inner());
         e.bell_pending = false;
         e.blocked_pending = false;
-        e.q.drain(..).collect()
+        let mut out: Vec<TermEvent> = Vec::with_capacity(e.q.len() + 3);
+        out.extend(e.title.take().map(TermEvent::Title));
+        out.extend(e.note.take().map(|(title, body)| TermEvent::Notify { title, body }));
+        out.extend(e.progress.take().map(TermEvent::Progress));
+        out.extend(e.q.drain(..));
+        out
     }
 
     pub(crate) fn osc52_policy(&self) -> Osc52Policy {

@@ -47,8 +47,17 @@ struct StderrLog {
     level: log::LevelFilter,
 }
 
+/// Targets capped at Warn whatever the level: the terminal parser logs an unknown OSC with
+/// its payload at debug level, and a program's text never reaches the log.
+fn capped(target: &str) -> bool {
+    ["vte", "alacritty_terminal"].iter().any(|p| target.starts_with(p))
+}
+
 impl log::Log for StderrLog {
     fn enabled(&self, m: &log::Metadata) -> bool {
+        if capped(m.target()) {
+            return m.level() <= log::Level::Warn;
+        }
         m.level() <= self.level
     }
     fn log(&self, r: &log::Record) {
@@ -106,5 +115,23 @@ fn main() {
     {
         eprintln!("ferrum-server runs inside Linux (a WSL distro)");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    /// Terminal agents: the terminal parser's targets are capped at Warn,
+    /// so an OSC payload it logs at debug level never reaches the server's stderr.
+    #[test]
+    fn terminal_parser_targets_are_capped_at_warn() {
+        let l = StderrLog { level: log::LevelFilter::Trace };
+        let at = |t: &str, level: log::Level| log::Log::enabled(&l, &log::Metadata::builder().target(t).level(level).build());
+        for t in ["vte", "vte::ansi", "alacritty_terminal", "alacritty_terminal::term"] {
+            assert!(!at(t, log::Level::Debug) && !at(t, log::Level::Trace) && !at(t, log::Level::Info), "{t}");
+            assert!(at(t, log::Level::Warn), "{t}");
+        }
+        assert!(at("ferrum_server::term", log::Level::Trace));
     }
 }

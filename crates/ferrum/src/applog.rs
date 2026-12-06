@@ -25,7 +25,9 @@ struct AppLogger {
 }
 
 fn noisy(target: &str) -> bool {
-    ["wgpu", "naga", "sctk", "winit", "calloop", "cosmic_text", "fontdb", "notify", "ignore", "globset"]
+    // `vte` and `alacritty_terminal`: the terminal parser logs an unknown OSC with its payload
+    // at debug level; a program's text never reaches the log
+    ["wgpu", "naga", "sctk", "winit", "calloop", "cosmic_text", "fontdb", "notify", "ignore", "globset", "vte", "alacritty_terminal"]
         .iter()
         .any(|p| target.starts_with(p))
 }
@@ -125,5 +127,39 @@ pub fn lines(start: usize, end: usize) -> Vec<String> {
             r.lines.range(start..end).cloned().collect()
         }
         Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(target: &str, level: log::Level) -> bool {
+        let l = AppLogger { level: log::LevelFilter::Trace, stderr: false };
+        log::Log::enabled(&l, &log::Metadata::builder().target(target).level(level).build())
+    }
+
+    /// Terminal agents: the terminal parser logs an unknown OSC with its
+    /// payload at debug level; its targets are capped at Warn even under `FERRUM_LOG=trace`.
+    #[test]
+    fn terminal_parser_targets_are_capped_at_warn() {
+        for t in ["vte", "vte::ansi", "alacritty_terminal", "alacritty_terminal::term"] {
+            for level in [log::Level::Info, log::Level::Debug, log::Level::Trace] {
+                assert!(!at(t, level), "{t} at {level}");
+            }
+            assert!(at(t, log::Level::Warn) && at(t, log::Level::Error), "{t}");
+        }
+        assert!(at("ferrum::agent", log::Level::Trace), "other targets keep the chosen level");
+        // the canary: the parser's unhandled-OSC line never reaches the Output panel's ring
+        let l = AppLogger { level: log::LevelFilter::Trace, stderr: false };
+        log::Log::log(
+            &l,
+            &log::Record::builder()
+                .target("vte::ansi")
+                .level(log::Level::Debug)
+                .args(format_args!("[unhandled osc_dispatch]: [['9'],['z','q','7']] zq7canary-screen"))
+                .build(),
+        );
+        assert!(!lines(0, len()).iter().any(|x| x.contains("zq7canary-screen")));
     }
 }

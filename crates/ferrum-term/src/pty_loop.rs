@@ -1,5 +1,5 @@
 //! The pty I/O thread. Adapted from `alacritty_terminal::event_loop` (Apache-2.0)
-//! with: OSC 7 scanning, rate-limited / coalesced waker calls, heap read buffer.
+//! with: OSC 7 / 9 / 777 / 99 scanning, rate-limited / coalesced waker calls, heap read buffer.
 //!
 //! Everything platform specific lives behind `tty::EventedPty + OnResize` (Unix pty or
 //! Windows ConPTY) plus the few constants and helpers in `crate::sys`.
@@ -24,7 +24,7 @@ use crate::sys::{PTY_CHILD_EVENT_TOKEN, PTY_READ_WRITE_TOKEN};
 use alacritty_terminal::vte::ansi;
 use polling::{Events, PollMode, Poller};
 
-use crate::osc::Osc7Scanner;
+use crate::osc::{OscOut, OscScanner};
 use crate::shared::Shared;
 use crate::{TermEvent, Visibility};
 
@@ -219,7 +219,7 @@ struct Writing {
 struct State {
     writing: Option<Writing>,
     parser: ansi::Processor,
-    osc7: Osc7Scanner,
+    osc: OscScanner,
     gate: WakeGate,
     last_cwd: Option<std::path::PathBuf>,
 }
@@ -326,11 +326,16 @@ where
 
             let shared = &self.shared;
             let last_cwd = &mut state.last_cwd;
-            state.osc7.feed(&buf[..unprocessed], |p| {
-                if last_cwd.as_ref() != Some(&p) {
-                    *last_cwd = Some(p.clone());
-                    shared.push_event(TermEvent::CwdChanged(p));
+            state.osc.feed(&buf[..unprocessed], |o| match o {
+                OscOut::Cwd(p) => {
+                    if last_cwd.as_ref() != Some(&p) {
+                        *last_cwd = Some(p.clone());
+                        shared.push_event(TermEvent::CwdChanged(p));
+                    }
                 }
+                // nothing unless `TerminalConfig::notify` is set
+                OscOut::Notify { title, body } => shared.push_notify(title, body),
+                OscOut::Progress(p) => shared.push_progress(p),
             });
             state.parser.advance(&mut **term, &buf[..unprocessed]);
 
@@ -416,7 +421,7 @@ where
         let mut state = State {
             writing: None,
             parser: ansi::Processor::default(),
-            osc7: Osc7Scanner::default(),
+            osc: OscScanner::default(),
             gate: WakeGate { last: None, deferred: false },
             last_cwd: None,
         };

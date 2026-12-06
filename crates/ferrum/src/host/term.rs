@@ -84,6 +84,11 @@ impl HostTerminal {
             HostTerminal::Local(t) => t
                 .poll()
                 .into_iter()
+                .filter_map(|e| match e {
+                    // Not mapped yet
+                    TermEvent::Notify { .. } | TermEvent::Progress(_) => None,
+                    e => Some(e),
+                })
                 .map(|e| match e {
                     TermEvent::Title(s) => HostTermEvent::Title(s),
                     TermEvent::Bell => HostTermEvent::Bell,
@@ -91,6 +96,7 @@ impl HostTerminal {
                     TermEvent::ClipboardStore(s) => HostTermEvent::ClipboardStore(s),
                     TermEvent::ClipboardStoreBlocked { .. } => HostTermEvent::ClipboardStoreBlocked,
                     TermEvent::CwdChanged(p) => HostTermEvent::CwdChanged(HostPath::Local(p)),
+                    TermEvent::Notify { .. } | TermEvent::Progress(_) => unreachable!("filtered above"),
                 })
                 .collect(),
             HostTerminal::Remote { t, frames, started } => {
