@@ -70,7 +70,7 @@ use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_val
 
 mod protect;
 
-pub use protect::Leftover;
+pub use protect::{KEPT_PASSPHRASE_FILE, Leftover, Switched};
 #[cfg(feature = "test-hooks")]
 pub use protect::test_hooks;
 
@@ -618,6 +618,9 @@ pub struct VaultFile {
     plain: Plain,
     stamp: Stamp,
     writes: u64,
+    /// A conversion committed a new form that could not be read back ([`Switched::Reopen`]):
+    /// this handle's key is not the file's any more; every write refuses.
+    stale: bool,
     legacy: Option<LegacyKey>,
 }
 
@@ -687,7 +690,7 @@ impl VaultFile {
             return Err(e);
         }
         let (_, stamp) = read_file(&dir.join(VAULT_FILE))?;
-        Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1, legacy: None })
+        Ok(VaultFile { dir: dir.to_path_buf(), key: k, header, plain, stamp, writes: 1, stale: false, legacy: None })
     }
 
     /// Open the vault in `dir`. With the key store: the current item's key, then (when it
@@ -855,7 +858,7 @@ impl VaultFile {
                     let _lock = WriteLock::take(dir)?;
                     let _ = std::fs::remove_file(&pending);
                 }
-                Ok(VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, legacy: None })
+                Ok(VaultFile { dir: dir.to_path_buf(), key, header, plain, stamp, writes: 0, stale: false, legacy: None })
             }
             Err(VaultFileError::WrongKey) if header.kind == KeyKind::KeyStore && pending.exists() => {
                 // A rotation that stopped after the store got the new key: finish it.
@@ -870,7 +873,7 @@ impl VaultFile {
                 ferrum_platform::private::sync_dir(dir);
                 log::info!("vault: finished an interrupted key rotation");
                 let (_, stamp) = read_file(&path)?;
-                Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0, legacy: None })
+                Ok(VaultFile { dir: dir.to_path_buf(), key, header: ph, plain, stamp, writes: 0, stale: false, legacy: None })
             }
             Err(e) => Err(e),
         }
@@ -943,6 +946,10 @@ impl VaultFile {
     /// Reload when another process wrote the file since this handle loaded it. A file
     /// that no longer opens with this handle's key is an error and changes nothing.
     pub fn reload_if_changed(&mut self) -> Result<bool, VaultFileError> {
+        if self.stale {
+            // A conversion's commit is in place but was not read back: open the vault again.
+            return Err(VaultFileError::WrongKey);
+        }
         let path = self.dir.join(VAULT_FILE);
         let f = ferrum_platform::private::open_private_read(&path)?;
         if stamp_of(&f)? == self.stamp {

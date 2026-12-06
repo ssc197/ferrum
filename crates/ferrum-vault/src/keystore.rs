@@ -245,6 +245,11 @@ impl KeyStore for BothItems<'_> {
     fn delete(&self) -> Result<bool, KeyStoreError> {
         self.ks.delete()
     }
+    /// The wrapped store's legacy item: a settle through this store reaches both names
+    /// as the wrapped one would.
+    fn legacy(&self) -> Option<&dyn KeyStore> {
+        self.ks.legacy()
+    }
     fn name(&self) -> String {
         self.ks.name()
     }

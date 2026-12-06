@@ -1,3 +1,4 @@
+//! (`require_passphrase`), its crash points and faults; the pieces: the leftover mark
 //! (`store_leftover`, a set of at most two fingerprints) and its settling, the members of
 //! the plaintext this build does not know, stale temporary files, and the re-check before a
 //! legacy key is moved. In-memory key stores and temporary directories only: no test here
@@ -518,4 +519,462 @@ fn a_legacy_key_open_never_overwrites_a_current_item_that_appeared() {
     assert_eq!(r.unwrap(), Some(LegacyKey::NotCopied));
     assert!(holds(&cur, FOREIGN), "kept byte for byte");
     assert!(old.raw().is_some(), "the legacy item is kept");
+}
+
+// ---------------------------------------------------------------------------------------
+// turning the passphrase on
+
+use ferrum_vault::engine::{Clock, FakeClock};
+use ferrum_vault::keystore::BothItems;
+use ferrum_vault::secret::SecretSource;
+use ferrum_vault::vault_file::test_hooks::Stop;
+
+const PREVIOUS: &str = "sk-zq7canary-0-0123456789";
+
+fn sealed() -> Sealed {
+    let mut s = Sealed::default();
+    s.ca.insert("/etc/ferrum/zq7-ca.pem".into(), "ab".repeat(32));
+    s
+}
+
+/// A key-store vault in `dir` under `ks`: one secret with a previous value, the sealed copy.
+fn store_vault(dir: &Path, ks: &dyn KeyStore) -> VaultFile {
+    let mut v = VaultFile::create(dir, NewKey::KeyStore(ks)).unwrap();
+    v.apply(vec![Change::Set { id: id(), value: sv(PREVIOUS), keep_previous: false, changed: "2026-12-05".into() }]).unwrap();
+    v.apply(vec![Change::Set { id: id(), value: sv(SECRET), keep_previous: true, changed: "2026-12-06".into() }]).unwrap();
+    v.set_sealed(sealed()).unwrap();
+    v
+}
+
+/// What `intact` compares against.
+struct Was {
+    id: String,
+    created: u64,
+    generation: u64,
+}
+
+fn was(v: &VaultFile) -> Was {
+    Was { id: v.id().unwrap().to_string(), created: v.created().unwrap(), generation: v.generation() }
+}
+
+fn intact(v: &VaultFile, w: &Was) {
+    assert_eq!(v.id(), Some(w.id.as_str()));
+    assert_eq!(v.created(), Some(w.created));
+    assert!(v.get(&id()).unwrap().expose() == SECRET, "the secret");
+    assert!(v.previous(&id()).unwrap().expose() == PREVIOUS, "its previous value");
+    assert_eq!(v.changed(&id()), Some("2026-12-06"));
+    assert_eq!(v.len(), 1);
+    assert!(v.sealed() == Some(&sealed()), "the sealed copy");
+    assert!(v.generation() >= w.generation);
+}
+
+fn pass() -> SecretValue {
+    sv(PASS)
+}
+
+fn on(v: &mut VaultFile, ks: &dyn KeyStore) -> Result<Switched, VaultFileError> {
+    v.require_passphrase(&pass(), fast(), ks, &FakeClock::new())
+}
+
+fn open_pass(dir: &Path) -> Result<VaultFile, VaultFileError> {
+    VaultFile::open(dir, Unlock::Passphrase(&pass()))
+}
+
+fn stopped(r: Result<Switched, VaultFileError>) {
+    assert!(matches!(&r, Err(VaultFileError::Refused(s)) if s == "stopped by the test"), "stopped: {r:?}");
+}
+
+#[test]
+fn on_keeps_every_secret_and_the_sealed_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let w = was(&v);
+    assert_eq!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Removed));
+    assert_eq!(v.kind(), KeyKind::Passphrase);
+    assert!(!v.has_leftover());
+    intact(&v, &w);
+    assert!(ks.raw().is_none(), "the old item is gone");
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+    // The handle still writes, under the passphrase.
+    v.apply(vec![Change::ForgetPrevious(SecretId::parse("mcp:other").unwrap())]).unwrap();
+    drop(v);
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
+    let v = open_pass(d.path()).unwrap();
+    intact(&v, &w);
+    assert!(!v.has_leftover());
+}
+
+#[test]
+fn on_the_old_key_opens_nothing_afterwards() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let old = ks.raw().unwrap();
+    on(&mut v, &ks).unwrap();
+    drop(v);
+    let fresh = MemoryKeyStore::new();
+    fresh.store(&old).unwrap();
+    assert!(matches!(VaultFile::open(d.path(), Unlock::KeyStore(&fresh)), Err(VaultFileError::WrongKind)));
+    let raw = vault_bytes(d.path());
+    for w in old.windows(8) {
+        assert!(!raw.windows(8).any(|r| r == w), "no part of the old item in the file");
+    }
+    assert!(holds(&fresh, &old), "nothing deleted by the refused open");
+}
+
+#[test]
+fn on_a_crash_at_each_step_leaves_exactly_one_means() {
+    for stop in [Stop::OnPending, Stop::OnVerified] {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        let w = was(&v);
+        test_hooks::stop_at(Some(stop));
+        stopped(on(&mut v, &ks));
+        drop(v);
+        assert!(d.path().join(PENDING_REKEY_FILE).exists(), "{stop:?}: the crash left the pending file");
+        assert!(matches!(open_pass(d.path()), Err(VaultFileError::WrongKind)), "{stop:?}: the passphrase opens nothing");
+        let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        intact(&v, &w);
+        assert!(!d.path().join(PENDING_REKEY_FILE).exists(), "{stop:?}: that open removed the pending file");
+        assert!(ks.raw().is_some());
+    }
+    for stop in [Stop::OnCommitted, Stop::OnReadBack, Stop::OnDeleted] {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        let w = was(&v);
+        test_hooks::stop_at(Some(stop));
+        stopped(on(&mut v, &ks));
+        drop(v);
+        assert!(matches!(VaultFile::open(d.path(), Unlock::KeyStore(&ks)), Err(VaultFileError::WrongKind)), "{stop:?}: the store opens nothing");
+        let mut v = open_pass(d.path()).unwrap();
+        intact(&v, &w);
+        assert!(v.has_leftover(), "{stop:?}: marked");
+        assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed, "{stop:?}");
+        assert!(ks.raw().is_none(), "{stop:?}");
+        assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::None, "{stop:?}");
+        assert!(!d.path().join(PENDING_REKEY_FILE).exists());
+    }
+}
+
+/// Flip one byte of the file at `p`.
+fn flip(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    let n = b.len() - 5;
+    b[n] ^= 1;
+    std::fs::write(p, b).unwrap();
+}
+
+#[test]
+fn on_a_corrupted_pending_file_changes_nothing() {
+    // A flipped byte, and a pending file whose header salt was changed and sealed again
+    // under the key in hand: the verify derives again from the file's own header.
+    for case in ["flipped", "resalted"] {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        let w = was(&v);
+        let before = vault_bytes(d.path());
+        let item = ks.raw().unwrap();
+        if case == "flipped" {
+            test_hooks::after_pending(Some(Box::new(flip)));
+        } else {
+            test_hooks::resalt_pending(true);
+        }
+        assert!(on(&mut v, &ks).is_err(), "{case}");
+        assert!(vault_bytes(d.path()) == before, "{case}: vault.bin unchanged");
+        assert!(holds(&ks, &item), "{case}: the item unchanged");
+        assert!(!d.path().join(PENDING_REKEY_FILE).exists(), "{case}: no pending file");
+        assert_eq!(v.kind(), KeyKind::KeyStore);
+        v.apply(vec![Change::ForgetPrevious(SecretId::parse("mcp:other").unwrap())]).unwrap();
+        drop(v);
+        let v = VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap();
+        intact(&v, &w);
+        assert!(!v.has_leftover(), "{case}: the mark was never committed");
+    }
+}
+
+#[test]
+fn on_a_failed_commit_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let w = was(&v);
+    let before = vault_bytes(d.path());
+    let item = ks.raw().unwrap();
+    test_hooks::fail_commit(true);
+    assert!(on(&mut v, &ks).is_err());
+    assert!(vault_bytes(d.path()) == before);
+    assert!(holds(&ks, &item));
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"], "the pending file removed");
+    v.apply(vec![Change::ForgetPrevious(SecretId::parse("mcp:other").unwrap())]).unwrap();
+    drop(v);
+    intact(&VaultFile::open(d.path(), Unlock::KeyStore(&ks)).unwrap(), &w);
+}
+
+/// A commit that happened but answered an error is found on disk and finished.
+#[test]
+fn on_a_commit_that_reports_a_failure_but_happened_is_finished() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let w = was(&v);
+    test_hooks::commit_reports_failure(true);
+    assert_eq!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Removed));
+    assert!(ks.raw().is_none());
+    drop(v);
+    intact(&open_pass(d.path()).unwrap(), &w);
+}
+
+#[test]
+fn on_a_failed_read_back_deletes_nothing_and_asks_to_reopen() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let w = was(&v);
+    let item = ks.raw().unwrap();
+    let clock = FakeClock::new();
+    test_hooks::fail_read_back(3);
+    assert_eq!(v.require_passphrase(&pass(), fast(), &ks, &clock).unwrap(), Switched::Reopen);
+    assert!(holds(&ks, &item), "nothing deleted");
+    assert_eq!(clock.slept(), vec![std::time::Duration::from_millis(100); 2]);
+    // The handle writes nothing more.
+    assert!(v.apply(vec![Change::ForgetPrevious(id())]).is_err());
+    drop(v);
+    assert_eq!(VaultFile::probe(d.path()).unwrap(), Some(KeyKind::Passphrase));
+    let mut v = open_pass(d.path()).unwrap();
+    intact(&v, &w);
+    assert!(v.has_leftover());
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(ks.raw().is_none());
+}
+
+#[test]
+fn on_a_read_back_that_works_at_the_third_try_finishes() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let clock = FakeClock::new();
+    test_hooks::fail_read_back(2);
+    assert_eq!(v.require_passphrase(&pass(), fast(), &ks, &clock).unwrap(), Switched::Done(Leftover::Removed));
+    assert_eq!(clock.slept().iter().sum::<std::time::Duration>(), std::time::Duration::from_millis(200));
+    assert!(ks.raw().is_none());
+}
+
+#[test]
+fn on_deletes_the_legacy_copy_too() {
+    let d = tempfile::tempdir().unwrap();
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let mut v = store_vault(d.path(), &*cur);
+    old.store(&cur.raw().unwrap()).unwrap();
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    assert_eq!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Removed));
+    assert!(cur.raw().is_none() && old.raw().is_none(), "both names");
+}
+
+/// The store the folder of before the rename writes with (`BothItems`) still reaches
+/// the legacy name.
+#[test]
+fn on_through_both_items_deletes_the_legacy_copy_too() {
+    let d = tempfile::tempdir().unwrap();
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let mut v = store_vault(d.path(), &*cur);
+    old.store(&cur.raw().unwrap()).unwrap();
+    let m = MigratingKeyStore::new(cur.clone(), old.clone());
+    let both = BothItems::new(&m);
+    assert_eq!(on(&mut v, &both).unwrap(), Switched::Done(Leftover::Removed));
+    assert!(cur.raw().is_none() && old.raw().is_none(), "neither name holds the old key");
+}
+
+#[test]
+fn on_never_touches_a_foreign_item() {
+    let d = tempfile::tempdir().unwrap();
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let mut v = store_vault(d.path(), &*cur);
+    old.store(FOREIGN).unwrap();
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    assert_eq!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Foreign));
+    assert!(cur.raw().is_none());
+    assert!(holds(&old, FOREIGN), "kept byte for byte");
+    assert!(!v.has_leftover());
+}
+
+#[test]
+fn on_a_failed_delete_is_reported_and_finished_later() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let item = ks.raw().unwrap();
+    ks.fail_delete(true);
+    let r = on(&mut v, &ks).unwrap();
+    let Switched::Done(Leftover::Kept(why)) = r else { panic!("not kept: {r:?}") };
+    assert!(!why.contains("zq7canary") && !why.contains(std::str::from_utf8(&item).unwrap()), "no secret in the reason");
+    assert_eq!(v.kind(), KeyKind::Passphrase);
+    assert!(v.has_leftover());
+    assert!(holds(&ks, &item));
+    ks.fail_delete(false);
+    drop(v);
+    let mut v = open_pass(d.path()).unwrap();
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(ks.raw().is_none() && !v.has_leftover());
+}
+
+/// A file starting like a vault file (stale temporaries are removed only then).
+fn vault_like() -> Vec<u8> {
+    b"FRVT\x01\x01an older copy under the old key".to_vec()
+}
+
+#[test]
+fn on_removes_stale_temporaries_and_a_kept_file() {
+    for stop in [None, Some(Stop::OnCommitted)] {
+        let d = tempfile::tempdir().unwrap();
+        let ks = MemoryKeyStore::new();
+        let mut v = store_vault(d.path(), &ks);
+        std::fs::write(d.path().join(".vault.bin.tmp-9-ff"), vault_like()).unwrap();
+        std::fs::write(d.path().join(KEPT_PASSPHRASE_FILE), vault_like()).unwrap();
+        test_hooks::stop_at(stop);
+        let r = on(&mut v, &ks);
+        match stop {
+            None => {
+                assert_eq!(r.unwrap(), Switched::Done(Leftover::Removed));
+                assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+            }
+            Some(_) => {
+                stopped(r);
+                assert_eq!(files(d.path()), vec![".vault.bin.tmp-9-ff", "vault.bin", "vault.bin.passphrase-kept", "vault.lock"], "not before the commit");
+            }
+        }
+    }
+}
+
+#[test]
+fn on_refuses_a_passphrase_vault() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = passphrase_vault(d.path());
+    let ks = MemoryKeyStore::new();
+    let before = vault_bytes(d.path());
+    assert!(matches!(on(&mut v, &ks), Err(VaultFileError::WrongKind)));
+    assert!(vault_bytes(d.path()) == before, "nothing written");
+    assert_eq!(ks.loads(), 0);
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+}
+
+/// Is `vault.lock` in `dir` held (by another open file)?
+fn lock_held(dir: &Path) -> bool {
+    let f = std::fs::OpenOptions::new().read(true).write(true).open(dir.join(LOCK_FILE)).unwrap();
+    match f.try_lock() {
+        Ok(()) => {
+            f.unlock().unwrap();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn on_holds_the_lock_from_the_first_write_to_the_last() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (dir, s) = (d.path().to_path_buf(), seen.clone());
+    test_hooks::after_lock(Some(Box::new(move || s.lock().unwrap().push(("after_lock", lock_held(&dir))))));
+    let (dir, s) = (d.path().to_path_buf(), seen.clone());
+    test_hooks::after_pending(Some(Box::new(move |_| s.lock().unwrap().push(("after_pending", lock_held(&dir))))));
+    let (dir, s) = (d.path().to_path_buf(), seen.clone());
+    test_hooks::after_deleted(Some(Box::new(move |_| s.lock().unwrap().push(("after_deleted", lock_held(&dir))))));
+    test_hooks::stop_at(Some(Stop::OnDeleted));
+    stopped(on(&mut v, &ks));
+    assert_eq!(*seen.lock().unwrap(), vec![("after_lock", true), ("after_pending", true), ("after_deleted", true)]);
+    assert!(!lock_held(d.path()), "free after the return");
+}
+
+#[test]
+fn on_keeps_unknown_members_and_an_earlier_mark() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    let item = ks.raw().unwrap();
+    test_hooks::set_mark(&mut v, &[ITEM_A]).unwrap();
+    test_hooks::write_member(&mut v, "future_member", serde_json::json!({"a": 1})).unwrap();
+    test_hooks::stop_at(Some(Stop::OnCommitted));
+    stopped(on(&mut v, &ks));
+    drop(v);
+    let mut v = open_pass(d.path()).unwrap();
+    assert_eq!(test_hooks::mark_len(&v), 2);
+    assert!(test_hooks::is_marked(&v, ITEM_A) && test_hooks::is_marked(&v, &item), "{{A, H(K)}}");
+    assert_eq!(test_hooks::plaintext_on_disk(&v)["future_member"], serde_json::json!({"a": 1}));
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(!v.has_leftover());
+    assert_eq!(test_hooks::plaintext_on_disk(&v)["future_member"], serde_json::json!({"a": 1}));
+}
+
+/// Step 1 refused (the mark is full): nothing written, nothing read from the store.
+#[test]
+fn on_with_a_full_mark_is_refused_and_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    test_hooks::set_mark(&mut v, &[ITEM_A, ITEM_B]).unwrap();
+    let before = vault_bytes(d.path());
+    let item = ks.raw().unwrap();
+    assert!(matches!(on(&mut v, &ks), Err(VaultFileError::Refused(_))));
+    assert!(vault_bytes(d.path()) == before);
+    assert!(holds(&ks, &item));
+    assert_eq!(files(d.path()), vec!["vault.bin", "vault.lock"]);
+}
+
+/// Step 6 fails (the cleared mark cannot be written): the vault is a passphrase vault, the
+/// answer is true, and the mark stays until the next settle.
+#[cfg(unix)]
+#[test]
+fn on_a_failed_last_write_keeps_the_mark_for_the_next_unlock() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    test_hooks::after_deleted(Some(Box::new(|dir: &Path| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap())));
+    let r = on(&mut v, &ks);
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(r.unwrap(), Switched::Done(Leftover::Removed));
+    assert!(ks.raw().is_none());
+    assert_eq!(v.kind(), KeyKind::Passphrase);
+    assert!(v.has_leftover(), "the mark is still on disk");
+    drop(v);
+    let mut v = open_pass(d.path()).unwrap();
+    assert!(v.has_leftover());
+    assert_eq!(v.settle_leftover(&ks).unwrap(), Leftover::Removed);
+    assert!(!v.has_leftover());
+}
+
+/// A key-store item is never written for a vault file that is not a key-store vault.
+#[test]
+fn a_key_item_is_stored_only_beside_a_key_store_vault() {
+    let d = tempfile::tempdir().unwrap();
+    drop(passphrase_vault(d.path()));
+    let ks = MemoryKeyStore::new();
+    assert!(!test_hooks::store_key_item_for(d.path(), &ks, ITEM_A).unwrap());
+    assert!(ks.raw().is_none(), "nothing stored beside a passphrase vault");
+    let e = tempfile::tempdir().unwrap();
+    assert!(!test_hooks::store_key_item_for(e.path(), &ks, ITEM_A).unwrap());
+    assert!(ks.raw().is_none(), "nothing stored without a vault");
+    let f = tempfile::tempdir().unwrap();
+    let other = MemoryKeyStore::new();
+    drop(store_vault(f.path(), &other));
+    assert!(test_hooks::store_key_item_for(f.path(), &ks, ITEM_A).unwrap());
+    assert!(holds(&ks, ITEM_A));
+}
+
+#[test]
+fn require_passphrase_secrets_stay_out_of_debug() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    on(&mut v, &ks).unwrap();
+    let dbg = format!("{v:?} {:?}", Switched::Done(Leftover::Removed));
+    assert!(!dbg.contains("zq7canary"));
+    let _ = (v.generation(), FakeClock::new().now());
 }
