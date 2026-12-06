@@ -2457,3 +2457,82 @@ fn recovery_says_which_copy_it_took() {
     let r = VaultFile::recover_with_passphrase(e.path(), &pass(), &ks, TODAY).unwrap();
     assert_eq!(r.from, RecoveredFrom::Kept);
 }
+
+// ---------------------------------------------------------------------------------------
+// The Agent Mode members of the sealed copy
+
+/// A copy with each of those members set: Vault in Agent Mode on, the recorded
+/// bound of a previous key, a folder's switch and read grant (and the CA of `sealed()`).
+fn full_sealed() -> Sealed {
+    let mut s = sealed();
+    s.agent_mode = true;
+    s.prev_bounds.insert("github/zq7-env".into(), "https://zq7.example.test/api".into());
+    s.folders.insert("/home/zq7/project".into(), ferrum_vault::seal::FolderSeal { on: vec!["github".into()], grants: vec!["/api/**".into()] });
+    s
+}
+
+/// The handle's copy and the one decrypted from `vault.bin` are both `full_sealed()`.
+fn full_copy_kept(v: &VaultFile, after: &str) {
+    assert!(v.sealed() == Some(&full_sealed()), "the handle's copy after {after}");
+    let on_disk = test_hooks::plaintext_on_disk(v);
+    assert_eq!(on_disk["sealed"], serde_json::to_value(full_sealed()).unwrap(), "the copy in vault.bin after {after}");
+    let s = v.sealed().unwrap();
+    assert!(s.agent_mode, "Vault in Agent Mode after {after}");
+    assert_eq!(s.prev_bounds.len(), 1, "the previous keys' bound after {after}");
+    assert_eq!(s.folders["/home/zq7/project"].on, vec!["github".to_string()], "the switch after {after}");
+    assert_eq!(s.folders["/home/zq7/project"].grants, vec!["/api/**".to_string()], "the read grant after {after}");
+}
+
+/// Every path of this branch that re-encrypts or replaces `vault.bin` keeps those
+/// members of the copy (`agent_mode`, `prev_bounds`) with the switches and grants: on, Change
+/// Passphrase (`rekey`), off, recovery from the kept file and from the pending file, a rekey to
+/// the store, and the file Start Over moves aside.
+#[test]
+fn the_agent_mode_sealed_members_survive_every_switch_recovery_and_rekey() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = MemoryKeyStore::new();
+    let mut v = store_vault(d.path(), &ks);
+    v.set_sealed(full_sealed()).unwrap();
+    full_copy_kept(&v, "the set");
+    assert_eq!(on(&mut v, &ks).unwrap(), Switched::Done(Leftover::Removed));
+    full_copy_kept(&v, "on");
+    full_copy_kept(&open_pass(d.path()).unwrap(), "on, opened again");
+    // Change Passphrase is a rekey; back to the first passphrase, which `off` uses.
+    v.rekey(NewKey::Passphrase(&sv(PASS2), fast())).unwrap();
+    full_copy_kept(&v, "a change of passphrase");
+    v.rekey(NewKey::Passphrase(&pass(), fast())).unwrap();
+    full_copy_kept(&v, "a second change of passphrase");
+    assert_eq!(off(&mut v, &ks).unwrap(), Switched::Done(Leftover::None));
+    full_copy_kept(&v, "off");
+    drop(v);
+    full_copy_kept(&open_store(d.path(), &ks).unwrap(), "off, opened from the store");
+    // Off's store write lost: the kept file is recovered with the passphrase.
+    ks.delete().unwrap();
+    let v = recover(d.path(), &ks).unwrap();
+    assert_eq!(v.kind(), KeyKind::Passphrase);
+    full_copy_kept(&v, "recovery from the kept file");
+    // A rekey from the passphrase to the store.
+    let mut v = v;
+    let ks2 = MemoryKeyStore::new();
+    v.rekey(NewKey::KeyStore(&ks2)).unwrap();
+    full_copy_kept(&v, "a rekey to the store");
+    drop(v);
+    full_copy_kept(&open_store(d.path(), &ks2).unwrap(), "a rekey to the store, opened again");
+    // On's commit lost: the pending file is recovered with the passphrase.
+    let e = tempfile::tempdir().unwrap();
+    let ks3 = MemoryKeyStore::new();
+    let mut v = store_vault(e.path(), &ks3);
+    v.set_sealed(full_sealed()).unwrap();
+    test_hooks::stop_at(Some(Stop::OnVerified));
+    stopped(on(&mut v, &ks3));
+    drop(v);
+    ks3.delete().unwrap();
+    let v = recover(e.path(), &ks3).unwrap();
+    full_copy_kept(&v, "recovery from the pending file");
+    drop(v);
+    // Start Over moves the file aside byte for byte: it still opens with the copy in it.
+    let moved = VaultFile::start_new(e.path(), TODAY).unwrap();
+    let f = tempfile::tempdir().unwrap();
+    std::fs::copy(&moved, f.path().join(VAULT_FILE)).unwrap();
+    full_copy_kept(&open_pass(f.path()).unwrap(), "Start Over (the file moved aside)");
+}
