@@ -184,7 +184,7 @@ pub enum KeyStoreChoice {
     Os,
     /// No store: a scripted run of a release build.
     Unavailable,
-    /// A test store (`test_store`): a scripted or otherwise unattended run of a debug build.
+    /// A test store (`test_store`): a scripted or headless run of a debug build.
     Test,
 }
 
@@ -199,13 +199,14 @@ impl KeyStoreChoice {
     }
 }
 
-/// The store of a window: `test_mode` is `--script`, `unattended` any run that is not a user at
-/// a window (`StartOptions::unattended`), `debug` is `cfg!(debug_assertions)`. A debug build that
-/// a script or a harness drives never gets the OS store (it gets a test store; nothing a script
-/// sets leads back); a release build is as before: no store in a scripted run, the OS store
-/// otherwise.
-pub fn keystore_choice(test_mode: bool, unattended: bool, debug: bool) -> KeyStoreChoice {
-    if test_keystore_allowed(test_mode || unattended, debug) {
+/// The store of a window: `test_mode` is `--script` (also `--windowed --script`), `headless`
+/// a run with no window (`--script`, `--no-render`, `--screenshot`), `debug` is
+/// `cfg!(debug_assertions)`. A debug build that a script or a harness drives never gets the OS
+/// store (it gets a test store; nothing a script sets leads back). A debug window started by
+/// hand, also with `FERRUM_EXIT_AFTER`, keeps the OS store. A release build is as before: no
+/// store in a scripted run, the OS store otherwise.
+pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStoreChoice {
+    if test_keystore_allowed(test_mode || headless, debug) {
         KeyStoreChoice::Test
     } else if test_mode {
         KeyStoreChoice::Unavailable
@@ -219,9 +220,9 @@ pub fn keystore_choice(test_mode: bool, unattended: bool, debug: bool) -> KeySto
 /// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
 /// bytes as given so development builds never touch the real vault's key. The item the builds
 /// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault
-fn config(test_mode: bool, unattended: bool) -> (ServiceConfig, KeyStoreChoice) {
+fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
     let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
-    let choice = keystore_choice(test_mode, unattended, cfg!(debug_assertions));
+    let choice = keystore_choice(test_mode, headless, cfg!(debug_assertions));
     let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = match choice {
         KeyStoreChoice::Os => Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
         // A release build driven by a script never reads the OS key store (a
@@ -250,7 +251,7 @@ pub fn os_keystore_allowed(test_mode: bool, debug: bool) -> bool {
 }
 
 /// A test key store is used instead of the OS store (`test_store`): a scripted run of a debug
-/// build.
+/// build (`scripted` includes a headless run).
 pub fn test_keystore_allowed(scripted: bool, debug: bool) -> bool {
     debug && scripted
 }
@@ -266,7 +267,7 @@ pub fn ensure_started(wb: &mut Workbench) {
     if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
-    let (config, keystore) = config(wb.commands.test_mode, wb.start.unattended);
+    let (config, keystore) = config(wb.commands.test_mode, wb.headless);
     let (svc, rx) = Service::start(config, wb.waker.clone());
     let c = st(wb);
     c.keystore = Some(keystore);
@@ -900,13 +901,14 @@ mod tests {
         assert!(!ferrum_vault::model::folder_key_ok("catalogs: base URL"));
     }
 
-    /// The key store by build and mode: a debug build driven by a script (or any unattended
-    /// run) never gets the OS store; an interactive window of either build and every unscripted
-    /// run of a release build do, as before; a scripted release run has none.
+    /// The key store by build and mode: a debug build run by a script or headless never gets
+    /// the OS store; a window of either build (also a debug window started by hand with
+    /// `FERRUM_EXIT_AFTER`) and every unscripted run of a release build do, as before; a
+    /// scripted release run has none.
     #[test]
     fn only_a_window_a_user_runs_gets_the_os_key_store() {
         use KeyStoreChoice::*;
-        for (test_mode, unattended, debug, want) in [
+        for (test_mode, headless, debug, want) in [
             (false, false, false, Os),
             (false, true, false, Os),
             (true, false, false, Unavailable),
@@ -916,7 +918,7 @@ mod tests {
             (true, false, true, Test),
             (true, true, true, Test),
         ] {
-            assert_eq!(keystore_choice(test_mode, unattended, debug), want, "test_mode {test_mode}, unattended {unattended}, debug {debug}");
+            assert_eq!(keystore_choice(test_mode, headless, debug), want, "test_mode {test_mode}, headless {headless}, debug {debug}");
         }
         assert!(test_keystore_allowed(true, true));
         assert!(!test_keystore_allowed(true, false) && !test_keystore_allowed(false, true) && !test_keystore_allowed(false, false));

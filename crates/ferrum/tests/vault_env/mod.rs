@@ -84,6 +84,14 @@ pub fn run_rendered_with_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i
 }
 
 fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &str)]) -> (i32, String) {
+    let mut cmd = app_command(e, script, rendered, folder, vars);
+    let out = common::output(&mut cmd);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// The app process [`run_in`] starts (written script, flags, environment). A
+/// `FERRUM_TEST_KEYSTORE` inherited from the shell is removed: only a test's own `vars` set it.
+pub fn app_command(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &str)]) -> Command {
     let script_path = e.root.join("script.txt");
     std::fs::write(&script_path, script).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
@@ -101,14 +109,14 @@ fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &s
     let home = e.root.join("home");
     std::fs::create_dir_all(&home).unwrap();
     cmd.env("HOME", &home).env("USERPROFILE", &home);
+    cmd.env_remove("FERRUM_TEST_KEYSTORE");
     for (k, v) in vars {
         cmd.env(k, v);
     }
     if rendered {
         cmd.env("FERRUM_RENDERER", "software").env("FERRUM_RASTER_THREADS", "1");
     }
-    let out = common::output(&mut cmd);
-    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    cmd
 }
 
 /// [`run`] with `HOME` and `USERPROFILE` in an empty directory under the test's root: the

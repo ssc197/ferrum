@@ -96,12 +96,26 @@ fn no_test_of_the_app_names_the_os_store() {
             } else if p.extension().is_some_and(|x| x == "rs") {
                 seen += 1;
                 let text = std::fs::read_to_string(&p).unwrap();
-                // (this file names them only inside the split strings below)
-                for word in [concat!("OsKey", "Store"), concat!("ferrum_platform::", "keystore::"), concat!("MigratingKeyStore::", "os(")] {
+                // (this file names them only inside the split strings below); bare tokens, so an
+                // alias (`use ..::keystore as ks`) or a space before `(` does not slip through
+                for word in [concat!("OsKey", "Store"), concat!("ferrum_platform::", "keystore"), concat!("Migrating", "KeyStore")] {
                     assert!(!text.contains(word), "{} names {word}", p.display());
                 }
             }
         }
     }
     assert!(seen > 50, "the test sources were read ({seen})");
+}
+
+/// A `FERRUM_TEST_KEYSTORE` in the shell that runs the tests never reaches an app process the
+/// harness starts: removed unless the test sets it.
+#[test]
+fn the_harness_removes_an_inherited_test_store_variable() {
+    let e = env();
+    let var = std::ffi::OsStr::new("FERRUM_TEST_KEYSTORE");
+    let of = |cmd: &std::process::Command| cmd.get_envs().find(|(k, _)| *k == var).map(|(_, v)| v.map(|v| v.to_os_string()));
+    let plain = app_command(&e, "settle\n", false, true, &[]);
+    assert_eq!(of(&plain), Some(None), "removed when the test does not set it");
+    let set = app_command(&e, "settle\n", false, true, &[("FERRUM_TEST_KEYSTORE", "none")]);
+    assert_eq!(of(&set), Some(Some("none".into())), "the test's own value");
 }

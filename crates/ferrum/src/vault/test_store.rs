@@ -1,9 +1,11 @@
 //! The key stores of a scripted test run (debug builds only: the module is compiled only
 //! under `debug_assertions`, so a release build contains neither the type nor the variable).
-//! A debug build run with `--script` (or otherwise unattended) never builds the OS store; it
+//! A debug build run with `--script` (or headless) never builds the OS store; it
 //! uses one of these instead ([`super::keystore_choice`]):
 //!
 //! * `FERRUM_TEST_KEYSTORE=<dir>`: a [`FileKeyStore`] in `<dir>`
+//! A relative `<dir>` gives no
+//!   store (it would depend on the working directory).
 //! * `FERRUM_TEST_KEYSTORE=none`: no store at all (a system without a keyring).
 //! * Not set: on Windows a [`FileKeyStore`] in [`default_dir`] of `FERRUM_CONFIG_DIR` (the
 //!   tests' harness seeds its key-store vaults there: Windows is the system the Vault tests
@@ -50,14 +52,22 @@ impl KeyStore for FileItem {
         }
     }
 
-    /// Written beside and renamed over, so another process never reads half an item.
+    /// Written beside and renamed over, so another process never reads half an item. The
+    /// directory is made 0700 and the temporary file is new (`create_new`, never a file or a
+    /// link that was there), 0600, on Unix.
     fn store(&self, value: &[u8]) -> Result<(), KeyStoreError> {
         let dir = self.path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir).map_err(|e| self.failed("write", e))?;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(dir).map_err(|e| self.failed("write", e))?;
         let name = self.path.file_name().unwrap_or(OsStr::new("item")).to_string_lossy();
         let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        // a leftover of a crashed process with the same id
+        let _ = std::fs::remove_file(&tmp);
         let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
+        o.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         let written = o.open(&tmp).and_then(|mut f| f.write_all(value).and_then(|_| f.sync_all()));
@@ -118,7 +128,8 @@ impl KeyStore for FileKeyStore {
 pub fn choose(var: Option<&OsStr>, config_dir: Option<&Path>, by_default: bool) -> Arc<dyn KeyStore> {
     match var {
         Some(v) if v == "none" => Arc::new(MemoryKeyStore::unavailable("the test asked for no key store")),
-        Some(v) if !v.is_empty() => Arc::new(FileKeyStore::new(Path::new(v))),
+        Some(v) if !v.is_empty() && Path::new(v).is_absolute() => Arc::new(FileKeyStore::new(Path::new(v))),
+        Some(v) if !v.is_empty() => Arc::new(MemoryKeyStore::unavailable("FERRUM_TEST_KEYSTORE is not an absolute path: no key store")),
         _ => match config_dir {
             Some(cfg) if by_default => Arc::new(FileKeyStore::new(&default_dir(cfg))),
             Some(_) => Arc::new(MemoryKeyStore::unavailable("a scripted test run has no key store on this system")),
@@ -159,6 +170,9 @@ mod tests {
         FileKeyStore::new(d.path()).store(b"k").unwrap();
         let mode = std::fs::metadata(d.path().join("current")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        let made = d.path().join("made").join("here");
+        FileKeyStore::new(&made).store(b"k").unwrap();
+        assert_eq!(std::fs::metadata(&made).unwrap().permissions().mode() & 0o777, 0o700, "the directory it makes");
     }
 
     /// Every combination gives a test store; by default (Windows) with a config directory it is
@@ -176,6 +190,8 @@ mod tests {
         assert!(other.join("current").is_file(), "the variable's directory");
         choose(None, Some(&cfg), true).store(b"y").unwrap();
         assert!(default_dir(&cfg).join("current").is_file(), "the config directory's default store");
+        assert!(unavailable(choose(Some(OsStr::new("relative/ks")), Some(&cfg), true)), "a relative directory: no store");
+        assert!(!std::path::Path::new("relative").exists());
         choose(Some(OsStr::new("")), Some(&cfg), true).store(b"z").unwrap();
         assert_eq!(std::fs::read(default_dir(&cfg).join("current")).unwrap(), b"z", "an empty value is the default");
     }
