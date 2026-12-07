@@ -110,26 +110,95 @@ const MAX_PATHS: usize = 20_000;
 
 type Listed = Arc<(Vec<String>, bool)>;
 
-/// The relative files of `root` for `AgentPaths` (and whether the walk was cut short): one walk
-/// is reused for two seconds, so the questions of one popup (the whole list, then maybe a
-/// query per keystroke of a very large folder) do not each walk the folder.
+/// Seconds a listing is shared: while it is younger the folder is not walked again; an older one
+/// is replaced by the next question (an age check on demand, no timer).
+const LISTING_FRESH: Duration = Duration::from_secs(5);
+
+/// The listings `AgentPaths` answers from, one walk at a time per folder: a question that finds
+/// a fresh listing takes it; one that finds a walk running takes the last (older) listing at once,
+/// or waits for the walk when there is none yet (a walk ends within its own bound). So a popup
+/// asking at every keystroke, or several windows, never run walks side by side nor fill the
+/// channel's request slots waiting.
+struct Listings {
+    folders: Mutex<HashMap<PathBuf, Listing>>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct Listing {
+    at: Option<std::time::Instant>,
+    last: Option<Listed>,
+    walking: bool,
+}
+
+/// Folders whose last listing is kept (the oldest idle ones go).
+const LISTING_FOLDERS: usize = 4;
+
+impl Listings {
+    fn new() -> Listings {
+        Listings { folders: Mutex::new(HashMap::new()), done: Condvar::new() }
+    }
+
+    /// The listing of `root`; `walk` makes a new one (runs at most once at a time per folder).
+    fn get(&self, root: &Path, fresh: Duration, walk: &dyn Fn() -> Listed) -> Listed {
+        let mut g = lock(&self.folders);
+        loop {
+            let e = g.entry(root.to_path_buf()).or_default();
+            if let (Some(l), Some(at)) = (&e.last, e.at)
+                && at.elapsed() < fresh
+            {
+                return l.clone();
+            }
+            if e.walking {
+                if let Some(l) = &e.last {
+                    return l.clone();
+                }
+                g = self.done.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            e.walking = true;
+            break;
+        }
+        drop(g);
+        // a walk that panics must not leave the folder "walking" for ever
+        struct Done<'a>(&'a Listings, &'a Path, Option<Listed>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut g = lock(&self.0.folders);
+                if let Some(e) = g.get_mut(self.1) {
+                    e.walking = false;
+                    if let Some(l) = self.2.take() {
+                        e.last = Some(l);
+                        e.at = Some(std::time::Instant::now());
+                    }
+                }
+                while g.len() > LISTING_FOLDERS {
+                    let Some(old) = g.iter().filter(|(_, e)| !e.walking).min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) else { break };
+                    g.remove(&old);
+                }
+                self.0.done.notify_all();
+            }
+        }
+        let mut done = Done(self, root, None);
+        let v = walk();
+        done.2 = Some(v.clone());
+        v
+    }
+}
+
+/// The relative files of `root` for `AgentPaths` (and whether the walk was cut short), from the
+/// shared [`Listings`].
 fn listed_files(root: &Path) -> Listed {
+    use std::sync::LazyLock;
     use std::time::Instant;
-    static CACHE: Mutex<Option<(Instant, PathBuf, Listed)>> = Mutex::new(None);
-    const FRESH: Duration = Duration::from_secs(2);
+    static LISTINGS: LazyLock<Listings> = LazyLock::new(Listings::new);
     const WALK: Duration = Duration::from_secs(10);
     const ENTRIES: usize = 200_000;
-    if let Some((at, r, v)) = lock(&CACHE).as_ref()
-        && r == root
-        && at.elapsed() < FRESH
-    {
-        return v.clone();
-    }
-    let tree = ferrum_workspace::finder::list_tree(root, ENTRIES, Instant::now() + WALK, &|| false);
-    let rels: Vec<String> = tree.files.iter().filter_map(|p| p.strip_prefix(root).ok()).map(|r| r.to_string_lossy().replace('\\', "/")).filter(|r| !r.is_empty()).collect();
-    let v = Arc::new((rels, tree.truncated));
-    *lock(&CACHE) = Some((Instant::now(), root.to_path_buf(), v.clone()));
-    v
+    LISTINGS.get(root, LISTING_FRESH, &|| {
+        let tree = ferrum_workspace::finder::list_tree(root, ENTRIES, Instant::now() + WALK, &|| false);
+        let rels: Vec<String> = tree.files.iter().filter_map(|p| p.strip_prefix(root).ok()).map(|r| r.to_string_lossy().replace('\\', "/")).filter(|r| !r.is_empty()).collect();
+        Arc::new((rels, tree.truncated))
+    })
 }
 
 /// A program of the distro found by the program policy.
@@ -924,5 +993,74 @@ mod routine_tests {
         let t = format!("{strict} instr=on ps=on");
         assert_eq!(routine_profile_for(AgentKind::Claude, &t, true).tag, t);
         assert_eq!(routine_profile_for(AgentKind::Claude, &t, false).tag, strict);
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Many questions at once, and then more, make one walk: the others take the walk's answer
+    /// (or the last one while a newer walk runs).
+    #[test]
+    fn one_walk_serves_every_question_while_it_is_fresh() {
+        let l = Listings::new();
+        let walks = AtomicUsize::new(0);
+        let walk = || {
+            walks.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            Arc::new((vec!["a.rs".to_string()], false))
+        };
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| assert_eq!(l.get(Path::new("/r"), Duration::from_secs(60), &walk).0, vec!["a.rs".to_string()]));
+            }
+        });
+        assert_eq!(walks.load(Ordering::SeqCst), 1, "sixteen questions at once, one walk");
+        l.get(Path::new("/r"), Duration::from_secs(60), &walk);
+        assert_eq!(walks.load(Ordering::SeqCst), 1, "fresh: no walk");
+    }
+
+    /// An old listing is replaced by one walk, however many ask meanwhile; those who ask while it
+    /// runs get the old list at once instead of waiting.
+    #[test]
+    fn a_stale_listing_is_walked_again_once_and_questions_meanwhile_take_the_old_one() {
+        let l = Listings::new();
+        let walks = AtomicUsize::new(0);
+        let release = AtomicBool::new(false);
+        let n = || walks.load(Ordering::SeqCst);
+        let walk = || {
+            let k = walks.fetch_add(1, Ordering::SeqCst);
+            // the second walk runs until the test lets it end (no clock: if a question waited for
+            // it, this test would never end)
+            while k == 1 && !release.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            Arc::new((vec![format!("v{k}")], false))
+        };
+        assert_eq!(l.get(Path::new("/r"), Duration::ZERO, &walk).0, vec!["v0".to_string()]);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| l.get(Path::new("/r"), Duration::ZERO, &walk));
+            while n() < 2 {
+                std::thread::yield_now();
+            }
+            for _ in 0..8 {
+                assert_eq!(l.get(Path::new("/r"), Duration::ZERO, &walk).0, vec!["v0".to_string()], "the old list, at once");
+            }
+            release.store(true, Ordering::SeqCst);
+            assert_eq!(first.join().unwrap().0, vec!["v1".to_string()]);
+        });
+        assert_eq!(n(), 2, "one extra walk");
+    }
+
+    /// Only the last few folders are kept.
+    #[test]
+    fn only_a_few_folders_are_kept() {
+        let l = Listings::new();
+        for i in 0..10 {
+            l.get(Path::new(&format!("/r{i}")), Duration::from_secs(60), &|| Arc::new((Vec::new(), false)));
+        }
+        assert!(lock(&l.folders).len() <= LISTING_FOLDERS);
     }
 }

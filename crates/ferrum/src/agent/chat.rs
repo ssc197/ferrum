@@ -207,6 +207,10 @@ enum ActMark {
 #[derive(Default)]
 struct AtPopup {
     open: bool,
+    /// The input lost the focus while the popup was open: the next mirror closes its state.
+    lost: bool,
+    /// Rows the last paint had room for (at most [`AT_ROWS`]; fewer in a small panel).
+    fit: usize,
     start: usize,
     /// The first row shown.
     scroll: usize,
@@ -222,6 +226,13 @@ struct AtPopup {
     message: String,
     selected: usize,
     query: String,
+}
+
+/// The query of an `@` popup: the text between the `@` at byte `start` and the caret. `None`
+/// when that is not an `@` span any more (the `@` is gone or moved, the caret is not after it,
+/// a selection exists). Checked at every edit and again when a row is accepted.
+fn at_query(text: &str, start: usize, cursor: usize, no_selection: bool) -> Option<&str> {
+    (cursor > start && no_selection && text.get(start..start + 1) == Some("@")).then(|| text.get(start + 1..cursor)).flatten()
 }
 
 /// Rows the `@` popup shows at once (the list scrolls beyond).
@@ -480,6 +491,8 @@ impl ChatView {
     /// typed since), with its attachments.
     fn take_back(&mut self, wb: &mut Workbench) {
         let Some((text, attachments)) = wb.agent.send.restore.take() else { return };
+        // the text changes under the `@query` span
+        self.at_close(wb);
         let cur = self.input.text().to_string();
         if cur.trim().is_empty() {
             self.input.set_text(&text);
@@ -1786,7 +1799,7 @@ impl SidebarView for ChatView {
             Event::Scroll { delta, pos, .. } => {
                 // the wheel over the `@` popup scrolls its rows (not the conversation behind it)
                 if self.at.open && self.at.rect.is_some_and(|r| r.contains(*pos)) {
-                    let max = wb.agent.at.items.len().saturating_sub(AT_ROWS);
+                    let max = wb.agent.at.items.len().saturating_sub(self.at.fit.clamp(1, AT_ROWS));
                     self.at.scroll = if delta.y > 0.0 { (self.at.scroll + 1).min(max) } else { self.at.scroll.saturating_sub(1) };
                     cx.request_redraw();
                     return true;
@@ -2053,12 +2066,16 @@ impl SidebarView for ChatView {
                     // Send Now: into the running turn (or Stop, then send)
                     Key::Enter if mods.ctrl && !mods.shift && !mods.alt => {
                         submit_from_view_inner(self, wb, cx, None, true);
+                        // (the text is gone: the popup goes with it)
+                        self.at_edited(wb, cx);
                         cx.request_redraw();
                         true
                     }
                     Key::Enter if mods.shift => {
                         let r = self.input.event(&Event::TextInput("\n".into()), cx);
                         let _ = r;
+                        // a new line ends the word: the popup closes
+                        self.at_edited(wb, cx);
                         true
                     }
                     Key::Up if !mods.shift && self.input.selection().is_empty() && !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
@@ -2308,6 +2325,8 @@ impl ChatView {
     /// `before` is what preceded the typed text.
     fn at_typed(&mut self, wb: &mut Workbench, cx: &mut Cx, before: &str) {
         if !(before.is_empty() || before.ends_with(char::is_whitespace)) {
+            // a second `@` in the word (`@@`, `@foo@`): the query is the text since the first
+            self.at_edited(wb, cx);
             return;
         }
         let at = self.input.cursor().saturating_sub(1);
@@ -2336,10 +2355,7 @@ impl ChatView {
         if !self.at.open {
             return;
         }
-        let text = self.input.text();
-        let c = self.input.cursor();
-        let st = self.at.start;
-        let span = (c > st && text.get(st..st + 1) == Some("@") && self.input.selection().is_empty()).then(|| text.get(st + 1..c)).flatten();
+        let span = at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty());
         match span {
             Some(q) if !q.contains(char::is_whitespace) => {
                 let q = q.to_string();
@@ -2357,10 +2373,14 @@ impl ChatView {
     /// reference), by the rules of a drop.
     fn at_accept(&mut self, wb: &mut Workbench, cx: &mut Cx) {
         let Some(it) = wb.agent.at.items.get(wb.agent.at.selected).cloned() else { return };
-        let end = self.input.cursor();
-        if end >= self.at.start {
-            self.input.replace_range(self.at.start..end, "");
+        // the `@query` span is checked again now: text restored or inserted in front, a send, a
+        // moved caret all make it something else, and then nothing is deleted
+        if at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty()).is_none() {
+            self.at_close(wb);
+            cx.request_redraw();
+            return;
         }
+        self.input.replace_range(self.at.start..self.input.cursor(), "");
         self.at_close(wb);
         self.attach_paths(wb, &[PathBuf::from(&it.id)]);
         self.input.set_focused(true);
@@ -2372,8 +2392,13 @@ impl ChatView {
         if !self.at.open {
             return false;
         }
+        if at_query(self.input.text(), self.at.start, self.input.cursor(), self.input.selection().is_empty()).is_none() {
+            // the span is not there any more: the key is the input's
+            self.at_close(wb);
+            return false;
+        }
         let n = wb.agent.at.items.len();
-        let page = AT_ROWS.saturating_sub(1).max(1);
+        let page = self.at.fit.clamp(1, AT_ROWS).saturating_sub(1).max(1);
         match key {
             Key::Up if n > 0 => wb.agent.at.selected = wb.agent.at.selected.saturating_sub(1),
             Key::Down if n > 0 => wb.agent.at.selected = (wb.agent.at.selected + 1).min(n - 1),
@@ -2398,6 +2423,7 @@ impl ChatView {
             "message": self.at.message,
             "selected": self.at.selected,
             "scroll": self.at.scroll,
+            "fit": self.at.fit,
             "rect": self.at.rect.map(j),
             "inputRect": j(self.at.input_rect),
             "caret": j(self.at.caret),
@@ -2413,8 +2439,10 @@ impl ChatView {
         let Some((input_box, panel)) = self.at_anchor.take() else { return };
         if !self.at.open || !self.input.is_focused() {
             if self.at.open && !self.input.is_focused() {
-                // the input lost the focus: the popup goes with it (state closed at the next key)
+                // the input lost the focus: the popup goes with it (its list state is closed at the
+                // next mirror, which may change the workbench)
                 self.at.open = false;
+                self.at.lost = true;
             }
             return;
         }
@@ -2430,28 +2458,36 @@ impl ChatView {
         self.at.selected = sel;
         self.at.query = self.input.text().get(self.at.start + 1..self.input.cursor()).unwrap_or("").to_string();
         let row = m.px(24.0);
-        let n = items.len().min(AT_ROWS);
-        let rows = n.max(1);
-        let h = rows as f32 * row + m.px(4.0);
+        // a line under the rows says what the list is (still indexing, cut short, a failure)
+        let footer = usize::from(!items.is_empty() && !wb.agent.at.message.is_empty());
+        let mut rows = items.len().clamp(1, AT_ROWS);
+        let mut h = (rows + footer) as f32 * row + m.px(4.0);
         let w = m.px(420.0).min(panel.w - m.px(16.0)).max(m.px(160.0));
         let cx0 = if caret.w > 0.0 { caret.x } else { input_box.x };
         let x = cx0.min(panel.right() - m.px(8.0) - w).max(panel.x + m.px(8.0)).round();
         let anchor_top = if caret.h > 0.0 { caret.y.min(input_box.y) } else { input_box.y };
         let mut y = anchor_top - h - m.px(4.0);
         if y < panel.y + m.px(4.0) {
-            // no room above: under the input
+            // no room above: under the input, fewer rows when the panel ends before the box does
             y = input_box.bottom() + m.px(4.0);
+            let room = panel.bottom() - y - m.px(4.0);
+            if h > room {
+                rows = (((room - m.px(4.0)) / row).floor() as usize).saturating_sub(footer).clamp(1, rows);
+                h = (rows + footer) as f32 * row + m.px(4.0);
+            }
+            y = y.min(panel.bottom() - h - m.px(2.0)).max(panel.y);
         }
+        self.at.fit = rows;
         let r = Rect::new(x, y.round(), w, h);
         if sel != self.at.revealed {
             self.at.revealed = sel;
             if sel < self.at.scroll {
                 self.at.scroll = sel;
-            } else if sel >= self.at.scroll + AT_ROWS {
-                self.at.scroll = sel + 1 - AT_ROWS;
+            } else if sel >= self.at.scroll + rows {
+                self.at.scroll = sel + 1 - rows;
             }
         }
-        self.at.scroll = self.at.scroll.min(items.len().saturating_sub(AT_ROWS));
+        self.at.scroll = self.at.scroll.min(items.len().saturating_sub(rows));
         scene.push_layer();
         crate::view_kit::popup_box(scene, th, &m, r, m.px(6.0), th.menu_bg, th.menu_border, 1);
         self.at.rect = Some(r);
@@ -2460,7 +2496,7 @@ impl ChatView {
             let l = cx.text().shape(msg, FontId::UI, m.ui, th.text_subtle);
             scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y + m.px(2.0)), row);
         }
-        for (k, it) in items.iter().enumerate().skip(self.at.scroll).take(AT_ROWS) {
+        for (k, it) in items.iter().enumerate().skip(self.at.scroll).take(rows) {
             let y = r.y + m.px(2.0) + (k - self.at.scroll) as f32 * row;
             let rr = Rect::new(r.x + 1.0, y, r.w - 2.0, row);
             if k == sel {
@@ -2477,6 +2513,10 @@ impl ChatView {
                 scene.pop_clip();
             }
             self.at.hits.push((rr, k));
+        }
+        if footer == 1 {
+            let l = crate::view_kit::ellipsize(cx, &wb.agent.at.message, FontId::UI, m.ui_small, r.w - m.px(16.0), th.text_subtle);
+            scene.draw_text_line(&l, Point::new(r.x + m.px(8.0), r.y + m.px(2.0) + rows as f32 * row), row);
         }
         scene.pop_layer();
         self.covers.push((self.acts.len(), r));
@@ -2666,6 +2706,10 @@ impl ChatView {
 
     /// Mirror of the view for dump-state.
     fn mirror(&mut self, wb: &mut Workbench, welcome: Option<&super::welcome::Screen>) {
+        if std::mem::take(&mut self.at.lost) {
+            // the input lost the focus: the popup's list state (and its walk) goes too
+            at_files::close_popup(wb);
+        }
         wb.agent.view_state = json!({
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
@@ -5375,5 +5419,30 @@ mod tests {
         let t = format!("Writes: {root}{sep}a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`{root}{sep}c.rs`)");
         let s = super::shorten_paths(&t, &root);
         assert_eq!(s, format!("Writes: a.rs and {sep}tmp{sep}x{root}{sep}b.rs (`c.rs`)"));
+    }
+}
+
+#[cfg(test)]
+mod at_query_tests {
+    use super::at_query;
+
+    /// The `@query` span is judged again at accept time: text restored or inserted in front, a
+    /// moved caret or a selection make it something else, and then nothing is deleted.
+    #[test]
+    fn the_at_span_is_checked_again_before_anything_is_deleted() {
+        assert_eq!(at_query("@a.t", 0, 4, true), Some("a.t"));
+        assert_eq!(at_query("hi @a.t", 3, 7, true), Some("a.t"));
+        // restored text put in front (`take_back`): the `@` is not at `start` any more
+        assert_eq!(at_query("old message\n@a.t", 0, 16, true), None);
+        // the caret is before or at the `@`
+        assert_eq!(at_query("hi @a.t", 3, 3, true), None);
+        assert_eq!(at_query("hi @a.t", 3, 1, true), None);
+        // a selection
+        assert_eq!(at_query("@a.t", 0, 4, false), None);
+        // the text was cleared (a send), or shortened below the span
+        assert_eq!(at_query("", 3, 0, true), None);
+        assert_eq!(at_query("hi", 3, 2, true), None);
+        // a multi-byte char at `start` is not a boundary panic
+        assert_eq!(at_query("h\u{e9}llo", 2, 4, true), None);
     }
 }

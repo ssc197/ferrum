@@ -182,11 +182,29 @@ pub struct Tree {
 }
 
 pub fn list_tree(dir: &Path, max: usize, deadline: std::time::Instant, cancelled: &dyn Fn() -> bool) -> Tree {
+    list_tree_progress(dir, max, deadline, cancelled, &mut |_| {})
+}
+
+/// Entries of the first batch `list_tree_progress` reports; each later report comes at four times
+/// the entries of the one before (the copies cost the walk twice its size at most).
+pub const FIRST_BATCH: usize = 1_000;
+
+/// [`list_tree`] that also hands `progress` the entries so far (`truncated` set) at
+/// [`FIRST_BATCH`] entries and then at every fourfold: a slow folder (a network share) shows
+/// its first rows while the walk goes on.
+pub fn list_tree_progress(dir: &Path, max: usize, deadline: std::time::Instant, cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(&Tree)) -> Tree {
     let mut t = Tree { files: Vec::new(), dirs: Vec::new(), truncated: false };
+    let mut next = FIRST_BATCH;
     for e in walker(dir, None).build() {
         if cancelled() {
             t.truncated = true;
             break;
+        }
+        if t.files.len() + t.dirs.len() >= next {
+            next *= 4;
+            t.truncated = true;
+            progress(&t);
+            t.truncated = false;
         }
         let Ok(e) = e else { continue };
         if e.depth() == 0 {
@@ -910,5 +928,36 @@ mod tests {
             f.inner.index.read().map(|i| i.overlay_size() == 0 && i.len() == 0).unwrap_or(false)
         }));
         assert_eq!(f.file_count(), 0);
+    }
+
+    /// A walk reports its first rows early (at [`FIRST_BATCH`] entries, then at every fourfold) and
+    /// stops at once when cancelled: a slow folder shows rows while it is still listed, and a closed
+    /// popup stops its walk.
+    #[test]
+    fn list_tree_progress_reports_early_batches_and_stops_when_cancelled() {
+        let d = tempfile::tempdir().unwrap();
+        let r = ferrum_platform::paths::canonicalize(d.path()).unwrap();
+        for i in 0..(FIRST_BATCH * 4 + 300) {
+            fs::write(r.join(format!("f{i:05}.txt")), "").unwrap();
+        }
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut seen = Vec::new();
+        let whole = list_tree_progress(&r, 1_000_000, far, &|| false, &mut |t| seen.push((t.files.len() + t.dirs.len(), t.truncated)));
+        assert_eq!(whole.files.len(), FIRST_BATCH * 4 + 300);
+        assert!(!whole.truncated);
+        assert_eq!(seen.len(), 2, "at 1 000 and at 4 000 entries: {seen:?}");
+        assert!(seen.iter().all(|(n, partial)| *partial && *n >= FIRST_BATCH), "{seen:?}");
+        assert!(seen[0].0 < seen[1].0);
+        // cancelled after the first batch: the walk stops there, marked cut
+        let calls = std::cell::Cell::new(0);
+        let cut = list_tree_progress(
+            &r,
+            1_000_000,
+            far,
+            &|| {
+            calls.set(calls.get() + 1);
+            calls.get() > FIRST_BATCH + 10
+        }, &mut |_| {});
+        assert!(cut.truncated && cut.files.len() < FIRST_BATCH * 2, "{}", cut.files.len());
     }
 }

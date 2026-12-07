@@ -732,3 +732,24 @@ fn agent_paths_honours_ignore_rules_and_never_runs_git() {
     drop(h);
     t.e.finish();
 }
+
+/// The server's cap: a folder of more than 20 000 files answers 20 000 at most however
+/// many the client asks for, and says there is more, so the popup narrows by asking per query.
+#[test]
+fn agent_paths_answers_at_most_twenty_thousand_and_says_there_is_more() {
+    let t = setup();
+    std::fs::create_dir_all(t.ws.join("many")).unwrap();
+    for i in 0..20_050 {
+        std::fs::write(t.ws.join(format!("many/f{i:05}.txt")), "").unwrap();
+    }
+    std::fs::write(t.ws.join("needle.rs"), "x").unwrap();
+    let h = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), true);
+    let (all, more) = h.paths("", 1_000_000).unwrap();
+    assert_eq!(all.len(), 20_000, "capped");
+    assert!(more);
+    // a query still finds a file the capped list does not hold
+    let (found, _) = h.paths("needle", 400).unwrap();
+    assert_eq!(found.first().map(String::as_str), Some("needle.rs"), "{found:?}");
+    drop(h);
+    t.e.finish();
+}

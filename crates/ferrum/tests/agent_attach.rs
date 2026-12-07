@@ -384,8 +384,12 @@ fn the_plus_icon_opens_the_system_file_dialog_and_attaches_the_chosen_files() {
     let (a, b, env) = (e.ws.join("a.txt"), e.ws.join("b.txt"), e.ws.join(".env"));
     let (a, b, env) = if remote() { (unc(&a), unc(&b), unc(&env)) } else { (a.display().to_string(), b.display().to_string(), env.display().to_string()) };
     let other = "\\\\server\\share\\x.txt";
+    // A Windows file chosen in a WSL window follows the rule of a drop (the
+    // stricter one): a small text file's content is attached, anything else is refused; the plus
+    // icon no longer makes a `/mnt/c/...` reference of it
+    let windows = "C:\\Users\\me\\n.txt";
     let s = format!(
-        "{OPEN_CLAUDE}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\n{}dialog cancel\nsettle\n{}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\ndialog pick {a} {b} {env} {other}\nsettle\n{}",
+        "{OPEN_CLAUDE}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\n{}dialog cancel\nsettle\n{}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\ndialog pick {a} {b} {env} {other} {windows}\nsettle\n{}",
         dump(&e, "open.json"),
         dump(&e, "cancelled.json"),
         dump(&e, "done.json")
@@ -406,7 +410,10 @@ fn the_plus_icon_opens_the_system_file_dialog_and_attaches_the_chosen_files() {
     let extras = d["agent"]["extras"].to_string();
     assert!(extras.contains(".env was not attached: it looks like it holds secrets"), "{extras}");
     if remote() {
-        assert!(extras.contains("x.txt was not attached: it is not a file of"), "{extras}");
+        // The drop rule's sentence (it was "it is not a file of ...")
+        assert!(extras.contains("x.txt was not attached: the agent runs in"), "{extras}");
+        assert!(extras.contains("n.txt was not attached: the agent runs in"), "{extras}");
+        assert!(!view(&d)["attachmentKinds"].to_string().contains("/mnt/c"), "no /mnt/c reference: {}", view(&d)["attachmentKinds"]);
     }
 }
 
@@ -576,4 +583,120 @@ fn at_popup_wheel_scrolls_hover_selects_and_a_click_on_a_row_accepts() {
     assert_eq!(view(&c)["attachments"].as_array().map(Vec::len), Some(1), "a click on a row accepts it: {}", view(&c));
     assert_eq!(at(&c)["open"], false);
     assert!(user_messages(&e).is_empty(), "nothing under the popup was pressed");
+}
+
+// ---- the span is checked again, the list is reused and stopped, small panels ----
+
+/// `run` with extra environment of the client (test hooks), a remote host or not.
+fn run_env(e: &Env, script: &str, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    if remote() { run_remote(e, script, args, env) } else { run_local_env(e, script, args, env) }
+}
+
+/// Ctrl+Enter (Send Now) with the popup open sends the text and the popup goes with it: it is not
+/// left painted over the empty input to attach a row to the next message.
+#[test]
+fn at_popup_closes_when_the_message_is_sent_with_ctrl_enter() {
+    let e = claude_env();
+    let s = format!(
+        "{OPEN_CLAUDE}type @a.t\nwait-for 5000 /agent/view/at/items/0 == \"a.txt\"\nkey ctrl+enter\nwait-for 20000 /agent/conns/0/turns/0/running == false\nsettle\n{}type next\nkey enter\nwait-for 20000 /agent/conns/0/turns/1/running == false\n{}",
+        dump(&e, "sent.json"),
+        dump(&e, "next.json")
+    );
+    ok(&e, &s);
+    let d = state(&e, "sent.json");
+    assert_eq!(at(&d)["open"], false, "the popup closed with the send: {}", at(&d));
+    assert_eq!(view(&d)["input"], "");
+    assert_eq!(d["agent"]["attach"]["active"], false, "its list state is closed too");
+    let n = state(&e, "next.json");
+    assert_eq!(view(&n)["attachments"], json!([]), "nothing is attached to the next message");
+    assert_eq!(user_messages(&e).len(), 2);
+}
+
+/// Shift+Enter (a new line) ends the word: the popup closes and the text stays.
+#[test]
+fn at_popup_closes_on_shift_enter() {
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}type @a.t\nwait-for 5000 /agent/view/at/items/0 == \"a.txt\"\nkey shift+enter\nsettle\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    assert_eq!(at(&d)["open"], false, "{}", at(&d));
+    assert_eq!(view(&d)["input"], "@a.t\n");
+    assert!(view(&d)["attachments"].as_array().unwrap().is_empty());
+}
+
+/// A second `@` in the word (key repeat, `@foo@`) refreshes the query instead of leaving it stale.
+#[test]
+fn a_second_at_in_the_word_refreshes_the_query() {
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}type @a\nwait-for 5000 /agent/view/at/items contains \"a.txt\"\ntype @\nwait-for 5000 /agent/view/at/message == \"No matching files\"\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    assert_eq!(at(&d)["query"], "a@", "{}", at(&d));
+    assert_eq!(view(&d)["input"], "@a@");
+}
+
+/// The input losing the focus closes the popup and its list state (and stops its walk).
+#[test]
+fn at_popup_state_is_closed_when_the_input_loses_the_focus() {
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}type @a\nwait-for 5000 /agent/view/at/items contains \"a.txt\"\ncmd workbench.action.focusActiveEditorGroup\nsettle\nwait-for 5000 /agent/attach/active == false\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    assert_eq!(at(&d)["open"], false);
+    assert_eq!(d["agent"]["attach"]["active"], false, "{}", d["agent"]["attach"]);
+    assert_eq!(d["agent"]["attach"]["cancelled"], true, "its walk was told to stop");
+}
+
+/// Esc and `@` again does not walk the folder again while the last list is fresh, and a close stops
+/// the walk in progress.
+#[test]
+fn at_popup_reuses_the_finished_list_and_cancels_on_close() {
+    let e = claude_env();
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 5000 /agent/view/at/items contains \"a.txt\"\nkey escape\nsettle\n{}key space\ntype @\nwait-for 5000 /agent/view/at/open == true\nwait-for 5000 /agent/view/at/items contains \"a.txt\"\n{}",
+        dump(&e, "closed.json"),
+        dump(&e, "again.json")
+    );
+    let (code, out) = run_env(&e, &s, &[&p(&e.ws)], &[("FERRUM_TEST_AT_FRESH_MS", "600000")]);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "closed.json");
+    assert_eq!(c["agent"]["attach"]["cancelled"], true, "closing stops the walk");
+    assert_eq!(c["agent"]["attach"]["walks"], 1);
+    let a = state(&e, "again.json");
+    assert_eq!(a["agent"]["attach"]["walks"], 1, "the finished list was reused: no second walk: {}", a["agent"]["attach"]);
+    assert_eq!(a["agent"]["attach"]["cancelled"], false);
+}
+
+/// A small panel: the popup stays inside it (fewer rows), above or below the input.
+#[test]
+fn at_popup_stays_inside_a_small_panel() {
+    let e = claude_env();
+    for i in 0..14 {
+        std::fs::write(e.ws.join(format!("f{i:02}.txt")), "x\n").unwrap();
+    }
+    let s = format!("{OPEN_CLAUDE}resize 700 300\nsettle\ntype @f\nwait-for 5000 /agent/view/at/items/13 == \"f13.txt\"\nsettle\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    let d = state(&e, "d.json");
+    let (pop, aux) = (rect4(&at(&d)["rect"]), rect4(&d["rects"]["aux"]));
+    assert!(pop[1] >= aux[1] - 0.5 && pop[1] + pop[3] <= aux[1] + aux[3] + 0.5, "popup {pop:?} inside the panel {aux:?}");
+    assert!(at(&d)["fit"].as_u64().unwrap() >= 1, "{}", at(&d));
+}
+
+/// A window without a folder: `@` opens the popup and says what is missing (it does not open the
+/// centred list of open files).
+#[test]
+fn at_without_a_folder_says_so_in_the_popup() {
+    if remote() {
+        // (a remote window always has a folder)
+        return;
+    }
+    let e = claude_env();
+    // (Agent Mode's chat without a project: the window has no folder, the chat has its input)
+    let s = format!("cmd ferrum.agentMode.test.newChatNoProject\ncmd workbench.action.chat.open\nwait-for 30000 /agent/availKind/claude-code != \"detecting\"\nsettle\ntype @\nwait-for 5000 /agent/view/at/open == true\nsettle\n{}", dump(&e, "d.json"));
+    let (scratch, xdg) = (e.root.join("scratch"), e.root.join("xdg"));
+    let (code, out) = run_local_env(&e, &s, &[], &[("FERRUM_SCRATCH_DIR", &p(&scratch)), ("XDG_DATA_HOME", &p(&xdg))]);
+    assert_eq!(code, 0, "{out}");
+    let d = state(&e, "d.json");
+    assert_eq!(at(&d)["message"], "Open a folder to mention files", "{}", at(&d));
+    assert!(d["quickInput"].is_null(), "not the centred list: {}", d["quickInput"]);
 }

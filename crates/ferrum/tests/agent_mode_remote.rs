@@ -657,3 +657,28 @@ fn remote_at_is_a_popup_at_the_input_fed_by_the_server() {
     assert_eq!(old["agent"]["view"]["at"]["open"], false);
     assert!(!old["quickInput"].is_null(), "the pick: {}", old["quickInput"]);
 }
+
+/// A remote folder too long to list whole: the first list is cut and the popup says so;
+/// a query is then narrowed by the server, one question at a time; a server that cannot answer
+/// is stated, never silent. (The cut is a test hook: 3 files, not 20 000.)
+#[test]
+fn remote_at_in_a_long_folder_says_it_is_cut_and_asks_the_server_per_query() {
+    let e = env_claude(true, json!({"turns": []}));
+    for i in 0..10 {
+        std::fs::write(e.ws.join(format!("f{i}.rs")), "x\n").unwrap();
+    }
+    std::fs::write(e.ws.join("zebra.md"), "x\n").unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 15000 /agent/view/at/message == \"Showing the first 3; type to narrow\"\n{}type zeb\nwait-for 15000 /agent/view/at/items/0 == \"zebra.md\"\n{}",
+        dump(&e, "cut.json"),
+        dump(&e, "asked.json"),
+    );
+    let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], &[("FERRUM_TEST_AT_LIST_CAP", "3")]);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "cut.json");
+    assert_eq!(c["agent"]["view"]["at"]["items"].as_array().unwrap().len(), 3, "the first 3: {}", c["agent"]["view"]["at"]);
+    assert_eq!(c["agent"]["attach"]["asks"], 0, "the empty query asks nothing more");
+    let a = state(&e, "asked.json");
+    assert!(a["agent"]["attach"]["asks"].as_u64().unwrap() >= 1, "the server narrowed it: {}", a["agent"]["attach"]);
+    assert!(a["agent"]["attach"]["asks"].as_u64().unwrap() <= 3, "one question at a time, the newest wins: {}", a["agent"]["attach"]);
+}

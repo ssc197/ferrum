@@ -264,7 +264,7 @@ mod tests {
         let root = p("C:\\w");
         let f = PathRules::Windows.join(&root, "src/main.rs");
         assert!(f.to_string_lossy().starts_with("C:\\w\\src"), "{f:?}");
-        assert_eq!(parent_dirs(PathRules::Windows, &root, &[f.clone()]), vec![p("C:\\w\\src")]);
+        assert_eq!(parent_dirs(PathRules::Windows, &root, std::slice::from_ref(&f)), vec![p("C:\\w\\src")]);
         assert_eq!(item(PathRules::Windows, &root, &f).description, "src");
     }
 }
