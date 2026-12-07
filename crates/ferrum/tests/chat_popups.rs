@@ -201,6 +201,47 @@ fn a_click_on_the_popup_row_accepts_it_and_presses_nothing_under_it() {
     assert!(st["chat"]["transcript"]["selection"].is_null(), "no selection under the popup");
 }
 
+/// A waiting permission card keeps its place on screen while the text above it is laid out (the
+/// the product side of the race the popup-row test used to wait out). The layout budget is made tiny
+/// (a test hook), so each frame lays out a little more and the text above the card grows frame by
+/// frame: the card used to be held at one absolute scroll and drifted down under the message box,
+/// its Allow button with it. Now it stays where it was, and what the conversation registers never
+/// lies outside the conversation's rectangle.
+#[test]
+fn a_waiting_card_keeps_its_place_while_the_layout_catches_up_and_its_buttons_stay_in_the_conversation() {
+    let e = long_env();
+    let mut s = format!("{OPEN_CLAUDE}{HELLO}wait-for 20000 /agent/cards >= 1\nsettle\n");
+    for i in 0..14 {
+        s.push_str(&format!("advance 150\nsettle\n{}", dump(&e, &format!("s{i}.json"))));
+    }
+    let wh = "900x720";
+    let (code, out) = run_local_env(&e, &s, &[&p(&e.ws), "--size", wh, "--scale", "1"], &[("FERRUM_TEST_CHAT_LAYOUT_BUDGET_NS", "20000")]);
+    assert_eq!(code, 0, "{out}");
+    let mut allow_y: Vec<f64> = Vec::new();
+    let mut behind: Vec<f64> = Vec::new();
+    for i in 0..14 {
+        let st = state(&e, &format!("s{i}.json"));
+        let tr = rect(&st["agent"]["view"]["transcriptRect"]);
+        let acts = st["agent"]["view"]["acts"].as_array().unwrap();
+        for a in acts.iter().filter(|a| a["act"].as_str().unwrap().contains("AllowOnce")) {
+            let r = rect(&a["rect"]);
+            assert!(r[1] >= tr[1] - 0.5 && r[1] + r[3] <= tr[1] + tr[3] + 0.5, "step {i}: Allow {r:?} lies outside the conversation {tr:?}");
+            allow_y.push(r[1]);
+        }
+        behind.push(f(&st["agent"]["chatBehind"]));
+    }
+    assert!(behind[0] > behind[behind.len() - 1], "the layout caught up while the card waited (else this tests nothing): {behind:?}");
+    if allow_y.len() < 3 {
+        for i in [0usize, 3, 13] {
+            let v = &state(&e, &format!("s{i}.json"))["agent"]["view"];
+            eprintln!("step {i}: scroll {} content {} tr {} behind {} cards {} acts {}", v["scroll"], v["contentHeight"], v["transcriptRect"], behind[i], v["cards"], v["acts"].as_array().unwrap().iter().map(|a| a["act"].to_string()).collect::<Vec<_>>().join(","));
+        }
+    }
+    assert!(allow_y.len() >= 3, "the card's Allow was on screen: {allow_y:?}");
+    let (lo, hi) = allow_y.iter().fold((f64::MAX, f64::MIN), |(l, h), y| (l.min(*y), h.max(*y)));
+    assert!(hi - lo <= 1.0, "the card stayed where it was while the text above it grew: {allow_y:?} (behind {behind:?})");
+}
+
 #[test]
 fn the_popup_owns_its_whole_area_borders_and_gaps_included() {
     let e = long_env();

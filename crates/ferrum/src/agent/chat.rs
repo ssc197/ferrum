@@ -260,6 +260,9 @@ pub struct ChatView {
     covers: Vec<(usize, Rect)>,
     scroll: f32,
     stick_bottom: bool,
+    /// While a permission card is held: (the scroll as the last paint left it, the card's top as an
+    /// offset from the conversation's top then).
+    hold_anchor: Option<(f32, f32)>,
     content_h: f32,
     transcript_rect: Rect,
     acts: Vec<(Rect, Act)>,
@@ -411,6 +414,7 @@ impl ChatView {
             input,
             scroll: 0.0,
             stick_bottom: true,
+            hold_anchor: None,
             content_h: 0.0,
             transcript_rect: Rect::ZERO,
             acts: Vec::new(),
@@ -2714,6 +2718,7 @@ impl ChatView {
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
             "at": self.at_dump(),
+            "transcriptRect": [self.transcript_rect.x, self.transcript_rect.y, self.transcript_rect.w, self.transcript_rect.h],
             "input": self.input.text(),
             "inputSelection": self.input_selection(),
             "attachmentKinds": self.attachments.iter().map(|a| json!({"label": a.label, "path": a.path.display().to_string(), "dir": a.dir, "outside": a.outside, "image": a.image.as_ref().map(|i| json!({"mime": i.mime, "bytes": i.bytes.len(), "thumb": i.thumb.as_ref().map(|t| [t.width(), t.height()])})), "content": a.text.is_some()})).collect::<Vec<_>>(),
@@ -3504,7 +3509,9 @@ impl ChatView {
             self.layout_due = false;
             self.shown_items = Some((sid.clone(), sess.transcript.len()));
         }
-        self.deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + CHAT_LAYOUT_BUDGET_NS);
+        // (a test hook makes the budget tiny, so a run can watch the layout catch up frame by frame)
+        let budget = if wb.commands.test_mode { std::env::var("FERRUM_TEST_CHAT_LAYOUT_BUDGET_NS").ok().and_then(|v| v.parse().ok()).unwrap_or(CHAT_LAYOUT_BUDGET_NS) } else { CHAT_LAYOUT_BUDGET_NS };
+        self.deadline = ferrum_platform::process::thread_cpu_ns().map(|t| t + budget);
         let n_items = self.shown_items.as_ref().map_or(sess.transcript.len(), |(_, n)| (*n).min(sess.transcript.len()));
         let mut rows: Vec<Row> = Vec::new();
         if wb.agent.catchup.is_some() {
@@ -3708,7 +3715,20 @@ impl ChatView {
         if self.stick_bottom && !hold {
             self.scroll = max;
         }
+        // The hold keeps the card where it is ON SCREEN, not at an absolute scroll: the text above
+        // it is laid out in budgeted frames and grows as they catch up, which would push a card
+        // that is held at one absolute position down under the message box.
+        let card_top: Option<f32> = rows.iter().position(|r| matches!(r, Row::Extra(Extra::Card(pid)) if wb.agent.cards.get(pid).is_some_and(|c| c.answer.is_none()))).map(|pi| heights[..pi].iter().sum());
+        let top = m.px(18.0);
+        if let (true, Some(above), Some((was, shown_at))) = (hold, card_top, self.hold_anchor)
+            && was == self.scroll
+        {
+            // (a scroll the user made since is not undone)
+            self.scroll = top + above - shown_at;
+        }
         self.scroll = self.scroll.clamp(0.0, max);
+        // (recorded while a card is not held yet too: the frame that holds it starts from there)
+        self.hold_anchor = card_top.map(|above| (self.scroll, top + above - self.scroll));
         let mut y = tr.y + m.px(18.0) - self.scroll;
         let x = tr.x + pad;
         self.shown_cards.clear();
@@ -3717,6 +3737,7 @@ impl ChatView {
         self.card_seen.retain(|id, _| wb.agent.cards.get(id).is_some_and(|c| c.answer.is_none()));
         let mut newly_shown: Vec<CardId> = Vec::new();
         let mut rearm: Vec<CardId> = Vec::new();
+        let acts_from = self.acts.len();
         for (ri, r) in rows.iter().enumerate() {
             let h = heights[ri];
             let visible = y + h >= tr.y && y <= tr.bottom();
@@ -3958,6 +3979,27 @@ impl ChatView {
                 }
             }
             y += h;
+        }
+        // what the conversation registers is hit only inside the conversation's rectangle: a row
+        // that is partly or (by a card's position) wholly below it never presses what lies there
+        // (the message box)
+        let mut kept = Vec::new();
+        for (r, _) in &mut self.acts[acts_from..] {
+            let c = r.intersect(&tr);
+            kept.push(!c.is_empty());
+            if !c.is_empty() {
+                *r = c;
+            }
+        }
+        if kept.iter().any(|k| !k) {
+            for (at, _) in &mut self.covers {
+                if *at > acts_from {
+                    let inside = (*at - acts_from).min(kept.len());
+                    *at = acts_from + kept[..inside].iter().filter(|k| **k).count() + (*at - acts_from - inside);
+                }
+            }
+            let tail: Vec<_> = self.acts.drain(acts_from..).zip(kept).filter(|(_, k)| *k).map(|(a, _)| a).collect();
+            self.acts.extend(tail);
         }
         wb.agent.chat_behind = behind;
         if behind == 0
