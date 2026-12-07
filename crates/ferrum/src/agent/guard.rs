@@ -116,13 +116,36 @@ pub(crate) fn load_decision(name: &str) -> Option<String> {
     Some(v.get("decisions")?.get(name)?.as_str()?.to_string())
 }
 
-fn store_decision(name: &str, key: &str) -> std::io::Result<()> {
+/// The level bound the folder's remembered decision was made with (its search of nested
+/// instruction files ran out of time: `project_config::WalkCache`), if any.
+pub(crate) fn load_levels(name: &str) -> Option<usize> {
+    let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
+    let text = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("levels")?.get(name)?.as_u64().map(|l| l as usize)
+}
+
+/// Remember the decision `key` for folder `name`, with the level bound its scan covered
+/// (`levels`: the next run of the app searches the same part, see `load_levels`).
+fn store_decision(name: &str, key: &str, levels: Option<usize>) -> std::io::Result<()> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let mut v: Value = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
     if !v.get("decisions").is_some_and(Value::is_object) {
         v["decisions"] = json!({});
     }
     v["decisions"][name] = json!(key);
+    if !v.get("levels").is_some_and(Value::is_object) {
+        v["levels"] = json!({});
+    }
+    match (levels, v["levels"].as_object_mut()) {
+        (Some(l), Some(m)) => {
+            m.insert(name.to_string(), json!(l));
+        }
+        (None, Some(m)) => {
+            m.remove(name);
+        }
+        _ => {}
+    }
     let f = decisions_file();
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
@@ -274,6 +297,15 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         return Err(format!("{GATE_PENDING}."));
     }
     if g.job.is_none() {
+        // a decision remembered from an earlier run of the app about a folder too slow to
+        // search fully: this run searches the same part (else its first search would reach
+        // another part in its time and ask again after every start of the app)
+        if !super::hostfs::folder_is_remote(wb)
+            && !wb.agent.walks.has(&root)
+            && let Some(l) = load_levels(&decision)
+        {
+            wb.agent.walks.seed_levels(&root, l);
+        }
         let (tx, rx) = unbounded();
         let waker = wb.waker.clone();
         let r = root.clone();
@@ -604,6 +636,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
         if program.is_empty() { "" } else { "\n\n" }
     );
     let key = cfg.key;
+    let levels = cfg.searched_levels;
     let r2 = root.clone();
     let (mut message, mut summary) = gate_summary(&name, family, &cfg, verified);
     if scratch {
@@ -641,7 +674,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             let sel = id.clone();
             if choice == 0 {
                 if let Some(k) = key
-                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k))
+                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k), levels)
                 {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
@@ -1199,6 +1232,20 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
     }
 }
 
+/// The chat's notice for a prompt the configuration check held back (`e`: the gate's
+/// refusal, `SpawnGate::refusal_for`): says WHY it asks again, a limitation of the check or
+/// a change.
+pub fn held_back_notice(e: &str) -> String {
+    let why = if e.contains(project_config::GATE_UNCHECKED) {
+        " because it could not check all of this folder's agent configuration (the dialog names what), and a decision about a configuration it could not check is not remembered"
+    } else if e.contains(project_config::GATE_DIFFERS) {
+        " because a file the dialog covers changed since you accepted it"
+    } else {
+        ""
+    };
+    format!("Ferrum could not confirm that this folder's agent configuration is the one you accepted, so it asks you again{why}. Your message is sent once you choose Start Agent.")
+}
+
 /// Poll the snapshot job, start due after-snapshots. Returns the delay until the next due
 /// one (for a timer), if any.
 pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
@@ -1229,7 +1276,7 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         wb.agent.scans.held = None;
         wb.agent.scans.ready_before = None;
         log::info!("prompt of {id} held back by the configuration gate: {e}");
-        super::push_extra(wb, &id, super::Extra::Notice("Ferrum could not confirm that this folder's agent configuration is the one you accepted, so it asks you again. Your message is sent once you choose Start Agent.".into()));
+        super::push_extra(wb, &id, super::Extra::Notice(held_back_notice(&e)));
         regate(wb, &id, Some((text, blocks)));
     }
     // the last complete snapshot of a folder whose changes are not reported (see
@@ -1435,6 +1482,30 @@ mod tests {
         let (_, s) = gate_summary("Claude Code", Family::ClaudeBridgeProject, &two, Some(true));
         let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
         assert!(b.contains(&format!("Could not check 2 items: {big}, and 1 more (Show Details)").as_str()), "{b:?}");
+    }
+
+    /// A folder too large or slow to search fully asked
+    /// before every message. Its dialog says what was not checked and that the decision is
+    /// remembered for the part checked; a prompt held back says WHY it asks again (a
+    /// limitation of the check, or a change).
+    #[test]
+    fn a_bounded_search_and_a_held_back_prompt_say_why() {
+        let cfg = ProjectConfig {
+            findings: vec![found(".claude/settings.json", Kind::ClaudeSettings), found("packages/a/CLAUDE.md", Kind::ClaudeInstructions)],
+            key: Some([3; 32]),
+            walk_stopped: Some(project_config::levels_note(3)),
+            searched_levels: Some(3),
+            ..Default::default()
+        };
+        let (_, s) = gate_summary("Claude Code", Family::ClaudeBridgeProject, &cfg, Some(true));
+        let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(b.iter().any(|l| l.starts_with("Could not check: ") && l.contains("3 levels down") && l.contains("were not checked")), "{b:?}");
+        assert_eq!(s.footer, "Ferrum asks again only if these files change.");
+        let unchecked = held_back_notice(&SpawnGate::refusal_for(&ProjectConfig { failures: vec!["x is too big to check".into()], ..Default::default() }, Some([1; 32])));
+        assert!(unchecked.contains("asks you again because it could not check all of this folder's agent configuration"), "{unchecked}");
+        let changed = held_back_notice(&SpawnGate::refusal_for(&ProjectConfig { key: Some([2; 32]), ..Default::default() }, Some([1; 32])));
+        assert!(changed.contains("asks you again because a file the dialog covers changed since you accepted it"), "{changed}");
+        assert!(held_back_notice(&SpawnGate::refusal()).contains("so it asks you again. Your message"));
     }
 }
 
