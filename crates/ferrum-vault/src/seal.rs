@@ -3,7 +3,8 @@
 //! `vault.bin`'s authenticated plaintext carries a copy of what decides where a key goes and
 //! what an agent may do: every template as the user last saved or confirmed it (through
 //! [`sealable`]), each instance's label, base URL, variables and plain values, the folder
-//! switches and read grants, and the SHA-256 of each CA file. The plain files
+//! switches and read grants (each grant with the instances it was given for), and the SHA-256
+//! of each CA file. The plain files
 //! (`connections.json`, `folders.json`) are for display and for the forms; agents and
 //! key-bearing calls are judged against the copy only.
 //!
@@ -27,6 +28,7 @@ use serde_json::{Map, Value};
 use crate::model::{Connections, FolderState, Folders, Instance, LastTest, Limits, MAX_FOLDERS, OpenApiRef, Reads, Reference, Template};
 use crate::openapi::sha256_hex;
 use crate::secret::Bound;
+use crate::vault_file::{Change, VaultFile, VaultFileError};
 
 /// The largest CA file read (larger is refused, never cut).
 pub const MAX_CA_FILE: u64 = 1024 * 1024;
@@ -49,6 +51,20 @@ pub const CONFIRM_ONCE: &str = "Confirm your connections for agents";
 pub const CONFIRM_ONCE_NOW: &str = "Ferrum now protects these settings. Review and confirm them once.";
 /// The `now` of the row that sums up the rows past the list's bounds.
 pub const NOT_SHOWN: &str = "not shown: Confirm leaves them unconfirmed and removes their switches and grants";
+/// The field text of the row that comes FIRST in the list while `connections.json` or
+/// `folders.json` cannot be read (`<file> could not be read`, [`unreadable_row`]; its `now`
+/// says why). Changed: Confirm cannot succeed then, Restore can. The rest
+/// of the list is built against an empty model of that file, never the last one read.
+pub const UNREADABLE_ROW: &str = "could not be read";
+/// The field text of the row of a `folders.json` that is not there while the copy holds a
+/// switch or a read grant (`folders.json is missing`, [`missing_row`]): changed, its `now`
+/// counts what is off for agents meanwhile. A missing file is never read as "every switch off".
+pub const MISSING_ROW: &str = "is missing";
+/// The field text of the row of `connections.json` saying Vault in Agent Mode is on while the
+/// copy says off: pushed FIRST by [`drift_list`], changed, `was` "off" and
+/// `now` "on" (the plain values; what Confirm and Restore do is the app's fixed text: both end
+/// with it off). A copy on with the file off has no row (the open adopts the off).
+pub const AGENT_MODE_ROW: &str = "Vault in Agent Mode";
 /// The `now` of the one row of a `folders.json` entry over a bound (see `model::MAX_FOLDERS`).
 pub const OUTSIDE_REMOVED: &str = "added outside Ferrum; will be removed";
 
@@ -63,9 +79,21 @@ pub struct Sealed {
     /// Reference (as text) → its sealed fields.
     #[serde(default)]
     pub instances: BTreeMap<String, SealedInstance>,
+    /// Vault in Agent Mode: the user's choice to let chats
+    /// of Agent Mode windows on a trusted project folder use the connections on for that folder.
+    /// Off by default, and absent (off) in every copy written before it. On only where
+    /// `connections.json` says on too ([`agent_mode_on`]).
+    #[serde(default)]
+    pub agent_mode: bool,
     /// Folder key → its switches and read grants.
     #[serde(default)]
     pub folders: BTreeMap<String, FolderSeal>,
+    /// Reference (as text) → the normalised bound its keys had when their previous values were
+    /// stored. Restore Previous Keys refuses an instance whose
+    /// entry is missing (a vault written before this was recorded) or is not its bound now.
+    /// Written in the same vault write as the keys; outside every digest of a form.
+    #[serde(default)]
+    pub prev_bounds: BTreeMap<String, String>,
     /// CA path → SHA-256 (hex) of its bytes when sealed.
     #[serde(default)]
     pub ca: BTreeMap<String, String>,
@@ -103,6 +131,14 @@ impl SealedInstance {
 pub struct FolderSeal {
     #[serde(default)]
     pub on: Vec<String>,
+    /// Read grant pattern → the references (as text) of the sealed instances it covered when the
+    /// through an instance not in the list asks on a card, as if there were no grant, until the
+    /// user gives the grant again ("Always Allow Reads" covers every instance it matches then).
+    /// Lives only in the copy (no plain file holds it, no drift row). A grant without an entry
+    /// (a copy written before this was kept) covers nothing until the first vault write of this
+    /// build records it as covering the instances sealed at that moment ([`keep_covered`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub covered: BTreeMap<String, BTreeSet<String>>,
     /// Read grant patterns (`folders.json`'s `reads` entries set to `allow`).
     #[serde(default)]
     pub grants: Vec<String>,
@@ -133,14 +169,236 @@ impl Sealed {
     }
 
     /// Drop the template's folder switches and read grants (a moved base URL or a
-    /// deleted template). Empty folders go.
+    /// deleted template), and the grants' covered lists. Empty folders go.
     pub fn drop_switches(&mut self, name: &str) {
         for f in self.folders.values_mut() {
             f.on.retain(|t| t != name);
             f.grants.retain(|g| g.split('/').next() != Some(name));
+            f.covered.retain(|g, _| g.split('/').next() != Some(name));
         }
         self.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
     }
+
+    /// Remove the instance `reference` (as text) and take it out of every grant's covered list:
+    /// an instance added again under the same reference later is a new instance, which the old
+    /// list does not cover.
+    pub fn remove_instance(&mut self, reference: &str) {
+        self.instances.remove(reference);
+        for f in self.folders.values_mut() {
+            for refs in f.covered.values_mut() {
+                refs.remove(reference);
+            }
+        }
+    }
+
+    /// The sealed instances the grant `pattern` matches now (by [`Folders::read_grant`]'s rule).
+    pub fn covering(&self, pattern: &str) -> BTreeSet<String> {
+        let one = one_grant(pattern);
+        self.instances.keys().filter(|r| Reference::parse(r).is_ok_and(|x| one.read_grant("", &x) == Some(Reads::Allow))).cloned().collect()
+    }
+
+    /// Give the read grant `pattern` in `folder` (the user's "Always Allow Reads"): added when
+    /// missing, and covering every sealed instance it matches now, whether it was there before
+    /// or not (given again, it covers the instances added since).
+    pub fn give_grant(&mut self, folder: &str, pattern: &str) {
+        let covered = self.covering(pattern);
+        let f = self.folders.entry(folder.to_string()).or_default();
+        if !f.grants.iter().any(|g| g == pattern) {
+            f.grants.push(pattern.to_string());
+        }
+        f.covered.insert(pattern.to_string(), covered);
+    }
+
+    /// A grant without a covered list (a copy written by an earlier build).
+    pub fn has_uncovered_grants(&self) -> bool {
+        self.folders.values().any(|f| f.grants.iter().any(|g| !f.covered.contains_key(g)))
+    }
+
+    /// Each grant without a covered list gets one: the instances sealed in this copy now that
+    /// it matches (the migration of a copy written by an earlier build; it never covers an
+    /// instance this copy does not hold).
+    pub fn cover_old_grants(&mut self) {
+        let mut todo: Vec<(String, String)> = Vec::new();
+        for (k, f) in &self.folders {
+            for g in f.grants.iter().filter(|g| !f.covered.contains_key(*g)) {
+                todo.push((k.clone(), g.clone()));
+            }
+        }
+        for (k, g) in todo {
+            let covered = self.covering(&g);
+            if let Some(f) = self.folders.get_mut(&k) {
+                f.covered.insert(g, covered);
+            }
+        }
+    }
+}
+
+/// A `Folders` holding the one grant `pattern` under the folder key "" (its matching is
+/// [`Folders::read_grant`]'s, the one rule).
+fn one_grant(pattern: &str) -> Folders {
+    let mut f = Folders::default();
+    f.0.insert(String::new(), FolderState { on: Vec::new(), reads: BTreeMap::from([(pattern.to_string(), Reads::Allow)]), extra: Map::new() });
+    f
+}
+
+/// Applied to every vault write that carries the copy ([`write_sealed`]):
+///
+/// * A grant of `new` without a covered list takes the one `old` (the copy in `vault.bin` before
+///   this write) has for the same folder and pattern; without one there either (a copy written
+///   before this build), it covers the instances `old` holds that it matches: never one this
+///   write adds. A copy that is not written leaves its old grants covering nothing.
+/// * Then each list keeps only references `new` holds and patterns `new` grants.
+pub(crate) fn keep_covered(old: Option<&Sealed>, new: &mut Sealed) {
+    let empty = Sealed::default();
+    let base = old.unwrap_or(&empty);
+    for (k, f) in new.folders.iter_mut() {
+        let FolderSeal { covered, grants, .. } = f;
+        for g in grants.iter() {
+            if covered.contains_key(g) {
+                continue;
+            }
+            let was = base.folders.get(k).and_then(|o| o.covered.get(g)).cloned().unwrap_or_else(|| base.covering(g));
+            covered.insert(g.clone(), was);
+        }
+    }
+    let instances = &new.instances;
+    for f in new.folders.values_mut() {
+        let FolderSeal { covered, grants, .. } = f;
+        covered.retain(|g, _| grants.contains(g));
+        for refs in covered.values_mut() {
+            refs.retain(|r| instances.contains_key(r));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Previous keys
+
+/// Why the previous values of an instance cannot be restored (see [`previous_refused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviousRefused {
+    /// The copy records another address for them (or the instance has no sealed address now).
+    Elsewhere,
+    /// No record: stored before Ferrum recorded it (an older vault), or no copy at all.
+    Unrecorded,
+}
+
+/// Can the previous values of `reference` be restored? Only when the copy records the address
+/// they were stored for ([`Sealed::prev_bounds`]) and that is the instance's sealed bound now:
+/// None. Else why not (fail closed).
+pub fn previous_refused(copy: Option<&Sealed>, reference: &str) -> Option<PreviousRefused> {
+    let Some(c) = copy else { return Some(PreviousRefused::Unrecorded) };
+    match (c.prev_bounds.get(reference), c.bound(reference)) {
+        (Some(e), Bound::Sealed { base }) if *e == base => None,
+        (Some(_), _) => Some(PreviousRefused::Elsewhere),
+        (None, _) => Some(PreviousRefused::Unrecorded),
+    }
+}
+
+/// Connections a refusal names; the rest are counted.
+const REFUSAL_NAMES: usize = 3;
+
+/// The refusal of Restore Previous Keys: one sentence per case, each naming its connections as the
+/// Vault view shows them (`template / project / environment`, escaped; the first
+/// [`REFUSAL_NAMES`], then "and N more"), never an address. None when nothing is refused.
+pub fn previous_refusal(refused: &[(Reference, PreviousRefused)]) -> Option<String> {
+    let names = |why: PreviousRefused| -> Option<String> {
+        let all: Vec<String> = refused
+            .iter()
+            .filter(|(_, w)| *w == why)
+            .map(|(r, _)| {
+                let mut parts = vec![escape(&r.template)];
+                parts.extend(r.project.as_deref().map(escape));
+                parts.push(escape(&r.environment));
+                parts.join(" / ")
+            })
+            .collect();
+        if all.is_empty() {
+            return None;
+        }
+        let mut s = all.iter().take(REFUSAL_NAMES).cloned().collect::<Vec<_>>().join(", ");
+        if all.len() > REFUSAL_NAMES {
+            s.push_str(&format!(" and {} more", all.len() - REFUSAL_NAMES));
+        }
+        Some(s)
+    };
+    let mut out = Vec::new();
+    if let Some(n) = names(PreviousRefused::Elsewhere) {
+        out.push(format!("These previous keys were stored for another address and were not restored: {n}."));
+    }
+    if let Some(n) = names(PreviousRefused::Unrecorded) {
+        out.push(format!("These previous keys were stored before Ferrum recorded where they belong (an older vault) and were not restored: {n}. Rotate the key again or forget the previous keys."));
+    }
+    (!out.is_empty()).then(|| out.join(" "))
+}
+
+/// One rule, applied to every vault write that carries the copy ([`write_sealed`]):
+/// a key's previous value is kept only for the address it was stored for.
+///
+/// * A `Set` that keeps the current value as the previous one keeps it only when the instance's
+///   sealed bound is the same before (`vault`'s copy) and after (`new`); that bound is recorded in
+///   `new.prev_bounds`. Else nothing is kept.
+/// * A previous value already stored is forgotten (first in the write, so a `Set` of the same
+///   write can keep a fresh one) when its instance's record is not the bound `new` gives it (a
+///   moved base: an import, an Edit, the template's base or an environment, a renamed project in
+///   the base, a confirmed outside edit, an instance gone). Without a record (a vault written
+///   before this was kept) it is forgotten when the bound moves, or when a fresh previous value of
+///   the same instance is recorded; else it stays, and Restore refuses it.
+/// * Records whose instance has no sealed bound now, or another one, go.
+pub(crate) fn previous_rule(vault: &VaultFile, changes: &mut Vec<Change>, new: &mut Sealed) {
+    let old = vault.sealed();
+    // The records are the vault's, not the caller's: a copy built from the files
+    // (Confirm) or from scratch has none. Each is then checked like any other below: a record the
+    // caller renamed wins; one that no longer applies goes.
+    if let Some(o) = old {
+        for (r, e) in &o.prev_bounds {
+            new.prev_bounds.entry(r.clone()).or_insert_with(|| e.clone());
+        }
+    }
+    let mut fresh: BTreeMap<String, String> = BTreeMap::new();
+    for c in changes.iter_mut() {
+        let Change::Set { id, keep_previous: keep @ true, .. } = c else { continue };
+        let Some((r, _)) = id.conn_parts() else { continue };
+        match (old.map(|o| o.bound(r)), new.bound(r)) {
+            (Some(Bound::Sealed { base: was }), Bound::Sealed { base }) if was == base => {
+                fresh.insert(r.to_string(), base);
+            }
+            _ => *keep = false,
+        }
+    }
+    let mut forget = Vec::new();
+    for id in vault.ids() {
+        if vault.previous(&id).is_none() {
+            continue;
+        }
+        let Some((r, _)) = id.conn_parts() else { continue };
+        let now = new.bound(r);
+        let keep = match new.prev_bounds.get(r) {
+            Some(e) => matches!(&now, Bound::Sealed { base } if base == e),
+            None => !fresh.contains_key(r) && old.is_none_or(|o| o.bound(r) == now),
+        };
+        if !keep {
+            forget.push(Change::ForgetPrevious(id.clone()));
+        }
+    }
+    let stale: Vec<String> = new.prev_bounds.iter().filter(|(r, e)| !matches!(new.bound(r), Bound::Sealed { base } if base == **e)).map(|(r, _)| r.clone()).collect();
+    for r in stale {
+        new.prev_bounds.remove(&r);
+    }
+    new.prev_bounds.extend(fresh);
+    changes.splice(0..0, forget);
+}
+
+/// The one way the vault service and the import write keys with the copy: [`previous_rule`] and
+/// [`keep_covered`], then ONE vault write. Without a copy to write, the vault's own copy carries the records (a
+/// vault without one, written before the sealed copy existed, is written as it is).
+pub(crate) fn write_sealed(vault: &mut VaultFile, mut changes: Vec<Change>, copy: Option<Sealed>) -> Result<(), VaultFileError> {
+    let copy = copy.or_else(|| vault.sealed().cloned()).map(|mut c| {
+        previous_rule(vault, &mut changes, &mut c);
+        keep_covered(vault.sealed(), &mut c);
+        c
+    });
+    vault.apply_sealed(changes, copy)
 }
 
 /// [`Sealed::bound`] of the instance `i` against the template `t`.
@@ -288,7 +546,7 @@ pub struct Drift {
 }
 
 /// `s` with control, bidi and zero-width characters written as `\u{..}`.
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         if c.is_control() || crate::hub::is_format_char(c) {
@@ -863,6 +1121,15 @@ pub fn drift_list(files: &Connections, folders: &Folders, sealed: Option<&Sealed
         // A vault written by an older version: nothing is confirmed until the user reviewed it once.
         out.push(CONFIRM_ONCE.into(), NOT_CONFIRMED.into(), CONFIRM_ONCE_NOW.into(), false, Value::Null);
     }
+    // Vault in Agent Mode on in the file and not in the copy: first (it decides whether a whole
+    // kind of window gets the hub). Changed when there is a copy (no row of a vault written before
+    // the sealed copy existed is). Never tickable: neither answer adopts it as on. On in the copy and off in the file:
+    // no row (off for agents; the open adopts it).
+    let copy_on = sealed.is_some_and(|s| s.agent_mode);
+    if files.agent_mode && !copy_on {
+        let was = if sealed.is_some() { "off" } else { NOT_CONFIRMED };
+        out.push(AGENT_MODE_ROW.into(), was.into(), "on".into(), sealed.is_some(), serde_json::json!([copy_on, true]));
+    }
     let empty = Sealed::default();
     let s = sealed.unwrap_or(&empty);
     let mut names: Vec<&str> = s.templates.keys().map(String::as_str).collect();
@@ -939,14 +1206,27 @@ pub fn template_for_calls(sealed: &Sealed, files: &Connections, name: &str) -> O
     Some(t)
 }
 
+/// Vault in Agent Mode is on: the copy AND `connections.json` both say so (off in either is off;
+/// nothing turns it on from one side alone).
+pub fn agent_mode_on(sealed: &Sealed, files: &Connections) -> bool {
+    sealed.agent_mode && files.agent_mode
+}
+
 /// The model agents and key-bearing calls are judged against: the copy's templates,
 /// instances, switches and grants only, with their labels, descriptions and notes from the
 /// copy. From the files it takes `limits` (see [`template_for_calls`]) and, of instances in
 /// both, `last_test` reduced to its outcome and status (the agent is told at most "last test
 /// failed (<status>)": the files' text and time are not passed on). A folder switch or read
 /// grant is ON only where BOTH the copy and `folders.json` say on: off in either is off.
+///
+/// A read grant covers only the instances it was given for: the folder's
+/// `reads` here hold, for each grant on, the references of its covered list that are sealed now
+/// and that the grant matches, each as a grant of its own (`Folders::read_grant` matches a
+/// reference by itself); never the pattern, so an instance added later is not covered. A grant
+/// without a list (a copy written before, not recorded yet) covers nothing. Every door (the hub,
+/// and any later one) reads grants from this model only.
 pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Connections, Folders) {
-    let mut c = Connections::default();
+    let mut c = Connections { agent_mode: agent_mode_on(sealed, files), ..Connections::default() };
     for name in sealed.templates.keys() {
         c.templates.extend(template_for_calls(sealed, files, name));
     }
@@ -974,12 +1254,48 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
                 on.push(t.clone());
             }
         }
-        let reads: BTreeMap<String, Reads> = s.grants.iter().filter(|g| file.reads.get(*g) == Some(&Reads::Allow)).map(|g| (g.clone(), Reads::Allow)).collect();
+        let mut reads: BTreeMap<String, Reads> = BTreeMap::new();
+        for g in s.grants.iter().filter(|g| file.reads.get(*g) == Some(&Reads::Allow)) {
+            let Some(refs) = s.covered.get(g) else { continue };
+            let one = one_grant(g);
+            for r in refs {
+                if sealed.instances.contains_key(r) && Reference::parse(r).is_ok_and(|x| one.read_grant("", &x) == Some(Reads::Allow)) {
+                    reads.insert(r.clone(), Reads::Allow);
+                }
+            }
+        }
         if !on.is_empty() || !reads.is_empty() {
             f.0.insert(k.clone(), FolderState { on, reads, extra: Map::new() });
         }
     }
     (c, f)
+}
+
+/// The read of `r` in `folder` asks only because the instance came after the grant
+/// a grant on in both the copy and `folders.json` matches it, and its recorded covered
+/// list does not hold it. The card says so.
+pub fn added_after_grant(sealed: &Sealed, folders: &Folders, folder: &str, r: &Reference) -> bool {
+    let (Some(s), Some(file)) = (sealed.folders.get(folder), folders.0.get(folder)) else { return false };
+    if file.oversized(folder) {
+        return false;
+    }
+    let name = r.to_string();
+    s.grants.iter().any(|g| file.reads.get(g) == Some(&Reads::Allow) && s.covered.get(g).is_some_and(|c| !c.contains(&name)) && one_grant(g).read_grant("", r) == Some(Reads::Allow))
+}
+
+/// Each grant of the copy that `folders.json` also has, by folder: its covered list (the
+/// references it reads without asking). A grant whose list is not recorded yet is left out.
+pub fn covered_lists(sealed: &Sealed, folders: &Folders) -> BTreeMap<String, BTreeMap<String, BTreeSet<String>>> {
+    let mut out: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    for (k, s) in &sealed.folders {
+        let Some(file) = folders.0.get(k).filter(|f| !f.oversized(k)) else { continue };
+        for g in s.grants.iter().filter(|g| file.reads.get(*g) == Some(&Reads::Allow)) {
+            if let Some(refs) = s.covered.get(g) {
+                out.entry(k.clone()).or_default().insert(g.clone(), refs.iter().filter(|r| sealed.instances.contains_key(*r)).cloned().collect());
+            }
+        }
+    }
+    out
 }
 
 /// The copy equal to the files (Review and confirm), and `folders.json` as it is to be
@@ -989,14 +1305,17 @@ pub fn effective(sealed: &Sealed, files: &Connections, folders: &Folders) -> (Co
 /// A template or reference in `list.unshown` (a row of it past the bounds) stays as `old`
 /// has it, or out of the copy.
 ///
+/// Vault in Agent Mode: on only where `old` and the files both say on.
+///
 /// Folder switches and read grants: one in both the copy (`old`) and `folders.json` stays;
 /// one only in `folders.json` never enters a copy that exists and is removed from
 /// `folders.json`. A vault written before the sealed copy existed (`old: None`) adopts it only when its row of
 /// `list` is ticked (its hash in `allow`); otherwise it is removed the same way. An entry
 /// over a bound of `model` keeps only what the copy has. A template whose sealed bases move
-/// loses its switches and grants in both.
+/// loses its switches and grants in both. A kept grant keeps its covered list
 pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, list: &DriftList, allow: &BTreeSet<String>, ca_bytes: &dyn Fn(&str) -> Option<Vec<u8>>) -> (Sealed, Folders) {
-    let mut s = Sealed::default();
+    // Vault in Agent Mode: copy AND file. Confirm takes the file's off and never its on.
+    let mut s = Sealed { agent_mode: old.is_some_and(|o| o.agent_mode) && files.agent_mode, ..Sealed::default() };
     for t in &files.templates {
         if list.unshown.contains(&t.name) {
             continue;
@@ -1065,8 +1384,18 @@ pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, li
         if !on.is_empty() || !reads.is_empty() || (items && (!f.extra.is_empty() || was_empty)) {
             json.0.insert(k.clone(), FolderState { on: on.clone(), reads, extra: if items { f.extra.clone() } else { Map::new() } });
         }
+        // Each kept grant keeps the list the copy has (an instance confirmed now
+        // is not in it); a grant of a vault written before the sealed copy existed the user ticked now covers what is
+        // sealed now.
+        let covered: BTreeMap<String, BTreeSet<String>> = grants
+            .iter()
+            .filter_map(|g| match old {
+                Some(_) => c.and_then(|c| c.covered.get(g)).map(|x| (g.clone(), x.clone())),
+                None => Some((g.clone(), s.covering(g))),
+            })
+            .collect();
         if !on.is_empty() || !grants.is_empty() {
-            s.folders.insert(k.clone(), FolderSeal { on, grants });
+            s.folders.insert(k.clone(), FolderSeal { on, covered, grants });
         }
     }
     if let Some(o) = old {
@@ -1084,4 +1413,85 @@ pub fn of_files(files: &Connections, folders: &Folders, old: Option<&Sealed>, li
         }
     }
     (s, json)
+}
+
+/// The row [`UNREADABLE_ROW`] of `file` (`connections.json` or `folders.json`); `why` is the
+/// reason (no value of the file: the store's message). Its hash covers the reason.
+pub fn unreadable_row(file: &str, why: &str) -> Drift {
+    let what = format!("{file} {UNREADABLE_ROW}");
+    let hash = row_hash(&what, &serde_json::json!([why]));
+    Drift { what: escape(&what), was: NONE.into(), now: cut(why), hash, changed: true, grants_access: false, has_keys: false, removes_keys: false }
+}
+
+/// The row [`MISSING_ROW`] of `file`: `switches` switches and `grants` read grants of the copy
+/// are off for agents while it is missing (a fact for either answer; what each answer does is
+/// the app's text). Changed; its hash covers the counts.
+pub fn missing_row(file: &str, switches: usize, grants: usize) -> Drift {
+    let what = format!("{file} {MISSING_ROW}");
+    let hash = row_hash(&what, &serde_json::json!([switches, grants]));
+    Drift { what: escape(&what), was: "present".into(), now: format!("{switches} folder switches and {grants} read grants are off"), hash, changed: true, grants_access: false, has_keys: false, removes_keys: false }
+}
+
+/// Restore the confirmed settings: `connections.json` and `folders.json` as
+/// they are to be written from the copy. `files` and `folders`: the files as read (None: the file
+/// could not be read; it counts as empty). `keys`: each reference's stored fields as `vault.bin`
+/// holds them (`fields_set` is rebuilt from it, never taken from the files). Pure.
+///
+/// * Templates: each one of the copy as it holds it, with the files' `limits` (the defaults when
+///   the files lack it) and, when the files' `openapi.sha256` is the copy's, the files'
+///   `openapi.fetched` and `operations` (not sealed: shown only).
+/// * Instances: each one of the copy (label, base URL, variables, plain values) whose template
+///   and environment the copy holds, with the files' `last_test`.
+/// * Folders: a switch is written only where the copy has it AND `folders.json` still has it on
+///   (an entry over a bound has nothing on): Restore never turns one on. Each read grant of the
+///   copy is written back (a grant missing from the file has a changed row saying so).
+///   `folders: None` writes no switch and no grant.
+/// * Vault in Agent Mode: on only where the copy AND the files say on (`files: None` is off).
+/// * Everything else is dropped: entries only in the files, members the copy does not hold.
+pub fn restored(copy: &Sealed, files: Option<&Connections>, folders: Option<&Folders>, keys: &dyn Fn(&Reference) -> BTreeMap<String, crate::model::FieldInfo>) -> (Connections, Folders) {
+    // copy AND file: never on from the copy alone (a file that cannot be read, or an empty model
+    // of a missing one, is off)
+    let mut c = Connections { agent_mode: copy.agent_mode && files.is_some_and(|f| f.agent_mode), ..Connections::default() };
+    for (name, t) in &copy.templates {
+        let mut t = t.clone();
+        t.name = name.clone();
+        let file = files.and_then(|f| f.template(name));
+        t.limits = file.map(|f| f.limits).unwrap_or_default();
+        if let (Some(o), Some(fo)) = (t.openapi.as_mut(), file.and_then(|f| f.openapi.as_ref()))
+            && o.sha256.is_some()
+            && fo.sha256 == o.sha256
+        {
+            o.fetched = fo.fetched.clone();
+            o.operations = fo.operations;
+        }
+        c.templates.push(t);
+    }
+    let by_ref = files.map(file_instances).unwrap_or_default();
+    for (r, s) in &copy.instances {
+        let Ok(x) = Reference::parse(r) else { continue };
+        let Some(t) = copy.templates.get(&x.template) else { continue };
+        if t.environment(&x.environment).is_none() || x.project.is_some() != t.has_projects {
+            continue;
+        }
+        let mut i = s.to_instance(&x);
+        i.last_test = by_ref.get(r).and_then(|f| f.last_test.clone());
+        i.fields_set = keys(&x);
+        c.instances.push(i);
+    }
+    let mut f = Folders::default();
+    let Some(folders) = folders else { return (c, f) };
+    for (k, s) in &copy.folders {
+        let file = folders.0.get(k).filter(|e| !e.oversized(k));
+        let mut on: Vec<String> = Vec::new();
+        for t in &s.on {
+            if file.is_some_and(|e| e.on.contains(t)) && copy.templates.contains_key(t) && !on.contains(t) {
+                on.push(t.clone());
+            }
+        }
+        let reads: BTreeMap<String, Reads> = s.grants.iter().map(|g| (g.clone(), Reads::Allow)).collect();
+        if !on.is_empty() || !reads.is_empty() {
+            f.0.insert(k.clone(), FolderState { on, reads, extra: Map::new() });
+        }
+    }
+    (c, f)
 }

@@ -19,7 +19,7 @@ use crate::notify::Level;
 use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
 use ferrum_vault::seal;
-use ferrum_vault::model::{Instance, LastTest, Reference, Template, check_project_name, normalise_name};
+use ferrum_vault::model::{Instance, LastTest, Reference, Template, check_project_name, looks_like_a_key, normalise_name, project_name_byte};
 use ferrum_vault::secret::{SecretValue, check_secret_value};
 use ferrum_vault::service::{Command, Failure, Outcome, Snapshot};
 use ferrum_gfx::Cx;
@@ -28,12 +28,18 @@ use std::collections::BTreeMap;
 
 /// The project pick's last item.
 const NEW_PROJECT: &str = "New project...";
+/// The project name step again, after text that looks like a key (form fix): emptied, and
+/// where the key goes.
+pub const KEY_AS_PROJECT: &str = "That looks like a key. This box is the project's name (for example catalog). The key is asked for in a later step.";
 const SAVE_AND_TEST: &str = "Save and Test";
 const SAVE: &str = "Save";
 const CANCEL: &str = "Cancel";
 const DONE: &str = "Done";
 /// The detail of the dialog after a failed Save and Test.
 pub const NOTHING_SAVED: &str = "Nothing was saved yet.";
+/// What a Quick Input flow's save refused as stale says: the sentence the
+/// service gives is written for forms (Close it and open it again); a flow has no form to close.
+pub const FLOW_STALE: &str = "The settings of this connection changed while this step was open. Nothing was saved; start again.";
 /// The key of a row's note in the view's notes: this prefix and the row key.
 const NOTE_PREFIX: &str = "vault.note:";
 
@@ -112,7 +118,16 @@ fn key_arg(wb: &Workbench, a: &Value) -> Option<String> {
 /// A command's answer: a failure is shown; success shows itself in the next snapshot.
 fn shown(wb: &mut Workbench, _cx: &mut Cx, r: Result<Outcome, Failure>) {
     if let Err(f) = r {
-        fail(wb, &f);
+        flow_fail(wb, &f);
+    }
+}
+
+/// A failure of a Quick Input flow's command: the form's stale sentence becomes [`FLOW_STALE`].
+fn flow_fail(wb: &mut Workbench, f: &Failure) {
+    if f.message == ferrum_vault::service::FORM_STALE {
+        fail(wb, &Failure { code: f.code, message: FLOW_STALE.to_string() });
+    } else {
+        fail(wb, f);
     }
 }
 
@@ -175,6 +190,10 @@ fn set_project(wb: &mut Workbench, snap: &Snapshot, d: &mut Draft, typed: &str) 
         return true;
     }
     let name = normalise_name(typed);
+    if looks_like_a_key(typed, 64, project_name_byte) {
+        wb.notify(Level::Error, KEY_AS_PROJECT);
+        return false;
+    }
     if let Err(e) = check_project_name(&name) {
         wb.notify(Level::Error, &sentence(&e.0));
         return false;
@@ -234,7 +253,7 @@ fn step(wb: &mut Workbench, mut d: Draft) {
     let r = match Reference::new(&t.name, project.as_deref(), &environment) {
         Ok(r) if t.environment(&environment).is_some() => r,
         Ok(_) => {
-            wb.notify(Level::Error, &format!("{} has no environment '{environment}'.", t.name));
+            wb.notify(Level::Error, &format!("{} has no such environment.", t.name));
             return;
         }
         Err(e) => {
@@ -360,12 +379,17 @@ fn pick_project(wb: &mut Workbench, snap: &Snapshot, d: Draft) {
 }
 
 /// "Project name": the typed text is the label, its normal form the name. A refused name
-/// asks again with the reason.
+/// asks again with the reason; text that looks like a key (form fix) is not put back.
 fn ask_project_name(wb: &mut Workbench, d: Draft, message: &str, initial: &str) {
     super::prompt(wb, message, initial, Some(0..initial.chars().count()), move |wb, _cx, text| {
         let Some(snap) = st(wb).snap.clone() else { return };
         let mut d = d;
         let name = normalise_name(&text);
+        // a key (by its shape, even when it is a valid name) is not put back
+        if looks_like_a_key(&text, 64, project_name_byte) {
+            ask_project_name(wb, d, KEY_AS_PROJECT, "");
+            return;
+        }
         if let Err(e) = check_project_name(&name) {
             ask_project_name(wb, d, &sentence(&e.0), text.trim());
             return;
@@ -468,7 +492,7 @@ fn save(wb: &mut Workbench, snap: &Snapshot, d: Draft, r: &Reference, test_first
         match r {
             Ok(Outcome::TestFailed { pending, test }) => test_failed(wb, pending, &test, again),
             Ok(_) => {}
-            Err(f) => fail(wb, &f),
+            Err(f) => flow_fail(wb, &f),
         }
     }).on_answer(|wb| {
         let c = super::st(wb);

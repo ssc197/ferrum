@@ -4,7 +4,7 @@
 //! host): no child process, and it cannot be reconnected.
 
 use crate::Waker;
-use ferrum_remote_proto::frame::{CONTROL, DEFAULT_WINDOW};
+use ferrum_remote_proto::frame::{CONTROL, DEFAULT_WINDOW, SERVER_CHAN_BIT};
 use ferrum_remote_proto::msg::{self, Msg, code};
 use ferrum_remote_proto::version::{MIN_COMPATIBLE, PROTOCOL_VERSION};
 use ferrum_remote_proto::{Handler, Link, LinkOptions};
@@ -149,7 +149,12 @@ pub(crate) struct Conn {
     child: Mutex<Option<Child>>,
     tree: Mutex<Option<ferrum_platform::process::ProcessTree>>,
     pub(crate) generation: AtomicU64,
-    sinks: Mutex<HashMap<u32, Arc<dyn Sink>>>,
+    pub(crate) sinks: Mutex<HashMap<u32, Arc<dyn Sink>>>,
+    /// Where the Vault relay's accepted connections go (protocol 17); `None`: every relay
+    /// channel the server opens is closed at once.
+    pub(crate) relay_accept: Mutex<Option<crate::vault_relay::Acceptor>>,
+    /// Relay channels closed at once because too many streams were waiting.
+    pub(crate) relay_overflow: std::sync::atomic::AtomicU64,
     next_chan: AtomicU32,
     next_id: AtomicU64,
     state: Mutex<ConnState>,
@@ -187,6 +192,8 @@ impl Handler for ConnHandler {
         let sink = lock(&c.sinks).get(&chan).cloned();
         match sink {
             Some(s) => s.deliver(link, chan, m, size),
+            // the one channel kind the server opens (protocol 17), on its own id space
+            None if chan & SERVER_CHAN_BIT != 0 && matches!(m, Msg::OpenVaultRelay(_)) => c.open_vault_relay(link, chan, size),
             None => link.consumed(chan, size),
         }
     }
@@ -236,6 +243,7 @@ impl Conn {
                     Msg::PathProbed(a) => Some(a.id),
                     Msg::ScratchMade(a) => Some(a.id),
                     Msg::AgentFound(a) => Some(a.id),
+                    Msg::VaultRelayListening(a) => Some(a.id),
                     Msg::Error(e) => Some(e.id),
                     _ => None,
                 };
@@ -408,6 +416,8 @@ impl Connection {
             tree: Mutex::new(None),
             generation: AtomicU64::new(0),
             sinks: Mutex::new(HashMap::new()),
+            relay_accept: Mutex::new(None),
+            relay_overflow: std::sync::atomic::AtomicU64::new(0),
             next_chan: AtomicU32::new(1),
             next_id: AtomicU64::new(1),
             state: Mutex::new(ConnState::Connecting),
@@ -546,6 +556,12 @@ impl Connection {
     pub(crate) fn register(&self, sink: Arc<dyn Sink>, window: Option<u32>) -> (u32, Option<Link>) {
         let chan = self.inner.next_chan.fetch_add(1, Ordering::SeqCst);
         let link = self.link();
+        // the server's id space (protocol 17): never reached in practice (2^31 channels), and
+        // never used
+        if chan & SERVER_CHAN_BIT != 0 {
+            sink.disconnect("no channel id left on this connection; reconnect");
+            return (chan, None);
+        }
         if let ConnState::Disconnected(r) = self.state() {
             sink.disconnect(&r);
             return (chan, None);

@@ -49,6 +49,11 @@ pub const FLAG_FIN: u8 = 1;
 /// The control channel (handshake, ping, environment queries, shutdown).
 pub const CONTROL: u32 = 0;
 
+/// Set in the id of a channel the SERVER opens (protocol 17: `OpenVaultRelay`). The client
+/// numbers its own channels from 1 and never uses an id with this bit; the server refuses a
+/// client channel that has it. So the two id spaces never meet.
+pub const SERVER_CHAN_BIT: u32 = 0x8000_0000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub len: u32,

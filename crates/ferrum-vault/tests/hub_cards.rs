@@ -264,7 +264,12 @@ impl Fx {
     }
 
     fn call_of(chat: &str, folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
-        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), mode, tool: tool("fetch", args) }; // Each call its own turn (a key in a request ends its turn's fetches)
+        Fx::window_call(chat, HubWindow::Editor, folder, mode, args) // (every call states its window; these are an editor window's)
+    }
+
+    /// A `fetch` of a chat of `window`.
+    fn window_call(chat: &str, window: HubWindow, folder: Option<&str>, mode: ChatMode, args: Value) -> Command {
+        let call = HubCall { chat: chat.into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: folder.map(str::to_string), window, mode, tool: tool("fetch", args) }; // Each call its own turn (a key in a request ends its turn's fetches)
         Command::HubCall(Box::new(call))
     }
 
@@ -341,6 +346,39 @@ fn a_read_that_asks_needs_a_card_and_sends_nothing() {
         assert!(!card(f.fetch_in("/w", mode, get(TST, "/prompts"))).write);
     }
     assert!(f.server.requests().is_empty());
+}
+
+/// With Vault in Agent Mode turned on, an Agent Mode window's call is judged
+/// exactly as an editor window's: a read by rule runs, a write gets its card, a protected read's
+/// card says so (the app asks for the typed name) and offers no grant, a read grant applies. A
+/// call with no folder (a chat without a project) gets nothing, whatever the choice.
+#[test]
+fn an_agent_mode_call_with_the_choice_on_is_judged_as_any_other() {
+    let mut f = Fx::new();
+    let am = |folder: Option<&str>, args: Value| Fx::window_call("chat-1", HubWindow::AgentMode, folder, ChatMode::Asking, args);
+    assert_eq!(err(f.hub(am(Some("/w"), get(STAGE, "/prompts")))), ("denied".into(), AGENT_MODE_OFF.into()), "off by default");
+    assert!(f.server.requests().is_empty());
+    f.run(Command::SetAgentMode { on: true }).unwrap();
+    ok(f.hub(am(Some("/w"), get(STAGE, "/prompts"))));
+    assert_eq!(f.server.requests().len(), 1, "a read by rule runs");
+    let c = card(f.hub(am(Some("/w"), json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}}))));
+    assert!(c.write && !c.offer_reads_grant, "{c:?}");
+    assert_eq!(f.server.requests().len(), 1, "a write waits for its card");
+    ok(f.decide(c.call, CardDecision::AllowOnce));
+    assert_eq!(f.server.requests().len(), 2);
+    let c = card(f.hub(am(Some("/w"), get(PROD, "/prompts"))));
+    assert!(c.protected && !c.offer_reads_grant, "{c:?}");
+    assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NO_GRANT.into()));
+    let c = card(f.hub(am(Some("/w"), get(TST, "/prompts"))));
+    assert!(c.offer_reads_grant);
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    ok(f.hub(am(Some("/w"), get(TST, "/prompts"))));
+    assert_eq!(f.server.requests().len(), 4, "the grant applies to the Agent Mode window as to any other");
+    // a scratch chat's calls carry no folder: nothing is on for them
+    assert_eq!(err(f.hub(am(None, get(STAGE, "/prompts")))).0, "unknown_connection");
+    // a folder whose switch is off: nothing either
+    assert_eq!(err(f.hub(am(Some("/other"), get(STAGE, "/prompts")))).0, "unknown_connection");
+    assert_eq!(f.server.requests().len(), 4);
 }
 
 #[test]
@@ -612,9 +650,12 @@ fn a_grant_that_cannot_be_saved_sends_nothing() {
     let c = card(f.fetch(get(TST, "/prompts")));
     let path = f.file("folders.json");
     let folders = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("x"), b"x").unwrap();
+    let planted = path.clone(); // (the directory is planted after the command's refresh, which now reads an unreadable folders.json as empty and refuses earlier)
+    ferrum_vault::service::test_after_grant_written(Box::new(move || {
+        std::fs::remove_file(&planted).unwrap();
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("x"), b"x").unwrap();
+    })); // (as above)
     assert_eq!(err(f.decide(c.call, CardDecision::AllowReadsInFolder)), ("denied".into(), NOT_SAVED.into()));
     assert_eq!(f.copy(), copy, "the grant left the copy again");
     std::fs::remove_dir_all(&path).unwrap();
@@ -632,12 +673,13 @@ fn a_grant_rollback_keeps_another_windows_change() {
     let c = card(f.fetch(get(TST, "/prompts")));
     let path = f.file("folders.json");
     let folders = std::fs::read(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    std::fs::write(path.join("x"), b"x").unwrap();
+    let planted = path.clone(); // (the directory is planted after the command's refresh, which now reads an unreadable folders.json as empty and refuses earlier)
     // Another window seals a switch for another folder right after this grant reached vault.bin.
     let root = f.cfg.join(ferrum_vault::store::DIR_NAME);
     ferrum_vault::service::test_after_grant_written(Box::new(move || {
+        std::fs::remove_file(&planted).unwrap();
+        std::fs::create_dir(&planted).unwrap();
+        std::fs::write(planted.join("x"), b"x").unwrap();
         let mut v = VaultFile::open(&root, Unlock::Passphrase(&sv(PASS))).unwrap();
         let mut s = v.sealed().cloned().unwrap();
         s.folders.entry("/elsewhere".into()).or_default().on.push("catalogs".into());
@@ -976,7 +1018,7 @@ fn an_agent_command_never_applies_deferred_removals() {
     let when = std::time::SystemTime::now() + Duration::from_secs(5);
     std::fs::File::options().write(true).open(root.join("vault.bin")).unwrap().set_modified(when).unwrap();
     // An agent's calls: no vault write.
-    let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool("list_connections", json!({})) }; // The new turn member
+    let list = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool("list_connections", json!({})) }; // The new turn member (and the window it came from)
     ok(f.hub(Command::HubCall(Box::new(list))));
     let c = card(f.fetch(get(TST, "/x"))); // Lock ended the earlier card, so the Deny names this one
     assert_eq!(err(f.decide(c.call, CardDecision::Deny)).0, "denied");
@@ -1298,4 +1340,551 @@ fn lock_ends_the_waiting_cards_in_the_service() {
     f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
     assert_eq!(err(f.decide(c.call, CardDecision::AllowOnce)), ("cancelled".into(), GONE.into()));
     assert!(f.server.requests().is_empty(), "nothing was sent");
+}
+
+// ------------------------------------------------------------------ the record
+
+impl Fx {
+    /// Send `c` and collect every `HubRecord` until its `Finished`: (the command's id, its
+    /// answer, the records in the order sent). A record sent after the `Finished` is not here.
+    fn traced(&mut self, c: Command) -> (u64, HubReply, Vec<(u64, CallRecord)>) {
+        let id = self.s.send(c);
+        let mut records = Vec::new();
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::HubRecord { call, record } => records.push((call, *record)),
+                Event::Finished { id: got, result } if got == id => match result {
+                    Ok(Outcome::Hub(r)) => return (id, r, records),
+                    other => panic!("a hub command answers with Outcome::Hub, got {other:?}"),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn tool_call(&self, name: &str, args: Value) -> Command {
+        let call = HubCall { chat: "chat-1".into(), who: "Claude Code · chat \"t\"".into(), turn: next_turn(), folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool(name, args) };
+        Command::HubCall(Box::new(call))
+    }
+
+    /// The call log's entries of `catalogs`, oldest first (read from the file, as written).
+    fn entries(&self) -> Vec<ferrum_vault::log::LogEntry> {
+        let text = std::fs::read_to_string(self.file("log").join("catalogs.jsonl")).unwrap_or_default();
+        text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+}
+
+/// The record a `fetch` gets from its call-log entry (`write`: the service judged it a write).
+fn from_entry(e: &ferrum_vault::log::LogEntry, write: bool) -> CallRecord {
+    CallRecord { tool: RecordTool::Fetch, connection: e.connection.clone(), method: e.method.clone(), write, path: e.path.clone(), status: e.status, ms: e.ms, masked: e.masked, outcome: e.outcome.clone(), count: None }
+}
+
+/// A record with no request facts (a list, a describe, a refusal before any request was built).
+fn bare(tool: RecordTool, connection: &str, outcome: &str, count: Option<usize>) -> CallRecord {
+    CallRecord { tool, connection: connection.into(), method: String::new(), write: false, path: String::new(), status: None, ms: None, masked: 0, outcome: outcome.into(), count }
+}
+
+/// Every call the service answers sends one
+/// `HubRecord` under the `HubCall`'s id before its `Finished`, with the call log's facts for a
+/// `fetch` (as sent), the count for `list_connections`, the template for `describe_connection`
+/// and the refusal's code. A card's record comes when the decided request ends.
+#[test]
+fn every_answered_call_sends_its_record() {
+    let mut f = Fx::new();
+    // a read by rule: the facts of the request as sent, as the call log holds them
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/prompts", "query": {"page": 2}})));
+    assert_eq!(ok(r)["status"], 200);
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e, false))]); // (the record says whether the service judged it a write)
+    let rec = &recs[0].1;
+    assert_eq!((rec.connection.as_str(), rec.method.as_str(), rec.status, rec.outcome.as_str()), (STAGE, "GET", Some(200), "ok"));
+    assert!(rec.path.ends_with("/prompts?page=…"), "query values elided as in the log: {}", rec.path);
+    assert!(rec.ms.is_some());
+    assert_eq!(f.server.requests()[0].target, "/p/catalog/stage/prompts?page=2", "the request as sent");
+    // a carded write, allowed: no record with the card; one under the ORIGINAL call when it ends
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    let c = card(r);
+    assert_eq!(c.call, id);
+    assert!(recs.is_empty(), "a waiting call has no record yet: {recs:?}");
+    let (did, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(ok(r)["status"], 201);
+    assert_ne!(did, id);
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e, true))]); // (the record says whether the service judged it a write)
+    assert_eq!((recs[0].1.method.as_str(), recs[0].1.status, recs[0].1.outcome.as_str()), ("POST", Some(201), "ok"));
+    // a carded write, denied
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "DELETE", "path": "/items/1"})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::Deny });
+    assert_eq!(err(r).0, "denied");
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e, true))]); // (the record says whether the service judged it a write)
+    assert_eq!((recs[0].1.connection.as_str(), recs[0].1.method.as_str(), recs[0].1.status, recs[0].1.outcome.as_str()), (TST, "DELETE", None, "denied"));
+    // a decision for a call that no longer waits: cancelled, recorded under that call
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(err(r).0, "cancelled");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Fetch, "", "cancelled", None))]);
+    // a key in the request: refused, no path, no query
+    let [(_, _), (_, sk)] = keys(1);
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/x", "query": {"q": sk}})));
+    assert_eq!(err(r).0, "secret_in_request");
+    let e = f.entries().pop().unwrap();
+    assert_eq!(recs, vec![(id, from_entry(&e, false))]); // (the record says whether the service judged it a write)
+    assert_eq!((recs[0].1.path.as_str(), recs[0].1.outcome.as_str()), (ferrum_vault::engine::REFUSED_PATH, "secret_in_request"));
+    // a connection that is not on: refused before any request; the agent's name is not kept
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get("nope/x/y", "/prompts")));
+    assert_eq!(err(r).0, "unknown_connection");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Fetch, "", "unknown_connection", None))]);
+    // list_connections: the number of connections answered
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({})));
+    assert_eq!(ok(r)["templates"].as_array().unwrap().len(), 1);
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "", "ok", Some(1)))]);
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({"template": "catalogs", "environment": "stage"})));
+    assert_eq!(ok(r)["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "catalogs", "ok", Some(1)))]);
+    // describe_connection: the template described, a name from the copy
+    let (id, r, recs) = f.traced(f.tool_call("describe_connection", json!({"template": "catalogs"})));
+    assert_eq!(ok(r)["template"], "catalogs");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Describe, "catalogs", "ok", None))]);
+    let (id, r, recs) = f.traced(f.tool_call("describe_connection", json!({"template": "elsewhere"})));
+    let code = err(r).0;
+    assert_eq!(recs, vec![(id, bare(RecordTool::Describe, "", &code, None))]);
+    // a key in a read tool's arguments: refused, nothing of it kept
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({"query": sk})));
+    assert_eq!(err(r).0, "secret_in_request");
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "", "secret_in_request", None))]);
+    // locked: every tool answers vault_locked, each with its record
+    f.run(Command::Lock).unwrap();
+    for (name, args, t) in [("list_connections", json!({}), RecordTool::List), ("describe_connection", json!({"template": "catalogs"}), RecordTool::Describe), ("fetch", get(STAGE, "/prompts"), RecordTool::Fetch)] {
+        let (id, r, recs) = f.traced(f.tool_call(name, args));
+        assert_eq!(err(r).0, "vault_locked");
+        assert_eq!(recs, vec![(id, bare(t, "", "vault_locked", None))]);
+    }
+}
+
+/// The record does not wait for the call log; a log that cannot be
+/// written changes nothing in it.
+#[test]
+fn the_record_is_sent_when_the_log_cannot_be_written() {
+    let mut f = Fx::new();
+    // the log folder is a file: no line can be written
+    let dir = f.file("log");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::write(&dir, b"not a folder").unwrap();
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    assert_eq!(ok(r)["status"], 200);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    let (call, rec) = &recs[0];
+    assert_eq!(*call, id);
+    assert_eq!((rec.tool, rec.connection.as_str(), rec.method.as_str(), rec.status, rec.outcome.as_str()), (RecordTool::Fetch, STAGE, "GET", Some(200), "ok"));
+    assert!(rec.path.ends_with("/prompts"), "{rec:?}");
+    // a refusal the log would have held, and a card's decision
+    let [(_, _), (_, sk)] = keys(1);
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/x", "headers": {"x-trace": sk}})));
+    assert_eq!(err(r).0, "secret_in_request");
+    assert_eq!(recs.iter().map(|(c, r)| (*c, r.outcome.as_str(), r.path.as_str())).collect::<Vec<_>>(), vec![(id, "secret_in_request", ferrum_vault::engine::REFUSED_PATH)]);
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(TST, "/prompts")));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::Deny });
+    assert_eq!(err(r).0, "denied");
+    assert_eq!(recs.iter().map(|(c, r)| (*c, r.connection.as_str(), r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, TST, "denied")]);
+    assert!(std::fs::metadata(&dir).unwrap().is_file(), "nothing was written to the log");
+}
+
+
+/// What `collect` saw: a record, or a `Finished` (the error code of its hub answer; None for a
+/// result or another outcome).
+#[derive(Debug, PartialEq)]
+enum Seen {
+    Rec(u64, CallRecord),
+    Fin(u64, Option<String>),
+}
+
+impl Fx {
+    /// Every record and `Finished` until the `Finished` of `id`, in the order sent.
+    fn collect(&mut self, id: u64) -> Vec<Seen> {
+        let mut seen = Vec::new();
+        loop {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::HubRecord { call, record } => seen.push(Seen::Rec(call, *record)),
+                Event::Finished { id: got, result } => {
+                    let code = match &result {
+                        Ok(Outcome::Hub(HubReply::Error { code, .. })) => Some(code.clone()),
+                        _ => None,
+                    };
+                    seen.push(Seen::Fin(got, code));
+                    if got == id {
+                        return seen;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A carded write allowed: the original call's id and the decision's (sent, not waited for).
+    fn allowed_write(&mut self, c: Command) -> (u64, u64) {
+        let (id, r, _) = self.traced(c);
+        card(r);
+        (id, self.s.send(Command::HubDecide { call: id, decision: CardDecision::AllowOnce }))
+    }
+}
+
+fn records(seen: &[Seen]) -> Vec<(u64, &CallRecord)> {
+    seen.iter().filter_map(|s| if let Seen::Rec(c, r) = s { Some((*c, r)) } else { None }).collect()
+}
+
+/// The record of `call` comes before the `Finished` of `fin`.
+fn record_first(seen: &[Seen], call: u64, fin: u64) {
+    let r = seen.iter().position(|s| matches!(s, Seen::Rec(c, _) if *c == call)).unwrap_or_else(|| panic!("no record of {call}: {seen:?}"));
+    let f = seen.iter().position(|s| matches!(s, Seen::Fin(i, _) if *i == fin)).unwrap_or_else(|| panic!("no Finished of {fin}: {seen:?}"));
+    assert!(r < f, "the record comes first: {seen:?}");
+}
+
+/// A write that timed out, lost its connection or failed to connect is answered
+/// `connection_lost` ("it may have been applied"): its record says the same, never less. A
+/// read keeps the engine's code. In every case the record's outcome is the answer's code.
+#[test]
+fn a_record_never_says_less_than_the_agent_was_told() {
+    let slow = |o: &str| {
+        let mut t = catalogs(o);
+        t["limits"]["timeout_secs"] = json!(1);
+        t
+    };
+    let mut f = Fx::with(false, slow);
+    let mut s = script(&f.other);
+    s.faults.insert("catalog".into(), Fault { delay_ms: 2500, ..Fault::default() });
+    f.server.set_script(s);
+    let mut cases: Vec<(&str, String, CallRecord)> = Vec::new();
+    // a write that timed out
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    cases.push(("write, timed out", err(r).0, recs[0].1.clone()));
+    // a read that timed out
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    cases.push(("read, timed out", err(r).0, recs[0].1.clone()));
+    // a write whose connection closed after it was sent
+    let mut s = script(&f.other);
+    s.faults.insert("catalog".into(), Fault { drop_after_send: true, ..Fault::default() });
+    f.server.set_script(s);
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "PUT", "path": "/items/1", "body": {"a": 1}})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    cases.push(("write, connection lost", err(r).0, recs[0].1.clone()));
+    drop(f);
+    // a write and a read that could not connect
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut f = Fx::with(false, |_| catalogs(&format!("http://127.0.0.1:{port}")));
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/items", "body": {"a": 1}})));
+    card(r);
+    let (_, r, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    cases.push(("write, could not connect", err(r).0, recs[0].1.clone()));
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    cases.push(("read, could not connect", err(r).0, recs[0].1.clone()));
+    for (what, code, rec) in &cases {
+        assert_eq!(&rec.outcome, code, "{what}: the record says what the agent was told: {rec:?}");
+    }
+    let codes: Vec<&str> = cases.iter().map(|(_, c, _)| c.as_str()).collect();
+    assert_eq!(codes, ["connection_lost", "timeout", "connection_lost", "connection_lost", "connect_failed"]);
+}
+
+/// A running `fetch` the service ends (HubCancel, a closed chat, Lock, Vault in Agent
+/// Mode off, the service's end) sends exactly one record, under the ORIGINAL call's id, before
+/// the `Finished` that ends it: `cancelled` for a read, `connection_lost` for a write (it may have
+/// been applied); the path as the log holds it. The worker's late result sends nothing more.
+#[test]
+fn a_running_call_the_service_ends_sends_one_record() {
+    let mut f = Fx::new();
+    let slow_read = |ms: u64| Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "GET", "path": "/slow", "query": {"ms": ms}}));
+    let slow_write = |window: HubWindow| Fx::window_call("chat-1", window, Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "POST", "path": "/slow", "query": {"ms": 1500}, "body": {"a": 1}}));
+    // HubCancel of a running read
+    let id = f.s.send(slow_read(1500));
+    let cancel = f.s.send(Command::HubCancel { call: id });
+    let seen = f.collect(cancel);
+    let recs = records(&seen);
+    assert_eq!(recs.len(), 1, "{seen:?}");
+    let (call, rec) = recs[0];
+    assert_eq!(call, id);
+    assert_eq!((rec.tool, rec.connection.as_str(), rec.method.as_str(), rec.write, rec.path.as_str(), rec.status, rec.outcome.as_str()), (RecordTool::Fetch, STAGE, "GET", false, "/slow?ms=…", None, "cancelled"));
+    assert!(seen.contains(&Seen::Fin(id, Some("cancelled".into()))), "{seen:?}");
+    record_first(&seen, id, id);
+    // the worker's result arrives later: no second record
+    std::thread::sleep(Duration::from_millis(2000));
+    let (lid, _, recs) = f.traced(f.tool_call("list_connections", json!({})));
+    assert_eq!(recs.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![lid], "only the list's record");
+    // a closed chat
+    let id = f.s.send(slow_read(1500));
+    let closed = f.s.send(Command::HubChatClosed { chat: "chat-1".into() });
+    let seen = f.collect(closed);
+    assert_eq!(records(&seen).iter().map(|(c, r)| (*c, r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, "cancelled")], "{seen:?}");
+    record_first(&seen, id, id);
+    // Lock ends a running carded write: connection_lost, under the original call
+    let (id, did) = f.allowed_write(slow_write(HubWindow::Editor));
+    std::thread::sleep(Duration::from_millis(300));
+    let lock = f.s.send(Command::Lock);
+    let seen = f.collect(lock);
+    let recs = records(&seen);
+    assert_eq!(recs.len(), 1, "{seen:?}");
+    assert_eq!((recs[0].0, recs[0].1.connection.as_str(), recs[0].1.method.as_str(), recs[0].1.write, recs[0].1.outcome.as_str()), (id, TST, "POST", true, "connection_lost"));
+    assert!(seen.contains(&Seen::Fin(did, Some("connection_lost".into()))), "{seen:?}");
+    record_first(&seen, id, did);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    // Vault in Agent Mode turned off ends an Agent Mode window's running write
+    f.run(Command::SetAgentMode { on: true }).unwrap();
+    let (id, did) = f.allowed_write(slow_write(HubWindow::AgentMode));
+    std::thread::sleep(Duration::from_millis(300));
+    let off = f.s.send(Command::SetAgentMode { on: false });
+    let seen = f.collect(off);
+    assert_eq!(records(&seen).iter().map(|(c, r)| (*c, r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, "connection_lost")], "{seen:?}");
+    record_first(&seen, id, did);
+    // the service's end: the running read is answered with its record
+    let id = f.s.send(slow_read(3000));
+    std::thread::sleep(Duration::from_millis(300));
+    let (s2, rx2) = Fx::service(&f.cfg, &f.ks, &f.wakes);
+    drop(std::mem::replace(&mut f.s, s2));
+    let old = std::mem::replace(&mut f.rx, rx2);
+    let mut seen = Vec::new();
+    while let Ok(e) = old.try_recv() {
+        match e {
+            Event::HubRecord { call, record } => seen.push(Seen::Rec(call, *record)),
+            Event::Finished { id: got, .. } => seen.push(Seen::Fin(got, None)),
+            _ => {}
+        }
+    }
+    assert_eq!(records(&seen).iter().map(|(c, r)| (*c, r.outcome.as_str())).collect::<Vec<_>>(), vec![(id, "cancelled")], "{seen:?}");
+    record_first(&seen, id, id);
+}
+
+/// A record carries only its own call's facts: after a read by rule (submitted, its
+/// record sent by the worker's end), a call refused before any request names no connection.
+#[test]
+fn a_record_never_carries_an_earlier_calls_facts() {
+    let mut f = Fx::new();
+    let (_, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    ok(r);
+    let (id, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get("nope/x/y", "/prompts")));
+    assert_eq!(err(r).0, "unknown_connection");
+    assert_eq!(recs, vec![(id, bare(RecordTool::Fetch, "", "unknown_connection", None))]);
+    let (_, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    ok(r);
+    f.run(Command::Lock).unwrap();
+    let (id, r, recs) = f.traced(f.tool_call("list_connections", json!({})));
+    assert_eq!(err(r).0, "vault_locked");
+    assert_eq!(recs, vec![(id, bare(RecordTool::List, "", "vault_locked", None))]);
+}
+
+/// `write` is the service's own judgement (the card's, the read-only check's), not
+/// the method's name: a GET with a method-override header is a write; a POST listed in
+/// `read_posts` is a read.
+#[test]
+fn a_record_says_whether_the_call_was_a_write() {
+    let mut f = Fx::new();
+    let w = |r: &CallRecord| (r.method.clone(), r.write);
+    // a GET the server acts on as DELETE: a card (a write), allowed and denied
+    let over = json!({"connection": STAGE, "method": "GET", "path": "/items/1", "headers": {"x-http-method-override": "DELETE"}});
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, over.clone()));
+    assert!(card(r).write);
+    let (_, _, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::AllowOnce });
+    assert_eq!(w(&recs[0].1), ("GET".into(), true));
+    let (id, r, _) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, over.clone()));
+    card(r);
+    let (_, _, recs) = f.traced(Command::HubDecide { call: id, decision: CardDecision::Deny });
+    assert_eq!(w(&recs[0].1), ("GET".into(), true));
+    // refused in a chat that changes nothing: still a write
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::ReadOnly, over));
+    assert_eq!(err(r).0, "read_only_mode");
+    assert_eq!(w(&recs[0].1), ("GET".into(), true));
+    // a read by rule, and a POST the template lists as a read
+    let (_, _, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, get(STAGE, "/prompts")));
+    assert_eq!(w(&recs[0].1), ("GET".into(), false));
+    let (_, _, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": STAGE, "method": "POST", "path": "/search", "body": {"q": 1}})));
+    assert_eq!(w(&recs[0].1), ("POST".into(), false));
+    // a write refused for a key in it
+    let [(_, _), (_, sk)] = keys(1);
+    let (_, r, recs) = f.traced(Fx::call(Some("/w"), ChatMode::Asking, json!({"connection": TST, "method": "PUT", "path": "/items", "body": {"k": sk}})));
+    assert_eq!(err(r).0, "secret_in_request");
+    assert_eq!(w(&recs[0].1), ("PUT".into(), true));
+}
+
+// ------------------------------------------- a grant covers what it was given for
+
+/// An instance of `r` saved through the service (so sealed) with the keys of `n`.
+fn add_instance(f: &mut Fx, r: &str, n: usize) {
+    let secrets = keys(n).iter().map(|(k, v)| (k.clone(), sv(v))).collect();
+    f.run(Command::SaveInstance { based_on: None, instance: Instance::new(&reference(r)), secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+}
+
+/// The `reads` of the instance row `conn` anywhere in a `list_connections` answer.
+fn listed_reads(v: &Value, conn: &str) -> Option<String> {
+    match v {
+        Value::Object(m) if m.get("connection").and_then(Value::as_str) == Some(conn) => m.get("reads").and_then(Value::as_str).map(str::to_string),
+        Value::Object(m) => m.values().find_map(|x| listed_reads(x, conn)),
+        Value::Array(a) => a.iter().find_map(|x| listed_reads(x, conn)),
+        _ => None,
+    }
+}
+
+/// "/w" with the reads grant of `catalogs/*/tst` given on a card of `catalogs/catalog/tst`.
+fn granted() -> Fx {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(!c.added_after_grant, "no grant yet: {c:?}");
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    f
+}
+
+/// An instance added under a template whose
+/// reads a folder already allows starts switched off. Its read asks on a card that says why;
+/// the instances the grant was given for still read without one.
+#[test]
+fn a_new_instance_under_a_grant_asks_first() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    let sent = f.server.requests().len();
+    let c = card(f.fetch(get("catalogs/billing/tst", "/prompts")));
+    assert!(c.added_after_grant && c.offer_reads_grant && !c.write, "{c:?}");
+    assert_eq!(f.server.requests().len(), sent, "nothing was sent");
+    ok(f.fetch(get(TST, "/prompts")));
+    assert_eq!(f.server.requests().len(), sent + 1, "the instance the grant was given for reads without a card");
+    // a read that asks for another reason (no grant matches) does not say so
+    assert!(!card(f.fetch(get(QA, "/prompts"))).added_after_grant);
+    // the agent's list says the same as the rule
+    let v = ok(f.hub(Command::HubCall(Box::new(HubCall { chat: "chat-1".into(), who: "t".into(), turn: next_turn(), folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool("list_connections", json!({"template": "catalogs", "environment": "tst"})) }))));
+    assert_eq!(listed_reads(&v, TST), Some("allow".into()), "{v}");
+    assert_eq!(listed_reads(&v, "catalogs/billing/tst"), Some("ask".into()), "{v}");
+    assert_eq!(grants(&f, "/w"), (vec!["catalogs/*/tst".to_string()], vec!["catalogs/*/tst".to_string()]), "the grant itself is unchanged");
+    assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], std::collections::BTreeSet::from([TST.to_string()]));
+}
+
+/// "Always Allow Reads" on the card of a newer instance gives the grant again: it covers every
+/// instance it matches then; one added after that asks again.
+#[test]
+fn always_allow_again_covers_every_instance() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    add_instance(&mut f, "catalogs/legal/tst", 2);
+    let c = card(f.fetch(get("catalogs/billing/tst", "/prompts")));
+    assert!(c.added_after_grant);
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let sent = f.server.requests().len();
+    for r in [TST, "catalogs/billing/tst", "catalogs/legal/tst"] {
+        ok(f.fetch(get(r, "/prompts")));
+    }
+    assert_eq!(f.server.requests().len(), sent + 3, "every instance there was reads without a card");
+    let want: std::collections::BTreeSet<String> = [TST, "catalogs/billing/tst", "catalogs/legal/tst"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], want);
+    assert_eq!(grants(&f, "/w").0, ["catalogs/*/tst"], "given again, not twice");
+    add_instance(&mut f, "catalogs/ops/tst", 2);
+    assert!(card(f.fetch(get("catalogs/ops/tst", "/prompts"))).added_after_grant);
+}
+
+/// An import of new projects (the "150 rows" case): each new instance reads with a card until
+/// the user allows reads again, once for all of them.
+#[test]
+fn an_import_of_new_projects_reads_with_a_card_until_allowed() {
+    let mut f = granted();
+    let mut csv = String::from("project,env,public_key,secret_key\n");
+    for (n, p) in ["billing", "legal", "ops"].iter().enumerate() {
+        let [(_, pk), (_, sk)] = keys(5 + n);
+        csv.push_str(&format!("{p},tst,{pk},{}\n", sk.replace('"', "q")));
+    }
+    let p = import_rows(&mut f, &csv);
+    f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    let sent = f.server.requests().len();
+    for r in ["catalogs/billing/tst", "catalogs/legal/tst", "catalogs/ops/tst"] {
+        let c = card(f.fetch(get(r, "/prompts")));
+        assert!(c.added_after_grant, "{r}: {c:?}");
+    }
+    assert_eq!(f.server.requests().len(), sent, "nothing was sent");
+    ok(f.fetch(get(TST, "/prompts")));
+    let c = card(f.fetch(get("catalogs/ops/tst", "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let sent = f.server.requests().len();
+    for r in ["catalogs/billing/tst", "catalogs/legal/tst", "catalogs/ops/tst"] {
+        ok(f.fetch(get(r, "/prompts")));
+    }
+    assert_eq!(f.server.requests().len(), sent + 3, "one click covers the whole import");
+}
+
+/// An instance removed and added again under the same reference is a new instance: the old list
+/// does not cover it.
+#[test]
+fn a_removed_and_re_added_instance_asks_first() {
+    let mut f = granted();
+    f.run(Command::DeleteInstances { references: vec![reference(TST)] }).unwrap();
+    assert!(f.copy().folders["/w"].covered["catalogs/*/tst"].is_empty(), "{:?}", f.copy().folders);
+    add_instance(&mut f, TST, 2);
+    let sent = f.server.requests().len();
+    assert!(card(f.fetch(get(TST, "/prompts"))).added_after_grant);
+    assert_eq!(f.server.requests().len(), sent);
+}
+
+/// The list lives only in the copy: an edit of `folders.json` or `connections.json` (an agent
+/// can write both) never makes a newer instance read without a card.
+#[test]
+fn an_edit_of_the_files_cannot_extend_a_covered_list() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    let copy = f.copy();
+    // a literal grant of the new instance, and the pattern again, in folders.json
+    let path = f.file("folders.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["/w"]["reads"]["catalogs/billing/tst"] = json!("allow");
+    doc["/w"]["covered"] = json!({"catalogs/*/tst": ["catalogs/billing/tst"]});
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let sent = f.server.requests().len();
+    assert!(card(f.fetch(get("catalogs/billing/tst", "/prompts"))).added_after_grant);
+    // an outside edit of the instance (its label) changes nothing either
+    let cpath = f.file("connections.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&cpath).unwrap()).unwrap();
+    for i in c["instances"].as_array_mut().unwrap() {
+        if i["project"] == "billing" {
+            i["label"] = json!("covered");
+        }
+    }
+    std::fs::write(&cpath, serde_json::to_vec(&c).unwrap()).unwrap();
+    assert!(!matches!(f.fetch(get("catalogs/billing/tst", "/prompts")), HubReply::Result(_)));
+    assert_eq!(f.server.requests().len(), sent, "nothing was sent");
+    assert_eq!(f.copy().folders, copy.folders, "the copy's lists are as they were");
+}
+
+/// A renamed template's grant keeps the instances it covered, under their new names.
+#[test]
+fn a_renamed_template_keeps_what_its_grant_covers() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    f.run(Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() }).unwrap();
+    assert_eq!(f.copy().folders["/w"].covered["towns/*/tst"], std::collections::BTreeSet::from(["towns/catalog/tst".to_string()]));
+    let sent = f.server.requests().len();
+    ok(f.fetch(get("towns/catalog/tst", "/prompts")));
+    assert!(card(f.fetch(get("towns/billing/tst", "/prompts"))).added_after_grant);
+    assert_eq!(f.server.requests().len(), sent + 1);
+}
+
+/// A grant without a list (another window running an older build rewrote the
+/// copy while this one has it open) covers nothing: an agent's read asks (and an agent's call
+/// records nothing); the user's next command records the list, and the read runs.
+#[test]
+fn a_grant_without_a_list_covers_nothing() {
+    let mut f = granted();
+    let mut v = f.vault();
+    v.edit_sealed(|s| {
+        for x in s.folders.values_mut() {
+            x.covered.clear();
+        }
+    })
+    .unwrap();
+    drop(v);
+    let sent = f.server.requests().len();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(!c.added_after_grant, "not recorded is not \"added later\": {c:?}");
+    assert!(f.copy().folders["/w"].covered.is_empty(), "an agent's call writes nothing");
+    assert_eq!(f.server.requests().len(), sent);
+    f.run(Command::Load).unwrap();
+    assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], std::collections::BTreeSet::from([TST.to_string()]));
+    ok(f.fetch(get(TST, "/prompts")));
+    assert_eq!(f.server.requests().len(), sent + 1);
 }

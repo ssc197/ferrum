@@ -14,10 +14,14 @@ mod import;
 mod instances;
 #[path = "vault_ui/keyboard.rs"]
 mod keyboard;
+#[path = "vault_ui/keystore.rs"]
+mod keystore;
 #[path = "vault_ui/log.rs"]
 mod log;
 #[path = "vault_ui/migration.rs"]
 mod migration;
+#[path = "vault_ui/quick.rs"]
+mod quick;
 #[path = "vault_ui/seal.rs"]
 mod seal;
 #[path = "vault_ui/section.rs"]

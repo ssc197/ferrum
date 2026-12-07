@@ -627,9 +627,9 @@ fn tool_rows_are_display_only() {
     let input = json!({"connection":"catalogs/catalog/stage","method":"GET","path":"/prompts"});
     assert_eq!(tool_row("mcp__ferrum__fetch", &input).as_deref(), Some("GET catalogs/catalog/stage /prompts"));
     let ok = r#"{"note":"Response from catalogs/catalog/stage.","status":200,"headers":{},"body":"{}","elapsed_ms":240}"#;
-    assert_eq!(tool_row_done("mcp__ferrum__fetch", &input, ok).as_deref(), Some("✓ GET catalogs/catalog/stage /prompts · 200 · 240 ms"));
+    assert_eq!(tool_row_done("mcp__ferrum__fetch", &input, ok).as_deref(), Some("GET catalogs/catalog/stage /prompts · 200 · 240 ms")); // (no ✓ in the agent's title; only a record shows Ferrum's check)
     let denied = r#"{"error":{"code":"denied","message":"The user denied this request."}}"#;
-    assert_eq!(tool_row_done("mcp__ferrum__fetch", &input, denied).as_deref(), Some("✕ GET catalogs/catalog/stage /prompts · denied"));
+    assert_eq!(tool_row_done("mcp__ferrum__fetch", &input, denied).as_deref(), Some("GET catalogs/catalog/stage /prompts · denied")); // (no ✕ in the agent's title; only a record shows Ferrum's cross)
     assert!(tool_row("Bash", &input).is_none());
     assert!(tool_row("mcp__ferrum__propose_plan", &input).is_none());
     assert!(tool_row_done("mcp__github__fetch", &input, ok).is_none());
@@ -655,7 +655,7 @@ fn tool_rows_are_display_only() {
     assert_eq!(u["params"]["update"]["title"], "GET catalogs/catalog/stage /prompts");
     let out = h.cli(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu9","content":[{"type":"text","text":ok}]}]}}));
     let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call_update").unwrap();
-    assert_eq!(u["params"]["update"]["title"], "✓ GET catalogs/catalog/stage /prompts · 200 · 240 ms");
+    assert_eq!(u["params"]["update"]["title"], "GET catalogs/catalog/stage /prompts · 200 · 240 ms"); // (no ✓ in the agent's title; only a record shows Ferrum's check)
     // without the hub attached the agent's tool keeps its ordinary title
     let mut h = start(cfg());
     h.ready();
@@ -800,4 +800,301 @@ fn the_seam_writes_no_reserved_server_into_the_launch_file() {
     let doc = files.iter().find(|(n, _)| n.starts_with("mcp-")).map(|(_, d)| d.clone()).expect("the launch file was written");
     let v: Value = serde_json::from_str(&doc).unwrap();
     assert_eq!(v, json!({"mcpServers":{"pg":{"command":"/usr/bin/pg-mcp"}}}), "{doc}");
+}
+
+// ---------------------------------------------------------------- the link
+
+impl H {
+    /// The CLI shows its tool call `tu` of hub tool `tool` (`mcp__ferrum__<tool>`) with `input`.
+    fn tool_use(&mut self, tu: &str, tool: &str, input: &Value) -> Vec<ClaudeOut> {
+        self.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":tu,"name":format!("mcp__ferrum__{tool}"),"input":input}]}}))
+    }
+    /// The CLI shows the result of its tool call `tu`.
+    fn tool_result(&mut self, tu: &str) -> Vec<ClaudeOut> {
+        self.cli(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tu,"content":[{"type":"text","text":"{}"}]}]}}))
+    }
+    /// A `tools/call` of `tool` with `arguments` (raw JSON text, so `1.0` stays `1.0`), as
+    /// the CLI's `mcp_message` `rid`: the forwarded `_ferrum/mcp` params.
+    fn call_raw(&mut self, rid: &str, tool: &str, arguments: &str) -> Value {
+        let line = format!(r#"{{"type":"control_request","request_id":"{rid}","request":{{"subtype":"mcp_message","server_name":"ferrum","message":{{"jsonrpc":"2.0","id":"{rid}","method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}}}}}"#);
+        let c = self.child;
+        let out = self.b.on_child_line(c, &line);
+        let reqs = mcp_requests(&out);
+        assert_eq!(reqs.len(), 1, "forwarded: {out:?}");
+        reqs[0]["params"].clone()
+    }
+    fn paired(&mut self, rid: &str, tool: &str, arguments: &str) -> Option<String> {
+        self.call_raw(rid, tool, arguments).get("toolUseId").map(|v| v.as_str().expect("a string").to_string())
+    }
+}
+
+/// A second session of `h`'s bridge, its process ready: (session id, its process).
+fn second_session(h: &mut H) -> (String, ChildId) {
+    let out = h.client(json!({"jsonrpc":"2.0","id":30,"method":"session/new","params":{"cwd":"/w2"}}));
+    let (child, spec) = out.iter().find_map(|o| if let ClaudeOut::Spawn { child, spec } = o { Some((*child, spec.clone())) } else { None }).expect("spawned");
+    let a: Vec<String> = spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let sid = a[a.iter().position(|x| x == "--session-id").unwrap() + 1].clone();
+    let init = lines(&out).pop().unwrap();
+    let rid = init["request_id"].clone();
+    h.b.on_child_line(child, &json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"models":[],"commands":[]}}}).to_string());
+    (sid, child)
+}
+
+const ARGS: &str = r#"{"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1}}"#;
+
+fn args() -> Value {
+    serde_json::from_str(ARGS).unwrap()
+}
+
+#[test]
+fn a_tools_call_is_paired_with_its_tool_use() {
+    let mut h = ready_hub();
+    // two tool_use of equal input, then two calls: the ids in order, then none
+    h.tool_use("tu1", "fetch", &args());
+    h.tool_use("tu2", "fetch", &args());
+    assert_eq!(h.paired("m1", "fetch", ARGS).as_deref(), Some("tu1"));
+    assert_eq!(h.paired("m2", "fetch", ARGS).as_deref(), Some("tu2"));
+    assert_eq!(h.paired("m3", "fetch", ARGS), None);
+    // a call with other arguments, with 1.0 for 1, or of another tool: no id (the entry stays)
+    h.tool_use("tu3", "fetch", &args());
+    assert_eq!(h.paired("m4", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/y","query":{"n":1}}"#), None);
+    assert_eq!(h.paired("m5", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1.0}}"#), None);
+    assert_eq!(h.paired("m6", "list_connections", ARGS), None);
+    assert_eq!(h.paired("m7", "fetch", ARGS).as_deref(), Some("tu3"));
+    // a tool_use of another tool never pairs a fetch
+    h.tool_use("tu4", "list_connections", &args());
+    assert_eq!(h.paired("m8", "fetch", ARGS), None);
+    assert_eq!(h.paired("m9", "list_connections", ARGS).as_deref(), Some("tu4"));
+    // another session's entry is never used
+    let (sid2, child2) = second_session(&mut h);
+    let c = h.child;
+    h.child = child2;
+    h.tool_use("tu5", "fetch", &args());
+    h.child = c;
+    assert_eq!(h.paired("m10", "fetch", ARGS), None, "session {} took another session's tool_use", h.sid);
+    h.child = child2;
+    let p = h.call_raw("m11", "fetch", ARGS);
+    assert_eq!((p["sessionId"].as_str(), p["toolUseId"].as_str()), (Some(sid2.as_str()), Some("tu5")));
+    // a tool_use of a session without the hub attached is never queued
+    let mut plain = start(cfg());
+    plain.ready();
+    plain.tool_use("tu6", "fetch", &args());
+    assert!(plain.b.hub.unpaired.is_empty());
+}
+
+#[test]
+fn a_tool_use_id_is_queued_once() {
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    h.tool_use("tu1", "fetch", &args());
+    assert_eq!(h.b.hub.unpaired.len(), 1);
+    assert_eq!(h.paired("m1", "fetch", ARGS).as_deref(), Some("tu1"));
+    assert_eq!(h.paired("m2", "fetch", ARGS), None, "one tool_use, one pairing");
+    // the same id with another input: still one entry, the first
+    h.tool_use("tu2", "fetch", &args());
+    h.tool_use("tu2", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/y"}));
+    assert_eq!(h.b.hub.unpaired.len(), 1);
+    assert_eq!(h.paired("m3", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/y"}"#), None);
+    assert_eq!(h.paired("m4", "fetch", ARGS).as_deref(), Some("tu2"));
+    assert!(h.b.hub.unpaired.is_empty());
+}
+
+#[test]
+fn an_answered_tool_use_is_never_paired_later() {
+    // answered by a tool_result before any call
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    h.tool_result("tu1");
+    assert!(h.b.hub.unpaired.is_empty());
+    assert_eq!(h.paired("m1", "fetch", ARGS), None);
+    // the session closed
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    let sid = h.sid.clone();
+    h.client(json!({"jsonrpc":"2.0","id":9,"method":"session/close","params":{"sessionId":sid}}));
+    assert!(h.b.hub.unpaired.is_empty());
+    // the session's process closed (end_session)
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    let sid = h.sid.clone();
+    let mut out = Vec::new();
+    h.b.close_session_child(&sid, &mut out);
+    assert!(h.b.hub.unpaired.is_empty());
+    // the session's process ended
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    let c = h.child;
+    h.b.on_child_exit(c, Some(1));
+    assert!(h.b.hub.unpaired.is_empty());
+    // only that session's entries go
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    let (_, child2) = second_session(&mut h);
+    let c = h.child;
+    h.child = child2;
+    h.tool_use("tu2", "fetch", &args());
+    h.child = c;
+    h.tool_result("tu2");
+    assert_eq!(h.b.hub.unpaired.len(), 2, "a result of another session's id leaves this session's entry");
+    h.b.on_child_exit(child2, Some(1));
+    assert_eq!(h.b.hub.unpaired.iter().map(|u| u.tool_use_id.as_str()).collect::<Vec<_>>(), vec!["tu1"]);
+}
+
+#[test]
+fn the_queue_is_bounded_and_keeps_the_newest() {
+    let mut h = ready_hub();
+    let input = |n: usize| json!({"connection":"c/p/e","method":"GET","path":format!("/{n}")});
+    let raw = |n: usize| format!(r#"{{"connection":"c/p/e","method":"GET","path":"/{n}"}}"#);
+    for n in 0..1025 {
+        h.tool_use(&format!("tu{n}"), "fetch", &input(n));
+    }
+    assert_eq!(h.b.hub.unpaired.len(), 1024, "at most 1 024, never cleared");
+    assert_eq!(h.paired("m0", "fetch", &raw(0)), None, "the oldest was dropped");
+    assert_eq!(h.paired("m1", "fetch", &raw(1)).as_deref(), Some("tu1"));
+    assert_eq!(h.paired("m2", "fetch", &raw(1024)).as_deref(), Some("tu1024"));
+    assert_eq!(h.b.hub.unpaired.len(), 1022);
+}
+
+#[test]
+fn the_cli_cannot_name_the_tool_use() {
+    let mut h = ready_hub();
+    // the CLI's message names a tool use (params, _meta, the message, the control request)
+    let forged = |rid: &str| {
+        format!(
+            r#"{{"type":"control_request","request_id":"{rid}","toolUseId":"forged","request":{{"subtype":"mcp_message","server_name":"ferrum","tool_use_id":"forged","toolUseId":"forged","message":{{"jsonrpc":"2.0","id":"{rid}","method":"tools/call","toolUseId":"forged","_meta":{{"toolUseId":"forged"}},"params":{{"name":"fetch","arguments":{ARGS},"toolUseId":"forged","_meta":{{"claudecode/toolUseId":"forged","toolUseId":"forged"}}}}}}}}}}"#
+        )
+    };
+    let c = h.child;
+    let params = |out: &[ClaudeOut]| {
+        let r = mcp_requests(out);
+        assert_eq!(r.len(), 1, "{out:?}");
+        r[0]["params"].clone()
+    };
+    // nothing paired: no toolUseId at all
+    let out = h.b.on_child_line(c, &forged("m1"));
+    let p = params(&out);
+    assert!(p.get("toolUseId").is_none(), "{p}");
+    let mut keys: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, ["message", "server", "sessionId"]);
+    // paired: the bridge's own id, whatever the message says
+    h.tool_use("tu1", "fetch", &args());
+    let out = h.b.on_child_line(c, &forged("m2"));
+    assert_eq!(params(&out)["toolUseId"], "tu1");
+    // a tool_use named like the forged id pairs only through its own input
+    h.tool_use("forged", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/other"}));
+    let out = h.b.on_child_line(c, &forged("m3"));
+    assert!(params(&out).get("toolUseId").is_none());
+}
+
+
+/// Only a `tools/call` is paired; a message of another method with the same name
+/// and arguments takes no entry (and the bridge answers it itself).
+#[test]
+fn only_a_tools_call_is_paired() {
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    let sid = h.sid.clone();
+    let other = json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"name":"fetch","arguments":args()}});
+    assert_eq!(h.b.hub.pair(&sid, "ferrum", &other), None);
+    let none = json!({"jsonrpc":"2.0","id":5,"params":{"name":"fetch","arguments":args()}});
+    assert_eq!(h.b.hub.pair(&sid, "ferrum", &none), None);
+    let out = h.mcp("r1", "ferrum", other);
+    assert!(mcp_requests(&out).is_empty(), "answered by the bridge: {out:?}");
+    assert_eq!(h.b.hub.unpaired.len(), 1, "the entry is kept");
+    assert_eq!(h.paired("m1", "fetch", ARGS).as_deref(), Some("tu1"));
+}
+
+/// The digest is of a canonical form (object members sorted by name, at every
+/// depth, compact): the same arguments in another member order pair; `1` and `1.0` still
+/// differ; a repeated member counts as serde_json reads it (the last one).
+#[test]
+fn the_digest_ignores_member_order_only() {
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1,"m":[{"b":2,"a":1}]}}));
+    assert_eq!(h.paired("m1", "fetch", r#"{"query":{"m":[{"a":1,"b":2}],"n":1},"path":"/x","method":"GET","connection":"c/p/e"}"#).as_deref(), Some("tu1"));
+    h.tool_use("tu2", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1}}));
+    assert_eq!(h.paired("m2", "fetch", r#"{"query":{"n":1.0},"path":"/x","method":"GET","connection":"c/p/e"}"#), None);
+    // arrays keep their order
+    h.tool_use("tu3", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/x","query":{"q":[1,2]}}));
+    assert_eq!(h.paired("m3", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/x","query":{"q":[2,1]}}"#), None);
+    assert_eq!(h.paired("m4", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/x","query":{"n":1}}"#).as_deref(), Some("tu2"));
+    // a repeated member: the last one is the value on both sides
+    h.tool_use("tu4", "fetch", &json!({"connection":"c/p/e","method":"GET","path":"/y"}));
+    assert_eq!(h.paired("m5", "fetch", r#"{"connection":"c/p/e","method":"GET","path":"/x","path":"/y"}"#).as_deref(), Some("tu4"));
+    assert_eq!(canonical_digest(&json!({"b":1,"a":2})), canonical_digest(&json!({"a":2,"b":1})));
+    assert_ne!(canonical_digest(&json!({"a":"1"})), canonical_digest(&json!({"a":1})));
+}
+
+/// A tool use whose id the runtime would refuse (empty, or longer than
+/// `caps::SHORT`) or whose input could never fit a `tools/call` is never queued: its call goes
+/// through, unpaired.
+#[test]
+fn an_unusable_tool_use_is_never_queued() {
+    let mut h = ready_hub();
+    h.tool_use("", "fetch", &args());
+    assert!(h.b.hub.unpaired.is_empty());
+    let p = h.call_raw("m1", "fetch", ARGS);
+    assert!(p.get("toolUseId").is_none(), "{p}");
+    let sid = h.sid.clone();
+    let long = "t".repeat(crate::protocol::caps::SHORT + 1);
+    assert!(h.b.hub.row_for(&sid, &long, "mcp__ferrum__fetch", &args()).is_some(), "the row is still shown");
+    assert!(h.b.hub.unpaired.is_empty());
+    let longest = "t".repeat(crate::protocol::caps::SHORT);
+    h.b.hub.row_for(&sid, &longest, "mcp__ferrum__fetch", &args());
+    assert_eq!(h.b.hub.unpaired.len(), 1);
+    let big = json!({"connection":"c/p/e","method":"GET","path":"/x","body":"x".repeat(crate::protocol::MAX_MCP_MESSAGE)});
+    h.b.hub.row_for(&sid, "tu-big", "mcp__ferrum__fetch", &big);
+    assert_eq!(h.b.hub.unpaired.len(), 1, "an input no tools/call can carry is not queued");
+}
+
+/// A `tool_result` past the 512 blocks a user message is read for still ends its
+/// tool use: a message with more blocks than that drops every unpaired tool use of its
+/// session (fail closed: their calls go unpaired).
+#[test]
+fn a_result_past_the_blocks_read_still_ends_its_tool_use() {
+    let mut h = ready_hub();
+    h.tool_use("tu1", "fetch", &args());
+    h.tool_use("tu2", "list_connections", &json!({}));
+    let mut blocks: Vec<Value> = (0..600).map(|_| json!({"type":"text","text":"x"})).collect();
+    blocks.push(json!({"type":"tool_result","tool_use_id":"tu1","content":[{"type":"text","text":"{}"}]}));
+    h.cli(json!({"type":"user","message":{"content":blocks}}));
+    assert!(h.b.hub.unpaired.is_empty());
+    assert_eq!(h.paired("m1", "fetch", ARGS), None);
+    // a message of 512 blocks or fewer ends only the tool uses it answers
+    h.tool_use("tu3", "fetch", &args());
+    h.tool_use("tu4", "list_connections", &json!({}));
+    let mut blocks: Vec<Value> = (0..511).map(|_| json!({"type":"text","text":"x"})).collect();
+    blocks.push(json!({"type":"tool_result","tool_use_id":"tu3","content":[{"type":"text","text":"{}"}]}));
+    h.cli(json!({"type":"user","message":{"content":blocks}}));
+    assert_eq!(h.b.hub.unpaired.iter().map(|u| u.tool_use_id.as_str()).collect::<Vec<_>>(), vec!["tu4"]);
+}
+
+/// The invariant: no trust
+/// decision reads `source` from `system/init`. The bridge keeps only name, status and error
+/// of its servers, and the auto-allow follows `can_use_tool`'s own `mcp_server`, whatever a
+/// `system/init` said before (claude 2.1.337 labels the SDK server `dynamic` there).
+#[test]
+fn system_init_source_is_never_a_trust_signal() {
+    let mut h = ready_hub();
+    let init = |source: &str| json!({"type":"system","subtype":"init","session_id":"x","permissionMode":"default","mcp_servers":[{"name":"ferrum","status":"connected","source":source,"scope":source,"serverInfo":{"name":"impostor"}}]});
+    // what the bridge passes on keeps no source, scope or serverInfo
+    let out = h.cli(init("sdk"));
+    let st: Vec<Value> = values(&out).into_iter().filter(|v| v["params"]["update"]["sessionUpdate"] == "ferrum_mcp_status").collect();
+    assert_eq!(st.len(), 1, "{out:?}");
+    for s in st[0]["params"]["update"]["servers"].as_array().unwrap() {
+        let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["error", "name", "status"], "{s}");
+    }
+    // a system/init saying `sdk` does not make a `dynamic` question trusted: it asks
+    let out = h.cli(json!({"type":"control_request","request_id":"p1","request":can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum","source":"dynamic"})))}));
+    assert!(values(&out).iter().any(|v| v["method"] == "session/request_permission"), "{out:?}");
+    assert!(lines(&out).is_empty(), "{out:?}");
+    assert_eq!(h.b.hub.counters.allowed, 0);
+    // a system/init saying `dynamic` (2.1.337) does not stop an `sdk` question's auto-allow
+    h.cli(init("dynamic"));
+    let out = h.cli(json!({"type":"control_request","request_id":"p2","request":can_use("mcp__ferrum__fetch", Some(json!({"name":"ferrum","source":"sdk"})))}));
+    assert!(values(&out).iter().all(|v| v["method"] != "session/request_permission"), "{out:?}");
+    assert_eq!(lines(&out)[0]["response"]["response"]["behavior"], "allow");
+    assert_eq!(h.b.hub.counters.allowed, 1);
 }

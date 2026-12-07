@@ -17,9 +17,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The test switch that attaches the hub in a debug build in scripted test mode.
-pub const OVERRIDE: (&str, &str) = ("FERRUM_TEST_VAULT_HUB", "1");
-
 /// The passphrase of the seeded vault.
 pub const PASS: &str = "correct horse battery staple";
 
@@ -151,13 +148,13 @@ fn home(e: &Env) -> String {
     h.to_string_lossy().into_owned()
 }
 
-/// The app on `e.ws` with `HOME` and `USERPROFILE` in the test's directory and the test
-/// switch [`OVERRIDE`] on (local or, in the remote suites, through the server).
+/// The app on `e.ws` with `HOME` and `USERPROFILE` in the test's directory (local or, in the
+/// remote suites, through the server). The hub attaches because the attachment is verified.
 pub fn run_vault(e: &Env, script: &str) -> (i32, String) {
-    run_vault_env(e, script, &[OVERRIDE])
+    run_vault_env(e, script, &[])
 }
 
-/// [`run_vault`] with these variables instead of [`OVERRIDE`] (none: the switch is off).
+/// [`run_vault`] with these variables too.
 pub fn run_vault_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, String) {
     let h = home(e);
     let ws = agent_env::p(&e.ws);
@@ -173,7 +170,7 @@ pub fn run_vault_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, Stri
 pub fn run_vault_agent_mode(e: &Env, script: &str) -> (i32, String) {
     let h = home(e);
     let ws = agent_env::p(&e.ws);
-    let env: Vec<(&str, &str)> = vec![("HOME", h.as_str()), ("USERPROFILE", h.as_str()), OVERRIDE];
+    let env: Vec<(&str, &str)> = vec![("HOME", h.as_str()), ("USERPROFILE", h.as_str())];
     agent_env::run_local_env(e, script, &["--agent", &ws], &env)
 }
 
@@ -622,7 +619,7 @@ pub fn check_the_server_never_holds_a_key(extra: &[(&str, &str)]) {
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::create_dir_all(&tmp).unwrap();
     let (run_s, tmp_s) = (run_dir.to_string_lossy().into_owned(), tmp.to_string_lossy().into_owned());
-    let mut vars: Vec<(&str, &str)> = vec![OVERRIDE, ("XDG_RUNTIME_DIR", &run_s), ("TMPDIR", &tmp_s)];
+    let mut vars: Vec<(&str, &str)> = vec![("XDG_RUNTIME_DIR", &run_s), ("TMPDIR", &tmp_s)];
     vars.extend_from_slice(extra);
     let s = format!(
         "{}{OPEN_CLAUDE}cmd workbench.action.chat.submit {{\"text\": \"go\"}}\nwait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\ncmd agent.test.answer {{\"id\": 1, \"option\": 1}}\n{}{}",

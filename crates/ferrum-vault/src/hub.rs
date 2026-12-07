@@ -34,6 +34,48 @@ pub const MAX_MESSAGE_BYTES: usize = 2 << 20;
 /// Containers nested deeper than this are refused (a scalar adds nothing).
 pub const MAX_DEPTH: usize = 64;
 
+/// The app's door refusals (the app's `vault::hub`): fixed sentences with nothing of a request in
+/// them, defined here so the local endpoint's translator can pass them on as they are
+/// (`endpoint::translate`).
+pub const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
+/// A remote window whose server is older than the relay (no `vault-relay`;
+/// replaced "agents in a remote window cannot use the local address yet").
+pub const OLD_SERVER: &str = "agents in this remote window cannot use the local address: reconnect to update the server";
+/// The local address while the folder loads the project's Claude settings ("Load this project's
+/// skills"): a project file could pre-allow `curl` and set the environment of the agent's
+/// commands. The hub's tools are not closed by it.
+pub const PROJECT_SETTINGS: &str = "the local address is off while this folder loads the project's Claude settings";
+/// Codex's local address while the folder has its own Codex configuration (a project `.codex`
+/// folder: it can define notification commands, MCP servers and the shell environment, so a
+/// program it makes Codex start could inherit the address; fail
+/// closed). Claude Code's door and the hub's tools are not closed by it.
+pub const CODEX_CONFIG: &str = "the local address is off while this folder has its own Codex configuration";
+/// An Agent Mode window while Vault in Agent Mode is off.
+pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
+/// A chat without a project (its scratch folder).
+pub const IN_SCRATCH: &str = "chats without a project cannot use Ferrum's tools";
+pub const VAULT_OFF: &str = "Vault is turned off in Ferrum; the user can turn it on in the Extensions view";
+pub const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
+pub const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
+pub const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
+/// Every door refusal above, for the translator's pass list.
+pub const DOOR_SENTENCES: [&str; 10] = [NOT_AVAILABLE, OLD_SERVER, PROJECT_SETTINGS, CODEX_CONFIG, IN_AGENT_MODE, IN_SCRATCH, VAULT_OFF, NOT_TRUSTED, CHAT_ENDED, NOT_ATTACHED];
+
+/// The app's card answers (the app's `vault::hub`): fixed sentences with
+/// nothing of a request or a card in them, defined here so that a request of the local address
+/// held on a card gets them as they are (`endpoint::translate`).
+pub const NO_CARDS: &str = "the user did not approve this request in Ferrum; nothing was sent";
+pub const NOT_SHOWN: &str = "Ferrum could not show this request to the user; nothing was sent";
+pub const FOUR_WAITING: &str = "four requests are already waiting for you";
+pub const NOT_SENT: &str = "Ferrum did not send this request after the user's answer; nothing was sent";
+pub const STOPPED_WAITING: &str = "the agent stopped waiting for the user's answer; nothing was sent";
+pub const STOPPED_BY_USER: &str = "the user stopped this chat in Ferrum; nothing was sent";
+pub const LIMIT_STOPPED: &str = "the user stopped this chat at the limit of requests for one turn; nothing was sent";
+pub const SWITCHED_TO_PLAN: &str = "the chat switched to Plan, which changes nothing; nothing was sent";
+pub const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request was being sent; it may have been applied, so check before sending it again";
+/// Every card answer above, for the translator's pass list.
+pub const CARD_SENTENCES: [&str; 9] = [NO_CARDS, NOT_SHOWN, FOUR_WAITING, NOT_SENT, STOPPED_WAITING, STOPPED_BY_USER, LIMIT_STOPPED, SWITCHED_TO_PLAN, MAY_HAVE_BEEN_SENT];
+
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const DEFAULT_LIMIT: usize = 50;
 
@@ -67,6 +109,13 @@ pub struct ListArgs {
     pub project: Option<String>,
     pub environment: Option<String>,
     pub query: Option<String>,
+    /// The local address's listing: single connections only. Never set
+    /// from an agent's arguments (the MCP door lists every template on for the folder).
+    pub single_only: bool,
+    /// The local address's request headers, names and values as received
+    /// only read by the service's secret check before the listing; never used for
+    /// anything else, never from an agent's arguments.
+    pub headers: Vec<(String, String)>,
     pub limit: usize,
     pub cursor: Option<String>,
 }
@@ -75,6 +124,11 @@ pub struct ListArgs {
 pub struct DescribeArgs {
     pub template: String,
     pub search: Option<String>,
+    /// As [`ListArgs::headers`]: the local address's request headers, only secret-checked.
+    pub headers: Vec<(String, String)>,
+    /// The local address describes single connections only, as it lists and fetches
+    /// Never set from an agent's arguments.
+    pub single_only: bool,
     pub operation: Option<String>,
     pub cursor: Option<String>,
 }
@@ -358,6 +412,8 @@ fn list_args(args: &Map<String, Value>) -> Result<ListArgs, String> {
         project: opt_string(args, "project", 64)?,
         environment: opt_string(args, "environment", 32)?,
         query: opt_string(args, "query", 64)?,
+        single_only: false,
+        headers: Vec::new(),
         limit: match args.get("limit") {
             Some(v) => integer(v, "limit", 1, 200)?,
             None => DEFAULT_LIMIT,
@@ -371,6 +427,8 @@ fn describe_args(args: &Map<String, Value>) -> Result<DescribeArgs, String> {
     Ok(DescribeArgs {
         template: string(required(args, "template")?, "template", 0, 32)?,
         search: opt_string(args, "search", 64)?,
+        headers: Vec::new(),
+        single_only: false,
         operation: opt_string(args, "operation", 300)?,
         cursor: opt_string(args, "cursor", 128)?,
     })
@@ -452,7 +510,7 @@ fn fetch_args(args: &Map<String, Value>) -> Result<FetchArgs, String> {
     let reason = opt_string(args, "reason", 300)?;
     Ok(FetchArgs {
         connection,
-        request: AgentRequest { method, path, query, headers, body, body_text, max_response_bytes },
+        request: AgentRequest { method, path, query, headers, lenient_headers: false, body, body_text, max_response_bytes },
         reason,
     })
 }

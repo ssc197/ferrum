@@ -35,8 +35,11 @@ pub mod tools;
 mod tests;
 #[cfg(test)]
 mod hub_tests;
+#[cfg(test)]
+mod vault_tests;
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -348,6 +351,9 @@ struct Sess {
     cwd: PathBuf,
     add_dirs: Vec<PathBuf>,
     append: Option<String>,
+    /// The environment of every `claude` this session starts (resumes included): the Vault
+    /// address of [`vault_env`], or nothing.
+    vault_env: VaultEnv,
     mode: Mode,
     model: Option<String>,
     child: Option<ChildId>,
@@ -387,6 +393,35 @@ struct Sess {
     held_edits: Vec<(String, Option<String>)>,
     /// The CLI refused `get_context_usage` once: not asked again (the result's numbers).
     no_context_usage: bool,
+}
+
+/// The variables a session's `claude` gets from its `session/new`.
+/// Holds a per-chat secret: `Debug` prints the names only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct VaultEnv(pub Vec<(OsString, OsString)>);
+
+impl std::fmt::Debug for VaultEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(k, _)| k)).finish()
+    }
+}
+
+/// The environment a session's `claude` gets from its `session/new` `_meta`:
+/// `ferrum.vaultEnv`, a list of `[name, value]` pairs, taken only when it is exactly
+/// one pair named `FERRUM_VAULT_URL` whose value has the shape of
+/// [`crate::launchguard::vault_url_port`], and the session is not an inline one. Anything
+/// else: nothing at all.
+pub fn vault_env(meta: &Value) -> Vec<(OsString, OsString)> {
+    use crate::launchguard::{VAULT_URL_VAR, vault_url_port};
+    let Some(f) = meta.get("ferrum") else { return Vec::new() };
+    if f.get("purpose").and_then(Value::as_str) == Some("inline") {
+        return Vec::new();
+    }
+    let Some([pair]) = f.get("vaultEnv").and_then(Value::as_array).map(Vec::as_slice) else { return Vec::new() };
+    match pair.as_array().map(Vec::as_slice) {
+        Some([Value::String(k), Value::String(v)]) if k == VAULT_URL_VAR && vault_url_port(v).is_some() => vec![(k.into(), v.into())],
+        _ => Vec::new(),
+    }
 }
 
 /// A process that switches into an unattended mode this often is stopped: a CLI that
@@ -695,6 +730,14 @@ impl ClaudeBridge {
                 append_system_prompt: s.append.as_deref(),
             },
         );
+        let mut spec = plan.spec;
+        // the Vault address: only with the safe launch (no project setting can pre-allow a
+        // command that uses it) and never with the project's setting source (the folder's "Load
+        // this project's skills"); every start of the session's
+        // `claude`, resumes included
+        if hub::safe_launch(&self.cfg.features, &self.cfg.limits) && !self.cfg.limits.project_source {
+            spec.env.extend(s.vault_env.0.iter().cloned());
+        }
         let Some(s) = self.sessions.get_mut(sid) else { return };
         s.child = Some(child);
         s.proc = Proc::Starting;
@@ -709,7 +752,7 @@ impl ClaudeBridge {
             }
         }
         self.children.insert(child, sid.to_string());
-        out.push(ClaudeOut::Spawn { child, spec: plan.spec });
+        out.push(ClaudeOut::Spawn { child, spec });
         out.push(ClaudeOut::ToChild { child, line: control_line(&ctl, init) });
     }
 
@@ -884,6 +927,7 @@ impl ClaudeBridge {
                 cwd,
                 add_dirs,
                 append,
+                vault_env: VaultEnv(p.get("_meta").map(vault_env).unwrap_or_default()),
                 mode,
                 model: self.cfg.model.clone(),
                 child: None,
@@ -1946,6 +1990,10 @@ impl ClaudeBridge {
         let Some(blocks) = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else { return };
         let results = blocks.iter().filter(|b| str_of(b, "type") == Some("tool_result")).count();
         let structured = if results == 1 { v.get("tool_use_result").filter(|x| x.is_object()) } else { None };
+        // results past the blocks read below end no tool use one by one: all of them end
+        if blocks.len() > 512 {
+            self.hub.drop_unpaired(sid);
+        }
         let Some(s) = self.sessions.get(sid) else { return };
         for b in blocks.iter().take(512) {
             if str_of(b, "type") != Some("tool_result") {
@@ -2053,7 +2101,7 @@ impl ClaudeBridge {
     fn child_gone(&mut self, child: ChildId, why: String) -> Vec<ClaudeOut> {
         let mut out = Vec::new();
         let Some(sid) = self.children.remove(&child) else { return out };
-        self.hub.end_child(child, &mut out);
+        self.hub.end_child(child, &sid, &mut out);
         if self.closing.remove(&child).is_some() {
             // a closed process is gone (expected): its slot is free, its session may resume
             self.start_waiting(&mut out);

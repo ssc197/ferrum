@@ -79,7 +79,9 @@ pub enum Auth {
     None,
     /// `Authorization: Bearer <token>`.
     Bearer { field: String },
-    /// `Authorization: Basic <base64(user ":" password)>`.
+    /// `Authorization: Basic <base64(user ":" password)>`. An empty `password_field`: no
+    /// password is read and the empty one is sent, for a secret user name only (the key as
+    /// the user name, `curl -u <key>:`); with a plain user name nothing is sent.
     Basic { user: BasicUser, password_field: String },
     /// `<header>: <prefix><value>`.
     Header { header: String, prefix: String, field: String },
@@ -371,7 +373,8 @@ impl Default for EngineConfig {
 // ---------------------------------------------------------------------------------------
 // The engine.
 
-type Done = Box<dyn FnOnce(Result<Response, CallError>) + Send>;
+/// A call's result and its call-log entry (built whether or not the line was written).
+type Done = Box<dyn FnOnce(Result<Response, CallError>, LogEntry) + Send>;
 
 /// Work for a worker: one call, or a task of the vault service's (an OpenAPI document fetched
 /// or reduced: nothing slow on the service thread). Moved once: the size does not matter.
@@ -390,7 +393,10 @@ impl Job {
 
     fn run(self, engine: &Engine) {
         match self {
-            Job::Call { target, req, ctx, gate, done } => done(engine.call(&target, &req, &ctx, &*gate)),
+            Job::Call { target, req, ctx, gate, done } => {
+                let (result, entry) = engine.call_logged(&target, &req, &ctx, &*gate);
+                done(result, entry)
+            }
             Job::Task(f) => f(),
         }
     }
@@ -487,17 +493,30 @@ impl Engine {
     /// value is a vault value with text before it, whose forms the vault's masker finds inside
     /// any encoding of the whole.
     fn masks(&self, target: &Target) -> Masks {
+        let items = self.pair_items(target);
+        let pair = if items.is_empty() { None } else { Some(Masker::new(items)) };
+        Masks { vault: self.masker(), pair }
+    }
+
+    /// The `basic` pair `user:password` of `target` and the credential sent for it (none for
+    /// another scheme, or a pair that cannot be read).
+    fn pair_items(&self, target: &Target) -> Vec<MaskItem> {
         use base64::Engine as _;
-        let vault = self.masker();
-        let items = match &target.auth {
+        match &target.auth {
             Auth::Basic { user, password_field } => {
                 let u = match user {
                     BasicUser::Secret(f) => self.secret_value(target, f).map(|v| v.expose().to_string()),
                     BasicUser::Plain(u) => Some(u.clone()),
                 };
-                match (u.map(Zeroizing::new), self.secret_value(target, password_field)) {
+                // (an empty password field: the user name is the key and the pair is `<key>:`)
+                let p = if password_field.is_empty() {
+                    matches!(user, BasicUser::Secret(_)).then(|| Zeroizing::new(String::new()))
+                } else {
+                    self.secret_value(target, password_field).map(|v| Zeroizing::new(v.expose().to_string()))
+                };
+                match (u.map(Zeroizing::new), p) {
                     (Some(u), Some(p)) => {
-                        let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.expose()));
+                        let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.as_str()));
                         let label = format!("{}#{}:{}", target.reference, basic_user_label(user), password_field);
                         let sent = Zeroizing::new(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())));
                         let mut items = vec![MaskItem::new(label.clone(), pair.as_bytes())];
@@ -508,9 +527,7 @@ impl Engine {
                 }
             }
             _ => Vec::new(),
-        };
-        let pair = if items.is_empty() { None } else { Some(Masker::new(items)) };
-        Masks { vault, pair }
+        }
     }
 
     fn secret_value(&self, target: &Target, field: &str) -> Option<SecretValue> {
@@ -525,6 +542,12 @@ impl Engine {
 
     /// Run one call on this thread (a worker's; never the UI thread).
     pub fn call(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, gate: &dyn Gate) -> Result<Response, CallError> {
+        self.call_logged(target, req, ctx, gate).0
+    }
+
+    /// [`Engine::call`], with the call-log entry of the call (the vault service's record of a
+    /// hub call is built from it).
+    pub fn call_logged(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, gate: &dyn Gate) -> (Result<Response, CallError>, LogEntry) {
         let started = std::time::Instant::now();
         let mut logged_path = None;
         // The binding first: a target whose keys are not bound to its base reads none of
@@ -542,8 +565,8 @@ impl Engine {
         if let Err(e) = &mut result {
             masks.mask_error(e);
         }
-        self.write_log(target, req, ctx, &masks, logged_path, &result, started);
-        result
+        let entry = self.write_log(target, req, ctx, &masks, logged_path, &result, started);
+        (result, entry)
     }
 
     /// 6.2, the secret check and the sealed-base-URL and CA check, with no network: the
@@ -565,7 +588,15 @@ impl Engine {
     /// before anything is built from them, so no answer can echo a key the masker would label.
     /// A masker that could not be built answers false here (every tool then refuses anyway).
     pub fn holds_secret(&self, req: Option<&AgentRequest>, strings: &[&str]) -> bool {
-        let m = Masks { vault: self.masker(), pair: None };
+        self.holds_secret_in(&[], req, strings)
+    }
+
+    /// [`Engine::holds_secret`] with the `basic` pair and sent credential of each of `targets`
+    /// (bound to their base) too: one encoding step of a sent Basic value is a key in the
+    /// request where no request is built.
+    pub fn holds_secret_in(&self, targets: &[Target], req: Option<&AgentRequest>, strings: &[&str]) -> bool {
+        let items: Vec<MaskItem> = targets.iter().filter(|t| self.binding(t).is_ok()).flat_map(|t| self.pair_items(t)).collect();
+        let m = Masks { vault: self.masker(), pair: (!items.is_empty()).then(|| Masker::new(items)) };
         if m.is_broken() {
             return false;
         }
@@ -574,11 +605,13 @@ impl Engine {
     }
 
     /// The request's access as the agent gave it, before it is built: the
-    /// method and path against the template's read POSTs, a method-override header or a
-    /// `_method` parameter making it a write. A Plan chat's write is refused on this, before
+    /// method and path against the template's read POSTs, a method-override header (the
+    /// agent's or a fixed one) or a `_method` parameter making it a write. A Plan chat's write is refused on this, before
     /// any other check, so its answer is the same whatever the arguments hold.
     pub fn access_of(target: &Target, req: &AgentRequest) -> Access {
-        if req.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req) {
+        let overrides = |k: &String| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o));
+        // the template's fixed headers too, as `checked` reads them
+        if req.headers.iter().any(|(k, _)| overrides(k)) || target.fixed_headers.iter().any(|(k, _)| overrides(k)) || method_parameter(req) {
             return Access::Write;
         }
         request::classify(&req.method, &req.path, &target.read_posts)
@@ -611,15 +644,29 @@ impl Engine {
 
     /// Write the call-log line of a call refused before it reached a worker (the answer of
     /// [`Engine::check`], or the caller's own refusal of the prepared request), as
-    /// [`Engine::call`] writes its own: the outcome's code, the path masked, never a body.
-    pub fn log_refused(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, e: &CallError) {
+    /// [`Engine::call`] writes its own: the outcome's code, the path masked, never a body. The
+    /// entry is returned, written or not.
+    pub fn log_refused(&self, target: &Target, req: &AgentRequest, ctx: &CallContext, e: &CallError) -> LogEntry {
         let masks = match self.binding(target) {
             Ok(()) => self.masks(target),
             Err(_) => Masks { vault: self.masker(), pair: None },
         };
         let mut e = e.clone();
         masks.mask_error(&mut e);
-        self.write_log(target, req, ctx, &masks, None, &Err(e), std::time::Instant::now());
+        self.write_log(target, req, ctx, &masks, None, &Err(e), std::time::Instant::now())
+    }
+
+    /// The call-log entry [`Engine::log_refused`] would write for a call that ends with `e`
+    /// after its request was prepared (`path_and_query`), NOT written: the record of a hub call
+    /// the vault service ends itself (a cancel).
+    pub fn entry_of(&self, target: &Target, req: &AgentRequest, path_and_query: &str, e: &CallError) -> LogEntry {
+        let masks = match self.binding(target) {
+            Ok(()) => self.masks(target),
+            Err(_) => Masks { vault: self.masker(), pair: None },
+        };
+        let mut e = e.clone();
+        masks.mask_error(&mut e);
+        self.entry(target, req, &CallContext::default(), &masks, Some(path_and_query.to_string()), &Err(e), std::time::Instant::now())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -632,8 +679,32 @@ impl Engine {
         logged_path: Option<String>,
         result: &Result<Response, CallError>,
         started: std::time::Instant,
-    ) {
-        let Some(log) = &self.log else { return };
+    ) -> LogEntry {
+        let entry = self.entry(target, req, ctx, masks, logged_path, result, started);
+        let Some(log) = &self.log else { return entry };
+        // The call is not held back by its log line: the failure is kept
+        // for the Vault view, in words with no path, until a write succeeds again.
+        let failed = log.append(&target.template, &entry).err().map(|e| {
+            log::warn!("vault: the call log could not be written: {e}");
+            log_failure(&e)
+        });
+        *self.log_error.lock().unwrap_or_else(|p| p.into_inner()) = failed;
+        entry
+    }
+
+    /// The call-log entry of a call: every text masked, query values elided unless the
+    /// template keeps them, no path for a request refused for carrying a key.
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        &self,
+        target: &Target,
+        req: &AgentRequest,
+        ctx: &CallContext,
+        masks: &Masks,
+        logged_path: Option<String>,
+        result: &Result<Response, CallError>,
+        started: std::time::Instant,
+    ) -> LogEntry {
         // A request refused for carrying a key logs no path and no query: Ferrum's encoding of
         // the agent's text (base64's `+` and `/` as `%2B`, `%2F`) can hide a key from the mask.
         let path = if result.as_ref().is_err_and(|e| e.code == Code::SecretInRequest) {
@@ -648,7 +719,7 @@ impl Engine {
             Err(e) => (e.status, e.code.as_str().to_string(), None, 0),
         };
         let reached = result.is_ok() || result.as_ref().is_err_and(|e| e.status.is_some());
-        let entry = LogEntry {
+        LogEntry {
             at: crate::log::now_utc(),
             connection: target.reference.clone(),
             method: request::printable(&req.method),
@@ -660,14 +731,7 @@ impl Engine {
             masked,
             who: masks.mask_text(&ctx.who).0,
             why: masks.mask_text(&ctx.why).0,
-        };
-        // The call is not held back by its log line: the failure is kept
-        // for the Vault view, in words with no path, until a write succeeds again.
-        let failed = log.append(&target.template, &entry).err().map(|e| {
-            log::warn!("vault: the call log could not be written: {e}");
-            log_failure(&e)
-        });
-        *self.log_error.lock().unwrap_or_else(|p| p.into_inner()) = failed;
+        }
     }
 
     /// The checks [`Engine::check`] and [`Engine::call`] share (one grammar): the prepared
@@ -859,7 +923,13 @@ impl Engine {
                     BasicUser::Secret(f) => get(f)?,
                     BasicUser::Plain(u) => Zeroizing::new(u.clone()),
                 };
-                let p = get(password_field)?;
+                let p = match (password_field.is_empty(), user) {
+                    // the key as the user name (`curl -u <key>:`): the empty password is sent
+                    (true, BasicUser::Secret(_)) => Zeroizing::new(String::new()),
+                    // a plain user name and no password: no key at all, nothing is sent
+                    (true, BasicUser::Plain(_)) => return Err(CallError::new(Code::NoKeys, format!("{} has no key", target.reference))),
+                    (false, _) => get(password_field)?,
+                };
                 let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.as_str()));
                 use base64::Engine as _;
                 let enc = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
@@ -919,7 +989,17 @@ impl Engine {
             }
             (Some(s), None, truncated)
         } else {
-            let t = ctype.unwrap_or_else(|| "unknown type".into());
+            // the service's own type, masked as every returned header is before it is cut and
+            // lower-cased (a hostile service can write a key there)
+            let raw_type = raw.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str());
+            let t = match raw_type {
+                Some(v) => {
+                    let (m, n) = masker.mask_text(v);
+                    masked += n;
+                    m.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+                }
+                None => "unknown type".into(),
+            };
             (None, Some(format!("binary response ({t}, {} bytes) not shown", group_thousands(bytes))), false)
         };
         Response { status: raw.status, headers, body, note, escapes_unchecked, bytes, truncated, masked, elapsed_ms }
@@ -934,6 +1014,18 @@ impl Engine {
         ctx: CallContext,
         gate: Arc<dyn Gate>,
         done: impl FnOnce(Result<Response, CallError>) + Send + 'static,
+    ) {
+        self.submit_logged(target, req, ctx, gate, move |r, _| done(r));
+    }
+
+    /// [`Engine::submit`], `done` getting the call's call-log entry too.
+    pub fn submit_logged(
+        self: &Arc<Self>,
+        target: Target,
+        req: AgentRequest,
+        ctx: CallContext,
+        gate: Arc<dyn Gate>,
+        done: impl FnOnce(Result<Response, CallError>, LogEntry) + Send + 'static,
     ) {
         self.queue(Job::Call { target, req, ctx, gate, done: Box::new(done) });
     }
@@ -1194,6 +1286,9 @@ pub const REFUSED_PATH: &str = "[refused: it carried a stored secret]";
 /// The one sentence an agent gets for `secret_in_request` (the matched key goes to the log).
 /// An error whose message would have echoed the agent's text through the masker.
 pub const ARGUMENTS_REFUSED: &str = "the request was refused";
+/// `too_large` for a response read past 8 MiB (the service adds " (status <n>)"); the local
+/// endpoint answers it `502`, not the request's `413`.
+pub const RESPONSE_TOO_LARGE: &str = "the response is over 8 MiB";
 pub const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
 
 /// A parameter that many servers act on instead of the request's method: `_method` (any
@@ -1497,7 +1592,7 @@ fn send_error(e: http::SendError) -> CallError {
         S::Other(m) => CallError::new(Code::ConnectionLost, m),
         S::TooLarge { status, headers } => CallError {
             code: Code::TooLarge,
-            message: "the response is over 8 MiB".into(),
+            message: RESPONSE_TOO_LARGE.into(),
             status: Some(status),
             headers: returned_headers(&headers),
         },

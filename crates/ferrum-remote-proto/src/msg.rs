@@ -11,7 +11,7 @@
 //! [`Closed`]. Messages listed under a service are only valid on a channel of that kind.
 
 use crate::path::RemotePath;
-use crate::wire::{Bytes, DecodeError, Reader, Wire};
+use crate::wire::{Bytes, DecodeError, Opaque, Reader, Wire};
 use crate::{code_enum, record};
 
 /// Error codes carried by [`Error`] (a `u16`, so new codes do not break old peers).
@@ -298,6 +298,20 @@ record! {
     pub struct AgentFind { id: u64, programs: Vec<AgentProgramW> }
 }
 record! { pub struct AgentFound { id: u64, found: Vec<bool> } }
+record! {
+    /// Protocol 17 (`vault-relay`): the editor asks the server to listen
+    /// (`on`) on a loopback port of the remote host for the agents of this connection, or to
+    /// stop (`!on`: the listener and every relayed connection close). Answered
+    /// [`VaultRelayListening`] or [`Error`]; an older server answers `UNSUPPORTED`.
+    pub struct VaultRelayListen { id: u64, on: bool }
+}
+record! {
+    /// The relay's state after [`VaultRelayListen`]: `port` of `127.0.0.1` (0: not listening),
+    /// and how many accepted connections were closed with nothing relayed so far: `other`
+    /// (another user's), `unknown` (a user that could not be told, on Linux) and `busy` (over
+    /// the server's limit of connections at once).
+    pub struct VaultRelayListening { id: u64, port: u16, other: u64, unknown: u64, busy: u64 }
+}
 
 // ---- channel opening ---------------------------------------------------------------------
 
@@ -903,6 +917,28 @@ record! {
     pub struct AgentGateUsed {}
 }
 
+// ---- the Vault relay (protocol 17, capability `vault-relay`) --------
+//
+// The one channel kind the SERVER opens: one per connection its relay listener accepted, on a
+// channel id with [`crate::frame::SERVER_CHAN_BIT`] set (the client's own ids never have it).
+// The server relays bytes and parses none of them; the editor's Vault endpoint reads them.
+
+record! {
+    /// Server: a connection was accepted on the relay's port (its user checked first); its
+    /// bytes follow as [`VaultRelayData`]. The editor closes the channel (`Close`) to refuse it.
+    pub struct OpenVaultRelay {}
+}
+record! {
+    /// Bytes of the relayed connection, either way, in order (at most 32 KiB each).
+    pub struct VaultRelayData { data: Opaque }
+}
+record! {
+    /// The sender's side of the connection ended (the socket's EOF on the server; the
+    /// editor's write side shut down): the receiver shuts down its write side. The channel ends
+    /// when both sides sent it, or at a `Close` / `Closed` of either side.
+    pub struct VaultRelayEof {}
+}
+
 // ---- collaboration (protocol 13, capability `collab`) -----------------
 //
 // Served by a hosting Ferrum process to its guests, never by `ferrum-server`. Two channels
@@ -1171,6 +1207,8 @@ messages! {
     0x0017 => ScratchMade,
     0x8018 => AgentFind,
     0x0019 => AgentFound,
+    0x801A => VaultRelayListen,
+    0x001B => VaultRelayListening,
 
     0x0101 => OpenFs,
     0x0102 => OpenTree,
@@ -1186,6 +1224,7 @@ messages! {
     0x0110 => Opened,
     0x0111 => OpenCollabSession,
     0x0112 => OpenCollabDocs,
+    0x0113 => OpenVaultRelay,
 
     0x8201 => DocLoad,
     0x0202 => DocHead,
@@ -1307,6 +1346,9 @@ messages! {
     0x0A1D => AgentHistoryDone,
     0x8A1E => AgentPaths,
     0x0A1F => AgentPathsDone,
+
+    0x0E01 => VaultRelayData,
+    0x0E02 => VaultRelayEof,
 
     0x0C01 => Roster,
     0x0C02 => FocusRequested,

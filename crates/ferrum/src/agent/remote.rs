@@ -193,6 +193,9 @@ pub struct RemoteAgents {
     /// The slot of the snapshot taken when the user started typing (only to start the
     /// server's first walk early): forgotten with the next snapshot.
     warm_slot: Mutex<Option<u32>>,
+    /// The port the server reported for its Vault relay listener (0: not listening), set by
+    /// `vault::endpoint`: the one port [`spawn_env`] lets an agent's address name.
+    relay_port: std::sync::atomic::AtomicU32,
 }
 
 impl RemoteAgents {
@@ -212,6 +215,7 @@ impl RemoteAgents {
             wanted: Mutex::new(Default::default()),
             policy: Mutex::new(None),
             warm_slot: Mutex::new(None),
+            relay_port: std::sync::atomic::AtomicU32::new(0),
         });
         // The fetch thread: blocks on its queue (no wakeup when idle), ends when the last
         // handle to this host is dropped.
@@ -559,6 +563,28 @@ impl ProgramHost for RemoteAgents {
 
 // ---------------------------------------------------------------- spawning
 
+impl RemoteAgents {
+    /// The Vault relay's port on this host, as its server reported it (`None`: not listening).
+    pub fn set_relay_port(&self, port: Option<u16>) {
+        self.relay_port.store(port.map_or(0, u32::from), Ordering::SeqCst);
+    }
+
+    pub fn relay_port(&self) -> Option<u16> {
+        u16::try_from(self.relay_port.load(Ordering::SeqCst)).ok().filter(|p| *p != 0)
+    }
+}
+
+/// The variables of a remote spawn the editor sends (the server filters them again, with its
+/// own relay's port:): the ones `launchguard` allows, and
+/// `FERRUM_VAULT_URL` only in its exact name and shape, naming `relay_port` (the port the
+/// server reported; `None`: never). Nothing here formats a value (they hold the chat's token).
+pub fn spawn_env(set: &[(std::ffi::OsString, std::ffi::OsString)], relay_port: Option<u16>) -> Vec<(String, String)> {
+    set.iter()
+        .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string())))
+        .filter(|(k, v)| ferrum_agent::launchguard::env_allowed_value(k, v, relay_port))
+        .collect()
+}
+
 /// Starts one agent's processes on the server. The server resolves `program` itself; the
 /// client only names it.
 pub struct RemoteSpawner {
@@ -634,8 +660,10 @@ impl Spawner for RemoteSpawner {
             })
             .collect();
         // only what the server accepts (it drops everything else too): the variables the
-        // ACP adapters need, never a loader / start-up variable
-        let env = spec.env.set.iter().filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.to_str()?.to_string()))).filter(|(k, _)| ferrum_agent::launchguard::env_allowed(k)).collect();
+        // ACP adapters need, never a loader / start-up variable; the Vault address only for
+        // the port this host's server reported (never `Debug`-format `env` or the
+        // `OpenAgentChild` below: they hold the chat's token)
+        let env = spawn_env(&spec.env.set, a.relay_port());
         let argv: Vec<String> = spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         if let Some(bad) = ferrum_agent::launchguard::forbidden_in_with(&argv, &spec.chosen_modes) {
             return Err(fail(format!("refused: `{bad}` is never passed to an agent")));

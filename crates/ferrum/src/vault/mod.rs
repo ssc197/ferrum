@@ -19,17 +19,22 @@
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
 //!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
-//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`).
+//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `endpoint`
+//!   (the local address, `FERRUM_VAULT_URL`; dump `/vault/endpoint`).
 
 pub mod actions;
 pub mod cards;
+pub mod endpoint;
 pub mod form_view;
 pub mod forms;
 pub mod hub;
 pub mod import;
 pub mod instances;
 pub mod log;
+pub mod quick;
 pub mod sidebar;
+#[cfg(debug_assertions)]
+pub mod test_store;
 pub mod testing;
 pub mod tree;
 pub mod unlock;
@@ -67,12 +72,24 @@ pub struct VaultUi {
     /// The vault was replaced by Start Over in another window and has not opened here since
     /// (the banner says so instead of "The vault is locked.").
     pub elsewhere: bool,
+    /// Vault in Agent Mode as the last snapshot of an open vault gave it in this run
+    /// (`Snapshot::agent_mode` when `Some`): None until the
+    /// vault was first open, and again once the service that gave it stopped. What the app judges
+    /// Agent Mode windows by ([`hub::agent_mode_allowed`]), with the file now; the service checks
+    /// the copy and the file again at every call.
+    pub agent_mode_seen: Option<bool>,
+    /// Where the Vault in Agent Mode row and its switch were painted last, and whether the row was
+    /// the view's selection (the dump's `/vault/agentMode`).
+    pub agent_mode_painted: Option<(ferrum_gfx::Rect, ferrum_gfx::Rect, bool)>,
     /// Switches turned off while the vault was locked: (folder, template). Their copy follows
     /// at the next unlock; until then the template says so. Cleared when the vault opens.
     pub off_locked: std::collections::BTreeSet<(String, String)>,
     /// `vault.test.confirmed` runs a command now (scripted tests only): its `confirmed` (or
     /// `path`) argument may answer its question. Never set in a normal run.
     pub test_confirmed: bool,
+    /// The key store the service was started with (the dump's `/vault/keyStore`: "test" in every
+    /// scripted debug run, never "os" there).
+    pub keystore: Option<KeyStoreChoice>,
     /// Events received from the service (tests, diagnostics: an idle service sends none).
     pub events: u64,
     /// `vault.test.secretPrompt`: the length of the accepted value (tests).
@@ -85,6 +102,8 @@ pub struct VaultUi {
     /// `vault.focusFilter` asked for the filter box (taken at paint).
     pub focus_filter: bool,
     pub form: Option<forms::TemplateForm>,
+    /// The Add key form (`quick`); never open together with the template form.
+    pub quick: Option<quick::QuickForm>,
     /// The CA file digest reads of the template form (off the UI thread).
     pub ca_reader: forms::CaReader,
     /// The OpenAPI documents being read, and the last attach's `cut` of each template.
@@ -94,6 +113,9 @@ pub struct VaultUi {
     pub import: import::ImportUi,
     /// The hub: Claude Code's tool calls in flight, the attached connections (`hub`).
     pub hub: hub::HubUi,
+    /// The local address: the listener (started by the first chat that gets it), the chats'
+    /// slots, the local calls in flight (`endpoint`).
+    pub endpoint: endpoint::EndpointUi,
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
@@ -155,33 +177,83 @@ fn ui(wb: &Workbench) -> &VaultUi {
     &wb.agent.custom.vault
 }
 
-/// The service's configuration for this window: the config directory, and its OS key item
-/// (service `Ferrum Vault`, account `vault-key-v1`, or a per-directory account when
-/// `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's bytes as given so tests and
-/// development builds never touch the real vault's key). The item the builds before the
-/// rename kept under `Ferrum Connections` is moved to it when it opens the vault
-fn config(test_mode: bool) -> ServiceConfig {
-    let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
-    // A release build driven by a script never reads the OS key store (a
-    // key-store vault stays closed; a passphrase vault needs its passphrase as always)
-    let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = if os_keystore_allowed(test_mode, cfg!(debug_assertions)) {
-        Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref())))
+/// Which key store a window's service gets ([`keystore_choice`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyStoreChoice {
+    /// The OS store (an interactive window, and every unscripted run of a release build).
+    Os,
+    /// No store: a scripted run of a release build.
+    Unavailable,
+    /// A test store (`test_store`): a scripted or headless run of a debug build.
+    Test,
+}
+
+impl KeyStoreChoice {
+    /// The dump's `/vault/keyStore`.
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyStoreChoice::Os => "os",
+            KeyStoreChoice::Unavailable => "none",
+            KeyStoreChoice::Test => "test",
+        }
+    }
+}
+
+/// The store of a window: `test_mode` is `--script` (also `--windowed --script`), `headless`
+/// a run with no window (`--script`, `--no-render`, `--screenshot`), `debug` is
+/// `cfg!(debug_assertions)`. A debug build that a script or a harness drives never gets the OS
+/// store (it gets a test store; nothing a script sets leads back). A debug window started by
+/// hand, also with `FERRUM_EXIT_AFTER`, keeps the OS store. A release build is as before: no
+/// store in a scripted run, the OS store otherwise.
+pub fn keystore_choice(test_mode: bool, headless: bool, debug: bool) -> KeyStoreChoice {
+    if test_keystore_allowed(test_mode || headless, debug) {
+        KeyStoreChoice::Test
+    } else if test_mode {
+        KeyStoreChoice::Unavailable
     } else {
-        Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store"))
+        KeyStoreChoice::Os
+    }
+}
+
+/// The service's configuration for this window: the config directory, and its key store
+/// ([`keystore_choice`]). The OS item is service `Ferrum Vault`, account `vault-key-v1`, or a
+/// per-directory account when `FERRUM_CONFIG_DIR` overrides it, hashed from the variable's
+/// bytes as given so development builds never touch the real vault's key. The item the builds
+/// before the rename kept under `Ferrum Connections` is moved to it when it opens the vault
+fn config(test_mode: bool, headless: bool) -> (ServiceConfig, KeyStoreChoice) {
+    let overridden = std::env::var_os("FERRUM_CONFIG_DIR").map(PathBuf::from);
+    let choice = keystore_choice(test_mode, headless, cfg!(debug_assertions));
+    let keystore: Arc<dyn ferrum_vault::keystore::KeyStore> = match choice {
+        KeyStoreChoice::Os => Arc::new(MigratingKeyStore::os(&key_account(overridden.as_deref()))),
+        // A release build driven by a script never reads the OS key store (a
+        // key-store vault stays closed; a passphrase vault needs its passphrase as always)
+        KeyStoreChoice::Unavailable => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("a scripted run of a release build does not use the OS key store")),
+        #[cfg(debug_assertions)]
+        KeyStoreChoice::Test => test_store::choose(std::env::var_os(test_store::VAR).as_deref(), overridden.as_deref(), cfg!(windows)),
+        // (a release build never chooses it, and has no test store: fail closed)
+        #[cfg(not(debug_assertions))]
+        KeyStoreChoice::Test => Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no key store")),
     };
-    ServiceConfig {
+    let config = ServiceConfig {
         config_dir: ferrum_workspace::settings::config_dir(),
         keystore,
         clock: Arc::new(SystemClock::new()),
         kdf: KdfParams::DEFAULT,
         os_roots: true,
         version: env!("CARGO_PKG_VERSION").into(),
-    }
+    };
+    (config, choice)
 }
 
-/// The OS key store may be used: not in a scripted run (`--script`) of a release build.
+/// The OS key store may be used: not in a scripted run (`--script`), in any build.
 pub fn os_keystore_allowed(test_mode: bool, debug: bool) -> bool {
-    debug || !test_mode
+    keystore_choice(test_mode, false, debug) == KeyStoreChoice::Os
+}
+
+/// A test key store is used instead of the OS store (`test_store`): a scripted run of a debug
+/// build (`scripted` includes a headless run).
+pub fn test_keystore_allowed(scripted: bool, debug: bool) -> bool {
+    debug && scripted
 }
 
 /// Start the service (once per window) and send `Load`. Spawning the thread is the only
@@ -195,8 +267,10 @@ pub fn ensure_started(wb: &mut Workbench) {
     if crate::features::refused(wb, crate::features::Feature::Vault, "vault_service") {
         return;
     }
-    let (svc, rx) = Service::start(config(wb.commands.test_mode), wb.waker.clone());
+    let (config, keystore) = config(wb.commands.test_mode, wb.headless);
+    let (svc, rx) = Service::start(config, wb.waker.clone());
     let c = st(wb);
+    c.keystore = Some(keystore);
     c.svc = Some(svc);
     c.rx = Some(rx);
     c.svc_epoch += 1;
@@ -259,6 +333,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
         st(wb).events += 1;
         match ev {
             Event::Snapshot(s) => {
+                // what agents in Agent Mode get, before this snapshot
+                let allowed = hub::agent_mode_allowed(wb);
                 // Each notice once per run (the service's list only grows).
                 let new: Vec<String> = s.notices.iter().skip(st(wb).notices_shown).cloned().collect();
                 let c = st(wb);
@@ -269,14 +345,30 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                 }
                 let was_open = c.snap.as_deref().is_some_and(|o| matches!(o.vault, VaultState::Open));
                 let closed = was_open && !matches!(s.vault, VaultState::Open);
+                // the choice as an open vault gives it (a locked one says nothing about it)
+                if s.agent_mode.is_some() {
+                    c.agent_mode_seen = s.agent_mode;
+                }
                 c.snap = Some(s);
                 // locked (or closed): the cards waiting for the user end, truthfully
                 if closed {
                     hub::vault_closed(wb);
                 }
+                // Vault in Agent Mode turned on or off for agents (here, in another window, by
+                // an edit of the file): the attachments follow at once, and an Agent Mode window's
+                // calls end when it went off
+                if hub::agent_mode_allowed(wb) != allowed {
+                    hub::agent_mode_changed(wb);
+                }
                 forms::on_snapshot(wb);
-                for n in new {
+                // a Restore's notices replace the last Restore's, as written
+                let restored = new.iter().any(|n| n.starts_with(ferrum_vault::service::RESTORED));
+                let (theirs, rest): (Vec<String>, Vec<String>) = new.into_iter().partition(|n| restored && actions::is_restore_notice(n));
+                for n in rest {
                     wb.notify(Level::Warning, &n);
+                }
+                if restored {
+                    actions::show_restore_notices(wb, &theirs);
                 }
             }
             Event::Finished { id, result } => {
@@ -284,6 +376,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     then(wb, cx, result);
                 }
             }
+            // the service's own account of a hub call, before its answer: the call's row is
+            // painted from it
+            Event::HubRecord { call, record } => hub::on_record(wb, call, *record),
             Event::TestProgress { run, done, total, failed } => testing::on_progress(wb, run, done, total, failed),
         }
     }
@@ -294,6 +389,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 /// running tests (the Agents wake does not run with Agents off, which Vault does not need).
 pub fn on_wake_all(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut any = on_wake(wb, cx);
+    // the local address's requests (its listener runs only while a chat has the address)
+    any |= endpoint::on_wake(wb);
     any |= import::on_wake(wb, cx);
     any |= forms::on_wake(wb);
     if wb.features.on(crate::features::Feature::Vault) {
@@ -435,6 +532,7 @@ pub fn install(wb: &mut Workbench) {
     actions::register(wb);
     unlock::register(wb);
     forms::register(wb);
+    quick::register(wb);
     form_view::register(wb);
     instances::register(wb);
     testing::register(wb);
@@ -471,6 +569,8 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
         then(wb, cx, Err(stopped()));
     }
     hub::service_gone(wb);
+    // the local address closes with Vault (its listener stops; every chat's token goes)
+    endpoint::stop(wb);
 }
 
 /// Who a quick input or a modal belongs to, so that switching Vault off can close them.
@@ -555,7 +655,7 @@ pub fn in_use(wb: &Workbench) -> InUse {
             || wb.modal.as_ref().is_some_and(vault_modal)
             || wb.modal_queue.iter().any(vault_modal)
             || wb.dialogs.pending_purpose().is_some_and(vault_purpose),
-        form: c.form.as_ref().is_some_and(|f| f.changed()),
+        form: c.form.as_ref().is_some_and(|f| f.changed()) || c.quick.as_ref().is_some_and(|q| q.changed()),
         import: c.import.stage == import::Stage::Applying,
         tests: testing::running(wb),
         save_test: c.save_tests > 0,
@@ -606,6 +706,10 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
         form_view::blur(wb);
         st(wb).form = None;
     }
+    // the Add key form too (its key is wiped as it drops)
+    if st(wb).quick.is_some() {
+        quick::close(wb);
+    }
     st(wb).closing = false;
     cx.request_redraw();
 }
@@ -633,6 +737,7 @@ fn stopped() -> Failure {
 /// it once, and end every command in flight with that failure so no run, import or prompt
 /// stays in progress.
 fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
+    let allowed = hub::agent_mode_allowed(wb);
     let waiting = stop(st(wb));
     fail(wb, &stopped());
     for then in waiting {
@@ -640,6 +745,10 @@ fn service_ended(wb: &mut Workbench, cx: &mut Cx) {
     }
     // what still waits for the user (cards) ends with it: nothing goes to the next service
     hub::service_gone(wb);
+    // Vault in Agent Mode is not known any more (the next service's open vault says it again)
+    if allowed {
+        hub::agent_mode_changed(wb);
+    }
 }
 
 /// Forget a service whose thread ended; returns the callbacks of the commands in flight, in
@@ -650,6 +759,8 @@ fn stop(c: &mut VaultUi) -> Vec<Pending> {
     // The next service starts from what its own `Load` says: an old `Open` must not let a
     // command skip the unlock prompt.
     c.snap = None;
+    // nor an old Vault in Agent Mode let an Agent Mode window have the hub before its vault opens
+    c.agent_mode_seen = None;
     c.loaded = false;
     c.stop_shown = false;
     let mut waiting: Vec<(u64, Pending)> = c.pending.drain().collect();
@@ -733,18 +844,27 @@ pub fn dump(wb: &Workbench) -> Value {
         "logError": snap.and_then(|s| s.log_error.clone()),
         "counts": counts_json(snap),
         "folder": actions::dump_folder(wb),
+        "agentMode": actions::dump_agent_mode(wb),
         "error": c.error,
         "tree": tree::dump(wb),
         "form": forms::dump(wb),
+        "quick": quick::dump(wb),
         "tests": testing::dump(wb),
         "import": import::dump(wb),
         "hub": hub::dump(wb),
+        "endpoint": endpoint::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "testSecretLen": c.test_secret_len,
+        "keyStore": c.keystore.map(KeyStoreChoice::label),
         "saveTests": c.save_tests,
         "stopping": c.stoppers.unfinished(),
     });
+    // debug builds: how often this process called the OS key store (0 in every scripted run)
+    #[cfg(debug_assertions)]
+    {
+        out["osKeyStoreCalls"] = json!(ferrum_vault::keystore::os_calls());
+    }
     // the files without a key of their own appear only once they dump something
     for (key, v) in [("view", view::dump(wb)), ("actions", actions::dump(wb)), ("formView", form_view::dump(wb)), ("instances", instances::dump(wb))] {
         if !v.is_null() {
@@ -781,6 +901,32 @@ mod tests {
         assert!(!ferrum_vault::model::folder_key_ok("catalogs: base URL"));
     }
 
+    /// The key store by build and mode: a debug build run by a script or headless never gets
+    /// the OS store; a window of either build (also a debug window started by hand with
+    /// `FERRUM_EXIT_AFTER`) and every unscripted run of a release build do, as before; a
+    /// scripted release run has none.
+    #[test]
+    fn only_a_window_a_user_runs_gets_the_os_key_store() {
+        use KeyStoreChoice::*;
+        for (test_mode, headless, debug, want) in [
+            (false, false, false, Os),
+            (false, true, false, Os),
+            (true, false, false, Unavailable),
+            (true, true, false, Unavailable),
+            (false, false, true, Os),
+            (false, true, true, Test),
+            (true, false, true, Test),
+            (true, true, true, Test),
+        ] {
+            assert_eq!(keystore_choice(test_mode, headless, debug), want, "test_mode {test_mode}, headless {headless}, debug {debug}");
+        }
+        assert!(test_keystore_allowed(true, true));
+        assert!(!test_keystore_allowed(true, false) && !test_keystore_allowed(false, true) && !test_keystore_allowed(false, false));
+        // this build: a release build compiles `config` with `debug == false` and has no
+        // `test_store` module at all
+        assert_eq!(keystore_choice(true, true, cfg!(debug_assertions)), if cfg!(debug_assertions) { Test } else { Unavailable });
+    }
+
     fn noop() -> Pending {
         Box::new(|_, _, _| {})
     }
@@ -803,7 +949,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field //
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -815,7 +961,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices }; // The new Snapshot field
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // The new Snapshot field //
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -837,7 +983,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field //
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }

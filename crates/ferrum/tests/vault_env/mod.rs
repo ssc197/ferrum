@@ -11,8 +11,6 @@ use ferrum_vault::fake_http::{CatalogKey, Script};
 use ferrum_vault::model::{Connections, FieldInfo, Instance, Reference, Template};
 use ferrum_vault::seal::{Sealed, SealedInstance, sealable};
 use ferrum_vault::secret::{SecretId, SecretValue};
-#[cfg(windows)]
-use ferrum_vault::service::key_account;
 use ferrum_vault::store::VaultDir;
 use ferrum_vault::vault_file::{Change, KdfParams, NewKey, Unlock, VaultFile};
 use serde_json::{Value, json};
@@ -38,15 +36,8 @@ pub struct Env {
     pub cfg: PathBuf,
 }
 
-impl Drop for Env {
-    fn drop(&mut self) {
-        // the key-store vault of this config directory has its own OS item: remove it
-        #[cfg(windows)]
-        for service in [ferrum_vault::keystore::SERVICE, ferrum_vault::keystore::LEGACY_SERVICE] {
-            let _ = ferrum_platform::keystore::delete(service, &key_account(Some(&self.cfg)));
-        }
-    }
-}
+// (No `Drop` any more: the key of a key-store vault is in the test key store under `cfg`, which
+// goes away with the temp directory; the OS store is never written, so nothing is deleted there.)
 
 /// A trusted folder `ws` and an empty `settings.json`.
 pub fn env() -> Env {
@@ -81,6 +72,11 @@ fn run_with(e: &Env, script: &str, rendered: bool) -> (i32, String) {
     run_in(e, script, rendered, true, &[])
 }
 
+/// [`run`] with more environment variables, set after the harness's own.
+pub fn run_with_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, String) {
+    run_in(e, script, false, true, vars)
+}
+
 /// [`run_rendered`] with more environment variables, set after the harness's own (so
 /// `("FERRUM_LOG", "debug")` replaces its `warn`).
 pub fn run_rendered_with_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i32, String) {
@@ -88,6 +84,14 @@ pub fn run_rendered_with_env(e: &Env, script: &str, vars: &[(&str, &str)]) -> (i
 }
 
 fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &str)]) -> (i32, String) {
+    let mut cmd = app_command(e, script, rendered, folder, vars);
+    let out = common::output(&mut cmd);
+    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// The app process [`run_in`] starts (written script, flags, environment). A
+/// `FERRUM_TEST_KEYSTORE` inherited from the shell is removed: only a test's own `vars` set it.
+pub fn app_command(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &str)]) -> Command {
     let script_path = e.root.join("script.txt");
     std::fs::write(&script_path, script).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ferrum"));
@@ -105,14 +109,14 @@ fn run_in(e: &Env, script: &str, rendered: bool, folder: bool, vars: &[(&str, &s
     let home = e.root.join("home");
     std::fs::create_dir_all(&home).unwrap();
     cmd.env("HOME", &home).env("USERPROFILE", &home);
+    cmd.env_remove("FERRUM_TEST_KEYSTORE");
     for (k, v) in vars {
         cmd.env(k, v);
     }
     if rendered {
         cmd.env("FERRUM_RENDERER", "software").env("FERRUM_RASTER_THREADS", "1");
     }
-    let out = common::output(&mut cmd);
-    (out.status.code().unwrap_or(-1), format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    cmd
 }
 
 /// [`run`] with `HOME` and `USERPROFILE` in an empty directory under the test's root: the
@@ -175,8 +179,19 @@ pub fn catalogs_template(origin: &str) -> Template {
 
 /// Write `connections.json` (these templates, one instance per `keys` entry) and the vault
 /// (the entries' values) with the library, as the app would have. Windows: a key-store
-/// vault under this config directory's own OS item. Elsewhere: a passphrase vault ([`PASS`]).
+/// vault whose key is in the test key store of this config directory ([`test_keystore_dir`],
+/// the store a scripted run of the app uses there). Elsewhere: a passphrase vault ([`PASS`]).
 pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
+    seed_with(e, templates, keys, |dir| open_or_create_vault(e, dir))
+}
+
+/// [`seed`] with a key-store vault on every system, its key in the test key store in `ks`
+/// (run the app with `FERRUM_TEST_KEYSTORE` set to `ks` to share it).
+pub fn seed_key_store(e: &Env, ks: &std::path::Path, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
+    seed_with(e, templates, keys, |dir| open_or_create_key_store_vault(dir, ks))
+}
+
+fn seed_with(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])], open: impl Fn(&VaultDir) -> VaultFile) {
     let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
     let mut conns = Connections::default();
     for t in templates {
@@ -200,24 +215,57 @@ pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
         conns.upsert_instance(inst).expect("a valid instance");
     }
     dir.save_connections(&conns).expect("connections.json");
-    let mut vault = open_or_create_vault(e, &dir);
+    let mut vault = open(&dir);
     let mut copy = vault.sealed().cloned().unwrap_or_default();
     copy.templates.extend(sealed.templates);
     copy.instances.extend(sealed.instances);
     vault.apply_sealed(changes, Some(copy)).expect("the vault write");
 }
 
-#[cfg(windows)]
+/// A quick key: `model::quick_template` of `name` (Bearer, base
+/// `<origin>/api`, reads allowed), its one instance `<name>/default` holding `key`, and the
+/// switch on for the test folder `e.ws`, in the files and the sealed copy.
+pub fn quick_key(e: &Env, origin: &str, name: &str, key: &str) {
+    let t = ferrum_vault::model::quick_template(name, &format!("{origin}/api"), ferrum_vault::model::Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    let reference = format!("{name}/default");
+    seed(e, &[t], &[(&reference, &[("token", key)])]);
+    let folder = e.ws.to_string_lossy().into_owned();
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
+    let mut f = dir.load_folders().expect("folders.json");
+    f.set_on(&folder, name, true);
+    dir.save_folders(&f).expect("folders.json");
+    let mut vault = open_or_create_vault(e, &dir);
+    let mut copy = vault.sealed().cloned().unwrap_or_default();
+    copy.folders.entry(folder).or_default().on.push(name.to_string());
+    vault.apply_sealed(Vec::new(), Some(copy)).expect("the vault write");
+}
+
+/// The test key store's directory a scripted run of the app uses by default under this
+/// config directory (on Windows; elsewhere the default is no store). Never the OS store.
+pub fn test_keystore_dir(e: &Env) -> PathBuf {
+    ferrum::vault::test_store::default_dir(&e.cfg)
+}
+
+/// Windows: a key-store vault in [`test_keystore_dir`]. Elsewhere: a passphrase vault. (No
+/// branch of the harness builds the OS store.)
 fn open_or_create_vault(e: &Env, dir: &VaultDir) -> VaultFile {
-    let ks = ferrum_vault::keystore::OsKeyStore { service: ferrum_vault::keystore::SERVICE.into(), account: key_account(Some(&e.cfg)) };
+    if cfg!(windows) {
+        open_or_create_key_store_vault(dir, &test_keystore_dir(e))
+    } else {
+        open_or_create_passphrase_vault(dir)
+    }
+}
+
+/// A key-store vault whose key is in the test key store in `ks`.
+fn open_or_create_key_store_vault(dir: &VaultDir, ks: &std::path::Path) -> VaultFile {
+    let ks = ferrum::vault::test_store::FileKeyStore::new(ks);
     match VaultFile::probe(dir.root()).expect("probe") {
         Some(_) => VaultFile::open(dir.root(), Unlock::KeyStore(&ks)).expect("open the vault"),
         None => VaultFile::create(dir.root(), NewKey::KeyStore(&ks)).expect("create the vault"),
     }
 }
 
-#[cfg(not(windows))]
-fn open_or_create_vault(_e: &Env, dir: &VaultDir) -> VaultFile {
+fn open_or_create_passphrase_vault(dir: &VaultDir) -> VaultFile {
     let pass = SecretValue::from_str_copy(PASS);
     match VaultFile::probe(dir.root()).expect("probe") {
         Some(_) => VaultFile::open(dir.root(), Unlock::Passphrase(&pass)).expect("open the vault"),

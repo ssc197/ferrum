@@ -14,7 +14,9 @@
 //!   their own thread: Windows common item dialog, XDG portal / zenity / kdialog, the
 //!   Windows picker under WSL; pure path / output logic tested everywhere), [`net`] (interface
 //!   addresses: `getifaddrs` / `GetAdaptersAddresses`; their classification is pure), `keystore`
-//!   (feature `keystore`: the one OS credential-store item of Vault). On Unix they keep the exact behaviour the
+//!   (feature `keystore`: the one OS credential-store item of Vault), [`loopback_peer`] (the
+//!   owner of a loopback connection's peer: `/proc/net/tcp` on Linux), [`sockets`] (an accepted
+//!   socket's inherit flag cleared on Windows). On Unix they keep the exact behaviour the
 //!   crates had before this layer existed.
 
 pub mod cli;
@@ -24,6 +26,7 @@ pub mod fsid;
 pub mod fsx;
 #[cfg(feature = "keystore")]
 pub mod keystore;
+pub mod loopback_peer;
 pub mod net;
 pub mod open;
 pub mod paths;
@@ -33,6 +36,7 @@ pub mod program;
 pub mod quote;
 pub mod shell;
 pub mod signals;
+pub mod sockets;
 pub mod timezone;
 pub mod treewatch;
 pub mod walltimer;

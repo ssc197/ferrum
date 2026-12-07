@@ -515,6 +515,9 @@ fn write_setting(wb: &mut Workbench, f: impl FnOnce(&mut Value)) -> bool {
     match wb.settings.set_user(SETTING, s) {
         Ok(()) => {
             refresh_ctx(wb);
+            // the folder's "Load this project's skills" closes the local address: its waiting
+            // local calls end now
+            crate::vault::hub::local_doors_check(wb);
             true
         }
         Err(e) => {

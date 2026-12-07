@@ -1061,3 +1061,163 @@ fn the_keys_pick_closes_when_its_form_closes() {
     assert_eq!(state(&e, "b.json")["dropdown"], Value::Null, "and its pick with it");
     assert!(server.requests().is_empty(), "nothing fetched");
 }
+
+// ---------------------------------------------------------------- the form: no echo of a typed key
+// A key pasted into a name box ("Token field") was shown back in the refusal. The leak
+// oracle is `zq7canary`.
+
+const CANARY: &str = "zq7canary";
+
+/// A 70-character key as it would be pasted.
+fn pasted() -> String {
+    let s = format!("ifk_test_{CANARY}{}", "Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5uI+/".repeat(2));
+    s[..70].to_string()
+}
+
+/// The form's refusal for a box that held a key: what the box is, and where the key goes.
+fn key_message(what: &str, example: &str) -> String {
+    format!("That looks like a key. This box is {what} (for example {example}). The key itself is entered when you add a connection (Add Instance...).")
+}
+
+/// A new template's form filled to pass but for the box under test.
+fn filled_form() -> String {
+    let mut s = format!("{REFRESH}{}", cmd("vault.addTemplate", Value::Null));
+    for (f, v) in [("name", json!("orders")), ("base_url", json!("https://orders.example/api")), ("env.add", json!("stage"))] {
+        s += &set(f, v);
+    }
+    s
+}
+
+/// Nothing written under the test's root but the script holds the word: the dumps, the
+/// painted dumps, the files.
+fn assert_no_canary(e: &Env, out: &str) {
+    assert!(!out.contains(CANARY), "the process output holds the pasted text");
+    let mut stack = vec![e.root.clone()];
+    while let Some(d) = stack.pop() {
+        for f in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = f.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n != "script.txt") && p.extension().is_none_or(|x| x != "png") {
+                let bytes = std::fs::read(&p).unwrap_or_default();
+                assert!(!String::from_utf8_lossy(&bytes).contains(CANARY), "{} holds the pasted text", p.display());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_pasted_into_the_token_field_name_is_cleared_and_never_shown() {
+    let e = env();
+    let (code, out) = run(&e, &format!("{}{}", filled_form(), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let stops: Vec<String> = new_rows(&e, "a.json");
+    let to = stops.iter().position(|s| s == "auth.token").expect("the token field name is a stop");
+    let row_a = row(&e, "a.json", "auth.token");
+    assert_eq!(row_a["label"], "Token field name");
+    assert_eq!(row_a["value"], "token", "prefilled");
+    assert_eq!(row_a["hint"], "A label for the key, like token. The key itself is entered when you add a connection.");
+
+    let e = env();
+    let mut s = filled_form();
+    s += &format!("click-at /vault/form/rows/0/rect\n{}", "key tab\n".repeat(to));
+    s += &format!("key ctrl+a\ntext {}\n", pasted());
+    s += &format!("{}wait 300\n", cmd("vault.form.save", Value::Null));
+    s += &dump(&e, "b.json");
+    s += &format!("dump-painted {}\n", e.root.join("p.json").display());
+    // the undo history of the box does not bring it back
+    s += "key ctrl+z\nkey ctrl+z\n";
+    s += &dump(&e, "c.json");
+    s += &format!("dump-painted {}\n", e.root.join("q.json").display());
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = form(&e, "b.json");
+    assert_eq!(b["focus"], "auth.token", "{b}");
+    assert_eq!(b["error"], json!(["auth.token", key_message("the field's name", "token")]));
+    assert_eq!(row(&e, "b.json", "auth.token")["value"], "token", "back to its default");
+    assert_eq!(row(&e, "c.json", "auth.token")["value"], "token", "undo does not bring it back");
+    assert_eq!(state(&e, "c.json")["vault"]["counts"]["templates"], 0, "nothing was saved");
+    let painted: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(e.root.join("p.json")).unwrap()).unwrap();
+    assert!(painted.iter().any(|p| p["text"].as_str().is_some_and(|t| t.starts_with("That looks like a key."))), "the refusal is painted");
+    assert_no_canary(&e, &out);
+}
+
+#[test]
+fn a_key_in_any_name_box_is_cleared_and_a_mistyped_name_is_kept() {
+    let e = env();
+    let key = pasted();
+    let field = |example: &str| key_message("the field's name", example);
+    // (scheme, box, its value after, the refusal)
+    let cases: Vec<(&str, &str, &str, String)> = vec![
+        ("header", "auth.value", "value", field("value")),
+        ("header", "auth.header", "X-API-Key", key_message("the header's name", "X-API-Key")),
+        ("query", "auth.value", "value", field("value")),
+        ("query", "auth.param", "api_key", key_message("the query parameter's name", "api_key")),
+        ("basic", "auth.username", "username", field("username")),
+        ("basic", "auth.password", "password", field("password")),
+        ("bearer", "env.0.name", "", key_message("the environment's name", "stage")),
+        ("bearer", "name", "", key_message("the template's name", "orders")),
+    ];
+    let mut s = filled_form();
+    for (i, (scheme, id, _, _)) in cases.iter().enumerate() {
+        s += &set("auth.scheme", json!(scheme));
+        s += &set(id, json!(key));
+        s += &format!("{}wait 300\n", cmd("vault.form.save", Value::Null));
+        s += &dump(&e, &format!("k{i}.json"));
+        // the next box starts from a form that passes
+        s += &set("env.0.name", json!("stage"));
+    }
+    // a short invalid name: refused without its text, and kept for the user to fix
+    s += &set("auth.scheme", json!("bearer"));
+    s += &set("name", json!("orders"));
+    s += &set("auth.token", json!("My Token"));
+    s += &format!("{}wait 300\n", cmd("vault.form.save", Value::Null));
+    s += &dump(&e, "short.json");
+    // the Add environment row, typed and Enter: the box is emptied
+    s += "click-at /vault/form/rows/0/rect\n";
+    let (code, out) = run(&e, &format!("{s}{}", dump(&e, "rows.json")));
+    assert_eq!(code, 0, "{out}");
+    for (i, (_, id, after, message)) in cases.iter().enumerate() {
+        let name = format!("k{i}.json");
+        assert_eq!(form(&e, &name)["error"], json!([id, message]), "{id}");
+        assert_eq!(row(&e, &name, id)["value"], *after, "{id}: emptied or back to its default");
+    }
+    let short = form(&e, "short.json");
+    assert_eq!(short["error"], json!(["auth.token", "This field name is not valid: a-z, 0-9 and _, starting with a letter, at most 32."]));
+    assert_eq!(row(&e, "short.json", "auth.token")["value"], "My Token", "a short name is not cleared");
+    assert_no_canary(&e, &out);
+
+    // the Add environment row: typed (pasted) and Enter
+    let add = new_rows(&e, "rows.json").iter().position(|s| s == "env.add").expect("Add environment is a stop");
+    let e = env();
+    let mut s = filled_form();
+    s += &format!("click-at /vault/form/rows/0/rect\n{}{}text {key}\nkey enter\n", "key tab\n".repeat(add), dump(&e, "focus.json"));
+    s += &dump(&e, "a.json");
+    s += &format!("dump-painted {}\n", e.root.join("p.json").display());
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(form(&e, "focus.json")["focus"], "env.add", "{}", form(&e, "focus.json"));
+    assert_eq!(form(&e, "a.json")["error"], json!(["env.add", key_message("the environment's name", "stage")]));
+    assert_eq!(form(&e, "a.json")["focus"], "env.add");
+    assert_no_canary(&e, &out);
+}
+
+/// The form fix: after the first Save, the template's details say where the key goes.
+#[test]
+fn a_template_without_instances_says_how_to_add_one() {
+    const NEXT: &str = "No connection yet. Add one, with its key, with + on this row (Add Instance...).";
+    let details = |e: &Env, name: &str| -> Vec<String> {
+        state(e, name)["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect()
+    };
+    let select = format!("wait-for 15000 /vault/tree/painted > 0\n{}wait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n", cmd("vault.test.select", json!({"key": "t:catalogs"})));
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[]);
+    let (code, out) = run(&e, &format!("{SHOWN}{select}{}", dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    assert!(details(&e, "a.json").iter().any(|l| l == NEXT), "{:?}", details(&e, "a.json"));
+    let e = env();
+    seed(&e, &[catalogs_template("http://127.0.0.1:9")], &[("catalogs/catalog/stage", &[("public_key", "pk-12345678"), ("secret_key", "sk-12345678")])]);
+    let (code, out) = run(&e, &format!("{SHOWN}{select}{}", dump(&e, "b.json")));
+    assert_eq!(code, 0, "{out}");
+    assert!(!details(&e, "b.json").iter().any(|l| l == NEXT), "{:?}", details(&e, "b.json"));
+}

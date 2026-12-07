@@ -161,7 +161,8 @@ pub fn join_command(exe: std::path::PathBuf) -> std::process::Command {
 }
 
 fn new_window(wb: &mut Workbench, link: &str) {
-    if wb.headless {
+    // a scripted run (headless or windowed) only records it
+    if crate::commands::workbench_cmds::records_new_windows(wb.headless, wb.commands.test_mode) {
         wb.new_windows_requested += 1;
         return;
     }

@@ -206,6 +206,8 @@ pub struct PopupMenu {
     pub keys: Vec<Option<String>>,
     /// Entries drawn with a check mark (a toggle that is on).
     pub checked: Vec<usize>,
+    /// Entries shown dimmed that do nothing when chosen (indexes into `entries`).
+    pub disabled: Vec<usize>,
 }
 
 impl PopupMenu {
@@ -218,6 +220,7 @@ impl PopupMenu {
             rows: Vec::new(),
             keys,
             checked: Vec::new(),
+            disabled: Vec::new(),
         }
     }
 
@@ -233,7 +236,7 @@ impl PopupMenu {
         let mut i = self.selected.unwrap_or(if down { n - 1 } else { 0 });
         for _ in 0..n {
             i = if down { (i + 1) % n } else { (i + n - 1) % n };
-            if self.entries[i].is_item() {
+            if self.entries[i].is_item() && !self.disabled.contains(&i) {
                 self.selected = Some(i);
                 return;
             }
@@ -241,7 +244,7 @@ impl PopupMenu {
     }
 
     pub fn selected_entry(&self) -> Option<&MenuEntry> {
-        self.selected.and_then(|i| self.entries.get(i))
+        self.selected.filter(|i| !self.disabled.contains(i)).and_then(|i| self.entries.get(i))
     }
 
     /// Radius 10, padding 6, rows of `menu_row_h` (radius 6, padding
@@ -295,11 +298,12 @@ impl PopupMenu {
                 }
                 MenuEntry::Item { .. } => {
                     let rr = Rect::new(r.x + pad, yy, r.w - pad * 2.0, row_h);
-                    let sel = self.selected == Some(i);
+                    let off = self.disabled.contains(&i);
+                    let sel = self.selected == Some(i) && !off;
                     if sel {
                         scene.fill_rounded(rr, m.px(6.0), th.menu_sel_bg);
                     }
-                    let fg = if sel { th.menu_sel_fg } else { th.menu_fg };
+                    let fg = if sel { th.menu_sel_fg } else if off { th.menu_fg.fade(0.45) } else { th.menu_fg };
                     if let Some(Some((l, k))) = shaped.get(i) {
                         scene.draw_text_color(l, Point::new(rr.x + row_pad + check_w, yy + l.baseline_in(row_h)), fg);
                         if let Some(k) = k {
@@ -328,6 +332,7 @@ impl PopupMenu {
             "rect": j(self.rect),
             "radius": MENU_RADIUS * m.zoom,
             "rows": self.rows.iter().map(|(r, _)| j(*r)).collect::<Vec<_>>(),
+            "disabled": self.disabled,
         })
     }
 }

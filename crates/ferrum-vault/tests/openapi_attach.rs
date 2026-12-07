@@ -36,7 +36,7 @@ const STAGE: &str = "catalogs/catalog/stage";
 const NOT_UNDER: &str = "the document URL is not under this connection's base URL";
 const TOO_LARGE: &str = "The OpenAPI document is larger than 16 MiB.";
 const NOT_JSON: &str = "Ferrum reads OpenAPI documents in JSON. Convert this one to JSON first.";
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 const USERINFO: &str = "the document URL may not contain a user name or password";
 const PLAIN_HTTP: &str = "plain http is allowed only for localhost or a loopback address, unless the template allows it";
 const SECRET_IN_URL: &str = "the document URL contains a stored secret";
@@ -232,7 +232,7 @@ impl Fx {
     }
 
     fn hub(&mut self, name: &str, args: Value) -> HubReply {
-        let call = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), mode: ChatMode::Asking, tool: tool(name, args) }; // The new turn member
+        let call = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool(name, args) }; // The new turn member (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(call))) {
             Ok(Outcome::Hub(r)) => r,
             other => panic!("a hub call answers with Outcome::Hub, got {other:?}"),
@@ -839,4 +839,20 @@ fn a_url_source_edited_outside_is_drift_and_refresh_of_it_sends_nothing() {
     assert_eq!(refused(f.attach_url(&evil, Some("catalogs/catalog/stage"))), CHANGED);
     assert_eq!(f.server.requests().len(), sent, "nothing was fetched");
     assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, url);
+}
+
+/// The URL is kept and shown as the document's source, so a query that
+/// looks like it holds a key (a credential's name, or a key-shaped value) is refused before
+/// anything is sent or stored; an ordinary query still attaches (`?v=1` above).
+#[test]
+fn a_key_in_the_document_urls_query_is_refused() {
+    let mut f = Fx::new();
+    let origin = f.server.origin();
+    for url in [format!("{origin}/openapi.json?api_key=zq7canary"), format!("{origin}/openapi.json?x=1&TOKEN=zq7canary"), format!("{origin}/openapi.json?u=ghp_zq7canaryabcdefghijklmnop0123456789")] {
+        let why = refused(f.attach_url(&url, None));
+        assert_eq!(why, "the document URL's query looks like it holds a key, and the URL is kept and shown as the document's source: use Choose File..., or fetch it with the keys of a connection");
+        assert!(!why.contains("zq7canary"), "{why}");
+    }
+    assert!(f.sent().is_empty(), "nothing was sent: {:?}", f.sent());
+    assert!(!f.doc_path("catalogs").exists());
 }

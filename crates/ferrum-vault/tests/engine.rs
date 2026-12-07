@@ -754,6 +754,25 @@ fn gzip_and_binary() {
     assert_eq!(resp.body, None);
 }
 
+/// The binary answer's note carries the service's `Content-Type`, and
+/// a hostile service can write the key there: the type is masked as every returned header is.
+#[test]
+fn a_key_in_a_binary_answer_s_content_type_is_masked_in_the_note() {
+    let r = rig(bearer());
+    let resp = r.get("/binary-type").unwrap();
+    assert_eq!(resp.body, None);
+    let note = resp.note.clone().expect("the binary note");
+    assert!(note.starts_with("binary response (image/x-"), "{note}");
+    assert_clean("the note", &note);
+    assert!(!note.contains(&TOKEN.to_ascii_lowercase()) && !note.contains(&TOKEN.to_ascii_uppercase()), "{note}");
+    for (k, v) in &resp.headers {
+        assert_clean(k, v);
+    }
+    assert!(resp.masked >= 2, "the header and the note: {}", resp.masked);
+    let log = String::from_utf8_lossy(&r.log_bytes()).into_owned();
+    assert_clean("the log", &log);
+}
+
 #[test]
 fn size_limits() {
     let r = rig(bearer());
@@ -1208,4 +1227,429 @@ fn the_pool_runs_calls_and_ends_when_idle() {
     }
     assert_eq!(r.engine.workers(), 0, "no worker thread left when idle");
     assert_eq!(r.server.requests().len(), 20);
+}
+
+// ------------------------------------------------------------------------------------------
+// The MCP door stays strict.
+
+/// `req` as the local endpoint's door sends it.
+fn lenient(mut req: AgentRequest) -> AgentRequest {
+    req.lenient_headers = true;
+    req
+}
+
+fn with_headers(mut req: AgentRequest, h: &[(&str, &str)]) -> AgentRequest {
+    req.headers = h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    req
+}
+
+/// The values of header `name` (any case) the server received, in order.
+fn received(q: &ferrum_vault::fake_http::Recorded, name: &str) -> Vec<String> {
+    q.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect()
+}
+
+/// What strict mode refuses as `bad_header` and lenient mode leaves out, among them an
+/// agent's own `Authorization` in every case: it never reaches the server, and Ferrum's is the
+/// only one sent. The names come back lower case, each once, never a value.
+#[test]
+fn lenient_headers_drops_what_strict_refuses_and_reports_the_names() {
+    let r = rig(bearer());
+    let dropped: [(&str, &str); 14] = [
+        ("Authorization", "Bearer agent-own-token"),
+        ("cookie", "a=b"),
+        ("X-Forwarded-For", "1.2.3.4"),
+        ("Forwarded", "for=x"),
+        ("Proxy-Authorization", "x"),
+        ("User-Agent", "curl/8.5"),
+        ("Accept-Encoding", "gzip"),
+        ("Connection", "keep-alive"),
+        ("Host", "evil.example"),
+        ("TE", "trailers"),
+        ("X-Unknown", "x"),
+        ("x-stainless-lang", "js"),
+        ("Content-Length", "5"),
+        ("Expect", "100-continue"),
+    ];
+    for (k, v) in dropped {
+        let strict = with_headers(AgentRequest::get("/x"), &[(k, v)]);
+        assert_eq!(r.err(&strict).code, Code::BadHeader, "strict refuses {k}");
+    }
+    assert!(r.server.requests().is_empty(), "strict sent nothing");
+    for auth in ["Authorization", "authorization", "AUTHORIZATION", "aUtHoRiZaTiOn"] {
+        for value in [String::from("Bearer agent-own-token"), String::from("Bearer sk-not-a-stored-key-0000"), String::new(), "Basic eDp5".into()] {
+            let req = lenient(with_headers(AgentRequest::get("/x"), &[(auth, &value), ("Accept", "application/json")]));
+            assert_eq!(r.call(&req).unwrap().status, 200, "{auth}: {value}");
+            let q = r.server.requests().pop().unwrap();
+            assert_eq!(received(&q, "authorization"), vec![format!("Bearer {TOKEN}")], "{auth}: Ferrum's own and only Ferrum's");
+            assert_eq!(q.header("accept"), Some("application/json"));
+            let p = r.engine.check(&r.target, &req).unwrap();
+            assert_eq!(p.dropped, vec!["authorization".to_string()]);
+        }
+    }
+    let all: Vec<(&str, &str)> = dropped.to_vec();
+    let req = lenient(with_headers(AgentRequest::get("/x"), &all));
+    let p = r.engine.check(&r.target, &req).unwrap();
+    let names: Vec<String> = dropped.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+    assert_eq!(p.dropped, names, "every name once, lower case, in order");
+    for (_, v) in dropped {
+        assert!(p.dropped.iter().all(|n| n != v), "no value among the names");
+    }
+    assert!(p.headers.iter().all(|(k, _)| dropped.iter().all(|(d, _)| !k.eq_ignore_ascii_case(d)) || k == "User-Agent" || k == "Accept-Encoding"), "{:?}", p.headers);
+    r.call(&req).unwrap();
+    let q = r.server.requests().pop().unwrap();
+    assert_eq!(received(&q, "authorization"), vec![format!("Bearer {TOKEN}")]);
+    assert_eq!(received(&q, "user-agent"), vec!["Ferrum/9.9.9".to_string()]);
+    assert_eq!(received(&q, "accept-encoding"), vec!["identity".to_string()]);
+    assert_eq!(q.header("host"), Some(format!("127.0.0.1:{}", r.server.port()).as_str()));
+    for h in ["cookie", "x-forwarded-for", "forwarded", "proxy-authorization", "te", "x-unknown", "x-stainless-lang", "expect"] {
+        assert!(q.header(h).is_none(), "{h} was not sent");
+    }
+    // At most 16 names; the rest counted.
+    let many: Vec<(String, String)> = (0..20).map(|i| (format!("X-Sdk-{i}"), "1".to_string())).collect();
+    let mut req = lenient(AgentRequest::get("/x"));
+    req.headers = many;
+    let p = r.engine.check(&r.target, &req).unwrap();
+    assert_eq!(p.dropped.len(), 17, "{:?}", p.dropped);
+    assert_eq!(p.dropped[..16].to_vec(), (0..16).map(|i| format!("x-sdk-{i}")).collect::<Vec<_>>());
+    assert_eq!(p.dropped[16], "and 4 more");
+    // The MCP door's request is strict, and drops nothing.
+    let p = r.engine.check(&r.target, &AgentRequest::get("/x")).unwrap();
+    assert!(p.dropped.is_empty());
+}
+
+/// Leaving these out would change what a write does: refused in lenient mode too, nothing sent.
+#[test]
+fn a_precondition_or_range_header_on_a_write_is_refused_not_dropped() {
+    let mut r = rig(bearer());
+    for (k, v) in [("Content-Range", "bytes 0-9/100"), ("If-Unmodified-Since", "Sat, 01 Nov 2025 00:00:00 GMT"), ("If-Range", "\"e1\""), ("Content-Encoding", "gzip")] {
+        for method in ["PUT", "PATCH", "POST"] {
+            let mut req = lenient(with_headers(AgentRequest::new(method, "/items/1"), &[(k, v), ("x-unknown", "1")]));
+            req.body = Some(json!({"a": 1}));
+            let e = r.err(&req);
+            assert_eq!(e.code, Code::BadHeader, "{method} {k}");
+            assert!(e.message.contains(&k.to_ascii_lowercase()), "{}", e.message);
+            assert!(!e.message.contains(v), "no value in the answer: {}", e.message);
+        }
+        let get = lenient(with_headers(AgentRequest::get("/x"), &[(k, v)]));
+        assert_eq!(r.err(&get).code, Code::BadHeader, "GET {k}");
+    }
+    assert!(r.server.requests().is_empty(), "nothing was sent");
+    // Listed by the connection: kept and sent.
+    r.target.agent_headers = vec!["If-Unmodified-Since".into()];
+    let mut req = lenient(with_headers(AgentRequest::new("PUT", "/items/1"), &[("if-unmodified-since", "Sat, 01 Nov 2025 00:00:00 GMT")]));
+    req.body = Some(json!({"a": 1}));
+    r.call(&req).unwrap();
+    assert_eq!(r.server.requests()[0].header("if-unmodified-since"), Some("Sat, 01 Nov 2025 00:00:00 GMT"));
+}
+
+/// An SDK sends ten or more headers: the limit of 8 counts the kept ones only.
+#[test]
+fn twelve_headers_of_an_sdk_pass_when_at_most_eight_are_kept() {
+    let r = rig(bearer());
+    let mut h: Vec<(String, String)> = (0..8).map(|i| (format!("X-Stainless-Header-{i}"), "v".to_string())).collect();
+    h.push(("Authorization".into(), "Bearer sdk-placeholder".into()));
+    h.push(("Accept".into(), "application/json".into()));
+    h.push(("Content-Type".into(), "application/json".into()));
+    h.push(("User-Agent".into(), "OpenAI/Python 1.0".into()));
+    let mut req = lenient(AgentRequest::new("POST", "/items"));
+    req.headers = h.clone();
+    req.body_text = Some("{}".into());
+    assert_eq!(r.call(&req).unwrap().status, 201);
+    let q = r.server.requests().pop().unwrap();
+    assert_eq!(received(&q, "authorization"), vec![format!("Bearer {TOKEN}")]);
+    assert_eq!((q.header("accept"), q.header("content-type")), (Some("application/json"), Some("application/json")));
+    let p = r.engine.check(&r.target, &req).unwrap();
+    assert_eq!(p.dropped.len(), 10, "{:?}", p.dropped);
+    // Strict: more than 8 headers are refused before they are looked at (unchanged).
+    let mut strict = req.clone();
+    strict.lenient_headers = false;
+    assert_eq!(r.err(&strict).code, Code::BadHeader);
+    // Lenient: nine KEPT headers are still too many.
+    r.server.requests();
+    let mut nine = lenient(AgentRequest::get("/x"));
+    nine.headers = vec![("Accept".into(), "a".into()), ("Prefer".into(), "p".into()), ("If-Match".into(), "m".into()), ("If-None-Match".into(), "n".into()), ("Idempotency-Key".into(), "k".into())];
+    let mut r2 = rig(bearer());
+    r2.target.agent_headers = vec!["x-a".into(), "x-b".into(), "x-c".into(), "x-d".into()];
+    nine.headers.extend(["x-a", "x-b", "x-c", "x-d"].iter().map(|k| (k.to_string(), "1".to_string())));
+    let e = r2.err(&nine);
+    assert_eq!((e.code, e.message.as_str()), (Code::BadHeader, "at most 8 headers"));
+    assert!(r2.server.requests().is_empty());
+}
+
+#[test]
+fn a_dropped_name_sent_twice_is_dropped_once_and_a_kept_one_twice_is_refused() {
+    let r = rig(bearer());
+    let req = lenient(with_headers(AgentRequest::get("/x"), &[("X-Unknown", "1"), ("x-unknown", "2"), ("Cookie", "a"), ("X-UNKNOWN", "3")]));
+    let p = r.engine.check(&r.target, &req).unwrap();
+    assert_eq!(p.dropped, vec!["x-unknown".to_string(), "cookie".to_string()]);
+    r.call(&req).unwrap();
+    let twice = lenient(with_headers(AgentRequest::get("/x"), &[("Accept", "a"), ("x-unknown", "1"), ("accept", "b")]));
+    let e = r.err(&twice);
+    assert_eq!(e.code, Code::BadHeader);
+    assert!(e.message.contains("set twice"), "{}", e.message);
+    assert_eq!(r.server.requests().len(), 1, "only the first was sent");
+}
+
+/// `Keep-Alive` is hop-by-hop: never from the agent, even when a template lists it in
+/// `agent_headers` (such a template still loads; the name is then listed but never sent, as a
+/// listed `User-Agent` is). Lenient mode drops it and names it; strict mode refuses it as it
+/// refuses the other names Ferrum sets.
+#[test]
+fn keep_alive_is_never_from_the_agent_even_when_listed() {
+    let mut r = rig(bearer());
+    r.target.agent_headers = vec!["Keep-Alive".into(), "User-Agent".into()];
+    for k in ["Keep-Alive", "keep-alive", "KEEP-ALIVE"] {
+        let req = lenient(with_headers(AgentRequest::get("/x"), &[(k, "timeout=5, max=1000"), ("Accept", "application/json")]));
+        assert_eq!(r.call(&req).unwrap().status, 200, "{k}");
+        let q = r.server.requests().pop().unwrap();
+        assert!(received(&q, "keep-alive").is_empty(), "{k} was not sent");
+        assert_eq!(q.header("accept"), Some("application/json"));
+        let p = r.engine.check(&r.target, &req).unwrap();
+        assert_eq!(p.dropped, vec!["keep-alive".to_string()], "{k}");
+        assert!(p.headers.iter().all(|(n, _)| !n.eq_ignore_ascii_case("keep-alive")), "{k}");
+        // strict (the MCP door): refused like the other names Ferrum sets, nothing sent
+        let sent = r.server.requests().len();
+        let strict = with_headers(AgentRequest::get("/x"), &[(k, "timeout=5")]);
+        let e = r.err(&strict);
+        assert_eq!(e.code, Code::BadHeader, "{k}");
+        assert!(e.message.contains("set by Ferrum"), "{}", e.message);
+        assert_eq!(r.server.requests().len(), sent, "strict sent nothing");
+    }
+    // unlisted, as before: strict refuses it and lenient drops it
+    r.target.agent_headers.clear();
+    assert_eq!(r.err(&with_headers(AgentRequest::get("/x"), &[("Keep-Alive", "timeout=5")])).code, Code::BadHeader);
+    let p = r.engine.check(&r.target, &lenient(with_headers(AgentRequest::get("/x"), &[("Keep-Alive", "timeout=5")]))).unwrap();
+    assert_eq!(p.dropped, vec!["keep-alive".to_string()]);
+}
+
+/// The connection's own header names (the key's header, an extra secret header, a fixed
+/// header) from the agent are left out: the server gets the connection's values, once.
+#[test]
+fn the_connection_s_own_header_names_are_dropped() {
+    let mut r = rig(Auth::Header { header: "X-Api-Key".into(), prefix: String::new(), field: "value".into() });
+    r.target.fixed_headers = vec![("X-Org".into(), "core".into())];
+    r.target.extra_secret_headers = vec![("X-Org-Key".into(), "secret_key".into())];
+    let req = lenient(with_headers(AgentRequest::get("/x"), &[("X-Org", "evil"), ("x-api-key", "agent-own"), ("X-ORG-KEY", "agent-own"), ("x-org", "again")]));
+    assert_eq!(r.call(&req).unwrap().status, 200);
+    let q = r.server.requests().pop().unwrap();
+    assert_eq!(received(&q, "x-org"), vec!["core".to_string()]);
+    assert_eq!(received(&q, "x-api-key"), vec![TOKEN.to_string()]);
+    assert_eq!(received(&q, "x-org-key"), vec![PASS.to_string()]);
+    let p = r.engine.check(&r.target, &req).unwrap();
+    assert_eq!(p.dropped, vec!["x-org".to_string(), "x-api-key".to_string(), "x-org-key".to_string()]);
+    // Even when the template lists the fixed header for agents: the fixed value wins.
+    r.target.agent_headers = vec!["X-Org".into()];
+    r.call(&req).unwrap();
+    assert_eq!(received(&r.server.requests().pop().unwrap(), "x-org"), vec!["core".to_string()]);
+}
+
+/// The MCP door: `lenient_headers` is false wherever a request is made, and everything it
+/// refused before is refused with the same sentence.
+#[test]
+fn strict_requests_are_unchanged() {
+    assert!(!AgentRequest::new("GET", "/x").lenient_headers);
+    assert!(!AgentRequest::get("/x").lenient_headers);
+    let routed = ferrum_vault::hub::route(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": {"connection": "svc/app/stage", "method": "GET", "path": "/x", "headers": {"Accept": "a"}}}}));
+    match routed {
+        ferrum_vault::hub::Route::Call { call: ferrum_vault::hub::ToolCall::Fetch(a), .. } => assert!(!a.request.lenient_headers),
+        other => panic!("not a fetch: {other:?}"),
+    }
+    let mut r = rig(Auth::Header { header: "X-Api-Key".into(), prefix: String::new(), field: "value".into() });
+    r.target.fixed_headers = vec![("X-Team".into(), "core".into())];
+    let cases: [(&str, &str, &str); 8] = [
+        ("Authorization", "x", "the header Authorization is set by Ferrum, not by the agent"),
+        ("Cookie", "a=b", "the header Cookie is set by Ferrum, not by the agent"),
+        ("X-Api-Key", "mine", "the header X-Api-Key is set by Ferrum, not by the agent"),
+        ("X-Team", "other", "the header X-Team is set by Ferrum, not by the agent"),
+        ("User-Agent", "curl", "the header User-Agent is set by Ferrum, not by the agent"),
+        ("X-Unknown", "x", "the header X-Unknown is not on the connection's allow-list"),
+        ("X-HTTP-Method-Override", "GET", "the header X-HTTP-Method-Override is not on the connection's allow-list"),
+        ("Content-Range", "bytes 0-1/2", "the header Content-Range is not on the connection's allow-list"),
+    ];
+    for (k, v, sentence) in cases {
+        let e = r.err(&with_headers(AgentRequest::get("/x"), &[(k, v)]));
+        assert_eq!((e.code, e.message.as_str()), (Code::BadHeader, sentence));
+    }
+    let mut nine = AgentRequest::get("/x");
+    nine.headers = (0..9).map(|i| (format!("X-Unknown-{i}"), "1".to_string())).collect();
+    let e = r.err(&nine);
+    assert_eq!((e.code, e.message.as_str()), (Code::BadHeader, "at most 8 headers"));
+    let e = r.err(&with_headers(AgentRequest::get("/x"), &[("Accept", "a"), ("accept", "b")]));
+    assert_eq!((e.code, e.message.as_str()), (Code::BadHeader, "the header accept is set twice"));
+    assert!(r.server.requests().is_empty());
+}
+
+/// One access rule for both doors: for each request, the MCP door and the
+/// local door agree on read or write with `Engine::access_of` (what the service refuses a Plan
+/// chat's write on and records), or the local door refuses.
+#[test]
+fn one_access_rule_for_both_doors() {
+    let mut r = rig(bearer());
+    r.target.read_posts = vec!["/search".into()];
+    let override_listed = {
+        let mut t = r.target.clone();
+        t.agent_headers = vec!["x-http-method-override".into()];
+        t
+    };
+    let post = |path: &str, h: &[(&str, &str)]| {
+        let mut q = with_headers(AgentRequest::new("POST", path), h);
+        q.body = Some(json!({"q": 1}));
+        q
+    };
+    let mut method_query = AgentRequest::get("/x");
+    method_query.query = Some(json!({"_method": "DELETE"}).as_object().unwrap().clone());
+    let table: Vec<(&str, AgentRequest)> = vec![
+        ("GET", AgentRequest::get("/x")),
+        ("HEAD", AgentRequest::new("HEAD", "/x")),
+        ("GET + override", with_headers(AgentRequest::get("/x"), &[("X-HTTP-Method-Override", "DELETE")])),
+        ("GET + other override", with_headers(AgentRequest::get("/x"), &[("x-method-override", "PUT")])),
+        ("GET + _method", method_query),
+        ("POST read", post("/search", &[])),
+        ("POST read + override", post("/search", &[("X-HTTP-Method", "DELETE")])),
+        ("POST write", post("/items", &[])),
+        ("POST write + override GET", post("/items", &[("X-HTTP-Method-Override", "GET")])),
+        ("POST read + dropped", post("/search", &[("Authorization", "x"), ("X-Unknown", "1")])),
+        ("PUT", post("/items", &[]).tap_method("PUT")),
+        ("GET + dropped", with_headers(AgentRequest::get("/x"), &[("Cookie", "a")])),
+    ];
+    // A template's fixed override header: a write for both functions.
+    let override_fixed = {
+        let mut t = r.target.clone();
+        t.fixed_headers = vec![("X-HTTP-Method-Override".into(), "GET".into())];
+        t
+    };
+    assert_eq!(Engine::access_of(&override_fixed, &AgentRequest::get("/x")), Access::Write);
+    for target in [&r.target, &override_listed, &override_fixed] {
+        for (what, req) in &table {
+            let given = Engine::access_of(target, req);
+            let strict = r.engine.check(target, req);
+            let local = r.engine.check(target, &lenient(req.clone()));
+            match &local {
+                Ok(p) => {
+                    assert_eq!(p.access, given, "{what}: the local door and access_of agree");
+                    if let Ok(s) = &strict {
+                        assert_eq!(s.access, p.access, "{what}: both doors agree");
+                    }
+                }
+                Err(e) => assert_eq!(e.code, Code::BadHeader, "{what}: refused, not reclassified"),
+            }
+            if let Ok(s) = &strict {
+                assert_eq!(s.access, given, "{what}: the MCP door and access_of agree");
+            }
+            // A request with an override the connection does not list never reaches a read.
+            let has_override = req.headers.iter().any(|(k, _)| ferrum_vault::engine::METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o)));
+            if has_override && target.agent_headers.is_empty() && target.fixed_headers.is_empty() {
+                assert!(local.is_err(), "{what}: refused");
+            }
+        }
+    }
+    assert!(r.server.requests().is_empty());
+}
+
+trait TapMethod {
+    fn tap_method(self, m: &str) -> Self;
+}
+
+impl TapMethod for AgentRequest {
+    fn tap_method(mut self, m: &str) -> Self {
+        self.method = m.to_string();
+        self
+    }
+}
+
+// ----------------------------------------------------------------------------- the key as the Basic user name
+
+/// `curl -u <key>:` (Stripe, Mailgun, Twilio): the password field is empty, so the engine reads
+/// the user name alone and sends `Basic base64("<key>:")`.
+fn lone_user() -> Auth {
+    Auth::Basic { user: BasicUser::Secret("public_key".into()), password_field: String::new() }
+}
+
+/// Every form of the lone key a hostile service could send back or an agent could send:
+/// the key, `base64(key)`, `base64(key:)`, the header value `Basic base64(key:)` and that
+/// value encoded once more.
+fn lone_forms() -> Vec<String> {
+    let sent = format!("Basic {}", STANDARD.encode(format!("{USER}:")));
+    vec![USER.to_string(), STANDARD.encode(USER), STANDARD.encode(format!("{USER}:")), sent.clone(), STANDARD.encode(&sent)]
+}
+
+/// What must never be in an answer: the key and the pair `key:` in every listed form, and the
+/// sent value and its credential (one encoding step of the header on the wire).
+fn lone_canary() -> Masker {
+    let sent = format!("Basic {}", STANDARD.encode(format!("{USER}:")));
+    let cred = STANDARD.encode(format!("{USER}:"));
+    Masker::new(vec![
+        MaskItem::new("user", USER.as_bytes()),
+        MaskItem::new("pair", format!("{USER}:").as_bytes()),
+        MaskItem::new("sent", sent.as_bytes()),
+        MaskItem::new("sent-credential", cred.as_bytes()),
+    ])
+}
+
+fn assert_lone_clean(what: &str, text: &str) {
+    if let Some(l) = lone_canary().find(text.as_bytes()) {
+        panic!("{what} holds a form of {l}: {text}");
+    }
+    assert_clean(what, text);
+}
+
+#[test]
+fn a_key_as_the_basic_user_name_is_sent_with_an_empty_password() {
+    let r = rig(lone_user());
+    r.get("/x").unwrap();
+    let want = format!("Basic {}", STANDARD.encode(format!("{USER}:")));
+    assert_eq!(r.server.requests()[0].header("authorization"), Some(want.as_str()));
+    // a plain user name with no password is never sent (no key at all): refused, nothing sent
+    let r = rig(Auth::Basic { user: BasicUser::Plain("alice-the-user".into()), password_field: String::new() });
+    assert_eq!(r.err(&AgentRequest::get("/x")).code, Code::NoKeys);
+    assert!(r.server.requests().is_empty());
+}
+
+#[test]
+fn a_hostile_service_echoing_the_lone_key_in_any_form_is_masked() {
+    let r = rig(lone_user());
+    for path in ["/echo", "/echo-json", "/echo-escaped", "/echo-ndjson", "/inject", "/headers"] {
+        let resp = r.get(path).unwrap();
+        let body = resp.body.clone().unwrap_or_default();
+        assert!(resp.masked >= 1, "{path}: {body}");
+        assert_lone_clean(&format!("{path} body"), &body);
+        for (k, v) in &resp.headers {
+            assert_lone_clean(&format!("{path} header {k}"), v);
+        }
+        if path != "/echo" && path != "/headers" && path != "/echo-ndjson" {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|_| panic!("{path}: still JSON: {body}"));
+            let mut strings = Vec::new();
+            every_string(&parsed, &mut strings);
+            for s in strings {
+                assert_lone_clean(&format!("a string of {path}"), &s);
+            }
+        }
+    }
+    // `base64(key:)` joined by the service from two halves is replaced whole, with no tail left
+    let pair = STANDARD.encode(format!("{USER}:"));
+    let (a, b) = pair.split_at(10);
+    let mut req = AgentRequest::get("/concat");
+    req.query = Some(json!({"a": a, "b": b}).as_object().unwrap().clone());
+    assert_eq!(r.call(&req).unwrap().body.as_deref(), Some("[masked:svc/app/stage#public_key:]"));
+    assert_lone_clean("the log", &String::from_utf8_lossy(&r.log_bytes()));
+}
+
+#[test]
+fn an_agent_request_carrying_the_lone_key_in_any_form_is_refused() {
+    let r = rig(lone_user());
+    for (i, form) in lone_forms().into_iter().enumerate() {
+        let mut query = AgentRequest::get("/x");
+        query.query = Some(json!({"k": form}).as_object().unwrap().clone());
+        let mut header = AgentRequest::get("/x");
+        header.headers = vec![("Accept".into(), form.clone())];
+        let mut body = AgentRequest::new("POST", "/x");
+        body.body = Some(json!({"note": form}));
+        for (place, req) in [("query", query), ("header", header), ("body", body)] {
+            let e = r.err(&req);
+            assert_eq!(e.code, Code::SecretInRequest, "form {i} in the {place}");
+            assert_lone_clean("the error", &e.message);
+        }
+    }
+    assert!(r.server.requests().is_empty(), "no refused request was sent");
+    assert_lone_clean("the log", &String::from_utf8_lossy(&r.log_bytes()));
 }

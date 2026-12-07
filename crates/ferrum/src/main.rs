@@ -61,6 +61,16 @@ fn main() {
         if argv.get(1).is_some_and(|a| a == ferrum_agent::transport::REAPER_ARG) {
             ferrum_agent::transport::reaper_main(&argv[2..]);
         }
+        // A Ferrum started from an agent's shell inherited that chat's Vault address
+        // it goes from this process's environment before any thread
+        // starts and before anything is spawned, so no terminal, task, LSP server, git, dialog
+        // or agent of this Ferrum gets it (Ferrum gives a chat's agent its own address). Not
+        // before the agent reaper above: the reaper is the supervisor of one agent process
+        // Ferrum started, and passes on the environment Ferrum gave it (that agent's own
+        // address); it never returns.
+        // SAFETY: single-threaded here (no thread has been started: the argument vector above
+        // is all that ran), so nothing reads the environment concurrently.
+        unsafe { std::env::remove_var("FERRUM_VAULT_URL") };
         // `ferrum --run-routine <id>`: run one routine headlessly and exit (the OS scheduler
         // and the window start it; `ferrum::routines::headless`).
         if argv.get(1).is_some_and(|a| a == ferrum::routines::headless::ARG) {

@@ -452,3 +452,29 @@ fn turning_vault_off_during_save_and_test_asks_and_saves_nothing() {
     assert_eq!(vault_ids(&e).len(), 0, "nor its keys");
     no_file_holds_a_value(&e, &out);
 }
+
+/// A key typed at the project step is not put back. The step asks
+/// again with an EMPTY box and says what the box is; a key that is also a valid project name
+/// (lower-case hex) is refused the same way; nothing holds it afterwards.
+#[test]
+fn a_key_at_the_project_step_is_asked_again_empty() {
+    const AGAIN: &str = "That looks like a key. This box is the project's name (for example catalog). The key is asked for in a later step.";
+    let (e, _server) = setup(&[]);
+    let again = format!("wait-for 5000 /quickInput/message == \"{AGAIN}\"\n");
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}{}wait-for 5000 /quickInput/mode == \"prompt\"\ntext ifk_test_{MARK}Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5uI+/Q2xV9\nkey enter\n{again}{}text d41d8cd98f00b204e9800998ecf8427e\nkey enter\n{again}{}",
+        unlock(),
+        cmd("vault.addInstance", json!({"key": "t:catalogs"})),
+        pick("New project"),
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for name in ["a.json", "b.json"] {
+        let q = &state(&e, name)["quickInput"];
+        assert_eq!((q["mode"].as_str(), q["message"].as_str(), q["text"].as_str()), (Some("prompt"), Some(AGAIN), Some("")), "{name}: {q}");
+    }
+    assert!(connections_json(&e)["instances"].as_array().is_none_or(|i| i.is_empty()), "nothing was added");
+    no_file_holds_a_value(&e, &out);
+}

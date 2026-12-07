@@ -750,12 +750,17 @@ fn skip_value(b: &[u8], i: usize) -> Option<usize> {
 pub struct McpRequest {
     pub session_id: String,
     pub server: String,
+    /// `toolUseId`: the Claude bridge's pairing of this call with the
+    /// CLI's `tool_use` (never the CLI's own word). Optional: absent from an older bridge and
+    /// for a call the bridge could not pair.
+    pub tool_use: Option<String>,
     pub message: Value,
 }
 
 impl McpRequest {
     /// `server` is `[a-z0-9_-]{1,64}`; `message` is an object of at most
-    /// [`MAX_MCP_MESSAGE`] bytes in compact JSON.
+    /// [`MAX_MCP_MESSAGE`] bytes in compact JSON; `toolUseId`, when present, a non-empty string
+    /// of at most [`caps::SHORT`] bytes.
     pub fn parse(p: &Value) -> Option<McpRequest> {
         let session_id = p.get("sessionId")?.as_str().filter(|s| !s.is_empty() && s.len() <= caps::SHORT)?;
         let server = p.get("server")?.as_str().filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'))?;
@@ -763,7 +768,12 @@ impl McpRequest {
         if compact_len(message, MAX_MCP_MESSAGE)? > MAX_MCP_MESSAGE {
             return None;
         }
-        Some(McpRequest { session_id: session_id.into(), server: server.into(), message: message.clone() })
+        // absent: an older bridge, or no pairing; anything but a short non-empty string refuses
+        let tool_use = match p.get("toolUseId") {
+            None => None,
+            Some(v) => Some(v.as_str().filter(|s| !s.is_empty() && s.len() <= caps::SHORT)?.to_string()),
+        };
+        Some(McpRequest { session_id: session_id.into(), server: server.into(), tool_use, message: message.clone() })
     }
 }
 

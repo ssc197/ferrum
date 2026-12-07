@@ -10,7 +10,10 @@
 //!   so `vault.form.set` can stay test-only); the `.add` rows set on Enter.
 //! * The OpenAPI row: its value and note as text, its four buttons on a wrapped line.
 //! * No timer: the caret is the `TextInput` / `TextArea` one, as everywhere in the view.
-//! * Auth rows are field NAMES; no secret is ever in the form.
+//! * Auth rows are field NAMES; no secret is ever in the form. A key pasted into a name box
+//!   leaves the live control too (form fix): the control is emptied when the focus moves
+//!   (the row's value is loaded again on focus), and an `.add` row refused for a key is
+//!   emptied, undo history included.
 
 use super::forms::{self, FieldKind, FormRow, TemplateForm};
 use super::st;
@@ -412,6 +415,8 @@ fn set_focus(wb: &mut Workbench, id: Option<String>) {
     v.focus = id;
     v.armed = false;
     v.loaded = None;
+    // (the next `sync` loads the focused row's value; nothing typed stays behind, nor in undo)
+    v.input.set_text("");
     v.input.set_focused(false);
     v.area.set_focused(false);
 }
@@ -687,7 +692,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
 }
 
 /// One line of text in `r`, cut with an ellipsis where it does not fit.
-fn text(scene: &mut Scene, cx: &mut Cx, t: &str, size: f32, col: ferrum_gfx::Color, r: Rect) {
+pub(super) fn text(scene: &mut Scene, cx: &mut Cx, t: &str, size: f32, col: ferrum_gfx::Color, r: Rect) {
     let l = view_kit::ellipsize(cx, t, FontId::UI, size, r.w.max(0.0), col);
     scene.push_clip(r);
     scene.draw_text_line(&l, Point::new(r.x, r.y), r.h);
@@ -706,7 +711,7 @@ fn boxed(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &Metrics
 
 /// A secondary button (no Ember fill).
 #[allow(clippy::too_many_arguments)]
-fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
+pub(super) fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
     let bg = if hover && enabled { th.button_secondary_hover_bg } else { th.button_secondary_bg };
     scene.fill_rounded(r, m.px(8.0), if enabled { bg } else { bg.fade(0.5) });
     let fg = th.button_secondary_fg;
@@ -724,6 +729,11 @@ fn set(wb: &mut Workbench, _cx: &mut Cx, field: &str, value: Value) {
 /// The form's error is on `field` (a refusal of the last set).
 fn refused(wb: &Workbench, field: &str) -> bool {
     form(wb).and_then(|f| f.error.as_ref()).is_some_and(|(e, _)| e == field)
+}
+
+/// The form's error says what was typed looks like a key (the box is to be emptied).
+fn refused_as_key(wb: &Workbench) -> bool {
+    form(wb).and_then(|f| f.error.as_ref()).is_some_and(|(_, m)| m.starts_with(forms::KEY_IN_NAME_BOX))
 }
 
 /// Act on a row: toggle a switch or check, open a pick, press a button (text rows: none).
@@ -757,6 +767,10 @@ pub(super) fn rect_of(wb: &Workbench, id: &str) -> Option<Rect> {
 /// The rect of the button `id` of the form `form`, when that form is open and was painted in
 /// this frame (a pick anchored at it follows it; None: the pick closes).
 pub(super) fn anchor_of(wb: &Workbench, form: u64, id: &str) -> Option<Rect> {
+    // (the Add key form's controls)
+    if let Some(r) = super::quick::anchor_of(wb, form, id) {
+        return Some(r);
+    }
     let v = &wb.agent.custom.vault.form_view;
     let open = wb.agent.custom.vault.form.as_ref().is_some_and(|f| f.id() == form);
     (open && v.form_id == Some(form) && v.painted == wb.frame_count).then(|| rect_of(wb, id)).flatten()
@@ -883,7 +897,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
                 let t = fv(wb).input.text().to_string();
                 if !t.trim().is_empty() && !saving {
                     set(wb, cx, &r.id, json!(t));
-                    if !refused(wb, &r.id) {
+                    if !refused(wb, &r.id) || refused_as_key(wb) {
                         fv(wb).input.set_text("");
                     }
                 }

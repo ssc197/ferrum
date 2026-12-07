@@ -2,7 +2,7 @@
 //! (`tests/`). A tiny deterministic PRNG keeps this dependency-free and reproducible.
 
 use crate::path::RemotePath;
-use crate::wire::Bytes;
+use crate::wire::{Bytes, Opaque};
 
 /// xorshift64* generator.
 pub struct Gen {
@@ -71,6 +71,12 @@ impl Arb for String {
 impl Arb for Bytes {
     fn arb(g: &mut Gen) -> Self {
         Bytes((0..g.length() * 3).map(|_| g.next_u64() as u8).collect())
+    }
+}
+
+impl Arb for Opaque {
+    fn arb(g: &mut Gen) -> Self {
+        Opaque(Bytes::arb(g).0)
     }
 }
 

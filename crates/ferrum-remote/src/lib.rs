@@ -37,6 +37,7 @@ pub mod sha256;
 pub mod sshconfig;
 pub mod term;
 pub mod tree;
+pub mod vault_relay;
 pub mod watch;
 
 pub use collab::{CollabChannel, RelayChannel};
@@ -52,6 +53,7 @@ pub use git::{RemoteGit, RemoteGitEvent, RemoteGitStatus, RemoteRepoInfo, Remote
 pub use lsp::{RemoteLsp, RemoteManagerEvent, RemoteServerKey, RemoteSupervisionEvent};
 pub use term::{RemoteTermAgent, RemoteTermEvent, RemoteTerminal, RemoteTerminalConfig};
 pub use tree::{RemoteEntry, RemoteFileTree, RemoteOpOutcome};
+pub use vault_relay::{VaultRelayCloser, VaultRelayState, VaultRelayStream, VaultRelayWatch};
 pub use watch::{RemoteFsEvent, RemoteWatcher};
 
 /// Called from background threads after they enqueue something.

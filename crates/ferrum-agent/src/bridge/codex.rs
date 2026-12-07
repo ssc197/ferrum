@@ -10,6 +10,16 @@
 //! * `session/new` -> `account/read` (signed out -> ACP auth-required, "run `codex
 //!   login`") -> `thread/start {cwd, approvalPolicy, sandbox, approvalsReviewer: user}`;
 //!   the ACP session id is the thread id. Three modes ([`Mode`]); never full access.
+//!   The `systemPrompt` append of `session/new` is Codex's `developerInstructions`
+//!   ([`developer_instructions`]): the Vault note and, when Codex is
+//!   the inline agent, the inline-edit note (`crate::inline_edit::SYSTEM_NOTE`). The buffer
+//!   note never comes: the registry's Codex entry has `uses_client_fs: false`, pinned by
+//!   `the_registry_s_codex_entry_gets_no_buffer_note` (`tests/codex_bridge.rs`).
+//!   `session/resume` sends none (`thread/resume`'s schema is not in the fixtures; pinned by
+//!   `a_resumed_chat_gets_no_note`). Nothing is a config override, and the
+//!   chat's variables (`_meta.ferrum.vaultEnv`) are never sent: Codex's one process gets
+//!   `FERRUM_VAULT_URL` from the connection's spawn, never inherited
+//!   ([`crate::transport::spawn_local`]).
 //! * `session/prompt` -> `turn/start` (with the mode's approval / sandbox policy every
 //!   turn, so a mode change applies from the next turn and no config can widen it);
 //!   streamed items -> `session/update`; `turn/completed` -> the prompt's answer.
@@ -151,7 +161,8 @@ pub struct Counters {
 enum NativePending {
     Initialize,
     /// `resume`: the thread to resume (`session/resume`) instead of a new one.
-    AccountRead { acp_id: Value, cwd: PathBuf, resume: Option<String>, project_skills: bool },
+    /// `instructions`: `developerInstructions` for `thread/start` (never with `resume`).
+    AccountRead { acp_id: Value, cwd: PathBuf, instructions: Option<String>, resume: Option<String>, project_skills: bool },
     ThreadStart { acp_id: Value, cwd: PathBuf, resume: Option<String>, project_skills: bool },
     /// `_ferrum/command` `/usage`: `account/rateLimits/read`.
     Usage { acp_id: Value },
@@ -370,7 +381,7 @@ impl CodexBridge {
             "agentCapabilities": {
                 "loadSession": false,
                 "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
-                "sessionCapabilities": { "resume": {} }
+                "sessionCapabilities": { "systemPrompt": {}, "resume": {} }
             },
             "agentInfo": { "name": "codex", "title": "Codex", "version": self.version.clone().unwrap_or_default() },
             "authMethods": []
@@ -414,7 +425,8 @@ impl CodexBridge {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
                 }
                 let project_skills = project_skills_of(&params);
-                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: None, project_skills })]
+                let instructions = developer_instructions(&params);
+                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, instructions, resume: None, project_skills })]
             }
             // ACP `session/resume`: a thread of Codex's own store (`thread/resume`)
             "session/resume" => {
@@ -432,7 +444,7 @@ impl CodexBridge {
                     return vec![BridgeOut::ToClient(error_response(&id, codes::INTERNAL_ERROR, "Codex is not ready"))];
                 }
                 let project_skills = project_skills_of(&params);
-                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, resume: Some(tid), project_skills })]
+                vec![self.native_request("account/read", json!({}), NativePending::AccountRead { acp_id: id, cwd, instructions: None, resume: Some(tid), project_skills })]
             }
             // chat history: Codex's own thread list / transcript / delete (no model call)
             crate::bridge::HISTORY_METHOD => self.history(id, &params),
@@ -793,7 +805,7 @@ impl CodexBridge {
                     out.push(BridgeOut::ToClient(error_response(&acp_id, codes::INTERNAL_ERROR, &msg)));
                 }
             },
-            NativePending::AccountRead { acp_id, cwd, resume, project_skills } => match result {
+            NativePending::AccountRead { acp_id, cwd, instructions, resume, project_skills } => match result {
                 Ok(r) => {
                     let signed_out = r.get("account").is_none_or(Value::is_null) && r.get("requiresOpenaiAuth").and_then(Value::as_bool) == Some(true);
                     if signed_out {
@@ -810,6 +822,10 @@ impl CodexBridge {
                             "sandbox": mode.sandbox_mode(),
                             "approvalsReviewer": "user",
                         });
+                        // the note: Codex's extra developer message, never its base instructions
+                        if let Some(t) = instructions.filter(|_| resume.is_none()) {
+                            p["developerInstructions"] = json!(t);
+                        }
                         let method = match &resume {
                             Some(t) => {
                                 p["threadId"] = json!(t);
@@ -2073,6 +2089,27 @@ pub fn apply_unified(old: &str, diff: &str, reverse: bool) -> Option<String> {
 #[cfg(test)]
 #[path = "codex_tests.rs"]
 mod tests;
+
+/// Longest `developerInstructions` sent (bytes); a longer note is not sent at all.
+const MAX_INSTRUCTIONS: usize = 64 << 10;
+
+/// `session/new`'s `systemPrompt` as Codex's `developerInstructions` (`thread/start`, schema
+/// 0.145): only an `append` (Codex's own instructions are never replaced: `baseInstructions`
+/// is never sent), its text blocks joined, not blank, at most [`MAX_INSTRUCTIONS`]. Else none.
+fn developer_instructions(params: &Value) -> Option<String> {
+    let sp = params.get("systemPrompt")?;
+    if sp.get("mode").and_then(Value::as_str) != Some("append") {
+        return None;
+    }
+    let blocks = sp.get("content")?.as_array()?;
+    let text = blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text")).filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
+    if text.len() > MAX_INSTRUCTIONS {
+        // the length only, never the text
+        log::debug!("codex: a system prompt note of {} bytes is over {MAX_INSTRUCTIONS} and is not sent", text.len());
+        return None;
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
 
 /// `session/new` / `session/resume` `_meta.ferrum.projectSkills` (the app's folder switch).
 fn project_skills_of(params: &Value) -> bool {

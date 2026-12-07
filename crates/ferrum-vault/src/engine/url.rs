@@ -218,10 +218,10 @@ pub fn substitute(
             _ => vars
                 .get(name)
                 .map(String::as_str)
-                .ok_or_else(|| bad_base(format!("unknown placeholder {{{name}}}")))?,
+                .ok_or_else(|| bad_base(format!("unknown placeholder {}", crate::model::placeholder_shown(name))))?,
         };
         if !valid_placeholder_value(value) {
-            return Err(bad_base(format!("the value of {{{name}}} must match [a-z0-9][a-z0-9.-]{{0,62}}")));
+            return Err(bad_base(format!("the value of {} must match [a-z0-9][a-z0-9.-]{{0,62}}", crate::model::placeholder_shown(name))));
         }
         out.push_str(&rest[..open]);
         out.push_str(value);

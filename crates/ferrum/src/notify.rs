@@ -128,6 +128,49 @@ pub struct Notifications {
 }
 
 const MAX_TOASTS: usize = 4;
+/// A toast with a wide button row grows to at most this wide (before the window's margin).
+const MAX_TOAST_W: f32 = 600.0;
+
+/// The button rows of a toast whose inner width is `inner`: `(action index, button width)`
+/// in reading order, filled greedily; a button wider than the row is cut to the row (its
+/// label is then elided, see [`label_elided`]).
+fn button_rows(label_w: &[f32], inner: f32, m: &Metrics) -> Vec<Vec<(usize, f32)>> {
+    let (pad, gap) = (m.px(28.0), m.px(8.0));
+    let mut rows: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut used = 0.0;
+    for (i, lw) in label_w.iter().enumerate() {
+        let bw = (lw + pad).min(inner.max(pad + 1.0));
+        match rows.last_mut() {
+            Some(row) if used + gap + bw <= inner + 0.01 => {
+                row.push((i, bw));
+                used += gap + bw;
+            }
+            _ => {
+                rows.push(vec![(i, bw)]);
+                used = bw;
+            }
+        }
+    }
+    rows
+}
+
+/// A button that was cut to the toast's width: its label is shown with an ellipsis (and
+/// the full label is its tooltip).
+pub fn label_elided(button: Rect, label_w: f32, m: &Metrics) -> bool {
+    label_w + m.px(28.0) > button.w + 0.5
+}
+
+impl Notifications {
+    /// The full label of the toast button at `pos` when the button shows it elided
+    /// (its tooltip); the button's rect with it.
+    pub fn elided_button_at(&self, area: Rect, m: &Metrics, pos: Point) -> Option<(Rect, String)> {
+        let b = self.layout(area, m).into_iter().find(|b| b.rect.contains(pos))?;
+        let t = self.list.iter().find(|t| t.id == b.id)?;
+        let (r, i) = b.buttons.iter().find(|(r, _)| r.contains(pos))?;
+        let lw = t.wrap.as_ref()?.button_w.get(*i).copied()?;
+        label_elided(*r, lw, m).then(|| (*r, t.actions[*i].label.clone()))
+    }
+}
 /// Most sticky toasts kept out of view (the oldest go first).
 const HIDDEN_MAX: usize = 200;
 
@@ -329,22 +372,40 @@ impl Notifications {
         m.px(400.0).min(area.w - m.px(28.0)).max(m.px(160.0))
     }
 
+    /// The width of a toast with buttons whose labels are `label_w` wide: the usual width,
+    /// or wider when the button row needs it (padding 14 around each label, 8 px apart,
+    /// 16 px padding), at most [`MAX_TOAST_W`] and never past the window's usual margin.
+    /// A row that still does not fit wraps in [`button_rows`].
+    fn width_for(label_w: &[f32], area: Rect, m: &Metrics) -> f32 {
+        let base = Self::toast_w(area, m);
+        if label_w.is_empty() {
+            return base;
+        }
+        let row: f32 = label_w.iter().map(|w| w + m.px(28.0)).sum::<f32>() + m.px(8.0) * (label_w.len() as f32 - 1.0);
+        let cap = m.px(MAX_TOAST_W).min(area.w - m.px(28.0)).max(base);
+        base.max((row + m.px(16.0) * 2.0).min(cap))
+    }
+
     /// Wrap every visible toast's message for the current width and shape its button
     /// labels (cached; recomputed only when the message, width or labels change). Painting
     /// calls it, and so does anything that lays toasts out with a `Cx` at hand.
     pub fn prepare(&mut self, cx: &mut Cx, area: Rect, m: &Metrics) {
-        let tw = Self::text_w(Self::toast_w(area, m), m);
         for t in &mut self.list {
             if t.card.is_some() {
                 continue;
             }
             let labels: Vec<String> = t.actions.iter().map(|a| a.label.clone()).collect();
+            // The label widths depend on the labels only; the toast's width on them.
+            let button_w: Vec<f32> = match &t.wrap {
+                Some(w) if w.labels == labels => w.button_w.clone(),
+                _ => labels.iter().map(|l| cx.text().shape(l, FontId::UI, m.ui, Color::WHITE).width().ceil()).collect(),
+            };
+            let tw = Self::text_w(Self::width_for(&button_w, area, m), m);
             if t.wrap.as_ref().is_some_and(|w| w.message == t.message && w.width == tw as u32 && w.labels == labels) {
                 continue;
             }
             let mut measure = |s: &str| cx.text().shape(s, FontId::UI, m.ui, Color::WHITE).width();
             let lines = crate::view_kit::wrap_detail(&t.message, tw, &mut measure);
-            let button_w = labels.iter().map(|l| cx.text().shape(l, FontId::UI, m.ui, Color::WHITE).width().ceil()).collect();
             let more_w = cx.text().shape(SHOW_MORE, FontId::UI, m.ui, Color::WHITE).width().ceil();
             t.wrap = Some(ToastWrap { message: t.message.clone(), width: tw as u32, labels, lines, button_w, more_w });
             t.scroll = 0;
@@ -355,7 +416,6 @@ impl Notifications {
     /// 14 px from the right edge and from the bottom, 8 px apart). Uses the wrapping of the
     /// last [`prepare`](Self::prepare) (one line until then).
     pub fn layout(&self, area: Rect, m: &Metrics) -> Vec<ToastBox> {
-        let w = Self::toast_w(area, m);
         let right = area.right() - m.px(14.0);
         let mut y = area.bottom() - m.px(14.0);
         let mut out = Vec::new();
@@ -384,6 +444,11 @@ impl Notifications {
                 y -= m.px(8.0);
                 continue;
             }
+            let label_w: Vec<f32> = (0..t.actions.len())
+                .map(|i| t.wrap.as_ref().and_then(|w| w.button_w.get(i).copied()).unwrap_or(t.actions[i].label.chars().count() as f32 * m.px(7.0)))
+                .collect();
+            let w = Self::width_for(&label_w, area, m);
+            let rows = button_rows(&label_w, w - pad_x * 2.0, m);
             let n = t.wrap.as_ref().map_or(1, |w| w.lines.len().max(1));
             let (visible, more) = if n <= FULL_LINES {
                 (n, false)
@@ -393,7 +458,9 @@ impl Notifications {
                 (COLLAPSED_LINES, true)
             };
             let text_h = lh * (visible + usize::from(more)) as f32;
-            let buttons_h = if t.actions.is_empty() { 0.0 } else { m.px(12.0) + m.px(30.0) };
+            let (bh, row_gap) = (m.px(30.0), m.px(8.0));
+            let rows_h = rows.len() as f32 * bh + rows.len().saturating_sub(1) as f32 * row_gap;
+            let buttons_h = if t.actions.is_empty() { 0.0 } else { m.px(12.0) + rows_h };
             let h = pad_y + text_h + buttons_h + pad_y;
             y -= h;
             let r = Rect::new(right - w, y, w, h);
@@ -404,17 +471,17 @@ impl Notifications {
                 let mw = t.wrap.as_ref().map_or(m.px(70.0), |w| w.more_w);
                 Rect::new(tx, text.bottom(), mw, lh)
             });
+            // Rows of buttons, each right-aligned, the first action first in reading order.
             let mut buttons = Vec::new();
-            let by = r.bottom() - pad_y - m.px(30.0);
-            let mut bx = r.right() - pad_x;
-            for i in (0..t.actions.len()).rev() {
-                let lw = t.wrap.as_ref().and_then(|w| w.button_w.get(i).copied()).unwrap_or(t.actions[i].label.chars().count() as f32 * m.px(7.0));
-                let bw = lw + m.px(28.0);
-                bx -= bw;
-                buttons.push((Rect::new(bx, by, bw, m.px(30.0)), i));
-                bx -= m.px(8.0);
+            let top = r.bottom() - pad_y - rows_h;
+            for (k, row) in rows.iter().enumerate() {
+                let total: f32 = row.iter().map(|(_, bw)| bw).sum::<f32>() + m.px(8.0) * (row.len() as f32 - 1.0);
+                let mut bx = r.right() - pad_x - total;
+                for (i, bw) in row {
+                    buttons.push((Rect::new(bx, top + k as f32 * (bh + row_gap), *bw, bh), *i));
+                    bx += bw + m.px(8.0);
+                }
             }
-            buttons.reverse();
             out.push(ToastBox { id: t.id, rect: r, close, buttons, show_more, text, visible });
             y -= m.px(8.0);
         }
@@ -513,7 +580,12 @@ impl Notifications {
                 // The first button is the primary (filled) one.
                 let (bg, fg) = if i == 0 { (th.button_bg, th.button_fg) } else { (th.button_secondary_bg, th.button_secondary_fg) };
                 scene.fill_rounded(*br, m.px(8.0), bg);
-                let l = cx.text().shape(&a.label, FontId::UI, m.ui, fg);
+                let lw = t.wrap.as_ref().and_then(|w| w.button_w.get(*ai).copied()).unwrap_or(0.0);
+                let l = if label_elided(*br, lw, m) {
+                    crate::view_kit::ellipsize(cx, &a.label, FontId::UI, m.ui, br.w - m.px(28.0), fg)
+                } else {
+                    cx.text().shape(&a.label, FontId::UI, m.ui, fg)
+                };
                 scene.draw_text_line(&l, Point::new((br.x + (br.w - l.width()) * 0.5).round(), br.y), br.h);
             }
         }

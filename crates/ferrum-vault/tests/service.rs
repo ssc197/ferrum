@@ -58,6 +58,7 @@ fn wait(rx: &Receiver<Event>, id: u64, last: &mut Option<Arc<Snapshot>>) -> Resu
             }
             Event::Finished { id: got, result } if got == id => return result,
             Event::Finished { .. } | Event::TestProgress { .. } => {}
+            Event::HubRecord { .. } => {} // (the new event; no hub call here)
         }
     }
 }

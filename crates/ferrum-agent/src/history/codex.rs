@@ -87,14 +87,15 @@ pub fn transcript(result: &Value) -> Transcript {
                     };
                     let out = it.get("aggregatedOutput").and_then(Value::as_str).unwrap_or("");
                     let tail = if out.len() > TEXT_MAX { &out[out.floor_char_boundary(out.len() - TEXT_MAX)..] } else { out };
-                    t.items.push(Item::Tool { id, title: one_line(&format!("Run {cmd}"), 300), kind: "execute".into(), status: status_of(it), output: tail.to_string() });
+                    t.items.push(Item::Tool { id, title: one_line(&format!("Run {cmd}"), 300), name: String::new(), kind: "execute".into(), status: status_of(it), output: tail.to_string() });
                 }
                 "fileChange" => {
                     let paths: Vec<&str> = it.get("changes").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("path").and_then(Value::as_str)).take(8).collect();
-                    t.items.push(Item::Tool { id, title: one_line(&format!("Edit {}", paths.join(", ")), 300), kind: "edit".into(), status: status_of(it), output: String::new() });
+                    t.items.push(Item::Tool { id, title: one_line(&format!("Edit {}", paths.join(", ")), 300), name: String::new(), kind: "edit".into(), status: status_of(it), output: String::new() });
                 }
-                "mcpToolCall" => t.items.push(Item::Tool { id, title: one_line(&format!("{}: {}", s("server"), s("tool")), 300), kind: "other".into(), status: status_of(it), output: String::new() }),
-                "webSearch" => t.items.push(Item::Tool { id, title: one_line(&format!("Search {}", s("query")), 300), kind: "fetch".into(), status: "completed".into(), output: String::new() }),
+                // (the name as Claude Code spells an MCP tool: a server named `ferrum` is a claim)
+                "mcpToolCall" => t.items.push(Item::Tool { id, title: one_line(&format!("{}: {}", s("server"), s("tool")), 300), name: cap(&format!("mcp__{}__{}", s("server"), s("tool")), 200), kind: "other".into(), status: status_of(it), output: String::new() }),
+                "webSearch" => t.items.push(Item::Tool { id, title: one_line(&format!("Search {}", s("query")), 300), name: String::new(), kind: "fetch".into(), status: "completed".into(), output: String::new() }),
                 _ => {}
             }
         }
@@ -136,5 +137,14 @@ mod tests {
         assert_eq!(t.items[0], Item::User("do it".into()));
         assert!(matches!(&t.items[3], Item::Tool { status, kind, .. } if status == "failed" && kind == "edit"));
         assert_eq!(t.items[4], Item::Agent("done".into()));
+    }
+
+    /// An MCP call keeps the tool's name as Claude Code spells
+    /// it, so a restored call of a server named `ferrum` is painted as the agent's claim.
+    #[test]
+    fn an_mcp_call_keeps_its_tool_name() {
+        let r = json!({"thread": {"turns": [{"items": [{"type": "mcpToolCall", "id": "m", "server": "ferrum", "tool": "fetch", "status": "completed"}]}]}});
+        let t = transcript(&r);
+        assert!(matches!(&t.items[0], Item::Tool { name, .. } if name == "mcp__ferrum__fetch"), "{:?}", t.items);
     }
 }

@@ -7,6 +7,7 @@ use crate::input::{Event, Key, MouseButton};
 use crate::scene::{RectStyle, Scene};
 use crate::text::{FontId, ShapedLine, TextStyle};
 use std::ops::Range;
+use zeroize::Zeroize;
 
 /// `text` shaped to fit `max_w`: cut with a trailing `\u{2026}` when it does not. (The one
 /// ellipsis helper: `ferrum::view_kit::ellipsize` is this function.)
@@ -108,6 +109,94 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// The start of the word before byte `i` of `text` (words, punctuation runs; the shared
+/// word rule of every text control, `TextArea` included).
+pub fn prev_word_in(text: &str, i: usize) -> usize {
+    let mut it = text[..i].char_indices().rev().peekable();
+    // Skip whitespace, then a run of word or punctuation chars.
+    while let Some(&(_, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first)) = it.peek() else {
+        return 0;
+    };
+    let word = is_word(first);
+    let mut pos = i;
+    while let Some(&(o, c)) = it.peek() {
+        if !c.is_whitespace() && is_word(c) == word {
+            pos = o;
+            it.next();
+        } else {
+            break;
+        }
+    }
+    if pos == i { 0 } else { pos }
+}
+
+/// The end of the word after byte `i` of `text`.
+pub fn next_word_in(text: &str, i: usize) -> usize {
+    let s = &text[i..];
+    let mut it = s.char_indices().peekable();
+    while let Some(&(_, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    let Some(&(_, first)) = it.peek() else {
+        return text.len();
+    };
+    let word = is_word(first);
+    while let Some(&(_, c)) = it.peek() {
+        if !c.is_whitespace() && is_word(c) == word {
+            it.next();
+        } else {
+            break;
+        }
+    }
+    it.peek().map(|&(o, _)| i + o).unwrap_or(text.len())
+}
+
+/// The word (or whitespace / punctuation run) at byte `i` of `text`; `i` is a char boundary.
+pub fn word_range_in(text: &str, i: usize) -> Range<usize> {
+    let c = text[i..]
+        .chars()
+        .next()
+        .or_else(|| text[..i].chars().next_back());
+    let Some(c) = c else { return 0..0 };
+    let class = |ch: char| {
+        if ch.is_whitespace() {
+            0
+        } else if is_word(ch) {
+            1
+        } else {
+            2
+        }
+    };
+    let k = class(c);
+    let mut start = i;
+    for (o, ch) in text[..i].char_indices().rev() {
+        if class(ch) != k {
+            break;
+        }
+        start = o;
+    }
+    let mut end = i;
+    for (o, ch) in text[i..].char_indices() {
+        if class(ch) != k {
+            break;
+        }
+        end = i + o + ch.len_utf8();
+    }
+    start..end
+}
+
+
 impl TextInput {
     pub fn new() -> Self {
         Self {
@@ -143,6 +232,24 @@ impl TextInput {
         self.anchor = self.cursor;
         self.undo.clear();
         self.redo.clear();
+        self.rev += 1;
+    }
+    /// Empty the box and overwrite what it held where it lies: the text, every undo and redo
+    /// step and the IME preedit are zeroized before they are dropped (a key or a pasted
+    /// command moved out of a plain box must not stay readable in memory). Copies the
+    /// allocator made earlier, when the text grew, are out of reach.
+    pub fn wipe(&mut self) {
+        self.text.zeroize();
+        for (t, _, _) in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            t.zeroize();
+        }
+        self.undo.clear();
+        self.redo.clear();
+        self.preedit.zeroize();
+        self.line = None;
+        self.cursor = 0;
+        self.anchor = 0;
+        self.scroll_x = 0.0;
         self.rev += 1;
     }
     pub fn cursor(&self) -> usize {
@@ -201,85 +308,13 @@ impl TextInput {
             .unwrap_or(self.text.len())
     }
     fn prev_word(&self, i: usize) -> usize {
-        let mut it = self.text[..i].char_indices().rev().peekable();
-        // Skip whitespace, then a run of word or punctuation chars.
-        while let Some(&(_, c)) = it.peek() {
-            if c.is_whitespace() {
-                it.next();
-            } else {
-                break;
-            }
-        }
-        let Some(&(_, first)) = it.peek() else {
-            return 0;
-        };
-        let word = is_word(first);
-        let mut pos = i;
-        while let Some(&(o, c)) = it.peek() {
-            if !c.is_whitespace() && is_word(c) == word {
-                pos = o;
-                it.next();
-            } else {
-                break;
-            }
-        }
-        if pos == i { 0 } else { pos }
+        prev_word_in(&self.text, i)
     }
     fn next_word(&self, i: usize) -> usize {
-        let s = &self.text[i..];
-        let mut it = s.char_indices().peekable();
-        while let Some(&(_, c)) = it.peek() {
-            if c.is_whitespace() {
-                it.next();
-            } else {
-                break;
-            }
-        }
-        let Some(&(_, first)) = it.peek() else {
-            return self.text.len();
-        };
-        let word = is_word(first);
-        while let Some(&(_, c)) = it.peek() {
-            if !c.is_whitespace() && is_word(c) == word {
-                it.next();
-            } else {
-                break;
-            }
-        }
-        it.peek().map(|&(o, _)| i + o).unwrap_or(self.text.len())
+        next_word_in(&self.text, i)
     }
     fn word_at(&self, i: usize) -> Range<usize> {
-        let i = self.clamp_boundary(i);
-        let c = self.text[i..]
-            .chars()
-            .next()
-            .or_else(|| self.text[..i].chars().next_back());
-        let Some(c) = c else { return 0..0 };
-        let class = |ch: char| {
-            if ch.is_whitespace() {
-                0
-            } else if is_word(ch) {
-                1
-            } else {
-                2
-            }
-        };
-        let k = class(c);
-        let mut start = i;
-        for (o, ch) in self.text[..i].char_indices().rev() {
-            if class(ch) != k {
-                break;
-            }
-            start = o;
-        }
-        let mut end = i;
-        for (o, ch) in self.text[i..].char_indices() {
-            if class(ch) != k {
-                break;
-            }
-            end = i + o + ch.len_utf8();
-        }
-        start..end
+        word_range_in(&self.text, self.clamp_boundary(i))
     }
 
     fn snapshot(&mut self) {
@@ -698,6 +733,25 @@ mod tests {
         assert!(t.undo() && t.undo());
         assert_eq!(t.text(), "");
         assert!(!t.undo());
+    }
+
+    /// `wipe` overwrites the text where it lies (a key or a pasted command moved out of a
+    /// plain box must not stay in memory), and drops the undo and redo history.
+    #[test]
+    fn wipe_overwrites_the_text_and_drops_its_history() {
+        let mut t = ti("");
+        t.insert("zq7canary-wipe-me");
+        t.insert("-and-more");
+        assert!(t.undo() && t.redo());
+        let (p, cap) = (t.text.as_ptr(), t.text.capacity());
+        t.wipe();
+        assert_eq!(t.text(), "");
+        assert!(!t.undo() && !t.redo(), "no history to bring the text back");
+        assert_eq!((t.text.as_ptr(), t.text.capacity()), (p, cap), "wiped where it lies, not replaced");
+        // SAFETY: the same allocation is still owned by `t.text` (same pointer and capacity,
+        // checked above), and `wipe` wrote every byte of it.
+        let bytes = unsafe { std::slice::from_raw_parts(p, cap) };
+        assert!(bytes.iter().all(|b| *b == 0), "the old text is overwritten");
     }
 
     #[test]

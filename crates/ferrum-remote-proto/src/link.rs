@@ -79,6 +79,8 @@ impl OutChan {
 struct Out {
     chans: HashMap<u32, OutChan>,
     rr: VecDeque<u32>,
+    /// Channels ended with [`Link::end_channel`]: every later send on them fails.
+    ended: std::collections::HashSet<u32>,
     ctrl: VecDeque<Vec<u8>>,
     closed: bool,
 }
@@ -236,29 +238,46 @@ impl Link {
     /// is over [`MAX_MESSAGE`].
     pub fn send(&self, chan: u32, msg: &Msg) -> bool {
         let bytes = msg.encode();
-        self.send_encoded(chan, bytes, false)
+        self.send_encoded(chan, bytes, false, None).unwrap_or(false)
     }
 
     /// Queue a message, first waiting while this channel's unsent queue is at least one
     /// window (the peer is not consuming). For producers that must stay bounded.
     pub fn send_blocking(&self, chan: u32, msg: &Msg) -> bool {
         let bytes = msg.encode();
-        self.send_encoded(chan, bytes, true)
+        self.send_encoded(chan, bytes, true, None).unwrap_or(false)
     }
 
-    fn send_encoded(&self, chan: u32, bytes: Vec<u8>, block: bool) -> bool {
+    /// [`Link::send_blocking`] that waits at most until `deadline` (the condition variable's
+    /// timed wait, armed only while this call is blocked: no timer otherwise). `None`: the
+    /// deadline passed and nothing was queued.
+    pub fn send_blocking_until(&self, chan: u32, msg: &Msg, deadline: std::time::Instant) -> Option<bool> {
+        let bytes = msg.encode();
+        self.send_encoded(chan, bytes, true, Some(deadline))
+    }
+
+    fn send_encoded(&self, chan: u32, bytes: Vec<u8>, block: bool, deadline: Option<std::time::Instant>) -> Option<bool> {
         if bytes.len() > MAX_MESSAGE {
             log::warn!("message of {} bytes on channel {chan} exceeds the limit; dropped", bytes.len());
-            return false;
+            return Some(false);
         }
         let mut o = lock(&self.inner.out);
         if block {
-            while !o.closed && o.chans.get(&chan).is_some_and(|c| c.queued >= DEFAULT_WINDOW as usize) {
-                o = self.inner.space_cv.wait(o).unwrap_or_else(|e| e.into_inner());
+            while !o.closed && !o.ended.contains(&chan) && o.chans.get(&chan).is_some_and(|c| c.queued >= DEFAULT_WINDOW as usize) {
+                o = match deadline {
+                    None => self.inner.space_cv.wait(o).unwrap_or_else(|e| e.into_inner()),
+                    Some(d) => {
+                        let left = d.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            return None;
+                        }
+                        self.inner.space_cv.wait_timeout(o, left).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0)
+                    }
+                };
             }
         }
-        if o.closed {
-            return false;
+        if o.closed || o.ended.contains(&chan) {
+            return Some(false);
         }
         let ch = o.chans.entry(chan).or_insert_with(OutChan::new);
         ch.remove_when_empty = false;
@@ -270,7 +289,7 @@ impl Link {
         }
         drop(o);
         self.inner.out_cv.notify_one();
-        true
+        Some(true)
     }
 
     /// Bytes queued on `chan` and not yet written.
@@ -306,6 +325,38 @@ impl Link {
             ic.take_grant(true)
         };
         self.grant(chan, delta);
+    }
+
+    /// End `chan` from this side at once, whatever the peer still reads: what is queued on it
+    /// and not yet written is dropped (a message already partly written is finished, so the
+    /// peer's reassembly of the channel stays whole), `last` is queued after it, every later
+    /// send on `chan` fails, a sender blocked in [`Link::send_blocking`] on it wakes and gets
+    /// `false`, and the channel is forgotten. For a channel whose peer may never give credit
+    /// back (the Vault relay's, protocol 17): its queue would otherwise stay for ever.
+    pub fn end_channel(&self, chan: u32, last: &Msg) {
+        let bytes = last.encode();
+        {
+            let mut o = lock(&self.inner.out);
+            o.ended.insert(chan);
+            if let Some(ch) = o.chans.get_mut(&chan) {
+                let keep = usize::from(ch.head_off > 0);
+                ch.msgs.truncate(keep);
+                ch.queued = ch.msgs.front().map_or(0, |m| m.len().saturating_sub(ch.head_off));
+            }
+            if !o.closed && bytes.len() <= MAX_MESSAGE {
+                let ch = o.chans.entry(chan).or_insert_with(OutChan::new);
+                ch.queued += bytes.len();
+                ch.msgs.push_back(bytes);
+                let start = !ch.in_rr;
+                ch.in_rr = true;
+                if start {
+                    o.rr.push_back(chan);
+                }
+            }
+        }
+        self.inner.space_cv.notify_all();
+        self.inner.out_cv.notify_one();
+        self.forget(chan);
     }
 
     /// Drop all state of `chan` (after its close handshake). Queued outgoing messages are

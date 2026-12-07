@@ -341,7 +341,7 @@ impl Harness {
         let root = self.root.clone();
         self.rt.new_session(&root, Purpose::Chat).unwrap();
         match self.until("session", Duration::from_secs(60), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
-            RuntimeEvent::SessionReady { session } => session,
+            RuntimeEvent::SessionReady { session, .. } => session, // (the session's events name their extras)
             other => panic!("{other:?}"),
         }
     }

@@ -58,6 +58,11 @@ fn deliberate(script: &str) -> String {
 
 /// Runs `script` at 1440x900 with the folder and `src/main.rs` open; returns the final state.
 fn run_with(e: &Env, script: &str, shot: Option<&Path>, raw: bool) -> Value {
+    run_at(e, script, shot, raw, "1440x900", 1.0)
+}
+
+/// `run_with` at another window size and scale.
+fn run_at(e: &Env, script: &str, shot: Option<&Path>, raw: bool, size: &str, scale: f32) -> Value {
     let sp = e.root.join("script.txt");
     let state = e.root.join("state.json");
     let _ = std::fs::remove_file(&state);
@@ -68,7 +73,7 @@ fn run_with(e: &Env, script: &str, shot: Option<&Path>, raw: bool) -> Value {
         Some(p) => cmd.arg("--screenshot").arg(p),
         None => cmd.arg("--no-render"),
     };
-    cmd.arg("--size").arg("1440x900").arg("--script").arg(&sp).arg(&e.ws).arg(e.ws.join("src/main.rs"));
+    cmd.arg("--size").arg(size).arg("--scale").arg(scale.to_string()).arg("--script").arg(&sp).arg(&e.ws).arg(e.ws.join("src/main.rs"));
     cmd.env("FERRUM_CONFIG_DIR", &e.cfg)
         .env("FERRUM_STATE_DIR", e.cfg.join("state"))
         .env("HOME", e.root.join("home"))
@@ -229,6 +234,150 @@ fn toast_buttons_are_sized_from_their_labels() {
     assert_eq!(rects[0][0] + rects[0][2], rects[1][0] - 8.0);
     assert!(rects[0][2] > rects[1][2] + 40.0, "the long label's button is wider");
     assert_eq!(t["attention"], true, "a sticky toast with actions waits for an answer");
+}
+
+/// The WSL prompt's message and its three buttons (host/ui.rs `check_unc_open`).
+const WSL_MESSAGE: &str = "This folder is in the WSL distribution 'Ubuntu'. Reopen it in WSL to use the distribution's tools, language servers, Git and terminal, with fast file access.";
+const WSL_BUTTONS: [&str; 3] = ["Reopen in WSL", "Not Now", "Don't Ask Again for This Folder"];
+
+/// A sticky toast with the WSL prompt's labels; the first two buttons run commands whose
+/// effect shows in the dump (the side bar and the panel toggle).
+fn wsl_toast() -> String {
+    let actions = json!([
+        { "label": WSL_BUTTONS[0], "command": "workbench.action.toggleSidebarVisibility" },
+        { "label": WSL_BUTTONS[1], "command": "workbench.action.togglePanel" },
+        { "label": WSL_BUTTONS[2], "command": "workbench.action.toggleAuxiliaryBar" },
+    ]);
+    format!("cmd workbench.test.notify {}", json!({ "level": "info", "message": WSL_MESSAGE, "actions": actions, "sticky": true }))
+}
+
+fn rects(v: &Value) -> Vec<Vec<f64>> {
+    v.as_array().unwrap().iter().map(rect).collect()
+}
+
+/// Every button of every toast lies inside its toast and no two buttons overlap; the toast
+/// itself lies inside a `w` x `h` window.
+fn assert_toasts_hold_their_buttons(st: &Value, w: f64, h: f64) {
+    for t in st["toasts"].as_array().unwrap() {
+        let r = rect(&t["rect"]);
+        assert!(r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= w && r[1] + r[3] <= h, "toast outside the window {w}x{h}: {r:?}");
+        let bs = rects(&t["buttonRects"]);
+        for b in &bs {
+            assert!(b[0] >= r[0] && b[1] >= r[1] && b[0] + b[2] <= r[0] + r[2] + 0.01 && b[1] + b[3] <= r[1] + r[3] + 0.01, "button {b:?} leaves its toast {r:?}: {t}");
+        }
+        for (i, a) in bs.iter().enumerate() {
+            for b in &bs[i + 1..] {
+                let apart = a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1];
+                assert!(apart, "buttons overlap: {a:?} {b:?}");
+            }
+        }
+    }
+}
+
+/// The WSL prompt's three buttons were wider than the 400 px toast, the
+/// first one sticking out past its left edge. At the default size the toast now widens to
+/// hold its button row (one row, right-aligned, primary first).
+#[test]
+fn the_wsl_toast_holds_its_three_buttons_at_the_default_size() {
+    let e = env(true);
+    let st = run(&e, &format!("settle\n{}\nsettle", wsl_toast()));
+    let t = &st["toasts"][0];
+    assert_eq!(t["buttons"], json!(WSL_BUTTONS));
+    assert_toasts_hold_their_buttons(&st, 1440.0, 900.0);
+    let (r, bs) = (rect(&t["rect"]), rects(&t["buttonRects"]));
+    assert!(r[2] > 400.0 && r[2] <= 600.0, "the toast widened: {r:?}");
+    assert_eq!(bs.len(), 3);
+    assert!(bs[0][0] < bs[1][0] && bs[1][0] < bs[2][0], "one row, primary first: {bs:?}");
+    assert_eq!(bs[2][0] + bs[2][2], r[0] + r[2] - 16.0, "right-aligned 16 px in");
+    assert_eq!(bs[0][1], bs[2][1], "a single row");
+}
+
+/// A narrow window cannot widen the toast: the buttons wrap onto further rows inside it
+/// (primary first in reading order, right-aligned rows), and a click on each wrapped button
+/// runs its action and answers the toast.
+#[test]
+fn in_a_narrow_window_the_wsl_toast_wraps_its_buttons_and_each_still_works() {
+    let e = env(true);
+    let st = run_at(&e, &format!("settle\n{}\nsettle", wsl_toast()), None, false, "420x600", 1.0);
+    assert_toasts_hold_their_buttons(&st, 420.0, 600.0);
+    let t = &st["toasts"][0];
+    let (r, bs) = (rect(&t["rect"]), rects(&t["buttonRects"]));
+    assert!(bs[1][1] > bs[0][1] || bs[2][1] > bs[1][1], "the row wrapped: {bs:?}");
+    assert!(bs.windows(2).all(|w| (w[1][1], w[1][0]) > (w[0][1], w[0][0]) || w[1][1] > w[0][1]), "reading order follows the actions: {bs:?}");
+    assert!(r[3] > 100.0);
+    // each button, clicked in a fresh window, runs its own action
+    let before = run_at(&e, "settle", None, false, "420x600", 1.0);
+    for (label, key) in [(WSL_BUTTONS[0], "sidebarVisible"), (WSL_BUTTONS[1], "panelVisible")] {
+        let st = run_at(&e, &format!("settle\n{}\nsettle\nclick-toast {label}\nsettle", wsl_toast()), None, false, "420x600", 1.0);
+        assert_ne!(st[key], before[key], "{label} runs its command");
+        assert_eq!(st["toasts"], json!([]), "{label} answers the toast");
+    }
+    let st = run_at(&e, &format!("settle\n{}\nsettle\nclick-toast {}\nsettle", wsl_toast(), WSL_BUTTONS[2]), None, false, "420x600", 1.0);
+    assert_eq!(st["toasts"], json!([]), "the last, wrapped button answers the toast");
+}
+
+/// A single label wider than the toast is elided (the button is cut to the toast's inner
+/// width) and keeps its full label in the dump; wide toasts of every kind keep to the window
+/// at 1x and 2x.
+#[test]
+fn a_label_wider_than_the_toast_is_cut_to_it_at_both_scales() {
+    let e = env(true);
+    let long = "Reopen this folder in the WSL distribution and trust every extension it recommends";
+    let script = format!(
+        "settle\n{}\nsettle",
+        notify("warning", "Restart the language server?", &[long, "Later"], true)
+    );
+    // "2x" is the window zoom (px sizes double); the window is as wide in logical pixels.
+    for (zoom_level, scale) in [(0.0, 1.0f64), (3.8, 2.0)] {
+        std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.lsp.enabled": false, "window.zoomLevel": zoom_level }).to_string()).unwrap();
+        let (w, h) = (480.0 * scale, 700.0 * scale);
+        let st = run_at(&e, &script, None, false, &format!("{}x{}", w as u32, h as u32), 1.0);
+        assert_toasts_hold_their_buttons(&st, w, h);
+        let t = &st["toasts"][0];
+        assert_eq!(t["buttons"][0], long, "the label itself is untouched");
+        let (r, b) = (rect(&t["rect"]), rects(&t["buttonRects"]));
+        assert!(b[0][2] <= r[2] - 32.0 * scale + 1.0, "cut to the inner width: {b:?} {r:?}");
+        assert!(b[1][1] > b[0][1], "the next button wraps under it");
+    }
+}
+
+/// The notifications the app raises with several buttons (the widest label sets in the
+/// source: journal, collaboration, Git sync, grammar prompt, agent review) in a 700 px
+/// window at zoom 1 and 2: every button stays in its toast, none overlaps another.
+#[test]
+fn the_apps_multi_button_notifications_keep_their_buttons_inside_at_700_px() {
+    let e = env(true);
+    let sets: [&[&str]; 4] = [
+        &["Copy again", "Make read-only", "More info", "Invite Others through SSH"],
+        &["Keep", "Discard", "Compare with Saved"],
+        &["Open Git Log", "Open in Terminal", "Show Changes"],
+        &["Delete Files the Agent Created\u{2026}", "Save All", "Install", "Don't Ask Again"],
+    ];
+    let script: String = sets.iter().map(|a| notify("info", "Something needs an answer from you before it can go on.", a, true)).collect::<Vec<_>>().join("\n");
+    for (zoom_level, scale) in [(0.0, 1.0f64), (3.8, 2.0)] {
+        std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.lsp.enabled": false, "window.zoomLevel": zoom_level }).to_string()).unwrap();
+        let (w, h) = (700.0 * scale, 1000.0 * scale);
+        let st = run_at(&e, &format!("settle\n{script}\nsettle"), None, false, &format!("{}x{}", w as u32, h as u32), 1.0);
+        assert_eq!(st["toasts"].as_array().unwrap().len(), 4);
+        assert_toasts_hold_their_buttons(&st, w, h);
+    }
+}
+
+/// Pictures (written only with `FERRUM_TOAST_SHOTS=<dir>`; not ignored, it
+/// asserts nothing and returns at once without the variable).
+#[test]
+fn toast_pictures_when_asked() {
+    let Ok(dir) = std::env::var("FERRUM_TOAST_SHOTS") else { return };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = env(true);
+    let script = format!("settle\n{}\nsettle", wsl_toast());
+    for (theme, name) in [("Default Dark Modern", "dark"), ("Default Light Modern", "light")] {
+        std::fs::write(e.cfg.join("settings.json"), json!({ "ferrum.lsp.enabled": false, "workbench.colorTheme": theme }).to_string()).unwrap();
+        for (size, tag) in [("1000x600", "default"), ("440x600", "narrow")] {
+            run_at(&e, &script, Some(&dir.join(format!("wsl-{tag}-{name}.png"))), false, size, 1.0);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------- dialogs

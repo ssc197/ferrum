@@ -551,3 +551,20 @@ fn a_key_in_a_var_column_is_an_error_row() {
     let shown = format!("{p:?} {:?}", p.rows());
     assert!(!shown.contains("zq7canary"), "{shown}");
 }
+
+/// A JSON member whose NAME is a key (a token map) and whose value is
+/// not a string is an error row that does not repeat the name, in the row, the preview or
+/// its `Debug`.
+#[test]
+fn a_member_named_like_a_key_is_not_repeated() {
+    let c = model();
+    let t = loremapi();
+    let text = r#"[{"project": "catalog", "env": "stage", "public_key": "pk-12345678", "secret_key": "sk-12345678", "sk_live_ZQ7CANARYabcdefABCDEF0123456789": true}]"#;
+    let rows = rows_from_json(&t, &src(text)).unwrap();
+    let e = rows[0].error.clone().expect("an error row");
+    assert!(!e.to_ascii_lowercase().contains("zq7canary"), "{e}");
+    assert_eq!(e, "a value is not a string");
+    let p = preview(&c, &ferrum_vault::secret::MemorySecrets::default(), "loremapi", rows).unwrap();
+    let shown = format!("{:?} {p:?}", p.rows());
+    assert!(!shown.to_ascii_lowercase().contains("zq7canary"), "{shown}");
+}

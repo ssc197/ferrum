@@ -28,7 +28,9 @@
 //!   after the guard (a double-click's second press on a dialog that just appeared under
 //!   the pointer does nothing).
 //! * Space and printable keys never activate anything; text typed while a dialog is up
-//!   is discarded (the dialog consumes every event).
+//!   is discarded (the dialog consumes every event), except into a typed-confirmation field
+//!   ([`Modal::with_phrase`]): only key presses type there (no paste, no input-method text,
+//!   no command), and Turn On waits for the exact phrase and its own guard after each edit.
 //! * Painting: the FOCUSED button carries the filled primary style and a 2 px focus ring;
 //!   every other button (the default included, once focus left it) is secondary.
 //!
@@ -109,15 +111,33 @@ pub struct Modal {
     more_rect: Rect,
     learn_rect: Rect,
     rect: Rect,
-    /// The first button answers only once the details list was shown to its end
-    /// disabled until then, and Enter never chooses it.
-    read_first: bool,
-    /// When the event loop first saw that first button enabled: its own input guard runs
+    /// How many first buttons answer only once the details list was shown to its end
+    /// disabled until
+    /// then, and Enter never chooses one unless the user moved the focus to it. 0: none.
+    read_first: usize,
+    /// When the event loop first saw each of those buttons enabled: its own input guard runs
     /// from then, for a click and for a key alike (set at the first event after it).
-    enabled_at: Option<Duration>,
+    enabled_at: [Option<Duration>; 2],
+    /// A typed confirmation above the buttons (Vault in Agent Mode): the first button is
+    /// disabled until it holds the phrase exactly.
+    field: Option<PhraseField>,
     /// A check box row above the buttons (the import preview's "Replace existing").
     check: Option<CheckRow>,
 }
+
+/// The typed confirmation of a dialog: the line that asks for it, the phrase, what the user's own
+/// key presses typed, when that last changed (the first button's guard runs from then), and where
+/// the field was painted.
+struct PhraseField {
+    line: String,
+    phrase: String,
+    text: String,
+    edited_at: Option<Duration>,
+    rect: Rect,
+}
+
+/// The most characters the field takes (the phrase is short).
+const PHRASE_CHARS: usize = 64;
 
 /// The optional check row of a dialog: its label, the state its owner reads, whether it
 /// answers, and where it was painted.
@@ -171,6 +191,10 @@ pub struct DetailRow {
     /// in the Tab order after the disclosure, ticked by Enter on it or a click, one at a
     /// time; ticking chooses nothing and re-arms the input guard.
     pub check: Option<std::rc::Rc<std::cell::Cell<bool>>>,
+    /// The dialog's own sentence about the row (what an answer does to it):
+    /// painted on a tinted band with a mark in the list's gutter, which no row's text reaches
+    /// (every text is clipped to the column right of it), so a value never passes as one.
+    pub answer: bool,
     pub indent: u8,
     pub strong: bool,
     pub tone: Tone,
@@ -178,13 +202,17 @@ pub struct DetailRow {
 
 impl DetailRow {
     pub fn head(text: impl Into<String>, tag: Option<(&str, Tone)>) -> DetailRow {
-        DetailRow { text: text.into(), tag: tag.map(|(t, c)| (t.to_string(), c)), check: None, indent: 0, strong: true, tone: Tone::Normal }
+        DetailRow { text: text.into(), tag: tag.map(|(t, c)| (t.to_string(), c)), check: None, answer: false, indent: 0, strong: true, tone: Tone::Normal }
     }
     pub fn line(text: impl Into<String>, tone: Tone) -> DetailRow {
-        DetailRow { text: text.into(), tag: None, check: None, indent: 1, strong: false, tone }
+        DetailRow { text: text.into(), tag: None, check: None, answer: false, indent: 1, strong: false, tone }
     }
     pub fn para(text: impl Into<String>) -> DetailRow {
-        DetailRow { text: text.into(), tag: None, check: None, indent: 0, strong: false, tone: Tone::Muted }
+        DetailRow { text: text.into(), tag: None, check: None, answer: false, indent: 0, strong: false, tone: Tone::Muted }
+    }
+    /// A line of the dialog's own text about the row above it (see [`DetailRow::answer`]).
+    pub fn answer(text: impl Into<String>, tone: Tone) -> DetailRow {
+        DetailRow { text: text.into(), tag: None, check: None, answer: true, indent: 1, strong: false, tone }
     }
     /// The row with a check box (see [`DetailRow::check`]).
     pub fn with_check(mut self, state: std::rc::Rc<std::cell::Cell<bool>>) -> DetailRow {
@@ -213,6 +241,9 @@ pub struct Summary {
     pub bullets: Vec<(String, Tone)>,
     /// One plain sentence under the bullets.
     pub footer: String,
+    /// What the gated buttons do, for the line by them while the list is read ("confirm",
+    /// "restore", "confirm or restore"; empty: "confirm").
+    pub answer_verb: &'static str,
     pub details: Vec<DetailRow>,
     pub expanded: bool,
     /// Scroll offset of the details list, in lines.
@@ -230,6 +261,9 @@ pub struct Summary {
     /// Per row, per wrapped line: painted in view. A row whose layout changes (a new
     /// width, another line count) starts again.
     seen: Vec<Vec<bool>>,
+    /// The list was laid out again since the dialog last looked ([`Summary::relayout`]): the
+    /// gated buttons' guards start again.
+    relaid: bool,
     /// The end was shown at the list's first paint (a list that fits): the first button's
     /// guard is the dialog's own.
     seen_at_first_paint: bool,
@@ -238,6 +272,15 @@ pub struct Summary {
     /// visible, not the list's model).
     painted: Vec<usize>,
     list_rect: Rect,
+    /// The rows painted with the dialog's gutter mark, and with its band, in the last paint
+    /// (a test asserts that no value line has either).
+    marked: Vec<usize>,
+    banded: Vec<usize>,
+    /// The text column of the last paint (right of the gutter), and each painted line's text:
+    /// (row, the line's rect, the clip in effect when it was drawn), from the scene itself
+    /// (a test asserts no line can reach the gutter).
+    column: Rect,
+    lines: Vec<(usize, Rect, Rect)>,
     /// Where each row's check box (and its first line) was painted: (row index, rect).
     check_rects: Vec<(usize, Rect)>,
     toggle_rect: Rect,
@@ -272,13 +315,21 @@ impl Summary {
         self.wrapped.as_ref().map_or(0, |w| w.1.iter().take(row).map(|r| r.as_ref().map_or(1, |l| l.len().max(1))).sum())
     }
 
+    /// A new wrap width: the rows are laid out
+    /// again and what was read of them starts again, for every row. Nothing else resets the
+    /// layout. The dialog clears its buttons' guards when it sees [`Summary::relaid`].
+    fn relayout(&mut self, width: u32) {
+        self.wrapped = Some((width, vec![None; self.details.len()]));
+        self.seen = Vec::new();
+        self.seen_end = false;
+        self.relaid = true;
+    }
+
     /// Lay out (for `width`) the rows that cover the `visible` lines from the scroll offset,
     /// each through `wrap` once, and return those lines: (row, text, first line of the row).
     fn lay_out_visible(&mut self, width: u32, visible: usize, wrap: &dyn Fn(usize) -> Vec<String>) -> Vec<WrappedLine> {
         if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
-            self.wrapped = Some((width, vec![None; self.details.len()]));
-            // a new layout: what was seen of it starts again
-            self.seen = Vec::new();
+            self.relayout(width);
         }
         // (the rows of `details` may be lent to the layout: count the laid-out slots)
         let n = self.wrapped.as_ref().map_or(0, |w| w.1.len());
@@ -322,7 +373,7 @@ impl Summary {
     fn settle(&mut self, width: u32, room: usize, focus: Option<usize>, wrap: &dyn Fn(usize) -> Vec<String>) -> (usize, Vec<WrappedLine>) {
         let room = room.max(1);
         if self.wrapped.as_ref().is_none_or(|w| w.0 != width) {
-            self.wrapped = Some((width, vec![None; self.details.len()]));
+            self.relayout(width);
         }
         // a list that fits a dialog is laid out whole: its length is exact at once, so Page
         // Down moves a whole page and End reaches the end (an unlaid row counts as one line
@@ -402,7 +453,8 @@ impl Summary {
     /// The line by the buttons while the first button waits for the list to be read.
     pub fn progress(&self) -> String {
         let (n, m) = self.seen_settings();
-        format!("Read to the end to confirm: {n} of {m} {} seen.", if m == 1 { "setting" } else { "settings" })
+        let verb = if self.answer_verb.is_empty() { "confirm" } else { self.answer_verb };
+        format!("Read to the end to {verb}: {n} of {m} {} seen.", if m == 1 { "setting" } else { "settings" })
     }
 
     /// [`Summary::max_scroll`] for `visible` lines.
@@ -424,6 +476,8 @@ impl Summary {
             "toggle": self.toggle_label(),
             "toggleRect": [self.toggle_rect.x, self.toggle_rect.y, self.toggle_rect.w, self.toggle_rect.h],
             "listRect": [self.list_rect.x, self.list_rect.y, self.list_rect.w, self.list_rect.h],
+            "column": [self.column.x, self.column.y, self.column.w, self.column.h],
+            "lines": self.lines.iter().map(|(i, r, c)| serde_json::json!({"row": i, "rect": [r.x, r.y, r.w, r.h], "clip": [c.x, c.y, c.w, c.h]})).collect::<Vec<_>>(),
             "scroll": self.scroll,
             "maxScroll": self.max_scroll(),
             "visibleLines": self.visible,
@@ -436,7 +490,7 @@ impl Summary {
                 .enumerate()
                 .map(|(i, r)| {
                     let rect = self.check_rects.iter().find(|(k, _)| *k == i).map(|(_, b)| serde_json::json!([b.x, b.y, b.w, b.h]));
-                    serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "check": r.check.as_ref().map(|c| c.get()), "checkRect": rect, "indent": r.indent, "heading": r.strong})
+                    serde_json::json!({"text": r.text, "tag": r.tag.as_ref().map(|t| t.0.clone()), "check": r.check.as_ref().map(|c| c.get()), "answer": r.answer, "mark": self.marked.contains(&i), "band": self.banded.contains(&i), "checkRect": rect, "indent": r.indent, "heading": r.strong})
                 })
                 .collect::<Vec<_>>(),
         })
@@ -496,9 +550,65 @@ impl Modal {
             more_rect: Rect::ZERO,
             learn_rect: Rect::ZERO,
             rect: Rect::ZERO,
-            read_first: false,
-            enabled_at: None,
+            read_first: 0,
+            enabled_at: [None; 2],
+            field: None,
             check: None,
+        }
+    }
+
+    /// A typed confirmation (as a protected card's "Type <env> to allow"): `line` above a field,
+    /// and the first button disabled until the field holds exactly `phrase` (as typed: case and
+    /// spaces count). Only the user's key presses type into it (a paste, input-method text or a
+    /// command never do), and every edit starts that button's input guard again: it answers a
+    /// click, or Enter once the user moved the focus onto it, only after that guard.
+    pub fn with_phrase(mut self, line: &str, phrase: &str) -> Modal {
+        self.field = Some(PhraseField { line: line.to_string(), phrase: phrase.to_string(), text: String::new(), edited_at: None, rect: Rect::ZERO });
+        self
+    }
+
+    /// Button `i` waits for the typed phrase (the first button of a dialog with a field).
+    fn phrase_gated(&self, i: usize) -> bool {
+        self.field.is_some() && i == 0 && i != self.cancel
+    }
+
+    /// The field holds the phrase exactly.
+    fn phrase_typed(&self) -> bool {
+        self.field.as_ref().is_some_and(|f| f.text == f.phrase)
+    }
+
+    /// The phrase is typed and the guard of its last edit is over at `now`.
+    fn phrase_answers(&self, now: Duration) -> bool {
+        self.phrase_typed() && self.field.as_ref().and_then(|f| f.edited_at).is_some_and(|t| now >= t + INPUT_GUARD)
+    }
+
+    /// One edit of the field by a key press (`text`: a character; None: Backspace). The first
+    /// button's guard starts again, a focus move onto it is forgotten, and a press held on a
+    /// button answers nothing when released.
+    fn edit_phrase(&mut self, text: Option<&str>, now: Duration) {
+        let Some(f) = self.field.as_mut() else { return };
+        match text {
+            Some(t) if f.text.chars().count() + t.chars().count() > PHRASE_CHARS => return,
+            Some(t) => f.text.push_str(t),
+            None => {
+                if f.text.pop().is_none() {
+                    return;
+                }
+            }
+        }
+        f.edited_at = Some(now);
+        self.focus_moved = false;
+        self.pressed = None;
+        if self.phrase_gated(self.selected) {
+            self.selected = self.cancel;
+        }
+    }
+
+    /// The field for the dump: its line, its text and where it was painted.
+    pub fn dump_field(&self) -> serde_json::Value {
+        match &self.field {
+            Some(f) => serde_json::json!({"line": f.line, "text": f.text, "rect": [f.rect.x, f.rect.y, f.rect.w, f.rect.h]}),
+            None => serde_json::Value::Null,
         }
     }
 
@@ -569,9 +679,32 @@ impl Modal {
         }
     }
 
-    /// Height the check row adds above the buttons.
+    /// Height the check row (or the typed confirmation) adds above the buttons.
     fn check_h(&self, m: &Metrics) -> f32 {
-        if self.check.is_some() { m.px(12.0) + m.px(20.0) } else { 0.0 }
+        let field = if self.field.is_some() { m.px(12.0) + m.px(20.0) + m.px(4.0) + m.px(28.0) } else { 0.0 };
+        field + if self.check.is_some() { m.px(12.0) + m.px(20.0) } else { 0.0 }
+    }
+
+    /// The typed confirmation above the buttons (and the check row): its line, then a 28 px field
+    /// with the text and a still caret (no blink timer), its border the focus colour (typing goes
+    /// there wherever the focus is).
+    fn paint_field(&mut self, scene: &mut Scene, cx: &mut Cx, r: Rect, bottom: f32, th: &UiTheme, m: &Metrics) {
+        let Some(f) = self.field.as_mut() else { return };
+        let (lh, fh) = (m.px(20.0), m.px(28.0));
+        let (x, w) = (r.x + m.px(20.0), r.w - m.px(40.0));
+        let fy = bottom - m.px(12.0) - fh;
+        let line = crate::view_kit::ellipsize(cx, &f.line, FontId::UI, m.ui, w, th.fg);
+        scene.draw_text_line(&line, Point::new(x, fy - m.px(4.0) - lh), lh);
+        let fr = Rect::new(x, fy, w, fh);
+        scene.rect(fr, RectStyle { fill: th.input_bg, border_color: th.focus_border, border_width: 1.0, radius: m.px(4.0) });
+        let t = cx.text().shape(&f.text, FontId::UI, m.ui, th.input_fg);
+        let tx = fr.x + m.px(8.0);
+        scene.push_clip(fr.inset(1.0));
+        scene.draw_text_line(&t, Point::new(tx, fr.y), fh);
+        let cx_ = (tx + t.width()).min(fr.right() - m.px(4.0));
+        scene.fill_rect(Rect::new(cx_, fr.y + m.px(6.0), m.px(1.0).max(1.0), fh - m.px(12.0)), th.input_fg);
+        scene.pop_clip();
+        f.rect = fr;
     }
 
     /// Replace what runs with the chosen button (a dialog built by a pure function gets its
@@ -762,11 +895,13 @@ impl Modal {
 
     /// Handle one event at clock time `now` (see the module docs for the rules).
     pub fn event(&mut self, ev: &Event, now: Duration) -> ModalOutcome {
-        if self.read_first && self.enabled_at.is_none() && self.button_enabled(0) {
-            // enabled at the first paint: the dialog's own guard; later: from the first event
-            // after the paint that enabled it
-            let first = self.summary.as_ref().is_some_and(|s| s.seen_at_first_paint);
-            self.enabled_at = Some(if first { self.shown_at.unwrap_or(now) } else { now });
+        for i in 0..self.read_first.min(self.enabled_at.len()) {
+            if self.enabled_at[i].is_none() && self.button_enabled(i) {
+                // enabled at the first paint: the dialog's own guard; later: from the first
+                // event after the paint that enabled it
+                let first = self.summary.as_ref().is_some_and(|s| s.seen_at_first_paint);
+                self.enabled_at[i] = Some(if first { self.shown_at.unwrap_or(now) } else { now });
+            }
         }
         if self.guarded(now) {
             // Everything is ignored (and a press started now never completes a click),
@@ -787,6 +922,26 @@ impl Modal {
                 _ => {}
             }
             return ModalOutcome::None;
+        }
+        // the typed confirmation: only the user's own key presses (one printable character, or
+        // Backspace) type into it; a paste (Ctrl+V has no text, and a clipboard answer is not
+        // taken), input-method text and every other event never do
+        if self.field.is_some()
+            && let Event::KeyDown { key, mods, text, repeat: false } = ev
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.meta
+        {
+            if *key == Key::Backspace {
+                self.edit_phrase(None, now);
+                return ModalOutcome::None;
+            }
+            if let Some(t) = text.as_deref().filter(|t| t.chars().count() == 1 && !t.chars().any(char::is_control))
+                && !matches!(key, Key::Enter | Key::Tab | Key::Escape)
+            {
+                self.edit_phrase(Some(t), now);
+                return ModalOutcome::None;
+            }
         }
         match ev {
             Event::KeyDown { repeat: true, .. } => {}
@@ -815,18 +970,22 @@ impl Modal {
                     // focused by the user) is accepted, so the highlighted choice answers.
                     // A button that needs the list read answers a key only when enabled,
                     // focused by the user's own move, and past its guard since it was enabled
-                    if self.read_first && self.selected == 0 {
-                        return if self.first_answers(now) && self.focus_moved { ModalOutcome::Chosen(0) } else { ModalOutcome::None };
+                    if self.gated(self.selected) {
+                        return if self.gated_answers(self.selected, now) && self.focus_moved { ModalOutcome::Chosen(self.selected) } else { ModalOutcome::None };
+                    }
+                    // the typed confirmation's button: the phrase, its guard, the user's move
+                    if self.phrase_gated(self.selected) {
+                        return if self.phrase_answers(now) && self.focus_moved { ModalOutcome::Chosen(self.selected) } else { ModalOutcome::None };
                     }
                     if !self.is_dangerous(self.selected) || self.focus_moved {
                         return ModalOutcome::Chosen(self.selected);
                     }
                 }
                 // Space answers the focused button of a review list, as Enter does
-                Key::Space if self.read_first && !mods.ctrl && !mods.alt && !mods.meta && self.selected < self.buttons.len() => {
-                    if self.selected == 0 {
-                        if self.first_answers(now) && self.focus_moved {
-                            return ModalOutcome::Chosen(0);
+                Key::Space if self.read_first > 0 && !mods.ctrl && !mods.alt && !mods.meta && self.selected < self.buttons.len() => {
+                    if self.gated(self.selected) {
+                        if self.gated_answers(self.selected, now) && self.focus_moved {
+                            return ModalOutcome::Chosen(self.selected);
                         }
                     } else if !self.is_dangerous(self.selected) || self.focus_moved {
                         return ModalOutcome::Chosen(self.selected);
@@ -844,7 +1003,11 @@ impl Modal {
                 // the dangerous leftmost one: "Right, Enter" must not trust a folder). They
                 // move among the buttons only (the disclosure is reached with Tab).
                 Key::Right if self.selected < self.buttons.len() => {
-                    let to = (self.selected + 1).min(self.buttons.len().saturating_sub(1));
+                    let mut to = (self.selected + 1).min(self.buttons.len().saturating_sub(1));
+                    // a disabled button takes no focus
+                    if !self.button_enabled(to) {
+                        to = self.selected;
+                    }
                     self.focus_moved |= to != self.selected;
                     self.selected = to;
                 }
@@ -890,8 +1053,12 @@ impl Modal {
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
                 self.pressed = self.hit(*pos);
-                // a press on the first button of a review list counts only past its guard
-                if self.read_first && self.pressed == Some(0) && !self.first_answers(now) {
+                // a press on a gated button of a review list counts only past its guard
+                if self.pressed.is_some_and(|i| self.gated(i) && !self.gated_answers(i, now)) {
+                    self.pressed = None;
+                }
+                // and on the typed confirmation's button only with the phrase, past its guard
+                if self.pressed.is_some_and(|i| self.phrase_gated(i) && !self.phrase_answers(now)) {
                     self.pressed = None;
                 }
             }
@@ -933,24 +1100,35 @@ impl Modal {
         ModalOutcome::None
     }
 
-    /// Button `i` answers now: a [`Modal::after_reading`] first button only once the details
-    /// list was shown to its end.
-    /// The first button of an [`Modal::after_reading`] dialog answers now: enabled, and its
-    /// input guard over since it became so.
-    fn first_answers(&self, now: Duration) -> bool {
-        self.button_enabled(0) && self.enabled_at.is_some_and(|t| now >= t + INPUT_GUARD)
+    /// Button `i` is one of the first buttons of an [`Modal::after_reading_for`] dialog.
+    fn gated(&self, i: usize) -> bool {
+        i < self.read_first && i < self.buttons.len()
     }
 
+    /// Gated button `i` answers now: enabled, and its own input guard over since it became so.
+    fn gated_answers(&self, i: usize, now: Duration) -> bool {
+        self.button_enabled(i) && self.enabled_at.get(i).copied().flatten().is_some_and(|t| now >= t + INPUT_GUARD)
+    }
+
+    /// Button `i` takes the focus and answers: a gated button only once the details list was
+    /// shown to its end.
     pub fn button_enabled(&self, i: usize) -> bool {
-        !(self.read_first && i == 0) || self.summary.as_ref().is_some_and(|s| s.seen_end)
+        (!self.gated(i) || self.summary.as_ref().is_some_and(|s| s.seen_end)) && (!self.phrase_gated(i) || self.phrase_typed())
     }
 
     /// The first button is disabled (no focus, no answer) until the details list was shown to
     /// its end, by scrolling or by keys; then it answers a click, or Enter / Space once the
     /// user moved the focus onto it, each past its own input guard: for
     /// Review and confirm, whose digest covers rows that do not all fit the dialog.
-    pub fn after_reading(mut self) -> Modal {
-        self.read_first = true;
+    pub fn after_reading(self) -> Modal {
+        self.after_reading_for(1)
+    }
+
+    /// [`Modal::after_reading`] for the first `n` buttons (at most 2: Confirm and Restore over
+    /// one list): each is disabled until the list was read, then waits its own
+    /// input guard; the cancel button is never one of them.
+    pub fn after_reading_for(mut self, n: usize) -> Modal {
+        self.read_first = n.min(self.enabled_at.len()).min(self.cancel);
         self
     }
 
@@ -985,15 +1163,18 @@ impl Modal {
         let list_pad = m.px(8.0);
         let list_w = text_w;
         let inner_w = list_w - list_pad * 2.0 - m.px(8.0);
+        // A list with the dialog's own lines keeps a gutter at its
+        // left that only the dialog paints into (no row's text starts in it or reaches it)
+        let gutter = if sum.details.iter().any(|d| d.answer) { m.px(10.0) } else { 0.0 };
         if sum.expanded && sum.wrapped.as_ref().is_none_or(|c| c.0 != inner_w as u32) {
-            sum.wrapped = Some((inner_w as u32, vec![None; sum.details.len()]));
+            sum.relayout(inner_w as u32);
         }
         let head_h = pad + msg_lh * msg_lines.len().max(1) as f32 + m.px(8.0);
         let bullets_h: f32 = bullets.iter().map(|b| lh * b.0.len().max(1) as f32).sum::<f32>() + if bullets.is_empty() { 0.0 } else { m.px(4.0) };
         let footer_h = if footer.is_empty() { 0.0 } else { m.px(6.0) + lh * footer.len() as f32 };
         let bh = m.px(34.0);
         // One line above the buttons while the first button waits for the list
-        let progress_h = if self.read_first { lh + m.px(6.0) } else { 0.0 };
+        let progress_h = if self.read_first > 0 { lh + m.px(6.0) } else { 0.0 };
         let buttons_h = pad + bh + pad + self.check_h(m) + progress_h;
         let fixed = head_h + bullets_h + footer_h + buttons_h;
         let room = if sum.expanded { ((area.h - m.px(60.0) - fixed - m.px(12.0) - list_pad * 2.0) / row_h).floor().max(3.0) as usize } else { 0 };
@@ -1011,11 +1192,25 @@ impl Modal {
                 let row = &details[i];
                 let tag_w = row.tag.as_ref().map_or(0.0, |(t, _)| text.borrow_mut().shape(t, FontId::UI, m.ui_small, th.fg).width() + m.px(14.0));
                 let box_w = if row.check.is_some() { m.px(20.0) } else { 0.0 };
-                let avail = (inner_w - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
+                let avail = (inner_w - gutter - row.indent as f32 * m.px(14.0) - tag_w - box_w).max(m.px(80.0));
                 wrap_detail(&row.text, avail, |t| text.borrow_mut().shape(t, FontId::UI, m.ui_small + 1.0, th.fg).width())
             };
             let out = sum.settle(inner_w as u32, room.min(18), focused_row, &wrap);
             sum.details = details;
+            // a new layout: the gated buttons wait for the list again, and then for their own
+            // guard again (E1); one that fit at its first paint no longer did at this width
+            if std::mem::take(&mut sum.relaid) {
+                self.enabled_at = [None; 2];
+                // the focus on a button that is disabled now goes back to the default: an Enter
+                // answers only a button the user moved to after it was enabled
+                if self.gated(self.selected) {
+                    self.selected = self.default;
+                    self.focus_moved = false;
+                }
+                if sum.painted_once {
+                    sum.seen_at_first_paint = false;
+                }
+            }
             // every line of every row has been painted in view
             if sum.all_seen() {
                 if !sum.seen_end && !sum.painted_once {
@@ -1075,12 +1270,28 @@ impl Modal {
             sum.list_rect = lr;
             scene.rect(lr, RectStyle { fill: th.editor_bg, border_color: th.popup_border, border_width: 1.0, radius: m.px(8.0) });
             scene.push_clip(lr.inset(1.0));
+            sum.marked.clear();
+            sum.banded.clear();
+            sum.lines.clear();
             {
                 let mut ly = lr.y + list_pad;
+                // the text column: every row's text is painted inside it, never in the gutter
+                let col_x = lr.x + list_pad + gutter;
+                let column = Rect::new(col_x, lr.y, (lr.right() - col_x).max(0.0), lr.h);
+                sum.column = column;
                 for (i, text, first) in shown.iter() {
                     let row = &sum.details[*i];
-                    let mut x = lr.x + list_pad + row.indent as f32 * m.px(14.0);
+                    let mut x = col_x + row.indent as f32 * m.px(14.0);
                     let col = if row.strong { th.fg } else { row.tone.color(th) };
+                    if row.answer {
+                        // the dialog's own line: a tinted band across the list and a mark in the
+                        // gutter, where no text of a row can paint
+                        scene.fill_rect(Rect::new(lr.x + m.px(1.0), ly, lr.w - m.px(2.0), row_h), th.list_inactive_bg);
+                        scene.fill_rounded(Rect::new(lr.x + list_pad, ly + m.px(3.0), m.px(3.0), row_h - m.px(6.0)), m.px(1.5), th.desc_fg);
+                        sum.banded.push(*i);
+                        sum.marked.push(*i);
+                    }
+                    scene.push_clip(column);
                     if let Some(c) = &row.check {
                         // a 14 px box before the first line; the row's lines all start after it
                         let bs = m.px(14.0);
@@ -1105,12 +1316,14 @@ impl Modal {
                     }
                     let sl = cx.text().shape(text, FontId::UI, m.ui_small + 1.0, col);
                     scene.draw_text_line(&sl, Point::new(x, ly), row_h);
+                    sum.lines.push((*i, Rect::new(x, ly, sl.width(), row_h), scene.current_clip()));
                     if *first && let Some((tag, tone)) = &row.tag {
                         let tl = cx.text().shape(tag, FontId::UI, m.ui_small, tone.color(th));
                         let tr = Rect::new(lr.right() - list_pad - m.px(8.0) - tl.width() - m.px(10.0), ly + m.px(1.0), tl.width() + m.px(10.0), row_h - m.px(2.0));
                         scene.fill_rounded(tr, m.px(4.0), tone.color(th).fade(0.14));
                         scene.draw_text_line(&tl, Point::new(tr.x + m.px(5.0), tr.y), tr.h);
                     }
+                    scene.pop_clip();
                     ly += row_h;
                 }
             }
@@ -1126,7 +1339,7 @@ impl Modal {
         }
         // buttons: the disclosure at the left, the choices at the right
         let by = r.bottom() - bh - pad;
-        if self.read_first && !sum.seen_end {
+        if self.read_first > 0 && !sum.seen_end {
             let pl = cx.text().shape(&sum.progress(), FontId::UI, m.ui, th.desc_fg);
             scene.draw_text_line(&pl, Point::new(tx, by - self.check_h(m) - progress_h), lh);
         }
@@ -1179,6 +1392,8 @@ impl Modal {
         let mut bx = r.right() - m.px(20.0);
         let by = r.bottom() - bh - m.px(20.0);
         self.paint_check(scene, cx, r, by, th, m);
+        let above = if self.check.is_some() { m.px(12.0) + m.px(20.0) } else { 0.0 };
+        self.paint_field(scene, cx, r, by - above, th, m);
         for i in (0..self.buttons.len()).rev() {
             let focused = i == self.selected;
             let (bg, hover_bg, fg) = if !self.button_enabled(i) {
@@ -1393,6 +1608,263 @@ mod tests {
         let mut m = make();
         m.summary.as_mut().unwrap().seen_end = true;
         assert_eq!(chosen_at(&mut m, key(Key::Enter), t + INPUT_GUARD), Some(1));
+    }
+
+    /// The review's list read at one width is not read at
+    /// another. A new wrap width lays the list out again and starts the count again for every
+    /// row, and the gated buttons wait again for the list and for their own guard; a paint at
+    /// the same wrap width keeps what was read. Everything is read from what is painted.
+    #[test]
+    fn a_new_width_restarts_the_count_for_every_row() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let metrics = Metrics::new(0.0, 14.0, &mut cx);
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..40).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Restore", "Cancel"], 2, |_, _, _| {}).with_summary(sum).after_reading_for(2));
+        // one paint at a dialog area `w` wide; what it painted, as the dump and the buttons say
+        let paint = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, w, 700.0), &th, &metrics);
+            let d = m.summary.as_ref().unwrap().dump();
+            (d["seenEnd"].as_bool().unwrap(), d["progress"].clone(), m.button_enabled(0), m.button_enabled(1))
+        };
+        // read to the end at 800
+        let mut last = paint(&mut m, &mut cx, 800.0);
+        assert!(!last.0 && !last.2 && !last.3, "a 40-row list does not fit: {last:?}");
+        // (the first paint marks the lines it shows: the count is what one window of the list is)
+        let first_count = last.1.clone();
+        assert_eq!(first_count, "Read to the end to confirm: 18 of 40 settings seen.");
+        for _ in 0..80 {
+            if last.0 {
+                break;
+            }
+            let s = m.summary.as_mut().unwrap();
+            s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+            last = paint(&mut m, &mut cx, 800.0);
+        }
+        assert_eq!(last, (true, serde_json::Value::Null, true, true), "read to the end");
+        let center = |m: &Modal, i: usize| {
+            let r = m.button_rects()[i];
+            Point::new(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+        };
+        let click = |m: &mut Modal, at: Duration| {
+            let p = center(m, 0);
+            let down = chosen_at(m, Event::MouseDown { button: MouseButton::Left, pos: p, click_count: 1, mods: Modifiers::NONE }, at);
+            let up = chosen_at(m, Event::MouseUp { button: MouseButton::Left, pos: p, mods: Modifiers::NONE }, at);
+            (down, up)
+        };
+        let t1 = LATER;
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t1), None);
+        assert_eq!(click(&mut m, t1 + Duration::from_millis(100)), (None, None), "inside the guard");
+        // a paint at the same wrap width (the area is wider, the dialog is as wide) keeps the marks
+        let same = paint(&mut m, &mut cx, 1000.0);
+        assert_eq!(same, (true, serde_json::Value::Null, true, true), "same wrap width: still read");
+        // a new width: nothing of it was read
+        let narrower = paint(&mut m, &mut cx, 580.0);
+        assert!(!narrower.0 && !narrower.2 && !narrower.3, "the gated buttons are disabled again: {narrower:?}");
+        assert_eq!(narrower.1, first_count, "the count starts again: one window of the list, not the whole of it");
+        assert_eq!(click(&mut m, t1 + INPUT_GUARD * 2), (None, None), "a disabled Confirm answers nothing");
+        // read it again at 580: Confirm waits for its own guard from the first event after
+        m.summary.as_mut().unwrap().scroll = 0;
+        let mut last = paint(&mut m, &mut cx, 580.0);
+        for _ in 0..80 {
+            if last.0 {
+                break;
+            }
+            let s = m.summary.as_mut().unwrap();
+            s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+            last = paint(&mut m, &mut cx, 580.0);
+        }
+        assert_eq!(last, (true, serde_json::Value::Null, true, true), "read again");
+        let t2 = t1 + INPUT_GUARD * 10;
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t2), None);
+        assert_eq!(click(&mut m, t2 + Duration::from_millis(100)), (None, None), "its own guard starts again");
+        let (down, up) = click(&mut m, t2 + INPUT_GUARD);
+        assert_eq!((down, up), (None, Some(0)), "past it the click answers");
+    }
+
+    /// A list that fit at its first paint (its end shown at once, the
+    /// dialog's own guard long past) still fits at a new width, but it was laid out and read again
+    /// there: the buttons wait their own guard again from the first event after, not the old one.
+    #[test]
+    fn a_list_that_still_fits_at_a_new_width_waits_its_guard_again() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let metrics = Metrics::new(0.0, 14.0, &mut cx);
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..3).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(sum).after_reading());
+        let paint = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, w, 700.0), &th, &metrics);
+            (m.summary.as_ref().unwrap().dump()["seenEnd"].as_bool().unwrap(), m.button_enabled(0))
+        };
+        let click = |m: &mut Modal, at: Duration| {
+            let r = m.button_rects()[0];
+            let p = Point::new(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+            let down = chosen_at(m, Event::MouseDown { button: MouseButton::Left, pos: p, click_count: 1, mods: Modifiers::NONE }, at);
+            (down, chosen_at(m, Event::MouseUp { button: MouseButton::Left, pos: p, mods: Modifiers::NONE }, at))
+        };
+        let away = Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE };
+        assert_eq!(paint(&mut m, &mut cx, 800.0), (true, true), "the list fits: read at its first paint");
+        assert_eq!(chosen_at(&mut m, away.clone(), LATER), None);
+        assert_eq!(click(&mut m, LATER).1, Some(0), "past the dialog's own guard Confirm answers");
+        // a new width, the list still fits
+        assert_eq!(paint(&mut m, &mut cx, 580.0), (true, true), "read again at once");
+        let t = LATER * 5;
+        assert_eq!(chosen_at(&mut m, away, t), None);
+        assert_eq!(click(&mut m, t + Duration::from_millis(100)), (None, None), "inside the new guard");
+        assert_eq!(click(&mut m, t + INPUT_GUARD).1, Some(0), "past it");
+    }
+
+    /// The focus on a gated button that a new width disabled goes
+    /// back to the default; once the list is read again an Enter answers the default, not Confirm.
+    #[test]
+    fn a_new_width_takes_the_focus_off_a_disabled_button() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let metrics = Metrics::new(0.0, 14.0, &mut cx);
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..40).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(sum).after_reading());
+        let paint = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, w, 700.0), &th, &metrics);
+            m.summary.as_ref().unwrap().dump()["seenEnd"].as_bool().unwrap()
+        };
+        let read = |m: &mut Modal, cx: &mut Cx, w: f32| {
+            m.summary.as_mut().unwrap().scroll = 0;
+            let mut done = paint(m, cx, w);
+            for _ in 0..80 {
+                if done {
+                    break;
+                }
+                let s = m.summary.as_mut().unwrap();
+                s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+                done = paint(m, cx, w);
+            }
+            assert!(done, "read to the end at {w}");
+        };
+        read(&mut m, &mut cx, 800.0);
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), LATER), None);
+        assert_eq!(m.selected, 0, "Tab reached the enabled Confirm");
+        assert!(!paint(&mut m, &mut cx, 580.0), "a new width: not read");
+        assert_eq!(m.selected, m.default, "the focus left the disabled Confirm");
+        read(&mut m, &mut cx, 580.0);
+        let t = LATER * 5;
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t), None);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), t + INPUT_GUARD), Some(1), "Enter answers Cancel, the default, not Confirm");
+    }
+
+    /// What the wrap depends on besides the area is the
+    /// metrics (zoom scales the font and every pad); a zoom change at the same area is a new
+    /// wrap width, so it lays the list out again and the count starts again.
+    #[test]
+    fn a_zoom_change_at_the_same_area_restarts_the_count() {
+        use ferrum_gfx::{Size, TextConfig};
+        let mut cx = Cx::offscreen(TextConfig::default(), Size::new(1200.0, 800.0), 1.0);
+        let (m0, m1) = (Metrics::new(0.0, 14.0, &mut cx), Metrics::new(1.0, 14.0, &mut cx));
+        let th = UiTheme::new(crate::theme::load_theme("Dark+"));
+        let rows: Vec<DetailRow> = (0..40).map(|i| DetailRow::line(format!("setting {i}"), Tone::Normal)).collect();
+        let mut sum = Summary::new(Vec::new(), "", rows);
+        sum.expanded = true;
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Cancel"], 1, |_, _, _| {}).with_summary(sum).after_reading());
+        let paint = |m: &mut Modal, cx: &mut Cx, mt: &Metrics| {
+            let mut scene = Scene::new(Size::new(1200.0, 800.0), 1.0);
+            m.paint(&mut scene, cx, Rect::new(0.0, 0.0, 1000.0, 700.0), &th, mt);
+            m.summary.as_ref().unwrap().dump()["seenEnd"].as_bool().unwrap()
+        };
+        let mut done = paint(&mut m, &mut cx, &m0);
+        for _ in 0..80 {
+            if done {
+                break;
+            }
+            let s = m.summary.as_mut().unwrap();
+            s.scroll = (s.scroll + s.visible).min(s.max_scroll());
+            done = paint(&mut m, &mut cx, &m0);
+        }
+        assert!(done && m.button_enabled(0), "read at zoom 0");
+        assert!(!paint(&mut m, &mut cx, &m1), "a zoom change: not read");
+        assert!(!m.button_enabled(0), "Confirm is disabled again");
+    }
+
+    /// Confirm · Restore · Cancel over one list. The
+    /// second gated button waits for the list and for its own guard exactly as the first does:
+    /// before the list was read, Tab, Left and Right never land on it and a click answers nothing;
+    /// once read, Enter, Space and a press inside its guard answer nothing, after it they do.
+    #[test]
+    fn two_read_first_buttons_each_wait_for_the_list_and_their_guard() {
+        let make = || shown(Modal::new("m", "", &["Confirm", "Restore", "Cancel"], 2, |_, _, _| {}).with_summary(Summary::new(Vec::new(), "", vec![DetailRow::line("a", Tone::Normal)])).after_reading_for(2));
+        let restore = Rect::new(100.0, 100.0, 80.0, 30.0);
+        let at = Point::new(120.0, 110.0);
+        let press = Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE };
+        let release = Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE };
+        // not read: both disabled, Cancel focused
+        let mut m = make();
+        assert_eq!((m.button_enabled(0), m.button_enabled(1), m.button_enabled(2)), (false, false, true));
+        for _ in 0..5 {
+            assert_eq!(chosen_at(&mut m, key(Key::Tab), LATER), None);
+            assert!(m.selected != 0 && m.selected != 1, "Tab lands on a disabled button: {}", m.selected);
+        }
+        let mut m = make();
+        assert_eq!(chosen_at(&mut m, key(Key::Left), LATER), None);
+        assert_eq!(m.selected, 2, "Left skips nothing onto a disabled Restore");
+        m.selected = 0;
+        assert_eq!(chosen_at(&mut m, key(Key::Right), LATER), None);
+        assert_ne!(m.selected, 1, "Right lands on a disabled Restore");
+        let mut m = make();
+        m.hits.push((restore, 1));
+        assert_eq!(chosen_at(&mut m, press.clone(), LATER), None);
+        assert_eq!(chosen_at(&mut m, release.clone(), LATER), None, "a click on a disabled Restore");
+        // read at LATER: Restore enabled, its guard runs from the first event after
+        let read = |m: &mut Modal| m.summary.as_mut().unwrap().seen_end = true;
+        let t = LATER;
+        let inside = t + Duration::from_millis(100);
+        let past = t + INPUT_GUARD;
+        let focus_restore = |m: &mut Modal| {
+            read(m);
+            assert_eq!(chosen_at(m, key(Key::Left), t), None);
+            assert_eq!(m.selected, 1, "Left reaches the enabled Restore");
+        };
+        let mut m = make();
+        focus_restore(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), inside), None, "Enter inside Restore's guard");
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), past), Some(1));
+        let mut m = make();
+        focus_restore(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Space), inside), None, "Space inside Restore's guard");
+        assert_eq!(chosen_at(&mut m, key(Key::Space), past), Some(1));
+        let mut m = make();
+        m.hits.push((restore, 1));
+        read(&mut m);
+        assert_eq!(chosen_at(&mut m, Event::MouseMove { pos: Point::new(1.0, 1.0), mods: Modifiers::NONE }, t), None);
+        assert_eq!(chosen_at(&mut m, press.clone(), inside), None);
+        assert_eq!(chosen_at(&mut m, release.clone(), inside), None, "a click inside Restore's guard");
+        assert_eq!(chosen_at(&mut m, press.clone(), past), None);
+        assert_eq!(chosen_at(&mut m, release.clone(), past), Some(1), "a click after it");
+        // Tab reaches both once read: Confirm first, then Restore
+        let mut m = make();
+        read(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), t), None);
+        assert_eq!(m.selected, 0);
+        assert_eq!(chosen_at(&mut m, key(Key::Tab), t), None);
+        assert_eq!(m.selected, 1);
+        // Enter on the default answers Cancel, read or not
+        let mut m = make();
+        read(&mut m);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), past), Some(2));
+        // one gated button (after_reading): Restore would answer at once (the control)
+        let mut m = shown(Modal::new("m", "", &["Confirm", "Restore", "Cancel"], 2, |_, _, _| {}).with_summary(Summary::new(Vec::new(), "", vec![DetailRow::line("a", Tone::Normal)])).after_reading());
+        assert!(m.button_enabled(1));
+        assert_eq!(chosen_at(&mut m, key(Key::Left), LATER), None);
+        assert_eq!(chosen_at(&mut m, key(Key::Enter), LATER), Some(1));
     }
 
     fn chosen_at(m: &mut Modal, ev: Event, now: Duration) -> Option<usize> {
@@ -1944,5 +2416,33 @@ mod tests {
         assert_eq!(dump["details"][0]["check"], true);
         assert_eq!(dump["details"][1]["check"], serde_json::Value::Null);
         assert_eq!(dump["details"][2]["check"], false);
+    }
+
+    /// A press held on the typed confirmation's
+    /// button across an edit of the field answers nothing when it is released (the edit starts
+    /// that button's guard again; only a new press after it counts).
+    #[test]
+    fn an_edit_of_the_typed_phrase_drops_a_held_press() {
+        let mut m = shown(Modal::new("q", "", &["Turn On", "Cancel"], 1, |_, _, _| {}).with_phrase("Type yes", "yes"));
+        let ch = |c: char| Event::KeyDown { key: Key::Char(c), mods: Modifiers::NONE, text: Some(c.to_string()), repeat: false };
+        for c in "yes".chars() {
+            assert_eq!(chosen(&mut m, ch(c)), None);
+        }
+        let r = Rect::new(10.0, 10.0, 80.0, 20.0);
+        let at = Point::new(20.0, 20.0);
+        let down = Event::MouseDown { button: MouseButton::Left, pos: at, click_count: 1, mods: Modifiers::NONE };
+        let up = Event::MouseUp { button: MouseButton::Left, pos: at, mods: Modifiers::NONE };
+        m.hits = vec![(r, 0)];
+        let t = LATER + INPUT_GUARD;
+        assert_eq!(chosen_at(&mut m, down.clone(), t), None);
+        assert_eq!(m.pressed, Some(0), "the press counts: the phrase is typed, past its guard");
+        // the field edited while the button is held (a character out, then back: the phrase again)
+        assert_eq!(chosen_at(&mut m, key(Key::Backspace), t), None);
+        assert_eq!(chosen_at(&mut m, ch('s'), t), None);
+        assert!(m.phrase_typed());
+        assert_eq!(chosen_at(&mut m, up.clone(), t + INPUT_GUARD), None, "the release of a press held across an edit answers nothing");
+        // a new press after the edit's guard answers
+        assert_eq!(chosen_at(&mut m, down, t + INPUT_GUARD * 2), None);
+        assert_eq!(chosen_at(&mut m, up, t + INPUT_GUARD * 2), Some(0));
     }
 }

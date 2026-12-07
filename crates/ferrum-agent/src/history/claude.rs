@@ -402,7 +402,7 @@ fn line_assistant(t: &mut Transcript, v: &Value, cwd: &Path) {
                 let input = b.get("input").cloned().unwrap_or(Value::Null);
                 if let Mapped::Call { fields, kind } = map_tool_use(id, name, &input, cwd, None) {
                     let title = fields.get("title").and_then(Value::as_str).unwrap_or(name);
-                    t.items.push(Item::Tool { id: cap(id, 200), title: one_line(title, 300), kind: kind.to_string(), status: "completed".into(), output: String::new() });
+                    t.items.push(Item::Tool { id: cap(id, 200), title: one_line(title, 300), name: cap(name, 200), kind: kind.to_string(), status: "completed".into(), output: String::new() });
                 }
             }
             _ => {}
@@ -469,6 +469,7 @@ mod tests {
         assert_eq!(t.items[0], Item::User("fix the bug".into()));
         assert_eq!(t.items[1], Item::Agent("Sure.".into()));
         assert!(matches!(&t.items[2], Item::Tool { kind, status, output, .. } if kind == "execute" && status == "completed" && output == "a.txt"), "{:?}", t.items);
+        assert!(matches!(&t.items[2], Item::Tool { name, .. } if name == "Bash"), "the tool's own name is kept: {:?}", t.items);
         // another folder sees nothing; ids must be uuids
         assert!(list(h.path(), "/w/other").items.is_empty());
         assert!(read(h.path(), folder, "../x").is_err());

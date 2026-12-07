@@ -228,6 +228,13 @@ impl Workbench {
     /// The tooltip of the item under `pos`, if it has one.
     fn tooltip_target(&mut self, pos: Point) -> Option<Target> {
         let l = self.layout.clone();
+        // A toast floats above everything: a button whose label is elided shows it whole.
+        if !self.toasts.list.is_empty() {
+            let area = self.toast_area();
+            if let Some((r, full)) = self.toasts.elided_button_at(area, &self.m, pos) {
+                return Some(Target::new(r, full, Place::Above));
+            }
+        }
         // Status bar: above the item, like VS Code.
         if l.status.contains(pos) {
             let i = self.status.hit(pos)?;

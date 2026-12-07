@@ -83,12 +83,21 @@
 /// `GitWorktreesDone` on the git channel carry one JSON request of
 /// `ferrum_workspace::git::worktrees::ops` and its answer. Without it the section says to
 /// reconnect to update the server.
-/// 17 = terminal agents (additive, behind [`CAP_TERMINAL_AGENTS`]): `OpenTerminal.agent_host` /
+/// 17 = the Vault relay (additive, behind [`CAP_VAULT_RELAY`]):
+/// `VaultRelayListen` / `VaultRelayListening` on the control channel, and the first channel
+/// kind the SERVER opens (`OpenVaultRelay`, on an id with `frame::SERVER_CHAN_BIT`) carrying
+/// one accepted loopback connection's bytes (`VaultRelayData`, `VaultRelayEof`). A server
+/// without it answers `VaultRelayListen` `UNSUPPORTED` and an agent in that window gets no
+/// Vault address (reconnect to update). A client that never asked to listen closes any such
+/// channel at once.
+/// 18 = terminal agents (additive, behind [`CAP_TERMINAL_AGENTS`]): `OpenTerminal.agent_host` /
 /// `expect` / `gate` / `notify`, `AgentProgramW.terminal`, `TermEventW` kinds 6 (notification,
 /// with `TermEventW.title`) and 7 (progress), `TermVisibility` values 3 / 4 (hidden with /
 /// without title wakes). Nothing branches on this number: the client checks the capability,
 /// the server the fields.
-pub const PROTOCOL_VERSION: u16 = 17;
+/// Whichever merges second renumbers here, in this one
+/// constant.)
+pub const PROTOCOL_VERSION: u16 = 18;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -125,9 +134,14 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PATH_PROBE,
     CAP_AGENT_PATHS,
     CAP_AGENT_SCRATCH,
+    CAP_VAULT_RELAY,
     CAP_GIT_WORKTREES,
     CAP_TERMINAL_AGENTS,
 ];
+
+/// The server relays a loopback port of its host to the editor's Vault endpoint
+/// (`VaultRelayListen`, `OpenVaultRelay`; protocol 17).
+pub const CAP_VAULT_RELAY: &str = "vault-relay";
 
 /// Terminal agents (see [`PROTOCOL_VERSION`]): the server applies the agent rules to an `OpenTerminal` with
 /// `agent_host`, sends notification and progress events for one with `notify`, and resolves

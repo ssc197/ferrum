@@ -34,15 +34,26 @@ use crate::workbench::Workbench;
 /// Prefix of the error `start` returns while the project-configuration decision is pending.
 pub const GATE_PENDING: &str = "Waiting for your decision about this folder's agent configuration";
 
+/// A start's scan and whether a `.codex` entry is near ([`codex_config_near`]).
+type GateScan = (ProjectConfig, bool);
+
 #[derive(Default)]
 pub struct ProjectGate {
     /// The folder the scan / decision belong to.
     root: Option<PathBuf>,
-    /// The scan of the start attempt in progress: (agent, its launch profile, the result).
-    job: Option<(String, LaunchProfile, Receiver<ProjectConfig>)>,
+    /// The scan of the start attempt in progress: (agent, its launch profile, the result and
+    /// whether a `.codex` entry is in the folder or a parent: [`codex_config_near`]).
+    job: Option<(String, LaunchProfile, Receiver<GateScan>)>,
     /// A finished scan not yet used by a start (each start uses one fresh scan).
-    cfg: Option<(String, LaunchProfile, Arc<ProjectConfig>)>,
+    cfg: Option<(String, LaunchProfile, Arc<ProjectConfig>, bool)>,
     asking: bool,
+    /// The folder has its own Codex configuration: the last
+    /// scan a start used held a Codex configuration item, or a `.codex` entry was in the folder
+    /// or a parent up to the repository's root then ([`codex_config_near`]). Codex's next process
+    /// gets no local address while it is set; one that appears mid-connection closes the running
+    /// connections instead (`vault::hub::codex_config_appeared`). A folder switch clears it with
+    /// the rest of the gate.
+    pub codex_config: bool,
     /// The user accepted the dialog for this agent: its next start passes once (the scan
     /// the user just read; also one whose decision cannot be remembered).
     pass_once: Option<(String, Option<[u8; 32]>)>,
@@ -105,20 +116,81 @@ pub(crate) fn load_decision(name: &str) -> Option<String> {
     Some(v.get("decisions")?.get(name)?.as_str()?.to_string())
 }
 
-fn store_decision(name: &str, key: &str) -> std::io::Result<()> {
+/// The bound the folder's remembered decision was made with (its first search of nested
+/// instruction files ran out of time: `project_config::WalkCache`), if any. Only with a
+/// remembered decision (a bound alone is never used).
+pub(crate) fn load_bound(name: &str) -> Option<project_config::Bound> {
+    load_bound_in(&decisions_file(), name)
+}
+
+/// Whether the folder's remembered decision was made for a COMPLETE search of it.
+pub(crate) fn load_complete(name: &str) -> bool {
+    load_complete_in(&decisions_file(), name)
+}
+
+fn load_complete_in(file: &Path, name: &str) -> bool {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
-    let mut v: Value = ferrum_workspace::safe_read::read_to_string(&decisions_file(), &policy).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    let Ok(text) = ferrum_workspace::safe_read::read_to_string(file, &policy) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return false };
+    v.get("decisions").and_then(|d| d.get(name)).is_some_and(Value::is_string) && v.get("bounds").and_then(|b| b.get(name)).and_then(Value::as_str) == Some(COMPLETE)
+}
+
+/// The `bounds` value of a decision made for a complete search.
+const COMPLETE: &str = "complete";
+
+fn load_bound_in(file: &Path, name: &str) -> Option<project_config::Bound> {
+    let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
+    let text = ferrum_workspace::safe_read::read_to_string(file, &policy).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("decisions")?.get(name)?.as_str()?;
+    project_config::Bound::from_tag(v.get("bounds")?.get(name)?.as_str()?)
+}
+
+/// Remember the decision `key` for folder `name`, with the bound its scan was kept to
+/// (`bound`: the next run of the app searches the same part, see `load_bound`; a bound that
+/// checks nothing nested is not kept: the next run tries the whole folder again).
+fn store_decision(name: &str, key: &str, bound: Option<&project_config::Bound>, complete: bool) -> std::io::Result<()> {
+    store_decision_with(&decisions_file(), name, key, bound, complete)
+}
+
+#[cfg(test)]
+fn store_decision_in(f: &Path, name: &str, key: &str, bound: Option<&project_config::Bound>) -> std::io::Result<()> {
+    store_decision_with(f, name, key, bound, false)
+}
+
+/// `complete`: the scan searched the whole folder (kept as `bounds[name] = "complete"`).
+fn store_decision_with(f: &Path, name: &str, key: &str, bound: Option<&project_config::Bound>, complete: bool) -> std::io::Result<()> {
+    let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
+    let mut v: Value = ferrum_workspace::safe_read::read_to_string(f, &policy).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
     if !v.get("decisions").is_some_and(Value::is_object) {
         v["decisions"] = json!({});
     }
     v["decisions"][name] = json!(key);
-    let f = decisions_file();
+    if let Some(m) = v.as_object_mut() {
+        // (the whole-level bounds of 6eb89ac: never used again)
+        m.remove("levels");
+    }
+    if !v.get("bounds").is_some_and(Value::is_object) {
+        v["bounds"] = json!({});
+    }
+    match (bound.filter(|b| b.checks_nested()), v["bounds"].as_object_mut()) {
+        (Some(b), Some(m)) => {
+            m.insert(name.to_string(), json!(b.tag()));
+        }
+        (None, Some(m)) if complete => {
+            m.insert(name.to_string(), json!(COMPLETE));
+        }
+        (None, Some(m)) => {
+            m.remove(name);
+        }
+        _ => {}
+    }
     if let Some(d) = f.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = f.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default())?;
-    std::fs::rename(&tmp, &f)
+    std::fs::rename(&tmp, f)
 }
 
 /// Which agent family the dialog speaks about, and the launch profile that is part of the
@@ -184,12 +256,19 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
     let relevant = events.iter().any(|e| {
         e.kind != ferrum_workspace::FsEventKind::Modified
             && e.path.strip_prefix(&root).is_ok_and(|r| {
-                r.components().any(|c| c.as_os_str() == ".claude")
-                    || r.file_name().and_then(|n| n.to_str()).is_some_and(|n| project_config::INSTRUCTION_FILES.contains(&n) || n == "node_modules" || n == "target")
+                r.components().any(|c| c.as_os_str().to_str().is_some_and(project_config::is_claude_dir_name))
+                    || r.file_name().and_then(|n| n.to_str()).is_some_and(|n| project_config::is_instruction_name(n) || n == "node_modules" || n == "target")
             })
     });
     if relevant {
         wb.agent.walks.forget(&root);
+    }
+    // A `.codex` entry of the folder created, changed or
+    // removed (its name without case: Windows and macOS file systems ignore it): the folder
+    // may have its own Codex configuration now, so every running Codex connection's address
+    // closes until its process starts again (fail closed: also a removal; the next start scans)
+    if events.iter().any(|e| e.path.strip_prefix(&root).is_ok_and(|r| r.components().next().is_some_and(|c| is_codex_name(c.as_os_str())))) {
+        crate::vault::hub::codex_config_appeared(wb);
     }
 }
 
@@ -223,11 +302,37 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
     let probe = claude_probe_input(wb, id);
     let decision = decision_name(wb, &root);
     let g = &mut wb.agent.project;
-    let fresh = g.cfg.as_ref().is_some_and(|(a, p, _)| a == id && *p == profile);
+    let fresh = g.cfg.as_ref().is_some_and(|(a, p, _, _)| a == id && *p == profile);
     if fresh {
-        let (_, _, cfg) = g.cfg.take().expect("cfg");
+        let (_, _, cfg, near) = g.cfg.take().expect("cfg");
+        // The scan this start uses says whether the folder has
+        // its own Codex configuration: a Codex configuration item, or a `.codex` entry in the
+        // folder or a parent up to the repository's root (an empty folder too, where a file could
+        // appear unwatched; looked for on the scan's thread: [`codex_config_near`])
+        if near || cfg.findings.iter().any(|f| f.kind == project_config::Kind::Codex) {
+            crate::vault::hub::codex_config_seen(wb);
+        } else {
+            wb.agent.project.codex_config = false;
+        }
+        let g = &mut wb.agent.project;
         if cfg.is_empty() {
             return Ok(cfg.key);
+        }
+        if check_timed_out(&cfg) {
+            // the check did not finish within its cap: not sent, no consent dialog (sending
+            // again is the retry)
+            g.force_ask = false;
+            let waiting = g.queued.take().is_some();
+            if wb.agent.inline.pending {
+                wb.agent.inline.pending = false;
+                super::inline::failed(wb, id, TIMED_OUT_ERROR);
+            }
+            if waiting {
+                super::push_extra(wb, id, super::Extra::Error(TIMED_OUT_ERROR.into()));
+                super::send::on_agent(wb, id, super::send::Event::GateFailed, None);
+                wb.agent.chat_dirty = true;
+            }
+            return Err(TIMED_OUT_ERROR.into());
         }
         if let Some(k) = cfg.key_hex()
             && load_decision(&decision).as_deref() == Some(k.as_str())
@@ -246,11 +351,25 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         return Err(format!("{GATE_PENDING}."));
     }
     if g.job.is_none() {
+        // a decision remembered from an earlier run of the app about a folder too slow to
+        // search fully: this run searches the same part (else its first search would reach
+        // another part in its time and ask again after every start of the app)
+        if !super::hostfs::folder_is_remote(wb) && !wb.agent.walks.has(&root) {
+            if load_complete(&decision) {
+                // searched completely when the user accepted: the first walk of this run has
+                // the cap and never adopts a bound
+                wb.agent.walks.seed_complete(&root);
+            } else if let Some(b) = load_bound(&decision) {
+                wb.agent.walks.seed_bound(&root, b);
+            }
+        }
         let (tx, rx) = unbounded();
         let waker = wb.waker.clone();
         let r = root.clone();
         let p = profile.clone();
         let (scan, runner) = (scanner(wb), super::probe_runner(wb));
+        // a local folder only: Codex in a remote window gets no address anyway
+        let look = (!super::hostfs::folder_is_remote(wb)).then(home_dir);
         let g = &mut wb.agent.project;
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())
@@ -260,7 +379,8 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
                 if let Some((program, limits)) = probe {
                     let _ = ferrum_agent::bridge::claude::limits_probe_blocking_on(&program, &limits, &*runner);
                 }
-                let _ = tx.send(scan(&r, &p));
+                let near = look.is_some_and(|home| codex_config_near(&r, home.as_deref()));
+                let _ = tx.send((scan(&r, &p), near));
                 waker();
             })
             .is_ok()
@@ -270,6 +390,52 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         }
     }
     Err(format!("{GATE_PENDING} (checking it)."))
+}
+
+/// `.codex` without case (ASCII).
+fn is_codex_name(n: &std::ffi::OsStr) -> bool {
+    n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(".codex"))
+}
+
+/// The user's home folder (`HOME`; `USERPROFILE` on Windows), whose `.codex` is the user's own
+/// Codex configuration, never a project's.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Most folders [`codex_config_near`] looks in.
+const CODEX_LOOK_DEPTH: usize = 64;
+
+/// Is there a `.codex` entry (any kind: a folder, a file, a link; its name without case) in
+/// `folder` or a parent of it, up to and including the first that holds `.git` (the repository's
+/// root), else up to the file system's root? The walk stops
+/// at `home` and never looks there (`~/.codex` is the user's own configuration), and after
+/// [`CODEX_LOOK_DEPTH`] folders. Blocking: the scan's thread only, never the UI thread.
+pub fn codex_config_near(folder: &Path, home: Option<&Path>) -> bool {
+    let mut dir = Some(folder);
+    for _ in 0..CODEX_LOOK_DEPTH {
+        let Some(d) = dir else { break };
+        if home.is_some_and(|h| d == h) {
+            break;
+        }
+        if codex_entry_in(d) {
+            return true;
+        }
+        if d.join(".git").symlink_metadata().is_ok() {
+            break;
+        }
+        dir = d.parent();
+    }
+    false
+}
+
+/// A `.codex` entry in `d` (its name without case). A folder that cannot be listed is asked for
+/// `.codex` itself; any answer but "not found" counts as one (fail closed).
+fn codex_entry_in(d: &Path) -> bool {
+    match std::fs::read_dir(d) {
+        Ok(entries) => entries.flatten().any(|e| is_codex_name(&e.file_name())),
+        Err(_) => !matches!(d.join(".codex").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+    }
 }
 
 /// The installed `claude` and the limits to check, for the Claude bridge.
@@ -319,7 +485,8 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
     }
     // what could not be checked, NAMED (the first; Show Details lists every one): always one
     // of the three lines, whatever else the dialog says
-    let unchecked: Vec<&str> = cfg.failures.iter().map(String::as_str).chain(cfg.walk_stopped.as_deref()).collect();
+    let notes = cfg.unchecked_notes();
+    let unchecked: Vec<&str> = cfg.failures.iter().map(String::as_str).chain(cfg.walk_stopped.as_deref()).chain(notes.iter().map(String::as_str)).collect();
     let unchecked_line = match unchecked.as_slice() {
         [] => None,
         [one] => Some(format!("Could not check: {one}")),
@@ -374,6 +541,9 @@ pub fn gate_summary(name: &str, family: Family, cfg: &ProjectConfig, verified: O
     }
     if let Some(w) = &cfg.walk_stopped {
         rows.push(DetailRow::head(w.clone(), Some(("Not checked", Tone::Warning))));
+    }
+    for n in &notes {
+        rows.push(DetailRow::head(n.clone(), Some(("Not checked", Tone::Warning))));
     }
     if let Some((what, why)) = cfg.skipped_note() {
         let mut c = what.chars();
@@ -527,6 +697,8 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
         if program.is_empty() { "" } else { "\n\n" }
     );
     let key = cfg.key;
+    let bound = cfg.searched.clone();
+    let complete = cfg.walk_stopped.is_none();
     let r2 = root.clone();
     let (mut message, mut summary) = gate_summary(&name, family, &cfg, verified);
     if scratch {
@@ -564,7 +736,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             let sel = id.clone();
             if choice == 0 {
                 if let Some(k) = key
-                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k))
+                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete)
                 {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
@@ -692,9 +864,9 @@ fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>, for_message: 
 /// Poll the scan job (called on every agent wake).
 pub fn poll_gate(wb: &mut Workbench) {
     let Some((_, _, rx)) = &wb.agent.project.job else { return };
-    let Ok(cfg) = rx.try_recv() else { return };
+    let Ok((cfg, near)) = rx.try_recv() else { return };
     let (id, profile, _) = wb.agent.project.job.take().expect("job");
-    wb.agent.project.cfg = Some((id.clone(), profile, Arc::new(cfg)));
+    wb.agent.project.cfg = Some((id.clone(), profile, Arc::new(cfg), near));
     // continue what waited: the queued chat message, a connection whose bridge asked again
     // (the inline request retries itself on this wake, see `inline::poll`)
     let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
@@ -836,7 +1008,7 @@ fn poll_session_gate(wb: &mut Workbench) {
     };
     let (id, purpose, _) = wb.agent.scans.session_gate.take().expect("session gate");
     let inline = purpose == ferrum_agent::runtime::Purpose::InlineEdit;
-    let opened = match r {
+    let opened: Result<(), String> = match r {
         Ok(()) => match super::root(wb) {
             Some(root) => super::history::open_session(wb, &id, &root, purpose),
             None => Err("no folder".into()),
@@ -858,18 +1030,35 @@ fn poll_session_gate(wb: &mut Workbench) {
             return;
         }
     };
+    open_failed(wb, &id, purpose, opened);
+}
+
+/// A session that waited for a remote window's Vault relay (`vault::endpoint::settle`) is asked
+/// for now, as the check above would have asked for it.
+pub(crate) fn open_waited(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime::Purpose) {
+    let opened = match super::root(wb) {
+        Some(root) => super::history::open_session(wb, id, &root, purpose),
+        None => Err("no folder".into()),
+    };
+    open_failed(wb, id, purpose, opened);
+}
+
+/// A session that could not be asked for: the chat says why, and a message that waited for it
+/// comes back.
+fn open_failed(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime::Purpose, opened: Result<(), String>) {
+    let inline = purpose == ferrum_agent::runtime::Purpose::InlineEdit;
     if let Err(e) = opened
-        && let Some(c) = wb.agent.conns.get_mut(&id)
+        && let Some(c) = wb.agent.conns.get_mut(id)
     {
         c.creating_session = false;
         c.creating_inline = false;
         let waiting = !inline && c.queued.take().is_some();
         if inline {
-            super::inline::failed(wb, &id, &e);
+            super::inline::failed(wb, id, &e);
         }
-        super::push_extra(wb, &id, super::Extra::Error(e));
+        super::push_extra(wb, id, super::Extra::Error(e));
         if waiting {
-            super::send::on_agent(wb, &id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
+            super::send::on_agent(wb, id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
         }
     }
     wb.agent.chat_dirty = true;
@@ -1105,6 +1294,34 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
     }
 }
 
+/// A scan whose check of the folder did not finish within its cap (no key, the cap's
+/// sentence): never shown as a consent dialog; the message is not sent.
+pub fn check_timed_out(cfg: &ProjectConfig) -> bool {
+    cfg.key.is_none() && cfg.walk_stopped.as_deref().is_some_and(|w| w.starts_with(project_config::GATE_TIMED_OUT))
+}
+
+/// The chat's error when the check of the part of the folder the user accepted did not
+/// finish within its cap (`project_config::GATE_TIMED_OUT`).
+pub const TIMED_OUT_ERROR: &str = "Ferrum could not check this folder's agent configuration in time; nothing was sent. Send the message again to retry.";
+
+/// The chat's notice for a prompt the configuration check held back (`e`: the gate's
+/// refusal, `SpawnGate::refusal_for`): says WHY it asks again, a limitation of the check or
+/// a change.
+pub fn held_back_notice(e: &str) -> String {
+    let why = if e.contains(project_config::GATE_SEARCHED_FULLY) {
+        " because Ferrum could now search this folder fully (when you accepted it could search only a part of it): the dialog now covers all of it"
+    } else if e.contains(project_config::GATE_SEARCH_CHANGED) {
+        " because the part of this folder it could search changed since you accepted (the dialog says what it searched now), not because a file it checked changed"
+    } else if e.contains(project_config::GATE_UNCHECKED) {
+        " because it could not check all of this folder's agent configuration (the dialog names what), and a decision about a configuration it could not check is not remembered"
+    } else if e.contains(project_config::GATE_DIFFERS) {
+        " because a file the dialog covers changed since you accepted it"
+    } else {
+        ""
+    };
+    format!("Ferrum could not confirm that this folder's agent configuration is the one you accepted, so it asks you again{why}. Your message is sent once you choose Start Agent.")
+}
+
 /// Poll the snapshot job, start due after-snapshots. Returns the delay until the next due
 /// one (for a timer), if any.
 pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
@@ -1135,8 +1352,16 @@ pub fn poll_scans(wb: &mut Workbench) -> Option<u64> {
         wb.agent.scans.held = None;
         wb.agent.scans.ready_before = None;
         log::info!("prompt of {id} held back by the configuration gate: {e}");
-        super::push_extra(wb, &id, super::Extra::Notice("Ferrum could not confirm that this folder's agent configuration is the one you accepted, so it asks you again. Your message is sent once you choose Start Agent.".into()));
-        regate(wb, &id, Some((text, blocks)));
+        if e.contains(project_config::GATE_TIMED_OUT) {
+            // the part the user accepted could not be checked within the cap: a plain error,
+            // the message back in the box (sending it again is the retry), no dialog
+            let _ = (text, blocks);
+            super::push_extra(wb, &id, super::Extra::Error(TIMED_OUT_ERROR.into()));
+            super::send::on_agent(wb, &id, super::send::Event::PromptFailed, Some(super::NOT_SENT.into()));
+        } else {
+            super::push_extra(wb, &id, super::Extra::Notice(held_back_notice(&e)));
+            regate(wb, &id, Some((text, blocks)));
+        }
     }
     // the last complete snapshot of a folder whose changes are not reported (see
     // `send_prompt`): the prompt goes as soon as the configuration check passed
@@ -1341,5 +1566,126 @@ mod tests {
         let (_, s) = gate_summary("Claude Code", Family::ClaudeBridgeProject, &two, Some(true));
         let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
         assert!(b.contains(&format!("Could not check 2 items: {big}, and 1 more (Show Details)").as_str()), "{b:?}");
+    }
+
+    /// A folder too large or slow to search fully asked
+    /// before every message. Its dialog says what was not checked and that the decision is
+    /// remembered for the part checked; a prompt held back says WHY it asks again (a
+    /// limitation of the check, or a change).
+    #[test]
+    fn a_bounded_search_and_a_held_back_prompt_say_why() {
+        let cfg = ProjectConfig {
+            findings: vec![found(".claude/settings.json", Kind::ClaudeSettings), found("packages/a/CLAUDE.md", Kind::ClaudeInstructions)],
+            key: Some([3; 32]),
+            walk_stopped: Some(project_config::bound_note(&project_config::Bound { level: 4, last: None })), // a Bound; 4 = folders 3 levels down
+            searched: Some(project_config::Bound { level: 4, last: None }),
+            ..Default::default()
+        };
+        let (_, s) = gate_summary("Claude Code", Family::ClaudeBridgeProject, &cfg, Some(true));
+        let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(b.iter().any(|l| l.starts_with("Could not check: ") && l.contains("3 levels down") && l.contains("were not checked")), "{b:?}");
+        assert_eq!(s.footer, "Ferrum asks again only if these files change.");
+        let unchecked = held_back_notice(&SpawnGate::refusal_for(&ProjectConfig { failures: vec!["x is too big to check".into()], ..Default::default() }, Some([1; 32])));
+        assert!(unchecked.contains("asks you again because it could not check all of this folder's agent configuration"), "{unchecked}");
+        let changed = held_back_notice(&SpawnGate::refusal_for(&ProjectConfig { key: Some([2; 32]), ..Default::default() }, Some([1; 32])));
+        assert!(changed.contains("asks you again because a file the dialog covers changed since you accepted it"), "{changed}");
+        assert!(held_back_notice(&SpawnGate::refusal()).contains("so it asks you again. Your message"));
+    }
+
+    /// A bound is stored with the decision only
+    /// when it checks something nested, read back only with a decision; the notice tells a
+    /// search that changed (or now covers the whole folder) from a file that changed.
+    #[test]
+    fn a_bound_is_kept_only_when_it_checks_something_nested_and_the_notice_says_why() {
+        use project_config::Bound;
+        let td = tempfile::tempdir().unwrap();
+        let f = td.path().join("agent-project-config.json");
+        let deep = Bound { level: 3, last: Some("packages/p06/src".into()) };
+        store_decision_in(&f, "/a", "k1", Some(&deep)).unwrap();
+        assert_eq!(load_bound_in(&f, "/a"), Some(deep.clone()));
+        store_decision_in(&f, "/b", "k2", Some(&Bound { level: 1, last: None })).unwrap();
+        assert_eq!(load_bound_in(&f, "/b"), None, "a bound that checks nothing nested is for the session only");
+        store_decision_in(&f, "/a", "k3", None).unwrap();
+        assert_eq!(load_bound_in(&f, "/a"), None, "a complete search removes the bound");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        let mut planted = v.clone();
+        planted["bounds"]["/c"] = json!(deep.tag());
+        std::fs::write(&f, planted.to_string()).unwrap();
+        assert_eq!(load_bound_in(&f, "/c"), None, "never without a remembered decision");
+        let cfg = |stopped: Option<String>, searched: Option<Bound>| ProjectConfig { key: Some([2; 32]), walk_stopped: stopped, searched, ..Default::default() };
+        let fully = held_back_notice(&SpawnGate::refusal_with(&cfg(None, None), Some([1; 32]), Some("searched 3 packages/p06/src")));
+        assert!(fully.contains("because Ferrum could now search this folder fully"), "{fully}");
+        let narrower = Bound { level: 2, last: None };
+        let part = held_back_notice(&SpawnGate::refusal_with(&cfg(Some(project_config::bound_note(&narrower)), Some(narrower)), Some([1; 32]), Some("complete")));
+        assert!(part.contains("because the part of this folder it could search changed") && !part.contains("a file the dialog covers changed"), "{part}");
+        let same = held_back_notice(&SpawnGate::refusal_with(&cfg(None, None), Some([1; 32]), Some("complete")));
+        assert!(same.contains("because a file the dialog covers changed"), "{same}");
+        let timed = SpawnGate::refusal_with(&ProjectConfig { walk_stopped: Some(project_config::cap_note(std::time::Duration::from_secs(60))), ..Default::default() }, Some([1; 32]), None);
+        assert!(timed.contains(project_config::GATE_TIMED_OUT), "{timed}");
+        assert!(TIMED_OUT_ERROR.contains("nothing was sent") && TIMED_OUT_ERROR.contains("again"));
+    }
+
+    /// A decision made for a COMPLETE search is remembered as such (the
+    /// next run's first walk has the cap and never adopts a bound); a check over its cap is
+    /// never a consent dialog.
+    #[test]
+    fn a_complete_search_is_remembered_and_a_check_over_its_cap_is_not_a_dialog() {
+        use project_config::Bound;
+        let td = tempfile::tempdir().unwrap();
+        let f = td.path().join("agent-project-config.json");
+        store_decision_with(&f, "/a", "k1", None, true).unwrap();
+        assert!(load_complete_in(&f, "/a") && load_bound_in(&f, "/a").is_none());
+        store_decision_with(&f, "/a", "k2", Some(&Bound { level: 3, last: None }), false).unwrap();
+        assert!(!load_complete_in(&f, "/a"), "a bounded decision replaces it");
+        store_decision_with(&f, "/b", "k3", None, false).unwrap();
+        assert!(!load_complete_in(&f, "/b"), "a search that stopped (by count) is not complete");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v["bounds"]["/c"] = json!(COMPLETE);
+        std::fs::write(&f, v.to_string()).unwrap();
+        assert!(!load_complete_in(&f, "/c"), "never without a remembered decision");
+        let timed = ProjectConfig { walk_stopped: Some(project_config::cap_note(std::time::Duration::from_secs(60))), ..Default::default() };
+        assert!(check_timed_out(&timed));
+        let other = ProjectConfig { failures: vec!["x is too big to check".into()], ..Default::default() };
+        assert!(!check_timed_out(&other), "another unchecked item is still the dialog");
+    }
+}
+
+/// Where the start looks for a `.codex` entry.
+#[cfg(test)]
+mod vault_codex_look_tests {
+    use super::codex_config_near;
+    use std::fs;
+
+    #[test]
+    fn a_parent_up_to_the_repository_root_counts_the_home_never() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let app = repo.join("packages/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let home = t.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        assert!(!codex_config_near(&app, Some(&home)), "no .codex anywhere");
+        // the repository's root holds one: a subfolder of it counts
+        fs::create_dir_all(repo.join(".codex")).unwrap();
+        fs::write(repo.join(".codex/config.toml"), "model = \"fixture\"\n").unwrap();
+        assert!(codex_config_near(&app, Some(&home)));
+        fs::remove_dir_all(repo.join(".codex")).unwrap();
+        // above the repository's root: not looked at
+        fs::create_dir_all(t.path().join(".codex")).unwrap();
+        assert!(!codex_config_near(&app, Some(&home)), "the walk stops at the folder with .git");
+        fs::remove_dir_all(t.path().join(".codex")).unwrap();
+        // a folder in the middle, any case, any kind (a file here)
+        fs::write(repo.join("packages/.CODEX"), "x").unwrap();
+        assert!(codex_config_near(&app, Some(&home)), "matched without case");
+        fs::remove_file(repo.join("packages/.CODEX")).unwrap();
+        // the user's home above the folder, without a repository: its .codex is the user's own
+        let h = t.path().join("h");
+        let proj = h.join("work/proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(h.join(".codex")).unwrap();
+        assert!(!codex_config_near(&proj, Some(&h)), "~/.codex never counts and the walk stops at home");
+        fs::create_dir_all(h.join("work/.codex")).unwrap();
+        assert!(codex_config_near(&proj, Some(&h)), "below home it counts");
     }
 }

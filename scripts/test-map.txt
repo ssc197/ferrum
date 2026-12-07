@@ -1,0 +1,283 @@
+# The map behind scripts/test-changed.sh and scripts/test-windows.sh.
+# `scripts/test-changed.sh --check-map` keeps this file honest.
+#
+# Lines (blank lines and # comments are ignored):
+#   @group = item item ...         a named set of items; groups may name other groups
+#   path-glob -> item item ...     when a changed path matches, run these. `*` matches any characters
+#                                  including `/`. The FIRST matching rule wins, so write the narrow
+#                                  rules before the wide ones.
+#                                  `-> none` says "no automated test reads this path" on purpose.
+#   skip item  # why               never selected by a diff (every test in it is #[ignore]d: run by hand)
+#   local-only item  # why         never run by any tooling (talks to a real agent; run by hand)
+#   manual group: sentence         a thing to click for the manual-check note (`--note`), per feature group
+#
+# Items:
+#   crate:name       one integration-test binary (crates/<dir>/tests/name.rs), one `cargo test` each
+#   crate:*          the crate's lib unit tests and all its integration-test binaries
+#   crate:prefix*    every integration-test binary of the crate whose name starts with prefix
+#   crate:lib        the crate's unit tests (cargo test --lib)
+#   crate:lib:text   the unit tests whose path contains `text` (cargo test --lib text)
+#   @group           everything in that group
+#   sh:path          a repository script that prints and exits 0 or non-zero (one command)
+#   none             nothing
+#
+# A path that matches no rule here is NOT skipped: the runner says so and runs that crate's whole
+# test set (or everything when the path is outside crates/). Test files and their helper folders
+# (tests/common, tests/vault_env ...) select the binaries that use them without a rule here.
+# Where a rule is wider than strictly needed it says so: when unsure the map goes wide.
+
+# ---------------------------------------------------------------- groups (one per feature)
+
+# Vault: the library, the app's Vault section, the agents' use of it, the feature switch.
+@vault = ferrum-vault:* ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:features ferrum:lib:vault ferrum-agent:vault_runtime ferrum-agent:claude_bridge
+
+# The chat panel and the conversation in it (IDE chat and the pieces Agent Mode shares).
+@chat = ferrum:chat_select ferrum:chat_popups ferrum:chat_pickers ferrum:agent_ux ferrum:agent_energy ferrum:agent_vault_cards ferrum:agent_follow ferrum:agent_review ferrum:agent_history ferrum:agent_slash ferrum:agent_queue ferrum:agent_attach ferrum:agent_ask ferrum:agent_inline ferrum:agent_handoff ferrum:agent_auto_mode ferrum:forge_chat ferrum:agent_cards_extreme ferrum:agent_typing
+
+# Agent Mode (the chat-only window) and its launchers.
+@agentmode = ferrum:agent_mode* ferrum:forge_agent_mode
+
+# Everything about agents: the ferrum-agent crate and every app suite that drives an agent.
+@agents = ferrum-agent:* ferrum:agent_* ferrum:chat_* ferrum:forge_chat ferrum:forge_agent_mode ferrum-server:agents ferrum-server:agent_guard ferrum:lib:agent @chat
+
+# Remote windows (WSL, SSH, containers) and the server they start.
+@remote = ferrum-remote:* ferrum-remote-proto:* ferrum-server:* ferrum:remote ferrum:remote_launchers ferrum:agent_remote ferrum:agent_remote_container ferrum:agent_remote_ssh ferrum:agent_mode_remote ferrum:lib:host
+
+# The integrated terminal.
+@terminal = ferrum-term:* ferrum:terminal ferrum:terminal_windows ferrum:lib:terminal
+
+# Terminal agents: the definition, the marks, the fake, the wire and the server's checks.
+@termagents = ferrum:term_agents ferrum:lib:mark ferrum-agent:lib:terminal_agent ferrum-remote-proto:terminal_agents ferrum-server:term_agent_guard ferrum-term:notify ferrum-term:parent_death ferrum-term:no_leak
+
+# Source control, search and worktrees.
+@scm = ferrum-workspace:* ferrum:scm_search ferrum:scm_worktrees ferrum:git_sync ferrum:lib:scm ferrum:lib:search_view
+
+# The editor itself: text engine, display, saving, crash recovery, language servers.
+@editor = ferrum-text:* ferrum-syntax:* ferrum:script_mode ferrum:lifecycle ferrum:editor_features ferrum:long_lines ferrum:display_model ferrum:minimize ferrum:edit_history ferrum:oplog_app ferrum:lane_model ferrum:energy ferrum:memory ferrum:trust ferrum:lib:editor ferrum:lib:docs ferrum:lib:workbench @journal @lsp
+
+# Crash recovery journal and quit handling.
+@journal = ferrum:journal_* ferrum:signal_quit
+
+# Language servers.
+@lsp = ferrum-lsp:* ferrum:lsp ferrum:lsp_limits ferrum:lib:lsp
+
+# Collaboration.
+@collab = ferrum-collab:* ferrum:collab ferrum:lib:collab
+
+# Platform layer (processes, clipboard, windowing basics) and start-up.
+@platform = ferrum-platform:* ferrum:cli_info ferrum:watcher_release ferrum:signal_quit ferrum:altgr_keys ferrum-term:*
+
+# Optional components and grammar packs.
+@components = ferrum-components:* ferrum-grammar-pack:* ferrum:components ferrum:components_font ferrum:components_grammars ferrum:forge_components ferrum:extensions_view ferrum:lib:components
+
+# The look: every suite that paints the window and so uses the shared widgets and the renderer.
+@ui = ferrum:forge_* ferrum:settings_ui ferrum:tooltips ferrum:title_bar_narrow ferrum:layout_controls ferrum:explorer_header ferrum:narrow_text ferrum:dialogs ferrum:brand_icons ferrum:extensions_view ferrum:chat_popups ferrum:chat_select ferrum:chat_pickers ferrum:agent_mode_pane ferrum:agent_mode_nav ferrum:agent_mode_firstrun ferrum:vault_ui ferrum:vault_scale ferrum:lib:view_kit ferrum:lib:dropdown ferrum:lib:modal
+
+# The feature switches (agents, collaboration, vault, remote, language servers) and the command list.
+@features = ferrum:features ferrum:extensions_view ferrum:lib:commands ferrum:lib:features
+
+# Packaging scripts and the tests that read them.
+@packaging = ferrum:agent_mode_launchers ferrum:brand_icons sh:scripts/test-release-components.sh
+
+# ---------------------------------------------------------------- rules: before the crate-wide ones
+
+# The app's Vault suites read the library's fixtures, so a fixture change goes to all of @vault.
+crates/ferrum-vault/tests/fixtures/*    -> @vault
+crates/ferrum/tests/commands.txt        -> @features
+# A test file selects its own binary, and a helper folder (tests/common, tests/vault_env ...) selects
+# the binaries that use it: computed by the script, not listed here.
+auto-tests
+
+# ---------------------------------------------------------------- rules: libraries
+
+crates/ferrum-vault/*                   -> @vault
+crates/ferrum-agent/*                   -> @agents @vault
+crates/ferrum-server/*                  -> @remote ferrum-agent:*
+crates/ferrum-remote/*                  -> @remote
+crates/ferrum-remote-proto/*            -> @remote ferrum-collab:* ferrum:collab
+crates/ferrum-term/*                    -> @terminal
+crates/ferrum-workspace/*               -> @scm ferrum:script_mode ferrum:lifecycle ferrum:trust
+crates/ferrum-text/*                    -> @editor
+crates/ferrum-syntax/*                  -> ferrum-syntax:* ferrum-grammar-pack:* ferrum-agent:lib ferrum:forge_theme ferrum:script_mode ferrum:editor_features ferrum:components_grammars
+crates/ferrum-grammar-pack/*            -> ferrum-grammar-pack:* ferrum:components_grammars
+crates/ferrum-lsp/*                     -> @lsp ferrum-remote:* ferrum-server:*
+crates/ferrum-collab/*                  -> @collab
+crates/ferrum-components/*              -> @components
+crates/ferrum-gfx/*                     -> ferrum-gfx:* @ui ferrum:script_mode ferrum:energy ferrum:agent_typing
+# Wide on purpose: the platform layer sits under every crate; its own tests plus the app's start-up and process suites.
+crates/ferrum-platform/*                -> @platform ferrum-text:lib ferrum-workspace:lib ferrum-agent:lib ferrum:script_mode ferrum:lifecycle ferrum:energy ferrum:terminal
+
+# ---------------------------------------------------------------- rules: the app (crates/ferrum/src)
+
+crates/ferrum/src/vault/*               -> ferrum:vault_ui ferrum:vault_canary ferrum:vault_scale ferrum:agent_vault* ferrum:features ferrum:lib:vault
+crates/ferrum/src/agent/chat*           -> @chat
+crates/ferrum/src/agent/customize/*     -> ferrum:agent_customize ferrum:agent_slash ferrum:narrow_text ferrum:lib:agent
+crates/ferrum/src/agent/history*        -> ferrum:agent_history ferrum:chat_pickers ferrum:agent_mode_nav ferrum:lib:agent
+crates/ferrum/src/agent/review.rs       -> ferrum:agent_review ferrum:agent_follow ferrum:lib:agent
+crates/ferrum/src/agent/remote.rs       -> ferrum:agent_remote ferrum:agent_remote_container ferrum:agent_remote_ssh ferrum:agent_mode_remote ferrum:lib:agent
+crates/ferrum/src/agent/*               -> @agents
+crates/ferrum/src/agent_mode/*          -> @agentmode ferrum:agent_ux ferrum:lib:agent_mode
+crates/ferrum/src/routines/*            -> ferrum:agent_routines ferrum:agent_customize ferrum-agent:routines_run
+crates/ferrum/src/collab/*              -> @collab
+crates/ferrum/src/host/*                -> @remote
+crates/ferrum/src/terminal/*            -> @terminal
+crates/ferrum/src/scm/*                 -> @scm
+crates/ferrum/src/search_view/*         -> ferrum:scm_search ferrum:lib:search_view
+crates/ferrum/src/lsp/*                 -> @lsp
+crates/ferrum/src/journal/*             -> @journal
+crates/ferrum/src/components/*          -> @components
+crates/ferrum/src/settings_ui/*         -> ferrum:settings_ui ferrum:features ferrum:forge_polish ferrum:narrow_text
+crates/ferrum/src/editor/*              -> ferrum:script_mode ferrum:editor_features ferrum:long_lines ferrum:display_model ferrum:minimize ferrum:forge_components ferrum:agent_typing ferrum:lib:editor
+crates/ferrum/src/docs/*                -> ferrum:script_mode ferrum:lifecycle ferrum:minimize ferrum:lane_model ferrum:edit_history ferrum:oplog_app ferrum:lib:docs
+crates/ferrum/src/workbench/*           -> @editor @ui ferrum:trust ferrum:dialogs
+crates/ferrum/src/quick_input/*         -> ferrum:forge_popups ferrum:script_mode ferrum:lib:quick_input
+crates/ferrum/src/keymap/*              -> ferrum:script_mode ferrum:altgr_keys ferrum:features ferrum:lib:keymap
+crates/ferrum/src/commands/*            -> @features ferrum:script_mode
+crates/ferrum/src/features.rs           -> @features
+crates/ferrum/src/trust.rs              -> ferrum:trust ferrum:lifecycle ferrum:lib:trust
+crates/ferrum/src/dialogs/*             -> ferrum:dialogs ferrum:lifecycle
+# Shared widgets: every suite that paints through them (wide on purpose).
+crates/ferrum/src/view_kit.rs           -> @ui
+crates/ferrum/src/dropdown.rs           -> @ui
+crates/ferrum/src/modal.rs              -> @ui
+crates/ferrum/src/tooltip.rs            -> @ui
+crates/ferrum/src/menu.rs               -> @ui
+crates/ferrum/src/notify.rs             -> @ui
+crates/ferrum/src/tabs.rs               -> @ui ferrum:script_mode
+crates/ferrum/src/statusbar.rs          -> @ui ferrum:features
+crates/ferrum/src/theme.rs              -> @ui
+crates/ferrum/src/icons.rs              -> @ui
+crates/ferrum/src/brand.rs              -> ferrum:brand_icons @ui
+crates/ferrum/src/explorer.rs           -> ferrum:explorer_header ferrum:forge_components ferrum:tooltips ferrum:script_mode
+crates/ferrum/src/extensions_view.rs    -> ferrum:extensions_view ferrum:features
+crates/ferrum/src/secret_input.rs       -> ferrum:vault_ui ferrum:agent_vault_cards ferrum:settings_ui
+# The rest of the app's top level: the generic end-to-end suites plus the start-up checks.
+crates/ferrum/src/app.rs                -> ferrum:script_mode ferrum:lifecycle ferrum:energy ferrum:cli_info ferrum:signal_quit @ui
+crates/ferrum/src/main.rs               -> ferrum:cli_info ferrum:script_mode ferrum:signal_quit
+crates/ferrum/src/lib.rs                -> ferrum:script_mode ferrum:cli_info
+crates/ferrum/src/script.rs             -> ferrum:script_mode
+crates/ferrum/src/wscript.rs            -> ferrum:script_mode
+crates/ferrum/src/applog.rs             -> ferrum:script_mode ferrum:cli_info
+crates/ferrum/src/mark.rs               -> @termagents
+crates/ferrum/src/clock.rs              -> ferrum:script_mode ferrum:energy
+crates/ferrum/src/filemark.rs           -> ferrum:forge_components ferrum:script_mode
+crates/ferrum/src/fuzzy.rs              -> ferrum:forge_popups ferrum:script_mode
+crates/ferrum/src/output.rs             -> ferrum:script_mode ferrum:forge_polish
+crates/ferrum/src/pathfmt.rs            -> ferrum:script_mode ferrum:lifecycle
+crates/ferrum/src/url_handler.rs        -> ferrum:script_mode ferrum:agent_mode_launchers
+# Test fakes the app's suites start.
+crates/ferrum/src/bin/ferrum-fake-lsp.rs           -> @lsp
+crates/ferrum/src/bin/ferrum-fake-acp-agent.rs     -> @agents
+crates/ferrum/src/bin/ferrum-fake-claude.rs        -> @agents
+crates/ferrum/src/bin/ferrum-fake-codex.rs         -> @agents
+crates/ferrum/src/bin/ferrum-fake-mcp.rs           -> @agents
+crates/ferrum/src/bin/ferrum-fake-netcat.rs        -> @remote
+crates/ferrum/src/bin/ferrum-fake-term-agent.rs    -> @termagents
+crates/ferrum/Cargo.toml                -> ferrum:*
+crates/ferrum/build.rs                  -> ferrum:*
+crates/ferrum/examples/*                -> ferrum:brand_icons
+crates/ferrum/windows/*                 -> ferrum:brand_icons ferrum:agent_mode_launchers ferrum:cli_info
+
+# ---------------------------------------------------------------- rules: not code
+
+crates/ferrum/README.md                 -> none
+docs/VAULT.md                           -> ferrum-vault:hub
+docs/AGENT_MODE.md                      -> none
+docs/WINDOWS.md                         -> none
+docs/TESTING.md                         -> none
+docs/*                                  -> none
+Summary.md                              -> none
+LICENSE                                 -> none
+THIRD-PARTY-NOTICES.txt                 -> sh:scripts/test-release-components.sh
+.gitignore                              -> none
+.gitattributes                          -> none
+.work/*                                 -> none
+.claude/*                               -> none
+assets/*                                -> ferrum:brand_icons ferrum:forge_theme
+packaging/*                             -> @packaging
+build-windows.ps1                       -> @packaging
+scripts/package-linux.sh                -> @packaging
+scripts/check-licenses.sh               -> @packaging
+scripts/licenses-allowed.txt            -> @packaging
+scripts/third-party-notices.sh          -> @packaging
+scripts/components-manifest.sh          -> @packaging ferrum-components:*
+scripts/release-components.sh           -> @packaging ferrum-components:*
+scripts/test-release-components.sh      -> sh:scripts/test-release-components.sh
+scripts/check-feature-builds.sh         -> none
+scripts/build-*.sh                      -> none
+scripts/check-built-manifest.sh         -> none
+scripts/sync-to-windows.sh              -> none
+scripts/wsl-e2e/*                       -> none
+scripts/test-changed.sh                 -> none
+scripts/test-windows.sh                 -> none
+scripts/test-map.txt                    -> none
+scripts/known-flaky.txt                 -> none
+Cargo.lock                              -> ferrum:script_mode ferrum-text:lib ferrum-agent:lib ferrum-vault:lib ferrum-server:e2e
+Cargo.toml                              -> ferrum:script_mode ferrum-text:lib ferrum-agent:lib ferrum-vault:lib ferrum-server:e2e
+
+# ---------------------------------------------------------------- never selected
+
+skip ferrum:agent_real      # every test is #[ignore]d: needs installed agents
+skip ferrum:agent_shots     # every test is #[ignore]d: writes screenshots by hand (FERRUM_SHOTS)
+local-only ferrum-agent:claude_live   # talks to the real claude with the user's own account
+local-only ferrum-agent:codex_live    # talks to the real codex with the user's own account
+local-only ferrum-agent:real_agents   # runs the real agent programs
+
+# ---------------------------------------------------------------- manual checks for the note
+# 3 to 6 things per feature group, in plain words, to click after installing a build.
+
+manual vault: Open the Vault section in the side bar and add a template from the list.
+manual vault: Add a connection from that template with a test key, then press Test and read the answer.
+manual vault: Type something that looks like a key into a name box and check it is refused.
+manual vault: Lock the vault and unlock it again; check nothing was lost.
+manual vault: Import a small list of keys and look at the preview before you confirm.
+
+manual chat: Open the chat, type / and check the list is solid, readable and clickable.
+manual chat: Open the mode dropdown and the model dropdown; each should open where you clicked.
+manual chat: Select text in the conversation, copy it, and paste it into the message box.
+manual chat: Use Copy message and the copy button on a code block.
+manual chat: Open History from the chat header and open an old chat.
+
+manual agents: Send a message to an agent and watch it answer; press Stop in the middle of another.
+manual agents: Let an agent ask for permission and answer Allow, then Deny on the next one.
+manual agents: Open Review after a turn that changed files and Keep one change.
+
+manual agentmode: Start Ferrum in Agent Mode and open a chat without a project.
+manual agentmode: Use the button that switches between Agent Mode and the editor, both ways.
+manual agentmode: Check the chat list on the left shows your old chats.
+
+manual remote: Open a folder in WSL from the Remote menu and edit and save a file there.
+manual remote: Open a terminal in that remote window and run a command.
+manual remote: Close the window and check no stray process is left running.
+
+manual terminal: Open the terminal, run a command, resize the window and check the text reflows.
+manual terminal: Paste several lines and use the arrow keys to walk back through history.
+manual terminal: Open a second terminal tab and close the first.
+
+manual scm: Change a file and check it shows in Source Control; stage, commit and sync.
+manual scm: Open the Worktrees section and look at a worktree's changes.
+manual scm: Search for a word across the project and replace one result.
+
+manual editor: Type quickly in a large file and check there is no lag.
+manual editor: Save, undo, redo, and quit with unsaved work; reopen and check it comes back.
+manual editor: Turn word wrap and the minimap on and off.
+manual editor: Rename a symbol or format a file with a language server if you use one.
+
+manual journal: Type in a file, kill Ferrum from the task manager, start it again and check the text is back.
+
+manual lsp: Open a project with a language server, wait for the diagnostics, then use Go to Definition.
+
+manual collab: Start a session, join it from a second window, and watch an edit appear.
+
+manual platform: Start Ferrum from the shortcut, check the title bar buttons and close it with the X.
+
+manual components: Open the Extensions view and check the built-in section lists the components.
+manual components: Turn a feature off and on again in the Extensions view.
+
+manual ui: Open the Settings editor, search for a setting and change one.
+manual ui: Resize the window to its smallest size and check nothing overlaps.
+manual ui: Hover over a few buttons and check the tooltips appear and go away.
+
+manual features: Switch each optional feature off and check its buttons and menus disappear; switch it on again.
+
+manual packaging: Install the new package, start Ferrum from the Start menu or the launcher, and check the Agent Mode shortcut.

@@ -287,3 +287,28 @@ fn slash_command_requests_are_schema_valid() {
     let u = agent_lines(&b.on_client(json!({"jsonrpc":"2.0","id":99,"method":"_ferrum/command","params":{"sessionId":"th1","command":"usage"}})));
     assert_eq!(u[0]["method"], "account/rateLimits/read");
 }
+
+/// The chat's note: a `systemPrompt` append becomes `thread/start`'s
+/// `developerInstructions`, valid against the schema; any other mode sends nothing, and
+/// `baseInstructions` (which would replace Codex's own) never.
+#[test]
+fn the_note_s_thread_start_is_schema_valid() {
+    let start = |sp: Value| {
+        let mut b = CodexBridge::new(&BridgeOptions::default());
+        b.on_start();
+        b.on_agent_line(&json!({"id":0,"result":{"userAgent":"ferrum/0.145.0 (x)"}}).to_string());
+        b.on_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+        b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/w","systemPrompt":sp}}));
+        let sent = agent_lines(&b.on_agent_line(&json!({"id":1,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}).to_string()));
+        sent.into_iter().find(|l| l["method"] == "thread/start").expect("thread/start")["params"].clone()
+    };
+    let p = start(json!({"mode": "append", "content": [{"type": "text", "text": "a note"}, {"type": "image", "data": "x"}, {"type": "text", "text": "more"}]}));
+    check("ThreadStartParams.json", &p);
+    assert_eq!(p["developerInstructions"], "a note\nmore");
+    assert!(p.get("baseInstructions").is_none() && p.get("config").is_none());
+    for sp in [json!({"mode": "replace", "content": [{"type": "text", "text": "a note"}]}), json!({"content": [{"type": "text", "text": "a note"}]}), json!({"mode": "append", "content": [{"type": "text", "text": "  "}]}), json!({"mode": "append", "content": [{"type": "text", "text": "x".repeat(65 << 10)}]})] {
+        let p = start(sp);
+        check("ThreadStartParams.json", &p);
+        assert!(p.get("developerInstructions").is_none() && p.get("baseInstructions").is_none(), "{p}");
+    }
+}

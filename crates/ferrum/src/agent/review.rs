@@ -514,7 +514,7 @@ pub fn replay_cmd(wb: &mut Workbench, cx: &mut Cx, a: &Value) {
             _ => cur,
         };
         let e = rp.entry(k);
-        let step_text = e.and_then(|e| super::chat::entry_text(wb, e)).unwrap_or_else(|| "(turn boundary)".into());
+        let step_text = e.and_then(|e| super::chat::entry_text(wb, &c.conn, e)).unwrap_or_else(|| "(turn boundary)".into());
         let path = e.and_then(|e| e.kind.path().cloned()).filter(|p| t.files.contains_key(p)).or_else(|| t.files.keys().next().cloned());
         let doc_text = path.as_ref().map(|p| rp.text_at(k, p, &Lookup(wb)));
         (n, step_text, doc_text, path, k)

@@ -16,6 +16,8 @@ pub enum CKind {
     Link,
     Progress,
     Template,
+    /// A single connection (`model::is_single`): its template and its one instance as ONE row.
+    Key,
     Project,
     Environment,
     Detail,
@@ -244,7 +246,11 @@ impl Tree {
         out.extend(input.extra.banner.iter().cloned());
         out.extend(input.extra.progress.iter().cloned());
         if conns.templates.is_empty() {
-            out.push(CRow::new(CKind::Empty, "empty".into(), 0, "No connections. Add a template with +.".into()));
+            // (the empty view's main action is Add key)
+            out.push(CRow::new(CKind::Empty, "empty".into(), 0, "No keys yet.".into()));
+            let mut add = CRow::new(CKind::Link, "link:addKey".into(), 0, "Add key".into());
+            add.command = Some(("vault.addKey", Value::Null));
+            out.push(add);
             self.rows = out;
             return;
         }
@@ -263,6 +269,33 @@ impl Tree {
             let expanded = filtered || self.is_expanded(&tkey);
             let secrets = t.secret_fields();
             let lacks = |i: &Instance| secrets.iter().any(|f| !i.fields_set.contains_key(*f));
+
+            // One row for a single connection: the template and its
+            // one instance, however it was made (Add key, or by hand with one environment and no
+            // projects), with no environment row under it. Expanded, its details.
+            if ferrum_vault::model::is_single(t) {
+                let env = &t.environments[0];
+                let inst = conns.instances_of(&t.name).find(|i| i.project.is_none() && i.environment == env.name);
+                // (collapsed unless the user opened it: a key is one tidy row)
+                self.default_open.remove(&tkey);
+                let kexp = self.open.contains(&tkey);
+                let mut row = CRow::new(CKind::Key, tkey.clone(), 0, t.name.clone());
+                env_state(&mut row, env.protected, inst, inst.is_some_and(&lacks), now);
+                if input.folder.is_some() {
+                    row.text = format!("{} \u{b7} {} for this folder", row.text, if on_for { "on" } else { "off" });
+                }
+                row.on = Some(on_for);
+                row.expanded = Some(kexp);
+                out.push(row);
+                if kexp {
+                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string()))).into_iter().enumerate() {
+                        let mut d = CRow::new(CKind::Detail, format!("{tkey}#k{k}"), 1, String::new());
+                        d.text = l;
+                        out.push(d);
+                    }
+                }
+                continue;
+            }
 
             let mut row = CRow::new(CKind::Template, tkey.clone(), 0, t.name.clone());
             let mut parts: Vec<String> = Vec::new();
@@ -348,6 +381,50 @@ impl Tree {
         }
         self.rows = out;
     }
+}
+
+/// The details of an expanded single connection: where requests go, how the key is sent, whether
+/// agents read without asking, whether agents in this folder may use it. Never a key; the Basic
+/// user name is a plain value the vault keeps as such.
+pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, folder: bool, on: bool, previous: bool) -> Vec<String> {
+    use ferrum_vault::model::{Auth, Reads};
+    let env = t.environments.first();
+    let address = match inst {
+        Some(i) => t.effective_base_url(i).unwrap_or_else(|_| t.base_url.clone()),
+        None => t.base_url.clone(),
+    };
+    let sent = match &t.auth {
+        Auth::Bearer { .. } => "a bearer token".to_string(),
+        Auth::Basic { username, username_is_secret: false, .. } => match inst.and_then(|i| i.plain.get(username)) {
+            Some(u) => format!("Basic, user name {u}"),
+            None => "Basic".to_string(),
+        },
+        Auth::Basic { password, username_is_secret: true, .. } if password.is_empty() => "Basic, the key as the user name".to_string(),
+        Auth::Basic { .. } => "Basic".to_string(),
+        Auth::Header { header, .. } => format!("the header {header}"),
+        Auth::Query { param, .. } => format!("the query parameter {param}"),
+        Auth::None => "not sent".to_string(),
+    };
+    let mut out = vec![format!("Address: {address}"), format!("Key sent as: {sent}")];
+    out.push(match env.map(|e| e.reads) {
+        Some(Reads::Allow) => "Reads: agents read without asking, changes always ask".to_string(),
+        _ => "Reads: agents ask before reading, changes always ask".to_string(),
+    });
+    out.push(format!("Methods: {}", t.methods.join(", ")));
+    if folder {
+        out.push(format!("Agents in this folder: {}", if on { "on" } else { "off" }));
+    }
+    if previous {
+        out.push("Previous keys are kept".to_string());
+    }
+    if let Some(l) = inst.and_then(|i| i.last_test.as_ref()) {
+        out.push(format!("Last test: {}", match (l.status, &l.error) {
+            (Some(s), _) => s.to_string(),
+            (None, Some(e)) => e.clone(),
+            (None, None) => if l.ok { "passed" } else { "failed" }.to_string(),
+        }));
+    }
+    out
 }
 
 /// The parts as one string, allocated once (`format!` costs more, per row of 13 000).
@@ -484,7 +561,7 @@ pub fn dump(wb: &Workbench) -> Value {
         .map(|i| {
             let r = &rows[i];
             let p = painted.get(&i);
-            let selectable = matches!(r.kind, CKind::Template | CKind::Project | CKind::Environment);
+            let selectable = matches!(r.kind, CKind::Template | CKind::Key | CKind::Project | CKind::Environment);
             json!({"i": i, "key": r.key, "kind": format!("{:?}", r.kind), "indent": r.indent, "label": r.label, "text": r.text,
                    "state": format!("{:?}", r.state).to_lowercase(), "count": r.count.map(|(a, b)| json!([a, b])),
                    "expanded": r.expanded, "on": r.on, "rect": p.map(|p| rj(p.rect)), "twistie": p.and_then(|p| p.twistie).map(rj),
@@ -538,7 +615,7 @@ mod tests {
             folders.set_on("/w", t, true);
         }
         let c = ferrum_vault::model::Connections { templates, instances, ..Default::default() };
-        Snapshot { rev, connections: c, folders, vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), log_error: None, dir: None, notices: Vec::new() } // The new Snapshot field
+        Snapshot { rev, connections: c, folders, covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() } // The new Snapshot field //
     }
 
     fn input<'a>(s: &'a Snapshot, f: &'a Filter, folder: Option<&'a str>, now: u64, x: &'a Extra) -> TreeInput<'a> {
@@ -664,7 +741,12 @@ mod tests {
         let (f, x) = (Filter::default(), Extra::default());
         let mut tree = Tree::default();
         let rows = tree.rows(&input(&s, &f, None, NOW, &x)).to_vec();
-        assert_eq!(rows[0].text, "1 environment");
+        // one environment and no projects is ONE row (a single connection)
+        assert_eq!((rows.len(), rows[0].kind, rows[0].label.as_str()), (1, CKind::Key, "stripe"));
+        let t2 = template("stripe", "", false, &[("live", false), ("test", false)]);
+        let s2 = snap(1, vec![t2], vec![inst("stripe", None, "live", true)], &[]);
+        let rows = Tree::default().rows(&input(&s2, &f, None, NOW, &x)).to_vec();
+        assert_eq!(rows[0].text, "2 environments");
         assert_eq!((rows[1].kind, rows[1].indent, rows[1].key.as_str()), (CKind::Environment, 1, "i:stripe/live"));
         assert_eq!(tree.parent("i:stripe/live").as_deref(), Some("t:stripe"));
         assert_eq!(tree.parent("i:loremapi/catalog/tst").as_deref(), Some("p:loremapi/catalog"));
@@ -677,8 +759,10 @@ mod tests {
         let s = snap(1, vec![], vec![], &[]);
         let (f, x) = (Filter::default(), Extra::default());
         let rows = Tree::default().rows(&input(&s, &f, None, NOW, &x)).to_vec();
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].kind, rows[0].label.as_str()), (CKind::Empty, "No connections. Add a template with +."));
+        assert_eq!(rows.len(), 2); // the hint and the Add key link
+        // the empty view says so and offers Add key
+        assert_eq!((rows[0].kind, rows[0].label.as_str()), (CKind::Empty, "No keys yet."));
+        assert_eq!((rows[1].kind, rows[1].label.as_str(), rows[1].command.as_ref().map(|c| c.0)), (CKind::Link, "Add key", Some("vault.addKey")));
     }
 
     #[test]

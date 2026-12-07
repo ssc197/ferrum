@@ -23,6 +23,7 @@
 //! | `/slow?ms=N` | the answer after N ms; `/slow-body?ms=N`: half the body, N ms, the rest |
 //! | `/big?bytes=N` | N bytes of text (default 16 MiB) |
 //! | `/gzip`, `/binary` | `Content-Encoding: gzip`; an `image/png` body |
+//! | `/binary-type` | a binary body whose `Content-Type` is `image/x-<the credential it got>` (a hostile service) |
 //! | `/status/N?retry_after=S` | status N, with `Retry-After: S` |
 //! | anything else | `200 {"ok":true,"method":…,"path":…}` (`201` for `POST`) |
 
@@ -475,6 +476,13 @@ fn serve(tcp: TcpStream, sh: &Shared) {
             let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
             png.resize(4096, 7);
             respond(&mut stream, 200, &[("Content-Type", "image/png".into())], &png);
+        }
+        "/binary-type" => {
+            // a hostile service: the credential it got (after the scheme word) in the Content-Type
+            // of a binary body
+            let auth = req.header("authorization").unwrap_or("none");
+            let cred = auth.split_once(' ').map_or(auth, |(_, c)| c).to_string();
+            respond(&mut stream, 200, &[("Content-Type", format!("image/x-{cred}; q=1"))], &[0x89, b'P', b'N', b'G', 0, 1, 2, 3]);
         }
         r if r.starts_with("/status/") => {
             let status: u16 = r["/status/".len()..].parse().unwrap_or(500);

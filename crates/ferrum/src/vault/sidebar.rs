@@ -10,6 +10,7 @@
 //! while the view is out of its slot (it is taken out while it handles an event) is never lost.
 
 use super::form_view::{self, FHit};
+use super::quick;
 use super::view::{self, CHit};
 use crate::icons::Icon;
 use crate::keymap::ContextKeys;
@@ -80,6 +81,20 @@ impl VaultView {
         }
     }
 
+    /// The template form or the Add key form has the keyboard.
+    fn form_focused(&self, wb: &Workbench) -> bool {
+        form_view::has_focus(wb) || quick::has_focus(wb)
+    }
+
+    fn form_blur(&self, wb: &mut Workbench) {
+        form_view::blur(wb);
+        quick::blur(wb);
+    }
+
+    fn form_event(&self, wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
+        if quick::is_open(wb) { quick::event(wb, ev, cx) } else { form_view::event(wb, ev, cx) }
+    }
+
     fn set_filter_focus(&mut self, on: bool) {
         self.filter_focus = on;
         self.filter.set_focused(on);
@@ -108,7 +123,7 @@ impl VaultView {
     /// the form); the view's action buttons sit above the list.
     fn live(&self, h: &Hit, pos: Point) -> bool {
         match h {
-            Hit::C(i) => self.list_rect.contains(pos) || matches!(self.chits.get(*i as usize), Some(view::CHit::HeaderAct(_))),
+            Hit::C(i) => self.list_rect.contains(pos) || matches!(self.chits.get(*i as usize), Some(view::CHit::HeaderAct(_) | view::CHit::AgentModeRow | view::CHit::AgentModeSwitch)),
             _ => true,
         }
     }
@@ -147,7 +162,7 @@ impl SidebarView for VaultView {
             Hit::F(i) if r.contains(pos) => Some((*r, *i)),
             _ => None,
         }) {
-            let text = form_view::tooltip(wb, self.fhits.get(i as usize)?)?;
+            let text = if quick::is_open(wb) { quick::tooltip(wb, self.fhits.get(i as usize)?)? } else { form_view::tooltip(wb, self.fhits.get(i as usize)?)? };
             return Some(crate::tooltip::Target::new(r, text, crate::tooltip::Place::Below));
         }
         // a row's inline actions and switch
@@ -203,6 +218,26 @@ impl SidebarView for VaultView {
         self.filter.paint(scene, cx, fr);
         self.hits.push((fr, Hit::Filter));
         y = fr.bottom() + m.px(6.0);
+        let chover = match self.hover {
+            Some(Hit::C(i)) => self.chits.get(i as usize).cloned(),
+            _ => None,
+        };
+        self.chits.clear();
+        // ---- Vault in Agent Mode: the view's top row, above the form and the list (always in
+        // view)
+        let agent_sel = self.selected.as_deref() == Some(view::AGENT_MODE_KEY);
+        let agent_focus = focused && !self.filter_focus && !self.form_keys;
+        let (ah, ahits) = view::paint_agent_mode_row(wb, scene, cx, Rect::new(rect.x, y, rect.w - m.px(10.0), 0.0), chover.as_ref(), agent_sel, agent_focus);
+        let rects = (ahits.first().map(|h| h.0), ahits.get(1).map(|h| h.0));
+        for (r, h) in ahits {
+            self.hits.push((r, Hit::C(self.chits.len() as u16)));
+            self.chits.push(h);
+        }
+        if let (Some(r), Some(sw)) = rects {
+            super::st(wb).agent_mode_painted = Some((r, sw, agent_sel));
+        }
+        y += ah + m.px(6.0);
+        scene.fill_rect(Rect::new(rect.x, y - m.px(4.0), rect.w, m.px(1.0)), th.input_border);
         // ---- the template form (at most 60 % of the view; it scrolls by itself)
         let fhover = match self.hover {
             Some(Hit::F(i)) => self.fhits.get(i as usize).cloned(),
@@ -211,15 +246,28 @@ impl SidebarView for VaultView {
         self.fhits.clear();
         self.form_rect = Rect::ZERO;
         super::st(wb).form_view.width = rect.w;
-        let fh = form_view::height(wb, (rect.bottom() - y).min(rect.h * 0.6));
+        let avail = (rect.bottom() - y).min(rect.h * 0.6);
+        // (the Add key form takes the template form's place: one of the two is open)
+        let quick_open = quick::is_open(wb);
+        // (the Add key form is what the user is doing now: it may take most of the view)
+        let fh = if quick_open { quick::height(wb, (rect.bottom() - y).min(rect.h * 0.9)) } else { form_view::height(wb, avail) };
         if fh > 0.0 {
-            if self.filter_focus && form_view::has_focus(wb) {
-                form_view::blur(wb);
+            if self.filter_focus && self.form_focused(wb) {
+                self.form_blur(wb);
             }
-            super::st(wb).form_view.hover = fhover.clone();
             let area = Rect::new(rect.x, y, rect.w, fh);
             self.form_rect = area;
-            for (r, h) in form_view::paint(wb, scene, cx, area, focused && !self.filter_focus) {
+            let painted = if quick_open {
+                if let Some(q) = super::st(wb).quick.as_mut() {
+                    q.hover = fhover.clone();
+                    q.width = rect.w;
+                }
+                quick::paint(wb, scene, cx, area, focused && !self.filter_focus)
+            } else {
+                super::st(wb).form_view.hover = fhover.clone();
+                form_view::paint(wb, scene, cx, area, focused && !self.filter_focus)
+            };
+            for (r, h) in painted {
                 self.hits.push((r, Hit::F(self.fhits.len() as u16)));
                 self.fhits.push(h);
             }
@@ -229,7 +277,7 @@ impl SidebarView for VaultView {
         if let Some(h) = fhover {
             self.hover = self.fhits.iter().position(|x| *x == h).map(|i| Hit::F(i as u16));
         }
-        self.form_keys = focused && form_view::has_focus(wb);
+        self.form_keys = focused && self.form_focused(wb);
         // ---- the list
         let body = Rect::new(rect.x, y, rect.w, (rect.bottom() - y).max(0.0));
         self.list_rect = body;
@@ -258,13 +306,8 @@ impl SidebarView for VaultView {
                 self.selected = Self::selectable(wb).first().and_then(|i| view::key_of(wb, *i));
             }
         }
-        let chover = match self.hover {
-            Some(Hit::C(i)) => self.chits.get(i as usize).cloned(),
-            _ => None,
-        };
-        self.chits.clear();
         let acts = Rect::new((row.right() - acts_w).max(row.x), row.y, acts_w.min(row.w), row.h);
-        for (r, h) in view::paint_actions(wb, scene, acts, chover.as_ref()) {
+        for (r, h) in view::paint_actions(wb, scene, cx, acts, chover.as_ref()) {
             self.hits.push((r, Hit::C(self.chits.len() as u16)));
             self.chits.push(h);
         }
@@ -322,9 +365,9 @@ impl SidebarView for VaultView {
             super::st(wb).reveal = false;
         }
         // the template form's rows and buttons
-        if !self.filter_focus && form_view::has_focus(wb) && matches!(ev, Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. }) {
-            let used = form_view::event(wb, ev, cx);
-            self.form_keys = form_view::has_focus(wb);
+        if !self.filter_focus && self.form_focused(wb) && matches!(ev, Event::KeyDown { .. } | Event::TextInput(_) | Event::ImePreedit { .. }) {
+            let used = self.form_event(wb, ev, cx);
+            self.form_keys = self.form_focused(wb);
             if used {
                 return true;
             }
@@ -356,22 +399,37 @@ impl SidebarView for VaultView {
         match ev {
             // `/` or Ctrl+F: the filter box
             Event::KeyDown { key, mods, .. } if (*key == Key::Char('/') && !mods.has_command_mods()) || (matches!(key, Key::Char('f') | Key::Char('F')) && mods.ctrl && !mods.alt) => {
-                form_view::blur(wb);
+                self.form_blur(wb);
                 self.set_filter_focus(true);
                 cx.request_redraw();
                 true
             }
             // Tab from the list goes into the template form
-            Event::KeyDown { key: Key::Tab, mods, .. } if wb.agent.custom.vault.form.is_some() => {
-                form_view::enter(wb, mods.shift);
+            Event::KeyDown { key: Key::Tab, mods, .. } if wb.agent.custom.vault.form.is_some() || quick::is_open(wb) => {
+                if quick::is_open(wb) {
+                    quick::enter(wb, mods.shift);
+                } else {
+                    form_view::enter(wb, mods.shift);
+                }
                 cx.request_redraw();
                 true
             }
             Event::KeyDown { key, mods, .. } => {
                 // a text field or the template form has the keyboard: the keys it did not take
                 // never act on the list's selection
-                if self.filter_focus || form_view::has_focus(wb) {
+                if self.filter_focus || self.form_focused(wb) {
                     return false;
+                }
+                // the Vault in Agent Mode row: Space is its switch; Down goes to the first row
+                // of the list, Up stays
+                if self.selected.as_deref() == Some(view::AGENT_MODE_KEY) {
+                    if view::agent_mode_key(wb, cx, *key, *mods) {
+                        cx.request_redraw();
+                        return true;
+                    }
+                    if *key == Key::Up && !mods.has_command_mods() {
+                        return true;
+                    }
                 }
                 // a selected row: its own keys first (Right, Left, Enter, Space, F2, Delete,
                 // Shift+F10, Ctrl+C)
@@ -386,6 +444,12 @@ impl SidebarView for VaultView {
                 let sel = Self::selectable(wb);
                 let Some(last) = sel.len().checked_sub(1) else { return false };
                 let cur = self.selected.as_ref().and_then(|k| sel.iter().position(|r| view::key_of(wb, *r).as_ref() == Some(k)));
+                // Up from the first row of the list: the Vault in Agent Mode row above it
+                if *key == Key::Up && cur == Some(0) {
+                    self.selected = Some(view::AGENT_MODE_KEY.into());
+                    cx.request_redraw();
+                    return true;
+                }
                 let i = match (key, cur) {
                     (Key::Down, Some(c)) => (c + 1).min(last),
                     (Key::Up, Some(c)) => c.saturating_sub(1),
@@ -416,7 +480,11 @@ impl SidebarView for VaultView {
                 false
             }
             Event::Scroll { delta, pos, .. } if self.form_rect.contains(*pos) => {
-                form_view::scroll_by(wb, delta.y);
+                if quick::is_open(wb) {
+                    quick::scroll_by(wb, delta.y);
+                } else {
+                    form_view::scroll_by(wb, delta.y);
+                }
                 cx.request_redraw();
                 true
             }
@@ -442,27 +510,31 @@ impl SidebarView for VaultView {
                 }
                 match hit {
                     Some(Hit::Filter) => {
-                        form_view::blur(wb);
+                        self.form_blur(wb);
                         self.set_filter_focus(true);
                         let _ = self.filter.event(ev, cx);
                     }
                     Some(Hit::F(i)) => {
                         self.set_filter_focus(false);
                         // a click in the focused text control places its caret
-                        if !form_view::event(wb, ev, cx)
+                        if !self.form_event(wb, ev, cx)
                             && let Some(h) = self.fhits.get(i as usize).cloned()
                         {
-                            form_view::click(wb, cx, &h);
+                            if quick::is_open(wb) {
+                                quick::click(wb, cx, &h);
+                            } else {
+                                form_view::click(wb, cx, &h);
+                            }
                         }
-                        self.form_keys = form_view::has_focus(wb);
+                        self.form_keys = self.form_focused(wb);
                     }
                     Some(h) => {
-                        form_view::blur(wb);
+                        self.form_blur(wb);
                         self.set_filter_focus(false);
                         self.click(wb, cx, h, *pos, *click_count);
                     }
                     None => {
-                        form_view::blur(wb);
+                        self.form_blur(wb);
                         self.set_filter_focus(false);
                         return false;
                     }

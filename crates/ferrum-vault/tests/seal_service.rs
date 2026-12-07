@@ -17,7 +17,7 @@ use ferrum_vault::openapi::sha256_hex;
 use ferrum_vault::seal::{self, Drift, Sealed, sealable};
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::*;
-use ferrum_vault::store::VaultDir;
+use ferrum_vault::store::{VaultDir, test_fail_restore};
 use ferrum_vault::vault_file::{KdfParams, Unlock, VAULT_FILE, VaultFile};
 
 const PASS: &str = "correct horse battery staple";
@@ -881,14 +881,15 @@ fn a_read_grant_on_in_the_copy_but_off_in_folders_json_is_off() {
     };
     let mut copy = Sealed::default();
     copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
-    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    copy.instances.insert(STAGE.into(), Default::default()); // (a grant covers the instances it was given for; was no instance)
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], covered: [("catalogs/*/stage".to_string(), [STAGE.to_string()].into())].into(), grants: vec!["catalogs/*/stage".into()] }); // (a grant covers the instances it was given for; was no covered member)
     let mut folders = Folders::default();
     folders.set_on("/w", "catalogs", true);
     let (_, eff) = seal::effective(&copy, &files, &folders);
     assert!(eff.0["/w"].reads.is_empty(), "{eff:?}");
     folders.0.get_mut("/w").unwrap().reads.insert("catalogs/*/stage".into(), Reads::Allow);
     let (_, eff) = seal::effective(&copy, &files, &folders);
-    assert_eq!(eff.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "on where both say on");
+    assert_eq!(eff.read_grant("/w", &reference(STAGE)), Some(Reads::Allow), "on where both say on"); // (a grant covers the instances it was given for; was eff.0["/w"].reads.get("catalogs/*/stage"): the model now holds the covered references, not the pattern)
 }
 
 /// Without any vault, a connection that needs no key is tested from the files as in 0.1.
@@ -993,7 +994,7 @@ fn a_sealed_folder_with_an_oversized_file_entry_is_off() {
     };
     let mut copy = Sealed::default();
     copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
-    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: vec!["catalogs/*/stage".into()] }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
     let mut folders = Folders::default();
     folders.set_on("/w", "catalogs", true);
     folders.0.get_mut("/w").unwrap().reads.insert("catalogs/*/stage".into(), Reads::Allow);
@@ -1088,7 +1089,7 @@ fn the_list_has_a_bytes_bound() {
 
 
 /// The saving rule's refusal (`service` CHANGED).
-const CHANGED: &str = "The vault's files were changed outside Ferrum. Review and confirm them first.";
+const CHANGED: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings."; // (the refusal offers both answers)
 
 fn refused(r: Result<Outcome, Failure>) -> String {
     match r {
@@ -1247,7 +1248,7 @@ impl Fx {
     fn agent_get(&mut self, turn: u64) -> HubReply {
         let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": {"connection": STAGE, "method": "GET", "path": "/echo"}}});
         let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
-        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(c))) {
             Ok(Outcome::Hub(r)) => r,
             o => panic!("{o:?}"),
@@ -1351,7 +1352,7 @@ impl Fx {
     fn agent_fetch(&mut self, turn: u64, args: serde_json::Value) -> HubReply {
         let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": args}});
         let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
-        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), mode: ChatMode::Asking, tool: call };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
         match self.run(Command::HubCall(Box::new(c))) {
             Ok(Outcome::Hub(r)) => r,
             o => panic!("{o:?}"),
@@ -1402,4 +1403,2288 @@ fn a_save_from_a_form_opened_on_a_put_back_edit_says_to_reopen_it() {
     let based_on = Some(seal::template_digest(&t));
     assert_eq!(refused(r.f.run(Command::SaveTemplate { template: t, based_on, ca_seen: None, seen: None, replaces: Some("catalogs".into()) })), FORM_STALE);
     assert!(r.f.drift().is_empty(), "nothing to review");
+}
+
+// ------------------------------------------------- Restore the confirmed settings
+
+/// The notice after a Restore that left nothing differing.
+const RESTORED: &str = "Restored the confirmed settings.";
+
+/// The notice after a Restore that left `n` rows.
+fn restored_part(n: usize) -> String {
+    format!("Restored the confirmed settings. {n} settings still differ; review them.")
+}
+
+/// The saving refusal offers both answers.
+const CHANGED_BOTH: &str = "The vault's files were changed outside Ferrum. Review them first: confirm the changes or restore the confirmed settings.";
+
+impl Fx {
+    fn restore(&mut self, seen: &str) -> Result<Outcome, Failure> {
+        self.run(Command::RestoreSettings { seen: seen.into() })
+    }
+
+    /// Restore what the snapshot shows.
+    fn restore_shown(&mut self) -> Result<Outcome, Failure> {
+        let d = self.drift();
+        self.restore(&seal::drift_digest(&d))
+    }
+
+    /// [`Fx::drift`] when a file may not read (`Load` then fails, and still sends its snapshot).
+    fn drift_any(&mut self) -> Vec<Drift> {
+        let _ = self.run(Command::Load);
+        self.last.as_ref().expect("a snapshot").drift.clone()
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.last.as_ref().expect("a snapshot").notices.clone()
+    }
+
+    /// The names in `discarded/` (none when it is not there).
+    fn discarded(&self) -> Vec<String> {
+        let mut v: Vec<String> = match std::fs::read_dir(self.root().join("discarded")) {
+            Ok(rd) => rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(),
+            Err(_) => Vec::new(),
+        };
+        v.sort();
+        v
+    }
+
+    /// Another window: a second service on the same directory (its vault locked).
+    fn second(&self) -> Fx {
+        let (s, rx) = Service::start(Fx::config(&self.cfg, &self.ks), Arc::new(|| {}));
+        let mut f = Fx { _d: tempfile::tempdir().unwrap(), cfg: self.cfg.clone(), ks: self.ks.clone(), s, rx, last: None };
+        f.run(Command::Load).unwrap();
+        f
+    }
+}
+
+#[test]
+fn restore_writes_the_confirmed_values_back() {
+    let mut r = rig();
+    r.f.run(save_i("catalogs/catalog/tst", &PAIR)).unwrap();
+    let (a, b) = (base_of(&r.a.origin()), base_of(&r.b.origin()));
+    let moved = format!("{}/p/catalog/stage", r.b.origin());
+    let mut extra = catalogs(&r.b.origin());
+    extra.name = "extra".into();
+    r.f.edit_files(|c| {
+        let t = c.template_mut("catalogs").unwrap();
+        t.base_url = b.clone();
+        t.fixed_headers.insert("X-Added".into(), "1".into());
+        c.instance_mut(&reference(STAGE)).unwrap().base_url = Some(moved.clone());
+        let _ = c.remove_instance(&reference("catalogs/catalog/tst"));
+        c.add_template(extra).unwrap();
+    });
+    r.f.edit_folders(|f| f.set_on("/x", "catalogs", true));
+    let d = r.f.drift();
+    assert!(d.iter().any(|x| x.changed), "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.drift().is_empty(), "{:#?}", r.f.drift());
+    let files = r.f.files();
+    let t = files.template("catalogs").unwrap();
+    assert_eq!(t.base_url, a, "the confirmed base");
+    assert!(!t.fixed_headers.contains_key("X-Added"), "{:?}", t.fixed_headers);
+    assert_eq!(files.instance(&reference(STAGE)).unwrap().base_url, None, "the instance's confirmed base");
+    assert!(files.instance(&reference("catalogs/catalog/tst")).is_some(), "the removed instance is written back");
+    assert!(files.template("extra").is_none(), "an entry only in the files is removed");
+    assert!(!r.f.folders().is_on("/x", "catalogs"), "the switch added outside is gone");
+    assert_eq!(r.f.notices().last().map(String::as_str), Some(RESTORED));
+    passed(r.f.test(STAGE));
+    assert_eq!(r.a.requests().len(), 1);
+    assert!(r.b.requests().is_empty(), "b got nothing");
+}
+
+#[test]
+fn restore_never_turns_a_switch_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    // another window turned it off while this one had the vault open: no row says so
+    r.f.edit_folders(|f| f.set_on("/w", "catalogs", false));
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let d = r.f.drift();
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "the copy still says on");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.folders().is_on("/w", "catalogs"), "{:?}", r.f.folders());
+    assert!(!r.f.effective().1.is_on("/w", "catalogs"));
+    assert!(r.f.drift().is_empty());
+}
+
+#[test]
+fn restore_writes_back_a_grant_its_row_listed() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let (w, g) = (row(&d, "folder \"/w\": catalogs switch").clone(), row(&d, "folder \"/w\": read grant catalogs/*/stage").clone());
+    f.confirm_ticked(&d, &[&w, &g]).unwrap();
+    assert_eq!(f.copy().folders["/w"].grants, ["catalogs/*/stage"]);
+    f.edit_folders(|x| {
+        x.0.get_mut("/w").unwrap().reads.clear();
+    });
+    let d = f.drift();
+    let gone = row(&d, "folder \"/w\": read grant catalogs/*/stage");
+    assert_eq!((gone.was.as_str(), gone.now.as_str(), gone.changed), ("allow", "(none)", true));
+    f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = f.folders();
+    assert_eq!(files.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "{files:?}");
+    assert!(files.is_on("/w", "catalogs"));
+    assert_eq!(f.effective().1.read_grant("/w", &reference(STAGE)), Some(Reads::Allow)); // (a grant covers the instances it was given for; was f.effective().1.0["/w"].reads.get("catalogs/*/stage"): the model now holds the covered references, not the pattern)
+    assert!(f.drift().is_empty());
+}
+
+#[test]
+fn restore_keeps_what_is_not_sealed() {
+    use ferrum_vault::model::{FieldInfo, OpenApiRef};
+    let mut r = rig();
+    passed(r.f.test(STAGE));
+    let fields = r.f.files().instance(&reference(STAGE)).unwrap().fields_set.clone();
+    assert_eq!(fields.len(), 2);
+    let (h1, h2) = ("ab".repeat(32), "cd".repeat(32));
+    r.f.edit_files(|c| {
+        let o = OpenApiRef { source: "https://docs.example/openapi.json".into(), fetched: Some("2026-12-01".into()), sha256: Some(h1.clone()), operations: Some(7), extra: serde_json::Map::new() };
+        c.template_mut("catalogs").unwrap().openapi = Some(o);
+    });
+    r.f.confirm_shown();
+    r.f.edit_files(|c| {
+        let t = c.template_mut("catalogs").unwrap();
+        t.limits.per_second = 3;
+        let o = t.openapi.as_mut().unwrap();
+        o.fetched = Some("2026-12-05".into());
+        o.operations = Some(9);
+        t.notes = "edited".into();
+        let i = c.instance_mut(&reference(STAGE)).unwrap();
+        i.fields_set.clear();
+        i.fields_set.insert("bogus".into(), FieldInfo { len: 1, changed: "2000-01-01".into() });
+    });
+    let lt = r.f.files().instance(&reference(STAGE)).unwrap().last_test.clone();
+    assert!(lt.is_some());
+    r.f.restore_shown().unwrap();
+    let files = r.f.files();
+    let t = files.template("catalogs").unwrap();
+    assert_eq!(t.limits.per_second, 3, "limits are kept from the files");
+    let o = t.openapi.clone().unwrap();
+    assert_eq!((o.fetched.as_deref(), o.operations), (Some("2026-12-05"), Some(9)), "the dates and counts of the confirmed document");
+    assert_eq!(t.notes, "Call stage first.");
+    let i = files.instance(&reference(STAGE)).unwrap();
+    assert_eq!(i.last_test, lt, "the last test is kept");
+    assert_eq!(i.fields_set, fields, "rebuilt from vault.bin");
+    // a document that is not the confirmed one: its date and count are not kept
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().openapi.as_mut().unwrap().sha256 = Some(h2.clone()));
+    r.f.restore_shown().unwrap();
+    let o = r.f.files().template("catalogs").unwrap().openapi.clone().unwrap();
+    assert_eq!((o.sha256, o.fetched, o.operations), (Some(h1), None, None));
+    assert!(r.f.drift().is_empty());
+}
+
+#[test]
+fn restore_is_bound_to_the_list_shown() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "one".into());
+    let shown = seal::drift_digest(&r.f.drift());
+    let b = base_of(&r.b.origin());
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().base_url = b.clone());
+    let path = r.f.root().join("connections.json");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(r.f.restore(&shown).unwrap_err().message, STALE);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "the files are untouched");
+    assert!(!r.f.root().join("discarded").exists(), "nothing was moved");
+}
+
+#[test]
+fn restore_needs_the_vault_open_and_a_copy() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let shown = seal::drift_digest(&r.f.drift());
+    r.f.run(Command::Lock).unwrap();
+    assert_eq!(r.f.restore(&shown).unwrap_err().message, UNLOCK);
+    assert_eq!(r.f.files().template("catalogs").unwrap().notes, "edited");
+    // a vault written by an older version: nothing is confirmed, and its first-use review is unchanged
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let mut files = Connections::default();
+    files.add_template(catalogs(&a.origin())).unwrap();
+    files.upsert_instance(Instance::new(&reference(STAGE))).unwrap();
+    let mut f = Fx::with(Some(&files));
+    copyless_passphrase_vault(&f.root(), &stage_secrets(&stage_key(&keys)));
+    f.run(Command::Load).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let d = f.drift();
+    assert_eq!(d[0].what, CONFIRM_ONCE);
+    let e = f.restore(&seal::drift_digest(&d)).unwrap_err();
+    assert_eq!(e.message, NOTHING_CONFIRMED);
+    assert_eq!(f.drift(), d, "the first-use review is unchanged");
+    assert_eq!(f.vault().sealed(), None, "nothing sealed");
+    assert!(!f.root().join("discarded").exists());
+}
+
+#[test]
+fn restore_of_an_unreadable_file_is_bound_to_its_own_list() {
+    let mut r = rig();
+    let readable = r.f.drift();
+    std::fs::write(r.f.root().join("connections.json"), b"{not json").unwrap();
+    let d = r.f.drift_any();
+    assert!(d[0].what.starts_with("connections.json") && d[0].what.contains(seal::UNREADABLE_ROW) && d[0].changed, "{d:#?}");
+    let gone = row(&d, "catalogs: template");
+    assert!(gone.changed && gone.removes_keys, "built against an empty model: {gone:?}");
+    assert_ne!(seal::drift_digest(&d), seal::drift_digest(&readable));
+    assert!(r.f.confirm(&seal::drift_digest(&d)).is_err(), "Confirm cannot succeed");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = r.f.files();
+    assert_eq!(files.template("catalogs").unwrap().limits, ferrum_vault::model::Limits::default(), "the default limits");
+    assert!(files.instance(&reference(STAGE)).is_some());
+    assert!(r.f.drift().is_empty(), "{:#?}", r.f.drift());
+    assert!(r.f.keyed().contains(STAGE), "no key is removed");
+}
+
+#[test]
+fn restore_with_an_unreadable_folders_file_turns_nothing_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    std::fs::write(r.f.root().join("folders.json"), b"[1, 2").unwrap();
+    let d = r.f.drift_any();
+    assert!(d[0].what.starts_with("folders.json") && d[0].what.contains(seal::UNREADABLE_ROW) && d[0].changed, "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    let folders = r.f.folders();
+    assert!(!folders.is_on("/w", "catalogs"), "{folders:?}");
+    assert!(folders.0.values().all(|x| x.on.is_empty() && x.reads.is_empty()), "{folders:?}");
+    assert!(!r.f.effective().1.is_on("/w", "catalogs"));
+    // at the next open the copy follows the file, and the view says so
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders.is_empty(), "{:?}", r.f.copy().folders);
+    assert!(r.f.notices().iter().any(|n| n == "catalogs is no longer on for /w."), "{:?}", r.f.notices()); // (the adoption sentence is true whoever wrote the off)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_huge_or_special_file_is_moved_aside_not_read() {
+    use std::os::unix::fs::MetadataExt;
+    let mut r = rig();
+    let root = r.f.root();
+    let big = root.join("connections.json");
+    std::fs::OpenOptions::new().write(true).truncate(true).open(&big).unwrap().set_len(40 << 20).unwrap();
+    let ino = std::fs::metadata(&big).unwrap().ino();
+    let fifo = root.join("folders.json");
+    let _ = std::fs::remove_file(&fifo);
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path; mkfifo has no other precondition.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let d = r.f.drift_any();
+    assert!(d.iter().filter(|x| x.what.contains(seal::UNREADABLE_ROW)).count() == 2, "{d:#?}");
+    let t0 = std::time::Instant::now();
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    let names = r.f.discarded();
+    let moved: Vec<&String> = names.iter().filter(|n| n.starts_with("connections-")).collect();
+    assert_eq!(moved.len(), 1, "{names:?}");
+    let m = std::fs::symlink_metadata(root.join("discarded").join(moved[0])).unwrap();
+    assert_eq!((m.ino(), m.len()), (ino, 40 << 20), "moved, not copied");
+    let fifo_moved: Vec<&String> = names.iter().filter(|n| n.starts_with("folders-")).collect(); // (anything at the name is moved aside by rename, never removed)
+    assert!(fifo_moved.len() == 1 && std::os::unix::fs::FileTypeExt::is_fifo(&std::fs::symlink_metadata(root.join("discarded").join(fifo_moved[0])).unwrap().file_type()), "the FIFO is moved, not opened: {names:?}");
+    assert!(r.f.notices().iter().any(|n| n.contains("folders.json") && n.contains("not a regular file")), "{:?}", r.f.notices());
+    assert!(std::fs::symlink_metadata(&fifo).unwrap().is_file(), "folders.json is a file again");
+    assert!(r.f.drift().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_backs_up_by_moving_and_keeps_five() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let disc = r.f.root().join("discarded");
+    let planted = "connections-99999999-999999-0.json";
+    test_discard_stamp(&r.f.root(), Some("20261206-120000")); // (all seven Restores in one second, every run)
+    let mut written: Vec<String> = Vec::new();
+    for i in 0..7 {
+        if i == 6 {
+            std::fs::write(disc.join(planted), b"{}").unwrap();
+        }
+        let before = r.f.discarded();
+        r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "x".repeat(i + 1));
+        r.f.restore_shown().unwrap();
+        let new: Vec<String> = r.f.discarded().into_iter().filter(|n| n.starts_with("connections-") && !before.contains(n)).collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        written.push(new[0].clone());
+    }
+    let distinct: std::collections::BTreeSet<&String> = written.iter().collect();
+    assert_eq!(distinct.len(), 7, "{written:?}");
+    let names = r.f.discarded();
+    let mut kept: Vec<String> = names.iter().filter(|n| n.starts_with("connections-") && n.as_str() != planted).cloned().collect();
+    kept.sort();
+    let mut newest: Vec<String> = written[2..].to_vec();
+    newest.sort();
+    assert_eq!(kept, newest, "the newest five of Restore's own are kept");
+    assert!(names.iter().any(|n| n == planted), "a name Restore did not write is not counted");
+    assert_eq!(names.iter().filter(|n| n.starts_with("folders-")).count(), 5, "{names:?}");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&disc), 0o700);
+    for n in names.iter().filter(|n| n.as_str() != planted) {
+        assert_eq!(mode(&disc.join(n)), 0o600, "{n}");
+    }
+    test_discard_stamp(&r.f.root(), None); // (the clock again)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_discarded_folder_is_refused() {
+    let mut r = rig();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), r.f.root().join("discarded")).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let path = r.f.root().join("connections.json");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(r.f.restore_shown().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written");
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0, "nothing moved through the link");
+    // a file at that name is refused the same way
+    std::fs::remove_file(r.f.root().join("discarded")).unwrap();
+    std::fs::write(r.f.root().join("discarded"), b"x").unwrap();
+    assert!(r.f.restore_shown().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written");
+}
+
+#[test]
+fn restore_says_what_it_could_not_restore() {
+    let ca_dir = tempfile::tempdir().unwrap();
+    let ca = ca_dir.path().join("ca.pem");
+    std::fs::write(&ca, b"the CA the user confirmed").unwrap();
+    let mut r = rig_with(|t| t.ca_file = Some(ca.display().to_string()));
+    std::fs::write(&ca, b"the CA an attacker put there").unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    r.f.restore_shown().unwrap();
+    assert_eq!(r.f.notices().last().cloned(), Some(restored_part(1)));
+    let d = r.f.drift();
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert_eq!(d[0].what, "catalogs: CA file content");
+    assert_eq!(r.f.files().template("catalogs").unwrap().notes, "Call stage first.");
+}
+
+#[test]
+fn restore_never_changes_a_key_or_an_openapi_file() {
+    use ferrum_vault::secret::SecretSource;
+    let mut r = rig();
+    let doc = r.f.root().join("openapi").join("catalogs.json");
+    std::fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    std::fs::write(&doc, b"{\"kept\": true}").unwrap();
+    let vault = r.f.root().join(VAULT_FILE);
+    let (bytes, generation) = (std::fs::read(&vault).unwrap(), r.f.vault().generation());
+    r.f.edit_files(|c| {
+        let _ = c.remove_instance(&reference(STAGE));
+    });
+    r.f.restore_shown().unwrap();
+    assert_eq!(std::fs::read(&vault).unwrap(), bytes, "vault.bin is not written");
+    assert_eq!(r.f.vault().generation(), generation);
+    assert_eq!(std::fs::read(&doc).unwrap(), b"{\"kept\": true}");
+    assert!(r.f.keyed().contains(STAGE));
+}
+
+#[test]
+fn a_switch_turned_off_in_another_window_is_adopted_at_open() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(folder("catalogs", false)).unwrap();
+    assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "the copy follows at the next open");
+    let mut b = r.f.second();
+    b.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders.get("/w").is_none_or(|x| x.on.is_empty()), "{:?}", r.f.copy().folders);
+    assert!(b.notices().iter().any(|n| n == "catalogs is no longer on for /w."), "{:?}", b.notices()); // (the adoption sentence is true whoever wrote the off)
+    // the window that turned it off says nothing of it
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum") || n.contains("no longer on")), "{:?}", r.f.notices()); // (the adoption sentence changed)
+}
+
+fn hub_fetch(f: &mut Fx, args: serde_json::Value) -> HubReply {
+    let call = match ferrum_vault::hub::route(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": args}})) {
+        ferrum_vault::hub::Route::Call { call, .. } => call,
+        other => panic!("not a call: {other:?}"),
+    };
+    let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
+    match f.run(Command::HubCall(Box::new(c))) {
+        Ok(Outcome::Hub(h)) => h,
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn a_form_and_a_card_across_a_restore() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let card = match hub_fetch(&mut r.f, serde_json::json!({"connection": STAGE, "method": "POST", "path": "/echo"})) {
+        HubReply::NeedsCard(c) => c,
+        o => panic!("{o:?}"),
+    };
+    let evil = format!("{}/p/catalog/stage", r.b.origin());
+    r.f.edit_files(|c| c.instance_mut(&reference(STAGE)).unwrap().base_url = Some(evil.clone()));
+    let d = r.f.drift();
+    let i = r.f.last.as_ref().unwrap().connections.instance(&reference(STAGE)).unwrap().clone();
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    let based_on = Some(seal::instance_digest(&i));
+    let out = r.f.run(Command::SaveInstance { instance: i, based_on, secrets: Vec::new(), keep_previous: false, seen: None, test_first: false });
+    assert_eq!(refused(out), FORM_STALE);
+    match r.f.run(Command::HubDecide { call: card.call, decision: CardDecision::AllowOnce }) {
+        Ok(Outcome::Hub(HubReply::Result(_))) => {}
+        o => panic!("{o:?}"),
+    }
+    let got: Vec<String> = r.a.requests().iter().map(|q| q.target.clone()).collect();
+    assert_eq!(got, ["/p/catalog/stage/echo"]);
+    assert!(r.b.requests().is_empty(), "b got nothing");
+}
+
+#[test]
+fn the_saving_refusal_offers_both_answers() {
+    let mut r = rig();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let mut towns = catalogs(&r.a.origin());
+    towns.name = "towns".into();
+    assert_eq!(refused(r.f.run(save_t(towns))), CHANGED_BOTH);
+    assert_eq!(ferrum_vault::service::CHANGED, CHANGED_BOTH);
+}
+
+
+#[cfg(unix)]
+#[test]
+fn a_directory_at_either_file_is_moved_aside_whole() {
+    for file in ["folders.json", "connections.json"] {
+        let mut r = rig();
+        r.f.run(folder("catalogs", true)).unwrap();
+        let path = r.f.root().join(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        let d = r.f.drift_any();
+        assert!(d[0].what.starts_with(file), "{d:#?}");
+        r.f.restore(&seal::drift_digest(&d)).unwrap_or_else(|e| panic!("{file}: {}", e.message));
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file(), "{file} is a file again");
+        let kind = file.trim_end_matches(".json");
+        let moved: Vec<String> = r.f.discarded().into_iter().filter(|n| n.starts_with(&format!("{kind}-"))).collect();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!(std::fs::read(r.f.root().join("discarded").join(&moved[0]).join("inside")).unwrap(), b"x", "moved whole");
+        assert!(r.f.files().template("catalogs").is_some());
+        assert!(r.f.drift().is_empty(), "{file}: {:#?}", r.f.drift());
+    }
+}
+
+#[test]
+fn a_failed_second_move_leaves_both_files_in_place() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let (conns, folders) = (std::fs::read(root.join("connections.json")).unwrap(), std::fs::read(root.join("folders.json")).unwrap());
+    test_fail_restore(&root, Some("move folders.json"));
+    let e = r.f.restore_shown().unwrap_err();
+    test_fail_restore(&root, None);
+    assert!(e.message.contains("Nothing was changed"), "{}", e.message);
+    assert_eq!(std::fs::read(root.join("connections.json")).unwrap(), conns, "connections.json is back in its place");
+    assert_eq!(std::fs::read(root.join("folders.json")).unwrap(), folders);
+    assert!(r.f.discarded().is_empty(), "{:?}", r.f.discarded());
+    assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)), "{:?}", r.f.notices());
+    assert!(std::fs::read_dir(&root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().contains(".restore")), "no temporary file is left");
+}
+
+#[test]
+fn a_failed_write_says_what_happened_and_never_restored() {
+    // (a regular file is backed up by a link and replaced in one rename, so a failed place leaves it where it was)
+    for (step, written, kept) in [("place connections.json", None, ["connections.json", "folders.json"]), ("place folders.json", Some("connections.json"), ["folders.json", "folders.json"])] { // (the files kept in place, not missing)
+        let mut r = rig();
+        r.f.run(folder("catalogs", true)).unwrap();
+        r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+        let root = r.f.root();
+        let before: Vec<Vec<u8>> = kept.iter().map(|f| std::fs::read(root.join(f)).unwrap()).collect();
+        test_fail_restore(&root, Some(step));
+        let e = r.f.restore_shown().unwrap_err();
+        test_fail_restore(&root, None);
+        let m = e.message;
+        assert!(!m.contains(RESTORED), "{m}");
+        if let Some(w) = written {
+            assert!(m.contains(&format!("{w} was written")), "{m}");
+        }
+        assert!(m.contains(&format!("{} could not be written", kept[0])), "{m}");
+        for n in r.f.discarded() {
+            assert!(m.contains(&n), "names {n}: {m}");
+        }
+        assert_eq!(r.f.discarded().len(), usize::from(written.is_some()), "{:?}", r.f.discarded()); // (a backup only of the file that was written)
+        for (f, b) in kept.iter().zip(&before) { // (as above)
+            assert_eq!(&std::fs::read(root.join(f)).unwrap(), b, "{f} is as it was"); // (as above)
+        }
+        if written.is_none() { // (as above)
+            assert!(m.ends_with("Nothing was changed."), "{m}"); // (as above)
+        } // (as above)
+        assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)), "{:?}", r.f.notices());
+        // the next snapshot is true: what is on disk now
+        let snap = r.f.last.clone().unwrap();
+        assert!(snap.folders.is_on("/w", "catalogs"), "{:?}", snap.folders); // (folders.json is still in place)
+        // and the switch is not taken out of the copy at the next open
+        r.f.restart();
+        r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+        assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "{:?}", r.f.copy().folders);
+        assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum") || n.contains("no longer on")), "{:?}", r.f.notices()); // (the adoption sentence changed)
+    }
+}
+
+#[test]
+fn a_crash_before_the_files_are_placed_changes_nothing_or_turns_nothing_off() {
+    // the temporaries cannot be written: nothing is moved
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let conns = std::fs::read(root.join("connections.json")).unwrap();
+    test_fail_restore(&root, Some("temporaries"));
+    let e = r.f.restore_shown().unwrap_err();
+    test_fail_restore(&root, None);
+    assert!(e.message.contains("Nothing was changed"), "{}", e.message);
+    assert_eq!(std::fs::read(root.join("connections.json")).unwrap(), conns);
+    assert!(r.f.discarded().is_empty());
+    // folders.json gone (a crash after the moves): the copy keeps its switch at the next open
+    std::fs::remove_file(root.join("folders.json")).unwrap();
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders["/w"].on.iter().any(|t| t == "catalogs"), "a missing folders.json is not an off");
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum") || n.contains("no longer on")), "{:?}", r.f.notices()); // (the adoption sentence changed)
+    assert!(!r.f.effective().1.is_on("/w", "catalogs"), "and the switch is off for agents");
+}
+
+#[test]
+fn a_copyless_vault_with_an_unreadable_folders_file_names_the_file() {
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let mut files = Connections::default();
+    files.add_template(catalogs(&a.origin())).unwrap();
+    files.upsert_instance(Instance::new(&reference(STAGE))).unwrap();
+    let mut f = Fx::with(Some(&files));
+    copyless_passphrase_vault(&f.root(), &stage_secrets(&stage_key(&keys)));
+    std::fs::write(f.root().join("folders.json"), b"[1, 2").unwrap();
+    let _ = f.run(Command::Load);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    // Confirm, and a save that writes folders.json, are refused with the file's own sentence
+    let sentence = |m: &str| m.starts_with("folders.json could not be read") && m.ends_with("Fix or remove the file.");
+    let d = f.drift_any();
+    let e = f.confirm(&seal::drift_digest(&d)).unwrap_err();
+    assert!(sentence(&e.message), "{}", e.message);
+    assert_eq!(f.vault().sealed(), None);
+    // a save that does not write folders.json works as before this task
+    let mut towns = catalogs(&a.origin());
+    towns.name = "towns".into();
+    let out = f.run(save_t(towns));
+    assert!(!matches!(&out, Err(e) if e.message == CHANGED_BOTH), "{out:?}");
+    assert_eq!(std::fs::read(f.root().join("folders.json")).unwrap(), b"[1, 2", "left as it is");
+}
+
+#[test]
+fn an_unreadable_connections_file_tells_agents_the_connection_changed() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let list = |f: &mut Fx| {
+        let call = match ferrum_vault::hub::route(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_connections", "arguments": {"project": "catalog"}}})) {
+            ferrum_vault::hub::Route::Call { call, .. } => call,
+            other => panic!("{other:?}"),
+        };
+        let c = HubCall { chat: "chat-1".into(), who: "Claude Code".into(), turn: 1, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call }; // (every call states its window; an editor window here)
+        match f.run(Command::HubCall(Box::new(c))) {
+            Ok(Outcome::Hub(HubReply::Result(v))) => v,
+            o => panic!("{o:?}"),
+        }
+    };
+    let row = |v: &serde_json::Value| v["instances"].as_array().unwrap().iter().find(|i| i["connection"] == STAGE).cloned().unwrap();
+    assert_eq!(row(&list(&mut r.f))["ready"], serde_json::json!(true));
+    std::fs::write(r.f.root().join("connections.json"), b"{not json").unwrap();
+    let v = row(&list(&mut r.f));
+    assert_eq!((v["ready"].clone(), v["why"].clone()), (serde_json::json!(false), serde_json::json!("it changed since you last confirmed it")));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_waits_for_the_removals_still_waiting_for_vault_bin() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(folder("catalogs", false)).unwrap();
+    // the vault's write at the open fails: a link planted at its lock file
+    let lock = r.f.root().join(ferrum_vault::vault_file::LOCK_FILE);
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(r.f.root().join("elsewhere"), &lock).unwrap();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let path = r.f.root().join("connections.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let e = r.f.restore_shown().unwrap_err();
+    assert!(e.message.starts_with("Changes made while the vault was locked are not written yet"), "{}", e.message);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(r.f.discarded().is_empty());
+    let _ = std::fs::remove_file(&lock);
+}
+
+
+/// The sentence of the switches Restore could not write back (`folders.json` missing).
+fn left_off(switches: usize) -> String { // (read grants are written back by their own rows; only switches are counted)
+    if switches == 1 { "1 folder switch was not restored because folders.json was missing or could not be read. Turn it on again in the Vault view.".to_string() } else { format!("{switches} folder switches were not restored because folders.json was missing or could not be read. Turn them on again in the Vault view.") } // (the sentence is true for an unreadable file too)
+}
+
+/// An unreadable `folders.json` is restored as a missing one is:
+/// nothing is read from it, no switch is written (a switch has no row) and every read grant of
+/// the copy is written back (each has its own row, "allow → (none)"); the notice counts the
+/// switch left off, and the list has no grant row left.
+#[test]
+fn restore_of_an_unreadable_folders_file_writes_the_grants_back() {
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let (w, g) = (row(&d, "folder \"/w\": catalogs switch").clone(), row(&d, "folder \"/w\": read grant catalogs/*/stage").clone());
+    f.confirm_ticked(&d, &[&w, &g]).unwrap();
+    std::fs::write(f.root().join("folders.json"), b"[1,").unwrap();
+    let d = f.drift_any();
+    assert!(d[0].what == format!("folders.json {}", seal::UNREADABLE_ROW) && d[0].changed, "{d:#?}");
+    assert!(row(&d, "folder \"/w\": read grant catalogs/*/stage").changed, "the grant has its own row");
+    f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = f.folders();
+    assert_eq!(files.0.get("/w").and_then(|x| x.reads.get("catalogs/*/stage")), Some(&Reads::Allow), "written back by its row: {files:?}");
+    assert!(!files.is_on("/w", "catalogs"), "the switch has no row: written off");
+    let notices = f.notices();
+    assert_eq!(notices.iter().filter(|n| n.contains("not restored")).cloned().collect::<Vec<_>>(), [left_off(1)], "{notices:?}");
+    let d = f.drift();
+    assert!(!d.iter().any(|r| r.what.contains(": read grant ")), "no grant row is left: {d:#?}");
+}
+
+/// A regular file is never missing during a Restore: the backup is a hard link of it, and the
+/// new file replaces it in one rename.
+#[cfg(unix)]
+#[test]
+fn the_live_file_never_goes_missing_and_its_backup_is_the_old_file() {
+    use std::os::unix::fs::MetadataExt;
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let (ino, bytes) = (std::fs::metadata(root.join("connections.json")).unwrap().ino(), std::fs::read(root.join("connections.json")).unwrap());
+    r.f.restore_shown().unwrap();
+    let names = r.f.discarded();
+    let backup = names.iter().find(|n| n.starts_with("connections-")).expect("a backup");
+    let m = std::fs::metadata(root.join("discarded").join(backup)).unwrap();
+    assert_eq!(m.ino(), ino, "the backup is the old file itself");
+    assert_eq!(std::fs::read(root.join("discarded").join(backup)).unwrap(), bytes);
+    assert_ne!(std::fs::metadata(root.join("connections.json")).unwrap().ino(), ino, "a new file in its place");
+}
+
+/// Something that is not a regular file is moved aside; when the new file cannot be placed, it
+/// is put back where it was.
+#[cfg(unix)]
+#[test]
+fn a_failed_place_puts_a_moved_entry_back() {
+    for (file, step, nothing) in [("connections.json", "place connections.json", true), ("folders.json", "place folders.json", false)] {
+        let mut r = rig();
+        r.f.run(folder("catalogs", true)).unwrap();
+        let root = r.f.root();
+        let path = root.join(file);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        let d = r.f.drift_any();
+        test_fail_restore(&root, Some(step));
+        let e = r.f.restore(&seal::drift_digest(&d)).unwrap_err();
+        test_fail_restore(&root, None);
+        assert_eq!(std::fs::read(path.join("inside")).unwrap(), b"x", "{file} is back where it was: {}", e.message);
+        assert!(!r.f.discarded().iter().any(|n| n.starts_with(file.trim_end_matches(".json"))), "{:?}", r.f.discarded());
+        assert_eq!(e.message.ends_with("Nothing was changed."), nothing, "{}", e.message);
+    }
+}
+
+/// An entry made at the name between the move and the place (an agent): the place fails, the
+/// moved entry cannot go back, and the refusal says where it is.
+#[cfg(unix)]
+#[test]
+fn an_entry_planted_between_the_move_and_the_place_is_reported() {
+    let mut r = rig();
+    let root = r.f.root();
+    let path = root.join("connections.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("inside"), b"x").unwrap();
+    let d = r.f.drift_any();
+    test_fail_restore(&root, Some("plant connections.json"));
+    let e = r.f.restore(&seal::drift_digest(&d)).unwrap_err();
+    test_fail_restore(&root, None);
+    let moved: Vec<String> = r.f.discarded().into_iter().filter(|n| n.starts_with("connections-")).collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(std::fs::read(root.join("discarded").join(&moved[0]).join("inside")).unwrap(), b"x");
+    assert!(e.message.contains("connections.json could not be written") && e.message.contains(&moved[0]), "{}", e.message);
+    assert!(!r.f.notices().iter().any(|n| n.starts_with(RESTORED)));
+}
+
+/// `folders.json` missing (a stopped Restore, or removed): the list says so; Restore writes no
+/// switch and no grant (nothing on from the copy alone) and says how many it left off; the next
+/// open's sentence is true; a second Restore has nothing to do.
+#[test]
+fn a_missing_folders_file_is_listed_and_restore_says_what_it_left_off() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    std::fs::remove_file(r.f.root().join("folders.json")).unwrap();
+    let d = r.f.drift();
+    let missing = row(&d, &format!("folders.json {}", seal::MISSING_ROW));
+    assert!(missing.changed, "{missing:?}");
+    assert_eq!(missing.now, "1 folder switches and 0 read grants are off");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.notices().iter().any(|n| *n == left_off(1)), "{:?}", r.f.notices()); // (only switches are counted)
+    assert!(!r.f.folders().is_on("/w", "catalogs"));
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(!r.f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", r.f.notices());
+    assert!(r.f.copy().folders.get("/w").is_none_or(|x| x.on.is_empty()), "the copy and the file agree: {:?}", r.f.copy().folders);
+    assert!(!r.f.folders().is_on("/w", "catalogs"));
+    let d = r.f.drift();
+    assert!(d.is_empty(), "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(r.f.drift().is_empty());
+    // // (a read grant has its own row: the first Restore writes it back)
+    let (mut f, _a) = copyless_with_switches();
+    let d = f.drift();
+    let (w, g) = (row(&d, "folder \"/w\": catalogs switch").clone(), row(&d, "folder \"/w\": read grant catalogs/*/stage").clone());
+    f.confirm_ticked(&d, &[&w, &g]).unwrap();
+    std::fs::remove_file(f.root().join("folders.json")).unwrap();
+    let d = f.drift();
+    assert_eq!(row(&d, &format!("folders.json {}", seal::MISSING_ROW)).now, "1 folder switches and 1 read grants are off", "the fact before either answer");
+    assert!(row(&d, "folder \"/w\": read grant catalogs/*/stage").changed);
+    f.restore(&seal::drift_digest(&d)).unwrap();
+    let files = f.folders();
+    assert_eq!(files.0["/w"].reads.get("catalogs/*/stage"), Some(&Reads::Allow), "written back by its row: {files:?}");
+    assert!(!files.is_on("/w", "catalogs"), "the switch has no row: written off");
+    assert_eq!(f.effective().1.read_grant("/w", &reference(STAGE)), Some(Reads::Allow)); // (a grant covers the instances it was given for; was f.effective().1.0["/w"].reads.get("catalogs/*/stage"): the model now holds the covered references, not the pattern)
+    let notices = f.notices();
+    assert_eq!(notices.iter().filter(|n| n.contains("were not restored") || n.contains("was not restored")).cloned().collect::<Vec<_>>(), [left_off(1)], "{notices:?}");
+    assert!(notices.iter().any(|n| n == RESTORED), "nothing left to review: {notices:?}");
+    assert!(f.drift().is_empty(), "{:#?}", f.drift());
+    f.restart();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(!f.notices().iter().any(|n| n.contains("outside Ferrum")), "{:?}", f.notices());
+    assert!(f.notices().iter().any(|n| n == "catalogs is no longer on for /w."), "{:?}", f.notices());
+    assert!(f.drift().is_empty(), "{:#?}", f.drift());
+}
+
+/// A Restore stopped right after its backups (a kill): on Unix both live files are still in
+/// their places with their old bytes, and each backup is the old file itself.
+#[cfg(unix)]
+#[test]
+fn a_restore_stopped_after_the_backups_leaves_both_files_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let old: Vec<(u64, Vec<u8>)> = ["connections.json", "folders.json"].iter().map(|f| (std::fs::metadata(root.join(f)).unwrap().ino(), std::fs::read(root.join(f)).unwrap())).collect();
+    test_fail_restore(&root, Some("stop after backups"));
+    let _ = r.f.restore_shown();
+    test_fail_restore(&root, None);
+    for (f, (ino, bytes)) in ["connections.json", "folders.json"].iter().zip(&old) {
+        assert_eq!(&std::fs::read(root.join(f)).unwrap_or_else(|e| panic!("{f} is missing: {e}")), bytes, "{f}");
+        let kind = f.trim_end_matches(".json");
+        let backup = r.f.discarded().into_iter().find(|n| n.starts_with(&format!("{kind}-"))).unwrap_or_else(|| panic!("a backup of {f}"));
+        assert_eq!(std::fs::metadata(root.join("discarded").join(backup)).unwrap().ino(), *ino, "{f}: the backup is the old file");
+    }
+}
+
+/// Where a hard link cannot be made (another device, a file system without links), that file is
+/// moved aside and placed instead: Restore still works.
+#[test]
+fn a_file_that_cannot_be_linked_is_moved_aside_instead() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    let root = r.f.root();
+    let old = std::fs::read(root.join("connections.json")).unwrap();
+    test_fail_restore(&root, Some("link connections.json"));
+    let out = r.f.restore_shown();
+    test_fail_restore(&root, None);
+    out.unwrap();
+    let backup = r.f.discarded().into_iter().find(|n| n.starts_with("connections-")).expect("a backup");
+    assert_eq!(std::fs::read(root.join("discarded").join(backup)).unwrap(), old);
+    assert_eq!(r.f.files().template("catalogs").unwrap().notes, "Call stage first.");
+    assert!(r.f.drift().is_empty());
+}
+
+// ------------------------------------------------- a moved base keeps no previous keys
+
+/// Restore Previous Keys refused: stored for another address (the
+/// two cases told apart, the connections named).
+fn prev_elsewhere(refs: &str) -> String {
+    format!("These previous keys were stored for another address and were not restored: {refs}.")
+}
+
+/// ... or stored before the address was recorded (an older vault).
+fn prev_unrecorded(refs: &str) -> String {
+    format!("These previous keys were stored before Ferrum recorded where they belong (an older vault) and were not restored: {refs}. Rotate the key again or forget the previous keys.")
+}
+const K1: &str = "pk-zq7canary-41-0123456789";
+const K2: &str = "pk-zq7canary-42-0123456789";
+const K3: &str = "pk-zq7canary-43-0123456789";
+/// A base whose address holds the port variable and the project.
+const BY_PORT: &str = "http://127.0.0.1:{port}/p/{project}/{env}";
+
+fn token_of(r: &str) -> ferrum_vault::secret::SecretId {
+    ferrum_vault::secret::SecretId::conn(&reference(r), "token")
+}
+
+impl Fx {
+    /// `by_var(base)` sealed; `r` keyed K1 with `vars` (no switch, no grant).
+    fn key_one(&mut self, base: &str, r: &str, vars: &[(&str, &str)]) {
+        if self.files().template("catalogs").is_none() {
+            self.run(save_t(by_var(base))).unwrap();
+        }
+        let mut i = Instance::new(&reference(r));
+        i.vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.run(Command::SaveInstance { instance: i, based_on: None, secrets: vec![("token".into(), sv(K1))], keep_previous: false, seen: None, test_first: false }).unwrap();
+    }
+
+    /// The current and the previous value of `r`'s token.
+    fn token(&self, r: &str) -> (Option<String>, Option<String>) {
+        let v = self.vault();
+        let id = token_of(r);
+        (v.get(&id).map(|s| s.expose().to_string()), v.previous(&id).map(|s| s.expose().to_string()))
+    }
+
+    /// Replace Keys of stage with K2, keeping K1 as its previous value (the base unchanged).
+    fn rotate(&mut self) {
+        let secrets = vec![("token".to_string(), sv(K2))];
+        self.run(Command::SetKeys { reference: reference(STAGE), secrets, keep_previous: true, seen: None, test_first: false }).unwrap();
+        assert_eq!(self.token(STAGE), (Some(K2.into()), Some(K1.into())), "the rotation kept the previous key");
+    }
+
+    fn vault_bytes(&self) -> Vec<u8> {
+        std::fs::read(self.root().join(VAULT_FILE)).unwrap()
+    }
+
+    fn restore_all(&mut self) -> Result<Outcome, Failure> {
+        self.run(Command::RestorePrevious { template: "catalogs".into(), project: None, environment: None })
+    }
+
+    fn restored(&mut self) -> usize {
+        match self.restore_all() {
+            Ok(Outcome::Restored(n)) => n,
+            o => panic!("{o:?}"),
+        }
+    }
+}
+
+/// An import that rotates the key and moves the sealed base, by the base URL
+/// column or by a variable the base holds, keeps no previous value; Restore Previous Keys then
+/// restores nothing. The same import without the move keeps it.
+#[test]
+fn a_moved_base_keeps_no_previous_keys() {
+    for (form, header, moved) in [("column", "base_url", "http://127.0.0.1:2222/p/{project}/{env}"), ("variable", "var.port", "2222")] {
+        let mut f = Fx::passphrase();
+        f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+        // the same base: the previous value is kept (rotation, as before)
+        let same = if form == "column" { "http://127.0.0.1:1111/p/{project}/{env}" } else { "1111" };
+        let p = f.import_csv(&format!("project,env,token,{header}\ncatalog,stage,{K2},{same}\n"));
+        f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+        assert_eq!(f.token(STAGE), (Some(K2.into()), Some(K1.into())), "{form}: an import on the same address keeps the previous key");
+        // a moved base: no previous value of any field
+        let p = f.import_csv(&format!("project,env,token,{header}\ncatalog,stage,{K3},{moved}\n"));
+        assert!(p.rows[0].moves, "{form}: the row is flagged");
+        f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+        assert_eq!(f.token(STAGE), (Some(K3.into()), None), "{form}: the previous key followed the moved address");
+        assert!(!f.copy().prev_bounds.contains_key(STAGE), "{form}: {:?}", f.copy().prev_bounds);
+        assert_eq!(f.restored(), 0, "{form}");
+        assert_eq!(f.token(STAGE).0.as_deref(), Some(K3), "{form}: the key is the imported one");
+    }
+}
+
+/// Every other path that moves a sealed base forgets the previous keys of the instances it moves:
+/// an Edit of a variable the base holds, an Edit of the base URL that also replaces the key, the
+/// template's base, an environment override, a project renamed whose name is in the base. A
+/// rename that moves nothing keeps them, and Restore still finds them under the new name.
+#[test]
+fn an_edit_that_moves_a_base_forgets_previous_keys() {
+    let fresh = || {
+        let mut f = Fx::passphrase();
+        f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+        f.rotate();
+        f
+    };
+    let edit_instance = |f: &mut Fx, edit: &dyn Fn(&mut Instance), secrets: Vec<(String, SecretValue)>| {
+        let start = f.files().instance(&reference(STAGE)).unwrap().clone();
+        let mut i = start.clone();
+        edit(&mut i);
+        f.run(Command::SaveInstance { based_on: Some(seal::instance_digest(&start)), instance: i, secrets, keep_previous: true, seen: None, test_first: false }).unwrap();
+    };
+    let edit_template = |f: &mut Fx, edit: &dyn Fn(&mut Template)| {
+        let start = f.files().template("catalogs").unwrap().clone();
+        let mut t = start.clone();
+        edit(&mut t);
+        f.run(Command::SaveTemplate { based_on: Some(seal::template_digest(&start)), template: t, ca_seen: None, seen: None, replaces: Some("catalogs".into()) }).unwrap();
+    };
+
+    // control: an Edit that keeps the address keeps the previous key
+    let mut f = fresh();
+    edit_instance(&mut f, &|i| i.label = Some("Stage".into()), vec![]);
+    assert_eq!(f.token(STAGE), (Some(K2.into()), Some(K1.into())), "a label edit");
+
+    let mut f = fresh();
+    edit_instance(&mut f, &|i| _ = i.vars.insert("port".into(), "2222".into()), vec![]);
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None), "an Edit of the variable");
+
+    let mut f = fresh();
+    edit_instance(&mut f, &|i| i.base_url = Some("http://127.0.0.1:2222/p/{project}/{env}".into()), vec![("token".into(), sv(K3))]);
+    assert_eq!(f.token(STAGE), (Some(K3.into()), None), "an Edit of the base URL with a new key, Replace Keys kept");
+
+    let mut f = fresh();
+    edit_template(&mut f, &|t| t.base_url = "http://127.0.0.1:{port}/q/{project}/{env}".into());
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None), "the template's base");
+
+    let mut f = fresh();
+    edit_template(&mut f, &|t| t.environments[0].base_url = Some("http://127.0.0.1:3333/{env}".into()));
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None), "an environment override");
+
+    let mut f = fresh();
+    f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
+    assert_eq!(f.token("catalogs/borough/stage"), (Some(K2.into()), None), "a renamed project in the base");
+    assert_eq!(f.restored(), 0);
+
+    // control: a project rename the base does not hold moves nothing
+    let mut f = Fx::passphrase();
+    f.key_one("http://127.0.0.1:{port}/p/{env}", STAGE, &[("port", "1111")]);
+    f.rotate();
+    f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
+    assert_eq!(f.token("catalogs/borough/stage"), (Some(K2.into()), Some(K1.into())), "a rename that moves nothing");
+    assert_eq!(f.restored(), 1);
+    assert_eq!(f.token("catalogs/borough/stage"), (Some(K1.into()), Some(K2.into())));
+}
+
+/// Restore Previous Keys checks the address the previous keys were stored for against the
+/// instance's sealed bound now: a vault without that record (the old format) and one whose record
+/// is another address are each refused with the sentence, and nothing changes.
+#[test]
+fn restore_previous_refuses_keys_of_another_address() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.rotate();
+    let bound = match f.copy().bound(STAGE) {
+        ferrum_vault::secret::Bound::Sealed { base } => base,
+        b => panic!("{b:?}"),
+    };
+    assert_eq!(f.copy().prev_bounds.get(STAGE), Some(&bound), "recorded with the keys");
+    let set_record = |f: &Fx, to: Option<&str>| {
+        let mut v = f.vault();
+        v.edit_sealed(|s| match to {
+            Some(b) => _ = s.prev_bounds.insert(STAGE.into(), b.into()),
+            None => s.prev_bounds.clear(),
+        })
+        .unwrap();
+    };
+    let shown = "catalogs / catalog / stage";
+    for (what, record, want) in [("the old format", None, prev_unrecorded(shown)), ("another address", Some("http://127.0.0.1:2222/p/catalog/stage"), prev_elsewhere(shown))] {
+        set_record(&f, record);
+        f.run(Command::Load).unwrap();
+        let before = f.vault_bytes();
+        assert_eq!(refused(f.restore_all()), want, "{what}"); // (the sentence names the connection)
+        assert_eq!(f.vault_bytes(), before, "{what}: nothing written");
+        assert_eq!(f.token(STAGE), (Some(K2.into()), Some(K1.into())), "{what}");
+    }
+    // control: the record of the address now restores
+    set_record(&f, Some(&bound));
+    f.run(Command::Load).unwrap();
+    assert_eq!(f.restored(), 1);
+    assert_eq!(f.token(STAGE), (Some(K1.into()), Some(K2.into())));
+}
+
+/// The preview's `moves` flag is the service's own test against the copy, whatever the files
+/// held when the preview was taken (an outside edit of the variable): a row the files show as no
+/// change but the copy as a move is flagged and listed first; a row the files show as a move but
+/// the copy as none is not flagged. The other rows keep their order.
+#[test]
+fn the_preview_flags_the_rows_the_service_will_treat_as_moves() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.key_one(BY_PORT, "catalogs/other/stage", &[("port", "1111")]);
+    f.edit_files(|c| {
+        for r in [STAGE, "catalogs/other/stage"] {
+            c.instance_mut(&reference(r)).unwrap().vars.insert("port".into(), "2222".into());
+        }
+    });
+    let p = f.import_csv(&format!("project,env,token,var.port\nother,stage,{K2},1111\ncatalog,stage,{K2},2222\nthird,stage,{K2},1111\n"));
+    let shown: Vec<(String, bool, bool)> = p.rows.iter().map(|r| (r.display.clone(), r.moves, r.base_url.is_some())).collect();
+    assert_eq!(
+        shown,
+        [("catalog / stage".to_string(), true, false), ("other / stage".to_string(), false, true), ("third / stage".to_string(), false, false)],
+        "the flag follows the copy, and its rows come first"
+    );
+}
+
+
+/// The records of the previous keys are the vault's, not the caller's copy: a Confirm (whose
+/// copy is built from the files) of an outside edit that moves nothing keeps them restorable.
+#[test]
+fn a_confirm_that_moves_nothing_keeps_previous_keys_restorable() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.rotate();
+    f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited outside".into());
+    f.confirm_shown();
+    assert!(f.drift().is_empty());
+    assert!(f.copy().prev_bounds.contains_key(STAGE), "{:?}", f.copy().prev_bounds);
+    assert_eq!(f.restored(), 1);
+    assert_eq!(f.token(STAGE), (Some(K1.into()), Some(K2.into())));
+}
+
+/// The control: a Confirm of an outside edit that MOVES the base still forgets the previous keys,
+/// and the record goes.
+#[test]
+fn a_confirm_that_moves_a_base_still_forgets_previous_keys() {
+    let mut f = Fx::passphrase();
+    f.key_one(BY_PORT, STAGE, &[("port", "1111")]);
+    f.rotate();
+    f.edit_files(|c| _ = c.instance_mut(&reference(STAGE)).unwrap().vars.insert("port".into(), "2222".into()));
+    f.confirm_shown();
+    assert_eq!(f.token(STAGE), (Some(K2.into()), None));
+    assert!(f.copy().prev_bounds.is_empty(), "{:?}", f.copy().prev_bounds);
+    assert_eq!(f.restored(), 0);
+}
+
+/// A rename's renamed record wins over the vault's record of the old reference, which is swept:
+/// kept when the rename moves nothing, forgotten with the keys' previous values when it does.
+#[test]
+fn a_renamed_record_wins_and_the_old_one_is_swept() {
+    for (base, moves) in [("http://127.0.0.1:{port}/p/{env}", false), (BY_PORT, true)] {
+        let mut f = Fx::passphrase();
+        f.key_one(base, STAGE, &[("port", "1111")]);
+        f.rotate();
+        f.run(Command::RenameProject { template: "catalogs".into(), from: "catalog".into(), to: "borough".into() }).unwrap();
+        let records: Vec<String> = f.copy().prev_bounds.keys().cloned().collect();
+        if moves {
+            assert!(records.is_empty(), "{records:?}");
+            assert_eq!(f.token("catalogs/borough/stage"), (Some(K2.into()), None));
+        } else {
+            assert_eq!(records, ["catalogs/borough/stage"]);
+            assert_eq!(f.restored(), 1);
+        }
+    }
+}
+
+/// The refusal names the blocking connections (escaped, bounded: the first three, then how
+/// many more), and no address.
+#[test]
+fn the_refusal_names_the_blocking_connections_bounded() {
+    let mut f = Fx::passphrase();
+    let refs: Vec<String> = (1..=5).map(|n| format!("catalogs/p{n}/stage")).collect();
+    for r in &refs {
+        f.key_one(BY_PORT, r, &[("port", "1111")]);
+        let secrets = vec![("token".to_string(), sv(K2))];
+        f.run(Command::SetKeys { reference: reference(r), secrets, keep_previous: true, seen: None, test_first: false }).unwrap();
+    }
+    f.vault().edit_sealed(|s| s.prev_bounds.clear()).unwrap();
+    f.run(Command::Load).unwrap();
+    let got = refused(f.restore_all());
+    assert_eq!(got, prev_unrecorded("catalogs / p1 / stage, catalogs / p2 / stage, catalogs / p3 / stage and 2 more"));
+    assert!(!got.contains("127.0.0.1"), "{got}");
+}
+
+// ------------------------------------------------- Vault in Agent Mode
+
+/// The open's sentence when the copy took an off it did not make in this run.
+const AGENT_MODE_NOTICE: &str = "Vault in Agent Mode is no longer on.";
+/// Restore's sentence when the file holding the choice was missing or could not be read.
+const AGENT_MODE_LEFT_OFF: &str = "Vault in Agent Mode was not restored because connections.json was missing or could not be read. Turn it on again in the Vault view.";
+/// A running write that was cancelled (as by Lock).
+const ENDED_WHILE_SENT: &str = "the call was cancelled while its request was being sent; it may have been applied, so check before sending it again";
+
+fn agent_mode(on: bool) -> Command {
+    Command::SetAgentMode { on }
+}
+
+/// A prompt turn no other call of this binary has.
+fn next_turn() -> u64 {
+    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(7_000_000);
+    TURN.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A `fetch` of `window` in folder "/w", chat `chat`.
+fn window_fetch(window: HubWindow, chat: &str, args: serde_json::Value) -> Command {
+    let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": args}});
+    let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+    Command::HubCall(Box::new(HubCall { chat: chat.into(), who: "t".into(), turn: next_turn(), folder: Some("/w".into()), window, mode: ChatMode::Asking, tool: call }))
+}
+
+/// `list_connections` of `window` in folder "/w".
+fn window_list(window: HubWindow) -> Command {
+    let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_connections", "arguments": {}}});
+    let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+    Command::HubCall(Box::new(HubCall { chat: "chat-1".into(), who: "t".into(), turn: next_turn(), folder: Some("/w".into()), window, mode: ChatMode::Asking, tool: call }))
+}
+
+fn stage_get() -> serde_json::Value {
+    serde_json::json!({"connection": STAGE, "method": "GET", "path": "/echo"})
+}
+
+fn stage_post(path: &str) -> serde_json::Value {
+    serde_json::json!({"connection": STAGE, "method": "POST", "path": path, "body": {"a": 1}})
+}
+
+/// The service's refusal of an Agent Mode call while the choice is off.
+fn agent_mode_refused(r: HubReply) {
+    match r {
+        HubReply::Error { code, message } => assert_eq!((code.as_str(), message.as_str()), ("denied", AGENT_MODE_OFF)),
+        o => panic!("expected the Agent Mode refusal, got {o:?}"),
+    }
+}
+
+fn ran(r: HubReply) -> serde_json::Value {
+    match r {
+        HubReply::Result(v) => v,
+        o => panic!("expected a result, got {o:?}"),
+    }
+}
+
+impl Fx {
+    fn hub_reply(&mut self, c: Command) -> HubReply {
+        match self.run(c) {
+            Ok(Outcome::Hub(r)) => r,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// The snapshot's effective choice after a fresh `Load`.
+    fn agent_mode_now(&mut self) -> Option<bool> {
+        self.run(Command::Load).unwrap();
+        self.last.as_ref().expect("a snapshot").agent_mode
+    }
+
+    /// The plain value in `connections.json` as it is on disk.
+    fn file_agent_mode(&self) -> bool {
+        self.files().agent_mode
+    }
+
+    fn unlock(&mut self) {
+        self.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    }
+
+    /// Wait for the answers of every id in `ids` (in any order), keeping the snapshots.
+    fn wait_all(&mut self, ids: &[u64]) -> std::collections::BTreeMap<u64, Result<Outcome, Failure>> {
+        let mut got = std::collections::BTreeMap::new();
+        while got.len() < ids.len() {
+            match self.rx.recv_timeout(Duration::from_secs(30)).expect("no event within 30 s") {
+                Event::Snapshot(s) => self.last = Some(s),
+                Event::Finished { id, result } if ids.contains(&id) => {
+                    assert!(got.insert(id, result).is_none(), "a second answer for {id}");
+                }
+                _ => {}
+            }
+        }
+        got
+    }
+}
+
+/// A rig with the switch on for "/w" and Vault in Agent Mode turned on by the user.
+fn agent_mode_rig() -> Rig {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(agent_mode(true)).unwrap();
+    assert_eq!(r.f.agent_mode_now(), Some(true));
+    r
+}
+
+#[test]
+fn agent_mode_is_off_by_default() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    assert!(!r.f.copy().agent_mode, "a new vault's copy is off");
+    assert!(!r.f.file_agent_mode());
+    let raw = std::fs::read_to_string(r.f.root().join("connections.json")).unwrap();
+    assert!(!raw.contains("agent_mode"), "off is not written: {raw}");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    agent_mode_refused(r.f.hub_reply(window_list(HubWindow::AgentMode)));
+    assert!(r.a.requests().is_empty(), "nothing was sent for an Agent Mode window");
+    // the same call of an editor window runs
+    ran(r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1);
+    // nothing is known while the vault is locked
+    r.f.run(Command::Lock).unwrap();
+    assert_eq!(r.f.agent_mode_now(), None);
+}
+
+#[test]
+fn turning_agent_mode_on_needs_the_vault_open_and_no_changed_rows() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    assert_eq!(r.f.run(agent_mode(true)).unwrap_err().message, UNLOCK);
+    assert!(!r.f.file_agent_mode(), "nothing written while locked");
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode);
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    assert_eq!(r.f.run(agent_mode(true)).unwrap_err().message, CHANGED);
+    assert!(!r.f.copy().agent_mode, "the copy is not written while a row is changed");
+    assert!(!r.f.files().agent_mode, "nor the file");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    r.f.confirm_shown();
+    r.f.run(agent_mode(true)).unwrap();
+    assert!(r.f.copy().agent_mode && r.f.file_agent_mode(), "on in both");
+    assert_eq!(r.f.agent_mode_now(), Some(true));
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1, "an Agent Mode call runs once the user turned it on");
+}
+
+#[test]
+fn agent_mode_cannot_be_turned_on_before_the_first_confirm() {
+    let (script, keys) = Script::catalogs(CSV);
+    let a = FakeServer::start(script).unwrap();
+    let mut files = Connections::default();
+    files.add_template(catalogs(&a.origin())).unwrap();
+    files.upsert_instance(Instance::new(&reference(STAGE))).unwrap();
+    let mut f = Fx::with(Some(&files));
+    copyless_passphrase_vault(&f.root(), &stage_secrets(&stage_key(&keys)));
+    f.run(Command::Load).unwrap();
+    f.unlock();
+    let d = f.drift();
+    assert_eq!(d[0].what, CONFIRM_ONCE);
+    assert_eq!(f.run(agent_mode(true)).unwrap_err().message, NOTHING_CONFIRMED);
+    assert_eq!(f.vault().sealed(), None, "no copy was written");
+    assert!(!f.file_agent_mode());
+    assert_eq!(f.drift(), d, "the first-use review is unchanged");
+    assert_eq!(f.agent_mode_now(), Some(false));
+    // turning it off is always allowed and seals nothing
+    f.run(agent_mode(false)).unwrap();
+    assert_eq!(f.vault().sealed(), None);
+}
+
+#[test]
+fn an_outside_edit_cannot_turn_agent_mode_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    // the attack: the file written by another program
+    let path = r.f.root().join("connections.json");
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["agent_mode"] = serde_json::Value::Bool(true);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    let d = r.f.drift();
+    assert_eq!((d[0].what.as_str(), d[0].was.as_str(), d[0].now.as_str(), d[0].changed), (seal::AGENT_MODE_ROW, "off", "on", true), "{d:#?}");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty());
+    // Confirm of that list: off in both
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.copy().agent_mode, "Confirm never adopts it as on");
+    assert!(!r.f.file_agent_mode(), "Confirm writes the file off");
+    assert!(r.f.drift().is_empty());
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    // Restore of the same list: off in both
+    r.f.edit_files(|c| c.agent_mode = true);
+    let d = r.f.drift();
+    assert_eq!(d[0].what, seal::AGENT_MODE_ROW);
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.copy().agent_mode);
+    assert!(!r.f.file_agent_mode(), "Restore writes the file off");
+    assert!(r.f.drift().is_empty());
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+}
+
+#[test]
+fn an_outside_edit_can_turn_agent_mode_off() {
+    let mut r = agent_mode_rig();
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.edit_files(|c| c.agent_mode = false);
+    assert_eq!(r.f.agent_mode_now(), Some(false), "off for agents at once");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1, "the refused call sent nothing");
+    assert!(r.f.copy().agent_mode, "the copy follows at the next open");
+    assert!(r.f.drift().is_empty(), "an off has no row");
+    r.f.restart();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "adopted at the open");
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "{:?}", r.f.notices());
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+}
+
+#[test]
+fn agent_mode_off_while_locked_survives_a_restart() {
+    let mut r = agent_mode_rig();
+    // in one run: off while locked reaches the copy at the open, with no notice (this run made it)
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(agent_mode(false)).unwrap();
+    assert!(!r.f.file_agent_mode(), "the file first, at once");
+    assert!(r.f.copy().agent_mode, "the copy follows at the open");
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode);
+    assert!(!r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "{:?}", r.f.notices());
+    // across a restart
+    r.f.run(agent_mode(true)).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(agent_mode(false)).unwrap();
+    r.f.restart();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the open adopts the file's off");
+    assert!(r.f.drift().is_empty(), "no row: {:?}", r.f.drift());
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "true in this run too: {:?}", r.f.notices());
+    // and Restore then has nothing to turn on
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "edited".into());
+    r.f.restore_shown().unwrap();
+    assert!(!r.f.file_agent_mode() && !r.f.copy().agent_mode);
+}
+
+#[test]
+fn restore_never_turns_agent_mode_on() {
+    let mut r = agent_mode_rig();
+    r.f.edit_files(|c| {
+        c.agent_mode = false;
+        c.template_mut("catalogs").unwrap().notes = "edited".into();
+    });
+    let d = r.f.drift();
+    assert!(d.iter().all(|x| x.what != seal::AGENT_MODE_ROW), "{d:#?}");
+    r.f.restore(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.file_agent_mode(), "copy AND file: off");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "off in both after the open");
+    assert!(!r.f.file_agent_mode());
+}
+
+/// "Missing is not off": a `connections.json` that is not there, or cannot be read, is never
+/// taken for an off at the open (the copy keeps its value; agents get nothing meanwhile), and
+/// Restore of it writes the choice off and says so.
+#[test]
+fn a_missing_or_unreadable_connections_file_is_not_an_off() {
+    let mut r = agent_mode_rig();
+    let path = r.f.root().join("connections.json");
+    std::fs::write(&path, b"{not json").unwrap();
+    assert_eq!(r.f.drift_any()[0].what, format!("connections.json {}", seal::UNREADABLE_ROW));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(r.f.copy().agent_mode, "an unreadable file says nothing");
+    std::fs::remove_file(&path).unwrap();
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(r.f.copy().agent_mode, "nor does a missing one");
+    assert_eq!(r.f.agent_mode_now(), Some(false), "off for agents meanwhile");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.restore_shown().unwrap();
+    assert!(!r.f.file_agent_mode(), "Restore writes it off");
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_LEFT_OFF), "{:?}", r.f.notices());
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the next open adopts the off Restore wrote");
+    assert!(r.f.notices().iter().any(|n| n == AGENT_MODE_NOTICE), "{:?}", r.f.notices());
+}
+
+#[test]
+fn start_over_turns_agent_mode_off_in_the_file() {
+    let mut r = agent_mode_rig();
+    r.f.run(Command::StartOver).unwrap();
+    assert!(!r.f.file_agent_mode(), "a new vault does not inherit the old file's on");
+    r.f.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.drift().iter().all(|d| d.what != seal::AGENT_MODE_ROW), "{:?}", r.f.drift());
+}
+
+#[test]
+fn the_choice_is_written_in_a_safe_order() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    // a connections.json write that fails after the copy was written: the copy is written back
+    // off, so nothing is left that a later file edit could complete
+    test_fail_connections_write(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_connections_write(&root, false);
+    assert!(!r.f.copy().agent_mode, "the copy is off again after the failed turn-on");
+    assert!(!r.f.file_agent_mode(), "the file was not written");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.drift().iter().all(|d| d.what != seal::AGENT_MODE_ROW), "never \"turned on outside\": {:?}", r.f.drift());
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(agent_mode(false)).unwrap();
+    assert!(!r.f.copy().agent_mode);
+    // what is on disk between the two writes
+    let seen: Arc<std::sync::Mutex<Vec<(bool, bool)>>> = Arc::default();
+    let between = |r: &Rig, seen: &Arc<std::sync::Mutex<Vec<(bool, bool)>>>| {
+        let (root, cfg, seen) = (r.f.root(), r.f.cfg.clone(), seen.clone());
+        test_between_agent_mode_writes(
+            &r.f.root(),
+            Box::new(move || {
+                let copy = VaultFile::open(&root, Unlock::Passphrase(&sv(PASS))).unwrap().sealed().is_some_and(|s| s.agent_mode);
+                let file = VaultDir::open(&cfg, &MemoryKeyStore::new()).unwrap().load_connections().unwrap().agent_mode;
+                seen.lock().unwrap().push((copy, file));
+            }),
+        );
+    };
+    between(&r, &seen);
+    r.f.run(agent_mode(true)).unwrap();
+    assert_eq!(seen.lock().unwrap().pop(), Some((false, true)), "on: the file, then the copy");
+    between(&r, &seen);
+    r.f.run(agent_mode(false)).unwrap();
+    assert_eq!(seen.lock().unwrap().pop(), Some((true, false)), "off: the file, then the copy");
+    assert!(!r.f.copy().agent_mode && !r.f.file_agent_mode());
+}
+
+#[test]
+fn turning_agent_mode_off_ends_its_calls() {
+    let mut r = agent_mode_rig();
+    // an Agent Mode card waiting, an Agent Mode write running, an editor card waiting
+    let HubReply::NeedsCard(waiting) = r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-a", stage_post("/items"))) else { panic!("a card") };
+    let HubReply::NeedsCard(slow) = r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-a", serde_json::json!({"connection": STAGE, "method": "POST", "path": "/slow", "query": {"ms": 3000}, "body": {"a": 1}}))) else { panic!("a card") };
+    let HubReply::NeedsCard(editor) = r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_post("/items"))) else { panic!("a card") };
+    let running = r.f.s.send(Command::HubDecide { call: slow.call, decision: CardDecision::AllowOnce });
+    let t = std::time::Instant::now();
+    while r.a.requests().is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(20), "the write never arrived");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let off = r.f.s.send(agent_mode(false));
+    let mut got = r.f.wait_all(&[running, off]);
+    assert!(matches!(got.remove(&off), Some(Ok(Outcome::Done))));
+    match got.remove(&running) {
+        Some(Ok(Outcome::Hub(HubReply::Error { code, message }))) => assert_eq!((code.as_str(), message.as_str()), ("connection_lost", ENDED_WHILE_SENT)),
+        o => panic!("expected connection_lost, got {o:?}"),
+    }
+    match r.f.hub_reply(Command::HubDecide { call: waiting.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, message } => assert_eq!((code.as_str(), message.as_str()), ("cancelled", NOT_WAITING)),
+        o => panic!("the Agent Mode card was ended: {o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 1, "only the running write went out");
+    // the editor's card is untouched; a call the app ends with HubCancel is ended by the service
+    ran(r.f.hub_reply(Command::HubDecide { call: editor.call, decision: CardDecision::AllowOnce }));
+    assert_eq!(r.a.requests().len(), 2);
+    let HubReply::NeedsCard(before) = r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_post("/items"))) else { panic!("a card") };
+    r.f.run(Command::HubCancel { call: before.call }).unwrap();
+    match r.f.hub_reply(Command::HubDecide { call: before.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, .. } => assert_eq!(code, "cancelled"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 2);
+}
+
+#[test]
+fn agent_mode_off_in_another_window_denies_at_once() {
+    let mut r = agent_mode_rig();
+    let mut b = r.f.second();
+    b.unlock();
+    assert_eq!(b.agent_mode_now(), Some(true));
+    ran(b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_get())));
+    let HubReply::NeedsCard(card) = b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_post("/items"))) else { panic!("a card") };
+    r.f.run(agent_mode(false)).unwrap();
+    agent_mode_refused(b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_get())));
+    // its waiting card: ended at its next command, never sent
+    match b.hub_reply(Command::HubDecide { call: card.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, .. } => assert!(code == "cancelled" || code == "denied", "{code}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 1);
+    assert_eq!(b.agent_mode_now(), Some(false));
+    // and off by an outside edit while the other window holds a card: hub_decide checks again
+    r.f.run(agent_mode(true)).unwrap();
+    let HubReply::NeedsCard(card) = b.hub_reply(window_fetch(HubWindow::AgentMode, "chat-b", stage_post("/items"))) else { panic!("a card") };
+    r.f.edit_files(|c| c.agent_mode = false);
+    match b.hub_reply(Command::HubDecide { call: card.call, decision: CardDecision::AllowOnce }) {
+        HubReply::Error { code, .. } => assert!(code == "cancelled" || code == "denied", "{code}"),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(r.a.requests().len(), 1);
+}
+
+/// A turn-on whose file write failed leaves nothing on. The copy is written back
+/// off in the same command, so an outside write of the file's on afterwards (an agent can cause the
+/// failed write and then write the file) is a row, and Agent Mode calls stay refused.
+#[test]
+fn a_failed_turn_on_cannot_be_completed_by_a_file_edit() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_connections_write(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_connections_write(&root, false);
+    assert!(!r.f.copy().agent_mode);
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    let d = r.f.drift();
+    assert_eq!(d[0].what, seal::AGENT_MODE_ROW, "the file's on is a row: {d:#?}");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// When writing the copy back off fails too, the off is recorded: off for agents
+/// at once (whatever the file says), and the copy turns off at the next open.
+#[test]
+fn a_failed_turn_on_whose_copy_cannot_be_put_back_is_off_until_the_open() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(true));
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_agent_mode_copy(&root, None);
+    test_fail_agent_mode_take_back(&root, false);
+    assert!(r.f.copy().agent_mode, "the copy could not be written back");
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false), "the recorded off holds whatever the file says");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the deferred off applied at the open");
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty());
+}
+
+/// A turn-on whose copy write reported a failure although it landed, and whose copy could not be
+/// written back off: the off is recorded (`Deferred::AgentModeOff`) and waits for the next vault
+/// write. (The file is written first.)
+fn an_off_waits() -> Rig {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(true));
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_agent_mode_copy(&root, None);
+    assert!(r.f.copy().agent_mode, "the copy could not be written back");
+    assert!(!r.f.file_agent_mode());
+    // (no Load here: its reprobe applies the recorded off before the next command)
+    r
+}
+
+/// A turn-on while a recorded off waits makes the off real first, then turns
+/// on: Ok means on (copy and file), never an Ok that reads off and a row from the user's own
+/// turn-on at the next vault write.
+#[test]
+fn a_turn_on_while_an_off_waits_is_on() {
+    let mut r = an_off_waits();
+    test_fail_agent_mode_take_back(&r.f.root(), false);
+    r.f.run(agent_mode(true)).expect("the turn-on");
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}: Ok means on");
+        assert!(r.f.copy().agent_mode, "{when}: the copy");
+        assert!(r.f.file_agent_mode(), "{when}: the file");
+        assert!(r.f.drift().iter().all(|d| d.what != seal::AGENT_MODE_ROW), "{when}: no row: {:?}", r.f.drift());
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert_eq!(r.a.requests().len(), 1, "the Agent Mode call was sent");
+    // a vault write of the user's (the off is not waiting any more to be applied by it)
+    r.f.run(folder("catalogs", false)).unwrap();
+    check(&mut r, "after a vault write");
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// A turn-on while a recorded off waits, and the off cannot be written: an
+/// error, the choice stays off, and a later edit of the file to on changes nothing.
+#[test]
+fn a_turn_on_whose_waiting_off_cannot_be_written_is_off() {
+    let mut r = an_off_waits();
+    let root = r.f.root();
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_take_back(&root, false);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false), "the file's on completes nothing");
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+// --- a turn-on writes the file first, then the copy ------------------------
+
+/// The Vault in Agent Mode row of `d`, with its two values.
+fn mode_row(d: &[Drift]) -> &Drift {
+    let row = row(d, seal::AGENT_MODE_ROW);
+    assert_eq!((row.was.as_str(), row.now.as_str()), ("off", "on"), "{row:#?}");
+    assert!(row.changed, "{row:#?}");
+    row
+}
+
+/// The file write fails and so would the take-back; after
+/// a restart, a file edited to on finds the copy off: off for agents, a row, and Confirm writes
+/// the file off.
+#[test]
+fn a_failed_turn_on_is_off_after_a_restart_whatever_the_file_says() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_connections_write(&root, true);
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_connections_write(&root, false);
+    test_fail_agent_mode_take_back(&root, false);
+    assert!(!r.f.copy().agent_mode, "nothing on in the copy");
+    r.f.restart();
+    r.f.edit_files(|c| c.agent_mode = true);
+    r.f.unlock();
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    let d = r.f.drift();
+    mode_row(&d);
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.file_agent_mode(), "Confirm writes the file off");
+    assert!(!r.f.copy().agent_mode);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// The copy write fails and so does the file's write back: file on and copy off, off for
+/// agents now and after a restart, the row shown; Confirm writes the file off.
+#[test]
+fn a_turn_on_whose_copy_and_file_put_back_fail_is_off() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(false));
+    let hook_root = root.clone();
+    test_between_agent_mode_writes(&root, Box::new(move || test_fail_connections_write(&hook_root, true)));
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_copy(&root, None);
+    test_fail_connections_write(&root, false);
+    assert!(r.f.file_agent_mode() && !r.f.copy().agent_mode, "file on, copy off");
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(false), "{when}");
+        agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+        mode_row(&r.f.drift());
+    };
+    check(&mut r, "at once");
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+    let d = r.f.drift();
+    r.f.confirm(&seal::drift_digest(&d)).unwrap();
+    assert!(!r.f.file_agent_mode(), "Confirm writes the file off");
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// Copy everything under `from` into `to` (the state on disk at one moment).
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// Ferrum stopped between the two writes of a turn-on (the files as they were at that
+/// moment, opened by a new run): off, the row shown, and nothing turns it on.
+#[test]
+fn a_turn_on_stopped_between_its_writes_is_off() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let at = tempfile::tempdir().unwrap();
+    let (cfg, to) = (r.f.cfg.clone(), at.path().join("config"));
+    let dst = to.clone();
+    test_between_agent_mode_writes(&r.f.root(), Box::new(move || copy_tree(&cfg, &dst)));
+    r.f.run(agent_mode(true)).unwrap();
+    // a new run on the files as the stop left them
+    let ks = Arc::new(MemoryKeyStore::unavailable("no keyring"));
+    let (s, rx) = Service::start(Fx::config(&to, &ks), Arc::new(|| {}));
+    let mut f = Fx { _d: at, cfg: to, ks, s, rx, last: None };
+    f.run(Command::Load).unwrap();
+    assert!(f.file_agent_mode() && !f.copy().agent_mode, "file on, copy off");
+    f.unlock();
+    assert_eq!(f.agent_mode_now(), Some(false));
+    agent_mode_refused(f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    mode_row(&f.drift());
+    f.run(Command::Lock).unwrap();
+    f.unlock();
+    assert_eq!(f.agent_mode_now(), Some(false), "an open never adopts the file's on");
+    assert!(!f.copy().agent_mode);
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+/// A turn-on that works: on, no row, no notice, and still on after a lock and a restart.
+#[test]
+fn a_turn_on_that_works_shows_no_row() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.run(agent_mode(true)).unwrap();
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}");
+        assert!(r.f.copy().agent_mode && r.f.file_agent_mode(), "{when}");
+        assert!(r.f.drift().is_empty(), "{when}: no row: {:#?}", r.f.drift());
+        assert!(r.f.notices().is_empty(), "{when}: no notice: {:?}", r.f.notices());
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// The copy write fails and the file is written back off: off everywhere, no row, and
+/// the error is returned.
+#[test]
+fn a_turn_on_whose_copy_write_fails_puts_the_file_back() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(false));
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_copy(&root, None);
+    assert!(!r.f.file_agent_mode(), "the file is back off");
+    assert!(!r.f.copy().agent_mode);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    assert!(r.f.drift().is_empty(), "no row: {:#?}", r.f.drift());
+}
+
+/// A copy write that reported a failure although it landed: taken back from vault.bin as
+/// it is now (no record), so off at once and after a restart, with no row.
+#[test]
+fn a_copy_write_that_landed_is_taken_back() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(true));
+    assert!(r.f.run(agent_mode(true)).is_err(), "the user is told it failed");
+    test_fail_agent_mode_copy(&root, None);
+    let check = |r: &mut Rig, when: &str| {
+        assert!(!r.f.copy().agent_mode && !r.f.file_agent_mode(), "{when}: both off");
+        assert_eq!(r.f.agent_mode_now(), Some(false), "{when}");
+        assert!(r.f.drift().is_empty(), "{when}: no row: {:#?}", r.f.drift());
+    };
+    check(&mut r, "at once");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// The copy's write of a turn-on landed and its stamp could not be read: that
+/// is a write that worked (on, no row, on after a restart), never a failure to take back.
+#[test]
+fn a_turn_on_whose_stamp_read_fails_is_on() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    // the next vault write of the service is the turn-on's copy (the file is not vault.bin)
+    ferrum_vault::vault_file::test_after_landing(&r.f.root(), Some(ferrum_vault::vault_file::AfterLanding::StampUnreadable));
+    r.f.run(agent_mode(true)).expect("the turn-on");
+    ferrum_vault::vault_file::test_after_landing(&r.f.root(), None);
+    let check = |r: &mut Rig, when: &str| {
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}");
+        assert!(r.f.copy().agent_mode && r.f.file_agent_mode(), "{when}");
+        assert!(r.f.drift().is_empty(), "{when}: no row: {:#?}", r.f.drift());
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// That landed write, its take-back failing too: the off is recorded and the file was
+/// written back off, so the open after a restart adopts the file's off.
+#[test]
+fn a_landed_copy_whose_take_back_fails_is_off_after_a_restart() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let root = r.f.root();
+    test_fail_agent_mode_copy(&root, Some(true));
+    test_fail_agent_mode_take_back(&root, true);
+    assert!(r.f.run(agent_mode(true)).is_err());
+    test_fail_agent_mode_copy(&root, None);
+    test_fail_agent_mode_take_back(&root, false);
+    assert!(r.f.copy().agent_mode && !r.f.file_agent_mode(), "copy on, file back off");
+    r.f.restart();
+    r.f.unlock();
+    assert!(!r.f.copy().agent_mode, "the open adopts the file's off");
+    r.f.edit_files(|c| c.agent_mode = true);
+    assert_eq!(r.f.agent_mode_now(), Some(false));
+    agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    assert!(r.a.requests().is_empty());
+}
+
+// --- a vault write never brings back what a record took away -------------
+
+/// What was recorded while the vault was locked (and not written at the open).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rec {
+    /// `towns` deleted (its instance `towns/hill/tst` has no keys)
+    Template,
+    /// the switch of `catalogs` for "/w" turned off
+    Switch,
+    /// Vault in Agent Mode turned off
+    AgentMode,
+    /// `catalogs/harbour/tst` deleted (no keys)
+    Instance,
+}
+
+const TOWNS_I: &str = "towns/hill/tst";
+const HARBOUR: &str = "catalogs/harbour/tst";
+
+fn towns(origin: &str) -> Template {
+    let mut t = catalogs(origin);
+    t.name = "towns".into();
+    t
+}
+
+fn set_folder(folder: &str, template: &str, on: bool) -> Command {
+    Command::SetFolder { folder: folder.into(), template: template.into(), seen: None, on }
+}
+
+/// `catalogs` (STAGE keyed, `catalogs/harbour/tst` without keys) and `towns` (one instance
+/// without keys), both on for "/w"; `catalogs` on for "/v" (the unrelated write turns it off);
+/// Vault in Agent Mode on. Then, locked, each of `recs` is recorded, and the next `fails` writes
+/// of the records fail (the first at the unlock).
+fn recorded(recs: &[Rec], fails: usize) -> Rig {
+    let mut r = rig();
+    let origin = r.a.origin();
+    r.f.run(save_t(towns(&origin))).unwrap();
+    r.f.run(save_i(TOWNS_I, &[])).unwrap();
+    r.f.run(save_i(HARBOUR, &[])).unwrap();
+    for (f, t) in [("/w", "catalogs"), ("/w", "towns"), ("/v", "catalogs")] {
+        r.f.run(set_folder(f, t, true)).unwrap();
+    }
+    r.f.run(agent_mode(true)).unwrap();
+    let c = r.f.copy();
+    assert!(c.templates.contains_key("towns") && c.instances.contains_key(HARBOUR) && c.agent_mode, "the start");
+    r.f.run(Command::Lock).unwrap();
+    for rec in recs {
+        match rec {
+            Rec::Template => r.f.run(Command::DeleteTemplate { name: "towns".into() }).unwrap(),
+            Rec::Instance => r.f.run(Command::DeleteInstance { reference: reference(HARBOUR) }).unwrap(),
+            Rec::Switch => r.f.run(folder("catalogs", false)).unwrap(),
+            Rec::AgentMode => r.f.run(agent_mode(false)).unwrap(),
+        };
+    }
+    test_fail_deferred_writes(&r.f.root(), fails);
+    r.f.unlock();
+    r
+}
+
+/// What the copy in `vault.bin` holds of `rec` (true: it is back).
+fn holds(c: &Sealed, rec: Rec) -> bool {
+    match rec {
+        Rec::Template => c.templates.contains_key("towns") || c.instances.contains_key(TOWNS_I),
+        Rec::Instance => c.instances.contains_key(HARBOUR),
+        Rec::Switch => c.folders.get("/w").is_some_and(|f| f.on.iter().any(|t| t == "catalogs")),
+        Rec::AgentMode => c.agent_mode,
+    }
+}
+
+/// The copy on disk does not hold `rec`, and putting it back in the plain files gives an agent
+/// nothing: no call reaches it, no key of it is in the vault.
+fn stays_gone(r: &mut Rig, rec: Rec, when: &str) {
+    assert!(!holds(&r.f.copy(), rec), "{when}: the copy does not hold {rec:?} again");
+    match rec {
+        Rec::AgentMode => {
+            r.f.edit_files(|c| c.agent_mode = true);
+            assert_eq!(r.f.agent_mode_now(), Some(false), "{when}: the file's on completes nothing");
+            agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+            r.f.edit_files(|c| c.agent_mode = false);
+        }
+        Rec::Switch => {
+            r.f.edit_folders(|f| f.set_on("/w", "catalogs", true));
+            let reply = r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_get()));
+            assert!(matches!(reply, HubReply::Error { .. }), "{when}: a call reached the switch the user turned off: {reply:?}");
+            r.f.edit_folders(|f| f.set_on("/w", "catalogs", false));
+        }
+        Rec::Template => {
+            let origin = r.a.origin();
+            r.f.edit_files(|c| {
+                c.add_template(towns(&origin)).unwrap();
+                c.upsert_instance(Instance::new(&reference(TOWNS_I))).unwrap();
+            });
+            unknown(r.f.test(TOWNS_I));
+            assert!(r.f.keyed().iter().all(|k| !k.starts_with("towns/")), "{when}: no key of towns");
+            r.f.edit_files(|c| {
+                c.remove_template("towns");
+            });
+        }
+        Rec::Instance => {
+            r.f.edit_files(|c| c.upsert_instance(Instance::new(&reference(HARBOUR))).unwrap());
+            unknown(r.f.test(HARBOUR));
+            assert!(!r.f.keyed().contains(HARBOUR), "{when}: no key of it");
+            r.f.edit_files(|c| {
+                c.remove_instance(&reference(HARBOUR));
+            });
+        }
+    }
+}
+
+/// Record `recs`, let the unlock's write of them fail and the retry before the next command
+/// fail too, then an unrelated vault write (a switch of another folder off): it writes the
+/// records with it and never the copy as it was before them.
+fn a_write_keeps_the_records(recs: &[Rec]) {
+    let mut r = recorded(recs, 2);
+    r.f.run(set_folder("/v", "catalogs", false)).unwrap();
+    let c = r.f.copy();
+    assert!(!c.folders.get("/v").is_some_and(|f| f.on.iter().any(|t| t == "catalogs")), "the unrelated write");
+    for rec in recs {
+        assert!(!holds(&c, *rec), "the unrelated write brought back {rec:?}");
+    }
+    for rec in recs {
+        stays_gone(&mut r, *rec, "after the write");
+    }
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    for rec in recs {
+        stays_gone(&mut r, *rec, "after a lock");
+    }
+    r.f.restart();
+    r.f.unlock();
+    for rec in recs {
+        stays_gone(&mut r, *rec, "after a restart");
+    }
+    assert!(r.a.requests().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_write_never_brings_back_a_deleted_template() {
+    a_write_keeps_the_records(&[Rec::Template]);
+}
+
+#[test]
+fn a_write_never_brings_back_a_deleted_instance() {
+    a_write_keeps_the_records(&[Rec::Instance]);
+}
+
+#[test]
+fn a_write_never_brings_back_a_switch_turned_off() {
+    a_write_keeps_the_records(&[Rec::Switch]);
+}
+
+#[test]
+fn a_write_never_brings_back_agent_mode_turned_off() {
+    a_write_keeps_the_records(&[Rec::AgentMode]);
+}
+
+#[test]
+fn a_write_never_brings_back_any_record() {
+    a_write_keeps_the_records(&[Rec::Template, Rec::Switch, Rec::AgentMode, Rec::Instance]);
+}
+
+/// The other writes of the user's: a save of another template, Confirm, and a turn-off of a
+/// grant-free switch, each with the records still waiting (their writes keep failing until then).
+#[test]
+fn every_kind_of_write_keeps_the_records() {
+    let all = [Rec::Template, Rec::Switch, Rec::AgentMode, Rec::Instance];
+    // a save of another template
+    let mut r = recorded(&all, 2);
+    let mut t = catalogs(&r.a.origin());
+    t.name = "harbours".into();
+    r.f.run(save_t(t)).unwrap();
+    assert!(r.f.copy().templates.contains_key("harbours"), "the save");
+    for rec in all {
+        assert!(!holds(&r.f.copy(), rec), "a template save brought back {rec:?}");
+    }
+    // Confirm of a changed row (the template's notes edited in the files)
+    let mut r = recorded(&all, 2);
+    r.f.edit_files(|c| c.template_mut("catalogs").unwrap().notes = "Edited.".into());
+    r.f.confirm_shown();
+    assert_eq!(r.f.copy().templates["catalogs"].notes, "Edited.", "the confirm");
+    for rec in all {
+        assert!(!holds(&r.f.copy(), rec), "a confirm brought back {rec:?}");
+    }
+}
+
+/// The user's own later choice wins over a record: a switch turned on again is on, a template
+/// saved again under the removed name exists, Vault in Agent Mode turned on again is on.
+#[test]
+fn the_users_later_choice_wins_over_a_record() {
+    let mut r = recorded(&[Rec::Switch, Rec::Template, Rec::AgentMode], 2);
+    r.f.run(folder("catalogs", true)).unwrap();
+    let origin = r.a.origin();
+    r.f.run(save_t(towns(&origin))).unwrap();
+    r.f.run(agent_mode(true)).unwrap();
+    let check = |r: &mut Rig, when: &str| {
+        let c = r.f.copy();
+        assert!(holds(&c, Rec::Switch), "{when}: the switch is on");
+        assert!(c.templates.contains_key("towns"), "{when}: towns exists again");
+        assert!(r.f.files().template("towns").is_some(), "{when}: in the file too");
+        assert_eq!(r.f.agent_mode_now(), Some(true), "{when}: Agent Mode is on");
+    };
+    check(&mut r, "at once");
+    ran(r.f.hub_reply(window_fetch(HubWindow::Editor, "chat-e", stage_get())));
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+}
+
+/// The open adopts an off from the file, never an on: copy off and the file on stays
+/// a row across a lock and a restart, and Agent Mode calls stay refused.
+#[test]
+fn the_open_never_takes_an_on_from_the_file() {
+    let mut r = rig();
+    r.f.run(folder("catalogs", true)).unwrap();
+    r.f.edit_files(|c| c.agent_mode = true);
+    let check = |r: &mut Rig, when: &str| {
+        assert!(!r.f.copy().agent_mode, "{when}: the copy is still off");
+        assert_eq!(r.f.agent_mode_now(), Some(false), "{when}");
+        assert_eq!(r.f.drift()[0].what, seal::AGENT_MODE_ROW, "{when}: the row is shown");
+        agent_mode_refused(r.f.hub_reply(window_fetch(HubWindow::AgentMode, "chat-1", stage_get())));
+    };
+    r.f.run(Command::Lock).unwrap();
+    r.f.unlock();
+    check(&mut r, "after a lock");
+    r.f.restart();
+    r.f.unlock();
+    check(&mut r, "after a restart");
+    assert!(r.a.requests().is_empty());
+}
+
+// ------------------------------------------- a grant covers what it was given for
+
+const TST: &str = "catalogs/catalog/tst";
+const BILLING: &str = "catalogs/billing/tst";
+const LEGAL: &str = "catalogs/legal/tst";
+const PAIR2: [(&str, &str); 2] = [("public_key", "pk-zq7canary-2-0123456789"), ("secret_key", "sk-zq7canary-2-0123456789")];
+
+impl Fx {
+    /// A `fetch` GET of `conn` by the agent in "/w".
+    fn agent_read(&mut self, conn: &str) -> HubReply {
+        static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5_000_000);
+        let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let msg = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fetch", "arguments": {"connection": conn, "method": "GET", "path": "/echo"}}});
+        let ferrum_vault::hub::Route::Call { call, .. } = ferrum_vault::hub::route(&msg) else { panic!("not a call") };
+        let c = HubCall { chat: "chat-1".into(), who: "t".into(), turn, folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: call };
+        match self.run(Command::HubCall(Box::new(c))) {
+            Ok(Outcome::Hub(r)) => r,
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// The read of `conn` asks: its card.
+    fn read_card(&mut self, conn: &str) -> CardFacts {
+        match self.agent_read(conn) {
+            HubReply::NeedsCard(c) => *c,
+            o => panic!("{conn}: expected a card, got {o:?}"),
+        }
+    }
+
+    /// The read of `conn` runs without a card (whatever the fake server answers).
+    fn reads_without_card(&mut self, conn: &str) -> bool {
+        matches!(self.agent_read(conn), HubReply::Result(_))
+    }
+
+    fn covered(&self, folder: &str, pattern: &str) -> std::collections::BTreeSet<String> {
+        self.copy().folders.get(folder).and_then(|f| f.covered.get(pattern)).cloned().unwrap_or_default()
+    }
+}
+
+/// The rig with `catalogs/catalog/tst` sealed and keyed, on for "/w", and its reads allowed on a
+/// card (the grant `catalogs/*/tst`, covering that instance).
+fn tst_granted() -> Rig {
+    let mut r = rig();
+    r.f.run(save_i(TST, &PAIR2)).unwrap();
+    r.f.run(folder("catalogs", true)).unwrap();
+    let c = r.f.read_card(TST);
+    r.f.run(Command::HubDecide { call: c.call, decision: CardDecision::AllowReadsInFolder }).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]));
+    r
+}
+
+/// The copy as an earlier build wrote it: read grants without covered lists.
+fn as_an_older_build_wrote_it(f: &Fx) {
+    let mut v = f.vault();
+    v.edit_sealed(|s| {
+        for x in s.folders.values_mut() {
+            x.covered.clear();
+        }
+    })
+    .unwrap();
+    assert!(f.copy().folders["/w"].covered.is_empty());
+}
+
+/// A grant of a copy written before this build covers the instances sealed when this build first
+/// opens the copy (one vault write at the open), whatever is sealed then accepted as it is (here
+/// an instance the older build added after the grant); an instance added after that asks first.
+#[test]
+fn an_old_grant_covers_what_existed_at_the_first_open() {
+    let mut r = tst_granted();
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let want: std::collections::BTreeSet<String> = [TST, BILLING].iter().map(|s| s.to_string()).collect();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), want, "recorded at the open");
+    r.f.run(save_i(LEGAL, &PAIR2)).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), want, "the next write adds nothing");
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.reads_without_card(BILLING), "sealed at the first open: accepted as it is");
+    assert!(r.f.read_card(LEGAL).added_after_grant, "added after the first open: asks first");
+}
+
+/// The write that records the old grants' lists fails: they cover nothing until it is written
+/// (fail closed), the user is told, and the user's next command writes it; nothing added in
+/// between is covered.
+#[test]
+fn a_failed_record_of_old_grants_asks_first_until_written() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    test_fail_deferred_writes(&r.f.root(), 1);
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders["/w"].covered.is_empty(), "nothing recorded");
+    let c = r.f.read_card(TST);
+    assert!(!c.added_after_grant, "not recorded is not \"added later\": {c:?}");
+    assert!(r.f.notices().iter().any(|n| n.starts_with(GRANTS_NOT_RECORDED)), "{:?}", r.f.notices());
+    // an agent's call writes nothing: still not recorded
+    assert!(r.f.copy().folders["/w"].covered.is_empty());
+    // the user's next command records them, then adds an instance: not covered
+    r.f.run(Command::Load).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]));
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.read_card(BILLING).added_after_grant);
+}
+
+/// Restore writes `folders.json` (and `connections.json`) only: the lists stay in the copy.
+#[test]
+fn restore_keeps_the_covered_lists() {
+    let mut r = tst_granted();
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    let before = r.f.copy();
+    r.f.edit_files(|c| c.instance_mut(&reference(TST)).unwrap().label = Some("edited".into()));
+    r.f.edit_folders(|f| {
+        f.0.get_mut("/w").unwrap().reads.insert(BILLING.into(), Reads::Allow);
+    });
+    let d = r.f.drift();
+    assert!(!d.is_empty());
+    r.f.run(Command::RestoreSettings { seen: seal::drift_digest(&d) }).unwrap();
+    assert_eq!(r.f.copy(), before, "the copy is not written by Restore");
+    assert!(!r.f.folders().0["/w"].reads.contains_key(BILLING), "{:?}", r.f.folders());
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.read_card(BILLING).added_after_grant);
+}
+
+/// Confirm keeps each kept grant's list: an instance it seals now is not in it.
+#[test]
+fn confirm_keeps_the_covered_lists() {
+    let mut r = tst_granted();
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    r.f.edit_files(|c| {
+        c.instance_mut(&reference(TST)).unwrap().label = Some("edited".into());
+        c.upsert_instance(Instance::new(&reference(LEGAL))).unwrap();
+    });
+    r.f.confirm_shown();
+    assert!(r.f.copy().instances.contains_key(LEGAL), "confirmed");
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]));
+    assert!(r.f.reads_without_card(TST));
+    assert!(r.f.read_card(BILLING).added_after_grant);
+}
+
+/// An instance removed from `connections.json` outside Ferrum and confirmed gone leaves the
+/// grant's list in that write; added again under the same name, it is a new instance and asks.
+#[test]
+fn an_instance_confirmed_gone_asks_first_when_added_again() {
+    let mut r = tst_granted();
+    r.f.edit_files(|c| {
+        c.remove_instance(&reference(TST));
+    });
+    r.f.confirm_shown();
+    assert!(!r.f.copy().instances.contains_key(TST));
+    assert!(r.f.covered("/w", "catalogs/*/tst").is_empty(), "{:?}", r.f.copy().folders);
+    r.f.run(save_i(TST, &PAIR2)).unwrap();
+    assert!(r.f.read_card(TST).added_after_grant);
+}
+
+/// The same through the recorded removal: a keyless instance deleted while the vault is locked
+/// (recorded, written at the open), the write of that record failing, then added again (the
+/// command's copy has the record taken out): a new instance, which asks.
+#[test]
+fn an_instance_deleted_while_locked_asks_first_when_added_again() {
+    let a = FakeServer::start(Script::default()).unwrap();
+    let mut f = Fx::passphrase();
+    let mut t = catalogs(&a.origin());
+    t.name = "open".into();
+    t.auth = ferrum_vault::model::Auth::None;
+    f.run(save_t(t)).unwrap();
+    f.run(save_i("open/catalog/tst", &[])).unwrap();
+    f.run(folder("open", true)).unwrap();
+    let c = f.read_card("open/catalog/tst");
+    f.run(Command::HubDecide { call: c.call, decision: CardDecision::AllowReadsInFolder }).unwrap();
+    assert!(f.reads_without_card("open/catalog/tst"));
+    f.run(Command::Lock).unwrap();
+    f.run(Command::DeleteInstances { references: vec![reference("open/catalog/tst")] }).unwrap();
+    test_fail_deferred_writes(&f.root(), 1);
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(f.copy().instances.contains_key("open/catalog/tst"), "the removal is not written yet");
+    f.run(save_i("open/catalog/tst", &[])).unwrap();
+    assert!(f.covered("/w", "open/*/tst").is_empty(), "{:?}", f.copy().folders);
+    assert!(f.read_card("open/catalog/tst").added_after_grant);
+}
+
+
+/// The grant's references in the copy, and the old instance reading without a card while the
+/// new one asks with the "added after" fact.
+fn only_the_old_instance_is_covered(f: &mut Fx, new: &str, when: &str) {
+    assert_eq!(f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]), "{when}");
+    assert!(f.reads_without_card(TST), "{when}");
+    assert!(f.read_card(new).added_after_grant, "{when}");
+}
+
+/// Then the same after a lock and an unlock, and after a restart and an unlock.
+fn still_after_reopening(r: &mut Rig, new: &str) {
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    only_the_old_instance_is_covered(&mut r.f, new, "after lock and unlock");
+    r.f.restart();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    only_the_old_instance_is_covered(&mut r.f, new, "after restart and unlock");
+}
+
+/// A write never covers an instance it adds itself: the record of an older build's grants fails
+/// at the open and again before the user's next command, which saves a new instance; that write
+/// records the grants (from the copy BEFORE it) without the new instance.
+#[test]
+fn a_save_while_the_record_fails_never_covers_the_instance_it_adds() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    test_fail_deferred_writes(&r.f.root(), 2);
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert!(r.f.copy().folders["/w"].covered.is_empty(), "the record failed at the open");
+    r.f.run(save_i(BILLING, &PAIR2)).unwrap();
+    only_the_old_instance_is_covered(&mut r.f, BILLING, "after the save");
+    still_after_reopening(&mut r, BILLING);
+}
+
+/// The same with an import of a new project as the write (the parse is the command whose retry
+/// fails the second time; the apply's fails the third).
+#[test]
+fn an_import_while_the_record_fails_never_covers_the_instances_it_adds() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    test_fail_deferred_writes(&r.f.root(), 3);
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let p = r.f.import_csv("project,env,public_key,secret_key\nbilling,tst,pk-zq7canary-3-0123456789,sk-zq7canary-3-0123456789\n");
+    r.f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    assert!(r.f.copy().instances.contains_key(BILLING), "imported");
+    only_the_old_instance_is_covered(&mut r.f, BILLING, "after the import");
+    still_after_reopening(&mut r, BILLING);
+}
+
+/// A record the disk keeps refusing is told once per open, not at every command; a new open
+/// that fails again tells it again.
+#[test]
+fn a_failing_record_is_told_once_per_open() {
+    let mut r = tst_granted();
+    as_an_older_build_wrote_it(&r.f);
+    r.f.restart();
+    // the open, two commands, the lock's own retry, the next open
+    test_fail_deferred_writes(&r.f.root(), 5);
+    let told = |f: &Fx| f.notices().iter().filter(|n| n.starts_with(GRANTS_NOT_RECORDED)).count();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(told(&r.f), 1);
+    r.f.run(Command::Load).unwrap();
+    r.f.run(Command::Load).unwrap();
+    assert_eq!(told(&r.f), 1, "{:?}", r.f.notices());
+    assert!(r.f.copy().folders["/w"].covered.is_empty(), "still refused");
+    r.f.run(Command::Lock).unwrap();
+    r.f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    assert_eq!(told(&r.f), 2, "a new open that fails says so again");
+    r.f.run(Command::Load).unwrap();
+    assert_eq!(r.f.covered("/w", "catalogs/*/tst"), std::collections::BTreeSet::from([TST.to_string()]), "recorded once the disk takes it");
+    assert_eq!(told(&r.f), 2);
 }

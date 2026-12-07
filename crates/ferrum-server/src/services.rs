@@ -46,7 +46,7 @@ pub fn open(cx: &Cx, m: Msg) -> OpenResult {
             cx.send(msg::Opened { pid: t.pid(), info: t.info().to_string() });
             return Ok(Box::new(t));
         }
-        Msg::OpenAgentHost(_) | Msg::OpenAgentChild(_) if std::env::var("FERRUM_SERVER_WITHOUT_CAPS").is_ok_and(|w| w.split(',').any(|c| c == "agents")) => {
+        Msg::OpenAgentHost(_) | Msg::OpenAgentChild(_) if crate::switches::without_cap("agents") => {
             return Err((code::UNSUPPORTED, "this server does not host agents".into()));
         }
         Msg::OpenAgentHost(o) => (Box::new(crate::agent::AgentHost::open(cx, o)?), 0),
@@ -173,9 +173,9 @@ impl Service for FinderSvc {
     fn on_msg(&mut self, cx: &Cx, m: Msg) {
         match m {
             Msg::FinderQuery(q) => {
-                // Test hook (only with FERRUM_SERVER_TEST_HOOKS set): a service panic must
+                // Test hook (debug builds only, with the test switch set): a service panic must
                 // close this channel with an error and leave the others running.
-                if q.query == "\u{0}panic" && std::env::var_os("FERRUM_SERVER_TEST_HOOKS").is_some() {
+                if q.query == "\u{0}panic" && crate::switches::hooks() {
                     panic!("test hook: finder panic");
                 }
                 self.f.set_query(&q.query)
@@ -640,6 +640,9 @@ impl Service for GitSvc {
                 GitEvent::Branches(b) => self.out.push(msg::GitBranches { list: b.iter().map(conv::branch_entry).collect(), error: None }),
                 GitEvent::HeadContent { path, content } => self.out.push(msg::GitHeadContent { path: rp(&path), content }),
                 GitEvent::OpDone { op, result } => self.out.push(msg::GitOpDone { op: conv::git_op(op), error: result.err() }),
+                // Not in the protocol yet: a remote window's Source Control view still shows
+                // "no repository" for a repository git refuses (never a load that never ends).
+                GitEvent::Problem(_) | GitEvent::Slow(_) => {}
             }
         }
         self.out.flush(cx);

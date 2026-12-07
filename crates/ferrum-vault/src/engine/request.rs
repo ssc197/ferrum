@@ -22,6 +22,10 @@ pub struct AgentRequest {
     pub path: String,
     pub query: Option<Map<String, Value>>,
     pub headers: Vec<(String, String)>,
+    /// The local endpoint's door: a header the agent may not
+    /// set is left out and named in [`Prepared::dropped`] instead of refusing the request,
+    /// except [`NEVER_DROPPED`]. The MCP door leaves it false (strict).
+    pub lenient_headers: bool,
     pub body: Option<Value>,
     pub body_text: Option<String>,
     pub max_response_bytes: usize,
@@ -34,6 +38,7 @@ impl AgentRequest {
             path: path.to_string(),
             query: None,
             headers: Vec::new(),
+            lenient_headers: false,
             body: None,
             body_text: None,
             max_response_bytes: DEFAULT_RESPONSE_BYTES,
@@ -57,6 +62,10 @@ pub struct Prepared {
     /// Every header Ferrum sends except the credentials, in order: fixed headers,
     /// `User-Agent`, `Accept-Encoding`, then the agent's.
     pub headers: Vec<(String, String)>,
+    /// The names (lower case) of the agent's headers left out under
+    /// [`AgentRequest::lenient_headers`], never their values: each once, at most
+    /// [`MAX_DROPPED_NAMES`], then one last item "and <n> more". Empty for the MCP door.
+    pub dropped: Vec<String>,
     pub body: Option<Vec<u8>>,
     pub access: Access,
     pub reads: ReadPolicy,
@@ -84,12 +93,22 @@ fn path_matches(pattern: &str, path: &str) -> bool {
 /// Headers the agent may set, besides the template's `agent_headers`.
 const AGENT_HEADERS: &[&str] = &["accept", "content-type", "idempotency-key", "if-match", "if-none-match", "prefer"];
 
+/// Headers that are refused, not left out, in lenient mode too (unless the connection lists
+/// them in `agent_headers`): leaving one out changes what the request does (a method override
+/// would make `Engine::access_of`, which reads the request as given, and the prepared request
+/// disagree; a dropped `Content-Range` or `If-Unmodified-Since` turns a partial or guarded
+/// write into a whole or unguarded one).
+pub const NEVER_DROPPED: [&str; 7] = ["x-http-method-override", "x-http-method", "x-method-override", "content-encoding", "content-range", "if-unmodified-since", "if-range"];
+
+/// The most header names [`Prepared::dropped`] lists; the rest are counted.
+pub const MAX_DROPPED_NAMES: usize = 16;
+
 /// Never from the agent, whatever the template says.
 fn forbidden_header(lower: &str) -> bool {
     matches!(
         lower,
         "authorization" | "host" | "cookie" | "content-length" | "transfer-encoding" | "connection" | "forwarded"
-            | "user-agent" | "accept-encoding" | "te" | "upgrade" | "expect" | "trailer"
+            | "user-agent" | "accept-encoding" | "te" | "upgrade" | "expect" | "trailer" | "keep-alive"
     ) || lower.starts_with("proxy-")
         || lower.starts_with("x-forwarded-")
 }
@@ -130,8 +149,11 @@ pub fn prepare(target: &Target, req: &AgentRequest, version: &str) -> Result<Pre
         return Err(CallError::new(Code::TooLarge, "the URL is over 16 KiB"));
     }
 
-    // Headers: the agent's, checked.
-    if req.headers.len() > 8 {
+    // Headers: the agent's, checked. Strict (the MCP door): anything the agent may not set is
+    // refused. Lenient (the local endpoint): it is left out and named in
+    // `dropped`, except NEVER_DROPPED (refused unless listed); the limit of 8 and "set twice"
+    // count the kept headers. The secret check reads the request as given, dropped ones too.
+    if !req.lenient_headers && req.headers.len() > 8 {
         return Err(bad_header("at most 8 headers".into()));
     }
     let mut own: Vec<String> = Vec::new();
@@ -141,15 +163,30 @@ pub fn prepare(target: &Target, req: &AgentRequest, version: &str) -> Result<Pre
     own.extend(target.extra_secret_headers.iter().map(|(h, _)| h.to_ascii_lowercase()));
     own.extend(target.fixed_headers.iter().map(|(h, _)| h.to_ascii_lowercase()));
     let mut agent_headers: Vec<(String, String)> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
     for (name, value) in &req.headers {
         if !valid_header_name(name) {
             return Err(bad_header(format!("{} is not a header name", printable(name))));
         }
         let lower = name.to_ascii_lowercase();
+        let listed = target.agent_headers.iter().any(|h| h.eq_ignore_ascii_case(name));
+        if req.lenient_headers {
+            if let Some(n) = NEVER_DROPPED.iter().find(|n| **n == lower)
+                && !listed
+            {
+                return Err(bad_header(format!("the header {n} changes what the request does and is not on the connection's allow-list")));
+            }
+            if forbidden_header(&lower) || own.contains(&lower) || !(AGENT_HEADERS.contains(&lower.as_str()) || listed) {
+                if !dropped.contains(&lower) {
+                    dropped.push(lower);
+                }
+                continue;
+            }
+        }
         if forbidden_header(&lower) || own.contains(&lower) {
             return Err(bad_header(format!("the header {name} is set by Ferrum, not by the agent")));
         }
-        if !AGENT_HEADERS.contains(&lower.as_str()) && !target.agent_headers.iter().any(|h| h.eq_ignore_ascii_case(name)) {
+        if !AGENT_HEADERS.contains(&lower.as_str()) && !listed {
             return Err(bad_header(format!("the header {name} is not on the connection's allow-list")));
         }
         if agent_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
@@ -159,6 +196,14 @@ pub fn prepare(target: &Target, req: &AgentRequest, version: &str) -> Result<Pre
             return Err(bad_header(format!("the value of {name} must be at most 1024 bytes of visible ASCII")));
         }
         agent_headers.push((name.clone(), value.clone()));
+    }
+    if agent_headers.len() > 8 {
+        return Err(bad_header("at most 8 headers".into()));
+    }
+    if dropped.len() > MAX_DROPPED_NAMES {
+        let more = dropped.len() - MAX_DROPPED_NAMES;
+        dropped.truncate(MAX_DROPPED_NAMES);
+        dropped.push(format!("and {more} more"));
     }
     let has_type = agent_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
 
@@ -198,6 +243,7 @@ pub fn prepare(target: &Target, req: &AgentRequest, version: &str) -> Result<Pre
         url: full,
         path_and_query,
         headers,
+        dropped,
         body,
         access: classify(&req.method, &req.path, &target.read_posts),
         reads: target.reads,
