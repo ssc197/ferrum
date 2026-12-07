@@ -912,7 +912,7 @@ fn piece_suspicious(p: &str) -> bool {
 /// Text judged piece by piece: split at `; , = : & @ /` and white space; each part is judged
 /// whole (a grouped token, `ABCD-EFGH-1234-WXYZ`) and again cut at `- _ . ~`. Host labels use
 /// the cut pieces only ([`split_url`]).
-fn pieces_suspicious(s: &str) -> bool {
+pub fn pieces_suspicious(s: &str) -> bool {
     s.split(|c: char| matches!(c, ';' | ',' | '=' | ':' | '&' | '@' | '/') || c.is_ascii_whitespace())
         .any(|part| piece_suspicious(part) || part.split(['-', '_', '.', '~']).any(piece_suspicious))
 }

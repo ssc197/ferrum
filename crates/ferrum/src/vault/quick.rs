@@ -76,6 +76,15 @@ pub const HEADERS_HINT: &str = "Sent with every request. Agents can see these.";
 pub const NOTES_HINT: &str = "Agents can read this text. It must not hold a key.";
 /// Key-shaped text in the Notes box: the box was wiped.
 pub const NOTES_KEY: &str = "That looked like a key, so the notes were cleared. Notes must not hold a key.";
+/// The Address box after typed text with white space or a curl word: it was wiped and takes no
+/// text until the focus leaves it or Backspace is pressed in it.
+pub const ADDRESS_LATCHED: &str = "Paste the whole command in one go, or type the address only.";
+/// Notes with a piece the parser's piece rule would keep secret: Save is refused.
+pub const NOTES_SUSPICIOUS: &str = "The notes hold something that looks like a key or an ID. Remove it; agents can read the notes.";
+/// Save waits until what agents can see has been in view once after a paste.
+pub const SCROLL_FIRST: &str = "Scroll down to see everything agents can see.";
+/// The address's origin changed (or a path was added) after a paste.
+pub const PASTED_DROPPED: &str = "The address changed, so the pasted command's headers and test request were dropped.";
 /// The example line is cut at about this many characters.
 pub const EXAMPLE_MAX: usize = 200;
 /// After Save, once: what to say in a chat.
@@ -92,6 +101,7 @@ pub const REVIEW_FIRST: &str = "The vault's files were changed outside Ferrum. R
 const NAME_HINT: &str = "A short name you will say to the agent, like stage-azure.";
 const ADDRESS_HINT: &str = "The base address, like https://api.example.com/v1. Requests go only there.";
 const KEY_HINT: &str = "Kept in the vault. Agents never see it.";
+const ADDRESS_PLACEHOLDER: &str = "https://api.example.com/v1";
 /// The default name of the second box.
 const HEADER_DEFAULT: &str = "X-API-Key";
 const PARAM_DEFAULT: &str = "api_key";
@@ -225,6 +235,19 @@ pub struct QuickForm {
     example: Option<String>,
     /// The line under the Address box after a paste, and whether it is a refusal.
     address_line: Option<(String, bool)>,
+    /// The Address box took typed white space or a curl word: wiped, and it takes no text until
+    /// the focus leaves it or Backspace is pressed in it.
+    latched: bool,
+    /// A key was found in a box as it was typed: the rest of that word goes to the Key box
+    /// (true) or nowhere (false), until white space, another key or the focus leaving.
+    divert: Option<(Field, bool)>,
+    /// The origin (lower case) the last paste read: the pasted headers and test belong to it.
+    pasted_base: Option<String>,
+    /// After a paste that kept an example or headers: Save waits until the block of what
+    /// agents can see was painted in view once.
+    unseen: bool,
+    /// The next paint scrolls the body so that block starts at its top.
+    scroll_to_block: bool,
     sent: Sent,
     /// The "Let agents in this folder use it" box as the user left it (it counts only while the
     /// folder's switch can be used).
@@ -255,7 +278,7 @@ impl QuickForm {
         let mut f = QuickForm {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name: TextInput::new().with_placeholder("stage-azure"),
-            address: TextInput::new().with_placeholder("https://api.example.com/v1"),
+            address: TextInput::new().with_placeholder(ADDRESS_PLACEHOLDER),
             extra: TextInput::new(),
             key: SecretInput::new(),
             notes: TextInput::new().with_placeholder("Optional: what the agent should know about this API"),
@@ -264,6 +287,11 @@ impl QuickForm {
             pasted: None,
             example: None,
             address_line: None,
+            latched: false,
+            divert: None,
+            pasted_base: None,
+            unseen: false,
+            scroll_to_block: false,
             sent: Sent::Bearer,
             folder: true,
             reads: READS_DEFAULT,
@@ -352,6 +380,8 @@ impl QuickForm {
     fn set_focus(&mut self, f: Option<Field>) {
         if let Some(old) = self.focus.filter(|o| Some(*o) != f) {
             self.judge(old);
+            self.latched = false;
+            self.divert = None;
         }
         self.focus = f;
         self.armed = false;
@@ -376,6 +406,10 @@ impl QuickForm {
     /// one in the address box: it may hold a key)?
     fn flagged(&self, f: Field) -> bool {
         let Some(t) = self.input(f).map(|i| i.text().trim()) else { return false };
+        // every word on its own too (a key typed inside a sentence)
+        if matches!(f, Field::Name | Field::Extra) && key_word(t).is_some() {
+            return true;
+        }
         match f {
             Field::Name => model::looks_like_a_key(t, 32, model::env_name_byte),
             Field::Address => is_address_key(t),
@@ -390,18 +424,17 @@ impl QuickForm {
         }
     }
 
-    /// Judge the plain box `f`: a pasted command in the address box is emptied, text
-    /// that looks like a key is moved to the Key box (emptied, undo history too, when the Key
-    /// box already holds one). True when the box was emptied.
-    fn judge(&mut self, f: Field) -> bool {
-        let Some(t) = self.input(f).map(|i| Zeroizing::new(i.text().to_string())) else { return false };
-        if curl::looks_like_curl(&t) {
-            self.read_paste(f, &t);
-            return true;
-        }
+    /// Judge the plain box `f`: text that looks like a key (a key-shaped word, in Name and the
+    /// second box) is moved to the Key box, or dropped when the Key box already holds one; the
+    /// Notes box is wiped. The box is wiped (zeroized, undo history too). Some(true): moved to
+    /// the Key box; Some(false): dropped; None: nothing found.
+    fn judge(&mut self, f: Field) -> Option<bool> {
         if !self.flagged(f) {
-            return false;
+            return None;
         }
+        let t = self.input(f).map(|i| i.text().trim())?;
+        // the key: the key-shaped word, else the whole text
+        let moved = Zeroizing::new(key_word(t).unwrap_or(t).to_string());
         if let Some(i) = self.input_mut(f) {
             i.wipe();
         }
@@ -409,28 +442,62 @@ impl QuickForm {
             // notes are free text: nothing of them goes to the Key box
             self.line = Some(NOTES_KEY.to_string());
             self.example = None;
-            return true;
+            return Some(false);
         }
         if self.key.is_empty() {
-            self.key.paste(t.trim());
+            self.key.paste(&moved);
             self.line = Some(KEY_MOVED.to_string());
+            Some(true)
         } else {
             self.line = Some(KEY_REMOVED.to_string());
+            Some(false)
         }
-        true
     }
 
-    /// After an edit of the plain box `f` that grew its text by `grew` bytes: text that arrives
-    /// at once (a paste) is judged at once, typed text when the box is left or Save is pressed.
-    fn after_edit(&mut self, f: Field, grew: usize) {
+    /// After an edit of the plain box `f` (`typed`: one character typed, not a paste), in the
+    /// event that made it. The Address box never holds white space or a curl word: it is wiped
+    /// and latched. Every box is judged at once (a key typed inside a sentence goes in that
+    /// event); a key found while typing diverts the rest of its word. Typed text never starts
+    /// a command read (only a one-event paste does).
+    fn after_edit(&mut self, f: Field, typed: bool) {
         self.failure = None;
         if f == Field::Address {
-            self.address_line = None;
+            // (the line that pasted parts were dropped stays while the address is edited)
+            if self.address_line.as_ref().is_some_and(|(t, _)| t != PASTED_DROPPED) {
+                self.address_line = None;
+            }
+            self.check_origin();
+            let t = self.address.text();
+            if t.trim().contains(char::is_whitespace) || curl::looks_like_curl(t) {
+                self.address.wipe();
+                self.latched = true;
+                self.address_line = Some((ADDRESS_LATCHED.to_string(), true));
+                return;
+            }
         }
-        // a command is read at once, typed or pasted (it may hold a key)
-        let command = self.input(f).is_some_and(|i| curl::looks_like_curl(i.text()));
-        if grew >= PASTE_MIN || command {
-            self.judge(f);
+        if let Some(to_key) = self.judge(f)
+            && typed
+        {
+            self.divert = Some((f, to_key));
+        }
+    }
+
+    /// The Address box no longer holds the pasted command's origin, or holds a path: the pasted
+    /// headers and test request belonged to that origin and are dropped (the notes stay: they
+    /// are in view and editable).
+    fn check_origin(&mut self) {
+        let Some(base) = self.pasted_base.as_deref() else { return };
+        if self.headers.is_empty() && self.test.is_none() {
+            return;
+        }
+        let t = self.address.text().trim().to_ascii_lowercase();
+        let (origin, path) = split_origin(&t);
+        if origin != base || !matches!(path, "" | "/") {
+            self.headers.clear();
+            self.test = None;
+            self.pasted_base = None;
+            self.unseen = false;
+            self.address_line = Some((PASTED_DROPPED.to_string(), false));
         }
     }
 
@@ -465,6 +532,11 @@ impl QuickForm {
         self.test = None;
         self.pasted = None;
         self.address_line = None;
+        self.pasted_base = None;
+        self.unseen = false;
+        self.scroll_to_block = false;
+        self.latched = false;
+        self.divert = None;
     }
 
     /// The parts of a read command, moved into the form; `p` is dropped (its key wiped) here.
@@ -479,6 +551,7 @@ impl QuickForm {
             return;
         }
         self.address.set_text(p.base_url.as_str());
+        self.pasted_base = Some(p.base_url.to_ascii_lowercase());
         let mut said: Vec<&str> = Vec::new();
         // the key: the password of Basic, else the one secret
         let key = p.secrets.iter().find(|(f, _)| f == "password").or_else(|| p.secrets.first());
@@ -528,6 +601,9 @@ impl QuickForm {
             said.push(DROPPED_HEADERS);
         }
         self.address_line = Some((said.join(" "), false));
+        // what agents can see is brought into view, and Save waits until it was
+        self.unseen = self.example.is_some() || !self.headers.is_empty();
+        self.scroll_to_block = self.unseen;
     }
 
     /// Remove the kept fixed header `i` (it is not saved); the focus stays among the buttons.
@@ -615,7 +691,36 @@ impl QuickForm {
                 return Some((Field::Extra, e));
             }
         }
+        if notes_suspicious(self.notes.text()) {
+            return Some((Field::Notes, NOTES_SUSPICIOUS.to_string()));
+        }
+        if self.unseen {
+            return Some((Field::Notes, SCROLL_FIRST.to_string()));
+        }
         None
+    }
+
+    /// The footer's line: what agents can see of this connection.
+    fn agents_see(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.address.text().trim().is_empty() {
+            parts.push("the address".into());
+        }
+        if self.sent == Sent::Basic && !self.extra.text().trim().is_empty() {
+            parts.push("the user name".into());
+        }
+        if !self.notes.text().trim().is_empty() {
+            parts.push("the notes".into());
+        }
+        match self.headers.len() {
+            0 => {}
+            1 => parts.push("1 header".into()),
+            n => parts.push(format!("{n} headers")),
+        }
+        if self.test.is_some() {
+            parts.push("the test request".into());
+        }
+        (!parts.is_empty()).then(|| format!("Agents can see: {}.", parts.join(", ")))
     }
 
     /// "Sent as" changed: the second box starts from the scheme's default.
@@ -694,13 +799,28 @@ impl Default for QuickForm {
 /// What a save sends: the template, the key by its field's name, the plain values.
 type Built = (model::Template, Vec<(String, SecretValue)>, BTreeMap<String, String>);
 
-/// Text that arrives at once, at least this long, is judged at once.
-const PASTE_MIN: usize = 8;
-
 /// The address box holds text that is not a base address but looks like a key.
 fn is_address_key(t: &str) -> bool {
     let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
     !lower.starts_with("https://") && !lower.starts_with("http://") && !curl::looks_like_curl(t) && model::looks_like_a_key(t, 2048, |b| b.is_ascii_graphic())
+}
+
+/// The first white-space-separated word with a key's shape ([`model::looks_like_key`]).
+fn key_word(t: &str) -> Option<&str> {
+    t.split_whitespace().find(|w| model::looks_like_key(w))
+}
+
+/// Notes with a piece the parser's piece rule would keep secret (`?` splits too: the example
+/// line joins a path and its first query name there).
+fn notes_suspicious(t: &str) -> bool {
+    t.split('?').any(curl::pieces_suspicious)
+}
+
+/// `scheme://authority` and the rest of an address (lower case given).
+fn split_origin(t: &str) -> (&str, &str) {
+    let after = t.find("://").map_or(0, |i| i + 3);
+    let end = t.get(after..).and_then(|r| r.find(['/', '?', '#'])).map_or(t.len(), |i| after + i);
+    (t.get(..end).unwrap_or(t), t.get(end..).unwrap_or(""))
 }
 
 /// The Notes box holds a piece with a key's shape (cut at white space and `/ ? & = ; , : @`).
@@ -783,6 +903,9 @@ struct Lay<'a> {
     w: f32,
     chars: usize,
     footer: bool,
+    /// The top and bottom (body coordinates) of what agents can see: the notes, the headers, the
+    /// test request.
+    block: (f32, f32),
 }
 
 impl Lay<'_> {
@@ -801,13 +924,13 @@ impl Lay<'_> {
 }
 
 /// The form's pieces, the height of its body (it scrolls) and of its footer (it does not).
-fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width: f32) -> (Vec<Placed>, f32, f32) {
+fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width: f32) -> (Vec<Placed>, f32, f32, (f32, f32)) {
     let pad = m.px(8.0);
     let gap = m.px(6.0);
     let (lh, label_h, line_h) = (m.px(24.0), m.px(18.0), m.px(22.0));
     let w = (width - pad * 2.0).max(m.px(80.0));
     let chars = ((w / (m.ui_small * 0.55)).max(10.0)) as usize;
-    let mut l = Lay { m, out: Vec::new(), y: 0.0, x0: pad, w, chars, footer: false };
+    let mut l = Lay { m, out: Vec::new(), y: 0.0, x0: pad, w, chars, footer: false, block: (0.0, 0.0) };
     l.put(Rect::new(0.0, 0.0, width, m.px(22.0)), Piece::Title("Add key".into()), None);
     l.y = m.px(22.0) + gap;
     // a labelled box, its refusal or hint under it
@@ -863,10 +986,14 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
         boxed(&mut l, Field::Extra, label, None, q.field_error(Field::Extra, snap));
     }
     // what agents can read, in view before Save: the notes, the kept headers, the test
+    let block_top = l.y;
     boxed(&mut l, Field::Notes, "Notes for the agent", Some(NOTES_HINT.into()), None);
     if !q.headers.is_empty() {
         l.put(Rect::new(pad, l.y, w, label_h), Piece::Label("Headers".into()), None);
         l.y += label_h;
+        // the hint before the list, so it is read first
+        l.lines(HEADERS_HINT, false);
+        l.y += m.px(4.0);
         let bw = m.px(72.0);
         // each header whole (wrapped, never cut: agents read all of it), Remove at its right
         let tw = (w - bw - gap).max(m.px(40.0));
@@ -882,13 +1009,13 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
             }
             l.y = l.y.max(top + lh) + m.px(4.0);
         }
-        l.lines(HEADERS_HINT, false);
         l.y += gap;
     }
     if let Some((method, path)) = &q.test {
         l.lines(&format!("Save tests {method} {path} first."), false);
         l.y += gap;
     }
+    l.block = (block_top, l.y);
     // the folder box and the reads switch
     let cr = Rect::new(pad, l.y, w, line_h);
     l.put(cr, Piece::Check, Some((cr, Field::Folder.hit())));
@@ -906,6 +1033,10 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     let body_h = l.y;
     l.footer = true;
     l.y = m.px(4.0);
+    if let Some(seen) = q.agents_see() {
+        l.lines(&seen, false);
+        l.y += m.px(2.0);
+    }
     if let Some(msg) = &q.failure {
         l.lines(msg, true);
         l.y += m.px(2.0);
@@ -937,7 +1068,7 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
         l.y += bh + m.px(6.0);
     }
     l.y += m.px(4.0);
-    (l.out, body_h, l.y)
+    (l.out, body_h, l.y, l.block)
 }
 
 // -------------------------------------------------------------------- the view's calls
@@ -988,7 +1119,7 @@ pub fn height(wb: &Workbench, max: f32) -> f32 {
     let Some(q) = form(wb) else { return 0.0 };
     let f = facts(wb);
     let w = if q.width > 0.0 { q.width } else { wb.m.px(300.0) };
-    let (_, body, footer) = layout(q, &f, wb.agent.custom.vault.snap.as_deref(), &wb.m, w);
+    let (_, body, footer, _) = layout(q, &f, wb.agent.custom.vault.snap.as_deref(), &wb.m, w);
     (body + footer).min(max.max(footer))
 }
 
@@ -1012,7 +1143,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
     q.width = area.w;
     q.painted = frame;
     q.sync_controls(focused);
-    let (pieces, content_h, footer_h) = layout(q, &f, snap.as_deref(), &m, area.w);
+    let (pieces, content_h, footer_h, block) = layout(q, &f, snap.as_deref(), &m, area.w);
     let body = Rect::new(area.x, area.y, area.w, (area.h - footer_h).max(0.0));
     let foot = Rect::new(area.x, body.bottom(), area.w, area.bottom() - body.bottom());
     q.body = body;
@@ -1030,7 +1161,17 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
             }
         }
     }
+    // after a paste: what agents can see starts at the top of the body
+    if q.scroll_to_block {
+        q.scroll_to_block = false;
+        q.scrolled_for = q.focus;
+        q.scroll = block.0;
+    }
     q.scroll = q.scroll.clamp(0.0, (content_h - body.h).max(0.0));
+    // Save waits until the block's last row was painted in view once
+    if q.unseen && block.1 > q.scroll && block.1 <= q.scroll + body.h + 0.5 {
+        q.unseen = false;
+    }
     let (scroll, hover, focus, saving) = (q.scroll, q.hover.clone(), q.focus, q.saving);
     let at = |r: Rect, footer: bool| if footer { Rect::new(area.x + r.x, foot.y + r.y, r.w, r.h) } else { Rect::new(area.x + r.x, area.y + r.y - scroll, r.w, r.h) };
     let input_st = view_kit::input_style(&th, &m);
@@ -1070,6 +1211,11 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
             }
             Piece::Input(fo) => {
                 let Some(q) = form_mut(wb) else { continue };
+                // an emptied Address box under a refusal shows no placeholder (it reads as a value)
+                let refused = q.address_line.as_ref().is_some_and(|(_, e)| *e);
+                if *fo == Field::Address {
+                    q.address.placeholder = if refused { String::new() } else { ADDRESS_PLACEHOLDER.into() };
+                }
                 if let Some(i) = q.input_mut(*fo) {
                     i.style = input_st;
                     i.paint(scene, cx, r);
@@ -1265,15 +1411,34 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let folder = facts(wb).folder_usable();
     let Some(q) = form_mut(wb) else { return false };
     let Some(focus) = q.focus else { return false };
-    // Text that arrives at once in a plain box (typed text from the platform, a paste, Ctrl+V)
-    // is looked at before the box takes it, line breaks kept: a command is read in this event
-    // and never reaches the box, so no frame paints it and no undo step holds it.
-    if focus != Field::Key
-        && let Some(incoming) = arriving(ev, cx)
-        && let Some(i) = q.input(focus)
-    {
-        let sel = i.selection();
-        let text = i.text();
+    // The latched Address box takes no text: every edit event in it is used up; Backspace
+    // clears the latch (so does the focus leaving: `set_focus`).
+    if focus == Field::Address && q.latched {
+        if matches!(ev, Event::KeyDown { key: Key::Backspace, .. }) {
+            q.latched = false;
+            q.address_line = None;
+        }
+        cx.request_redraw();
+        return true;
+    }
+    // The rest of a word whose start was a key, typed character by character: to the Key box
+    // (or nowhere), never into this box. White space or any other key ends it.
+    if let Some((f, to_key)) = q.divert {
+        match typed_char(ev) {
+            Some(c) if f == focus && !c.chars().all(char::is_whitespace) => {
+                if to_key {
+                    q.key.paste(&c);
+                }
+                cx.request_redraw();
+                return true;
+            }
+            _ => q.divert = None,
+        }
+    }
+    // Text that arrives in one event (a paste, Ctrl+V, a platform's text event of more than one
+    // character) is looked at before any box takes it, line breaks kept: a command is read in
+    // this event and never reaches a box, so no frame paints it and no undo step holds it.
+    if let Some(incoming) = arriving(ev, cx) {
         if incoming.len() > curl::MAX_PASTE {
             if let Some(i) = q.input_mut(focus) {
                 i.wipe();
@@ -1283,30 +1448,25 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             cx.request_redraw();
             return true;
         }
-        let mut whole = Zeroizing::new(String::with_capacity(text.len() + incoming.len()));
-        whole.push_str(text.get(..sel.start).unwrap_or(""));
-        whole.push_str(&incoming);
-        whole.push_str(text.get(sel.end..).unwrap_or(""));
-        if curl::looks_like_curl(&whole) {
-            q.read_paste(focus, &whole);
+        if curl::looks_like_curl(&incoming) {
+            q.read_paste(focus, &incoming);
             cx.request_redraw();
             return true;
         }
-        if matches!(ev, Event::KeyDown { .. }) {
-            // Ctrl+V: the text read once above goes in (the control would read the clipboard again)
-            let before = text.len();
-            if let Some(i) = q.input_mut(focus) {
-                i.insert(&incoming);
-            }
+        if matches!(ev, Event::KeyDown { .. })
+            && let Some(i) = q.input_mut(focus)
+        {
+            // Ctrl+V in a plain box: the text read once above goes in (the control would read
+            // the clipboard again); the Key box's own Ctrl+V reads it as it always did
+            i.insert(&incoming);
             q.line = None;
             q.failure = None;
-            let grew = q.input(focus).map_or(0, |i| i.text().len()).saturating_sub(before);
-            q.after_edit(focus, grew);
+            q.after_edit(focus, false);
             cx.request_redraw();
             return true;
         }
     }
-    let before = q.input(focus).map_or(0, |i| i.text().len());
+    let typed = typed_char(ev).is_some();
     let resp = if focus == Field::Key {
         q.key.event(ev, cx)
     } else if let Some(i) = q.input_mut(focus) {
@@ -1318,8 +1478,7 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         q.line = None;
         q.failure = None;
         if focus != Field::Key {
-            let grew = q.input(focus).map_or(0, |i| i.text().len()).saturating_sub(before);
-            q.after_edit(focus, grew);
+            q.after_edit(focus, typed);
         }
     }
     if resp.submitted {
@@ -1333,12 +1492,22 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     resp.handled || resp.changed || resp.submitted
 }
 
-/// The text an event brings at once into a focused plain box: its text, or the clipboard's on
-/// Ctrl+V (read once, here). Zeroized when dropped.
+/// The text an event brings at once: a platform text event of more than one character, or the
+/// clipboard's on Ctrl+V (read once, here). Zeroized when dropped. One character is typing.
 fn arriving(ev: &Event, cx: &mut Cx) -> Option<Zeroizing<String>> {
     match ev {
-        Event::TextInput(s) => Some(Zeroizing::new(s.clone())),
+        Event::TextInput(s) if s.chars().count() > 1 => Some(Zeroizing::new(s.clone())),
         Event::KeyDown { key: Key::Char('v'), mods, .. } if mods.cmd() => cx.clipboard_get().map(Zeroizing::new),
+        _ => None,
+    }
+}
+
+/// The one character an event types (a key with text and no command modifier, or a platform
+/// text event of one character).
+fn typed_char(ev: &Event) -> Option<String> {
+    match ev {
+        Event::KeyDown { text: Some(t), mods, .. } if !mods.has_command_mods() && t.chars().count() == 1 => Some(t.clone()),
+        Event::TextInput(s) if s.chars().count() == 1 => Some(s.clone()),
         _ => None,
     }
 }
@@ -1669,7 +1838,11 @@ pub fn dump(wb: &Workbench) -> Value {
     let problem = q.problem(snap);
     // key-shaped text in a plain box (typed, not yet judged; a key in an address's path) is
     // never printed: a fixed marker stands for it
-    let hides = |fo: Field| q.flagged(fo) || q.field_error(fo, snap).is_some_and(|e| e == model::KEY_SHAPED || e == model::ADDRESS_PATH_KEY);
+    let hides = |fo: Field| {
+        let t = q.input(fo).map_or("", |i| i.text());
+        // (Notes by their pieces: an example line is one long word)
+        q.flagged(fo) || (fo != Field::Notes && key_word(t).is_some()) || (fo == Field::Notes && notes_suspicious(t)) || q.field_error(fo, snap).is_some_and(|e| e == model::KEY_SHAPED || e == model::ADDRESS_PATH_KEY)
+    };
     let shown = |fo: Field, t: &str| if hides(fo) { MASK.to_string() } else { t.to_string() };
     json!({
         "id": q.id,
@@ -1690,6 +1863,34 @@ pub fn dump(wb: &Workbench) -> Value {
         "save": {"enabled": problem.is_none() && !q.saving, "why": problem.map(|(_, w)| w), "label": save_label(q.saving, q.test.is_some()), "rect": rect(Field::Save)},
         "advanced": {"rect": rect(Field::Advanced)},
         "cancel": {"rect": rect(Field::Cancel)},
+        "agents_see": q.agents_see(),
         "saving": q.saving,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The form's own guard (the parser has another): with a key in the path, no example and
+    /// no test are taken, whatever the parsed command carries.
+    #[test]
+    fn a_key_in_the_path_takes_no_example_and_no_test_even_when_given() {
+        let mut q = QuickForm::new();
+        let p = curl::Parsed {
+            base_url: "https://api.example.test".into(),
+            auth: Auth::Bearer { token: "token".into() },
+            secrets: vec![("token".into(), SecretValue::from_str_copy("sk-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5"))],
+            plain: BTreeMap::new(),
+            fixed_headers: Vec::new(),
+            dropped_headers: false,
+            path_key: true,
+            example: Some("GET /bot7-x/getMe".into()),
+            test: Some(("GET".into(), "/bot7-x/getMe".into())),
+            more_keys: false,
+        };
+        q.take(p);
+        assert_eq!((q.notes.text(), q.test.is_none()), ("", true));
+        assert_eq!(q.address.text(), "https://api.example.test");
+    }
 }

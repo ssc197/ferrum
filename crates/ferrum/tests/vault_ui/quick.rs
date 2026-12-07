@@ -628,6 +628,12 @@ fn pictures_of_add_key_when_asked() {
             go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext curl -H \"Authorization: Bearer {KEY}\" {KEY_PATH_ADDRESS}\n{}", unlock(), shot("10-curl-path-key")));
             let e = empty_vault();
             go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext curl --frobnicate {CANARY} https://api.example.test/v1\n{}", unlock(), shot("11-curl-refused")));
+            // The latched Address box; eight headers, before and after scrolling
+            let e = empty_vault();
+            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntype curl -H 'Authorization: Bearer {KEY}'\n{}", unlock(), shot("12-address-latched")));
+            let e = empty_vault();
+            let scrolled = format!("scroll-at /vault/quick/notes/rect 3000\n{}", shot("13b-eight-headers-scrolled"));
+            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext {}\n{}{scrolled}", unlock(), eight_headers(), shot("13a-eight-headers")));
         }
     }
 }
@@ -687,7 +693,7 @@ fn the_dump_masks_key_shaped_text_in_plain_boxes() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let n = quick(&e, "name.json");
-    assert_eq!((n["name"]["value"].as_str(), n["name"]["saved_as"].as_str()), (Some(MASK), Some(MASK)), "{n}");
+    assert_eq!((n["name"]["value"].as_str(), n["name"]["saved_as"].as_str(), n["key"]["filled"].as_bool()), (Some(""), Some(""), Some(true)), "{n}"); // (a key typed into Name now goes to the Key box at once, so it is never there to mask)
     let a = quick(&e, "address.json");
     assert_eq!(a["address"]["value"], MASK, "a key in the address's path: {a}");
     no_canary(&e, &out);
@@ -823,8 +829,9 @@ fn pasting_a_curl_command_fills_the_form_and_never_shows_the_command() {
         painted_clean(&e, n);
     }
     let p = painted_text(&e, "frame.json");
-    assert!(p.contains(base) && p.contains(READ_FROM_CURL), "the frame of the event shows the base and the line: {p}");
-    assert!(p.contains(NOTES_HINT), "{p}");
+    // (after a paste the body scrolls to what agents can see; the
+    // address and its line are in the dump above, and the footer counts the address)
+    assert!(p.contains(NOTES_HINT) && p.contains(EXAMPLE) && p.contains("Agents can see: the address"), "the frame of the event shows what agents can see: {p}");
     // the form scrolls: further down, the kept header, whole, under its hint
     let p = painted_text(&e, "scrolled.json");
     assert!(p.contains("anthropic-version: 2023-06-01") && p.contains(HEADERS_HINT), "the kept header is in view before Save: {p}");
@@ -1129,4 +1136,258 @@ fn a_refused_paste_leaves_nothing_in_any_box() {
         painted_clean(&e, "frame.json");
         no_canary(&e, &out);
     }
+}
+
+
+const LATCHED: &str = "Paste the whole command in one go, or type the address only.";
+const NOTES_KEY: &str = "That looked like a key, so the notes were cleared. Notes must not hold a key.";
+const SCROLL_FIRST: &str = "Scroll down to see everything agents can see.";
+const NOTES_SUSPICIOUS: &str = "The notes hold something that looks like a key or an ID. Remove it; agents can read the notes.";
+const PASTED_DROPPED: &str = "The address changed, so the pasted command's headers and test request were dropped.";
+const USER_NAME_KEY: &str = "This command sends a key as the user name. Ferrum cannot keep that here; use Advanced, or type the address and the key.";
+
+/// The script typing `text` one character at a time in chunks, with a dump and a painted dump
+/// after each chunk (`tag-<n>.json`, `tag-<n>-painted.json`).
+fn typed_in_chunks(e: &Env, tag: &str, text: &str, chunks: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let size = chars.len().div_ceil(chunks);
+    let mut s = String::new();
+    for (n, c) in chars.chunks(size).enumerate() {
+        let part: String = c.iter().collect();
+        // `type` keeps spaces inside the line; a chunk that starts or ends with one is sent by key
+        let lead = part.len() - part.trim_start().len();
+        let trail = part.len() - part.trim_end().len();
+        s += &"key space\n".repeat(lead);
+        if !part.trim().is_empty() {
+            s += &format!("type {}\n", part.trim());
+        }
+        s += &"key space\n".repeat(trail.min(part.len() - lead));
+        s += &format!("{}{}", dump(e, &format!("{tag}-{n}.json")), painted(e, &format!("{tag}-{n}-painted.json")));
+    }
+    s
+}
+
+#[test]
+fn a_command_typed_key_by_key_never_stays_in_the_address_box() {
+    // as typed by a person, a password manager's auto-type or a "type the clipboard" tool
+    let typed = format!("curl -H 'Authorization: Bearer {KEY}' https://api.example.test/v1");
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}{TO_ADDRESS}{}key backspace\ntype {ADDRESS}\nsettle\n{}",
+        typed_in_chunks(&e, "t", &typed, 6),
+        dump(&e, "after.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in 0..6 {
+        let q = quick(&e, &format!("t-{n}.json"));
+        assert_eq!(q["key"]["filled"], false, "t-{n}: a typed command never fills the Key box: {q}");
+        assert!(!q.to_string().contains(CANARY), "t-{n}: {q}");
+        painted_clean(&e, &format!("t-{n}-painted.json"));
+    }
+    let q = quick(&e, "t-5.json");
+    assert_eq!((q["address"]["value"].as_str(), q["address"]["line"].as_str()), (Some(""), Some(LATCHED)), "latched: {q}");
+    // Backspace clears the latch: an address typed then is taken
+    assert_eq!(quick(&e, "after.json")["address"]["value"], ADDRESS);
+    no_canary(&e, &out);
+
+    // with no curl word: the first white space inside the text latches the box
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}{}key tab\nkey shift+tab\ntype {ADDRESS}\nsettle\n{}", typed_in_chunks(&e, "t", &format!("-H Authorization: Bearer {KEY}"), 4), dump(&e, "after.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in 0..4 {
+        assert!(!quick(&e, &format!("t-{n}.json")).to_string().contains(CANARY), "t-{n}");
+        painted_clean(&e, &format!("t-{n}-painted.json"));
+    }
+    assert_eq!(quick(&e, "t-3.json")["address"]["line"], LATCHED);
+    assert_eq!(quick(&e, "after.json")["address"]["value"], ADDRESS, "leaving the box clears the latch");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_typed_curl_in_notes_or_name_changes_nothing_else() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}type curl\nkey tab\ntext {ADDRESS}\nclick-at /vault/quick/notes/rect\ntype Call it with curl -s and jq\nkey tab\nsettle\n{}",
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!(q["name"]["value"], "curl", "{q}");
+    assert_eq!(q["address"]["value"], ADDRESS, "{q}");
+    assert_eq!(q["notes"]["value"], "Call it with curl -s and jq", "{q}");
+    assert_eq!(q["address"]["line"], Value::Null, "{q}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_key_typed_in_a_sentence_never_stays_in_a_plain_box() {
+    // Notes: wiped at the key's first characters; the rest of that word is not taken
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}click-at /vault/quick/notes/rect\n{}", typed_in_chunks(&e, "n", &format!("use token {KEY} here"), 5));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in 0..5 {
+        assert!(!quick(&e, &format!("n-{n}.json")).to_string().contains(CANARY), "n-{n}");
+        painted_clean(&e, &format!("n-{n}-painted.json"));
+    }
+    let q = quick(&e, "n-4.json");
+    assert_eq!(q["notes"]["value"], " here", "{q}");
+    assert!((0..5).any(|n| quick(&e, &format!("n-{n}.json"))["line"] == NOTES_KEY), "NOTES_KEY was said when the key was found");
+    assert_eq!(q["key"]["filled"], false, "notes never feed the Key box");
+    no_canary(&e, &out);
+
+    // Name: the key goes to the Key box whole, as it is typed
+    let e = empty_vault();
+    // (the name typed before the key was wiped with it: Ctrl+A ends the key, the name is typed again)
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}key ctrl+a\ntype stage-azure\nkey tab\ntext {ADDRESS}\nclick-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        unlock(),
+        typed_in_chunks(&e, "m", &format!("stage {KEY}"), 4)
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in 0..4 {
+        assert!(!quick(&e, &format!("m-{n}.json")).to_string().contains(CANARY), "m-{n}");
+        painted_clean(&e, &format!("m-{n}-painted.json"));
+    }
+    assert_eq!(quick(&e, "m-3.json")["line"], KEY_MOVED);
+    let j = connections_json(&e);
+    assert_eq!(j["instances"][0]["fields_set"]["token"]["len"], KEY.len(), "the whole key, typed into Name, is the saved key: {j}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_command_pasted_into_the_key_box_is_read_like_one_in_the_address_box() {
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}key tab\nkey tab\ntext {}\n{}{}", good("https://api.example.test"), painted(&e, "frame.json"), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool()), (Some("https://api.example.test"), Some(true)), "{q}");
+    assert!(q["address"]["line"].as_str().unwrap_or_default().starts_with(READ_FROM_CURL), "{q}");
+    painted_clean(&e, "frame.json");
+    no_canary(&e, &out);
+}
+
+/// A command with eight version headers (the most kept).
+fn eight_headers() -> String {
+    let h: Vec<String> = (0..8).map(|i| format!("-H \"v{i}-version: 2023-06-0{}\"", i + 1)).collect();
+    format!("curl -H \"Authorization: Bearer {KEY}\" {} https://api.example.test/v1/items", h.join(" "))
+}
+
+#[test]
+fn what_agents_can_see_is_in_view_before_save() {
+    let e = empty_vault();
+    let s = format!(
+        "resize 700 640\n{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {}\n{}{}scroll-at /vault/quick/notes/rect 3000\nsettle\n{}{}",
+        eight_headers(),
+        dump(&e, "first.json"),
+        painted(&e, "first-painted.json"),
+        dump(&e, "scrolled.json"),
+        painted(&e, "scrolled-painted.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "first.json");
+    assert_eq!(q["headers"].as_array().unwrap().len(), 8, "{q}");
+    assert_eq!((q["save"]["enabled"].as_bool(), q["save"]["why"].as_str()), (Some(false), Some(SCROLL_FIRST)), "{q}");
+    assert_eq!(q["agents_see"], "Agents can see: the address, the notes, 8 headers, the test request.", "{q}");
+    let p = painted_text(&e, "first-painted.json");
+    // the block starts at the top of the visible body: the notes, then the hint above the headers
+    assert!(p.contains(NOTES_HINT) && p.contains(HEADERS_HINT) && p.contains("v0-version: 2023-06-01"), "{p}");
+    assert!(p.contains("Agents can see: the address, the notes, 8 headers, the test request."), "{p}");
+    let q = quick(&e, "scrolled.json");
+    assert_eq!(q["save"]["enabled"], true, "the last Remove button was in view: {q}");
+    assert!(painted_text(&e, "scrolled-painted.json").contains("v7-version: 2023-06-08"));
+    // a new paste asks again
+    let e = empty_vault();
+    let s = format!("resize 700 640\n{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {}\nscroll-at /vault/quick/notes/rect 3000\nsettle\nkey ctrl+a\ntext {}\n{}", eight_headers(), eight_headers(), dump(&e, "again.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "again.json")["save"]["why"], SCROLL_FIRST);
+    no_canary(&e, &out);
+}
+
+#[test]
+fn notes_that_look_like_a_key_or_an_id_are_refused_at_save() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}text stage-azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY}\nclick-at /vault/quick/notes/rect\ntext pin zq7canary1 grouped ABCD-EFGH-1234-WXYZ\nsettle\n{}",
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["save"]["enabled"].as_bool(), q["save"]["why"].as_str()), (Some(false), Some(NOTES_SUSPICIOUS)), "{q}");
+    assert_eq!(q["notes"]["value"], "<looks like a key>", "the dump does not show it either: {q}");
+    no_canary(&e, &out);
+    // the example lines the parser makes pass by construction
+    let long: Vec<String> = (0..60).map(|i| format!("field{i}=x")).collect();
+    for cmd in [
+        good("https://api.example.test"),
+        format!("curl -H \"Authorization: Bearer {KEY}\" \"https://api.example.test/records?include_deleted=1&page_size=50\""),
+        format!("curl -H \"Authorization: Bearer {KEY}\" \"https://api.example.test/v1/items?{}\"", long.join("&")),
+    ] {
+        let e = empty_vault();
+        let s = format!("{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {cmd}\nscroll-at /vault/quick/notes/rect 3000\nsettle\n{}", dump(&e, "a.json"));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        let q = quick(&e, "a.json");
+        assert!(q["notes"]["value"].as_str().unwrap_or_default().starts_with("Example: GET /"), "{q}");
+        assert_eq!(q["save"]["enabled"], true, "{cmd}: {q}");
+        no_canary(&e, &out);
+    }
+}
+
+#[test]
+fn changing_the_address_after_a_paste_drops_its_headers_and_test() {
+    for (edit, why) in [("key backspace\nkey backspace\ntype .net\n", "another host"), ("type /public/v1\n", "a path prefix")] {
+        let e = empty_vault();
+        let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text {}\nkey end\n{edit}settle\n{}", good("https://api.example.test"), dump(&e, "a.json"));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        let q = quick(&e, "a.json");
+        assert_eq!((q["headers"].clone(), q["test"].clone()), (json!([]), Value::Null), "{why}: {q}");
+        assert_eq!(q["address"]["line"], PASTED_DROPPED, "{why}: {q}");
+        assert_eq!(q["notes"]["value"], EXAMPLE, "{why}: the notes stay (they are in view and editable)");
+        assert_eq!(q["save"]["label"], "Save", "{why}");
+        no_canary(&e, &out);
+    }
+}
+
+#[test]
+fn review_pins_for_the_paste_rules() {
+    // the box the command was pasted into is wiped with it (what was typed there before too)
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}type stage\ntext {}\nsettle\n{}", good("https://api.example.test"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "b.json")["name"]["value"], "", "the source box is wiped");
+    no_canary(&e, &out);
+
+    // `-u <key>:`: the key as the user name is refused, nothing kept
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text curl -u {KEY}: https://api.example.test/v1/charges\nsettle\n{}", dump(&e, "c.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "c.json");
+    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["address"]["line"].as_str()), (Some(""), Some(false), Some(USER_NAME_KEY)), "{q}");
+    no_canary(&e, &out);
+
+    // a second paste does not keep the first one's headers; the user's own notes are kept
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}click-at /vault/quick/notes/rect\ntype my notes\nclick-at /vault/quick/address/rect\ntext {}\nsettle\nkey ctrl+a\ntext curl -X POST -H \"Authorization: Bearer {KEY}\" https://api.example.test/v1/items\nsettle\n{}",
+        good("https://api.example.test"),
+        dump(&e, "d.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "d.json");
+    assert_eq!(q["headers"], json!([]), "{q}");
+    assert_eq!(q["notes"]["value"], "my notes", "the example never overwrites the user's notes: {q}");
+    no_canary(&e, &out);
 }

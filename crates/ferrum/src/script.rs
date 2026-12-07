@@ -716,7 +716,8 @@ impl Runner {
                 lines.dedup();
                 std::fs::write(rest.trim(), lines.join("\n") + "\n").with_context(|| format!("write {}", rest.trim()))?;
             }
-            // clipboard-text <text>: text on the (in-process) clipboard, `\n` a line break
+            // clipboard-text <text>: text on the clipboard, `\n` a line break: the in-process one
+            // when headless, the OS clipboard under FERRUM_SCRIPT_WINDOWED (as clipboard-image)
             "clipboard-text" => self.h.cx().clipboard_set(unescape(rest)),
             "clipboard-image" => {
                 // clipboard-image <path> | none: the image on the (in-process) clipboard
