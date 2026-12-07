@@ -20,6 +20,8 @@ mod keystore;
 mod log;
 #[path = "vault_ui/migration.rs"]
 mod migration;
+#[path = "vault_ui/propose.rs"]
+mod propose;
 #[path = "vault_ui/quick.rs"]
 mod quick;
 #[path = "vault_ui/seal.rs"]
