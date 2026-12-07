@@ -153,6 +153,8 @@ pub(crate) struct Conn {
     /// Where the Vault relay's accepted connections go (protocol 17); `None`: every relay
     /// channel the server opens is closed at once.
     pub(crate) relay_accept: Mutex<Option<crate::vault_relay::Acceptor>>,
+    /// Relay channels closed at once because too many streams were waiting.
+    pub(crate) relay_overflow: std::sync::atomic::AtomicU64,
     next_chan: AtomicU32,
     next_id: AtomicU64,
     state: Mutex<ConnState>,
@@ -415,6 +417,7 @@ impl Connection {
             generation: AtomicU64::new(0),
             sinks: Mutex::new(HashMap::new()),
             relay_accept: Mutex::new(None),
+            relay_overflow: std::sync::atomic::AtomicU64::new(0),
             next_chan: AtomicU32::new(1),
             next_id: AtomicU64::new(1),
             state: Mutex::new(ConnState::Connecting),

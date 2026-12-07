@@ -1283,3 +1283,89 @@ fn drifted_files_give_no_names_line() {
     assert_eq!(chat_has_variable(&e), vec![true]);
     nothing_leaked(&e, &out);
 }
+
+
+/// A connection to the relay's port that sends nothing is closed with `408` at the
+/// head deadline (the app's relayed connection takes the listener's read deadline), and frees
+/// its slot. The list address with a trailing slash works through the relay too.
+#[test]
+fn a_silent_relayed_connection_gets_408_and_frees_its_slot() {
+    let srv = server();
+    let e = remote_setup(json!([[{"http_raw": ""}, quiet("GET", "/"), {"text": "done"}]]), &srv.origin(), true);
+    let started = std::time::Instant::now();
+    let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(status(&r[0]), 408, "the head deadline: {}", r[0]);
+    assert_eq!(status(&r[1]), 200, "the list address `/`: {}", r[1]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(25), "{:?}", started.elapsed());
+    let a = state(&e, "a.json");
+    let ep = endpoint_of(&a);
+    assert_eq!((ep["relayed"].clone(), ep["open"].clone()), (json!(2), json!(0)), "{ep}");
+    nothing_leaked(&e, &out);
+}
+
+/// The relay stops (`listen(false)`, its tokens revoked) once no chat of the window
+/// holds an address, and when Vault is turned off.
+#[test]
+fn the_relay_stops_with_its_last_chat_and_with_vault() {
+    let srv = server();
+    // the window's chat ends (its connection ends)
+    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}{}{}cmd agent.test.endConnection\nwait-for 20000 /vault/endpoint/chats == 0\nwait-for 10000 /vault/endpoint/relay/listening == false\nsettle\n{}",
+        unlock_lines(),
+        turn_done(0),
+        dump(&e, "b.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_remote_window(&e, &s, &[]);
+    assert_eq!(code, 0, "the relay stopped with the last chat: {out}");
+    assert_eq!(endpoint_of(&state(&e, "b.json"))["relay"]["listening"], true);
+    assert_eq!(endpoint_of(&state(&e, "a.json"))["relay"]["listening"], false);
+    // Vault turned off
+    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let off = format!("write-file {} {}\nwait-state 10000 /features/vault/on false\n", e.cfg.join("settings.json").display(), json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.features.vault": false}));
+    let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{}{}{off}settle\n{}", unlock_lines(), turn_done(0), dump(&e, "b.json"), dump(&e, "a.json"));
+    let (code, out) = run_remote_window(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(endpoint_of(&state(&e, "b.json"))["relay"]["listening"], true);
+    let a = state(&e, "a.json");
+    assert_eq!((endpoint_of(&a)["relay"]["listening"].clone(), endpoint_of(&a)["chats"].clone()), (json!(false), json!(0)), "{}", endpoint_of(&a));
+}
+
+/// A relay that does not listen (here its server answers with an error) gives the
+/// chat no address, and no token is made for it.
+#[test]
+fn a_remote_chat_gets_no_address_while_the_relay_does_not_listen() {
+    let srv = server();
+    let e = remote_setup(json!([[http("GET", "/stage-azure/items"), {"text": "done"}]]), &srv.origin(), true);
+    let (code, out) = run_remote_window(&e, &one_turn(&e), &[("FERRUM_SERVER_TEST_RELAY_FAILS", "1")]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(chat_has_variable(&e), vec![false]);
+    assert_eq!(answers(&e)[0]["error"], "no variable", "{:?}", answers(&e));
+    let ep = endpoint_of(&state(&e, "a.json")).clone();
+    assert_eq!((ep["chats"].clone(), ep["relay"]["listening"].clone(), ep["relay"]["asked"].clone()), (json!(0), json!(false), json!(1)), "{ep}");
+    assert!(srv.requests().is_empty());
+}
+
+/// A remote window whose folder loads the project's Claude settings
+/// gets no address either (the same rule).
+#[test]
+fn a_remote_window_that_loads_the_project_s_settings_gets_no_address() {
+    let srv = server();
+    let e = remote_setup(json!([[{"text": "hi"}]]), &srv.origin(), true);
+    project_skill(&e);
+    let gate = "wait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\n";
+    let s = format!("{}{PROJECT_SKILLS_ON}{OPEN_CLAUDE}{SUBMIT}{gate}{}{SELECT_ROW}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_remote_window(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let argv = claude_log(&e).iter().find_map(|v| v.get("argv")).map(Value::to_string).unwrap_or_default();
+    assert!(argv.contains("user,project"), "launched with the project source: {argv}");
+    assert_eq!(chat_has_variable(&e), vec![false], "no address while the project's settings load");
+    let a = state(&e, "a.json");
+    assert!(details_of(&a).iter().any(|l| l == ferrum::vault::view::PROJECT_SETTINGS_DETAILS), "{:?}", details_of(&a));
+    assert_eq!((endpoint_of(&a)["chats"].clone(), endpoint_of(&a)["relay"]["asked"].clone()), (json!(0), json!(0)), "{}", endpoint_of(&a));
+    nothing_leaked(&e, &out);
+}

@@ -688,6 +688,11 @@ impl Streams {
         // no caller's-user check: the server made it on its host before the channel opened;
         // no `no_inherit` either: a relayed connection is a channel of the link, not a socket
         // any process could inherit
+        // the same write deadline as a socket's: a peer (here the server) that never takes the
+        // answer cannot pin a handler
+        if conn.limit_write(Some(sh.write_timeout())).is_err() {
+            return;
+        }
         let Some(id) = sh.take_slot(door, conn.closer()) else {
             add(&sh.n.relayed_busy);
             let _ = http::write_response(&mut *conn, &refused(503, BUSY_RELAY), false);

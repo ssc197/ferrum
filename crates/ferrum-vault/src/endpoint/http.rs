@@ -55,6 +55,13 @@ pub trait Conn: Read + Write {
     /// The next reads wait at most `within` (`None`: no limit; never used by this module).
     fn limit_read(&mut self, within: Option<Duration>) -> io::Result<()>;
 
+    /// The next writes wait at most `within` (`None`: no limit). A socket's is set by the
+    /// listener when it accepts it; a relayed connection's here.
+    fn limit_write(&mut self, within: Option<Duration>) -> io::Result<()> {
+        let _ = within;
+        Ok(())
+    }
+
     /// No more bytes from this side; reading goes on (after the response: the peer reads its
     /// end). The listener's own use; nothing in this module calls it.
     fn shutdown_write(&mut self) -> io::Result<()> {

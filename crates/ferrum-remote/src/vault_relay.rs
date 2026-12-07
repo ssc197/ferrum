@@ -62,6 +62,11 @@ impl VaultRelayState {
     }
 }
 
+/// Streams the server opened that wait for the editor's thread to take them: one more is
+/// closed at once and counted ([`Connection::vault_relay_overflow`]; each may hold up to
+/// [`MAX_HELD`]).
+pub const MAX_WAITING: usize = 16;
+
 /// Where accepted relay streams go (set by [`Connection::vault_relay_accept`]).
 pub(crate) type Acceptor = (crossbeam_channel::Sender<VaultRelayStream>, Waker);
 
@@ -72,6 +77,11 @@ impl Connection {
         let (tx, rx) = crossbeam_channel::unbounded();
         *lock(&self.inner.relay_accept) = Some((tx, waker));
         rx
+    }
+
+    /// Relay channels closed at once because [`MAX_WAITING`] streams were waiting.
+    pub fn vault_relay_overflow(&self) -> u64 {
+        self.inner.relay_overflow.load(Ordering::SeqCst)
     }
 
     /// Stop taking them: a relay channel the server opens from now on is closed at once.
@@ -116,9 +126,14 @@ impl Conn {
             refuse(link, chan);
             return;
         };
+        if tx.len() >= MAX_WAITING {
+            self.relay_overflow.fetch_add(1, Ordering::SeqCst);
+            refuse(link, chan);
+            return;
+        }
         let st = Arc::new(St { m: Mutex::new(Q::default()), cv: Condvar::new(), link: link.clone(), chan, conn: Connection { inner: self.clone() }, closed: AtomicBool::new(false) });
         lock(&self.sinks).insert(chan, st.clone());
-        let stream = VaultRelayStream { st: st.clone(), cur: Vec::new(), pos: 0, read_timeout: None };
+        let stream = VaultRelayStream { st: st.clone(), cur: Vec::new(), pos: 0, read_timeout: None, write_timeout: None };
         if tx.send(stream).is_err() {
             // the receiver is gone: the stream's drop closed the channel
             *lock(&self.relay_accept) = None;
@@ -270,6 +285,8 @@ pub struct VaultRelayStream {
     cur: Vec<u8>,
     pos: usize,
     read_timeout: Option<Duration>,
+    /// How long a write may wait on a full window (`None`: no limit).
+    write_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for VaultRelayStream {
@@ -294,6 +311,13 @@ impl VaultRelayStream {
     /// The next reads wait at most `d` (`None`: no limit) before failing with `TimedOut`.
     pub fn set_read_timeout(&mut self, d: Option<Duration>) {
         self.read_timeout = d;
+    }
+
+    /// The next writes wait at most `d` on a full window (`None`: no limit); one that runs out
+    /// fails with `TimedOut` and ends the channel (a server that
+    /// neither gives credit nor ends the channel cannot hold a writer for ever).
+    pub fn set_write_timeout(&mut self, d: Option<Duration>) {
+        self.write_timeout = d;
     }
 
     /// No more bytes from this side: the server shuts its socket's write side (the agent's
@@ -378,11 +402,21 @@ impl io::Write for VaultRelayStream {
             }
         }
         // bounded: waits while one window of this channel is unsent (the agent's client is
-        // not reading)
-        if !self.st.link.send_blocking(self.st.chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(data.get(..n).unwrap_or_default().to_vec()) })) {
-            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        // not reading), at most until the write deadline
+        let m = Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(data.get(..n).unwrap_or_default().to_vec()) });
+        let sent = match self.write_timeout.and_then(|d| Instant::now().checked_add(d)) {
+            Some(deadline) => self.st.link.send_blocking_until(self.st.chan, &m, deadline),
+            None => Some(self.st.link.send_blocking(self.st.chan, &m)),
+        };
+        match sent {
+            Some(true) => Ok(n),
+            Some(false) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            None => {
+                // the deadline passed: the channel ends (what is queued is dropped)
+                self.st.close(true);
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            }
         }
-        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -592,6 +626,70 @@ mod tests {
             assert!(sent >= DEFAULT_WINDOW as usize, "{sent}");
             writer.join().unwrap();
         }
+    }
+
+    /// A server that neither gives credit nor ends the channel
+    /// cannot hold a writer for ever: the write gives up at the stream's write deadline (a wait
+    /// armed only while it is blocked), and the channel is ended.
+    #[test]
+    fn a_write_blocked_by_a_server_that_gives_no_credit_ends_at_the_write_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let server = Link::start(s.try_clone().unwrap(), s, Arc::new(Hoarder(tx)), LinkOptions::default()).unwrap();
+        let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "t").unwrap();
+        let streams = conn.vault_relay_accept(Arc::new(|| {}));
+        let chan = SERVER_CHAN_BIT | 11;
+        server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        let mut st = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        st.set_write_timeout(Some(Duration::from_millis(400)));
+        let started = Instant::now();
+        let chunk = vec![4u8; CHUNK];
+        let end = loop {
+            match st.write(&chunk) {
+                Ok(n) => assert!(n > 0 && started.elapsed() < Duration::from_secs(10), "the writes never blocked"),
+                Err(e) => break e.kind(),
+            }
+        };
+        assert_eq!(end, io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(st.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe, "the channel ended");
+        // what was queued for the server is dropped (only the `Close`, and the rest of a message
+        // partly written, wait for credit it never gives)
+        let queued = conn.link().unwrap().queued(chan);
+        assert!(queued < 2 * CHUNK, "{queued} bytes still queued");
+        drop(rx);
+    }
+
+    /// At most `MAX_WAITING` streams wait for the editor's
+    /// thread; a channel opened beyond them is closed at once and counted.
+    #[test]
+    fn a_relay_channel_beyond_the_waiting_bound_is_closed() {
+        let (conn, server, rx) = pair();
+        let streams = conn.vault_relay_accept(Arc::new(|| {}));
+        for n in 0..(MAX_WAITING as u32 + 4) {
+            server.send(SERVER_CHAN_BIT | (100 + n), &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        }
+        let mut closed = 0;
+        while closed < 4 {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok((_, Msg::Close(_))) => closed += 1,
+                Ok(_) => {}
+                Err(_) => panic!("{closed} of 4 channels closed"),
+            }
+        }
+        assert_eq!(streams.len(), MAX_WAITING);
+        assert_eq!(conn.vault_relay_overflow(), 4);
+        // taken by the editor: room again
+        drop(streams.recv().unwrap());
+        server.send(SERVER_CHAN_BIT | 200, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        let end = Instant::now() + Duration::from_secs(10);
+        while streams.len() < MAX_WAITING {
+            assert!(Instant::now() < end, "the new channel was taken");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(conn.vault_relay_overflow(), 4);
     }
 
     /// Bytes both ways, the server's EOF, this side's EOF, the read deadline and the close.

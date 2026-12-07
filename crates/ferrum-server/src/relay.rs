@@ -205,6 +205,11 @@ pub fn listen(host: &Arc<Host>, link: &Link, q: &msg::VaultRelayListen) -> Msg {
     if std::env::var("FERRUM_SERVER_WITHOUT_CAPS").is_ok_and(|w| w.split(',').any(|c| c == CAP_VAULT_RELAY)) {
         return Msg::Error(msg::Error { id: q.id, code: code::UNSUPPORTED, message: format!("unsupported request {:#06x}", Msg::VaultRelayListen(q.clone()).type_id()) });
     }
+    // `FERRUM_SERVER_TEST_RELAY_FAILS` (tests): a listen that fails, as when no port can be
+    // bound
+    if q.on && std::env::var_os("FERRUM_SERVER_TEST_RELAY_FAILS").is_some() {
+        return Msg::Error(msg::Error { id: q.id, code: code::IO, message: "the Vault relay cannot listen: test".into() });
+    }
     let r = &host.vault_relay;
     if q.on {
         if let Err(e) = r.start(host, link) {

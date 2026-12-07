@@ -109,8 +109,9 @@ enum Phase {
     /// Not listening (no chat of the window holds an address).
     #[default]
     Off,
-    /// `listen(true)` was sent as request `id` on the link of host generation `generation`.
-    Asked { id: u64, generation: u64 },
+    /// `listen(true)` was sent as request `id` on `conn`, the link of host generation
+    /// `generation`.
+    Asked { id: u64, generation: u64, conn: Connection },
     /// Listening on `port` of the remote host (the server's answer); its tokens are bound to
     /// `Door::Relay(door)`.
     Listening { door: u64, port: u16, generation: u64, conn: Connection },
@@ -131,6 +132,9 @@ struct Relay {
     seen: Option<VaultRelayState>,
     /// `listen(true)` sent, in all.
     asked: u64,
+    /// `listen(true)` requests nobody waits for any more (the relay was turned off while one
+    /// was in flight): a late answer that names a port gets `listen(false)`.
+    orphans: Vec<(u64, Connection)>,
 }
 
 /// The section's endpoint state.
@@ -441,6 +445,11 @@ impl Conn for Relayed {
         Ok(())
     }
 
+    fn limit_write(&mut self, within: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.0.set_write_timeout(within);
+        Ok(())
+    }
+
     fn shutdown_write(&mut self) -> std::io::Result<()> {
         self.0.shutdown_write();
         Ok(())
@@ -474,7 +483,7 @@ fn ask_relay(wb: &mut Workbench) -> bool {
     // `None`: the server has no `vault-relay` (`hub::why_not` says so already)
     let Some(id) = c.vault_relay_listen(true) else { return false };
     let r = &mut st(wb).relay;
-    r.phase = Phase::Asked { id, generation };
+    r.phase = Phase::Asked { id, generation, conn: c };
     r.asked += 1;
     true
 }
@@ -515,9 +524,15 @@ fn settle(wb: &mut Workbench) {
 /// A control answer of the window's link: the relay's, when `id` is the `listen(true)` awaited
 /// (true: taken here). Listening: the streams are taken from now on, by a thread of the relay.
 pub fn relay_reply(wb: &mut Workbench, id: u64, m: &Msg) -> bool {
-    let asked = matches!(&ui(wb).relay.phase, Phase::Asked { id: a, generation } if *a == id && *generation == wb.host.generation());
+    let asked = matches!(&ui(wb).relay.phase, Phase::Asked { id: a, generation, .. } if *a == id && *generation == wb.host.generation());
     if !asked {
-        return false;
+        // a late answer nobody waits for: a relay that listens anyway is told to stop
+        let Some(i) = ui(wb).relay.orphans.iter().position(|(a, _)| *a == id) else { return false };
+        let (_, conn) = st(wb).relay.orphans.remove(i);
+        if VaultRelayState::of(m).and_then(|s| s.port).is_some() {
+            let _ = conn.vault_relay_listen(false);
+        }
+        return true;
     }
     let state = VaultRelayState::of(m);
     st(wb).relay.phase = Phase::Off;
@@ -582,6 +597,9 @@ fn relay_idle(wb: &mut Workbench) {
 /// (not when its link is gone).
 fn relay_off(wb: &mut Workbench, tell: bool) {
     let phase = std::mem::take(&mut st(wb).relay.phase);
+    if let (Phase::Asked { id, conn, .. }, true) = (&phase, tell) {
+        st(wb).relay.orphans.push((*id, conn.clone()));
+    }
     if let Phase::Listening { door, conn, .. } = phase {
         conn.vault_relay_refuse();
         if tell {
@@ -606,6 +624,8 @@ fn relay_off(wb: &mut Workbench, tell: bool) {
 /// waited for it are asked for (without an address).
 pub fn relay_dropped(wb: &mut Workbench) {
     relay_off(wb, false);
+    // the late answers of that link never come
+    st(wb).relay.orphans.clear();
     // the tokens of any earlier relay of this window too (none is served any more)
     remove_slots(wb, |s| s.door != Door::Local);
     settle(wb);
