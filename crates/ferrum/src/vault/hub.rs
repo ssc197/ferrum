@@ -938,6 +938,17 @@ fn codex_native(wb: &Workbench, conn: &str) -> bool {
     wb.agent.entry(conn).is_some_and(|e| e.builtin && e.id == CODEX && matches!(e.kind, AgentKind::Native { bridge: BridgeKind::Codex, .. }))
 }
 
+/// Which agents the local door is for in this window
+/// Claude Code through Ferrum's bridge, and Codex through Ferrum's bridge in a local
+/// window.
+pub fn local_agents(wb: &Workbench) -> (bool, bool) {
+    (claude_native(wb, CLAUDE), codex_native(wb, CODEX) && !crate::agent::hostfs::folder_is_remote(wb))
+}
+
+/// Ferrum's own fact on the card of a Codex request when the connection has had more than one
+/// chat since its process started: its one address serves them all.
+pub const CODEX_WHICH_CHAT: &str = "Ferrum cannot tell which of Codex's chats sent this.";
+
 /// Why Codex in a remote window gets no local address: its one process
 /// would need the relay's port when it starts, and a relay restart changes the port.
 pub const CODEX_REMOTE: &str = "Codex in a remote window gets no local address yet; its one process would have to be restarted whenever the remote relay changes its port.";
@@ -1499,7 +1510,13 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
         }
     }
     let name = wb.agent.display_name(conn);
-    let card = super::cards::card_of(f, &name, &call.rpc_id.to_string());
+    let mut card = super::cards::card_of(f, &name, &call.rpc_id.to_string());
+    // a request through a Codex connection's one address: its chat is the one whose turn ran,
+    // which need not be the one whose command sent it once the connection had two chats
+    let chats = wb.agent.rt(conn).map_or(0, |rt| rt.sessions().filter(|s| s.purpose == Some(ferrum_agent::runtime::Purpose::Chat)).count());
+    if call.local && codex_native(wb, conn) && chats > 1 {
+        card.facts.push(CODEX_WHICH_CHAT.to_string());
+    }
     let Some(pid) = crate::agent::with_rt(wb, conn, |rt, _| rt.park_connection(req, card)).flatten() else {
         return refuse_card(wb, conn, req, &call, "denied", NOT_SHOWN);
     };

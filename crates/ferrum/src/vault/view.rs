@@ -138,6 +138,9 @@ pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Tu
 pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Only the local address.
 pub const LOCAL_ONLY: &str = "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
+/// Codex's commands through the local address: its own sentence,
+/// beside Claude Code's, in a local window where Codex goes through Ferrum's bridge.
+pub const CODEX_LOCAL: &str = "Codex's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Only Claude Code's tools, in a remote window whose server is older than the relay
 pub const HUB_ONLY_OLD_SERVER: &str = "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server.";
 /// Only Claude Code's tools in a local window (not a state this build reaches: the local door's
@@ -155,19 +158,28 @@ pub fn run_line(attached: bool, local: bool) -> Option<&'static str> {
     (!attached && !local).then_some(NOT_ATTACHED_IN_RUN)
 }
 
-/// The details line about how agents reach a connection: `hub` (the `ferrum` tools may be
-/// attached in this window), `local` (the local address is open in it), `old_server` (the
-/// local address is closed only because this remote window's server cannot relay it). A remote
-/// window whose server relays has the same sentences as a local one. Pure.
-pub fn agents_reach(hub: bool, local: bool, old_server: bool) -> &'static str {
-    match (hub, local) {
-        (true, true) => BOTH_DOORS,
-        (false, true) => LOCAL_ONLY,
-        (true, false) if old_server => HUB_ONLY_OLD_SERVER,
-        (true, false) => HUB_ONLY,
-        (false, false) if old_server => OLD_SERVER,
-        (false, false) => NO_DOOR,
+/// The details lines about how agents reach a connection, one sentence for each agent that has
+/// a door: `hub` (the `ferrum` tools may be attached in this window), `local` (the local address
+/// is open in it), `old_server` (the local address is closed only because this remote window's
+/// server cannot relay it), `claude` / `codex` (that agent goes through Ferrum's own bridge here,
+/// so the open local address is its: Codex in a local window only).
+/// A remote window whose server relays has the same sentences as a local one. Pure.
+pub fn agents_reach(hub: bool, local: bool, old_server: bool, claude: bool, codex: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    match (hub, local && claude) {
+        (true, true) => out.push(BOTH_DOORS),
+        (false, true) => out.push(LOCAL_ONLY),
+        (true, false) if old_server => out.push(HUB_ONLY_OLD_SERVER),
+        (true, false) => out.push(HUB_ONLY),
+        (false, false) => {}
     }
+    if local && codex {
+        out.push(CODEX_LOCAL);
+    }
+    if out.is_empty() {
+        out.push(if old_server { OLD_SERVER } else { NO_DOOR });
+    }
+    out
 }
 
 /// A template's details while it has no instance: where the key goes (form fix: after the
@@ -197,7 +209,8 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         // how agents reach it in this window, in words true for the build and the window
         let local_why = super::hub::why_not(wb, super::hub::Door::Local);
         let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), local_why.is_none());
-        d.push(agents_reach(hub, local, local_why == Some(super::hub::OLD_SERVER)).to_string());
+        let (claude, codex) = super::hub::local_agents(wb);
+        d.extend(agents_reach(hub, local, local_why == Some(super::hub::OLD_SERVER), claude, codex).into_iter().map(str::to_string));
         if local_why == Some(super::hub::PROJECT_SETTINGS) {
             d.push(PROJECT_SETTINGS_DETAILS.to_string());
         }

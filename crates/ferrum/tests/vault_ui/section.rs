@@ -1026,15 +1026,20 @@ fn the_no_keyring_banner_wraps_instead_of_being_cut() {
 /// a debug build has both; no line says the build cannot use connections.
 #[test]
 fn the_view_says_how_agents_reach_a_key() {
-    use ferrum::vault::view::{BOTH_DOORS, HUB_ONLY_OLD_SERVER, LOCAL_ONLY, NO_DOOR, agents_reach};
-    assert_eq!(agents_reach(true, true, false), BOTH_DOORS);
+    use ferrum::vault::view::{BOTH_DOORS, CODEX_LOCAL, HUB_ONLY_OLD_SERVER, LOCAL_ONLY, NO_DOOR, agents_reach}; // (Codex's sentence)
+    assert_eq!(agents_reach(true, true, false, true, false), vec![BOTH_DOORS]); // (one sentence per agent with the door; Claude Code alone here)
     assert_eq!(BOTH_DOORS, "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
-    assert_eq!(agents_reach(false, true, false), LOCAL_ONLY);
+    assert_eq!(agents_reach(false, true, false, true, false), vec![LOCAL_ONLY]);
     assert_eq!(LOCAL_ONLY, "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
-    assert_eq!(agents_reach(true, false, true), HUB_ONLY_OLD_SERVER);
+    assert_eq!(agents_reach(true, false, true, true, false), vec![HUB_ONLY_OLD_SERVER]); // (a remote window lacks the address only behind an older server) (the new arguments)
     assert_eq!(HUB_ONLY_OLD_SERVER, "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server."); // (the relay's sentence)
-    assert_eq!(agents_reach(false, false, false), NO_DOOR);
-    assert_eq!(agents_reach(false, false, true), ferrum::vault::view::OLD_SERVER);
+    assert_eq!(agents_reach(false, false, false, true, true), vec![NO_DOOR]); // (the new arguments)
+    assert_eq!(agents_reach(false, false, true, true, false), vec![ferrum::vault::view::OLD_SERVER]); // (REMOTE_NO_DOOR became the older server's sentence) (the new arguments)
+    // Codex has its own sentence; both agents: one sentence each
+    assert_eq!(CODEX_LOCAL, "Codex's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
+    assert_eq!(agents_reach(false, true, false, false, true), vec![CODEX_LOCAL]);
+    assert_eq!(agents_reach(true, true, false, true, true), vec![BOTH_DOORS, CODEX_LOCAL]);
+    assert_eq!(agents_reach(false, true, false, true, true), vec![LOCAL_ONLY, CODEX_LOCAL]);
     // end to end: a local trusted window shows the sentence of both doors
     let e = env();
     seed_one_project(&e);
@@ -1045,5 +1050,6 @@ fn the_view_says_how_agents_reach_a_key() {
     let a = state(&e, "a.json");
     let details: Vec<String> = a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect();
     assert!(details.iter().any(|d| d == BOTH_DOORS), "{details:?}");
+    assert!(details.iter().any(|d| d == CODEX_LOCAL), "a local window names Codex too: {details:?}");
     assert!(!details.iter().any(|d| d.contains("cannot use connections in this build")), "{details:?}");
 }

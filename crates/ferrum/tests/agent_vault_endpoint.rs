@@ -1054,7 +1054,7 @@ fn an_older_server_gives_no_variable_and_the_reason() {
     // the hub's tools still reach the key there (an older server relays the hub's calls): the
     // sentence says both; with neither door, the brief's sentence alone
     assert!(d.iter().any(|x| x == ferrum::vault::view::HUB_ONLY_OLD_SERVER), "{d:?}");
-    assert_eq!(ferrum::vault::view::agents_reach(false, false, true), "Agents in this remote window cannot use keys: reconnect to update the server.");
+    assert_eq!(ferrum::vault::view::agents_reach(false, false, true, true, false), vec!["Agents in this remote window cannot use keys: reconnect to update the server."]); // (one sentence per agent with the door)
     assert!(!d.iter().any(|x| x.contains("FERRUM_VAULT_URL")), "{d:?}");
     assert_eq!(endpoint_of(&a)["relay"]["listening"], false, "{}", endpoint_of(&a));
     assert_eq!(endpoint_of(&a)["relay"]["asked"], 0, "{}", endpoint_of(&a));
@@ -1128,6 +1128,7 @@ fn the_view_s_sentence_in_a_remote_window_names_the_address() {
     assert_eq!(code, 0, "{out}");
     let d = details(&state(&e, "a.json"));
     assert!(d.iter().any(|x| x == ferrum::vault::view::BOTH_DOORS), "{d:?}");
+    assert!(!d.iter().any(|x| x == ferrum::vault::view::CODEX_LOCAL), "Codex has no address in a remote window: {d:?}");
 }
 
 /// The hosting rule holds in a remote window too: a collaboration session
@@ -1482,6 +1483,7 @@ fn a_write_waits_on_the_card_and_is_sent_only_after_allow_once() {
     assert!(vault_rows(&b).is_empty(), "no record while it waits: {:?}", tool_rows(&b));
     assert_eq!((hub_of(&b)["waiting"].clone(), hub_of(&b)["decides"].clone()), (json!(1), json!(0)), "{}", hub_of(&b));
     assert!(card(&b, 0)["answer"].is_null(), "{}", card(&b, 0));
+    assert!(!card(&b, 0)["facts"].to_string().contains(ferrum::vault::hub::CODEX_WHICH_CHAT), "never on Claude Code's card"); // (the Codex fact is Codex's only)
     // after the click: sent once, the answer arrived
     let got = srv.requests();
     assert_eq!(got.len(), 1, "exactly the approved request");
@@ -2308,6 +2310,43 @@ fn a_codex_write_gets_its_card_in_the_running_chat() {
     let a = state(&e, "a.json");
     assert_eq!(card(&a, 0)["answer"], "Allowed once and sent", "{}", card(&a, 0));
     assert_eq!(vault_rows(&a).len(), 1, "Ferrum's row: {:?}", tool_rows(&a));
+    // One chat since the process started: no "which chat" fact; the card's
+    // call is Codex's in the call log (m6)
+    assert_eq!(card(&b, 0)["conn"], "codex", "{}", card(&b, 0));
+    assert!(!card(&b, 0)["facts"].to_string().contains(ferrum::vault::hub::CODEX_WHICH_CHAT), "{}", card(&b, 0));
+    let log = std::fs::read_to_string(e.cfg.join("vault/log/stage-azure.jsonl")).unwrap_or_default();
+    assert!(log.contains("Codex \u{b7} chat") && !log.contains("Claude Code"), "the call log: {log}");
+    nothing_leaked(&e, &out);
+}
+
+/// Once the Codex connection has had a second chat, a card of a request on its
+/// one address says that Ferrum cannot tell which chat sent it (the request is not refused).
+#[test]
+fn a_codex_card_says_ferrum_cannot_tell_the_chat_after_a_second_chat() {
+    let srv = server();
+    let t0 = json!([{"text": "a"}]);
+    let t1 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
+    let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CODEX}{}{}{NEW_CHAT}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}{}",
+        unlock_lines(),
+        submit("one"),
+        turn_done(0),
+        submit("two"),
+        dump(&e, "b.json"),
+        allow(1),
+        turn_done(1),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    let facts: Vec<String> = card(&b, 0)["facts"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect();
+    assert_eq!(facts.iter().filter(|f| *f == ferrum::vault::hub::CODEX_WHICH_CHAT).count(), 1, "{facts:?}");
+    assert_eq!(ferrum::vault::hub::CODEX_WHICH_CHAT, "Ferrum cannot tell which of Codex's chats sent this.");
+    // still sent after the click
+    assert_eq!(srv.requests().len(), 1);
+    assert_eq!(status(&codex_answers(&e)[0]), 201);
     nothing_leaked(&e, &out);
 }
 

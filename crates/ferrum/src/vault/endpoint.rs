@@ -451,13 +451,17 @@ pub fn chat_ended(wb: &mut Workbench, conn: &str, session: &str) {
         return;
     }
     let s = st(wb);
-    let gone: Vec<(String, u64)> = s.calls.iter().filter(|((c, _), l)| c == conn && l.session == session).map(|(k, _)| k.clone()).collect();
-    for k in gone {
-        if let Some(l) = s.calls.remove(&k)
+    let gone = calls_of(&s.calls, conn, session);
+    for k in &gone {
+        if let Some(l) = s.calls.remove(k)
             && let Some(ep) = s.ep.as_ref()
         {
             ep.answer(l.id, refused(499, "cancelled", CANCELLED));
         }
+    }
+    // the runtime lets go of them too (held by Pause, or pending), as the other paths do
+    for (_, req) in gone {
+        crate::agent::with_rt(wb, conn, |rt, _| rt.cancel_local(McpReqId(req)));
     }
 }
 
@@ -852,17 +856,24 @@ fn request(wb: &mut Workbench, r: Request) -> Option<String> {
     }
 }
 
+/// The local calls of chat `<conn>/<session>` (never another chat's of the same connection). Pure.
+fn calls_of(calls: &BTreeMap<(String, u64), Local>, conn: &str, session: &str) -> Vec<(String, u64)> {
+    calls.iter().filter(|((c, _), l)| c == conn && l.session == session).map(|(k, _)| k.clone()).collect()
+}
+
 /// The one chat of connection `conn` whose prompt turn runs now (a request on the connection's
 /// own address belongs to it): from the runtime's sessions and turns, never from the request.
 /// Inline sessions are not chats (their policy refuses every command).
 fn running_chat(wb: &Workbench, conn: &str) -> Result<String, Response> {
     let Some(rt) = wb.agent.rt(conn) else { return Err(refused(403, "denied", NOT_RUNNING)) };
-    let running: Vec<String> = rt
-        .sessions()
-        .filter(|s| s.purpose == Some(Purpose::Chat) && s.current_turn.and_then(|t| rt.turn(t)).is_some_and(ferrum_agent::runtime::TurnInfo::is_running))
-        .map(|s| s.id.clone())
-        .collect();
-    one_running(running).map_err(|why| refused(403, "denied", why))
+    let sessions = rt.sessions().map(|s| (s.id.clone(), s.purpose, s.current_turn.and_then(|t| rt.turn(t)).is_some_and(ferrum_agent::runtime::TurnInfo::is_running)));
+    one_running(running_chats(sessions)).map_err(|why| refused(403, "denied", why))
+}
+
+/// The sessions of `(id, purpose, a turn runs)` that are chats with a running turn: an inline
+/// session never counts. Pure.
+fn running_chats(sessions: impl Iterator<Item = (String, Option<Purpose>, bool)>) -> Vec<String> {
+    sessions.filter(|(_, p, running)| *p == Some(Purpose::Chat) && *running).map(|(id, _, _)| id).collect()
 }
 
 /// The one running chat of `running`, or the refusal: none, or two and more (Ferrum cannot tell
@@ -1070,6 +1081,29 @@ mod tests {
         assert_eq!(one_running(vec!["a".into(), "b".into()]), Err(TWO_CHATS));
         assert_eq!(one_running(vec!["a".into(), "b".into(), "c".into()]), Err(TWO_CHATS));
         assert_eq!(TWO_CHATS, "two chats of this agent are running, so Ferrum cannot tell which one sent this request; nothing was sent");
+    }
+
+    /// An inline session with a running turn is never a chat; a chat whose turn
+    /// ended is not running.
+    #[test]
+    fn only_chats_with_a_running_turn_count() {
+        let s = |id: &str, p: Option<Purpose>, r: bool| (id.to_string(), p, r);
+        let got = running_chats(vec![s("inl", Some(Purpose::InlineEdit), true), s("a", Some(Purpose::Chat), true), s("b", Some(Purpose::Chat), false), s("x", None, true)].into_iter());
+        assert_eq!(got, vec!["a".to_string()]);
+        assert_eq!(one_running(got), Ok("a".to_string()), "the inline edit beside the chat changes nothing");
+    }
+
+    /// One chat's end takes its own waiting requests, never another chat's of
+    /// the same connection.
+    #[test]
+    fn a_chat_s_end_takes_only_its_own_requests() {
+        let l = |id: u64, session: &str| Local { id, session: session.to_string(), head_only: false, call: None };
+        let mut calls = BTreeMap::new();
+        calls.insert(("codex".to_string(), 1), l(10, "a"));
+        calls.insert(("codex".to_string(), 2), l(11, "b"));
+        calls.insert(("claude-code".to_string(), 3), l(12, "a"));
+        assert_eq!(calls_of(&calls, "codex", "a"), vec![("codex".to_string(), 1)]);
+        assert_eq!(calls_of(&calls, "codex", "b"), vec![("codex".to_string(), 2)]);
     }
 
     /// A connection's own address is never bound to a chat, never replaced by
