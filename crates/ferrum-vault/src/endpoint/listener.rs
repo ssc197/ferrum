@@ -21,8 +21,9 @@
 //!   handler shuts the connection down ([`Conn::shutdown`]). No thread wakes while a card
 //!   waits ([`Stats::watch_reads`] counts the read's returns). A watcher is **never joined**
 //!   where a shutdown does not wake a blocked read (Windows, UNVERIFIED), it
-//!   outlives its request until the client closes, one parked thread each, at most as many as
-//!   requests are held ([`MAX_HELD`] leave the count); `stop` and the drop never wait for it.
+//!   outlives its request until the client closes, one parked thread each. [`MAX_HELD`] bounds
+//!   them only while their requests are held at once; over time only the clients' closing does
+//!   (accepted). `stop` and the drop never wait for it.
 //!
 //! **Order of checks per connection**: on the accept thread, before the connection
 //! takes a slot and before any byte is read, the caller's user

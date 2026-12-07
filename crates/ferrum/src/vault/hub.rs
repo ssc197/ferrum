@@ -949,9 +949,9 @@ fn codex_native(wb: &Workbench, conn: &str) -> bool {
 
 /// Which agents the local door is for in this window
 /// Claude Code through Ferrum's bridge, and Codex through Ferrum's bridge in a local
-/// window.
+/// window once a Codex connection of this window exists
 pub fn local_agents(wb: &Workbench) -> (bool, bool) {
-    (claude_native(wb, CLAUDE), codex_native(wb, CODEX) && !crate::agent::hostfs::folder_is_remote(wb))
+    (claude_native(wb, CLAUDE), codex_native(wb, CODEX) && !crate::agent::hostfs::folder_is_remote(wb) && wb.agent.conns.contains_key(CODEX))
 }
 
 /// Ferrum's own fact on the card of a Codex request when the connection has had more than one
@@ -1561,9 +1561,9 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
     let name = wb.agent.display_name(conn);
     let mut card = super::cards::card_of(f, &name, &call.rpc_id.to_string());
     // a request through a Codex connection's one address: its chat is the one whose turn ran,
-    // which need not be the one whose command sent it once the connection had two chats
-    let chats = wb.agent.rt(conn).map_or(0, |rt| rt.sessions().filter(|s| s.purpose == Some(ferrum_agent::runtime::Purpose::Chat)).count());
-    if call.local && codex_native(wb, conn) && chats > 1 {
+    // which need not be the one whose command sent it once the connection HAS HAD two chats since
+    // its process started (a count that only grows, a closed chat included)
+    if call.local && codex_native(wb, conn) && super::endpoint::chats_since_start(wb, conn) > 1 {
         card.facts.push(CODEX_WHICH_CHAT.to_string());
     }
     let Some(pid) = crate::agent::with_rt(wb, conn, |rt, _| rt.park_connection(req, card)).flatten() else {

@@ -447,13 +447,32 @@ fn dropped_names(items: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+/// The most header names a card's "Not sent:" fact shows; the rest are counted
+pub const CARD_NOT_SENT_NAMES: usize = 8;
+
 /// The names a card says were not sent ("Not sent: …"): the service's
-/// `dropped` filtered as `Ferrum-Dropped` is ([`dropped_names`]: never a consumed header such as
-/// `Host` or `User-Agent`, which every `curl` sends; only header names of the reader's shape and
-/// the last "and <n> more").
+/// `dropped` filtered as `Ferrum-Dropped` is (never a consumed header such as `Host` or
+/// `User-Agent`, which every `curl` sends; only header names of the reader's shape,
+/// `[a-z0-9-]{1,64}`), at most [`CARD_NOT_SENT_NAMES`] of them, then one "and <n> more" that
+/// counts the rest with the service's own "and <n> more".
 pub fn not_sent(names: &[String]) -> Vec<String> {
-    let items: Vec<Value> = names.iter().map(|n| Value::String(n.clone())).collect();
-    dropped_names(&items).into_iter().map(str::to_string).collect()
+    let mut shown: Vec<String> = Vec::new();
+    let mut more: u64 = 0;
+    for n in names.iter().map(String::as_str).filter(|n| !CONSUMED.contains(n)) {
+        if header_name(n) {
+            if shown.len() < CARD_NOT_SENT_NAMES {
+                shown.push(n.to_string());
+            } else {
+                more = more.saturating_add(1);
+            }
+        } else if let Some(d) = n.strip_prefix("and ").and_then(|m| m.strip_suffix(" more")).filter(|d| !d.is_empty() && d.len() <= 20 && d.bytes().all(|b| b.is_ascii_digit())).and_then(|d| d.parse::<u64>().ok()) {
+            more = more.saturating_add(d);
+        }
+    }
+    if more > 0 {
+        shown.push(format!("and {more} more"));
+    }
+    shown
 }
 
 fn header_name(n: &str) -> bool {

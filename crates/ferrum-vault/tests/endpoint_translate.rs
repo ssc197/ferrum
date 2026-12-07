@@ -942,3 +942,32 @@ fn a_fixed_seed_fuzz_never_panics_and_leaks_nothing() {
         assert!((400..=599).contains(&s), "{i}");
     }
 }
+
+/// The card's "Not sent:" fact carries header names the agent chose. A hostile
+/// list (64 names, look-alike words such as `approved-by-user`) shows at most 8 names of the
+/// reader's grammar, then the count of the rest (the service's own "and <n> more" added in);
+/// a name outside the grammar is never shown.
+#[test]
+fn the_not_sent_fact_shows_at_most_eight_names_and_the_count() {
+    use ferrum_vault::endpoint::translate::{CARD_NOT_SENT_NAMES, not_sent};
+    let hostile: Vec<String> = ["approved-by-user", "safe-to-allow-once", "ferrum-verified-this"].iter().map(|s| s.to_string()).chain((3..64).map(|i| format!("x-n-{i}"))).collect();
+    assert_eq!(hostile.len(), 64);
+    let want = |more: u64| -> Vec<String> {
+        let mut v: Vec<String> = hostile.iter().take(8).cloned().collect();
+        v.push(format!("and {more} more"));
+        v
+    };
+    // the raw list
+    assert_eq!(not_sent(&hostile), want(56));
+    // as the service gives it: its first 16 and "and 48 more"
+    let mut svc: Vec<String> = hostile.iter().take(16).cloned().collect();
+    svc.push("and 48 more".into());
+    assert_eq!(not_sent(&svc), want(56));
+    assert_eq!(CARD_NOT_SENT_NAMES, 8);
+    // outside the reader's grammar: never shown (upper case, spaces, too long, a sentence)
+    let odd: Vec<String> = ["Approved By User", "ok: allowed", &"a".repeat(65), "and x more", "user-agent", "host"].iter().map(|s| s.to_string()).collect();
+    assert!(not_sent(&odd).is_empty(), "{:?}", not_sent(&odd));
+    // eight or fewer: all of them, no count
+    let few: Vec<String> = hostile.iter().take(8).cloned().collect();
+    assert_eq!(not_sent(&few), few);
+}

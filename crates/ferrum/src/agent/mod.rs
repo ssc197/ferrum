@@ -2118,6 +2118,10 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     crate::vault::endpoint::bind(wb, id, x, &session);
                 }
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
+                // the chats this connection has had since its process started
+                if purpose == Some(Purpose::Chat) {
+                    crate::vault::endpoint::chat_ready(wb, id, &session);
+                }
                 if purpose == Some(Purpose::InlineEdit) {
                     inline::session_ready(wb, id, &session);
                     continue;

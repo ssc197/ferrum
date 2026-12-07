@@ -1363,6 +1363,45 @@ fn the_relay_stops_with_its_last_chat_and_with_vault() {
     assert_eq!((endpoint_of(&a)["relay"]["listening"].clone(), endpoint_of(&a)["chats"].clone()), (json!(false), json!(0)), "{}", endpoint_of(&a));
 }
 
+/// A `listen(true)` answer that arrives after nobody
+/// wants the relay any more (a debug build's switch turns the relay off right before the answer
+/// is taken) is answered with `listen(false)`: the port the server reported stops listening.
+#[test]
+fn a_late_listen_answer_is_answered_with_listen_false() {
+    let srv = server();
+    let e = remote_setup(json!([[{"text": "hi"}]]), &srv.origin(), true);
+    let s = format!("{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/endpoint/relay/lateStops == 1\n{}wait 6000\n", unlock_lines(), dump(&e, "b.json"));
+    let b = e.root.join("b.json");
+    let client = std::thread::spawn(move || {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !b.exists() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let a: Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap_or_default()).unwrap_or(Value::Null);
+        let port = a.pointer("/vault/endpoint/relay/latePort").and_then(Value::as_u64).unwrap_or(0) as u16;
+        // the server stops listening on it (refused) within a few seconds
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut refused = false;
+        while port != 0 && std::time::Instant::now() < end {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                refused = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        (port, refused)
+    });
+    let (code, out) = run_remote_window(&e, &s, &[("FERRUM_TEST_VAULT_LATE_LISTEN", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let (port, refused) = client.join().unwrap();
+    assert_ne!(port, 0, "the late answer named a port");
+    assert!(refused, "the relay's port {port} stopped listening after listen(false)");
+    let ep = endpoint_of(&state(&e, "b.json")).clone();
+    assert_eq!((ep["relay"]["listening"].clone(), ep["relay"]["asking"].clone(), ep["relay"]["asked"].clone(), ep["chats"].clone()), (json!(false), json!(false), json!(1), json!(0)), "{ep}");
+    assert!(srv.requests().is_empty());
+}
+
 /// A relay that does not listen (here its server answers with an error) gives the
 /// chat no address, and no token is made for it.
 #[test]
@@ -1879,6 +1918,34 @@ fn the_card_says_which_headers_were_not_sent() {
     nothing_leaked(&e, &out);
 }
 
+/// The agent chooses the header names on the card's "Not sent:" fact. A hostile
+/// request (60 left-out headers, look-alike words first) shows Ferrum's fact with at most 8 names
+/// and the count of the rest; none of them is sent.
+#[test]
+fn a_hostile_header_list_shows_eight_names_and_the_count() {
+    let srv = server();
+    let mut hs = vec![json!(["Content-Type", "application/json"])];
+    for n in ["Approved-By-User", "Safe-To-Allow-Once", "Ferrum-Verified-This"].into_iter().map(str::to_string).chain((3..60).map(|i| format!("X-N-{i}"))) {
+        hs.push(json!([n, "1"]));
+    }
+    let w = http_with("POST", "/stage-azure/items", Value::Array(hs), Some("{\"a\":1}"));
+    let e = setup(json!([[bg(w), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{}{PAST_GUARD}{}{}", until_cards(1), dump(&e, "c.json"), deny(1), turn_done(0));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let k = card(&state(&e, "c.json"), 0).clone();
+    let facts: Vec<String> = k["facts"].as_array().unwrap().iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
+    let line = facts.iter().find(|f| f.starts_with("Not sent: ")).cloned().unwrap_or_default();
+    // 8 names, then the count of the rest: the 52 hostile ones and whatever the fake's client adds
+    let parts: Vec<&str> = line.strip_prefix("Not sent: ").unwrap_or_default().split(", ").collect();
+    assert_eq!(parts.len(), 9, "{facts:?}");
+    assert_eq!(parts[..8].join(", "), "approved-by-user, safe-to-allow-once, ferrum-verified-this, x-n-3, x-n-4, x-n-5, x-n-6, x-n-7", "{facts:?}");
+    let more: u64 = parts[8].strip_prefix("and ").and_then(|m| m.strip_suffix(" more")).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(more >= 52, "the rest counted: {facts:?}");
+    assert!(srv.requests().is_empty(), "denied: nothing sent");
+    nothing_leaked(&e, &out);
+}
+
 /// A write of an agent on a remote host waits on its card here, in the
 /// editor's chat; Allow sends it once.
 #[test]
@@ -2390,6 +2457,36 @@ fn a_codex_card_says_ferrum_cannot_tell_the_chat_after_a_second_chat() {
     nothing_leaked(&e, &out);
 }
 
+/// The "which chat" line is decided by the chats the connection HAS HAD since its
+/// process started, a count that only grows: the first chat is closed in Ferrum (a new chat took
+/// its place) and still counts, so a request of the surviving chat's turn shows the line.
+#[test]
+fn a_closed_codex_chat_still_counts_for_the_which_chat_line() {
+    let srv = server();
+    let t0 = json!([{"text": "a"}]);
+    let t1 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
+    let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CODEX}{}{}{NEW_CHAT}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}",
+        unlock_lines(),
+        submit("one"),
+        turn_done(0),
+        submit("two"),
+        dump(&e, "b.json"),
+        deny(1),
+        turn_done(1)
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert!(hub_of(&b)["ended"].as_u64().unwrap_or(0) >= 1, "the first chat was closed in Ferrum: {}", hub_of(&b));
+    assert_eq!(endpoint_of(&b)["connChats"]["codex"], 2, "both chats count: {}", endpoint_of(&b));
+    let facts: Vec<String> = card(&b, 0)["facts"].as_array().into_iter().flatten().filter_map(|f| f.as_str().map(str::to_string)).collect();
+    assert_eq!(facts.iter().filter(|f| *f == ferrum::vault::hub::CODEX_WHICH_CHAT).count(), 1, "{facts:?}");
+    assert!(srv.requests().is_empty(), "denied: nothing sent");
+    nothing_leaked(&e, &out);
+}
+
 /// While two chats of the Codex connection run a turn, a request on its address
 /// is refused with `TWO_CHATS` (never given to the first); once one runs, it is served there.
 #[test]
@@ -2591,6 +2688,28 @@ fn hosting_closes_the_local_door_for_codex() {
     assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Cancelled (the request ended in Ferrum)", "the card ended");
     assert!(srv.requests().is_empty());
     nothing_leaked(&e, &out);
+}
+
+/// The view names Codex only once a Codex connection of the window exists (it
+/// was given the address or refused it), not in every local window because the built-in entry
+/// exists: a window that ran Codex names it, one that ran only Claude Code does not.
+#[test]
+fn the_view_names_codex_only_with_a_codex_connection() {
+    use ferrum::vault::view::CODEX_LOCAL;
+    let srv = server();
+    let e = codex_setup(json!([[{"text": "done"}]]), &srv.origin(), true);
+    let s = format!("{}{OPEN_CODEX}{SUBMIT}{}{SELECT_ROW}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let d = details_of(&state(&e, "a.json"));
+    assert!(d.iter().any(|l| l == CODEX_LOCAL), "a Codex connection: {d:?}");
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{}{SELECT_ROW}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let d = details_of(&state(&e, "a.json"));
+    assert!(d.iter().any(|l| l == ferrum::vault::view::BOTH_DOORS || l == ferrum::vault::view::LOCAL_ONLY), "{d:?}");
+    assert!(!d.iter().any(|l| l == CODEX_LOCAL), "no Codex connection in this window: {d:?}");
 }
 
 /// A project `.codex/config.toml` in the test's own folder (a fixture, never a real user's).

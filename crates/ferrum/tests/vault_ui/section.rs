@@ -1050,6 +1050,6 @@ fn the_view_says_how_agents_reach_a_key() {
     let a = state(&e, "a.json");
     let details: Vec<String> = a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect();
     assert!(details.iter().any(|d| d == BOTH_DOORS), "{details:?}");
-    assert!(details.iter().any(|d| d == CODEX_LOCAL), "a local window names Codex too: {details:?}");
+    assert!(!details.iter().any(|d| d == CODEX_LOCAL), "no Codex connection was started in this window: {details:?}"); // (Codex is named only once a Codex connection of the window exists; none was started here)
     assert!(!details.iter().any(|d| d.contains("cannot use connections in this build")), "{details:?}");
 }

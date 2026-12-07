@@ -159,6 +159,9 @@ struct Relay {
     seen: Option<VaultRelayState>,
     /// `listen(true)` sent, in all.
     asked: u64,
+    /// Late answers told to stop (`listen(false)` sent), and the last one's port (the dump's
+    /// only: a test checks that the port stops listening).
+    late: (u64, Option<u16>),
     /// `listen(true)` requests nobody waits for any more (the relay was turned off while one
     /// was in flight): a late answer that names a port gets `listen(false)`.
     orphans: Vec<(u64, Connection)>,
@@ -174,6 +177,10 @@ pub struct EndpointUi {
     slots: BTreeMap<u64, SlotOf>,
     /// Local calls in the runtime, by (connection, the runtime's request id).
     calls: BTreeMap<(String, u64), Local>,
+    /// The chat sessions each connection has had since its process started:
+    /// only ever grows while that process runs (a closed chat still counts), so a Codex card can
+    /// say that Ferrum cannot tell which chat sent it. Reset at the process's start and end.
+    conn_chats: BTreeMap<String, BTreeSet<String>>,
     next_slot: u64,
     next_extras: u64,
     /// The JSON-RPC id of each local call: this counter, never a value of the request.
@@ -289,6 +296,8 @@ pub fn extras_for(wb: &mut Workbench, conn: &str) -> Option<SessionExtras> {
 /// gets no address (a later change of those rules reaches it only when it is started again).
 /// Starts the listener when it does not run. A slot of an earlier process of `conn` goes.
 pub fn conn_address(wb: &mut Workbench, conn: &str) -> Option<String> {
+    // a new process: no chat of it yet
+    st(wb).conn_chats.remove(conn);
     if let Some(why) = super::hub::codex_door_refusal(wb, conn) {
         log::info!("vault endpoint: no local address for this connection: {why}");
         return None;
@@ -469,6 +478,7 @@ pub fn chat_ended(wb: &mut Workbench, conn: &str, session: &str) {
 pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     remove_slots(wb, |s| s.conn == conn);
     let s = st(wb);
+    s.conn_chats.remove(conn);
     let gone: Vec<(String, u64)> = s.calls.keys().filter(|(c, _)| c == conn).cloned().collect();
     for k in gone {
         if let Some(l) = s.calls.remove(&k)
@@ -485,6 +495,19 @@ pub fn all_ended(wb: &mut Workbench) {
     for c in conns {
         conn_ended(wb, &c);
     }
+    st(wb).conn_chats.clear();
+}
+
+/// Chat session `session` of connection `conn` is ready (the runtime's `SessionReady`; a new or
+/// resumed chat): it counts for [`chats_since_start`].
+pub fn chat_ready(wb: &mut Workbench, conn: &str, session: &str) {
+    st(wb).conn_chats.entry(conn.to_string()).or_default().insert(session.to_string());
+}
+
+/// How many chats connection `conn` has had since its process started, closed
+/// ones included.
+pub fn chats_since_start(wb: &Workbench, conn: &str) -> usize {
+    ui(wb).conn_chats.get(conn).map_or(0, BTreeSet::len)
 }
 
 /// Vault turned off: every slot goes and the listener stops, on a thread of its own (the stop
@@ -664,13 +687,20 @@ fn settle(wb: &mut Workbench) {
 /// A control answer of the window's link: the relay's, when `id` is the `listen(true)` awaited
 /// (true: taken here). Listening: the streams are taken from now on, by a thread of the relay.
 pub fn relay_reply(wb: &mut Workbench, id: u64, m: &Msg) -> bool {
-    let asked = matches!(&ui(wb).relay.phase, Phase::Asked { id: a, generation, .. } if *a == id && *generation == wb.host.generation());
+    let mut asked = matches!(&ui(wb).relay.phase, Phase::Asked { id: a, generation, .. } if *a == id && *generation == wb.host.generation());
+    // a scripted test of a debug build: the relay is turned off just before its answer arrives
+    // As when Vault was turned off while `listen(true)` was in flight
+    if asked && late_listen_for_tests(wb) {
+        relay_off(wb, true);
+        asked = false;
+    }
     if !asked {
         // a late answer nobody waits for: a relay that listens anyway is told to stop
         let Some(i) = ui(wb).relay.orphans.iter().position(|(a, _)| *a == id) else { return false };
         let (_, conn) = st(wb).relay.orphans.remove(i);
-        if VaultRelayState::of(m).and_then(|s| s.port).is_some() {
-            let _ = conn.vault_relay_listen(false);
+        if let Some(port) = VaultRelayState::of(m).and_then(|s| s.port) {
+            let r = &mut st(wb).relay;
+            r.late = (r.late.0 + u64::from(conn.vault_relay_listen(false).is_some()), Some(port));
         }
         return true;
     }
@@ -814,6 +844,20 @@ fn gone_held_for_tests(wb: &Workbench) -> bool {
 
 #[cfg(not(debug_assertions))]
 fn gone_held_for_tests(_wb: &Workbench) -> bool {
+    false
+}
+
+/// Test only: `FERRUM_TEST_VAULT_LATE_LISTEN=1` in a debug build's scripted
+/// run turns the relay off right before its `listen(true)` answer is taken, so that answer is a
+/// late one. Read once; compiled in debug builds only.
+#[cfg(debug_assertions)]
+fn late_listen_for_tests(wb: &Workbench) -> bool {
+    static LATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    wb.commands.test_mode && *LATE.get_or_init(|| std::env::var_os("FERRUM_TEST_VAULT_LATE_LISTEN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(not(debug_assertions))]
+fn late_listen_for_tests(_wb: &Workbench) -> bool {
     false
 }
 
@@ -1015,6 +1059,8 @@ pub fn dump(wb: &Workbench) -> Value {
         // connections whose one process holds the address (Codex)
         "connections": e.slots.values().filter(|s| s.shared).count(),
         "bound": e.slots.values().filter(|s| s.session.is_some()).count(),
+        // the chats each connection has had since its process started (counts only)
+        "connChats": e.conn_chats.iter().map(|(c, x)| (c.clone(), json!(x.len()))).collect::<serde_json::Map<String, Value>>(),
         "calls": e.calls.len(),
         "starts": e.starts,
         "requests": e.requests,
@@ -1033,6 +1079,8 @@ pub fn dump(wb: &Workbench) -> Value {
             "asking": matches!(e.relay.phase, Phase::Asked { .. }),
             "asked": e.relay.asked,
             "waiting": e.relay.waiting.len(),
+            "lateStops": e.relay.late.0,
+            "latePort": e.relay.late.1,
         },
         "peerUnknown": stats.peer_unknown,
         "peerOther": stats.peer_other,

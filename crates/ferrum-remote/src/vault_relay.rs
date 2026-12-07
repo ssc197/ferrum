@@ -310,6 +310,10 @@ impl VaultRelayCloser {
 /// [`VaultRelayStream::watch`].
 pub struct VaultRelayWatch {
     st: Arc<St>,
+    /// The agent's side had sent more already: bytes after the request in the chunk the reader
+    /// took ([`VaultRelayStream`]'s current chunk, not in the queue). [`VaultRelayWatch::wait`]
+    /// returns at once, as a socket's watcher reads such a byte at once
+    early: bool,
 }
 
 impl std::fmt::Debug for VaultRelayWatch {
@@ -323,6 +327,9 @@ impl VaultRelayWatch {
     /// channel ended, or this side closed. It wakes only when a message of this channel arrives
     /// or the stream ends (the condition variable every delivery notifies).
     pub fn wait(&self) {
+        if self.early {
+            return;
+        }
         let mut q = lock(&self.st.m);
         while q.data.is_empty() && !q.eof && q.gone.is_none() && !self.st.closed.load(Ordering::SeqCst) {
             q = self.st.cv.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -361,9 +368,11 @@ impl VaultRelayStream {
 
     /// A watch of this stream's other side (a request held on a card): its
     /// [`VaultRelayWatch::wait`] returns once the agent's client sent more bytes or closed, the
-    /// channel ended, or this side closed. Nothing is read through it.
+    /// channel ended, or this side closed. Nothing is read through it. Bytes already here that
+    /// the stream has not read (the rest of its current chunk) count as sent: its `wait` returns
+    /// at once.
     pub fn watch(&self) -> VaultRelayWatch {
-        VaultRelayWatch { st: self.st.clone() }
+        VaultRelayWatch { st: self.st.clone(), early: self.pos < self.cur.len() }
     }
 
     /// The stream ends after its answer: what was written is still sent, then the channel closes
@@ -726,6 +735,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(conn.vault_relay_overflow(), 4);
+    }
+
+    /// Bytes after the request that came in the chunk the reader
+    /// already took count as "the agent's side sent more" (gone), as on a socket: the watch made
+    /// after the request was read returns at once. Without them it waits until the next message.
+    #[test]
+    fn a_watch_sees_bytes_left_in_the_current_chunk() {
+        let (conn, server, _rx) = pair();
+        let streams = conn.vault_relay_accept(Arc::new(|| {}));
+        let chan = SERVER_CHAN_BIT | 9;
+        server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        let mut s = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10)));
+        let waited = |w: VaultRelayWatch| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::spawn(move || {
+                w.wait();
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_millis(500)).is_ok()
+        };
+        // the request alone, read whole: the watch waits
+        server.send(chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(b"req".to_vec()) }));
+        let mut b = [0u8; 3];
+        s.read_exact(&mut b).unwrap();
+        assert!(!waited(s.watch()), "nothing more was sent: the watch waits");
+        // the next request with one byte more in the same chunk: read the request only
+        server.send(chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(b"reqX".to_vec()) }));
+        s.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"req");
+        assert!(waited(s.watch()), "the byte after the request counts as gone at once");
     }
 
     /// Bytes both ways, the server's EOF, this side's EOF, the read deadline and the close.

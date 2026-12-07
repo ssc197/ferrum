@@ -30,6 +30,8 @@ mod relay;
 #[cfg(unix)]
 mod services;
 #[cfg(unix)]
+mod switches;
+#[cfg(unix)]
 mod term;
 #[cfg(unix)]
 mod tree;

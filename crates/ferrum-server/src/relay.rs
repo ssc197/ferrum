@@ -151,14 +151,12 @@ impl Relay {
         let addr = l.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let conns: Conns = Arc::default();
-        // `FERRUM_SERVER_TEST_HOOKS` + `FERRUM_SERVER_TEST_RELAY_OWNER` (tests of the server
-        // binary): the caller's user is "another user" or "cannot tell", never "me"
-        if std::env::var_os("FERRUM_SERVER_TEST_HOOKS").is_some() {
-            match std::env::var("FERRUM_SERVER_TEST_RELAY_OWNER").as_deref() {
-                Ok("other") => *lock(&self.hook) = Some(Owner::Other),
-                Ok("unknown") => *lock(&self.hook) = Some(Owner::Unknown),
-                _ => {}
-            }
+        // the test switches (debug builds only; tests of the server binary): the caller's user
+        // is "another user" or "cannot tell", never "me"
+        match crate::switches::relay_owner().as_deref() {
+            Some("other") => *lock(&self.hook) = Some(Owner::Other),
+            Some("unknown") => *lock(&self.hook) = Some(Owner::Unknown),
+            _ => {}
         }
         let hook = *lock(&self.hook);
         let a = Accept { host: host.clone(), link: link.clone(), addr, stop: stop.clone(), conns: conns.clone(), n: self.n.clone(), next: self.next.clone(), hook };
@@ -201,13 +199,12 @@ impl Relay {
 
 /// `VaultRelayListen` on the control channel: start or stop, and the answer.
 pub fn listen(host: &Arc<Host>, link: &Link, q: &msg::VaultRelayListen) -> Msg {
-    // `FERRUM_SERVER_WITHOUT_CAPS` (tests): answer like an older build
-    if std::env::var("FERRUM_SERVER_WITHOUT_CAPS").is_ok_and(|w| w.split(',').any(|c| c == CAP_VAULT_RELAY)) {
+    // a test switch (debug builds only): answer like an older build
+    if crate::switches::without_cap(CAP_VAULT_RELAY) {
         return Msg::Error(msg::Error { id: q.id, code: code::UNSUPPORTED, message: format!("unsupported request {:#06x}", Msg::VaultRelayListen(q.clone()).type_id()) });
     }
-    // `FERRUM_SERVER_TEST_RELAY_FAILS` (tests): a listen that fails, as when no port can be
-    // bound
-    if q.on && std::env::var_os("FERRUM_SERVER_TEST_RELAY_FAILS").is_some() {
+    // a test switch (debug builds only): a listen that fails, as when no port can be bound
+    if q.on && crate::switches::relay_fails() {
         return Msg::Error(msg::Error { id: q.id, code: code::IO, message: "the Vault relay cannot listen: test".into() });
     }
     let r = &host.vault_relay;
@@ -232,6 +229,11 @@ struct Accept {
     next: Arc<AtomicU32>,
     hook: Option<Owner>,
 }
+
+/// The level of the two lines about a caller's user: info on
+/// Linux, where such a caller is refused; debug elsewhere, where an unknown caller is served and
+/// the line would come with every request. Never the bytes, never the port's token.
+const REFUSAL_LOG: log::Level = if cfg!(target_os = "linux") { log::Level::Info } else { log::Level::Debug };
 
 impl Accept {
     fn owner(&self, peer: SocketAddr) -> Owner {
@@ -261,12 +263,12 @@ impl Accept {
                 Owner::Me => false,
                 Owner::Other => {
                     add(&self.n.other);
-                    log::info!("vault relay: closed a connection of another user");
+                    log::log!(REFUSAL_LOG, "vault relay: closed a connection of another user");
                     true
                 }
                 Owner::Unknown => {
                     add(&self.n.unknown);
-                    log::info!("vault relay: could not tell the user of a connection");
+                    log::log!(REFUSAL_LOG, "vault relay: could not tell the user of a connection");
                     cfg!(target_os = "linux")
                 }
             };

@@ -516,12 +516,9 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
                 min_compat: MIN_COMPATIBLE,
                 build_id: crate::build_id(),
                 version: crate::VERSION.into(),
-                // `FERRUM_SERVER_WITHOUT_CAPS` (tests): answer like an older build that
-                // lacks these capabilities (comma separated)
-                caps: {
-                    let without = std::env::var("FERRUM_SERVER_WITHOUT_CAPS").unwrap_or_default();
-                    CAPABILITIES.iter().filter(|c| !without.split(',').any(|w| w == **c)).map(|s| s.to_string()).collect()
-                },
+                // a test switch (debug builds only): answer like an older build that lacks
+                // some capabilities
+                caps: CAPABILITIES.iter().filter(|c| !crate::switches::without_cap(c)).map(|s| s.to_string()).collect(),
                 pid: std::process::id(),
                 arch: std::env::consts::ARCH.into(),
                 os: std::env::consts::OS.into(),
