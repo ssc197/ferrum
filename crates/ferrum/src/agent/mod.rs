@@ -853,10 +853,12 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     rc.mcp_servers = hub.as_ref().map(|(_, s)| s.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
     // The local address: only Claude Code through
     // Ferrum's own bridge (it takes the address in its exact shape and keeps it off the wire), in
-    // a local window (a remote one has no address until the relay). The runtime then sends a
-    // chat's extras and takes local calls; whether a chat gets the address is decided again at
-    // each session (`vault::endpoint::extras_for`) and at each call (`vault::hub`).
-    let local_door = hub.is_some() && remote.is_none() && entry.builtin && entry.id == "claude-code";
+    // a local window or a remote one (whose server relays it; the window's
+    // conditions, the server's `vault-relay` included, are `vault::hub::why_not`'s). The runtime
+    // then sends a chat's extras and takes local calls; whether a chat gets the address is
+    // decided again at each session (`vault::endpoint::extras_for`) and at each call
+    // (`vault::hub`).
+    let local_door = hub.is_some() && entry.builtin && entry.id == "claude-code";
     rc.session_env = local_door;
     rc.local_servers = if local_door { vec![ferrum_agent::bridge::claude::hub::RESERVED_SERVER.to_string()] } else { Vec::new() };
     // The policy's view of the file system: this machine's, or the remote host's facts

@@ -836,7 +836,7 @@ fn poll_session_gate(wb: &mut Workbench) {
     };
     let (id, purpose, _) = wb.agent.scans.session_gate.take().expect("session gate");
     let inline = purpose == ferrum_agent::runtime::Purpose::InlineEdit;
-    let opened = match r {
+    let opened: Result<(), String> = match r {
         Ok(()) => match super::root(wb) {
             Some(root) => super::history::open_session(wb, &id, &root, purpose),
             None => Err("no folder".into()),
@@ -858,18 +858,35 @@ fn poll_session_gate(wb: &mut Workbench) {
             return;
         }
     };
+    open_failed(wb, &id, purpose, opened);
+}
+
+/// A session that waited for a remote window's Vault relay (`vault::endpoint::settle`) is asked
+/// for now, as the check above would have asked for it.
+pub(crate) fn open_waited(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime::Purpose) {
+    let opened = match super::root(wb) {
+        Some(root) => super::history::open_session(wb, id, &root, purpose),
+        None => Err("no folder".into()),
+    };
+    open_failed(wb, id, purpose, opened);
+}
+
+/// A session that could not be asked for: the chat says why, and a message that waited for it
+/// comes back.
+fn open_failed(wb: &mut Workbench, id: &str, purpose: ferrum_agent::runtime::Purpose, opened: Result<(), String>) {
+    let inline = purpose == ferrum_agent::runtime::Purpose::InlineEdit;
     if let Err(e) = opened
-        && let Some(c) = wb.agent.conns.get_mut(&id)
+        && let Some(c) = wb.agent.conns.get_mut(id)
     {
         c.creating_session = false;
         c.creating_inline = false;
         let waiting = !inline && c.queued.take().is_some();
         if inline {
-            super::inline::failed(wb, &id, &e);
+            super::inline::failed(wb, id, &e);
         }
-        super::push_extra(wb, &id, super::Extra::Error(e));
+        super::push_extra(wb, id, super::Extra::Error(e));
         if waiting {
-            super::send::on_agent(wb, &id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
+            super::send::on_agent(wb, id, super::send::Event::StartFailed, Some(super::NOT_SENT.into()));
         }
     }
     wb.agent.chat_dirty = true;

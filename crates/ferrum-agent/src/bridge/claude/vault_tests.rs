@@ -229,12 +229,14 @@ fn an_inherited_variable_never_reaches_a_child() {
 }
 
 /// A remote host's `claude` used to get no address (and no template value), whatever the
-/// (and no template value), whatever the session was given.
+/// session was given. (It now gets
+/// the session's own address, as a local one does; the remote spawner and the server pass it
+/// only for the relay's port. Never a template value.)
 #[test]
 fn a_remote_launch_gets_no_variable_in_this_task() {
     let remote = crate::transport::SpawnTarget::Remote { host: "wsl:Ubuntu".into() };
     let spec = seam_spawn(remote.clone(), Some(meta(json!([[VAULT_URL_VAR, url()]]))));
-    assert!(vault_values(&spec).is_empty(), "{spec:?}");
+    assert_eq!(vault_values(&spec), [OsString::from(url())], "{spec:?}");
     let spec = seam_spawn(remote, None);
     assert!(vault_values(&spec).is_empty(), "{spec:?}");
 }

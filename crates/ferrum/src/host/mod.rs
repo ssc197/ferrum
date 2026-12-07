@@ -626,6 +626,9 @@ fn connected(wb: &mut Workbench, _cx: &mut Cx, info: ServerInfo) {
 }
 
 fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
+    // the Vault relay went with the link: the window's remote tokens are revoked and their
+    // running requests end
+    crate::vault::endpoint::relay_dropped(wb);
     let Some(r) = wb.host.remote_mut() else { return };
     // A failed handshake (incompatible server) is a connect failure, not a disconnect.
     if r.phase != Phase::Connected {
@@ -657,6 +660,10 @@ fn disconnected(wb: &mut Workbench, cx: &mut Cx, reason: String) {
 }
 
 fn reply(wb: &mut Workbench, cx: &mut Cx, id: u64, m: Msg) {
+    // the Vault relay's answer: the endpoint's own request
+    if crate::vault::endpoint::relay_reply(wb, id, &m) {
+        return;
+    }
     let Some(p) = wb.host.remote_mut().and_then(|r| r.pending.remove(&id)) else { return };
     match (p, m) {
         (Pending::Env, Msg::EnvInfo(e)) => {

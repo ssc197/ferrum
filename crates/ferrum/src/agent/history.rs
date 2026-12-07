@@ -668,6 +668,11 @@ pub fn maybe_reopen(wb: &mut Workbench) {
 
 /// The session layer asks for a chat session: a shown past chat of `id` is resumed.
 pub fn open_session(wb: &mut Workbench, id: &str, root: &Path, purpose: Purpose) -> Result<(), String> {
+    // a remote window's chat waits for its server's relay to answer: its
+    // address must name the port the server reported (`vault::endpoint::settle` asks again)
+    if crate::vault::endpoint::relay_wait(wb, id, purpose) {
+        return Ok(());
+    }
     let restored = wb.agent.history.restored.as_ref().filter(|r| r.agent == id && purpose == Purpose::Chat);
     let Some(r) = restored else {
         // a chat session of Claude Code gets the Vault address when the local door is open

@@ -134,15 +134,16 @@ pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Tu
 pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Any agent's commands can use it through the local address (FERRUM_VAULT_URL).";
 /// Only the local address.
 pub const LOCAL_ONLY: &str = "Agents use this through the local address (FERRUM_VAULT_URL).";
-/// Only Claude Code's tools, in a remote window.
-pub const HUB_ONLY_REMOTE: &str = "Claude Code uses this through Ferrum's tools. Agents in a remote window cannot use the local address yet.";
+/// Only Claude Code's tools, in a remote window whose server is older than the relay
+pub const HUB_ONLY_OLD_SERVER: &str = "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server.";
 /// Only Claude Code's tools in a local window (not a state this build reaches: the local door's
 /// conditions are the hub's without its attachment rule).
 pub const HUB_ONLY: &str = "Claude Code uses this through Ferrum's tools.";
 /// Neither door, in a local window: the lines below say why.
 pub const NO_DOOR: &str = "Agents cannot use this in this window.";
-/// Neither door, in a remote window.
-pub const REMOTE_NO_DOOR: &str = "Agents in a remote window cannot use keys yet.";
+/// Neither door, in a remote window whose server is older than the relay (it
+/// replaced `REMOTE_NO_DOOR`, "Agents in a remote window cannot use keys yet.").
+pub const OLD_SERVER: &str = "Agents in this remote window cannot use keys: reconnect to update the server.";
 
 /// [`NOT_ATTACHED_IN_RUN`] only when the hub is off for the run AND the local address is
 /// closed: with the address open, [`agents_reach`]'s sentence wins. Pure.
@@ -151,15 +152,16 @@ pub fn run_line(attached: bool, local: bool) -> Option<&'static str> {
 }
 
 /// The details line about how agents reach a connection: `hub` (the `ferrum` tools may be
-/// attached in this window), `local` (the local address is open in it), `remote` (the window's
-/// folder is on another host). Pure.
-pub fn agents_reach(hub: bool, local: bool, remote: bool) -> &'static str {
+/// attached in this window), `local` (the local address is open in it), `old_server` (the
+/// local address is closed only because this remote window's server cannot relay it). A remote
+/// window whose server relays has the same sentences as a local one. Pure.
+pub fn agents_reach(hub: bool, local: bool, old_server: bool) -> &'static str {
     match (hub, local) {
         (true, true) => BOTH_DOORS,
         (false, true) => LOCAL_ONLY,
-        (true, false) if remote => HUB_ONLY_REMOTE,
+        (true, false) if old_server => HUB_ONLY_OLD_SERVER,
         (true, false) => HUB_ONLY,
-        (false, false) if remote => REMOTE_NO_DOOR,
+        (false, false) if old_server => OLD_SERVER,
         (false, false) => NO_DOOR,
     }
 }
@@ -189,8 +191,9 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
             d.push(super::actions::off_text_now(wb).to_string());
         }
         // how agents reach it in this window, in words true for the build and the window
-        let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), super::hub::why_not(wb, super::hub::Door::Local).is_none());
-        d.push(agents_reach(hub, local, crate::agent::hostfs::folder_is_remote(wb)).to_string());
+        let local_why = super::hub::why_not(wb, super::hub::Door::Local);
+        let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), local_why.is_none());
+        d.push(agents_reach(hub, local, local_why == Some(super::hub::OLD_SERVER)).to_string());
         // what the local address's listener could not serve (counts only)
         d.extend(super::endpoint::view_lines(wb));
         // why agents cannot use it in this window (the switch still works); in a scripted run

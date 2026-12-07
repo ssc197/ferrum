@@ -90,15 +90,15 @@ pub enum Door {
 }
 
 /// Why `door` is closed in this window now (None: it is open). Each is a true sentence for the
-/// agent. `Door::Local` has the same conditions without the hub's attachment rule, plus a local
-/// window.
+/// agent. `Door::Local` has the same conditions without the hub's attachment rule, plus, in a
+/// remote window, a server that relays the address
+/// Every condition of the local door lives here (the remote window's included),
+/// so the address of a local and of a remote window obey the same rules (hosting a
+/// collaboration session closes both).
 pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
     use crate::features::Feature;
     if door == Door::Sdk && !attachment_enabled(wb) {
         return Some(NOT_AVAILABLE);
-    }
-    if door == Door::Local && crate::agent::hostfs::folder_is_remote(wb) {
-        return Some(NOT_LOCAL);
     }
     if !wb.features.on(Feature::Vault) {
         return Some(VAULT_OFF);
@@ -131,7 +131,16 @@ pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
     if !safe_launch(wb) {
         return Some(NOT_AVAILABLE);
     }
+    // a remote window: the agent reaches the address through the server's relay only
+    if door == Door::Local && crate::agent::hostfs::folder_is_remote(wb) && !relay_capable(wb) {
+        return Some(OLD_SERVER);
+    }
     None
+}
+
+/// This window's server can relay the local address (`vault-relay`; an older one cannot).
+pub fn relay_capable(wb: &Workbench) -> bool {
+    wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_VAULT_RELAY))
 }
 
 /// Claude Code's safe launch is in force for this window (the user's settings only: no
@@ -143,8 +152,8 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 // The door refusals are `ferrum_vault::hub`'s constants, so the local endpoint passes them on
 // as they are.
 const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
-/// Why a remote window has no local address.
-pub const NOT_LOCAL: &str = vhub::NOT_LOCAL;
+/// Why a remote window has no local address: its server is older than the relay
+pub const OLD_SERVER: &str = vhub::OLD_SERVER;
 /// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
 pub const IN_AGENT_MODE: &str = vhub::IN_AGENT_MODE;
 /// Why a chat without a project (its scratch folder) has no hub.

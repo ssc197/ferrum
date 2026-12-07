@@ -868,3 +868,303 @@ fn the_connection_s_end_removes_its_addresses() {
     assert_eq!((endpoint_of(&b)["chats"].clone(), endpoint_of(&b)["bound"].clone()), (json!(1), json!(1)), "{}", endpoint_of(&b));
     assert_eq!((endpoint_of(&a)["chats"].clone(), endpoint_of(&a)["bound"].clone(), endpoint_of(&a)["calls"].clone()), (json!(0), json!(0), json!(0)), "{}", endpoint_of(&a));
 }
+
+// ------------------------------------------------------------------ remote windows
+//
+// The window's folder on the remote test host (`--remote test+direct:Ubuntu`: the connection
+// starts `ferrum-server` as a child process, every remote code path but `wsl.exe`). The fake
+// `claude` runs under the server, and its `http` steps reach the address in its own
+// `FERRUM_VAULT_URL`: the server's relay listener on that host, whose bytes come to the editor's
+// endpoint over the link. Linux only: the remote host is this machine.
+
+/// The window's folder key of `e.ws` on the remote test host (`WSL: Ubuntu:<path>`).
+fn remote_folder(e: &agent_env::Env) -> String {
+    format!("{}:{}", remote_label(), folder(e))
+}
+
+/// [`setup`] for a remote window: the folder trusted on the remote test host, the quick key on
+/// for it there.
+fn remote_setup(turns: Value, origin: &str, reads_allow: bool) -> agent_env::Env {
+    let e = env_claude(json!({ "turns": turns, "unique_rids": true }));
+    let trust = format!("test+Ubuntu:{}", e.ws.display());
+    ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &trust, ferrum::trust::identity_full(&e.ws), true, None).unwrap();
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    let k = key();
+    let f = remote_folder(&e);
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[quick(origin, reads_allow)], keys, &[(f.as_str(), NAME)]);
+    e
+}
+
+/// The app with `e.ws` opened on the remote test host; `extra`: more environment of the client
+/// (the server it starts inherits it).
+fn run_remote_window(e: &agent_env::Env, script: &str, extra: &[(&str, &str)]) -> (i32, String) {
+    let out = url_out(e);
+    let h = e.root.join("home").to_string_lossy().into_owned();
+    let mut env: Vec<(&str, &str)> = vec![("HOME", &h), ("USERPROFILE", &h), ("FAKE_CLAUDE_VAULT_URL_OUT", &out)];
+    env.extend_from_slice(extra);
+    agent_env::run_remote(e, script, &[&agent_env::p(&e.ws)], &env)
+}
+
+/// The Vault view's details of `stage-azure`, then `a.json`.
+fn select_and_dump(e: &agent_env::Env) -> String {
+    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:stage-azure\"}\nwait-for 5000 /vault/tree/selected == \"t:stage-azure\"\nsettle\n";
+    format!("{select}{}", dump(e, "a.json"))
+}
+
+fn details(a: &Value) -> Vec<String> {
+    a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect()
+}
+
+#[test]
+fn an_agent_on_a_remote_host_reads_through_the_relay() {
+    let srv = server();
+    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true);
+    let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "one request reached the service");
+    assert_eq!(got[0].header("authorization"), Some(bearer().as_str()), "Ferrum added the key");
+    assert!(got[0].target.starts_with("/api/echo?limit=10"), "{}", got[0].target);
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(header(&r[0], "ferrum-vault"), Some("response"), "{}", r[0]);
+    assert!(r[0]["body"].as_str().unwrap_or("").contains("method: GET"), "the body arrived: {}", r[0]);
+    let a = state(&e, "a.json");
+    let rows = vault_rows(&a);
+    assert_eq!(rows.len(), 1, "Ferrum's row in the chat: {:?}", tool_rows(&a));
+    assert_eq!(rows[0]["texts"][0], "GET stage-azure/default /echo?limit=\u{2026}", "{}", rows[0]);
+    // through the server's relay, never a connection to the editor's own port
+    let ep = endpoint_of(&a);
+    assert_eq!((ep["relay"]["listening"].clone(), ep["relayed"].clone(), ep["acceptReturns"].clone(), ep["answered"].clone()), (json!(true), json!(1), json!(0), json!(1)), "{ep}");
+    nothing_leaked(&e, &out);
+}
+
+/// Through both filters (the editor's `agent/remote.rs` and the server's): the fake agent on the
+/// remote host logs that it has the variable, holding the address of the server's relay
+/// listener. The editor's filter lets the variable through only for the port
+/// the server reported.
+#[test]
+fn the_remote_agent_s_process_really_has_the_variable() {
+    use ferrum_agent::launchguard::vault_url_port;
+    use std::ffi::OsString;
+    let srv = server();
+    let e = remote_setup(json!([[{"text": "hi"}]]), &srv.origin(), true);
+    let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(chat_has_variable(&e), vec![true], "the chat's process on the remote host had the variable");
+    let u = urls(&e);
+    assert_eq!(u.len(), 1, "one address: {} of them", u.len());
+    let port = vault_url_port(&u[0]).expect("the address's shape");
+    let a = state(&e, "a.json");
+    assert_eq!(endpoint_of(&a)["relay"]["listening"], true, "{}", endpoint_of(&a));
+    // the editor's filter, as `RemoteSpawner::spawn` calls it
+    let set = |v: &str| vec![(OsString::from("FERRUM_VAULT_URL"), OsString::from(v)), (OsString::from("KEEP_ME"), OsString::from("1"))];
+    let names = |port: Option<u16>, v: &str| -> Vec<String> { ferrum::agent::remote::spawn_env(&set(v), port).into_iter().map(|(k, _)| k).collect() };
+    assert!(names(Some(port), &u[0]).contains(&"FERRUM_VAULT_URL".to_string()), "the reported port passes");
+    for (p, why) in [(None, "not listening"), (Some(port.wrapping_add(1)), "a port the server did not report"), (Some(port.wrapping_sub(1)), "another port")] {
+        assert!(!names(p, &u[0]).contains(&"FERRUM_VAULT_URL".to_string()), "{why}");
+    }
+    let lower = vec![(OsString::from("ferrum_vault_url"), OsString::from(u[0].as_str()))];
+    assert!(ferrum::agent::remote::spawn_env(&lower, Some(port)).is_empty(), "another spelling never passes");
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn a_remote_write_is_refused_in_slice_1() {
+    let srv = server();
+    let post = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
+    let e = remote_setup(json!([[post, http("GET", "/stage-azure/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true);
+    let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    for a in &r {
+        assert_eq!(status(a), 403, "{a}");
+        assert_eq!(refusal(a), ("denied".to_string(), NEEDS_CARD.to_string()));
+    }
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["cards"], 0, "no card in slice 1: {}", hub_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+/// On a relayed stream the `Host` must be the remote
+/// listener's `127.0.0.1:<port>` (the one in the agent's address), and nothing else.
+#[test]
+fn the_host_header_must_name_the_remote_listener() {
+    let srv = server();
+    let raw = |host: &str| json!({"http_raw": format!("GET {{URLPATH}}/stage-azure/echo HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8.5.0\r\n\r\n")});
+    let e = remote_setup(json!([[raw("{HOSTPORT}"), raw("127.0.0.1:1"), raw("localhost"), raw("127.0.0.1"), {"text": "done"}]]), &srv.origin(), true);
+    let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 4, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "the remote listener's address: {}", r[0]);
+    for a in &r[1..] {
+        assert!(status(a) >= 400, "another Host is refused: {a}");
+        assert_eq!(header(a, "ferrum-vault"), Some("refused"), "{a}");
+    }
+    assert_eq!(srv.requests().len(), 1, "only the first was sent");
+    let a = state(&e, "a.json");
+    assert_eq!(endpoint_of(&a)["relayed"], 4, "{}", endpoint_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+/// An older server (no `vault-relay`): no variable, no relay, and the view says why.
+#[test]
+fn an_older_server_gives_no_variable_and_the_reason() {
+    let srv = server();
+    let e = remote_setup(json!([[http("GET", "/stage-azure/items"), {"text": "done"}]]), &srv.origin(), true);
+    let s = format!("{}{}", one_turn(&e), select_and_dump(&e));
+    let (code, out) = run_remote_window(&e, &s, &[("FERRUM_SERVER_WITHOUT_CAPS", "vault-relay")]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(chat_has_variable(&e), vec![false], "no variable through an older server");
+    let r = answers(&e);
+    assert_eq!(r[0]["error"], "no variable", "{r:?}");
+    assert!(srv.requests().is_empty());
+    let a = state(&e, "a.json");
+    let d = details(&a);
+    // the hub's tools still reach the key there (an older server relays the hub's calls): the
+    // sentence says both; with neither door, the brief's sentence alone
+    assert!(d.iter().any(|x| x == ferrum::vault::view::HUB_ONLY_OLD_SERVER), "{d:?}");
+    assert_eq!(ferrum::vault::view::agents_reach(false, false, true), "Agents in this remote window cannot use keys: reconnect to update the server.");
+    assert!(!d.iter().any(|x| x.contains("FERRUM_VAULT_URL")), "{d:?}");
+    assert_eq!(endpoint_of(&a)["relay"]["listening"], false, "{}", endpoint_of(&a));
+    assert_eq!(endpoint_of(&a)["relay"]["asked"], 0, "{}", endpoint_of(&a));
+}
+
+/// On the remote host: the server carries the agent's request (no key) and the
+/// masked answer, nothing else. While the app runs, after the answer: no form of the key in the
+/// memory of any `ferrum-server` of the test, nor in the bytes the agent got back (the service
+/// echoed every form of the key it received), nor in any file.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_remote_host_never_receives_the_key() {
+    use std::time::{Duration, Instant};
+    let srv = server();
+    let e = remote_setup(json!([[quiet("GET", "/stage-azure/echo"), quiet("GET", "/stage-azure/echo-json"), {"text": "done"}]]), &srv.origin(), true);
+    let s = format!("{}wait 6000\n", one_turn(&e));
+    let n = needles(1, Some(&bearer()));
+    let (code, out) = std::thread::scope(|sc| {
+        let run = sc.spawn(|| run_remote_window(&e, &s, &[]));
+        let end = Instant::now() + Duration::from_secs(120);
+        while answers(&e).len() < 2 {
+            assert!(!run.is_finished(), "the run ended before the answers");
+            assert!(Instant::now() < end, "the answers never came");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let servers = server_pids(&e);
+        assert!(!servers.is_empty(), "no ferrum-server of this test was found");
+        for pid in &servers {
+            let hit = memory_find(*pid, &n).unwrap_or_else(|x| panic!("server {pid}'s memory could not be read: {x}"));
+            assert_eq!(hit.map(|i| format!("a form {} bytes long", n[i].len())), None, "server {pid} holds a key in its memory");
+        }
+        run.join().expect("the run")
+    });
+    assert_eq!(code, 0, "{}", found(out.as_bytes(), &n).map_or(out.clone(), |_| "(the output holds a key)".into()));
+    assert_eq!(srv.requests().len(), 2, "both requests carried the key to the service only");
+    for a in answers(&e) {
+        assert_eq!(status(&a), 200, "{a}");
+        assert_eq!(found(a.to_string().as_bytes(), &n), None, "an answer relayed to the remote host holds a key");
+    }
+    nothing_leaked(&e, &out);
+}
+
+/// The link drops while a request is running: its handler ends (it is
+/// told the address is gone), every token of the window is revoked, and the relay is off.
+#[test]
+fn a_dropped_link_ends_running_requests() {
+    let srv = server();
+    let e = remote_setup(json!([[quiet("GET", "/stage-azure/slow?ms=8000"), {"text": "done"}]]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/endpoint/calls == 1\n{}cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nwait-for 10000 /vault/endpoint/chats == 0\nwait-for 10000 /vault/endpoint/calls == 0\nsettle\n{}",
+        unlock_lines(),
+        dump(&e, "b.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_remote_window(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let (b, a) = (state(&e, "b.json"), state(&e, "a.json"));
+    assert_eq!((endpoint_of(&b)["calls"].clone(), endpoint_of(&b)["relay"]["listening"].clone()), (json!(1), json!(true)), "{}", endpoint_of(&b));
+    let ep = endpoint_of(&a);
+    assert_eq!((ep["chats"].clone(), ep["calls"].clone(), ep["relay"]["listening"].clone()), (json!(0), json!(0), json!(false)), "{ep}");
+    assert_eq!(ep["endedUnanswered"], 1, "the running request was ended: {ep}");
+}
+
+/// In a remote window whose server relays, the view names the address.
+#[test]
+fn the_view_s_sentence_in_a_remote_window_names_the_address() {
+    let srv = server();
+    let e = remote_setup(json!([[{"text": "hi"}]]), &srv.origin(), true);
+    let s = format!("{}{}", unlock_lines(), select_and_dump(&e));
+    let (code, out) = run_remote_window(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let d = details(&state(&e, "a.json"));
+    assert!(d.iter().any(|x| x == ferrum::vault::view::BOTH_DOORS), "{d:?}");
+}
+
+/// The hosting rule holds in a remote window too: a collaboration session
+/// hosted after the chat got its address closes the relayed door; nothing is sent.
+#[test]
+fn hosting_a_collaboration_session_closes_the_relayed_door_too() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let e = remote_setup(json!([t0, t1]), &srv.origin(), true);
+    let link = e.root.join("link.txt");
+    let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
+    let s = format!("{}{OPEN_CLAUDE}{}{}{start}{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), submit("two"), turn_done(1), dump(&e, "a.json"));
+    let (code, out) = run_remote_window(&e, &s, &[("FERRUM_TEST_COLLAB", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(status(&r[1]), 403, "while hosting: {}", r[1]);
+    assert_eq!(refusal(&r[1]), ("denied".to_string(), ferrum_vault::hub::NOT_AVAILABLE.to_string()));
+    assert_eq!(srv.requests().len(), 1, "nothing sent while hosting");
+    assert_eq!(endpoint_of(&state(&e, "a.json"))["relayed"], 2);
+    nothing_leaked(&e, &out);
+}
+
+/// The endpoint answers `413` to a 3 MiB body it never reads and drops
+/// the relayed stream; the server's relay threads come back down (the credit of what was not
+/// read goes back), while the app still runs. Nothing is sent.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_413_to_a_large_body_frees_the_server_s_relay_threads() {
+    use std::time::{Duration, Instant};
+    let srv = server();
+    let big = "x".repeat(3 << 20);
+    let post = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "text/plain"]], "body": big}, "quiet": true});
+    let e = remote_setup(json!([[post, {"text": "done"}]]), &srv.origin(), true);
+    let s = format!("{}wait 8000\n", one_turn(&e));
+    let relay_in = |e: &agent_env::Env| server_pids(e).into_iter().map(|p| thread_names(p).into_iter().filter(|t| t == "vault-relay-in").count()).sum::<usize>();
+    let (code, out, left) = std::thread::scope(|sc| {
+        let run = sc.spawn(|| run_remote_window(&e, &s, &[]));
+        let end = Instant::now() + Duration::from_secs(120);
+        while answers(&e).is_empty() {
+            assert!(!run.is_finished(), "the run ended before the answer");
+            assert!(Instant::now() < end, "the answer never came");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut left = relay_in(&e);
+        while left > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            left = relay_in(&e);
+        }
+        assert!(!run.is_finished(), "the app still runs while the threads are counted");
+        let (code, out) = run.join().expect("the run");
+        (code, out, left)
+    });
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(left, 0, "the server's relay threads came back down");
+    let r = answers(&e);
+    // the agent may still be writing its body when the answer comes: it reads the 413, or the
+    // closed socket
+    assert!(r[0]["status"] == 413 || r[0]["error"] == "closed", "{}", r[0]);
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    assert_eq!(endpoint_of(&state(&e, "a.json"))["relayed"], 1);
+}

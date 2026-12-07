@@ -856,3 +856,173 @@ fn stop_returns_when_its_wake_fails() {
     drop(late);
     f.finish();
 }
+
+// ---------------------------------------------------------------- relayed streams
+
+/// The remote listener's port in these tests (the port `ferrum-server` reported).
+const REMOTE_PORT: u16 = 41_877;
+
+fn remote_host() -> String {
+    format!("127.0.0.1:{REMOTE_PORT}")
+}
+
+/// A relayed stream as the editor gets it: here a socket pair of the test's own, whose server
+/// side is handed to the endpoint as a relayed connection of remote window `relay`; the client
+/// side is the agent on the remote host.
+fn relayed(f: &Fx, relay: u64) -> TcpStream {
+    let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let c = connect(l.local_addr().unwrap_or_else(|e| panic!("addr: {e}")));
+    let (s, _) = l.accept().unwrap_or_else(|e| panic!("accept: {e}"));
+    f.ep().serve_stream(Box::new(s), remote_host(), relay);
+    c
+}
+
+fn relayed_send(f: &Fx, relay: u64, bytes: &str) -> TcpStream {
+    let mut c = relayed(f, relay);
+    c.write_all(bytes.as_bytes()).unwrap_or_else(|e| panic!("write: {e}"));
+    c
+}
+
+/// A request head naming `host`.
+fn head_to(host: &str, method: &str, target: &str) -> String {
+    format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8.5.0\r\n\r\n")
+}
+
+/// A relayed stream is read by the same handler
+/// with the remote listener's `127.0.0.1:<port>` as the expected `Host` (never the editor's own
+/// port), and a token works only on its own door: a remote window's on that window's relayed
+/// streams, a local chat's on the local listener.
+#[test]
+fn a_relayed_stream_needs_the_remote_host_and_a_token_of_its_own_window() {
+    let f = fx();
+    let at = f.at();
+    let local = token_of(&f.ep().url(&f.ep().add_chat(Slot(1)).unwrap_or_else(|e| panic!("add: {e}"))));
+    let t = f.ep().add_chat_on(Slot(2), listener::Door::Relay(1)).unwrap_or_else(|e| panic!("add: {e}"));
+    let url = f.ep().url_on(&t, REMOTE_PORT);
+    assert_eq!(url, format!("http://127.0.0.1:{REMOTE_PORT}/k/{}", token_of(&url)));
+    let remote = token_of(&url);
+    let target = format!("/k/{remote}/stage-azure/items");
+
+    // the remote host's address: served, the request says where it came from
+    let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &target));
+    let r = f.incoming();
+    assert_eq!((r.slot, r.door), (Slot(2), listener::Door::Relay(1)));
+    f.ep().answer(r.id, ok("relayed"));
+    assert!(text(&read_all(&mut c)).ends_with("relayed"));
+    drop(c);
+
+    // the editor's own port, `localhost`, another port: refused before the token
+    for host in [format!("127.0.0.1:{}", at.port()), format!("localhost:{REMOTE_PORT}"), format!("127.0.0.1:{}", REMOTE_PORT + 1)] {
+        let mut c = relayed_send(&f, 1, &head_to(&host, "GET", &target));
+        let got = text(&read_all(&mut c));
+        assert!(!got.starts_with("HTTP/1.1 200"), "{host}: {}", status_line(&got));
+        f.nothing_incoming(Duration::from_millis(50));
+    }
+    // the remote window's token on the local listener, the local chat's on the relay, and the
+    // remote window's on another remote window's relay: the unknown-token answer
+    assert_not_found(&get(at, &target));
+    let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{local}/a/b")));
+    assert_not_found(&text(&read_all(&mut c)));
+    let mut c2 = relayed_send(&f, 2, &head_to(&remote_host(), "GET", &target));
+    assert_not_found(&text(&read_all(&mut c2)));
+    f.nothing_incoming(Duration::from_millis(50));
+    let s = f.stats();
+    assert_eq!((s.relayed, s.bad_tokens, s.requests), (6, 3, 1), "{s:?}");
+    // the local chat still works on its own door
+    let mut l = send(at, &head(at, "GET", &format!("/k/{local}/a/b"), ""));
+    let r = f.incoming();
+    assert_eq!(r.door, listener::Door::Local);
+    f.ep().answer(r.id, ok("local"));
+    assert!(text(&read_all(&mut l)).ends_with("local"));
+    drop((c, c2, l));
+    f.finish();
+}
+
+/// Relayed streams count in the same
+/// `MAX_CONNECTIONS`, and one remote window holds at most `MAX_RELAYED_PER_DOOR` of them, so a
+/// remote host cannot starve the local chats; a stream beyond either is `503` at once.
+/// The editor's own owner check is not made for relayed streams (the server made it on its
+/// host): with every local caller refused, relayed streams are still served.
+#[test]
+fn relayed_streams_count_in_the_eight_and_one_window_holds_at_most_four() {
+    let f = fx();
+    let at = f.at();
+    let local = token_of(&f.ep().url(&f.ep().add_chat(Slot(1)).unwrap_or_else(|e| panic!("add: {e}"))));
+    let one = token_of(&f.ep().url_on(&f.ep().add_chat_on(Slot(2), listener::Door::Relay(1)).unwrap_or_else(|e| panic!("add: {e}")), REMOTE_PORT));
+    let two = token_of(&f.ep().url_on(&f.ep().add_chat_on(Slot(3), listener::Door::Relay(2)).unwrap_or_else(|e| panic!("add: {e}")), REMOTE_PORT));
+    assert_eq!(listener::MAX_RELAYED_PER_DOOR, 4);
+    let mut waiting = Vec::new();
+    for _ in 0..listener::MAX_RELAYED_PER_DOOR {
+        waiting.push(relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{one}/a/b"))));
+    }
+    let mut ids: Vec<u64> = (0..listener::MAX_RELAYED_PER_DOOR).map(|_| f.incoming().id).collect();
+    // a fifth of the same window: busy at once, nothing handed on
+    let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{one}/a/b")));
+    let got = text(&read_all(&mut c));
+    assert!(got.starts_with("HTTP/1.1 503 "), "{}", status_line(&got));
+    drop(c);
+    f.nothing_incoming(Duration::from_millis(50));
+    // another window's stream and three local ones fill the eight
+    waiting.push(relayed_send(&f, 2, &head_to(&remote_host(), "GET", &format!("/k/{two}/a/b"))));
+    for _ in 0..3 {
+        waiting.push(send(at, &head(at, "GET", &format!("/k/{local}/a/b"), "")));
+    }
+    ids.extend((0..4).map(|_| f.incoming().id));
+    assert_eq!(f.stats().connections_open, MAX_CONNECTIONS as u64);
+    // the ninth, local, is busy: the relayed streams took slots of the eight
+    let got = get(at, &format!("/k/{local}/a/b"));
+    assert!(got.starts_with("HTTP/1.1 503 "), "{}", status_line(&got));
+    let s = f.stats();
+    assert_eq!((s.relayed, s.relayed_busy, s.busy), (6, 1, 1), "{s:?}");
+    for id in ids {
+        f.ep().answer(id, ok("late"));
+    }
+    for c in &mut waiting {
+        assert!(text(&read_all(c)).ends_with("late"));
+    }
+    drop(waiting);
+    f.wait("the slots", |s| s.connections_open == 0);
+    // every local caller refused: a relayed stream is still served (no owner check here)
+    f.ep().test_peer_owner(Some(Owner::Other));
+    let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{one}/a/b")));
+    f.ep().answer(f.incoming().id, ok("served"));
+    assert!(text(&read_all(&mut c)).ends_with("served"));
+    let s = f.stats();
+    assert_eq!((s.peer_other, s.peer_unknown), (0, 0), "{s:?}");
+    drop(c);
+    f.finish();
+}
+
+/// A relayed stream gets the same read deadlines as a local connection
+/// (the server sets none): one that sends nothing is closed after the head deadline and frees its
+/// slot. Removing its window's chat ends a waiting relayed request; stop ends the rest.
+#[test]
+fn a_relayed_stream_has_the_head_deadline_and_ends_with_its_chat_and_with_stop() {
+    let f = fx();
+    let one = token_of(&f.ep().url_on(&f.ep().add_chat_on(Slot(2), listener::Door::Relay(1)).unwrap_or_else(|e| panic!("add: {e}")), REMOTE_PORT));
+    let started = Instant::now();
+    let mut silent = relayed(&f, 1);
+    let got = text(&read_all(&mut silent));
+    assert!(got.starts_with("HTTP/1.1 408 "), "{}", status_line(&got));
+    assert!(started.elapsed() < Duration::from_secs(9), "{:?}", started.elapsed());
+    f.wait("the slot", |s| s.connections_open == 0);
+    // a waiting relayed request ends when its chat is removed
+    let mut c = relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{one}/a/b")));
+    let id = f.incoming().id;
+    f.ep().remove_chat(Slot(2));
+    assert_not_found(&text(&read_all(&mut c)));
+    match f.rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Incoming::Gone { id: gone }) => assert_eq!(gone, id),
+        _ => panic!("the ended request is reported"),
+    }
+    // stop: a relayed stream in its head is closed, and later ones are refused
+    let mut late = relayed(&f, 1);
+    f.wait("the handler", |s| s.connections_open == 1);
+    let handles = f.ep().stop();
+    join_all(handles, Duration::from_secs(10));
+    assert!(read_all(&mut late).iter().all(|_| true));
+    let mut after = relayed(&f, 1);
+    assert!(read_all(&mut after).is_empty());
+    drop((c, silent, late, after));
+    f.finish();
+}

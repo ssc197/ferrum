@@ -189,10 +189,15 @@ impl St {
         }
     }
 
-    /// End the channel from this side (`send_close`: tell the server; not when the server
-    /// ended it). Every unread chunk's credit, and the reading chunk's, goes back first, so the
-    /// server's queue drains whatever its side does.
-    fn close(&self, send_close: bool) {
+    /// End the channel from this side. Every unread chunk's credit, and the reading chunk's,
+    /// goes back first, so the server's queue drains whatever its side does
+    /// `abort` (the server ended it, it passed its window, or a closer from another
+    /// thread): what this side queued and the server has not taken is dropped, and a write
+    /// waiting on the full window returns (a handler writing to an agent
+    /// that does not read is never pinned); a late `Close` on an id the server already forgot
+    /// is dropped there. Otherwise (the stream dropped after its answer) what was written is
+    /// still sent, then the `Close`.
+    fn close(&self, abort: bool) {
         let mut q = lock(&self.m);
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
@@ -202,7 +207,9 @@ impl St {
         q.owed = 0;
         self.consume(back);
         drop(q);
-        if send_close {
+        if abort {
+            self.link.end_channel(self.chan, &Msg::Close(msg::Close {}));
+        } else {
             self.link.send(self.chan, &Msg::Close(msg::Close {}));
         }
         self.conn.unregister(self.chan);
@@ -237,11 +244,9 @@ impl Sink for St {
         if give_back > 0 {
             link.consumed(chan, give_back);
         }
-        if over {
+        if over || ended {
+            // past its window, or the server ended the channel: nothing more goes out
             self.close(true);
-        } else if ended {
-            // the server ended the channel: nothing to send back
-            self.close(false);
         }
         self.cv.notify_all();
     }
@@ -387,7 +392,7 @@ impl io::Write for VaultRelayStream {
 
 impl Drop for VaultRelayStream {
     fn drop(&mut self) {
-        self.st.close(true);
+        self.st.close(false);
     }
 }
 
@@ -524,6 +529,69 @@ mod tests {
         let q = lock(&s.st.m);
         let held: usize = q.data.iter().map(|(b, _)| b.len()).sum();
         assert!(held <= MAX_HELD, "{held} bytes held");
+    }
+
+    /// The server's side in [`a_writer_blocked_on_a_full_window_returns_when_the_stream_ends`]:
+    /// takes nothing of what the editor writes (its window fills).
+    struct Hoarder(crossbeam_channel::Sender<(u32, Msg)>);
+    impl Handler for Hoarder {
+        fn message(&self, link: &Link, chan: u32, m: Msg, size: u32) {
+            if !matches!(m, Msg::VaultRelayData(_)) {
+                link.consumed(chan, size);
+            }
+            let _ = self.0.send((chan, m));
+        }
+        fn closed(&self, _reason: &str) {}
+    }
+
+    /// The editor's handler writes an answer to an agent that does not read
+    /// it; once the channel ends (the server's `Closed` after its own write deadline, or this
+    /// side's close from another thread), the write blocked on the full window returns, so a
+    /// handler (and one of the endpoint's slots) is never pinned for ever.
+    #[test]
+    fn a_writer_blocked_on_a_full_window_returns_when_the_stream_ends() {
+        for by_server in [true, false] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (s, _) = l.accept().unwrap();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let server = Link::start(s.try_clone().unwrap(), s, Arc::new(Hoarder(tx)), LinkOptions::default()).unwrap();
+            let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "t").unwrap();
+            let streams = conn.vault_relay_accept(Arc::new(|| {}));
+            let chan = SERVER_CHAN_BIT | 9;
+            server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+            let mut st = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+            let closer = st.closer();
+            let (done_tx, done) = crossbeam_channel::bounded(1);
+            let writer = std::thread::spawn(move || {
+                let chunk = vec![3u8; CHUNK];
+                let mut sent = 0usize;
+                let end = loop {
+                    match st.write(&chunk) {
+                        Ok(n) => sent += n,
+                        Err(e) => break e.kind(),
+                    }
+                };
+                let _ = done_tx.send((sent, end));
+            });
+            // the window is full: the writer waits
+            let mut seen = 0usize;
+            while seen < DEFAULT_WINDOW as usize {
+                if let Ok((_, Msg::VaultRelayData(d))) = rx.recv_timeout(Duration::from_secs(10)) {
+                    seen += d.data.0.len();
+                }
+            }
+            assert!(done.recv_timeout(Duration::from_millis(300)).is_err(), "the writer is blocked on the full window");
+            if by_server {
+                server.send(chan, &Msg::Closed(msg::Closed { reason: "the agent did not read".into() }));
+            } else {
+                closer.close();
+            }
+            let (sent, end) = done.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("the blocked write returned (closed by the server: {by_server})"));
+            assert_eq!(end, io::ErrorKind::BrokenPipe);
+            assert!(sent >= DEFAULT_WINDOW as usize, "{sent}");
+            writer.join().unwrap();
+        }
     }
 
     /// Bytes both ways, the server's EOF, this side's EOF, the read deadline and the close.

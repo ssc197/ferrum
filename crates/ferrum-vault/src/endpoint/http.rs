@@ -54,7 +54,23 @@ pub const BODY_SECS: u64 = 30;
 pub trait Conn: Read + Write {
     /// The next reads wait at most `within` (`None`: no limit; never used by this module).
     fn limit_read(&mut self, within: Option<Duration>) -> io::Result<()>;
+
+    /// No more bytes from this side; reading goes on (after the response: the peer reads its
+    /// end). The listener's own use; nothing in this module calls it.
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Something that ends this connection from another thread at once (a read or write in
+    /// progress returns): the listener's `stop` uses it. `None`: nothing can (the connection
+    /// then ends at its next deadline).
+    fn closer(&self) -> Option<Closer> {
+        None
+    }
 }
+
+/// Ends a [`Conn`] from another thread ([`Conn::closer`]).
+pub type Closer = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {

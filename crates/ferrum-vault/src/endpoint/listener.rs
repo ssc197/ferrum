@@ -64,9 +64,29 @@
 //! caught at the thread's edge and counted (test and `ferrum-server` builds unwind), and its
 //! slot is given back by a guard.
 //!
+//! **Relayed connections**: a remote window's agent
+//! reaches this endpoint through `ferrum-server`'s relay, which listens on a loopback port of
+//! the remote host and copies each accepted connection's bytes over the window's link. The
+//! app hands each such stream to [`Endpoint::serve_stream`] (or [`Streams::serve_stream`], from
+//! the thread that takes the link's streams), and it is read by the same handler code:
+//!
+//! * the expected `Host` is the **remote** listener's `127.0.0.1:<port>`, the one that
+//!   window's server reported, never this listener's own port;
+//! * no caller's-user check here (the server made it on its host, before it opened the
+//!   channel; this machine's `/proc/net/tcp` knows nothing of the stream);
+//! * a token works only on its own [`Door`]: a remote window's token only on that window's
+//!   relayed streams, a local chat's only on this listener (both are compared with every live
+//!   token, and a token of the wrong door is an unknown token);
+//! * it takes one of the same [`MAX_CONNECTIONS`] slots, and one remote window holds at most
+//!   [`MAX_RELAYED_PER_DOOR`] of them, so a remote host cannot starve the local chats; a
+//!   stream beyond either is answered `503` at once and closed;
+//! * the read deadlines are the same (`http`'s, through [`Conn::limit_read`]); the write side
+//!   is the relay's (the link's window; the server ends a channel whose socket does not drain
+//!   within its own write deadline).
+//!
 //! Nothing from the socket and no token is ever logged, put in an error or a `Debug` output.
 
-use super::http::{self, Method, Response};
+use super::http::{self, Closer, Conn, Method, Response};
 use crate::service::Waker;
 use base64::Engine as _;
 use ferrum_platform::loopback_peer::{self, Owner};
@@ -89,9 +109,13 @@ pub const LINGER_MS: u64 = 500;
 /// The write deadline of the refusals written on the accept thread (another user's `404`,
 /// the `503`).
 pub const REFUSE_WRITE_MS: u64 = 200;
+/// Relayed connections of one remote window handled at once (of the [`MAX_CONNECTIONS`]):
+/// the rest stay for the local chats and the other windows.
+pub const MAX_RELAYED_PER_DOOR: usize = 4;
 
 const NOT_FOUND: &str = r#"{"ferrum_error":{"code":"not_found","message":"no such address"}}"#;
 const BUSY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 8 requests already; nothing was sent; try again"}}"#;
+const BUSY_RELAY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 4 requests of this remote window already; nothing was sent; try again"}}"#;
 const STOPPED: &str = r#"{"ferrum_error":{"code":"cancelled","message":"Ferrum stopped answering this request; nothing more can be said about it"}}"#;
 
 fn refused(status: u16, body: &str) -> Response {
@@ -135,6 +159,15 @@ impl Drop for Token {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Slot(pub u64);
 
+/// Where a connection came from, and so which tokens it may present: this listener's own
+/// (`Local`), or the relay of remote window `n` (`Relay(n)`, the app's number for that
+/// window's listening relay).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Door {
+    Local,
+    Relay(u64),
+}
+
 /// What the listener hands on. Every [`Incoming::Request`] must be answered exactly once
 /// with [`Endpoint::answer`] (or ended by `remove_chat` / `stop`): its handler waits for it
 /// with no bound and holds a slot meanwhile.
@@ -151,6 +184,8 @@ pub enum Incoming {
 pub struct Request {
     pub id: u64,
     pub slot: Slot,
+    /// The door the request came through (its token's: a token is never served on another).
+    pub door: Door,
     pub method: Method,
     pub name: Option<String>,
     /// After the name, with its leading `/`, as received.
@@ -168,6 +203,7 @@ impl fmt::Debug for Request {
         f.debug_struct("Request")
             .field("id", &self.id)
             .field("slot", &self.slot)
+            .field("door", &self.door)
             .field("method", &self.method)
             .field("name", &self.name.as_ref().map(String::len))
             .field("rest", &self.rest.as_ref().map(String::len))
@@ -186,6 +222,12 @@ pub struct Stats {
     pub accepts: u64,
     /// Connections answered `503` because [`MAX_CONNECTIONS`] were open.
     pub busy: u64,
+    /// Relayed connections handed to [`Endpoint::serve_stream`] (counted apart: the caller's
+    /// user was checked by the server on its host).
+    pub relayed: u64,
+    /// Relayed connections answered `503` ([`MAX_CONNECTIONS`] open, or their window's
+    /// [`MAX_RELAYED_PER_DOOR`]).
+    pub relayed_busy: u64,
     /// Open now (a handler holds each).
     pub connections_open: u64,
     pub handlers_started: u64,
@@ -221,6 +263,8 @@ struct Counters {
     accept_returns: AtomicU64,
     accepts: AtomicU64,
     busy: AtomicU64,
+    relayed: AtomicU64,
+    relayed_busy: AtomicU64,
     connections_open: AtomicU64,
     handlers_started: AtomicU64,
     handlers_ended: AtomicU64,
@@ -249,7 +293,14 @@ fn sub(c: &AtomicU64) {
 
 struct Chat {
     slot: Slot,
+    door: Door,
     digest: [u8; 32],
+}
+
+/// An open connection: its door (for the per-window share) and what ends it on `stop`.
+struct Open {
+    door: Door,
+    close: Option<Closer>,
 }
 
 struct Pending {
@@ -261,8 +312,8 @@ struct Pending {
 struct State {
     chats: Vec<Chat>,
     pending: HashMap<u64, Pending>,
-    /// A handle of every open connection, to shut it down on `stop`.
-    conns: HashMap<u64, TcpStream>,
+    /// Every open connection, to count it and to end it on `stop`.
+    conns: HashMap<u64, Open>,
     handlers: Vec<JoinHandle<()>>,
     next_id: u64,
     next_conn: u64,
@@ -315,23 +366,39 @@ impl Shared {
         loopback_peer::owner_of(peer, self.addr)
     }
 
-    /// The chat of `token`, comparing with every live entry.
-    fn lookup(&self, token: &str) -> Option<Slot> {
+    /// The chat of `token` on `door`, comparing with every live entry (a token of another
+    /// door is not found).
+    fn lookup(&self, token: &str, door: Door) -> Option<Slot> {
         let d = digest(token)?;
         let st = lock(&self.st);
         let mut found = None;
         for c in &st.chats {
-            if digest_eq(&d, &c.digest, &self.n.token_compares) {
+            if digest_eq(&d, &c.digest, &self.n.token_compares) && c.door == door {
                 found = Some(c.slot);
             }
         }
         found
     }
 
-    fn insert_chat(&self, slot: Slot, digest: [u8; 32]) {
+    fn insert_chat(&self, slot: Slot, door: Door, digest: [u8; 32]) {
         let mut st = lock(&self.st);
         st.chats.retain(|c| c.slot != slot);
-        st.chats.push(Chat { slot, digest });
+        st.chats.push(Chat { slot, door, digest });
+    }
+
+    /// A slot for a connection of `door`, with what ends it (None: all taken, or this
+    /// window's share).
+    fn take_slot(&self, door: Door, close: Option<Closer>) -> Option<u64> {
+        let mut st = lock(&self.st);
+        st.handlers.retain(|h| !h.is_finished());
+        let of_door = st.conns.values().filter(|o| o.door == door).count();
+        if st.conns.len() >= MAX_CONNECTIONS || (door != Door::Local && of_door >= MAX_RELAYED_PER_DOOR) {
+            return None;
+        }
+        let id = st.next_conn;
+        st.next_conn = st.next_conn.wrapping_add(1);
+        st.conns.insert(id, Open { door, close });
+        Some(id)
     }
 
     fn write_timeout(&self) -> Duration {
@@ -408,21 +475,48 @@ impl Endpoint {
         self.shared.addr
     }
 
-    /// A new token for `slot` (replacing the chat's earlier one, if any). An error only when
-    /// the OS gives no random bytes: then no token exists.
+    /// A new token for `slot` on this listener (replacing the chat's earlier one, if any). An
+    /// error only when the OS gives no random bytes: then no token exists.
     pub fn add_chat(&self, slot: Slot) -> io::Result<Token> {
+        self.add_chat_on(slot, Door::Local)
+    }
+
+    /// A new token for `slot`, valid only on `door` (a remote window's chat: its relay's
+    /// streams; replacing the chat's earlier token, if any).
+    pub fn add_chat_on(&self, slot: Slot, door: Door) -> io::Result<Token> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|_| io::Error::other("no random numbers for the endpoint's token"))?;
         let token = Token(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
         zeroize::Zeroize::zeroize(&mut raw);
         let d = digest(token.expose()).ok_or_else(|| io::Error::other("no digest for the endpoint's token"))?;
-        self.shared.insert_chat(slot, d);
+        self.shared.insert_chat(slot, door, d);
         Ok(token)
     }
 
     /// The address the agent gets: `http://127.0.0.1:<port>/k/<token>`.
     pub fn url(&self, t: &Token) -> String {
-        format!("http://127.0.0.1:{}/k/{}", self.port(), t.expose())
+        self.url_on(t, self.port())
+    }
+
+    /// The address an agent on a remote host gets: the port of that host's relay listener
+    /// (the one its server reported), `http://127.0.0.1:<port>/k/<token>`.
+    pub fn url_on(&self, t: &Token, port: u16) -> String {
+        format!("http://127.0.0.1:{port}/k/{}", t.expose())
+    }
+
+    /// A relayed connection of remote window `relay` (see the module's comment): served by
+    /// the same handler, with `expected_host` (`127.0.0.1:<the remote listener's port>`) as
+    /// the `Host`, tokens of `Door::Relay(relay)` only, in the same slots. Never blocks: a
+    /// handler thread takes it, or it is answered `503` (a few bytes) and closed here.
+    pub fn serve_stream(&self, conn: Box<dyn Conn + Send>, expected_host: String, relay: u64) {
+        self.streams().serve_stream(conn, expected_host, relay);
+    }
+
+    /// A handle that serves relayed connections from another thread (the one that takes a
+    /// link's streams). It does not keep the listener open: once it stops, every stream
+    /// handed to it is closed at once.
+    pub fn streams(&self) -> Streams {
+        Streams { shared: self.shared.clone() }
     }
 
     /// The chat's token stops working at once; its requests still waiting are answered with
@@ -487,8 +581,10 @@ impl Endpoint {
             log::info!("vault endpoint: stopped");
         }
         let mut st = lock(&sh.st);
-        for s in st.conns.values() {
-            let _ = s.shutdown(Shutdown::Both);
+        for o in st.conns.values() {
+            if let Some(close) = &o.close {
+                close();
+            }
         }
         st.pending.clear();
         std::mem::take(&mut st.handlers)
@@ -501,6 +597,8 @@ impl Endpoint {
             accept_returns: g(&n.accept_returns),
             accepts: g(&n.accepts),
             busy: g(&n.busy),
+            relayed: g(&n.relayed),
+            relayed_busy: g(&n.relayed_busy),
             connections_open: g(&n.connections_open),
             handlers_started: g(&n.handlers_started),
             handlers_ended: g(&n.handlers_ended),
@@ -524,7 +622,7 @@ impl Endpoint {
     #[cfg(feature = "test-hooks")]
     pub fn test_fixed_token(&self, slot: Slot, token: &str) {
         if let Some(d) = digest(token) {
-            self.shared.insert_chat(slot, d);
+            self.shared.insert_chat(slot, Door::Local, d);
         }
     }
 
@@ -557,6 +655,58 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         for h in self.stop() {
             let _ = h.join();
+        }
+    }
+}
+
+/// Serves relayed connections ([`Endpoint::streams`]).
+#[derive(Clone)]
+pub struct Streams {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Streams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Streams").finish_non_exhaustive()
+    }
+}
+
+impl Streams {
+    /// [`Endpoint::serve_stream`].
+    pub fn serve_stream(&self, mut conn: Box<dyn Conn + Send>, expected_host: String, relay: u64) {
+        let sh = &self.shared;
+        let door = Door::Relay(relay);
+        add(&sh.n.relayed);
+        if sh.stopping.load(Ordering::SeqCst) {
+            // the listener stopped: closed unanswered (dropped here)
+            return;
+        }
+        // no caller's-user check: the server made it on its host before the channel opened
+        let Some(id) = sh.take_slot(door, conn.closer()) else {
+            add(&sh.n.relayed_busy);
+            let _ = http::write_response(&mut *conn, &refused(503, BUSY_RELAY), false);
+            let _ = conn.shutdown_write();
+            return;
+        };
+        // the stop may have run between the check above and the slot: ended by one side or
+        // the other (stop shuts every slot's connection; this sees the flag)
+        if sh.stopping.load(Ordering::SeqCst) {
+            drop(ConnGuard::start(sh, id));
+            return;
+        }
+        let guard = ConnGuard::start(sh, id);
+        let sh2 = sh.clone();
+        let spawned = std::thread::Builder::new().name("vault-endpoint-relay".into()).spawn(move || {
+            let _guard = guard;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut *conn, &expected_host, door))).is_err() {
+                add(&sh2.n.panics);
+                log::warn!("vault endpoint: a relayed connection's handler panicked");
+            }
+        });
+        match spawned {
+            Ok(h) => lock(&sh.st).handlers.push(h),
+            // the closure (and the guard in it) is gone: the slot is given back
+            Err(_) => log::warn!("vault endpoint: no thread for a relayed connection"),
         }
     }
 }
@@ -599,41 +749,25 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
         if s.set_write_timeout(Some(sh.write_timeout())).is_err() || s.set_nodelay(true).is_err() {
             continue;
         }
-        let Ok(handle) = s.try_clone() else { continue };
-        let conn = {
-            let mut st = lock(&sh.st);
-            st.handlers.retain(|h| !h.is_finished());
-            if st.conns.len() >= MAX_CONNECTIONS {
-                None
-            } else {
-                let id = st.next_conn;
-                st.next_conn = st.next_conn.wrapping_add(1);
-                st.conns.insert(id, handle);
-                Some(id)
-            }
-        };
-        let Some(conn) = conn else {
+        let Some(close) = s.closer() else { continue };
+        let Some(conn) = sh.take_slot(Door::Local, Some(close)) else {
             add(&sh.n.busy);
             refuse_now(s, &refused(503, BUSY));
             continue;
         };
-        add(&sh.n.connections_open);
-        add(&sh.n.threads_live);
-        add(&sh.n.handlers_started);
+        let guard = ConnGuard::start(sh, conn);
         let sh2 = sh.clone();
+        let mut s = s;
         let spawned = std::thread::Builder::new().name("vault-endpoint-conn".into()).spawn(move || {
-            let _guard = ConnGuard { sh: sh2.clone(), conn };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, s))).is_err() {
+            let _guard = guard;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut s, &sh2.host, Door::Local))).is_err() {
                 add(&sh2.n.panics);
                 log::warn!("vault endpoint: a connection's handler panicked");
             }
         });
-        match spawned {
-            Ok(h) => lock(&sh.st).handlers.push(h),
-            Err(_) => {
-                // The closure (and the guard it would have made) is gone: give the slot back.
-                drop(ConnGuard { sh: sh.clone(), conn });
-            }
+        // Not spawned: the closure (and the guard in it) is gone, so the slot is given back.
+        if let Ok(h) = spawned {
+            lock(&sh.st).handlers.push(h);
         }
     }
 }
@@ -642,6 +776,16 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
 struct ConnGuard {
     sh: Arc<Shared>,
     conn: u64,
+}
+
+impl ConnGuard {
+    /// The slot `conn` was taken: counted as open, with its handler's thread.
+    fn start(sh: &Arc<Shared>, conn: u64) -> ConnGuard {
+        add(&sh.n.connections_open);
+        add(&sh.n.threads_live);
+        add(&sh.n.handlers_started);
+        ConnGuard { sh: sh.clone(), conn }
+    }
 }
 
 impl Drop for ConnGuard {
@@ -676,18 +820,18 @@ fn refuse_now(mut s: TcpStream, r: &Response) {
 }
 
 /// Writes `r`, then a bounded linger, then the close (on drop).
-fn finish(sh: &Shared, s: &mut TcpStream, r: &Response, head_only: bool) {
+fn finish(sh: &Shared, s: &mut dyn Conn, r: &Response, head_only: bool) {
     if http::write_response(s, r, head_only).is_err() {
         add(&sh.n.write_failed);
         return;
     }
-    let _ = s.shutdown(Shutdown::Write);
+    let _ = s.shutdown_write();
     let Some(until) = Instant::now().checked_add(Duration::from_millis(LINGER_MS)) else { return };
     let mut buf = [0u8; 4096];
     let mut left = 65_536usize;
     while left > 0 {
         let Some(t) = until.checked_duration_since(Instant::now()).filter(|t| !t.is_zero()) else { break };
-        if s.set_read_timeout(Some(t)).is_err() {
+        if s.limit_read(Some(t)).is_err() {
             break;
         }
         match s.read(&mut buf) {
@@ -703,15 +847,17 @@ fn hook_panic() -> ! {
     panic!("test hook: a handler panics");
 }
 
-fn handle_one(sh: &Shared, mut s: TcpStream) {
+/// One connection, local or relayed: `host` is the `Host` it must name, `door` the tokens it
+/// may present.
+fn handle_one(sh: &Shared, s: &mut dyn Conn, host: &str, door: Door) {
     let now = Instant::now;
     // Checks 1 to 5 and the head's framing; the browser checks before any token.
-    let head = match http::read_head(&mut s, &now, &sh.host) {
+    let head = match http::read_head(s, &now, host) {
         Ok(h) => h,
         Err(r) => {
             add(&sh.n.refused_head);
             // A 408 after a read timeout may fail to write on Windows: ignored.
-            finish(sh, &mut s, &r.response(), false);
+            finish(sh, s, &r.response(), false);
             return;
         }
     };
@@ -722,20 +868,20 @@ fn handle_one(sh: &Shared, mut s: TcpStream) {
     // Check 6.
     let Some(target) = http::split_target(&head.target) else {
         add(&sh.n.bad_targets);
-        finish(sh, &mut s, &not_found(), false);
+        finish(sh, s, &not_found(), false);
         return;
     };
-    let Some(slot) = sh.lookup(target.token) else {
+    let Some(slot) = sh.lookup(target.token, door) else {
         add(&sh.n.bad_tokens);
-        finish(sh, &mut s, &not_found(), false);
+        finish(sh, s, &not_found(), false);
         return;
     };
     // The rest of 7: only now is the body read.
-    let body = match http::read_body(&mut s, &head, &now) {
+    let body = match http::read_body(s, &head, &now) {
         Ok(b) => b,
         Err(r) => {
             add(&sh.n.refused_body);
-            finish(sh, &mut s, &r.response(), false);
+            finish(sh, s, &r.response(), false);
             return;
         }
     };
@@ -743,7 +889,7 @@ fn handle_one(sh: &Shared, mut s: TcpStream) {
     let id = {
         let mut st = lock(&sh.st);
         // The chat may have been removed while the body arrived.
-        if sh.stopping.load(Ordering::SeqCst) || !st.chats.iter().any(|c| c.slot == slot) {
+        if sh.stopping.load(Ordering::SeqCst) || !st.chats.iter().any(|c| c.slot == slot && c.door == door) {
             None
         } else {
             let id = st.next_id;
@@ -753,12 +899,13 @@ fn handle_one(sh: &Shared, mut s: TcpStream) {
         }
     };
     let Some(id) = id else {
-        finish(sh, &mut s, &not_found(), false);
+        finish(sh, s, &not_found(), false);
         return;
     };
     let req = Request {
         id,
         slot,
+        door,
         method: head.method,
         name: target.name.map(str::to_string),
         rest: target.rest.map(str::to_string),
@@ -769,7 +916,7 @@ fn handle_one(sh: &Shared, mut s: TcpStream) {
     add(&sh.n.requests);
     if sh.incoming.send(Incoming::Request(Box::new(req))).is_err() {
         lock(&sh.st).pending.remove(&id);
-        finish(sh, &mut s, &refused(503, STOPPED), false);
+        finish(sh, s, &refused(503, STOPPED), false);
         return;
     }
     (sh.waker)();
@@ -786,5 +933,5 @@ fn handle_one(sh: &Shared, mut s: TcpStream) {
             (refused(503, STOPPED), false)
         }
     };
-    finish(sh, &mut s, &r, head_only);
+    finish(sh, s, &r, head_only);
 }

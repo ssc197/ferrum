@@ -24,4 +24,16 @@ impl http::Conn for TcpStream {
     fn limit_read(&mut self, within: Option<Duration>) -> io::Result<()> {
         self.set_read_timeout(within)
     }
+
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Write)
+    }
+
+    /// A clone of the socket, shut down both ways (`None`: the OS gave no clone).
+    fn closer(&self) -> Option<http::Closer> {
+        let s = self.try_clone().ok()?;
+        Some(Box::new(move || {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }))
+    }
 }

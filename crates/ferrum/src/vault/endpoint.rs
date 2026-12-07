@@ -3,8 +3,9 @@
 //!
 //! * **Who gets the address.** [`extras_for`] is asked right before the app asks the runtime for
 //!   a chat session of a connection; it answers only when the local door is open for that
-//!   connection (`hub::local_refusal`: Claude Code through Ferrum's bridge in a local window,
-//!   with the hub's window conditions of `Door::Local`, never the hub's attachment). Then the
+//!   connection (`hub::local_refusal`: Claude Code through Ferrum's bridge, in a local window or
+//!   in a remote one whose server relays the address, with the hub's window conditions of
+//!   `Door::Local`, never the hub's attachment). Then the
 //!   listener starts if it does not run (never at app start: the first chat that gets the
 //!   address starts it), the chat gets a slot and a token, and the request carries the address
 //!   (the variable) and the note. The slot is bound to the session by the extras id the
@@ -30,12 +31,32 @@
 //!   threads: both of the app's wakers (the window's event-loop proxy and the scripted runner's
 //!   condition variable) only set a flag and notify, and cannot panic or block (the release build
 //!   aborts on a panic).
+//! * **Remote windows** (WSL, SSH, containers). The
+//!   agent runs on the remote host, where `127.0.0.1` is not this machine: `ferrum-server`
+//!   listens on a loopback port there (its relay, capability `vault-relay`) and copies each
+//!   accepted connection's bytes over the window's link; the stream is served here by the same
+//!   listener ([`Endpoint::serve_stream`]). The relay is asked to listen (never on the UI
+//!   thread's time: `vault_relay_listen` is a request whose answer is a `ConnEvent::Reply`,
+//!   [`relay_reply`]) when a chat needs an address while it does not listen (never before: it
+//!   listens only while a chat of the window holds an address or waits for one); that chat's
+//!   session waits for the answer ([`relay_wait`], then [`settle`]), so that its address names
+//!   the port the server reported.
+//!   The streams are taken (`vault_relay_accept`, only once it listens) by one thread of the
+//!   relay, `vault-relay-pump`, blocked in the receiver: the waker the link's reader thread calls
+//!   does nothing. The tokens of a remote window are bound to its relay's door (the listener
+//!   serves them on its streams only), and are revoked when the relay stops (no chat of the
+//!   window holds a token: `listen(false)`), when Vault goes off, and when the link drops
+//!   ([`relay_dropped`]), which also ends their running requests. An older server gives no
+//!   address (`hub::why_not`: `OLD_SERVER`).
 
 use crate::workbench::Workbench;
 use ferrum_agent::bridge::claude::hub::RESERVED_SERVER;
 use ferrum_agent::runtime::{McpReqId, SessionExtras};
 use ferrum_vault::endpoint::http::{Method, Response};
-use ferrum_vault::endpoint::listener::{Endpoint, Incoming, Request, Slot};
+use ferrum_agent::runtime::Purpose;
+use ferrum_remote::{Connection, Msg, VaultRelayState, VaultRelayStream};
+use ferrum_vault::endpoint::http::{Closer, Conn};
+use ferrum_vault::endpoint::listener::{Door, Endpoint, Incoming, Request, Slot};
 use ferrum_vault::endpoint::translate;
 use ferrum_vault::hub::ToolCall;
 use serde_json::{Value, json};
@@ -66,6 +87,9 @@ const CANCELLED: &str = "the call was cancelled";
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlotOf {
     conn: String,
+    /// Where its token is served: this machine's listener, or the relay of this window's
+    /// remote host (the door number of the relay that listened when the token was made).
+    door: Door,
     extras: u64,
     session: Option<String>,
 }
@@ -79,11 +103,43 @@ struct Local {
     call: Option<Result<ToolCall, Response>>,
 }
 
+/// Where a remote window's relay is.
+#[derive(Default)]
+enum Phase {
+    /// Not listening (no chat of the window holds an address).
+    #[default]
+    Off,
+    /// `listen(true)` was sent as request `id` on the link of host generation `generation`.
+    Asked { id: u64, generation: u64 },
+    /// Listening on `port` of the remote host (the server's answer); its tokens are bound to
+    /// `Door::Relay(door)`.
+    Listening { door: u64, port: u16, generation: u64, conn: Connection },
+}
+
+/// A remote window's relay.
+#[derive(Default)]
+struct Relay {
+    phase: Phase,
+    next_door: u64,
+    /// Chat sessions asked for while the relay's answer was awaited: asked for again once it
+    /// came (or the link dropped), by connection.
+    waiting: Vec<(String, Purpose)>,
+    /// Set while the waiting sessions are asked for again: none waits a second time.
+    settling: bool,
+    /// The server's counts in its last answer (callers of another user, callers whose user it
+    /// could not tell, over its limit).
+    seen: Option<VaultRelayState>,
+    /// `listen(true)` sent, in all.
+    asked: u64,
+}
+
 /// The section's endpoint state.
 #[derive(Default)]
 pub struct EndpointUi {
     ep: Option<Endpoint>,
     rx: Option<Receiver<Incoming>>,
+    /// A remote window's relay (never used in a local window).
+    relay: Relay,
     slots: BTreeMap<u64, SlotOf>,
     /// Local calls in the runtime, by (connection, the runtime's request id).
     calls: BTreeMap<(String, u64), Local>,
@@ -146,21 +202,22 @@ pub fn extras_for(wb: &mut Workbench, conn: &str) -> Option<SessionExtras> {
     if !super::hub::local_door_open(wb, conn) {
         return None;
     }
-    if ui(wb).ep.is_none() {
-        let waker = wb.waker.clone();
-        match Endpoint::start(waker) {
-            Ok((ep, rx)) => {
-                let s = st(wb);
-                s.ep = Some(ep);
-                s.rx = Some(rx);
-                s.starts += 1;
-            }
-            Err(e) => {
-                log::warn!("vault endpoint: the local address could not be opened: {}", e.kind());
-                return None;
-            }
-        }
+    // a remote window: only while its relay listens, with the port its server reported
+    let remote = crate::agent::hostfs::folder_is_remote(wb);
+    let relay = match &ui(wb).relay.phase {
+        Phase::Listening { door, port, generation, .. } if *generation == wb.host.generation() => Some((*door, *port)),
+        _ => None,
+    };
+    if remote && relay.is_none() {
+        return None;
     }
+    if !ensure_ep(wb) {
+        return None;
+    }
+    if let (Some((_, port)), Some(r)) = (relay, wb.agent.remote.as_ref()) {
+        r.set_relay_port(Some(port));
+    }
+    let door = relay.map_or(Door::Local, |(d, _)| Door::Relay(d));
     let note = note_for(wb, conn);
     let s = st(wb);
     s.next_slot += 1;
@@ -168,7 +225,7 @@ pub fn extras_for(wb: &mut Workbench, conn: &str) -> Option<SessionExtras> {
     let (slot, extras) = (s.next_slot, s.next_extras);
     let url = {
         let ep = s.ep.as_ref()?;
-        let token = match ep.add_chat(Slot(slot)) {
+        let token = match ep.add_chat_on(Slot(slot), door) {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("vault endpoint: no token for a chat: {}", e.kind());
@@ -176,10 +233,35 @@ pub fn extras_for(wb: &mut Workbench, conn: &str) -> Option<SessionExtras> {
             }
         };
         // the token's one use: the variable's value (it is wiped when dropped here)
-        ep.url(&token)
+        match relay {
+            Some((_, port)) => ep.url_on(&token, port),
+            None => ep.url(&token),
+        }
     };
-    s.slots.insert(slot, SlotOf { conn: conn.to_string(), extras, session: None });
+    s.slots.insert(slot, SlotOf { conn: conn.to_string(), door, extras, session: None });
     Some(SessionExtras { id: extras, env: vec![(VARIABLE.to_string(), url)], note: Some(note) })
+}
+
+/// The listener runs (started now when it did not: never at app start). False: it could not be
+/// opened.
+fn ensure_ep(wb: &mut Workbench) -> bool {
+    if ui(wb).ep.is_some() {
+        return true;
+    }
+    let waker = wb.waker.clone();
+    match Endpoint::start(waker) {
+        Ok((ep, rx)) => {
+            let s = st(wb);
+            s.ep = Some(ep);
+            s.rx = Some(rx);
+            s.starts += 1;
+            true
+        }
+        Err(e) => {
+            log::warn!("vault endpoint: the local address could not be opened: {}", e.kind());
+            false
+        }
+    }
 }
 
 /// The note of connection `conn`'s next chat: the prefer-tools sentence first when the hub's
@@ -271,6 +353,7 @@ fn remove_slots(wb: &mut Workbench, which: impl Fn(&SlotOf) -> bool) {
             ep.remove_chat(Slot(k));
         }
     }
+    relay_idle(wb);
 }
 
 /// Chat `<conn>/<session>` ended in Ferrum (it left the Chat tab, or was deleted): its token
@@ -302,9 +385,11 @@ pub fn all_ended(wb: &mut Workbench) {
 }
 
 /// Vault turned off: every slot goes and the listener stops, on a thread of its own (the stop
-/// wakes and joins the accept thread). The runtime's local calls still pending end there.
+/// wakes and joins the accept thread). The runtime's local calls still pending end there. A
+/// remote window's relay stops.
 pub fn stop(wb: &mut Workbench) {
     let calls: Vec<(String, u64)> = ui(wb).calls.keys().cloned().collect();
+    relay_off(wb, true);
     let s = st(wb);
     s.slots.clear();
     s.calls.clear();
@@ -324,6 +409,206 @@ pub fn stop(wb: &mut Workbench) {
         crate::agent::with_rt(wb, &conn, |rt, _| rt.cancel_local(McpReqId(req)));
         crate::agent::flush_events(wb, &conn);
     }
+    settle(wb);
+}
+
+// ------------------------------------------------------------------ a remote window's relay
+
+/// A relayed connection as the listener reads it: the stream's bytes, its read deadline (the
+/// listener sets one before every read: 5 s for the head, 30 s for the body; the server sets
+/// none), its write side and its closer.
+struct Relayed(VaultRelayStream);
+
+impl std::io::Read for Relayed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Write for Relayed {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Conn for Relayed {
+    fn limit_read(&mut self, within: Option<std::time::Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(within);
+        Ok(())
+    }
+
+    fn shutdown_write(&mut self) -> std::io::Result<()> {
+        self.0.shutdown_write();
+        Ok(())
+    }
+
+    fn closer(&self) -> Option<Closer> {
+        let c = self.0.closer();
+        Some(Box::new(move || c.close()))
+    }
+}
+
+/// The relay of this window listens for its current host connection.
+fn relay_listening(wb: &Workbench) -> bool {
+    matches!(&ui(wb).relay.phase, Phase::Listening { generation, .. } if *generation == wb.host.generation())
+}
+
+/// `listen(true)` unless the relay listens or was asked already. False: not asked and not
+/// awaited (no connection, an older server, no listener here).
+fn ask_relay(wb: &mut Workbench) -> bool {
+    let generation = wb.host.generation();
+    match &ui(wb).relay.phase {
+        Phase::Listening { generation: g, .. } | Phase::Asked { generation: g, .. } if *g == generation => return true,
+        _ => {}
+    }
+    // an earlier link's relay is gone with it
+    relay_off(wb, false);
+    if !ensure_ep(wb) {
+        return false;
+    }
+    let Some(c) = wb.host.conn().cloned() else { return false };
+    // `None`: the server has no `vault-relay` (`hub::why_not` says so already)
+    let Some(id) = c.vault_relay_listen(true) else { return false };
+    let r = &mut st(wb).relay;
+    r.phase = Phase::Asked { id, generation };
+    r.asked += 1;
+    true
+}
+
+/// A chat session of connection `conn` is about to be asked for (`history::open_session`): in
+/// a remote window whose relay does not listen yet, it waits for the relay's answer (true: the
+/// caller asks for nothing now; [`settle`] asks again). Never waits twice.
+pub fn relay_wait(wb: &mut Workbench, conn: &str, purpose: Purpose) -> bool {
+    if purpose != Purpose::Chat || ui(wb).relay.settling || !crate::agent::hostfs::folder_is_remote(wb) || !super::hub::local_door_open(wb, conn) || relay_listening(wb) {
+        return false;
+    }
+    if !ask_relay(wb) {
+        return false;
+    }
+    let r = &mut st(wb).relay;
+    if !r.waiting.iter().any(|(c, _)| c == conn) {
+        r.waiting.push((conn.to_string(), purpose));
+    }
+    true
+}
+
+/// The sessions that waited for the relay are asked for now (with an address when it listens,
+/// without one otherwise).
+fn settle(wb: &mut Workbench) {
+    let waiting = std::mem::take(&mut st(wb).relay.waiting);
+    if waiting.is_empty() {
+        return;
+    }
+    st(wb).relay.settling = true;
+    for (conn, purpose) in waiting {
+        crate::agent::guard::open_waited(wb, &conn, purpose);
+    }
+    st(wb).relay.settling = false;
+    // none of them took an address: nothing holds the relay open
+    relay_idle(wb);
+}
+
+/// A control answer of the window's link: the relay's, when `id` is the `listen(true)` awaited
+/// (true: taken here). Listening: the streams are taken from now on, by a thread of the relay.
+pub fn relay_reply(wb: &mut Workbench, id: u64, m: &Msg) -> bool {
+    let asked = matches!(&ui(wb).relay.phase, Phase::Asked { id: a, generation } if *a == id && *generation == wb.host.generation());
+    if !asked {
+        return false;
+    }
+    let state = VaultRelayState::of(m);
+    st(wb).relay.phase = Phase::Off;
+    match (state, state.and_then(|s| s.port), wb.host.conn().cloned(), ui(wb).ep.as_ref().map(Endpoint::streams)) {
+        (Some(s), Some(port), Some(conn), Some(streams)) => {
+            st(wb).relay.seen = Some(s);
+            let r = &mut st(wb).relay;
+            r.next_door += 1;
+            let door = r.next_door;
+            // the link's reader thread only queues: the waker has nothing to do (the pump
+            // thread blocks in the receiver), so it cannot panic or block
+            let rx = conn.vault_relay_accept(std::sync::Arc::new(|| {}));
+            let host = format!("127.0.0.1:{port}");
+            let spawned = std::thread::Builder::new().name("vault-relay-pump".into()).spawn(move || {
+                // ends when the acceptor goes (`vault_relay_refuse`, a new acceptor, the link)
+                while let Ok(stream) = rx.recv() {
+                    streams.serve_stream(Box::new(Relayed(stream)), host.clone(), door);
+                }
+            });
+            match spawned {
+                Ok(_) => {
+                    st(wb).relay.phase = Phase::Listening { door, port, generation: wb.host.generation(), conn };
+                    if let Some(r) = wb.agent.remote.as_ref() {
+                        r.set_relay_port(Some(port));
+                    }
+                }
+                Err(e) => {
+                    log::warn!("vault endpoint: no thread for the remote relay: {}", e.kind());
+                    conn.vault_relay_refuse();
+                    let _ = conn.vault_relay_listen(false);
+                }
+            }
+        }
+        _ => {
+            // an error, an older server, no port: no address in this window for now (the
+            // message's code only: the server's text is not shown)
+            let why = match m {
+                Msg::Error(e) => e.code.to_string(),
+                other => other.name().to_string(),
+            };
+            log::warn!("vault endpoint: the remote relay does not listen ({why})");
+        }
+    }
+    settle(wb);
+    true
+}
+
+/// No chat of the window holds an address of the relay and none waits: it stops listening.
+fn relay_idle(wb: &mut Workbench) {
+    let r = &ui(wb).relay;
+    if !matches!(r.phase, Phase::Listening { .. }) || !r.waiting.is_empty() || r.settling {
+        return;
+    }
+    if ui(wb).slots.values().any(|s| s.door != Door::Local) {
+        return;
+    }
+    relay_off(wb, true);
+}
+
+/// The relay stops: its acceptor goes (the pump ends), the tokens bound to it are revoked (their
+/// waiting requests end), the remote spawns lose its port. `tell`: `listen(false)` to the server
+/// (not when its link is gone).
+fn relay_off(wb: &mut Workbench, tell: bool) {
+    let phase = std::mem::take(&mut st(wb).relay.phase);
+    if let Phase::Listening { door, conn, .. } = phase {
+        conn.vault_relay_refuse();
+        if tell {
+            let _ = conn.vault_relay_listen(false);
+        }
+        let s = st(wb);
+        let gone: Vec<u64> = s.slots.iter().filter(|(_, x)| x.door == Door::Relay(door)).map(|(k, _)| *k).collect();
+        for k in gone {
+            s.slots.remove(&k);
+            if let Some(ep) = s.ep.as_ref() {
+                ep.remove_chat(Slot(k));
+            }
+        }
+    }
+    if let Some(r) = wb.agent.remote.as_ref() {
+        r.set_relay_port(None);
+    }
+}
+
+/// The window's link dropped (`ConnEvent::Disconnected`): the relay is gone with it, every
+/// token of the window's remote host is revoked and their running requests end; sessions that
+/// waited for it are asked for (without an address).
+pub fn relay_dropped(wb: &mut Workbench) {
+    relay_off(wb, false);
+    // the tokens of any earlier relay of this window too (none is served any more)
+    remove_slots(wb, |s| s.door != Door::Local);
+    settle(wb);
 }
 
 /// Drain the listener (never blocks). True when anything arrived.
@@ -360,6 +645,10 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
 fn request(wb: &mut Workbench, r: Request) -> Option<String> {
     st(wb).requests += 1;
     let id = r.id;
+    // a token is served on its own door only (the listener's rule, checked again here)
+    if ui(wb).slots.get(&r.slot.0).is_some_and(|s| s.door != r.door) {
+        return answer_now(wb, id, ferrum_vault::endpoint::listener::not_found());
+    }
     let bound = ui(wb).slots.get(&r.slot.0).and_then(|s| Some((s.conn.clone(), s.session.clone()?)));
     let Some((conn, session)) = bound else {
         return answer_now(wb, id, refused(403, "denied", NOT_STARTED));
@@ -440,7 +729,27 @@ pub fn code_of(r: &Response) -> String {
 pub fn view_lines(wb: &Workbench) -> Vec<String> {
     let Some(ep) = ui(wb).ep.as_ref() else { return Vec::new() };
     let n = ep.stats();
-    count_lines(n.peer_unknown, n.bad_tokens)
+    let mut out = count_lines(n.peer_unknown, n.bad_tokens);
+    // the remote host's relay: what its server refused there (its last answer's counts)
+    if let Some(r) = ui(wb).relay.seen {
+        out.extend(relay_lines(r.other, r.unknown, r.busy));
+    }
+    out
+}
+
+/// The relay server's counts as lines (none for a zero). Pure.
+pub fn relay_lines(other: u64, unknown: u64, busy: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    if other > 0 {
+        out.push(format!("Another user of the remote host called the address; refused ({other})."));
+    }
+    if unknown > 0 {
+        out.push(format!("Ferrum's server could not tell who called the address on the remote host; requests were refused ({unknown})."));
+    }
+    if busy > 0 {
+        out.push(format!("Ferrum's server on the remote host was answering 8 requests already; later ones were refused ({busy})."));
+    }
+    out
 }
 
 /// [`view_lines`] from the two counts (none for a zero). Pure.
@@ -469,6 +778,14 @@ pub fn dump(wb: &Workbench) -> Value {
         "answered": e.answered,
         "refused": e.refused,
         "acceptReturns": stats.accept_returns,
+        "relayed": stats.relayed,
+        "relayedBusy": stats.relayed_busy,
+        "relay": {
+            "listening": matches!(e.relay.phase, Phase::Listening { .. }),
+            "asking": matches!(e.relay.phase, Phase::Asked { .. }),
+            "asked": e.relay.asked,
+            "waiting": e.relay.waiting.len(),
+        },
         "peerUnknown": stats.peer_unknown,
         "peerOther": stats.peer_other,
         "badTokens": stats.bad_tokens,
@@ -483,7 +800,7 @@ mod tests {
     use super::*;
 
     fn slots(v: &[(u64, &str, u64, Option<&str>)]) -> BTreeMap<u64, SlotOf> {
-        v.iter().map(|(k, c, x, s)| (*k, SlotOf { conn: c.to_string(), extras: *x, session: s.map(str::to_string) })).collect()
+        v.iter().map(|(k, c, x, s)| (*k, SlotOf { conn: c.to_string(), door: Door::Local, extras: *x, session: s.map(str::to_string) })).collect()
     }
 
     /// A slot is bound by the extras id the runtime's event names, never by order:
@@ -530,6 +847,16 @@ mod tests {
         assert_eq!(count_lines(3, 0), vec!["Ferrum could not tell who called the local address; requests were refused (3).".to_string()]);
         assert_eq!(count_lines(0, 2), vec!["2 requests with an unknown address.".to_string()]);
         assert_eq!(count_lines(1, 1).len(), 2);
+    }
+
+    /// What the remote host's server refused (its last answer's counts)
+    /// as plain lines, none for a zero.
+    #[test]
+    fn the_relay_server_s_counts_become_plain_lines() {
+        assert!(relay_lines(0, 0, 0).is_empty());
+        assert_eq!(relay_lines(2, 0, 0), vec!["Another user of the remote host called the address; refused (2).".to_string()]);
+        assert_eq!(relay_lines(0, 1, 0), vec!["Ferrum's server could not tell who called the address on the remote host; requests were refused (1).".to_string()]);
+        assert_eq!(relay_lines(1, 1, 3).len(), 3);
     }
 
     #[test]

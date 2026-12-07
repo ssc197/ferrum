@@ -392,10 +392,11 @@ impl Inner {
     fn start_child(self: &Arc<Self>, child: ChildId, l: LaunchSpec, gone: &dyn Fn() -> bool) -> Result<(), SpawnError> {
         let mut env = self.template.env.clone();
         // `FERRUM_VAULT_URL` only as the session's own (`transport::spawn_local` removes an
-        // inherited one), and on this machine only: a remote host's `claude` gets none yet
-        let local = self.template.target == crate::transport::SpawnTarget::Local;
+        // inherited one). On a remote host the
+        // spawner passes it only for the port that host's server reported for its relay, and the
+        // server only for its own relay's port.
         env.set.retain(|(k, _)| !crate::launchguard::is_vault_url_var(k));
-        env.set.extend(l.env.into_iter().filter(|(k, _)| local || !crate::launchguard::is_vault_url_var(k)));
+        env.set.extend(l.env);
         // The template's own args come first (e.g. the script an interpreter runs).
         let mut args = self.template.args.clone();
         if let Some(g) = &self.gate {
