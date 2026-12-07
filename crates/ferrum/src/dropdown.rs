@@ -47,8 +47,13 @@ pub struct Dropdown {
     selected: usize,
     scroll: usize,
     pub anchor: Rect,
+    /// The chat panel a chat control's dropdown stays inside (sideways); `None`: the window.
+    pub bounds: Option<Rect>,
     pub rect: Rect,
     input_rect: Rect,
+    /// Rows with the description on a second line (when label and description do not fit on
+    /// one line, every row of the list is laid out so), as last painted.
+    stacked: bool,
     /// The scrollbar as last painted: (track, thumb); only while the list overflows.
     bar: Option<(Rect, Rect)>,
     /// Dragging the thumb: where in the thumb it was taken.
@@ -101,9 +106,48 @@ impl Dropdown {
             label_w = label_w.max(cx.text().shape(&it.label, FontId::UI, m.ui, th.menu_fg).width());
             desc_w = desc_w.max(cx.text().shape(&it.description, FontId::UI, m.px(12.0), th.text_subtle).width());
         }
-        let want = pad * 2.0 + row_pad * 2.0 + check_w + label_w + if desc_w > 0.0 { m.px(24.0) + desc_w } else { 0.0 };
+        let want = (pad * 2.0 + row_pad * 2.0 + check_w + label_w + if desc_w > 0.0 { m.px(24.0) + desc_w } else { 0.0 }).ceil();
         let u = Units { pad, row_h, in_h, gap, margin, min_w: m.px(220.0), floor_w: m.px(80.0), after_input: m.px(4.0) };
-        let (r, visible) = place(self.anchor, area, want.ceil(), self.shown.len(), &u);
+        // sideways a chat control's dropdown stays inside the chat panel (when the panel has
+        // room for the narrowest list), else inside the window; up and down inside the window
+        // (the panel's own edge is the limit: the window's margin already lies outside it)
+        let area = match self.bounds.filter(|b| b.w >= u.min_w) {
+            Some(b) => {
+                let (x0, x1) = ((b.x - margin).max(area.x), (b.right() + margin).min(area.right()));
+                Rect::new(x0, area.y, x1 - x0, area.h)
+            }
+            None => area,
+        };
+        // One line when label and description fit side by side in the widest the list may be;
+        // else (every row alike) the description wraps under the label, as in VS Code's Quick Pick.
+        let cap = (area.w - margin * 2.0).min(m.px(440.0)).max(u.min_w);
+        self.stacked = want > cap && desc_w > 0.0;
+        let want_w = if self.stacked { cap } else { want };
+        let w_probe = want_w.max(self.anchor.w).max(u.min_w).min((area.w - margin * 2.0).max(u.floor_w));
+        let text_w = (w_probe - pad * 2.0 - row_pad * 2.0 - check_w).max(m.px(40.0));
+        let small = m.ui_small;
+        let line_h = m.px(16.0);
+        let label_h = m.px(20.0);
+        let vpad = m.px(4.0);
+        // each shown row: its height and its wrapped description lines (empty: one-line rows)
+        let mut wraps: Vec<Vec<String>> = Vec::with_capacity(self.shown.len());
+        let mut heights: Vec<f32> = Vec::with_capacity(self.shown.len());
+        for &i in &self.shown {
+            let it = &self.items[i];
+            if self.stacked {
+                let lines = if it.description.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::view_kit::wrap_detail(&it.description, text_w, |t| cx.text().shape(t, FontId::UI, small, th.text_subtle).width())
+                };
+                heights.push((vpad * 2.0 + label_h + lines.len() as f32 * line_h).max(row_h));
+                wraps.push(lines);
+            } else {
+                heights.push(row_h);
+                wraps.push(Vec::new());
+            }
+        }
+        let (r, visible, list_h) = place_rows(self.anchor, area, want_w, &heights, &u);
         self.visible = visible;
         self.scroll = self.scroll.min(self.shown.len().saturating_sub(visible));
         if std::mem::take(&mut self.reveal_pending) {
@@ -126,37 +170,50 @@ impl Dropdown {
         }
         for (pos, &i) in self.shown.iter().enumerate().skip(self.scroll).take(visible) {
             let it = &self.items[i];
-            let rr = Rect::new(r.x + pad, yy, r.w - pad * 2.0, row_h);
+            let h = heights[pos];
+            let rr = Rect::new(r.x + pad, yy, r.w - pad * 2.0, h);
             let sel = pos == self.selected;
             if sel {
                 scene.fill_rounded(rr, m.px(6.0), th.menu_sel_bg);
             }
             let fg = if sel { th.menu_sel_fg } else { th.menu_fg };
             let tx = rr.x + row_pad + check_w;
-            let desc = if it.description.is_empty() { None } else { Some(cx.text().shape(&it.description, FontId::UI, m.px(12.0), th.text_subtle)) };
-            let dw = desc.as_ref().map_or(0.0, |d| d.width().min((rr.right() - row_pad - tx) * 0.5));
-            let lw = (rr.right() - row_pad - tx - if dw > 0.0 { dw + m.px(12.0) } else { 0.0 }).max(0.0);
-            let l = crate::view_kit::ellipsize(cx, &it.label, FontId::UI, m.ui, lw, fg);
-            scene.draw_text_color(&l, Point::new(tx, yy + l.baseline_in(row_h)), fg);
-            if let Some(d) = desc {
-                let d = if d.width() > dw { crate::view_kit::ellipsize(cx, &it.description, FontId::UI, m.px(12.0), dw, th.text_subtle) } else { d };
-                scene.draw_text_color(&d, Point::new((rr.right() - row_pad - d.width()).round(), yy + d.baseline_in(row_h)), th.text_subtle);
+            // the first line: the label (and the check mark), centred in it
+            let first_h = if self.stacked { vpad * 2.0 + label_h } else { h };
+            let first_h = first_h.min(h);
+            if self.stacked {
+                let l = crate::view_kit::ellipsize(cx, &it.label, FontId::UI, m.ui, (rr.right() - row_pad - tx).max(0.0), fg);
+                scene.draw_text_color(&l, Point::new(tx, yy + l.baseline_in(first_h)), fg);
+                for (k, line) in wraps[pos].iter().enumerate() {
+                    let d = cx.text().shape(line, FontId::UI, small, th.text_subtle);
+                    scene.draw_text_color(&d, Point::new(tx, yy + first_h + k as f32 * line_h + d.baseline_in(line_h)), th.text_subtle);
+                }
+            } else {
+                let desc = if it.description.is_empty() { None } else { Some(cx.text().shape(&it.description, FontId::UI, m.px(12.0), th.text_subtle)) };
+                let dw = desc.as_ref().map_or(0.0, |d| d.width().min((rr.right() - row_pad - tx) * 0.5));
+                let lw = (rr.right() - row_pad - tx - if dw > 0.0 { dw + m.px(12.0) } else { 0.0 }).max(0.0);
+                let l = crate::view_kit::ellipsize(cx, &it.label, FontId::UI, m.ui, lw, fg);
+                scene.draw_text_color(&l, Point::new(tx, yy + l.baseline_in(row_h)), fg);
+                if let Some(d) = desc {
+                    let d = if d.width() > dw { crate::view_kit::ellipsize(cx, &it.description, FontId::UI, m.px(12.0), dw, th.text_subtle) } else { d };
+                    scene.draw_text_color(&d, Point::new((rr.right() - row_pad - d.width()).round(), yy + d.baseline_in(row_h)), th.text_subtle);
+                }
             }
             if Self::checked(it) {
                 let s = m.px(12.0);
-                let c = Rect::new(rr.x + row_pad + (m.px(16.0) - s) * 0.5, yy + (row_h - s) * 0.5, s, s);
+                let c = Rect::new(rr.x + row_pad + (m.px(16.0) - s) * 0.5, yy + (first_h - s) * 0.5, s, s);
                 scene.line(Point::new(c.x + s * 0.1, c.y + s * 0.55), Point::new(c.x + s * 0.4, c.y + s * 0.82), 1.5, fg);
                 scene.line(Point::new(c.x + s * 0.4, c.y + s * 0.82), Point::new(c.x + s * 0.92, c.y + s * 0.2), 1.5, fg);
             }
             self.rows.push((rr, pos, i));
-            yy += row_h;
+            yy += h;
         }
         // The thin scrollbar: a thumb in the popup's right padding, only while the list overflows.
         self.bar = None;
         let count = self.shown.len();
         if count > visible && visible > 0 {
             let top = ir.bottom() + m.px(4.0);
-            let track = Rect::new(r.right() - m.px(6.0), top, m.px(5.0), visible as f32 * row_h);
+            let track = Rect::new(r.right() - m.px(6.0), top, m.px(5.0), list_h);
             let th_h = (track.h * visible as f32 / count as f32).max(m.px(20.0)).min(track.h);
             let max = (count - visible) as f32;
             let ty = track.y + (track.h - th_h) * (self.scroll as f32 / max);
@@ -182,6 +239,7 @@ impl Dropdown {
                 Some(json!({"label": it.label, "description": it.description, "checked": Self::checked(it), "id": it.id, "rect": j(*r)}))
             }).collect::<Vec<_>>(),
             "count": self.shown.len(),
+            "stacked": self.stacked,
             "scrollbar": self.bar.map(|(t, h)| json!({"track": j(t), "thumb": j(h)})),
         })
     }
@@ -199,18 +257,36 @@ struct Units {
     after_input: f32,
 }
 
+/// [`place_rows`] for `n` rows of one height.
+#[cfg(test)]
+fn place(anchor: Rect, area: Rect, want_w: f32, n: usize, u: &Units) -> (Rect, usize) {
+    let (r, visible, _) = place_rows(anchor, area, want_w, &vec![u.row_h; n], u);
+    (r, visible)
+}
+
+/// The tallest run of `n` rows in a row after row: the list's height, so that it does not change
+/// while the list scrolls.
+fn window_h(heights: &[f32], n: usize) -> f32 {
+    heights.windows(n.max(1)).map(|w| w.iter().sum::<f32>()).fold(0.0, f32::max)
+}
+
 /// Where the popup goes: directly above `anchor` (left edges aligned), below it when there is
 /// more room there, shifted left at the window's edge, never wider than the window less a
 /// margin each side, and with as many rows as fit on the roomier side (at most `MAX_ROWS`).
-fn place(anchor: Rect, area: Rect, want_w: f32, n: usize, u: &Units) -> (Rect, usize) {
+/// Rows have their own heights; returns the rect, the rows shown at once and the list's height.
+fn place_rows(anchor: Rect, area: Rect, want_w: f32, heights: &[f32], u: &Units) -> (Rect, usize, f32) {
+    let n = heights.len();
     let max_w = (area.w - u.margin * 2.0).max(u.floor_w);
     let w = want_w.max(anchor.w).max(u.min_w).min(max_w);
     let above = anchor.y - u.gap - area.y - u.margin;
     let below = area.bottom() - anchor.bottom() - u.gap - u.margin;
     let room = above.max(below) - u.pad * 2.0 - u.in_h - u.after_input;
-    let fit = ((room / u.row_h).floor() as usize).max(1);
-    let visible = n.clamp(1, MAX_ROWS).min(fit);
-    let h = u.pad * 2.0 + u.in_h + u.after_input + visible as f32 * u.row_h;
+    let mut visible = n.clamp(1, MAX_ROWS);
+    while visible > 1 && window_h(heights, visible) > room {
+        visible -= 1;
+    }
+    let list_h = if n == 0 { u.row_h } else { window_h(heights, visible) };
+    let h = u.pad * 2.0 + u.in_h + u.after_input + list_h;
     let mut x = anchor.x;
     if x + w > area.right() - u.margin {
         x = area.right() - u.margin - w;
@@ -224,7 +300,7 @@ fn place(anchor: Rect, area: Rect, want_w: f32, n: usize, u: &Units) -> (Rect, u
     if y + h > area.bottom() - u.margin {
         y = (area.bottom() - u.margin - h).max(area.y);
     }
-    (Rect::new(x.round(), y.round(), w, h), visible)
+    (Rect::new(x.round(), y.round(), w, h), visible, list_h)
 }
 
 /// Open a dropdown under `anchor` (the control's rect) with `items` (an item whose `detail`
@@ -241,8 +317,10 @@ pub fn open(wb: &mut Workbench, anchor: Rect, owner: Option<Owner>, items: Vec<Q
         selected: 0,
         scroll: 0,
         anchor,
+        bounds: None,
         rect: Rect::ZERO,
         input_rect: Rect::ZERO,
+        stacked: false,
         bar: None,
         drag: None,
         rows: Vec::new(),
@@ -431,10 +509,12 @@ pub fn sync(wb: &mut Workbench) {
     let at = same_chat
         .then(|| wb.agent.view_state["acts"].as_array().and_then(|a| a.iter().find(|x| x["act"] == o.act.as_str())).map(|x| Rect::new(x["rect"][0].as_f64().unwrap_or(0.0) as f32, x["rect"][1].as_f64().unwrap_or(0.0) as f32, x["rect"][2].as_f64().unwrap_or(0.0) as f32, x["rect"][3].as_f64().unwrap_or(0.0) as f32)))
         .flatten();
+    let panel = wb.layout.aux;
     match at {
         Some(r) => {
             if let Some(d) = wb.dropdown.as_mut() {
                 d.anchor = r;
+                d.bounds = Some(panel);
             }
         }
         None => wb.dropdown = None,
@@ -488,5 +568,25 @@ mod tests {
     fn fewer_rows_when_the_window_is_short() {
         let (_, v) = place(Rect::new(300.0, 200.0, 60.0, 22.0), Rect::new(0.0, 0.0, 1000.0, 300.0), 240.0, 14, &units());
         assert!((1..MAX_ROWS).contains(&v), "{v}");
+    }
+
+    #[test]
+    fn rows_of_their_own_heights_make_the_list_as_tall_as_the_tallest_run() {
+        let h = [26.0, 52.0, 78.0, 26.0];
+        let (r, v, list) = place_rows(Rect::new(300.0, 600.0, 60.0, 22.0), WIN, 240.0, &h, &units());
+        assert_eq!(v, 4);
+        assert_eq!(list, 182.0, "all four rows");
+        assert!((600.0 - 4.0 - (r.y + r.h)).abs() < 0.5, "{r:?}");
+        // a short window shows fewer rows, and the list is the tallest run of that many
+        let (_, v, list) = place_rows(Rect::new(300.0, 200.0, 60.0, 22.0), Rect::new(0.0, 0.0, 1000.0, 300.0), 240.0, &h, &units());
+        assert!((1..4).contains(&v), "{v}");
+        assert_eq!(list, window_h(&h, v));
+    }
+
+    #[test]
+    fn the_tallest_run_of_rows() {
+        assert_eq!(window_h(&[10.0, 40.0, 10.0, 10.0], 2), 50.0);
+        assert_eq!(window_h(&[10.0, 40.0, 10.0, 10.0], 4), 70.0);
+        assert_eq!(window_h(&[], 3), 0.0);
     }
 }

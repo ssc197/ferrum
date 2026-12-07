@@ -97,7 +97,7 @@ fn body_lines(body: &str) -> (Vec<String>, Option<String>) {
 /// "Deletes", "Protected environment: <env>", the auth fact, "<n> bytes", "Treated as a read by
 /// this template's rule". `typed_env` is Some(env) only for a protected write; the reads grant
 /// only when the service offers it, its label saying it covers every project of the template's
-/// environment in this folder. The agent's reason is one labelled quote on one line, cut at
+/// environment in this folder that there is now. The agent's reason is one labelled quote on one line, cut at
 /// [`REASON_CHARS`] with a fact; a body that is not text is counted and said not shown.
 pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionCard {
     let env = one_line(&facts.environment);
@@ -111,6 +111,10 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     }
     if facts.protected {
         shown.push(format!("Protected environment: {env}"));
+    }
+    // why a read asks although reads are allowed in this folder
+    if facts.added_after_grant {
+        shown.push(ADDED_AFTER_GRANT.to_string());
     }
     shown.push(one_line(&facts.auth_fact));
     if facts.body_bytes > 0 || facts.body.is_some() {
@@ -137,7 +141,8 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
     let projects = facts.reference.split('/').count() == 3;
     let reads_grant_label = facts.offer_reads_grant.then(|| {
         if projects {
-            format!("Always Allow Reads of {template} {env} in This Folder (Every Project)")
+            // A grant covers the projects there are when it is given
+            format!("Always Allow Reads of {template} {env} in This Folder (Every Project Now)")
         } else {
             format!("Always Allow Reads of {template} {env} in This Folder")
         }
@@ -187,6 +192,11 @@ pub fn limit_card(made: u32, rpc_id: &str) -> ConnectionCard {
         limit: true,
     }
 }
+
+/// The fact of a read card whose instance was added after the folder's reads grant was given
+/// (a grant covers the instances it was given for; "Always Allow Reads"
+/// gives it again for every instance there is then).
+pub const ADDED_AFTER_GRANT: &str = "This connection was added after reads were allowed for this folder.";
 
 /// What an answered limit card says: what the user chose, as a fact (never a button's words).
 pub const LIMIT_STOPPED: &str = "Stopped";
@@ -948,8 +958,23 @@ mod tests {
             treated_as_read: false,
             auth_fact: "Ferrum adds the Basic credentials of catalogs/catalog/tst".into(),
             reason: Some("make\u{202e} it".into()),
+            added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
         }
+    }
+
+    /// A read that asks only because its instance was added after the
+    /// folder's reads grant says so, first among its facts, and still offers the grant.
+    #[test]
+    fn a_read_of_an_instance_added_after_the_grant_says_why_it_asks() {
+        let mut f = facts();
+        (f.write, f.method, f.body, f.body_bytes, f.offer_reads_grant) = (false, "GET".into(), None, 0, true);
+        assert!(!card_of(&f, "Claude Code", "7").facts.iter().any(|x| x == ADDED_AFTER_GRANT));
+        f.added_after_grant = true;
+        let c = card_of(&f, "Claude Code", "7");
+        assert_eq!(c.facts.first().map(String::as_str), Some(ADDED_AFTER_GRANT), "{:?}", c.facts);
+        assert_eq!(c.facts.iter().filter(|x| *x == ADDED_AFTER_GRANT).count(), 1);
+        assert!(c.reads_grant_label.is_some() && !c.write);
     }
 
     /// The reason is one labelled quote: its line breaks and tabs are
@@ -1048,7 +1073,7 @@ mod tests {
         f.body_bytes = 0;
         assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label, None);
         f.offer_reads_grant = true;
-        assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label.as_deref(), Some("Always Allow Reads of catalogs tst in This Folder (Every Project)"));
+        assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label.as_deref(), Some("Always Allow Reads of catalogs tst in This Folder (Every Project Now)")); // (the grant covers the projects there are now; was "(Every Project)")
         f.reference = "plain/tst".into();
         f.template = "plain".into();
         assert_eq!(card_of(&f, "Claude Code", "7").reads_grant_label.as_deref(), Some("Always Allow Reads of plain tst in This Folder"));

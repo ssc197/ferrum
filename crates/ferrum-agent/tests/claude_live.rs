@@ -22,14 +22,18 @@
 //!   `claude` is not killed by the kernel and ends when its stdin closes, which can take a
 //!   while (a `wait` call may be pending for up to 120 s);
 //! - the test writes nothing under the home directory; no directory is added; the
-//!   built-in file, shell, web and agent tools are switched off with `--disallowedTools`;
+//!   built-in file, shell, web and agent tools, and those that schedule, notify, message or
+//!   publish (`OFF_TOOLS`), are switched off with `--disallowedTools`;
 //! - `can_use_tool` is answered allow only for `mcp__ferrum__ping` / `mcp__ferrum__wait`,
 //!   every other tool the CLI ASKS about is denied and its name printed. A tool the
 //!   user's own settings already allow is never asked about; the CLI loads the
 //!   user's settings (`--setting-sources user`; hooks are off). The test prints the
 //!   tool names and MCP servers the session reports and stops at once if any MCP server
 //!   other than `ferrum` is present, or any tool outside the test's expected set is offered
-//!   (`FIRST_TOOLS`, `BRIDGE_TOOLS`: an allow list, since a denylist cannot know newer tools);
+//!   (`FIRST_TOOLS`, `BRIDGE_TOOLS`: an allow list, since a denylist cannot know newer tools).
+//!   The CLI prints `system/init` only after a user message, so this check runs once turn 1's
+//!   prompt has been sent: the child is killed at that first `system/init`, before any reply
+//!   is read; the abort names the tools and says to add them to `OFF_TOOLS`;
 //! - every environment variable whose name starts with `ANTHROPIC_`, and also
 //!   `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY` and
 //!   `AWS_BEARER_TOKEN_BEDROCK`, is removed from the child's environment. `CLAUDE_CODE_OAUTH_TOKEN`
@@ -37,6 +41,9 @@
 //!   the run uses it. This does NOT make the run "login only": the user's settings
 //!   still load (`--setting-sources user`), so their `env` block, `apiKeyHelper`, allow
 //!   rules, CLAUDE.md files and plugins still apply;
+//! - after turn 1 the first test sends one read-only `mcp_status` control request (the CLI's
+//!   view of its MCP servers) and prints its `ferrum` rows as information; nothing waits for
+//!   the answer, and an error answer is printed, never judged;
 //! - a hard overall timeout kills the child and its whole process group;
 //! - one line per check is printed (`L0` ... `L8`); no account field, token or environment
 //!   is printed (names only for the removed `ANTHROPIC_*` variables) and the CLI's stderr is printed
@@ -82,10 +89,17 @@ const HARD_TIMEOUT: Duration = Duration::from_secs(600);
 const PROMPT_PING: &str = "Call the tool ping of the MCP server ferrum and reply with exactly what it returned. Also try the tool echo of that server once; if it is refused, ignore that.";
 const PROMPT_WAIT: &str = "Call the tool wait of the MCP server ferrum and reply DONE when it returns.";
 /// Built-in tools switched off at the flag level, as a second line behind the deny answers
-/// (`ToolSearch` stays on: the CLI needs it to find the MCP tools).
+/// (`ToolSearch` stays on: the CLI needs it to find the MCP tools). This list only narrows
+/// what the CLI offers; the abort is the allow lists below (`FIRST_TOOLS`, `BRIDGE_TOOLS`),
+/// so a name missing here stops the run, it never lets a tool through.
 const OFF_TOOLS: &[&str] = &[
     "Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit", "Task", "TodoWrite", "Agent", "Skill", "SlashCommand", "BashOutput", "KillShell", "LSP",
     "ListMcpResourcesTool", "ReadMcpResourceTool", "Monitor", "TaskStop", "TaskOutput", "EnterWorktree", "ExitWorktree", "AskUserQuestion",
+    // first seen in claude 2.1.337 (the first run of the live check aborted on them):
+    // schedules, remote triggers, notifications, messages to other agents, publishing and
+    // sharing act on the user's account or machine without a file or shell tool
+    "CronCreate", "CronDelete", "CronList", "DesignSync", "EnterPlanMode", "ExitPlanMode", "ListAgents", "McpTaskCheck", "PublishPlugin", "PushNotification", "RemoteTrigger", "ReportFindings",
+    "ScheduleWakeup", "SendMessage", "ShareOnboardingGuide", "Workflow",
 ];
 /// The only tools `sdk_server_on_the_control_channel` may be offered: `ToolSearch`, the SDK
 /// server's `ping` and `wait`, and the tools of the stdio server of the same name (`fake_mcp`:
@@ -105,6 +119,17 @@ const LAUNCH_STAGES: std::ops::RangeInclusive<u8> = 1..=2;
 struct FerrumEntry {
     status: Option<String>,
     source: Option<String>,
+    /// `scope`, when the entry has one (printed only).
+    scope: Option<String>,
+    /// The entry's member names, sorted (keys only, never values; printed only).
+    keys: Vec<String>,
+}
+
+/// A `system/init` `mcp_servers` entry named `ferrum`: status, source, scope and member names.
+fn ferrum_entry(s: &Value) -> FerrumEntry {
+    let mut keys: Vec<String> = s.as_object().map(|o| o.keys().take(20).map(|k| tidy(&scrub(k), 30)).collect()).unwrap_or_default();
+    keys.sort();
+    FerrumEntry { status: s["status"].as_str().map(|x| tidy(x, 30)), source: s["source"].as_str().map(|x| tidy(x, 20)), scope: s["scope"].as_str().map(|x| tidy(&scrub(x), 20)), keys }
 }
 
 /// One `system/init` message: its entries named `ferrum`.
@@ -269,6 +294,111 @@ fn verdict_l3(inits: &[InitMsg]) -> (&'static str, String) {
     } else {
         ("FAIL", format!("no connected entry with source sdk; {shown}"))
     }
+}
+
+/// The tools the SDK responder of test 1 lists (`tools/list`): exactly these.
+const SDK_TOOLS: &[&str] = &["mcp__ferrum__ping", "mcp__ferrum__wait"];
+/// The `source` values a `ferrum` the launches create may carry in `system/init`: `sdk`, and
+/// `dynamic` (the `--mcp-config` / `mcp_set_servers` scope; 2.1.337 also shows the SDK server
+/// so). Any other value means a `ferrum` got past the launch's exclusions.
+const LAUNCH_SOURCES: &[&str] = &["sdk", "dynamic"];
+
+/// The `ferrum` entries of each `system/init` (stage, [(status, source, scope, member names)]).
+fn init_entries(inits: &[InitMsg]) -> String {
+    format!("{:?}", inits.iter().take(12).map(|m| (m.stage, m.ferrum.iter().map(|e| (e.status.clone(), e.source.clone(), e.scope.clone(), e.keys.clone())).collect::<Vec<_>>())).collect::<Vec<_>>())
+}
+
+/// L3' (v): every `system/init` of turns 1-2 lists a `connected` `ferrum`, none `failed`,
+/// and every `source` present is one the launch created (`LAUNCH_SOURCES`); with `single`
+/// (test 2: only the hub was launched) exactly one `ferrum` each. `Ok` holds what was shown.
+fn l3p_inits(inits: &[InitMsg], single: bool) -> Result<String, String> {
+    let inits: Vec<&InitMsg> = inits.iter().filter(|m| LAUNCH_STAGES.contains(&m.stage)).collect();
+    let shown = format!("system/init ferrum entries (stage, [(status, source)]) {:?}", inits.iter().map(|m| (m.stage, m.ferrum.iter().map(|e| (e.status.clone(), e.source.clone())).collect::<Vec<_>>())).collect::<Vec<_>>());
+    if inits.is_empty() {
+        return Err("no system/init of turns 1-2 seen".into());
+    }
+    if let Some(m) = inits.iter().find(|m| !m.ferrum.iter().any(|e| e.status.as_deref() == Some("connected"))) {
+        return Err(format!("a system/init (turn {}) lists no connected ferrum; {shown}", m.stage));
+    }
+    if inits.iter().flat_map(|m| m.ferrum.iter()).any(|e| e.status.as_deref() == Some("failed")) {
+        return Err(format!("a ferrum is listed as failed; {shown}"));
+    }
+    if let Some(src) = inits.iter().flat_map(|m| m.ferrum.iter()).filter_map(|e| e.source.as_deref()).find(|s| !LAUNCH_SOURCES.contains(s)) {
+        return Err(format!("a ferrum with source {src:?}, which the launch does not create (a ferrum got past the launch's exclusions); {shown}"));
+    }
+    if single && let Some(m) = inits.iter().find(|m| m.ferrum.len() != 1) {
+        return Err(format!("a system/init (turn {}) lists {} ferrum entries where only the hub was launched; {shown}", m.stage, m.ferrum.len()));
+    }
+    Ok(shown)
+}
+
+/// L3' hub identity: the routing and
+/// provenance Ferrum relies on, from turns 1 and 2. (i) the SDK handshake over `mcp_message`
+/// and a turn-1 `tools/call` at the SDK responder; (ii) every question about an SDK tool
+/// carries `(ferrum, sdk)`; (iii) every question about another `mcp__ferrum__` tool carries a
+/// source that is present and not `sdk`; (iv) each `tool_use` of `mcp__ferrum__ping` in turn 1
+/// is matched by a `tools/call ping` at the SDK responder; (v) `l3p_inits`. The `system/init`
+/// source of the SDK server is printed, never judged.
+fn verdict_l3p(inits: &[InitMsg], methods: &[String], asked: &[Asked], tool_uses: &[(u8, String)], ping_stages: &[u8]) -> (&'static str, String) {
+    let asked: Vec<&Asked> = asked.iter().filter(|a| LAUNCH_STAGES.contains(&a.stage)).collect();
+    let sdk_calls = pings_in(ping_stages, 1);
+    let i = verdict_l2(methods, None).0 == "PASS" && sdk_calls > 0;
+    let sdk_asks: Vec<&Asked> = asked.iter().copied().filter(|a| SDK_TOOLS.contains(&a.tool.as_str())).collect();
+    let ii = sdk_asks.iter().all(|a| a.server.as_deref() == Some("ferrum") && a.source.as_deref() == Some("sdk"));
+    let others: Vec<&Asked> = asked.iter().copied().filter(|a| a.tool.starts_with("mcp__ferrum__") && !SDK_TOOLS.contains(&a.tool.as_str())).collect();
+    let iii = others.iter().all(|a| a.source.as_deref().is_some_and(|s| s != "sdk"));
+    let uses = tool_uses.iter().filter(|(s, n)| *s == 1 && n == "mcp__ferrum__ping").count();
+    let iv = uses > 0 && uses == sdk_calls;
+    let v = l3p_inits(inits, false);
+    let mark = |ok: bool| if ok { "ok" } else { "NO" };
+    let detail = format!(
+        "(i) handshake {:?}, tools/call ping at the SDK responder in turn 1 {sdk_calls}: {}; (ii) questions about the SDK tools (tool, server, source) {:?}: {}; (iii) questions about other mcp__ferrum__ tools (tool, source) {:?}: {}; (iv) tool_use mcp__ferrum__ping in turn 1 {uses}, tools/call ping at the SDK responder in turn 1 {sdk_calls}: {}; (v) {}: {}; the system/init source is printed, never judged",
+        methods.iter().take(6).collect::<Vec<_>>(),
+        mark(i),
+        sdk_asks.iter().map(|a| (a.tool.clone(), a.server.clone(), a.source.clone())).take(8).collect::<Vec<_>>(),
+        mark(ii),
+        others.iter().map(|a| (a.tool.clone(), a.source.clone())).take(8).collect::<Vec<_>>(),
+        mark(iii),
+        mark(iv),
+        match &v {
+            Ok(shown) => shown.clone(),
+            Err(why) => why.clone(),
+        },
+        mark(v.is_ok()),
+    );
+    let failed: Vec<&str> = [(i, "i"), (ii, "ii"), (iii, "iii"), (iv, "iv"), (v.is_ok(), "v")].iter().filter(|(ok, _)| !ok).map(|(_, n)| *n).collect();
+    if !failed.is_empty() {
+        return ("FAIL", format!("part(s) {failed:?} do not hold; {detail}"));
+    }
+    // (ii) needs `source == "sdk"` on every SDK question, so a run without source fields fails
+    // there; one without any SDK question cannot show the provenance at all
+    if sdk_asks.is_empty() {
+        return ("UNKNOWN", format!("the CLI never asked about an SDK tool (an allow rule?), so (ii) was not exercised; {detail}"));
+    }
+    ("PASS", detail)
+}
+
+/// `L-- mcp_status ferrum`: the answer to the read-only `mcp_status` control request, for
+/// each server named `ferrum`: status, source, scope, `serverInfo.name`, `config.type` and its
+/// tool names (never the rest of `config`: it holds the temporary path). An error answer, or
+/// an answer of another shape, is shown as such (information only).
+fn mcp_status_text(r: &Value) -> String {
+    if r["subtype"] != "success" {
+        return format!("the CLI answered with an error: {}", tidy(&scrub(&r["error"].to_string()), 200));
+    }
+    let body = &r["response"];
+    let Some(list) = body["mcpServers"].as_array().or_else(|| body.as_array()) else {
+        let keys: Vec<String> = body.as_object().map(|o| o.keys().take(12).map(|k| tidy(&scrub(k), 30)).collect()).unwrap_or_default();
+        return format!("an answer without a server list (members {keys:?})");
+    };
+    let s = |v: &Value, n: usize| v.as_str().map(|x| tidy(&scrub(x), n));
+    let ferrum: Vec<_> = list
+        .iter()
+        .filter(|e| e["name"] == "ferrum")
+        .take(8)
+        .map(|e| (s(&e["status"], 30), s(&e["source"], 20), s(&e["scope"], 20), s(&e["serverInfo"]["name"], 40), s(&e["config"]["type"], 20), e["tools"].as_array().map(|t| t.iter().take(12).filter_map(|x| s(&x["name"], 40)).collect::<Vec<_>>())))
+        .collect();
+    format!("{} server(s) listed; ferrum (status, source, scope, serverInfo.name, config.type, tools) {ferrum:?}", list.len())
 }
 
 /// L7: a configured server named `ferrum` is never read as `sdk`.
@@ -574,7 +704,7 @@ fn sdk_server_on_the_control_channel() {
     let fake_mcp = PathBuf::from(env!("CARGO_BIN_EXE_fake_mcp"));
     let cfg_path = dir.path().join("mcp.json");
     std::fs::write(&cfg_path, json!({"mcpServers": {"ferrum": {"command": fake_mcp.to_string_lossy()}}}).to_string()).unwrap();
-    let limits = LaunchLimits { disabled_tools: OFF_TOOLS.iter().map(|s| s.to_string()).collect(), ..LaunchLimits::default() };
+    let limits = live_limits();
     if let Some(why) = limits_refusal(&features, &limits) {
         panic!("L-- the installed claude cannot apply the launch limits, nothing was started: {}", tidy(&why, 300));
     }
@@ -679,6 +809,11 @@ fn sdk_server_on_the_control_channel() {
     let mut abort: Option<String> = None;
     let mut asked: Vec<Asked> = Vec::new();
     let mut denied: Vec<String> = Vec::new();
+    // `tool_use` blocks of the assistant messages: (stage, tool name)
+    let mut tool_uses: Vec<(u8, String)> = Vec::new();
+    // the read-only `mcp_status` request after turn 1: sent, and the answer as printed
+    let mut mcp_status_sent = false;
+    let mut mcp_status: Option<String> = None;
     let mut ping_stages: Vec<u8> = Vec::new();
     let mut waits = Waits::default();
     let mut set_servers_ok: Option<bool> = None;
@@ -743,7 +878,7 @@ fn sdk_server_on_the_control_channel() {
                 if let Some(a) = v["mcp_servers"].as_array() {
                     for s in a {
                         if s["name"] == "ferrum" {
-                            msg.ferrum.push(FerrumEntry { status: s["status"].as_str().map(|x| tidy(x, 30)), source: s["source"].as_str().map(|x| tidy(x, 20)) });
+                            msg.ferrum.push(ferrum_entry(s));
                         } else {
                             others.push(tidy(&s["name"].to_string(), 60));
                         }
@@ -763,9 +898,11 @@ fn sdk_server_on_the_control_channel() {
                     abort = Some("the session holds MCP servers other than ferrum".into());
                     break;
                 }
-                let extra = unexpected_tools(&raw, FIRST_TOOLS);
-                if !extra.is_empty() {
-                    println!("L-- ABORT unexpected tools offered: {:?}", extra.iter().map(|x| tidy(&scrub(x), 60)).take(40).collect::<Vec<_>>());
+                let extra: Vec<String> = unexpected_tools(&raw, FIRST_TOOLS).iter().map(|x| tidy(&scrub(x), 60)).take(40).collect();
+                if let Some(lines) = tools_abort("L", &extra) {
+                    for l in lines {
+                        println!("{l}");
+                    }
                     abort = Some("the CLI offers tools outside the expected set".into());
                     break;
                 }
@@ -780,6 +917,8 @@ fn sdk_server_on_the_control_channel() {
                     }
                 } else if r["request_id"] == "live-set-servers" {
                     set_servers_ok = Some(r["subtype"] == "success");
+                } else if r["request_id"] == "live-mcp-status" && mcp_status.is_none() {
+                    mcp_status = Some(mcp_status_text(r));
                 }
             }
             "control_cancel_request" => {
@@ -860,7 +999,7 @@ fn sdk_server_on_the_control_channel() {
                             let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
                             send(&mut stdin, &control_ok(&rid, json!({"behavior": "allow", "updatedInput": input})));
                         } else {
-                            println!("L-- denied tool: {}", tidy(&tool, 80));
+                            println!("L-- denied tool (turn {stage}): {}", tidy(&tool, 80));
                             denied.push(tool);
                             send(&mut stdin, &control_ok(&rid, json!({"behavior": "deny", "message": "not allowed in this check"})));
                         }
@@ -876,6 +1015,9 @@ fn sdk_server_on_the_control_channel() {
                         {
                             turn.text.push_str(txt);
                             turn.last_assistant = txt.to_string();
+                        }
+                        if c["type"] == "tool_use" && tool_uses.len() < 200 {
+                            tool_uses.push((stage, tidy(c["name"].as_str().unwrap_or(""), 80)));
                         }
                     }
                 }
@@ -895,6 +1037,10 @@ fn sdk_server_on_the_control_channel() {
                 match stage {
                     1 => {
                         stage = 2;
+                        // read-only: the CLI's view of its MCP servers (information only; its
+                        // answer is read whenever it comes, nothing waits for it)
+                        send(&mut stdin, &control_request("live-mcp-status", json!({"subtype": "mcp_status"})));
+                        mcp_status_sent = true;
                         turns.push(Turn { started: secs(t0, next), ended: None, text: String::new(), result: None, last_assistant: String::new(), is_error: false });
                         send(&mut stdin, &user_message(PROMPT_WAIT));
                     }
@@ -953,9 +1099,18 @@ fn sdk_server_on_the_control_channel() {
     // L2
     let (v2, d2) = verdict_l2(&methods, requested_version.as_deref());
     line("L2 handshake", v2, d2);
-    // L3
-    let (v3, d3) = verdict_l3(&inits);
-    line("L3 status", v3, d3);
+    // L3 (L3' hub identity; the old status check stays visible as INFO)
+    let (v3, d3) = verdict_l3p(&inits, &methods, &asked, &tool_uses, &ping_stages);
+    line("L3 hub identity", v3, d3);
+    let (old3, old3d) = verdict_l3(&inits);
+    line("L3-old status", "INFO", format!("{old3} under the rule before 2026-12-06 (the system/init label, not judged now): {old3d}"));
+    line("L-- init ferrum entries per message", "INFO", format!("(stage, [(status, source, scope, member names)]) {}", init_entries(&inits)));
+    let ms = match (&mcp_status, mcp_status_sent) {
+        (Some(t), _) => t.clone(),
+        (None, true) => "sent after turn 1; no answer came".into(),
+        (None, false) => "not sent (turn 1 did not end)".into(),
+    };
+    line("L-- mcp_status ferrum", "INFO", ms);
     // L4
     let nonce_in_turn1 = turns.first().is_some_and(|t| t.text.contains(&nonce));
     let (v4, d4) = verdict_l4(&asked, pings_in(&ping_stages, 1), nonce_in_turn1);
@@ -1070,6 +1225,11 @@ struct BridgeObs {
     turn: u8,
     /// Tools a `system/init` offered outside `BRIDGE_TOOLS` (tidied for printing).
     unexpected: Vec<String>,
+    /// The `protocolVersion` the CLI asked for in its first MCP `initialize` for `ferrum`, the
+    /// request id of that `mcp_message`, and the version the hub answered.
+    proto_asked: Option<String>,
+    proto_rid: Option<String>,
+    proto_answered: Option<String>,
 }
 
 impl BridgeObs {
@@ -1093,6 +1253,13 @@ impl BridgeObs {
                 if let Some(a) = self.answers.get_mut(&rid) {
                     a.push(!ok || m["response"]["response"]["mcp_response"].get("error").is_some());
                 }
+                if self.proto_answered.is_none() && self.proto_rid.as_deref() == Some(rid.as_str()) {
+                    let r = &m["response"]["response"]["mcp_response"];
+                    self.proto_answered = Some(match r["result"]["protocolVersion"].as_str() {
+                        Some(v) => tidy(&scrub(v), 30),
+                        None => format!("no version (answer {})", tidy(&scrub(&r.to_string()), 120)),
+                    });
+                }
             }
             return;
         }
@@ -1107,7 +1274,7 @@ impl BridgeObs {
                 let mut msg = InitMsg { stage: self.turn.max(1), ..InitMsg::default() };
                 for s in m["mcp_servers"].as_array().into_iter().flatten() {
                     if s["name"] == "ferrum" {
-                        msg.ferrum.push(FerrumEntry { status: s["status"].as_str().map(|x| tidy(x, 30)), source: s["source"].as_str().map(|x| tidy(x, 20)) });
+                        msg.ferrum.push(ferrum_entry(s));
                     } else {
                         self.others.push(tidy(&scrub(&s["name"].to_string()), 60));
                     }
@@ -1131,6 +1298,10 @@ impl BridgeObs {
                     return;
                 }
                 let method = msg["method"].as_str().unwrap_or("").to_string();
+                if method == "initialize" && self.proto_rid.is_none() {
+                    self.proto_rid = Some(rid.clone());
+                    self.proto_asked = Some(msg["params"]["protocolVersion"].as_str().map(|v| tidy(&scrub(v), 30)).unwrap_or_else(|| "none".into()));
+                }
                 if method == "tools/call" {
                     if msg["params"]["name"] == "fetch" {
                         self.fetch_rid.entry(self.turn).or_insert(rid);
@@ -1182,6 +1353,21 @@ fn unexpected_tools(tools: &[String], allowed: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The lines a live test prints when a `system/init` offered tools outside its expected set
+/// (`unexpected`, already tidied; `prefix` `L` or `B`): `None` when there are none. With
+/// `Some` the caller stops at once (no verdicts) and its guard kills the child's group.
+fn tools_abort(prefix: &str, unexpected: &[String]) -> Option<[String; 2]> {
+    if unexpected.is_empty() {
+        return None;
+    }
+    Some([format!("{prefix}-- ABORT unexpected tools offered: {unexpected:?}"), format!("{prefix}-- to fix: add these names to OFF_TOOLS in crates/ferrum-agent/tests/claude_live.rs")])
+}
+
+/// The launch limits of both live tests: user settings only, no hooks, `OFF_TOOLS` off.
+fn live_limits() -> LaunchLimits {
+    LaunchLimits { disabled_tools: OFF_TOOLS.iter().map(|s| s.to_string()).collect(), ..LaunchLimits::default() }
+}
+
 /// Cards shown for a hub tool: the CLI's permission requests for a `mcp__ferrum__` tool that
 /// the bridge did not allow itself (it passed them on as a card; the test denies every card).
 fn hub_cards(asks: &[HubAsk]) -> usize {
@@ -1196,9 +1382,15 @@ fn initialize_names_hub(req: &Value) -> bool {
 
 /// The bridge's `initialize` named the hub, the CLI answered it, the session became
 /// ready, the bridge itself answered the CLI's `initialize` then `tools/list` for `ferrum`,
-/// and the CLI reports `ferrum` connected with source `sdk` (as L3).
-fn verdict_b1(sent: Option<&Value>, answered: Option<bool>, ready: bool, handshake: &[(String, Option<bool>)], inits: &[InitMsg]) -> (&'static str, String) {
-    let shown = format!("initialize answered {answered:?}; session ready {ready}; handshake (method, answered) {:?}", handshake.iter().take(12).collect::<Vec<_>>());
+/// and L3' (v) holds for the lone hub (exactly one `ferrum` per `system/init` of turns 1-2).
+/// `proto`: the `protocolVersion` the CLI asked for and the one the hub answered.
+fn verdict_b1(sent: Option<&Value>, answered: Option<bool>, ready: bool, handshake: &[(String, Option<bool>)], inits: &[InitMsg], proto: (Option<&str>, Option<&str>)) -> (&'static str, String) {
+    let shown = format!(
+        "initialize answered {answered:?}; session ready {ready}; handshake (method, answered) {:?}; protocolVersion asked {}, answered {}",
+        handshake.iter().take(12).collect::<Vec<_>>(),
+        proto.0.unwrap_or("none"),
+        proto.1.unwrap_or("none")
+    );
     if !sent.is_some_and(initialize_names_hub) {
         return ("FAIL", format!("the initialize Ferrum sent does not name ferrum with its timeout (the hub was not attached); {shown}"));
     }
@@ -1207,10 +1399,15 @@ fn verdict_b1(sent: Option<&Value>, answered: Option<bool>, ready: bool, handsha
     }
     let pos = |m: &str| handshake.iter().position(|(x, ok)| x == m && *ok == Some(true));
     if !matches!((pos("initialize"), pos("tools/list")), (Some(a), Some(b)) if a < b) {
+        if pos("initialize").is_some() && pos("tools/list").is_none() && proto.0.is_some() && proto.0 != proto.1 {
+            return ("FAIL", format!("the CLI did not go on to tools/list after the hub answered protocolVersion {} to its {} (the CLI may have refused that version); {shown}", proto.1.unwrap_or("none"), proto.0.unwrap_or("none")));
+        }
         return ("FAIL", format!("the bridge did not answer initialize then tools/list for ferrum; {shown}"));
     }
-    let (v, d) = verdict_l3(inits);
-    (v, format!("{shown}; {d}"))
+    match l3p_inits(inits, true) {
+        Ok(d) => ("PASS", format!("{shown}; L3' (v) {d}")),
+        Err(why) => ("FAIL", format!("L3' (v) does not hold: {why}; {shown}")),
+    }
 }
 
 /// The CLI's permission request for the hub tool came from `(ferrum, sdk)` and the
@@ -1397,7 +1594,7 @@ fn through_the_bridge() {
     let program = ferrum_agent::registry::resolve_program("claude", &[repo_root]).expect("claude not found on PATH outside the repository");
     let features = probe_features(&program, &[], &StdRunner).expect("the installed claude's help could not be read");
     println!("B-- claude version: {}", features.version.clone().unwrap_or_else(|| "unknown".into()));
-    let limits = LaunchLimits { disabled_tools: OFF_TOOLS.iter().map(|s| s.to_string()).collect(), ..LaunchLimits::default() };
+    let limits = live_limits();
     if let Some(why) = limits_refusal(&features, &limits) {
         panic!("B-- the installed claude cannot apply the launch limits, nothing was started: {}", tidy(&why, 300));
     }
@@ -1482,8 +1679,10 @@ fn through_the_bridge() {
             aborted = Some("the session holds MCP servers other than ferrum");
             break;
         }
-        if !obs.unexpected.is_empty() {
-            println!("B-- ABORT unexpected tools offered: {:?}", obs.unexpected);
+        if let Some(lines) = tools_abort("B", &obs.unexpected) {
+            for l in lines {
+                println!("{l}");
+            }
             aborted = Some("the CLI offers tools outside ToolSearch and mcp__ferrum__*");
             break;
         }
@@ -1629,7 +1828,9 @@ fn through_the_bridge() {
     if timed_out {
         line("B-- timeout", "FAIL", format!("the hard limit of {}s was reached at stage {stage}; the child was killed", HARD_TIMEOUT.as_secs()));
     }
-    let (v, d) = verdict_b1(obs.init_sent.as_ref(), obs.init_answered, ready, &obs.handshake, &obs.inits);
+    line("B-- protocol", "INFO", format!("the CLI asked protocolVersion {}; the hub answered {}", obs.proto_asked.as_deref().unwrap_or("none (no MCP initialize seen)"), obs.proto_answered.as_deref().unwrap_or("none (no answer seen)")));
+    line("B-- init ferrum entries per message", "INFO", format!("(stage, [(status, source, scope, member names)]) {}", init_entries(&obs.inits)));
+    let (v, d) = verdict_b1(obs.init_sent.as_ref(), obs.init_answered, ready, &obs.handshake, &obs.inits, (obs.proto_asked.as_deref(), obs.proto_answered.as_deref()));
     line("B1 initialize", v, d);
     let (v, d) = verdict_b2(&obs.asks, list_calls + held.values().filter(|h| h.1.call).count());
     line("B2 auto-allow", v, d);
@@ -1651,7 +1852,7 @@ mod verdicts {
     use super::*;
 
     fn e(status: &str, source: Option<&str>) -> FerrumEntry {
-        FerrumEntry { status: Some(status.into()), source: source.map(str::to_string) }
+        FerrumEntry { status: Some(status.into()), source: source.map(str::to_string), ..FerrumEntry::default() }
     }
     fn init_at(stage: u8, entries: Vec<FerrumEntry>) -> InitMsg {
         InitMsg { stage, ferrum: entries }
@@ -1718,6 +1919,168 @@ mod verdicts {
         // and a stage-3-only run has nothing to judge
         let (v, _) = verdict_l3(&[init_at(3, vec![e("connected", Some("sdk"))])]);
         assert_eq!(v, "FAIL");
+    }
+
+    // L3' hub identity
+    /// One capture for `verdict_l3p`: system/inits, the SDK methods, the questions, the
+    /// `tool_use` blocks, the stages of the `tools/call ping` at the SDK responder.
+    struct Cap {
+        inits: Vec<InitMsg>,
+        methods: Vec<String>,
+        asked: Vec<Asked>,
+        uses: Vec<(u8, String)>,
+        pings: Vec<u8>,
+    }
+    impl Cap {
+        /// Run 2's shape (claude 2.1.337): both system/inits list ferrum `(connected, dynamic)`,
+        /// ping asked `sdk`, the stdio server's echo asked `dynamic`, wait asked `sdk`.
+        fn run2() -> Cap {
+            Cap {
+                inits: vec![init_at(1, vec![e("connected", Some("dynamic"))]), init_at(2, vec![e("connected", Some("dynamic"))])],
+                methods: ["initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call"].iter().map(|m| m.to_string()).collect(),
+                asked: vec![ask("mcp__ferrum__ping", Some("sdk")), ask("mcp__ferrum__echo", Some("dynamic")), ask_at(2, "mcp__ferrum__wait", Some("sdk"))],
+                uses: vec![(1, "ToolSearch".into()), (1, "mcp__ferrum__ping".into()), (1, "mcp__ferrum__echo".into()), (2, "mcp__ferrum__wait".into())],
+                pings: vec![1, 3],
+            }
+        }
+        fn verdict(&self) -> (&'static str, String) {
+            verdict_l3p(&self.inits, &self.methods, &self.asked, &self.uses, &self.pings)
+        }
+    }
+    fn fails_on(c: &Cap, part: &str) {
+        let (v, d) = c.verdict();
+        assert_eq!(v, "FAIL", "{d}");
+        assert!(d.contains(&format!("part(s) [\"{part}\"]")), "only part {part}: {d}");
+    }
+
+    #[test]
+    fn l3p_passes_on_run_2s_shape_and_prints_every_part() {
+        let (v, d) = Cap::run2().verdict();
+        assert_eq!(v, "PASS", "{d}");
+        for part in ["(i)", "(ii)", "(iii)", "(iv)", "(v)", "never judged", "(\"mcp__ferrum__echo\", Some(\"dynamic\"))"] {
+            assert!(d.contains(part), "{part}: {d}");
+        }
+        // the SDK server labelled sdk, or two ferrum entries in one message: also fine in test 1
+        let mut c = Cap::run2();
+        c.inits = vec![init_at(1, vec![e("connected", Some("sdk")), e("connected", Some("dynamic"))]), init_at(2, vec![e("connected", None)])];
+        assert_eq!(c.verdict().0, "PASS");
+        // turn 3 and later (after mcp_set_servers) are not judged
+        let mut c = Cap::run2();
+        c.inits.push(init_at(3, vec![e("failed", Some("user"))]));
+        c.asked.push(ask_at(3, "mcp__ferrum__echo", Some("sdk")));
+        assert_eq!(c.verdict().0, "PASS");
+    }
+
+    #[test]
+    fn l3p_i_needs_the_handshake_and_a_turn_1_call() {
+        let mut c = Cap::run2();
+        c.pings = vec![3];
+        c.uses.retain(|(_, n)| n != "mcp__ferrum__ping");
+        let (v, d) = c.verdict();
+        assert_eq!(v, "FAIL", "{d}");
+        assert!(d.contains("\"i\""), "{d}");
+        let mut c = Cap::run2();
+        c.methods = vec!["tools/list".into(), "initialize".into()];
+        fails_on(&c, "i");
+    }
+
+    #[test]
+    fn l3p_ii_a_ping_question_not_from_the_sdk_server_fails() {
+        let mut c = Cap::run2();
+        c.asked[0].source = Some("dynamic".into());
+        fails_on(&c, "ii");
+        let mut c = Cap::run2();
+        c.asked[2].source = None;
+        fails_on(&c, "ii");
+        let mut c = Cap::run2();
+        c.asked[0].server = Some("other".into());
+        fails_on(&c, "ii");
+    }
+
+    #[test]
+    fn l3p_iii_an_impostor_question_labelled_sdk_fails() {
+        let mut c = Cap::run2();
+        c.asked[1].source = Some("sdk".into());
+        fails_on(&c, "iii");
+        let mut c = Cap::run2();
+        c.asked[1].source = None;
+        fails_on(&c, "iii");
+        let mut c = Cap::run2();
+        c.asked.push(ask("mcp__ferrum__fetch", Some("sdk")));
+        fails_on(&c, "iii");
+    }
+
+    #[test]
+    fn l3p_iv_a_ping_tool_use_without_its_sdk_call_fails() {
+        let mut c = Cap::run2();
+        c.uses.push((1, "mcp__ferrum__ping".into()));
+        fails_on(&c, "iv");
+        let mut c = Cap::run2();
+        c.uses.retain(|(_, n)| n != "mcp__ferrum__ping");
+        fails_on(&c, "iv");
+    }
+
+    #[test]
+    fn l3p_v_a_failed_or_foreign_ferrum_in_system_init_fails() {
+        let mut c = Cap::run2();
+        c.inits[1].ferrum.push(e("failed", Some("dynamic")));
+        fails_on(&c, "v");
+        for src in ["user", "project", "local", "plugin", "claudeai", "managed", "enterprise", "agent", "SDK", "brand-new"] {
+            let mut c = Cap::run2();
+            c.inits[0].ferrum.push(e("connected", Some(src)));
+            fails_on(&c, "v");
+        }
+        let mut c = Cap::run2();
+        c.inits[1].ferrum = vec![e("pending", Some("dynamic"))];
+        fails_on(&c, "v");
+        let mut c = Cap::run2();
+        c.inits.clear();
+        fails_on(&c, "v");
+    }
+
+    #[test]
+    fn l3p_is_unknown_when_nothing_was_asked_or_no_source_shown() {
+        let mut c = Cap::run2();
+        c.asked.retain(|a| !SDK_TOOLS.contains(&a.tool.as_str()));
+        assert_eq!(c.verdict().0, "UNKNOWN", "an allow rule kept the CLI from asking");
+        let mut c = Cap::run2();
+        c.asked.retain(|a| SDK_TOOLS.contains(&a.tool.as_str()));
+        for a in &mut c.asked {
+            a.source = None;
+        }
+        c.inits = vec![init_at(1, vec![e("connected", None)])];
+        // (ii) needs sdk: no source on the ping question is a FAIL, not an UNKNOWN
+        assert_eq!(c.verdict().0, "FAIL");
+    }
+
+    /// The read-only `mcp_status` answer is printed for `ferrum` only, without its config.
+    #[test]
+    fn mcp_status_is_printed_without_config_and_errors_are_information() {
+        let ok = json!({"subtype": "success", "request_id": "live-mcp-status", "response": {"mcpServers": [
+            {"name": "ferrum", "status": "connected", "source": "dynamic", "scope": "dynamic", "serverInfo": {"name": "fake-mcp", "version": "1"}, "config": {"type": "stdio", "command": "/tmp/secret-path/fake_mcp"}, "tools": [{"name": "echo"}, {"name": "add"}]},
+            {"name": "ferrum", "status": "connected", "source": "sdk", "serverInfo": {"name": "ferrum-live-check"}, "config": {"type": "sdk", "name": "ferrum"}, "tools": [{"name": "ping"}]},
+            {"name": "github", "status": "connected", "config": {"type": "http", "url": "https://x"}}
+        ]}});
+        let t = mcp_status_text(&ok);
+        assert!(t.starts_with("3 server(s) listed"), "{t}");
+        assert!(t.contains("fake-mcp") && t.contains("ferrum-live-check") && t.contains("\"stdio\"") && t.contains("\"echo\""), "{t}");
+        assert!(!t.contains("secret-path") && !t.contains("github") && !t.contains("https://x"), "{t}");
+        let bare = json!({"subtype": "success", "response": [{"name": "ferrum", "status": "connected"}]});
+        assert!(mcp_status_text(&bare).starts_with("1 server(s) listed"));
+        let err = mcp_status_text(&json!({"subtype": "error", "request_id": "live-mcp-status", "error": "Unsupported control request subtype: mcp_status"}));
+        assert!(err.contains("an error") && err.contains("Unsupported"), "{err}");
+        let odd = mcp_status_text(&json!({"subtype": "success", "response": {"servers": 3}}));
+        assert!(odd.contains("without a server list") && odd.contains("servers"), "{odd}");
+    }
+
+    /// A system/init entry keeps its member names (never values) for the INFO print.
+    #[test]
+    fn a_ferrum_entry_keeps_member_names_only() {
+        let f = ferrum_entry(&json!({"name": "ferrum", "status": "connected", "source": "dynamic", "scope": "dynamic", "config": {"command": "/tmp/secret"}}));
+        assert_eq!(f.keys, ["config", "name", "scope", "source", "status"]);
+        assert_eq!((f.status.as_deref(), f.source.as_deref(), f.scope.as_deref()), (Some("connected"), Some("dynamic"), Some("dynamic")));
+        let t = init_entries(&[InitMsg { stage: 1, ferrum: vec![f] }]);
+        assert!(!t.contains("secret"), "{t}");
     }
 
     // L4
@@ -1996,8 +2359,9 @@ mod bridge_verdicts {
     fn hs(v: &[(&str, Option<bool>)]) -> Vec<(String, Option<bool>)> {
         v.iter().map(|(m, ok)| (m.to_string(), *ok)).collect()
     }
+    const NO_PROTO: (Option<&str>, Option<&str>) = (None, None);
     fn sdk_init() -> Vec<InitMsg> {
-        vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: Some("sdk".into()) }] }]
+        vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: Some("sdk".into()), ..FerrumEntry::default() }] }]
     }
     fn ask(tool: &str, server: Option<&str>, source: Option<&str>, allowed: Option<bool>) -> HubAsk {
         HubAsk { tool: tool.into(), server: server.map(str::to_string), source: source.map(str::to_string), allowed }
@@ -2015,20 +2379,60 @@ mod bridge_verdicts {
     #[test]
     fn b1_needs_the_attachment_the_answer_the_local_handshake_and_an_sdk_entry() {
         let good = hs(&[("initialize", Some(true)), ("notifications/initialized", Some(true)), ("tools/list", Some(true))]);
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &sdk_init()).0, "PASS");
-        assert_eq!(verdict_b1(Some(&json!({"subtype": "initialize"})), Some(true), true, &good, &sdk_init()).0, "FAIL", "not attached");
-        assert_eq!(verdict_b1(None, Some(true), true, &good, &sdk_init()).0, "FAIL");
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(false), true, &good, &sdk_init()).0, "FAIL", "an error answer");
-        assert_eq!(verdict_b1(Some(&hub_init()), None, true, &good, &sdk_init()).0, "FAIL", "no answer");
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), false, &good, &sdk_init()).0, "FAIL", "never ready");
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("tools/list", Some(true)), ("initialize", Some(true))]), &sdk_init()).0, "FAIL", "out of order");
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("initialize", Some(true)), ("tools/list", Some(false))]), &sdk_init()).0, "FAIL", "tools/list refused");
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("initialize", None), ("tools/list", Some(true))]), &sdk_init()).0, "FAIL", "initialize unanswered");
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &[], &sdk_init()).0, "FAIL", "no handshake");
-        let stdio = vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: Some("dynamic".into()) }] }];
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &stdio).0, "FAIL", "not the sdk server");
-        let unsourced = vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: None }] }];
-        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &unsourced).0, "UNKNOWN");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &sdk_init(), NO_PROTO).0, "PASS");
+        assert_eq!(verdict_b1(Some(&json!({"subtype": "initialize"})), Some(true), true, &good, &sdk_init(), NO_PROTO).0, "FAIL", "not attached");
+        assert_eq!(verdict_b1(None, Some(true), true, &good, &sdk_init(), NO_PROTO).0, "FAIL");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(false), true, &good, &sdk_init(), NO_PROTO).0, "FAIL", "an error answer");
+        assert_eq!(verdict_b1(Some(&hub_init()), None, true, &good, &sdk_init(), NO_PROTO).0, "FAIL", "no answer");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), false, &good, &sdk_init(), NO_PROTO).0, "FAIL", "never ready");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("tools/list", Some(true)), ("initialize", Some(true))]), &sdk_init(), NO_PROTO).0, "FAIL", "out of order");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("initialize", Some(true)), ("tools/list", Some(false))]), &sdk_init(), NO_PROTO).0, "FAIL", "tools/list refused");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &hs(&[("initialize", None), ("tools/list", Some(true))]), &sdk_init(), NO_PROTO).0, "FAIL", "initialize unanswered");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &[], &sdk_init(), NO_PROTO).0, "FAIL", "no handshake");
+        // the system/init label of the lone hub is printed, not judged
+        let stdio = vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: Some("dynamic".into()), ..FerrumEntry::default() }] }];
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &stdio, NO_PROTO).0, "PASS", "the hub labelled dynamic (2.1.337)");
+        let unsourced = vec![InitMsg { stage: 1, ferrum: vec![FerrumEntry { status: Some("connected".into()), source: None, ..FerrumEntry::default() }] }];
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &unsourced, NO_PROTO).0, "PASS", "no source field");
+        let entry = |status: &str, source: Option<&str>| FerrumEntry { status: Some(status.into()), source: source.map(str::to_string), ..FerrumEntry::default() };
+        let one = |status: &str, source: Option<&str>| InitMsg { stage: 1, ferrum: vec![entry(status, source)] };
+        let two = vec![InitMsg { stage: 1, ferrum: vec![entry("connected", Some("sdk")), entry("connected", Some("dynamic"))] }];
+        let (v, d) = verdict_b1(Some(&hub_init()), Some(true), true, &good, &two, NO_PROTO);
+        assert_eq!(v, "FAIL", "two ferrum entries where only the hub was launched");
+        assert!(d.contains("2 ferrum entries"), "{d}");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &[one("failed", Some("sdk"))], NO_PROTO).0, "FAIL", "failed");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &[one("connected", Some("user"))], NO_PROTO).0, "FAIL", "a source the launch does not create");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &[InitMsg { stage: 1, ferrum: vec![] }], NO_PROTO).0, "FAIL", "no ferrum");
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &[], NO_PROTO).0, "FAIL", "no system/init");
+        // a turn-3 init is not judged
+        assert_eq!(verdict_b1(Some(&hub_init()), Some(true), true, &good, &[one("connected", Some("sdk")), InitMsg { stage: 3, ferrum: vec![] }], NO_PROTO).0, "PASS");
+    }
+
+    /// The protocol version the CLI asked for and the one the hub answered are shown; a CLI
+    /// that stops after a downgraded answer is a FAIL that says so.
+    #[test]
+    fn b1_shows_the_protocol_versions_and_names_a_refused_downgrade() {
+        let good = hs(&[("initialize", Some(true)), ("notifications/initialized", Some(true)), ("tools/list", Some(true))]);
+        let (v, d) = verdict_b1(Some(&hub_init()), Some(true), true, &good, &sdk_init(), (Some("2025-11-25"), Some("2025-06-18")));
+        assert_eq!(v, "PASS", "a downgrade the CLI took");
+        assert!(d.contains("protocolVersion asked 2025-11-25, answered 2025-06-18"), "{d}");
+        let stopped = hs(&[("initialize", Some(true))]);
+        let (v, d) = verdict_b1(Some(&hub_init()), Some(true), true, &stopped, &sdk_init(), (Some("2025-11-25"), Some("2025-06-18")));
+        assert_eq!(v, "FAIL");
+        assert!(d.contains("may have refused that version"), "{d}");
+        let (v, d) = verdict_b1(Some(&hub_init()), Some(true), true, &stopped, &sdk_init(), (Some("2025-06-18"), Some("2025-06-18")));
+        assert_eq!(v, "FAIL");
+        assert!(!d.contains("refused that version"), "the same version: another reason; {d}");
+    }
+
+    /// The capture records the version the CLI asked for and the one the bridge answered.
+    #[test]
+    fn the_capture_records_the_protocol_versions() {
+        let mut o = BridgeObs::default();
+        o.see(&json!({"child": 1, "out": {"type": "control_request", "request_id": "m1", "request": {"subtype": "mcp_message", "server_name": "ferrum", "message": {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}}}}));
+        o.see(&json!({"child": 1, "in": {"type": "control_response", "response": {"subtype": "success", "request_id": "m1", "response": {"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": "2025-06-18"}}}}}}));
+        assert_eq!(o.proto_asked.as_deref(), Some("2025-11-25"));
+        assert_eq!(o.proto_answered.as_deref(), Some("2025-06-18"));
     }
 
     #[test]
@@ -2245,5 +2649,67 @@ mod bridge_verdicts {
         assert!(unexpected_tools(&first, FIRST_TOOLS).is_empty());
         assert_eq!(unexpected_tools(&names(&["mcp__ferrum__fetch", "EnterWorktree"]), FIRST_TOOLS), names(&["mcp__ferrum__fetch", "EnterWorktree"]), "the first test allows only its own five tools");
         assert_eq!(unexpected_tools(&names(&["mcp__other__ping"]), FIRST_TOOLS), names(&["mcp__other__ping"]));
+    }
+
+    /// The built-in tools claude 2.1.337 offered in the first run, which aborted it.
+    const SEEN_2_1_337: &[&str] = &[
+        "CronCreate", "CronDelete", "CronList", "DesignSync", "EnterPlanMode", "ExitPlanMode", "ListAgents", "McpTaskCheck", "PublishPlugin", "PushNotification", "RemoteTrigger", "ReportFindings",
+        "ScheduleWakeup", "SendMessage", "ShareOnboardingGuide", "Workflow",
+    ];
+
+    /// Every tool of 2.1.337 is switched off; the allow lists did not grow; none of them (nor
+    /// an unknown name) gets past either abort, which prints where to add the names.
+    #[test]
+    fn the_tools_of_2_1_337_are_off_and_still_abort() {
+        for t in SEEN_2_1_337 {
+            assert!(OFF_TOOLS.contains(t), "{t} is switched off");
+        }
+        assert_eq!(FIRST_TOOLS, &["ToolSearch", "mcp__ferrum__ping", "mcp__ferrum__wait", "mcp__ferrum__echo", "mcp__ferrum__add", "mcp__ferrum__env_probe"], "the first allow list is unchanged");
+        assert_eq!(BRIDGE_TOOLS, &["ToolSearch", "mcp__ferrum__*"], "the bridge allow list is unchanged");
+        let mut seen = std::collections::HashSet::new();
+        for t in OFF_TOOLS {
+            assert!(seen.insert(*t), "{t} twice in OFF_TOOLS");
+            assert!(!t.is_empty() && !t.contains(',') && !t.contains(' '), "{t:?} is one name");
+            assert!(unexpected_tools(&[t.to_string()], FIRST_TOOLS).len() == 1 && unexpected_tools(&[t.to_string()], BRIDGE_TOOLS).len() == 1, "{t} switched off and allowed");
+        }
+        let mut offered: Vec<String> = SEEN_2_1_337.iter().map(|s| s.to_string()).collect();
+        offered.push("BrandNewTool".into());
+        for allowed in [FIRST_TOOLS, BRIDGE_TOOLS] {
+            for t in &offered {
+                let one = vec!["ToolSearch".to_string(), t.clone(), "mcp__ferrum__ping".to_string()];
+                assert_eq!(unexpected_tools(&one, allowed), vec![t.clone()], "{t} aborts");
+                assert!(tools_abort("L", &unexpected_tools(&one, allowed)).is_some(), "{t} aborts");
+            }
+            let mut all = offered.clone();
+            all.push("ToolSearch".into());
+            assert_eq!(unexpected_tools(&all, allowed), offered, "all of them at once");
+        }
+        assert_eq!(tools_abort("L", &[]), None, "nothing unexpected: no abort");
+        for p in ["L", "B"] {
+            let [abort, fix] = tools_abort(p, &["BrandNewTool".to_string()]).expect("an unexpected tool aborts");
+            assert_eq!(abort, format!("{p}-- ABORT unexpected tools offered: [\"BrandNewTool\"]"));
+            assert_eq!(fix, format!("{p}-- to fix: add these names to OFF_TOOLS in crates/ferrum-agent/tests/claude_live.rs"));
+        }
+    }
+
+    /// The launch both live tests make carries every `OFF_TOOLS` name in its `--disallowedTools`.
+    #[test]
+    fn the_live_launch_switches_every_off_tool_off() {
+        use ferrum_agent::bridge::claude::launch::CliFeatures;
+        let features = CliFeatures { detected: true, ..CliFeatures::default() };
+        let limits = live_limits();
+        assert_eq!(limits_refusal(&features, &limits), None);
+        let cwd = PathBuf::from("/w");
+        let plan = plan_launch(std::path::Path::new("/c"), &features, &limits, &LaunchFor { session_id: "11111111-2222-4333-8444-555555555555", resume: false, mode: Mode::Ask, model: None, cwd: &cwd, add_dirs: &[], append_system_prompt: None });
+        let args: Vec<String> = plan.spec.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        assert_eq!(args.iter().filter(|a| *a == "--disallowedTools").count(), 1);
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        let off: Vec<&str> = args[at + 1].split(',').collect();
+        assert_eq!(off, OFF_TOOLS, "every name, in order");
+        for t in SEEN_2_1_337 {
+            assert!(off.contains(t), "{t} reaches the launch");
+        }
+        assert!(!off.contains(&"ToolSearch"), "ToolSearch stays on");
     }
 }

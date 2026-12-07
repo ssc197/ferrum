@@ -3,10 +3,12 @@
 //! reach the app over `_ferrum/mcp` (`RuntimeEvent::McpRequest`) go to the vault service as
 //! `Command::HubCall`, answered with `AgentRuntime::answer_mcp`.
 //!
-//! * **Off unless verified.** [`attachment_enabled`] is `VAULT_HUB_VERIFIED`
-//! or the test override, which needs a debug build, scripted test
-//!   mode and `FERRUM_TEST_VAULT_HUB=1` together. It is checked where the bridge's `HubCell` is
-//!   filled ([`servers_for`], called at each connection's start) and again at every call.
+//! * **On because verified.** [`attachment_enabled`] is `VAULT_HUB_VERIFIED` (true since the
+//!   live check against claude 2.1.337),
+//!   except in a scripted run of a release build, which never attaches. There is no test
+//!   override any more (the flip removed `FERRUM_TEST_VAULT_HUB`). It is checked where the
+//!   bridge's `HubCell` is filled ([`servers_for`], called at each connection's start) and again
+//!   at every call, together with every other condition of [`why_not`].
 //! * **Claude Code only.** A custom ACP agent, Codex, an inline session and a routine get no
 //!   server; a message from any of them that reaches the app anyway is refused with a JSON-RPC
 //!   error and nothing goes to the service.
@@ -44,20 +46,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The test-only switch: honoured only in a debug build in scripted test mode.
-pub const TEST_OVERRIDE_ENV: &str = "FERRUM_TEST_VAULT_HUB";
-
-/// The rule, pure: verified (never in a scripted run of a release build), or (debug && test_mode && env == Some("1")).
-pub fn enabled(verified: bool, debug: bool, test_mode: bool, env: Option<&str>) -> bool {
-    // a release build driven by a script never attaches
-    (verified && (debug || !test_mode)) || (debug && test_mode && env == Some("1"))
+/// The rule, pure: verified, and never in a scripted run of a release build.
+/// `|| (debug && test_mode && env == Some("1"))`.)
+pub fn enabled(verified: bool, debug: bool, test_mode: bool) -> bool {
+    verified && (debug || !test_mode)
 }
 
-/// [`enabled`] for this window: `VAULT_HUB_VERIFIED`, this build, the command registry's
-/// scripted test mode and the variable [`TEST_OVERRIDE_ENV`].
+/// [`enabled`] for this window: `VAULT_HUB_VERIFIED`, this build and the command registry's
+/// scripted test mode. No environment variable is read.
 pub fn attachment_enabled(wb: &Workbench) -> bool {
-    let env = std::env::var(TEST_OVERRIDE_ENV).ok();
-    enabled(VAULT_HUB_VERIFIED, cfg!(debug_assertions), wb.commands.test_mode, env.as_deref())
+    enabled(VAULT_HUB_VERIFIED, cfg!(debug_assertions), wb.commands.test_mode)
 }
 
 /// The `ferrum` server handed to the bridge, built from `ferrum_vault::hub` so the bridge's own
@@ -1846,42 +1844,38 @@ mod tests {
     /// attachment is verified, and no OS key store.
     #[test]
     fn a_scripted_release_run_never_attaches_or_reads_the_key_store() {
-        assert!(!enabled(true, false, true, None) && !enabled(true, false, true, Some("1")));
-        assert!(enabled(true, false, false, None) && enabled(true, true, true, None));
+        assert!(!enabled(true, false, true));
+        assert!(enabled(true, false, false) && enabled(true, true, true));
         assert!(!crate::vault::os_keystore_allowed(true, false));
         assert!(crate::vault::os_keystore_allowed(false, false) && crate::vault::os_keystore_allowed(true, true));
     }
 
+    /// is removed.) Unverified never attaches, in any build or mode; verified attaches except in
+    /// a scripted run of a release build.
     #[test]
-    fn the_override_needs_debug_and_scripted_test_mode() {
+    fn only_verification_turns_it_on_and_a_scripted_release_run_never() {
         for verified in [false, true] {
             for debug in [false, true] {
                 for test_mode in [false, true] {
-                    for env in [Some("1"), None] {
-                        // A release build under --script never attaches
-                        let want = (verified && (debug || !test_mode)) || (debug && test_mode && env == Some("1"));
-                        assert_eq!(enabled(verified, debug, test_mode, env), want, "verified {verified}, debug {debug}, test mode {test_mode}, env {env:?}");
-                    }
+                    // A release build under --script never attaches
+                    let want = verified && (debug || !test_mode);
+                    assert_eq!(enabled(verified, debug, test_mode), want, "verified {verified}, debug {debug}, test mode {test_mode}");
                 }
             }
         }
-        // other values of the variable never turn it on
-        for v in ["0", "true", "yes", " 1", "1 ", ""] {
-            assert!(!enabled(false, true, true, Some(v)), "{v:?}");
-        }
+        // any variable can now: an unverified build never attaches)
+        assert!(!enabled(false, true, true) && !enabled(false, true, false) && !enabled(false, false, false));
     }
 
-    /// While the live check has not passed nothing is attached outside the
-    /// test switch; a release build never honours it.
+    /// flag false and the switch needed.)
     #[test]
-    fn unverified_attaches_only_under_the_test_switch() {
-        // (the commit that flips the constant, quoting the live check's PASS lines, changes this)
+    fn verified_attaches_in_every_window_except_a_scripted_release_run() {
         let verified = std::hint::black_box(VAULT_HUB_VERIFIED);
-        assert!(!verified, "flipped only by the commit that quotes the live check's PASS lines");
-        assert!(!enabled(verified, false, true, Some("1")), "a release build");
-        assert!(!enabled(verified, true, false, Some("1")), "an interactive debug window");
-        assert!(!enabled(verified, true, true, None));
-        assert!(enabled(verified, true, true, Some("1")));
+        assert!(verified, "set by the commit that quotes the live check's PASS lines");
+        assert!(!enabled(verified, false, true), "a scripted run of a release build");
+        assert!(enabled(verified, false, false), "a release build, interactive");
+        assert!(enabled(verified, true, false), "an interactive debug window");
+        assert!(enabled(verified, true, true), "a debug build in scripted test mode, no variable");
     }
 
     #[test]
@@ -1920,6 +1914,7 @@ mod tests {
             treated_as_read: false,
             auth_fact: "zz-card-auth".into(),
             reason: Some("zz-card-reason".into()),
+            added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
         }
     }

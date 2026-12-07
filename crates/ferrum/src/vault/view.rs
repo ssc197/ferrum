@@ -13,7 +13,7 @@ use crate::menu::MenuEntry;
 use crate::view_kit;
 use crate::workbench::Workbench;
 use ferrum_vault::filter::Filter;
-use ferrum_vault::model::{Auth, Instance, Reads, Reference, Template};
+use ferrum_vault::model::{Auth, FolderState, Folders, Instance, Reads, Reference, Template};
 use ferrum_vault::service::Snapshot;
 use ferrum_gfx::{Color, Cx, FontId, Key, Modifiers, Point, Rect, Scene};
 use serde_json::{Value, json};
@@ -113,8 +113,10 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
     super::st(wb).tree.select_request.take()
 }
 
-/// A template's details while Claude Code's attachment is off (`VAULT_HUB_VERIFIED` false and
-pub const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet: Claude Code's attachment is not verified.";
+/// A template's details while Claude Code's attachment is off in the whole run: since the
+/// attachment was verified only a scripted run of a release build.
+/// Claude Code's attachment is not verified.", no longer true of any build.)
+pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a scripted run of a release build.";
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
 
@@ -134,6 +136,7 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut out = if let Some(name) = key.strip_prefix("t:") {
         let mut d = template_details(snap, name);
+        d.extend(reads_lines(snap, super::folder_key(wb).as_deref(), name));
         let state = super::actions::switch_state(wb);
         if state != super::actions::SwitchState::Enabled {
             d.push(state.reason().to_string());
@@ -143,7 +146,7 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         }
         // why agents cannot use it in this window (the switch still works)
         if !super::hub::attachment_enabled(wb) {
-            d.push(NOT_VERIFIED.to_string());
+            d.push(NOT_ATTACHED_IN_RUN.to_string());
         }
         if !super::hub::safe_launch(wb) {
             d.push(NEEDS_SAFE_LAUNCH.to_string());
@@ -199,6 +202,44 @@ fn template_details(snap: &Snapshot, name: &str) -> Vec<String> {
     }
     if snap.connections.instances_of(name).next().is_none() {
         out.push(NO_INSTANCE_YET.to_string());
+    }
+    out
+}
+
+/// Which reads of template `name` run without a card in `folder` where it is on
+/// each line saying which of the two rules it is: an environment's own `reads: allow`
+/// (every instance, those added later too), or a reads grant given on a card in this folder, which
+/// covers the instances it was given for ("Reads of tst allowed without asking: 12 of 14 instances
+/// (2 added later ask first)", counted over the instances the view lists; the list is the sealed
+/// copy's, `Snapshot.covered`).
+fn reads_lines(snap: &Snapshot, folder: Option<&str>, name: &str) -> Vec<String> {
+    let (Some(t), Some(folder)) = (snap.connections.template(name), folder) else { return Vec::new() };
+    if !snap.folders.is_on(folder, name) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = t
+        .environments
+        .iter()
+        .filter(|e| e.reads == Reads::Allow && !e.protected)
+        .map(|e| format!("Reads of {} allowed without asking by the environment's own rule: every instance, added later too", e.name))
+        .collect();
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+    for (pattern, refs) in snap.covered.get(folder).into_iter().flatten() {
+        if pattern.split('/').next() != Some(name) {
+            continue;
+        }
+        // the grant's own matching rule (`Folders::read_grant`)
+        let mut one = Folders::default();
+        one.0.insert(String::new(), FolderState { reads: [(pattern.clone(), Reads::Allow)].into(), ..Default::default() });
+        let matching: Vec<String> = snap.connections.instances_of(name).map(Instance::reference).filter(|r| one.read_grant("", r) == Some(Reads::Allow)).map(|r| r.to_string()).collect();
+        let covered = matching.iter().filter(|r| refs.contains(*r)).count();
+        let later = matching.len() - covered;
+        let env = pattern.rsplit('/').next().unwrap_or_default();
+        let mut line = format!("Reads of {env} allowed without asking: {covered} of {} {}", matching.len(), plural(matching.len(), "instance", "instances"));
+        if later > 0 {
+            line.push_str(&format!(" ({later} added later {})", plural(later, "asks first", "ask first")));
+        }
+        out.push(line);
     }
     out
 }
@@ -907,6 +948,36 @@ mod tests {
         assert_eq!(accessible_name(&row(CKind::Project, "catalog", "! 1 without keys", Some((2, 3))), false), "catalog, 2 of 3 environments with keys, 1 without keys");
         assert_eq!(accessible_name(&row(CKind::Project, "catalog", "", Some((3, 3))), true), "catalog, 3 of 3 shown");
         assert_eq!(accessible_name(&row(CKind::Environment, "prod", "protected \u{b7} not tested", None), false), "prod, protected, not tested");
+    }
+
+    /// The template's details say which reads run without a card in this
+    /// folder and by which rule: the environment's own (every instance, added later too), or the
+    /// reads grant, counted over the instances it was given for.
+    #[test]
+    fn the_details_say_which_reads_run_without_a_card_and_why() {
+        let t: Template = serde_json::from_value(json!({"name": "catalogs", "base_url": "https://api.example/p/{project}/{env}", "has_projects": true, "environments": [{"name": "stage", "reads": "allow"}, {"name": "tst"}, {"name": "prod", "protected": true, "reads": "allow"}], "auth": {"scheme": "none"}})).unwrap();
+        let mut c = ferrum_vault::model::Connections::default();
+        c.add_template(t).unwrap();
+        for p in ["a", "b", "c", "d"] {
+            for e in ["stage", "tst"] {
+                c.upsert_instance(Instance::new(&Reference::parse(&format!("catalogs/{p}/{e}")).unwrap())).unwrap();
+            }
+        }
+        let mut folders = Folders::default();
+        folders.set_on("/w", "catalogs", true);
+        folders.set_read_grant("/w", "catalogs/*/tst").unwrap();
+        let covered = [("/w".to_string(), [("catalogs/*/tst".to_string(), ["catalogs/a/tst", "catalogs/b/tst"].iter().map(|s| s.to_string()).collect())].into())].into();
+        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() };
+        assert_eq!(reads_lines(&snap, Some("/w"), "catalogs"), ["Reads of stage allowed without asking by the environment's own rule: every instance, added later too", "Reads of tst allowed without asking: 2 of 4 instances (2 added later ask first)"]);
+        // all covered: no "added later"; another folder, or none: nothing
+        let mut all = snap.clone();
+        all.covered.get_mut("/w").unwrap().get_mut("catalogs/*/tst").unwrap().extend(["catalogs/c/tst".to_string(), "catalogs/d/tst".to_string()]);
+        assert_eq!(reads_lines(&all, Some("/w"), "catalogs")[1], "Reads of tst allowed without asking: 4 of 4 instances");
+        let mut one = snap.clone();
+        one.covered.get_mut("/w").unwrap().get_mut("catalogs/*/tst").unwrap().insert("catalogs/c/tst".to_string());
+        assert_eq!(reads_lines(&one, Some("/w"), "catalogs")[1], "Reads of tst allowed without asking: 3 of 4 instances (1 added later asks first)");
+        assert!(reads_lines(&snap, Some("/v"), "catalogs").is_empty());
+        assert!(reads_lines(&snap, None, "catalogs").is_empty());
     }
 
     #[test]
