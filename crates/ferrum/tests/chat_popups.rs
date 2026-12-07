@@ -173,18 +173,28 @@ fn stop_under(st: &Value, popup: [f64; 4]) -> [f64; 4] {
     st["agent"]["view"]["acts"].as_array().unwrap().iter().filter(|a| a["act"] == "Stop").map(|a| rect(&a["rect"])).find(|r| r[2] > 40.0 && hits(*r, popup)).unwrap_or_else(|| panic!("no run-control Stop under the popup {popup:?}"))
 }
 
+/// The long conversation scrolled to its end. A permission card that is on screen HOLDS the
+/// scroll (new output never moves it, see `paint_transcript`), and the text above the card is
+/// laid out in budgeted frames: where the scroll stood when the card first showed depended on how
+/// many frames the machine had managed by then, so the card could end up anywhere (under load:
+/// below the message box). Wait until all the text is laid out, then scroll to the end (the
+/// wheel sets the position itself): the card is then always right above the message box.
+fn long_at_the_end() -> String {
+    format!("{}wait-for 20000 /agent/chatBehind == 0\nscroll-at /rects/aux 100000\nsettle\n", long_setup())
+}
+
 #[test]
 fn a_click_on_the_popup_row_accepts_it_and_presses_nothing_under_it() {
     let e = long_env();
-    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}", long_setup()), (900, 720), 1.0);
+    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}", long_at_the_end()), (900, 720), 1.0);
     let sl = slash_state(&st);
     let rows = sl["rows"].as_array().unwrap();
-    let name = sl["items"][1]["name"].as_str().unwrap().to_string();
-    let r1 = rect(&rows[1]["rect"]);
-    // the card's Allow lies under the second row: the popup takes the click
-    let allow = st["agent"]["view"]["acts"].as_array().unwrap().iter().find(|a| a["act"].as_str().unwrap().contains("AllowOnce")).map(|a| rect(&a["rect"])).unwrap();
-    assert!(hits(allow, r1), "Allow {allow:?} lies under the row {r1:?}");
-    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}click {}\nsettle\nwait 400\n", long_setup(), centre(r1)), (900, 720), 1.0);
+    // the card's Allow lies under one of the popup's rows: the popup takes the click there
+    let allow = st["agent"]["view"]["acts"].as_array().unwrap().iter().find(|a| a["act"].as_str().unwrap().contains("AllowOnce")).map(|a| rect(&a["rect"])).unwrap_or_else(|| panic!("no Allow button: {}", st["agent"]["view"]["acts"]));
+    let k = rows.iter().position(|r| hits(allow, rect(&r["rect"]))).unwrap_or_else(|| panic!("Allow {allow:?} lies under no row of the popup {rows:?}"));
+    let name = sl["items"][k]["name"].as_str().unwrap().to_string();
+    let r1 = rect(&rows[k]["rect"]);
+    let (st, _) = go(&e, &format!("{}{TYPE_SLASH}click {}\nsettle\nwait 400\n", long_at_the_end(), centre(r1)), (900, 720), 1.0);
     assert_eq!(st["agent"]["view"]["input"], format!("/{name} "), "the row was accepted");
     assert!(slash_state(&st)["rect"].is_null(), "the popup closed");
     assert!(card_waits(&st), "the card under the row was not pressed: {}", st["agent"]["cards"]);
