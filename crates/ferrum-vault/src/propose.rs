@@ -65,7 +65,7 @@ pub const TAKEN: &str = "Ferrum took the proposal. It shows the user at most one
 
 /// Hosts that receive requests for anyone (request catchers, tunnels, echo services): a
 /// proposal for one of them or a name under it is refused. Not complete.
-pub const CATCHER_HOSTS: [&str; 38] = [
+pub const CATCHER_HOSTS: [&str; 39] = [
     "webhook.site",
     "requestbin.com",
     "requestbin.net",
@@ -104,6 +104,8 @@ pub const CATCHER_HOSTS: [&str; 38] = [
     "postb.in",
     "ptsv3.com",
     "httpbun.com",
+    // a tunnel: its owner receives the requests
+    "devtunnels.ms",
 ];
 
 /// Endings under which a provider gives a name to anyone (the host facts). **Never
@@ -138,7 +140,6 @@ pub const SHARED_SUFFIXES: &[&str] = &[
     "gitlab.io",
     "supabase.co",
     "deno.dev",
-    "devtunnels.ms",
     "replit.app",
     "repl.co",
     "glitch.me",
@@ -315,7 +316,7 @@ pub fn check(args: &Map<String, Value>) -> Result<Checked, Refused> {
     if too_large(args) {
         return Err(Refused::TooLarge);
     }
-    members(args)?;
+    credential_members(args)?;
     for (k, v) in args {
         // the address is judged by its labels and segments, as a paste's is (a host whole is
         // no key)
@@ -323,6 +324,9 @@ pub fn check(args: &Map<String, Value>) -> Result<Checked, Refused> {
             return Err(Refused::HoldsKey);
         }
     }
+    // after the key scan: a key's shape under an unknown member is the key's refusal (and
+    // notice); an unknown member with an ordinary value is the plain one
+    members(args)?;
     for (k, v) in args {
         if !all_words(v, 3) {
             return Err(if k == "address" && authority_unclean(v) { Refused::Host } else { refusal_of(k) });
@@ -406,18 +410,28 @@ fn too_large(args: &Map<String, Value>) -> bool {
     serde_json::to_writer(Budget(MAX_ARGS_BYTES), args).is_err()
 }
 
-/// The member names: one named like a credential (or with a key's shape) is
-/// [`Refused::HoldsKey`]; another unknown one, or one of another `sent_as`, is
-/// [`Refused::Members`]. The example's own members likewise.
+/// A member named like a credential (or with a key's shape) is [`Refused::HoldsKey`];
+/// the example's own members likewise.
+fn credential_members(args: &Map<String, Value>) -> Result<(), Refused> {
+    let example = match args.get("example") {
+        Some(Value::Object(e)) => e.keys().filter(|k| !EXAMPLE_MEMBERS.contains(&k.as_str())).collect(),
+        _ => Vec::new(),
+    };
+    let mut unknown = args.keys().filter(|k| !MEMBERS.contains(&k.as_str())).chain(example);
+    if unknown.any(|k| credential_named(k)) {
+        return Err(Refused::HoldsKey);
+    }
+    Ok(())
+}
+
+/// The member names, after [`credential_members`] and the key scan: another unknown one, or
+/// one of another `sent_as`, is [`Refused::Members`]. The example's own members likewise.
 fn members(args: &Map<String, Value>) -> Result<(), Refused> {
     let example: Vec<&String> = match args.get("example") {
         Some(Value::Object(e)) => e.keys().filter(|k| !EXAMPLE_MEMBERS.contains(&k.as_str())).collect(),
         _ => Vec::new(),
     };
     let unknown: Vec<&String> = args.keys().filter(|k| !MEMBERS.contains(&k.as_str())).chain(example).collect();
-    if unknown.iter().any(|k| credential_named(k)) {
-        return Err(Refused::HoldsKey);
-    }
     if !unknown.is_empty() {
         return Err(Refused::Members);
     }
@@ -572,7 +586,7 @@ fn port_of(p: &str) -> Option<u16> {
 }
 
 /// A lower-case ASCII host name: 2 to [`MAX_HOST_LABELS`] labels of `[a-z0-9-]`, none empty,
-/// none starting or ending with `-`, none starting `xn--`, the last not all digits.
+/// none starting or ending with `-`, none starting `xn--`, the last not all digits and not `localhost`.
 fn host_name(host: &str) -> bool {
     let labels = host.split('.');
     let count = labels.clone().count();
@@ -585,7 +599,9 @@ fn host_name(host: &str) -> bool {
             && !l.starts_with("xn--")
     };
     let last_numeric = host.rsplit('.').next().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()));
-    (2..=MAX_HOST_LABELS).contains(&count) && labels.clone().all(label_ok) && !last_numeric
+    // `localhost` and every name under it is the machine itself (RFC 6761)
+    let loopback = host.rsplit('.').next() == Some("localhost");
+    (2..=MAX_HOST_LABELS).contains(&count) && labels.clone().all(label_ok) && !last_numeric && !loopback
 }
 
 /// A byte of a prefix or example path segment: `[A-Za-z0-9._~-]`.
@@ -767,6 +783,18 @@ fn write_curl(c: &Checked) -> Option<String> {
     Some(format!("curl -X {method} '{url}' {}", flags.join(" ")))
 }
 
+/// The parser's further key is a key (the user's notice) unless a fact has no key's shape and
+/// the proposal without its version headers has no further key: then a version header's long
+/// value (20 bytes or more with `=` or `,`) alone tripped the parser, an ordinary long word.
+fn holds_key(c: &Checked) -> bool {
+    let shaped = |t: &str| key_shaped(t, true);
+    if shaped(&c.name) || shaped(&c.prefix) || c.user_name.as_deref().is_some_and(shaped) || c.example.as_deref().is_some_and(shaped) || c.fixed_headers.iter().any(|(n, v)| shaped(n) || shaped(v)) {
+        return true;
+    }
+    let bare = Checked { fixed_headers: Vec::new(), ..c.clone() };
+    c.fixed_headers.is_empty() || !matches!(curl::parse(&as_curl(&bare)), Ok(p) if !p.more_keys)
+}
+
 /// [`curl::parse`] of [`as_curl`] must give back exactly the proposed facts: the origin, the
 /// scheme (field names included), the one key, the plain user name, the version headers, no
 /// further key, no dropped header, no key in the path, and (when one was proposed) the
@@ -782,7 +810,10 @@ fn parse_back(c: &Checked) -> Result<(), Refused> {
         }
     };
     if p.more_keys {
-        return Err(Refused::HoldsKey);
+        // The user's key notice only for what looks like a key: a key's shape in a fact,
+        // or a query name that names a credential. Another trip (a version header's long value
+        // with `=` or `,`) is an ordinary long word.
+        return Err(if holds_key(c) { Refused::HoldsKey } else { Refused::LooksLong });
     }
     if p.path_key {
         return Err(Refused::LooksLong);

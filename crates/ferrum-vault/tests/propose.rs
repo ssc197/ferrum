@@ -540,7 +540,9 @@ fn a_host_over_80_bytes_or_six_labels_is_refused() {
 
 #[test]
 fn a_webhook_or_a_request_catcher_host_is_refused() {
-    assert_eq!(CATCHER_HOSTS.len(), 38);
+    // 38 became 39 (`devtunnels.ms` moved here from the shared endings: a tunnel is a catcher)
+    assert_eq!(CATCHER_HOSTS.len(), 39);
+    assert!(CATCHER_HOSTS.contains(&"devtunnels.ms") && !SHARED_SUFFIXES.contains(&"devtunnels.ms"));
     for h in CATCHER_HOSTS {
         assert_eq!(refused(&bearer_at(&format!("https://{h}"))), Refused::CatcherHost, "{h}");
         assert_eq!(refused(&bearer_at(&format!("https://abc.{h}/x"))), Refused::CatcherHost, "under {h}");
@@ -709,6 +711,8 @@ fn accepted() -> Vec<Value> {
         without(&header_proposal(), "version_headers"),
         bearer_at(a),
         bearer_at("https://api.example.com:8443/v1/x"),
+        // a long host with digits: judged by its labels, not whole
+        bearer_at("https://ec2-54-12-34-56.compute-1.example.com"),
         bearer_at(ADDRESS),
         json!({"name": "orders", "address": a, "sent_as": "basic", "user_name": "svc.reader@example.com", "example": {"method": "GET", "path": "/v1/orders", "query_names": ["page", "page_size"]}}),
         json!({"name": "orders", "address": a, "sent_as": "basic_user", "version_headers": {"Stripe-Version": "2024-06-20"}}),
@@ -781,7 +785,9 @@ fn what_a_paste_would_refuse_or_drop_the_check_refuses() {
     corpus.push(("discord's webhooks".into(), json!({"name": "orders", "address": "https://discord.com/api", "sent_as": "bearer", "example": {"method": "POST", "path": "/webhooks/x"}}), Refused::LooksLong));
     corpus.push(("outlook's webhook".into(), json!({"name": "orders", "address": "https://outlook.office.com", "sent_as": "bearer", "example": {"method": "POST", "path": "/webhook/x"}}), Refused::LooksLong));
     // a fixed header's value the parser takes for a key (20 bytes or more with `=` or `,`)
-    corpus.push(("a long openai-beta value".into(), with(&header_proposal(), "version_headers", json!({"openai-beta": "assistants=v2,realtime=v1"})), Refused::HoldsKey));
+    // This was pinned as HoldsKey; the value is no key's shape, so it is refused
+    // (the parser takes it for a key) without the user's key notice
+    corpus.push(("a long openai-beta value".into(), with(&header_proposal(), "version_headers", json!({"openai-beta": "assistants=v2,realtime=v1"})), Refused::LooksLong));
     // a host label the parser takes for a key
     corpus.push(("a long host label".into(), bearer_at("https://abc123def456.example.com"), Refused::Address));
     for (what, v, want) in corpus {
@@ -989,7 +995,8 @@ fn close_hosts_and_close_names_are_found_and_plain_different_ones_are_not() {
 fn a_shared_suffix_is_named_and_never_refused() {
     let c = ok(&header_proposal());
     assert_eq!(propose::shared_suffix(c.host()), Some("cloudapp.azure.com"));
-    assert!(SHARED_SUFFIXES.len() >= 38);
+    // 38 became 37 (`devtunnels.ms` moved to the catcher list)
+    assert!(SHARED_SUFFIXES.len() >= 37);
     for s in SHARED_SUFFIXES {
         let host = format!("tenant.{s}");
         let checked = ok(&bearer_at(&format!("https://{host}/v1")));
@@ -1018,5 +1025,65 @@ fn hosts_with_the_same_ending_are_found() {
     }
     for (a, b) in [("api.example.com", "api.example.com"), ("a.com", "b.com"), ("api.example.com", "api.example.org"), ("example.com", "notexample.com")] {
         assert!(!propose::same_ending(a, b), "{a} {b}");
+    }
+}
+
+#[test]
+fn a_name_the_url_crate_reads_as_an_ip_is_refused_as_a_host() {
+    // These pass the host-name rule (the last label is not all digits) and are
+    // refused only because the parsed host differs from the written one
+    for a in [
+        "https://1.0x7f",
+        "https://127.0.0.0x1",
+        "https://0x7f.0x0.0x0.0x1",
+        "https://127.0.0.0X1",
+        "https://0x7f.0.0.1",
+        "https://127.0.0.01",
+        "https://10.0.0.0x1:8443/v1",
+        "https://1.2.3.0xff",
+    ] {
+        assert_eq!(refused(&bearer_at(a)), Refused::Host, "{a}");
+    }
+    // not an IP the url crate reads, and refused anyway (as an address it cannot parse)
+    assert_eq!(refused(&bearer_at("https://example.0x1")), Refused::Address);
+}
+
+#[test]
+fn a_localhost_name_is_refused_as_a_host() {
+    // (names such as 127.0.0.1.nip.io are not refused here)
+    for a in ["https://api.localhost", "https://API.LocalHost", "https://a.b.localhost:8443/v1", "https://x.localhost/v1", "https://api.localhost."] {
+        assert_eq!(refused(&bearer_at(a)), Refused::Host, "{a}");
+    }
+    ok(&bearer_at("https://api.localhosts.example.com"));
+    ok(&bearer_at("https://localhost.example.com"));
+}
+
+#[test]
+fn the_key_notice_is_given_only_for_what_looks_like_a_key() {
+    // A key's shape under any member name, known or unknown, and under none
+    let key = "sk-zq7canary";
+    for m in ["notes", "reason", "title", "123"] {
+        let r = refused(&with(&header_proposal(), m, json!(key)));
+        assert_eq!(r, Refused::HoldsKey, "unknown member {m:?} with a key's shape");
+        assert!(r.key_notice(), "{m:?}");
+        assert_eq!(r.sentence(), KEY_SENTENCE);
+    }
+    let r = refused(&with(&header_proposal(), "notes", json!({"a": [key]})));
+    assert_eq!(r, Refused::HoldsKey, "a key's shape nested in an unknown member");
+    let r = refused(&with(&header_proposal(), "example.notes", json!(key)));
+    assert_eq!(r, Refused::HoldsKey, "an unknown example member");
+    // an ordinary value under an unknown member: the plain refusal, no notice
+    for m in ["notes", "reason", "title"] {
+        let r = refused(&with(&header_proposal(), m, json!("Use this host")));
+        assert_eq!(r, Refused::Members, "{m:?}");
+        assert!(!r.key_notice(), "{m:?}: an ordinary value tells the user nothing");
+    }
+    // a valid multi-value header is no key
+    let r = refused(&with(&header_proposal(), "version_headers", json!({"openai-beta": "assistants=v2,realtime=v1"})));
+    assert!(!r.key_notice(), "a multi-value header is not a key: {r:?}");
+    // the answer never echoes the value
+    for m in ["notes", "reason"] {
+        let r = refused(&with(&header_proposal(), m, json!(key)));
+        assert!(!r.sentence().contains(NEEDLE) && !format!("{r:?}").contains(NEEDLE) && !r.to_string().contains(NEEDLE));
     }
 }
