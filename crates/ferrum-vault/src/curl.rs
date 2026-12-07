@@ -835,7 +835,7 @@ const WEBHOOK_HOSTS: [(&str, &str); 8] = [
     ("outlook.office.com", "/webhook"),
 ];
 
-fn webhook(host: &str, path: &str) -> bool {
+pub(crate) fn webhook(host: &str, path: &str) -> bool {
     WEBHOOK_HOSTS.iter().any(|(h, p)| {
         let on_host = host == *h || host.strip_suffix(h).is_some_and(|r| r.ends_with('.'));
         let under = p.is_empty() || path == *p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
@@ -846,14 +846,14 @@ fn webhook(host: &str, path: &str) -> bool {
 /// Headers kept as fixed headers (plain, agents see them): names ending in `-version`, and
 /// `openai-beta`. Every other header that is no credential is dropped and said
 /// (`dropped_headers`).
-fn allow_listed(lower: &str) -> bool {
+pub(crate) fn allow_listed(lower: &str) -> bool {
     lower.ends_with("-version") || lower == "openai-beta"
 }
 
 /// An allow-listed header's value: a date (`YYYY-MM-DD`, optionally `-preview` / `.preview`:
 /// a `-` or `.` and 1 to 10 letters) or a version (`v`, digits and dots, at most 16); for
 /// `openai-beta`, `word=v<digits>` items joined by `,`.
-fn version_value(lower: &str, value: &str) -> bool {
+pub(crate) fn version_value(lower: &str, value: &str) -> bool {
     if lower == "openai-beta" {
         return value.split(',').all(|item| {
             item.trim().split_once('=').is_some_and(|(w, v)| {
@@ -894,7 +894,7 @@ fn scheme_split(value: &str) -> Option<(&str, &str)> {
 }
 
 /// A prefix word that is plain in the scheme: letters and `-`, 1 to 16.
-fn prefix_word_ok(w: &str) -> bool {
+pub(crate) fn prefix_word_ok(w: &str) -> bool {
     !w.is_empty() && w.len() <= 16 && w.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
 }
 
@@ -902,7 +902,7 @@ fn prefix_word_ok(w: &str) -> bool {
 /// bytes of any kind, may be a key.
 /// Stricter than the ruling where the ruling's 12 lets a short token through: 8 or more bytes
 /// with a letter and two separate runs of digits (`ab7cdef1x`; `service1` and `ord123abc` pass).
-fn piece_suspicious(p: &str) -> bool {
+pub(crate) fn piece_suspicious(p: &str) -> bool {
     let letter = p.bytes().any(|b| b.is_ascii_alphabetic());
     let digit_runs = p.as_bytes().windows(2).filter(|w| matches!(w, [a, b] if !a.is_ascii_digit() && b.is_ascii_digit())).count()
         .saturating_add(usize::from(p.bytes().next().is_some_and(|b| b.is_ascii_digit())));
@@ -954,7 +954,7 @@ fn dropped_header(lower: &str) -> bool {
 }
 
 /// A header Ferrum can send a key in (the template's rule).
-fn storable_header(name: &str) -> bool {
+pub(crate) fn storable_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     model::check_header_name(name).is_ok()
         && !matches!(lower.as_str(), "host" | "content-length" | "transfer-encoding" | "connection" | "cookie")

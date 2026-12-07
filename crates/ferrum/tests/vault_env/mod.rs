@@ -240,6 +240,29 @@ pub fn quick_key(e: &Env, origin: &str, name: &str, key: &str) {
     vault.apply_sealed(Vec::new(), Some(copy)).expect("the vault write");
 }
 
+/// The arguments an agent sends to propose
+/// a kind of key, `name` at `<origin>/public/v1`, sent as an `api-key` header, with
+/// one version header and an example. `origin` is `https://<host name>`: a proposal takes no
+/// other (the fake server's `http://127.0.0.1:<port>` is refused by `propose::check`).
+pub fn proposal(origin: &str, name: &str) -> serde_json::Map<String, Value> {
+    json!({
+        "name": name,
+        "address": format!("{origin}/public/v1"),
+        "sent_as": "header",
+        "header_name": "api-key",
+        "version_headers": {"api-version": "2024-02-01"},
+        "example": {"method": "GET", "path": "/runs", "query_names": ["changed_since", "limit"]}
+    })
+    .as_object()
+    .cloned()
+    .expect("a JSON object")
+}
+
+/// [`proposal`] as `propose::check` takes it (the form takes nothing else from an agent).
+pub fn checked_proposal(origin: &str, name: &str) -> ferrum_vault::propose::Checked {
+    ferrum_vault::propose::check(&proposal(origin, name)).unwrap_or_else(|r| panic!("the proposal fixture was refused: {r:?}"))
+}
+
 /// The test key store's directory a scripted run of the app uses by default under this
 /// config directory (on Windows; elsewhere the default is no store). Never the OS store.
 pub fn test_keystore_dir(e: &Env) -> PathBuf {

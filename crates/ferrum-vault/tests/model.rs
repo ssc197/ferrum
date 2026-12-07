@@ -443,3 +443,51 @@ fn a_basic_key_as_the_user_name_has_an_empty_password_field() {
     assert_eq!(old.secret_fields(), ["username", "password"]);
     old.validate().unwrap();
 }
+
+/// A key saved from an agent's proposal
+/// carries the mark `proposed` (the agent's kind, the date, whether a request was sent). A
+/// template without it writes no member at all, so a file of an older build reads and writes
+/// as before.
+#[test]
+fn the_proposed_mark_round_trips_and_is_left_out_when_absent() {
+    let t = loremapi();
+    assert_eq!(t.proposed, None, "an older file has no mark");
+    let j = serde_json::to_value(&t).unwrap();
+    assert!(j.get("proposed").is_none(), "no member written when there is no mark");
+    assert!(!t.extra.contains_key("proposed"));
+    let mut m = t.clone();
+    m.proposed = Some(Proposed { agent: Proposer::ClaudeCode, on: "2026-12-07".into(), used: false });
+    let j = serde_json::to_value(&m).unwrap();
+    assert_eq!(j["proposed"], serde_json::json!({"agent": "claude-code", "on": "2026-12-07", "used": false}));
+    let back: Template = serde_json::from_value(j).unwrap();
+    assert_eq!(back, m);
+    assert!(!back.extra.contains_key("proposed"), "the mark is a typed member, not an unknown one");
+    // `used` absent reads as false; Codex is written as `codex`
+    let mut j = serde_json::to_value(&t).unwrap();
+    j["proposed"] = serde_json::json!({"agent": "codex", "on": "2026-12-07"});
+    let back: Template = serde_json::from_value(j).unwrap();
+    assert_eq!(back.proposed, Some(Proposed { agent: Proposer::Codex, on: "2026-12-07".into(), used: false }));
+    // the member sits between `notes` and `openapi` in the written file
+    let text = serde_json::to_string(&m).unwrap();
+    let at = |k: &str| text.find(&format!("\"{k}\":")).unwrap();
+    assert!(at("notes") < at("proposed") && at("proposed") < at("openapi"), "{text}");
+}
+
+#[test]
+fn an_unknown_proposer_is_kept_as_other_and_has_no_label() {
+    let p: Proposed = serde_json::from_value(serde_json::json!({"agent": "some-new-agent", "on": "2026-12-07", "used": true})).unwrap();
+    assert_eq!(p.agent, Proposer::Other);
+    assert_eq!(p.agent.label(), None);
+    assert!(p.used);
+    assert_eq!(Proposer::ClaudeCode.label(), Some("Claude Code"));
+    assert_eq!(Proposer::Codex.label(), Some("Codex"));
+}
+
+#[test]
+fn a_mark_with_a_bad_date_has_no_date() {
+    let mark = |on: &str| Proposed { agent: Proposer::ClaudeCode, on: on.into(), used: false };
+    assert_eq!(mark("2026-12-07").date(), Some("2026-12-07"));
+    for bad in ["", "2026-12-7", "2026-12-07 ", " 2026-12-07", "2026/12/07", "2026-1a-07", "yesterday", "2026-12-07T10:00:00Z", "２０２６-12-07", "20261207xx"] {
+        assert_eq!(mark(bad).date(), None, "{bad:?}");
+    }
+}

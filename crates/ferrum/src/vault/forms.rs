@@ -418,6 +418,7 @@ impl TemplateForm {
             test: None,
             limits: Limits::default(),
             notes: String::new(),
+            proposed: None,
             openapi: None,
             allow_http: false,
             allow_encoded_slash: false,

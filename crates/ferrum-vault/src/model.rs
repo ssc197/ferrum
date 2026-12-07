@@ -281,6 +281,7 @@ pub fn quick_template(name: &str, base_url: &str, auth: Auth, reads_allow: bool)
         test: None,
         limits: Limits::default(),
         notes: String::new(),
+        proposed: None,
         openapi: None,
         allow_http: false,
         allow_encoded_slash: false,
@@ -562,6 +563,11 @@ pub struct Template {
     pub limits: Limits,
     #[serde(default)]
     pub notes: String,
+    /// Set up from an agent's proposal: the agent's kind, the date
+    /// and whether a request of the key was sent. Absent in a file of an older build (none);
+    /// an older build keeps it in `extra` and seals without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed: Option<Proposed>,
     #[serde(default)]
     pub openapi: Option<OpenApiRef>,
     #[serde(default)]
@@ -581,6 +587,50 @@ pub struct Template {
     pub vars: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Which agent proposed a key: its kind only, never a chat's
+/// title. A kind this Ferrum does not know reads as [`Proposer::Other`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Proposer {
+    ClaudeCode,
+    Codex,
+    #[serde(other)]
+    Other,
+}
+
+impl Proposer {
+    /// "Claude Code", "Codex"; `None` for a kind Ferrum does not know (the UI then says "an
+    /// agent", never the stored text).
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Proposer::ClaudeCode => Some("Claude Code"),
+            Proposer::Codex => Some("Codex"),
+            Proposer::Other => None,
+        }
+    }
+}
+
+/// The mark of a template set up from an agent's proposal: the
+/// agent's kind, the day (`YYYY-MM-DD`) and whether a request of the key was ever sent (the
+/// service sets `used` with the first one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposed {
+    pub agent: Proposer,
+    pub on: String,
+    #[serde(default)]
+    pub used: bool,
+}
+
+impl Proposed {
+    /// The day, only when it is `YYYY-MM-DD` of digits (a mark edited outside is never shown
+    /// as its text).
+    pub fn date(&self) -> Option<&str> {
+        let b = self.on.as_bytes();
+        let ok = b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+        ok.then_some(self.on.as_str())
+    }
 }
 
 /// The light structural check of a base URL done here: scheme, a host, no whitespace or
