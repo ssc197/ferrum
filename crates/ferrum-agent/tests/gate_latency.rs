@@ -836,7 +836,7 @@ fn order_bound_in_key_and_count_stop() {
     let b = Bound { level: 1, last: Some("d04".into()) };
     // the listing fed to the walk in reverse (whatever the file system's own order): the
     // walk's order is name order all the same
-    let inv = project_config::walk_listing(&root, MAX_WALK, project_config::MAX_TIME, Some(&b), Duration::ZERO, &|v| v.reverse()); // Independent of the file system's order
+    let inv = project_config::walk_listing(&root, MAX_WALK, project_config::MAX_TIME, Some(&b), Duration::ZERO, &|v| v.sort_by_key(|e| std::cmp::Reverse(e.file_name()))); // a descending listing, whatever the file system's own order
     assert_eq!(instr(&inv), (0..5).map(|i| format!("d{i:02}/CLAUDE.md")).collect::<Vec<_>>(), "name order");
     // the same findings with two bounds: different keys
     let k = |b: Bound| project_config::scan_known(&root, &profile(), &project_config::walk_to(&root, MAX_WALK, project_config::MAX_TIME, Some(&b)));
@@ -936,9 +936,67 @@ fn a_complete_folder_over_the_cap_fails_closed() {
     let run = WalkCache::with_walker(Arc::new(|r: &Path, max: usize, t: Duration, l: Option<&Bound>| share_walk(r, max, t, l, 120)), project_config::REWALK_AFTER);
     run.seed_complete(&root);
     let c = run.scan(&root, &profile());
-    assert!(c.key.is_none() && c.walk_stopped.as_deref().is_some_and(|w| w.contains("stopped after looking at")), "{:?}", c.walk_stopped);
+    assert!(c.key.is_none() && c.walk_stopped.as_deref().is_some_and(|w| w.starts_with(project_config::GATE_TIMED_OUT)), "{:?}", c.walk_stopped); // the cap's note, so the check is "not sent, retry", never a consent dialog (A)
     assert_eq!(run.bound(&root), None, "never narrowed");
     assert!(!run.has(&root), "not stored: the next check walks again");
+    // the send path says the same (the refusal carries the cap's sentence)
+    let g = SpawnGate::new(root.clone(), profile()).with_walks(run.clone());
+    g.accept_for(Some([1; 32]), false, profile());
+    let e = g.peek().err().unwrap_or_default();
+    assert!(e.contains(project_config::GATE_TIMED_OUT), "{e}");
+    // two cap time-outs in a row: the folder falls back to the first-walk rules (a bound,
+    // stated, asked once) instead of being refused for ever
+    let again = run.scan(&root, &profile());
+    assert!(again.key.is_some() && again.searched.is_some(), "{:?}", again.walk_stopped);
+    assert!(run.bound(&root).is_some());
+}
+
+/// A forgotten walk without a bound (a folder searched completely in this
+/// run) over the cap gives the cap's sentence too, and is never narrowed (no seed: no
+/// fallback, however often).
+#[test]
+fn a_forgotten_complete_walk_over_the_cap_is_not_sent() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().to_path_buf();
+    monorepo_fixture(&root);
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = slow.clone();
+    let run = WalkCache::with_walker(Arc::new(move |r: &Path, max: usize, t: Duration, l: Option<&Bound>| share_walk(r, max, t, l, if s2.load(Ordering::SeqCst) { 120 } else { MAX_WALK })), project_config::REWALK_AFTER);
+    let complete = run.scan(&root, &profile());
+    assert!(complete.walk_stopped.is_none());
+    slow.store(true, Ordering::SeqCst);
+    for i in 0..3 {
+        run.forget(&root);
+        let c = run.scan(&root, &profile());
+        assert!(c.key.is_none() && c.walk_stopped.as_deref().is_some_and(|w| w.starts_with(project_config::GATE_TIMED_OUT)), "{i}: {:?}", c.walk_stopped);
+        assert_eq!(run.bound(&root), None, "{i}: never narrowed");
+    }
+}
+
+/// A nested instruction file that is itself a link is never resolved or
+/// opened before consent: stated as not followed, its link text in the key.
+#[cfg(unix)]
+#[test]
+fn a_linked_instruction_file_is_not_resolved() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().to_path_buf();
+    w(&root, "CLAUDE.md", "root\n");
+    let outside = tempfile::tempdir().unwrap();
+    w(outside.path(), "rules.md", "outside\n");
+    w(outside.path(), "other.md", "other\n");
+    w(&root, "pkg/x.rs", "x\n");
+    std::os::unix::fs::symlink(outside.path().join("rules.md"), root.join("pkg/CLAUDE.md")).unwrap();
+    std::os::unix::fs::symlink(root.join("gone/AGENTS.md"), root.join("pkg/AGENTS.md")).unwrap();
+    let inv = project_config::walk(&root, MAX_WALK, project_config::MAX_TIME);
+    assert!(inv.found.contains(&Found::Linked("pkg/CLAUDE.md".into())) && inv.found.contains(&Found::Linked("pkg/AGENTS.md".into())), "{:?}", inv.found);
+    assert!(instr(&inv).is_empty(), "{:?}", inv.found);
+    let a = project_config::scan(&root);
+    assert!(a.failures.is_empty() && a.key.is_some(), "not resolved (an outside target is not even refused): {:?}", a.failures);
+    let notes = a.unchecked_notes().join("\n");
+    assert!(notes.contains("pkg/CLAUDE.md -> ") && notes.contains("pkg/AGENTS.md -> "), "{notes}");
+    std::fs::remove_file(root.join("pkg/CLAUDE.md")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("other.md"), root.join("pkg/CLAUDE.md")).unwrap();
+    assert_ne!(project_config::scan(&root).key, a.key, "re-pointing it asks again");
 }
 
 /// One folder with more entries than the search has left (`!data`, sorted
