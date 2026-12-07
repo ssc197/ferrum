@@ -235,12 +235,9 @@ pub struct QuickForm {
     example: Option<String>,
     /// The line under the Address box after a paste, and whether it is a refusal.
     address_line: Option<(String, bool)>,
-    /// The Address box took typed white space or a curl word: wiped, and it takes no text until
-    /// the focus leaves it or Backspace is pressed in it.
-    latched: bool,
-    /// A key was found in a box as it was typed: the rest of that word goes to the Key box
-    /// (true) or nowhere (false), until white space, another key or the focus leaving.
-    divert: Option<(Field, bool)>,
+    /// A plain box that took a key or a command as typed text: wiped, and it stores no text
+    /// until the focus leaves it or Backspace is pressed in it (see [`Latch`]).
+    latch: Option<Latch>,
     /// The origin (lower case) the last paste read: the pasted headers and test belong to it.
     pasted_base: Option<String>,
     /// After a paste that kept an example or headers: Save waits until the block of what
@@ -248,6 +245,12 @@ pub struct QuickForm {
     unseen: bool,
     /// The next paint scrolls the body so that block starts at its top.
     scroll_to_block: bool,
+    /// The body's views (top, bottom) painted since the last paste, while `unseen`: Save waits
+    /// until every row of the block was inside one of them.
+    views: Vec<(f32, f32)>,
+    /// What the user must know of the last paste before Save (more keys, headers not kept, a
+    /// key in the path), repeated in the footer: the Address lines can be scrolled away.
+    notices: Vec<&'static str>,
     sent: Sent,
     /// The "Let agents in this folder use it" box as the user left it (it counts only while the
     /// folder's switch can be used).
@@ -287,11 +290,12 @@ impl QuickForm {
             pasted: None,
             example: None,
             address_line: None,
-            latched: false,
-            divert: None,
+            latch: None,
             pasted_base: None,
             unseen: false,
             scroll_to_block: false,
+            views: Vec::new(),
+            notices: Vec::new(),
             sent: Sent::Bearer,
             folder: true,
             reads: READS_DEFAULT,
@@ -380,8 +384,7 @@ impl QuickForm {
     fn set_focus(&mut self, f: Option<Field>) {
         if let Some(old) = self.focus.filter(|o| Some(*o) != f) {
             self.judge(old);
-            self.latched = false;
-            self.divert = None;
+            self.latch = None;
         }
         self.focus = f;
         self.armed = false;
@@ -454,11 +457,12 @@ impl QuickForm {
         }
     }
 
-    /// After an edit of the plain box `f` (`typed`: one character typed, not a paste), in the
-    /// event that made it. The Address box never holds white space or a curl word: it is wiped
-    /// and latched. Every box is judged at once (a key typed inside a sentence goes in that
-    /// event); a key found while typing diverts the rest of its word. Typed text never starts
-    /// a command read (only a one-event paste does).
+    /// After an edit of the plain box `f` (`typed`: text from a text event of any length, not
+    /// the clipboard), in the event that made it. The Address box never holds white space or
+    /// a curl word: it is wiped and latched with nothing to divert. Every box is judged at once
+    /// (a key typed inside a sentence goes in that event); a key found in typed text latches
+    /// the box, so the rest of the key never lands in it. Typed text never starts a command
+    /// read (only a one-event paste does).
     fn after_edit(&mut self, f: Field, typed: bool) {
         self.failure = None;
         if f == Field::Address {
@@ -470,7 +474,7 @@ impl QuickForm {
             let t = self.address.text();
             if t.trim().contains(char::is_whitespace) || curl::looks_like_curl(t) {
                 self.address.wipe();
-                self.latched = true;
+                self.latch = Some(Latch { field: f, to_key: false, ended: true });
                 self.address_line = Some((ADDRESS_LATCHED.to_string(), true));
                 return;
             }
@@ -478,7 +482,7 @@ impl QuickForm {
         if let Some(to_key) = self.judge(f)
             && typed
         {
-            self.divert = Some((f, to_key));
+            self.latch = Some(Latch { field: f, to_key, ended: false });
         }
     }
 
@@ -535,8 +539,9 @@ impl QuickForm {
         self.pasted_base = None;
         self.unseen = false;
         self.scroll_to_block = false;
-        self.latched = false;
-        self.divert = None;
+        self.views.clear();
+        self.notices.clear();
+        self.latch = None;
     }
 
     /// The parts of a read command, moved into the form; `p` is dropped (its key wiped) here.
@@ -583,6 +588,7 @@ impl QuickForm {
         self.headers = p.fixed_headers.clone();
         if p.path_key {
             said.push(PATH_KEY);
+            self.notices.push(PATH_KEY);
         } else {
             self.test = p.test.clone();
             if let Some(ex) = p.example.as_deref().and_then(example_line)
@@ -596,9 +602,11 @@ impl QuickForm {
         }
         if p.more_keys {
             said.push(MORE_KEYS);
+            self.notices.push(MORE_KEYS);
         }
         if p.dropped_headers {
             said.push(DROPPED_HEADERS);
+            self.notices.push(DROPPED_HEADERS);
         }
         self.address_line = Some((said.join(" "), false));
         // what agents can see is brought into view, and Save waits until it was
@@ -612,6 +620,8 @@ impl QuickForm {
         if i < self.headers.len() {
             self.headers.remove(i);
         }
+        // the rows below it moved: what was shown is judged again
+        self.views.clear();
         let next = if self.headers.is_empty() { Field::Notes } else { Field::Remove(u8::try_from(i.min(self.headers.len() - 1)).unwrap_or(0)) };
         if matches!(self.focus, Some(Field::Remove(_))) {
             self.focus = Some(next);
@@ -793,6 +803,35 @@ impl QuickForm {
 impl Default for QuickForm {
     fn default() -> Self {
         QuickForm::new()
+    }
+}
+
+/// A latched plain box: it stores no text until its focus leaves or Backspace is pressed in it.
+/// Typed text up to the first white space goes to the Key box (`to_key`: the key found there
+/// went to it, so the key is saved whole) or nowhere; from the first white space on
+/// (`ended`) nothing goes anywhere.
+#[derive(Clone, Copy, Debug)]
+struct Latch {
+    field: Field,
+    to_key: bool,
+    ended: bool,
+}
+
+impl Latch {
+    /// Text typed into the latched box: its part before the first white space, when that part
+    /// still goes to the Key box (the rest is dropped).
+    fn take<'a>(&mut self, text: &'a str) -> Option<&'a str> {
+        if self.ended {
+            return None;
+        }
+        let head = match text.find(char::is_whitespace) {
+            Some(i) => {
+                self.ended = true;
+                text.get(..i).unwrap_or("")
+            }
+            None => text,
+        };
+        (self.to_key && !head.is_empty()).then_some(head)
     }
 }
 
@@ -1033,6 +1072,10 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     let body_h = l.y;
     l.footer = true;
     l.y = m.px(4.0);
+    if !q.notices.is_empty() {
+        l.lines(&q.notices.join(" "), false);
+        l.y += m.px(2.0);
+    }
     if let Some(seen) = q.agents_see() {
         l.lines(&seen, false);
         l.y += m.px(2.0);
@@ -1168,9 +1211,18 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
         q.scroll = block.0;
     }
     q.scroll = q.scroll.clamp(0.0, (content_h - body.h).max(0.0));
-    // Save waits until the block's last row was painted in view once
-    if q.unseen && block.1 > q.scroll && block.1 <= q.scroll + body.h + 0.5 {
-        q.unseen = false;
+    // Save waits until every row of the block was painted in view at least once
+    if q.unseen {
+        let view = (q.scroll, q.scroll + body.h);
+        if !q.views.contains(&view) {
+            q.views.push(view);
+        }
+        let rows = pieces.iter().filter(|p| !p.footer && p.rect.y >= block.0 && p.rect.bottom() <= block.1 + 0.5);
+        let shown = |p: &Placed| q.views.iter().any(|(top, bottom)| p.rect.y >= top - 0.5 && p.rect.bottom() <= bottom + 0.5);
+        if rows.clone().all(shown) {
+            q.unseen = false;
+            q.views.clear();
+        }
     }
     let (scroll, hover, focus, saving) = (q.scroll, q.hover.clone(), q.focus, q.saving);
     let at = |r: Rect, footer: bool| if footer { Rect::new(area.x + r.x, foot.y + r.y, r.w, r.h) } else { Rect::new(area.x + r.x, area.y + r.y - scroll, r.w, r.h) };
@@ -1304,12 +1356,10 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     q.sync_controls(true);
     let saving = q.saving;
     if let Event::MouseDown { pos, .. } = ev {
+        // the focused box's rect of the last paint (a box scrolled out of the body is not
+        // painted, and its control keeps the rect of an older paint)
         let inside = q.body.contains(*pos)
-            && match q.focus {
-                Some(Field::Key) => q.key.rect().contains(*pos),
-                Some(fo @ (Field::Name | Field::Address | Field::Extra | Field::Notes)) => q.input(fo).is_some_and(|i| i.rect().contains(*pos)),
-                _ => false,
-            };
+            && q.focus.filter(|f| matches!(f, Field::Key | Field::Name | Field::Address | Field::Extra | Field::Notes)).and_then(|f| q.rects.iter().find(|(x, _)| *x == f).map(|(_, r)| *r)).is_some_and(|r| r.contains(*pos));
         if !inside {
             return false;
         }
@@ -1411,29 +1461,31 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let folder = facts(wb).folder_usable();
     let Some(q) = form_mut(wb) else { return false };
     let Some(focus) = q.focus else { return false };
-    // The latched Address box takes no text: every edit event in it is used up; Backspace
-    // clears the latch (so does the focus leaving: `set_focus`).
-    if focus == Field::Address && q.latched {
+    // A latched box stores no text: every edit event in it is used up. Typed text (one
+    // character or many in one event) goes to the Key box up to its first white space when
+    // the key went there, else nowhere; Backspace clears the latch (so does the focus leaving:
+    // `set_focus`).
+    if let Some(mut l) = q.latch.filter(|l| l.field == focus) {
         if matches!(ev, Event::KeyDown { key: Key::Backspace, .. }) {
-            q.latched = false;
-            q.address_line = None;
+            q.latch = None;
+            if focus == Field::Address {
+                q.address_line = None;
+            }
+        } else {
+            let text = match ev {
+                Event::TextInput(s) => Some(Zeroizing::new(s.clone())),
+                _ => typed_char(ev).map(Zeroizing::new),
+            };
+            // (a command arriving here is dropped whole: no word of it goes to the Key box)
+            if let Some(t) = text.filter(|t| !curl::looks_like_curl(t))
+                && let Some(head) = l.take(&t)
+            {
+                q.key.paste(head);
+            }
+            q.latch = Some(l);
         }
         cx.request_redraw();
         return true;
-    }
-    // The rest of a word whose start was a key, typed character by character: to the Key box
-    // (or nowhere), never into this box. White space or any other key ends it.
-    if let Some((f, to_key)) = q.divert {
-        match typed_char(ev) {
-            Some(c) if f == focus && !c.chars().all(char::is_whitespace) => {
-                if to_key {
-                    q.key.paste(&c);
-                }
-                cx.request_redraw();
-                return true;
-            }
-            _ => q.divert = None,
-        }
     }
     // Text that arrives in one event (a paste, Ctrl+V, a platform's text event of more than one
     // character) is looked at before any box takes it, line breaks kept: a command is read in
@@ -1466,7 +1518,9 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
             return true;
         }
     }
-    let typed = typed_char(ev).is_some();
+    // typed text: any text event that is not the clipboard's (one character or an IME's or an
+    // auto-typer's several)
+    let typed = matches!(ev, Event::TextInput(_)) || typed_char(ev).is_some();
     let resp = if focus == Field::Key {
         q.key.event(ev, cx)
     } else if let Some(i) = q.input_mut(focus) {
@@ -1843,7 +1897,14 @@ pub fn dump(wb: &Workbench) -> Value {
         // (Notes by their pieces: an example line is one long word)
         q.flagged(fo) || (fo != Field::Notes && key_word(t).is_some()) || (fo == Field::Notes && notes_suspicious(t)) || q.field_error(fo, snap).is_some_and(|e| e == model::KEY_SHAPED || e == model::ADDRESS_PATH_KEY)
     };
-    let shown = |fo: Field, t: &str| if hides(fo) { MASK.to_string() } else { t.to_string() };
+    let shown = |fo: Field, t: &str| {
+        // the Address box is shown only as an address (anything else may be a key with no key's shape)
+        let not_address = fo == Field::Address && !t.is_empty() && !{
+            let l = t.trim_start().get(..8).unwrap_or(t).to_ascii_lowercase();
+            l.starts_with("https://") || l.starts_with("http://")
+        };
+        if hides(fo) || not_address { MASK.to_string() } else { t.to_string() }
+    };
     json!({
         "id": q.id,
         "focus": q.focus.map(Field::id),
@@ -1863,7 +1924,9 @@ pub fn dump(wb: &Workbench) -> Value {
         "save": {"enabled": problem.is_none() && !q.saving, "why": problem.map(|(_, w)| w), "label": save_label(q.saving, q.test.is_some()), "rect": rect(Field::Save)},
         "advanced": {"rect": rect(Field::Advanced)},
         "cancel": {"rect": rect(Field::Cancel)},
+        "body": rj(&q.body),
         "agents_see": q.agents_see(),
+        "notices": q.notices,
         "saving": q.saving,
     })
 }
