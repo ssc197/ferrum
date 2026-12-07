@@ -1100,7 +1100,7 @@ mod tests {
         folders.set_on("/w", "catalogs", true);
         folders.set_read_grant("/w", "catalogs/*/tst").unwrap();
         let covered = [("/w".to_string(), [("catalogs/*/tst".to_string(), ["catalogs/a/tst", "catalogs/b/tst"].iter().map(|s| s.to_string()).collect())].into())].into();
-        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() };
+        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, form_changed: false, key_leftover: None, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() };
         assert_eq!(reads_lines(&snap, Some("/w"), "catalogs"), ["Reads of stage allowed without asking by the environment's own rule: every instance, added later too", "Reads of tst allowed without asking: 2 of 4 instances (2 added later ask first)"]);
         // all covered: no "added later"; another folder, or none: nothing
         let mut all = snap.clone();

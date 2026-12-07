@@ -692,6 +692,7 @@ fn seed_agent_mode_on(e: &agent_env::Env) {
         keystore: std::sync::Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no keyring in the tests")),
         clock: std::sync::Arc::new(ferrum_vault::engine::SystemClock::new()),
         kdf: ferrum_vault::vault_file::KdfParams { m_kib: 64, t: 1, p: 1 },
+        protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,
         version: "test".into(),
     };
