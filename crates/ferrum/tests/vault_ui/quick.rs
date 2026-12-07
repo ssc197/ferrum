@@ -267,7 +267,7 @@ fn a_curl_line_in_address_is_emptied_in_slice_1() {
 fn save_is_disabled_until_the_three_boxes_are_valid_and_says_why() {
     let e = empty_vault();
     let s = format!(
-        "{SHOWN}{}{OPEN}{}text stage-azure\nkey tab\nsettle\n{}text {ADDRESS}\nkey tab\nsettle\n{}text {KEY}\nsettle\n{}click-at /vault/quick/save/rect\nwait 300\nsettle\n{}",
+        "{SHOWN}{}{OPEN}{}text stage-azure\nkey tab\nsettle\n{}text {ADDRESS}\nkey tab\nsettle\n{}text {KEY}\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}", // Waits for the saved template, not a fixed 300 ms (a race under load, 2 of 8 runs)
         unlock(),
         dump(&e, "empty.json"),
         dump(&e, "name.json"),

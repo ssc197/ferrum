@@ -128,6 +128,10 @@ pub struct ProjectConfig {
     pub walk_stopped: Option<String>,
     /// Entries looked at.
     pub walked: usize,
+    /// The search for nested instruction files covered this many levels of folders only (a
+    /// first search ran out of time, [`WalkCache`]): part of the key, stored with the user's
+    /// decision ([`WalkCache::seed_levels`]).
+    pub searched_levels: Option<usize>,
     /// Folders the search for nested instruction files does not enter (dependency and
     /// build folders, folders deeper than the depth bound): stated in the dialog and part of
     /// the key (their list, not their content).
@@ -201,6 +205,7 @@ impl ProjectConfig {
             "failures": self.failures,
             "walkStopped": self.walk_stopped,
             "walked": self.walked,
+            "searchedLevels": self.searched_levels,
             "skipped": self.skipped,
             "settingsEffects": self.settings_effects,
         })
@@ -240,6 +245,7 @@ impl ProjectConfig {
             failures,
             walk_stopped: v.get("walkStopped").and_then(|x| x.as_str()).map(str::to_string),
             walked: v.get("walked").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+            searched_levels: v.get("searchedLevels").and_then(|x| x.as_u64()).map(|x| x as usize),
             skipped,
             settings_effects: strings("settingsEffects").unwrap_or_default(),
         }
@@ -711,8 +717,13 @@ pub struct Inventory {
     pub walk_stopped: Option<String>,
     /// Stopped by the TIME budget: how far it got depends on the machine's state (a cold
     /// cache, an antivirus scan), so a key over it would differ from scan to scan; a scan
-    /// over such an inventory fails closed. [`WalkCache`] turns it into a count bound.
+    /// over such an inventory fails closed. [`WalkCache`] turns it into a level bound.
     pub timed_out: bool,
+    /// The search covered the first this-many levels of folders only (the folder itself is
+    /// level 0): with `timed_out`, the levels listed completely before the time ran out; else
+    /// the bound it was given ([`walk_to`]). `None`: no level bound (searched completely, or
+    /// stopped by the entry count).
+    pub levels: Option<usize>,
 }
 
 impl Inventory {
@@ -747,57 +758,115 @@ pub fn walk_would_find(rel: &str, is_dir: bool) -> bool {
 }
 
 /// Search `root` for nested instruction files and `.claude/` folders (bounded walk, links
-/// not followed). Reads no file.
+/// not followed). Reads no file. [`walk_to`] without a level bound.
 pub fn walk(root: &Path, max_walk: usize, max_time: Duration) -> Inventory {
-    let deadline = Instant::now() + max_time;
-    let mut inv = Inventory::default();
+    walk_to(root, max_walk, max_time, None)
+}
+
+/// How deep in the folder an item [`walk`] lists lies: the level of the folder whose
+/// listing found it (an entry of the folder itself: 0).
+fn level_of(f: &Found) -> usize {
+    match f {
+        Found::Instructions(r) | Found::ClaudeDir(r) | Found::Skipped(r) => r.matches('/').count(),
+    }
+}
+
+/// The dialog's sentence for a search bounded to `levels` levels of folders because the
+/// first search of the folder ran out of [`WALK_TIME`] (the same words for that search and
+/// every later one: they cover the same part).
+pub fn levels_note(levels: usize) -> String {
+    match levels {
+        0 => format!(
+            "this folder is too large or too slow to search within {} s: instruction files (AGENTS.md, CLAUDE.md) in its sub-folders were not checked (Ferrum keeps to this part: it asks again only if the checked files change).",
+            WALK_TIME.as_secs()
+        ),
+        n => format!(
+            "this folder is too large or too slow to search fully within {} s: Ferrum searched the folders {n} level{} down; instruction files (AGENTS.md, CLAUDE.md) further down were not checked (Ferrum keeps to this part: it asks again only if the checked files change).",
+            WALK_TIME.as_secs(),
+            if n == 1 { "" } else { "s" }
+        ),
+    }
+}
+
+/// [`walk`], level by level (every folder of one level before the next, each folder's
+/// entries in name order: the same order on every file system and share), at most
+/// `max_walk` entries. `levels`: list the folders of the first `levels` levels only (the
+/// folder itself is level 0) and NO time budget: the part a first search covered in its
+/// time ([`Inventory::levels`]), searched again however slow the folder is now, so the
+/// result does not depend on how busy the machine or the share is. `None`: no level bound,
+/// `max_time` stops the search (`Inventory::timed_out`).
+pub fn walk_to(root: &Path, max_walk: usize, max_time: Duration, levels: Option<usize>) -> Inventory {
+    let deadline = if levels.is_some() { None } else { Instant::now().checked_add(max_time) };
+    let mut inv = Inventory { levels, ..Default::default() };
     let mut skipped = 0usize;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    'walk: while let Some((dir, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            inv.walked += 1;
-            // (Stopped by the time budget: how far the walk got depends on the machine's
-            // state, see `Inventory::timed_out`. Stopped by the entry count: the same
-            // entries every time.)
-            let timed_out = inv.walked <= max_walk && Instant::now() > deadline;
-            if inv.walked > max_walk || timed_out {
-                inv.timed_out = timed_out;
-                inv.walk_stopped = Some(format!(
-                    "Ferrum stopped after looking at {} entries ({} s): instruction files (AGENTS.md, CLAUDE.md) further down this folder were not checked.",
-                    inv.walked - 1,
-                    max_time.as_secs().max(1)
-                ));
-                break 'walk;
-            }
-            let Ok(ft) = e.file_type() else { continue };
-            let name = e.file_name();
-            let n = name.to_string_lossy();
-            if ft.is_dir() {
-                if dir == root && CONTROL_DIRS.contains(&n.as_ref()) {
-                    continue;
-                }
-                if n == ".claude" {
-                    // a nested `.claude/` (skills, commands, agents of a sub-folder): all of it
-                    inv.found.push(Found::ClaudeDir(rel_of(root, &e.path())));
-                    continue;
-                }
-                if n == ".git" {
-                    continue;
-                }
-                if n == "node_modules" || n == "target" || depth >= MAX_DEPTH {
-                    // (the scan keeps at most 1000; more are never needed)
-                    if skipped < 1000 {
-                        skipped += 1;
-                        inv.found.push(Found::Skipped(rel_of(root, &e.path())));
+    let mut level = vec![root.to_path_buf()];
+    let mut depth = 0usize;
+    'walk: while !level.is_empty() {
+        if levels.is_some_and(|l| depth >= l) {
+            inv.walk_stopped = Some(levels_note(depth));
+            break;
+        }
+        let mut next = Vec::new();
+        for dir in &level {
+            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            let mut kids: Vec<std::fs::DirEntry> = rd.flatten().collect();
+            kids.sort_by_key(|e| e.file_name());
+            for e in kids {
+                inv.walked += 1;
+                // (Stopped by the time budget: how far the walk got depends on the machine's
+                // state, see `Inventory::timed_out`. Stopped by the entry count: the same
+                // entries every time.)
+                let timed_out = inv.walked <= max_walk && deadline.is_some_and(|d| Instant::now() > d);
+                if inv.walked > max_walk || timed_out {
+                    inv.timed_out = timed_out;
+                    if !timed_out {
+                        inv.levels = None;
+                    } else {
+                        // the levels listed completely
+                        inv.levels = Some(depth);
                     }
-                    continue;
+                    inv.walk_stopped = Some(format!(
+                        "Ferrum stopped after looking at {} entries ({} s): instruction files (AGENTS.md, CLAUDE.md) further down this folder were not checked.",
+                        inv.walked - 1,
+                        max_time.as_secs().max(1)
+                    ));
+                    break 'walk;
                 }
-                stack.push((e.path(), depth + 1));
-            } else if INSTRUCTION_FILES.contains(&n.as_ref()) && dir != root {
-                inv.found.push(Found::Instructions(rel_of(root, &e.path())));
+                let Ok(ft) = e.file_type() else { continue };
+                let name = e.file_name();
+                let n = name.to_string_lossy();
+                if ft.is_dir() {
+                    if *dir == root && CONTROL_DIRS.contains(&n.as_ref()) {
+                        continue;
+                    }
+                    if n == ".claude" {
+                        // a nested `.claude/` (skills, commands, agents of a sub-folder): all of it
+                        inv.found.push(Found::ClaudeDir(rel_of(root, &e.path())));
+                        continue;
+                    }
+                    if n == ".git" {
+                        continue;
+                    }
+                    if n == "node_modules" || n == "target" || depth >= MAX_DEPTH {
+                        // (the scan keeps at most 1000; more are never needed)
+                        if skipped < 1000 {
+                            skipped += 1;
+                            inv.found.push(Found::Skipped(rel_of(root, &e.path())));
+                        }
+                        continue;
+                    }
+                    next.push(e.path());
+                } else if INSTRUCTION_FILES.contains(&n.as_ref()) && *dir != root {
+                    inv.found.push(Found::Instructions(rel_of(root, &e.path())));
+                }
             }
         }
+        level = next;
+        depth += 1;
+    }
+    if inv.walk_stopped.is_none() {
+        // searched completely: no bound to keep
+        inv.levels = None;
     }
     inv
 }
@@ -844,6 +913,7 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
     }
     s.cfg.walked = inv.walked;
     s.cfg.walk_stopped = inv.walk_stopped.clone();
+    s.cfg.searched_levels = inv.levels.filter(|_| inv.walk_stopped.is_some());
     let timed_out = inv.timed_out;
     // instruction files in every parent folder up to `/` (Claude Code reads CLAUDE.md up to
     // the root of the file system, also above a Git root)
@@ -1047,6 +1117,10 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
         if s.cfg.walk_stopped.is_some() {
             h.update(b"walk stopped\n");
         }
+        if let Some(l) = s.cfg.searched_levels {
+            // another bound covers another part (and the dialog says another thing)
+            h.update(format!("searched levels {l}\n").as_bytes());
+        }
         for d in &s.cfg.skipped {
             h.update(b"skipped ");
             h.update(d.as_bytes());
@@ -1066,6 +1140,13 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
 /// Marker of the error a spawn returns when the folder's agent configuration is no longer
 /// the one the user accepted (the app shows the dialog again).
 pub const GATE_CHANGED: &str = "The folder's agent configuration changed since you accepted it";
+
+/// In a refusal ([`SpawnGate::refusal_for`]): the check could not verify everything (a scan
+/// that failed closed), a limitation of the check, not a change.
+pub const GATE_UNCHECKED: &str = "Ferrum could not check all of it";
+/// In a refusal ([`SpawnGate::refusal_for`]): what the check covers differs from what the
+/// user accepted (a change).
+pub const GATE_DIFFERS: &str = "a file it covers is not the one you accepted";
 
 /// The project-configuration gate at a spawn the app does not perform itself (the Claude
 /// bridge starts one `claude` per session: [`crate::bridge::BridgeOptions::gate`]): a fresh
@@ -1134,12 +1215,12 @@ pub fn decide(scan: &ProjectConfig, accepted: Option<[u8; 32]>, once: bool) -> (
     }
 }
 
-/// A walker (root, entry bound, time budget) -> [`Inventory`]: [`walk`]; tests inject a slow
-/// one.
-pub type WalkFn = dyn Fn(&Path, usize, Duration) -> Inventory + Send + Sync;
+/// A walker (root, entry bound, time budget, level bound) -> [`Inventory`]: [`walk_to`];
+/// tests inject a slow one.
+pub type WalkFn = dyn Fn(&Path, usize, Duration, Option<usize>) -> Inventory + Send + Sync;
 
 /// Time a cached walk may take before it stops (it runs once per folder, off the UI thread;
-/// a stop is turned into a count bound, see [`WalkCache`]).
+/// a stop is turned into a level bound, see [`WalkCache`]).
 pub const WALK_TIME: Duration = Duration::from_secs(10);
 /// A cached walk older than this is repeated in the background by the next check that uses
 /// it (that check does not wait for it). Nothing runs while no check does.
@@ -1161,10 +1242,14 @@ pub const REWALK_AFTER: Duration = Duration::from_secs(60);
 /// * [`WalkCache::mark_stale`], or an inventory older than [`REWALK_AFTER`], makes the next
 ///   check walk again in the background (that check uses the inventory it has).
 ///
-/// A walk stopped by its time budget ([`WALK_TIME`]) is turned into a walk stopped by the
-/// entry count it reached: later walks of the folder stop at the same count, so the key is
-/// the same every time (it was not: the dialog came back for every message) and the
-/// dialog states what was not checked.
+/// A walk stopped by its time budget ([`WALK_TIME`]) is turned into a walk bounded by the
+/// levels of folders it listed completely ([`Inventory::levels`]): every later walk of the
+/// folder lists exactly those levels, in name order, with NO time budget ([`walk_to`]), so
+/// the key is the same every time however slow the folder is now, and the dialog states
+/// what was not checked ([`levels_note`]).
+/// first walk reached, with the time budget still on: a later walk on a busier share ran
+/// out of time earlier, the count shrank, the inventory and the key changed and the dialog
+/// every file created or deleted before it, a level bound only by what lies inside it.)
 pub struct WalkCache {
     slots: std::sync::Mutex<std::collections::HashMap<PathBuf, Slot>>,
     walker: std::sync::Arc<WalkFn>,
@@ -1182,8 +1267,8 @@ struct Slot {
     epoch: u64,
     stale: bool,
     running: bool,
-    /// The entry count a timed-out walk reached: later walks stop there.
-    limit: Option<usize>,
+    /// The levels a timed-out walk listed completely: later walks list exactly those.
+    levels: Option<usize>,
 }
 
 impl std::fmt::Debug for WalkCache {
@@ -1194,7 +1279,7 @@ impl std::fmt::Debug for WalkCache {
 
 impl WalkCache {
     pub fn new() -> std::sync::Arc<WalkCache> {
-        Self::with_walker(std::sync::Arc::new(walk), REWALK_AFTER)
+        Self::with_walker(std::sync::Arc::new(walk_to), REWALK_AFTER)
     }
 
     pub fn with_walker(walker: std::sync::Arc<WalkFn>, rewalk_after: Duration) -> std::sync::Arc<WalkCache> {
@@ -1211,18 +1296,26 @@ impl WalkCache {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// One walk; a stop by time becomes a stop at the count reached (also for later walks).
-    fn run(&self, root: &Path, limit: Option<usize>) -> (Inventory, Option<usize>) {
+    /// One walk; a stop by time becomes a bound of the levels listed completely (also for
+    /// every later walk: they list those levels and no more, without a time budget).
+    fn run(&self, root: &Path, levels: Option<usize>) -> (Inventory, Option<usize>) {
         let t = Instant::now();
-        let mut inv = (self.walker)(root, limit.unwrap_or(MAX_WALK), WALK_TIME);
+        let mut inv = (self.walker)(root, MAX_WALK, WALK_TIME, levels);
         self.walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.last_walk_us.store(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-        let mut limit = limit;
-        if inv.timed_out {
+        if inv.timed_out && levels.is_none() {
+            // what the levels listed completely hold, and nothing of the level the time ran
+            // out in (a part of it would be a part that depends on the time)
+            let l = inv.levels.unwrap_or(0);
+            inv.found.retain(|f| level_of(f) < l);
             inv.timed_out = false;
-            limit = Some(inv.walked.saturating_sub(1));
+            inv.levels = Some(l);
+            inv.walk_stopped = Some(levels_note(l));
+            return (inv, Some(l));
         }
-        (inv, limit)
+        // (a bounded walk that still reports a time stop keeps `timed_out`: its scan fails
+        // closed, never "no answer = allowed")
+        (inv, levels)
     }
 
     /// The inventory of `root`: the cached one (and a background walk when it is stale or
@@ -1230,7 +1323,7 @@ impl WalkCache {
     pub fn inventory(self: &std::sync::Arc<Self>, root: &Path) -> std::sync::Arc<Inventory> {
         let mut last = None;
         for _ in 0..3 {
-            let (epoch, limit) = {
+            let (epoch, levels) = {
                 let mut slots = self.lock();
                 let slot = slots.entry(root.to_path_buf()).or_default();
                 if let Some((inv, at)) = &slot.inv {
@@ -1238,21 +1331,21 @@ impl WalkCache {
                     if (slot.stale || at.elapsed() >= self.rewalk_after) && !slot.running {
                         slot.stale = false;
                         slot.running = true;
-                        let (epoch, limit) = (slot.epoch, slot.limit);
+                        let (epoch, levels) = (slot.epoch, slot.levels);
                         drop(slots);
-                        self.refresh(root, epoch, limit);
+                        self.refresh(root, epoch, levels);
                     }
                     return inv;
                 }
-                (slot.epoch, slot.limit)
+                (slot.epoch, slot.levels)
             };
-            let (inv, limit) = self.run(root, limit);
+            let (inv, levels) = self.run(root, levels);
             let inv = std::sync::Arc::new(inv);
             let mut slots = self.lock();
             let slot = slots.entry(root.to_path_buf()).or_default();
             if slot.epoch == epoch {
                 slot.inv = Some((inv.clone(), Instant::now()));
-                slot.limit = limit;
+                slot.levels = slot.levels.or(levels);
                 return inv;
             }
             // forgotten while it walked (a change was reported meanwhile): walk again
@@ -1263,17 +1356,17 @@ impl WalkCache {
 
     /// Walk `root` again on a background thread; the result replaces the cached inventory
     /// unless it was forgotten meanwhile.
-    fn refresh(self: &std::sync::Arc<Self>, root: &Path, epoch: u64, limit: Option<usize>) {
+    fn refresh(self: &std::sync::Arc<Self>, root: &Path, epoch: u64, levels: Option<usize>) {
         let me = self.clone();
         let r = root.to_path_buf();
         let spawned = std::thread::Builder::new().name("ferrum-agent-projwalk".into()).spawn(move || {
-            let (inv, limit) = me.run(&r, limit);
+            let (inv, levels) = me.run(&r, levels);
             let mut slots = me.lock();
             let slot = slots.entry(r).or_default();
             slot.running = false;
             if slot.epoch == epoch {
                 slot.inv = Some((std::sync::Arc::new(inv), Instant::now()));
-                slot.limit = limit;
+                slot.levels = slot.levels.or(levels);
             }
         });
         if spawned.is_err() {
@@ -1321,14 +1414,16 @@ impl WalkCache {
     /// Whether `entries` (absolute paths under `root` with "is a folder", e.g. a snapshot of
     /// it) holds a nested instruction file or `.claude/` folder the cached inventory does
     /// not list (the walk would find it now). False without a cached inventory (the next
-    /// check walks anyway) and when the cached walk stopped early (what it did not reach is
-    /// stated as not checked).
+    /// check walks anyway) and for what lies beyond a walk that stopped early (stated as not
+    /// checked): within the levels a bounded walk covers, a new one is a miss.
     pub fn misses<'a>(&self, root: &Path, entries: impl IntoIterator<Item = (&'a Path, bool)>) -> bool {
         let slots = self.lock();
         let Some((inv, _)) = slots.get(root).and_then(|s| s.inv.as_ref()) else { return false };
-        if inv.walk_stopped.is_some() {
-            return false;
-        }
+        let within = match (&inv.walk_stopped, inv.levels) {
+            (None, _) => usize::MAX,
+            (Some(_), Some(l)) => l,
+            (Some(_), None) => return false,
+        };
         let listed = inv.listed();
         // (the walk lists at most 1000 folders it does not enter)
         let skipped_listed = inv.found.iter().filter(|f| matches!(f, Found::Skipped(_))).count() < 1000;
@@ -1340,8 +1435,27 @@ impl WalkCache {
             }
             let Ok(r) = p.strip_prefix(root) else { return false };
             let rel = r.to_string_lossy().replace('\\', "/");
-            walk_would_find(&rel, is_dir) && !listed.contains(rel.as_str())
+            rel.matches('/').count() < within && walk_would_find(&rel, is_dir) && !listed.contains(rel.as_str())
         })
+    }
+
+    /// The level bound of `root`'s searches (a first search ran out of time; see
+    /// [`WalkCache`]), to keep with the user's decision.
+    pub fn levels(&self, root: &Path) -> Option<usize> {
+        self.lock().get(root).and_then(|s| s.levels)
+    }
+
+    /// The level bound a decision the user made in an earlier run of the app was made with
+    /// ([`Self::levels`] then): the first search of `root` lists those levels, without a
+    /// time budget, instead of a search whose reach depends on the time it gets (which would
+    /// ask again after every start of the app). Ignored once `root` has a bound or an
+    /// inventory.
+    pub fn seed_levels(&self, root: &Path, levels: usize) {
+        let mut slots = self.lock();
+        let slot = slots.entry(root.to_path_buf()).or_default();
+        if slot.levels.is_none() && slot.inv.is_none() {
+            slot.levels = Some(levels);
+        }
     }
 
     /// Whether `root` has a cached inventory (tests, diagnostics).
@@ -1414,6 +1528,18 @@ impl SpawnGate {
     /// The text of a refusal (contains [`GATE_CHANGED`]).
     pub fn refusal() -> String {
         format!("{GATE_CHANGED} (or it could not be checked): nothing was started.")
+    }
+
+    /// [`Self::refusal`] with the reason for `scan` (for the log and the chat's notice: a
+    /// limitation of the check, [`GATE_UNCHECKED`] with the first item not checked, or a
+    /// change, [`GATE_DIFFERS`]). Paths only, never a file's content.
+    pub fn refusal_for(scan: &ProjectConfig, accepted: Option<[u8; 32]>) -> String {
+        let why = match (scan.key, accepted) {
+            (None, _) => format!("{GATE_UNCHECKED} ({}).", scan.failures.first().or(scan.walk_stopped.as_ref()).map(String::as_str).unwrap_or("the scan gave no key")),
+            (Some(_), None) => "No decision about it was made for this agent yet.".to_string(),
+            (Some(_), Some(_)) => format!("Ferrum checked it: {GATE_DIFFERS}."),
+        };
+        format!("{} {why}", Self::refusal())
     }
 
     pub fn profile(&self) -> LaunchProfile {
@@ -1535,7 +1661,7 @@ impl SpawnGate {
             return Ok(());
         }
         self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Err(Self::refusal())
+        Err(Self::refusal_for(&c, accepted))
     }
 }
 
@@ -1793,6 +1919,30 @@ mod tests {
         assert!(g.check().is_ok(), "the spawn passing that document");
         g.set_document(Some(document_sha("another text")));
         assert!(g.check().is_err(), "a document the files do not give is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A search bounded to the levels a first search covered has no time budget: it covers
+    /// the same part however slow the folder is now, in name
+    /// order, and it states what it did not search.
+    #[test]
+    fn a_level_bounded_walk_has_no_time_budget() {
+        let dir = std::env::temp_dir().join(format!("ferrum-projcfg-levels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..20 {
+            std::fs::create_dir_all(dir.join(format!("p{i}/src/deep"))).unwrap();
+            std::fs::write(dir.join(format!("p{i}/CLAUDE.md")), "x\n").unwrap();
+            std::fs::write(dir.join(format!("p{i}/src/deep/CLAUDE.md")), "y\n").unwrap();
+        }
+        let timed = walk_to(&dir, MAX_WALK, Duration::ZERO, None);
+        assert!(timed.timed_out && timed.levels == Some(0), "{timed:?}");
+        let a = walk_to(&dir, MAX_WALK, Duration::ZERO, Some(2));
+        assert!(!a.timed_out && a.levels == Some(2), "{a:?}");
+        assert_eq!(a.found.iter().filter(|f| matches!(f, Found::Instructions(_))).count(), 20, "every package's file, none deeper");
+        assert!(a.walk_stopped.as_deref().is_some_and(|n| n.contains("2 levels down")), "{:?}", a.walk_stopped);
+        assert_eq!(walk_to(&dir, MAX_WALK, Duration::ZERO, Some(2)), a, "the same every time");
+        let full = walk_to(&dir, MAX_WALK, MAX_TIME, None);
+        assert!(full.walk_stopped.is_none() && full.levels.is_none(), "{full:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
