@@ -312,7 +312,8 @@ fn the_note_holds_both_shell_forms_and_no_token() {
     assert_eq!(n.len(), 1, "{n:?}");
     let note = &n[0];
     assert!(note.contains("\"$FERRUM_VAULT_URL/"), "{note}");
-    assert!(note.contains("curl.exe -sS \"$env:FERRUM_VAULT_URL/"), "{note}");
+    assert!(note.contains("curl.exe -sS --noproxy '*' \"$env:FERRUM_VAULT_URL/"), "{note}");
+    assert!(note.contains("curl -sS --noproxy '*' \"$FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("are refused for now"), "{note}");
     assert!(note.contains("Connections on for this folder: stage-azure."), "the names line names the quick key alone: {note}");
     assert!(!note.contains("sk-proj-abc") && !note.contains("catalogs"), "{note}");
@@ -1167,4 +1168,118 @@ fn a_413_to_a_large_body_frees_the_server_s_relay_threads() {
     assert!(r[0]["status"] == 413 || r[0]["error"] == "closed", "{}", r[0]);
     assert!(srv.requests().is_empty(), "nothing was sent");
     assert_eq!(endpoint_of(&state(&e, "a.json"))["relayed"], 1);
+}
+
+
+/// Turns on the folder's "Load this project's skills, commands and subagents" and confirms it.
+const PROJECT_SKILLS_ON: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\ncmd agentCustomizations.projectSkillsOn\nwait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\nwait-for 5000 /agent/customize/ctx/loadsProjectSkills == true\nsettle\n";
+/// Selects the quick key's row in the Vault view.
+const SELECT_ROW: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:stage-azure\"}\nwait-for 5000 /vault/tree/selected == \"t:stage-azure\"\nsettle\n";
+
+/// A project skill, so that the folder's choice has something to load.
+fn project_skill(e: &agent_env::Env) {
+    let p = e.ws.join(".claude/skills/s/SKILL.md");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, "---\nname: s\ndescription: S\n---\nx\n").unwrap();
+}
+
+/// The details lines of the selected row.
+fn details_of(a: &Value) -> Vec<String> {
+    a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect()
+}
+
+/// While the folder loads the project's
+/// Claude settings (`--setting-sources user,project`), a project file could pre-allow `curl` and
+/// set the environment of the agent's commands. The chat gets no `FERRUM_VAULT_URL`, the view
+/// says why, and the hub's tools are not changed by it.
+#[test]
+fn a_folder_that_loads_the_project_s_settings_gets_no_address() {
+    let srv = server();
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    project_skill(&e);
+    // the project's files ask once before the first start (the project-configuration gate)
+    let gate = "wait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\n";
+    let s = format!("{}{PROJECT_SKILLS_ON}{OPEN_CLAUDE}{SUBMIT}{gate}{}{SELECT_ROW}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let argv = claude_log(&e).iter().find_map(|v| v.get("argv")).map(Value::to_string).unwrap_or_default();
+    assert!(argv.contains("user,project"), "launched with the project source: {argv}");
+    assert_eq!(chat_has_variable(&e), vec![false], "no address while the project's settings load");
+    assert!(notes(&e).iter().all(|n| !n.contains("FERRUM_VAULT_URL")), "no note of the address: {:?}", notes(&e));
+    let inits = initializes(&e);
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "the hub's door is not changed: {inits:?}");
+    let a = state(&e, "a.json");
+    let d = details_of(&a);
+    assert!(d.iter().any(|l| l == ferrum::vault::view::PROJECT_SETTINGS_DETAILS), "the view says why: {d:?}");
+    assert_eq!(ferrum::vault::view::PROJECT_SETTINGS_DETAILS, "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.");
+    assert!(d.iter().any(|l| l == ferrum::vault::view::HUB_ONLY), "only the tools reach it: {d:?}");
+    assert_eq!(endpoint_of(&a)["listening"], false, "{}", endpoint_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+/// The option turned on in the middle of a chat closes the door for the next
+/// request, as hosting does (the refusal is the door's own sentence). The first turn also reads
+/// the list through `$FERRUM_VAULT_URL/` (the trailing slash is the list address).
+#[test]
+fn loading_the_project_s_settings_mid_chat_closes_the_local_door() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/"), quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    // (no project file: the chat starts without the project-configuration gate; the option
+    // needs none to be on)
+    let e = setup(json!([t0, t1]), &srv.origin(), true, None);
+    let s = format!("{}{OPEN_CLAUDE}{}{}{PROJECT_SKILLS_ON}cmd workbench.action.chat.open\nsettle\n{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), submit("two"), turn_done(1), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "the list through a trailing slash: {}", r[0]);
+    assert!(r[0]["body"].as_str().unwrap_or("").contains(NAME), "{}", r[0]);
+    assert_eq!(status(&r[1]), 200, "{}", r[1]);
+    assert_eq!(status(&r[2]), 403, "after the option: {}", r[2]);
+    assert_eq!(refusal(&r[2]), ("denied".to_string(), ferrum_vault::hub::PROJECT_SETTINGS.to_string()), "the door's own sentence");
+    assert_eq!(srv.requests().len(), 1, "nothing sent after the option");
+    nothing_leaked(&e, &out);
+}
+
+/// The agent's `notifications/cancelled` names ITS OWN JSON-RPC id. A local
+/// call has an id of the endpoint's, and both count from 1, so the agent cancelling its id 1
+/// while local call 1 is in flight must not end the local call (`!call.local` in
+/// `on_mcp_notification`).
+#[test]
+fn an_agent_s_cancel_never_ends_a_local_call() {
+    let srv = server();
+    let slow = json!({"http": {"method": "GET", "path": "/stage-azure/slow?ms=3000"}, "background": true});
+    let e = setup(json!([[slow, {"sleep_ms": 1000}, {"mcp_cancel": 1}, {"http_join": true}, {"text": "done"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    assert!(claude_log(&e).iter().any(|v| v.get("http").is_some()), "the request was made");
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "the local call was answered, not cancelled: {}", r[0]);
+    assert_eq!(r[0]["body"], "slow", "{}", r[0]);
+    assert_eq!(srv.requests().len(), 1);
+    nothing_leaked(&e, &out);
+}
+
+/// The names line is built only from files equal to the sealed copy. With
+/// `connections.json` changed after the seal (another program can write it), the note has the
+/// address but no names line.
+#[test]
+fn drifted_files_give_no_names_line() {
+    let srv = server();
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    let p = e.cfg.join(ferrum_vault::store::DIR_NAME).join("connections.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&p).expect("connections.json")).expect("its JSON");
+    c["templates"][0]["notes"] = json!("changed outside Ferrum");
+    std::fs::write(&p, serde_json::to_vec_pretty(&c).unwrap()).unwrap();
+    let s = format!("{}wait-for 15000 /vault/drift/0 != null\n{OPEN_CLAUDE}{SUBMIT}{}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let n = notes(&e);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(n[0].contains("FERRUM_VAULT_URL"), "the address's note: {}", n[0]);
+    assert!(!n[0].contains("Connections on for this folder"), "no names from drifted files: {}", n[0]);
+    assert_eq!(chat_has_variable(&e), vec![true]);
+    nothing_leaked(&e, &out);
 }

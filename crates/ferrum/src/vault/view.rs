@@ -126,14 +126,18 @@ pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a script
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
 
+/// A template's details while the folder loads the project's Claude settings ("Load this
+/// project's skills"): the local address is closed there.
+pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.";
+
 /// A template's details in an Agent Mode window while Vault in Agent Mode is off
 /// its switch is not for agents there until the user allows it.
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
 /// How agents reach a connection in this window
 /// both doors.
-pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Any agent's commands can use it through the local address (FERRUM_VAULT_URL).";
+pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Only the local address.
-pub const LOCAL_ONLY: &str = "Agents use this through the local address (FERRUM_VAULT_URL).";
+pub const LOCAL_ONLY: &str = "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Only Claude Code's tools, in a remote window whose server is older than the relay
 pub const HUB_ONLY_OLD_SERVER: &str = "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server.";
 /// Only Claude Code's tools in a local window (not a state this build reaches: the local door's
@@ -194,6 +198,9 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         let local_why = super::hub::why_not(wb, super::hub::Door::Local);
         let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), local_why.is_none());
         d.push(agents_reach(hub, local, local_why == Some(super::hub::OLD_SERVER)).to_string());
+        if local_why == Some(super::hub::PROJECT_SETTINGS) {
+            d.push(PROJECT_SETTINGS_DETAILS.to_string());
+        }
         // what the local address's listener could not serve (counts only)
         d.extend(super::endpoint::view_lines(wb));
         // why agents cannot use it in this window (the switch still works); in a scripted run

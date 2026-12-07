@@ -721,7 +721,10 @@ fn the_target_splits_into_token_name_rest_and_query() {
     let cases: Vec<(String, Split)> = vec![
         (format!("/k/{t}"), Some((None, None, None))),
         (format!("/k/{t}?a=1"), Some((None, None, Some("a=1")))),
-        (format!("/k/{t}/"), None),
+        (format!("/k/{t}/"), Some((None, None, None))),
+        (format!("/k/{t}/?a=1"), Some((None, None, Some("a=1")))),
+        (format!("/k/{t}//"), None),
+        (format!("/k/{t}/?"), Some((None, None, Some("")))),
         (format!("/k/{t}/a"), Some((Some("a"), None, None))),
         (format!("/k/{t}/a/"), Some((Some("a"), Some("/"), None))),
         (format!("/k/{t}/a/b%2Fc?x=1"), Some((Some("a"), Some("/b%2Fc"), Some("x=1")))),
@@ -765,6 +768,34 @@ fn the_target_splits_into_token_name_rest_and_query() {
     let all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop-_0123456789";
     assert!(split_target(&format!("/k/{}", &all[..43])).is_some());
     assert!(split_target(&format!("/k/{}", &all[11..54])).is_some());
+}
+
+/// `GET /k/<token>/` is the list address, exactly as `/k/<token>`
+/// (the note's "the variable's address alone", and the check list's `"$FERRUM_VAULT_URL/"`);
+/// `/k/<token>/<name>/` stays what it was: a `fetch` of the path `/`, not a describe. Nothing
+/// else is loosened: an empty name before more path, a second slash, a short token still fail.
+#[test]
+fn a_trailing_slash_after_the_token_is_the_list_address() {
+    use ferrum_vault::endpoint::translate::to_call;
+    use ferrum_vault::hub::ToolCall;
+    let t = token();
+    let call = |target: &str| {
+        let g = split_target(target).unwrap_or_else(|| panic!("{target}"));
+        to_call(Method::Get, g.name, g.rest, g.raw_query, &[], None)
+    };
+    for target in [format!("/k/{t}"), format!("/k/{t}/")] {
+        assert!(matches!(call(&target), Ok(ToolCall::List(_))), "{target}");
+    }
+    assert!(matches!(call(&format!("/k/{t}/stage-azure")), Ok(ToolCall::Describe(_))));
+    match call(&format!("/k/{t}/stage-azure/")) {
+        Ok(ToolCall::Fetch(f)) => assert_eq!((f.connection.as_str(), f.request.path.as_str()), ("stage-azure", "/")),
+        other => panic!("a fetch of `/`: {other:?}"),
+    }
+    // the list address takes no query, with or without the slash
+    assert!(call(&format!("/k/{t}/?a=1")).is_err());
+    for refused in [format!("/k/{t}//"), format!("/k/{t}//a"), format!("/k/{t}///"), format!("/k/{}/", &t[..42]), format!("/k/{t}/A/")] {
+        assert!(split_target(&refused).is_none(), "{refused}");
+    }
 }
 
 #[test]

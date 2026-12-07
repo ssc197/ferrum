@@ -112,6 +112,9 @@ pub const REFUSE_WRITE_MS: u64 = 200;
 /// Relayed connections of one remote window handled at once (of the [`MAX_CONNECTIONS`]):
 /// the rest stay for the local chats and the other windows.
 pub const MAX_RELAYED_PER_DOOR: usize = 4;
+/// A caller whose user could not be told is refused: on Linux only. Elsewhere it
+/// is served, and [`Stats::peer_unknown`] counts served connections.
+pub const UNKNOWN_CALLER_REFUSED: bool = cfg!(target_os = "linux");
 
 const NOT_FOUND: &str = r#"{"ferrum_error":{"code":"not_found","message":"no such address"}}"#;
 const BUSY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 8 requests already; nothing was sent; try again"}}"#;
@@ -238,7 +241,8 @@ pub struct Stats {
     pub refused_head: u64,
     /// The caller's user was another (Linux).
     pub peer_other: u64,
-    /// The caller's user could not be told (Linux: refused; elsewhere: no check, allowed).
+    /// The caller's user could not be told (Linux: refused; elsewhere: no check, served; see
+    /// [`UNKNOWN_CALLER_REFUSED`]).
     pub peer_unknown: u64,
     /// A target that is not `/k/<43 characters>[/<name>[...]]`.
     pub bad_targets: u64,
@@ -681,7 +685,9 @@ impl Streams {
             // the listener stopped: closed unanswered (dropped here)
             return;
         }
-        // no caller's-user check: the server made it on its host before the channel opened
+        // no caller's-user check: the server made it on its host before the channel opened;
+        // no `no_inherit` either: a relayed connection is a channel of the link, not a socket
+        // any process could inherit
         let Some(id) = sh.take_slot(door, conn.closer()) else {
             add(&sh.n.relayed_busy);
             let _ = http::write_response(&mut *conn, &refused(503, BUSY_RELAY), false);
@@ -739,13 +745,16 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
             }
             Owner::Unknown => {
                 add(&sh.n.peer_unknown);
-                cfg!(target_os = "linux")
+                UNKNOWN_CALLER_REFUSED
             }
         };
         if refuse {
             refuse_now(s, &not_found());
             continue;
         }
+        // Windows: no process Ferrum starts inherits this connection.
+        #[cfg(windows)]
+        if !ferrum_platform::sockets::no_inherit(&s) { continue; }
         if s.set_write_timeout(Some(sh.write_timeout())).is_err() || s.set_nodelay(true).is_err() {
             continue;
         }
@@ -920,7 +929,9 @@ fn handle_one(sh: &Shared, s: &mut dyn Conn, host: &str, door: Door) {
         return;
     }
     (sh.waker)();
-    // Refusals are written whole, as before the token (a `HEAD` gets the same bytes).
+    // The listener's own refusals here are written whole, as before the token (a `HEAD` gets
+    // the same bytes); an answer of the app to a `HEAD`, a refusal included, is written without
+    // its body.
     let (r, head_only) = match rx.recv() {
         Ok(Some(r)) => {
             add(&sh.n.served);

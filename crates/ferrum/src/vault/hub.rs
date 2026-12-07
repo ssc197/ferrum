@@ -131,6 +131,14 @@ pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
     if !safe_launch(wb) {
         return Some(NOT_AVAILABLE);
     }
+    // The local address only: not while the folder loads the project's Claude settings
+    // ("Load this project's skills": `--setting-sources user,project`), where a project file
+    // could pre-allow `curl` and set the environment of the agent's commands
+    // Judged at every request too, so turning it on mid-chat closes
+    // the door for the next one. The hub's tools are not closed by it.
+    if door == Door::Local && crate::agent::customize::launch_ctx(wb).loads_project_skills() {
+        return Some(PROJECT_SETTINGS);
+    }
     // a remote window: the agent reaches the address through the server's relay only
     if door == Door::Local && crate::agent::hostfs::folder_is_remote(wb) && !relay_capable(wb) {
         return Some(OLD_SERVER);
@@ -154,6 +162,8 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
 /// Why a remote window has no local address: its server is older than the relay
 pub const OLD_SERVER: &str = vhub::OLD_SERVER;
+/// Why the local address is closed while the folder loads the project's Claude settings
+pub const PROJECT_SETTINGS: &str = vhub::PROJECT_SETTINGS;
 /// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
 pub const IN_AGENT_MODE: &str = vhub::IN_AGENT_MODE;
 /// Why a chat without a project (its scratch folder) has no hub.

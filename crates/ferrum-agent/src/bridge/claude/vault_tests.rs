@@ -112,6 +112,24 @@ fn the_session_s_children_get_the_variable_and_only_a_loopback_address() {
     assert!(shown.contains(VAULT_URL_VAR), "the name is shown: {shown}");
 }
 
+/// In the bridge too: a launch with the project's setting source
+/// (`--setting-sources user,project`, the folder's "Load this project's skills") never gets the
+/// address, whatever the app sent (a project file could pre-allow `curl`).
+#[test]
+fn a_launch_with_the_project_s_settings_gets_no_variable() {
+    let mut c = cfg();
+    c.limits.project_source = true;
+    let mut b = bridge(c);
+    let p = json!({"cwd":"/w","mcpServers":[],"_meta":meta(json!([[VAULT_URL_VAR, url()]]))});
+    let out = b.on_client(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":p}));
+    let started = spawns(&out);
+    assert!(!started.is_empty(), "a process was started");
+    for (_, s) in started {
+        assert!(s.args.iter().any(|a| a == "user,project"), "{:?}", s.args);
+        assert!(s.env.is_empty(), "{s:?}");
+    }
+}
+
 #[test]
 fn a_value_that_is_not_the_exact_shape_sets_nothing() {
     let t42 = &T43[..42];

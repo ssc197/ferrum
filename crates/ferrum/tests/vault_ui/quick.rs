@@ -26,7 +26,7 @@ const OPEN: &str = "cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name
 const KEY_MOVED: &str = "That looked like a key, so it was moved to the Key box.";
 const KEY_REMOVED: &str = "That looked like a key, so it was removed. The Key box already holds one.";
 const CURL_LATER: &str = "Type the address only, like https://api.example.com.";
-const READS_HINT: &str = "Agents can read through this key without asking. Changes always ask.";
+const READS_HINT: &str = "Agents can read through this key without asking, and what they read goes to the model. Changes always ask."; // (the sentence, restored whole)
 
 /// The form's dump in the dump file `name`.
 fn quick(e: &Env, name: &str) -> Value {

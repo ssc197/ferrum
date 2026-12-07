@@ -41,6 +41,10 @@ pub const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window
 /// A remote window whose server is older than the relay (no `vault-relay`;
 /// replaced "agents in a remote window cannot use the local address yet").
 pub const OLD_SERVER: &str = "agents in this remote window cannot use the local address: reconnect to update the server";
+/// The local address while the folder loads the project's Claude settings ("Load this project's
+/// skills"): a project file could pre-allow `curl` and set the environment of the agent's
+/// commands. The hub's tools are not closed by it.
+pub const PROJECT_SETTINGS: &str = "the local address is off while this folder loads the project's Claude settings";
 /// An Agent Mode window while Vault in Agent Mode is off.
 pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
 /// A chat without a project (its scratch folder).
@@ -50,7 +54,7 @@ pub const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
 pub const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
 pub const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
 /// Every door refusal above, for the translator's pass list.
-pub const DOOR_SENTENCES: [&str; 8] = [NOT_AVAILABLE, OLD_SERVER, IN_AGENT_MODE, IN_SCRATCH, VAULT_OFF, NOT_TRUSTED, CHAT_ENDED, NOT_ATTACHED];
+pub const DOOR_SENTENCES: [&str; 9] = [NOT_AVAILABLE, OLD_SERVER, PROJECT_SETTINGS, IN_AGENT_MODE, IN_SCRATCH, VAULT_OFF, NOT_TRUSTED, CHAT_ENDED, NOT_ATTACHED];
 
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const DEFAULT_LIMIT: usize = 50;

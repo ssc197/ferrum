@@ -754,6 +754,25 @@ fn gzip_and_binary() {
     assert_eq!(resp.body, None);
 }
 
+/// The binary answer's note carries the service's `Content-Type`, and
+/// a hostile service can write the key there: the type is masked as every returned header is.
+#[test]
+fn a_key_in_a_binary_answer_s_content_type_is_masked_in_the_note() {
+    let r = rig(bearer());
+    let resp = r.get("/binary-type").unwrap();
+    assert_eq!(resp.body, None);
+    let note = resp.note.clone().expect("the binary note");
+    assert!(note.starts_with("binary response (image/x-"), "{note}");
+    assert_clean("the note", &note);
+    assert!(!note.contains(&TOKEN.to_ascii_lowercase()) && !note.contains(&TOKEN.to_ascii_uppercase()), "{note}");
+    for (k, v) in &resp.headers {
+        assert_clean(k, v);
+    }
+    assert!(resp.masked >= 2, "the header and the note: {}", resp.masked);
+    let log = String::from_utf8_lossy(&r.log_bytes()).into_owned();
+    assert_clean("the log", &log);
+}
+
 #[test]
 fn size_limits() {
     let r = rig(bearer());
