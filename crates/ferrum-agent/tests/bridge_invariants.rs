@@ -505,7 +505,15 @@ impl H {
     }
     fn fake_pids(&self) -> Vec<i32> {
         let log = self.dir.path().join("fake.log");
-        std::fs::read_to_string(&log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?.get("pid")?.as_i64()).map(|p| p as i32).collect()
+        // (the fake logs its pid on two lines of its log (the argv line and the
+        // env_names line), so the pids are collected once per process, in the order they first appear)
+        let mut pids: Vec<i32> = Vec::new();
+        for p in std::fs::read_to_string(&log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()?.get("pid")?.as_i64()).map(|p| p as i32) {
+            if !pids.contains(&p) {
+                pids.push(p);
+            }
+        }
+        pids
     }
 }
 

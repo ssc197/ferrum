@@ -275,6 +275,10 @@ mod tests {
         // what a file may still do, with the reason
         let allowed: &[(&str, &str, &str)] = &[
             ("guard.rs", "std::fs::", "the decisions file in the EDITOR's config folder (store_decision)"),
+            // (the Codex configuration look: local windows only, Codex gets no address in a remote window (guard.rs: `look` is None there), and it
+            // runs on the project scan's own thread, never the UI thread; it walks the EDITOR's parent folders, so a facts-based answer does not exist)
+            ("guard.rs", "d.join(\".git\").symlink_metadata()", "codex_config_near: is a parent the repository's root (local windows only, scan thread)"),
+            ("guard.rs", "d.join(\".codex\").symlink_metadata()", "codex_entry_in: fail closed on an unlistable folder (local windows only, scan thread)"),
             ("attach.rs", "std::fs::", "files the user dropped from the system's file manager live on the EDITOR's machine (also in a WSL window)"),
             ("modes.rs", "std::fs::", "the per-folder default modes in the EDITOR's config folder (set_folder_mode)"),
             ("handoff.rs", "std::fs::", "handoff documents in the EDITOR's state folder (also in a WSL window; Save to Project goes through the editor)"),
