@@ -138,6 +138,8 @@ fn refuse(link: &Link, chan: u32) {
 /// left). An honest server never passes it; one that does gets the
 /// stream closed (the link's reader does not check a peer's
 /// credit, so the relay stream bounds its own queue).
+/// It assumes the relay channel's receive window is the link's default: if that window is
+/// ever raised (`set_recv_window`), this bound must follow it.
 pub const MAX_HELD: usize = DEFAULT_WINDOW as usize + MAX_FRAME_PAYLOAD;
 
 #[derive(Default)]
@@ -467,11 +469,17 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(10)));
         let mut b = [0u8; 100];
         s.read_exact(&mut b).unwrap();
-        // the window is full: the server holds the rest
+        // the window is really full: nothing more arrives
         let end = Instant::now() + Duration::from_secs(10);
-        while lock(&s.st.m).data.len() < 20 {
-            assert!(Instant::now() < end, "the window fills");
-            std::thread::sleep(Duration::from_millis(5));
+        let mut last = (0, 0);
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = (lock(&s.st.m).data.len(), server.queued(chan));
+            if now == last && now.0 >= 30 {
+                break;
+            }
+            assert!(Instant::now() < end, "the window fills ({now:?})");
+            last = now;
         }
         assert!(server.queued(chan) > 0);
         drop(s);
