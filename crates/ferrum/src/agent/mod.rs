@@ -533,6 +533,9 @@ pub fn reload_settings(wb: &mut Workbench) {
     }
     wb.agent.settings = s;
     added::migrate_once(wb);
+    // Claude Code's safe launch turned off closes the local address: its waiting local calls end
+    // now
+    crate::vault::hub::local_doors_check(wb);
 }
 
 // ---------------------------------------------------------------- availability
