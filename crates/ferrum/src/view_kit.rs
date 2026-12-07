@@ -442,6 +442,8 @@ pub struct TextArea {
     pub placeholder: String,
     pub style: TextInputStyle,
     rect: Rect,
+    /// The caret as last painted (`Rect::ZERO` while it is not shown).
+    caret: Rect,
     line_h: f32,
     pub max_lines: usize,
     scroll_lines: usize,
@@ -466,6 +468,7 @@ impl TextArea {
             placeholder: String::new(),
             style: TextInputStyle::default(),
             rect: Rect::ZERO,
+            caret: Rect::ZERO,
             line_h: 18.0,
             max_lines: 8,
             scroll_lines: 0,
@@ -507,6 +510,21 @@ impl TextArea {
     }
     pub fn rect(&self) -> Rect {
         self.rect
+    }
+    /// The caret's rect of the last paint (zero while the area is not focused).
+    pub fn caret_rect(&self) -> Rect {
+        self.caret
+    }
+    /// Replace the bytes `r` with `s` (one undo step); the caret ends after `s`.
+    pub fn replace_range(&mut self, r: Range<usize>, s: &str) {
+        if r.end > self.text.len() || r.start > r.end || !self.text.is_char_boundary(r.start) || !self.text.is_char_boundary(r.end) {
+            return;
+        }
+        self.snapshot();
+        let s = s.replace('\r', "");
+        self.text.replace_range(r.clone(), &s);
+        self.cursor = r.start + s.len();
+        self.anchor = self.cursor;
     }
     /// The line height of the last paint.
     pub fn line_h(&self) -> f32 {
@@ -789,6 +807,7 @@ impl TextArea {
 
     pub fn paint(&mut self, scene: &mut Scene, cx: &mut Cx, rect: Rect, lh: f32) {
         self.rect = rect;
+        self.caret = Rect::ZERO;
         self.line_h = lh;
         let st = self.style;
         scene.rect(
@@ -836,6 +855,7 @@ impl TextArea {
                 let ci = self.cursor - ls;
                 let x = l.x_for_index(ci.min(line.len())).round();
                 scene.fill_rect(Rect::new(inner.x + x, y + 1.0, 1.0, lh - 2.0), st.caret);
+                self.caret = Rect::new(inner.x + x, y, 1.0, lh);
                 cx.set_ime_cursor_area(Rect::new(inner.x + x, y, 1.0, lh));
             }
         }

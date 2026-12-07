@@ -54,6 +54,12 @@ pub struct AtSearch {
     pub truncated: bool,
     pub listing: bool,
     pub source: Option<&'static str>,
+    /// The popup at the chat input shows the results (not the centred pick).
+    popup: bool,
+    /// The popup's rows, what to say when there are none, and the selected row.
+    pub items: Vec<QuickItem>,
+    pub message: String,
+    pub selected: usize,
 }
 
 /// Open the `@` pick over the folder's files and folders. False when the window has no local
@@ -64,6 +70,7 @@ pub fn open(wb: &mut Workbench) -> bool {
     }
     let st = &mut wb.agent.at;
     st.active = true;
+    st.popup = false;
     st.query = None;
     st.listing = true;
     st.index = Arc::default();
@@ -92,6 +99,43 @@ pub fn open(wb: &mut Workbench) -> bool {
     }
     search(wb, "");
     true
+}
+
+/// Open the `@` popup at the chat input: the same walk and matcher as the pick, the results
+/// go to the popup's rows. False when the window has no local folder.
+pub fn open_popup(wb: &mut Workbench) -> bool {
+    if crate::agent::hostfs::folder_is_remote(wb) || crate::agent::root(wb).is_none() {
+        return false;
+    }
+    let st = &mut wb.agent.at;
+    st.active = true;
+    st.popup = true;
+    st.query = None;
+    st.listing = true;
+    st.index = Arc::default();
+    st.source = Some("walk");
+    st.items.clear();
+    st.selected = 0;
+    st.message = LISTING.into();
+    search(wb, "");
+    true
+}
+
+/// The popup's query changed (the text between the `@` and the caret).
+pub fn query_popup(wb: &mut Workbench, q: &str) {
+    search(wb, q);
+}
+
+pub fn close_popup(wb: &mut Workbench) {
+    let st = &mut wb.agent.at;
+    st.active = false;
+    st.popup = false;
+    st.items.clear();
+}
+
+/// The query the popup last asked for.
+pub fn asked(wb: &Workbench) -> Option<&str> {
+    wb.agent.at.query.as_deref()
 }
 
 /// A query: a thread matches the folder's entries (a newer query supersedes it).
@@ -146,11 +190,12 @@ fn search(wb: &mut Workbench, text: &str) {
     });
 }
 
-/// On wakes: the results of the newest query replace the pick's items.
-pub fn poll(wb: &mut Workbench) {
-    let Some((generation, q, hits, truncated)) = wb.agent.at.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+/// On wakes: the results of the newest query replace the popup's (or the pick's) items.
+/// True when the popup changed.
+pub fn poll(wb: &mut Workbench) -> bool {
+    let Some((generation, q, hits, truncated)) = wb.agent.at.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
     if !wb.agent.at.active || generation != wb.agent.at.generation.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let root = crate::agent::hostfs::root_display(wb);
     let items: Vec<QuickItem> = hits
@@ -169,14 +214,21 @@ pub fn poll(wb: &mut Workbench) {
     wb.agent.at.folders = hits.iter().filter(|h| h.dir).count();
     wb.agent.at.truncated = truncated;
     wb.agent.at.listing = false;
-    let none = items.is_empty();
-    let Some(qi) = wb.quick.as_mut() else { return };
-    let QuickMode::Pick { items: cur, .. } = &mut qi.mode else { return };
-    *cur = items;
     // an empty list says why, never an empty box
-    qi.message = if !none { String::new() } else if q.is_empty() { NO_FILES.into() } else { NO_MATCH.into() };
+    let message = if !items.is_empty() { String::new() } else if q.is_empty() { NO_FILES.into() } else { NO_MATCH.into() };
+    if wb.agent.at.popup {
+        wb.agent.at.items = items;
+        wb.agent.at.message = message;
+        wb.agent.at.selected = 0;
+        return true;
+    }
+    let Some(qi) = wb.quick.as_mut() else { return false };
+    let QuickMode::Pick { items: cur, .. } = &mut qi.mode else { return false };
+    *cur = items;
+    qi.message = message;
     qi.computed_for = None;
     crate::quick_input::refresh(wb);
+    true
 }
 
 /// dump-state `/agent/attach`.

@@ -1778,7 +1778,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
             sync_trust(wb);
         }
     }
-    chat::at_files::poll(wb);
+    visible |= chat::at_files::poll(wb);
     for (tag, code) in std::mem::take(&mut wb.agent.task_exits) {
         crate::agent_mode::pane::task_ended(wb, cx, &tag);
         if !crate::host::connect::task_exited(wb, &tag, code) {

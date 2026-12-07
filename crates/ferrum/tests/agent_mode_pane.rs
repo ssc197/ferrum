@@ -432,24 +432,30 @@ fn screenshots() {
     render(&e, &s, "1440x900");
 }
 
-/// Agent Mode: `@` typed in the composer opens the file and folder list at once, and the plus icon opens the system's file dialog instead of the list.
+/// Agent Mode: `@` typed in the composer opens the file and folder popup at the input (the same
+/// popup as the editor panel's, not the centred Quick Pick); Enter accepts the selected row and
+/// sends nothing; the plus icon opens the system's file dialog instead of a list.
 #[test]
 fn at_and_the_plus_icon_in_agent_mode() {
     let e = setup(json!([]));
     std::fs::write(e.ws.join("src/zebra.md"), "z\n").unwrap();
     let s = format!(
-        "settle\n{OPEN}type @\nwait-for 15000 /quickInput/items contains \"zebra.md\"\n{}key escape\nsettle\nclick-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\n{}dialog pick {}\nsettle\n{}",
+        "settle\n{OPEN}type @zeb\nwait-for 15000 /agent/view/at/items/0 == \"zebra.md\"\n{}key enter\nsettle\n{}click-at /chat/composer/chips/0/rect\nwait-for 5000 /dialog/open == true\n{}dialog cancel\nsettle\n",
         dump(&e, "at.json"),
+        dump(&e, "done.json"),
         dump(&e, "plus.json"),
-        e.ws.join("src/zebra.md").display(),
-        dump(&e, "done.json")
     );
     agent(&e, &s);
     let a = state(&e, "at.json");
-    assert_eq!(a["agent"]["view"]["input"], "@", "{}", a["agent"]["view"]);
-    assert_eq!(a["agent"]["attach"]["source"], "walk");
+    let at = &a["agent"]["view"]["at"];
+    assert!(a["quickInput"].is_null(), "not the centred Quick Pick: {}", a["quickInput"]);
+    let (pop, input) = (at["rect"].as_array().unwrap(), at["inputRect"].as_array().unwrap());
+    assert!(pop[1].as_f64().unwrap() + pop[3].as_f64().unwrap() <= input[1].as_f64().unwrap() + 1.0 || pop[1].as_f64().unwrap() >= input[1].as_f64().unwrap() + input[3].as_f64().unwrap() - 1.0, "at the input: popup {pop:?} input {input:?}");
+    let d = state(&e, "done.json");
+    assert_eq!(d["agent"]["view"]["attachments"], json!(["zebra.md"]), "{}", d["agent"]["view"]);
+    assert_eq!(d["agent"]["view"]["input"], "", "the @query became the chip");
+    assert_eq!(d["agent"]["view"]["at"]["open"], false);
     let p = state(&e, "plus.json");
     assert!(p["quickInput"].is_null() || p["quickInput"]["items"].is_null(), "no in-app list: {}", p["quickInput"]);
     assert_eq!(p["dialog"]["request"]["kind"], "files");
-    assert_eq!(state(&e, "done.json")["agent"]["view"]["attachments"], json!(["zebra.md"]));
 }

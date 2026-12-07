@@ -277,6 +277,17 @@ fn screenshot_chips() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+// A local folder's `@` list is now a popup at the input (`/agent/view/at`),
+// not the centred Quick Pick; a remote window keeps the Quick Pick. These two tests run in
+// both worlds, so the path they wait on and read the rows from depends on `remote()`.
+fn rows_path() -> &'static str {
+    if remote() { "/quickInput/items" } else { "/agent/view/at/items" }
+}
+
+fn rows(st: &Value) -> Value {
+    if remote() { st["quickInput"]["items"].clone() } else { at(st)["items"].clone() }
+}
+
 /// `@` as the keyboard sends it (a key press that carries text; the text-input event is only
 /// the IME's) opens the list of the project's files AND folders at once, with nothing typed
 /// after it; it is the mention key only at the start of the input or after a space; Esc
@@ -292,14 +303,15 @@ fn typing_at_in_the_chat_opens_the_list_of_files_and_folders() {
     std::fs::create_dir_all(e.ws.join("ignored")).unwrap();
     std::fs::write(e.ws.join("ignored/hidden.txt"), "x\n").unwrap();
     let s = format!(
-        "{OPEN_CLAUDE}type @\nwait-for 15000 /quickInput/items contains \"a.txt\"\n{}key escape\nsettle\n{}type foo@\nsettle\n{}",
+        "{OPEN_CLAUDE}type @\nwait-for 15000 {} contains \"a.txt\"\n{}key escape\nsettle\n{}type foo@\nsettle\n{}",
+        rows_path(),
         dump(&e, "at.json"),
         dump(&e, "esc.json"),
         dump(&e, "mid.json")
     );
     ok(&e, &s);
     let a = state(&e, "at.json");
-    let items = a["quickInput"]["items"].to_string();
+    let items = rows(&a).to_string();
     assert!(items.contains("a.txt") && items.contains("src/"), "files and folders: {items}");
     assert!(!items.contains("hidden.txt") && !items.contains("ignored/"), "ignore rules are honoured: {items}");
     assert_eq!(view(&a)["input"], "@", "the typed @ stays until something is picked");
@@ -318,8 +330,9 @@ fn the_at_list_narrows_and_a_folder_can_be_picked() {
     let e = claude_env();
     std::fs::create_dir_all(e.ws.join("docs/deep")).unwrap();
     std::fs::write(e.ws.join("docs/deep/zebra.md"), "z\n").unwrap();
+    let rp = rows_path();
     let s = format!(
-        "{OPEN_CLAUDE}type @\nwait-for 15000 /quickInput/items contains \"docs/\"\ntype deep\nwait-for 15000 /quickInput/items/0 == \"deep/\"\n{}key enter\nsettle\n{}type @zeb\nwait-for 15000 /quickInput/items/0 == \"zebra.md\"\n{}key enter\nsettle\n{}",
+        "{OPEN_CLAUDE}type @\nwait-for 15000 {rp} contains \"docs/\"\ntype deep\nwait-for 15000 {rp}/0 == \"deep/\"\n{}key enter\nsettle\n{}type @zeb\nwait-for 15000 {rp}/0 == \"zebra.md\"\n{}key enter\nsettle\n{}",
         dump(&e, "narrow.json"),
         dump(&e, "folder.json"),
         dump(&e, "zeb.json"),
@@ -327,7 +340,9 @@ fn the_at_list_narrows_and_a_folder_can_be_picked() {
     );
     ok(&e, &s);
     let n = state(&e, "narrow.json");
-    assert_eq!(n["quickInput"]["items"], json!(["deep/"]), "{}", n["quickInput"]);
+    // The popup also matches the path ("deep" is in docs/deep/zebra.md), so the folder
+    // is the first row, not the only one
+    assert_eq!(rows(&n)[0], "deep/", "{}", rows(&n));
     let f = state(&e, "folder.json");
     let kinds = view(&f)["attachmentKinds"].as_array().unwrap().clone();
     assert_eq!(kinds.len(), 1, "{kinds:?}");
@@ -349,9 +364,10 @@ fn the_at_list_of_an_empty_folder_says_so() {
     for d in std::fs::read_dir(&e.ws).unwrap().flatten() {
         let _ = std::fs::remove_file(d.path());
     }
-    let s = format!("{OPEN_CLAUDE}type @\nwait-for 15000 /quickInput/message == \"No files found in this folder\"\n{}", dump(&e, "d.json"));
+    let mp = if remote() { "/quickInput/message" } else { "/agent/view/at/message" };
+    let s = format!("{OPEN_CLAUDE}type @\nwait-for 15000 {mp} == \"No files found in this folder\"\n{}", dump(&e, "d.json"));
     ok(&e, &s);
-    assert_eq!(state(&e, "d.json")["quickInput"]["items"], json!([]));
+    assert_eq!(rows(&state(&e, "d.json")), json!([]));
 }
 
 /// The plus icon opens the system's file dialog (not the in-app list): several files, starting
@@ -408,4 +424,146 @@ fn the_attach_file_command_still_opens_the_list() {
     let s = format!("{OPEN_CLAUDE}cmd workbench.action.chat.attachFile\nwait-for 15000 /quickInput/items contains \"a.txt\"\n{}", dump(&e, "d.json"));
     ok(&e, &s);
     assert_eq!(state(&e, "d.json")["dialog"]["open"], false);
+}
+
+// ---- `@` as a popup at the input ----
+// The popup belongs to the chat input (editor panel and Agent Mode alike): it opens at the
+// caret, the text between the `@` and the caret is the query, Enter / Tab accept (never send),
+// Esc leaves the text. A remote window keeps the server's list (the Quick Pick; `remote()`).
+
+fn at(st: &Value) -> &Value {
+    &view(st)["at"]
+}
+
+fn rect4(r: &Value) -> [f64; 4] {
+    [r[0].as_f64().unwrap(), r[1].as_f64().unwrap(), r[2].as_f64().unwrap(), r[3].as_f64().unwrap()]
+}
+
+#[test]
+fn at_popup_opens_at_the_input_with_files_and_folders_and_follows_a_resize() {
+    if remote() {
+        return;
+    }
+    let e = claude_env();
+    ok(&e, &format!("{OPEN_CLAUDE}{}", dump(&e, "layout.json")));
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 5000 /agent/view/at/open == true\nwait-for 5000 /agent/view/at/items contains \"a.txt\"\n{}resize 900 600\nsettle\n{}",
+        dump(&e, "at.json"),
+        dump(&e, "small.json")
+    );
+    ok(&e, &s);
+    let a = state(&e, "at.json");
+    assert!(a["quickInput"].is_null(), "not the centred Quick Pick: {}", a["quickInput"]);
+    let items = at(&a)["items"].to_string();
+    assert!(items.contains("a.txt") && items.contains("src/"), "files and folders: {items}");
+    for st in [&a, &state(&e, "small.json")] {
+        let (pop, input) = (rect4(&at(st)["rect"]), rect4(&at(st)["inputRect"]));
+        assert!(pop[1] + pop[3] <= input[1] + 1.0, "above the input: popup {pop:?} input {input:?}");
+        let caret = rect4(&at(st)["caret"]);
+        assert!(pop[0] <= caret[0] + 1.0 && pop[0] + pop[2] >= caret[0], "at the caret: popup {pop:?} caret {caret:?}");
+        assert!(at(st)["rows"].as_array().unwrap().len() <= 8, "a bounded number of rows");
+    }
+    assert_eq!(view(&a)["input"], "@");
+}
+
+#[test]
+fn at_popup_narrows_as_you_type_and_backspace_over_the_at_closes_it() {
+    if remote() {
+        return;
+    }
+    let e = claude_env();
+    std::fs::create_dir_all(e.ws.join("docs/deep")).unwrap();
+    std::fs::write(e.ws.join("docs/deep/zebra.md"), "z\n").unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 5000 /agent/view/at/items contains \"docs/\"\ntype zeb\nwait-for 5000 /agent/view/at/items/0 == \"zebra.md\"\n{}key backspace\nkey backspace\nkey backspace\nwait-for 5000 /agent/view/at/items contains \"docs/\"\n{}key backspace\nsettle\n{}",
+        dump(&e, "zeb.json"),
+        dump(&e, "back.json"),
+        dump(&e, "closed.json")
+    );
+    ok(&e, &s);
+    let z = state(&e, "zeb.json");
+    assert_eq!(at(&z)["items"], json!(["zebra.md"]), "{}", at(&z));
+    assert_eq!(view(&z)["input"], "@zeb");
+    assert_eq!(at(&z)["query"], "zeb");
+    assert_eq!(view(&state(&e, "back.json"))["input"], "@");
+    let c = state(&e, "closed.json");
+    assert_eq!(at(&c)["open"], false, "Backspace over the @ closes it");
+    assert_eq!(view(&c)["input"], "");
+}
+
+#[test]
+fn at_popup_enter_accepts_and_does_not_send_and_a_folder_is_a_reference() {
+    if remote() {
+        return;
+    }
+    let e = claude_env();
+    let s = format!(
+        "{OPEN_CLAUDE}type hi @a.t\nwait-for 5000 /agent/view/at/items/0 == \"a.txt\"\nkey enter\nsettle\n{}type @sr\nwait-for 5000 /agent/view/at/items/0 == \"src/\"\nkey enter\nsettle\n{}type again @\nwait-for 5000 /agent/view/at/open == true\n{}",
+        dump(&e, "file.json"),
+        dump(&e, "folder.json"),
+        dump(&e, "second.json")
+    );
+    ok(&e, &s);
+    let f = state(&e, "file.json");
+    assert_eq!(view(&f)["attachments"], json!(["a.txt"]), "{}", view(&f));
+    assert_eq!(view(&f)["input"], "hi ", "the @query span became the chip");
+    assert_eq!(at(&f)["open"], false);
+    assert!(user_messages(&e).is_empty(), "Enter accepted the file, it did not send the message");
+    let d = state(&e, "folder.json");
+    let kinds = view(&d)["attachmentKinds"].as_array().unwrap().clone();
+    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    assert_eq!(kinds[1]["dir"], true, "a folder reference: {kinds:?}");
+    assert_eq!(view(&state(&e, "second.json"))["input"], "hi again @", "a second @ later in the message works");
+}
+
+#[test]
+fn at_popup_tab_accepts_without_moving_focus_and_a_secret_is_refused() {
+    if remote() {
+        return;
+    }
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}type @b.t\nwait-for 5000 /agent/view/at/items/0 == \"b.txt\"\nkey tab\nsettle\n{}type @.en\nwait-for 5000 /agent/view/at/items contains \".env\"\nkey tab\nsettle\n{}", dump(&e, "tab.json"), dump(&e, "secret.json"));
+    ok(&e, &s);
+    let t = state(&e, "tab.json");
+    assert_eq!(view(&t)["attachments"], json!(["b.txt"]));
+    assert_eq!(view(&t)["focus"], Value::Null, "the focus stays in the input");
+    let x = state(&e, "secret.json");
+    assert_eq!(view(&x)["attachments"], json!(["b.txt"]));
+    assert!(x["agent"]["extras"].to_string().contains(".env was not attached: it looks like it holds secrets"), "{}", x["agent"]["extras"]);
+}
+
+#[test]
+fn at_popup_escape_leaves_the_text_and_a_mid_word_at_does_not_open_it() {
+    if remote() {
+        return;
+    }
+    let e = claude_env();
+    let s = format!(
+        "{OPEN_CLAUDE}type @a\nwait-for 5000 /agent/view/at/items contains \"a.txt\"\nkey escape\nsettle\n{}key ctrl+a\nkey backspace\ntype me@\nsettle\n{}key ctrl+a\nkey backspace\ntype @a\nwait-for 5000 /agent/view/at/open == true\nkey space\nsettle\n{}",
+        dump(&e, "esc.json"),
+        dump(&e, "mid.json"),
+        dump(&e, "space.json")
+    );
+    ok(&e, &s);
+    let x = state(&e, "esc.json");
+    assert_eq!(view(&x)["input"], "@a", "Esc leaves @query as typed text");
+    assert_eq!(at(&x)["open"], false);
+    assert!(user_messages(&e).is_empty());
+    let m = state(&e, "mid.json");
+    assert_eq!(view(&m)["input"], "me@");
+    assert_eq!(at(&m)["open"], false, "an @ inside a word (an address) opens nothing");
+    let sp = state(&e, "space.json");
+    assert_eq!(view(&sp)["input"], "@a ", "a space leaves the text as typed");
+    assert_eq!(at(&sp)["open"], false);
+}
+
+#[test]
+fn at_popup_says_why_when_it_is_empty() {
+    if remote() {
+        return;
+    }
+    let e = claude_env();
+    let s = format!("{OPEN_CLAUDE}type @qqqq\nwait-for 5000 /agent/view/at/message == \"No matching files\"\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    assert_eq!(at(&state(&e, "d.json"))["open"], true, "it stays open and says why");
 }
