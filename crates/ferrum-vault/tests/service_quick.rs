@@ -882,3 +882,170 @@ fn a_stored_key_as_the_connection_name_spends_the_turn() {
     f.said.extend(log);
     f.assert_no_key_anywhere();
 }
+
+// ------------------------------------------------------- the key as the Basic user name
+
+/// `curl -u <key>:` (Stripe, Mailgun, Twilio): Basic with the user name as the one secret and
+/// an empty password (an empty password field name: no password is stored).
+fn lone_auth() -> Auth {
+    Auth::Basic { username: "username".into(), password: String::new(), username_is_secret: true }
+}
+
+fn lone_quick(f: &Fx, plain: &[(&str, &str)], secrets: &[(&str, &str)]) -> Command {
+    let t = model::quick_template(NAME, &f.base(), lone_auth(), true).unwrap();
+    Command::QuickAdd {
+        template: t,
+        secrets: secrets.iter().map(|(k, v)| (k.to_string(), sv(v))).collect(),
+        plain: plain.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        folder: Some("/w".into()),
+        seen: None,
+        test_first: false,
+    }
+}
+
+/// The header value Ferrum sends for `key`: `Basic base64("<key>:")`.
+fn lone_sent(key: &str) -> String {
+    use base64::Engine as _;
+    format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{key}:")))
+}
+
+/// The forms an agent could send or a service send back: the key, `base64(key)`,
+/// `base64(key:)`, the header value and the header value encoded once more.
+fn lone_forms(key: &str) -> Vec<String> {
+    use base64::Engine as _;
+    let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let sent = lone_sent(key);
+    vec![key.to_string(), b(key), b(&format!("{key}:")), sent.clone(), b(&sent)]
+}
+
+/// No form of the lone key (and of its pair and sent value) in `text`.
+fn assert_lone_clean(what: &str, text: &str) {
+    assert_clean(what, text);
+    let sent = lone_sent(KEY);
+    let mut n = needles(&format!("{KEY}:"));
+    n.extend(needles(&sent));
+    n.extend(needles(sent.trim_start_matches("Basic ")));
+    for x in n {
+        assert!(!text.contains(&x), "{what} holds a form of the lone key ({x}): {text}");
+    }
+}
+
+#[test]
+fn a_key_as_the_basic_user_name_is_added_and_is_a_secret_everywhere() {
+    let mut f = Fx::new();
+    let before = f.bytes();
+    type Pairs<'a> = &'a [(&'a str, &'a str)];
+    let refusals: [(Pairs, Pairs, &str); 5] = [
+        // the key never goes plain, with or without the secret too
+        (&[("username", KEY)], &[], QUICK_NEEDS_KEY),
+        (&[("username", KEY)], &[("username", KEY)], QUICK_PLAIN),
+        (&[], &[], QUICK_NEEDS_KEY),
+        (&[], &[("password", KEY)], "stage-azure/default: the template stage-azure has no such secret field"),
+        // the key's own rule: at least 8 characters
+        (&[], &[("username", "short")], "stage-azure/default: username is too short to be kept out of responses safely (at least 8 characters)"),
+    ];
+    for (n, (plain, secrets, sentence)) in refusals.into_iter().enumerate() {
+        let e = refused(f.run(lone_quick(&f, plain, secrets)));
+        assert_eq!(e.message, sentence, "case {n}");
+        assert_eq!(f.bytes(), before, "case {n}: nothing written");
+    }
+    // a PLAIN user name with an empty password is no key at all: refused however it is sent
+    let mut t = model::quick_template(NAME, &f.base(), lone_auth(), true).unwrap();
+    t.auth = Auth::Basic { username: "username".into(), password: String::new(), username_is_secret: false };
+    let c = Command::QuickAdd { template: t, secrets: Vec::new(), plain: BTreeMap::from([("username".to_string(), "alice".to_string())]), folder: Some("/w".into()), seen: None, test_first: false };
+    assert_eq!(refused(f.run(c)).message, model::BASIC_NEEDS_A_SECRET);
+    assert_eq!(f.bytes(), before, "nothing written");
+
+    f.run(lone_quick(&f, &[], &[("username", KEY)])).unwrap();
+    let r = Reference::parse("stage-azure/default").unwrap();
+    let inst = f.files().instance(&r).unwrap().clone();
+    assert!(inst.plain.is_empty(), "nothing plain");
+    assert_eq!(inst.fields_set.keys().collect::<Vec<_>>(), ["username"]);
+    assert_eq!(inst.fields_set["username"].len, KEY.len());
+    let j: Value = serde_json::from_slice(&std::fs::read(f.root().join("connections.json")).unwrap()).unwrap();
+    assert_eq!(j["templates"][0]["auth"], json!({"scheme": "basic", "username": "username", "password": "", "username_is_secret": true}));
+    let copy = f.copy();
+    assert!(copy.instances.get("stage-azure/default").is_some_and(|i| format!("{i:?}").find(KEY).is_none()));
+    // sent as `Basic base64("<key>:")`
+    ok(f.mcp(ChatMode::Asking, get(NAME, "/v1/items")));
+    assert_eq!(f.server.requests().pop().unwrap().header("authorization"), Some(lone_sent(KEY).as_str()));
+    // a hostile service echoing every form, in its body and headers: masked in the answer
+    for path in ["/echo", "/echo-json", "/echo-escaped", "/headers", "/inject"] {
+        let a = ok(f.mcp(ChatMode::Asking, get(NAME, path)));
+        assert_lone_clean(path, &a.to_string());
+        assert!(a.to_string().contains("[masked:"), "{path}: {a}");
+    }
+    let sent_before = f.server.requests().len();
+    // an agent request carrying any form, in a query value, a header or a body: refused, the
+    // turn spent, nothing sent
+    for (i, form) in lone_forms(KEY).into_iter().enumerate() {
+        let mut query = AgentRequest::get("/v1/items");
+        query.query = Some(json!({"q": form}).as_object().unwrap().clone());
+        let mut header = AgentRequest::get("/v1/items");
+        header.headers = vec![("X-Trace".into(), form.clone())];
+        let mut body = AgentRequest::new("POST", "/v1/items");
+        body.body = Some(json!({"note": form}));
+        for (place, req) in [("query", query), ("header", header), ("body", body)] {
+            let turn = next_turn();
+            let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, local_fetch(NAME, req)));
+            assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST), "form {i} in the {place}");
+            let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, local_fetch(NAME, AgentRequest::get("/v1/items"))));
+            assert_eq!((code.as_str(), message.as_str()), ("denied", TURN_SPENT), "form {i} in the {place}");
+        }
+    }
+    assert_eq!(f.server.requests().len(), sent_before, "nothing was sent");
+    // Change key replaces the secret user name (the one field)
+    f.run(Command::SetKeys { reference: r.clone(), secrets: vec![("username".into(), sv(KEY2))], keep_previous: false, seen: None, test_first: false }).unwrap();
+    assert_eq!(f.files().instance(&r).unwrap().fields_set["username"].len, KEY2.len());
+    ok(f.mcp(ChatMode::Asking, get(NAME, "/v1/items")));
+    assert_eq!(f.server.requests().pop().unwrap().header("authorization"), Some(lone_sent(KEY2).as_str()));
+    let log = f.log(NAME);
+    for l in &log {
+        assert_lone_clean("the log", l);
+    }
+    f.said.extend(log);
+    for s in &f.said {
+        assert_lone_clean("an answer", s);
+    }
+    f.assert_no_key_anywhere();
+}
+
+/// Review of the Basic user name: the local address's list and describe headers reach the
+/// secret check with the Basic pair of every connection on for the folder, so the sent value
+/// (`Basic base64(key:)`, `base64(user:password)`) and that value encoded once more are refused
+/// there too and spend the turn, for the key as the user name and for an ordinary Basic pair.
+#[test]
+fn basic_sent_forms_in_list_and_describe_headers_are_refused_and_spend_the_turn() {
+    use base64::Engine as _;
+    let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    for lone in [true, false] {
+        let mut f = Fx::new();
+        let sent = if lone {
+            f.run(lone_quick(&f, &[], &[("username", KEY)])).unwrap();
+            lone_sent(KEY)
+        } else {
+            f.run(basic_quick(&f, &[("username", "alice")], &[("password", KEY)])).unwrap();
+            format!("Basic {}", b(&format!("alice:{KEY}")))
+        };
+        let forms = [sent.clone(), sent.trim_start_matches("Basic ").to_string(), b(&sent)];
+        for (i, form) in forms.iter().enumerate() {
+            for describe in [false, true] {
+                let headers = vec![("X-Trace".to_string(), form.clone())];
+                let tool = if describe {
+                    ToolCall::Describe(hub::DescribeArgs { template: NAME.into(), search: None, headers, single_only: true, operation: None, cursor: None })
+                } else {
+                    ToolCall::List(hub::ListArgs { limit: 50, single_only: true, headers, ..hub::ListArgs::default() })
+                };
+                let turn = next_turn();
+                let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, tool));
+                assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST), "lone {lone}, form {i}, describe {describe}");
+                let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, local_fetch(NAME, AgentRequest::get("/v1/items"))));
+                assert_eq!((code.as_str(), message.as_str()), ("denied", TURN_SPENT), "lone {lone}, form {i}, describe {describe}");
+            }
+        }
+        // an ordinary header still lists
+        ok(f.hub("chat-1", next_turn(), ChatMode::Asking, ToolCall::List(hub::ListArgs { limit: 50, single_only: true, headers: vec![("Accept".into(), "*/*".into())], ..hub::ListArgs::default() })));
+        assert!(f.server.requests().is_empty(), "nothing was sent");
+        f.assert_no_key_anywhere();
+    }
+}

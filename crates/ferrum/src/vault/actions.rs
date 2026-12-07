@@ -620,6 +620,7 @@ fn quick_groups(order: &[&Drift], conns: &Connections) -> Vec<QuickGroup> {
         let switch = order.iter().position(|d| d.what.starts_with("folder \"") && d.what.ends_with(&end) && !d.changed);
         let sent = match &t.auth {
             Auth::Bearer { .. } => "bearer token".to_string(),
+            Auth::Basic { password, username_is_secret: true, .. } if password.is_empty() => "Basic, the key as the user name".to_string(),
             Auth::Basic { username, .. } => match inst.and_then(|i| i.plain.get(username)) {
                 Some(u) => format!("Basic, user name {}", shown_text(u)),
                 None => "Basic".to_string(),

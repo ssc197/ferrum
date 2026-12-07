@@ -481,6 +481,14 @@ fn no_keyring(why: &str) -> Failure {
     fail(FailureCode::NoVault, format!("No system keyring was found ({why}). Protect the vault with a passphrase."))
 }
 
+/// The Basic connections on for `folder`, as the engine sees them: the pairs whose sent forms
+/// the list and describe arguments are checked against (bounded by the model's counts).
+fn basic_targets(model: &Connections, folders: &Folders, folder: Option<&str>) -> Vec<Target> {
+    let Some(f) = folder else { return Vec::new() };
+    let on = model.templates.iter().filter(|t| matches!(t.auth, model::Auth::Basic { .. }) && folders.is_on(f, &t.name));
+    on.flat_map(|t| model.instances_of(&t.name).filter_map(|i| target_of(t, i, &BTreeMap::new()).ok())).collect()
+}
+
 /// The secrets of a save: fields of the template, each once, each a value that can be kept.
 fn check_secrets(t: &Template, r: &Reference, secrets: &[(String, SecretValue)]) -> Result<(), Failure> {
     let fields = t.secret_fields();
@@ -4200,7 +4208,7 @@ impl State {
         };
         if !strings.is_empty()
             && let Ok(engine) = self.engine()
-            && engine.holds_secret(None, &strings)
+            && engine.holds_secret_in(&basic_targets(&model, &folders, folder), None, &strings)
         {
             let tool = if matches!(call.tool, ToolCall::List(_)) { "list_connections" } else { "describe_connection" };
             let on: Vec<String> = folder.and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();

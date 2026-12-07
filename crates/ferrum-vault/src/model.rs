@@ -199,6 +199,10 @@ pub const QUICK_RESERVED: &str = "That name is used by Ferrum.";
 /// An address whose path holds a key's shape.
 pub const ADDRESS_PATH_KEY: &str = "This address holds a key in its path. Ferrum cannot keep that path; type the address without it.";
 
+/// A Basic template with an empty password field name (the key sent as the user name,
+/// `curl -u <key>:`) whose user name is not a secret: it would hold no key at all.
+pub const BASIC_NEEDS_A_SECRET: &str = "A Basic connection with no password sends the key as the user name: the user name must be secret.";
+
 /// A quick key's template has one environment and no projects.
 pub const QUICK_NOT_SINGLE: &str = "A key added this way is one connection: one environment, no projects.";
 
@@ -418,7 +422,9 @@ pub enum Auth {
         token: String,
     },
     /// `Authorization: Basic <base64(username ":" password)>`. With `username_is_secret:
-    /// false` the user name is a plain per-instance value ([`Instance::plain`]).
+    /// false` the user name is a plain per-instance value ([`Instance::plain`]). An empty
+    /// `password` (field name) with a secret user name: no password is stored and the empty
+    /// one is sent, so the user name is the one key (`curl -u <key>:`).
     Basic {
         #[serde(default = "d_username")]
         username: String,
@@ -625,11 +631,13 @@ impl Template {
         let mut v: Vec<&str> = match &self.auth {
             Auth::Bearer { token } => vec![token],
             Auth::Basic { username, password, username_is_secret } => {
-                if *username_is_secret {
-                    vec![username, password]
-                } else {
-                    vec![password]
+                let mut v = if *username_is_secret { vec![username.as_str()] } else { Vec::new() };
+                // an empty password field name: no password is stored (the key sent as the
+                // user name, `curl -u <key>:`)
+                if !password.is_empty() {
+                    v.push(password);
                 }
+                v
             }
             Auth::Header { value, .. } | Auth::Query { value, .. } => vec![value],
             Auth::None => vec![],
@@ -650,7 +658,7 @@ impl Template {
     /// Every auth field, secret or plain, in the scheme's order (user name before password).
     pub fn auth_fields(&self) -> Vec<&str> {
         let mut v: Vec<&str> = match &self.auth {
-            Auth::Basic { username, password, .. } => vec![username, password],
+            Auth::Basic { username, password, .. } => [username.as_str(), password.as_str()].into_iter().filter(|f| !f.is_empty()).collect(),
             _ => return self.secret_fields(),
         };
         v.extend(self.extra_secret_headers.iter().map(|h| h.field.as_str()));
@@ -736,6 +744,10 @@ impl Template {
         }
         let mut secret_headers: Vec<&str> = self.extra_secret_headers.iter().map(|h| h.header.as_str()).collect();
         match &self.auth {
+            // no password and a plain user name: nothing of it would be a key
+            Auth::Basic { password, username_is_secret: false, .. } if password.is_empty() => {
+                return err(BASIC_NEEDS_A_SECRET);
+            }
             Auth::Header { header, prefix, .. } => {
                 secret_headers.push(header);
                 if let Some(p) = prefix {

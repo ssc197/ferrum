@@ -889,6 +889,9 @@ impl TemplateForm {
         let a = &self.draft.auth;
         let names: Vec<(&str, &str)> = match a {
             Auth::Bearer { token } => vec![("auth.token", token)],
+            // an empty password name with a secret user name: no password (the key as the user
+            // name, `curl -u <key>:`); the model refuses it with a plain user name
+            Auth::Basic { username, password, username_is_secret: true } if password.is_empty() => vec![("auth.username", username)],
             Auth::Basic { username, password, .. } => vec![("auth.username", username), ("auth.password", password)],
             Auth::Header { value, .. } | Auth::Query { value, .. } => vec![("auth.value", value)],
             Auth::None => vec![],

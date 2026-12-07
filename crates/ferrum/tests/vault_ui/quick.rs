@@ -1144,7 +1144,7 @@ const NOTES_KEY: &str = "That looked like a key, so the notes were cleared. Note
 const SCROLL_FIRST: &str = "Scroll down to see everything agents can see.";
 const NOTES_SUSPICIOUS: &str = "The notes hold something that looks like a key or an ID. Remove it; agents can read the notes.";
 const PASTED_DROPPED: &str = "The address changed, so the pasted command's headers and test request were dropped.";
-const USER_NAME_KEY: &str = "This command sends a key as the user name. Ferrum cannot keep that here; use Advanced, or type the address and the key.";
+const USER_NAME_KEY: &str = "This command sends a user name that looks like a key, and a password. Ferrum cannot keep both here; use Advanced, or type the address and the key."; // (quick keys, Basic user name: the one case still refused, named)
 
 /// The script typing `text` one character at a time in chunks, with a dump and a painted dump
 /// after each chunk (`tag-<n>.json`, `tag-<n>-painted.json`).
@@ -1368,12 +1368,22 @@ fn review_pins_for_the_paste_rules() {
     assert_eq!(quick(&e, "b.json")["name"]["value"], "", "the source box is wiped");
     no_canary(&e, &out);
 
-    // `-u <key>:`: the key as the user name is refused, nothing kept
+    // `-u <key>:`: the key as the user name is read now, the Key box takes it, nothing plain
+    // (quick keys, the Basic user name as the key: this case was refused with USER_NAME_KEY;
+    // the positive case replaces it, and the refusal stays for the case below)
     let e = empty_vault();
     let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text curl -u {KEY}: https://api.example.test/v1/charges\nsettle\n{}", dump(&e, "c.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let q = quick(&e, "c.json");
+    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["sent"]["value"].as_str(), q["extra"].is_null()), (Some("https://api.example.test"), Some(true), Some("basic-user"), true), "{q}"); // (quick keys, Basic user name: read, not refused)
+    no_canary(&e, &out);
+    // a user name that looks like a key AND a password: two keys, which this form cannot keep
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text curl -u acct{CANARY}Q2xV9pLmN4tR8:pw-{CANARY}-5555 https://api.example.test/v1/charges\nsettle\n{}", dump(&e, "c2.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "c2.json");
     assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["address"]["line"].as_str()), (Some(""), Some(false), Some(USER_NAME_KEY)), "{q}");
     no_canary(&e, &out);
 
@@ -1531,5 +1541,109 @@ fn a_refused_second_paste_leaves_nothing_of_the_first() {
     let q = quick(&e, "a.json");
     assert_eq!((q["headers"].clone(), q["notes"]["value"].clone(), q["test"].clone()), (json!([]), json!(""), Value::Null), "{q}");
     assert_eq!(q["address"]["line"], NO_STORABLE_KEY);
+    no_canary(&e, &out);
+}
+
+// ---- the key as the Basic user name (Stripe, Mailgun, Twilio: `curl -u <key>:`) ----------
+
+/// The "Sent as" choice for a key sent as the Basic user name with an empty password.
+const LONE_LABEL: &str = "Basic (key as the user name)";
+
+/// Standard base64 (the test crate has no base64 dependency).
+fn b64(s: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = s.as_bytes();
+    let mut o = String::new();
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                o.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                o.push('=');
+            }
+        }
+    }
+    o
+}
+
+#[test]
+fn a_key_as_the_basic_user_name_is_read_from_a_paste() {
+    let base = "https://api.example.test";
+    for pasted in [
+        format!("curl -u {KEY}: {base}/v1/charges"),
+        format!("curl -u {KEY} {base}/v1/charges"),
+        format!("curl -H \"Authorization: Basic {}\" {base}/v1/charges", b64(&format!("{KEY}:"))),
+    ] {
+        let e = empty_vault();
+        let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text {pasted}\n{}{}settle\n{}", painted(&e, "frame.json"), dump(&e, "a.json"), painted(&e, "settled.json"));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        let q = quick(&e, "a.json");
+        assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool()), (Some(base), Some(true)), "{pasted}: {q}");
+        assert_eq!((q["sent"]["value"].as_str(), q["sent"]["label"].as_str()), (Some("basic-user"), Some(LONE_LABEL)), "{q}");
+        assert!(q["extra"].is_null(), "no second box: the key is not a plain user name: {q}");
+        assert!(q["address"]["line"].as_str().unwrap_or_default().starts_with(READ_FROM_CURL), "{q}");
+        assert!(!q["agents_see"].as_str().unwrap_or_default().contains("user name"), "{q}");
+        for n in ["frame.json", "settled.json"] {
+            painted_clean(&e, n);
+        }
+        assert!(painted_text(&e, "settled.json").contains(LONE_LABEL), "the Sent as row says it");
+        no_canary(&e, &out);
+    }
+}
+
+#[test]
+fn a_key_as_the_basic_user_name_is_typed_saved_shown_and_changed() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}click-at /vault/quick/sent/rect\nwait-for 5000 /dropdown != null\ntext key as the user\nkey enter\nwait-for 5000 /vault/quick/sent/value == \"basic-user\"\nsettle\n{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}settle\n{}{}{}settle\n{}{}{}wait-for 15000 /vault/form == null\nsettle\n{}wait-for 5000 /quickInput/mode == \"secret\"\n{}text {KEY_B}\nkey enter\nsettle\nwait 1500\n{}",
+        unlock(),
+        fill("stripe", ADDRESS, KEY),
+        dump(&e, "typed.json"),
+        painted(&e, "typed-painted.json"),
+        cmd("vault.test.toggle", json!({"key": "t:stripe"})),
+        dump(&e, "saved.json"),
+        painted(&e, "saved-painted.json"),
+        cmd("vault.edit", json!({"key": "t:stripe"})),
+        dump(&e, "advanced.json"),
+        painted(&e, "advanced-painted.json"),
+        cmd("vault.form.save", Value::Null),
+        cmd("vault.changeKey", json!({"key": "t:stripe"})),
+        dump(&e, "asking.json"),
+        dump(&e, "done.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    // the form: the new choice, no second box, the key in the Key box, nothing plain
+    let q = quick(&e, "typed.json");
+    assert_eq!((q["sent"]["value"].as_str(), q["sent"]["label"].as_str(), q["extra"].is_null()), (Some("basic-user"), Some(LONE_LABEL), true), "{q}");
+    assert_eq!((q["key"]["filled"].as_bool(), q["save"]["enabled"].as_bool()), (Some(true), Some(true)), "{q}");
+    assert_eq!(q["agents_see"], "Agents can see: the address.", "{q}");
+    // the files: Basic with an empty password, the user name secret, nothing plain
+    let j = connections_json(&e);
+    assert_eq!(j["templates"][0]["auth"], json!({"scheme": "basic", "username": "username", "password": "", "username_is_secret": true}));
+    let inst = &j["instances"][0];
+    assert!(inst.get("plain").is_none_or(|p| p.as_object().is_none_or(|o| o.is_empty())), "nothing plain: {inst}");
+    assert_eq!(vault_ids(&e), ["conn:stripe/default#username"], "the key is in the vault as the user name");
+    // one row, its details
+    let list = rows(&e, "saved.json");
+    let at = list.iter().position(|r| r["key"] == "t:stripe").expect("the row");
+    let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(details.contains(&"Key sent as: Basic, the key as the user name".to_string()), "{details:?}");
+    // Advanced: the template, its password field name empty, never the key; it saves as it is
+    let adv = state(&e, "advanced.json");
+    let rows_of = adv["vault"]["form"]["rows"].as_array().cloned().unwrap_or_default();
+    let pw = rows_of.iter().find(|r| r["id"] == "auth.password").cloned().unwrap_or(Value::Null);
+    assert_eq!(pw["value"], "", "{pw}");
+    // Change key: one box, for the user name; the new key replaced the old one
+    let asking = state(&e, "asking.json");
+    assert_eq!(asking["quickInput"]["message"], "username for stripe/default", "the box is for the key alone");
+    let inst = &connections_json(&e)["instances"][0];
+    assert_eq!(inst["fields_set"]["username"]["len"], KEY_B.len(), "{inst}");
+    assert_eq!(connections_json(&e)["templates"][0]["auth"]["password"], "", "Advanced saved it unchanged");
+    for n in ["typed-painted.json", "saved-painted.json", "advanced-painted.json"] {
+        painted_clean(&e, n);
+    }
     no_canary(&e, &out);
 }

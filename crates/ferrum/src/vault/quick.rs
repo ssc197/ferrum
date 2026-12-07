@@ -68,8 +68,10 @@ pub const DROPPED_HEADERS: &str = "Some headers of the command were not kept. Ad
 pub const PATH_KEY: &str = "This address holds a key in its path. Ferrum cannot keep that path; type the address without it.";
 /// A pasted command whose only key is one this form cannot keep (refused: nothing kept).
 pub const NO_STORABLE_KEY: &str = "Ferrum cannot keep this command's key here (a cookie, a certificate or a proxy password). Type the address and the key.";
-/// A pasted command that sends a key as the Basic user name (refused: nothing kept).
-pub const USER_NAME_KEY: &str = "This command sends a key as the user name. Ferrum cannot keep that here; use Advanced, or type the address and the key.";
+/// A pasted command whose Basic user name looks like a key AND that has a password: two keys,
+/// and this form keeps one (refused: nothing kept). A key as the user name with no password
+/// (`curl -u <key>:`) is read as [`Sent::BasicUser`].
+pub const USER_NAME_KEY: &str = "This command sends a user name that looks like a key, and a password. Ferrum cannot keep both here; use Advanced, or type the address and the key.";
 /// Under the kept fixed headers.
 pub const HEADERS_HINT: &str = "Sent with every request. Agents can see these.";
 /// Under the Notes box.
@@ -111,6 +113,9 @@ const PARAM_DEFAULT: &str = "api_key";
 pub enum Sent {
     Bearer,
     Basic,
+    /// The key as the Basic user name, with an empty password (`curl -u <key>:`, as Stripe,
+    /// Mailgun and Twilio document it): no second box, the Key box holds the key.
+    BasicUser,
     Header,
     Query,
 }
@@ -120,6 +125,7 @@ impl Sent {
         match self {
             Sent::Bearer => "bearer",
             Sent::Basic => "basic",
+            Sent::BasicUser => "basic-user",
             Sent::Header => "header",
             Sent::Query => "query",
         }
@@ -130,15 +136,16 @@ impl Sent {
         match self {
             Sent::Bearer => "Bearer token",
             Sent::Basic => "Basic (user name and key)",
+            Sent::BasicUser => "Basic (key as the user name)",
             Sent::Header => "A header",
             Sent::Query => "A query parameter",
         }
     }
 
-    /// The label of the second box, none for a bearer token.
+    /// The label of the second box, none for a bearer token or a key as the user name.
     fn extra_label(self) -> Option<&'static str> {
         match self {
-            Sent::Bearer => None,
+            Sent::Bearer | Sent::BasicUser => None,
             Sent::Basic => Some("User name"),
             Sent::Header => Some("Header name"),
             Sent::Query => Some("Parameter name"),
@@ -420,7 +427,7 @@ impl QuickForm {
                 Sent::Basic => model::looks_like_key(t),
                 Sent::Header => model::looks_like_a_key(t, 64, model::header_name_byte),
                 Sent::Query => model::looks_like_a_key(t, 64, model::query_param_byte),
-                Sent::Bearer => false,
+                Sent::Bearer | Sent::BasicUser => false,
             },
             Field::Notes => notes_hold_a_key(t),
             _ => false,
@@ -551,7 +558,9 @@ impl QuickForm {
             self.address_line = Some((NO_STORABLE_KEY.to_string(), true));
             return;
         }
-        if matches!(p.auth, Auth::Basic { username_is_secret: true, .. }) {
+        // a key-like user name with a password: two keys, one Key box
+        let lone_user = matches!(p.auth, Auth::Basic { username_is_secret: true, .. }) && !p.secrets.iter().any(|(f, _)| f == "password");
+        if matches!(p.auth, Auth::Basic { username_is_secret: true, .. }) && !lone_user {
             self.address_line = Some((USER_NAME_KEY.to_string(), true));
             return;
         }
@@ -573,6 +582,8 @@ impl QuickForm {
         }
         let (sent, second) = match &p.auth {
             Auth::Bearer { .. } => (Some(Sent::Bearer), String::new()),
+            // the key as the user name: it went to the Key box above, the second box stays empty
+            Auth::Basic { .. } if lone_user => (Some(Sent::BasicUser), String::new()),
             Auth::Basic { .. } => (Some(Sent::Basic), p.plain.get("username").cloned().unwrap_or_default()),
             Auth::Header { header, .. } => (Some(Sent::Header), header.clone()),
             Auth::Query { param, .. } => (Some(Sent::Query), param.clone()),
@@ -663,7 +674,7 @@ impl QuickForm {
                     return None;
                 }
                 match self.sent {
-                    Sent::Bearer => None,
+                    Sent::Bearer | Sent::BasicUser => None,
                     Sent::Basic => model::check_quick_user(t).err(),
                     Sent::Header => model::check_header_name(t).err().map(|e| sentence(&e.0)),
                     Sent::Query => (!t.bytes().all(model::query_param_byte) || t.len() > 64).then(|| "This parameter name is not valid: A-Z, a-z, 0-9, . _ -, at most 64.".to_string()),
@@ -751,7 +762,7 @@ impl QuickForm {
             Sent::Basic => "user".into(),
             _ => String::new(),
         };
-        if s == Sent::Bearer && self.focus == Some(Field::Extra) {
+        if s.extra_label().is_none() && self.focus == Some(Field::Extra) {
             self.set_focus(Some(Field::Sent));
         }
         self.failure = None;
@@ -769,6 +780,8 @@ impl QuickForm {
         match self.sent {
             Sent::Bearer => Auth::Bearer { token: "token".into() },
             Sent::Basic => Auth::Basic { username: "username".into(), password: "password".into(), username_is_secret: false },
+            // an empty password field name: no password, the user name is the one key
+            Sent::BasicUser => Auth::Basic { username: "username".into(), password: String::new(), username_is_secret: true },
             Sent::Header => Auth::Header { header: extra.to_string(), prefix: None, value: "value".into() },
             Sent::Query => Auth::Query { param: extra.to_string(), value: "value".into() },
         }
@@ -1018,7 +1031,7 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     // Sent as
     l.put(Rect::new(pad, l.y, w, label_h), Piece::Label("Sent as".into()), None);
     l.y += label_h;
-    let pr = Rect::new(pad, l.y, w.min(m.px(220.0)), lh);
+    let pr = Rect::new(pad, l.y, w.min(m.px(260.0)), lh);
     l.put(pr, Piece::Pick, Some((Rect::new(pad, l.y - label_h, w, lh + label_h), Field::Sent.hit())));
     l.y += lh + gap;
     if let Some(label) = q.sent.extra_label() {
@@ -1612,16 +1625,16 @@ pub fn tooltip(_wb: &Workbench, _h: &FHit) -> Option<String> {
 fn open_sent_pick(wb: &mut Workbench, cx: &mut Cx) {
     let Some(q) = form(wb) else { return };
     let id = q.id;
-    let items: Vec<QuickItem> = [Sent::Bearer, Sent::Basic, Sent::Header, Sent::Query]
+    let items: Vec<QuickItem> = [Sent::Bearer, Sent::Basic, Sent::BasicUser, Sent::Header, Sent::Query]
         .into_iter()
         .map(|s| QuickItem { label: s.label().to_string(), id: s.word().to_string(), detail: if s == q.sent { "current".into() } else { String::new() }, ..Default::default() })
         .collect();
     let pick = move |wb: &mut Workbench, cx: &mut Cx, it: &QuickItem| {
-        let s = [Sent::Bearer, Sent::Basic, Sent::Header, Sent::Query].into_iter().find(|s| s.word() == it.id);
+        let s = [Sent::Bearer, Sent::Basic, Sent::BasicUser, Sent::Header, Sent::Query].into_iter().find(|s| s.word() == it.id);
         if let (Some(q), Some(s)) = (form_mut(wb).filter(|q| q.id == id), s) {
             q.set_sent(s);
             // the second box is the next stop when there is one
-            if s != Sent::Bearer {
+            if s.extra_label().is_some() {
                 q.set_focus(Some(Field::Extra));
             }
         }
@@ -1802,7 +1815,7 @@ fn advanced(wb: &mut Workbench, cx: &mut Cx) {
     t.draft.environments = vec![env];
     let extra = q.extra.text().trim().to_string();
     t.draft.auth = match q.sent {
-        Sent::Bearer | Sent::Basic => q.auth(&extra),
+        Sent::Bearer | Sent::Basic | Sent::BasicUser => q.auth(&extra),
         Sent::Header if model::check_header_name(&extra).is_ok() => q.auth(&extra),
         Sent::Header => Auth::Header { header: HEADER_DEFAULT.into(), prefix: None, value: "value".into() },
         Sent::Query if !extra.is_empty() && extra.bytes().all(model::query_param_byte) => q.auth(&extra),
