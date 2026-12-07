@@ -5095,19 +5095,19 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
     paths.retain(|p| root.as_ref().is_none_or(|r| super::hostfs::within(wb, p, r)) && seen.insert(p.clone()));
     // the folders of those files too (a folder is attached as a reference)
     let dirs: Vec<PathBuf> = match root.as_ref() {
-        Some(r) => crate::agent_mode::attach::parent_dirs(r, &paths),
+        Some(r) => crate::agent_mode::attach::parent_dirs(super::hostfs::rules(wb), r, &paths),
         None => Vec::new(),
     };
     let items: Vec<QuickItem> = paths
         .iter()
         .map(|p| QuickItem {
-            label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            label: super::hostfs::rules(wb).file_name(p).unwrap_or_default(),
             description: rel(wb, &super::hostfs::parent(wb, p).unwrap_or_else(|| p.clone())),
             id: p.display().to_string(),
             ..Default::default()
         })
         .chain(dirs.iter().map(|d| QuickItem {
-            label: format!("{}/", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            label: format!("{}/", super::hostfs::rules(wb).file_name(d).unwrap_or_default()),
             description: rel(wb, &super::hostfs::parent(wb, d).unwrap_or_else(|| d.clone())),
             id: d.display().to_string(),
             ..Default::default()

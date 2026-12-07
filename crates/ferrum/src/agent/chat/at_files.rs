@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ferrum_agent::pathrules::PathRules;
 use serde_json::{Value, json};
 
 use super::ChatView;
@@ -55,9 +56,11 @@ const REMOTE_QUERY: u32 = 400;
 
 /// A server's answer (relative paths) as entries under `root`: the files, and the folders
 /// that hold them.
-fn remote_tree(root: &std::path::Path, rels: &[String], more: bool) -> ferrum_workspace::finder::Tree {
-    let files: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
-    let dirs = crate::agent_mode::attach::parent_dirs(root, &files);
+/// `rules` are the host's (`Posix` for a Linux remote: `std::path` would put a `\` in the
+/// path on Windows).
+fn remote_tree(rules: PathRules, root: &std::path::Path, rels: &[String], more: bool) -> ferrum_workspace::finder::Tree {
+    let files: Vec<PathBuf> = rels.iter().map(|r| rules.join(root, r)).collect();
+    let dirs = crate::agent_mode::attach::parent_dirs(rules, root, &files);
     ferrum_workspace::finder::Tree { files, dirs, truncated: more }
 }
 
@@ -192,6 +195,7 @@ fn search(wb: &mut Workbench, text: &str) {
     let slot = st.slot.clone();
     let index = st.index.clone();
     let remote = if st.popup { st.remote.clone() } else { None };
+    let rules = crate::agent::hostfs::rules(wb);
     let waker = wb.waker.clone();
     let _ = std::thread::Builder::new().name("ferrum-agent-attach".into()).spawn(move || {
         // the folder is listed once per opening (a later query finds it done)
@@ -201,7 +205,7 @@ fn search(wb: &mut Workbench, text: &str) {
                 Arc::new(match &remote {
                     None => Indexed { tree: ferrum_workspace::finder::list_tree(&root, MAX_ENTRIES, Instant::now() + WALK_BUDGET, &|| false), complete: true, error: None },
                     Some(h) => match h.paths("", REMOTE_ALL) {
-                        Ok((rels, more)) => Indexed { tree: remote_tree(&root, &rels, more), complete: !more, error: None },
+                        Ok((rels, more)) => Indexed { tree: remote_tree(rules, &root, &rels, more), complete: !more, error: None },
                         Err(e) => Indexed { tree: ferrum_workspace::finder::Tree { files: Vec::new(), dirs: Vec::new(), truncated: false }, complete: true, error: Some(e) },
                     },
                 })
@@ -213,7 +217,7 @@ fn search(wb: &mut Workbench, text: &str) {
         }
         // a remote folder too long to list whole: the server narrows it for this query
         let asked = match (&remote, ix.complete, q.is_empty()) {
-            (Some(h), false, false) => h.paths(&q, REMOTE_QUERY).ok().map(|(rels, more)| Arc::new(Indexed { tree: remote_tree(&root, &rels, more), complete: false, error: None })),
+            (Some(h), false, false) => h.paths(&q, REMOTE_QUERY).ok().map(|(rels, more)| Arc::new(Indexed { tree: remote_tree(rules, &root, &rels, more), complete: false, error: None })),
             _ => None,
         };
         let tree = &asked.as_ref().unwrap_or(&ix).tree;
@@ -223,16 +227,16 @@ fn search(wb: &mut Workbench, text: &str) {
         let mut scored: Vec<(i32, usize, Hit)> = Vec::new();
         let all = tree.files.iter().map(|p| (p, false)).chain(tree.dirs.iter().map(|p| (p, true)));
         for (p, dir) in all {
-            let rel = p.strip_prefix(&root).unwrap_or(p);
-            let name = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            let rel = crate::agent_mode::attach::rel_text(rules, &root, p);
+            let name = rules.file_name(p).unwrap_or_default();
             let score = if q.is_empty() {
                 Some(0)
             } else {
                 // the name first; a query with a path in it (or no name match) the whole path
-                crate::fuzzy::fuzzy_match(&q, &name).map(|(s, _)| s + 20).or_else(|| crate::fuzzy::fuzzy_match(&q, &rel.to_string_lossy()).map(|(s, _)| s))
+                crate::fuzzy::fuzzy_match(&q, &name).map(|(s, _)| s + 20).or_else(|| crate::fuzzy::fuzzy_match(&q, &rel).map(|(s, _)| s))
             };
             if let Some(s) = score {
-                scored.push((s, rel.components().count(), Hit { path: p.to_path_buf(), dir }));
+                scored.push((s, rel.matches('/').count(), Hit { path: p.to_path_buf(), dir }));
             }
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.path.cmp(&b.2.path)));
@@ -252,14 +256,15 @@ pub fn poll(wb: &mut Workbench) -> bool {
     if !wb.agent.at.active || generation != wb.agent.at.generation.load(Ordering::Acquire) {
         return false;
     }
-    let root = crate::agent::hostfs::root_display(wb);
+    let rules = crate::agent::hostfs::rules(wb);
+    let root = crate::agent::root(wb);
     let items: Vec<QuickItem> = hits
         .iter()
         .map(|h| {
-            let name = h.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = rules.file_name(&h.path).unwrap_or_default();
             QuickItem {
                 label: if h.dir { format!("{name}/") } else { name },
-                description: h.path.parent().and_then(|d| root.as_deref().and_then(|r| d.strip_prefix(r).ok())).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default(),
+                description: root.as_deref().map(|r| crate::agent_mode::attach::rel_text(rules, r, &h.path)).and_then(|rel| rel.rsplit_once('/').map(|(d, _)| d.to_string())).unwrap_or_default(),
                 id: h.path.display().to_string(),
                 ..Default::default()
             }
@@ -311,4 +316,22 @@ pub fn dump(wb: &Workbench) -> Value {
 /// Test entry (`workbench.test.featureEntry`): the `@` file search, called directly.
 pub(crate) fn entry_probe(wb: &mut Workbench) {
     search(wb, "x");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The popup's remote tree (a server's relative paths under a Linux folder) is built by
+    /// the host's rules: no `\`, the folders marked, whatever machine runs the editor.
+    #[test]
+    fn a_remote_tree_has_posix_paths_and_folders() {
+        let root = std::path::Path::new("/home/me/proj");
+        let rels = vec!["src/main.rs".to_string(), "src/ui/view.rs".into(), "Cargo.toml".into()];
+        let t = remote_tree(PathRules::Posix, root, &rels, false);
+        let s = |v: &[PathBuf]| v.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(s(&t.files), ["/home/me/proj/src/main.rs", "/home/me/proj/src/ui/view.rs", "/home/me/proj/Cargo.toml"]);
+        assert_eq!(s(&t.dirs), ["/home/me/proj/src", "/home/me/proj/src/ui"]);
+        assert!(s(&t.files).iter().chain(&s(&t.dirs)).all(|x| !x.contains('\\')));
+    }
 }
