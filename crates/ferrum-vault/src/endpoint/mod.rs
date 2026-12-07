@@ -26,7 +26,17 @@ impl http::Conn for TcpStream {
     }
 
     fn shutdown_write(&mut self) -> io::Result<()> {
-        self.shutdown(std::net::Shutdown::Write)
+        TcpStream::shutdown(self, std::net::Shutdown::Write)
+    }
+
+    /// The same socket (`SO_RCVTIMEO` is the socket's: the watcher sets none, and the
+    /// handler sets its own before each read of the linger).
+    fn try_clone(&self) -> Option<Box<dyn http::Conn + Send>> {
+        Some(Box::new(TcpStream::try_clone(self).ok()?))
+    }
+
+    fn shutdown(&mut self) -> io::Result<()> {
+        TcpStream::shutdown(self, std::net::Shutdown::Both)
     }
 
     /// A clone of the socket, shut down both ways (`None`: the OS gave no clone).

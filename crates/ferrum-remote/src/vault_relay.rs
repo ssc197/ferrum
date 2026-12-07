@@ -307,6 +307,29 @@ impl VaultRelayCloser {
     }
 }
 
+/// [`VaultRelayStream::watch`].
+pub struct VaultRelayWatch {
+    st: Arc<St>,
+}
+
+impl std::fmt::Debug for VaultRelayWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultRelayWatch").field("chan", &self.st.chan).finish_non_exhaustive()
+    }
+}
+
+impl VaultRelayWatch {
+    /// Blocks, with no deadline and no timer, until the agent's side sent bytes or ended, the
+    /// channel ended, or this side closed. It wakes only when a message of this channel arrives
+    /// or the stream ends (the condition variable every delivery notifies).
+    pub fn wait(&self) {
+        let mut q = lock(&self.st.m);
+        while q.data.is_empty() && !q.eof && q.gone.is_none() && !self.st.closed.load(Ordering::SeqCst) {
+            q = self.st.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 impl VaultRelayStream {
     /// The next reads wait at most `d` (`None`: no limit) before failing with `TimedOut`.
     pub fn set_read_timeout(&mut self, d: Option<Duration>) {
@@ -334,6 +357,19 @@ impl VaultRelayStream {
 
     pub fn closer(&self) -> VaultRelayCloser {
         VaultRelayCloser { st: self.st.clone() }
+    }
+
+    /// A watch of this stream's other side (a request held on a card): its
+    /// [`VaultRelayWatch::wait`] returns once the agent's client sent more bytes or closed, the
+    /// channel ended, or this side closed. Nothing is read through it.
+    pub fn watch(&self) -> VaultRelayWatch {
+        VaultRelayWatch { st: self.st.clone() }
+    }
+
+    /// The stream ends after its answer: what was written is still sent, then the channel closes
+    /// (as when it is dropped); a [`VaultRelayWatch::wait`] returns.
+    pub fn end(&mut self) {
+        self.st.close(false);
     }
 
     /// Why the channel ended, if it did (closed by the server, the connection lost).

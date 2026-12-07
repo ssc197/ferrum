@@ -21,6 +21,13 @@
 //!   tool's JSON-RPC answer here ([`answer_local`]): `translate::of_rpc` makes it the HTTP
 //!   response. Every request handed on is answered exactly once, or ended by `remove_chat` /
 //!   `stop` (the listener answers those itself).
+//! * **Cards**. A local call that needs the user's card is parked as an MCP
+//!   call is (`hub::park`, the turn's limit card); then its HTTP request is held ([`hold`]): open
+//!   with nothing written, out of the listener's count of 8, watched by one blocked read. Its
+//!   client going away arrives as `Incoming::Gone` and ends the call by its own id
+//!   (`rt.cancel_local`: the card says "The agent stopped waiting"; an Allow then sends nothing,
+//!   and an Allow also checks [`client_waits`]). The answer (Allow, Deny, Stop, the chat's end)
+//!   comes through `hub::answer` as every answer does.
 //! * **The token** is only in the variable: `Endpoint::url` makes it, the string moves into the
 //!   session's extras and nothing here keeps, logs or dumps it. The dump has counts only.
 //! * **Lifetime.** A chat that leaves the Chat tab or is deleted ([`chat_ended`]), its connection
@@ -54,7 +61,7 @@ use ferrum_agent::bridge::claude::hub::RESERVED_SERVER;
 use ferrum_agent::runtime::{McpReqId, SessionExtras};
 use ferrum_vault::endpoint::http::{Method, Response};
 use ferrum_agent::runtime::Purpose;
-use ferrum_remote::{Connection, Msg, VaultRelayState, VaultRelayStream};
+use ferrum_remote::{Connection, Msg, VaultRelayState, VaultRelayStream, VaultRelayWatch};
 use ferrum_vault::endpoint::http::{Closer, Conn};
 use ferrum_vault::endpoint::listener::{Door, Endpoint, Incoming, Request, Slot, UNKNOWN_CALLER_REFUSED};
 use ferrum_vault::endpoint::translate;
@@ -65,7 +72,9 @@ use std::sync::mpsc::Receiver;
 
 /// The one variable a chat's agent gets.
 pub const VARIABLE: &str = "FERRUM_VAULT_URL";
-pub const NOTE_SLICE_1: &str = ferrum_agent::runtime::VAULT_NOTE_SLICE_1;
+/// The note (both shell forms, a change
+/// waits for the user's card with a 10-minute timeout, PowerShell sends a JSON body from a file).
+pub const NOTE: &str = ferrum_agent::runtime::VAULT_NOTE;
 /// First in the note of a chat that also has the hub's tools.
 pub const NOTE_PREFER_TOOLS: &str = ferrum_agent::runtime::VAULT_NOTE_PREFER_TOOLS;
 /// The names line's start, and the most names it holds.
@@ -156,6 +165,8 @@ pub struct EndpointUi {
     requests: u64,
     answered: u64,
     refused: u64,
+    /// Requests held on a card, in all.
+    held: u64,
     /// The threads that stop a listener (Vault turned off); joined when the window goes away.
     stoppers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -269,13 +280,14 @@ fn ensure_ep(wb: &mut Workbench) -> bool {
 }
 
 /// The note of connection `conn`'s next chat: the prefer-tools sentence first when the hub's
+/// server is attached to it, the [`NOTE`], and the names line when this window holds a
 /// snapshot of an open vault whose files are its sealed copy.
 fn note_for(wb: &Workbench, conn: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if super::hub::hub_attached(wb, conn) {
         parts.push(NOTE_PREFER_TOOLS.to_string());
     }
-    parts.push(NOTE_SLICE_1.to_string());
+    parts.push(NOTE.to_string());
     if let Some(line) = names_line(wb, super::hub::folder_of(wb, conn).as_deref()) {
         parts.push(line);
     }
@@ -458,6 +470,47 @@ impl Conn for Relayed {
     fn closer(&self) -> Option<Closer> {
         let c = self.0.closer();
         Some(Box::new(move || c.close()))
+    }
+
+    /// The watch of a held request: "the agent stopped waiting" on a relayed
+    /// stream is its other side ending (the server's `VaultRelayEof` after the agent's client
+    /// closed) or sending more; the watch blocks with no deadline until then.
+    fn try_clone(&self) -> Option<Box<dyn Conn + Send>> {
+        Some(Box::new(Watch(self.0.watch())))
+    }
+
+    /// After the answer: the stream ends (what was written still goes), so the watch returns.
+    fn shutdown(&mut self) -> std::io::Result<()> {
+        self.0.end();
+        Ok(())
+    }
+}
+
+/// [`Relayed::try_clone`]: a read blocks until the stream's other side sent or ended (or this
+/// side ended), then returns 0. Nothing of the stream is read through it.
+struct Watch(VaultRelayWatch);
+
+impl std::io::Read for Watch {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        self.0.wait();
+        Ok(0)
+    }
+}
+
+impl std::io::Write for Watch {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Conn for Watch {
+    /// No deadline: the watch has none (the listener asks for none).
+    fn limit_read(&mut self, _: Option<std::time::Duration>) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -643,6 +696,9 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
                     touched.insert(c);
                 }
             }
+            // a scripted test of a debug build may hold the client's going away back, as if it had
+            // not reached this thread yet, to test the check at the click
+            Incoming::Gone { .. } if gone_held_for_tests(wb) => {}
             Incoming::Gone { id } => {
                 let k = ui(wb).calls.iter().find(|(_, l)| l.id == id).map(|(k, _)| k.clone());
                 if let Some((conn, req)) = k {
@@ -658,6 +714,20 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
         crate::agent::flush_events(wb, &conn);
     }
     any
+}
+
+/// Test only: `FERRUM_TEST_VAULT_HOLD_GONE=1` in a debug build's scripted
+/// run drops `Incoming::Gone`, so the check at the click (`client_waits`) is what stands. Read
+/// once; compiled in debug builds only.
+#[cfg(debug_assertions)]
+fn gone_held_for_tests(wb: &Workbench) -> bool {
+    static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    wb.commands.test_mode && *HOLD.get_or_init(|| std::env::var_os("FERRUM_TEST_VAULT_HOLD_GONE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(not(debug_assertions))]
+fn gone_held_for_tests(_wb: &Workbench) -> bool {
+    false
 }
 
 /// One request: its chat from the slot, the hub's call from the translator, the runtime's
@@ -734,6 +804,27 @@ pub fn cancelled(wb: &mut Workbench, conn: &str, req: McpReqId) {
     answer_raw(wb, conn, req, refused(499, "cancelled", CANCELLED));
 }
 
+/// Local call `req` of `conn` waits on a card (`vault::hub::park` / the turn's limit card): its
+/// HTTP request is held open with nothing written, out of the listener's count of 8, and its
+/// client's going away is reported (`Incoming::Gone`, then `rt.cancel_local`).
+pub fn hold(wb: &mut Workbench, conn: &str, req: McpReqId) {
+    let s = st(wb);
+    let Some(l) = s.calls.get(&(conn.to_string(), req.0)) else { return };
+    if let Some(ep) = s.ep.as_ref() {
+        ep.hold(l.id);
+    }
+    s.held += 1;
+}
+
+/// The client of local call `req` of `conn` still waits for its answer (checked at an Allow: its
+/// going away may be on its way to this thread). False when it is not a local call of this
+/// window any more, or the listener no longer waits for it.
+pub fn client_waits(wb: &Workbench, conn: &str, req: McpReqId) -> bool {
+    let e = ui(wb);
+    let Some(l) = e.calls.get(&(conn.to_string(), req.0)) else { return false };
+    e.ep.as_ref().is_some_and(|ep| ep.waiting(l.id))
+}
+
 /// Runtime call `req` of `conn` is a local call of this window.
 pub fn is_local(wb: &Workbench, conn: &str, req: McpReqId) -> bool {
     ui(wb).calls.contains_key(&(conn.to_string(), req.0))
@@ -799,6 +890,9 @@ pub fn dump(wb: &Workbench) -> Value {
         "requests": e.requests,
         "answered": e.answered,
         "refused": e.refused,
+        "held": e.held,
+        "heldNow": stats.held,
+        "watchReads": stats.watch_reads,
         "acceptReturns": stats.accept_returns,
         "relayed": stats.relayed,
         "relayedBusy": stats.relayed_busy,

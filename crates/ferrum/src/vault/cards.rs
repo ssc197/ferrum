@@ -25,6 +25,9 @@ use ferrum_gfx::{Color, Cx, FontId, Point, Rect, Scene, TextStyle};
 use ferrum_vault::service::{CardDecision, CardFacts, Command, Failure, HubReply, Outcome};
 use std::time::Duration;
 
+/// The start of the fact that names the headers a request of the local address left out.
+pub const NOT_SENT_FACT: &str = "Not sent: ";
+
 /// Characters of one body line on the card; the rest is counted in a fact.
 pub const LINE_CHARS: usize = 600;
 
@@ -117,6 +120,12 @@ pub fn card_of(facts: &CardFacts, agent_name: &str, rpc_id: &str) -> ConnectionC
         shown.push(ADDED_AFTER_GRANT.to_string());
     }
     shown.push(one_line(&facts.auth_fact));
+    // headers of the local address's request left out instead of refused
+    // the user approves what is really sent
+    let not_sent = ferrum_vault::endpoint::translate::not_sent(&facts.dropped);
+    if !not_sent.is_empty() {
+        shown.push(format!("{NOT_SENT_FACT}{}", one_line(&not_sent.join(", "))));
+    }
     if facts.body_bytes > 0 || facts.body.is_some() {
         shown.push(if facts.body_bytes == 1 { "1 byte".to_string() } else { format!("{} bytes", thousands(facts.body_bytes)) });
     }
@@ -891,13 +900,21 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
         return;
     };
     let decision = decision_of(choice, card);
-    let Some(decision) = decision.filter(|d| *d == CardDecision::Deny || hub::still_served(wb, conn, &call.session)) else {
+    let Some(decision) = decision.filter(|d| *d == CardDecision::Deny || hub::still_served(wb, conn, &call.session, call.local)) else {
         hub::drop_card_call(wb, conn, req, &call, None);
         if unsent {
             relabel(wb, conn, prompt, not_sent_label(choice), None);
         }
         return;
     };
+    // a write is never sent while the chat's mode changes nothing (Plan), whichever door: the
+    // mode is checked at the click as the door is (`mode_changed` ends write
+    // cards when the agent confirms Plan, this is the second guard)
+    if decision != CardDecision::Deny && card.write && hub::read_only_now(wb, conn, &call.session) {
+        hub::refuse_at_click(wb, conn, req, &call, "read_only_mode", hub::READ_ONLY_NOW);
+        relabel(wb, conn, prompt, hub::PLAN_LABEL.into(), None);
+        return;
+    }
     if decision == CardDecision::Deny {
         hub::denied_by_user(wb, conn, req, &call);
         // the user's decision (the service logs it, and frees its slot); the agent was told.
@@ -909,8 +926,10 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
         return;
     }
     // the age check, at the click: the agent stopped waiting for an older call
-    // (the time Pause held it counts: the agent's wait began when the runtime received it)
-    if stale(call.arrived, wb.clock.now().saturating_add(call.held)) {
+    // (the time Pause held it counts: the agent's wait began when the runtime received it);
+    // a request of the local address: its client must still wait (its going away may not have
+    // reached this thread yet; an approval never outlives its request)
+    if stale(call.arrived, wb.clock.now().saturating_add(call.held)) || (call.local && !super::endpoint::client_waits(wb, conn, req)) {
         hub::drop_card_call(wb, conn, req, &call, Some(STOPPED_WAITING));
         // nothing left Ferrum: the cross (None), never the mark the click set for "sending"
         relabel(wb, conn, prompt, STOPPED_WAITING.into(), None);
@@ -949,6 +968,7 @@ mod tests {
             method: "POST".into(),
             url: "http://127.0.0.1:9/p/catalog/tst/prompts".into(),
             agent_headers: vec![("x-t\u{200b}ag".into(), "v\u{200b}w".into())],
+            dropped: Vec::new(), // (the new field)
             body: Some("{\n  \"a\": \"b\u{202e}c\"\n}".into()),
             body_sha256: "ab".into(),
             body_bytes: 15,

@@ -697,6 +697,10 @@ pub struct CardFacts {
     pub url: String,
     /// The headers the agent set (as sent), in order.
     pub agent_headers: Vec<(String, String)>,
+    /// The names of the agent's headers left out instead of refused (`Prepared::dropped`: the
+    /// local address only, whose headers are lenient), masked. The card says
+    /// "Not sent: <names>", so the user approves what is really sent. Empty for the MCP door.
+    pub dropped: Vec<String>,
     /// Pretty-printed JSON, or the text; None for no body or one that is not UTF-8. Masked.
     pub body: Option<String>,
     /// SHA-256 (hex) of the body bytes as sent (of no bytes when there is none).
@@ -1021,6 +1025,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         method: p.method.clone(),
         url: p.url.clone(),
         agent_headers,
+        dropped: p.dropped.iter().map(|n| mask(n)).collect(),
         body,
         body_sha256: crate::openapi::sha256_hex(bytes),
         body_bytes: bytes.len(),
