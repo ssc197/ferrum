@@ -2,6 +2,14 @@
 //! plain HTTP/1.1 on `127.0.0.1`. [`http`] is the strict reader and writer (pure: no thread,
 //! no socket), [`listener`] the loopback listener, [`translate`] the step between an HTTP
 //! request and the hub's `ToolCall`.
+//!
+//! **No panic site** (the app's release build has `panic = "abort"`, and everything here runs
+//! on threads that serve a hostile local program): outside tests, this module and every
+//! submodule (`http`, `listener`, `translate`) deny `unwrap`, `expect`, indexing, `panic!`
+//! and arithmetic that can overflow. Use `get`, `checked_*`, `saturating_*` or
+//! `wrapping_*` instead.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic, clippy::arithmetic_side_effects))]
 
 pub mod http;
 pub mod listener;

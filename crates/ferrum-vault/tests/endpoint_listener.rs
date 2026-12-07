@@ -10,7 +10,7 @@
 
 use ferrum_platform::loopback_peer::Owner;
 use ferrum_vault::endpoint::http::{Method, Response};
-use ferrum_vault::endpoint::listener::{BAD_TOKEN_LIMIT, Endpoint, Incoming, LOCKOUT_SECS, MAX_CONNECTIONS, Request, Slot, Stats};
+use ferrum_vault::endpoint::listener::{self, Endpoint, Incoming, MAX_CONNECTIONS, Request, Slot, Stats};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -730,28 +730,129 @@ fn a_handler_panic_is_caught_counted_and_frees_its_slot() {
 }
 
 #[test]
-fn bad_tokens_are_rate_limited_without_a_timer() {
+fn a_thousand_bad_tokens_leave_a_valid_token_working_at_once() {
+    // (the bad-token lockout was removed; it was never in the
+    // contract, and it let any program that found the port deny the agent.)
     let f = fx();
     let at = f.at();
     let known = canary_token('A');
     f.ep().test_fixed_token(Slot(1), &known);
-    for _ in 0..BAD_TOKEN_LIMIT {
-        assert_not_found(&get(at, &format!("/k/{}/a/b", canary_token('B'))));
+    let reference = get(at, &format!("/k/{}/a/b", canary_token('B')));
+    assert_not_found(&reference);
+    for n in 1..1000 {
+        let other = format!("{CANARY}{:0>33}", n);
+        let got = get(at, &format!("/k/{other}x/a/b"));
+        assert_eq!(got, reference);
     }
-    let compares = f.stats().token_compares;
-    let k = get(at, &format!("/k/{known}/a/b"));
-    let u = get(at, &format!("/k/{}/a/b", canary_token('C')));
-    assert!(k.starts_with("HTTP/1.1 429 "), "{}", status_line(&k));
-    assert_eq!(k, u, "the lockout's answer does not depend on the token");
-    let s = f.stats();
-    assert_eq!((s.locked_out, s.token_compares, s.bad_tokens), (2, compares, u64::from(BAD_TOKEN_LIMIT)), "{s:?}");
-    f.nothing_incoming(Duration::from_millis(50));
-    // Measured when the next request comes, not by a timer.
-    f.ep().test_advance_clock(Duration::from_secs(LOCKOUT_SECS + 1));
+    assert_eq!(f.stats().bad_tokens, 1000);
     let mut c = send(at, &head(at, "GET", &format!("/k/{known}/a/b"), ""));
-    f.ep().answer(f.incoming().id, ok("back"));
-    assert!(text(&read_all(&mut c)).ends_with("back"));
-    assert_eq!(f.wakes.load(Ordering::SeqCst), 1);
+    f.ep().answer(f.incoming().id, ok("still"));
+    assert!(text(&read_all(&mut c)).ends_with("still"));
     drop(c);
+    f.finish();
+}
+
+#[test]
+fn another_user_never_takes_a_slot() {
+    let f = fx();
+    let at = f.at();
+    let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(1)).unwrap_or_else(|e| panic!("add: {e}"))));
+    let reference = get(at, &format!("/k/{}/a/b", canary_token('B')));
+    f.wait("the reference's handler", |s| s.handlers_ended == 1);
+    f.ep().test_peer_owner(Some(Owner::Other));
+    // More silent connections than there are slots, all still open on the client's side.
+    let mut theirs: Vec<TcpStream> = (0..=MAX_CONNECTIONS).map(|_| connect(at)).collect();
+    f.wait("every refusal", |s| s.peer_other == MAX_CONNECTIONS as u64 + 1);
+    for c in &mut theirs {
+        // Answered and closed without sending anything: nothing was waited for.
+        assert_eq!(text(&read_all(c)), reference);
+    }
+    let s = f.stats();
+    assert_eq!((s.handlers_started, s.connections_open, s.busy), (1, 0, 0), "no handler after the reference's: {s:?}");
+    f.ep().test_peer_owner(None);
+    let mut mine = send(at, &head(at, "GET", &format!("/k/{t}/a/b"), ""));
+    f.ep().answer(f.incoming().id, ok("served"));
+    assert!(text(&read_all(&mut mine)).ends_with("served"));
+    drop((theirs, mine));
+    f.finish();
+}
+
+#[test]
+fn a_chat_removed_while_its_body_arrives_gets_the_unknown_token_answer() {
+    let f = fx();
+    let at = f.at();
+    let known = canary_token('A');
+    f.ep().test_fixed_token(Slot(1), &known);
+    let reference = get(at, &format!("/k/{}/a/b", canary_token('B')));
+    let compares = f.stats().token_compares;
+    let mut c = send(at, &format!("{}abcde", head(at, "POST", &format!("/k/{known}/a/b"), "Content-Type: text/plain\r\nContent-Length: 10\r\n")));
+    // The token was looked up; the handler now waits for the rest of the body.
+    f.wait("the lookup", |s| s.token_compares == compares + 1);
+    f.ep().remove_chat(Slot(1));
+    c.write_all(b"fghij").unwrap_or_else(|e| panic!("write: {e}"));
+    assert_eq!(text(&read_all(&mut c)), reference);
+    f.nothing_incoming(Duration::from_millis(100));
+    let s = f.stats();
+    assert_eq!((s.requests, s.ended_unanswered), (0, 0), "{s:?}");
+    drop(c);
+    f.finish();
+}
+
+/// Reads until the server's end: the bytes, and whether it ended by a clean close (`Ok`)
+/// or a reset (`Err`).
+fn read_to_close(s: &mut TcpStream) -> (Vec<u8>, Result<(), std::io::ErrorKind>) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => return (out, Ok(())),
+            Ok(n) => out.extend_from_slice(buf.get(..n).unwrap_or_default()),
+            Err(e) => return (out, Err(e.kind())),
+        }
+    }
+}
+
+#[test]
+fn bytes_after_the_request_are_drained_so_the_answer_ends_with_a_clean_close() {
+    let f = fx();
+    let at = f.at();
+    let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(1)).unwrap_or_else(|e| panic!("add: {e}"))));
+    // A body, then 32 KiB the server never reads as a request (a sloppy client's leftovers).
+    let extra = "x".repeat(32 * 1024);
+    let mut c = send(at, &format!("{}abcde{extra}", head(at, "POST", &format!("/k/{t}/a/b"), "Content-Type: text/plain\r\nContent-Length: 5\r\n")));
+    let r = f.incoming();
+    assert_eq!(r.body.as_deref(), Some("abcde"));
+    // The leftovers are in the server's receive buffer before it answers and closes.
+    std::thread::sleep(Duration::from_millis(50));
+    f.ep().answer(r.id, ok("whole answer"));
+    std::thread::sleep(Duration::from_millis(50));
+    let (got, end) = read_to_close(&mut c);
+    assert!(text(&got).ends_with("whole answer"), "{}", text(&got));
+    assert_eq!(end, Ok(()), "the connection was reset instead of closed");
+    // After the linger the server's end is closed with nothing left unread: a FIN only. A
+    // reset (unread bytes at the close) leaves an error on the client's socket, which some
+    // stacks report instead of the answer.
+    std::thread::sleep(Duration::from_millis(listener::LINGER_MS + 300));
+    let pending = c.take_error().unwrap_or_else(|e| panic!("socket error: {e}"));
+    assert!(pending.is_none(), "the server reset the connection: {pending:?}");
+    drop(c);
+    f.finish();
+}
+
+#[test]
+fn stop_returns_when_its_wake_fails() {
+    let f = fx();
+    let at = f.at();
+    f.ep().test_fail_wake();
+    let started = Instant::now();
+    let handles = f.ep().stop();
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(handles.is_empty());
+    // The accept thread was not woken: it ends with the next connection, unanswered.
+    assert_eq!(f.stats().threads_live, 1);
+    let mut late = connect(at);
+    assert!(read_all(&mut late).is_empty());
+    f.wait("the accept thread to end", |s| s.threads_live == 0);
+    drop(late);
     f.finish();
 }

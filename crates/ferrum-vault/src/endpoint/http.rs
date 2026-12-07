@@ -272,7 +272,7 @@ fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant) -> Result<Vec<u8
                     if header_lines == MAX_HEADERS {
                         return Err(Refusal::HeadTooLarge);
                     }
-                    header_lines += 1;
+                    header_lines = header_lines.saturating_add(1);
                 }
             }
         }
@@ -286,7 +286,7 @@ fn read_head_bytes(c: &mut dyn Conn, now: &dyn Fn() -> Instant) -> Result<Vec<u8
 /// One read into `buf` (at least one byte), with the time left before `deadline` as the
 /// read's limit. The time left is recomputed here, before every read.
 fn read_some(c: &mut dyn Conn, now: &dyn Fn() -> Instant, deadline: Instant, buf: &mut [u8]) -> Result<usize, Refusal> {
-    let mut interrupted = 0;
+    let mut interrupted = 0u8;
     loop {
         let left = match deadline.checked_duration_since(now()) {
             Some(d) if !d.is_zero() => d,
@@ -300,7 +300,7 @@ fn read_some(c: &mut dyn Conn, now: &dyn Fn() -> Instant, deadline: Instant, buf
             Ok(0) => return Err(Refusal::Malformed),
             Ok(n) => return Ok(n.min(buf.len())),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(Refusal::Slow),
-            Err(e) if e.kind() == ErrorKind::Interrupted && interrupted < 8 => interrupted += 1,
+            Err(e) if e.kind() == ErrorKind::Interrupted && interrupted < 8 => interrupted = interrupted.saturating_add(1),
             Err(_) => return Err(Refusal::Malformed),
         }
     }
@@ -391,7 +391,8 @@ fn content_length(raw: &str) -> Result<usize, Refusal> {
     }
     let mut n = 0usize;
     for b in digits.bytes() {
-        n = n * 10 + usize::from(b - b'0');
+        // Cannot overflow: `n` is at most `MAX_BODY` here (checked below each digit).
+        n = n.checked_mul(10).and_then(|v| v.checked_add(usize::from(b.saturating_sub(b'0')))).ok_or(Refusal::TooLarge)?;
         if n > MAX_BODY {
             return Err(Refusal::TooLarge);
         }
@@ -455,7 +456,7 @@ pub fn read_body(c: &mut dyn Conn, head: &Head, now: &dyn Fn() -> Instant) -> Re
     let mut body: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     while body.len() < head.content_length {
-        let want = (head.content_length - body.len()).min(chunk.len());
+        let want = head.content_length.saturating_sub(body.len()).min(chunk.len());
         let into = chunk.get_mut(..want).ok_or(Refusal::Malformed)?;
         let n = read_some(c, now, deadline, into)?;
         body.extend_from_slice(into.get(..n).ok_or(Refusal::Malformed)?);
@@ -476,7 +477,7 @@ pub fn write_response(c: &mut dyn Conn, r: &Response, head_only: bool) -> io::Re
     if !(200..=599).contains(&r.status) {
         return Err(io::Error::new(ErrorKind::InvalidInput, "not a final status"));
     }
-    let mut out: Vec<u8> = Vec::with_capacity(256 + if head_only { 0 } else { r.body.len() });
+    let mut out: Vec<u8> = Vec::with_capacity(256usize.saturating_add(if head_only { 0 } else { r.body.len() }));
     out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", r.status, reason(r.status)).as_bytes());
     if let Some(ct) = &r.content_type
         && value_ok(ct)

@@ -7,28 +7,33 @@
 //! **Threads**, all blocking, none with a timer:
 //!
 //! * `vault-endpoint-accept` (one): blocked in `accept`. Idle, it is the only thread and
-//!   nothing wakes (`Stats::accept_returns` stays 0). A connection beyond
-//!   [`MAX_CONNECTIONS`] is answered `503` on this thread (a fresh socket's send buffer
-//!   takes it without blocking; the write has a deadline anyway) and closed.
+//!   nothing wakes (`Stats::accept_returns` stays 0). Each accepted connection's user is
+//!   checked here first (below); then a connection beyond [`MAX_CONNECTIONS`] is answered
+//!   `503` on this thread and closed. Both refusals are written into a fresh socket's empty
+//!   send buffer under a [`REFUSE_WRITE_MS`] write deadline, so they cannot stall `accept`.
 //! * `vault-endpoint-conn` (one per accepted connection, at most [`MAX_CONNECTIONS`]): the
 //!   checks below, then a `recv` for its answer, the write, a bounded linger, the end.
 //!
-//! **Order of checks per connection**: `read_head` (checks 1 to 5 and the head's
-//! framing; the browser checks among them, so no answer before the token depends on it) →
-//! the caller's user ([`ferrum_platform::loopback_peer`]) → the bad-token lockout → the
-//! token (check 6) → `read_body` (the rest of 7) → the request is handed on. Every refusal
-//! before the token, and every unknown token, is answered **before any byte of the body is
-//! read**; a caller of another user, one whose user cannot be told on Linux, a target of the
-//! wrong shape and an unknown token all get the same bytes ([`not_found`]).
+//! **Order of checks per connection**: on the accept thread, before the connection
+//! takes a slot and before any byte is read, the caller's user
+//! ([`ferrum_platform::loopback_peer`]: another user, or on Linux a user that cannot be
+//! told, gets [`not_found`] and the close, so another user can never hold one of the
+//! [`MAX_CONNECTIONS`] slots) → the slot (`503`) → on the handler, `read_head` (checks 1 to 5
+//! and the head's framing; the browser checks among them, so no answer before the token
+//! depends on it) → the token (check 6) → `read_body` (the rest of 7) → the request is
+//! handed on. Every refusal before the token, and every unknown token, is answered **before
+//! any byte of the body is read**; a caller of another user, one whose user cannot be told
+//! on Linux, a target of the wrong shape and an unknown token all get the same bytes
+//! ([`not_found`]): the 404 is the same for every caller without a valid token.
 //!
 //! **Tokens**: 32 bytes from the OS random source (`getrandom`, as the vault's own key
 //! material), 43 base64url characters, kept only in memory. The table holds each token's
 //! SHA-256, never the token; a lookup hashes the presented text and compares it with
 //! **every** live entry through a constant-time comparison without an early exit
-//! (`Stats::token_compares` counts the comparisons, so a test sees the shape). A failed
-//! lookup counts toward a lockout: [`BAD_TOKEN_LIMIT`] failures within [`BAD_TOKEN_WINDOW_SECS`]
-//! answer every request `429` for [`LOCKOUT_SECS`], measured when the next request comes (no
-//! timer), without looking at its token.
+//! (`Stats::token_compares` counts the comparisons, so a test sees the shape). Failed
+//! lookups are counted (`Stats::bad_tokens`) and nothing else: there is no lockout, since a
+//! 256-bit token cannot be guessed and a lockout would let any program that finds the port
+//! deny the agent.
 //!
 //! **Sockets**: `std`'s `TcpListener::bind("127.0.0.1:0")`. On Unix `std` sets
 //! `SO_REUSEADDR` (it does not let another socket listen on a port in use; `SO_REUSEPORT` is
@@ -44,10 +49,20 @@
 //! **Stopping** ([`Endpoint::stop`]): a flag, one self-connect that wakes `accept` (its
 //! thread is joined there), then every open connection is shut down both ways (a handler in
 //! a socket read or write returns at once) and every waiting request's answer channel is
-//! dropped. `stop` returns the handlers' join handles.
+//! dropped. `stop` returns the handlers' join handles. The self-connect waits at most 2 s; if
+//! it fails (no descriptor left, a full backlog), `stop` still returns within that bound,
+//! without the accept thread: it keeps the port open until the next connection arrives,
+//! which it closes unanswered, and then ends.
 //!
-//! A handler's panic is caught at the thread's edge and counted; its slot is given back by a
-//! guard. (In the app's release build `panic = "abort"`: there a panic ends the process.)
+//! **Every request handed on must be answered exactly once** ([`Endpoint::answer`]) or
+//! ended by [`Endpoint::remove_chat`] or [`Endpoint::stop`]: its handler waits for the
+//! [`MAX_CONNECTIONS`] slots.
+//!
+//! **No panic site.** The app's release build has `panic = "abort"`, so a panic on a handler
+//! thread would end Ferrum. The module root (`endpoint/mod.rs`) denies `unwrap`, `expect`,
+//! indexing, `panic!` and unchecked arithmetic outside tests; a handler's panic is still
+//! caught at the thread's edge and counted (test and `ferrum-server` builds unwind), and its
+//! slot is given back by a guard.
 //!
 //! Nothing from the socket and no token is ever logged, put in an error or a `Debug` output.
 
@@ -71,15 +86,12 @@ pub const MAX_CONNECTIONS: usize = 8;
 pub const WRITE_SECS: u64 = 10;
 /// After the response, how long the peer's leftover bytes are read and dropped.
 pub const LINGER_MS: u64 = 500;
-/// Unknown tokens within [`BAD_TOKEN_WINDOW_SECS`] that start a lockout.
-pub const BAD_TOKEN_LIMIT: u32 = 32;
-pub const BAD_TOKEN_WINDOW_SECS: u64 = 60;
-/// How long every request is answered `429` once the limit is reached.
-pub const LOCKOUT_SECS: u64 = 60;
+/// The write deadline of the refusals written on the accept thread (another user's `404`,
+/// the `503`).
+pub const REFUSE_WRITE_MS: u64 = 200;
 
 const NOT_FOUND: &str = r#"{"ferrum_error":{"code":"not_found","message":"no such address"}}"#;
 const BUSY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 8 requests already; nothing was sent; try again"}}"#;
-const LOCKED: &str = r#"{"ferrum_error":{"code":"rate_limited","message":"too many requests with an unknown address; nothing was sent; try again in a minute"}}"#;
 const STOPPED: &str = r#"{"ferrum_error":{"code":"cancelled","message":"Ferrum stopped answering this request; nothing more can be said about it"}}"#;
 
 fn refused(status: u16, body: &str) -> Response {
@@ -123,6 +135,9 @@ impl Drop for Token {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Slot(pub u64);
 
+/// What the listener hands on. Every [`Incoming::Request`] must be answered exactly once
+/// with [`Endpoint::answer`] (or ended by `remove_chat` / `stop`): its handler waits for it
+/// with no bound and holds a slot meanwhile.
 #[derive(Debug)]
 pub enum Incoming {
     Request(Box<Request>),
@@ -183,11 +198,9 @@ pub struct Stats {
     pub peer_other: u64,
     /// The caller's user could not be told (Linux: refused; elsewhere: no check, allowed).
     pub peer_unknown: u64,
-    /// Answered `429` by the lockout, the token not looked at.
-    pub locked_out: u64,
     /// A target that is not `/k/<43 characters>[/<name>[...]]`.
     pub bad_targets: u64,
-    /// Tokens looked up and not found.
+    /// Tokens looked up and not found (counted only: there is no lockout).
     pub bad_tokens: u64,
     /// Constant-time comparisons of a token's digest with a table entry.
     pub token_compares: u64,
@@ -215,7 +228,6 @@ struct Counters {
     refused_head: AtomicU64,
     peer_other: AtomicU64,
     peer_unknown: AtomicU64,
-    locked_out: AtomicU64,
     bad_targets: AtomicU64,
     bad_tokens: AtomicU64,
     token_compares: AtomicU64,
@@ -246,13 +258,6 @@ struct Pending {
     tx: SyncSender<Option<Response>>,
 }
 
-/// Unknown tokens counted toward the lockout.
-struct BadTokens {
-    count: u32,
-    since: Option<Instant>,
-    locked_until: Option<Instant>,
-}
-
 struct State {
     chats: Vec<Chat>,
     pending: HashMap<u64, Pending>,
@@ -261,7 +266,6 @@ struct State {
     handlers: Vec<JoinHandle<()>>,
     next_id: u64,
     next_conn: u64,
-    bad: BadTokens,
 }
 
 struct Shared {
@@ -282,7 +286,8 @@ struct Shared {
 struct Hooks {
     owner: Mutex<Option<Owner>>,
     panic_next: AtomicBool,
-    clock_ms: AtomicU64,
+    /// `stop`'s self-connect is not made, as if it failed.
+    no_wake: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -295,22 +300,13 @@ fn digest_eq(a: &[u8; 32], b: &[u8; 32], count: &AtomicU64) -> bool {
     a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn digest(token: &str) -> [u8; 32] {
+/// SHA-256 of the token's text (`None` never happens: a SHA-256 digest is 32 bytes).
+fn digest(token: &str) -> Option<[u8; 32]> {
     let d = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(d.as_ref());
-    out
+    <[u8; 32]>::try_from(d.as_ref()).ok()
 }
 
 impl Shared {
-    /// The clock of the lockout (a test can move it forward).
-    fn now(&self) -> Instant {
-        let now = Instant::now();
-        #[cfg(feature = "test-hooks")]
-        let now = now + Duration::from_millis(self.hooks.clock_ms.load(Ordering::SeqCst));
-        now
-    }
-
     fn owner(&self, peer: SocketAddr) -> Owner {
         #[cfg(feature = "test-hooks")]
         if let Some(o) = *lock(&self.hooks.owner) {
@@ -321,7 +317,7 @@ impl Shared {
 
     /// The chat of `token`, comparing with every live entry.
     fn lookup(&self, token: &str) -> Option<Slot> {
-        let d = digest(token);
+        let d = digest(token)?;
         let st = lock(&self.st);
         let mut found = None;
         for c in &st.chats {
@@ -330,27 +326,6 @@ impl Shared {
             }
         }
         found
-    }
-
-    fn locked(&self, now: Instant) -> bool {
-        lock(&self.st).bad.locked_until.is_some_and(|until| now < until)
-    }
-
-    fn bad_token(&self, now: Instant) {
-        add(&self.n.bad_tokens);
-        let mut st = lock(&self.st);
-        let b = &mut st.bad;
-        let window = Duration::from_secs(BAD_TOKEN_WINDOW_SECS);
-        if b.since.is_none_or(|s| now.saturating_duration_since(s) >= window) {
-            b.count = 0;
-            b.since = Some(now);
-        }
-        b.count += 1;
-        if b.count >= BAD_TOKEN_LIMIT {
-            b.count = 0;
-            b.since = None;
-            b.locked_until = Some(now + Duration::from_secs(LOCKOUT_SECS));
-        }
     }
 
     fn insert_chat(&self, slot: Slot, digest: [u8; 32]) {
@@ -402,10 +377,9 @@ impl Endpoint {
                 handlers: Vec::new(),
                 next_id: 1,
                 next_conn: 1,
-                bad: BadTokens { count: 0, since: None, locked_until: None },
             }),
             n: Counters::default(),
-            write_ms: AtomicU64::new(WRITE_SECS * 1000),
+            write_ms: AtomicU64::new(WRITE_SECS.saturating_mul(1000)),
             #[cfg(feature = "test-hooks")]
             hooks: Hooks::default(),
         });
@@ -441,7 +415,8 @@ impl Endpoint {
         getrandom::fill(&mut raw).map_err(|_| io::Error::other("no random numbers for the endpoint's token"))?;
         let token = Token(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
         zeroize::Zeroize::zeroize(&mut raw);
-        self.shared.insert_chat(slot, digest(token.expose()));
+        let d = digest(token.expose()).ok_or_else(|| io::Error::other("no digest for the endpoint's token"))?;
+        self.shared.insert_chat(slot, d);
         Ok(token)
     }
 
@@ -474,8 +449,8 @@ impl Endpoint {
         }
     }
 
-    /// The answer to request `id`. Once: a later answer, or one to a request that ended,
-    /// is ignored.
+    /// The answer to request `id`. Every request handed on needs exactly one (its handler
+    /// waits with no bound); a later answer, or one to a request that ended, is ignored.
     pub fn answer(&self, id: u64, r: Response) {
         if let Some(p) = lock(&self.shared.st).pending.remove(&id) {
             let _ = p.tx.try_send(Some(r));
@@ -484,12 +459,23 @@ impl Endpoint {
 
     /// Stops listening (the accept thread is woken and joined here), closes every open
     /// connection and every waiting request. Returns the handlers' join handles (each ends
-    /// at once); empty after the first call.
+    /// at once); empty after the first call. Returns within about 2 s even when the
+    /// self-connect fails: then the accept thread is not joined, and it ends with the next
+    /// connection to the port, which it closes unanswered.
     pub fn stop(&self) -> Vec<JoinHandle<()>> {
         let sh = &self.shared;
         if !sh.stopping.swap(true, Ordering::SeqCst) {
+            #[cfg(feature = "test-hooks")]
+            let no_wake = sh.hooks.no_wake.load(Ordering::SeqCst);
+            #[cfg(not(feature = "test-hooks"))]
+            let no_wake = false;
             // Wake `accept`: connect to ourselves once.
-            match TcpStream::connect_timeout(&sh.addr, Duration::from_secs(2)) {
+            let woke = if no_wake {
+                Err(io::Error::from(ErrorKind::TimedOut))
+            } else {
+                TcpStream::connect_timeout(&sh.addr, Duration::from_secs(2))
+            };
+            match woke {
                 Ok(s) => {
                     drop(s);
                     if let Some(h) = lock(&self.accept).take() {
@@ -522,7 +508,6 @@ impl Endpoint {
             refused_head: g(&n.refused_head),
             peer_other: g(&n.peer_other),
             peer_unknown: g(&n.peer_unknown),
-            locked_out: g(&n.locked_out),
             bad_targets: g(&n.bad_targets),
             bad_tokens: g(&n.bad_tokens),
             token_compares: g(&n.token_compares),
@@ -538,7 +523,9 @@ impl Endpoint {
     /// Test hook: `token` (43 base64url characters) becomes `slot`'s token.
     #[cfg(feature = "test-hooks")]
     pub fn test_fixed_token(&self, slot: Slot, token: &str) {
-        self.shared.insert_chat(slot, digest(token));
+        if let Some(d) = digest(token) {
+            self.shared.insert_chat(slot, d);
+        }
     }
 
     /// Test hook: the caller's user as given, instead of `loopback_peer::owner_of`.
@@ -559,10 +546,10 @@ impl Endpoint {
         self.shared.hooks.panic_next.store(true, Ordering::SeqCst);
     }
 
-    /// Test hook: the lockout's clock moves forward by `d`.
+    /// Test hook: `stop`'s self-connect fails.
     #[cfg(feature = "test-hooks")]
-    pub fn test_advance_clock(&self, d: Duration) {
-        self.shared.hooks.clock_ms.fetch_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX), Ordering::SeqCst);
+    pub fn test_fail_wake(&self) {
+        self.shared.hooks.no_wake.store(true, Ordering::SeqCst);
     }
 }
 
@@ -592,7 +579,23 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
             }
         };
         add(&sh.n.accepts);
-        // The write deadline before anything is written, the 503 included.
+        // The caller's user, before a slot is taken and before any byte is read: another
+        // user can never hold a slot. Linux fails closed when it cannot tell.
+        let refuse = match sh.owner(peer) {
+            Owner::Me => false,
+            Owner::Other => {
+                add(&sh.n.peer_other);
+                true
+            }
+            Owner::Unknown => {
+                add(&sh.n.peer_unknown);
+                cfg!(target_os = "linux")
+            }
+        };
+        if refuse {
+            refuse_now(s, &not_found());
+            continue;
+        }
         if s.set_write_timeout(Some(sh.write_timeout())).is_err() || s.set_nodelay(true).is_err() {
             continue;
         }
@@ -604,14 +607,14 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
                 None
             } else {
                 let id = st.next_conn;
-                st.next_conn += 1;
+                st.next_conn = st.next_conn.wrapping_add(1);
                 st.conns.insert(id, handle);
                 Some(id)
             }
         };
         let Some(conn) = conn else {
             add(&sh.n.busy);
-            refuse_busy(s);
+            refuse_now(s, &refused(503, BUSY));
             continue;
         };
         add(&sh.n.connections_open);
@@ -620,7 +623,7 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
         let sh2 = sh.clone();
         let spawned = std::thread::Builder::new().name("vault-endpoint-conn".into()).spawn(move || {
             let _guard = ConnGuard { sh: sh2.clone(), conn };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, s, peer))).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, s))).is_err() {
                 add(&sh2.n.panics);
                 log::warn!("vault endpoint: a connection's handler panicked");
             }
@@ -650,14 +653,19 @@ impl Drop for ConnGuard {
     }
 }
 
-/// The ninth connection, on the accept thread: `503`, then what already arrived is dropped
-/// without waiting (so the close is not a reset), then the close.
-fn refuse_busy(mut s: TcpStream) {
-    let _ = http::write_response(&mut s, &refused(503, BUSY), false);
+/// A refusal on the accept thread (another user's `404`, the ninth connection's `503`):
+/// written under a short deadline into the fresh socket's empty send buffer, then what
+/// already arrived is dropped without waiting (so the close is not a reset), then the close.
+/// Nothing is parsed.
+fn refuse_now(mut s: TcpStream, r: &Response) {
+    if s.set_write_timeout(Some(Duration::from_millis(REFUSE_WRITE_MS))).is_err() {
+        return;
+    }
+    let _ = http::write_response(&mut s, r, false);
     let _ = s.shutdown(Shutdown::Write);
     if s.set_nonblocking(true).is_ok() {
         let mut buf = [0u8; 4096];
-        let mut left = 16 * 1024usize;
+        let mut left = 16_384usize;
         while left > 0 {
             match s.read(&mut buf) {
                 Ok(n) if n > 0 => left = left.saturating_sub(n),
@@ -674,9 +682,9 @@ fn finish(sh: &Shared, s: &mut TcpStream, r: &Response, head_only: bool) {
         return;
     }
     let _ = s.shutdown(Shutdown::Write);
-    let until = Instant::now() + Duration::from_millis(LINGER_MS);
+    let Some(until) = Instant::now().checked_add(Duration::from_millis(LINGER_MS)) else { return };
     let mut buf = [0u8; 4096];
-    let mut left = 64 * 1024usize;
+    let mut left = 65_536usize;
     while left > 0 {
         let Some(t) = until.checked_duration_since(Instant::now()).filter(|t| !t.is_zero()) else { break };
         if s.set_read_timeout(Some(t)).is_err() {
@@ -689,7 +697,13 @@ fn finish(sh: &Shared, s: &mut TcpStream, r: &Response, head_only: bool) {
     }
 }
 
-fn handle_one(sh: &Shared, mut s: TcpStream, peer: SocketAddr) {
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::panic)]
+fn hook_panic() -> ! {
+    panic!("test hook: a handler panics");
+}
+
+fn handle_one(sh: &Shared, mut s: TcpStream) {
     let now = Instant::now;
     // Checks 1 to 5 and the head's framing; the browser checks before any token.
     let head = match http::read_head(&mut s, &now, &sh.host) {
@@ -703,28 +717,7 @@ fn handle_one(sh: &Shared, mut s: TcpStream, peer: SocketAddr) {
     };
     #[cfg(feature = "test-hooks")]
     if sh.hooks.panic_next.swap(false, Ordering::SeqCst) {
-        panic!("test hook: a handler panics");
-    }
-    // The caller's user, before the token. Linux fails closed when it cannot tell.
-    match sh.owner(peer) {
-        Owner::Me => {}
-        Owner::Other => {
-            add(&sh.n.peer_other);
-            finish(sh, &mut s, &not_found(), false);
-            return;
-        }
-        Owner::Unknown => {
-            add(&sh.n.peer_unknown);
-            if cfg!(target_os = "linux") {
-                finish(sh, &mut s, &not_found(), false);
-                return;
-            }
-        }
-    }
-    if sh.locked(sh.now()) {
-        add(&sh.n.locked_out);
-        finish(sh, &mut s, &refused(429, LOCKED), false);
-        return;
+        hook_panic();
     }
     // Check 6.
     let Some(target) = http::split_target(&head.target) else {
@@ -733,7 +726,7 @@ fn handle_one(sh: &Shared, mut s: TcpStream, peer: SocketAddr) {
         return;
     };
     let Some(slot) = sh.lookup(target.token) else {
-        sh.bad_token(sh.now());
+        add(&sh.n.bad_tokens);
         finish(sh, &mut s, &not_found(), false);
         return;
     };
@@ -754,7 +747,7 @@ fn handle_one(sh: &Shared, mut s: TcpStream, peer: SocketAddr) {
             None
         } else {
             let id = st.next_id;
-            st.next_id += 1;
+            st.next_id = st.next_id.wrapping_add(1);
             st.pending.insert(id, Pending { slot, tx });
             Some(id)
         }
