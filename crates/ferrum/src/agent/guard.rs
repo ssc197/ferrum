@@ -698,7 +698,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     );
     let key = cfg.key;
     let bound = cfg.searched.clone();
-    let complete = cfg.walk_stopped.is_none();
+    let complete = untimed(&cfg);
     let r2 = root.clone();
     let (mut message, mut summary) = gate_summary(&name, family, &cfg, verified);
     if scratch {
@@ -1282,6 +1282,14 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
     }
 }
 
+/// Whether a decision about `cfg` is kept as made for a search that does not depend on time
+/// (`bounds[name] = "complete"`): a complete search, or one stopped by the entry count (the
+/// same place every time) — the next run's first walk then has the cap and never adopts a
+/// bound (B).
+pub fn untimed(cfg: &ProjectConfig) -> bool {
+    cfg.walk_stopped.is_none() || cfg.count_stopped
+}
+
 /// A scan whose check of the folder did not finish within its cap (no key, the cap's
 /// sentence): never shown as a consent dialog; the message is not sent.
 pub fn check_timed_out(cfg: &ProjectConfig) -> bool {
@@ -1635,6 +1643,11 @@ mod tests {
         assert!(check_timed_out(&timed));
         let other = ProjectConfig { failures: vec!["x is too big to check".into()], ..Default::default() };
         assert!(!check_timed_out(&other), "another unchecked item is still the dialog");
+        // A search stopped by the entry count is kept as complete (untimed)
+        assert!(untimed(&ProjectConfig::default()));
+        assert!(untimed(&ProjectConfig { walk_stopped: Some("Ferrum stopped after looking at 200000 entries".into()), count_stopped: true, ..Default::default() }));
+        let bounded = Bound { level: 2, last: None };
+        assert!(!untimed(&ProjectConfig { walk_stopped: Some(project_config::bound_note(&bounded)), searched: Some(bounded), ..Default::default() }));
     }
 }
 
