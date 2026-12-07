@@ -761,16 +761,25 @@ fn no_reload_or_reprobe_promotes_a_pending_file() {
     let mut f = Fx::passphrase();
     let planted_dir = f.d.path().join("planted");
     let item = plant_key_store_vault(&planted_dir);
-    std::fs::write(f.root().join(PENDING_REKEY_FILE), std::fs::read(planted_dir.join(VAULT_FILE)).unwrap()).unwrap();
+    let pending = std::fs::read(planted_dir.join(VAULT_FILE)).unwrap();
     f.ks.store(&item).unwrap();
-    // vault.bin changed too (another window's write): every command reads it again.
-    let mut other = f.open_pass(PASS);
-    test_hooks::write_member(&mut other, "future_member", json!(1)).unwrap();
-    drop(other);
     let loads = f.ks.loads();
+    // Before each command: vault.bin touched again (the same bytes; every command reads it
+    // again) and the planted pending file there (a passphrase open of the library's own removes
+    // it; this test is about the service's reload and reprobe).
+    let plant = |f: &Fx| {
+        let bytes = f.vault_bytes();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(f.root().join(VAULT_FILE), &bytes).unwrap();
+        std::fs::write(f.root().join(PENDING_REKEY_FILE), &pending).unwrap();
+    };
+    plant(&f);
     f.run(Command::Load).unwrap();
+    plant(&f);
     let _ = f.run(list());
+    plant(&f);
     f.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    plant(&f);
     assert_eq!(state(&f.snap()), (VaultState::Open, Some(KeyKind::Passphrase)));
     assert_eq!(f.probe(), Some(KeyKind::Passphrase));
     assert_eq!(f.ks.loads(), loads, "no store read");
@@ -1128,6 +1137,9 @@ fn nothing_recovers_on_an_agents_or_the_endpoints_call() {
     let before = files(&f.root());
     let loads = f.ks.loads();
     for c in [list(), local(Method::Get, "/v1/items", None), local(Method::Post, "/v1/items", Some("{}"))] {
+        // the file touched again (same bytes): each agent's command reads its header again
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(f.root().join(VAULT_FILE), &old_bytes).unwrap();
         let (code, _) = hub_error(f.run(c));
         assert_eq!(code, "vault_locked");
     }
