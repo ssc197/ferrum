@@ -821,6 +821,35 @@ fn the_local_address_lists_and_describes_single_connections_only() {
     nothing_leaked(&e, &out);
 }
 
+/// `catalogs` (more than one environment) is on for ANOTHER
+/// folder only. It must answer exactly as a name that does not exist (an off connection looks
+/// absent), not with the one-environment sentence, which would tell that it exists.
+#[test]
+fn a_multi_environment_template_on_for_another_folder_looks_absent() {
+    let srv = server();
+    let e = env_claude(json!({ "turns": [[quiet("GET", "/catalogs"), quiet("GET", "/nosuchname"), quiet("GET", "/catalogs/x"), quiet("GET", "/nosuchname/x"), {"text": "done"}]], "unique_rids": true }));
+    let k = key();
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let f = folder(&e);
+    seed_vault(&e.cfg, &[quick(&srv.origin(), true), catalogs(&srv.origin())], keys, &[(f.as_str(), NAME), ("/somewhere/else", "catalogs")]);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 4, "{r:?}");
+    for (off, missing) in [(&r[0], &r[1]), (&r[2], &r[3])] {
+        assert_eq!(status(off), 404, "{off}");
+        assert_eq!(status(off), status(missing));
+        let (c1, m1) = refusal(off);
+        let (c2, m2) = refusal(missing);
+        assert_eq!(c1, "unknown_connection");
+        assert_eq!(c1, c2);
+        assert_eq!(m1.replace("catalogs", "{name}"), m2.replace("nosuchname", "{name}"), "the same sentence");
+        assert!(!m1.contains("environment"), "it must not say that it exists: {m1}");
+    }
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}
+
 /// The connection's end removes its chats' addresses from the listener.
 #[test]
 fn the_connection_s_end_removes_its_addresses() {
