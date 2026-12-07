@@ -1023,6 +1023,8 @@ pub fn dump(wb: &Workbench) -> Value {
         "held": e.held,
         "heldNow": stats.held,
         "watchReads": stats.watch_reads,
+        // the listener's calls of the waker that returned (one per request or end it hands on)
+        "wakerCalls": stats.waker_calls,
         "acceptReturns": stats.accept_returns,
         "relayed": stats.relayed,
         "relayedBusy": stats.relayed_busy,

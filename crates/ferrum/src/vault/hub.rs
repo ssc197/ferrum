@@ -1900,7 +1900,7 @@ fn end_editor_calls(wb: &mut Workbench) {
 /// turn's limit are untouched. Between the user picking Plan and the agent confirming it a
 /// write still gets a card (never a send without the click).
 pub fn mode_changed(wb: &mut Workbench, conn: &str, session: &str, mode: &str) {
-    if chat_mode(Some(mode)) != ChatMode::ReadOnly {
+    if chat_mode(Some(mode)) != ChatMode::ReadOnly || plan_keeps_cards_for_tests(wb) {
         return;
     }
     let chat = format!("{conn}/{session}");
@@ -1915,6 +1915,20 @@ pub fn mode_changed(wb: &mut Workbench, conn: &str, session: &str, mode: &str) {
         cancel_in_service(wb, call.svc, call.epoch);
         answer(wb, &conn, McpReqId(req), vhub::tool_error(&call.rpc_id, PLAN_ENDING.code, PLAN_ENDING.message));
     }
+}
+
+/// Test only (the second guard): `FERRUM_TEST_VAULT_PLAN_KEEPS_CARDS=1` in a
+/// debug build's scripted run keeps [`mode_changed`] from ending the write cards, so the mode
+/// check at the click is what stands. Read once; compiled in debug builds only.
+#[cfg(debug_assertions)]
+fn plan_keeps_cards_for_tests(wb: &Workbench) -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    wb.commands.test_mode && *KEEP.get_or_init(|| std::env::var_os("FERRUM_TEST_VAULT_PLAN_KEEPS_CARDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(not(debug_assertions))]
+fn plan_keeps_cards_for_tests(_wb: &Workbench) -> bool {
+    false
 }
 
 /// The app's card `pid` of connection `conn` says `text` as its answer (unless answered).

@@ -255,6 +255,9 @@ pub struct Stats {
     pub held: u64,
     /// Returns of a held request's one-byte read (0 while every card waits).
     pub watch_reads: u64,
+    /// Calls of the waker that returned (one after each [`Incoming`] is sent, never before:
+    /// a test waits for the count to settle before it watches for wakes).
+    pub waker_calls: u64,
     pub handlers_started: u64,
     pub handlers_ended: u64,
     /// The accept thread and the handlers running now.
@@ -294,6 +297,7 @@ struct Counters {
     connections_open: AtomicU64,
     held: AtomicU64,
     watch_reads: AtomicU64,
+    waker_calls: AtomicU64,
     handlers_started: AtomicU64,
     handlers_ended: AtomicU64,
     threads_live: AtomicU64,
@@ -403,6 +407,13 @@ fn digest(token: &str) -> Option<[u8; 32]> {
 }
 
 impl Shared {
+    /// The app is told that an [`Incoming`] waits: called after the send (never before, so the
+    /// app cannot drain the channel, sleep, and miss it), then counted.
+    fn wake(&self) {
+        (self.waker)();
+        add(&self.n.waker_calls);
+    }
+
     fn owner(&self, peer: SocketAddr) -> Owner {
         #[cfg(feature = "test-hooks")]
         if let Some(o) = *lock(&self.hooks.owner) {
@@ -586,7 +597,7 @@ impl Endpoint {
             let _ = self.shared.incoming.send(Incoming::Gone { id: *id });
         }
         if !gone.is_empty() {
-            (self.shared.waker)();
+            self.shared.wake();
         }
     }
 
@@ -680,6 +691,7 @@ impl Endpoint {
             connections_open: g(&n.connections_open),
             held: g(&n.held),
             watch_reads: g(&n.watch_reads),
+            waker_calls: g(&n.waker_calls),
             handlers_started: g(&n.handlers_started),
             handlers_ended: g(&n.handlers_ended),
             threads_live: g(&n.threads_live),
@@ -947,7 +959,7 @@ fn client_gone(sh: &Shared, id: u64) {
     let _ = p.tx.try_send(Reply::Gone);
     add(&sh.n.ended_unanswered);
     let _ = sh.incoming.send(Incoming::Gone { id });
-    (sh.waker)();
+    sh.wake();
 }
 
 /// The watcher of held request `id`: one blocking read of one byte of a
@@ -1054,7 +1066,8 @@ fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: 
         finish(sh, s, &refused(503, STOPPED), false);
         return;
     }
-    (sh.waker)();
+    // after the send: the request may be seen (and held) before this call returns
+    sh.wake();
     // The listener's own refusals here are written whole, as before the token (a `HEAD` gets
     // the same bytes); an answer of the app to a `HEAD`, a refusal included, is written without
     // its body.

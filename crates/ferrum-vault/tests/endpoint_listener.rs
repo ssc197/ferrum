@@ -149,6 +149,12 @@ impl Fx {
         let ep = self.ep.take().unwrap_or_else(|| panic!("stopped twice"));
         let handles = ep.stop();
         join_all(handles, Duration::from_secs(10));
+        // and counts itself out after it reported the request; seen once in 320 loaded runs
+        // still counted here. Waited for, bounded, rather than read once.)
+        let until = Instant::now() + Duration::from_secs(10);
+        while ep.stats().threads_live != 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let s = ep.stats();
         assert_eq!(s.threads_live, 0, "{s:?}");
         assert_eq!(s.connections_open, 0, "{s:?}");
@@ -1041,8 +1047,16 @@ fn a_held_request_reports_gone_when_the_client_closes() {
     let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(3)).unwrap_or_else(|e| panic!("add: {e}"))));
     let c = send(at, &format!("{}hi", head(at, "POST", &format!("/k/{t}/a/b"), "Content-Type: text/plain\r\nContent-Length: 2\r\n")));
     let r = f.incoming();
+    // (The request is on the channel before its handler calls the
+    // waker, so `incoming` and the hold could both happen before that one wake, which then
+    // landed in the window below; seen 10 times in 320 runs under load. The baseline is taken
+    // once the request's own wake was counted and the watcher runs: settled, not slept.)
+    f.wait("the request's own wake", |s| s.waker_calls == 1);
+    assert_eq!(f.wakes.load(Ordering::SeqCst), 1, "one wake for the one request");
     f.ep().hold(r.id);
-    f.wait("the hold", |s| s.held == 1);
+    // (also waits for the watcher to run, so the window below covers it)
+    // the accept thread, the handler and its watcher
+    f.wait("the hold", |s| s.held == 1 && s.threads_live == 3);
     let wakes = f.wakes.load(Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(400));
     let s = f.stats();

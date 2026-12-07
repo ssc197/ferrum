@@ -766,8 +766,11 @@ fn turning_vault_off_closes_the_port() {
 fn the_app_is_idle_with_the_listener_open() {
     let srv = server();
     let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true, None);
+    // (The listener calls the waker after the
+    // request is on the channel, so that wake may come after the UI took the request; the
+    // window starts once it was counted, `wakerCalls == 1`, settled rather than slept)
     let s = format!(
-        "{}{}{OPEN_CLAUDE}{}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\nwait-for 20000 /timers == []\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}",
+        "{}{}{OPEN_CLAUDE}{}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\nwait-for 20000 /vault/endpoint/wakerCalls == 1\nwait-for 20000 /timers == []\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}",
         dump(&e, "s.json"),
         unlock_lines(),
         dump(&e, "o.json"),
@@ -1798,8 +1801,10 @@ fn nothing_wakes_while_a_card_waits() {
     let srv = server();
     let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 14000});
     let e = setup(json!([[gave_up, {"text": "done"}]]), &srv.origin(), true, None);
+    // (The request's own wake may come after
+    // its card is up; the window starts once it was counted, `wakerCalls == 1`)
     let s = format!(
-        "{}wait-for 20000 /timers == []\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}wait-for 30000 /vault/endpoint/watchReads == 1\n{}{}",
+        "{}wait-for 20000 /vault/endpoint/wakerCalls == 1\nwait-for 20000 /timers == []\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}wait-for 30000 /vault/endpoint/watchReads == 1\n{}{}",
         until_cards(1),
         dump(&e, "a.json"),
         dump(&e, "b.json"),
@@ -2056,6 +2061,41 @@ fn plan_ends_a_held_local_write_card() {
     assert_eq!(status(&r[0]), 403, "{}", r[0]);
     assert_eq!(refusal(&r[0]), ("read_only_mode".to_string(), "the chat switched to Plan, which changes nothing; nothing was sent".to_string()));
     assert_eq!(hub_of(&state(&e, "a.json"))["decides"], 0);
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+/// The second guard alone: the chat confirms Plan while a held local write card waits,
+/// and the card stays up (the test switch keeps `mode_changed` from ending it), so only the mode
+/// check at the click stands between an Allow and the send: the write is refused
+/// `read_only_mode`, the card says Plan, nothing is decided or sent.
+#[test]
+fn an_allow_in_plan_is_refused_at_the_click() {
+    let srv = server();
+    let interrupted = json!({"emit": {"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["[Request interrupted by user]"], "session_id": "$SID"}});
+    let script = json!({"by_text": {"go": [bg(post("/stage-azure/items", "{\"a\":1}")), {"wait_interrupt": [join(), interrupted]}]}, "turns": [[{"text": "ready"}]]});
+    let e = setup_by(script, quick(&srv.origin(), true));
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}{}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}settle\n{}{PAST_GUARD}{}wait 300\nsettle\n{STOP}{}{}",
+        unlock_lines(),
+        submit("hello"),
+        turn_done(0),
+        submit("go"),
+        choose("plan"),
+        dump(&e, "b.json"),
+        allow(1),
+        turn_done(1),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_with(&e, &s, &[("FERRUM_TEST_VAULT_PLAN_KEEPS_CARDS", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!((card(&b, 0)["answer"].clone(), hub_of(&b)["waiting"].clone()), (Value::Null, json!(1)), "the card is still up in Plan: {}", card(&b, 0));
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], ferrum::vault::hub::PLAN_LABEL, "{}", card(&a, 0));
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("read_only_mode".to_string(), format!("{}; nothing was sent", ferrum::vault::hub::READ_ONLY_NOW)));
+    assert_eq!(hub_of(&a)["decides"], 0);
     assert!(srv.requests().is_empty(), "nothing was sent");
 }
 
@@ -2503,6 +2543,9 @@ fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address(
     assert_eq!(status(&r[0]), 499, "{}", r[0]);
     assert!(srv.requests().is_empty());
     assert_eq!(endpoint_of(&state(&e, "a.json"))["connections"], 1);
+    // The chat's end let the runtime go of the call it held (`cancel_local`),
+    // so Resume releases nothing that the hub would then have to refuse
+    assert_eq!(hub_of(&state(&e, "a.json"))["refused"], 0, "{}", hub_of(&state(&e, "a.json")));
 }
 
 /// For Codex: hosting a collaboration session closes the local door (the next
