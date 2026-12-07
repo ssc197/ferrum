@@ -547,6 +547,9 @@ fn the_review_dialog_names_a_quick_key_once() {
         assert!(texts.iter().any(|t| t == line), "{line}: {texts:#?}");
     }
     assert!(!texts.iter().any(|t| t.starts_with("evil-api: ") || t.starts_with("evil-api/")), "no row of its template or instance on its own: {texts:#?}");
+    // the instance row's own answer line is in the block too (the template's and the instance's)
+    let head = texts.iter().position(|t| t == "New connection evil-api").expect("the head");
+    assert_eq!(texts[head + 2..head + 6], ["Confirm: adopted.", "Restore: removed from the files.", "Confirm: adopted.", "Restore: removed from the files."], "{texts:#?}");
     // the connection with a header of its own is listed row by row, the header among them
     assert!(texts.iter().filter(|t| t.starts_with("sneaky")).count() >= 2, "{texts:#?}");
     assert!(texts.iter().any(|t| t.starts_with("sneaky: fixed headers")), "{texts:#?}");
@@ -617,4 +620,124 @@ fn pictures_of_add_key_when_asked() {
             go(&e, &format!("{SHOWN}{}{PAINTED}{}", unlock(), shot("8-hand-made-one-row")));
         }
     }
+}
+
+
+/// An address with a key in its path (not key-shaped as a whole: it starts with `https://`).
+const KEY_PATH_ADDRESS: &str = "https://api.example.test/bot7-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7/getMe";
+const PATH_KEY_SENTENCE: &str = "This address holds a key in its path. Ferrum cannot keep that path; type the address without it.";
+const MASK: &str = "<looks like a key>";
+
+#[test]
+fn advanced_never_carries_an_address_that_holds_a_key() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext {KEY_PATH_ADDRESS}\nsettle\nclick-at /vault/quick/advanced/rect\nwait-for 5000 /vault/quick == null\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let form = &a["vault"]["form"];
+    let value = |id: &str| form["rows"].as_array().and_then(|r| r.iter().find(|r| r["id"] == id)).map(|r| r["value"].clone()).unwrap_or(Value::Null);
+    assert_eq!(value("name"), "stage-azure", "{form}");
+    assert_eq!(value("base_url"), "", "the address was not carried over");
+    assert!(a["notifications"].as_array().unwrap().iter().any(|n| n == "The address was not carried over: it holds a key."), "{}", a["notifications"]);
+    no_canary(&e, &out);
+}
+
+#[test]
+fn the_template_form_refuses_an_address_that_holds_a_key() {
+    let set = |f: &str, v: Value| cmd("vault.form.set", json!({"field": f, "value": v}));
+    for (field, host) in [("base_url", false), ("base_url", true), ("env.0.base_url", false)] {
+        let e = env();
+        let url = if host { "https://sk-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7.example.test/v1" } else { KEY_PATH_ADDRESS };
+        let mut s = format!("{REFRESH}{}", cmd("vault.addTemplate", Value::Null));
+        for (f, v) in [("name", json!("orders")), ("base_url", json!("https://orders.example.test/api")), ("env.add", json!("stage"))] {
+            s += &set(f, v);
+        }
+        s += &set(field, json!(url));
+        s += &format!("{}wait 300\n{}", cmd("vault.form.save", Value::Null), dump(&e, "a.json"));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        let a = state(&e, "a.json")["vault"].clone();
+        let said = a["form"]["error"][1].as_str().unwrap_or_default().to_string();
+        assert_eq!(a["form"]["error"][0], field, "{field} host={host}: {}", a["form"]["error"]);
+        assert!(said == PATH_KEY_SENTENCE || said == "That looks like a key.", "{said}");
+        assert_eq!(a["counts"]["templates"], 0, "nothing was saved");
+    }
+}
+
+#[test]
+fn the_dump_masks_key_shaped_text_in_plain_boxes() {
+    let e = empty_vault();
+    // a key typed one character at a time stays in its box until the box is left: the dump hides it
+    let s = format!("{SHOWN}{OPEN}type {KEY}\nsettle\n{}key tab\ntext {KEY_PATH_ADDRESS}\nsettle\n{}", dump(&e, "name.json"), dump(&e, "address.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let n = quick(&e, "name.json");
+    assert_eq!((n["name"]["value"].as_str(), n["name"]["saved_as"].as_str()), (Some(MASK), Some(MASK)), "{n}");
+    let a = quick(&e, "address.json");
+    assert_eq!(a["address"]["value"], MASK, "a key in the address's path: {a}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn the_one_row_details_keep_methods_and_previous_keys() {
+    let e = env();
+    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"secret\"\ntext {KEY_B}\nkey enter\nsettle\nwait 1500\n{}settle\n{}",
+        unlock(),
+        cmd("vault.changeKey", json!({"key": "t:stage-azure"})),
+        cmd("vault.test.toggle", json!({"key": "t:stage-azure"})),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let list = rows(&e, "a.json");
+    let at = list.iter().position(|r| r["key"] == "t:stage-azure").expect("the row");
+    let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(details.contains(&"Methods: GET, HEAD, POST, PUT, PATCH".to_string()), "{details:?}");
+    assert!(details.contains(&"Previous keys are kept".to_string()), "{details:?}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_folder_that_cannot_be_used_gets_no_switch() {
+    // the folder exists (the window has one) but is in Restricted Mode: the box is disabled and
+    // QuickAdd carries no folder, so the key does not go live when the folder is trusted later
+    let e = env_untrusted();
+    seed(&e, &[], &[]);
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        unlock(),
+        fill("stage-azure", ADDRESS, KEY),
+        dump(&e, "form.json"),
+        dump(&e, "saved.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "form.json")["folder"]["enabled"], false);
+    assert_eq!(state(&e, "saved.json")["vault"]["folder"]["on"], json!([]));
+    let folders = std::fs::read_to_string(vault_dir(&e).join("folders.json")).unwrap_or_default();
+    assert!(!folders.contains("stage-azure"), "{folders}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn save_moves_a_typed_key_to_the_key_box() {
+    // Name and Address are valid but for the key typed into Name; the Key box is empty
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}type {KEY}\nkey tab\ntext {ADDRESS}\nkey shift+tab\nsettle\nclick-at /vault/quick/save/rect\nsettle\n{}",
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["name"]["value"].as_str(), q["key"]["filled"].as_bool(), q["save"]["enabled"].as_bool()), (Some(""), Some(true), Some(false)), "{q}");
+    // (every way to Save leaves the Name box first, which judges it: the move is the same one)
+    no_canary(&e, &out);
 }

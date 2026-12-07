@@ -288,7 +288,7 @@ impl Tree {
                 row.expanded = Some(kexp);
                 out.push(row);
                 if kexp {
-                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for).into_iter().enumerate() {
+                    for (k, l) in key_lines(t, inst, input.folder.is_some(), on_for, inst.is_some_and(|i| input.snap.previous.contains(&i.reference().to_string()))).into_iter().enumerate() {
                         let mut d = CRow::new(CKind::Detail, format!("{tkey}#k{k}"), 1, String::new());
                         d.text = l;
                         out.push(d);
@@ -386,7 +386,7 @@ impl Tree {
 /// The details of an expanded single connection: where requests go, how the key is sent, whether
 /// agents read without asking, whether agents in this folder may use it. Never a key; the Basic
 /// user name is a plain value the vault keeps as such.
-pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, folder: bool, on: bool) -> Vec<String> {
+pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, folder: bool, on: bool, previous: bool) -> Vec<String> {
     use ferrum_vault::model::{Auth, Reads};
     let env = t.environments.first();
     let address = match inst {
@@ -409,8 +409,12 @@ pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, fol
         Some(Reads::Allow) => "Reads: agents read without asking, changes always ask".to_string(),
         _ => "Reads: agents ask before reading, changes always ask".to_string(),
     });
+    out.push(format!("Methods: {}", t.methods.join(", ")));
     if folder {
         out.push(format!("Agents in this folder: {}", if on { "on" } else { "off" }));
+    }
+    if previous {
+        out.push("Previous keys are kept".to_string());
     }
     if let Some(l) = inst.and_then(|i| i.last_test.as_ref()) {
         out.push(format!("Last test: {}", match (l.status, &l.error) {

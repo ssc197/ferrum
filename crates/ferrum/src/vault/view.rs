@@ -368,7 +368,7 @@ fn tooltip_of(kind: Option<CKind>, h: &CHit) -> Option<&'static str> {
     match h {
         CHit::Act(_, a) => row_actions(kind?).iter().find(|(x, _, _)| x == a).map(|(_, _, t)| *t),
         CHit::HeaderAct(cmd) => Some(match *cmd {
-            "vault.addKey" => "Add Key...",
+            "vault.addKey" => "Add key",
             // (the + is the full form, so it says what is different)
             "vault.addTemplate" => "Add a template with projects and environments...",
             "vault.refresh" => "Refresh",
@@ -632,17 +632,12 @@ fn count(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, (n, of): (u32, u32), ri
 
 /// The width the view's action buttons take at the right of the filter row.
 pub fn actions_width(m: &crate::workbench::Metrics) -> f32 {
-    m.px(22.0) * (HEADER_ACTS.len() - 1) as f32 + add_key_width(m) + m.px(4.0)
-}
-
-/// The width of the "Add key" button.
-fn add_key_width(m: &crate::workbench::Metrics) -> f32 {
-    m.px(72.0)
+    m.px(22.0) * HEADER_ACTS.len() as f32 + m.px(4.0)
 }
 
 /// Paint the view's action buttons (Add, Refresh, More) at the right end of `row`, a 20 px button in
 /// a 22 px target each; returns their hits and keeps their rects for the dump.
-pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, row: Rect, hover: Option<&CHit>) -> Vec<(Rect, CHit)> {
+pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, _cx: &mut Cx, row: Rect, hover: Option<&CHit>) -> Vec<(Rect, CHit)> {
     let (m, th) = (wb.m, wb.theme.clone());
     let (hit_w, btn) = (m.px(22.0), m.px(20.0));
     let mut right = row.right();
@@ -651,19 +646,13 @@ pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, row: Re
     for (icon, cmd) in HEADER_ACTS.iter().rev() {
         let label = tooltip_of(None, &CHit::HeaderAct(cmd)).unwrap_or("");
         let hovered = hover == Some(&CHit::HeaderAct(cmd));
-        let Some(icon) = icon else {
-            // "Add key": a button with its words (no accent fill: the side bar's secondary button)
-            let w = add_key_width(&m);
-            let hb = Rect::new(right - w, row.y + (row.h - hit_w) * 0.5, w, hit_w);
-            super::form_view::secondary_button(scene, cx, &th, &m, hb.inset_xy(0.0, m.px(1.0)), "Add key", hovered, true);
-            acts.push((*cmd, label, hb));
-            hits.push((hb, CHit::HeaderAct(cmd)));
-            right -= w;
-            continue;
-        };
         let hb = Rect::new(right - hit_w, row.y + (row.h - hit_w) * 0.5, hit_w, hit_w);
         let b = Rect::new(hb.x + (hit_w - btn) * 0.5, hb.y + (hit_w - btn) * 0.5, btn, btn);
-        view_kit::icon_button(scene, &th, b, hovered, |sc, r, c| icons::draw(sc, *icon, r, c));
+        // (Add key is the key glyph with its tooltip: the filter box keeps its width)
+        view_kit::icon_button(scene, &th, b, hovered, |sc, r, c| match icon {
+            Some(i) => icons::draw(sc, *i, r, c),
+            None => act_glyph(sc, CAct::ReplaceKeys, r, c),
+        });
         acts.push((*cmd, label, hb));
         hits.push((hb, CHit::HeaderAct(cmd)));
         right -= hit_w;

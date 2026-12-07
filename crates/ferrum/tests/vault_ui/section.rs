@@ -299,7 +299,7 @@ fn the_views_actions_sit_on_the_filter_row_and_refresh_reloads() {
     // Add key is first, the + stays and is the template form
     assert_eq!(ids, ["vault.addKey", "vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "Add key, Add, Refresh and More");
     let labels: Vec<&str> = acts.iter().map(|x| x["label"].as_str().unwrap()).collect();
-    assert_eq!(labels, ["Add Key...", "Add a template with projects and environments...", "Refresh", "More Actions..."]);
+    assert_eq!(labels, ["Add key", "Add a template with projects and environments...", "Refresh", "More Actions..."]);
     let view = a["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.vault").expect("the view");
     let list_top = rect_of(&view["state"]["listRect"])[1];
     for x in acts {

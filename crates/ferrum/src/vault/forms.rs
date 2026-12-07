@@ -386,7 +386,12 @@ fn check_url(t: &Template, url: &str, env: &str) -> Result<(), String> {
     let project = t.has_projects.then_some("p");
     let full = substitute(url, project, env, &vars).map_err(|e| e.reason().to_string())?;
     match parse_base(&full, t.allow_http) {
-        Ok(_) => Ok(()),
+        // a key in the host or the path would be written where agents can read it: the quick
+        // form's own rule (`check_quick_address`), only its two key sentences
+        Ok(_) => match ferrum_vault::model::check_quick_address(&full, t.allow_http) {
+            Err(e) if e == ferrum_vault::model::KEY_SHAPED || e == ferrum_vault::model::ADDRESS_PATH_KEY => Err(e),
+            _ => Ok(()),
+        },
         Err(e) if e.reason().contains("plain http") => {
             Err("The base URL must start with https://; plain http is allowed only for localhost or a loopback address, or with Allow plain HTTP under More".into())
         }

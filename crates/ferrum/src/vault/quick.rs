@@ -52,6 +52,10 @@ pub const CURL_LATER: &str = "Type the address only, like https://api.example.co
 pub const SAVED: &str = "Saved. In a new chat, say: use {name} to \u{2026}";
 /// Advanced... carries what was typed, never the key.
 pub const KEY_NOT_CARRIED: &str = "The key was not carried over. Add it with Add Instance... after you save the template.";
+/// Advanced... leaves out an address that holds a key (no part of it is said).
+pub const ADDRESS_NOT_CARRIED: &str = "The address was not carried over: it holds a key.";
+/// What the script-mode dump shows in place of key-shaped text in a plain box.
+pub const MASK: &str = "<looks like a key>";
 /// A save that needs the files reviewed first.
 pub const REVIEW_FIRST: &str = "The vault's files were changed outside Ferrum. Review them first.";
 /// The first box of the form, what the Name box is for.
@@ -1182,8 +1186,15 @@ fn advanced(wb: &mut Workbench, cx: &mut Cx) {
         t.draft.name = name;
     }
     let address = q.address.text().trim().to_string();
-    if !address.is_empty() && !is_address_key(&address) && !is_curl(&address) {
-        t.draft.base_url = address;
+    // only an address the quick form itself accepts: one with a key in its host or path would
+    // be written where agents can read it (the template form's own check is looser)
+    let mut dropped = false;
+    if !address.is_empty() {
+        if model::check_quick_address(&address, false).is_ok() {
+            t.draft.base_url = address;
+        } else {
+            dropped = true;
+        }
     }
     t.draft.has_projects = false;
     let mut env = model::Environment::new("default");
@@ -1200,12 +1211,16 @@ fn advanced(wb: &mut Workbench, cx: &mut Cx) {
     };
     t.rev += 1;
     let had_key = !q.key.is_empty();
+    let held_key = dropped && q.field_error(Field::Address, wb.agent.custom.vault.snap.as_deref()).is_some_and(|e| e == model::KEY_SHAPED || e == model::ADDRESS_PATH_KEY);
     forms::open_prepared(wb, cx, t);
     // the Add key form went with the template form's opening (it replaces it); the key with it
     if st(wb).form.is_some() {
         close(wb);
         if had_key {
             wb.notify(Level::Info, KEY_NOT_CARRIED);
+        }
+        if held_key {
+            wb.notify(Level::Info, ADDRESS_NOT_CARRIED);
         }
     }
 }
@@ -1274,14 +1289,18 @@ pub fn dump(wb: &Workbench) -> Value {
     let rj = |r: &Rect| json!([r.x, r.y, r.w, r.h]);
     let rect = |fo: Field| q.rects.iter().find(|(x, _)| *x == fo).map(|(_, r)| rj(r)).unwrap_or(Value::Null);
     let problem = q.problem(snap);
+    // key-shaped text in a plain box (typed, not yet judged; a key in an address's path) is
+    // never printed: a fixed marker stands for it
+    let hides = |fo: Field| q.flagged(fo) || q.field_error(fo, snap).is_some_and(|e| e == model::KEY_SHAPED || e == model::ADDRESS_PATH_KEY);
+    let shown = |fo: Field, t: &str| if hides(fo) { MASK.to_string() } else { t.to_string() };
     json!({
         "id": q.id,
         "focus": q.focus.map(Field::id),
-        "name": {"value": q.name.text(), "saved_as": q.final_name(), "error": q.field_error(Field::Name, snap), "rect": rect(Field::Name)},
-        "address": {"value": q.address.text(), "error": q.field_error(Field::Address, snap), "rect": rect(Field::Address)},
+        "name": {"value": shown(Field::Name, q.name.text()), "saved_as": shown(Field::Name, &q.final_name()), "error": q.field_error(Field::Name, snap), "rect": rect(Field::Name)},
+        "address": {"value": shown(Field::Address, q.address.text()), "error": q.field_error(Field::Address, snap), "rect": rect(Field::Address)},
         "key": {"filled": !q.key.is_empty(), "rect": rect(Field::Key)},
         "sent": {"value": q.sent.word(), "label": q.sent.label(), "rect": rect(Field::Sent)},
-        "extra": q.sent.extra_label().map(|l| json!({"label": l, "value": q.extra.text(), "error": q.field_error(Field::Extra, snap), "rect": rect(Field::Extra)})),
+        "extra": q.sent.extra_label().map(|l| json!({"label": l, "value": shown(Field::Extra, q.extra.text()), "error": q.field_error(Field::Extra, snap), "rect": rect(Field::Extra)})),
         "folder": {"checked": q.folder && f.folder_usable(), "enabled": f.folder_usable(), "reason": f.switch.reason(), "rect": rect(Field::Folder)},
         "reads": {"on": q.reads, "hint": READS_HINT, "rect": rect(Field::Reads)},
         "line": q.line,

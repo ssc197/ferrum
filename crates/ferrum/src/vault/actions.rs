@@ -659,8 +659,11 @@ fn emit_group(g: &QuickGroup, order: &[&Drift], boxes: bool, answers: Answers, r
             rows.push(DetailRow::answer(restore, Tone::Normal));
         }
     };
-    if let Some(d) = g.members.iter().filter(|i| Some(**i) != g.switch).map(|i| order[*i]).find(|d| d.what.starts_with(&format!("{}: ", g.name))) {
-        tell(d, rows);
+    // the template's row, then the instance's: each says its own answers
+    for pre in [format!("{}: ", g.name), format!("{}/", g.name)] {
+        if let Some(d) = g.members.iter().filter(|i| Some(**i) != g.switch).map(|i| order[*i]).find(|d| d.what.starts_with(&pre)) {
+            tell(d, rows);
+        }
     }
     if let Some(d) = g.switch.map(|i| order[i]) {
         let place = d.what.strip_suffix(&format!(": {} switch", g.name)).unwrap_or("a folder");
