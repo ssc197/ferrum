@@ -26,6 +26,8 @@ mod loginenv;
 #[cfg(unix)]
 mod lsp;
 #[cfg(unix)]
+mod relay;
+#[cfg(unix)]
 mod services;
 #[cfg(unix)]
 mod term;

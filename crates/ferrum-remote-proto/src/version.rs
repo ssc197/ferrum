@@ -83,7 +83,14 @@
 /// `GitWorktreesDone` on the git channel carry one JSON request of
 /// `ferrum_workspace::git::worktrees::ops` and its answer. Without it the section says to
 /// reconnect to update the server.
-pub const PROTOCOL_VERSION: u16 = 16;
+/// 17 = the Vault relay (additive, behind [`CAP_VAULT_RELAY`]):
+/// `VaultRelayListen` / `VaultRelayListening` on the control channel, and the first channel
+/// kind the SERVER opens (`OpenVaultRelay`, on an id with `frame::SERVER_CHAN_BIT`) carrying
+/// one accepted loopback connection's bytes (`VaultRelayData`, `VaultRelayEof`). A server
+/// without it answers `VaultRelayListen` `UNSUPPORTED` and an agent in that window gets no
+/// Vault address (reconnect to update). A client that never asked to listen closes any such
+/// channel at once.
+pub const PROTOCOL_VERSION: u16 = 17;
 pub const MIN_COMPATIBLE: u16 = 1;
 
 /// What a server of this version implements (sent in `Welcome.caps`; the client hides
@@ -120,8 +127,13 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PATH_PROBE,
     CAP_AGENT_PATHS,
     CAP_AGENT_SCRATCH,
+    CAP_VAULT_RELAY,
     CAP_GIT_WORKTREES,
 ];
+
+/// The server relays a loopback port of its host to the editor's Vault endpoint
+/// (`VaultRelayListen`, `OpenVaultRelay`; protocol 17).
+pub const CAP_VAULT_RELAY: &str = "vault-relay";
 
 /// The git channel runs worktree requests (`GitWorktrees`, protocol 16).
 pub const CAP_GIT_WORKTREES: &str = "git-worktrees";

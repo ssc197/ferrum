@@ -10,7 +10,7 @@
 use crate::services;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ferrum_remote_proto::msg::{self, Msg, code};
-use ferrum_remote_proto::{Handler, Link, LinkOptions, frame::CONTROL};
+use ferrum_remote_proto::{Handler, Link, LinkOptions, frame::CONTROL, frame::SERVER_CHAN_BIT};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -97,6 +97,9 @@ pub struct Host {
     stopping: AtomicBool,
     /// Temp dirs made by `MkTemp` (removed at shutdown).
     pub temps: Mutex<Vec<PathBuf>>,
+    /// The Vault relay of this connection (protocol 17; off until the editor asks): stopped
+    /// when the link drops and at shutdown.
+    pub vault_relay: crate::relay::Relay,
     /// Channels (finder / git opened with `server_events`) fed with the fs events of every
     /// watcher channel of this connection, in process: no client round trip.
     fs_subs: Mutex<Vec<FsSub>>,
@@ -116,6 +119,23 @@ struct FsSub {
 pub type FsBatch = Arc<[FsEvent]>;
 
 impl Host {
+    /// Route the client's messages on server channel `chan` (one the server opened itself:
+    /// the Vault relay's) to `tx`, as a worker's inbox.
+    pub fn route(&self, chan: u32, tx: Sender<Ev>) {
+        lock(&self.chans).insert(chan, tx);
+    }
+
+    pub fn unroute(&self, chan: u32) {
+        lock(&self.chans).remove(&chan);
+    }
+
+    /// A thread that ends with its channel: joined (bounded) at shutdown.
+    pub fn keep_thread(&self, h: std::thread::JoinHandle<()>) {
+        let mut t = lock(&self.threads);
+        t.retain(|h| !h.is_finished());
+        t.push(h);
+    }
+
     /// Subscribe channel `chan` to the fs events of every watcher channel; `waker` (the
     /// channel worker's own) runs after each batch is queued. Nothing runs while no watcher
     /// reports anything. Ends with [`Host::unsubscribe_fs`] (done when the channel closes).
@@ -151,7 +171,7 @@ impl Host {
     }
 }
 
-struct HostHandler(Arc<Host>);
+pub(crate) struct HostHandler(Arc<Host>);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -179,6 +199,12 @@ impl Handler for HostHandler {
             return;
         }
         if host.stopping.load(Ordering::SeqCst) {
+            link.consumed(chan, size);
+            return;
+        }
+        // A channel id the server gives its own channels (the Vault relay's): never one the
+        // client may open. A late message for one that ended is dropped.
+        if chan & SERVER_CHAN_BIT != 0 {
             link.consumed(chan, size);
             return;
         }
@@ -213,6 +239,9 @@ impl Handler for HostHandler {
 
     fn closed(&self, reason: &str) {
         log::info!("link closed: {reason}");
+        // The editor is gone: nothing may reach it through the relay any more (this runs on a
+        // link thread: the accept thread is woken, not joined).
+        self.0.vault_relay.stop(false);
         let _ = self.0.shutdown.send(reason.to_string());
     }
 }
@@ -326,6 +355,7 @@ pub fn run() -> i32 {
         shutdown: sd_tx,
         stopping: AtomicBool::new(false),
         temps: Mutex::new(Vec::new()),
+        vault_relay: Default::default(),
         fs_subs: Mutex::new(Vec::new()),
         agent_hosts: Mutex::new(HashMap::new()),
     });
@@ -357,6 +387,7 @@ pub fn run() -> i32 {
 
 fn shutdown(host: &Arc<Host>, link: &Link) {
     host.stopping.store(true, Ordering::SeqCst);
+    host.vault_relay.stop(true);
     let senders: Vec<Sender<Ev>> = lock(&host.chans).values().cloned().collect();
     for s in senders {
         let _ = s.send(Ev::Stop);
@@ -378,5 +409,36 @@ fn shutdown(host: &Arc<Host>, link: &Link) {
     crate::env::kill_descendants(Duration::from_millis(800));
     if !link.is_closed() {
         link.flush_and_close(Duration::from_millis(500), "server shut down");
+    }
+}
+
+#[cfg(test)]
+impl Host {
+    /// A host without stdio, a control thread or a shutdown (in-process tests): the receiver
+    /// gets what would start the shutdown.
+    pub fn for_tests() -> (Arc<Host>, Receiver<String>) {
+        let (ctl_tx, _) = unbounded();
+        let (sd_tx, sd_rx) = unbounded();
+        let host = Arc::new(Host {
+            link: OnceLock::new(),
+            chans: Mutex::new(HashMap::new()),
+            threads: Mutex::new(Vec::new()),
+            control: ctl_tx,
+            shutdown: sd_tx,
+            stopping: AtomicBool::new(false),
+            temps: Mutex::new(Vec::new()),
+            vault_relay: Default::default(),
+            fs_subs: Mutex::new(Vec::new()),
+            agent_hosts: Mutex::new(HashMap::new()),
+        });
+        (host, sd_rx)
+    }
+
+    pub fn handler(self: &Arc<Self>) -> Arc<dyn Handler> {
+        Arc::new(HostHandler(self.clone()))
+    }
+
+    pub fn set_link(&self, link: Link) {
+        let _ = self.link.set(link);
     }
 }

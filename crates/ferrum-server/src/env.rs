@@ -539,6 +539,7 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
                 send(Msg::Error(msg::Error { id, code: code::BUSY, message: "no thread for the probe".into() }));
             }
         }
+        Msg::VaultRelayListen(q) => send(crate::relay::listen(host, link, &q)),
         Msg::ScratchNew(q) => send(Msg::ScratchMade(crate::agent::scratch_new(q.id))),
         Msg::AgentFind(q) => send(Msg::AgentFound(crate::agent::agent_find(&q))),
         Msg::MkTemp(q) => match mk_temp(host, &q.prefix) {

@@ -1,0 +1,451 @@
+//! The editor's half of the Vault relay (protocol 17, capability `vault-relay`;
+//! the server listens on a loopback port of its
+//! host and opens one channel per accepted connection; here each such channel becomes a
+//! [`VaultRelayStream`] (bytes both ways, `Read` + `Write`) for the editor's Vault endpoint,
+//! which reads it as it reads a local connection.
+//!
+//! Order of use (the editor, off the UI thread where it blocks):
+//!
+//! 1. [`Connection::vault_relay_accept`]: from now on accepted connections arrive on the
+//!    returned receiver (the waker runs after each). Without it, or once the receiver is
+//!    dropped, every relay channel the server opens is closed at once: a server cannot push a
+//!    stream to an editor that did not ask for one.
+//! 2. [`Connection::vault_relay_listen`] (`true`): the server listens; the answer carries its
+//!    port, the one the agents' address names (and the only one the server's launch guard
+//!    lets through).
+//! 3. [`Connection::vault_relay_listen`] (`false`) when no chat of the window has an address:
+//!    the listener and every relayed connection close. The link's end closes them too.
+//!
+//! Nothing here logs, keeps or parses a relayed byte; [`VaultRelayStream`]'s `Debug` prints
+//! its channel only.
+//!
+//! No panic site: a stream is read and written on the editor's handler threads, and the app's
+//! release build aborts on a panic.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic, clippy::arithmetic_side_effects))]
+
+use crate::Waker;
+use crate::conn::{Conn, Connection, Sink, lock};
+use ferrum_remote_proto::Link;
+use ferrum_remote_proto::msg::{self, Msg, code};
+use ferrum_remote_proto::version::CAP_VAULT_RELAY;
+use ferrum_remote_proto::wire::Opaque;
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Most bytes per relayed message (as the server's).
+pub const CHUNK: usize = 32 * 1024;
+
+/// The relay's state as the server answered `VaultRelayListen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultRelayState {
+    /// The loopback port on the remote host (`None`: not listening).
+    pub port: Option<u16>,
+    /// Accepted connections closed with nothing relayed: another user's; one whose user the
+    /// server could not tell (Linux); over the server's limit of connections at once.
+    pub other: u64,
+    pub unknown: u64,
+    pub busy: u64,
+}
+
+impl VaultRelayState {
+    /// The state in an answer to `VaultRelayListen` (`None`: an error or another message).
+    pub fn of(m: &Msg) -> Option<VaultRelayState> {
+        match m {
+            Msg::VaultRelayListening(a) => Some(VaultRelayState { port: (a.port != 0).then_some(a.port), other: a.other, unknown: a.unknown, busy: a.busy }),
+            _ => None,
+        }
+    }
+}
+
+/// Where accepted relay streams go (set by [`Connection::vault_relay_accept`]).
+pub(crate) type Acceptor = (crossbeam_channel::Sender<VaultRelayStream>, Waker);
+
+impl Connection {
+    /// Take the relay's accepted connections from now on (replacing an earlier receiver).
+    /// `waker` runs after each stream is queued.
+    pub fn vault_relay_accept(&self, waker: Waker) -> crossbeam_channel::Receiver<VaultRelayStream> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        *lock(&self.inner.relay_accept) = Some((tx, waker));
+        rx
+    }
+
+    /// Stop taking them: a relay channel the server opens from now on is closed at once.
+    pub fn vault_relay_refuse(&self) {
+        *lock(&self.inner.relay_accept) = None;
+    }
+
+    /// Ask the server to listen (`on`) or to stop: a control request whose answer arrives as
+    /// [`crate::ConnEvent::Reply`] ([`VaultRelayState::of`] reads it). `None`: the server does
+    /// not have `vault-relay` (an older server: reconnect to update), nothing was sent.
+    pub fn vault_relay_listen(&self, on: bool) -> Option<u64> {
+        if !self.server_has(CAP_VAULT_RELAY) {
+            return None;
+        }
+        let id = self.next_id();
+        Some(self.request(id, Msg::VaultRelayListen(msg::VaultRelayListen { id, on })))
+    }
+
+    /// [`Connection::vault_relay_listen`], blocking (never on the UI thread). `Err`: why not
+    /// (no capability, an error, no answer in time).
+    pub fn vault_relay_listen_blocking(&self, on: bool, timeout: Duration) -> Result<VaultRelayState, String> {
+        if !self.server_has(CAP_VAULT_RELAY) {
+            return Err("this server cannot relay the Vault address; reconnect to update the server".into());
+        }
+        let id = self.next_id();
+        let a = self.call_blocking(id, Msg::VaultRelayListen(msg::VaultRelayListen { id, on }), timeout);
+        match (&a, VaultRelayState::of(&a)) {
+            (_, Some(s)) => Ok(s),
+            (Msg::Error(e), None) => Err(e.message.clone()),
+            (other, None) => Err(format!("unexpected answer {}", other.name())),
+        }
+    }
+}
+
+impl Conn {
+    /// The server opened relay channel `chan`: a stream for the acceptor, or closed at once.
+    /// Runs on the link's reader thread: it only queues.
+    pub(crate) fn open_vault_relay(self: &Arc<Conn>, link: &Link, chan: u32, size: u32) {
+        link.consumed(chan, size);
+        let acceptor = lock(&self.relay_accept).clone();
+        let Some((tx, waker)) = acceptor else {
+            refuse(link, chan);
+            return;
+        };
+        let st = Arc::new(St { m: Mutex::new(Q::default()), cv: Condvar::new(), link: link.clone(), chan, conn: Connection { inner: self.clone() }, closed: AtomicBool::new(false) });
+        lock(&self.sinks).insert(chan, st.clone());
+        let stream = VaultRelayStream { st: st.clone(), cur: Vec::new(), pos: 0, owed: 0, read_timeout: None };
+        if tx.send(stream).is_err() {
+            // the receiver is gone: the stream's drop closed the channel
+            *lock(&self.relay_accept) = None;
+            return;
+        }
+        waker();
+    }
+}
+
+fn refuse(link: &Link, chan: u32) {
+    link.send(chan, &Msg::Close(msg::Close {}));
+    link.forget(chan);
+}
+
+#[derive(Default)]
+struct Q {
+    /// Chunks received and not read yet, each with the credit it holds.
+    data: VecDeque<(Vec<u8>, u32)>,
+    /// The server's side ended (its socket's EOF): reads return 0 after the data.
+    eof: bool,
+    /// The channel or the connection ended (why).
+    gone: Option<String>,
+    /// This side's write side ended (`VaultRelayEof` sent).
+    wrote_eof: bool,
+}
+
+struct St {
+    m: Mutex<Q>,
+    cv: Condvar,
+    link: Link,
+    chan: u32,
+    conn: Connection,
+    /// This side closed the channel.
+    closed: AtomicBool,
+}
+
+impl St {
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.link.send(self.chan, &Msg::Close(msg::Close {}));
+        self.conn.unregister(self.chan);
+        let mut q = lock(&self.m);
+        q.data.clear();
+        drop(q);
+        self.cv.notify_all();
+    }
+}
+
+impl Sink for St {
+    fn deliver(&self, link: &Link, chan: u32, m: Msg, size: u32) {
+        let mut q = lock(&self.m);
+        let mut give_back = size;
+        match m {
+            Msg::VaultRelayData(d) if !self.closed.load(Ordering::SeqCst) => {
+                q.data.push_back((d.data.0, size));
+                give_back = 0;
+            }
+            Msg::VaultRelayEof(_) => q.eof = true,
+            Msg::ChannelError(e) if q.gone.is_none() => q.gone = Some(e.message),
+            Msg::Closed(c) if q.gone.is_none() => q.gone = Some(format!("closed by the server: {}", c.reason)),
+            _ => {}
+        }
+        let ended = q.gone.is_some();
+        drop(q);
+        if give_back > 0 {
+            link.consumed(chan, give_back);
+        }
+        if ended && !self.closed.swap(true, Ordering::SeqCst) {
+            // the server ended the channel: nothing to send back, only forget it
+            self.conn.unregister(chan);
+        }
+        self.cv.notify_all();
+    }
+
+    fn disconnect(&self, reason: &str) {
+        let mut q = lock(&self.m);
+        if q.gone.is_none() {
+            q.gone = Some(reason.to_string());
+        }
+        drop(q);
+        self.cv.notify_all();
+    }
+}
+
+/// One connection accepted by the server's relay: its bytes both ways. `read` blocks (up to
+/// the read timeout, then `TimedOut`) and returns 0 once the server's side ended; `write`
+/// fails with `BrokenPipe` once the channel ended. Dropping it closes the channel (the
+/// server closes the socket).
+pub struct VaultRelayStream {
+    st: Arc<St>,
+    cur: Vec<u8>,
+    pos: usize,
+    /// Credit of the current chunk, returned once it has been read completely.
+    owed: u32,
+    read_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for VaultRelayStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultRelayStream").field("chan", &self.st.chan).finish_non_exhaustive()
+    }
+}
+
+/// Ends a [`VaultRelayStream`] from another thread (a blocked read returns at once).
+#[derive(Clone)]
+pub struct VaultRelayCloser {
+    st: Arc<St>,
+}
+
+impl VaultRelayCloser {
+    pub fn close(&self) {
+        self.st.close();
+    }
+}
+
+impl VaultRelayStream {
+    /// The next reads wait at most `d` (`None`: no limit) before failing with `TimedOut`.
+    pub fn set_read_timeout(&mut self, d: Option<Duration>) {
+        self.read_timeout = d;
+    }
+
+    /// No more bytes from this side: the server shuts its socket's write side (the agent's
+    /// client reads EOF). Reading goes on.
+    pub fn shutdown_write(&mut self) {
+        let mut q = lock(&self.st.m);
+        if q.wrote_eof || q.gone.is_some() || self.st.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        q.wrote_eof = true;
+        drop(q);
+        self.st.link.send(self.st.chan, &Msg::VaultRelayEof(msg::VaultRelayEof {}));
+    }
+
+    pub fn closer(&self) -> VaultRelayCloser {
+        VaultRelayCloser { st: self.st.clone() }
+    }
+
+    /// Why the channel ended, if it did (closed by the server, the connection lost).
+    pub fn gone(&self) -> Option<String> {
+        lock(&self.st.m).gone.clone()
+    }
+
+    fn give_back(&mut self) {
+        let owed = std::mem::take(&mut self.owed);
+        if owed > 0 && !self.st.closed.load(Ordering::SeqCst) {
+            self.st.link.consumed(self.st.chan, owed);
+        }
+    }
+}
+
+impl io::Read for VaultRelayStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos >= self.cur.len() {
+            self.give_back();
+            let end = self.read_timeout.and_then(|d| Instant::now().checked_add(d));
+            let mut q = lock(&self.st.m);
+            loop {
+                if self.st.closed.load(Ordering::SeqCst) && q.data.is_empty() {
+                    return Ok(0);
+                }
+                if let Some((b, size)) = q.data.pop_front() {
+                    self.cur = b;
+                    self.pos = 0;
+                    self.owed = size;
+                    break;
+                }
+                if q.eof || q.gone.is_some() {
+                    return Ok(0);
+                }
+                q = match end {
+                    Some(t) => {
+                        let left = t.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut));
+                        }
+                        self.st.cv.wait_timeout(q, left).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0)
+                    }
+                    None => self.st.cv.wait(q).unwrap_or_else(|e| e.into_inner()),
+                };
+            }
+        }
+        let rest = self.cur.get(self.pos..).unwrap_or_default();
+        let n = out.len().min(rest.len());
+        if let (Some(o), Some(r)) = (out.get_mut(..n), rest.get(..n)) {
+            o.copy_from_slice(r);
+        }
+        self.pos = self.pos.saturating_add(n);
+        if self.pos >= self.cur.len() {
+            self.give_back();
+        }
+        Ok(n)
+    }
+}
+
+impl io::Write for VaultRelayStream {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(CHUNK);
+        if n == 0 {
+            return Ok(0);
+        }
+        {
+            let q = lock(&self.st.m);
+            if q.gone.is_some() || q.wrote_eof || self.st.closed.load(Ordering::SeqCst) {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+        }
+        // bounded: waits while one window of this channel is unsent (the agent's client is
+        // not reading)
+        if !self.st.link.send_blocking(self.st.chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(data.get(..n).unwrap_or_default().to_vec()) })) {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for VaultRelayStream {
+    fn drop(&mut self) {
+        self.give_back();
+        self.st.close();
+    }
+}
+
+/// A server error code for a refused relay request (an older server: `UNSUPPORTED`).
+pub fn is_unsupported(m: &Msg) -> bool {
+    matches!(m, Msg::Error(e) if e.code == code::UNSUPPORTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_remote_proto::frame::SERVER_CHAN_BIT;
+    use ferrum_remote_proto::{Handler, LinkOptions};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    /// The server's side in these tests: records what the editor sent on each channel.
+    struct Server(crossbeam_channel::Sender<(u32, Msg)>);
+    impl Handler for Server {
+        fn message(&self, link: &Link, chan: u32, m: Msg, size: u32) {
+            link.consumed(chan, size);
+            let _ = self.0.send((chan, m));
+        }
+        fn closed(&self, _reason: &str) {}
+    }
+
+    fn pair() -> (Connection, Link, crossbeam_channel::Receiver<(u32, Msg)>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let server = Link::start(s.try_clone().unwrap(), s, Arc::new(Server(tx)), LinkOptions::default()).unwrap();
+        let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "t").unwrap();
+        (conn, server, rx)
+    }
+
+    fn next_on(rx: &crossbeam_channel::Receiver<(u32, Msg)>, chan: u32) -> Msg {
+        loop {
+            let (c, m) = rx.recv_timeout(Duration::from_secs(10)).expect("a message from the editor");
+            if c == chan {
+                return m;
+            }
+        }
+    }
+
+    /// A relay channel the editor did not ask for (no acceptor, or the receiver dropped) is
+    /// closed at once: a server cannot push a connection into the editor.
+    #[test]
+    fn a_relay_channel_nobody_asked_for_is_closed() {
+        let (conn, server, rx) = pair();
+        let chan = SERVER_CHAN_BIT | 1;
+        server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        server.send(chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(b"x".to_vec()) }));
+        assert!(matches!(next_on(&rx, chan), Msg::Close(_)));
+        let streams = conn.vault_relay_accept(Arc::new(|| {}));
+        drop(streams);
+        let chan = SERVER_CHAN_BIT | 2;
+        server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        assert!(matches!(next_on(&rx, chan), Msg::Close(_)));
+        // a channel of the client's own id space is never taken for one
+        server.send(3, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        assert!(lock(&conn.inner.sinks).is_empty());
+    }
+
+    /// Bytes both ways, the server's EOF, this side's EOF, the read deadline and the close.
+    #[test]
+    fn a_relayed_stream_reads_writes_and_ends() {
+        let (conn, server, rx) = pair();
+        let streams = conn.vault_relay_accept(Arc::new(|| {}));
+        let chan = SERVER_CHAN_BIT | 7;
+        server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        let mut s = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!format!("{s:?}").contains("abc"));
+        s.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut b = [0u8; 8];
+        assert_eq!(s.read(&mut b).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        s.set_read_timeout(Some(Duration::from_secs(10)));
+        server.send(chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(b"abc".to_vec()) }));
+        server.send(chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(b"def".to_vec()) }));
+        server.send(chan, &Msg::VaultRelayEof(msg::VaultRelayEof {}));
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"abcdef");
+        s.write_all(b"xyz").unwrap();
+        assert!(matches!(next_on(&rx, chan), Msg::VaultRelayData(d) if d.data.0 == b"xyz"));
+        s.shutdown_write();
+        assert!(matches!(next_on(&rx, chan), Msg::VaultRelayEof(_)));
+        assert_eq!(s.write(b"late").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let closer = s.closer();
+        closer.close();
+        assert!(matches!(next_on(&rx, chan), Msg::Close(_)));
+        assert!(lock(&conn.inner.sinks).is_empty(), "forgotten");
+        drop(s);
+        // the server ends a stream: reads end, writes fail
+        let chan = SERVER_CHAN_BIT | 8;
+        server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        let mut s = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        server.send(chan, &Msg::Closed(msg::Closed { reason: "closed".into() }));
+        assert_eq!(s.read(&mut b).unwrap(), 0);
+        assert!(s.gone().is_some());
+        assert_eq!(s.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+}
