@@ -52,8 +52,10 @@
 //! exists (a relative `NUL` would resolve against the work tree); the askpass programs are
 //! empty strings (git then runs none) instead of `false`; `core.longpaths=true`. Git for
 //! Windows' own `safe.directory` ownership check stays in force: a repository on a drive
-//! without owners (FAT32 / exFAT, some network shares) is refused by git and shows as
-//! "not a repository".
+//! without owners (FAT32 / exFAT, some network shares, a WSL folder opened through
+//! `\\wsl.localhost`) is refused by git: the service reports it ([`RepoProblem::Unsafe`],
+//! with the value git suggests) and only the user's explicit, confirmed choice adds the
+//! exception ([`add_safe_directory`]).
 //!
 //! What remains: `safe.directory` is deliberately *not* overridden (git
 //! refuses repositories owned by someone else, which is the desired
@@ -390,6 +392,14 @@ pub fn parse_status_v2(out: &[u8], root: &Path) -> (BranchInfo, HashMap<PathBuf,
 pub const AUTO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for user-initiated operations (stage, commit, checkout, ...).
 pub const OP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Timeout of the service's repository read (discovery + status): a huge tree on a slow
+/// share (a WSL folder opened from Windows through `\\wsl.localhost`) can take minutes. The
+/// read is cancellable ([`GitService::cancel_load`]) and says it is slow ([`GitEvent::Slow`]).
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// A repository read still running after this long is reported slow ([`GitEvent::Slow`]).
+pub const SLOW_AFTER: Duration = Duration::from_secs(2);
+/// The error of a git process ended by [`GitService::cancel_load`].
+pub const CANCELLED: &str = "cancelled by the user";
 
 /// How a git invocation may behave.
 #[derive(Clone, Copy, Debug)]
@@ -543,6 +553,33 @@ fn set_thread_env(env: Option<GitEnv>) {
     THREAD_ENV.with(|e| *e.borrow_mut() = env);
 }
 
+/// A repository read of the service's worker: its git processes get [`LOAD_TIMEOUT`] and end
+/// when `cancel` is set.
+struct LoadCtx {
+    cancel: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static THREAD_LOAD: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` as a repository read (see [`LoadCtx`]); the thread is back to normal afterwards.
+fn as_load<R>(ctx: &LoadCtx, f: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_LOAD.with(|l| *l.borrow_mut() = None);
+        }
+    }
+    THREAD_LOAD.with(|l| *l.borrow_mut() = Some(ctx.cancel.clone()));
+    let _restore = Restore;
+    f()
+}
+
+fn load_cancel() -> Option<Arc<AtomicBool>> {
+    THREAD_LOAD.with(|l| l.borrow().clone())
+}
+
 fn base_command(cwd: &Path, extra_c: &[String], mode: Mode, args: &[OsString]) -> Result<Command, String> {
     let mut c = Command::new(git_program(cwd)?);
     // The base environment first: everything below overrides it.
@@ -620,6 +657,9 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process:
     })?;
     let out_rx = child.stdout.take().map(drain);
     let err_rx = child.stderr.take().map(drain);
+    // A repository read of the service: its own (longer) timeout, and a cancel.
+    let cancel = load_cancel();
+    let timeout = if cancel.is_some() { LOAD_TIMEOUT } else { timeout };
     let deadline = Instant::now() + timeout;
     let mut nap = Duration::from_millis(1);
     let status = loop {
@@ -627,6 +667,12 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process:
             Ok(Some(st)) => break st,
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),
+        }
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+            tree.kill();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CANCELLED.to_string());
         }
         if Instant::now() >= deadline {
             tree.kill();
@@ -756,12 +802,110 @@ fn opened_spelling(dir: &Path, root: &Path) -> Option<PathBuf> {
 /// Blocking: find the repository containing `dir`. `None` if git is missing
 /// or `dir` is not inside a repository.
 pub fn discover(dir: &Path) -> Option<RepoInfo> {
-    let out = git_raw(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"]).ok()?;
+    discover_checked(dir).ok().flatten()
+}
+
+/// Blocking: [`discover`] that tells "not in a repository" (`Ok(None)`) from a failure (git
+/// missing, the repository refused as owned by someone else, a timeout...: `Err(git's error)`).
+pub fn discover_checked(dir: &Path) -> Result<Option<RepoInfo>, String> {
+    let out = match git_raw(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"]) {
+        Ok(o) => o,
+        Err(e) if e.to_ascii_lowercase().contains("not a git repository") => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut l = out.split(|&b| b == b'\n');
-    let root = first_line_path(l.next()?);
-    let git_dir = first_line_path(l.next()?);
+    let (Some(root), Some(git_dir)) = (l.next().filter(|r| !r.is_empty()), l.next().filter(|g| !g.is_empty())) else {
+        return Ok(None);
+    };
+    let root = first_line_path(root);
+    let git_dir = first_line_path(git_dir);
     let opened_root = opened_spelling(dir, &root);
-    Some(RepoInfo { root, git_dir, opened_root })
+    Ok(Some(RepoInfo { root, git_dir, opened_root }))
+}
+
+/// Why the repository of a folder could not be read (the Source Control view says so
+/// instead of loading for ever).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoProblem {
+    /// Git refused the repository because the folder is owned by someone else
+    /// (`safe.directory`; Git for Windows on a WSL folder opened through
+    /// `\\wsl.localhost`). `path`: the value git itself suggested for
+    /// `git config --global --add safe.directory`, exactly as it printed it (unquoted).
+    Unsafe { path: String },
+    /// No git program.
+    GitMissing,
+    /// The user cancelled the read ([`GitService::cancel_load`]).
+    Cancelled,
+    /// Any other failure: the first line of git's error, credentials in URLs removed.
+    Failed { message: String },
+}
+
+impl RepoProblem {
+    pub fn from_error(err: &str) -> RepoProblem {
+        if err == CANCELLED {
+            return RepoProblem::Cancelled;
+        }
+        if err == "git executable not found" {
+            return RepoProblem::GitMissing;
+        }
+        if let Some(path) = dubious_ownership_path(err) {
+            return RepoProblem::Unsafe { path };
+        }
+        let first = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git failed");
+        RepoProblem::Failed { message: net::strip_credentials(first) }
+    }
+}
+
+/// The `safe.directory` value of git's "detected dubious ownership" refusal: the one git
+/// suggests (`git config --global --add safe.directory <value>`, shell-quoted when needed;
+/// Git for Windows prefixes a UNC path with `%(prefix)/`), else the path it names. `None`
+/// for any other error, or a value that is not a plain absolute-looking path (never `*`).
+pub fn dubious_ownership_path(err: &str) -> Option<String> {
+    let at = err.find("detected dubious ownership in repository at '")?;
+    let named = {
+        let rest = &err[at + "detected dubious ownership in repository at '".len()..];
+        rest.find('\'').map(|e| rest[..e].to_string())
+    };
+    let suggested = err.lines().find_map(|l| {
+        let i = l.find("safe.directory ")?;
+        Some(shell_unquote(l[i + "safe.directory ".len()..].trim()))
+    });
+    let ok = |v: &String| !v.is_empty() && v != "*" && !v.chars().any(char::is_control);
+    suggested.filter(ok).or(named.filter(ok))
+}
+
+/// `'a'\''b'` → `a'b` (POSIX single quotes, as git's `sq_quote` writes); anything else as is.
+fn shell_unquote(s: &str) -> String {
+    if !s.starts_with('\'') {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Blocking, a user's explicit choice ONLY (it changes the user's global Git configuration):
+/// `git config --global --add safe.directory <path>`, `path` as git printed it
+/// ([`RepoProblem::Unsafe`]). Runs outside the repository, no hooks.
+pub fn add_safe_directory(path: &str) -> Result<(), String> {
+    if path.is_empty() || path == "*" || path.chars().any(char::is_control) {
+        return Err("not a folder path".into());
+    }
+    let cwd = std::env::temp_dir();
+    let args = [os("config"), os("--global"), os("--add"), os("safe.directory"), os(path)];
+    exec(&cwd, &args, Mode { trusted: false, user_op: true, net: false }).map(|_| ())
 }
 
 /// Blocking: read branch info and statuses (untrusted: see the module docs).
@@ -1109,10 +1253,16 @@ pub enum GitEvent {
     Branches(Vec<BranchEntry>),
     HeadContent { path: PathBuf, content: Option<String> },
     OpDone { op: GitOp, result: Result<(), String> },
+    /// The repository could not be read (`Some`), or was read again after that (`None`).
+    Problem(Option<RepoProblem>),
+    /// A repository read before the first state (or after a problem) has run longer than
+    /// [`SLOW_AFTER`] (`true`); it ended (`false`, only after a `true`).
+    Slow(bool),
 }
 
 enum Cmd {
-    Refresh(Duration),
+    /// `auto`: a watcher event (not the user's Retry / Refresh): skipped after a cancel.
+    Refresh(Duration, bool),
     Op(GitOp, Vec<PathBuf>, String),
     Discard(Vec<PathBuf>, UntrackedPolicy),
     Branches,
@@ -1127,6 +1277,7 @@ pub struct GitService {
     repo: Option<RepoInfo>,
     trusted: Arc<AtomicBool>,
     env: Arc<Mutex<Option<GitEnv>>>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl GitService {
@@ -1147,10 +1298,12 @@ impl GitService {
         let t2 = trusted.clone();
         let env = Arc::new(Mutex::new(env));
         let e2 = env.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
         let _ = std::thread::Builder::new()
             .name("ferrum-git".into())
-            .spawn(move || worker(dir, crx, etx, waker, watcher, t2, e2));
-        GitService { tx, rx, state: None, repo: None, trusted, env }
+            .spawn(move || worker(dir, crx, etx, waker, watcher, t2, e2, c2));
+        GitService { tx, rx, state: None, repo: None, trusted, env, cancel }
     }
 
     /// Replace the base environment (see [`GitService::new_with_env`]). Takes effect for
@@ -1215,9 +1368,16 @@ impl GitService {
         v
     }
 
+    /// End the repository read in progress (its git process is killed; the result is
+    /// [`GitEvent::Problem`] `Cancelled`). Watcher events read again only after the next
+    /// [`GitService::refresh`] (the user's Retry).
+    pub fn cancel_load(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
     /// Request a status refresh now.
     pub fn refresh(&self) {
-        let _ = self.tx.send(Cmd::Refresh(Duration::ZERO));
+        let _ = self.tx.send(Cmd::Refresh(Duration::ZERO, false));
     }
 
     pub fn stage(&self, paths: Vec<PathBuf>) {
@@ -1267,7 +1427,7 @@ impl GitService {
             }
         });
         if relevant {
-            let _ = self.tx.send(Cmd::Refresh(Duration::from_millis(80)));
+            let _ = self.tx.send(Cmd::Refresh(Duration::from_millis(80), true));
         }
     }
 }
@@ -1278,6 +1438,7 @@ impl Drop for GitService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker(
     dir: PathBuf,
     rx: Receiver<Cmd>,
@@ -1286,6 +1447,7 @@ fn worker(
     watcher: Option<Watcher>,
     trusted: Arc<AtomicBool>,
     env: Arc<Mutex<Option<GitEnv>>>,
+    cancel: Arc<AtomicBool>,
 ) {
     let send = |e: GitEvent| {
         let _ = tx.send(e);
@@ -1293,7 +1455,40 @@ fn worker(
     };
     let load_env = || set_thread_env(env.lock().unwrap_or_else(|e| e.into_inner()).clone());
     load_env();
-    let mut repo = discover(&dir);
+    let ctx = LoadCtx { cancel };
+    // A state was delivered and no problem came after it: a read is then a quiet refresh (no
+    // slow note). `problem`: a problem was reported and not yet cleared. `paused`: the user
+    // cancelled; watcher events do not read again until an explicit refresh.
+    let mut have_state = false;
+    let mut problem = false;
+    let mut paused = false;
+    let report = |res: Result<(), String>, problem: &mut bool| match res {
+        Ok(()) => {
+            if std::mem::take(problem) {
+                send(GitEvent::Problem(None));
+            }
+        }
+        Err(e) => {
+            log::debug!("{}: git could not read the repository: {e}", dir.display());
+            *problem = true;
+            send(GitEvent::Problem(Some(RepoProblem::from_error(&e))));
+        }
+    };
+    ctx.cancel.store(false, Ordering::SeqCst);
+    let first = {
+        let _slow = SlowNote::start(&tx, &waker);
+        as_load(&ctx, || discover_checked(&dir))
+    };
+    let mut repo = match first {
+        Ok(r) => r,
+        Err(e) => {
+            report(Err(e), &mut problem);
+            None
+        }
+    };
+    if ctx.cancel.load(Ordering::SeqCst) {
+        paused = true;
+    }
     if repo.is_none() {
         log::debug!("{}: not a git repository (or git missing)", dir.display());
     }
@@ -1307,7 +1502,9 @@ fn worker(
         watch_repo(r);
     }
     send(GitEvent::Repo(repo.clone()));
-    let mut queue: Vec<Cmd> = vec![Cmd::Refresh(Duration::ZERO)];
+    // The first read follows (unless discovery already failed: the problem is shown and the
+    // user's Retry reads again; or the user cancelled it).
+    let mut queue: Vec<Cmd> = if problem || paused { Vec::new() } else { vec![Cmd::Refresh(Duration::ZERO, true)] };
     loop {
         let cmd = if queue.is_empty() {
             match rx.recv() {
@@ -1320,21 +1517,27 @@ fn worker(
         load_env();
         match cmd {
             Cmd::Stop => return,
-            Cmd::Refresh(delay) => {
+            Cmd::Refresh(delay, auto) => {
                 // Debounce: absorb further refresh requests, queue other commands.
+                // Requests that came while the previous read ran are all absorbed here: one
+                // read follows however many arrived (at most one more after a running one).
+                let mut auto = auto;
                 let deadline = Instant::now() + delay;
                 loop {
                     let now = Instant::now();
                     if now >= deadline {
                         match rx.try_recv() {
-                            Ok(Cmd::Refresh(_)) => continue,
+                            Ok(Cmd::Refresh(_, a)) => {
+                                auto &= a;
+                                continue;
+                            }
                             Ok(Cmd::Stop) => return,
                             Ok(o) => queue.push(o),
                             Err(_) => break,
                         }
                     } else {
                         match rx.recv_timeout(deadline - now) {
-                            Ok(Cmd::Refresh(_)) => {}
+                            Ok(Cmd::Refresh(_, a)) => auto &= a,
                             Ok(Cmd::Stop) => return,
                             Ok(o) => queue.push(o),
                             Err(RecvTimeoutError::Timeout) => {}
@@ -1342,19 +1545,52 @@ fn worker(
                         }
                     }
                 }
+                // After a cancel only the user's Retry / Refresh reads again.
+                if paused && auto {
+                    continue;
+                }
+                paused = false;
+                ctx.cancel.store(false, Ordering::SeqCst);
+                // The first read (or one after a problem) may take minutes on a slow share: it
+                // says so, is cancellable and gets LOAD_TIMEOUT. A refresh of a repository on
+                // screen keeps the short automatic timeout (user operations wait behind it).
+                let first_read = !have_state || problem;
+                let slow = first_read.then(|| SlowNote::start(&tx, &waker));
+                let run = |f: &mut dyn FnMut() -> Result<(), String>| if first_read { as_load(&ctx, f) } else { f() };
+                let mut res = Ok(());
                 if repo.is_none() {
-                    repo = discover(&dir);
-                    if let Some(r) = &repo {
-                        watch_repo(r);
-                        send(GitEvent::Repo(repo.clone()));
+                    let mut found = None;
+                    let r = run(&mut || discover_checked(&dir).map(|r| found = r));
+                    match r.map(|()| found.take()) {
+                        Ok(r) => {
+                            repo = r;
+                            if let Some(r) = &repo {
+                                watch_repo(r);
+                                send(GitEvent::Repo(repo.clone()));
+                            }
+                        }
+                        Err(e) => res = Err(e),
                     }
                 }
-                if let Some(r) = &repo {
-                    match r.read_state(false, trusted.load(Ordering::SeqCst)) {
-                        Ok(s) => send(GitEvent::State(Arc::new(s))),
-                        Err(e) => log::debug!("git status failed: {e}"),
+                let mut state = None;
+                if res.is_ok()
+                    && let Some(r) = &repo
+                {
+                    let mut read = None;
+                    if let Err(e) = run(&mut || r.read_state(false, trusted.load(Ordering::SeqCst)).map(|s| read = Some(s))) {
+                        res = Err(e);
                     }
+                    state = read;
                 }
+                drop(slow);
+                if ctx.cancel.swap(false, Ordering::SeqCst) {
+                    paused = true;
+                }
+                if let Some(s) = state {
+                    have_state = true;
+                    send(GitEvent::State(Arc::new(s)));
+                }
+                report(res, &mut problem);
             }
             Cmd::Branches => {
                 if let Some(r) = &repo
@@ -1374,7 +1610,7 @@ fn worker(
                 let ok = result.is_ok();
                 send(GitEvent::OpDone { op: GitOp::Discard, result });
                 if ok {
-                    queue.push(Cmd::Refresh(Duration::ZERO));
+                    queue.push(Cmd::Refresh(Duration::ZERO, false));
                 }
             }
             Cmd::Op(op, paths, arg) => {
@@ -1393,9 +1629,48 @@ fn worker(
                 let ok = result.is_ok();
                 send(GitEvent::OpDone { op, result });
                 if ok {
-                    queue.push(Cmd::Refresh(Duration::ZERO));
+                    queue.push(Cmd::Refresh(Duration::ZERO, false));
                 }
             }
+        }
+    }
+}
+
+/// The [`GitEvent::Slow`] note of one repository read: a one-shot deadline on its own
+/// thread, started with the read and ended with it (no timer while idle).
+struct SlowNote {
+    done: Option<Sender<()>>,
+    thread: Option<std::thread::JoinHandle<bool>>,
+    tx: Sender<GitEvent>,
+    waker: Waker,
+}
+
+impl SlowNote {
+    fn start(tx: &Sender<GitEvent>, waker: &Waker) -> SlowNote {
+        let (done, rx) = crossbeam_channel::bounded::<()>(1);
+        let (tx2, w2) = (tx.clone(), waker.clone());
+        let thread = std::thread::Builder::new()
+            .name("ferrum-git-slow".into())
+            .spawn(move || match rx.recv_timeout(SLOW_AFTER) {
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = tx2.send(GitEvent::Slow(true));
+                    w2();
+                    true
+                }
+                _ => false,
+            })
+            .ok();
+        SlowNote { done: Some(done), thread, tx: tx.clone(), waker: waker.clone() }
+    }
+}
+
+impl Drop for SlowNote {
+    fn drop(&mut self) {
+        // Disconnecting ends the wait at once.
+        self.done.take();
+        if self.thread.take().is_some_and(|t| t.join().unwrap_or(false)) {
+            let _ = self.tx.send(GitEvent::Slow(false));
+            (self.waker)();
         }
     }
 }
@@ -2179,5 +2454,74 @@ TWO
         assert_eq!(multi[0].kind, Modified);
         assert_eq!(multi[1].kind, Deleted);
         assert_eq!(multi[2].kind, Added);
+    }
+
+    // ---- a repository git refuses -------------------------
+
+    /// Git's refusal as Git for Windows prints it for a WSL folder opened through
+    /// `\\wsl.localhost` (setup.c `die_upon_dubious_ownership`): the suggested value wins.
+    #[test]
+    fn dubious_ownership_is_recognised_with_the_value_git_suggests() {
+        let err = "fatal: detected dubious ownership in repository at '//wsl.localhost/Ubuntu/home/me/proj'\n\
+                   '//wsl.localhost/Ubuntu/home/me/proj' is owned by:\n\t'S-1-5-21-1'\nbut the current user is:\n\t'S-1-5-21-2'\n\
+                   To add an exception for this directory, call:\n\n\tgit config --global --add safe.directory '%(prefix)///wsl.localhost/Ubuntu/home/me/proj'";
+        assert_eq!(RepoProblem::from_error(err), RepoProblem::Unsafe { path: "%(prefix)///wsl.localhost/Ubuntu/home/me/proj".into() });
+        // Unquoted suggestion (Linux git), and a quote inside a quoted one.
+        let err = "fatal: detected dubious ownership in repository at '/srv/r'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory /srv/r";
+        assert_eq!(dubious_ownership_path(err).as_deref(), Some("/srv/r"));
+        let err = "fatal: detected dubious ownership in repository at '/srv/it's'\n\tgit config --global --add safe.directory '/srv/it'\\''s'";
+        assert_eq!(dubious_ownership_path(err).as_deref(), Some("/srv/it's"));
+        // No suggestion line (older git): the named path.
+        assert_eq!(dubious_ownership_path("fatal: detected dubious ownership in repository at '/srv/r'").as_deref(), Some("/srv/r"));
+        // Never `*` (trusts every repository) and never a value with control characters.
+        assert_eq!(dubious_ownership_path("fatal: detected dubious ownership in repository at '*'\n\tgit config --global --add safe.directory *"), None);
+        assert!(add_safe_directory("*").is_err());
+        assert!(add_safe_directory("/a\n[core]").is_err());
+        assert_eq!(dubious_ownership_path("fatal: not a git repository"), None);
+    }
+
+    #[test]
+    fn other_failures_keep_the_first_line_without_credentials() {
+        assert_eq!(
+            RepoProblem::from_error("\nfatal: unable to read 'https://alice:s3cret@example.com/r.git'\nhint: x"),
+            RepoProblem::Failed { message: "fatal: unable to read 'https://example.com/r.git'".into() }
+        );
+        assert_eq!(RepoProblem::from_error(CANCELLED), RepoProblem::Cancelled);
+        assert_eq!(RepoProblem::from_error("git executable not found"), RepoProblem::GitMissing);
+    }
+
+    /// The service reports a refused repository instead of staying silent, and Slow / Problem
+    /// are events (a missing git: discovery fails with an error, not "not a repository").
+    #[test]
+    fn a_service_whose_discovery_fails_reports_the_problem() {
+        let d = tempfile::tempdir().unwrap();
+        let r = ferrum_platform::paths::canonicalize(d.path()).unwrap();
+        std::fs::create_dir_all(r.join("sub")).unwrap();
+        // A `.git` FILE pointing nowhere: git fails with "fatal: not a git repository: <path>"
+        // on recent versions (treated as no repository) or another fatal error (a problem);
+        // either way the service answers, never silence.
+        std::fs::write(r.join("sub/.git"), "gitdir: /nonexistent/ferrum-test\n").unwrap();
+        let mut svc = GitService::new(r.join("sub"), noop_waker(), None);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut answered = false;
+        while Instant::now() < deadline && !answered {
+            for e in svc.poll() {
+                answered |= matches!(e, GitEvent::Repo(None) | GitEvent::Problem(Some(_)));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(answered);
+    }
+
+    /// Windows: the top level Git for Windows prints for a WSL share (`//wsl.localhost/...`)
+    /// matches the folder as Windows spells it (`\\wsl.localhost\...`): watcher events are
+    /// matched with `starts_with`, the root with component equality.
+    #[cfg(windows)]
+    #[test]
+    fn unc_toplevel_spellings_compare_equal() {
+        let git = Path::new("//wsl.localhost/Ubuntu/home/me/proj");
+        let win = Path::new(r"\\wsl.localhost\Ubuntu\home\me\proj");
+        assert_eq!(git, win);
+        assert!(Path::new(r"\\wsl.localhost\Ubuntu\home\me\proj\src\a.rs").starts_with(git));
     }
 }

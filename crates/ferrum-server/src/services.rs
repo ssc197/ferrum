@@ -639,6 +639,9 @@ impl Service for GitSvc {
                 GitEvent::Branches(b) => self.out.push(msg::GitBranches { list: b.iter().map(conv::branch_entry).collect(), error: None }),
                 GitEvent::HeadContent { path, content } => self.out.push(msg::GitHeadContent { path: rp(&path), content }),
                 GitEvent::OpDone { op, result } => self.out.push(msg::GitOpDone { op: conv::git_op(op), error: result.err() }),
+                // Not in the protocol yet: a remote window's Source Control view still shows
+                // "no repository" for a repository git refuses (never a load that never ends).
+                GitEvent::Problem(_) | GitEvent::Slow(_) => {}
             }
         }
         self.out.flush(cx);

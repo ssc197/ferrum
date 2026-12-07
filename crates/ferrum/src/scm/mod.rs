@@ -151,6 +151,10 @@ pub struct ScmShared {
     pub net: sync::NetState,
     /// The Worktrees section ([`worktrees`]).
     pub wt: worktrees::WtState,
+    /// Why git could not read the repository (the view says so instead of loading for ever).
+    pub problem: Option<ferrum_workspace::git::RepoProblem>,
+    /// The first read of the repository is taking long (a slow share).
+    pub slow: bool,
 }
 
 /// The two halves of a remote diff view (`None` = not here yet; `Some(None)` = absent).
@@ -208,6 +212,8 @@ pub fn install(wb: &mut Workbench) {
         offline: false,
         net: sync::NetState::default(),
         wt: worktrees::WtState::default(),
+        problem: None,
+        slow: false,
     }));
     wb.register_sidebar_view(Box::new(view::ScmView::new(shared.clone())));
     wb.add_extension(Box::new(Controller { s: shared.clone() }));
@@ -475,6 +481,8 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
             sh.remote_diff = None;
             sh.remote_heads.clear();
             sh.remote_heads_pending.clear();
+            sh.problem = None;
+            sh.slow = false;
             // An operation of the previous folder / connection: its answer is ignored.
             if let Some(r) = sh.net.running.take()
                 && let Some(c) = &r.cancel
@@ -516,9 +524,16 @@ fn sync(wb: &mut Workbench, cx: &mut Cx, shared: &Shared) -> bool {
                 sh.is_repo = Some(true);
                 redraw = true;
             }
-            // A remote folder that is not a repository: the server's git service says so
-            // (it answered without a repository, or the repository vanished).
-            if ws.git.is_remote() && sh.state.is_none() && ws.git.known_no_repo() && sh.is_repo != Some(false) {
+            let (problem, slow) = (ws.git.problem().cloned(), ws.git.is_slow());
+            if sh.problem != problem || sh.slow != slow {
+                sh.problem = problem;
+                sh.slow = slow;
+                redraw = true;
+            }
+            // A folder that is not a repository: the git service says so (remote: it answered
+            // without a repository, or the repository vanished; local: git said "not a git
+            // repository" although a `.git` up the tree made the view expect one).
+            if sh.state.is_none() && ws.git.known_no_repo() && sh.is_repo != Some(false) {
                 sh.is_repo = Some(false);
                 redraw = true;
             }
