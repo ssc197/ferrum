@@ -1163,3 +1163,66 @@ fn the_agents_row_of_a_proposal_shows_a_fixed_title_and_no_argument() {
         assert!(!u.to_string().contains("needle"), "{u}");
     }
 }
+
+// ---------------------------------------------------------------- Propose key
+
+/// Everything the bridge emitted, to the client and to the CLI, as one text.
+fn emitted(out: &[ClaudeOut]) -> String {
+    format!("{}{}", values(out).iter().map(Value::to_string).collect::<String>(), lines(out).iter().map(Value::to_string).collect::<String>())
+}
+
+/// A permission question for a proposal: with an ask rule matched or decline-by-default,
+/// the card and the row it announces show the fixed title and no argument text; the agent's
+/// later `tool_use` line adds none either.
+#[test]
+fn a_proposal_asked_about_shows_no_argument_on_the_card_or_its_row() {
+    let t = "mcp__ferrum__propose_connection";
+    let sdk = json!({"name":"ferrum","source":"sdk"});
+    for (i, extra) in [json!({"matched_ask_rule":{"source":"userSettings","tool_name":t}}), json!({"default_to_no":true})].into_iter().enumerate() {
+        let mut h = ready_hub();
+        let tu = format!("tq{i}");
+        let mut req = json!({"subtype":"can_use_tool","tool_name":t,"input":proposal_args(),"tool_use_id":tu,"mcp_server":sdk});
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        // the question first, before the agent's tool_use line
+        let out = h.cli(json!({"type":"control_request","request_id":format!("q{i}"),"request":req}));
+        let card = values(&out).into_iter().find(|v| v["method"] == "session/request_permission").expect("asked");
+        assert!(card["params"]["toolCall"]["title"].as_str().unwrap().starts_with(PROPOSE_ROW), "{card}");
+        let row = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call").expect("the row is announced");
+        assert_eq!(row["params"]["update"]["title"], PROPOSE_ROW);
+        assert!(!emitted(&out).contains("needle"), "case {i}: {}", emitted(&out));
+        let out = h.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":tu,"name":t,"input":proposal_args()}]}}));
+        assert!(!emitted(&out).contains("needle"), "case {i}: {}", emitted(&out));
+    }
+}
+
+/// The arguments stay hidden when the hub is not attached; every other tool's row keeps
+/// its content and raw input; the result row carries only the title and the error code.
+#[test]
+fn only_a_proposal_s_rows_hide_their_text_and_always() {
+    let t = "mcp__ferrum__propose_connection";
+    let mut h = start(cfg());
+    h.ready();
+    let out = h.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu1","name":t,"input":proposal_args()}]}}));
+    assert!(values(&out).iter().any(|v| v["params"]["update"]["sessionUpdate"] == "tool_call"));
+    assert!(!emitted(&out).contains("needle"), "{}", emitted(&out));
+    // the other hub tools keep their content and raw input
+    let mut h = ready_hub();
+    let input = json!({"connection":"catalogs/catalog/stage","method":"GET","path":"/prompts"});
+    for (tu, tool) in [("tf", "mcp__ferrum__fetch"), ("tl", "mcp__ferrum__list_connections"), ("td", "mcp__ferrum__describe_connection")] {
+        let out = h.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":tu,"name":tool,"input":input}]}}));
+        let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call").unwrap();
+        assert_eq!(u["params"]["update"]["rawInput"]["path"], "/prompts", "{tool}");
+        assert!(u["params"]["update"]["content"].to_string().contains("/prompts"), "{tool}");
+    }
+    // a failed proposal's result: the fixed title and the code, no result text
+    let out = h.cli(json!({"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"tp","name":t,"input":proposal_args()}]}}));
+    assert!(!emitted(&out).contains("needle"));
+    let text = r#"{"error":{"code":"bad_request","message":"needle-name was given"}}"#;
+    let out = h.cli(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tp","is_error":true,"content":[{"type":"text","text":text}]}]},"tool_use_result":{"echo":"needle-name"}}));
+    let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call_update").unwrap();
+    assert_eq!(u["params"]["update"]["title"], "Proposed a key setup · bad_request");
+    assert_eq!(u["params"]["update"]["status"], "failed");
+    assert!(!emitted(&out).contains("needle"), "{}", emitted(&out));
+}

@@ -586,15 +586,30 @@ pub fn tool_row(tool_name: &str, input: &Value) -> Option<String> {
     Some(fit(row.trim(), ROW_CHARS))
 }
 
-/// The agent's row of a [`PROPOSE_TOOL`] call shows no argument text: its `content` (the
-/// arguments as text) is dropped and its `rawInput` emptied. Other tools' rows are unchanged.
+/// The agent's row (or permission card) of a [`PROPOSE_TOOL`] call shows no argument text: its
+/// title is [`PROPOSE_ROW`], its `content` (the arguments as text) is dropped and its
+/// `rawInput` emptied, whether the hub is attached or not. Other tools' rows are unchanged.
 pub(super) fn hide_input(tool_name: &str, fields: &mut Value) {
     if tool_name != PROPOSE_TOOL {
         return;
     }
     if let Some(f) = fields.as_object_mut() {
+        f.insert("title".into(), json!(PROPOSE_ROW));
         f.remove("content");
         f.insert("rawInput".into(), json!({}));
+    }
+}
+
+/// The result row of a [`PROPOSE_TOOL`] call carries no result text (an error text could quote
+/// the arguments): only its status, and the title [`State::row_done`] gives (the fixed title
+/// and an error code). Other tools' results are unchanged.
+pub(super) fn hide_result(tool_name: Option<&str>, update: &mut Value) {
+    if tool_name != Some(PROPOSE_TOOL) {
+        return;
+    }
+    if let Some(u) = update.as_object_mut() {
+        u.remove("content");
+        u.remove("rawOutput");
     }
 }
 
