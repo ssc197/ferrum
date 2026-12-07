@@ -493,9 +493,16 @@ impl Engine {
     /// value is a vault value with text before it, whose forms the vault's masker finds inside
     /// any encoding of the whole.
     fn masks(&self, target: &Target) -> Masks {
+        let items = self.pair_items(target);
+        let pair = if items.is_empty() { None } else { Some(Masker::new(items)) };
+        Masks { vault: self.masker(), pair }
+    }
+
+    /// The `basic` pair `user:password` of `target` and the credential sent for it (none for
+    /// another scheme, or a pair that cannot be read).
+    fn pair_items(&self, target: &Target) -> Vec<MaskItem> {
         use base64::Engine as _;
-        let vault = self.masker();
-        let items = match &target.auth {
+        match &target.auth {
             Auth::Basic { user, password_field } => {
                 let u = match user {
                     BasicUser::Secret(f) => self.secret_value(target, f).map(|v| v.expose().to_string()),
@@ -520,9 +527,7 @@ impl Engine {
                 }
             }
             _ => Vec::new(),
-        };
-        let pair = if items.is_empty() { None } else { Some(Masker::new(items)) };
-        Masks { vault, pair }
+        }
     }
 
     fn secret_value(&self, target: &Target, field: &str) -> Option<SecretValue> {
@@ -583,7 +588,15 @@ impl Engine {
     /// before anything is built from them, so no answer can echo a key the masker would label.
     /// A masker that could not be built answers false here (every tool then refuses anyway).
     pub fn holds_secret(&self, req: Option<&AgentRequest>, strings: &[&str]) -> bool {
-        let m = Masks { vault: self.masker(), pair: None };
+        self.holds_secret_in(&[], req, strings)
+    }
+
+    /// [`Engine::holds_secret`] with the `basic` pair and sent credential of each of `targets`
+    /// (bound to their base) too: one encoding step of a sent Basic value is a key in the
+    /// request where no request is built.
+    pub fn holds_secret_in(&self, targets: &[Target], req: Option<&AgentRequest>, strings: &[&str]) -> bool {
+        let items: Vec<MaskItem> = targets.iter().filter(|t| self.binding(t).is_ok()).flat_map(|t| self.pair_items(t)).collect();
+        let m = Masks { vault: self.masker(), pair: (!items.is_empty()).then(|| Masker::new(items)) };
         if m.is_broken() {
             return false;
         }

@@ -1009,3 +1009,43 @@ fn a_key_as_the_basic_user_name_is_added_and_is_a_secret_everywhere() {
     }
     f.assert_no_key_anywhere();
 }
+
+/// Review of the Basic user name: the local address's list and describe headers reach the
+/// secret check with the Basic pair of every connection on for the folder, so the sent value
+/// (`Basic base64(key:)`, `base64(user:password)`) and that value encoded once more are refused
+/// there too and spend the turn, for the key as the user name and for an ordinary Basic pair.
+#[test]
+fn basic_sent_forms_in_list_and_describe_headers_are_refused_and_spend_the_turn() {
+    use base64::Engine as _;
+    let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    for lone in [true, false] {
+        let mut f = Fx::new();
+        let sent = if lone {
+            f.run(lone_quick(&f, &[], &[("username", KEY)])).unwrap();
+            lone_sent(KEY)
+        } else {
+            f.run(basic_quick(&f, &[("username", "alice")], &[("password", KEY)])).unwrap();
+            format!("Basic {}", b(&format!("alice:{KEY}")))
+        };
+        let forms = [sent.clone(), sent.trim_start_matches("Basic ").to_string(), b(&sent)];
+        for (i, form) in forms.iter().enumerate() {
+            for describe in [false, true] {
+                let headers = vec![("X-Trace".to_string(), form.clone())];
+                let tool = if describe {
+                    ToolCall::Describe(hub::DescribeArgs { template: NAME.into(), search: None, headers, single_only: true, operation: None, cursor: None })
+                } else {
+                    ToolCall::List(hub::ListArgs { limit: 50, single_only: true, headers, ..hub::ListArgs::default() })
+                };
+                let turn = next_turn();
+                let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, tool));
+                assert_eq!((code.as_str(), message.as_str()), ("secret_in_request", SECRET_IN_REQUEST), "lone {lone}, form {i}, describe {describe}");
+                let (code, message) = err(f.hub("chat-1", turn, ChatMode::Asking, local_fetch(NAME, AgentRequest::get("/v1/items"))));
+                assert_eq!((code.as_str(), message.as_str()), ("denied", TURN_SPENT), "lone {lone}, form {i}, describe {describe}");
+            }
+        }
+        // an ordinary header still lists
+        ok(f.hub("chat-1", next_turn(), ChatMode::Asking, ToolCall::List(hub::ListArgs { limit: 50, single_only: true, headers: vec![("Accept".into(), "*/*".into())], ..hub::ListArgs::default() })));
+        assert!(f.server.requests().is_empty(), "nothing was sent");
+        f.assert_no_key_anywhere();
+    }
+}
