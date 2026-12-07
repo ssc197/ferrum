@@ -440,12 +440,17 @@ pub fn code_of(r: &Response) -> String {
 pub fn view_lines(wb: &Workbench) -> Vec<String> {
     let Some(ep) = ui(wb).ep.as_ref() else { return Vec::new() };
     let n = ep.stats();
+    count_lines(n.peer_unknown, n.bad_tokens)
+}
+
+/// [`view_lines`] from the two counts (none for a zero). Pure.
+pub fn count_lines(peer_unknown: u64, bad_tokens: u64) -> Vec<String> {
     let mut out = Vec::new();
-    if n.peer_unknown > 0 {
-        out.push(format!("Ferrum could not tell who called the local address; requests were refused ({}).", n.peer_unknown));
+    if peer_unknown > 0 {
+        out.push(format!("Ferrum could not tell who called the local address; requests were refused ({peer_unknown})."));
     }
-    if n.bad_tokens > 0 {
-        out.push(format!("{} requests with an unknown address.", n.bad_tokens));
+    if bad_tokens > 0 {
+        out.push(format!("{bad_tokens} requests with an unknown address."));
     }
     out
 }
@@ -510,6 +515,21 @@ mod tests {
         for bad in ["", "Stage", "9a", "a_b", "a b", &"a".repeat(33), "sk-live-0123456789abcdefABCDEF0123"] {
             assert!(!name_ok(bad), "{bad}");
         }
+        // Names the grammar accepts that have a key's shape (the `looks_like_key`
+        // clause, not the grammar, refuses these)
+        for keyish in ["sk-proj-abc", "a1b2c3d4e5f6a7b8c9d0e1f2a3"] {
+            assert!(ferrum_vault::model::looks_like_key(keyish), "{keyish}: the fixture is key-shaped");
+            assert!(!name_ok(keyish), "{keyish}");
+        }
+    }
+
+    /// Review minor: the view's count lines, from the listener's counts only.
+    #[test]
+    fn the_listener_counts_become_two_plain_lines() {
+        assert!(count_lines(0, 0).is_empty());
+        assert_eq!(count_lines(3, 0), vec!["Ferrum could not tell who called the local address; requests were refused (3).".to_string()]);
+        assert_eq!(count_lines(0, 2), vec!["2 requests with an unknown address.".to_string()]);
+        assert_eq!(count_lines(1, 1).len(), 2);
     }
 
     #[test]

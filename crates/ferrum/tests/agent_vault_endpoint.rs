@@ -74,17 +74,18 @@ fn quiet(method: &str, path: &str) -> Value {
     json!({"http": {"method": method, "path": path}, "quiet": true})
 }
 
-/// Each fake process: its arguments, and whether it had the variable.
+/// Each fake process: its arguments, and whether it had the variable (its two log lines paired
+/// by the process id: processes started together log in any order).
 fn processes(e: &agent_env::Env) -> Vec<(Vec<String>, bool)> {
-    let mut out: Vec<(Vec<String>, bool)> = Vec::new();
-    for v in claude_log(e) {
-        if let Some(a) = v.get("argv").and_then(Value::as_array) {
-            out.push((a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(), false));
-        } else if let (Some(n), Some(last)) = (v.get("env_names").and_then(Value::as_array), out.last_mut()) {
-            last.1 = n.iter().any(|x| x == "FERRUM_VAULT_URL");
-        }
-    }
-    out
+    let log = claude_log(e);
+    let pid = |v: &Value| v.get("pid").and_then(Value::as_u64);
+    log.iter()
+        .filter_map(|v| Some((v.get("argv")?.as_array()?, pid(v)?)))
+        .map(|(a, p)| {
+            let has = log.iter().filter(|v| pid(v) == Some(p)).filter_map(|v| v.get("env_names").and_then(Value::as_array)).any(|n| n.iter().any(|x| x == "FERRUM_VAULT_URL"));
+            (a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(), has)
+        })
+        .collect()
 }
 
 /// Whether each chat process (not an inline one) had the variable.
@@ -145,18 +146,38 @@ fn tokens(e: &agent_env::Env) -> Vec<String> {
     urls(e).iter().filter_map(|u| u.rsplit_once("/k/").map(|(_, t)| t.to_string())).collect()
 }
 
-/// No form of the key and no token in what an agent or the user can read: the fake's log (all
-/// it was sent and all it got), the dumps, the painted items and the app's output.
+/// Every file under `dir`.
+fn files_under(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for x in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = x.path();
+        if p.is_dir() {
+            files_under(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// No form of the key and no token in any file under the test's root (the fake's
+/// log, the dumps, the call log, the history and transcripts, the settings, the home: whatever
+/// the app writes), nor in the app's output. Not read: the oracle's own file, and the fake's
+/// script (the test wrote a key into it on purpose).
 fn nothing_leaked(e: &agent_env::Env, out: &str) {
     let auth = bearer();
     let n = needles(1, Some(&auth));
     let mut t: Vec<Vec<u8>> = tokens(e).into_iter().map(String::into_bytes).collect();
     t.retain(|x| x.len() == 43);
-    for f in ["bin/claude.log", "a.json", "p.json", "b.json"] {
-        let bytes = std::fs::read(e.root.join(f)).unwrap_or_default();
-        assert_eq!(found(&bytes, &n), None, "{f} holds a key");
-        assert_eq!(found(&bytes, &t), None, "{f} holds a chat's token");
+    let mut files = Vec::new();
+    files_under(&e.root, &mut files);
+    let skip = [e.root.join("vault-url.txt"), e.root.join("bin/claude.json")];
+    let mut read = 0;
+    for f in files.iter().filter(|f| !skip.contains(f)) {
+        let bytes = std::fs::read(f).unwrap_or_default();
+        read += 1;
+        assert_eq!(found(&bytes, &n), None, "{} holds a key", f.display());
+        assert_eq!(found(&bytes, &t), None, "{} holds a chat's token", f.display());
     }
+    assert!(read >= 5, "the walk read {read} files");
     assert_eq!(found(out.as_bytes(), &n), None, "the app's output holds a key");
     assert_eq!(found(out.as_bytes(), &t), None, "the app's output holds a chat's token");
 }
@@ -276,7 +297,15 @@ fn the_endpoint_works_with_the_hub_attached_too() {
 #[test]
 fn the_note_holds_both_shell_forms_and_no_token() {
     let srv = server();
-    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    let e = env_claude(json!({ "turns": [[{"text": "hi"}]], "unique_rids": true }));
+    // beside the quick key, on for the folder: a name the grammar takes that has a
+    // key's shape, and a template with more than one environment; neither is named
+    let k = key();
+    let mut keyish = quick(&srv.origin(), true);
+    keyish.name = "sk-proj-abc".into();
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())]), ("sk-proj-abc/default", &[("token", k.as_str())])];
+    let f = folder(&e);
+    seed_vault(&e.cfg, &[quick(&srv.origin(), true), keyish, catalogs(&srv.origin())], keys, &[(f.as_str(), NAME), (f.as_str(), "sk-proj-abc"), (f.as_str(), "catalogs")]);
     let (code, out) = run(&e, &one_turn(&e));
     assert_eq!(code, 0, "{out}");
     let n = notes(&e);
@@ -285,7 +314,8 @@ fn the_note_holds_both_shell_forms_and_no_token() {
     assert!(note.contains("\"$FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("curl.exe -sS \"$env:FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("are refused for now"), "{note}");
-    assert!(note.contains("Connections on for this folder: stage-azure"), "the names line: {note}");
+    assert!(note.contains("Connections on for this folder: stage-azure."), "the names line names the quick key alone: {note}");
+    assert!(!note.contains("sk-proj-abc") && !note.contains("catalogs"), "{note}");
     assert!(!note.contains("127.0.0.1") && !note.contains("/k/"), "{note}");
     let t = tokens(&e);
     assert_eq!(t.len(), 1);
@@ -474,13 +504,27 @@ fn a_stored_key_in_the_request_is_refused_and_spends_the_turn() {
     let t0 = json!([http("GET", &format!("/stage-azure/echo?q={enc}")), http("GET", "/stage-azure/echo"), {"text": "a"}]);
     let t1 = json!([http_with("GET", "/stage-azure/echo", json!([["User-Agent", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "b"}]);
     let t2 = json!([http_with("GET", "", json!([["X-Trace", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "c"}]);
-    let e = setup(json!([t0, t1, t2]), &srv.origin(), true, None);
-    let s = format!("{}{OPEN_CLAUDE}{}{}{}{}{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), submit("two"), turn_done(1), submit("three"), turn_done(2), dump(&e, "a.json"));
+    // and in a header of the describe address
+    let t3 = json!([http_with("GET", "/stage-azure", json!([["X-Trace", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "d"}]);
+    let e = setup(json!([t0, t1, t2, t3]), &srv.origin(), true, None);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}{}{}{}{}{}{}{}settle\n{}",
+        unlock_lines(),
+        submit("one"),
+        turn_done(0),
+        submit("two"),
+        turn_done(1),
+        submit("three"),
+        turn_done(2),
+        submit("four"),
+        turn_done(3),
+        dump(&e, "a.json")
+    );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
-    assert_eq!(r.len(), 6, "{r:?}");
-    for i in [0, 2, 4] {
+    assert_eq!(r.len(), 8, "{r:?}");
+    for i in [0, 2, 4, 6] {
         assert_eq!(status(&r[i]), 403, "{i}: {}", r[i]);
         assert_eq!(refusal(&r[i]).0, "secret_in_request", "{i}");
         assert_eq!(status(&r[i + 1]), 403, "the turn is spent: {}", r[i + 1]);
@@ -718,4 +762,80 @@ fn the_app_is_idle_with_the_listener_open() {
     assert_eq!(a["wakes"], b["wakes"], "the open listener woke the UI");
     assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
     assert_eq!(endpoint_of(&a)["acceptReturns"], endpoint_of(&b)["acceptReturns"], "accept did not return while idle");
+}
+
+
+/// A collaboration session hosted AFTER the chat got its address. Only the local
+/// door's own refusal stands here (the service knows nothing of hosting, and hosting stops no
+/// agent and removes no slot): the next request is `403`, says why, and nothing is sent. A
+/// malformed request then is refused at the door too, and leaves no row.
+#[test]
+fn hosting_a_collaboration_session_closes_the_local_door() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), quiet("GET", "/stage-azure/echo?verbose"), {"text": "b"}]);
+    let e = setup(json!([t0, t1]), &srv.origin(), true, None);
+    let link = e.root.join("link.txt");
+    let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
+    let s = format!("{}{OPEN_CLAUDE}{}{}{}{start}{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), dump(&e, "b.json"), submit("two"), turn_done(1), dump(&e, "a.json"));
+    let out_file = url_out(&e);
+    let (code, out) = run_vault_env(&e, &s, &[("FAKE_CLAUDE_VAULT_URL_OUT", &out_file), ("FERRUM_TEST_COLLAB", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    for x in &r[1..] {
+        assert_eq!(status(x), 403, "while hosting: {x}");
+        assert_eq!(refusal(x), ("denied".to_string(), ferrum_vault::hub::NOT_AVAILABLE.to_string()), "the door's own sentence");
+    }
+    assert_eq!(srv.requests().len(), 1, "nothing sent while hosting");
+    let (b, a) = (state(&e, "b.json"), state(&e, "a.json"));
+    assert_eq!(hub_of(&b)["recordRows"], 1, "{}", hub_of(&b));
+    assert_eq!(hub_of(&a)["recordRows"], 1, "a refused door leaves no row: {}", hub_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+/// The local address lists and describes single connections only, as it
+/// fetches; the MCP door still lists a template with more environments.
+#[test]
+fn the_local_address_lists_and_describes_single_connections_only() {
+    let srv = server();
+    let e = env_claude(json!({ "turns": [[quiet("GET", ""), quiet("GET", "/catalogs"), quiet("GET", "/stage-azure"), {"mcp_call": {"name": "list_connections", "arguments": {}}, "id": 41, "quiet": true}, {"text": "done"}]], "unique_rids": true }));
+    let k = key();
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    let f = folder(&e);
+    seed_vault(&e.cfg, &[quick(&srv.origin(), true), catalogs(&srv.origin())], keys, &[(f.as_str(), NAME), (f.as_str(), "catalogs")]);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    let list = r[0]["body"].as_str().unwrap_or("");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert!(list.contains("stage-azure") && !list.contains("catalogs"), "the listing: {list}");
+    assert_eq!(status(&r[1]), 404, "{}", r[1]);
+    assert_eq!(refusal(&r[1]), ("unknown_connection".to_string(), "that connection has more than one environment; the local address reaches connections that have one".to_string()));
+    assert_eq!(status(&r[2]), 200, "a single connection is described: {}", r[2]);
+    let (v, err) = tool_answer(&e, &json!(41)).expect("the tool's answer");
+    assert!(!err && v.to_string().contains("catalogs"), "the MCP door lists it: {v}");
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}
+
+/// The connection's end removes its chats' addresses from the listener.
+#[test]
+fn the_connection_s_end_removes_its_addresses() {
+    let srv = server();
+    let e = setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true, None);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}{}{}cmd agent.test.endConnection\nwait-for 20000 /vault/endpoint/chats == 0\nsettle\n{}",
+        unlock_lines(),
+        turn_done(0),
+        dump(&e, "b.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "the slot went: {out}");
+    let (b, a) = (state(&e, "b.json"), state(&e, "a.json"));
+    assert_eq!((endpoint_of(&b)["chats"].clone(), endpoint_of(&b)["bound"].clone()), (json!(1), json!(1)), "{}", endpoint_of(&b));
+    assert_eq!((endpoint_of(&a)["chats"].clone(), endpoint_of(&a)["bound"].clone(), endpoint_of(&a)["calls"].clone()), (json!(0), json!(0), json!(0)), "{}", endpoint_of(&a));
 }

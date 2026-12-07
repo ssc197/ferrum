@@ -280,7 +280,7 @@ fn fetch_arguments_become_an_agent_request() {
         }
     );
     let ToolCall::Describe(d) = accepted(&call("describe_connection", json!({"template": "t", "operation": "GET /a"}))) else { panic!() };
-    assert_eq!(d, DescribeArgs { template: "t".into(), search: None, headers: Vec::new(), operation: Some("GET /a".into()), cursor: None });
+    assert_eq!(d, DescribeArgs { template: "t".into(), search: None, headers: Vec::new(), single_only: false, operation: Some("GET /a".into()), cursor: None }); // (the new members, never from the agent's arguments)
     // No arguments member at all is the empty object.
     let msg = json!({"jsonrpc": "2.0", "id": "a", "method": "tools/call", "params": {"name": "list_connections"}});
     let Route::Call { id, call } = route(&msg) else { panic!() };

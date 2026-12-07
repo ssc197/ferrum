@@ -4202,8 +4202,15 @@ impl State {
             self.key_in_arguments(call, tool, &on);
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::SecretInRequest, crate::engine::SECRET_IN_REQUEST))));
         }
+        // the local address describes single connections only: a template on for the folder
+        // with more environments says why, as its `fetch` does (an off one is missing)
+        let multi = match &call.tool {
+            ToolCall::Describe(a) if a.single_only => model.template(&a.template).filter(|t| !model::is_single(t) && folder.is_some_and(|f| folders.is_on(f, &t.name))).map(|t| t.name.clone()),
+            _ => None,
+        };
         let answer = match &call.tool {
             ToolCall::List(a) => hub_tools::list(&model, &folders, folder, &self.facts(&copy), a),
+            ToolCall::Describe(_) if multi.is_some() => Err(hub_tools::tool_error(ToolCode::UnknownConnection, ONE_ENVIRONMENT_ONLY.replace("{name}", multi.as_deref().unwrap_or_default()))),
             ToolCall::Describe(a) => {
                 // The document of a template on for the folder only (no read for any other).
                 let on = folder.is_some_and(|f| folders.is_on(f, &a.template));

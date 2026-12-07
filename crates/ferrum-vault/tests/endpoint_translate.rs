@@ -128,7 +128,7 @@ fn the_three_addresses_become_list_describe_and_fetch() {
     assert_eq!(to_call(Method::Get, None, None, None, &any, None), Ok(ToolCall::List(ListArgs { limit: 50, single_only: true, headers: any.clone(), ..ListArgs::default() }))); // (the listing is of single connections, and the headers go to the secret check)
     assert_eq!(
         to_call(Method::Get, Some("stage-azure"), None, None, &any, None),
-        Ok(ToolCall::Describe(DescribeArgs { template: "stage-azure".into(), search: None, headers: any.clone(), operation: None, cursor: None }))
+        Ok(ToolCall::Describe(DescribeArgs { template: "staging-api".into(), search: None, headers: any.clone(), single_only: true, operation: None, cursor: None })) // (the headers go to the secret check; describe is single-only)
     );
 
     let headers = h(&[("accept", "application/json"), ("content-type", "application/json"), ("authorization", "Bearer x")]);
@@ -445,6 +445,12 @@ fn of_rpc_is_the_inverse_of_the_hub_s_result_and_error() {
         let r = of_rpc(&tool_error(&json!(1), code, m), false);
         assert_eq!(refused(&r), (code.to_string(), m.to_string()));
     }
+    // and the app door's refusals, each an exact constant
+    for m in ferrum_vault::hub::DOOR_SENTENCES {
+        let code = "denied";
+        let r = of_rpc(&tool_error(&json!(1), code, m), false);
+        assert_eq!(refused(&r), (code.to_string(), m.to_string()));
+    }
 }
 
 #[test]
@@ -458,6 +464,8 @@ fn a_refusal_says_only_its_code_s_fixed_sentence() {
         ("not_allowed", format!("the method {CANARY} is not allowed for a/b/c")),
         ("bad_path", format!("the path /{CANARY}/.. is not allowed")),
         ("denied", format!("the user denied the request {CANARY}")),
+        // a door's sentence passes only as the exact constant
+        ("denied", format!("{} {CANARY}", ferrum_vault::hub::CHAT_ENDED)),
     ];
     for (code, m) in &echoes {
         let r = of_rpc(&tool_error(&json!(1), code, m), false);

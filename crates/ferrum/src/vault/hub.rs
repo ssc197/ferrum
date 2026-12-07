@@ -140,17 +140,19 @@ pub fn safe_launch(wb: &Workbench) -> bool {
     crate::agent::settings_here(wb).claude_options(CLAUDE).limits.user_settings_only
 }
 
-const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
+// The door refusals are `ferrum_vault::hub`'s constants, so the local endpoint passes them on
+// as they are.
+const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
 /// Why a remote window has no local address.
-pub const NOT_LOCAL: &str = "agents in a remote window cannot use the local address yet";
+pub const NOT_LOCAL: &str = vhub::NOT_LOCAL;
 /// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
-pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
+pub const IN_AGENT_MODE: &str = vhub::IN_AGENT_MODE;
 /// Why a chat without a project (its scratch folder) has no hub.
-pub const IN_SCRATCH: &str = "chats without a project cannot use Ferrum's tools";
-const VAULT_OFF: &str = "Vault is turned off in Ferrum; the user can turn it on in the Extensions view";
-const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
-const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
-const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
+pub const IN_SCRATCH: &str = vhub::IN_SCRATCH;
+const VAULT_OFF: &str = vhub::VAULT_OFF;
+const NOT_TRUSTED: &str = vhub::NOT_TRUSTED;
+const CHAT_ENDED: &str = vhub::CHAT_ENDED;
+const NOT_ATTACHED: &str = vhub::NOT_ATTACHED;
 
 /// Vault in Agent Mode is on for this window's judgement: the last value an
 /// open vault gave in this run (`VaultUi::agent_mode_seen`) AND `connections.json` as the last
@@ -970,6 +972,14 @@ fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
         answer(wb, conn, req, vhub::tool_error(&id, "cancelled", CANCELLED));
         return;
     };
+    // the door first: a chat that could not have made the call gets no row of it,
+    // whatever the request was
+    let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
+    if let Some(why) = refusal(wb, conn, server, Door::Local).or(ended.then_some(CHAT_ENDED)) {
+        hub(wb).refused += 1;
+        answer(wb, conn, req, vhub::tool_error(&id, "denied", why));
+        return;
+    }
     let call = match call {
         Ok(c) => c,
         Err(refusal) => {
@@ -985,12 +995,6 @@ fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
         }
     };
     owe_record(wb, conn, req, session, turn.0, None, Tool::of(&call));
-    let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
-    if let Some(why) = refusal(wb, conn, server, Door::Local).or(ended.then_some(CHAT_ENDED)) {
-        hub(wb).refused += 1;
-        answer(wb, conn, req, vhub::tool_error(&id, "denied", why));
-        return;
-    }
     let arrived = wb.clock.now();
     call_service(wb, conn, req, session, held, arrived, turn, id, call, true)
 }

@@ -144,6 +144,12 @@ pub const NO_DOOR: &str = "Agents cannot use this in this window.";
 /// Neither door, in a remote window.
 pub const REMOTE_NO_DOOR: &str = "Agents in a remote window cannot use keys yet.";
 
+/// [`NOT_ATTACHED_IN_RUN`] only when the hub is off for the run AND the local address is
+/// closed: with the address open, [`agents_reach`]'s sentence wins. Pure.
+pub fn run_line(attached: bool, local: bool) -> Option<&'static str> {
+    (!attached && !local).then_some(NOT_ATTACHED_IN_RUN)
+}
+
 /// The details line about how agents reach a connection: `hub` (the `ferrum` tools may be
 /// attached in this window), `local` (the local address is open in it), `remote` (the window's
 /// folder is on another host). Pure.
@@ -187,9 +193,11 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         d.push(agents_reach(hub, local, crate::agent::hostfs::folder_is_remote(wb)).to_string());
         // what the local address's listener could not serve (counts only)
         d.extend(super::endpoint::view_lines(wb));
-        // why agents cannot use it in this window (the switch still works)
-        if !super::hub::attachment_enabled(wb) {
-            d.push(NOT_ATTACHED_IN_RUN.to_string());
+        // why agents cannot use it in this window (the switch still works); in a scripted run
+        // of a release build the local address may still be open, and then its sentence above
+        // is the true one
+        if let Some(l) = run_line(super::hub::attachment_enabled(wb), local) {
+            d.push(l.to_string());
         }
         if !super::hub::safe_launch(wb) {
             d.push(NEEDS_SAFE_LAUNCH.to_string());
@@ -1008,6 +1016,16 @@ pub fn dump(_wb: &Workbench) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a scripted run of a release build (the hub off) the local address may be
+    /// open; then the details say only how agents reach it, never that they cannot.
+    #[test]
+    fn the_run_line_never_contradicts_the_local_address() {
+        assert_eq!(run_line(false, false), Some(NOT_ATTACHED_IN_RUN));
+        assert_eq!(run_line(false, true), None);
+        assert_eq!(run_line(true, true), None);
+        assert_eq!(run_line(true, false), None);
+    }
 
     fn labels(kind: CKind, previous: bool) -> Vec<&'static str> {
         menu_items(kind, previous, false).into_iter().filter(|(_, c)| !c.is_empty()).map(|(l, _)| l).collect()

@@ -154,9 +154,12 @@ impl Fake {
         let _ = self.out.flush();
     }
 
+    /// One line, in ONE write: several processes (a chat's and an inline session's) append
+    /// to the same log, and `writeln!` on an unbuffered file writes a JSON value in many
+    /// pieces, which interleave with another process's pieces into lines nobody can parse.
     fn log(&mut self, v: Value) {
         if let Some(f) = self.log.as_mut() {
-            let _ = writeln!(f, "{v}");
+            let _ = f.write_all(format!("{v}\n").as_bytes());
         }
     }
 
@@ -703,7 +706,7 @@ pub fn main() {
     let needles: Vec<bool> = std::env::var("FAKE_CLAUDE_ENV_NEEDLES")
         .map(|n| n.split(';').filter(|x| !x.is_empty()).map(|x| std::env::vars_os().any(|(k, v)| k != "FAKE_CLAUDE_ENV_NEEDLES" && v.to_string_lossy().contains(x))).collect())
         .unwrap_or_default();
-    f.log(json!({ "env_names": names, "env_needles": needles }));
+    f.log(json!({ "env_names": names, "env_needles": needles, "pid": std::process::id() }));
     // the leak oracle of the app's tests: the test names a file of its own
     // with `FAKE_CLAUDE_VAULT_URL_OUT`, and the address this process got is appended there (one
     // line per process), never to the log; the test then looks for its token everywhere else

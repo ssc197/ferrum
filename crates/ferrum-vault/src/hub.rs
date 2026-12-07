@@ -34,6 +34,23 @@ pub const MAX_MESSAGE_BYTES: usize = 2 << 20;
 /// Containers nested deeper than this are refused (a scalar adds nothing).
 pub const MAX_DEPTH: usize = 64;
 
+/// The app's door refusals (the app's `vault::hub`): fixed sentences with nothing of a request in
+/// them, defined here so the local endpoint's translator can pass them on as they are
+/// (`endpoint::translate`).
+pub const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
+/// A remote window has no local address until the relay.
+pub const NOT_LOCAL: &str = "agents in a remote window cannot use the local address yet";
+/// An Agent Mode window while Vault in Agent Mode is off.
+pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
+/// A chat without a project (its scratch folder).
+pub const IN_SCRATCH: &str = "chats without a project cannot use Ferrum's tools";
+pub const VAULT_OFF: &str = "Vault is turned off in Ferrum; the user can turn it on in the Extensions view";
+pub const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
+pub const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
+pub const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
+/// Every door refusal above, for the translator's pass list.
+pub const DOOR_SENTENCES: [&str; 8] = [NOT_AVAILABLE, NOT_LOCAL, IN_AGENT_MODE, IN_SCRATCH, VAULT_OFF, NOT_TRUSTED, CHAT_ENDED, NOT_ATTACHED];
+
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const DEFAULT_LIMIT: usize = 50;
 
@@ -84,6 +101,9 @@ pub struct DescribeArgs {
     pub search: Option<String>,
     /// As [`ListArgs::headers`]: the local address's request headers, only secret-checked.
     pub headers: Vec<(String, String)>,
+    /// The local address describes single connections only, as it lists and fetches
+    /// Never set from an agent's arguments.
+    pub single_only: bool,
     pub operation: Option<String>,
     pub cursor: Option<String>,
 }
@@ -383,6 +403,7 @@ fn describe_args(args: &Map<String, Value>) -> Result<DescribeArgs, String> {
         template: string(required(args, "template")?, "template", 0, 32)?,
         search: opt_string(args, "search", 64)?,
         headers: Vec::new(),
+        single_only: false,
         operation: opt_string(args, "operation", 300)?,
         cursor: opt_string(args, "cursor", 128)?,
     })

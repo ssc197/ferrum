@@ -114,7 +114,7 @@ pub fn to_call(method: Method, name: Option<&str>, rest: Option<&str>, raw_query
         // turn as in a `fetch`
         return Ok(match name {
             None => ToolCall::List(ListArgs { limit: LIST_LIMIT, single_only: true, headers: headers.to_vec(), ..ListArgs::default() }),
-            Some(n) => ToolCall::Describe(DescribeArgs { template: n.to_string(), search: None, headers: headers.to_vec(), operation: None, cursor: None }),
+            Some(n) => ToolCall::Describe(DescribeArgs { template: n.to_string(), search: None, headers: headers.to_vec(), single_only: true, operation: None, cursor: None }),
         });
     };
     let Some(name) = name else {
@@ -273,13 +273,22 @@ fn sentence(code: &str, message: &str) -> &'static str {
     }
 }
 
-/// The service's fixed sentences, passed as they are (none holds anything of a request).
-const PASSED_SENTENCES: [&str; 5] = [
+/// The service's and the app's door's fixed sentences, passed as they are (each an exact
+/// `&'static` constant; none holds anything of a request).
+const PASSED_SENTENCES: [&str; 13] = [
     NEEDS_CARD_SLICE_1,
     crate::engine::SECRET_IN_REQUEST,
     crate::service::TURN_SPENT,
     crate::service::AGENT_MODE_OFF,
     crate::service::NOT_WAITING,
+    crate::hub::DOOR_SENTENCES[0],
+    crate::hub::DOOR_SENTENCES[1],
+    crate::hub::DOOR_SENTENCES[2],
+    crate::hub::DOOR_SENTENCES[3],
+    crate::hub::DOOR_SENTENCES[4],
+    crate::hub::DOOR_SENTENCES[5],
+    crate::hub::DOOR_SENTENCES[6],
+    crate::hub::DOOR_SENTENCES[7],
 ];
 
 /// `service::ONE_ENVIRONMENT_ONLY` (`{name}` first), whatever the name.
