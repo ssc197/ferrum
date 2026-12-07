@@ -2247,7 +2247,8 @@ mod tests {
         assert!(!enabled(true, false, true));
         assert!(enabled(true, false, false) && enabled(true, true, true));
         assert!(!crate::vault::os_keystore_allowed(true, false));
-        assert!(crate::vault::os_keystore_allowed(false, false) && crate::vault::os_keystore_allowed(true, true));
+        assert!(crate::vault::os_keystore_allowed(false, false) && crate::vault::os_keystore_allowed(false, true));
+        assert!(!crate::vault::os_keystore_allowed(true, true));
     }
 
     /// is removed.) Unverified never attaches, in any build or mode; verified attaches except in

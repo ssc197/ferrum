@@ -12,6 +12,8 @@
 # reported as such. Failures are REPORTED, never fixed or retried. Never passes --ignored, never sets
 # FERRUM_ALLOW_LIVE_AGENT, never runs claude_live / codex_live / real_agents (test-changed.sh refuses them).
 # The child's PATH has no directory that holds a `claude` or `codex` program and no `.local\bin`.
+# The Vault suites never touch Credential Manager from commit "Tests never reach the OS key store" on (a scripted
+# debug run uses the test key store); do not run them from an older checkout.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
