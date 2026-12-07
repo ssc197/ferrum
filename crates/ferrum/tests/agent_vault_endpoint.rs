@@ -2160,3 +2160,401 @@ fn a_local_card_ends_when_its_door_closes() {
     assert!(srv.requests().is_empty());
     nothing_leaked(&e, &out);
 }
+
+// ------------------------------------------------------------------ Codex
+//
+// Codex runs ONE `app-server` process per connection (the fake `codex`, `ferrum-fake-codex`,
+// with its `http` steps), so its address is the connection's: given in the spawn's environment,
+// shared by its chats; a request belongs to the one chat whose turn runs.
+
+const FAKE_CODEX: &str = env!("CARGO_BIN_EXE_ferrum-fake-codex");
+const OPEN_CODEX: &str = "cmd workbench.action.chat.open\nwait-for 15000 /agent/availKind/codex == \"ready\"\n";
+
+/// A trusted workspace whose default agent is Codex (the fake on PATH playing `turns`, each chat
+/// a thread of its own), the quick key on for the folder.
+fn codex_setup(turns: Value, origin: &str, reads_allow: bool) -> agent_env::Env {
+    let e = agent_env::env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
+    codex_script(&e, json!({ "turns": turns, "log": true, "unique_threads": true }));
+    let k = key();
+    let f = folder(&e);
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[quick(origin, reads_allow)], keys, &[(f.as_str(), NAME)]);
+    e
+}
+
+fn codex_script(e: &agent_env::Env, script: Value) {
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(FAKE_CODEX, bin.join("codex")).unwrap();
+    std::fs::write(bin.join("codex.json"), script.to_string()).unwrap();
+}
+
+/// The oracle's file and the environment's names logged by every fake process.
+fn codex_vars(e: &agent_env::Env) -> Vec<(String, String)> {
+    vec![("FAKE_CODEX_VAULT_URL_OUT".into(), url_out(e)), ("FAKE_CODEX_ENV_NEEDLES".into(), WORD.into())]
+}
+
+fn run_codex(e: &agent_env::Env, script: &str, extra: &[(&str, &str)]) -> (i32, String) {
+    let v = codex_vars(e);
+    let mut vars: Vec<(&str, &str)> = v.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    vars.extend_from_slice(extra);
+    run_vault_env(e, script, &vars)
+}
+
+/// Every JSON line the fake codex logged (what it received, its environment's names, its `http`
+/// answers).
+fn codex_log(e: &agent_env::Env) -> Vec<Value> {
+    std::fs::read_to_string(e.root.join("bin/codex.log")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn codex_answers(e: &agent_env::Env) -> Vec<Value> {
+    codex_log(e).into_iter().filter_map(|v| v.get("http").cloned()).collect()
+}
+
+/// Whether each fake codex process had the variable (its `env_names` line).
+fn codex_has_variable(e: &agent_env::Env) -> Vec<bool> {
+    codex_log(e).iter().filter_map(|v| v.get("env_names").and_then(Value::as_array)).map(|n| n.iter().any(|x| x == "FERRUM_VAULT_URL")).collect()
+}
+
+/// The `thread/start` params Codex received.
+fn thread_starts(e: &agent_env::Env) -> Vec<Value> {
+    codex_log(e).into_iter().filter(|v| v["method"] == "thread/start").map(|v| v["params"].clone()).collect()
+}
+
+/// Unlock, open the chat with Codex, send one message, wait for the turn, paint, dump `a.json`.
+fn one_codex_turn(e: &agent_env::Env) -> String {
+    format!("{}{OPEN_CODEX}{SUBMIT}{}settle\ndump-painted {}\n{}", unlock_lines(), turn_done(0), e.root.join("p.json").display(), dump(e, "a.json"))
+}
+
+#[test]
+fn codex_reads_through_a_quick_key() {
+    let srv = server();
+    let e = codex_setup(json!([[quiet("GET", "/stage-azure/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true);
+    let (code, out) = run_codex(&e, &one_codex_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "one request reached the service");
+    assert_eq!(got[0].header("authorization"), Some(bearer().as_str()), "Ferrum added the key");
+    assert!(got[0].target.starts_with("/api/echo?limit=10"), "{}", got[0].target);
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(header(&r[0], "ferrum-vault"), Some("response"), "{}", r[0]);
+    assert_eq!(codex_has_variable(&e), vec![true], "Codex's one process had the variable");
+    let u = urls(&e);
+    assert_eq!(u.len(), 1, "one address for the connection");
+    assert!(ferrum_agent::launchguard::vault_url_port(&u[0]).is_some(), "the address's shape");
+    let a = state(&e, "a.json");
+    let rows = vault_rows(&a);
+    assert_eq!(rows.len(), 1, "Ferrum's row in the chat: {:?}", tool_rows(&a));
+    assert_eq!(rows[0]["texts"][0], "GET stage-azure/default /echo?limit=\u{2026}", "{}", rows[0]);
+    let log = std::fs::read_to_string(e.cfg.join("vault/log/stage-azure.jsonl")).unwrap_or_default();
+    assert_eq!(log.lines().count(), 1, "the call log: {log}");
+    assert!(log.contains("Codex \u{b7} chat"), "the call log names Codex: {log}");
+    let ep = endpoint_of(&a);
+    assert_eq!((ep["connections"].clone(), ep["chats"].clone(), ep["answered"].clone()), (json!(1), json!(1), json!(1)), "{ep}");
+    assert_eq!(hub_of(&a)["codexLocal"], json!(["codex"]), "{}", hub_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+/// The note Codex gets (`thread/start`'s `developerInstructions`): the local address's note with
+/// the names line, no hub sentence (Codex has no hub), no token, no address; `thread/start`
+/// carries nothing else of the vault (no config override). A change waits for the user's
+/// approval and needs a long timeout.
+#[test]
+fn the_note_codex_gets_has_no_hub_sentence_no_token_and_no_address() {
+    let srv = server();
+    let e = codex_setup(json!([[{"text": "hi"}]]), &srv.origin(), true);
+    let (code, out) = run_codex(&e, &one_codex_turn(&e), &[]);
+    assert_eq!(code, 0, "{out}");
+    let starts = thread_starts(&e);
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let note = starts[0]["developerInstructions"].as_str().expect("the note").to_string();
+    assert_eq!(note, format!("{}\n\n{}stage-azure.", ferrum::vault::endpoint::NOTE, ferrum::vault::endpoint::NAMES_LINE));
+    assert!(!note.contains(ferrum::vault::endpoint::NOTE_PREFER_TOOLS) && !note.contains("`ferrum` tools"), "{note}");
+    assert!(note.contains("stays open until the user approves it in Ferrum") && note.contains("timeout of 10 minutes"), "{note}");
+    assert!(!note.contains("127.0.0.1") && !note.contains("/k/") && note.len() < 64 * 1024, "{note}");
+    let t = tokens(&e);
+    assert_eq!(t.len(), 1);
+    let wire = codex_log(&e).iter().filter(|v| v.get("method").is_some()).map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(!wire.contains(&t[0]) && !wire.contains("127.0.0.1") && !wire.contains("vaultEnv"), "the token never reaches Codex's wire");
+    assert!(starts[0].get("config").is_none() && starts[0].get("baseInstructions").is_none(), "{}", starts[0]);
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn a_codex_write_gets_its_card_in_the_running_chat() {
+    let srv = server();
+    let e = codex_setup(json!([[post("/stage-azure/items", "{\"a\":1}"), {"text": "done"}]]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{PAST_GUARD}{}{}{}",
+        unlock_lines(),
+        dump(&e, "b.json"),
+        allow(1),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert!(card(&b, 0)["answer"].is_null(), "{}", card(&b, 0));
+    assert_eq!(endpoint_of(&b)["heldNow"], 1, "{}", endpoint_of(&b));
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "exactly the approved request");
+    assert_eq!((got[0].method.as_str(), got[0].target.as_str()), ("POST", "/api/items"));
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 201, "{}", r[0]);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent", "{}", card(&a, 0));
+    assert_eq!(vault_rows(&a).len(), 1, "Ferrum's row: {:?}", tool_rows(&a));
+    nothing_leaked(&e, &out);
+}
+
+/// While two chats of the Codex connection run a turn, a request on its address
+/// is refused with `TWO_CHATS` (never given to the first); once one runs, it is served there.
+#[test]
+fn two_running_codex_chats_are_refused() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/stage-azure/echo?n=1"), {"serve_ms": 6000}, quiet("GET", "/stage-azure/echo?n=2"), {"text": "a"}]);
+    let t1 = json!([{"serve_ms": 2000}, quiet("GET", "/stage-azure/echo?n=3"), {"text": "b"}]);
+    let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CODEX}{}wait-for 20000 /vault/endpoint/answered == 1\n{NEW_CHAT}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\ndump-painted {}\n{}",
+        unlock_lines(),
+        submit("one"),
+        submit("two"),
+        turn_done(0),
+        e.root.join("p.json").display(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(status(&r[1]), 403, "{}", r[1]);
+    assert_eq!(refusal(&r[1]), ("denied".to_string(), ferrum::vault::endpoint::TWO_CHATS.to_string()));
+    assert_eq!(status(&r[2]), 200, "the second chat alone: {}", r[2]);
+    let got = srv.requests();
+    assert_eq!(got.len(), 2, "nothing sent for the refused one");
+    assert!(got.iter().all(|g| !g.target.contains("n=2")), "{:?}", got.iter().map(|g| g.target.clone()).collect::<Vec<_>>());
+    assert_eq!(urls(&e).len(), 1, "one address for both chats");
+    let a = state(&e, "a.json");
+    assert_eq!(vault_rows(&a).len(), 1, "the second chat shows its own row: {:?}", tool_rows(&a));
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn codex_between_turns_is_refused() {
+    let srv = server();
+    // the turn's end reaches Ferrum (as a real Codex would end it), then the process calls
+    let ended = r#"{"method":"turn/completed","params":{"threadId":"019a0000-0000-7000-8000-000000000001","turn":{"id":"019a0000-0000-7000-8000-000000000100","items":[],"status":"completed","error":null}}}"#;
+    let e = codex_setup(json!([[{"text": "a"}, {"raw": ended}, {"serve_ms": 2000}, quiet("GET", "/stage-azure/echo")]]), &srv.origin(), true);
+    let s = format!("{}{OPEN_CODEX}{SUBMIT}{}wait 4000\nsettle\n{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), ferrum::vault::endpoint::NO_TURN.to_string()));
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}
+
+/// One raw request with `url`'s token to `GET <url>/stage-azure/echo`: its status.
+fn raw_status(url: &str) -> u16 {
+    use std::io::{Read, Write};
+    let rest = url.strip_prefix("http://").unwrap();
+    let (hostport, path) = rest.split_at(rest.find('/').unwrap());
+    let mut c = std::net::TcpStream::connect(hostport).unwrap();
+    c.write_all(format!("GET {path}/stage-azure/echo HTTP/1.1\r\nHost: {hostport}\r\n\r\n").as_bytes()).unwrap();
+    let mut b = Vec::new();
+    let _ = c.read_to_end(&mut b);
+    String::from_utf8_lossy(&b).split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// The connection's token dies with the connection. While it lives a raw client
+/// with it gets the no-turn refusal (403); after the connection ended, the unknown-token 404.
+#[test]
+fn a_codex_connection_s_token_dies_with_the_connection() {
+    let srv = server();
+    let e = codex_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let (b, c) = (e.root.join("b.json"), e.root.join("c.json"));
+    let s = format!(
+        "{}{OPEN_CODEX}{SUBMIT}{}settle\n{}wait 3000\ncmd agent.test.endConnection\nwait-for 20000 /vault/endpoint/connections == 0\nsettle\n{}wait 3000\n",
+        unlock_lines(),
+        turn_done(0),
+        dump(&e, "b.json"),
+        dump(&e, "c.json")
+    );
+    let file = url_out(&e);
+    let client = std::thread::spawn(move || {
+        let wait = |p: &std::path::Path| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !p.exists() && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        wait(&b);
+        let url = std::fs::read_to_string(&file).unwrap_or_default().lines().next().unwrap_or_default().to_string();
+        let before = raw_status(&url);
+        wait(&c);
+        (before, raw_status(&url))
+    });
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let (before, after) = client.join().unwrap();
+    assert_eq!(before, 403, "the live token between turns: the no-turn refusal");
+    assert_eq!(after, 404, "the token of an ended connection is unknown");
+    let (b, c) = (state(&e, "b.json"), state(&e, "c.json"));
+    assert_eq!((endpoint_of(&b)["connections"].clone(), endpoint_of(&b)["chats"].clone()), (json!(1), json!(1)), "{}", endpoint_of(&b));
+    assert_eq!((endpoint_of(&c)["connections"].clone(), endpoint_of(&c)["chats"].clone()), (json!(0), json!(0)), "{}", endpoint_of(&c));
+    assert_eq!(hub_of(&c)["codexLocal"], json!([]), "{}", hub_of(&c));
+    assert_eq!(srv.requests().len(), 1);
+}
+
+/// A Codex chat leaving the Chat tab ends its held requests (on a card, and held by Pause), and
+/// the connection's address keeps working for its next chat.
+#[test]
+fn a_codex_chat_s_end_ends_its_held_request_and_leaves_the_connection_s_address() {
+    // held on a card
+    let srv = server();
+    let t0 = json!([post("/stage-azure/items", "{\"a\":1}"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CODEX}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{NEW_CHAT}wait-for 20000 /vault/endpoint/calls == 0\n{}{}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\n{}",
+        unlock_lines(),
+        submit("one"),
+        dump(&e, "b.json"),
+        turn_done(0),
+        submit("two"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(status(&r[0]), 499, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("cancelled".to_string(), "the call was cancelled".to_string()));
+    assert_eq!(status(&r[1]), 200, "the next chat uses the same address: {}", r[1]);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Cancelled (the request ended in Ferrum)", "{}", card(&a, 0));
+    assert_eq!(endpoint_of(&a)["connections"], 1, "{}", endpoint_of(&a));
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "only the read");
+    assert_eq!(got[0].method, "GET");
+    assert_eq!(urls(&e).len(), 1);
+    nothing_leaked(&e, &out);
+    // held by Pause (in the runtime, not yet in the hub)
+    let srv = server();
+    let e = codex_setup(json!([[{"serve_ms": 2000}, quiet("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true);
+    let s = format!(
+        "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /agent/conns/0/session != null\ncmd agent.pause\nwait-for 20000 /agent/conns/0/runState == \"Paused\"\nwait-for 20000 /vault/endpoint/calls == 1\n{NEW_CHAT}wait-for 20000 /vault/endpoint/calls == 0\ncmd agent.resume\n{}settle\n{}",
+        unlock_lines(),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 499, "{}", r[0]);
+    assert!(srv.requests().is_empty());
+    assert_eq!(endpoint_of(&state(&e, "a.json"))["connections"], 1);
+}
+
+/// For Codex: hosting a collaboration session closes the local door (the next
+/// request is refused with the door's sentence), and a card waiting then ends
+#[test]
+fn hosting_closes_the_local_door_for_codex() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), post("/stage-azure/items", "{\"a\":1}"), {"text": "b"}]);
+    let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
+    let link = e.root.join("link.txt");
+    let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
+    let s = format!("{}{OPEN_CODEX}{}{}{start}{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), submit("two"), turn_done(1), dump(&e, "a.json"));
+    let (code, out) = run_codex(&e, &s, &[("FERRUM_TEST_COLLAB", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    for x in &r[1..] {
+        assert_eq!(status(x), 403, "while hosting: {x}");
+        assert_eq!(refusal(x), ("denied".to_string(), ferrum_vault::hub::NOT_AVAILABLE.to_string()));
+    }
+    assert_eq!(srv.requests().len(), 1, "nothing sent while hosting");
+    assert_eq!(hub_of(&state(&e, "a.json"))["whyCodex"], ferrum_vault::hub::NOT_AVAILABLE);
+    nothing_leaked(&e, &out);
+    // a card waiting when hosting starts ends
+    let srv = server();
+    let e = codex_setup(json!([[post("/stage-azure/items", "{\"a\":1}"), {"text": "a"}]]), &srv.origin(), true);
+    let link = e.root.join("link.txt");
+    let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
+    let s = format!(
+        "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{start}wait-for 20000 /vault/hub/waiting == 0\n{}settle\n{}",
+        unlock_lines(),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[("FERRUM_TEST_COLLAB", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), ferrum_vault::hub::NOT_AVAILABLE.to_string()), "the door's sentence (`local_doors_check`)");
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Cancelled (the request ended in Ferrum)", "the card ended");
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}
+
+/// The local door is named for Claude Code and Codex through Ferrum's bridges only: a custom ACP
+/// agent never gets the address (the door does not widen).
+#[test]
+fn a_custom_acp_agent_gets_no_variable() {
+    let srv = server();
+    let e = agent_env::env(true, "generic", json!([[{"has_env": "FERRUM_VAULT_URL"}, {"text": "done"}]]));
+    let k = key();
+    let f = folder(&e);
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[quick(&srv.origin(), true)], keys, &[(f.as_str(), NAME)]);
+    let s = format!("{}{}{SUBMIT}{}settle\n{}", unlock_lines(), agent_env::OPEN, turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_vault(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let tr = a["agent"]["conns"][0]["transcript"].to_string();
+    assert!(tr.contains("has_env:FERRUM_VAULT_URL:false"), "{tr}");
+    assert_eq!((endpoint_of(&a)["listening"].clone(), endpoint_of(&a)["chats"].clone()), (json!(false), json!(0)), "{}", endpoint_of(&a));
+    assert_eq!((hub_of(&a)["local"].clone(), hub_of(&a)["codexLocal"].clone()), (json!([]), json!([])), "{}", hub_of(&a));
+}
+
+/// Remote Codex is refused with a fixed reason (its one process would need the relay's port at
+/// its start): no variable, the http step finds none.
+#[test]
+fn codex_in_a_remote_window_gets_no_address() {
+    let srv = server();
+    let e = agent_env::env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "codex"}));
+    codex_script(&e, json!({ "turns": [[quiet("GET", "/stage-azure/echo"), {"text": "done"}]], "log": true, "unique_threads": true }));
+    let trust = format!("test+Ubuntu:{}", e.ws.display());
+    ferrum::trust::record_key_to(&e.cfg.join("workspace-trust.json"), &trust, ferrum::trust::identity_full(&e.ws), true, None).unwrap();
+    std::fs::create_dir_all(e.root.join("home")).unwrap();
+    let k = key();
+    let f = remote_folder(&e);
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[quick(&srv.origin(), true)], keys, &[(f.as_str(), NAME)]);
+    let v = codex_vars(&e);
+    let vars: Vec<(&str, &str)> = v.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (code, out) = run_remote_window(&e, &one_codex_turn(&e), &vars);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(codex_has_variable(&e), vec![false], "no address for Codex in a remote window");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["error"], "no variable", "{}", r[0]);
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["whyCodex"], ferrum::vault::hub::CODEX_REMOTE, "{}", hub_of(&a));
+    assert_eq!(endpoint_of(&a)["connections"], 0, "{}", endpoint_of(&a));
+    assert!(srv.requests().is_empty());
+}

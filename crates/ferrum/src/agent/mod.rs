@@ -768,7 +768,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     let mut connection_cfg = ConnectionConfig::default();
     // The Vault: the servers Ferrum hosts for this connection (Claude Code's native bridge only)
     let mut hub: Option<(ferrum_agent::bridge::claude::hub::HubCell, Vec<ferrum_agent::bridge::claude::hub::HubServer>)> = None;
-    let spec = match &remote {
+    let mut spec = match &remote {
         Some(r) => {
             let program_name = match &entry.kind {
                 registry::AgentKind::Native { program, .. } => program.clone(),
@@ -798,6 +798,17 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             spec
         }
     };
+    // The local Vault address of Codex: its ONE process
+    // serves every chat of the connection, so the address is the connection's, in this spawn's
+    // environment (never on `session/new`), under the local door's rules
+    // (`vault::hub::codex_door_refusal`; not in a remote window). Only the built-in Codex through
+    // Ferrum's bridge: never another agent.
+    let codex_door = remote.is_none() && matches!(&entry.kind, registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Codex, .. });
+    let codex_address = if codex_door { crate::vault::endpoint::conn_address(wb, id) } else { None };
+    let codex_local = codex_address.is_some();
+    if let Some(url) = codex_address {
+        spec.env.set.push((crate::vault::endpoint::VARIABLE.into(), url.into()));
+    }
     let transport = match &entry.kind {
         // Claude Code and Codex through a bridge built into Ferrum: the user's own CLI speaks
         // its native protocol, the bridge presents it as an ACP agent.
@@ -835,8 +846,19 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             spawner.spawn(&spec, gate.as_deref().filter(|_| remote.is_some()), &|| false).map_err(|e| anyhow::anyhow!("{e}"))
         }
     }
-    .map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
-    let conn = AgentConnection::start(transport, connection_cfg, wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
+    .map_err(|e| format!("{} could not be started: {e:#}", entry.display_name));
+    drop(spec);
+    let conn = transport.and_then(|t| AgentConnection::start(t, connection_cfg, wb.waker.clone()).map_err(|e| format!("{e:#}")));
+    let conn = match conn {
+        Ok(c) => c,
+        Err(e) => {
+            // the address given to a process that did not start goes
+            if codex_local {
+                crate::vault::endpoint::conn_ended(wb, id);
+            }
+            return Err(e);
+        }
+    };
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
     let mut rc = RuntimeConfig::new(agent, &entry.display_name);
@@ -863,7 +885,10 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     // (`vault::hub`).
     let local_door = hub.is_some() && entry.builtin && entry.id == "claude-code";
     rc.session_env = local_door;
-    rc.local_servers = if local_door { vec![ferrum_agent::bridge::claude::hub::RESERVED_SERVER.to_string()] } else { Vec::new() };
+    rc.local_servers = if local_door || codex_local { vec![ferrum_agent::bridge::claude::hub::RESERVED_SERVER.to_string()] } else { Vec::new() };
+    // Codex whose process got the address: local calls and a chat's note, never a chat's
+    // environment (`session_env` stays false: the token never travels on `session/new`)
+    rc.local_calls = codex_local;
     // The policy's view of the file system: this machine's, or the remote host's facts
     // (never a request on the UI thread: `remote::RemoteFs`).
     let fs: Box<dyn FsProbe> = match &remote {
@@ -902,6 +927,9 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     );
     // the folder's key from the root resolved above (no second file-system call)
     let folder = customize::root_key_of(wb, &root);
+    if codex_local {
+        crate::vault::hub::codex_started(wb, id, folder.clone());
+    }
     crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]), folder, local_door);
     wb.agent.chat_dirty = true;
     Ok(())

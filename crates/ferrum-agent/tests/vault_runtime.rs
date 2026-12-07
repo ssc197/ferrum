@@ -1780,3 +1780,34 @@ fn a_held_local_call_ends_when_the_agent_exits() {
     let evs = w.mcp_events();
     assert!(evs.contains(&RuntimeEvent::McpCancelled { req: held, why: McpEnd::Exited }), "{evs:?}");
 }
+
+// ---------------------------------------------------------------- Quick keys
+
+/// A connection whose ONE process got the address at its start (Codex, `local_calls`): a chat's
+/// note is sent, its environment never (`session_env` off: no `vaultEnv` on the wire, even when
+/// the app's extras carried one by mistake), and its local calls are taken. Neither flag: nothing.
+#[test]
+fn a_connection_s_own_address_sends_the_note_and_never_a_chat_s_environment() {
+    let mut w = Wire::start_caps(&[], |c| { c.uses_client_fs = false; c.local_calls = true; c.local_servers = vec!["ferrum".into()] }, json!({"sessionCapabilities": {"systemPrompt": {}}}));
+    let root = w.root.clone();
+    w.rt.new_session_with(&root, Purpose::Chat, Some(extras(1))).unwrap();
+    let p = w.next_from_client("session/new")["params"].clone();
+    assert_eq!(prompt_text(&p).unwrap(), NOTE_TEXT);
+    assert_eq!(vault_env(&p), None, "the token never travels on session/new");
+    assert!(!p.to_string().contains(TOKEN));
+    let s = w.session();
+    w.rt.prompt(&s, "go").unwrap();
+    w.next_from_client("session/prompt");
+    let req = w.rt.local_call(&s, "ferrum", 3).expect("taken while the turn runs");
+    local_request(&mut w, req);
+    // neither flag: no note, no local call
+    let mut w = Wire::start_caps(&[], |c| { c.uses_client_fs = false; c.local_servers = vec!["ferrum".into()] }, json!({"sessionCapabilities": {"systemPrompt": {}}}));
+    let root = w.root.clone();
+    w.rt.new_session_with(&root, Purpose::Chat, Some(extras(2))).unwrap();
+    let p = w.next_from_client("session/new")["params"].clone();
+    assert_eq!((prompt_text(&p), vault_env(&p)), (None, None));
+    let s = w.session();
+    w.rt.prompt(&s, "go").unwrap();
+    w.next_from_client("session/prompt");
+    assert_eq!(w.rt.local_call(&s, "ferrum", 4), Err("the tool server is not switched on for this chat"));
+}

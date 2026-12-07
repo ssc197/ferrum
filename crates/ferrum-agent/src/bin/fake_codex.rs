@@ -29,7 +29,15 @@
 //! (never the address) and the turn the text `http:<status> <body>` (`http:<error>`; none
 //! with `"quiet": true`). When `FAKE_CODEX_ENV_NEEDLES` (a `;`-separated list) is set, the
 //! log's first line is the environment's variable NAMES (`env_names`) and, per needle,
-//! whether any value holds it (`env_needles`). Values are never written.
+//! whether any value holds it (`env_needles`). Values are never written, except one: with
+//! `FAKE_CODEX_VAULT_URL_OUT=<file>` (a test's leak oracle, as `fake_claude`'s) the process's
+//! `FERRUM_VAULT_URL` is appended to that file.
+//!
+//! Several chats of one process: with `"unique_threads": true` each
+//! `thread/start` gets a thread id of its own (the first one is the usual id) and a turn runs on
+//! the `threadId` its `turn/start` names; the step `{"serve_ms": n}` answers `account/read` and
+//! `thread/start` for `n` ms while the turn waits (anything else waits for the turn's end), so
+//! a second chat can start while the first one's turn runs.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -49,6 +57,8 @@ struct Fake {
     turn: String,
     interrupted: bool,
     item: u64,
+    /// Threads started (`"unique_threads"`: the next id).
+    threads: u64,
 }
 
 impl Fake {
@@ -119,6 +129,32 @@ impl Fake {
         v["threadId"] = json!(self.thread);
         v["turnId"] = json!(self.turn);
         v
+    }
+
+    /// Answer `account/read` and `thread/start` (`unique`: a thread id of its own each); false:
+    /// `m` is another message.
+    fn answer_session(&mut self, m: &Value, script: &Value, version: &str, unique: bool) -> bool {
+        let Some(id) = m.get("id").cloned() else { return false };
+        match m.get("method").and_then(Value::as_str) {
+            Some("account/read") => {
+                let logged_in = script.get("logged_in").and_then(Value::as_bool).unwrap_or(true);
+                let account = if logged_in { json!({ "type": "chatgpt", "email": null, "planType": "plus" }) } else { Value::Null };
+                self.send(&json!({ "id": id, "result": { "account": account, "requiresOpenaiAuth": true } }));
+                true
+            }
+            Some("thread/start") => {
+                self.threads += 1;
+                let tid = if unique { format!("019a0000-0000-7000-8000-{:012}", self.threads) } else { self.thread.clone() };
+                let p = m.get("params").cloned().unwrap_or(Value::Null);
+                let thread = json!({ "id": tid, "cliVersion": version, "createdAt": 1, "updatedAt": 1, "cwd": p["cwd"], "ephemeral": false,
+                    "modelProvider": "openai", "preview": "", "sessionId": tid, "source": "appServer", "status": { "type": "idle" }, "turns": [] });
+                self.send(&json!({ "id": id, "result": { "thread": thread, "model": "gpt-test", "modelProvider": "openai", "cwd": p["cwd"],
+                    "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": "user", "sandbox": { "type": "workspaceWrite" } } }));
+                self.notify("thread/started", json!({ "thread": thread }));
+                true
+            }
+            _ => false,
+        }
     }
 
     fn next_item(&mut self, prefix: &str) -> String {
@@ -258,7 +294,16 @@ pub fn main() {
         turn: String::new(),
         interrupted: false,
         item: 0,
+        threads: 0,
     };
+    let unique = script.get("unique_threads").and_then(Value::as_bool) == Some(true);
+    // the leak oracle of the app's tests: the address this process got is
+    // appended to the test's own file, never to the log
+    if let (Ok(out), Ok(url)) = (std::env::var("FAKE_CODEX_VAULT_URL_OUT"), std::env::var("FERRUM_VAULT_URL"))
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(out)
+    {
+        let _ = writeln!(file, "{url}");
+    }
     let version = script.get("version").and_then(Value::as_str).unwrap_or("0.145.0").to_string();
     let missing: Vec<String> = script.get("missing").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let turns: Vec<Value> = script.get("turns").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -285,18 +330,8 @@ pub fn main() {
                 f.send(&json!({ "method": "remoteControl/status/changed", "params": { "status": "disabled" }, "emittedAtMs": 1 }));
             }
             _ if !initialized => f.send(&json!({ "id": id, "error": { "code": -32600, "message": "Not initialized" } })),
-            "account/read" => {
-                let logged_in = script.get("logged_in").and_then(Value::as_bool).unwrap_or(true);
-                let account = if logged_in { json!({ "type": "chatgpt", "email": null, "planType": "plus" }) } else { Value::Null };
-                f.send(&json!({ "id": id, "result": { "account": account, "requiresOpenaiAuth": true } }));
-            }
-            "thread/start" => {
-                let p = m.get("params").cloned().unwrap_or(Value::Null);
-                let thread = json!({ "id": f.thread, "cliVersion": version, "createdAt": 1, "updatedAt": 1, "cwd": p["cwd"], "ephemeral": false,
-                    "modelProvider": "openai", "preview": "", "sessionId": f.thread, "source": "appServer", "status": { "type": "idle" }, "turns": [] });
-                f.send(&json!({ "id": id, "result": { "thread": thread, "model": "gpt-test", "modelProvider": "openai", "cwd": p["cwd"],
-                    "approvalPolicy": p["approvalPolicy"], "approvalsReviewer": "user", "sandbox": { "type": "workspaceWrite" } } }));
-                f.notify("thread/started", json!({ "thread": thread }));
+            "account/read" | "thread/start" => {
+                f.answer_session(&m, &script, &version, unique);
             }
             // chat history: `"threads": [{id, cwd, name, preview, createdAt, updatedAt, turns}]`
             "thread/list" => {
@@ -393,6 +428,9 @@ pub fn main() {
                 f.notify("turn/completed", json!({ "threadId": f.thread, "turn": { "id": f.turn, "items": [], "status": "completed", "error": null } }));
             }
             "turn/start" => {
+                if unique && let Some(t) = m.pointer("/params/threadId").and_then(Value::as_str) {
+                    f.thread = t.to_string();
+                }
                 f.turn = format!("019a0000-0000-7000-8000-0000000001{turn_ix:02}");
                 f.interrupted = false;
                 let turn = json!({ "id": f.turn, "items": [], "status": "inProgress" });
@@ -589,6 +627,20 @@ pub fn main() {
                             };
                             let item = f.next_item("msg");
                             f.notify("item/completed", f.with_ids(json!({ "item": { "type": "agentMessage", "id": item, "text": text } })));
+                        }
+                    } else if let Some(ms) = s.get("serve_ms").and_then(Value::as_u64) {
+                        // another chat may start meanwhile; everything else waits for the turn
+                        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+                        while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+                            match f.rx.recv_timeout(left) {
+                                Ok(m) => {
+                                    if !f.answer_session(&m, &script, &version, unique) {
+                                        f.queued.push_back(m);
+                                    }
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(_) => std::process::exit(0),
+                            }
                         }
                     } else if s.get("hang").is_some() {
                         loop {

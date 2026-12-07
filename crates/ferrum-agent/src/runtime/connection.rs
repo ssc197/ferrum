@@ -239,7 +239,8 @@ impl AgentRuntime {
             return Err("the agent is not running");
         }
         // only a connection the app marked for the chat's environment, and a server it named
-        if !self.cfg.session_env || !self.cfg.local_servers.iter().any(|s| s == server) {
+        // (or one whose one process got the address at its start: Codex, `local_calls`)
+        if !(self.cfg.session_env || self.cfg.local_calls) || !self.cfg.local_servers.iter().any(|s| s == server) {
             return Err("the tool server is not switched on for this chat");
         }
         let Some(s) = self.sessions.get(session) else { return Err("no prompt turn is running") };

@@ -38,6 +38,16 @@
 //!   threads: both of the app's wakers (the window's event-loop proxy and the scripted runner's
 //!   condition variable) only set a flag and notify, and cannot panic or block (the release build
 //!   aborts on a panic).
+//! * **Codex**. Codex runs ONE `app-server`
+//!   process per connection, serving every chat of it, so its address is the connection's:
+//!   [`conn_address`] is asked when the connection's process is about to start (the token goes
+//!   into the spawn's environment, `EnvSpec.set`, never on `session/new`), under the local door's
+//!   rules (`hub::codex_door_refusal`: every condition of `Door::Local`; not in a remote window).
+//!   Its slot is `shared`: a request is attributed to the connection's ONE chat whose prompt turn
+//!   runs, from the runtime and never from the request ([`running_chat`]); none is the no-turn
+//!   refusal, two or more [`TWO_CHATS`]. A chat of it gets the note only (no variable:
+//!   [`extras_for`]). One chat ending ends that chat's waiting requests, never the connection's
+//!   address; the connection ending, every connection ending and Vault off revoke it.
 //! * **Remote windows** (WSL, SSH, containers). The
 //!   agent runs on the remote host, where `127.0.0.1` is not this machine: `ferrum-server`
 //!   listens on a loopback port there (its relay, capability `vault-relay`) and copies each
@@ -90,6 +100,9 @@ const TOO_MANY: &str = "too many requests of this chat are waiting; nothing was 
 const NOT_ON: &str = "the local address is not switched on for this chat; nothing was sent";
 const NOT_RUNNING: &str = "the agent of this chat is not running in Ferrum; nothing was sent";
 const CANCELLED: &str = "the call was cancelled";
+/// A request on a Codex connection's address while two or more of its chats run a turn
+/// Ferrum cannot tell which one sent it, so it is refused.
+pub const TWO_CHATS: &str = "two chats of this agent are running, so Ferrum cannot tell which one sent this request; nothing was sent";
 
 /// A chat's slot: its connection, the extras id of the request it was made for, and the session
 /// that request opened (None until the runtime's event names it).
@@ -99,6 +112,9 @@ struct SlotOf {
     /// Where its token is served: this machine's listener, or the relay of this window's
     /// remote host (the door number of the relay that listened when the token was made).
     door: Door,
+    /// The connection's one address (Codex: its one process serves every chat of it; quick keys
+    /// Bound to no session, a request goes to the chat whose turn runs.
+    shared: bool,
     extras: u64,
     session: Option<String>,
 }
@@ -108,6 +124,8 @@ struct SlotOf {
 /// translator's refusal.
 struct Local {
     id: u64,
+    /// The chat the request was attributed to (a Codex chat's end ends its waiting requests).
+    session: String,
     head_only: bool,
     call: Option<Result<ToolCall, Response>>,
 }
@@ -217,6 +235,14 @@ pub fn extras_for(wb: &mut Workbench, conn: &str) -> Option<SessionExtras> {
     if !super::hub::local_door_open(wb, conn) {
         return None;
     }
+    // a connection whose one process holds the address (Codex): its chat gets the note only,
+    // never a variable or a token of its own
+    if conn_address_lives(wb, conn) {
+        let note = note_for(wb, conn);
+        let s = st(wb);
+        s.next_extras += 1;
+        return Some(SessionExtras { id: s.next_extras, env: Vec::new(), note: Some(note) });
+    }
     // a remote window: only while its relay listens, with the port its server reported
     let remote = crate::agent::hostfs::folder_is_remote(wb);
     let relay = match &ui(wb).relay.phase {
@@ -253,8 +279,49 @@ pub fn extras_for(wb: &mut Workbench, conn: &str) -> Option<SessionExtras> {
             None => ep.url(&token),
         }
     };
-    s.slots.insert(slot, SlotOf { conn: conn.to_string(), door, extras, session: None });
+    s.slots.insert(slot, SlotOf { conn: conn.to_string(), door, shared: false, extras, session: None });
     Some(SessionExtras { id: extras, env: vec![(VARIABLE.to_string(), url)], note: Some(note) })
+}
+
+/// The address of Codex connection `conn`, whose one process is about to start (quick keys Task
+/// 13): its value goes into that spawn's environment (`EnvSpec.set`) and nowhere else. Only when
+/// the local door's rules allow it now (`hub::codex_door_refusal`); else None and the process
+/// gets no address (a later change of those rules reaches it only when it is started again).
+/// Starts the listener when it does not run. A slot of an earlier process of `conn` goes.
+pub fn conn_address(wb: &mut Workbench, conn: &str) -> Option<String> {
+    if let Some(why) = super::hub::codex_door_refusal(wb, conn) {
+        log::info!("vault endpoint: no local address for this connection: {why}");
+        return None;
+    }
+    if !ensure_ep(wb) {
+        return None;
+    }
+    remove_slots(wb, |s| s.conn == conn);
+    let s = st(wb);
+    s.next_slot += 1;
+    let slot = s.next_slot;
+    let url = {
+        let ep = s.ep.as_ref()?;
+        let token = match ep.add_chat_on(Slot(slot), Door::Local) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("vault endpoint: no token for a connection: {}", e.kind());
+                return None;
+            }
+        };
+        // the token's one use: the variable's value (it is wiped when dropped here)
+        ep.url(&token)
+    };
+    // `extras` 0: no request's extras id is 0 (`next_extras` counts from 1), so nothing binds it
+    s.slots.insert(slot, SlotOf { conn: conn.to_string(), door: Door::Local, shared: true, extras: 0, session: None });
+    Some(url)
+}
+
+/// Connection `conn`'s own address (Codex) lives: given at its process's start and not revoked
+/// since (the connection's end, every connection's end, Vault off).
+pub fn conn_address_lives(wb: &Workbench, conn: &str) -> bool {
+    let e = ui(wb);
+    e.ep.is_some() && e.slots.values().any(|s| s.shared && s.conn == conn)
 }
 
 /// The listener runs (started now when it did not: never at app start). False: it could not be
@@ -284,7 +351,8 @@ fn ensure_ep(wb: &mut Workbench) -> bool {
 /// snapshot of an open vault whose files are its sealed copy.
 fn note_for(wb: &Workbench, conn: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if super::hub::hub_attached(wb, conn) {
+    // (never for a connection whose process holds the address: Codex has no hub)
+    if super::hub::hub_attached(wb, conn) && !conn_address_lives(wb, conn) {
         parts.push(NOTE_PREFER_TOOLS.to_string());
     }
     parts.push(NOTE.to_string());
@@ -326,7 +394,8 @@ fn name_ok(n: &str) -> bool {
 /// slot is bound to it (by the extras id, never by order), and any other slot of the same chat
 /// goes (its token is replaced). Pure.
 fn bind_slot(slots: &mut BTreeMap<u64, SlotOf>, conn: &str, extras: u64, session: &str) -> Vec<u64> {
-    let Some(slot) = slots.iter().find(|(_, s)| s.conn == conn && s.extras == extras).map(|(k, _)| *k) else { return Vec::new() };
+    // (a connection's own address, Codex's, is never a chat's)
+    let Some(slot) = slots.iter().find(|(_, s)| !s.shared && s.conn == conn && s.extras == extras).map(|(k, _)| *k) else { return Vec::new() };
     let old: Vec<u64> = slots.iter().filter(|(k, s)| **k != slot && s.conn == conn && s.session.as_deref() == Some(session)).map(|(k, _)| *k).collect();
     for k in &old {
         slots.remove(k);
@@ -350,7 +419,7 @@ pub fn bind(wb: &mut Workbench, conn: &str, extras: u64, session: &str) {
 
 /// The request with extras `extras` on `conn` failed (`SessionFailed`): its slot goes.
 pub fn unbind(wb: &mut Workbench, conn: &str, extras: u64) {
-    remove_slots(wb, |s| s.conn == conn && s.extras == extras && s.session.is_none());
+    remove_slots(wb, |s| s.conn == conn && !s.shared && s.extras == extras && s.session.is_none());
 }
 
 /// The extras given to a request that could not even be sent go back (nothing names them).
@@ -373,9 +442,23 @@ fn remove_slots(wb: &mut Workbench, which: impl Fn(&SlotOf) -> bool) {
 }
 
 /// Chat `<conn>/<session>` ended in Ferrum (it left the Chat tab, or was deleted): its token
-/// stops working at once (its waiting requests get the unknown-token `404`).
+/// stops working at once (its waiting requests get the unknown-token `404`). A connection's own
+/// address (Codex) stays for its other chats; this chat's requests that still wait in Ferrum end
+/// (`499 cancelled`; those held on a card were ended by the hub already).
 pub fn chat_ended(wb: &mut Workbench, conn: &str, session: &str) {
     remove_slots(wb, |s| s.conn == conn && s.session.as_deref() == Some(session));
+    if !ui(wb).slots.values().any(|s| s.shared && s.conn == conn) {
+        return;
+    }
+    let s = st(wb);
+    let gone: Vec<(String, u64)> = s.calls.iter().filter(|((c, _), l)| c == conn && l.session == session).map(|(k, _)| k.clone()).collect();
+    for k in gone {
+        if let Some(l) = s.calls.remove(&k)
+            && let Some(ep) = s.ep.as_ref()
+        {
+            ep.answer(l.id, refused(499, "cancelled", CANCELLED));
+        }
+    }
 }
 
 /// Connection `conn` ended: every token of it goes, and its local calls with it.
@@ -739,7 +822,18 @@ fn request(wb: &mut Workbench, r: Request) -> Option<String> {
     if ui(wb).slots.get(&r.slot.0).is_some_and(|s| s.door != r.door) {
         return answer_now(wb, id, ferrum_vault::endpoint::listener::not_found());
     }
-    let bound = ui(wb).slots.get(&r.slot.0).and_then(|s| Some((s.conn.clone(), s.session.clone()?)));
+    let bound = match ui(wb).slots.get(&r.slot.0) {
+        // a connection's own address (Codex): the chat whose turn runs, from the runtime
+        Some(s) if s.shared => {
+            let conn = s.conn.clone();
+            match running_chat(wb, &conn) {
+                Ok(session) => Some((conn, session)),
+                Err(refusal) => return answer_now(wb, id, refusal),
+            }
+        }
+        Some(s) => s.session.clone().map(|x| (s.conn.clone(), x)),
+        None => None,
+    };
     let Some((conn, session)) = bound else {
         return answer_now(wb, id, refused(403, "denied", NOT_STARTED));
     };
@@ -752,9 +846,32 @@ fn request(wb: &mut Workbench, r: Request) -> Option<String> {
         None => answer_now(wb, id, refused(403, "denied", NOT_RUNNING)),
         Some(Err(why)) => answer_now(wb, id, runtime_refusal(why)),
         Some(Ok(req)) => {
-            st(wb).calls.insert((conn.clone(), req.0), Local { id, head_only, call: Some(call) });
+            st(wb).calls.insert((conn.clone(), req.0), Local { id, session, head_only, call: Some(call) });
             Some(conn)
         }
+    }
+}
+
+/// The one chat of connection `conn` whose prompt turn runs now (a request on the connection's
+/// own address belongs to it): from the runtime's sessions and turns, never from the request.
+/// Inline sessions are not chats (their policy refuses every command).
+fn running_chat(wb: &Workbench, conn: &str) -> Result<String, Response> {
+    let Some(rt) = wb.agent.rt(conn) else { return Err(refused(403, "denied", NOT_RUNNING)) };
+    let running: Vec<String> = rt
+        .sessions()
+        .filter(|s| s.purpose == Some(Purpose::Chat) && s.current_turn.and_then(|t| rt.turn(t)).is_some_and(ferrum_agent::runtime::TurnInfo::is_running))
+        .map(|s| s.id.clone())
+        .collect();
+    one_running(running).map_err(|why| refused(403, "denied", why))
+}
+
+/// The one running chat of `running`, or the refusal: none, or two and more (Ferrum cannot tell
+/// which one sent the request). Pure.
+fn one_running(mut running: Vec<String>) -> Result<String, &'static str> {
+    match running.len() {
+        1 => Ok(running.remove(0)),
+        0 => Err(NO_TURN),
+        _ => Err(TWO_CHATS),
     }
 }
 
@@ -884,6 +1001,8 @@ pub fn dump(wb: &Workbench) -> Value {
     json!({
         "listening": e.ep.is_some(),
         "chats": e.slots.len(),
+        // connections whose one process holds the address (Codex)
+        "connections": e.slots.values().filter(|s| s.shared).count(),
         "bound": e.slots.values().filter(|s| s.session.is_some()).count(),
         "calls": e.calls.len(),
         "starts": e.starts,
@@ -916,7 +1035,7 @@ mod tests {
     use super::*;
 
     fn slots(v: &[(u64, &str, u64, Option<&str>)]) -> BTreeMap<u64, SlotOf> {
-        v.iter().map(|(k, c, x, s)| (*k, SlotOf { conn: c.to_string(), door: Door::Local, extras: *x, session: s.map(str::to_string) })).collect()
+        v.iter().map(|(k, c, x, s)| (*k, SlotOf { conn: c.to_string(), door: Door::Local, shared: false, extras: *x, session: s.map(str::to_string) })).collect()
     }
 
     /// A slot is bound by the extras id the runtime's event names, never by order:
@@ -940,6 +1059,30 @@ mod tests {
         assert_eq!(bind_slot(&mut s, "claude-code", 11, "sess-a"), vec![1]);
         assert_eq!(s.len(), 1);
         assert_eq!(s[&2].session.as_deref(), Some("sess-a"));
+    }
+
+    /// A request on a Codex connection's address belongs to its
+    /// ONE running chat; with two running it is refused, never given to the first.
+    #[test]
+    fn a_connection_s_request_goes_to_its_one_running_chat() {
+        assert_eq!(one_running(vec!["a".into()]), Ok("a".to_string()));
+        assert_eq!(one_running(Vec::new()), Err(NO_TURN));
+        assert_eq!(one_running(vec!["a".into(), "b".into()]), Err(TWO_CHATS));
+        assert_eq!(one_running(vec!["a".into(), "b".into(), "c".into()]), Err(TWO_CHATS));
+        assert_eq!(TWO_CHATS, "two chats of this agent are running, so Ferrum cannot tell which one sent this request; nothing was sent");
+    }
+
+    /// A connection's own address is never bound to a chat, never replaced by
+    /// a chat's new token, and never removed with a failed session request.
+    #[test]
+    fn a_shared_slot_is_never_bound_to_a_chat() {
+        let mut s = slots(&[(2, "codex", 11, None)]);
+        s.insert(1, SlotOf { conn: "codex".into(), door: Door::Local, shared: true, extras: 0, session: None });
+        assert!(bind_slot(&mut s, "codex", 11, "sess-a").is_empty());
+        assert_eq!(s[&1].session, None, "the shared slot is untouched");
+        assert!(bind_slot(&mut s, "codex", 0, "sess-b").is_empty());
+        assert_eq!(s[&1].session, None, "not by its extras id 0 either");
+        assert_eq!(s.len(), 2);
     }
 
     #[test]

@@ -106,6 +106,8 @@ pub fn hub_server() -> HubServer {
 
 /// The id of Claude Code's registry entry (the one agent that gets the hub).
 const CLAUDE: &str = "claude-code";
+/// The built-in Codex entry (the local door's second agent kind).
+const CODEX: &str = "codex";
 
 /// The two doors to the vault's call path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +329,10 @@ pub struct HubUi {
     /// Claude Code's connections: the cell their bridge reads at each spawn (refilled when
     /// Vault, Agents, trust or collaboration hosting change) and their folder's key.
     attached: BTreeMap<String, Attached>,
+    /// Codex's connections given the local address when they started (its
+    /// one process per connection holds the address; no hub cell, no MCP server), each with its
+    /// folder's key taken then as [`Attached::folder`] is.
+    local_only: BTreeMap<String, Option<String>>,
     /// Chats ended in Ferrum (another chat took their place, deleted): every later call of
     /// one is refused, nothing goes to the service, until the user shows it again
     /// (`chat_shown`; the runtime keeps a chat's session, so showing it is the one way back;
@@ -731,7 +737,8 @@ fn code_of(message: &Value) -> String {
 /// A connection Ferrum attached a door to (Claude Code through Ferrum's bridge: the hub's cell,
 /// and the local address when it was given): the one connection whose rows a record may paint.
 fn has_hub(wb: &Workbench, conn: &str) -> bool {
-    claude_native(wb, conn) && super::ui(wb).hub.attached.contains_key(conn)
+    let h = &super::ui(wb).hub;
+    (claude_native(wb, conn) && h.attached.contains_key(conn)) || (codex_native(wb, conn) && h.local_only.contains_key(conn))
 }
 
 /// Call `req` of chat `<conn>/<session>` is a hub tool call (`tool_use`: the id the bridge
@@ -923,6 +930,44 @@ fn claude_native(wb: &Workbench, conn: &str) -> bool {
     wb.agent.entry(conn).is_some_and(|e| e.builtin && e.id == CLAUDE && matches!(e.kind, AgentKind::Native { bridge: BridgeKind::Claude, .. }))
 }
 
+/// The connection's agent is Codex through Ferrum's own bridge (`codex app-server`; never the
+/// `codex-acp` adapter, never a custom ACP agent): the local door's second kind
+fn codex_native(wb: &Workbench, conn: &str) -> bool {
+    use ferrum_agent::bridge::BridgeKind;
+    use ferrum_agent::registry::AgentKind;
+    wb.agent.entry(conn).is_some_and(|e| e.builtin && e.id == CODEX && matches!(e.kind, AgentKind::Native { bridge: BridgeKind::Codex, .. }))
+}
+
+/// Why Codex in a remote window gets no local address: its one process
+/// would need the relay's port when it starts, and a relay restart changes the port.
+pub const CODEX_REMOTE: &str = "Codex in a remote window gets no local address yet; its one process would have to be restarted whenever the remote relay changes its port.";
+
+/// Why connection `conn` (Codex through Ferrum's bridge) cannot be given the local address now,
+/// when its process is about to start (None: it can): the local door's window conditions
+/// ([`why_not`] for `Door::Local`, every rule of the door), and not in a remote window
+/// ([`CODEX_REMOTE`]). Any other connection: [`NOT_ATTACHED`].
+pub fn codex_door_refusal(wb: &Workbench, conn: &str) -> Option<&'static str> {
+    if !codex_native(wb, conn) {
+        return Some(NOT_ATTACHED);
+    }
+    codex_window_refusal(wb)
+}
+
+/// [`codex_door_refusal`]'s window conditions alone (the dump's `whyCodex`).
+fn codex_window_refusal(wb: &Workbench) -> Option<&'static str> {
+    if crate::agent::hostfs::folder_is_remote(wb) {
+        return Some(CODEX_REMOTE);
+    }
+    why_not(wb, Door::Local)
+}
+
+/// Codex connection `conn` was started with the local address (its process holds it):
+/// `folder` the key of the folder it was started in, as [`started`] takes it.
+pub fn codex_started(wb: &mut Workbench, conn: &str, folder: Option<String>) {
+    let folder = folder.filter(|_| !wb.trust.scratch);
+    hub(wb).local_only.insert(conn.to_string(), folder);
+}
+
 /// Why this message is refused before the service (None: it goes on). Re-evaluated now, at
 /// every call: what held when the process started may not hold any more.
 fn refusal(wb: &Workbench, conn: &str, server: &str, door: Door) -> Option<&'static str> {
@@ -947,12 +992,21 @@ fn refusal(wb: &Workbench, conn: &str, server: &str, door: Door) -> Option<&'sta
 }
 
 /// Why a local call of connection `conn` for `server` is refused before the service (None: it
-/// goes on): Claude Code through Ferrum's bridge, given the local door when it started, and
-/// `Door::Local`'s window conditions now. Nothing of the hub's attachment is read: the door
-/// works the same with the `ferrum` server attached or not.
+/// goes on): Claude Code through Ferrum's bridge, given the local door when it started, or Codex
+/// through Ferrum's bridge whose process was started with the address and whose address still
+/// lives (the two kinds named, never another agent), and `Door::Local`'s
+/// window conditions now. Nothing of the hub's attachment is read: the door works the same with
+/// the `ferrum` server attached or not.
 fn local_refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
-    let given = super::ui(wb).hub.attached.get(conn).is_some_and(|a| a.local);
-    if !claude_native(wb, conn) || server != RESERVED_SERVER || !given {
+    let h = &super::ui(wb).hub;
+    let given = if claude_native(wb, conn) {
+        h.attached.get(conn).is_some_and(|a| a.local)
+    } else if codex_native(wb, conn) {
+        h.local_only.contains_key(conn) && super::endpoint::conn_address_lives(wb, conn)
+    } else {
+        false
+    };
+    if server != RESERVED_SERVER || !given {
         return Some(NOT_ATTACHED);
     }
     why_not(wb, Door::Local)
@@ -970,7 +1024,8 @@ pub fn hub_attached(wb: &Workbench, conn: &str) -> bool {
 
 /// The folder key connection `conn` was started in (never the agent's).
 pub fn folder_of(wb: &Workbench, conn: &str) -> Option<String> {
-    super::ui(wb).hub.attached.get(conn).and_then(|a| a.folder.clone()).filter(|_| !wb.trust.scratch)
+    let h = &super::ui(wb).hub;
+    h.attached.get(conn).and_then(|a| a.folder.clone()).or_else(|| h.local_only.get(conn).cloned().flatten()).filter(|_| !wb.trust.scratch)
 }
 
 /// A `tools/call` for a server Ferrum hosts passed the runtime's run control, `held` after the
@@ -1047,11 +1102,12 @@ fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
     call_service(wb, conn, req, session, held, arrived, turn, id, call, true)
 }
 
-/// The `who` of a call: `Claude Code · chat "<title>"`, the title revealed, on one line, at most
-/// 80 characters.
+/// The `who` of a call: `Claude Code · chat "<title>"` (`Codex · chat "<title>"` for a Codex
+/// connection), the title revealed, on one line, at most 80 characters.
 fn who(wb: &Workbench, conn: &str, session: &str) -> String {
     let title = wb.agent.rt(conn).and_then(|rt| rt.session(session)).and_then(|s| s.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "New chat".into());
-    format!("Claude Code \u{b7} chat \"{}\"", one_line(&title, 80))
+    let agent = if codex_native(wb, conn) { "Codex" } else { "Claude Code" };
+    format!("{agent} \u{b7} chat \"{}\"", one_line(&title, 80))
 }
 
 /// `s` revealed, its line breaks and tabs made spaces, at most `max` characters ("..." added
@@ -1077,7 +1133,8 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
     let tool = Tool::of(&call);
     // the key taken when the connection started (`started`), never the agent's; none in a
     // scratch folder
-    let folder = hub(wb).attached.get(conn).and_then(|a| a.folder.clone()).filter(|_| !wb.trust.scratch);
+    // (a Codex connection's from when it started with the address)
+    let folder = folder_of(wb, conn);
     // The vault is not open here: answered now, without starting the service (its `Load` is
     // the user's: an agent's call never reaches the key store) and without a prompt.
     let open = super::ui(wb).svc.is_some() && super::ui(wb).snap.as_deref().is_some_and(|s| matches!(s.vault, VaultState::Open));
@@ -2004,6 +2061,7 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     end_calls(wb, ENDED, |c, _, _| c == conn);
     let h = hub(wb);
     h.attached.remove(conn);
+    h.local_only.remove(conn);
     h.ended.retain(|c| !c.starts_with(&prefix));
     h.calls.retain(|(c, _), _| c != conn);
     h.turn_calls.retain(|(c, _), _| c != conn);
@@ -2032,7 +2090,7 @@ fn close_chat(wb: &mut Workbench, chat: String) {
 pub fn all_ended(wb: &mut Workbench) {
     let conns: BTreeSet<String> = {
         let h = hub(wb);
-        h.chats.iter().filter_map(|c| c.split_once('/').map(|(k, _)| k.to_string())).chain(h.attached.keys().cloned()).chain(h.calls.keys().map(|(c, _)| c.clone())).collect()
+        h.chats.iter().filter_map(|c| c.split_once('/').map(|(k, _)| k.to_string())).chain(h.attached.keys().cloned()).chain(h.local_only.keys().cloned()).chain(h.calls.keys().map(|(c, _)| c.clone())).collect()
     };
     for c in conns {
         conn_ended(wb, &c);
@@ -2052,7 +2110,11 @@ pub fn dump(wb: &Workbench) -> Value {
         "why": why_not(wb, Door::Sdk),
         // why the local address is closed now (null: open), and the connections given it
         "whyLocal": why_not(wb, Door::Local),
-        "local": h.attached.iter().filter(|(_, a)| a.local).map(|(k, _)| k).collect::<Vec<_>>(),
+        "local": h.attached.iter().filter(|(_, a)| a.local).map(|(k, _)| k).chain(h.local_only.keys()).collect::<Vec<_>>(),
+        // Codex's connections given the address at their start, and why one starting now would
+        // not get it (null: it would)
+        "codexLocal": h.local_only.keys().collect::<Vec<_>>(),
+        "whyCodex": codex_window_refusal(wb),
         "attached": h.attached.iter().filter(|(_, a)| a.on).map(|(k, _)| k).collect::<Vec<_>>(),
         "told": h.attached.iter().filter(|(_, a)| a.told).map(|(k, _)| k).collect::<Vec<_>>(),
         "notices": h.noticed.len(),
