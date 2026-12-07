@@ -1374,6 +1374,60 @@ fn a_wrong_token_with_the_propose_segment_gets_the_same_404() {
     assert!(split_target(&format!("/k/{wrong}/_propose/x")).is_none());
     let r = not_found();
     assert_eq!(r.status, 404);
-    assert_eq!(written(&r, false), written(&not_found(), false));
+    // (the listener itself answers, over a real
+    // socket; was `written(&r, false) == written(&not_found(), false)`, the function with itself)
+    let wire = through_the_listener(&right);
+    assert!(wire.iter().all(|w| w == &wire[0]), "every unknown or malformed target gets the same bytes: {:?}", wire.iter().map(|w| text(w)).collect::<Vec<_>>());
+    assert!(text(&wire[0]).starts_with("HTTP/1.1 404 Not Found\r\n"), "{}", text(&wire[0]));
+    assert!(text(&wire[0]).ends_with(&text(&r.body)), "the listener's 404 is `not_found`'s body: {}", text(&wire[0]));
+    assert!(!text(&wire[0]).contains("_propose") && !text(&wire[0]).contains("propose") && !text(&wire[0]).contains(&right));
     assert!(!text(&written(&r, false)).contains("_propose") && !text(&r.body).contains("propose"));
+}
+
+/// A listener of the test's own (`127.0.0.1`) with the token `right` for one chat: what it writes
+/// back to a `POST` of a proposal to a wrong token, to the route with more after it (right and
+/// wrong token), and to an ordinary target of a wrong token. None reaches the listener's channel.
+fn through_the_listener(right: &str) -> Vec<Vec<u8>> {
+    use ferrum_vault::endpoint::listener::{Endpoint, Slot};
+    use std::net::TcpStream;
+    let (ep, rx) = Endpoint::start(std::sync::Arc::new(|| {})).unwrap_or_else(|e| panic!("start: {e}"));
+    ep.test_fixed_token(Slot(1), right);
+    let at = ep.local_addr();
+    let wrong = "B".repeat(43);
+    let body = r#"{"name":"stage-azure","address":"https://api.example.com","sent_as":"bearer"}"#;
+    let mut out = Vec::new();
+    for (method, target, body) in [
+        ("POST", format!("/k/{wrong}/_propose"), Some(body)),
+        ("POST", format!("/k/{wrong}/_propose/x"), Some(body)),
+        ("POST", format!("/k/{right}/_propose/x"), Some(body)),
+        ("POST", format!("/k/{right}/_propose/"), Some(body)),
+        ("GET", format!("/k/{wrong}/stage-azure/items"), None),
+        ("GET", format!("/k/{wrong}"), None),
+    ] {
+        let mut head = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUser-Agent: curl/8.5.0\r\n", at.port());
+        if let Some(b) = body {
+            // the head only: a refused target's body is never read (and unread bytes would make
+            // the close a reset)
+            head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n\r\n", b.len()));
+        } else {
+            head.push_str("\r\n");
+        }
+        let mut s = TcpStream::connect(at).unwrap_or_else(|e| panic!("connect: {e}"));
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap_or_else(|e| panic!("timeout: {e}"));
+        s.write_all(head.as_bytes()).unwrap_or_else(|e| panic!("write: {e}"));
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        out.push(got);
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "a request reached the channel");
+    for h in ep.stop() {
+        let _ = h.join();
+    }
+    out
 }

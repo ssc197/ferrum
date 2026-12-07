@@ -168,6 +168,12 @@ fn to_proposal(method: Method, rest: Option<&str>, raw_query: Option<&str>, head
     let mut json = 0usize;
     for (n, v) in headers {
         let n = n.to_ascii_lowercase();
+        // the two headers the route takes are judged whole, parameters included: a key's shape
+        // there refuses the proposal as a key in a member does (the user's chat gets the
+        // key notice), never dropped unseen
+        if PROPOSE_HEADERS.contains(&n.as_str()) && propose::key_shaped(v, true) {
+            return Err(Refused::HoldsKey);
+        }
         if CONSUMED.contains(&n.as_str()) || n == "accept" {
             continue;
         }
@@ -300,7 +306,9 @@ fn sentence(code: &str, message: &str) -> &'static str {
     if let Some(s) = PASSED_SENTENCES.iter().find(|s| **s == message) {
         return s;
     }
-    if let Some(r) = PROPOSE_REFUSALS.iter().find(|r| r.sentence() == message) {
+    // every refusal of a proposal: `Refused::ALL` is built from the enum's own list, so none can
+    // be missing here
+    if let Some(r) = Refused::ALL.iter().find(|r| r.sentence() == message) {
         return r.sentence();
     }
     match code {
@@ -358,28 +366,6 @@ const PASSED_SENTENCES: [&str; 23] = [
     crate::hub::DOOR_SENTENCES[7],
     crate::hub::DOOR_SENTENCES[8],
     crate::hub::DOOR_SENTENCES[9],
-];
-
-/// Every refusal of a proposal: its sentence is fixed and holds nothing
-/// of the proposal, so the address passes it as the tool does.
-const PROPOSE_REFUSALS: [Refused; 17] = [
-    Refused::TooLarge,
-    Refused::Members,
-    Refused::HoldsKey,
-    Refused::LooksLong,
-    Refused::Name,
-    Refused::Address,
-    Refused::Host,
-    Refused::CatcherHost,
-    Refused::SentAs,
-    Refused::VersionHeaders,
-    Refused::Example,
-    Refused::Unreadable,
-    Refused::Method,
-    Refused::Query,
-    Refused::Headers,
-    Refused::Body,
-    Refused::TurnedOff,
 ];
 
 /// `service::ONE_ENVIRONMENT_ONLY` (`{name}` first), whatever the name.

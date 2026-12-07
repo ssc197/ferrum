@@ -653,15 +653,18 @@ fn fuzzed_messages_never_panic_and_never_call() {
         call("fetch", json!({"connection": "a/b/c", "method": "PUT", "path": "/x", "body_text": "t"})),
         call("list_connections", json!({"template": "t", "project": "p*", "environment": "e", "query": "q", "limit": 10, "cursor": "c"})),
         call("describe_connection", json!({"template": "t", "search": "s", "operation": "GET /a", "cursor": "c"})),
+        // (the fourth tool is fuzzed too)
+        call("propose_connection", json!({"name": "zq7canary", "address": "https://api.example.com/public/v1", "sent_as": "header", "header_name": "api-key", "version_headers": {"api-version": "2024-02-01"}, "example": {"method": "GET", "path": "/runs", "query_names": ["limit"]}})),
     ];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (mut calls, mut refusals) = (0, 0);
+    let mut proposals = 0;
     for i in 0..20_000 {
         let mut msg = bases[i % bases.len()].clone();
         for _ in 0..1 + rng.below(3) {
             match rng.below(8) {
                 0 => msg["id"] = random_value(&mut rng, 1),
-                1 => msg["params"]["name"] = json!(["fetch", "list_connections", "describe_connection", "propose_plan", "", "x"][rng.below(6)]),
+                1 => msg["params"]["name"] = json!(["fetch", "list_connections", "describe_connection", "propose_plan", "", "x", "propose_connection"][rng.below(7)]), // (and the fourth tool's name)
                 2 => {
                     msg.as_object_mut().unwrap().remove(["id", "jsonrpc", "method", "params"][rng.below(4)]);
                 }
@@ -670,9 +673,19 @@ fn fuzzed_messages_never_panic_and_never_call() {
             }
         }
         let routed = route(&msg); // must not panic
-        let expected = oracle(&tools, &msg);
+        // (a proposal is a call whenever its envelope is one, its refusal
+        // inside it; was `oracle(&tools, &msg)` for every message)
+        let proposal = msg.pointer("/params/name") == Some(&json!("propose_connection"));
+        let expected = if proposal { propose_envelope(&msg) } else { oracle(&tools, &msg) };
         match &routed {
-            Route::Call { id, .. } => {
+            Route::Call { id, call } => {
+                if let ToolCall::Propose(p) = call {
+                    // a taken proposal always meets the published schema; nothing of it is in
+                    // any Debug output, taken or refused
+                    assert!(p.is_err() || oracle(&tools, &msg), "a proposal was taken that the schema refuses: {msg}");
+                    assert!(!format!("{routed:?}").contains("zq7canary"), "a proposal's text in its route");
+                    proposals += 1;
+                }
                 assert!(expected, "a call was routed that the schema refuses: {msg}");
                 assert_eq!(Some(id), msg.get("id"));
                 calls += 1;
@@ -689,6 +702,24 @@ fn fuzzed_messages_never_panic_and_never_call() {
         }
     }
     assert!(calls > 1000 && refusals > 5000, "the fuzz should hit both sides: {calls} calls, {refusals} others");
+    assert!(proposals > 1000, "the fuzz should reach the fourth tool: {proposals} proposals");
+}
+
+/// The envelope of a `tools/call` as [`oracle`] reads it, with arguments that are absent or an
+/// object: what makes a `propose_connection` message a call (its members are judged inside it,
+/// by `propose::check`, and a refusal is a call holding the refusal).
+fn propose_envelope(msg: &Value) -> bool {
+    let Some(m) = msg.as_object() else { return false };
+    if m.get("jsonrpc") != Some(&json!("2.0")) || m.get("method") != Some(&json!("tools/call")) {
+        return false;
+    }
+    match m.get("id") {
+        Some(Value::String(s)) if s.len() <= 128 => {}
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {}
+        _ => return false,
+    }
+    let Some(p) = m.get("params").and_then(Value::as_object) else { return false };
+    p.get("name").and_then(Value::as_str).is_some() && p.get("arguments").is_none_or(Value::is_object)
 }
 
 #[test]

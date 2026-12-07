@@ -3328,6 +3328,7 @@ impl ChatView {
                     Some(c) => card_height(cx, wb, c, cw),
                     None => 0.0,
                 },
+                Row::Extra(Extra::KeyProposal(_)) => 0.0,
                 Row::Extra(Extra::Stop { turn, .. }) => {
                     let flags = wb.agent.audits.get(&(sel.clone(), *turn)).map(|a| a.flags.len() + a.notes.len()).unwrap_or(0);
                     m.px(26.0) + flags.min(6) as f32 * m.px(19.0)
@@ -3515,6 +3516,7 @@ impl ChatView {
                         let rec = rec.clone();
                         self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), &rec.key, None, Some(&rec));
                     }
+                    Row::Extra(Extra::KeyProposal(_)) => {}
                     Row::Extra(Extra::Card(pid)) => {
                         if let Some(c) = wb.agent.cards.get(pid).cloned() {
                             if c.shown_at.is_none() && c.answer.is_none() {

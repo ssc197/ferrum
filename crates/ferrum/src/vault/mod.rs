@@ -19,8 +19,9 @@
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
 //!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
-//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `endpoint`
-//!   (the local address, `FERRUM_VAULT_URL`; dump `/vault/endpoint`).
+//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `propose` (keys
+//!   proposed by agents; dump `/vault/propose`), `endpoint` (the local address,
+//!   `FERRUM_VAULT_URL`; dump `/vault/endpoint`).
 
 pub mod actions;
 pub mod cards;
@@ -31,6 +32,7 @@ pub mod hub;
 pub mod import;
 pub mod instances;
 pub mod log;
+pub mod propose;
 pub mod quick;
 pub mod sidebar;
 #[cfg(debug_assertions)]
@@ -113,6 +115,8 @@ pub struct VaultUi {
     pub import: import::ImportUi,
     /// The hub: Claude Code's tool calls in flight, the attached connections (`hub`).
     pub hub: hub::HubUi,
+    /// Keys proposed by agents: the rows in their chats, the turns' counts (`propose`).
+    pub propose: propose::ProposeUi,
     /// The local address: the listener (started by the first chat that gets it), the chats'
     /// slots, the local calls in flight (`endpoint`).
     pub endpoint: endpoint::EndpointUi,
@@ -533,6 +537,7 @@ pub fn install(wb: &mut Workbench) {
     unlock::register(wb);
     forms::register(wb);
     quick::register(wb);
+    propose::register(wb);
     form_view::register(wb);
     instances::register(wb);
     testing::register(wb);
@@ -852,6 +857,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "tests": testing::dump(wb),
         "import": import::dump(wb),
         "hub": hub::dump(wb),
+        "propose": propose::dump(wb),
         "endpoint": endpoint::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),

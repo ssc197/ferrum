@@ -63,6 +63,10 @@ pub const SEGMENT: &str = "_propose";
 /// saved.
 pub const TAKEN: &str = "Ferrum took the proposal. It shows the user at most one proposal at a time and three in one turn, and the user decides in Ferrum. You are not told whether it was shown or what the user did. Do not ask for the key, and do not propose again unless the user asks.";
 
+/// The answer to the 11th proposal call of a turn and every later one (the app's count:
+/// `ferrum::vault::propose`), taken or refused.
+pub const RATE_LIMITED: &str = "too many proposals in this turn; nothing was shown";
+
 /// Hosts that receive requests for anyone (request catchers, tunnels, echo services): a
 /// proposal for one of them or a name under it is refused. Not complete.
 pub const CATCHER_HOSTS: [&str; 39] = [
@@ -168,32 +172,54 @@ const EXAMPLE_LABEL: &str = "Example: ";
 /// built from a repeated pattern; it never leaves [`check`].
 const PLACEHOLDER: &str = "Pq7wPq7wPq7wPq7wPq7wPq7wPq7w";
 
-/// Why a proposal was refused. Each has a fixed sentence; none carries
-/// any text of the proposal. `Method`, `Query`, `Headers` and `Body` are the local address
-/// route's, `TurnedOff` the user setting's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
-    TooLarge,
-    Members,
-    /// A member named like a credential, or a value with a key's shape: the user's chat gets
-    /// the key notice.
-    HoldsKey,
-    /// A piece-rule trip alone (an ordinary long word): the same answer, no notice.
-    LooksLong,
-    Name,
-    Address,
-    Host,
-    CatcherHost,
-    SentAs,
-    VersionHeaders,
-    Example,
-    /// The parse-back failed with no rule above to name.
-    Unreadable,
-    Method,
-    Query,
-    Headers,
-    Body,
-    TurnedOff,
+/// The enum and [`Refused::ALL`] from one list:
+/// a refusal added to the enum is in `ALL` by construction, so the local address can never
+/// pass its sentence as the generic answer by omission.
+macro_rules! refusals {
+    ($(#[$a:meta])* pub enum $name:ident { $($(#[$va:meta])* $v:ident,)* }) => {
+        $(#[$a])*
+        pub enum $name {
+            $($(#[$va])* $v,)*
+        }
+
+        impl $name {
+            /// Every refusal, in the enum's order (built from the enum's own list).
+            pub const ALL: &'static [$name] = &[$($name::$v,)*];
+        }
+    };
+}
+
+refusals! {
+    /// Why a proposal was refused. Each has a fixed sentence; none carries
+    /// any text of the proposal. `Method`, `Query`, `Headers` and `Body` are the local address
+    /// route's, `RateLimited` the app's count of the turn, `TurnedOff` the user
+    /// setting's.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Refused {
+        TooLarge,
+        Members,
+        /// A member named like a credential, or a value with a key's shape: the user's chat gets
+        /// the key notice.
+        HoldsKey,
+        /// A piece-rule trip alone (an ordinary long word): the same answer, no notice.
+        LooksLong,
+        Name,
+        Address,
+        Host,
+        CatcherHost,
+        SentAs,
+        VersionHeaders,
+        Example,
+        /// The parse-back failed with no rule above to name.
+        Unreadable,
+        Method,
+        Query,
+        Headers,
+        Body,
+        /// The 11th proposal call of a turn, or a later one ([`RATE_LIMITED`]).
+        RateLimited,
+        TurnedOff,
+    }
 }
 
 impl Refused {
@@ -217,6 +243,7 @@ impl Refused {
             Refused::Query => "a proposal takes no query; nothing was shown",
             Refused::Headers => "send only Content-Type with a proposal; nothing was shown",
             Refused::Body => "a proposal is one JSON object; nothing was shown",
+            Refused::RateLimited => RATE_LIMITED,
             Refused::TurnedOff => "the user turned key proposals off in Ferrum; nothing was shown",
         }
     }
@@ -227,6 +254,7 @@ impl Refused {
             Refused::TooLarge => "too_large",
             Refused::Method => "not_allowed",
             Refused::Headers => "bad_header",
+            Refused::RateLimited => "rate_limited",
             Refused::TurnedOff => "denied",
             _ => "bad_request",
         }
@@ -454,7 +482,7 @@ fn credential_named(name: &str) -> bool {
 
 /// A key's shape ([`model::looks_like_key`]) in a piece of `s`: cut at white space and at
 /// `; , = : & @ / ? # \`, each piece judged again cut at `.` and, when `dotted`, whole too.
-fn key_shaped(s: &str, dotted: bool) -> bool {
+pub(crate) fn key_shaped(s: &str, dotted: bool) -> bool {
     s.split(|c: char| c.is_whitespace() || matches!(c, ';' | ',' | '=' | ':' | '&' | '@' | '/' | '?' | '#' | '\\'))
         .any(|p| (dotted && model::looks_like_key(p)) || p.split('.').any(model::looks_like_key))
 }

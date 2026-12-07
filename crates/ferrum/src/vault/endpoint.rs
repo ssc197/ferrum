@@ -87,6 +87,9 @@ pub const VARIABLE: &str = "FERRUM_VAULT_URL";
 pub const NOTE: &str = ferrum_agent::runtime::VAULT_NOTE;
 /// First in the note of a chat that also has the hub's tools.
 pub const NOTE_PREFER_TOOLS: &str = ferrum_agent::runtime::VAULT_NOTE_PREFER_TOOLS;
+/// Last in the note of a chat that has the address and not the hub's tools: how to propose a key
+/// through the address.
+pub const NOTE_PROPOSE: &str = ferrum_agent::runtime::VAULT_NOTE_PROPOSE;
 /// The names line's start, and the most names it holds.
 pub const NAMES_LINE: &str = "Connections on for this folder: ";
 const MAX_NAMES: usize = 12;
@@ -356,17 +359,23 @@ fn ensure_ep(wb: &mut Workbench) -> bool {
 }
 
 /// The note of connection `conn`'s next chat: the prefer-tools sentence first when the hub's
-/// server is attached to it, the [`NOTE`], and the names line when this window holds a
-/// snapshot of an open vault whose files are its sealed copy.
+/// server is attached to it, the [`NOTE`], the names line when this window holds a snapshot of
+/// an open vault whose files are its sealed copy, and last, for a chat that has the address and
+/// not the hub's tools (Codex; Claude Code with the hub not attached), [`NOTE_PROPOSE`]: no
+/// agent is told two ways to propose a key.
 fn note_for(wb: &Workbench, conn: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     // (never for a connection whose process holds the address: Codex has no hub)
-    if super::hub::hub_attached(wb, conn) && !conn_address_lives(wb, conn) {
+    let tools = super::hub::hub_attached(wb, conn) && !conn_address_lives(wb, conn);
+    if tools {
         parts.push(NOTE_PREFER_TOOLS.to_string());
     }
     parts.push(NOTE.to_string());
     if let Some(line) = names_line(wb, super::hub::folder_of(wb, conn).as_deref()) {
         parts.push(line);
+    }
+    if !tools {
+        parts.push(NOTE_PROPOSE.to_string());
     }
     parts.join("\n\n")
 }

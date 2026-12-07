@@ -1052,6 +1052,37 @@ fn the_propose_address_refuses_every_header_it_does_not_name() {
     assert!(matches!(propose_call(Method::Post, None, &named, Some(PROPOSAL)), Ok(ToolCall::Propose(Ok(_)))));
 }
 
+/// The two headers the route takes are never a
+/// place a key passes unseen. A key's shape in `Accept` or in a `Content-Type` parameter refuses
+/// the proposal as a key in a member does (the user's chat gets the key notice); the agent
+/// gets the fixed sentence, and nothing of the value is kept.
+#[test]
+fn a_key_in_accept_or_a_content_type_parameter_refuses_the_proposal_as_a_key() {
+    let k = format!("{CANARY}0123456789abcdefghij");
+    for (name, value) in [
+        ("Accept", k.clone()),
+        ("Accept", format!("application/json; q={k}")),
+        ("Accept", format!("*/*, {k}")),
+        ("Content-Type", format!("application/json; charset={k}")),
+        ("Content-Type", format!("application/json;{k}")),
+        ("Content-Type", format!("application/json; boundary=x; token={k}")),
+    ] {
+        let mut hs: Vec<(String, String)> = curl_headers().into_iter().filter(|(n, _)| !n.eq_ignore_ascii_case(name)).collect();
+        hs.push((name.to_string(), value.clone()));
+        let call = propose_call(Method::Post, None, &hs, Some(PROPOSAL));
+        let r = refusal_on_route(call.clone());
+        assert_eq!(r, Refused::HoldsKey, "{name}: {value:?}");
+        assert!(r.key_notice());
+        assert!(!format!("{call:?}").contains(CANARY));
+    }
+    // ordinary values still pass
+    for (name, value) in [("Accept", "application/json, text/plain;q=0.9, */*;q=0.1"), ("Content-Type", "application/json; charset=utf-8")] {
+        let mut hs: Vec<(String, String)> = curl_headers().into_iter().filter(|(n, _)| !n.eq_ignore_ascii_case(name)).collect();
+        hs.push((name.to_string(), value.to_string()));
+        assert!(matches!(propose_call(Method::Post, None, &hs, Some(PROPOSAL)), Ok(ToolCall::Propose(Ok(_)))), "{name}: {value}");
+    }
+}
+
 #[test]
 fn a_body_over_4_kib_or_no_json_object_is_a_refused_proposal() {
     // over 4 KiB as received (white space counts)
@@ -1112,25 +1143,10 @@ fn the_taken_answer_becomes_200_and_a_refusal_its_status() {
     assert!(r.extra.is_empty(), "{:?}", r.extra);
     assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap(), taken);
     // each refusal: its code's status and its own fixed sentence (none holds the proposal)
-    let all = [
-        Refused::TooLarge,
-        Refused::Members,
-        Refused::HoldsKey,
-        Refused::LooksLong,
-        Refused::Name,
-        Refused::Address,
-        Refused::Host,
-        Refused::CatcherHost,
-        Refused::SentAs,
-        Refused::VersionHeaders,
-        Refused::Example,
-        Refused::Unreadable,
-        Refused::Method,
-        Refused::Query,
-        Refused::Headers,
-        Refused::Body,
-        Refused::TurnedOff,
-    ];
+    // (every refusal, `Refused::ALL`, built from the enum's own list; was a
+    // copied list of 17, which a new refusal could be missing from)
+    let all = Refused::ALL.iter().copied();
+    assert!(Refused::ALL.contains(&Refused::RateLimited) && Refused::ALL.len() == 18, "{:?}", Refused::ALL);
     for why in all {
         let r = of_rpc(&tool_error(&json!(3), why.code(), why.sentence()), false);
         let (code, message) = refused(&r);
@@ -1141,6 +1157,10 @@ fn the_taken_answer_becomes_200_and_a_refusal_its_status() {
     assert_eq!(of_rpc(&tool_error(&json!(3), Refused::Headers.code(), Refused::Headers.sentence()), false).status, 400);
     assert_eq!(of_rpc(&tool_error(&json!(3), Refused::TooLarge.code(), Refused::TooLarge.sentence()), false).status, 413);
     assert_eq!(of_rpc(&tool_error(&json!(3), Refused::TurnedOff.code(), Refused::TurnedOff.sentence()), false).status, 403);
+    // the turn's 11th proposal: its own sentence at 429, never the generic
+    // "too many requests" of a fetch
+    let r = of_rpc(&tool_error(&json!(3), Refused::RateLimited.code(), Refused::RateLimited.sentence()), false);
+    assert_eq!((r.status, refused(&r)), (429, ("rate_limited".to_string(), propose::RATE_LIMITED.to_string())));
     // a sentence that only starts like one of them is not passed
     let r = of_rpc(&tool_error(&json!(3), "bad_request", &format!("{} {CANARY}", Refused::Name.sentence())), false);
     assert!(!refused(&r).1.contains(CANARY));
