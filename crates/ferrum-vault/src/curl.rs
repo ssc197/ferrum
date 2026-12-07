@@ -413,7 +413,18 @@ pub fn looks_like_curl(text: &str) -> bool {
 }
 
 fn is_curl_word(w: &str) -> bool {
-    let w = w.trim_matches(['"', '\'']).to_ascii_lowercase();
+    curl_name(w.trim_matches(['"', '\'']))
+}
+
+/// The command word as written: bare, or wrapped in one pair of the same quote (a stray or
+/// unbalanced quote reads differently in two shells: refused).
+fn is_exact_curl_word(w: &str) -> bool {
+    let inner = ['"', '\''].iter().find_map(|q| w.strip_prefix(*q).and_then(|r| r.strip_suffix(*q))).unwrap_or(w);
+    !inner.contains(['"', '\'']) && curl_name(inner)
+}
+
+fn curl_name(w: &str) -> bool {
+    let w = w.to_ascii_lowercase();
     w == "curl" || w == "curl.exe" || (!w.contains("://") && ["/curl", "/curl.exe", "\\curl", "\\curl.exe"].iter().any(|s| w.ends_with(s)))
 }
 
@@ -439,7 +450,7 @@ fn strip_leading(text: &str) -> Result<&str, CurlError> {
         let end = t.find(|c: char| c.is_ascii_whitespace()).unwrap_or(t.len());
         let (w, rest) = (t.get(..end).unwrap_or(""), t.get(end..).unwrap_or(""));
         if is_curl_word(w) {
-            return Ok(t);
+            return if is_exact_curl_word(w) { Ok(t) } else { Err(CurlError::Unreadable) };
         }
         if w.is_empty() || !(matches!(w, "sudo" | "time" | "env") || is_assignment(w)) {
             return Err(CurlError::Unreadable);
@@ -839,6 +850,37 @@ fn allow_listed(lower: &str) -> bool {
     lower.ends_with("-version") || lower == "openai-beta"
 }
 
+/// An allow-listed header's value: a date (`YYYY-MM-DD`, optionally `-preview` / `.preview`:
+/// a `-` or `.` and 1 to 10 letters) or a version (`v`, digits and dots, at most 16); for
+/// `openai-beta`, `word=v<digits>` items joined by `,`.
+fn version_value(lower: &str, value: &str) -> bool {
+    if lower == "openai-beta" {
+        return value.split(',').all(|item| {
+            item.trim().split_once('=').is_some_and(|(w, v)| {
+                !w.is_empty() && w.len() <= 32 && w.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'_'))
+                    && v.strip_prefix('v').is_some_and(|d| !d.is_empty() && d.len() <= 4 && d.bytes().all(|b| b.is_ascii_digit()))
+            })
+        });
+    }
+    let date = |d: &str| {
+        let b = d.as_bytes();
+        b.len() == 10
+            && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+    };
+    let (head, tail) = match value.get(..10) {
+        Some(h) => (h, value.get(10..).unwrap_or("")),
+        None => (value, ""),
+    };
+    if date(head) {
+        return tail.is_empty()
+            || tail.strip_prefix(['-', '.']).is_some_and(|w| !w.is_empty() && w.len() <= 10 && w.bytes().all(|b| b.is_ascii_alphabetic()));
+    }
+    let v = value.strip_prefix(['v', 'V']).unwrap_or(value);
+    value.len() <= 16
+        && !v.is_empty()
+        && v.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// First words of a header value that make it a credential, whatever the header's name.
 const VALUE_SCHEME_WORDS: [&str; 18] = [
     "bearer", "basic", "token", "apikey", "api-key", "key", "digest", "negotiate", "ntlm", "hoba", "aws4-hmac-sha256", "bot", "ssws", "oauth", "jwt",
@@ -867,10 +909,12 @@ fn piece_suspicious(p: &str) -> bool {
     p.len() >= 20 || (p.len() >= 12 && letter && digit_runs >= 1) || (p.len() >= 8 && letter && digit_runs >= 2)
 }
 
-/// Text judged piece by piece: split at `; , = : & @ /` and white space, then at `- _ . ~`.
+/// Text judged piece by piece: split at `; , = : & @ /` and white space; each part is judged
+/// whole (a grouped token, `ABCD-EFGH-1234-WXYZ`) and again cut at `- _ . ~`. Host labels use
+/// the cut pieces only ([`split_url`]).
 fn pieces_suspicious(s: &str) -> bool {
     s.split(|c: char| matches!(c, ';' | ',' | '=' | ':' | '&' | '@' | '/') || c.is_ascii_whitespace())
-        .any(|part| part.split(['-', '_', '.', '~']).any(piece_suspicious))
+        .any(|part| piece_suspicious(part) || part.split(['-', '_', '.', '~']).any(piece_suspicious))
 }
 
 /// A header credential: the key if storable (a scheme word's value as its prefix), else a
@@ -1006,11 +1050,14 @@ fn build(o: Options) -> Result<Parsed, CurlError> {
             header_cand(name, value, RANK_NAMED, &mut cands, &mut more_keys);
         } else if credential_name || scheme_split(value).is_some_and(|(_, r)| !r.is_empty()) {
             header_cand(name, value, RANK_HEADER, &mut cands, &mut more_keys);
+        } else if allow_listed(&lower) && value.len() > MAX_FIXED_VALUE {
+            // The bound holds for an allow-listed header whatever its value's shape.
+            return Err(CurlError::Unreadable);
         } else if dropped_header(&lower) || value.is_empty() {
             // Not kept, not counted.
         } else if secretish(value, MAX_FIXED_VALUE, |b| unreserved(b) || b == b'/') {
             header_cand(name, value, RANK_HEADER, &mut cands, &mut more_keys);
-        } else if allow_listed(&lower) && !pieces_suspicious(value) {
+        } else if allow_listed(&lower) && version_value(&lower, value) {
             if value.len() > MAX_FIXED_VALUE || fixed.len() >= MAX_FIXED_HEADERS {
                 return Err(CurlError::Unreadable);
             }

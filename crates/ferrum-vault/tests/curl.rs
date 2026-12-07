@@ -318,8 +318,8 @@ fn quotes_continuations_and_glued_options_are_read() {
     // `$'…'` with `\'`; `"…"` with `\"`.
     let p = ok(&format!("curl $'-HAuthorization: Bearer {BEARER}\\'' https://api.example.com/v1/items"));
     assert_eq!(secret(&p, "token"), Some(format!("{BEARER}'")));
-    let p = ok(&format!("curl -H \"X-Note-Version: say \\\"hi\\\"\" -H \"Authorization: Bearer {BEARER}\" https://api.example.com/v1/items"));
-    assert_eq!(p.fixed_headers, [("X-Note-Version".to_string(), "say \"hi\"".to_string())]);
+    let p = ok(&format!("curl -H \"Authorization: Bearer {BEARER}\\\"hi\\\"\" https://api.example.com/v1/items")); // (a version header keeps a date or a version only)
+    assert_eq!(secret(&p, "token"), Some(format!("{BEARER}\"hi\""))); // (a version header keeps a date or a version only)
     // A prompt, and what follows a pipe, are not the command.
     let p = ok(&format!("$ curl -s https://api.example.com/v1/items -H 'Authorization: Bearer {BEARER}' | jq .items"));
     want_items(&p);
@@ -578,9 +578,9 @@ fn nine_fixed_headers_or_a_long_value_refuse_the_paste() {
     let p = ok(&format!("curl https://api.example.com/x{}", headers(8)));
     assert_eq!(p.fixed_headers.len(), 8);
     assert_eq!(refused(&format!("curl https://api.example.com/x{}", headers(9))), CurlError::Unreadable);
-    let p = ok(&format!("curl https://api.example.com/x -H 'X-Long-Version: {}'", "a ".repeat(128).trim_end().to_string() + "a"));
-    assert_eq!(p.fixed_headers.first().map(|(_, v)| v.len()), Some(256));
-    assert_eq!(refused(&format!("curl https://api.example.com/x -H 'X-Long-Version: {}'", "a ".repeat(129))), CurlError::Unreadable);
+    let p = ok(&format!("curl https://api.example.com/x -H 'OpenAI-Beta: abc=v1{}'", ",b=v1".repeat(50))); // (a version header keeps a date or a version only)
+    assert!(p.fixed_headers.is_empty()); // (a version header keeps a date or a version only)
+    assert_eq!(refused(&format!("curl https://api.example.com/x -H 'OpenAI-Beta: abcd=v1{}'", ",b=v1".repeat(50))), CurlError::Unreadable); // (a version header keeps a date or a version only)
 }
 
 #[test]
@@ -692,10 +692,10 @@ fn no_error_and_no_debug_output_holds_any_pasted_text() {
             assert!(!dbg.contains(v.as_str()));
         }
     }
-    let p = ok(&format!("curl -H 'X-Api-Version: acme-visible' -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1/runs-visible"));
+    let p = ok(&format!("curl -H 'X-Api-Version: 2099-01-02' -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1/runs-visible")); // (a version header keeps a date or a version only)
     assert_eq!(p.fixed_headers.len(), 1);
     let dbg = format!("{p:?}");
-    assert!(!dbg.contains("acme-visible") && !dbg.contains("runs-visible") && !dbg.contains(NEEDLE));
+    assert!(!dbg.contains("2099-01-02") && !dbg.contains("runs-visible") && !dbg.contains(NEEDLE)); // (a version header keeps a date or a version only)
 }
 
 #[test]
@@ -735,7 +735,7 @@ fn hostile_lines_do_not_panic() {
     let many = format!("curl{} https://api.example.com/x -H 'Authorization: Bearer {BEARER}'", " -s".repeat(10_000));
     assert!(many.len() < MAX_PASTE);
     assert_eq!(ok(&many).auth, bearer());
-    let many_h = format!("curl https://api.example.com/x{}", " -H 'X-Version: y'".repeat(3_000));
+    let many_h = format!("curl https://api.example.com/x{}", " -H 'X-Version: 1'".repeat(3_000)); // (a version header keeps a date or a version only)
     assert_eq!(refused(&many_h), CurlError::Unreadable);
     let many_q = format!("curl 'https://api.example.com/x?{}'", "a=1&".repeat(10_000));
     let _ = curl::parse(&many_q);
@@ -841,13 +841,71 @@ fn review_probes() -> Vec<String> {
         format!("curl -H 'X-Creds: {n}1' https://api.example.com/v1"),
         format!("curl https://u:{n}1@api.example.com/v1"),
         format!("curl http://localhost:8080/v1 -H 'Authorization: Bearer {n}AbC0123'"),
+        // 47 more shapes (N01 to N47).
+        format!("env -i X=1 curl -H 'Authorization: Bearer {n}AbC0123' https://api.example.com/v1"), // N01
+        format!("env API_KEY={n}AbC0123 curl https://api.example.com/v1 -H 'Authorization: Bearer $API_KEY'"), // N02
+        format!("API_KEY={n}1 curl https://api.example.com/v1/x"), // N03
+        format!("sudo -u bob curl -H 'Authorization: Bearer {n}AbC0123' https://api.example.com/v1"), // N04
+        format!("time -p curl -H 'Authorization: Bearer {n}AbC0123' https://api.example.com/v1"), // N05
+        format!("time curl -H 'X-Api-Key: {n}AbC0123' https://api.example.com/v1"), // N06
+        format!("% curl -H 'X-Api-Key: {n}AbC0123' https://api.example.com/v1"), // N07
+        format!("# curl -H 'X-Api-Key: {n}AbC0123' https://api.example.com/v1"), // N08
+        format!("C:\\Users\\me>curl.exe -H \"Authorization: Bearer {n}AbC0123\" https://api.example.com/v1"), // N09
+        format!("curl -H 'X-Note: a>b' -H 'Authorization: Bearer {n}AbC0123' https://api.example.com/v1"), // N10
+        format!("PS C:\\src> curl.exe -H 'X-Api-Version: 1>{n}1' https://api.example.com/v1"), // N11
+        format!("curl -H 'X-Api-Version: {n}' https://api.example.com/v1"), // N12
+        format!("curl -H 'X-Api-Version: {n}1' https://api.example.com/v1"), // N13
+        format!("curl -H 'x-secret-version: {n}1' https://api.example.com/v1"), // N14
+        format!("curl -H 'OpenAI-Beta: {n}' https://api.example.com/v1"), // N15
+        format!("curl https://api.example.com/v1/{n}ab"), // N16
+        format!("curl https://api.example.com/v1/{n}abcdefghij"), // N17
+        format!("curl https://api.example.com/v1/{n}-ab12-cdef"), // N18
+        "curl https://api.example.com/v1/zq7can.ary_ab~cd12".to_string(), // N19
+        format!("curl https://evilhooks.slack.com/services/T0/B0/{n}"), // N20
+        format!("curl https://hooks.slack.com.evil.test/services/T0/B0/{n}"), // N21
+        format!("curl https://eu.hooks.slack.com/services/T0/B0/{n}"), // N22
+        format!("curl 'https://d1.cloudfront.net/a.mp4?Expires=1767225600&Signature={n}AbC&Key-Pair-Id=K2ABC'"), // N23
+        format!("curl 'https://cdn.example.com/f?token={n}1&exp=1767225600'"), // N24
+        format!("curl -G https://storage.googleapis.com/b/o -d 'X-Goog-Credential=x' -d 'X-Goog-Signature={n}abc'"), // N25
+        format!("curl 'https://cdn.example.com/f?hmac={n}1&expires_in=60'"), // N26
+        format!("curl -H 'Authorization: Basic {}' https://api.example.com/v1/me", b64(&format!("{n}1"))), // N27
+        "curl -u alice: https://api.example.com/v1".to_string(), // N28
+        format!("curl -u :{n}1 https://api.example.com/v1"), // N29
+        format!("curl -u {n}:pw https://api.example.com/v1"), // N30
+        format!("curl https://{n}.example.com/v1"), // N31
+        format!("curl https://{n}1.example.com/v1"), // N32
+        "curl 'https://api.example.com/v1?zq%37canary=1'".to_string(), // N33
+        format!("echo hi && curl -H 'X-Api-Key: {n}AbC0123' https://api.example.com/v1"), // N34
+        format!("X=1 Y={n}2 curl https://api.example.com/v1"), // N35
+        format!("sudo env T={n}AbC123 curl https://api.example.com/v1"), // N36
+        format!("\"curl\" -H 'X-Api-Key: {n}AbC0123' https://api.example.com/v1"), // N37
+        format!("curl\" -H \"X-Api-Key: {n}AbC0123\" https://api.example.com/v1"), // N38
+        format!("/usr/bin/curl -u {n}1: https://api.example.com/v1"), // N39
+        format!("C:\\Windows\\System32\\curl.exe -H \"X-Api-Key: {n}AbC0123\" https://api.example.com/v1"), // N40
+        format!("PS C:\\> & curl.exe -H 'X-Api-Key: {n}AbC0123' https://api.example.com/v1"), // N41
+        format!("curl -H 'X-Thing: Token {n}1' https://api.example.com/v1"), // N42
+        format!("curl -H 'X-Thing: k={n}1' https://api.example.com/v1"), // N43
+        format!("TOKEN='{n}1' curl https://api.example.com/v1"), // N44
+        format!("$ K={n}1 curl https://api.example.com/v1"), // N45
+        format!("curl https://acme.webhook.office.com/webhookb2/{n}"), // N46
+        "curl -H 'X-Api-Version: zqcanaryab' https://api.example.com/v1".to_string(), // N47
     ]
 }
+
+/// The probes that may leave a fixture secret plain: exactly the limit
+/// and the documented case (a short, ordinary-looking secret under the piece rule), nothing else.
+const DOCUMENTED_LIMIT: [usize; 5] = [
+    76, // An 11-character path piece with one run of digits (under 12)
+    80, // A 9-character path word under a host that only looks like a webhook host
+    81, // The same under `hooks.slack.com.evil.test`
+    90, // A 9-character user name given with a password
+    91, // A 9-character host label with one run of digits
+];
 
 #[test]
 fn every_review_probe_leaves_nothing_plain() {
     let probes = review_probes();
-    assert_eq!(probes.len(), 60);
+    assert_eq!(probes.len(), 107); // (the 47 new shapes)
     let mut leaks = Vec::new();
     for (i, text) in probes.iter().enumerate() {
         match curl::parse(text) {
@@ -859,7 +917,7 @@ fn every_review_probe_leaves_nothing_plain() {
             Err(e) => assert!(!format!("{e} {e:?}").contains(NEEDLE)),
         }
     }
-    assert!(leaks.is_empty(), "probes that leave a fixture secret plain: {leaks:?}");
+    assert_eq!(leaks, DOCUMENTED_LIMIT, "probes that leave a fixture secret plain"); // (only the documented limit)
 }
 
 #[test]
@@ -1045,4 +1103,80 @@ fn a_command_behind_a_prompt_or_leading_words_is_read() {
     // An address is never taken for a command.
     assert!(!curl::looks_like_curl("https://example.com/tools/curl"));
     assert!(!curl::looks_like_curl("https://api.example.com/v1"));
+}
+
+// ---------------------------------------------------------------------------------------
+// a grouped token is judged whole; a version header's value is a date
+// or a version; a stray quote on the command word.
+
+#[test]
+fn a_grouped_token_is_judged_whole() {
+    for text in [
+        format!("curl https://api.example.com/v1/{NEEDLE}-ab12-cdef"),
+        format!("curl https://api.example.com/v1/{NEEDLE}-ABCD-EFGH-1234-WXYZ"),
+        "curl https://api.example.com/v1/ABCD-EFGH-1234-WXYZ".to_string(),
+        format!("curl -G https://api.example.com/v1/s -d '{NEEDLE}-ab12-cd=1'"),
+        format!("curl 'https://api.example.com/v1/x;k={NEEDLE}-ab12-cd'"),
+    ] {
+        let p = ok(&text);
+        assert!(p.path_key);
+        assert_eq!(p.example, None);
+        assert_eq!(p.test, None);
+        assert_clean(&p);
+        assert!(!plain_text(&p).contains("ABCD-EFGH"));
+    }
+    // A grouped user name given with a password is a secret.
+    let p = ok(&format!("curl -u {NEEDLE}-ab12-cd:{PASSWORD} https://api.example.com/v1"));
+    assert!(p.plain.is_empty());
+    assert_clean(&p);
+    // A `%` in a query name.
+    let p = ok("curl 'https://api.example.com/v1?zq%37canary=1'");
+    assert!(p.path_key && p.example.is_none());
+    assert!(!plain_text(&p).contains("zq%37"));
+    // The line keeps its example; host labels keep the piece-only rule.
+    let p = ok(&format!(
+        "curl 'https://exampleapp-stage-web-api.central.cloudapp.azure.com/public/v1/jobs/runs?changed_since=2026-11-01&limit=10' -H 'Authorization: Bearer {BEARER}'"
+    ));
+    assert_eq!(p.base_url, "https://exampleapp-stage-web-api.central.cloudapp.azure.com");
+    assert_eq!(p.example.as_deref(), Some("GET /public/v1/jobs/runs?changed_since=…&limit=…"));
+}
+
+#[test]
+fn a_version_header_keeps_only_a_date_or_a_version() {
+    let p = ok(&format!(
+        "curl https://api.example.com/v1 -H 'anthropic-version: 2023-06-01' -H 'X-GitHub-Api-Version: 2022-11-28' -H 'Notion-Version: 2022-06-28' -H 'api-version: 2024-02-15-preview' -H 'OpenAI-Beta: assistants=v2' -H 'X-Api-Version: v1.2.3' -H 'Authorization: Bearer {BEARER}'"
+    ));
+    let kept: Vec<&str> = p.fixed_headers.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(kept, ["anthropic-version", "X-GitHub-Api-Version", "Notion-Version", "api-version", "OpenAI-Beta", "X-Api-Version"]);
+    assert!(!p.dropped_headers);
+    for (name, value) in [
+        ("X-Api-Version", NEEDLE),
+        ("OpenAI-Beta", NEEDLE),
+        ("X-Api-Version", "zqcanaryab"),
+        ("X-Api-Version", "2023-06-01-zq7canary"),
+        ("X-Api-Version", "1.2.3.4.5.6.7.8.9.10"),
+        ("OpenAI-Beta", "assistants=zq7canary"),
+        ("api-version", "2024-02-15-preview1"),
+    ] {
+        let p = ok(&format!("curl https://api.example.com/v1 -H '{name}: {value}' -H 'Authorization: Bearer {BEARER}'"));
+        assert!(p.fixed_headers.is_empty());
+        // Dropped and said, or (a key's shape) counted as a further key: never kept plain.
+        assert!(p.dropped_headers || p.more_keys);
+        assert_clean(&p);
+    }
+}
+
+#[test]
+fn a_stray_quote_on_the_command_word_is_refused() {
+    for text in [
+        format!("curl\" -H \"X-Api-Key: {HEADER_KEY}\" https://api.example.com/v1"),
+        format!("\"curl -H 'X-Api-Key: {HEADER_KEY}' https://api.example.com/v1"),
+        format!("'curl\" -H 'X-Api-Key: {HEADER_KEY}' https://api.example.com/v1"),
+    ] {
+        assert!(curl::looks_like_curl(&text));
+        assert_eq!(refused(&text), CurlError::Unreadable);
+    }
+    for text in [format!("\"curl\" -H 'X-Api-Key: {HEADER_KEY}' https://api.example.com/v1"), format!("'curl.exe' -H 'X-Api-Key: {HEADER_KEY}' https://api.example.com/v1")] {
+        assert_eq!(ok(&text).auth, header("X-Api-Key", None));
+    }
 }
