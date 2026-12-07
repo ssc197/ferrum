@@ -59,6 +59,13 @@ fn painted_texts(e: &Env, name: &str) -> Vec<String> {
     items.iter().filter_map(|p| p["text"].as_str().map(str::to_string)).collect()
 }
 
+/// The painted text items of one paint, in order.
+fn painted_items(e: &Env, name: &str) -> Vec<Value> {
+    let t = std::fs::read_to_string(e.root.join(name)).unwrap_or_default();
+    let items: Vec<Value> = serde_json::from_str(&t).unwrap_or_default();
+    items.into_iter().filter(|p| p["text"].is_string()).collect()
+}
+
 fn painted_text(e: &Env, name: &str) -> String {
     painted_texts(e, name).join(" ")
 }
@@ -227,6 +234,12 @@ fn a_touched_proposed_form_of_another_row_asks_before_it_is_replaced() {
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(state(&e, "asked.json")["modal"]["message"], "Replace what you typed in Add key?", "an edited name is typed text");
+    // only the notes edited
+    let e = vault_with(&[]);
+    let s = format!("{START}{}click-at /vault/quick/notes/rect\nkey end\ntext more\nsettle\n{other}settle\n{}", propose_default(), dump(&e, "asked.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "asked.json")["modal"]["message"], "Replace what you typed in Add key?", "edited notes are typed text");
 }
 
 #[test]
@@ -256,9 +269,18 @@ fn the_banner_names_the_agent_and_never_the_chats_title() {
 
 #[test]
 fn the_host_is_on_a_line_of_its_own_whole_at_every_width() {
+    // (also a wide host in a proportional editor font, and every
+    // row inside its clip)
+    const WIDE: &str = "https://wwwmmmwwwmmm-wwwmmmwww.mmwwmm.example.com";
+    const WIDE_HOST: &str = "wwwmmmwwwmmm-wwwmmmwww.mmwwmm.example.com";
+    let cases = [(AZURE, AZURE_HOST, None), (WIDE, WIDE_HOST, Some("sans-serif"))];
+    for (origin, host, font) in cases {
     for (w, h) in [(420, 900), (700, 900), (1400, 900)] {
         let e = vault_with(&[]);
-        let s = format!("resize {w} {h}\n{START}resize {w} {h}\nsettle\n{}{OPENED}{}{}", propose_line(AZURE, "stage-azure", "claude-code", 1), dump(&e, "a.json"), painted(&e, "p.json"));
+        if let Some(f) = font {
+            settings(&e, json!({"editor.fontFamily": f}));
+        }
+        let s = format!("resize {w} {h}\n{START}resize {w} {h}\nsettle\n{}{OPENED}{}{}", propose_line(origin, "stage-azure", "claude-code", 1), dump(&e, "a.json"), painted(&e, "p.json"));
         let (code, out) = run(&e, &s);
         assert_eq!(code, 0, "{out}");
         let texts = painted_texts(&e, "p.json");
@@ -266,16 +288,26 @@ fn the_host_is_on_a_line_of_its_own_whole_at_every_width() {
         let end = texts.iter().skip(at).position(|t| t.starts_with("over https")).map(|i| at + i).unwrap_or_else(|| panic!("{w}: {texts:?}"));
         let rows = &texts[at + 1..end];
         assert!(!rows.is_empty(), "{w}: the host has a line");
-        assert_eq!(rows.concat(), AZURE_HOST, "{w}: every byte of the host, in order: {rows:?}");
+        assert_eq!(rows.concat(), host, "{w}: every byte of the host, in order: {rows:?}");
+        // each row is painted whole inside its clip (no character hidden by it)
+        let items = painted_items(&e, "p.json");
+        let first = items.iter().position(|i| i["text"] == "Your key will be sent to").unwrap_or(0);
+        for it in items.iter().skip(first + 1).take(rows.len()) {
+            let (x, width) = (it["x"].as_f64().unwrap_or(0.0), it["width"].as_f64().unwrap_or(f64::MAX));
+            let clip = &it["clip"];
+            let right = clip[0].as_f64().unwrap_or(0.0) + clip[2].as_f64().unwrap_or(0.0);
+            assert!(x + width <= right + 0.5, "{w} {font:?}: the row {} runs past its clip ({x} + {width} > {right})", it["text"]);
+        }
         assert!(rows.iter().all(|r| !r.contains('\u{2026}')), "{w}: no cut mark: {rows:?}");
         if w > 420 {
             assert_eq!(texts[end], "over https, under /public/v1", "{w}");
         }
-        if w == 420 {
+        if w == 420 && font.is_none() {
             let st = state(&e, "a.json");
             assert!(rows.len() > 1, "the narrowest side bar wraps the host: {rows:?} ({})", st["rects"]);
         }
-        assert_eq!(quick(&e, "a.json")["proposal"]["host"], AZURE_HOST);
+        assert_eq!(quick(&e, "a.json")["proposal"]["host"], host);
+    }
     }
 }
 
@@ -360,6 +392,12 @@ fn a_name_close_to_an_existing_keys_with_another_host_says_so() {
     let want = "The name looks like your key stage-azure, which is sent to other.example.org.";
     assert!(f.contains(&(want.to_string(), false)), "{f:?}");
     assert!(painted_text(&e, "p.json").contains(want));
+    // a close name of a key at this very host: that host's fact only
+    let e = vault_with(&[key_at("stage-azure", ORIGIN)]);
+    let s = format!("{START}{}{OPENED}{}", propose_line(ORIGIN, "stage-azur", "claude-code", 1), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(facts(&e, "a.json"), vec![("Your key stage-azure is sent to this host too.".to_string(), false)]);
 }
 
 #[test]
@@ -406,6 +444,7 @@ fn a_proposed_form_has_no_test_request_and_its_button_says_save() {
 #[test]
 fn the_saved_template_has_the_mark_unused_and_holds_only_what_was_in_view() {
     let e = vault_with(&[]);
+    let before = ferrum_vault::today_utc();
     let s = format!(
         "{START}{}{}{}{TYPE_KEY}text {KEY}\nsettle\n{TO_END}click-at /vault/quick/headers/0/remove\nsettle\n{}{SAVE}wait-for 15000 /vault/counts/templates == 1\nsettle\n",
         unlock(),
@@ -418,7 +457,10 @@ fn the_saved_template_has_the_mark_unused_and_holds_only_what_was_in_view() {
     let notes = quick(&e, "a.json")["notes"]["value"].as_str().unwrap_or("").to_string();
     assert_eq!(quick(&e, "removed.json")["headers"], json!([]), "the header was removed");
     let t = saved_template(&e, "stage-azure");
-    assert_eq!(t["proposed"], json!({"agent": "claude-code", "on": ferrum_vault::today_utc(), "used": false}), "{t}");
+    // (the day before or after the run, so midnight UTC cannot flake it)
+    let on = t["proposed"]["on"].as_str().unwrap_or("").to_string();
+    assert!(on == before || on == ferrum_vault::today_utc(), "{t}");
+    assert_eq!(t["proposed"], json!({"agent": "claude-code", "on": on, "used": false}), "{t}");
     assert_eq!(t["base_url"], ADDRESS);
     assert_eq!((t["auth"]["scheme"].as_str(), t["auth"]["header"].as_str()), (Some("header"), Some("api-key")), "{t}");
     assert!(t["fixed_headers"].as_object().is_none_or(|h| h.is_empty()), "a removed header is not saved: {t}");
@@ -502,4 +544,141 @@ fn the_typed_key_of_a_proposed_form_is_in_no_dump_and_no_painted_frame() {
     assert_eq!(quick(&e, "1.json")["key"]["filled"], true);
     assert_eq!(state(&e, "4.json")["vault"]["quick"], Value::Null, "saved");
     no_canary(&e, &out);
+}
+
+/// A proposal with its own members (the fixture's name and address).
+fn propose_members(members: Value, row: u64) -> String {
+    let mut p = json!({"name": "stage-azure", "address": ADDRESS});
+    for (k, v) in members.as_object().cloned().unwrap_or_default() {
+        p[k] = v;
+    }
+    cmd("vault.test.propose", json!({"proposal": p, "agent": "claude-code", "row": row}))
+}
+
+#[test]
+fn a_header_prefix_word_is_shown_and_saved() {
+    let e = vault_with(&[]);
+    let p = propose_members(json!({"sent_as": "header", "header_name": "Authorization", "prefix": "Token"}), 1);
+    let s = format!("{START}{}{p}{OPENED}{}{}{TYPE_KEY}text {KEY}\nsettle\n{SAVE}wait-for 15000 /vault/counts/templates == 1\nsettle\n", unlock(), dump(&e, "a.json"), painted(&e, "p.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["extra"]["value"].as_str(), q["prefix"].as_str()), (Some("Authorization"), Some("Sent after the word Token")), "{q}");
+    assert!(painted_text(&e, "p.json").contains("Sent after the word Token"));
+    let t = saved_template(&e, "stage-azure");
+    assert_eq!((t["auth"]["header"].as_str(), t["auth"]["prefix"].as_str()), (Some("Authorization"), Some("Token ")), "{t}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn basic_basic_user_and_query_proposals_fill_their_boxes() {
+    let e = vault_with(&[]);
+    let s = format!(
+        "{START}{}{OPENED}{}{}{OPENED}{}{}{OPENED}{}",
+        propose_members(json!({"sent_as": "basic", "user_name": "svc-reader"}), 1),
+        dump(&e, "basic.json"),
+        propose_members(json!({"sent_as": "basic_user"}), 2),
+        dump(&e, "user.json"),
+        propose_members(json!({"sent_as": "query", "parameter_name": "api_key"}), 3),
+        dump(&e, "query.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = quick(&e, "basic.json");
+    assert_eq!((b["sent"]["value"].as_str(), b["extra"]["label"].as_str(), b["extra"]["value"].as_str()), (Some("basic"), Some("User name"), Some("svc-reader")), "{b}");
+    let u = quick(&e, "user.json");
+    assert_eq!((u["sent"]["value"].as_str(), u["extra"].is_null()), (Some("basic-user"), true), "{u}");
+    let q = quick(&e, "query.json");
+    assert_eq!((q["sent"]["value"].as_str(), q["extra"]["value"].as_str()), (Some("query"), Some("api_key")), "{q}");
+    for d in [&b, &u, &q] {
+        assert_eq!(d["key"]["filled"], false);
+        assert_eq!(d["prefix"], Value::Null);
+    }
+}
+
+#[test]
+fn advanced_from_a_proposed_form_asks_before_reads_keeps_the_mark_and_has_no_test() {
+    let e = vault_with(&[]);
+    let s = format!(
+        "{START}{}{}{TO_END}click-at /vault/quick/advanced/rect\nwait-for 5000 /vault/form != null\nsettle\n{}cmd vault.form.save\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        unlock(),
+        propose_default(),
+        dump(&e, "advanced.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "advanced.json")["vault"]["quick"], Value::Null, "the template form replaced Add key");
+    let t = saved_template(&e, "stage-azure");
+    assert_eq!(t["environments"][0]["reads"], "ask", "{t}");
+    assert_eq!((t["proposed"]["agent"].as_str(), t["proposed"]["used"].as_bool()), (Some("claude-code"), Some(false)), "the mark: {t}");
+    assert!(t["test"].is_null(), "no test request: {t}");
+    // a pasted GET in the proposed form gave a test request: Advanced... still carries none
+    let e = vault_with(&[]);
+    let s = format!(
+        "{START}{}{}{TO_END}click-at /vault/quick/notes/rect\nkey ctrl+a\ntext curl https://api.example.com/v1/items -H \"Authorization: Bearer {KEY}\"\nsettle\n{}{TO_END}click-at /vault/quick/advanced/rect\nwait-for 5000 /vault/form != null\nsettle\ncmd vault.form.save\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        unlock(),
+        propose_default(),
+        dump(&e, "pasted.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "pasted.json");
+    assert!(q["test"].is_object() && q["proposed"] == true, "the paste gave a test request: {q}");
+    let t = connections_json(&e)["templates"][0].clone();
+    assert!(t["test"].is_null(), "no test request: {t}");
+    assert_eq!(t["environments"][0]["reads"], "ask", "{t}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_template_form_with_changes_asks_before_a_proposal_replaces_it() {
+    let e = vault_with(&[]);
+    let s = format!(
+        "{START}cmd vault.addTemplate\nwait-for 5000 /vault/form != null\n{}settle\n{}settle\n{}",
+        cmd("vault.form.set", json!({"field": "name", "value": "orders"})),
+        propose_line(ORIGIN, "stage-azure", "claude-code", 1),
+        dump(&e, "asked.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "asked.json");
+    assert_eq!(a["modal"]["message"], "Replace what you typed in Add key?", "{}", a["modal"]);
+    assert_eq!(a["vault"]["quick"], Value::Null, "nothing opened before the answer");
+}
+
+#[test]
+fn a_port_other_than_443_is_said_in_the_warning_colour() {
+    // (the painted dump does not carry a text's colour: the form's dump says which lines warn)
+    let e = vault_with(&[]);
+    let s = format!("{START}{}{OPENED}{}{}", propose_line("https://api.example.com:8443", "stage-azure", "claude-code", 1), dump(&e, "a.json"), painted(&e, "p.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let p = quick(&e, "a.json")["proposal"].clone();
+    assert_eq!(p["over"], json!({"text": "over https, port 8443, under /public/v1", "warning": true}), "{p}");
+    assert!(painted_text(&e, "p.json").contains("over https, port 8443"));
+    let e = vault_with(&[]);
+    let s = format!("{START}{}{}", propose_default(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "a.json")["proposal"]["over"]["warning"], false, "443: no warning");
+}
+
+#[test]
+fn moving_the_address_to_another_host_drops_the_proposed_headers() {
+    let e = vault_with(&[]);
+    let edit = |a: &str| format!("click-at /vault/quick/address/rect\nkey ctrl+a\ntext {a}\nsettle\n");
+    let s = format!(
+        "{START}{}{}{}{}{}",
+        propose_default(),
+        edit("https://api.example.com/public/v2"),
+        dump(&e, "same.json"),
+        edit("https://other.example.org/public/v1"),
+        dump(&e, "other.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "same.json")["headers"][0]["name"], "api-version", "the same host keeps them");
+    let o = quick(&e, "other.json");
+    assert_eq!(o["headers"], json!([]), "{o}");
+    assert_eq!(o["address"]["line"], "The host changed, so the proposed headers were dropped.");
 }
