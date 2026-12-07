@@ -878,7 +878,8 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             // (Turning Agents off reaches this too: Terminal agents is not in effect without it.
             // Its own key is never written here.)
             set_state(wb, wb.features.with(f, false));
-            // `crate::agent::terminal_agents_changed(wb, cx, false)` (agent/mod.rs is being
+            // nothing of the setting is read any more
+            crate::agent::terminal_agents_changed(wb, cx, false);
         }
         Feature::Vault => {
             // Open prompts and dialogs go through their own cancel paths while the switch is still
@@ -906,7 +907,7 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
     }
 }
 
-fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
+fn turn_on(wb: &mut Workbench, cx: &mut Cx, f: Feature) {
     log::info!("{} turned on", f.title());
     set_state(wb, wb.features.with(f, true));
     if f == Feature::Vault {
@@ -932,8 +933,7 @@ fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
             }
             crate::routines::resume(wb);
         }
-        // `crate::agent::terminal_agents_changed(wb, cx, true)`.
-        Feature::TerminalAgents => {}
+        Feature::TerminalAgents => crate::agent::terminal_agents_changed(wb, cx, true),
         Feature::Collaboration => sync_url_handler(wb, true),
         Feature::LanguageServers => crate::lsp::settings_changed(wb),
         Feature::Remote | Feature::Vault => {}
@@ -1071,6 +1071,12 @@ pub fn register_test_entry(wb: &mut Workbench) {
                 (Feature::Remote, _) => crate::host::reconnect(wb, cx),
                 (Feature::LanguageServers, "stopAll") => crate::lsp::stop_all(wb, "test"),
                 (Feature::LanguageServers, _) => crate::lsp::install(wb),
+                // this window's own write of the list (`value`): no "changed outside" notice for it
+                (Feature::TerminalAgents, "setUser") => {
+                    if let Err(e) = crate::agent::termchat::set_user(wb, a.get("value").cloned().unwrap_or(Value::Null)) {
+                        wb.notify(crate::notify::Level::Warning, &format!("{e:#}"));
+                    }
+                }
                 (Feature::TerminalAgents, _) | (Feature::Vault, _) => {}
             }
         })

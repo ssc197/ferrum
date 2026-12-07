@@ -394,14 +394,25 @@ fn skipped_note(id: &str, why: &str) -> String {
 /// `name`, `command`, `args`, `env`, `preferredMode`, `usesClientFs`,
 /// `usesClientTerminal`). An entry with a built-in id overrides only the command / args /
 /// env of that entry. Malformed entries are skipped.
-pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> Vec<AgentEntry> {
+pub fn with_user_agents(entries: Vec<AgentEntry>, user_settings: &Value) -> Vec<AgentEntry> {
+    with_user_agents_noted(entries, user_settings).0
+}
+
+/// [`with_user_agents`], and the custom agents it did not add because of their id or name:
+/// (id, why), the id revealed, never the command, arguments or environment. The app lists
+/// them beside the rejected terminal agents (a user whose custom agent's name was allowed
+/// before must be told why it is gone).
+pub fn with_user_agents_noted(mut entries: Vec<AgentEntry>, user_settings: &Value) -> (Vec<AgentEntry>, Vec<(String, String)>) {
+    let mut skipped = Vec::new();
     let list = user_settings.get("agent.customAgents").or_else(|| user_settings.get("agent").and_then(|a| a.get("customAgents")));
-    let Some(list) = list.and_then(Value::as_array) else { return entries };
+    let Some(list) = list.and_then(Value::as_array) else { return (entries, skipped) };
     for v in list.iter().take(64) {
         let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 64) else { continue };
         if crate::terminal_agent::is_terminal_id(id) {
             // the two kinds of user-defined agent never share an id
-            log::warn!("{}", skipped_note(id, &format!("ids starting with \"{}\" belong to terminal agents", crate::terminal_agent::ID_PREFIX)));
+            let why = format!("ids starting with \"{}\" belong to terminal agents", crate::terminal_agent::ID_PREFIX);
+            log::warn!("{}", skipped_note(id, &why));
+            skipped.push((crate::policy::reveal(id), why));
             continue;
         }
         let command = v.get("command").and_then(Value::as_str).map(str::to_string);
@@ -432,12 +443,16 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
         let display_name = v.get("name").and_then(Value::as_str).unwrap_or(id);
         // bounded before any normalisation (the name is compared character by character)
         if display_name.len() > CUSTOM_NAME_MAX * 4 || display_name.chars().count() > CUSTOM_NAME_MAX {
-            log::warn!("{}", skipped_note(id, &format!("its name is longer than {CUSTOM_NAME_MAX} characters")));
+            let why = format!("its name is longer than {CUSTOM_NAME_MAX} characters");
+            log::warn!("{}", skipped_note(id, &why));
+            skipped.push((crate::policy::reveal(id), why));
             continue;
         }
         let builtin_names: Vec<String> = entries.iter().filter(|e| e.builtin).map(|e| e.display_name.clone()).collect();
         if !crate::terminal_agent::passes_for_reserved(display_name, &builtin_names, false) {
-            log::warn!("{}", skipped_note(id, "its name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's"));
+            let why = "its name is a built-in agent's name or looks like one, or says it is official, built in or Ferrum's";
+            log::warn!("{}", skipped_note(id, why));
+            skipped.push((crate::policy::reveal(id), why.to_string()));
             continue;
         }
 
@@ -462,7 +477,7 @@ pub fn with_user_agents(mut entries: Vec<AgentEntry>, user_settings: &Value) -> 
             kind: AgentKind::Acp,
         });
     }
-    entries
+    (entries, skipped)
 }
 
 /// How the user sets a built-in agent up, in the agent's own words: the arguments of its
@@ -665,6 +680,25 @@ pub fn launch_of(program: PathBuf, workspace_roots: &[PathBuf], resolve: &Resolv
 /// (`ferrum_platform::cli`).
 pub fn local_launch(command: &str, workspace_roots: &[PathBuf]) -> Result<ferrum_platform::cli::Program, String> {
     launch_of(resolve_program(command, workspace_roots)?, workspace_roots, &resolve_program)
+}
+
+/// Why a terminal agent's command is refused when it is a batch file that is not an npm shim.
+pub const NOT_A_SHIM: &str = "Batch files other than npm shims cannot be terminal agents.";
+
+/// The real program of a terminal agent: `command`
+/// resolved by `resolve` (the policy: never inside `roots`, never through a relative `PATH`
+/// entry), then run as what it is: a binary as itself; an `env` script as its interpreter and
+/// the script; a Windows npm shim as its interpreter and the shim's script. Every interpreter
+/// is resolved by the same `resolve`. Any other `.bat` / `.cmd` is refused ([`NOT_A_SHIM`]):
+/// nothing of a terminal agent ever runs through `cmd.exe`.
+pub fn launch_terminal(command: &str, roots: &[PathBuf], resolve: &ResolveFn) -> Result<ferrum_platform::cli::Program, String> {
+    let path = resolve(command, roots)?;
+    let program = launch_of(path, roots, resolve)?;
+    // `launch_of` keeps a batch file that is not a shim as the program itself (cmd.exe would run it)
+    if ferrum_platform::program::is_batch(&program.exec.to_string_lossy()) {
+        return Err(NOT_A_SHIM.to_string());
+    }
+    Ok(program)
 }
 
 /// Detect an agent: installed (and where), signed in. Never reads credential files and
@@ -1074,6 +1108,158 @@ mod tests {
         // a user command for the built-in id points the bridge at that program
         let r = with_user_agents(builtin(), &serde_json::json!({"agent.customAgents": [{"id": "codex", "command": "/opt/my/codex"}]}));
         assert!(matches!(&r.iter().find(|e| e.id == "codex").unwrap().kind, AgentKind::Native { program, .. } if program == "/opt/my/codex"));
+    }
+
+    // ---- terminal agents: `launch_terminal`
+
+    /// The system's interpreter in the fake file system (it exists nowhere on disk).
+    const SYS_NODE: &str = "/opt/node/bin/node";
+
+    /// A temporary world: `bin` (programs outside every folder), `npm` (a global npm folder),
+    /// `ws` (the opened folder).
+    struct World {
+        _dir: tempfile::TempDir,
+        bin: PathBuf,
+        npm: PathBuf,
+        ws: PathBuf,
+    }
+
+    fn world() -> World {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (bin, npm, ws) = (base.join("bin"), base.join("npm"), base.join("ws"));
+        for p in [&bin, &npm, &ws] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        World { _dir: d, bin, npm, ws }
+    }
+
+    /// The program policy (`ferrum_platform::program::resolve_unix`: absolute `PATH` entries in
+    /// order, a first match through a relative entry refused, nothing inside `roots`) over
+    /// `path`, with `cwds` as the directories a relative entry resolves against. A file counts
+    /// with or without a Windows program extension, as `PATHEXT` would make it; [`SYS_NODE`]
+    /// exists.
+    fn policy(path: String, cwds: Vec<String>) -> impl Fn(&str, &[PathBuf]) -> Result<PathBuf, String> {
+        move |name: &str, roots: &[PathBuf]| {
+            let is_exec = |p: &str| p == SYS_NODE || ["", ".exe", ".cmd", ".bat", ".com"].iter().any(|e| Path::new(&format!("{p}{e}")).is_file());
+            let roots: Vec<String> = roots.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+            ferrum_platform::program::resolve_unix(name, Some(&path), &cwds, &roots, &is_exec).map(PathBuf::from).map_err(|e| e.to_string())
+        }
+    }
+
+    fn file(p: &Path, text: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn shim_text(name: &str) -> String {
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrum-platform/testdata/npm-shims").join(name)).unwrap()
+    }
+
+    /// `gemini.cmd` in the npm shim form (`cmd-shim`'s text for codex, pointed at gemini's
+    /// script), and that script.
+    fn gemini_shim(w: &World) -> (PathBuf, PathBuf) {
+        let text = shim_text("codex.cmd").replace(r"node_modules\@openai\codex\bin\codex.js", r"node_modules\@google\gemini-cli\dist\index.js");
+        assert!(text.contains("gemini-cli"), "the fixture changed");
+        let shim = w.npm.join("gemini.cmd");
+        file(&shim, &text);
+        let script = w.npm.join("node_modules/@google/gemini-cli/dist/index.js");
+        file(&script, "#!/usr/bin/env node\n");
+        (shim, script)
+    }
+
+    #[test]
+    fn a_binary_launches_as_itself() {
+        let w = world();
+        file(&w.bin.join("gemini"), "\x7fELF");
+        let p = launch_terminal("gemini", std::slice::from_ref(&w.ws), &policy(format!("{}", w.bin.display()), vec![])).unwrap();
+        assert_eq!(p, ferrum_platform::cli::Program { exec: w.bin.join("gemini"), pre: vec![] });
+    }
+
+    #[test]
+    fn an_env_script_launches_as_interpreter_and_script() {
+        let w = world();
+        let script = w.bin.join("aider");
+        file(&script, "#!/usr/bin/env -S node --no-warnings\nconsole.log(1)\n");
+        let p = launch_terminal("aider", std::slice::from_ref(&w.ws), &policy(format!("{}:/opt/node/bin", w.bin.display()), vec![])).unwrap();
+        assert_eq!(p.exec, PathBuf::from(SYS_NODE));
+        assert_eq!(p.pre, vec![OsString::from("--no-warnings"), script.into_os_string()]);
+    }
+
+    /// A `PATH` holding "." and "node_modules/.bin", both with a `node` in the folder the
+    /// program would start in: the policy's node runs, or (when such an entry comes first)
+    /// nothing does.
+    #[test]
+    fn a_relative_path_entry_never_supplies_the_interpreter() {
+        let w = world();
+        let script = w.bin.join("aider");
+        file(&script, "#!/usr/bin/env node\n");
+        file(&w.ws.join("node"), "planted");
+        file(&w.ws.join("node_modules/.bin/node"), "planted");
+        let cwds = vec![w.ws.to_string_lossy().into_owned()];
+        let path = format!("{}:/opt/node/bin:.:node_modules/.bin", w.bin.display());
+        let p = launch_terminal(&script.to_string_lossy(), &[], &policy(path, cwds.clone())).unwrap();
+        assert_eq!(p.exec, PathBuf::from(SYS_NODE));
+        for first in [".", "node_modules/.bin"] {
+            let path = format!("{}:{first}:/opt/node/bin", w.bin.display());
+            let r = launch_terminal(&script.to_string_lossy(), &[], &policy(path, cwds.clone()));
+            assert!(r.as_ref().is_err_and(|e| e.contains("interpreter `node`") && e.contains("relative")), "{first}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn the_interpreter_is_never_taken_from_inside_the_folder() {
+        let w = world();
+        let script = w.bin.join("aider");
+        file(&script, "#!/usr/bin/env node\n");
+        file(&w.ws.join("node"), "planted");
+        let roots = std::slice::from_ref(&w.ws);
+        let r = launch_terminal(&script.to_string_lossy(), roots, &policy(format!("{}:{}:/opt/node/bin", w.bin.display(), w.ws.display()), vec![]));
+        assert!(r.as_ref().is_err_and(|e| e.contains("interpreter `node`") && e.contains("workspace")), "{r:?}");
+        let p = launch_terminal(&script.to_string_lossy(), roots, &policy(format!("{}:/opt/node/bin:{}", w.bin.display(), w.ws.display()), vec![])).unwrap();
+        assert_eq!(p.exec, PathBuf::from(SYS_NODE));
+        // the program itself inside the folder is refused like its interpreter
+        file(&w.ws.join("tool"), "\x7fELF");
+        let r = launch_terminal(&w.ws.join("tool").to_string_lossy(), roots, &policy("/opt/node/bin".into(), vec![]));
+        assert!(r.as_ref().is_err_and(|e| e.contains("workspace")), "{r:?}");
+    }
+
+    #[test]
+    fn an_npm_shim_launches_as_node_and_its_script() {
+        let w = world();
+        let (shim, script) = gemini_shim(&w);
+        let p = launch_terminal(&shim.to_string_lossy(), std::slice::from_ref(&w.ws), &policy("/opt/node/bin".into(), vec![])).unwrap();
+        assert_eq!(p, ferrum_platform::cli::Program { exec: PathBuf::from(SYS_NODE), pre: vec![script.into_os_string()] });
+    }
+
+    /// `node.cmd`, `node.exe`, `node.bat` and `node.com` in the opened folder's root: the shim
+    /// runs the policy's node, or nothing when the folder comes first in `PATH`.
+    #[test]
+    fn a_node_cmd_in_the_folder_is_never_chosen_for_a_shim() {
+        let w = world();
+        let (shim, script) = gemini_shim(&w);
+        for n in ["node.cmd", "node.exe", "node.bat", "node.com"] {
+            file(&w.ws.join(n), "planted");
+        }
+        let roots = std::slice::from_ref(&w.ws);
+        let cwds = vec![w.ws.to_string_lossy().into_owned()];
+        let p = launch_terminal(&shim.to_string_lossy(), roots, &policy(format!("/opt/node/bin:.:{}", w.ws.display()), cwds.clone())).unwrap();
+        assert_eq!(p, ferrum_platform::cli::Program { exec: PathBuf::from(SYS_NODE), pre: vec![script.into_os_string()] });
+        for path in [".:/opt/node/bin".to_string(), format!("{}:/opt/node/bin", w.ws.display())] {
+            let r = launch_terminal(&shim.to_string_lossy(), roots, &policy(path.clone(), cwds.clone()));
+            assert!(r.as_ref().is_err_and(|e| e.contains("interpreter `node`")), "{path}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_batch_file_that_is_not_a_shim_is_refused() {
+        let w = world();
+        file(&w.npm.join("npm.cmd"), &shim_text("npm.cmd"));
+        file(&w.npm.join("run.bat"), "@ECHO off\r\nnode x.js %*\r\n");
+        for f in ["npm.cmd", "run.bat"] {
+            let r = launch_terminal(&w.npm.join(f).to_string_lossy(), std::slice::from_ref(&w.ws), &policy("/opt/node/bin".into(), vec![]));
+            assert_eq!(r, Err(NOT_A_SHIM.to_string()), "{f}");
+        }
     }
 
     #[test]

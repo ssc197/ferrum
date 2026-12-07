@@ -17,6 +17,7 @@ pub const KEYS: &[&str] = &[
     "ferrum.agent.terminal.autoApprove",
     "ferrum.agent.sensitivePaths",
     "ferrum.agent.customAgents",
+    "ferrum.agent.terminalAgents",
     "ferrum.agent.limits",
     "ferrum.agent.allowShellCommandLines",
     "ferrum.agent.follow",

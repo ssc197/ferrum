@@ -329,6 +329,14 @@ pub static SCHEMA: &[SettingDef] = &[
     )
     .user_only()
     .labeled(&[("read-only", "Read-only"), ("ask", "Manual"), ("auto-edit", "Auto-edit"), ("auto-sandboxed", "Auto (sandboxed)")]),
+    d(
+        "ferrum.agent.terminalAgents",
+        Agents,
+        "Other command-line agents that run in a terminal as a chat: id, name, command, args, env. Read from your user settings only.",
+        Json,
+    )
+    .titled("Terminal agents")
+    .user_only(),
     d("ferrum.agent.claude.allowPersistentRules", Agents, "Keep an \"Always allow\" rule Claude Code would save beyond the session.", Bool).user_only(),
     d("ferrum.agent.handoff.confirm", Agents, "Ask before an automatic handoff.", Bool).user_only(),
     // ---- Collaboration (user settings only)

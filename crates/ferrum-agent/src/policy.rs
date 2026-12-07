@@ -1324,4 +1324,20 @@ mod tests {
             assert!(!loader_env(n), "{n}");
         }
     }
+
+    /// The approval record and the user settings are the editor's own files: a built-in
+    /// agent's write to either is denied by the `editor_dirs` rule itself (not only because
+    /// they lie outside the folder), so no agent of Ferrum's can approve a terminal agent or
+    /// define one.
+    #[test]
+    fn the_builtin_agents_cannot_write_the_settings_or_the_approval_file() {
+        let f = fs().dir("/cfg").file("/cfg/settings.json").file("/state/terminal-agents.json");
+        let p = Policy::new(PolicyConfig { editor_dirs: vec![PathBuf::from("/cfg"), PathBuf::from("/state")], ..policy().config().clone() });
+        for path in ["/cfg/settings.json", "/state/terminal-agents.json", "/state/terminal-agents.json.new"] {
+            match p.check_write(&f, Path::new(path), 10).0 {
+                Verdict::Deny(why) => assert!(why.contains("the editor's own data folder"), "{path}: {why}"),
+                v => panic!("{path}: {v:?}"),
+            }
+        }
+    }
 }

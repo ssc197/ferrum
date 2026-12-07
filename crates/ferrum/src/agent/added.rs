@@ -44,6 +44,10 @@ pub fn migrate(chosen: Option<&str>, used: &[String], builtin: &[String]) -> Vec
 
 /// Is `id` added (a built-in agent in the list, or any agent the user defined)?
 pub fn is_added(wb: &Workbench, id: &str) -> bool {
+    // a terminal agent is configuration the user wrote (none is configured while the feature is off)
+    if super::termchat::is_terminal(id) {
+        return super::termchat::agent(wb, id).is_some();
+    }
     if !builtin_ids().iter().any(|b| b == id) {
         return wb.agent.entry(id).is_some();
     }

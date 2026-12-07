@@ -30,6 +30,7 @@ pub mod review;
 pub mod send;
 pub mod settings;
 mod status;
+pub mod termchat;
 pub mod welcome;
 
 use std::cell::RefCell;
@@ -205,6 +206,8 @@ pub struct AgentService {
     pub audits: BTreeMap<(String, TurnId), TurnAudit>,
     pub attribution: attribution::Tracker,
     pub terms: host::Terminals,
+    /// The terminal agents of the user settings and their chats (`termchat`).
+    pub term: termchat::TermChats,
     /// Documents the agent service keeps open without a tab (files an agent announced it
     /// will write: their history must exist before the write lands).
     pub kept: BTreeSet<crate::docs::DocId>,
@@ -404,6 +407,7 @@ impl Default for AgentService {
             audits: BTreeMap::new(),
             attribution: Default::default(),
             terms: Default::default(),
+            term: Default::default(),
             kept: BTreeSet::new(),
             follow: Default::default(),
             review: Default::default(),
@@ -517,7 +521,7 @@ pub fn install(wb: &mut Workbench) {
 pub fn reload_settings(wb: &mut Workbench) {
     let s = AgentSettings::from_user(&wb.settings);
     let builtin = registry::with_claude_transport(registry::with_codex_transport(registry::builtin(), s.codex_transport.as_deref()), s.claude_transport.as_deref());
-    let entries = registry::with_user_agents(builtin, &s.nested());
+    let (entries, skipped) = registry::with_user_agents_noted(builtin, &s.nested());
     if wb.agent.selected.is_empty() || !entries.iter().any(|e| e.id == wb.agent.selected) {
         wb.agent.selected = if entries.iter().any(|e| e.id == s.default_agent) { s.default_agent.clone() } else { entries.first().map(|e| e.id.clone()).unwrap_or_default() };
     }
@@ -529,6 +533,10 @@ pub fn reload_settings(wb: &mut Workbench) {
         wb.agent.follow.set_default(s.follow);
     }
     wb.agent.settings = s;
+    wb.agent.term.skipped_custom = skipped;
+    // every reload of the settings (the file's change event among them): the terminal agents
+    // from the user layer, after the other agents' names they must not take
+    termchat::reload(wb, true);
     added::migrate_once(wb);
     // Claude Code's safe launch turned off closes the local address: its waiting local calls end
     // now
@@ -648,6 +656,8 @@ pub(crate) fn probe_runner(wb: &Workbench) -> std::sync::Arc<dyn registry::Probe
 /// probe runs the agent's CLI, which reads configuration. Probes run with a neutral
 /// working directory and a PATH without relative entries (`registry::StdRunner`).
 pub fn ensure_detect(wb: &mut Workbench, force: bool) {
+    // the terminal agents' programs (nothing is run for them: resolved only; once per list, host and folder)
+    termchat::ensure_resolved(wb);
     if wb.agent.detect_rx.is_some() || (!force && !wb.agent.avail.is_empty()) || unavailable_reason(wb).is_some() {
         return;
     }
@@ -1005,6 +1015,13 @@ pub fn stop_all(wb: &mut Workbench, why: &str) {
     wb.agent.chat_dirty = true;
 }
 
+/// The feature Terminal agents (or Agents, which it needs) was turned on or off
+/// (`features::turn_on` / `turn_off`): the terminal agents are read again, or emptied without
+pub fn terminal_agents_changed(wb: &mut Workbench, _cx: &mut Cx, _on: bool) {
+    termchat::reload(wb, false);
+    wb.agent.chat_dirty = true;
+}
+
 /// [`stop_all`] for a change that keeps the folder (trust, availability): a message that
 /// was on its way goes back into the input box instead of being lost.
 fn stop_keeping_message(wb: &mut Workbench, why: &str) {
@@ -1278,7 +1295,8 @@ pub enum ChoicePurpose {
 /// The agents that can start a chat now (added, installed, signed in, usable), in the list
 /// order. An installed agent the user has not added is never one (`added.rs`).
 pub fn available_agents(wb: &Workbench) -> Vec<String> {
-    welcome::rows(wb).into_iter().filter(|r| r.state == welcome::RowState::Ready && added::is_added(wb, &r.id)).map(|r| r.id).collect()
+    // not a terminal agent: they are started from their own rows, never by a handoff
+    welcome::rows(wb).into_iter().filter(|r| r.state == welcome::RowState::Ready && added::is_added(wb, &r.id) && !termchat::is_terminal(&r.id)).map(|r| r.id).collect()
 }
 
 /// The inline choice: `id` was picked. A new chat with it (the choice stays shown until the
@@ -1803,6 +1821,7 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
     } else if wb.agent.remote.is_some() {
         wb.agent.remote = None;
     }
+    visible |= termchat::on_wake(wb);
     if let Some(rx) = &wb.agent.detect_rx
         && let Ok(results) = rx.try_recv()
     {
@@ -2926,6 +2945,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "savedCount": a.saves.len(),
         "attach": chat::attach_dump(wb),
         "terminals": a.terms.len(),
+        "terminal": termchat::dump(wb),
         "follow": follow::dump(wb),
         "review": review::dump(wb),
         "inline": inline::dump(wb),

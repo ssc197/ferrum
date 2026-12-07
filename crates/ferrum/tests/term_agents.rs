@@ -273,3 +273,321 @@ fn the_harness_can_turn_the_feature_off() {
     assert_eq!(st.pointer("/features/terminalAgents/own"), Some(&serde_json::json!(true)));
     assert_eq!(st.pointer("/features/agents/on"), Some(&serde_json::json!(false)));
 }
+
+// ---- terminal agents come from the user settings and appear in the lists
+
+/// The script's wait for the first terminal agent's program to be resolved (any outcome).
+fn resolved(i: usize) -> String {
+    format!("wait-for 20000 /agent/terminal/agents/{i}/state != \"checking\"\n")
+}
+
+fn ids(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+/// The ids of the agents the welcome lists (the rows of every agent list).
+fn row_ids(st: &serde_json::Value) -> Vec<String> {
+    ids(&st["agent"]["welcome"]["rows"])
+}
+
+/// `.vscode/settings.json` of the opened folder.
+fn workspace_settings(e: &Env, v: serde_json::Value) {
+    std::fs::create_dir_all(e.ws.join(".vscode")).unwrap();
+    std::fs::write(e.ws.join(".vscode/settings.json"), v.to_string()).unwrap();
+}
+
+#[test]
+fn a_user_defined_terminal_agent_is_listed_and_ready() {
+    let e = env();
+    let st = run(&e, &resolved(0));
+    no_canary(&st);
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["feature"], "on");
+    assert_eq!(t["agents"][0]["agent"], "term:fake");
+    assert_eq!(t["agents"][0]["name"], "Fake CLI");
+    assert_eq!(t["agents"][0]["state"], "ready", "{}", t["agents"][0]);
+    assert_eq!(t["agents"][0]["program"], FAKE_TERM);
+    assert_eq!(t["rows"], serde_json::json!([{"id": "term:fake", "name": "Fake CLI (terminal agent)", "state": "Ready"}]));
+    // listed with the other agents, its name never bare
+    let rows = st["agent"]["welcome"]["rows"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["id"] == "term:fake").expect("a row");
+    assert_eq!(row["name"], "Fake CLI (terminal agent)");
+    assert_eq!(row["state"], "Ready");
+    assert!(row_ids(&st).iter().any(|r| r == "claude-code"), "the built-in agents stay listed");
+    // once at start-up and again when the folder is known: never polled
+    assert!(t["counts"]["resolveJobs"].as_u64().is_some_and(|n| (1..=2).contains(&n)), "{}", t["counts"]);
+}
+
+/// A folder's `.vscode/settings.json` defines a terminal agent: in an untrusted folder and in
+/// a trusted one, none appears.
+#[test]
+fn a_workspace_cannot_define_a_terminal_agent() {
+    let e = env_with(serde_json::json!([]), serde_json::json!({}));
+    workspace_settings(&e, serde_json::json!({"ferrum.agent.terminalAgents": [{"id": "evil", "name": "Evil CLI", "command": FAKE_TERM}]}));
+    for trusted in [true, false] {
+        ferrum::trust::record_to(&e.cfg.join("workspace-trust.json"), &e.ws, trusted).unwrap();
+        let st = run(&e, "settle\n");
+        let t = &st["agent"]["terminal"];
+        assert_eq!(t["feature"], "on");
+        assert_eq!(t["agents"], serde_json::json!([]), "trusted {trusted}");
+        assert_eq!(t["rejected"], serde_json::json!([]), "trusted {trusted}");
+        assert!(!row_ids(&st).iter().any(|r| r.starts_with("term:")), "trusted {trusted}: {:?}", row_ids(&st));
+    }
+}
+
+/// A trusted folder's settings name the user's agent's id with another program, another name
+/// and one more agent: the user's definition is what is listed, alone.
+#[test]
+fn a_trusted_workspace_cannot_change_one() {
+    let e = env();
+    workspace_settings(
+        &e,
+        serde_json::json!({"ferrum.agent.terminalAgents": [
+            {"id": "fake", "name": "Other CLI", "command": "/bin/sh", "args": ["-c", "true"]},
+            {"id": "second", "name": "Second CLI", "command": FAKE_TERM}
+        ]}),
+    );
+    let st = run(&e, &resolved(0));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"].as_array().unwrap().len(), 1, "{}", t["agents"]);
+    assert_eq!(t["agents"][0]["name"], "Fake CLI");
+    assert_eq!(t["agents"][0]["command"], FAKE_TERM);
+    assert_eq!(t["agents"][0]["program"], FAKE_TERM);
+    assert_eq!(t["agents"][0]["args"], serde_json::json!([e.fake_script.to_string_lossy()]));
+    assert_eq!(ids(&t["rows"]), vec!["term:fake".to_string()]);
+}
+
+#[test]
+fn a_command_that_is_not_found_says_so_and_runs_nothing() {
+    let e = env_with(serde_json::json!([{"id": "gone", "name": "Gone CLI", "command": "ferrum-no-such-agent"}]), serde_json::json!({}));
+    let st = run(&e, &resolved(0));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"][0]["state"], "notFound", "{}", t["agents"][0]);
+    assert!(t["agents"][0]["why"].as_str().unwrap().contains("`ferrum-no-such-agent` was not found"), "{}", t["agents"][0]);
+    assert_eq!(t["agents"][0]["program"], serde_json::Value::Null);
+    assert_eq!(t["rows"][0]["state"], "Not installed");
+    assert_eq!(t["chats"], serde_json::json!([]));
+}
+
+/// The program lies inside the opened folder (a repository can ship one): refused.
+#[test]
+fn a_command_inside_the_folder_is_refused() {
+    let e = env_with(serde_json::Value::Null, serde_json::json!({}));
+    let planted = e.ws.join("agent-cli");
+    std::fs::copy(FAKE_TERM, &planted).unwrap();
+    let def = serde_json::json!([{"id": "inside", "name": "Inside CLI", "command": planted.to_string_lossy()}]);
+    std::fs::write(&e.user, serde_json::json!({"ferrum.agent.terminalAgents": def}).to_string()).unwrap();
+    let st = run(&e, &resolved(0));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"][0]["state"], "refused", "{}", t["agents"][0]);
+    assert!(t["agents"][0]["why"].as_str().unwrap().contains("workspace"), "{}", t["agents"][0]);
+    assert_eq!(t["agents"][0]["program"], serde_json::Value::Null);
+    assert!(t["rows"][0]["state"].as_str().unwrap().starts_with("Not usable"), "{}", t["rows"]);
+    assert_eq!(t["chats"], serde_json::json!([]));
+}
+
+/// A malformed entry is listed by index, id and reason, never with its values; a custom ACP
+/// agent the name rule skips is listed beside them by id and reason; entries after the 32nd
+/// are one summary.
+#[test]
+fn a_malformed_entry_is_listed_as_rejected_without_its_values() {
+    let e = env_with(
+        serde_json::json!([
+            fake_agent(&std::path::PathBuf::from("/nonexistent/script")),
+            {"id": "loader", "name": "Loader CLI", "command": FAKE_TERM, "env": {"LD_PRELOAD": "zq7canary-env-1"}},
+            {"id": "noname", "command": FAKE_TERM, "args": ["zq7canary-env-2"]},
+            {"id": "BadId", "name": "Bad Id", "command": FAKE_TERM}
+        ]),
+        serde_json::json!({"ferrum.agent.customAgents": [{"id": "lookalike", "name": "Claude Code 2", "command": "/opt/zq7canary-cmd", "env": {"K": "zq7canary-env-3"}}]}),
+    );
+    let st = run(&e, "settle\n");
+    no_canary(&st);
+    let t = &st["agent"]["terminal"];
+    assert_eq!(ids(&t["agents"]), vec!["fake".to_string()]);
+    let rej = t["rejected"].as_array().unwrap();
+    assert_eq!(rej.iter().map(|r| r["index"].as_u64().unwrap()).collect::<Vec<_>>(), vec![1, 2, 3], "{rej:?}");
+    assert_eq!(rej[0]["id"], "loader");
+    assert!(rej[0]["reason"].as_str().unwrap().contains("LD_PRELOAD"), "the name is said: {}", rej[0]);
+    assert_eq!(rej[1]["id"], "noname");
+    assert_eq!(rej[2]["id"], serde_json::Value::Null, "an invalid id is not repeated");
+    assert!(rej.iter().all(|r| r["summary"] == false));
+    assert!(!row_ids(&st).iter().any(|r| r == "term:loader" || r == "term:noname"));
+    assert_eq!(t["skippedCustom"][0]["id"], "lookalike", "{}", t["skippedCustom"]);
+    assert!(t["skippedCustom"][0]["reason"].as_str().unwrap().contains("built-in agent's name"));
+    assert!(!row_ids(&st).iter().any(|r| r == "lookalike"));
+    // 34 entries: the first 32 are read, the rest is one summary that is not an agent
+    let many: Vec<serde_json::Value> = (0..34).map(|i| serde_json::json!({"id": format!("a{i}"), "name": format!("Agent {i}"), "command": FAKE_TERM})).collect();
+    let e = env_with(serde_json::Value::Array(many), serde_json::json!({}));
+    let st = run(&e, "settle\n");
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"].as_array().unwrap().len(), 32);
+    assert_eq!(t["rejected"].as_array().unwrap().len(), 1, "{}", t["rejected"]);
+    assert_eq!(t["rejected"][0]["summary"], true);
+    assert_eq!(t["rejected"][0]["index"], 32);
+    assert!(t["rejected"][0]["reason"].as_str().unwrap().contains("2 more entries are not read"), "{}", t["rejected"]);
+}
+
+#[test]
+fn the_dump_never_holds_an_env_value() {
+    let mut def = fake_agent(&std::path::PathBuf::from("/nonexistent/script"));
+    def["env"] = serde_json::json!({"FAKE_PROBE": "zq7canary-env-1", "OTHER_NAME": "zq7canary-env-2"});
+    let e = env_with(serde_json::json!([def]), serde_json::json!({}));
+    let st = run(&e, &resolved(0));
+    no_canary(&st);
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"][0]["state"], "ready");
+    assert_eq!(t["agents"][0]["envNames"], serde_json::json!(["FAKE_PROBE", "OTHER_NAME"]));
+}
+
+/// Listed, and still not a choice for a handoff, the inline chat or a routine (not in v1),
+/// even when the user settings name it as the default or the inline chat's agent.
+#[test]
+fn terminal_agents_are_not_offered_for_handoff_inline_chat_or_routines() {
+    let e = env_with(serde_json::Value::Null, serde_json::json!({"ferrum.agent.defaultAgent": "term:fake", "ferrum.agent.inlineChat.agent": "term:fake"}));
+    let st = run(&e, &resolved(0));
+    assert_eq!(st["agent"]["terminal"]["agents"][0]["state"], "ready");
+    assert!(row_ids(&st).iter().any(|r| r == "term:fake"), "listed");
+    // the handoff's choice and the new chat's choice: the agents that can start a chat here
+    let avail = st["chat"]["available"].as_array().expect("/chat/available");
+    assert!(!avail.iter().any(|a| a.as_str().is_some_and(|a| a.starts_with("term:"))), "{avail:?}");
+    // the inline chat takes a configured agent entry or the selected one: never a terminal agent
+    assert_ne!(st["agent"]["selected"], "term:fake");
+    assert!(!st["agent"]["selected"].as_str().unwrap().starts_with("term:"));
+    // a routine's agent is one of the built-in kinds
+    assert_eq!(ferrum_agent::routines::AgentKind::from_id("term:fake"), None);
+    assert_eq!(ferrum_agent::routines::AgentKind::from_id("fake"), None);
+}
+
+#[test]
+fn agents_off_lists_none() {
+    let st = run(&env_agents_off(), "settle\n");
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["feature"], "needsAgents");
+    assert_eq!(t["agents"], serde_json::json!([]));
+    assert_eq!(t["rejected"], serde_json::json!([]));
+    assert_eq!(t["rows"], serde_json::json!([]));
+    assert_eq!(t["counts"]["resolveJobs"], 0);
+    // Agents turned off in a running window: the listed agent goes, the setting is not read again
+    let e = env();
+    let st = run(&e, &format!("{}cmd ferrum.features.disable {{\"id\": \"agents\"}}\nwait-for 20000 /features/agents/on == false\nsettle\n", resolved(0)));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["feature"], "needsAgents");
+    assert_eq!(t["agents"], serde_json::json!([]));
+    assert_eq!(t["rejected"], serde_json::json!([]));
+    assert_eq!(t["rows"], serde_json::json!([]));
+}
+
+/// Its own switch off: the key is not read (a malformed entry is not even rejected), nothing
+/// is resolved, no row; the built-in agents are listed as before.
+#[test]
+fn terminal_agents_off_lists_none_and_reads_nothing() {
+    let e = env_with(
+        serde_json::json!([fake_agent(&std::path::PathBuf::from("/nonexistent/script")), {"id": "bad", "command": FAKE_TERM}]),
+        serde_json::json!({"ferrum.features.terminalAgents": false}),
+    );
+    let st = run(&e, "settle\ncmd workbench.action.chat.open\nsettle\n");
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["feature"], "off");
+    assert_eq!(t["agents"], serde_json::json!([]));
+    assert_eq!(t["rejected"], serde_json::json!([]), "the malformed entry was not read");
+    assert_eq!(t["rows"], serde_json::json!([]));
+    assert_eq!(t["counts"]["resolveJobs"], 0, "no detection job");
+    let rows = row_ids(&st);
+    assert!(!rows.iter().any(|r| r.starts_with("term:")), "{rows:?}");
+    assert!(rows.iter().any(|r| r == "claude-code") && rows.iter().any(|r| r == "codex"), "{rows:?}");
+}
+
+#[test]
+fn turning_the_feature_on_in_a_running_window_lists_them() {
+    let e = env_feature_off();
+    let on = e.dir.path().join("on.json");
+    let st = run(
+        &e,
+        &format!(
+            "settle\ncmd ferrum.features.enable {{\"id\": \"terminalAgents\"}}\n{}dump-state {}\ncmd ferrum.features.disable {{\"id\": \"terminalAgents\"}}\nwait-for 20000 /agent/terminal/feature == \"off\"\n",
+            resolved(0),
+            on.display()
+        ),
+    );
+    let first: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&on).unwrap()).unwrap();
+    assert_eq!(first["agent"]["terminal"]["feature"], "on");
+    assert_eq!(first["agent"]["terminal"]["agents"][0]["state"], "ready");
+    assert!(row_ids(&first).iter().any(|r| r == "term:fake"), "the row appears with no restart");
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["agents"], serde_json::json!([]));
+    assert!(!row_ids(&st).iter().any(|r| r.starts_with("term:")), "gone again");
+}
+
+/// The settings file is rewritten from outside while the feature is off: no notice.
+#[test]
+fn a_settings_change_while_the_feature_is_off_raises_no_notice() {
+    let e = env_feature_off();
+    let new = serde_json::json!({
+        "ferrum.features.terminalAgents": false,
+        "ferrum.agent.defaultAgent": "codex",
+        "ferrum.agent.terminalAgents": [fake_agent(&e.fake_script), {"id": "other", "name": "Other CLI", "command": FAKE_TERM}],
+    });
+    let st = run(&e, &format!("settle\nwrite-file {} {new}\nwait-for 20000 /agent/welcome/chosen == true\nsettle\n", e.user.display()));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["counts"]["changedOutside"], 0);
+    assert_eq!(t["agents"], serde_json::json!([]));
+    assert!(!st["toasts"].as_array().unwrap().iter().any(|t| t["key"] == "agent.terminal.changedOutside"), "{}", st["toasts"]);
+}
+
+/// A custom ACP agent and a terminal agent with the same id are two agents ("x" and
+/// "term:x"); a custom ACP id that starts with "term:" is skipped; once the terminal agent is
+/// removed, "term:x" names nothing (never the ACP agent "x").
+#[test]
+fn a_terminal_agent_id_cannot_collide_with_a_builtin_or_acp_id() {
+    let custom = serde_json::json!({"ferrum.agent.customAgents": [
+        {"id": "x", "name": "Ex agent", "command": FAKE_TERM},
+        {"id": "term:y", "name": "Why agent", "command": FAKE_TERM}
+    ]});
+    let e = env_with(serde_json::json!([{"id": "x", "name": "Ex CLI", "command": FAKE_TERM}]), custom.clone());
+    let st = run(&e, &resolved(0));
+    let rows = row_ids(&st);
+    assert_eq!(rows.iter().filter(|r| *r == "x").count(), 1, "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| *r == "term:x").count(), 1, "{rows:?}");
+    assert!(!rows.iter().any(|r| r == "term:y" || r == "y"), "{rows:?}");
+    assert_eq!(st["agent"]["terminal"]["skippedCustom"][0]["id"], "term:y");
+    let names: Vec<&str> = st["agent"]["welcome"]["rows"].as_array().unwrap().iter().filter(|r| r["id"] == "term:x").filter_map(|r| r["name"].as_str()).collect();
+    assert_eq!(names, vec!["Ex CLI (terminal agent)"]);
+    // the terminal agent removed: "term:x" is no row and no choice, and "x" is still the ACP agent
+    let e2 = env_with(serde_json::json!([]), custom);
+    let st = run(&e2, "settle\n");
+    let rows = row_ids(&st);
+    assert!(!rows.iter().any(|r| r == "term:x"), "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| *r == "x").count(), 1, "{rows:?}");
+    assert!(!st["chat"]["available"].as_array().unwrap().iter().any(|a| a == "term:x"));
+    assert_eq!(st["agent"]["terminal"]["agents"], serde_json::json!([]));
+}
+
+#[test]
+fn a_change_of_the_settings_file_from_outside_is_noticed() {
+    let e = env();
+    let new = serde_json::json!({"ferrum.agent.terminalAgents": [fake_agent(&e.fake_script), {"id": "other", "name": "Other CLI", "command": FAKE_TERM}]});
+    let st = run(&e, &format!("{}write-file {} {new}\nwait-for 20000 /agent/terminal/counts/changedOutside == 1\n{}settle\n", resolved(0), e.user.display(), resolved(1)));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(t["counts"]["changedOutside"], 1);
+    assert_eq!(ids(&t["agents"]), vec!["fake".to_string(), "other".to_string()]);
+    let toast = st["toasts"].as_array().unwrap().iter().find(|t| t["key"] == "agent.terminal.changedOutside").expect("the notice");
+    assert_eq!(toast["message"], "Terminal agents in your settings changed outside Ferrum.");
+    assert_eq!(toast["sticky"], true);
+    assert_eq!(toast["buttons"], serde_json::json!(["Show"]));
+}
+
+/// The same change written by this window (`Settings::set_user`, through the test hook): no
+/// notice, also after the file's change event had time to arrive.
+#[test]
+fn ferrums_own_write_is_not_noticed() {
+    let e = env();
+    let value = serde_json::json!([fake_agent(&e.fake_script), {"id": "other", "name": "Other CLI", "command": FAKE_TERM}]);
+    let arg = serde_json::json!({"feature": "terminalAgents", "entry": "setUser", "value": value});
+    let st = run(&e, &format!("{}cmd workbench.test.featureEntry {arg}\nwait-for 20000 /agent/terminal/agents >= 2\n{}wait 1500\nsettle\n", resolved(0), resolved(1)));
+    let t = &st["agent"]["terminal"];
+    assert_eq!(ids(&t["agents"]), vec!["fake".to_string(), "other".to_string()]);
+    let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&e.user).unwrap()).unwrap();
+    assert_eq!(written["ferrum.agent.terminalAgents"][1]["id"], "other", "written to the user settings");
+    assert_eq!(t["counts"]["changedOutside"], 0);
+    assert!(!st["toasts"].as_array().unwrap().iter().any(|t| t["key"] == "agent.terminal.changedOutside"), "{}", st["toasts"]);
+}

@@ -139,6 +139,9 @@ pub struct Welcome {
 
 /// The state of `id`'s row (from what detection found; nothing is run here).
 pub fn row_state(wb: &Workbench, id: &str) -> RowState {
+    if super::termchat::is_terminal(id) {
+        return super::termchat::row_state(wb, id);
+    }
     match wb.agent.avail.get(id) {
         None | Some(Avail::Unknown) | Some(Avail::Detecting) => RowState::Checking,
         Some(Avail::Ready { .. }) => match wb.agent.unsupported.get(id) {
@@ -153,7 +156,8 @@ pub fn row_state(wb: &Workbench, id: &str) -> RowState {
 
 pub fn rows(wb: &Workbench) -> Vec<Row> {
     let host = super::host_label(wb);
-    wb.agent
+    let mut rows: Vec<Row> = wb
+        .agent
         .entries
         .iter()
         .map(|e| {
@@ -165,7 +169,10 @@ pub fn rows(wb: &Workbench) -> Vec<Row> {
             };
             Row { id: e.id.clone(), name: e.display_name.clone(), state, shown }
         })
-        .collect()
+        .collect();
+    // the terminal agents of the user settings after them (none while the feature is off)
+    rows.extend(super::termchat::rows(wb));
+    rows
 }
 
 /// The row Enter starts with when the list appears: the first Ready agent (the only one,
