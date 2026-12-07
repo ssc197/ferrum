@@ -686,6 +686,10 @@ pub struct TerminalStart {
     pub program: ferrum_platform::cli::Program,
     /// The agent host channel's folder (canonical): the working directory.
     pub cwd: PathBuf,
+    /// What the child never inherits from this server's own environment
+    /// (`terminal_agent::INHERITED_ENV_REMOVED`: every `FERRUM_` name in any case, the Vault
+    /// address among them), for `TerminalConfig::env_remove`.
+    pub env_remove: Vec<String>,
     /// The child's `PATH`: the login `PATH` without empty, relative and in-folder entries
     /// (`cli::sanitize_path`, the rule of every program Ferrum starts); never empty.
     pub path: String,
@@ -753,7 +757,8 @@ pub fn check_terminal_agent(hosts: &AgentHosts, o: &msg::OpenTerminal) -> Result
         return Err(refuse("refused: the login PATH has no absolute entry outside the folder"));
     };
     pass_gate(&sh, g).map_err(|m| (code::REFUSED, m))?;
-    Ok(TerminalStart { program, cwd: sh.root.clone(), path })
+    let env_remove = ferrum_agent::terminal_agent::INHERITED_ENV_REMOVED.iter().map(|n| n.to_string()).collect();
+    Ok(TerminalStart { program, cwd: sh.root.clone(), env_remove, path })
 }
 
 /// The refused environment of a terminal agent, as the

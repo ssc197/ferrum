@@ -115,6 +115,7 @@ impl TermSvc {
             args: o.args.clone(),
             cwd,
             env,
+            env_remove: Vec::new(),
             notify: o.notify,
             die_with_parent: false,
             cols: o.cols,
@@ -140,8 +141,10 @@ impl TermSvc {
         let info = std::iter::once(exec.clone()).chain(pre.iter().cloned()).collect::<Vec<_>>().join("\n");
         let mut args = pre;
         args.extend(o.args.iter().cloned());
+        // No `FERRUM_` name of the login environment or of this server's own reaches the
+        // program, in any case (the Vault address among them: no agent ever gets it).
         let login = crate::loginenv::vars();
-        let mut env: Vec<(String, String)> = login.iter().filter(|(k, _)| k != "PATH" && !o.env.iter().any(|(c, _)| c == k)).cloned().collect();
+        let mut env: Vec<(String, String)> = login.iter().filter(|(k, _)| k != "PATH" && !ferrum_agent::terminal_agent::removed_from_inherited(k) && !o.env.iter().any(|(c, _)| c == k)).cloned().collect();
         env.extend(o.env.iter().cloned());
         env.push(("PATH".into(), start.path));
         let cfg = TerminalConfig {
@@ -149,6 +152,7 @@ impl TermSvc {
             args,
             cwd: Some(start.cwd),
             env,
+            env_remove: start.env_remove,
             notify: o.notify,
             die_with_parent: true,
             cols: o.cols,

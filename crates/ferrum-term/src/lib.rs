@@ -61,6 +61,15 @@ pub struct TerminalConfig {
     /// Extra environment; applied after the defaults (`TERM`, `COLORTERM`,
     /// `TERM_PROGRAM`), so it can override them.
     pub env: Vec<(String, String)>,
+    /// Names removed from the environment the program inherits from this process (Unix). An
+    /// entry ending in `*` is a prefix; ASCII case is ignored either way. A name that `env`
+    /// (or the defaults) sets is kept. Non-empty, the program is started through this binary
+    /// ([`ENV_EXEC_ARG`], entered by [`ptywatch_main_if_requested`]), which removes the names
+    /// and then executes the program in its place (same pid, group and terminal; no shell).
+    /// So every binary that sets it must call [`ptywatch_main_if_requested`] first thing in
+    /// `main`, or [`Terminal::spawn`] fails. Windows: [`Terminal::spawn`] fails (not built
+    /// there yet: nothing starts without the removal). Default empty: nothing changes.
+    pub env_remove: Vec<String>,
     /// Report OSC 9 / 777 / 99 notifications ([`TermEvent::Notify`]) and OSC 9;4 progress
     /// ([`TermEvent::Progress`]), and coalesce titles (one pending, the newest, at most
     /// 4096 bytes; a [`Visibility::Hidden`] terminal wakes the UI for a title only while
@@ -153,6 +162,11 @@ pub struct LinkInfo {
 /// [`ptywatch_main_if_requested`]).
 pub const PTYWATCH_ARG: &str = "--ferrum-ptywatch";
 
+/// The argument that runs a binary as the [`TerminalConfig::env_remove`] step before the
+/// program (`<exe>` [`ENV_EXEC_ARG`] `<n> <name>... <k> <kept>... <program> <args>...`; see
+/// [`ptywatch_main_if_requested`]).
+pub const ENV_EXEC_ARG: &str = "--ferrum-env-exec";
+
 /// Call first thing in `main` (before any thread, configuration or argument parsing) of
 /// every binary that starts terminals with [`TerminalConfig::die_with_parent`]: when this
 /// process was started as such a watcher (`<exe>` [`PTYWATCH_ARG`] `<pid>`, with the two
@@ -161,11 +175,16 @@ pub const PTYWATCH_ARG: &str = "--ferrum-ptywatch";
 /// nothing. Test binaries that use the flag call it from an `.init_array` function (before
 /// the test harness parses its arguments). A binary that never called it cannot start a
 /// `die_with_parent` terminal: [`Terminal::spawn`] fails (its watcher would be that binary's
-/// own `main` run again).
+/// own `main` run again). The same holds for [`TerminalConfig::env_remove`]: started as
+/// `<exe>` [`ENV_EXEC_ARG`] ..., this process removes the names from its environment and
+/// executes the program in its place (never returns; status 2 for a malformed call, 127 when
+/// the program cannot be executed).
 pub fn ptywatch_main_if_requested() {
     let mut args = std::env::args_os();
-    if args.nth(1).is_some_and(|a| a == PTYWATCH_ARG) {
-        sys::ptywatch_main(args.next());
+    match args.nth(1) {
+        Some(a) if a == PTYWATCH_ARG => sys::ptywatch_main(args.next()),
+        Some(a) if a == ENV_EXEC_ARG => sys::env_exec_main(args),
+        _ => {}
     }
     PTYWATCH_ENTERED.store(true, Ordering::SeqCst);
 }
@@ -185,6 +204,7 @@ impl Default for TerminalConfig {
             args: Vec::new(),
             cwd: None,
             env: Vec::new(),
+            env_remove: Vec::new(),
             notify: false,
             die_with_parent: false,
             cols: 80,
@@ -329,6 +349,10 @@ impl Terminal {
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("TERM_PROGRAM".into(), "ferrum".into());
         env.extend(cfg.env);
+        let (shell, args) = match cfg.env_remove.is_empty() {
+            true => (shell, args),
+            false => sys::env_exec(shell, args, &cfg.env_remove, env.keys())?,
+        };
 
         let opts = sys::pty_options(shell, args, cfg.cwd, env)?;
         let (cols, rows) = clamp_dims(cfg.cols, cfg.rows);

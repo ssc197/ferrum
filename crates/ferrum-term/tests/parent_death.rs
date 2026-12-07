@@ -515,3 +515,32 @@ fn started_by_hand_the_watcher_does_nothing() {
         assert_eq!((out.as_str(), err.as_str()), ("", ""), "{args:?}");
     }
 }
+
+/// `TerminalConfig::env_remove`'s step before the program (this binary run with
+/// `ENV_EXEC_ARG`, entered through the same hook): every inherited name that matches a
+/// pattern (a trailing `*` a prefix, ASCII case ignored) is gone, a kept name and every other
+/// name stay, and the program runs in its place; a malformed call exits with status 2.
+#[test]
+fn the_env_exec_step_removes_inherited_names_and_keeps_the_rest() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([ENV_EXEC_ARG, "2", "ferrum_*", "home", "1", "FERRUM_KEEP", "/usr/bin/env"])
+        .env("FERRUM_VAULT_URL", "http://127.0.0.1:9/zq7canary-vault")
+        .env("ferrum_vault_url", "zq7canary-vault")
+        .env("Ferrum_Other", "zq7canary-other")
+        .env("FERRUM_KEEP", "kept")
+        .env("HOME", "/nowhere")
+        .env("OTHER_NAME", "stays")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let names: Vec<&str> = text.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k)).collect();
+    assert!(names.contains(&"FERRUM_KEEP") && names.contains(&"OTHER_NAME") && names.contains(&"PATH"), "{names:?}");
+    assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("home") || (n.to_ascii_uppercase().starts_with("FERRUM_") && *n != "FERRUM_KEEP")), "{names:?}");
+    assert!(!text.contains("zq7canary"));
+    for args in [vec![ENV_EXEC_ARG], vec![ENV_EXEC_ARG, "x"], vec![ENV_EXEC_ARG, "1", "FERRUM_*"], vec![ENV_EXEC_ARG, "0", "0"]] {
+        let s = Command::new(std::env::current_exe().unwrap()).args(&args).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(s.status.code(), Some(2), "{args:?}");
+    }
+}

@@ -188,6 +188,24 @@ pub fn valid_env_name(n: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
+/// What a terminal agent never inherits from the environment of the process that starts it
+/// (Ferrum or `ferrum-server`), as `ferrum_term::TerminalConfig::env_remove` takes it: every
+/// name that starts with `FERRUM_`, in any letter case. That covers the Vault's local address
+/// (`launchguard::VAULT_URL_VAR`, any case: the rule that no agent ever gets a Vault
+/// address or a key) and every other variable of Ferrum's own.
+/// The terminal-agent code sets no `FERRUM_` name itself on purpose, and a definition cannot
+/// (every `FERRUM_` name is refused). Every spawn of a terminal agent, local and remote, uses
+/// this list and [`removed_from_inherited`].
+pub const INHERITED_ENV_REMOVED: &[&str] = &["FERRUM_*"];
+
+/// `name` is one a terminal agent never inherits ([`INHERITED_ENV_REMOVED`]): it starts with
+/// `FERRUM_`, ASCII case ignored. For a list of variables the spawn passes on by itself (the
+/// server's captured login environment).
+pub fn removed_from_inherited(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"FERRUM_")
+}
+
 /// A bare program name or an absolute path (`/...`, `C:\...`, `C:/...`), and nothing the
 /// resolver would refuse later: no control character or `"` anywhere; in a bare name and in
 /// the last part of a drive path no `:` (a drive-relative path or an alternate data stream),
@@ -841,6 +859,20 @@ mod tests {
     use std::collections::HashSet;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    /// Every spelling of the Vault address, and every other `FERRUM_` name, is never
+    /// inherited; other names are.
+    #[test]
+    fn no_ferrum_name_is_inherited_by_a_terminal_agent() {
+        for n in ["FERRUM_VAULT_URL", "ferrum_vault_url", "Ferrum_Vault_Url", "FERRUM_STATE_DIR", "ferrum_x", "FERRUM_"] {
+            assert!(removed_from_inherited(n), "{n}");
+        }
+        assert!(crate::launchguard::is_vault_url_var(crate::launchguard::VAULT_URL_VAR.as_ref()) && removed_from_inherited(crate::launchguard::VAULT_URL_VAR));
+        for n in ["FERRUM", "FERRUMX", "XFERRUM_A", "PATH", "TERM_PROGRAM", ""] {
+            assert!(!removed_from_inherited(n), "{n}");
+        }
+        assert_eq!(INHERITED_ENV_REMOVED, &["FERRUM_*"]);
+    }
 
     fn base() -> Value {
         json!({"id": "gemini", "name": "Gemini CLI", "command": "gemini", "args": ["--yolo"], "resumeArgs": ["--resume"],

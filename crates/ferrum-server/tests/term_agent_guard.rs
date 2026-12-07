@@ -496,6 +496,31 @@ fn a_relative_path_entry_never_reaches_the_child() {
     t.finish();
 }
 
+/// No agent ever gets the Vault's address or a key. A server started with
+/// `FERRUM_VAULT_URL` (and the same name in other cases) and other `FERRUM_` names in its
+/// own environment starts a terminal agent whose environment has none of them, in any case
+/// the terminal-agent code sets no `FERRUM_` name itself.
+#[test]
+fn the_vault_address_is_never_inherited() {
+    let url = "http://127.0.0.1:9/zq7canary-vault";
+    let extra = [("FERRUM_VAULT_URL", url), ("ferrum_vault_url", url), ("Ferrum_Vault_Url", url), ("FERRUM_OTHER_SETTING", "zq7canary-other"), ("ferrum_lower", "zq7canary-lower")];
+    let t = setup_with(|_, _, bin| format!("{}:/usr/bin:/bin", bin.display()), &extra);
+    let out = t.base.join("out");
+    script(&t.bin.join("envdump"), &format!("env > {}.tmp; echo end >> {}.tmp; mv {}.tmp {}", out.display(), out.display(), out.display(), out.display()));
+    let h = host(&t, true);
+    let mut o = agent_open(&t, &h, "envdump", &[]);
+    o.env = vec![("NO_COLOR".into(), "1".into())];
+    run(&t, o).unwrap();
+    let env = read_when(&out);
+    let names: Vec<&str> = env.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k)).collect();
+    assert!(names.contains(&"NO_COLOR") && names.contains(&"PATH"), "the dump is the child's environment: {names:?}");
+    let ferrum: Vec<&&str> = names.iter().filter(|n| n.to_ascii_uppercase().starts_with("FERRUM_")).collect();
+    assert!(ferrum.is_empty(), "inherited FERRUM_ names reached the terminal agent: {ferrum:?}");
+    assert!(!env.contains("zq7canary"), "a FERRUM_ value reached the terminal agent");
+    drop(h);
+    t.finish();
+}
+
 /// An environment name that loads code or chooses which program runs (`policy::loader_env`,
 /// any case), a locale value with a path, and two names that differ only by case are
 /// refused by the server; the message names the variable and never holds its value.

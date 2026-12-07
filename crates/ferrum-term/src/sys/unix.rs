@@ -356,6 +356,65 @@ pub(crate) fn ptywatch_main(_pid_arg: Option<std::ffi::OsString>) -> ! {
     std::process::exit(2)
 }
 
+/// The program and arguments that start `shell` `args` through this binary's
+/// [`env_exec_main`] ([`crate::TerminalConfig::env_remove`]): `remove`, then the names in
+/// `keep` (what the spawn sets itself), then the program.
+pub(crate) fn env_exec<'a>(shell: String, args: Vec<String>, remove: &[String], keep: impl Iterator<Item = &'a String>) -> anyhow::Result<(String, Vec<String>)> {
+    if !crate::ptywatch_entered() {
+        anyhow::bail!("env_remove: this program does not call ferrum_term::ptywatch_main_if_requested first in main");
+    }
+    // Linux: resolved in the forked child, so it is this binary even if the file was replaced.
+    let exe = match cfg!(target_os = "linux") {
+        true => "/proc/self/exe".to_string(),
+        false => std::env::current_exe()?.into_os_string().into_string().map_err(|_| anyhow::anyhow!("env_remove: this program's path is not UTF-8"))?,
+    };
+    let keep: Vec<&String> = keep.collect();
+    let mut a = vec![crate::ENV_EXEC_ARG.to_string(), remove.len().to_string()];
+    a.extend(remove.iter().cloned());
+    a.push(keep.len().to_string());
+    a.extend(keep.into_iter().cloned());
+    a.push(shell);
+    a.extend(args);
+    Ok((exe, a))
+}
+
+/// `name` matches `pattern` of [`crate::TerminalConfig::env_remove`]: ASCII case ignored, a
+/// trailing `*` a prefix.
+pub(crate) fn env_name_matches(name: &[u8], pattern: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(p) => name.len() >= p.len() && name[..p.len()].eq_ignore_ascii_case(p.as_bytes()),
+        None => name.eq_ignore_ascii_case(pattern.as_bytes()),
+    }
+}
+
+/// `<exe>` [`crate::ENV_EXEC_ARG`] `<n> <pattern>... <k> <kept>... <program> <args>...`:
+/// every inherited name that matches a pattern and is not kept is left out of the
+/// environment, and the program is executed in this process's place (no shell, no `PATH`
+/// change). Status 2 for a malformed call, 127 when the program cannot be executed (the
+/// message names no variable and no value).
+pub(crate) fn env_exec_main(mut args: std::env::ArgsOs) -> ! {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    fn list(args: &mut std::env::ArgsOs) -> Option<Vec<std::ffi::OsString>> {
+        let n: usize = args.next()?.to_str()?.parse().ok()?;
+        (0..n).map(|_| args.next()).collect()
+    }
+    let Some(remove) = list(&mut args) else { std::process::exit(2) };
+    let Some(keep) = list(&mut args) else { std::process::exit(2) };
+    let Some(program) = args.next() else { std::process::exit(2) };
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(args);
+    for (name, _) in std::env::vars_os() {
+        let hit = remove.iter().any(|p| p.to_str().is_some_and(|p| env_name_matches(name.as_bytes(), p)));
+        if hit && !keep.contains(&name) {
+            cmd.env_remove(&name);
+        }
+    }
+    let e = cmd.exec();
+    eprintln!("ferrum: cannot start the program: {e}");
+    std::process::exit(127)
+}
+
 /// OSC 7 path bytes (percent-decoded) -> path.
 pub(crate) fn path_from_url_path(bytes: Vec<u8>) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
