@@ -1314,3 +1314,66 @@ fn eight_interrupted_reads_in_a_row_are_retried_and_a_ninth_is_not() {
     assert!(with(8).is_ok());
     assert_eq!(with(9), Err(Refusal::Malformed));
 }
+
+// ---- the proposal's route ----
+
+/// `/k/<token>/_propose` is taken alone (a query is kept, so the translator can refuse it with
+/// a sentence); the segment is no connection's name, and nothing else that starts with `_`, or
+/// has anything after the segment, is a target.
+#[test]
+fn the_propose_segment_is_taken_alone_and_is_no_connection_name() {
+    let t = token();
+    assert_eq!(ferrum_vault::propose::SEGMENT, "_propose");
+    for (target, query) in [(format!("/k/{t}/_propose"), None), (format!("/k/{t}/_propose?a=1"), Some("a=1")), (format!("/k/{t}/_propose?"), Some(""))] {
+        let g = split_target(&target).unwrap_or_else(|| panic!("{target}"));
+        assert_eq!(g.token, t);
+        assert_eq!((g.name, g.rest, g.raw_query), (Some("_propose"), None, query), "{target}");
+    }
+    for target in [
+        format!("/k/{t}/_propose/"),
+        format!("/k/{t}/_propose/x"),
+        format!("/k/{t}/_propose//"),
+        format!("/k/{t}/_x"),
+        format!("/k/{t}/_PROPOSE"),
+        format!("/k/{t}/_Propose"),
+        format!("/k/{t}/_propose_"),
+        format!("/k/{t}/_proposex"),
+        format!("/k/{t}/__propose"),
+        format!("/k/{t}/_"),
+        format!("/k/{t}/_propos"),
+        format!("/k/{t}/_propose%2F"),
+        format!("/k/{t}/x_propose"),
+        format!("/k/{t}//_propose"),
+        format!("/k/{}/_propose", &t[..42]),
+    ] {
+        assert!(split_target(&target).is_none(), "{target}");
+    }
+    // a connection's name never starts with `_`, so no key's name is the route
+    assert!(split_target(&format!("/k/{t}/propose")).is_some_and(|g| g.name == Some("propose") && g.rest.is_none()));
+    // the target's Debug output says lengths only
+    let with_query = format!("/k/{t}/_propose?{CANARY}");
+    let g = split_target(&with_query).unwrap();
+    assert!(!format!("{g:?}").contains(CANARY) && !format!("{g:?}").contains("_propose"));
+}
+
+/// The route's shape does not depend on the token: a wrong token splits as a right one, so only
+/// the listener's lookup decides, and it answers the one `404` it answers for every other
+/// target; a malformed route is the same `404`.
+#[test]
+fn a_wrong_token_with_the_propose_segment_gets_the_same_404() {
+    use ferrum_vault::endpoint::listener::not_found;
+    let right = token();
+    let wrong = "B".repeat(43);
+    let (ra, rb) = (format!("/k/{right}/_propose"), format!("/k/{wrong}/_propose"));
+    let a = split_target(&ra).unwrap();
+    let b = split_target(&rb).unwrap();
+    assert_eq!((a.name, a.rest, a.raw_query), (b.name, b.rest, b.raw_query));
+    assert_ne!(a.token, b.token);
+    // a bad target (the route with more after it) is refused before any token is looked at,
+    // with the very bytes a wrong token gets
+    assert!(split_target(&format!("/k/{wrong}/_propose/x")).is_none());
+    let r = not_found();
+    assert_eq!(r.status, 404);
+    assert_eq!(written(&r, false), written(&not_found(), false));
+    assert!(!text(&written(&r, false)).contains("_propose") && !text(&r.body).contains("propose"));
+}

@@ -1888,3 +1888,27 @@ fn a_grant_without_a_list_covers_nothing() {
     ok(f.fetch(get(TST, "/prompts")));
     assert_eq!(f.server.requests().len(), sent + 1);
 }
+
+/// A card of a key set up from a proposal
+/// carries its mark, copied from the template; a key the user added himself has none.
+#[test]
+fn a_card_of_a_proposed_key_carries_the_mark() {
+    let mark = json!({"agent": "claude-code", "on": "2026-12-07", "used": false});
+    let mut f = Fx::with(false, |o| {
+        let mut v = catalogs(o);
+        v["proposed"] = mark.clone();
+        v
+    });
+    let want = Some(model::Proposed { agent: model::Proposer::ClaudeCode, on: "2026-12-07".into(), used: false });
+    // a write, and a read that asks
+    let c = card(f.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
+    assert_eq!(c.proposed, want);
+    let c = card(f.fetch(get(TST, "/items")));
+    assert_eq!(c.proposed, want);
+    // the mark is the sealed copy's
+    assert_eq!(f.copy().templates.get("catalogs").and_then(|t| t.proposed.clone()), want);
+    drop(f);
+    let mut g = Fx::new();
+    let c = card(g.fetch(json!({"connection": TST, "method": "POST", "path": "/items"})));
+    assert_eq!(c.proposed, None);
+}

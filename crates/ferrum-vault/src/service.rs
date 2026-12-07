@@ -663,12 +663,22 @@ impl CallRecord {
     }
 }
 
-fn record_tool(t: &ToolCall) -> RecordTool {
+/// The record's tool; none for a proposal (it is never the service's: no record of it).
+fn record_tool(t: &ToolCall) -> Option<RecordTool> {
     match t {
-        ToolCall::List(_) => RecordTool::List,
-        ToolCall::Describe(_) => RecordTool::Describe,
-        ToolCall::Fetch(_) => RecordTool::Fetch,
+        ToolCall::List(_) => Some(RecordTool::List),
+        ToolCall::Describe(_) => Some(RecordTool::Describe),
+        ToolCall::Propose(_) => None,
+        ToolCall::Fetch(_) => Some(RecordTool::Fetch),
     }
+}
+
+/// The answer to a `HubCall` that holds a proposal: the app never
+/// sends one, so this is only the fail-closed arm; nothing is read or written for it.
+pub const PROPOSE_NOT_HANDLED: &str = "proposals are not handled by the vault";
+
+fn propose_refused() -> HubReply {
+    HubReply::Error { code: "bad_request".into(), message: PROPOSE_NOT_HANDLED.into() }
 }
 
 /// The user's answer on a request card.
@@ -714,6 +724,10 @@ pub struct CardFacts {
     pub treated_as_read: bool,
     /// "Ferrum adds the Basic credentials of catalogs/catalog/tst".
     pub auth_fact: String,
+    /// The template's mark when it was set up from an agent's proposal,
+    /// copied from the template the request was prepared with: the agent's kind, the
+    /// day and whether a request of the key was sent. None for a key the user added himself.
+    pub proposed: Option<model::Proposed>,
     /// The agent's words, as given and masked (the app reveals them).
     pub reason: Option<String>,
     /// A read that asks only because this instance was added after the folder's reads grant
@@ -1034,6 +1048,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         protected: p.protected,
         treated_as_read: read && p.method == "POST",
         auth_fact,
+        proposed: t.proposed.clone(),
         reason: a.reason.as_deref().map(mask),
         added_after_grant: added_after_grant && read && !p.protected,
         offer_reads_grant: read && !p.protected,
@@ -1781,10 +1796,15 @@ impl State {
             Command::ConfirmSettings { allow, seen } => done(self.confirm_settings(&seen, &allow)),
             Command::RestoreSettings { seen } => done(self.restore_settings(&seen)),
             Command::HubCall(call) => {
+                // a proposal never reaches the vault: answered before the call is
+                // looked at, with no record, nothing written
+                let Some(tool) = record_tool(&call.tool) else {
+                    return Some(Ok(Outcome::Hub(propose_refused())));
+                };
                 self.hub_record = None;
                 let r = self.hub_call(id, &call);
                 if let Some(reply) = &r {
-                    self.send_record(id, record_tool(&call.tool), reply);
+                    self.send_record(id, tool, reply);
                 }
                 r.map(|r| Ok(Outcome::Hub(r)))
             }
@@ -4204,7 +4224,7 @@ impl State {
         let strings: Vec<&str> = match &call.tool {
             ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
             ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
-            ToolCall::Fetch(_) => Vec::new(),
+            ToolCall::Propose(_) | ToolCall::Fetch(_) => Vec::new(),
         };
         if !strings.is_empty()
             && let Ok(engine) = self.engine()
@@ -4230,6 +4250,8 @@ impl State {
                 let doc = if on { self.document(&copy, &a.template) } else { None };
                 hub_tools::describe(&model, &folders, folder, doc.as_deref(), a)
             }
+            // answered before `hub_call` (fail closed if it ever arrives here)
+            ToolCall::Propose(_) => return Some(propose_refused()),
             ToolCall::Fetch(a) => return self.fetch(id, call, a, &copy, &model, &folders),
         };
         // Both answers run without a card and carry text the user typed (descriptions, notes,
@@ -4253,9 +4275,12 @@ impl State {
                         (a.template.as_deref().and_then(|t| model.template(t)).map(|t| t.name.clone()), n)
                     }
                     ToolCall::Describe(a) => (model.template(&a.template).map(|t| t.name.clone()), None),
-                    ToolCall::Fetch(_) => (None, None),
+                    ToolCall::Propose(_) | ToolCall::Fetch(_) => (None, None),
                 };
-                let mut record = CallRecord::bare(record_tool(&call.tool), connection.as_deref().unwrap_or(""));
+                let Some(tool) = record_tool(&call.tool) else {
+                    return Some(propose_refused());
+                };
+                let mut record = CallRecord::bare(tool, connection.as_deref().unwrap_or(""));
                 (record.masked, record.count) = (masked, count);
                 self.hub_record = Some(record);
                 Ok(v)

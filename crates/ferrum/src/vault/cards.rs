@@ -977,6 +977,7 @@ mod tests {
             protected: false,
             treated_as_read: false,
             auth_fact: "Ferrum adds the Basic credentials of catalogs/catalog/tst".into(),
+            proposed: None, // (the new CardFacts member proposed, before reason)
             reason: Some("make\u{202e} it".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,

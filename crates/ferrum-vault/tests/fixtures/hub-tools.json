@@ -162,6 +162,109 @@
      }
     }
    }
+  },
+  {
+   "name": "propose_connection",
+   "description": "Propose a new API key setup to the user: a name, the API's address and how the key is sent. Never include the key: the user checks the proposal in Ferrum and types the key there. You are not told whether it was shown or saved. Use it only when the user asks you to set up a key.",
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+   },
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "name",
+     "address",
+     "sent_as"
+    ],
+    "properties": {
+     "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "The name the user will say, like stage-azure"
+     },
+     "address": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "https://host[/prefix]: where every request of this key goes"
+     },
+     "sent_as": {
+      "type": "string",
+      "enum": [
+       "bearer",
+       "basic",
+       "basic_user",
+       "header",
+       "query"
+      ]
+     },
+     "header_name": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "With sent_as header"
+     },
+     "prefix": {
+      "type": "string",
+      "maxLength": 16,
+      "description": "With sent_as header: a word before the key, like Token"
+     },
+     "parameter_name": {
+      "type": "string",
+      "maxLength": 40,
+      "description": "With sent_as query"
+     },
+     "user_name": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "With sent_as basic: the plain user name"
+     },
+     "version_headers": {
+      "type": "object",
+      "maxProperties": 4,
+      "additionalProperties": {
+       "type": "string",
+       "maxLength": 32
+      },
+      "description": "Only headers named *-version (a date or a version number) or openai-beta"
+     },
+     "example": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "method",
+       "path"
+      ],
+      "properties": {
+       "method": {
+        "type": "string",
+        "enum": [
+         "GET",
+         "HEAD",
+         "POST",
+         "PUT",
+         "PATCH",
+         "DELETE"
+        ]
+       },
+       "path": {
+        "type": "string",
+        "maxLength": 120
+       },
+       "query_names": {
+        "type": "array",
+        "maxItems": 8,
+        "items": {
+         "type": "string",
+         "maxLength": 32
+        }
+       }
+      }
+     }
+    }
+   }
   }
  ]
 }

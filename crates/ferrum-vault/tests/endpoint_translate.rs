@@ -971,3 +971,177 @@ fn the_not_sent_fact_shows_at_most_eight_names_and_the_count() {
     let few: Vec<String> = hostile.iter().take(8).cloned().collect();
     assert_eq!(not_sent(&few), few);
 }
+
+// ---------------------------------------------------------------- the route
+
+use ferrum_vault::propose::{self, Refused};
+
+const PROPOSAL: &str = r#"{"name":"stage-azure","address":"https://api.example.com/public/v1","sent_as":"header","header_name":"api-key","version_headers":{"api-version":"2024-02-01"},"example":{"method":"GET","path":"/runs","query_names":["changed_since","limit"]}}"#;
+
+/// What curl sends with `-H 'Content-Type: application/json' --data-binary @file`.
+fn curl_headers() -> Vec<(String, String)> {
+    h(&[("Host", "127.0.0.1:49731"), ("User-Agent", "curl/8.5.0"), ("Accept", "*/*"), ("Content-Type", "application/json"), ("Content-Length", "200")])
+}
+
+fn propose_call(method: Method, query: Option<&str>, headers: &[(String, String)], body: Option<&str>) -> Result<ToolCall, Response> {
+    to_call(method, Some(propose::SEGMENT), None, query, headers, body.map(str::to_string))
+}
+
+/// The route's answer is always a proposal call: never `Err(Response)` (which the app would
+/// record as a `fetch`).
+fn refusal_on_route(call: Result<ToolCall, Response>) -> Refused {
+    match call {
+        Ok(ToolCall::Propose(Err(r))) => r,
+        Ok(ToolCall::Propose(Ok(_))) => panic!("taken, expected a refused proposal"),
+        Ok(other) => panic!("not a proposal: {other:?}"),
+        Err(r) => panic!("a route refusal must be a refused proposal, not a response: {r:?}"),
+    }
+}
+
+#[test]
+fn the_propose_address_takes_one_json_object_by_post() {
+    let call = propose_call(Method::Post, None, &curl_headers(), Some(PROPOSAL));
+    let expected = propose::check(serde_json::from_str::<Value>(PROPOSAL).unwrap().as_object().unwrap()).expect("the fixture is checked");
+    match call {
+        Ok(ToolCall::Propose(Ok(c))) => assert_eq!(*c, expected),
+        other => panic!("a checked proposal: {other:?}"),
+    }
+    // Content-Type with parameters, any case; Accept of any kind; the consumed headers
+    for ct in ["application/json; charset=utf-8", "Application/JSON", "application/json;charset=UTF-8"] {
+        let hs = h(&[("host", "127.0.0.1:1"), ("content-type", ct), ("accept", "application/json"), ("content-length", "9"), ("expect", "100-continue"), ("accept-encoding", "gzip"), ("connection", "close"), ("user-agent", "x")]);
+        assert!(matches!(propose_call(Method::Post, None, &hs, Some(PROPOSAL)), Ok(ToolCall::Propose(Ok(_)))), "{ct}");
+    }
+    // the check runs on the body: a proposal it refuses is refused with its own reason
+    let bad = PROPOSAL.replace("stage-azure", "Stage Azure");
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &curl_headers(), Some(&bad))), Refused::Name);
+}
+
+#[test]
+fn the_propose_address_refuses_get_a_query_and_another_content_type() {
+    for m in [Method::Get, Method::Head, Method::Put, Method::Patch, Method::Delete] {
+        assert_eq!(refusal_on_route(propose_call(m, None, &curl_headers(), Some(PROPOSAL))), Refused::Method, "{m:?}");
+        assert_eq!(refusal_on_route(propose_call(m, None, &[], None)), Refused::Method, "{m:?}");
+    }
+    for q in ["", "a=1", "name=stage-azure", CANARY] {
+        assert_eq!(refusal_on_route(propose_call(Method::Post, Some(q), &curl_headers(), Some(PROPOSAL))), Refused::Query, "{q:?}");
+    }
+    for ct in ["application/x-www-form-urlencoded", "text/plain", "application/jsonx", "application/json-patch+json", "multipart/form-data; boundary=x", "", "json"] {
+        let hs = h(&[("Content-Type", ct)]);
+        assert_eq!(refusal_on_route(propose_call(Method::Post, None, &hs, Some(PROPOSAL))), Refused::Headers, "{ct:?}");
+    }
+    // without a Content-Type, and with two
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &h(&[("Accept", "*/*")]), Some(PROPOSAL))), Refused::Headers);
+    let two = h(&[("Content-Type", "application/json"), ("content-type", "application/json")]);
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &two, Some(PROPOSAL))), Refused::Headers);
+    // their answers: the codes (405, 400, 400)
+    assert_eq!((Refused::Method.code(), Refused::Query.code(), Refused::Headers.code()), ("not_allowed", "bad_request", "bad_header"));
+}
+
+#[test]
+fn the_propose_address_refuses_every_header_it_does_not_name() {
+    for (name, value) in [("Authorization", "Bearer x"), ("Cookie", "a=b"), ("X-Api-Key", "k"), ("api-key", "k"), ("Origin", "x"), ("X-Forwarded-For", "1"), ("Ferrum-Vault", "x"), ("Accept-Language", "en"), (CANARY, CANARY)] {
+        let mut hs = curl_headers();
+        hs.push((name.to_string(), value.to_string()));
+        let call = propose_call(Method::Post, None, &hs, Some(PROPOSAL));
+        assert_eq!(refusal_on_route(call.clone()), Refused::Headers, "{name}");
+        // nothing dropped silently, and nothing of it is kept
+        assert!(!format!("{call:?}").contains(CANARY));
+    }
+    // the named ones pass, in any case
+    let named = h(&[("HOST", "x"), ("CONTENT-LENGTH", "1"), ("Connection", "close"), ("Expect", "100-continue"), ("User-Agent", "u"), ("Accept-Encoding", "br"), ("TE", "trailers"), ("Upgrade", "x"), ("Keep-Alive", "1"), ("ACCEPT", "*/*"), ("CONTENT-TYPE", "application/json")]);
+    assert!(matches!(propose_call(Method::Post, None, &named, Some(PROPOSAL)), Ok(ToolCall::Propose(Ok(_)))));
+}
+
+#[test]
+fn a_body_over_4_kib_or_no_json_object_is_a_refused_proposal() {
+    // over 4 KiB as received (white space counts)
+    let padded = format!("{PROPOSAL}{}", " ".repeat(propose::MAX_ARGS_BYTES + 1 - PROPOSAL.len()));
+    assert_eq!(padded.len(), propose::MAX_ARGS_BYTES + 1);
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &curl_headers(), Some(&padded))), Refused::TooLarge);
+    let exact = format!("{PROPOSAL}{}", " ".repeat(propose::MAX_ARGS_BYTES - PROPOSAL.len()));
+    assert!(matches!(propose_call(Method::Post, None, &curl_headers(), Some(&exact)), Ok(ToolCall::Propose(Ok(_)))));
+    let huge = "x".repeat(1 << 20);
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &curl_headers(), Some(&huge))), Refused::TooLarge);
+    // no body, and bodies that are no JSON object
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &curl_headers(), None)), Refused::Body);
+    for body in ["", "[]", "\"stage-azure\"", "5", "null", "{", "{\"name\": \"a\"} {}", "name=stage-azure", &format!("{{\"{CANARY}\": }}")] {
+        let call = propose_call(Method::Post, None, &curl_headers(), Some(body));
+        assert_eq!(refusal_on_route(call.clone()), Refused::Body, "{body:?}");
+        assert!(!format!("{call:?}").contains(CANARY));
+    }
+    // an object nested deeper than the parser takes is no JSON object either
+    let deep = format!("{}{{}}{}", "{\"a\":".repeat(200), "}".repeat(200));
+    assert!(deep.len() <= propose::MAX_ARGS_BYTES);
+    assert_eq!(refusal_on_route(propose_call(Method::Post, None, &curl_headers(), Some(&deep))), Refused::Body);
+}
+
+#[test]
+fn the_propose_segment_is_never_a_describe_call() {
+    // whatever the method, query, headers and body: a proposal call, never a describe of a
+    // connection named `_propose`, never a list, a fetch or a response
+    let bodies = [None, Some(PROPOSAL), Some("{}"), Some("x")];
+    let queries = [None, Some(""), Some("a=1")];
+    let headers = [Vec::new(), curl_headers(), h(&[("Authorization", "x")])];
+    for m in ALL_METHODS {
+        for q in queries {
+            for hs in &headers {
+                for b in bodies {
+                    match propose_call(m, q, hs, b) {
+                        Ok(ToolCall::Propose(_)) => {}
+                        other => panic!("{m:?} {q:?} {b:?}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+    // the plain GET of the route, as an index address would be
+    assert_eq!(refusal_on_route(to_call(Method::Get, Some(propose::SEGMENT), None, None, &[], None)), Refused::Method);
+    // with a rest (the reader never gives one): still a refused proposal
+    assert!(matches!(to_call(Method::Post, Some(propose::SEGMENT), Some("/x"), None, &curl_headers(), Some(PROPOSAL.into())), Ok(ToolCall::Propose(Err(_)))));
+    // a connection's name is still described
+    assert!(matches!(to_call(Method::Get, Some("propose"), None, None, &[], None), Ok(ToolCall::Describe(_))));
+}
+
+#[test]
+fn the_taken_answer_becomes_200_and_a_refusal_its_status() {
+    // the app's answer to a taken proposal: `{"proposal": "taken", "message": TAKEN}`
+    let taken = json!({"proposal": "taken", "message": propose::TAKEN});
+    let r = of_rpc(&answer(&taken), false);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.content_type.as_deref(), Some("application/json"));
+    assert!(r.extra.is_empty(), "{:?}", r.extra);
+    assert_eq!(serde_json::from_slice::<Value>(&r.body).unwrap(), taken);
+    // each refusal: its code's status and its own fixed sentence (none holds the proposal)
+    let all = [
+        Refused::TooLarge,
+        Refused::Members,
+        Refused::HoldsKey,
+        Refused::LooksLong,
+        Refused::Name,
+        Refused::Address,
+        Refused::Host,
+        Refused::CatcherHost,
+        Refused::SentAs,
+        Refused::VersionHeaders,
+        Refused::Example,
+        Refused::Unreadable,
+        Refused::Method,
+        Refused::Query,
+        Refused::Headers,
+        Refused::Body,
+        Refused::TurnedOff,
+    ];
+    for why in all {
+        let r = of_rpc(&tool_error(&json!(3), why.code(), why.sentence()), false);
+        let (code, message) = refused(&r);
+        assert_eq!(code, why.code(), "{why:?}");
+        assert_eq!(message, why.sentence(), "{why:?}");
+    }
+    assert_eq!(of_rpc(&tool_error(&json!(3), Refused::Method.code(), Refused::Method.sentence()), false).status, 405);
+    assert_eq!(of_rpc(&tool_error(&json!(3), Refused::Headers.code(), Refused::Headers.sentence()), false).status, 400);
+    assert_eq!(of_rpc(&tool_error(&json!(3), Refused::TooLarge.code(), Refused::TooLarge.sentence()), false).status, 413);
+    assert_eq!(of_rpc(&tool_error(&json!(3), Refused::TurnedOff.code(), Refused::TurnedOff.sentence()), false).status, 403);
+    // a sentence that only starts like one of them is not passed
+    let r = of_rpc(&tool_error(&json!(3), "bad_request", &format!("{} {CANARY}", Refused::Name.sentence())), false);
+    assert!(!refused(&r).1.contains(CANARY));
+}

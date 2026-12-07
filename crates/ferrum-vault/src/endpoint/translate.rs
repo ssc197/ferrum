@@ -15,6 +15,8 @@
 //! * Nothing of the request is put in a refusal, and a refusal from the service says only its
 //!   code's fixed sentence (or one of the service's fixed public sentences): a service message
 //!   can quote the agent's text (a header or parameter name, a connection name).
+//! * The proposal's route (`/_propose`) is the one place a request rule
+//!   lives here ([`to_call`]): every refusal of it is a refused proposal, never a response.
 //! * Of the service's answer only a fixed list of headers is passed (without
 //!   `content-length`); never a service header named `Ferrum-*`, so `Ferrum-Vault: refused` and
 //!   `Ferrum-Dropped` are always Ferrum's own.
@@ -30,6 +32,7 @@ use super::http::{Method, Response};
 use crate::engine::RESPONSE_TOO_LARGE;
 use crate::engine::request::{AgentRequest, MAX_RESPONSE_BYTES};
 use crate::hub::{DescribeArgs, FetchArgs, ListArgs, ToolCall};
+use crate::propose::{self, Refused};
 
 /// The answer to a tool message of any shape Ferrum does not know: `502` `connection_lost`.
 const UNREADABLE: &str = "Ferrum could not read its own answer; nothing can be said about the request";
@@ -96,9 +99,14 @@ const PASSED: [&str; 24] = [
 /// rest → `describe_connection`; both `GET` only, without a query or a body. A rest →
 /// `fetch` of the connection `name` (resolved by the service, never here), `path` the rest
 /// untouched, the query decoded once, every header as received, the body as
-/// `body_text`, lenient headers. The JSON-RPC id is not made here: the caller binds the call
-/// to an id of its own.
+/// `body_text`, lenient headers. The name [`propose::SEGMENT`] is the proposal's route
+/// ([`to_proposal`]): always a `propose_connection` call, never `Err`. The JSON-RPC id is not
+/// made here: the caller binds the call to an id of its own.
 pub fn to_call(method: Method, name: Option<&str>, rest: Option<&str>, raw_query: Option<&str>, headers: &[(String, String)], body: Option<String>) -> Result<ToolCall, Response> {
+    // before the index addresses: else the segment would be described as a connection's name
+    if name == Some(propose::SEGMENT) {
+        return Ok(ToolCall::Propose(to_proposal(method, rest, raw_query, headers, body.as_deref()).map(Box::new)));
+    }
     let Some(rest) = rest else {
         if method != Method::Get {
             return Err(refusal("not_allowed", INDEX_GET_ONLY));
@@ -136,6 +144,55 @@ pub fn to_call(method: Method, name: Option<&str>, rest: Option<&str>, raw_query
         },
         reason: None,
     })))
+}
+
+/// The headers the proposal's route takes besides the [`CONSUMED`] ones.
+const PROPOSE_HEADERS: [&str; 2] = ["content-type", "accept"];
+
+/// `POST /k/<token>/_propose`: one JSON object by `POST`, no query, no
+/// header but the consumed ones, `Content-Type: application/json` (parameters allowed) and
+/// `Accept`, at most [`propose::MAX_ARGS_BYTES`] as received; then [`propose::check`]. Each
+/// refusal of the request itself is a refused proposal, never a response, so the
+/// app counts it and makes no `fetch` record of it. This route drops nothing silently.
+fn to_proposal(method: Method, rest: Option<&str>, raw_query: Option<&str>, headers: &[(String, String)], body: Option<&str>) -> Result<propose::Checked, Refused> {
+    if method != Method::Post {
+        return Err(Refused::Method);
+    }
+    // the reader never gives the segment a rest; a caller that does is refused (fail closed)
+    if rest.is_some() {
+        return Err(Refused::Unreadable);
+    }
+    if raw_query.is_some() {
+        return Err(Refused::Query);
+    }
+    let mut json = 0usize;
+    for (n, v) in headers {
+        let n = n.to_ascii_lowercase();
+        if CONSUMED.contains(&n.as_str()) || n == "accept" {
+            continue;
+        }
+        if !PROPOSE_HEADERS.contains(&n.as_str()) {
+            return Err(Refused::Headers);
+        }
+        let media = v.split(';').next().unwrap_or("").trim();
+        if !media.eq_ignore_ascii_case("application/json") {
+            return Err(Refused::Headers);
+        }
+        json = json.saturating_add(1);
+    }
+    if json != 1 {
+        return Err(Refused::Headers);
+    }
+    let Some(body) = body else {
+        return Err(Refused::Body);
+    };
+    if body.len() > propose::MAX_ARGS_BYTES {
+        return Err(Refused::TooLarge);
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(args)) => propose::check(&args),
+        _ => Err(Refused::Body),
+    }
 }
 
 /// The raw query (after `?`) as the `fetch` tool's `query`: split on `&`; an empty
@@ -243,6 +300,9 @@ fn sentence(code: &str, message: &str) -> &'static str {
     if let Some(s) = PASSED_SENTENCES.iter().find(|s| **s == message) {
         return s;
     }
+    if let Some(r) = PROPOSE_REFUSALS.iter().find(|r| r.sentence() == message) {
+        return r.sentence();
+    }
     match code {
         "denied" => "Ferrum refused this request; nothing was sent",
         "off_in_this_folder" => "that connection is not turned on for this folder; nothing was sent",
@@ -298,6 +358,28 @@ const PASSED_SENTENCES: [&str; 23] = [
     crate::hub::DOOR_SENTENCES[7],
     crate::hub::DOOR_SENTENCES[8],
     crate::hub::DOOR_SENTENCES[9],
+];
+
+/// Every refusal of a proposal: its sentence is fixed and holds nothing
+/// of the proposal, so the address passes it as the tool does.
+const PROPOSE_REFUSALS: [Refused; 17] = [
+    Refused::TooLarge,
+    Refused::Members,
+    Refused::HoldsKey,
+    Refused::LooksLong,
+    Refused::Name,
+    Refused::Address,
+    Refused::Host,
+    Refused::CatcherHost,
+    Refused::SentAs,
+    Refused::VersionHeaders,
+    Refused::Example,
+    Refused::Unreadable,
+    Refused::Method,
+    Refused::Query,
+    Refused::Headers,
+    Refused::Body,
+    Refused::TurnedOff,
 ];
 
 /// `service::ONE_ENVIRONMENT_ONLY` (`{name}` first), whatever the name.

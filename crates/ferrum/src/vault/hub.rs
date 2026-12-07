@@ -98,7 +98,8 @@ pub fn hub_server() -> HubServer {
     HubServer {
         name: vhub::SERVER_NAME.to_string(),
         tools: vhub::tools_list(),
-        instructions: vhub::INSTRUCTIONS.to_string(),
+        // as `initialize_result` serves them (the propose sentence after the instructions)
+        instructions: init["instructions"].as_str().unwrap_or(vhub::INSTRUCTIONS).to_string(),
         versions: vhub::PROTOCOL_VERSIONS.iter().map(|v| v.to_string()).collect(),
         server_version: init["serverInfo"]["version"].as_str().unwrap_or_default().to_string(),
     }
@@ -232,11 +233,13 @@ enum Tool {
 }
 
 impl Tool {
-    fn of(c: &ToolCall) -> Tool {
+    /// None for a proposal: it is no service call and owes no record.
+    fn of(c: &ToolCall) -> Option<Tool> {
         match c {
-            ToolCall::List(_) => Tool::List,
-            ToolCall::Describe(_) => Tool::Describe,
-            ToolCall::Fetch(_) => Tool::Fetch,
+            ToolCall::List(_) => Some(Tool::List),
+            ToolCall::Describe(_) => Some(Tool::Describe),
+            ToolCall::Propose(_) => None,
+            ToolCall::Fetch(_) => Some(Tool::Fetch),
         }
     }
 
@@ -1105,9 +1108,12 @@ pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &s
         return on_local_request(wb, conn, req, session, held, turn, server, message);
     }
     let route = vhub::route(&message);
-    // a tool call: its record is owed from here (a refusal below is the app's answer)
-    if let Route::Call { call, .. } = &route {
-        owe_record(wb, conn, req, session, turn.0, tool_use, Tool::of(call));
+    // a tool call: its record is owed from here (a refusal below is the app's answer); a
+    // proposal owes none
+    if let Route::Call { call, .. } = &route
+        && let Some(tool) = Tool::of(call)
+    {
+        owe_record(wb, conn, req, session, turn.0, tool_use, tool);
     }
     let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
     if let Some(why) = refusal(wb, conn, server, Door::Sdk).or(ended.then_some(CHAT_ENDED)) {
@@ -1123,12 +1129,19 @@ pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &s
         Route::Notification(_) | Route::Ignore => {
             answer(wb, conn, req, json!({"jsonrpc": "2.0", "result": {}, "id": 0}));
         }
+        // after the door, never to the service
+        Route::Call { id, call: ToolCall::Propose(_) } => {
+            answer(wb, conn, req, vhub::tool_error(&id, "bad_request", PROPOSALS_NOT_YET));
+        }
         Route::Call { id, call } => {
             let arrived = wb.clock.now();
             call_service(wb, conn, req, session, held, arrived, turn, id, call, false)
         }
     }
 }
+
+/// The answer to a proposal until the app takes them.
+const PROPOSALS_NOT_YET: &str = "proposals are not available yet";
 
 /// A local call: the call the endpoint translated, never anything
 /// of the runtime's minimal message but its id (the endpoint's own counter). Its record is owed
@@ -1151,6 +1164,12 @@ fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
         answer(wb, conn, req, vhub::tool_error(&id, "denied", why));
         return;
     }
+    // a proposal (its route's own refusals included): after the door, before any record and
+    // never to the service
+    if let Ok(ToolCall::Propose(_)) = &call {
+        answer(wb, conn, req, vhub::tool_error(&id, "bad_request", PROPOSALS_NOT_YET));
+        return;
+    }
     let call = match call {
         Ok(c) => c,
         Err(refusal) => {
@@ -1165,7 +1184,9 @@ fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str
             return;
         }
     };
-    owe_record(wb, conn, req, session, turn.0, None, Tool::of(&call));
+    if let Some(tool) = Tool::of(&call) {
+        owe_record(wb, conn, req, session, turn.0, None, tool);
+    }
     let arrived = wb.clock.now();
     call_service(wb, conn, req, session, held, arrived, turn, id, call, true)
 }
@@ -1198,7 +1219,11 @@ pub const TURN_LIMIT: u32 = 200;
 /// a call the turn's limit held keeps its first time).
 #[allow(clippy::too_many_arguments)]
 fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, arrived: Duration, turn: TurnId, id: Value, call: ToolCall, local: bool) {
-    let tool = Tool::of(&call);
+    // a proposal never reaches the service (fail closed: no `HubCall` is built for one)
+    let Some(tool) = Tool::of(&call) else {
+        answer(wb, conn, req, vhub::tool_error(&id, "bad_request", PROPOSALS_NOT_YET));
+        return;
+    };
     // the key taken when the connection started (`started`), never the agent's; none in a
     // scratch folder
     // (a Codex connection's from when it started with the address)
@@ -2315,6 +2340,7 @@ mod tests {
             protected: false,
             treated_as_read: false,
             auth_fact: "zz-card-auth".into(),
+            proposed: None, // (the new CardFacts member proposed, before reason)
             reason: Some("zz-card-reason".into()),
             added_after_grant: false, // (the new CardFacts member added_after_grant, before offer_reads_grant)
             offer_reads_grant: false,
