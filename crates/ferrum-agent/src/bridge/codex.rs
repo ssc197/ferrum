@@ -10,9 +10,13 @@
 //! * `session/new` -> `account/read` (signed out -> ACP auth-required, "run `codex
 //!   login`") -> `thread/start {cwd, approvalPolicy, sandbox, approvalsReviewer: user}`;
 //!   the ACP session id is the thread id. Three modes ([`Mode`]); never full access.
-//!   The `systemPrompt` append of `session/new` is
-//!   Codex's `developerInstructions` ([`developer_instructions`]); `session/resume` sends none
-//!   (`thread/resume`'s schema is not in the fixtures). Nothing is a config override, and the
+//!   The `systemPrompt` append of `session/new` is Codex's `developerInstructions`
+//!   ([`developer_instructions`]): the Vault note and, when Codex is
+//!   the inline agent, the inline-edit note (`crate::inline_edit::SYSTEM_NOTE`). The buffer
+//!   note never comes: the registry's Codex entry has `uses_client_fs: false`, pinned by
+//!   `the_registry_s_codex_entry_gets_no_buffer_note` (`tests/codex_bridge.rs`).
+//!   `session/resume` sends none (`thread/resume`'s schema is not in the fixtures; pinned by
+//!   `a_resumed_chat_gets_no_note`). Nothing is a config override, and the
 //!   chat's variables (`_meta.ferrum.vaultEnv`) are never sent: Codex's one process gets
 //!   `FERRUM_VAULT_URL` from the connection's spawn, never inherited
 //!   ([`crate::transport::spawn_local`]).
@@ -2099,7 +2103,12 @@ fn developer_instructions(params: &Value) -> Option<String> {
     }
     let blocks = sp.get("content")?.as_array()?;
     let text = blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text")).filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
-    (!text.trim().is_empty() && text.len() <= MAX_INSTRUCTIONS).then_some(text)
+    if text.len() > MAX_INSTRUCTIONS {
+        // the length only, never the text
+        log::debug!("codex: a system prompt note of {} bytes is over {MAX_INSTRUCTIONS} and is not sent", text.len());
+        return None;
+    }
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// `session/new` / `session/resume` `_meta.ferrum.projectSkills` (the app's folder switch).

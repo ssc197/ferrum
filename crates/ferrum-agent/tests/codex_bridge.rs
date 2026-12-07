@@ -882,3 +882,41 @@ fn the_fake_codex_calls_the_address_in_its_environment() {
     let transcript = format!("{:?}", h.rt.session(&sid).unwrap().transcript);
     assert!(!transcript.contains("zq7leak") && !transcript.contains("127.0.0.1"), "{transcript}");
 }
+
+/// A chat continued from History (`session/resume` -> `thread/resume`) gets no note, though
+/// the runtime sends a `systemPrompt` append on resume too: `thread/resume`'s schema is not in
+/// the fixtures.
+#[test]
+fn a_resumed_chat_gets_no_note() {
+    let mut h = start_cfg(history_script(), |c| c.session_env = true); // the buffer note too
+    h.ready();
+    let cwd = h.root.to_string_lossy().into_owned();
+    let t = ferrum_agent::history::Transcript::from_json(&ext(&mut h, json!({"op": "read", "sessionId": OLD, "cwd": cwd})).unwrap());
+    let prior = ferrum_agent::runtime::SessionState::restored(OLD, &h.root, Some("old question"), &t.items, 1 << 20);
+    let root = h.root.clone();
+    let extras = SessionExtras { id: 9, env: vec![], note: Some(VAULT_NOTE_SLICE_1.into()) };
+    h.rt.resume_session_with(&root, Purpose::Chat, prior, Some(extras)).unwrap();
+    match h.until("resumed", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
+        RuntimeEvent::SessionReady { session, extras } => assert_eq!((session.as_str(), extras), (OLD, Some(9))),
+        e => panic!("{e:?}"),
+    }
+    let log = native_log(&h);
+    let rs = log.iter().find(|v| v["method"] == "thread/resume").expect("thread/resume sent");
+    assert!(rs["params"].get("developerInstructions").is_none() && rs["params"].get("baseInstructions").is_none(), "{rs}");
+    assert!(!log.iter().any(|v| v.to_string().contains("FERRUM_VAULT_URL")), "the note is nowhere on Codex's wire");
+}
+
+/// The registry's Codex entry does not use the client's file system, so the runtime never sends
+/// it the buffer note (Codex writes files itself): the only notes Codex gets are the chat's
+/// extras and the inline-edit note.
+#[test]
+fn the_registry_s_codex_entry_gets_no_buffer_note() {
+    let e = ferrum_agent::registry::builtin().into_iter().find(|e| e.id == "codex").expect("the Codex entry");
+    assert!(!e.quirks.uses_client_fs);
+    let mut h = start_cfg(json!({"turns": [[{"text": "one"}]]}), |c| c.uses_client_fs = e.quirks.uses_client_fs);
+    let sid = h.session();
+    h.rt.prompt(&sid, "hi").unwrap();
+    h.turn_end();
+    let ts = native_log(&h).into_iter().find(|v| v["method"] == "thread/start").unwrap();
+    assert!(ts["params"].get("developerInstructions").is_none(), "{ts}");
+}
