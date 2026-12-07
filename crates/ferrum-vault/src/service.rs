@@ -41,7 +41,7 @@ use crate::openapi::{self, OpenApiError, Reduced};
 use crate::seal::{self, Drift, Sealed, SealedInstance, UNREADABLE_ROW, sealable};
 use crate::secret::{Bound, SecretId, SecretSource, SecretValue, check_secret_value};
 use crate::store::{CONNECTIONS_FILE, VaultDir, FOLDERS_FILE, StoreError};
-use crate::vault_file::{Change, KdfParams, KeyKind, LegacyKey, NewKey, Unlock, VAULT_FILE, VaultFile, VaultFileError};
+use crate::vault_file::{self, Change, KdfParams, KeyKind, LegacyKey, NewKey, Switched, Unlock, VAULT_FILE, VaultFile, VaultFileError};
 use serde_json::Value;
 
 /// Called by the service thread after it pushed events.
@@ -55,6 +55,10 @@ pub struct ServiceConfig {
     pub clock: Arc<dyn Clock>,
     /// The cost of a new passphrase's key derivation.
     pub kdf: KdfParams,
+    /// The passphrase switch is offered here: false where it is not (macOS
+    /// in v1), and `RequirePassphrase`, `StopRequiringPassphrase`, `RemoveLeftoverKey` and
+    /// `AcceptKeyStoreVault` refuse.
+    pub protection_switch: bool,
     /// For the engine: trust the OS certificate store.
     pub os_roots: bool,
     /// For the engine's `User-Agent`.
@@ -104,6 +108,13 @@ pub struct Snapshot {
     /// A vault made by Start Over in another window waits for the user's Unlock (the vault is
     /// `Locked` meanwhile; Unlock opens it, nothing else does). False again once it is open.
     pub elsewhere: bool,
+    /// The vault was a passphrase vault in this run and the file is now a key-store vault this
+    /// service did not write ([`FORM_CHANGED`]): nothing opens it until the user's
+    /// [`Command::AcceptKeyStoreVault`].
+    pub form_changed: bool,
+    /// The open vault's last settle answered `Kept`: why, in words with no value (an old key's
+    /// keyring entry is still there). None while locked.
+    pub key_leftover: Option<String>,
     /// References (as text) that have a previous value to restore. Empty while the vault is not open.
     pub previous: BTreeSet<String>,
     /// Every difference between the files and the sealed copy (`seal::drift`), for the
@@ -142,6 +153,14 @@ pub enum Command {
     Unlock { passphrase: SecretValue },
     Lock,
     ChangePassphrase { old: SecretValue, new: SecretValue },
+    /// Leave the OS store. The vault must be a key-store vault; it is opened from the store here, not explicitly.
+    RequirePassphrase { new: SecretValue },
+    /// Back to the OS store. `current` is checked even when the vault is open.
+    StopRequiringPassphrase { current: SecretValue },
+    /// Try again to delete the old key's store item (the Vault view's Try Again).
+    RemoveLeftoverKey,
+    /// The user confirmed the dialog for a passphrase vault that became a key-store vault outside this service.
+    AcceptKeyStoreVault,
     /// Move `vault.bin` aside as `vault.bin.damaged-<date>`; every field becomes "not set".
     StartOver,
     /// Add a template (`replaces: None`) or replace the one of that name. `ca_seen`: the
@@ -354,6 +373,12 @@ pub enum FailureCode {
     NoVault,
     VaultLocked,
     WrongPassphrase,
+    /// The store does not answer, or holds no key for this vault.
+    NoKeyStore,
+    /// A store item that is not this vault's is in the way; `Failure.message` ends with "(current)" or "(legacy)".
+    ForeignKeyItem,
+    /// The file is already in its new form; the vault must be opened again to finish.
+    Reopen,
     /// The vault does not open; see [`VaultState::Failed`].
     VaultFailed,
     /// A name, a value or a template that is not allowed; the message says why.
@@ -794,6 +819,19 @@ pub fn test_before_vault_write(root: &Path, f: Box<dyn FnOnce() + Send>) {
 #[cfg(feature = "test-hooks")]
 #[allow(clippy::type_complexity)]
 static BEFORE_VAULT: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): run `f` once on the service thread right before the next
+/// conversion of the vault's protection in the vault folder `root` (to arm the library's
+/// per-thread stop points and faults there).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_before_switch(root: &Path, f: Box<dyn FnOnce() + Send>) {
+    BEFORE_SWITCH.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), f));
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::type_complexity)]
+static BEFORE_SWITCH: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests (`test-hooks` only): make the vault write that takes a failed turn-on of Vault in Agent
 /// Mode back off (and the write of that off once it is recorded) fail in the vault folder `root`
@@ -1545,6 +1583,24 @@ struct State {
     /// A vault with another id than this run's is there (Start Over in another window): it
     /// stays locked until the user's own Unlock opens it.
     elsewhere: bool,
+    /// The form this run last accepted: set by the first probe that finds a
+    /// vault, by every vault this run holds (an open, a creation), by this service's own
+    /// conversions and by `AcceptKeyStoreVault`; None again only after Start Over. Never cleared
+    /// because the file is absent.
+    form: Option<KeyKind>,
+    /// `vault.bin` is a key-store vault while `form` says passphrase, and this service did not
+    /// write it: [`FORM_CHANGED`], nothing opens it until `AcceptKeyStoreVault`.
+    form_changed: bool,
+    /// The open vault's last settle answered `Kept` (why; no value).
+    key_leftover: Option<String>,
+    /// This run turned the passphrase off (its kept file stays for this run).
+    turned_off: bool,
+    /// The first open from the store in this run happened (it drops a kept file of an earlier run).
+    store_opened: bool,
+    /// The last failed open was the key store's (no item, or no answer).
+    store_failed: bool,
+    /// Cards a landed switch ended: their `HubDecide` answers `vault_locked`, nothing is sent.
+    switched_cards: BTreeSet<u64>,
     /// A key-store vault's handle went stale and the file was not read again yet: the
     /// user's next command (never an agent's) opens it to learn which vault it is.
     probe_pending: bool,
@@ -1654,6 +1710,13 @@ impl State {
             had_vault: false,
             vault_id: None,
             elsewhere: false,
+            form: None,
+            form_changed: false,
+            key_leftover: None,
+            turned_off: false,
+            store_opened: false,
+            store_failed: false,
+            switched_cards: BTreeSet::new(),
             probe_pending: false,
             last_created: None,
             grants_told: false,
@@ -1726,6 +1789,7 @@ impl State {
                 self.cancel_fetches();
                 // 10.5: the service lets go of every waiting card; unlocking brings none back
                 self.cards.clear();
+                self.switched_cards.clear();
                 self.cancel_attach(None, FailureCode::VaultLocked, ATTACH_LOCKED);
                 self.wipe_pending();
                 self.drop_import();
@@ -1734,6 +1798,10 @@ impl State {
                 done(Ok(()))
             }
             Command::ChangePassphrase { old, new } => done(self.change_passphrase(&old, &new)),
+            Command::RequirePassphrase { new } => done(self.require_passphrase(&new)),
+            Command::StopRequiringPassphrase { current } => done(self.stop_requiring_passphrase(&current)),
+            Command::RemoveLeftoverKey => done(self.remove_leftover_key()),
+            Command::AcceptKeyStoreVault => done(self.accept_key_store_vault()),
             Command::StartOver => done(self.start_over()),
             Command::SaveTemplate { template, based_on, ca_seen, seen, replaces } => Some(self.save_template(template, based_on, ca_seen, seen, replaces).map(|o| o.unwrap_or(Outcome::Done))),
             Command::DeleteTemplate { name } => done(self.delete_template(&name)),
@@ -2253,6 +2321,8 @@ impl State {
             vault: self.vault_state(),
             kind: self.kind,
             elsewhere: self.elsewhere,
+            form_changed: self.form_changed,
+            key_leftover: if self.is_open() { self.key_leftover.clone() } else { None },
             previous,
             drift,
             agent_mode,
@@ -2586,6 +2656,24 @@ impl State {
                     // The vault this run did not create: it has a copy of its own.
                     self.remembered.clear();
                 }
+                // The form memory (headers only: no key, no store; an agent's
+                // command too): the first vault found sets it; a key-store file where this run
+                // knew a passphrase vault is opened by nothing until the user accepts it.
+                if self.form.is_none() {
+                    self.form = k;
+                }
+                match k {
+                    Some(KeyKind::KeyStore) if self.form == Some(KeyKind::Passphrase) => self.form_changed = true,
+                    // the passphrase form again: it asks for the passphrase, as any passphrase vault
+                    Some(KeyKind::Passphrase) => self.form_changed = false,
+                    _ => {}
+                }
+                if self.form_changed && k == Some(KeyKind::KeyStore) {
+                    self.close_vault();
+                    self.failed = Some(FORM_CHANGED.into());
+                    self.probe_pending = false;
+                    return;
+                }
             }
             Err(e) => {
                 self.close_vault();
@@ -2695,12 +2783,34 @@ impl State {
     fn open_file(&mut self, unlock: Unlock, keep_legacy: bool, explicit: bool) -> Result<VaultFile, Failure> {
         let root = self.dir()?.root().to_path_buf();
         let pass = matches!(unlock, Unlock::Passphrase(_));
+        // The form memory, beside `reprobe`'s check: while this run knows a
+        // passphrase vault, nothing is opened from the store (`AcceptKeyStoreVault` and this
+        // service's own "off" change the memory first).
+        if !pass && (self.form_changed || self.form == Some(KeyKind::Passphrase)) {
+            self.close_vault();
+            self.form_changed = true;
+            self.failed = Some(FORM_CHANGED.into());
+            self.dirty = true;
+            return Err(fail(FailureCode::VaultFailed, FORM_CHANGED));
+        }
         let v = match VaultFile::open_with_legacy(&root, unlock, keep_legacy) {
             Ok(v) => v,
             Err(VaultFileError::WrongKey) if pass => return Err(fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault")),
-            Err(e) => return Err(self.fail_open(e)),
+            Err(e) => {
+                self.store_failed = !pass && matches!(e, VaultFileError::NoKey | VaultFileError::KeyStore(_));
+                return Err(self.fail_open(e));
+            }
         };
         self.accept(v.id().map(str::to_string), v.generation(), v.created(), explicit)?;
+        if !pass && !std::mem::replace(&mut self.store_opened, true) && !self.turned_off {
+            // The first open from the store in a run that did not turn the passphrase off itself:
+            // the store's write of that "off" was not lost, so its kept passphrase copy goes.
+            match VaultFile::drop_kept(&root) {
+                Ok(true) => log::info!("vault: removed the passphrase copy kept by an earlier \"off\""),
+                Ok(false) => {}
+                Err(e) => log::warn!("vault: the kept passphrase copy could not be removed: {e}"),
+            }
+        }
         Ok(v)
     }
 
@@ -2798,6 +2908,11 @@ impl State {
     fn put_vault(&mut self, v: VaultFile) -> Result<(), Failure> {
         self.note_legacy(&v);
         self.kind = Some(v.kind());
+        // the form this run last accepted (an open or a creation of this run's)
+        self.form = Some(v.kind());
+        self.form_changed = false;
+        // a new open: nothing settled yet
+        self.key_leftover = None;
         self.setup = None;
         self.failed = None;
         self.slot.write().unwrap_or_else(|e| e.into_inner()).set(Some(v));
@@ -2927,13 +3042,17 @@ impl State {
             return Ok(());
         }
         match self.kind {
-            None => Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
-            Some(KeyKind::KeyStore) => self.need_vault_as(false, true),
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::KeyStore) => self.need_vault_as(false, true)?,
             Some(KeyKind::Passphrase) => {
                 let v = self.open_file(Unlock::Passphrase(pass), false, true)?;
-                self.put_vault(v)
+                self.put_vault(v)?;
             }
         }
+        // The old key's store items a marked vault names go now; the
+        // unlock stands whatever the settle answers
+        self.settle_open();
+        Ok(())
     }
 
     fn change_passphrase(&mut self, old: &SecretValue, new: &SecretValue) -> Result<(), Failure> {
@@ -2955,14 +3074,254 @@ impl State {
         self.with_vault(|v| v.rekey(NewKey::Passphrase(new, kdf)))
     }
 
+    // --- the passphrase switch ---------------------------------------
+
+    /// The switch's commands refuse where it is not offered.
+    fn offered(&self) -> Result<(), Failure> {
+        if self.cfg.protection_switch { Ok(()) } else { Err(invalid(NOT_OFFERED)) }
+    }
+
+    /// What the user removed while the vault was locked, written before a switch: a failure
+    /// stops it (the converted file would carry a copy that still has what a record took away).
+    fn deferred_first(&mut self) -> Result<(), Failure> {
+        if self.is_open() && !self.deferred.is_empty() {
+            self.apply_deferred()?;
+        }
+        Ok(())
+    }
+
+    /// Settle the open vault's mark: the old key's store items it names are deleted and read
+    /// back. Never for an agent's command (no key-store call), never from a reprobe or a
+    /// reload: after the user's Unlock, in the two switches and in Try Again only.
+    fn settle_open(&mut self) {
+        if self.agent_call {
+            return;
+        }
+        let ks = self.cfg.keystore.clone();
+        let r = {
+            let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());
+            let Some(v) = g.vault.as_mut() else { return };
+            if !v.has_leftover() {
+                self.key_leftover = None;
+                return;
+            }
+            v.settle_leftover(&*ks)
+        };
+        self.key_leftover = match r {
+            Ok(vault_file::Leftover::Kept(why)) => {
+                log::warn!("vault: an old key's keyring entry is still there: {why}");
+                Some(why)
+            }
+            Ok(vault_file::Leftover::Foreign) => {
+                log::info!("vault: a keyring entry that is not this vault's was left as it is");
+                None
+            }
+            Ok(vault_file::Leftover::None | vault_file::Leftover::Removed) => None,
+            Err(e) => {
+                log::warn!("vault: the old key's keyring entries could not be settled: {e}");
+                Some(e.to_string())
+            }
+        };
+        self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
+        self.note_generation();
+        self.dirty = true;
+    }
+
+    /// Run a conversion on the open vault (the hooks of a vault write first). The outer error:
+    /// nothing was tried; the inner result is the conversion's, for the caller to name.
+    fn convert(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<Switched, VaultFileError>) -> Result<Result<Switched, VaultFileError>, Failure> {
+        #[cfg(feature = "test-hooks")]
+        {
+            let root = self.dir.as_ref().map(|d| d.root().to_path_buf());
+            let f = {
+                let mut g = BEFORE_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+                g.iter().position(|(r, _)| Some(r) == root.as_ref()).map(|i| g.remove(i).1)
+            };
+            if let Some(f) = f {
+                f();
+            }
+            if root.as_ref().is_some_and(|r| FAIL_VAULT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|x| x == r)) {
+                return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
+            }
+        }
+        let slot = self.slot.clone();
+        let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
+        let Some(v) = g.vault.as_mut() else {
+            return Err(fail(FailureCode::VaultLocked, LOCKED));
+        };
+        let r = f(v);
+        if r.is_ok() {
+            g.epoch += 1;
+        }
+        Ok(r)
+    }
+
+    /// A switch landed (done, or in place but not read back): the cards waiting for the user end
+    /// as with a locked vault (their answer is `vault_locked`, nothing is sent), and the file's
+    /// new stamp is noted. `reopen`: the vault is closed and its form is the one the file's
+    /// header now says (never the one this service held).
+    fn switched(&mut self, reopen: bool) {
+        let ended: Vec<u64> = std::mem::take(&mut self.cards).into_keys().collect();
+        self.switched_cards.extend(ended);
+        if reopen {
+            self.close_vault();
+            self.stamps[2] = None;
+            self.reprobe();
+        } else {
+            self.kind = self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().map(VaultFile::kind);
+            self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
+            self.note_generation();
+        }
+        self.dirty = true;
+    }
+
+    /// A conversion's error, named for the user (no value in any of them).
+    fn switch_failure(&mut self, e: VaultFileError, wrong_key_is_passphrase: bool) -> Failure {
+        match e {
+            VaultFileError::WrongKey if wrong_key_is_passphrase => fail(FailureCode::WrongPassphrase, "the passphrase does not open the vault"),
+            VaultFileError::KeyStore(e) => fail(FailureCode::NoKeyStore, format!("the system keyring did not answer ({e})")),
+            VaultFileError::NoKey => fail(FailureCode::NoKeyStore, NO_KEY_STORE),
+            VaultFileError::ForeignItem { legacy } => {
+                fail(FailureCode::ForeignKeyItem, format!("the system keyring holds an entry that is not this vault's; it was left as it is ({})", if legacy { "legacy" } else { "current" }))
+            }
+            e => self.fail_use(e),
+        }
+    }
+
+    /// `RequirePassphrase`: a key-store vault, opened from
+    /// the store (not explicitly: a vault replaced since the dialog is not converted), takes
+    /// the passphrase form. The new file always has the default key derivation settings.
+    fn require_passphrase(&mut self, new: &SecretValue) -> Result<(), Failure> {
+        check_secret_value(new.expose()).map_err(|e| invalid(format!("the passphrase is {e}")))?;
+        self.offered()?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::Passphrase) => return Err(invalid("the vault already needs a passphrase; use Change Passphrase")),
+            Some(KeyKind::KeyStore) => {}
+        }
+        self.store_failed = false;
+        if let Err(f) = self.need_vault_as(false, false) {
+            if std::mem::take(&mut self.store_failed) {
+                return Err(fail(FailureCode::NoKeyStore, NO_KEY_STORE));
+            }
+            return Err(f);
+        }
+        self.deferred_first()?;
+        self.settle_open();
+        let (ks, clock) = (self.cfg.keystore.clone(), self.cfg.clock.clone());
+        // never lighter (nor heavier) than a new vault's: recovery tries no heavier file
+        match self.convert(|v| v.require_passphrase(new, KdfParams::DEFAULT, &*ks, &*clock))? {
+            Ok(Switched::Done(left)) => {
+                self.form = Some(KeyKind::Passphrase);
+                self.form_changed = false;
+                self.key_leftover = match left {
+                    vault_file::Leftover::Kept(why) => Some(why),
+                    _ => None,
+                };
+                self.switched(false);
+                Ok(())
+            }
+            Ok(Switched::Reopen) => {
+                self.form = Some(KeyKind::Passphrase);
+                self.switched(true);
+                Err(fail(FailureCode::Reopen, REOPEN_ON))
+            }
+            Err(e) => Err(self.switch_failure(e, false)),
+        }
+    }
+
+    /// `StopRequiringPassphrase`: `current` opens the
+    /// vault from disk first (also when it is open: nothing else happens with a wrong one), the
+    /// deferred records are written, the mark settled, then the switch.
+    fn stop_requiring_passphrase(&mut self, current: &SecretValue) -> Result<(), Failure> {
+        self.offered()?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        match self.kind {
+            None => return Err(fail(FailureCode::NoVault, "the vault is not set up yet")),
+            Some(KeyKind::KeyStore) => return Err(invalid("the vault does not need a passphrase")),
+            Some(KeyKind::Passphrase) => {}
+        }
+        // the passphrase is the user's own authentication: explicit, as Change Passphrase
+        let v = self.open_file(Unlock::Passphrase(current), false, true)?;
+        self.put_vault(v)?;
+        self.deferred_first()?;
+        self.settle_open();
+        let (ks, clock, both) = (self.cfg.keystore.clone(), self.cfg.clock.clone(), self.keep_legacy());
+        match self.convert(|v| v.stop_requiring_passphrase(current, &*ks, both, &*clock))? {
+            Ok(Switched::Done(_)) => {
+                self.form = Some(KeyKind::KeyStore);
+                self.form_changed = false;
+                self.turned_off = true;
+                self.key_leftover = None;
+                self.switched(false);
+                Ok(())
+            }
+            Ok(Switched::Reopen) => {
+                self.form = Some(KeyKind::KeyStore);
+                self.turned_off = true;
+                self.switched(true);
+                Err(fail(FailureCode::Reopen, REOPEN_OFF))
+            }
+            Err(e) => Err(self.switch_failure(e, true)),
+        }
+    }
+
+    /// Try Again: settle the open vault's mark once more.
+    fn remove_leftover_key(&mut self) -> Result<(), Failure> {
+        self.offered()?;
+        if let Some(why) = &self.failed {
+            return Err(fail(FailureCode::VaultFailed, why.clone()));
+        }
+        if !self.is_open() {
+            return Err(fail(FailureCode::VaultLocked, LOCKED));
+        }
+        self.settle_open();
+        match &self.key_leftover {
+            Some(why) => Err(fail(FailureCode::Io, format!("the old key's keyring entry is still there: {why}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The user confirmed the dialog for a passphrase vault this run knew that became a
+    /// key-store vault outside this service: the memory says key store, and the file is opened
+    /// from the store as the user's own explicit act.
+    fn accept_key_store_vault(&mut self) -> Result<(), Failure> {
+        self.offered()?;
+        if !self.form_changed {
+            return Err(invalid("no replaced vault is waiting to be accepted"));
+        }
+        let root = self.dir()?.root().to_path_buf();
+        if !matches!(VaultFile::probe(&root), Ok(Some(KeyKind::KeyStore))) {
+            // the file changed again since the dialog: read it as it is now
+            self.stamps[2] = None;
+            self.reprobe();
+            return Err(invalid("vault.bin changed again; look at it once more"));
+        }
+        self.form = Some(KeyKind::KeyStore);
+        self.form_changed = false;
+        self.kind = Some(KeyKind::KeyStore);
+        if !self.replaced {
+            self.failed = None;
+        }
+        self.dirty = true;
+        self.need_vault_as(false, true)
+    }
+
     fn start_over(&mut self) -> Result<(), Failure> {
         let root = self.dir()?.root().to_path_buf();
         if self.kind.is_none() && self.failed.is_none() {
             return Err(fail(FailureCode::NoVault, "the vault is not set up yet"));
         }
         self.close_vault();
-        // A vault.bin already gone (removed while open) has nothing to move aside.
-        if std::fs::symlink_metadata(root.join(VAULT_FILE)).is_ok() {
+        // A vault.bin already gone (removed while open) has nothing to move aside, unless a
+        // file of an unfinished switch is there (moved aside, never deleted).
+        let unfinished = VaultFile::unfinished(&root).map_or(true, |u| u.pending_passphrase || u.pending_key_store || u.kept);
+        if std::fs::symlink_metadata(root.join(VAULT_FILE)).is_ok() || unfinished {
             VaultFile::start_new(&root, &crate::today_utc()).map_err(|e| fail(FailureCode::Io, e.to_string()))?;
         }
         // The next vault starts with an empty copy, and at generation 0.
@@ -2974,6 +3333,10 @@ impl State {
         self.vault_id = None;
         self.elsewhere = false;
         self.deferred_failed = None;
+        // the next vault's form is the one it is made with
+        self.form = None;
+        self.form_changed = false;
+        self.key_leftover = None;
         self.kind = None;
         self.failed = None;
         self.setup = Some(setup(&*self.cfg.keystore));
@@ -4433,7 +4796,13 @@ impl State {
     /// one grant first, under the saving rule: never with a changed entry in the files.
     fn hub_decide(&mut self, id: u64, call: u64, decision: CardDecision) -> Option<HubReply> {
         let err = |code: ToolCode, message: &str| Some(HubReply::of(Err(hub_tools::tool_error(code, message))));
-        let Some(w) = self.cards.remove(&call) else { return err(ToolCode::Cancelled, NOT_WAITING) };
+        let Some(w) = self.cards.remove(&call) else {
+            // ended by a switch of the vault's protection: as a locked vault (nothing sent)
+            if self.switched_cards.remove(&call) {
+                return err(ToolCode::VaultLocked, HUB_LOCKED);
+            }
+            return err(ToolCode::Cancelled, NOT_WAITING);
+        };
         let ctx = |why: &str| CallContext { who: clean(&w.who), why: why.to_string(), single_fetch: true, ..CallContext::default() };
         // the record names the connection the card showed (the copy's reference)
         let w_write = w.approved.access == Access::Write;
@@ -4668,6 +5037,13 @@ const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not w
 pub const GRANTS_NOT_RECORDED: &str = "Reads you allowed for a folder before this version ask first until Ferrum records them in the vault; it tries again at your next action:";
 /// A vault with another id than the one this run had open.
 pub const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
+/// A passphrase vault this run knew is now a key-store vault this service did not write.
+pub const FORM_CHANGED: &str = "vault.bin was replaced by a vault that does not need your passphrase. If you did not turn the passphrase off in another window, do not use it.";
+/// The switch's commands where it is not offered (`ServiceConfig::protection_switch`).
+const NOT_OFFERED: &str = "Changing how the vault is protected is not available on this system.";
+const NO_KEY_STORE: &str = "the vault's key could not be read from the system keyring";
+const REOPEN_ON: &str = "the vault now needs your passphrase; unlock it to finish";
+const REOPEN_OFF: &str = "the vault's key is now in the system keyring, but the new vault file could not be read back; open the vault again to finish";
 /// `vault.bin` disappeared while this run had it.
 const REMOVED: &str = "vault.bin was removed while Ferrum had it open. Start Over makes a new vault.";
 const NO_ROWS: &str = "The file has no rows.";
@@ -6116,6 +6492,7 @@ mod tests {
             keystore: Arc::new(MemoryKeyStore::new()),
             clock: Arc::new(crate::engine::SystemClock::new()),
             kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
+            protection_switch: false, // (the new ServiceConfig member; no switch here)
             os_roots: false,
             version: "test".into(),
         };

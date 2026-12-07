@@ -451,9 +451,10 @@ fn commit(pending: &Path, target: &Path) -> std::io::Result<()> {
 /// passphrase vault, no vault, or a header that does not read: nothing is stored, `Ok(false)`.
 /// For the copy of a legacy item before a folder move (`store::secure_the_key`), which today
 /// probes without the lock.
-#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] // store::secure_the_key's guard
 pub(crate) fn store_key_item_for(dir: &Path, ks: &dyn KeyStore, item: &[u8]) -> Result<bool, VaultFileError> {
     let _held = WriteLock::take(dir)?;
+    #[cfg(feature = "test-hooks")]
+    test_hooks::run_after_lock();
     if !matches!(VaultFile::probe(dir), Ok(Some(KeyKind::KeyStore))) {
         log::info!("vault: {} is not a key-store vault; no keyring item is written for it", dir.join(VAULT_FILE).display());
         return Ok(false);

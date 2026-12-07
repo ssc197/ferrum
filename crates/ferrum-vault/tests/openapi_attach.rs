@@ -130,7 +130,7 @@ fn ok(r: HubReply) -> Value {
 }
 
 fn config(cfg: &Path, ks: Arc<dyn KeyStore>) -> ServiceConfig {
-    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() }
+    ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks, clock: Arc::new(SystemClock::new()), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }
 }
 
 /// The answer of an attach: the operations and the cut note, or the failure's message.

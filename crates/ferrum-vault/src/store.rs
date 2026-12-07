@@ -318,7 +318,24 @@ fn secure_the_key(old: &Path, ks: &dyn KeyStore) -> Result<(), NotMoved> {
         // the vault, or the file was read and the legacy item does not open it either.
         Some(cur) => decide(VaultFile::check_key_item(old, &cur), || VaultFile::check_key_item(old, &item)),
         None => {
-            ks.store(&item).map_err(|e| NotMoved::Because(format!("its key could not be copied to \"{SERVICE}\" ({e})")))?;
+            // Under `vault.lock`, and only while `old` is still a key-store vault with no item under
+            // the new name: never a key item beside a passphrase vault.
+            match crate::vault_file::store_key_item_for(old, ks, &item) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Not written: the vault is no longer a key-store vault (it needs no item), or
+                    // another process put an item there first (judged as one found before).
+                    if matches!(VaultFile::probe(old), Ok(None | Some(KeyKind::Passphrase))) {
+                        return Ok(());
+                    }
+                    return match ks.load() {
+                        Ok(Some(cur)) if cur[..] == item[..] => Ok(()),
+                        Ok(Some(cur)) => decide(VaultFile::check_key_item(old, &cur), || VaultFile::check_key_item(old, &item)),
+                        _ => Err(NotMoved::Because(format!("its key could not be copied to \"{SERVICE}\" (the vault changed meanwhile); Ferrum tries again next time"))),
+                    };
+                }
+                Err(e) => return Err(NotMoved::Because(format!("its key could not be copied to \"{SERVICE}\" ({e})"))),
+            }
             match ks.load() {
                 Ok(Some(back)) if back[..] == item[..] => Ok(()),
                 Ok(_) => Err(NotMoved::Because(format!("its key copied to \"{SERVICE}\" did not read back the same"))),

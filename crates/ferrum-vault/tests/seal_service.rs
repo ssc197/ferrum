@@ -117,7 +117,7 @@ impl Fx {
     }
 
     fn config(cfg: &Path, ks: &Arc<MemoryKeyStore>) -> ServiceConfig {
-        ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, os_roots: false, version: "test".into() }
+        ServiceConfig { config_dir: cfg.to_path_buf(), keystore: ks.clone(), clock: Arc::new(SystemClock::new()), kdf: KDF, protection_switch: false, os_roots: false, version: "test".into() }
     }
 
     fn passphrase() -> Fx {

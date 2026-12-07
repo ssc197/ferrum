@@ -32,6 +32,7 @@ fn config(dir: &Path, ks: Arc<MemoryKeyStore>) -> ServiceConfig {
         keystore: ks,
         clock: Arc::new(SystemClock::new()),
         kdf: KdfParams { m_kib: 64, t: 1, p: 1 },
+        protection_switch: false, // (the new ServiceConfig member; no switch here)
         os_roots: false,
         version: "test".into(),
     }
