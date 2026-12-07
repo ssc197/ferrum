@@ -172,6 +172,111 @@ enum Hit {
     Init,
     Row(usize),
     RowAction(usize, Act),
+    /// A button of the notice shown in place of the repository ([`Notice`]).
+    Notice(NoticeAct),
+}
+
+/// What the view shows while it has no repository state: loading, still loading on a slow
+/// folder, or why git could not read the repository, with the ways out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: &'static str,
+    pub text: String,
+    pub actions: Vec<NoticeAct>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeAct {
+    ReopenWsl,
+    Trust,
+    Retry,
+    Cancel,
+}
+
+impl NoticeAct {
+    fn key(self) -> &'static str {
+        match self {
+            NoticeAct::ReopenWsl => "reopenWsl",
+            NoticeAct::Trust => "trust",
+            NoticeAct::Retry => "retry",
+            NoticeAct::Cancel => "cancel",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            NoticeAct::ReopenWsl => "Reopen in WSL",
+            NoticeAct::Trust => "Trust this repository for Git",
+            NoticeAct::Retry => "Retry",
+            NoticeAct::Cancel => "Cancel",
+        }
+    }
+}
+
+pub const LOADING: &str = "Loading repository…";
+pub const LOADING_SLOW: &str = "Loading repository… (still reading; this folder is slow)";
+pub const UNSAFE: &str =
+    "Git refused to open this repository because the folder is owned by someone else (common for a WSL folder opened from Windows).";
+
+/// The notice for the shared state (`None`: the repository is shown, or the folder has none).
+/// `wsl`: the folder is a WSL folder opened from Windows (Reopen in WSL is offered).
+pub fn notice(sh: &super::ScmShared, wsl: bool) -> Option<Notice> {
+    use ferrum_workspace::git::RepoProblem;
+    if sh.state.is_some() {
+        return None;
+    }
+    let n = |kind, text: String, actions| Some(Notice { kind, text, actions });
+    match &sh.problem {
+        Some(RepoProblem::Unsafe { .. }) => {
+            let mut a = Vec::new();
+            if wsl {
+                a.push(NoticeAct::ReopenWsl);
+            }
+            a.push(NoticeAct::Trust);
+            n("unsafe", UNSAFE.into(), a)
+        }
+        Some(RepoProblem::GitMissing) => n("failed", "Git was not found. Install Git or add it to PATH, then retry.".into(), vec![NoticeAct::Retry]),
+        Some(RepoProblem::Cancelled) => n("cancelled", "Reading the repository was cancelled.".into(), vec![NoticeAct::Retry]),
+        Some(RepoProblem::Failed { message }) => {
+            n("failed", format!("Git could not read this repository: {message}"), vec![NoticeAct::Retry])
+        }
+        None if sh.is_repo == Some(false) => None,
+        None if sh.slow => n("slow", LOADING_SLOW.into(), vec![NoticeAct::Cancel]),
+        None => n("loading", LOADING.into(), Vec::new()),
+    }
+}
+
+/// `text` broken into lines no wider than `w`.
+fn wrap(cx: &mut Cx, text: &str, w: f32, size: f32) -> Vec<String> {
+    let mut line = String::new();
+    let mut lines = Vec::new();
+    for word in text.split(' ') {
+        let t = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if text_w(cx, &t, size) > w && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            line = word.to_string();
+        } else {
+            line = t;
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+/// "Trust this repository for Git": only after the user confirms a dialog that names the path
+/// and says it changes the global Git configuration.
+fn confirm_trust(wb: &mut Workbench, shared: &Shared) {
+    let Some(ferrum_workspace::git::RepoProblem::Unsafe { path }) = shared.borrow().problem.clone() else { return };
+    let what = crate::pathfmt::escape(&format!("Trust '{path}' for Git?"));
+    let detail = crate::pathfmt::escape(&format!(
+        "This runs 'git config --global --add safe.directory {path}', which changes your global Git configuration: Git will then open this repository although the folder is owned by someone else. Only do this for a folder you trust."
+    ));
+    let sh = shared.clone();
+    wb.show_modal(Modal::new(&what, &detail, &["Trust for Git", "Cancel"], 1, move |_wb, _cx, c| {
+        if c == 0 {
+            let p = path.clone();
+            sh.borrow_mut().jobs.spawn("safe-directory", move || super::jobs::safe_directory(p));
+        }
+    }));
 }
 
 pub struct ScmView {
@@ -200,6 +305,8 @@ pub struct ScmView {
     seen_commit_seq: u64,
     /// The worktree rows of the last paint: (list row, path).
     painted_wt: Vec<(usize, std::path::PathBuf)>,
+    /// The folder is a WSL folder opened from Windows (as of the last paint).
+    wsl: bool,
 }
 
 fn build_groups(st: Option<&HostRepoState>) -> [Vec<Entry>; 3] {
@@ -259,6 +366,7 @@ impl ScmView {
             scrollbar: Scrollbar::vertical(),
             seen_commit_seq: 0,
             painted_wt: Vec::new(),
+            wsl: false,
         }
     }
 
@@ -708,6 +816,12 @@ impl SidebarView for ScmView {
             "listRows": rows,
             "selected": self.selected,
             "repo": sh.is_repo,
+            // What the view shows in place of the repository, and its buttons as last painted.
+            "notice": notice(&sh, self.wsl).map(|n| json!({ "kind": n.kind, "text": n.text, "actions": n.actions.iter().map(|a| a.key()).collect::<Vec<_>>() })),
+            "noticeHits": self.hits.iter().filter_map(|(r, h)| match h {
+                Hit::Notice(a) => Some((a.key().to_string(), json!([r.x, r.y, r.w, r.h]))),
+                _ => None,
+            }).collect::<serde_json::Map<_, _>>(),
             "branch": sh.state.as_ref().and_then(|s| s.branch.name.clone()),
             "trusted": sh.trusted,
             "message": self.msg.text(),
@@ -740,9 +854,10 @@ impl SidebarView for ScmView {
         let row_h = m.row_h;
         self.msg.style = view_kit::input_style(&th, &m);
         let pad = m.px(8.0);
-        let (is_repo, has_state) = {
+        self.wsl = wb.features.on(crate::features::Feature::Remote) && crate::host::ui::local_folder_in_wsl(wb).is_some();
+        let (is_repo, notice) = {
             let s = self.s.borrow();
-            (s.is_repo, s.state.is_some())
+            (s.is_repo, notice(&s, self.wsl))
         };
         if wb.workspace.is_none() {
             let l = cx.text().shape("You have not yet opened a folder.", FontId::UI, m.ui, th.sidebar_fg);
@@ -755,23 +870,34 @@ impl SidebarView for ScmView {
             scene.draw_text_line(&l, Point::new(rect.x + m.px(20.0), rect.y + m.px(8.0)), row_h);
             return;
         }
+        if let Some(n) = notice.as_ref().filter(|n| n.kind != "loading") {
+            // Why git could not read the repository (or that it is still reading), with the
+            // ways out as buttons (VS Code's welcome-view layout, like Initialize Repository).
+            let w = rect.w - pad * 2.0 - m.px(12.0);
+            let mut y = rect.y + m.px(10.0);
+            for l in wrap(cx, &n.text, w, m.ui) {
+                let sl = cx.text().shape(&l, FontId::UI, m.ui, th.desc_fg);
+                scene.draw_text_line(&sl, Point::new(rect.x + pad + m.px(8.0), y), row_h);
+                y += row_h;
+            }
+            for (i, a) in n.actions.iter().enumerate() {
+                let b = Rect::new(rect.x + pad + m.px(8.0), y + m.px(8.0), rect.w - (pad + m.px(8.0)) * 2.0, m.px(26.0));
+                let hov = self.hover == Some(Hit::Notice(*a));
+                if i == 0 {
+                    view_kit::paint_button(scene, cx, &th, &m, b, a.label(), hov, true);
+                } else {
+                    view_kit::paint_secondary_button(scene, cx, &th, &m, b, a.label(), hov);
+                }
+                self.hits.push((b, Hit::Notice(*a)));
+                y += m.px(34.0);
+            }
+            return;
+        }
         if is_repo == Some(false) {
             let w = rect.w - pad * 2.0 - m.px(12.0);
             let text = "The folder currently open doesn't have a Git repository. You can initialize a repository which will enable source control features powered by Git.";
             let mut y = rect.y + m.px(10.0);
-            let mut line = String::new();
-            let mut lines = Vec::new();
-            for word in text.split(' ') {
-                let t = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-                if text_w(cx, &t, m.ui) > w && !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                    line = word.to_string();
-                } else {
-                    line = t;
-                }
-            }
-            lines.push(line);
-            for l in lines {
+            for l in wrap(cx, text, w, m.ui) {
                 let sl = cx.text().shape(&l, FontId::UI, m.ui, th.desc_fg);
                 scene.draw_text_line(&sl, Point::new(rect.x + pad + m.px(8.0), y), row_h);
                 y += row_h;
@@ -782,8 +908,8 @@ impl SidebarView for ScmView {
             self.hits.push((b, Hit::Init));
             return;
         }
-        if !has_state {
-            let l = cx.text().shape("Loading repository…", FontId::UI, m.ui, th.desc_fg);
+        if notice.is_some() {
+            let l = cx.text().shape(LOADING, FontId::UI, m.ui, th.desc_fg);
             scene.draw_text_line(&l, Point::new(rect.x + m.px(20.0), rect.y + m.px(8.0)), row_h);
             return;
         }
@@ -1217,6 +1343,22 @@ impl SidebarView for ScmView {
                         let s = self.s.clone();
                         run_op(wb, &s, Op::Init);
                     }
+                    Some(Hit::Notice(a)) => match a {
+                        NoticeAct::ReopenWsl => {
+                            wb.run_command(cx, "remote-wsl.reopenInWSL", &Value::Null);
+                        }
+                        NoticeAct::Trust => confirm_trust(wb, &self.s),
+                        NoticeAct::Retry => {
+                            if let Some(ws) = wb.workspace.as_ref() {
+                                ws.git.refresh();
+                            }
+                        }
+                        NoticeAct::Cancel => {
+                            if let Some(ws) = wb.workspace.as_ref() {
+                                ws.git.cancel_load();
+                            }
+                        }
+                    },
                     Some(Hit::RowAction(row, act)) => {
                         self.do_act(wb, cx, row, act);
                         self.list_focus = true;
