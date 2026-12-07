@@ -74,6 +74,9 @@
 //!   by the address's path (`/k/<token>`) and `{HOSTPORT}` by `127.0.0.1:<port>`;
 //! - `{"http_close_after_ms": n, "http": {...}}`: sends the request, waits n ms (at most
 //!   60 s) and closes before reading an answer (logged `{"http": {"closed_after_ms": n}}`).
+//! - `{"http": {...}, "background": true}`: the request on a thread of its own (no text); the
+//!   next steps run meanwhile. `{"http_join": true}` waits for every such request and logs
+//!   each answer as above, in the order they were sent.
 //!
 //! At start the fake logs its environment variable NAMES (`env_names`) and, for each entry
 //! of `FAKE_CLAUDE_ENV_NEEDLES` (a `;`-separated list given by the test), whether any
@@ -101,6 +104,8 @@ struct Fake {
     log: Option<std::fs::File>,
     out: std::io::Stdout,
     result_sent: bool,
+    /// `http` steps sent with `"background": true`, joined by `{"http_join": true}`.
+    http_bg: Vec<std::thread::JoinHandle<Value>>,
     msg: u64,
     /// Started with `--resume` (uses `resume_turns` when the script has them).
     resumed: bool,
@@ -271,6 +276,14 @@ impl Fake {
                     let tag = if s.get("spawn_detached").is_some() { "detached" } else { "child" };
                     steps.insert(0, json!({"text": format!("{tag}:{} ", c.id())}));
                     std::mem::forget(c);
+                }
+            } else if s.get("http").is_some() && s.get("background").and_then(Value::as_bool) == Some(true) {
+                let step = s.clone();
+                self.http_bg.push(std::thread::spawn(move || vault_http::step(&step)));
+            } else if s.get("http_join").is_some() {
+                for h in std::mem::take(&mut self.http_bg) {
+                    let r = h.join().unwrap_or_else(|_| json!({"error": "panicked"}));
+                    self.log(json!({ "http": r }));
                 }
             } else if s.get("http").is_some() || s.get("http_raw").is_some() || s.get("http_close_after_ms").is_some() {
                 let r = vault_http::step(&s);
@@ -685,6 +698,7 @@ pub fn main() {
         log,
         out: std::io::stdout(),
         result_sent: false,
+        http_bg: Vec::new(),
         msg: 0,
         resumed: args.iter().any(|a| a == "--resume"),
         mcp_servers: Vec::new(),

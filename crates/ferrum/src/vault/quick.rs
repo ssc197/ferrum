@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
 /// The hint under the switch.
-pub const READS_HINT: &str = "Agents can read through this key without asking. Changes always ask.";
+pub const READS_HINT: &str = "Agents can read through this key without asking, and what they read goes to the model. Changes always ask.";
 /// Reads run without asking unless the user turns the switch off.
 pub const READS_DEFAULT: bool = true;
 /// A key was typed or pasted into a plain box and the Key box was empty.

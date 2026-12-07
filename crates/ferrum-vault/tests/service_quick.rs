@@ -559,6 +559,29 @@ fn a_one_segment_name_of_a_template_with_two_environments_says_why() {
     assert!(f.server.requests().is_empty());
 }
 
+/// The local address's `describe` (single-only) of a template with two
+/// environments that is off for the folder answers exactly as a name that does not exist: it
+/// must not say "more than one environment" (an off connection looks absent).
+/// On for the folder, it says why. A single connection that is off looks absent too.
+#[test]
+fn a_local_describe_of_a_connection_off_for_the_folder_looks_absent() {
+    let mut f = Fx::new();
+    f.orders();
+    f.quick(Some("/w")).unwrap();
+    let describe = |name: &str| ToolCall::Describe(hub::DescribeArgs { template: name.into(), search: None, headers: Vec::new(), single_only: true, operation: None, cursor: None });
+    let (code, message) = err(f.hub("chat-1", next_turn(), ChatMode::Asking, describe("orders")));
+    assert_eq!((code.as_str(), message), ("unknown_connection", ONE_ENVIRONMENT_ONLY.replace("{name}", "orders")), "on for the folder: it says why");
+    for name in ["orders", NAME] {
+        f.run(Command::SetFolder { folder: "/w".into(), template: name.into(), seen: None, on: false }).unwrap();
+        let off = err(f.hub("chat-1", next_turn(), ChatMode::Asking, describe(name)));
+        let missing = err(f.hub("chat-1", next_turn(), ChatMode::Asking, describe("missing")));
+        assert_eq!(off.0, "unknown_connection", "{name}");
+        assert_eq!((off.0.clone(), off.1.replace(name, "{name}")), (missing.0, missing.1.replace("missing", "{name}")), "{name}: as a missing one");
+        assert!(!off.1.contains("environment"), "{name}: {}", off.1);
+    }
+    assert!(f.server.requests().is_empty());
+}
+
 // ------------------------------------------------------------------- the local door's headers
 
 #[test]

@@ -135,9 +135,9 @@ pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the proj
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
 /// How agents reach a connection in this window
 /// both doors.
-pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Any agent's commands can use it through the local address (FERRUM_VAULT_URL).";
+pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Only the local address.
-pub const LOCAL_ONLY: &str = "Agents use this through the local address (FERRUM_VAULT_URL).";
+pub const LOCAL_ONLY: &str = "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
 /// Only Claude Code's tools, in a remote window.
 pub const HUB_ONLY_REMOTE: &str = "Claude Code uses this through Ferrum's tools. Agents in a remote window cannot use the local address yet.";
 /// Only Claude Code's tools in a local window (not a state this build reaches: the local door's

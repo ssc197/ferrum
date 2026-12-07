@@ -780,7 +780,9 @@ fn handle_one(sh: &Shared, mut s: TcpStream) {
         return;
     }
     (sh.waker)();
-    // Refusals are written whole, as before the token (a `HEAD` gets the same bytes).
+    // The listener's own refusals here are written whole, as before the token (a `HEAD` gets
+    // the same bytes); an answer of the app to a `HEAD`, a refusal included, is written without
+    // its body.
     let (r, head_only) = match rx.recv() {
         Ok(Some(r)) => {
             add(&sh.n.served);

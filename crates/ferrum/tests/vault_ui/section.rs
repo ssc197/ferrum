@@ -1028,9 +1028,9 @@ fn the_no_keyring_banner_wraps_instead_of_being_cut() {
 fn the_view_says_how_agents_reach_a_key() {
     use ferrum::vault::view::{BOTH_DOORS, HUB_ONLY_REMOTE, LOCAL_ONLY, NO_DOOR, agents_reach};
     assert_eq!(agents_reach(true, true, false), BOTH_DOORS);
-    assert_eq!(BOTH_DOORS, "Claude Code uses this through Ferrum's tools. Any agent's commands can use it through the local address (FERRUM_VAULT_URL).");
+    assert_eq!(BOTH_DOORS, "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
     assert_eq!(agents_reach(false, true, false), LOCAL_ONLY);
-    assert_eq!(LOCAL_ONLY, "Agents use this through the local address (FERRUM_VAULT_URL).");
+    assert_eq!(LOCAL_ONLY, "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
     assert_eq!(agents_reach(true, false, true), HUB_ONLY_REMOTE);
     assert_eq!(HUB_ONLY_REMOTE, "Claude Code uses this through Ferrum's tools. Agents in a remote window cannot use the local address yet.");
     assert_eq!(agents_reach(false, false, false), NO_DOOR);

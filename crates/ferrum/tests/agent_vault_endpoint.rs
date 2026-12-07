@@ -941,3 +941,45 @@ fn loading_the_project_s_settings_mid_chat_closes_the_local_door() {
     assert_eq!(srv.requests().len(), 1, "nothing sent after the option");
     nothing_leaked(&e, &out);
 }
+
+/// The agent's `notifications/cancelled` names ITS OWN JSON-RPC id. A local
+/// call has an id of the endpoint's, and both count from 1, so the agent cancelling its id 1
+/// while local call 1 is in flight must not end the local call (`!call.local` in
+/// `on_mcp_notification`).
+#[test]
+fn an_agent_s_cancel_never_ends_a_local_call() {
+    let srv = server();
+    let slow = json!({"http": {"method": "GET", "path": "/stage-azure/slow?ms=3000"}, "background": true});
+    let e = setup(json!([[slow, {"sleep_ms": 1000}, {"mcp_cancel": 1}, {"http_join": true}, {"text": "done"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    assert!(claude_log(&e).iter().any(|v| v.get("http").is_some()), "the request was made");
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "the local call was answered, not cancelled: {}", r[0]);
+    assert_eq!(r[0]["body"], "slow", "{}", r[0]);
+    assert_eq!(srv.requests().len(), 1);
+    nothing_leaked(&e, &out);
+}
+
+/// The names line is built only from files equal to the sealed copy. With
+/// `connections.json` changed after the seal (another program can write it), the note has the
+/// address but no names line.
+#[test]
+fn drifted_files_give_no_names_line() {
+    let srv = server();
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    let p = e.cfg.join(ferrum_vault::store::DIR_NAME).join("connections.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&p).expect("connections.json")).expect("its JSON");
+    c["templates"][0]["notes"] = json!("changed outside Ferrum");
+    std::fs::write(&p, serde_json::to_vec_pretty(&c).unwrap()).unwrap();
+    let s = format!("{}wait-for 15000 /vault/drift/0 != null\n{OPEN_CLAUDE}{SUBMIT}{}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let n = notes(&e);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(n[0].contains("FERRUM_VAULT_URL"), "the address's note: {}", n[0]);
+    assert!(!n[0].contains("Connections on for this folder"), "no names from drifted files: {}", n[0]);
+    assert_eq!(chat_has_variable(&e), vec![true]);
+    nothing_leaked(&e, &out);
+}

@@ -962,7 +962,17 @@ impl Engine {
             }
             (Some(s), None, truncated)
         } else {
-            let t = ctype.unwrap_or_else(|| "unknown type".into());
+            // the service's own type, masked as every returned header is before it is cut and
+            // lower-cased (a hostile service can write a key there)
+            let raw_type = raw.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str());
+            let t = match raw_type {
+                Some(v) => {
+                    let (m, n) = masker.mask_text(v);
+                    masked += n;
+                    m.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+                }
+                None => "unknown type".into(),
+            };
             (None, Some(format!("binary response ({t}, {} bytes) not shown", group_thousands(bytes))), false)
         };
         Response { status: raw.status, headers, body, note, escapes_unchecked, bytes, truncated, masked, elapsed_ms }
