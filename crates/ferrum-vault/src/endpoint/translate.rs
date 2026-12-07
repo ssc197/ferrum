@@ -8,8 +8,10 @@
 //!
 //! * The path is the request's `rest`, byte for byte: the engine applies the path rule (`url::check_path`).
 //! * The query is split and percent-decoded once ([`parse_query`]); the engine encodes it again.
-//! * Every header but the nine the endpoint consumes is passed on, duplicates and order kept, so
-//!   the service's secret check reads the dropped ones too; `lenient_headers` is set here only.
+//! * Every header is passed on as received, duplicates and order kept, the nine the endpoint
+//!   consumes included, so the service's secret check reads all of them ("over every
+//!   header as sent"); the engine never sends one of the nine. `lenient_headers` is set here
+//!   only.
 //! * Nothing of the request is put in a refusal, and a refusal from the service says only its
 //!   code's fixed sentence (or one of the service's fixed public sentences): a service message
 //!   can quote the agent's text (a header or parameter name, a connection name).
@@ -24,6 +26,8 @@
 use serde_json::{Map, Value};
 
 use super::http::{Method, Response};
+// the start of the engine's `too_large` for a response it read (the service adds the status)
+use crate::engine::RESPONSE_TOO_LARGE;
 use crate::engine::request::{AgentRequest, MAX_RESPONSE_BYTES};
 use crate::hub::{DescribeArgs, FetchArgs, ListArgs, ToolCall};
 
@@ -46,7 +50,10 @@ const MAX_QUERY_NAMES: usize = 64;
 /// The listing an index address asks for: the hub's own default page.
 const LIST_LIMIT: usize = 50;
 
-/// Headers the endpoint consumes: never passed on.
+/// Headers the endpoint consumes. They go to the service
+/// for its secret check like every other header (the engine never sends them: `Host`,
+/// `Content-Length`, `Connection`, `User-Agent`, `Accept-Encoding` are its own), and are never
+/// listed in `Ferrum-Dropped`: every `curl` sends `Host` and `User-Agent`.
 const CONSUMED: [&str; 9] = ["host", "content-length", "connection", "expect", "user-agent", "accept-encoding", "te", "upgrade", "keep-alive"];
 
 /// The longest header value built here; a longer one is left out.
@@ -91,7 +98,7 @@ const PASSED: [&str; 24] = [
 /// The request as the hub's tool call: no name → `list_connections`; a name and no
 /// rest → `describe_connection`; both `GET` only, without a query or a body. A rest →
 /// `fetch` of the connection `name` (resolved by the service, never here), `path` the rest
-/// untouched, the query decoded once, every header but the consumed ones, the body as
+/// untouched, the query decoded once, every header as received, the body as
 /// `body_text`, lenient headers. The JSON-RPC id is not made here: the caller binds the call
 /// to an id of its own.
 pub fn to_call(method: Method, name: Option<&str>, rest: Option<&str>, raw_query: Option<&str>, headers: &[(String, String)], body: Option<String>) -> Result<ToolCall, Response> {
@@ -114,7 +121,7 @@ pub fn to_call(method: Method, name: Option<&str>, rest: Option<&str>, raw_query
         Some(raw) => Some(parse_query(raw)?).filter(|q| !q.is_empty()),
         None => None,
     };
-    let headers: Vec<(String, String)> = headers.iter().filter(|(n, _)| !CONSUMED.iter().any(|c| n.eq_ignore_ascii_case(c))).cloned().collect();
+    let headers: Vec<(String, String)> = headers.to_vec();
     Ok(ToolCall::Fetch(Box::new(FetchArgs {
         connection: name.to_string(),
         request: AgentRequest {
@@ -242,7 +249,7 @@ fn sentence(code: &str, message: &str) -> &'static str {
         "read_only_mode" => "the chat is in a mode that changes nothing; nothing was sent",
         "secret_in_request" => crate::engine::SECRET_IN_REQUEST,
         "no_keys" => "that connection has no stored key; the user can add one in Ferrum's Vault view; nothing was sent",
-        "unknown_connection" if message.ends_with(ONE_ENVIRONMENT_TAIL) => "that connection has more than one environment; the local address reaches connections that have one",
+        "unknown_connection" if one_environment(message) => "that connection has more than one environment; the local address reaches connections that have one",
         "unknown_connection" => "no connection of that name is turned on for this folder; GET the address alone for the names",
         "not_allowed" => "that method is not allowed for this connection; nothing was sent",
         "bad_path" => "the path is not allowed (no .., no //, no encoded slash, dot or backslash, no control character); nothing was sent",
@@ -272,10 +279,10 @@ const PASSED_SENTENCES: [&str; 5] = [
     crate::service::NOT_WAITING,
 ];
 
-/// `service::ONE_ENVIRONMENT_ONLY` after its `{name}`.
-const ONE_ENVIRONMENT_TAIL: &str = " has more than one environment; the local address reaches connections that have one";
-/// The start of the engine's `too_large` for a response it read (the service adds the status).
-const RESPONSE_TOO_LARGE: &str = "the response is over 8 MiB";
+/// `service::ONE_ENVIRONMENT_ONLY` (`{name}` first), whatever the name.
+fn one_environment(message: &str) -> bool {
+    crate::service::ONE_ENVIRONMENT_ONLY.strip_prefix("{name}").is_some_and(|tail| message.ends_with(tail))
+}
 
 /// `{"ferrum_error":{"code","message"}}` with `Ferrum-Vault: refused`, at the code's status.
 fn refusal(code: &'static str, message: &'static str) -> Response {
@@ -406,12 +413,14 @@ fn safe_value(v: &str) -> bool {
     v.len() <= MAX_VALUE && v.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
-/// The service's `dropped`: header names as the reader allows them (`[a-z0-9-]`, at most 64)
-/// and its last item "and <n> more"; anything else is left out; at most [`MAX_DROPPED`].
+/// The service's `dropped`: header names as the reader allows them (`[a-z0-9-]`, at most 64),
+/// except the [`CONSUMED`] ones, and its last item "and <n> more"; anything else is left out;
+/// at most [`MAX_DROPPED`].
 fn dropped_names(items: &[Value]) -> Vec<&str> {
     items
         .iter()
         .filter_map(Value::as_str)
+        .filter(|n| !CONSUMED.contains(n))
         .filter(|n| header_name(n) || n.strip_prefix("and ").and_then(|m| m.strip_suffix(" more")).is_some_and(|d| !d.is_empty() && d.len() <= 20 && d.bytes().all(|b| b.is_ascii_digit())))
         .take(MAX_DROPPED)
         .collect()

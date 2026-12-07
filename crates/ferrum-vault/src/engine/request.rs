@@ -108,7 +108,7 @@ fn forbidden_header(lower: &str) -> bool {
     matches!(
         lower,
         "authorization" | "host" | "cookie" | "content-length" | "transfer-encoding" | "connection" | "forwarded"
-            | "user-agent" | "accept-encoding" | "te" | "upgrade" | "expect" | "trailer"
+            | "user-agent" | "accept-encoding" | "te" | "upgrade" | "expect" | "trailer" | "keep-alive"
     ) || lower.starts_with("proxy-")
         || lower.starts_with("x-forwarded-")
 }

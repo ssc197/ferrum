@@ -277,7 +277,9 @@ fn hop_headers_are_consumed_and_every_other_header_is_passed_on() {
         }
     }
     let f = fetch_of(to_call(Method::Post, Some("stage-azure"), Some("/x"), None, &all, Some("{}".into())));
-    assert_eq!(f.request.headers, h(&passed), "every other header, in order, duplicates kept");
+    // (the reader's own headers are passed on too, so the service's
+    // secret check reads them; the engine drops them before anything is sent)
+    assert_eq!(f.request.headers, all, "every header, in order, duplicates kept");
 
     // nothing is taken from a header for Ferrum itself: no id, no reason
     let idish = h(&[("x-request-id", CANARY), ("mcp-request-id", CANARY), ("x-jsonrpc-id", CANARY), ("x-reason", CANARY)]);
@@ -291,6 +293,54 @@ fn hop_headers_are_consumed_and_every_other_header_is_passed_on() {
     // 64 header lines (the reader's most): none is cut before the service sees it
     let many: Vec<(String, String)> = (0..64).map(|i| (format!("x-h{i}"), format!("v{i}"))).collect();
     assert_eq!(fetch_of(to_call(Method::Get, Some("a"), Some("/x"), None, &many, None)).request.headers, many);
+}
+
+/// The nine headers the reader and the endpoint own reach
+/// the tool call as sent, so a stored key in any of them is found by the service's secret check
+/// (and spends the turn); the engine never sends one of them.
+#[test]
+fn the_reader_s_own_headers_reach_the_secret_check() {
+    let nine = h(&[
+        ("host", "127.0.0.1:49731"),
+        ("content-length", "2"),
+        ("connection", CANARY),
+        ("expect", "100-continue"),
+        ("user-agent", CANARY),
+        ("accept-encoding", CANARY),
+        ("te", CANARY),
+        ("upgrade", CANARY),
+        ("keep-alive", CANARY),
+    ]);
+    for m in ALL_METHODS {
+        let body = if matches!(m, Method::Get | Method::Head) { None } else { Some("{}".to_string()) };
+        let f = fetch_of(to_call(m, Some("stage-azure"), Some("/x"), None, &nine, body));
+        assert_eq!(f.request.headers, nine, "{m:?}");
+    }
+    // in any case, and twice
+    let mixed = h(&[("User-Agent", "a"), ("USER-AGENT", "b"), ("Keep-Alive", "c"), ("Host", "127.0.0.1:1")]);
+    assert_eq!(fetch_of(to_call(Method::Get, Some("a"), Some("/x"), None, &mixed, None)).request.headers, mixed);
+}
+
+/// `Ferrum-Dropped` names what the agent chose to send and Ferrum left out; the reader's own
+/// headers (every `curl` sends `Host` and `User-Agent`) are never listed.
+#[test]
+fn the_reader_s_own_headers_are_not_listed_as_dropped() {
+    let nine = ["host", "content-length", "connection", "expect", "user-agent", "accept-encoding", "te", "upgrade", "keep-alive"];
+    let mut result = fetch_result(200, json!({"content-type": "text/plain"}), json!("ok"));
+    let mut dropped: Vec<&str> = vec!["host", "authorization", "user-agent"];
+    dropped.extend(nine);
+    dropped.push("x-stainless-os");
+    result["dropped"] = json!(dropped);
+    let r = of_rpc(&answer(&result), false);
+    assert_eq!(header(&r, "Ferrum-Dropped"), vec!["authorization, x-stainless-os"]);
+    // only the reader's own: no header at all
+    result["dropped"] = json!(nine);
+    let r = of_rpc(&answer(&result), false);
+    assert!(header(&r, "Ferrum-Dropped").is_empty(), "{:?}", header(&r, "Ferrum-Dropped"));
+    // the service's count of the rest stays
+    result["dropped"] = json!(["user-agent", "x-a", "and 4 more"]);
+    let r = of_rpc(&answer(&result), false);
+    assert_eq!(header(&r, "Ferrum-Dropped"), vec!["x-a, and 4 more"]);
 }
 
 // ---------------------------------------------------------------- the answer
@@ -364,7 +414,7 @@ fn of_rpc_is_the_inverse_of_the_hub_s_result_and_error() {
     cut["dropped"] = json!(["authorization", "user-agent", "and 3 more"]);
     let r = of_rpc(&answer(&cut), false);
     assert_eq!(header(&r, "Ferrum-Truncated"), vec!["2000000"]);
-    assert_eq!(header(&r, "Ferrum-Dropped"), vec!["authorization, user-agent, and 3 more"]);
+    assert_eq!(header(&r, "Ferrum-Dropped"), vec!["authorization, and 3 more"]); // (user-agent is the reader's own, never listed)
 
     // a list or describe answer: 200 and the tool's JSON
     let list = json!({"templates": [{"name": "stage-azure", "single": true}], "off_in_this_folder": 0});
@@ -428,6 +478,14 @@ fn a_refusal_says_only_its_code_s_fixed_sentence() {
     let r = of_rpc(&tool_error(&json!(1), "too_large", "the response is over 8 MiB (status 200)"), false);
     assert_eq!(r.status, 502);
     assert_eq!(refused_loose(&r).0, "too_large");
+    // pinned to the engine's own sentence, as the service words it (`engine_error` adds the status)
+    assert_eq!(ferrum_vault::engine::RESPONSE_TOO_LARGE, "the response is over 8 MiB");
+    let r = of_rpc(&tool_error(&json!(1), "too_large", &format!("{} (status 413)", ferrum_vault::engine::RESPONSE_TOO_LARGE)), false);
+    assert_eq!(r.status, 502);
+    // and to the service's one-environment sentence, by its constant
+    let tail = ferrum_vault::service::ONE_ENVIRONMENT_ONLY.strip_prefix("{name}").expect("the sentence starts with the name");
+    let r = of_rpc(&tool_error(&json!(1), "unknown_connection", &format!("orders{tail}")), false);
+    assert!(refused(&r).1.ends_with(tail), "{tail}");
 }
 
 /// A refusal whose status may differ from `status_of(code)` (the response's `too_large`).
@@ -550,6 +608,9 @@ fn an_answer_ferrum_cannot_read_is_502_and_empty() {
         text(&json!(CANARY)),
         text(&json!(null)),
         with("status", json!(99)),
+        with("status", json!(100)),
+        with("status", json!(101)),
+        with("status", json!(199)),
         with("status", json!(600)),
         with("status", json!("200")),
         with("status", json!(-1)),

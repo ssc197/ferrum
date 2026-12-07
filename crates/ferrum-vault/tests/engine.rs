@@ -1371,6 +1371,38 @@ fn a_dropped_name_sent_twice_is_dropped_once_and_a_kept_one_twice_is_refused() {
     assert_eq!(r.server.requests().len(), 1, "only the first was sent");
 }
 
+/// `Keep-Alive` is hop-by-hop: never from the agent, even when a template lists it in
+/// `agent_headers` (such a template still loads; the name is then listed but never sent, as a
+/// listed `User-Agent` is). Lenient mode drops it and names it; strict mode refuses it as it
+/// refuses the other names Ferrum sets.
+#[test]
+fn keep_alive_is_never_from_the_agent_even_when_listed() {
+    let mut r = rig(bearer());
+    r.target.agent_headers = vec!["Keep-Alive".into(), "User-Agent".into()];
+    for k in ["Keep-Alive", "keep-alive", "KEEP-ALIVE"] {
+        let req = lenient(with_headers(AgentRequest::get("/x"), &[(k, "timeout=5, max=1000"), ("Accept", "application/json")]));
+        assert_eq!(r.call(&req).unwrap().status, 200, "{k}");
+        let q = r.server.requests().pop().unwrap();
+        assert!(received(&q, "keep-alive").is_empty(), "{k} was not sent");
+        assert_eq!(q.header("accept"), Some("application/json"));
+        let p = r.engine.check(&r.target, &req).unwrap();
+        assert_eq!(p.dropped, vec!["keep-alive".to_string()], "{k}");
+        assert!(p.headers.iter().all(|(n, _)| !n.eq_ignore_ascii_case("keep-alive")), "{k}");
+        // strict (the MCP door): refused like the other names Ferrum sets, nothing sent
+        let sent = r.server.requests().len();
+        let strict = with_headers(AgentRequest::get("/x"), &[(k, "timeout=5")]);
+        let e = r.err(&strict);
+        assert_eq!(e.code, Code::BadHeader, "{k}");
+        assert!(e.message.contains("set by Ferrum"), "{}", e.message);
+        assert_eq!(r.server.requests().len(), sent, "strict sent nothing");
+    }
+    // unlisted, as before: strict refuses it and lenient drops it
+    r.target.agent_headers.clear();
+    assert_eq!(r.err(&with_headers(AgentRequest::get("/x"), &[("Keep-Alive", "timeout=5")])).code, Code::BadHeader);
+    let p = r.engine.check(&r.target, &lenient(with_headers(AgentRequest::get("/x"), &[("Keep-Alive", "timeout=5")]))).unwrap();
+    assert_eq!(p.dropped, vec!["keep-alive".to_string()]);
+}
+
 /// The connection's own header names (the key's header, an extra secret header, a fixed
 /// header) from the agent are left out: the server gets the connection's values, once.
 #[test]

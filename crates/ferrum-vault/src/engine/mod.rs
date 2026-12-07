@@ -1249,6 +1249,9 @@ pub const REFUSED_PATH: &str = "[refused: it carried a stored secret]";
 /// The one sentence an agent gets for `secret_in_request` (the matched key goes to the log).
 /// An error whose message would have echoed the agent's text through the masker.
 pub const ARGUMENTS_REFUSED: &str = "the request was refused";
+/// `too_large` for a response read past 8 MiB (the service adds " (status <n>)"); the local
+/// endpoint answers it `502`, not the request's `413`.
+pub const RESPONSE_TOO_LARGE: &str = "the response is over 8 MiB";
 pub const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
 
 /// A parameter that many servers act on instead of the request's method: `_method` (any
@@ -1552,7 +1555,7 @@ fn send_error(e: http::SendError) -> CallError {
         S::Other(m) => CallError::new(Code::ConnectionLost, m),
         S::TooLarge { status, headers } => CallError {
             code: Code::TooLarge,
-            message: "the response is over 8 MiB".into(),
+            message: RESPONSE_TOO_LARGE.into(),
             status: Some(status),
             headers: returned_headers(&headers),
         },
