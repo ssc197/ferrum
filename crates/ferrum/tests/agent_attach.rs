@@ -280,12 +280,14 @@ fn screenshot_chips() {
 // A local folder's `@` list is now a popup at the input (`/agent/view/at`),
 // not the centred Quick Pick; a remote window keeps the Quick Pick. These two tests run in
 // both worlds, so the path they wait on and read the rows from depends on `remote()`.
+// A remote window's `@` is the same popup (the server lists the folder), so
+// both worlds read the popup.
 fn rows_path() -> &'static str {
-    if remote() { "/quickInput/items" } else { "/agent/view/at/items" }
+    "/agent/view/at/items"
 }
 
 fn rows(st: &Value) -> Value {
-    if remote() { st["quickInput"]["items"].clone() } else { at(st)["items"].clone() }
+    at(st)["items"].clone()
 }
 
 /// `@` as the keyboard sends it (a key press that carries text; the text-input event is only
@@ -364,7 +366,7 @@ fn the_at_list_of_an_empty_folder_says_so() {
     for d in std::fs::read_dir(&e.ws).unwrap().flatten() {
         let _ = std::fs::remove_file(d.path());
     }
-    let mp = if remote() { "/quickInput/message" } else { "/agent/view/at/message" };
+    let mp = "/agent/view/at/message";
     let s = format!("{OPEN_CLAUDE}type @\nwait-for 15000 {mp} == \"No files found in this folder\"\n{}", dump(&e, "d.json"));
     ok(&e, &s);
     assert_eq!(rows(&state(&e, "d.json")), json!([]));
@@ -441,9 +443,6 @@ fn rect4(r: &Value) -> [f64; 4] {
 
 #[test]
 fn at_popup_opens_at_the_input_with_files_and_folders_and_follows_a_resize() {
-    if remote() {
-        return;
-    }
     let e = claude_env();
     ok(&e, &format!("{OPEN_CLAUDE}{}", dump(&e, "layout.json")));
     let s = format!(
@@ -468,9 +467,6 @@ fn at_popup_opens_at_the_input_with_files_and_folders_and_follows_a_resize() {
 
 #[test]
 fn at_popup_narrows_as_you_type_and_backspace_over_the_at_closes_it() {
-    if remote() {
-        return;
-    }
     let e = claude_env();
     std::fs::create_dir_all(e.ws.join("docs/deep")).unwrap();
     std::fs::write(e.ws.join("docs/deep/zebra.md"), "z\n").unwrap();
@@ -493,9 +489,6 @@ fn at_popup_narrows_as_you_type_and_backspace_over_the_at_closes_it() {
 
 #[test]
 fn at_popup_enter_accepts_and_does_not_send_and_a_folder_is_a_reference() {
-    if remote() {
-        return;
-    }
     let e = claude_env();
     let s = format!(
         "{OPEN_CLAUDE}type hi @a.t\nwait-for 5000 /agent/view/at/items/0 == \"a.txt\"\nkey enter\nsettle\n{}type @sr\nwait-for 5000 /agent/view/at/items/0 == \"src/\"\nkey enter\nsettle\n{}type again @\nwait-for 5000 /agent/view/at/open == true\n{}",
@@ -518,9 +511,6 @@ fn at_popup_enter_accepts_and_does_not_send_and_a_folder_is_a_reference() {
 
 #[test]
 fn at_popup_tab_accepts_without_moving_focus_and_a_secret_is_refused() {
-    if remote() {
-        return;
-    }
     let e = claude_env();
     let s = format!("{OPEN_CLAUDE}type @b.t\nwait-for 5000 /agent/view/at/items/0 == \"b.txt\"\nkey tab\nsettle\n{}type @.en\nwait-for 5000 /agent/view/at/items contains \".env\"\nkey tab\nsettle\n{}", dump(&e, "tab.json"), dump(&e, "secret.json"));
     ok(&e, &s);
@@ -534,9 +524,6 @@ fn at_popup_tab_accepts_without_moving_focus_and_a_secret_is_refused() {
 
 #[test]
 fn at_popup_escape_leaves_the_text_and_a_mid_word_at_does_not_open_it() {
-    if remote() {
-        return;
-    }
     let e = claude_env();
     let s = format!(
         "{OPEN_CLAUDE}type @a\nwait-for 5000 /agent/view/at/items contains \"a.txt\"\nkey escape\nsettle\n{}key ctrl+a\nkey backspace\ntype me@\nsettle\n{}key ctrl+a\nkey backspace\ntype @a\nwait-for 5000 /agent/view/at/open == true\nkey space\nsettle\n{}",
@@ -559,11 +546,34 @@ fn at_popup_escape_leaves_the_text_and_a_mid_word_at_does_not_open_it() {
 
 #[test]
 fn at_popup_says_why_when_it_is_empty() {
-    if remote() {
-        return;
-    }
     let e = claude_env();
     let s = format!("{OPEN_CLAUDE}type @qqqq\nwait-for 5000 /agent/view/at/message == \"No matching files\"\n{}", dump(&e, "d.json"));
     ok(&e, &s);
     assert_eq!(at(&state(&e, "d.json"))["open"], true, "it stays open and says why");
+}
+
+#[test]
+fn at_popup_wheel_scrolls_hover_selects_and_a_click_on_a_row_accepts() {
+    let e = claude_env();
+    for i in 0..14 {
+        std::fs::write(e.ws.join(format!("f{i:02}.txt")), "x\n").unwrap();
+    }
+    let s = format!(
+        "{OPEN_CLAUDE}type @f\nwait-for 5000 /agent/view/at/items/13 == \"f13.txt\"\n{}scroll-at /agent/view/at/rect 5\nsettle\n{}move-to /agent/view/at/rows/3/rect\nsettle\n{}click-at /agent/view/at/rows/1/rect\nsettle\n{}",
+        dump(&e, "before.json"),
+        dump(&e, "wheel.json"),
+        dump(&e, "hover.json"),
+        dump(&e, "click.json")
+    );
+    ok(&e, &s);
+    let b = state(&e, "before.json");
+    assert_eq!(at(&b)["scroll"], 0);
+    assert_eq!(at(&b)["rows"].as_array().unwrap().len(), 8, "a bounded number of rows");
+    assert!(at(&state(&e, "wheel.json"))["scroll"].as_u64().unwrap() >= 1, "the wheel scrolls the rows");
+    let h = state(&e, "hover.json");
+    assert_eq!(at(&h)["selected"], at(&h)["rows"][3]["index"], "the row under the pointer is selected");
+    let c = state(&e, "click.json");
+    assert_eq!(view(&c)["attachments"].as_array().map(Vec::len), Some(1), "a click on a row accepts it: {}", view(&c));
+    assert_eq!(at(&c)["open"], false);
+    assert!(user_messages(&e).is_empty(), "nothing under the popup was pressed");
 }

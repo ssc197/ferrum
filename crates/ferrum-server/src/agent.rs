@@ -104,8 +104,33 @@ pub fn agent_find(q: &msg::AgentFind) -> msg::AgentFound {
     msg::AgentFound { id: q.id, found: q.programs.iter().take(64).map(|p| resolve_program(p, &[]).is_ok()).collect() }
 }
 
-/// Most paths one `AgentPaths` answers (the client's pick shows 400).
-const MAX_PATHS: usize = 400;
+/// Most paths one `AgentPaths` answers (the client asks for 400 per query, or for the whole
+/// list (up to this many) once, to narrow it itself).
+const MAX_PATHS: usize = 20_000;
+
+type Listed = Arc<(Vec<String>, bool)>;
+
+/// The relative files of `root` for `AgentPaths` (and whether the walk was cut short): one walk
+/// is reused for two seconds, so the questions of one popup (the whole list, then maybe a
+/// query per keystroke of a very large folder) do not each walk the folder.
+fn listed_files(root: &Path) -> Listed {
+    use std::time::Instant;
+    static CACHE: Mutex<Option<(Instant, PathBuf, Listed)>> = Mutex::new(None);
+    const FRESH: Duration = Duration::from_secs(2);
+    const WALK: Duration = Duration::from_secs(10);
+    const ENTRIES: usize = 200_000;
+    if let Some((at, r, v)) = lock(&CACHE).as_ref()
+        && r == root
+        && at.elapsed() < FRESH
+    {
+        return v.clone();
+    }
+    let tree = ferrum_workspace::finder::list_tree(root, ENTRIES, Instant::now() + WALK, &|| false);
+    let rels: Vec<String> = tree.files.iter().filter_map(|p| p.strip_prefix(root).ok()).map(|r| r.to_string_lossy().replace('\\', "/")).filter(|r| !r.is_empty()).collect();
+    let v = Arc::new((rels, tree.truncated));
+    *lock(&CACHE) = Some((Instant::now(), root.to_path_buf(), v.clone()));
+    v
+}
 
 /// A program of the distro found by the program policy.
 pub struct Found {
@@ -281,12 +306,13 @@ fn answer(sh: &HostShared, m: Msg) -> Msg {
             }
         }
         Msg::AgentPaths(q) => {
-            // the regular files of the folder from its tracker (one walk, then updates)
-            let m = lock(&sh.tracker).snapshot().manifest;
-            let rels: Vec<String> = m.entries.iter().filter(|(_, s)| s.kind == 'f').map(|(p, _)| p.strip_prefix(&sh.root).unwrap_or(p)).filter(|r| r.is_relative()).map(|r| r.to_string_lossy().replace('\\', "/")).filter(|r| !r.is_empty()).collect();
+            // the regular files of the folder, with the file finder's ignore rules (`.gitignore`
+            // files are read by the walker, Git is never run; `.git` is skipped, links are not
+            // followed), from one recent walk
+            let (rels, truncated) = &*listed_files(&sh.root);
             let limit = (q.limit as usize).min(MAX_PATHS);
             let (paths, more) = ferrum_agent::fuzzy::rank(rels.iter().map(String::as_str), &q.query, limit);
-            msg::AgentPathsDone { id: q.id, paths, more: more || m.truncated }.into()
+            msg::AgentPathsDone { id: q.id, paths, more: more || *truncated }.into()
         }
         Msg::AgentScan(q) => {
             let c = sh.walks.scan(&sh.root, &LaunchProfile { tag: q.tag });

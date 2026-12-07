@@ -210,6 +210,8 @@ struct AtPopup {
     start: usize,
     /// The first row shown.
     scroll: usize,
+    /// The selected row the last paint scrolled into view (the wheel moves `scroll` alone).
+    revealed: usize,
     /// The box and its rows as last painted.
     rect: Option<Rect>,
     hits: Vec<(Rect, usize)>,
@@ -1644,6 +1646,16 @@ impl SidebarView for ChatView {
                     self.input.event(ev, cx);
                 }
                 self.pointer = Some(*pos);
+                // over a row of the `@` popup: it is the selected one
+                if self.at.open
+                    && let Some(k) = self.at.hits.iter().find(|(r, _)| r.contains(*pos)).map(|(_, k)| *k)
+                {
+                    if wb.agent.at.selected != k {
+                        wb.agent.at.selected = k;
+                        cx.request_redraw();
+                    }
+                    return true;
+                }
                 // a press on text that moves is a selection (past the edge the chat scrolls)
                 if self.sel_press.is_some() {
                     self.sel_drag(wb, *pos);
@@ -1772,6 +1784,13 @@ impl SidebarView for ChatView {
                 true
             }
             Event::Scroll { delta, pos, .. } => {
+                // the wheel over the `@` popup scrolls its rows (not the conversation behind it)
+                if self.at.open && self.at.rect.is_some_and(|r| r.contains(*pos)) {
+                    let max = wb.agent.at.items.len().saturating_sub(AT_ROWS);
+                    self.at.scroll = if delta.y > 0.0 { (self.at.scroll + 1).min(max) } else { self.at.scroll.saturating_sub(1) };
+                    cx.request_redraw();
+                    return true;
+                }
                 if self.transcript_rect.contains(*pos) || (centre::is_agent(wb) && wb.layout.aux.contains(*pos)) {
                     let max = (self.content_h - self.transcript_rect.h).max(0.0);
                     self.scroll = (self.scroll + delta.y).clamp(0.0, max);
@@ -2378,6 +2397,7 @@ impl ChatView {
             "items": self.at.shown,
             "message": self.at.message,
             "selected": self.at.selected,
+            "scroll": self.at.scroll,
             "rect": self.at.rect.map(j),
             "inputRect": j(self.at.input_rect),
             "caret": j(self.at.caret),
@@ -2423,10 +2443,13 @@ impl ChatView {
             y = input_box.bottom() + m.px(4.0);
         }
         let r = Rect::new(x, y.round(), w, h);
-        if sel < self.at.scroll {
-            self.at.scroll = sel;
-        } else if sel >= self.at.scroll + AT_ROWS {
-            self.at.scroll = sel + 1 - AT_ROWS;
+        if sel != self.at.revealed {
+            self.at.revealed = sel;
+            if sel < self.at.scroll {
+                self.at.scroll = sel;
+            } else if sel >= self.at.scroll + AT_ROWS {
+                self.at.scroll = sel + 1 - AT_ROWS;
+            }
         }
         self.at.scroll = self.at.scroll.min(items.len().saturating_sub(AT_ROWS));
         scene.push_layer();

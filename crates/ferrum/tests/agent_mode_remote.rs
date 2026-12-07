@@ -605,3 +605,55 @@ fn the_projects_add_menu_lists_connect_only_with_remote_on() {
     let off = menu(true).to_string();
     assert!(off.contains("Open folder") && !off.contains("Connect to WSL"), "{off}");
 }
+
+/// `@` in a remote (WSL) window is the same popup at the input as a local folder's, fed by the
+/// server's list (`AgentPaths`, asked once per opening and narrowed here per keystroke): it
+/// opens at the input, narrows as you type, Enter accepts a file without sending, a folder is
+/// accepted as a folder reference. A server without `agent-paths` keeps the centred pick.
+#[test]
+fn remote_at_is_a_popup_at_the_input_fed_by_the_server() {
+    let e = env_claude(true, json!({"turns": []}));
+    std::fs::create_dir_all(e.ws.join("src/deep")).unwrap();
+    for f in ["src/main.rs", "src/deep/maintain.rs", "README.md"] {
+        std::fs::write(e.ws.join(f), "x\n").unwrap();
+    }
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 15000 /agent/view/at/items contains \"main.rs\"\n{}type mainrs\nwait-for 15000 /agent/view/at/items/0 == \"main.rs\"\n{}key enter\nsettle\n{}type @de\nwait-for 15000 /agent/view/at/items/0 == \"deep/\"\nkey enter\nsettle\n{}",
+        dump(&e, "open.json"),
+        dump(&e, "narrow.json"),
+        dump(&e, "file.json"),
+        dump(&e, "folder.json"),
+    );
+    let (code, out) = run_remote(&e, &s, &["--agent", &p(&e.ws)], &[]);
+    assert_eq!(code, 0, "{out}");
+    let o = state(&e, "open.json");
+    let at = &o["agent"]["view"]["at"];
+    assert!(o["quickInput"].is_null(), "not the centred pick: {}", o["quickInput"]);
+    assert_eq!(o["agentMode"]["services"]["finder"], "dormant");
+    let items = at["items"].to_string();
+    assert!(items.contains("main.rs") && items.contains("src/") && items.contains("README.md"), "files and folders from the server: {items}");
+    let (pop, input) = (at["rect"].as_array().unwrap(), at["inputRect"].as_array().unwrap());
+    let f = |v: &Value| v.as_f64().unwrap();
+    assert!(f(&pop[1]) + f(&pop[3]) <= f(&input[1]) + 1.0 || f(&pop[1]) >= f(&input[1]) + f(&input[3]) - 1.0, "at the input: popup {pop:?} input {input:?}");
+    assert_eq!(o["agent"]["attach"]["source"], "remote");
+    let n = state(&e, "narrow.json");
+    assert_eq!(n["agent"]["view"]["at"]["items"][0], "main.rs", "{}", n["agent"]["view"]["at"]);
+    let file = state(&e, "file.json");
+    assert_eq!(file["agent"]["view"]["attachments"], json!(["main.rs"]), "{}", file["agent"]["view"]);
+    assert_eq!(file["agent"]["view"]["attachmentKinds"][0]["path"], p(&e.ws.join("src/main.rs")), "the host's Linux path");
+    assert_eq!(file["agent"]["view"]["input"], "", "the @query became the chip");
+    let d = state(&e, "folder.json");
+    assert_eq!(d["agent"]["view"]["attachmentKinds"][1]["dir"], true, "a folder reference: {}", d["agent"]["view"]["attachmentKinds"]);
+    // nothing was sent
+    let log = std::fs::read_to_string(e.root.join("bin/claude.log")).unwrap_or_default();
+    assert!(!log.contains("\"type\":\"user\""), "Enter accepted, it did not send: {log}");
+    // a server that cannot list: the centred pick, as before
+    let e2 = env_claude(true, json!({"turns": []}));
+    std::fs::write(e2.ws.join("a.rs"), "x\n").unwrap();
+    let s = format!("{OPEN_CLAUDE}type @\nwait 800\nsettle\n{}", dump(&e2, "old.json"));
+    let (code, out) = run_remote(&e2, &s, &["--agent", &p(&e2.ws)], &[("FERRUM_SERVER_WITHOUT_CAPS", "agent-paths")]);
+    assert_eq!(code, 0, "{out}");
+    let old = state(&e2, "old.json");
+    assert_eq!(old["agent"]["view"]["at"]["open"], false);
+    assert!(!old["quickInput"].is_null(), "the pick: {}", old["quickInput"]);
+}

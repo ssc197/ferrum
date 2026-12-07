@@ -34,9 +34,32 @@ struct Hit {
     dir: bool,
 }
 
-/// Results of query `gen`: (gen, query, hits, the walk stopped early).
-type Slot = Arc<Mutex<Option<(u64, String, Vec<Hit>, bool)>>>;
-type Index = Arc<Mutex<Option<Arc<ferrum_workspace::finder::Tree>>>>;
+/// Results of query `gen`: (gen, query, hits, the list was cut short, why nothing could be listed).
+type Slot = Arc<Mutex<Option<(u64, String, Vec<Hit>, bool, Option<String>)>>>;
+
+/// The folder's entries, listed once per opening of the popup: by a walk of this machine's
+/// folder, or by the server (`AgentPaths`) for a remote one. `complete`: the whole folder is
+/// here and every query is matched locally (else the server is asked per query as well).
+struct Indexed {
+    tree: ferrum_workspace::finder::Tree,
+    complete: bool,
+    error: Option<String>,
+}
+
+type Index = Arc<Mutex<Option<Arc<Indexed>>>>;
+
+/// Files the first (empty-query) question of a remote folder asks for; a longer list is
+/// narrowed by the server per query.
+const REMOTE_ALL: u32 = 20_000;
+const REMOTE_QUERY: u32 = 400;
+
+/// A server's answer (relative paths) as entries under `root`: the files, and the folders
+/// that hold them.
+fn remote_tree(root: &std::path::Path, rels: &[String], more: bool) -> ferrum_workspace::finder::Tree {
+    let files: Vec<PathBuf> = rels.iter().map(|r| root.join(r)).collect();
+    let dirs = crate::agent_mode::attach::parent_dirs(root, &files);
+    ferrum_workspace::finder::Tree { files, dirs, truncated: more }
+}
 
 #[derive(Default)]
 pub struct AtSearch {
@@ -56,6 +79,8 @@ pub struct AtSearch {
     pub source: Option<&'static str>,
     /// The popup at the chat input shows the results (not the centred pick).
     popup: bool,
+    /// The server that lists a remote folder (`None`: this machine's folder is walked).
+    remote: Option<ferrum_remote::RemoteAgentHost>,
     /// The popup's rows, what to say when there are none, and the selected row.
     pub items: Vec<QuickItem>,
     pub message: String,
@@ -104,16 +129,27 @@ pub fn open(wb: &mut Workbench) -> bool {
 /// Open the `@` popup at the chat input: the same walk and matcher as the pick, the results
 /// go to the popup's rows. False when the window has no local folder.
 pub fn open_popup(wb: &mut Workbench) -> bool {
-    if crate::agent::hostfs::folder_is_remote(wb) || crate::agent::root(wb).is_none() {
+    if crate::agent::root(wb).is_none() {
         return false;
     }
+    let remote = if crate::agent::hostfs::folder_is_remote(wb) {
+        // the server lists the folder; one that cannot (an old build) keeps the centred pick
+        if !wb.host.conn().is_some_and(|c| c.server_has(ferrum_remote::version::CAP_AGENT_PATHS)) {
+            return false;
+        }
+        let Some(agents) = crate::agent::ensure_remote(wb) else { return false };
+        Some(agents.host.clone())
+    } else {
+        None
+    };
     let st = &mut wb.agent.at;
     st.active = true;
     st.popup = true;
     st.query = None;
     st.listing = true;
     st.index = Arc::default();
-    st.source = Some("walk");
+    st.source = Some(if remote.is_some() { "remote" } else { "walk" });
+    st.remote = remote;
     st.items.clear();
     st.selected = 0;
     st.message = LISTING.into();
@@ -155,13 +191,32 @@ fn search(wb: &mut Workbench, text: &str) {
     let latest = st.generation.clone();
     let slot = st.slot.clone();
     let index = st.index.clone();
+    let remote = if st.popup { st.remote.clone() } else { None };
     let waker = wb.waker.clone();
     let _ = std::thread::Builder::new().name("ferrum-agent-attach".into()).spawn(move || {
-        // the walk is made once per open (a later query finds it done)
-        let tree = {
+        // the folder is listed once per opening (a later query finds it done)
+        let ix = {
             let mut g = index.lock().unwrap_or_else(|e| e.into_inner());
-            g.get_or_insert_with(|| Arc::new(ferrum_workspace::finder::list_tree(&root, MAX_ENTRIES, Instant::now() + WALK_BUDGET, &|| false))).clone()
+            g.get_or_insert_with(|| {
+                Arc::new(match &remote {
+                    None => Indexed { tree: ferrum_workspace::finder::list_tree(&root, MAX_ENTRIES, Instant::now() + WALK_BUDGET, &|| false), complete: true, error: None },
+                    Some(h) => match h.paths("", REMOTE_ALL) {
+                        Ok((rels, more)) => Indexed { tree: remote_tree(&root, &rels, more), complete: !more, error: None },
+                        Err(e) => Indexed { tree: ferrum_workspace::finder::Tree { files: Vec::new(), dirs: Vec::new(), truncated: false }, complete: true, error: Some(e) },
+                    },
+                })
+            })
+            .clone()
         };
+        if latest.load(Ordering::Acquire) != generation {
+            return;
+        }
+        // a remote folder too long to list whole: the server narrows it for this query
+        let asked = match (&remote, ix.complete, q.is_empty()) {
+            (Some(h), false, false) => h.paths(&q, REMOTE_QUERY).ok().map(|(rels, more)| Arc::new(Indexed { tree: remote_tree(&root, &rels, more), complete: false, error: None })),
+            _ => None,
+        };
+        let tree = &asked.as_ref().unwrap_or(&ix).tree;
         if latest.load(Ordering::Acquire) != generation {
             return;
         }
@@ -185,7 +240,7 @@ fn search(wb: &mut Workbench, text: &str) {
         if latest.load(Ordering::Acquire) != generation {
             return;
         }
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, q, scored.into_iter().map(|x| x.2).collect(), tree.truncated));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, q, scored.into_iter().map(|x| x.2).collect(), tree.truncated, ix.error.clone()));
         waker();
     });
 }
@@ -193,7 +248,7 @@ fn search(wb: &mut Workbench, text: &str) {
 /// On wakes: the results of the newest query replace the popup's (or the pick's) items.
 /// True when the popup changed.
 pub fn poll(wb: &mut Workbench) -> bool {
-    let Some((generation, q, hits, truncated)) = wb.agent.at.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
+    let Some((generation, q, hits, truncated, error)) = wb.agent.at.slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
     if !wb.agent.at.active || generation != wb.agent.at.generation.load(Ordering::Acquire) {
         return false;
     }
@@ -215,7 +270,15 @@ pub fn poll(wb: &mut Workbench) -> bool {
     wb.agent.at.truncated = truncated;
     wb.agent.at.listing = false;
     // an empty list says why, never an empty box
-    let message = if !items.is_empty() { String::new() } else if q.is_empty() { NO_FILES.into() } else { NO_MATCH.into() };
+    let message = if let Some(e) = error {
+        format!("The files could not be listed: {e}")
+    } else if !items.is_empty() {
+        String::new()
+    } else if q.is_empty() {
+        NO_FILES.into()
+    } else {
+        NO_MATCH.into()
+    };
     if wb.agent.at.popup {
         wb.agent.at.items = items;
         wb.agent.at.message = message;

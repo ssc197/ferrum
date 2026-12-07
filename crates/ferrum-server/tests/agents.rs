@@ -690,8 +690,13 @@ fn agent_paths_lists_the_folders_files_by_the_fuzzy_matcher() {
     assert!(paths.contains(&"src/deep/maintain.rs".to_string()), "{paths:?}");
     assert!(!paths.iter().any(|p| p.contains("linked")), "a link is not a regular file of the folder: {paths:?}");
     assert!(!more, "{paths:?}");
+    // The server answers up to what the client asks (at most 20 000): the
+    // popup asks for the whole list once and narrows it itself; it was capped at 400
     let (all, more) = h.paths("", 1000).unwrap();
-    assert_eq!(all.len(), 400, "capped at 400");
+    assert_eq!(all.len(), 504, "all the files, the 400 cap is gone");
+    assert!(!more);
+    let (some, more) = h.paths("", 100).unwrap();
+    assert_eq!(some.len(), 100, "the limit asked for");
     assert!(more);
     assert!(all.iter().all(|p| !p.starts_with('/') && !p.contains("..")), "relative, inside");
     drop(h);
@@ -704,5 +709,26 @@ fn agent_paths_lists_the_folders_files_by_the_fuzzy_matcher() {
     let s = RemoteAgentHost::open(&t.e.conn, &f, true);
     assert_eq!(s.paths("notes", 10).unwrap().0, vec!["notes.md".to_string()]);
     drop(s);
+    t.e.finish();
+}
+
+/// The remote `@` list follows the finder's ignore rules: `.gitignore` is honoured
+/// without Git, `.git` is never listed, a link is not a file; and it does not need Git to work
+/// (a broken repository lists like any folder).
+#[test]
+fn agent_paths_honours_ignore_rules_and_never_runs_git() {
+    let t = setup();
+    std::fs::create_dir_all(t.ws.join(".git")).unwrap();
+    std::fs::write(t.ws.join(".git/HEAD"), "garbage\n").unwrap();
+    std::fs::write(t.ws.join(".gitignore"), "ignored/\n*.log\n").unwrap();
+    std::fs::create_dir_all(t.ws.join("ignored")).unwrap();
+    std::fs::write(t.ws.join("ignored/hidden.txt"), "x").unwrap();
+    std::fs::write(t.ws.join("run.log"), "x").unwrap();
+    std::fs::write(t.ws.join("kept.txt"), "x").unwrap();
+    let h = RemoteAgentHost::open(&t.e.conn, &rp_of(&t.ws), true);
+    let (all, _) = h.paths("", 1000).unwrap();
+    assert!(all.contains(&"kept.txt".to_string()) && all.contains(&".gitignore".to_string()), "{all:?}");
+    assert!(!all.iter().any(|p| p.starts_with(".git/") || p.starts_with("ignored/") || p.ends_with(".log")), "{all:?}");
+    drop(h);
     t.e.finish();
 }
