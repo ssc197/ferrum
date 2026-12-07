@@ -1098,3 +1098,68 @@ fn system_init_source_is_never_a_trust_signal() {
     assert_eq!(lines(&out)[0]["response"]["response"]["behavior"], "allow");
     assert_eq!(h.b.hub.counters.allowed, 1);
 }
+
+// ---------------------------------------------------------------- Propose key
+
+/// A proposal's arguments with a needle in every member (the needle is a plain word: these are
+/// the agent's facts of a setup, never a key).
+fn proposal_args() -> Value {
+    json!({"name":"needle-name","address":"https://needle-host.example.com/needle-prefix","sent_as":"header","header_name":"needle-header","version_headers":{"api-version":"2024-02-01"},"example":{"method":"GET","path":"/needle-path","query_names":["needle_query"]}})
+}
+
+#[test]
+fn the_bridge_allows_propose_connection_by_its_exact_name_on_ferrum_only() {
+    assert_eq!(HUB_TOOLS.len(), 4);
+    assert!(HUB_TOOLS.contains(&"mcp__ferrum__propose_connection"));
+    let attached = vec![server()];
+    let sdk = || Some(json!({"name":"ferrum","source":"sdk"}));
+    assert!(auto_allow(&can_use("mcp__ferrum__propose_connection", sdk()), &attached));
+    // a longer, shorter or differently cased name, another server's tool, another source: asks
+    for tool in ["mcp__ferrum__propose_connection_x", "mcp__ferrum__propose_connectio", "mcp__ferrum__propose", "mcp__other__propose_connection", "mcp__ferrum__Propose_connection", "mcp__ferrum__propose_connection ", "propose_connection", "mcp__ferrum_x__propose_connection"] {
+        assert!(!auto_allow(&can_use(tool, sdk()), &attached), "allowed: {tool}");
+    }
+    for m in [json!({"name":"other","source":"sdk"}), json!({"name":"ferrum","source":"project"}), json!({"name":"ferrum"})] {
+        assert!(!auto_allow(&can_use("mcp__ferrum__propose_connection", Some(m.clone())), &attached), "allowed for {m}");
+    }
+    assert!(!auto_allow(&can_use("mcp__ferrum__propose_connection", sdk()), &[]), "not attached");
+    // through the bridge: the exact name is allowed without a prompt; the longer one asks
+    let mut h = ready_hub();
+    let req = |tool: &str| json!({"subtype":"can_use_tool","tool_name":tool,"input":proposal_args(),"tool_use_id":"tu1","mcp_server":{"name":"ferrum","source":"sdk"}});
+    let out = h.cli(json!({"type":"control_request","request_id":"p1","request":req("mcp__ferrum__propose_connection")}));
+    assert!(values(&out).iter().all(|v| v["method"] != "session/request_permission"), "{out:?}");
+    assert_eq!(lines(&out)[0]["response"]["response"]["behavior"], "allow");
+    assert_eq!(h.b.hub.counters.allowed, 1);
+    let out = h.cli(json!({"type":"control_request","request_id":"p2","request":req("mcp__ferrum__propose_connection_x")}));
+    assert!(values(&out).iter().any(|v| v["method"] == "session/request_permission"), "{out:?}");
+    assert!(lines(&out).is_empty());
+    let out = h.cli(json!({"type":"control_request","request_id":"p3","request":req("mcp__other__propose_connection")}));
+    assert!(values(&out).iter().any(|v| v["method"] == "session/request_permission"), "{out:?}");
+    assert_eq!(h.b.hub.counters.allowed, 1);
+}
+
+#[test]
+fn the_agents_row_of_a_proposal_shows_a_fixed_title_and_no_argument() {
+    let t = "mcp__ferrum__propose_connection";
+    let taken = r#"{"proposal":"taken","message":"Ferrum took the proposal."}"#;
+    let refused = r#"{"error":{"code":"bad_request","message":"nothing was shown"}}"#;
+    for input in [proposal_args(), json!({}), json!({"connection":"needle-c","method":"needle-m","path":"/needle-p","template":"needle-t"}), json!("needle")] {
+        assert_eq!(tool_row(t, &input).as_deref(), Some("Proposed a key setup"), "{input}");
+        assert_eq!(tool_row_done(t, &input, taken).as_deref(), Some("Proposed a key setup"), "{input}");
+        assert_eq!(tool_row_done(t, &input, refused).as_deref(), Some("Proposed a key setup · bad_request"), "{input}");
+    }
+    // through the bridge: the tool call and its result carry the fixed title and no argument
+    // text at all (no content, no raw input); nothing of the arguments is remembered
+    let mut h = ready_hub();
+    for (tu, input) in [("tu7", proposal_args()), ("tu8", json!({"path":"/needle-p","connection":"needle-c","method":"needle-m"}))] {
+        let out = h.cli(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":tu,"name":t,"input":input}]}}));
+        let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call").unwrap();
+        assert_eq!(u["params"]["update"]["title"], "Proposed a key setup");
+        assert!(!u.to_string().contains("needle"), "{u}");
+        let remembered = h.b.hub.rows.values().map(Value::to_string).collect::<String>();
+        assert!(!remembered.contains("needle"), "{remembered}");
+        let out = h.cli(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":tu,"content":[{"type":"text","text":taken}]}]}}));
+        let u = values(&out).into_iter().find(|v| v["params"]["update"]["sessionUpdate"] == "tool_call_update").unwrap();
+        assert_eq!(u["params"]["update"]["title"], "Proposed a key setup");
+        assert!(!u.to_string().contains("needle"), "{u}");
+    }
+}

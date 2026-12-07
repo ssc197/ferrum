@@ -1911,6 +1911,7 @@ impl ClaudeBridge {
             && let Some(row) = self.hub.row_for(sid, id, name, input)
         {
             fields["title"] = json!(row);
+            hub::hide_input(name, fields);
         }
         self.announce_mapped(sid, id, name, m, out);
     }
