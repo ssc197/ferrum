@@ -19,6 +19,13 @@
 //!   wiped as it drops) and selects the new row.
 //! * **Advanced...** opens the template form on what the boxes hold (nothing is saved, the key
 //!   is not carried over).
+//! * **A pasted `curl` command**. Text in any plain box that
+//!   [`curl::looks_like_curl`] is read by [`curl::parse`] in the input event that brought it,
+//!   before any paint: the box is wiped (zeroized, undo history too), the Address box takes
+//!   the base, the Key box the key (a typed key is kept), "Sent as" the scheme; the kept fixed
+//!   headers (each with Remove), the example line (the Notes box) and the plain user name are
+//!   in view before Save. A paste that cannot be read leaves nothing of it in any box. A
+//!   pasted `GET` gives a test request: Save is "Save and test" (the `test_first` flow).
 //! * Nothing here runs a timer: the caret is the controls' own, and the form repaints on events.
 
 use super::form_view::FHit;
@@ -29,7 +36,8 @@ use crate::secret_input::SecretInput;
 use crate::view_kit::{self, Glyph};
 use crate::workbench::{Metrics, Workbench};
 use ferrum_gfx::ui::TextInput;
-use ferrum_vault::model::{self, Auth, Reads};
+use ferrum_vault::curl;
+use ferrum_vault::model::{self, Auth, LastTest, Reads, TestRequest};
 use ferrum_vault::secret::SecretValue;
 use ferrum_vault::service::{Command, Failure, Outcome, Snapshot};
 use ferrum_gfx::{Cx, Event, FontId, Key, Point, Rect, RectStyle, Scene};
@@ -46,8 +54,30 @@ pub const READS_DEFAULT: bool = true;
 pub const KEY_MOVED: &str = "That looked like a key, so it was moved to the Key box.";
 /// A key was typed or pasted into a plain box and the Key box already holds one.
 pub const KEY_REMOVED: &str = "That looked like a key, so it was removed. The Key box already holds one.";
-/// The text may hold a key, so the box is emptied.
-pub const CURL_LATER: &str = "Type the address only, like https://api.example.com.";
+/// The line under the Address box after a pasted command was read.
+pub const READ_FROM_CURL: &str = "Read from the pasted command: the address, how the key is sent, and the key. The command itself was not kept.";
+/// After [`READ_FROM_CURL`] when the Key box already held a key: that one stays.
+pub const KEY_KEPT: &str = "The key you typed was kept.";
+/// A pasted command with no key in it.
+pub const NO_KEY_READ: &str = "Read from the pasted command: the address. It held no key: type it in the Key box. The command itself was not kept.";
+/// A pasted command with more than one key (the first was taken).
+pub const MORE_KEYS: &str = "This command holds more than one key. Add the others in Advanced.";
+/// A pasted command whose headers were not all kept.
+pub const DROPPED_HEADERS: &str = "Some headers of the command were not kept. Add the ones the API needs in Advanced.";
+/// A pasted command with a key in its path: no example, no test.
+pub const PATH_KEY: &str = "This address holds a key in its path. Ferrum cannot keep that path; type the address without it.";
+/// A pasted command whose only key is one this form cannot keep (refused: nothing kept).
+pub const NO_STORABLE_KEY: &str = "Ferrum cannot keep this command's key here (a cookie, a certificate or a proxy password). Type the address and the key.";
+/// A pasted command that sends a key as the Basic user name (refused: nothing kept).
+pub const USER_NAME_KEY: &str = "This command sends a key as the user name. Ferrum cannot keep that here; use Advanced, or type the address and the key.";
+/// Under the kept fixed headers.
+pub const HEADERS_HINT: &str = "Sent with every request. Agents can see these.";
+/// Under the Notes box.
+pub const NOTES_HINT: &str = "Agents can read this text. It must not hold a key.";
+/// Key-shaped text in the Notes box: the box was wiped.
+pub const NOTES_KEY: &str = "That looked like a key, so the notes were cleared. Notes must not hold a key.";
+/// The example line is cut at about this many characters.
+pub const EXAMPLE_MAX: usize = 200;
 /// After Save, once: what to say in a chat.
 pub const SAVED: &str = "Saved. In a new chat, say: use {name} to \u{2026}";
 /// Advanced... carries what was typed, never the key.
@@ -114,6 +144,9 @@ pub enum Field {
     Key,
     Sent,
     Extra,
+    Notes,
+    /// The Remove button of the kept fixed header at this index.
+    Remove(u8),
     Folder,
     Reads,
     Save,
@@ -129,6 +162,8 @@ impl Field {
             Field::Key => "key",
             Field::Sent => "sent",
             Field::Extra => "extra",
+            Field::Notes => "notes",
+            Field::Remove(i) => REMOVE_IDS.get(usize::from(i)).copied().unwrap_or("header.x"),
             Field::Folder => "folder",
             Field::Reads => "reads",
             Field::Save => "save",
@@ -138,7 +173,10 @@ impl Field {
     }
 
     fn of(id: &str) -> Option<Field> {
-        [Field::Name, Field::Address, Field::Key, Field::Sent, Field::Extra, Field::Folder, Field::Reads, Field::Save, Field::Advanced, Field::Cancel].into_iter().find(|f| f.id() == id)
+        if let Some(i) = REMOVE_IDS.iter().position(|r| *r == id) {
+            return u8::try_from(i).ok().map(Field::Remove);
+        }
+        [Field::Name, Field::Address, Field::Key, Field::Sent, Field::Extra, Field::Notes, Field::Folder, Field::Reads, Field::Save, Field::Advanced, Field::Cancel].into_iter().find(|f| f.id() == id)
     }
 
     fn hit(self) -> FHit {
@@ -149,6 +187,9 @@ impl Field {
         }
     }
 }
+
+/// The ids of the Remove buttons (at most [`curl::MAX_FIXED_HEADERS`] headers are kept).
+const REMOVE_IDS: [&str; curl::MAX_FIXED_HEADERS] = ["header.0", "header.1", "header.2", "header.3", "header.4", "header.5", "header.6", "header.7"];
 
 fn field_of(h: &FHit) -> Option<Field> {
     match h {
@@ -170,6 +211,20 @@ pub struct QuickForm {
     /// The user name (Basic), the header's name or the query parameter's name.
     extra: TextInput,
     key: SecretInput,
+    /// Notes for the agent (a pasted command's example line first). Agents read it.
+    notes: TextInput,
+    /// The fixed headers a pasted command gave, by name and value, each with Remove.
+    headers: Vec<(String, String)>,
+    /// The test request (method, path) a pasted `GET` gave: Save is "Save and test".
+    test: Option<(String, String)>,
+    /// The scheme as a pasted command gave it (a header's prefix word), while "Sent as" and the
+    /// second box still say the same.
+    pasted: Option<Auth>,
+    /// The example line put in the Notes box by the last paste (replaced by the next one while
+    /// the box still holds exactly it).
+    example: Option<String>,
+    /// The line under the Address box after a paste, and whether it is a refusal.
+    address_line: Option<(String, bool)>,
     sent: Sent,
     /// The "Let agents in this folder use it" box as the user left it (it counts only while the
     /// folder's switch can be used).
@@ -203,6 +258,12 @@ impl QuickForm {
             address: TextInput::new().with_placeholder("https://api.example.com/v1"),
             extra: TextInput::new(),
             key: SecretInput::new(),
+            notes: TextInput::new().with_placeholder("Optional: what the agent should know about this API"),
+            headers: Vec::new(),
+            test: None,
+            pasted: None,
+            example: None,
+            address_line: None,
             sent: Sent::Bearer,
             folder: true,
             reads: READS_DEFAULT,
@@ -232,7 +293,7 @@ impl QuickForm {
 
     /// Something was typed (closing then loses it).
     pub fn changed(&self) -> bool {
-        !self.name.text().is_empty() || !self.address.text().is_empty() || !self.extra.text().is_empty() || !self.key.is_empty()
+        !self.name.text().is_empty() || !self.address.text().is_empty() || !self.extra.text().is_empty() || !self.key.is_empty() || !self.notes.text().is_empty() || !self.headers.is_empty()
     }
 
     /// The name as it will be saved ([`model::quick_name`] of what was typed).
@@ -245,6 +306,7 @@ impl QuickForm {
             Field::Name => Some(&mut self.name),
             Field::Address => Some(&mut self.address),
             Field::Extra => Some(&mut self.extra),
+            Field::Notes => Some(&mut self.notes),
             _ => None,
         }
     }
@@ -254,6 +316,7 @@ impl QuickForm {
             Field::Name => Some(&self.name),
             Field::Address => Some(&self.address),
             Field::Extra => Some(&self.extra),
+            Field::Notes => Some(&self.notes),
             _ => None,
         }
     }
@@ -265,6 +328,7 @@ impl QuickForm {
         self.name.set_focused(on(Field::Name, focus));
         self.address.set_focused(on(Field::Address, focus));
         self.extra.set_focused(on(Field::Extra, focus));
+        self.notes.set_focused(on(Field::Notes, focus));
         self.key.set_focused(on(Field::Key, focus));
     }
 
@@ -274,6 +338,8 @@ impl QuickForm {
         if self.sent.extra_label().is_some() {
             v.push(Field::Extra);
         }
+        v.push(Field::Notes);
+        v.extend((0..self.headers.len()).filter_map(|i| u8::try_from(i).ok()).map(Field::Remove));
         if folder {
             v.push(Field::Folder);
         }
@@ -319,6 +385,7 @@ impl QuickForm {
                 Sent::Query => model::looks_like_a_key(t, 64, model::query_param_byte),
                 Sent::Bearer => false,
             },
+            Field::Notes => notes_hold_a_key(t),
             _ => false,
         }
     }
@@ -327,20 +394,22 @@ impl QuickForm {
     /// that looks like a key is moved to the Key box (emptied, undo history too, when the Key
     /// box already holds one). True when the box was emptied.
     fn judge(&mut self, f: Field) -> bool {
-        let Some(t) = self.input(f).map(|i| i.text().to_string()) else { return false };
-        let t = Zeroizing::new(t);
-        if f == Field::Address && is_curl(t.trim()) {
-            if let Some(i) = self.input_mut(f) {
-                i.set_text("");
-            }
-            self.failure = Some(CURL_LATER.to_string());
+        let Some(t) = self.input(f).map(|i| Zeroizing::new(i.text().to_string())) else { return false };
+        if curl::looks_like_curl(&t) {
+            self.read_paste(f, &t);
             return true;
         }
         if !self.flagged(f) {
             return false;
         }
         if let Some(i) = self.input_mut(f) {
-            i.set_text("");
+            i.wipe();
+        }
+        if f == Field::Notes {
+            // notes are free text: nothing of them goes to the Key box
+            self.line = Some(NOTES_KEY.to_string());
+            self.example = None;
+            return true;
         }
         if self.key.is_empty() {
             self.key.paste(t.trim());
@@ -355,9 +424,130 @@ impl QuickForm {
     /// at once (a paste) is judged at once, typed text when the box is left or Save is pressed.
     fn after_edit(&mut self, f: Field, grew: usize) {
         self.failure = None;
-        if grew >= PASTE_MIN {
+        if f == Field::Address {
+            self.address_line = None;
+        }
+        // a command is read at once, typed or pasted (it may hold a key)
+        let command = self.input(f).is_some_and(|i| curl::looks_like_curl(i.text()));
+        if grew >= PASTE_MIN || command {
             self.judge(f);
         }
+    }
+
+    // ---------------------------------------------------------------- a pasted command
+
+    /// Read a pasted command that arrived in the plain box `from` (`text`: the box's text with
+    /// the paste in it, line breaks kept). Called in the event that brought it, before any
+    /// paint. The box it arrived in and the Address box are wiped first, whatever comes of it;
+    /// what the last paste put in the form goes too. Nothing of `text` is said or dumped: the
+    /// lines are fixed sentences.
+    fn read_paste(&mut self, from: Field, text: &str) {
+        if let Some(i) = self.input_mut(from) {
+            i.wipe();
+        }
+        self.address.wipe();
+        self.clear_pasted();
+        self.line = None;
+        self.failure = None;
+        match curl::parse(text) {
+            Err(e) => self.address_line = Some((e.sentence().to_string(), true)),
+            Ok(p) => self.take(p),
+        }
+    }
+
+    /// What the last paste put in the form, taken out (the notes only while they are still its
+    /// example line).
+    fn clear_pasted(&mut self) {
+        if self.example.take().is_some_and(|ex| ex == self.notes.text()) {
+            self.notes.wipe();
+        }
+        self.headers.clear();
+        self.test = None;
+        self.pasted = None;
+        self.address_line = None;
+    }
+
+    /// The parts of a read command, moved into the form; `p` is dropped (its key wiped) here.
+    fn take(&mut self, p: curl::Parsed) {
+        // a key this form cannot keep: refused, nothing kept
+        if matches!(p.auth, Auth::None) && p.more_keys {
+            self.address_line = Some((NO_STORABLE_KEY.to_string(), true));
+            return;
+        }
+        if matches!(p.auth, Auth::Basic { username_is_secret: true, .. }) {
+            self.address_line = Some((USER_NAME_KEY.to_string(), true));
+            return;
+        }
+        self.address.set_text(p.base_url.as_str());
+        let mut said: Vec<&str> = Vec::new();
+        // the key: the password of Basic, else the one secret
+        let key = p.secrets.iter().find(|(f, _)| f == "password").or_else(|| p.secrets.first());
+        match key {
+            None => said.push(NO_KEY_READ),
+            Some((_, v)) => {
+                said.push(READ_FROM_CURL);
+                if self.key.is_empty() {
+                    self.key.paste(v.expose());
+                } else {
+                    said.push(KEY_KEPT);
+                }
+            }
+        }
+        let (sent, second) = match &p.auth {
+            Auth::Bearer { .. } => (Some(Sent::Bearer), String::new()),
+            Auth::Basic { .. } => (Some(Sent::Basic), p.plain.get("username").cloned().unwrap_or_default()),
+            Auth::Header { header, .. } => (Some(Sent::Header), header.clone()),
+            Auth::Query { param, .. } => (Some(Sent::Query), param.clone()),
+            Auth::None => (None, String::new()),
+        };
+        if let Some(s) = sent {
+            self.sent = s;
+            self.extra.wipe();
+            self.extra.set_text(second);
+            self.extra.placeholder = if s == Sent::Basic { "user".into() } else { String::new() };
+            self.pasted = Some(p.auth.clone());
+        }
+        self.headers = p.fixed_headers.clone();
+        if p.path_key {
+            said.push(PATH_KEY);
+        } else {
+            self.test = p.test.clone();
+            if let Some(ex) = p.example.as_deref().and_then(example_line)
+                && self.notes.text().trim().is_empty()
+            {
+                self.notes.set_text(ex.as_str());
+                // the line's start in view ("Example: GET /…"), not its end
+                self.notes.set_selection(0, 0);
+                self.example = Some(ex);
+            }
+        }
+        if p.more_keys {
+            said.push(MORE_KEYS);
+        }
+        if p.dropped_headers {
+            said.push(DROPPED_HEADERS);
+        }
+        self.address_line = Some((said.join(" "), false));
+    }
+
+    /// Remove the kept fixed header `i` (it is not saved); the focus stays among the buttons.
+    fn remove_header(&mut self, i: u8) {
+        let i = usize::from(i);
+        if i < self.headers.len() {
+            self.headers.remove(i);
+        }
+        let next = if self.headers.is_empty() { Field::Notes } else { Field::Remove(u8::try_from(i.min(self.headers.len() - 1)).unwrap_or(0)) };
+        if matches!(self.focus, Some(Field::Remove(_))) {
+            self.focus = Some(next);
+        }
+    }
+
+    /// Every plain box wiped (the form closes).
+    fn wipe_all(&mut self) {
+        for i in [&mut self.name, &mut self.address, &mut self.extra, &mut self.notes] {
+            i.wipe();
+        }
+        self.key.wipe();
     }
 
     // ---------------------------------------------------------------- what is wrong
@@ -434,11 +624,13 @@ impl QuickForm {
             return;
         }
         self.sent = s;
+        self.pasted = None;
         let t = match s {
             Sent::Header => HEADER_DEFAULT,
             Sent::Query => PARAM_DEFAULT,
             _ => "",
         };
+        self.extra.wipe();
         self.extra.set_text(t);
         self.extra.placeholder = match s {
             Sent::Basic => "user".into(),
@@ -451,15 +643,35 @@ impl QuickForm {
     }
 
     /// The template, its secret field's name, the plain values and the key to send.
-    fn template(&mut self, reads: bool) -> Result<Built, String> {
-        let extra = self.extra.text().trim().to_string();
-        let auth = match self.sent {
+    /// How the key is sent: as the paste read it (a header's prefix word) while "Sent as" and
+    /// the second box still say so, else as they say.
+    fn auth(&self, extra: &str) -> Auth {
+        match (&self.pasted, self.sent) {
+            (Some(a @ Auth::Header { header, .. }), Sent::Header) if header == extra => return a.clone(),
+            (Some(a @ Auth::Query { param, .. }), Sent::Query) if param == extra => return a.clone(),
+            _ => {}
+        }
+        match self.sent {
             Sent::Bearer => Auth::Bearer { token: "token".into() },
             Sent::Basic => Auth::Basic { username: "username".into(), password: "password".into(), username_is_secret: false },
-            Sent::Header => Auth::Header { header: extra.clone(), prefix: None, value: "value".into() },
-            Sent::Query => Auth::Query { param: extra.clone(), value: "value".into() },
-        };
-        let t = model::quick_template(&self.final_name(), self.address.text().trim(), auth, reads)?;
+            Sent::Header => Auth::Header { header: extra.to_string(), prefix: None, value: "value".into() },
+            Sent::Query => Auth::Query { param: extra.to_string(), value: "value".into() },
+        }
+    }
+
+    /// The pasted parts in view (fixed headers, notes, test request) set on a template.
+    fn add_pasted(&self, t: &mut model::Template) {
+        t.fixed_headers = self.headers.iter().cloned().collect();
+        t.notes = self.notes.text().trim().to_string();
+        t.test = self.test.as_ref().map(|(method, path)| TestRequest { method: method.clone(), path: path.clone(), expect: "200-299".into() });
+    }
+
+    fn template(&mut self, reads: bool) -> Result<Built, String> {
+        let extra = self.extra.text().trim().to_string();
+        let auth = self.auth(&extra);
+        let mut t = model::quick_template(&self.final_name(), self.address.text().trim(), auth, reads)?;
+        self.add_pasted(&mut t);
+        t.validate().map_err(|e| e.0)?;
         let mut plain = BTreeMap::new();
         if self.sent == Sent::Basic {
             plain.insert("username".to_string(), extra);
@@ -488,13 +700,25 @@ const PASTE_MIN: usize = 8;
 /// The address box holds text that is not a base address but looks like a key.
 fn is_address_key(t: &str) -> bool {
     let lower = t.get(..8).unwrap_or(t).to_ascii_lowercase();
-    !lower.starts_with("https://") && !lower.starts_with("http://") && !is_curl(t) && model::looks_like_a_key(t, 2048, |b| b.is_ascii_graphic())
+    !lower.starts_with("https://") && !lower.starts_with("http://") && !curl::looks_like_curl(t) && model::looks_like_a_key(t, 2048, |b| b.is_ascii_graphic())
 }
 
-/// A command line pasted for an address.
-fn is_curl(t: &str) -> bool {
-    let t = t.trim_start_matches(['$', '>', ' ']).to_ascii_lowercase();
-    t == "curl" || t.starts_with("curl ") || t.starts_with("curl\t")
+/// The Notes box holds a piece with a key's shape (cut at white space and `/ ? & = ; , : @`).
+fn notes_hold_a_key(t: &str) -> bool {
+    t.split(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '&' | '=' | ';' | ',' | ':' | '@')).any(model::looks_like_key)
+}
+
+/// The Notes box's example line for a pasted command's example: "Example: GET /…", cut after
+/// a `&` or `/` with an ellipsis when longer than [`EXAMPLE_MAX`] characters (none when it
+/// cannot be cut there).
+fn example_line(ex: &str) -> Option<String> {
+    let full = format!("Example: {ex}");
+    if full.chars().count() <= EXAMPLE_MAX {
+        return Some(full);
+    }
+    let head = "Example: ".len() + ex.find(' ').map_or(0, |i| i + 1);
+    let cut = full.char_indices().take(EXAMPLE_MAX).filter(|(i, c)| *i > head && matches!(c, '&' | '/')).last()?.0;
+    Some(format!("{}\u{2026}", full.get(..=cut)?))
 }
 
 /// A model sentence with its first letter capitalised and a full stop.
@@ -535,6 +759,8 @@ enum Piece {
     Hint(String),
     Error(String),
     Input(Field),
+    /// A kept fixed header: "name: value".
+    Header(String),
     Pick,
     Check,
     Switch,
@@ -610,7 +836,12 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
         None
     };
     boxed(&mut l, Field::Name, "Name", name_hint, name_error);
-    boxed(&mut l, Field::Address, "Address", Some(ADDRESS_HINT.into()), q.field_error(Field::Address, snap));
+    let (address_hint, address_error) = match &q.address_line {
+        Some((t, true)) => (None, Some(t.clone())),
+        Some((t, false)) => (Some(t.clone()), q.field_error(Field::Address, snap)),
+        None => (Some(ADDRESS_HINT.to_string()), q.field_error(Field::Address, snap)),
+    };
+    boxed(&mut l, Field::Address, "Address or curl command", address_hint, address_error);
     // Key: the line of a moved key is under it
     l.put(Rect::new(pad, l.y, w, label_h), Piece::Label("Key".into()), None);
     l.y += label_h;
@@ -630,6 +861,33 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
     l.y += lh + gap;
     if let Some(label) = q.sent.extra_label() {
         boxed(&mut l, Field::Extra, label, None, q.field_error(Field::Extra, snap));
+    }
+    // what agents can read, in view before Save: the notes, the kept headers, the test
+    boxed(&mut l, Field::Notes, "Notes for the agent", Some(NOTES_HINT.into()), None);
+    if !q.headers.is_empty() {
+        l.put(Rect::new(pad, l.y, w, label_h), Piece::Label("Headers".into()), None);
+        l.y += label_h;
+        let bw = m.px(72.0);
+        // each header whole (wrapped, never cut: agents read all of it), Remove at its right
+        let tw = (w - bw - gap).max(m.px(40.0));
+        let tchars = ((tw / (m.ui_small * 0.55)).max(8.0)) as usize;
+        for (i, (name, value)) in q.headers.iter().enumerate() {
+            let Ok(i) = u8::try_from(i) else { break };
+            let b = Rect::new(pad + w - bw, l.y + m.px(1.0), bw, lh - m.px(2.0));
+            l.put(b, Piece::Button(Field::Remove(i)), Some((b, Field::Remove(i).hit())));
+            let top = l.y;
+            for t in super::form_view::wrap(&format!("{name}: {value}"), tchars) {
+                l.put(Rect::new(pad, l.y, tw, line_h), Piece::Header(t), None);
+                l.y += line_h;
+            }
+            l.y = l.y.max(top + lh) + m.px(4.0);
+        }
+        l.lines(HEADERS_HINT, false);
+        l.y += gap;
+    }
+    if let Some((method, path)) = &q.test {
+        l.lines(&format!("Save tests {method} {path} first."), false);
+        l.y += gap;
     }
     // the folder box and the reads switch
     let cr = Rect::new(pad, l.y, w, line_h);
@@ -656,15 +914,29 @@ fn layout(q: &QuickForm, f: &Facts, snap: Option<&Snapshot>, m: &Metrics, width:
         l.y += m.px(2.0);
     }
     let bh = m.px(26.0);
-    // Advanced... is the longest word
-    let room = w - gap * 2.0;
-    let mut x = pad;
-    for (b, share) in [(Field::Save, 0.26), (Field::Advanced, 0.44), (Field::Cancel, 0.30)] {
-        let r = Rect::new(x, l.y, room * share, bh);
-        l.put(r, Piece::Button(b), Some((r, b.hit())));
-        x += room * share + gap;
+    // each button as wide as its label needs (estimated: no shaping in the layout); when the
+    // three do not fit in one row, Save takes a row of its own
+    let need = |label: &str| label.chars().count() as f32 * m.ui * 0.6 + m.px(24.0);
+    let save_w = need(save_label(q.saving, q.test.is_some()));
+    let (adv_w, cancel_w) = (need("Advanced..."), need("Cancel"));
+    let rows: Vec<Vec<(Field, f32)>> = if save_w + adv_w + cancel_w + gap * 2.0 <= w {
+        vec![vec![(Field::Save, save_w), (Field::Advanced, adv_w), (Field::Cancel, cancel_w)]]
+    } else {
+        vec![vec![(Field::Save, save_w)], vec![(Field::Advanced, adv_w), (Field::Cancel, cancel_w)]]
+    };
+    for row in rows {
+        // the row's spare room shared out, so the buttons fill it
+        let total: f32 = row.iter().map(|(_, bw)| *bw).sum::<f32>() + gap * (row.len() as f32 - 1.0);
+        let k = (w / total.max(1.0)).max(0.0);
+        let mut x = pad;
+        for (b, bw) in &row {
+            let r = Rect::new(x, l.y, bw * k, bh);
+            l.put(r, Piece::Button(*b), Some((r, b.hit())));
+            x += bw * k + gap * k;
+        }
+        l.y += bh + m.px(6.0);
     }
-    l.y += bh + m.px(10.0);
+    l.y += m.px(4.0);
     (l.out, body_h, l.y)
 }
 
@@ -790,6 +1062,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
             }
             Piece::Label(t) | Piece::Hint(t) => line(scene, cx, t, m.ui_small, th.desc_fg, r),
             Piece::Error(t) => line(scene, cx, t, m.ui_small, th.error_fg, r),
+            Piece::Header(t) => line(scene, cx, t, m.ui_small, th.fg, r),
             Piece::Input(Field::Key) => {
                 let Some(q) = form_mut(wb) else { continue };
                 q.key.style = input_st;
@@ -836,8 +1109,10 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
                 }
             }
             Piece::Button(b) => {
+                let has_test = form(wb).is_some_and(|q| q.test.is_some());
                 let (label, enabled) = match b {
-                    Field::Save => (if saving { "Saving..." } else { "Save" }, !problem && !saving),
+                    Field::Save => (save_label(saving, has_test), !problem && !saving),
+                    Field::Remove(_) => ("Remove", !saving),
                     Field::Advanced => ("Advanced...", !saving),
                     _ => ("Cancel", true),
                 };
@@ -853,6 +1128,15 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
         q.rects = rects;
     }
     hits
+}
+
+/// Save's label: "Save and test" when a pasted `GET` gave a test request.
+fn save_label(saving: bool, test: bool) -> &'static str {
+    match (saving, test) {
+        (true, _) => "Saving...",
+        (false, true) => "Save and test",
+        (false, false) => "Save",
+    }
 }
 
 /// One line of text in `r`, cut with an ellipsis where it does not fit.
@@ -877,7 +1161,7 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         let inside = q.body.contains(*pos)
             && match q.focus {
                 Some(Field::Key) => q.key.rect().contains(*pos),
-                Some(fo @ (Field::Name | Field::Address | Field::Extra)) => q.input(fo).is_some_and(|i| i.rect().contains(*pos)),
+                Some(fo @ (Field::Name | Field::Address | Field::Extra | Field::Notes)) => q.input(fo).is_some_and(|i| i.rect().contains(*pos)),
                 _ => false,
             };
         if !inside {
@@ -928,7 +1212,13 @@ pub fn event(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
         return false;
     };
     let used = match (focus, key) {
-        (Field::Name | Field::Address | Field::Extra | Field::Key, _) if !saving => edit(wb, ev, cx),
+        (Field::Name | Field::Address | Field::Extra | Field::Notes | Field::Key, _) if !saving => edit(wb, ev, cx),
+        (Field::Remove(i), Key::Enter | Key::Space) => {
+            if let Some(q) = form_mut(wb).filter(|q| !q.saving) {
+                q.remove_header(i);
+            }
+            done(cx)
+        }
         (Field::Sent, Key::Space | Key::Enter) => {
             open_sent_pick(wb, cx);
             done(cx)
@@ -975,6 +1265,47 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     let folder = facts(wb).folder_usable();
     let Some(q) = form_mut(wb) else { return false };
     let Some(focus) = q.focus else { return false };
+    // Text that arrives at once in a plain box (typed text from the platform, a paste, Ctrl+V)
+    // is looked at before the box takes it, line breaks kept: a command is read in this event
+    // and never reaches the box, so no frame paints it and no undo step holds it.
+    if focus != Field::Key
+        && let Some(incoming) = arriving(ev, cx)
+        && let Some(i) = q.input(focus)
+    {
+        let sel = i.selection();
+        let text = i.text();
+        if incoming.len() > curl::MAX_PASTE {
+            if let Some(i) = q.input_mut(focus) {
+                i.wipe();
+            }
+            q.clear_pasted();
+            q.address_line = Some((curl::CurlError::TooLong.sentence().to_string(), true));
+            cx.request_redraw();
+            return true;
+        }
+        let mut whole = Zeroizing::new(String::with_capacity(text.len() + incoming.len()));
+        whole.push_str(text.get(..sel.start).unwrap_or(""));
+        whole.push_str(&incoming);
+        whole.push_str(text.get(sel.end..).unwrap_or(""));
+        if curl::looks_like_curl(&whole) {
+            q.read_paste(focus, &whole);
+            cx.request_redraw();
+            return true;
+        }
+        if matches!(ev, Event::KeyDown { .. }) {
+            // Ctrl+V: the text read once above goes in (the control would read the clipboard again)
+            let before = text.len();
+            if let Some(i) = q.input_mut(focus) {
+                i.insert(&incoming);
+            }
+            q.line = None;
+            q.failure = None;
+            let grew = q.input(focus).map_or(0, |i| i.text().len()).saturating_sub(before);
+            q.after_edit(focus, grew);
+            cx.request_redraw();
+            return true;
+        }
+    }
     let before = q.input(focus).map_or(0, |i| i.text().len());
     let resp = if focus == Field::Key {
         q.key.event(ev, cx)
@@ -1000,6 +1331,16 @@ fn edit(wb: &mut Workbench, ev: &Event, cx: &mut Cx) -> bool {
     }
     cx.request_redraw();
     resp.handled || resp.changed || resp.submitted
+}
+
+/// The text an event brings at once into a focused plain box: its text, or the clipboard's on
+/// Ctrl+V (read once, here). Zeroized when dropped.
+fn arriving(ev: &Event, cx: &mut Cx) -> Option<Zeroizing<String>> {
+    match ev {
+        Event::TextInput(s) => Some(Zeroizing::new(s.clone())),
+        Event::KeyDown { key: Key::Char('v'), mods, .. } if mods.cmd() => cx.clipboard_get().map(Zeroizing::new),
+        _ => None,
+    }
 }
 
 /// A click on a hit of the form (the view gives the keyboard to the form first).
@@ -1028,6 +1369,11 @@ pub fn click(wb: &mut Workbench, cx: &mut Cx, h: &FHit) {
         Field::Save => save(wb, cx),
         Field::Advanced => advanced(wb, cx),
         Field::Cancel => cancel(wb, cx),
+        Field::Remove(i) => {
+            if let Some(q) = form_mut(wb) {
+                q.remove_header(i);
+            }
+        }
         _ => {}
     }
     cx.request_redraw();
@@ -1097,7 +1443,7 @@ pub fn open(wb: &mut Workbench, cx: &mut Cx) {
 /// Close the form: the key is wiped as the form drops.
 pub fn close(wb: &mut Workbench) {
     if let Some(q) = st(wb).quick.as_mut() {
-        q.key.wipe();
+        q.wipe_all();
     }
     st(wb).quick = None;
 }
@@ -1115,7 +1461,7 @@ fn save(wb: &mut Workbench, cx: &mut Cx) {
     if q.saving {
         return;
     }
-    for f in [Field::Name, Field::Address, Field::Extra] {
+    for f in [Field::Name, Field::Address, Field::Extra, Field::Notes] {
         q.judge(f);
     }
     if let Some((field, _)) = q.problem(snap.as_deref()) {
@@ -1149,9 +1495,11 @@ fn send_add(wb: &mut Workbench, cx: &mut Cx, id: u64) {
     };
     let name = template.name.clone();
     let folder = if q.folder && f.folder_usable() { f.folder.clone() } else { None };
+    // a pasted GET gave a test request: Save and test (`test_first`, as Add Instance's)
+    let test_first = template.test.is_some();
     q.saving = true;
     cx.request_redraw();
-    send(wb, Command::QuickAdd { template, secrets, plain, folder, seen: None, test_first: false }, move |wb, cx, r| finished(wb, cx, id, &name, r));
+    send(wb, Command::QuickAdd { template, secrets, plain, folder, seen: None, test_first }, move |wb, cx, r| finished(wb, cx, id, &name, r));
 }
 
 /// The answer of `QuickAdd`.
@@ -1163,6 +1511,7 @@ fn finished(wb: &mut Workbench, cx: &mut Cx, id: u64, name: &str, r: Result<Outc
             q.failure = Some(REVIEW_FIRST.to_string());
             wb.run_command(cx, "vault.confirmSettings", &json!({}));
         }
+        Ok(Outcome::TestFailed { pending, test }) => test_failed(wb, id, name.to_string(), pending, &test),
         Ok(_) => {
             close(wb);
             st(wb).tree.select_request = Some(format!("t:{name}"));
@@ -1173,6 +1522,34 @@ fn finished(wb: &mut Workbench, cx: &mut Cx, id: u64, name: &str, r: Result<Outc
         }
     }
     cx.request_redraw();
+}
+
+/// Save and test failed: the values wait in the service under `pending`. Save Anyway writes
+/// them; Edit and Cancel (the default, and Escape) wipe them there and leave the form as it was
+/// (Edit puts the focus in the Address box).
+fn test_failed(wb: &mut Workbench, id: u64, name: String, pending: u64, test: &LastTest) {
+    let said = match (test.status, &test.error) {
+        (Some(s), _) => s.to_string(),
+        (None, Some(e)) => e.clone(),
+        (None, None) => "failed".into(),
+    };
+    let m = crate::modal::Modal::new(&format!("The test failed: {said}"), super::instances::NOTHING_SAVED, &["Save Anyway", "Edit", "Cancel"], 2, move |wb, cx, c| {
+        let save = c == 0;
+        if let Some(q) = form_mut(wb).filter(|q| q.id == id) {
+            q.saving = save;
+            if c == 1 {
+                q.set_focus(Some(Field::Address));
+            }
+        }
+        send(wb, Command::ResolvePending { pending, save }, move |wb, cx, r| {
+            if save {
+                finished(wb, cx, id, &name, r);
+            }
+        });
+        cx.request_redraw();
+    })
+    .safe(1);
+    super::show_modal(wb, m);
 }
 
 /// Advanced...: the template form on what the boxes hold. Nothing is saved; the key is not
@@ -1202,13 +1579,14 @@ fn advanced(wb: &mut Workbench, cx: &mut Cx) {
     t.draft.environments = vec![env];
     let extra = q.extra.text().trim().to_string();
     t.draft.auth = match q.sent {
-        Sent::Bearer => Auth::Bearer { token: "token".into() },
-        Sent::Basic => Auth::Basic { username: "username".into(), password: "password".into(), username_is_secret: false },
-        Sent::Header if model::check_header_name(&extra).is_ok() => Auth::Header { header: extra, prefix: None, value: "value".into() },
+        Sent::Bearer | Sent::Basic => q.auth(&extra),
+        Sent::Header if model::check_header_name(&extra).is_ok() => q.auth(&extra),
         Sent::Header => Auth::Header { header: HEADER_DEFAULT.into(), prefix: None, value: "value".into() },
-        Sent::Query if !extra.is_empty() && extra.bytes().all(model::query_param_byte) => Auth::Query { param: extra, value: "value".into() },
+        Sent::Query if !extra.is_empty() && extra.bytes().all(model::query_param_byte) => q.auth(&extra),
         Sent::Query => Auth::Query { param: PARAM_DEFAULT.into(), value: "value".into() },
     };
+    // the pasted parts in view (a key-shaped note was wiped when the box was left)
+    q.add_pasted(&mut t.draft);
     t.rev += 1;
     let had_key = !q.key.is_empty();
     let held_key = dropped && q.field_error(Field::Address, wb.agent.custom.vault.snap.as_deref()).is_some_and(|e| e == model::KEY_SHAPED || e == model::ADDRESS_PATH_KEY);
@@ -1297,7 +1675,11 @@ pub fn dump(wb: &Workbench) -> Value {
         "id": q.id,
         "focus": q.focus.map(Field::id),
         "name": {"value": shown(Field::Name, q.name.text()), "saved_as": shown(Field::Name, &q.final_name()), "error": q.field_error(Field::Name, snap), "rect": rect(Field::Name)},
-        "address": {"value": shown(Field::Address, q.address.text()), "error": q.field_error(Field::Address, snap), "rect": rect(Field::Address)},
+        "address": {"value": shown(Field::Address, q.address.text()), "error": q.field_error(Field::Address, snap), "line": q.address_line.as_ref().map(|(t, _)| t), "line_error": q.address_line.as_ref().is_some_and(|(_, e)| *e), "rect": rect(Field::Address)},
+        "notes": {"value": shown(Field::Notes, q.notes.text()), "hint": NOTES_HINT, "rect": rect(Field::Notes)},
+        "headers": q.headers.iter().enumerate().map(|(i, (n, v))| json!({"name": n, "value": v, "remove": u8::try_from(i).map_or(Value::Null, |i| rect(Field::Remove(i)))})).collect::<Vec<_>>(),
+        "headers_hint": (!q.headers.is_empty()).then_some(HEADERS_HINT),
+        "test": q.test.as_ref().map(|(m, p)| json!({"method": m, "path": p})),
         "key": {"filled": !q.key.is_empty(), "rect": rect(Field::Key)},
         "sent": {"value": q.sent.word(), "label": q.sent.label(), "rect": rect(Field::Sent)},
         "extra": q.sent.extra_label().map(|l| json!({"label": l, "value": shown(Field::Extra, q.extra.text()), "error": q.field_error(Field::Extra, snap), "rect": rect(Field::Extra)})),
@@ -1305,7 +1687,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "reads": {"on": q.reads, "hint": READS_HINT, "rect": rect(Field::Reads)},
         "line": q.line,
         "failure": q.failure,
-        "save": {"enabled": problem.is_none() && !q.saving, "why": problem.map(|(_, w)| w), "rect": rect(Field::Save)},
+        "save": {"enabled": problem.is_none() && !q.saving, "why": problem.map(|(_, w)| w), "label": save_label(q.saving, q.test.is_some()), "rect": rect(Field::Save)},
         "advanced": {"rect": rect(Field::Advanced)},
         "cancel": {"rect": rect(Field::Cancel)},
         "saving": q.saving,

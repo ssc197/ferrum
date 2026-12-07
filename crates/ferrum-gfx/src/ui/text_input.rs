@@ -7,6 +7,7 @@ use crate::input::{Event, Key, MouseButton};
 use crate::scene::{RectStyle, Scene};
 use crate::text::{FontId, ShapedLine, TextStyle};
 use std::ops::Range;
+use zeroize::Zeroize;
 
 /// `text` shaped to fit `max_w`: cut with a trailing `\u{2026}` when it does not. (The one
 /// ellipsis helper: `ferrum::view_kit::ellipsize` is this function.)
@@ -231,6 +232,24 @@ impl TextInput {
         self.anchor = self.cursor;
         self.undo.clear();
         self.redo.clear();
+        self.rev += 1;
+    }
+    /// Empty the box and overwrite what it held where it lies: the text, every undo and redo
+    /// step and the IME preedit are zeroized before they are dropped (a key or a pasted
+    /// command moved out of a plain box must not stay readable in memory). Copies the
+    /// allocator made earlier, when the text grew, are out of reach.
+    pub fn wipe(&mut self) {
+        self.text.zeroize();
+        for (t, _, _) in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            t.zeroize();
+        }
+        self.undo.clear();
+        self.redo.clear();
+        self.preedit.zeroize();
+        self.line = None;
+        self.cursor = 0;
+        self.anchor = 0;
+        self.scroll_x = 0.0;
         self.rev += 1;
     }
     pub fn cursor(&self) -> usize {
@@ -714,6 +733,25 @@ mod tests {
         assert!(t.undo() && t.undo());
         assert_eq!(t.text(), "");
         assert!(!t.undo());
+    }
+
+    /// `wipe` overwrites the text where it lies (a key or a pasted command moved out of a
+    /// plain box must not stay in memory), and drops the undo and redo history.
+    #[test]
+    fn wipe_overwrites_the_text_and_drops_its_history() {
+        let mut t = ti("");
+        t.insert("zq7canary-wipe-me");
+        t.insert("-and-more");
+        assert!(t.undo() && t.redo());
+        let (p, cap) = (t.text.as_ptr(), t.text.capacity());
+        t.wipe();
+        assert_eq!(t.text(), "");
+        assert!(!t.undo() && !t.redo(), "no history to bring the text back");
+        assert_eq!((t.text.as_ptr(), t.text.capacity()), (p, cap), "wiped where it lies, not replaced");
+        // SAFETY: the same allocation is still owned by `t.text` (same pointer and capacity,
+        // checked above), and `wipe` wrote every byte of it.
+        let bytes = unsafe { std::slice::from_raw_parts(p, cap) };
+        assert!(bytes.iter().all(|b| *b == 0), "the old text is overwritten");
     }
 
     #[test]

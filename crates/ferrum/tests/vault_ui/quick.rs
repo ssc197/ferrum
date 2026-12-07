@@ -5,6 +5,7 @@
 //! file the run left and not the app's output holds it.
 
 use crate::vault_env::*;
+use ferrum_vault::fake_http::{FakeServer, Script};
 use ferrum_vault::keystore::MemoryKeyStore;
 use ferrum_vault::model::{Auth, FieldInfo, Instance, Reference, Template, quick_template};
 use ferrum_vault::store::VaultDir;
@@ -253,11 +254,12 @@ fn a_curl_line_in_address_is_emptied_in_slice_1() {
     assert_eq!(code, 0, "{out}");
     for n in ["a.json", "b.json"] {
         let q = quick(&e, n);
-        assert_eq!(q["address"]["value"], "", "{n}: emptied, and undo brings nothing back");
-        assert_eq!(q["failure"], CURL_LATER);
-        assert_eq!(q["key"]["filled"], false, "{n}: a pasted command is not moved anywhere");
+        assert_eq!(q["address"]["value"], "https://api.example.test", "{n}: the base only, and undo brings nothing back"); // (the command is read; the box holds its base)
+        assert_eq!(q["address"]["line"], READ_FROM_CURL, "{n}");
+        assert_eq!(q["key"]["filled"], true, "{n}: the command's key is in the Key box"); // (the key is moved to the masked box)
     }
-    assert!(painted_text(&e, "p.json").contains(CURL_LATER));
+    assert!(painted_text(&e, "p.json").contains(READ_FROM_CURL)); // (the new line replaces CURL_LATER)
+    assert!(!painted_text(&e, "p.json").contains(CURL_LATER), "the old answer is gone");
     no_canary(&e, &out);
 }
 
@@ -618,6 +620,14 @@ fn pictures_of_add_key_when_asked() {
             let e = env();
             seed(&e, &[by_hand("stage-azure"), pair()], &[("stage-azure/stage", &[("token", "k1-aaaaaaaaaaaaaaaaaaaaaaaa")]), ("pair/live", &[("token", "k2-bbbbbbbbbbbbbbbbbbbbbbbb")]), ("pair/test", &[("token", "k3-cccccccccccccccccccccc")])]);
             go(&e, &format!("{SHOWN}{}{PAINTED}{}", unlock(), shot("8-hand-made-one-row")));
+            // A pasted command read, a key in its path, a refused one
+            let e = empty_vault();
+            let pasted = format!("curl -H \"Authorization: Bearer {KEY}\" -H \"anthropic-version: 2023-06-01\" -H \"openai-beta: assistants=v2\" -H \"X-Trace: {CANARY}-abc\" \"https://api.example.test/jobs/runs?changed_since={CANARY}&limit=50\"");
+            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext {pasted}\n{}", unlock(), shot("9-curl-read")));
+            let e = empty_vault();
+            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext curl -H \"Authorization: Bearer {KEY}\" {KEY_PATH_ADDRESS}\n{}", unlock(), shot("10-curl-path-key")));
+            let e = empty_vault();
+            go(&e, &format!("{SHOWN}{}{OPEN}text stage-azure\nkey tab\ntext curl --frobnicate {CANARY} https://api.example.test/v1\n{}", unlock(), shot("11-curl-refused")));
         }
     }
 }
@@ -740,4 +750,383 @@ fn save_moves_a_typed_key_to_the_key_box() {
     assert_eq!((q["name"]["value"].as_str(), q["key"]["filled"].as_bool(), q["save"]["enabled"].as_bool()), (Some(""), Some(true), Some(false)), "{q}");
     // (every way to Save leaves the Name box first, which judges it: the move is the same one)
     no_canary(&e, &out);
+}
+
+// ---- a pasted curl command ---------------------------------------------------
+
+const READ_FROM_CURL: &str = "Read from the pasted command: the address, how the key is sent, and the key. The command itself was not kept.";
+const KEY_KEPT: &str = "The key you typed was kept.";
+const MORE_KEYS: &str = "This command holds more than one key. Add the others in Advanced.";
+const DROPPED_HEADERS: &str = "Some headers of the command were not kept. Add the ones the API needs in Advanced.";
+const HEADERS_HINT: &str = "Sent with every request. Agents can see these.";
+const NOTES_HINT: &str = "Agents can read this text. It must not hold a key.";
+const UNREADABLE: &str = "Ferrum could not read that command safely. Type the address and the key.";
+const NO_STORABLE_KEY: &str = "Ferrum cannot keep this command's key here (a cookie, a certificate or a proxy password). Type the address and the key.";
+/// The example line the good command gives (its query values never shown).
+const EXAMPLE: &str = "Example: GET /jobs/runs?changed_since=\u{2026}&limit=\u{2026}";
+
+/// A command as an API's documentation gives it: the key, a version header (kept), a header
+/// that is not kept (its value holds the canary), a query value holding the canary.
+fn good(origin: &str) -> String {
+    format!("curl -sS -H \"Authorization: Bearer {KEY}\" -H \"anthropic-version: 2023-06-01\" -H \"X-Trace: {CANARY}-abc\" \"{origin}/jobs/runs?changed_since={CANARY}&limit=50\"")
+}
+
+/// The same command on three lines, with shell continuations (a script `text` line: `\n` is a
+/// line break).
+fn good_multiline(origin: &str) -> String {
+    format!("curl -sS \\\\n  -H \"Authorization: Bearer {KEY}\" \\\\n  -H \"anthropic-version: 2023-06-01\" -H \"X-Trace: {CANARY}-abc\" \\\\n  \"{origin}/jobs/runs?changed_since={CANARY}&limit=50\"")
+}
+
+/// The Address box focused (from the form just opened).
+const TO_ADDRESS: &str = "key tab\n";
+
+/// Every text one painted dump drew, and none of the command's parts that must stay out.
+fn painted_clean(e: &Env, name: &str) {
+    let p = painted_text(e, name);
+    // (the Address box's label says "Address or curl command": the needles are the command's)
+    for needle in [CANARY, "curl -", "curl.exe", "sudo", "Bearer sk-", "X-Trace", "changed_since=zq", "-sS"] {
+        assert!(!p.contains(needle), "{name}: a painted frame holds {needle:?}: {p}");
+    }
+}
+
+#[test]
+fn pasting_a_curl_command_fills_the_form_and_never_shows_the_command() {
+    let base = "https://api.example.test";
+    // `text` is one input event; the painted dump right after it is the frame the event led to
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}{TO_ADDRESS}text {}\n{}{}settle\n{}scroll-at /vault/quick/name/rect 400\nsettle\n{}key ctrl+z\nkey ctrl+z\nsettle\n{}{}",
+        good_multiline(base),
+        painted(&e, "frame.json"),
+        dump(&e, "a.json"),
+        painted(&e, "settled.json"),
+        painted(&e, "scrolled.json"),
+        dump(&e, "undone.json"),
+        painted(&e, "undone-painted.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in ["a.json", "undone.json"] {
+        let q = quick(&e, n);
+        assert_eq!(q["address"]["value"], base, "{n}: the base only, and undo brings nothing back: {q}");
+        assert_eq!(q["key"]["filled"], true, "{n}: {q}");
+        assert_eq!(q["sent"]["value"], "bearer", "{n}");
+        let line = q["address"]["line"].as_str().unwrap_or_default().to_string();
+        assert!(line.starts_with(READ_FROM_CURL), "{n}: {line}");
+        assert!(line.contains(DROPPED_HEADERS), "{n}: the X-Trace header was dropped and that is said: {line}");
+        assert_eq!(q["headers"], json!([{"name": "anthropic-version", "value": "2023-06-01", "remove": q["headers"][0]["remove"].clone()}]), "{n}");
+        assert_eq!(q["notes"]["value"], EXAMPLE, "{n}");
+        assert_eq!(q["save"]["label"], "Save and test", "{n}");
+        assert_eq!(q["test"], json!({"method": "GET", "path": "/jobs/runs"}), "{n}");
+    }
+    for n in ["frame.json", "settled.json", "scrolled.json", "undone-painted.json"] {
+        painted_clean(&e, n);
+    }
+    let p = painted_text(&e, "frame.json");
+    assert!(p.contains(base) && p.contains(READ_FROM_CURL), "the frame of the event shows the base and the line: {p}");
+    assert!(p.contains(NOTES_HINT), "{p}");
+    // the form scrolls: further down, the kept header, whole, under its hint
+    let p = painted_text(&e, "scrolled.json");
+    assert!(p.contains("anthropic-version: 2023-06-01") && p.contains(HEADERS_HINT), "the kept header is in view before Save: {p}");
+    let a = state(&e, "a.json");
+    assert!(!a["notifications"].to_string().contains("curl"), "{}", a["notifications"]);
+    no_canary(&e, &out);
+
+    // Ctrl+V of the clipboard: the same, in the same event
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}clipboard-text {}\nkey ctrl+v\n{}{}", good_multiline(base), painted(&e, "frame.json"), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool()), (Some(base), Some(true)), "{q}");
+    painted_clean(&e, "frame.json");
+    no_canary(&e, &out);
+
+    // a curl word anywhere in the text is a command, never an address
+    for (pasted, origin) in [
+        (format!("sudo curl -H \"Authorization: Bearer {KEY}\" {base}/v1/items"), base),
+        (format!("PS C:\\Users\\me> curl.exe -H \"Authorization: Bearer {KEY}\" {base}/v1/items"), base),
+        (format!("X=1 curl -H \"Authorization: Bearer {KEY}\" {base}/v1/items"), base),
+        (format!("$ curl -H \"Authorization: Bearer {KEY}\" {base}/v1/items"), base),
+    ] {
+        let e = empty_vault();
+        let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text {pasted}\n{}{}", painted(&e, "frame.json"), dump(&e, "a.json"));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        let q = quick(&e, "a.json");
+        assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool()), (Some(origin), Some(true)), "{pasted}: {q}");
+        painted_clean(&e, "frame.json");
+        no_canary(&e, &out);
+    }
+
+    // a command pasted into another plain box is read the same way, and that box is emptied
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}text {}\n{}{}", good(base), painted(&e, "frame.json"), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["name"]["value"].as_str(), q["address"]["value"].as_str(), q["key"]["filled"].as_bool()), (Some(""), Some(base), Some(true)), "{q}");
+    painted_clean(&e, "frame.json");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_typed_key_is_kept_over_a_pasted_one() {
+    // the server takes KEY_B only: the save's test passes only with the typed key
+    let mut script = Script::default();
+    script.keys.insert("acme".into(), format!("Bearer {KEY_B}"));
+    let server = FakeServer::start(script).expect("the fake server");
+    let origin = server.origin();
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}text stage-azure\nkey tab\nkey tab\ntext {KEY_B}\nkey shift+tab\ntext curl -H \"Authorization: Bearer {KEY}\" {origin}/p/acme/items?limit=5\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        unlock(),
+        dump(&e, "a.json"),
+        dump(&e, "saved.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!(q["address"]["value"], origin.as_str(), "{q}");
+    assert_eq!(q["key"]["filled"], true);
+    assert_eq!(q["address"]["line"], format!("{READ_FROM_CURL} {KEY_KEPT}"), "{q}");
+    let r = server.requests();
+    assert_eq!(r.len(), 1, "one test request");
+    assert_eq!((r[0].method.as_str(), r[0].target.as_str()), ("GET", "/p/acme/items"), "the pasted GET, no query");
+    assert_eq!(r[0].header("authorization"), Some(format!("Bearer {KEY_B}").as_str()), "the typed key, not the pasted one");
+    assert_eq!(state(&e, "saved.json")["vault"]["quick"], Value::Null, "saved: the form closed");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn an_unreadable_curl_line_empties_the_box_and_says_so() {
+    for pasted in [
+        format!("curl --frobnicate {CANARY}-x -H \"Authorization: Bearer {KEY}\" https://api.example.test/v1"),
+        format!("echo {CANARY} && curl -H \"Authorization: Bearer {KEY}\" https://api.example.test/v1"),
+    ] {
+        let e = empty_vault();
+        let s = format!(
+            "{SHOWN}{OPEN}{TO_ADDRESS}text {pasted}\n{}{}key ctrl+z\nsettle\n{}{}",
+            painted(&e, "frame.json"),
+            dump(&e, "a.json"),
+            dump(&e, "undone.json"),
+            painted(&e, "undone-painted.json")
+        );
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        for n in ["a.json", "undone.json"] {
+            let q = quick(&e, n);
+            assert_eq!(q["address"]["value"], "", "{n}: emptied, and undo brings nothing back: {q}");
+            assert_eq!((q["address"]["line"].as_str(), q["address"]["line_error"].as_bool()), (Some(UNREADABLE), Some(true)), "{n}: {q}");
+            assert_eq!(q["key"]["filled"], false, "{n}: nothing of a refused paste is kept");
+        }
+        assert!(painted_text(&e, "frame.json").contains(UNREADABLE));
+        painted_clean(&e, "frame.json");
+        painted_clean(&e, "undone-painted.json");
+        no_canary(&e, &out);
+    }
+}
+
+#[test]
+fn save_and_test_runs_the_pasted_get_and_keeps_the_key_only_when_the_user_says_so_on_failure() {
+    let mut script = Script::default();
+    script.keys.insert("acme".into(), format!("Bearer {KEY_B}"));
+    let server = FakeServer::start(script).expect("the fake server");
+    let origin = server.origin();
+    let pasted = format!("curl -H \"Authorization: Bearer {KEY}\" -H \"anthropic-version: 2023-06-01\" {origin}/p/acme/items?limit=5");
+    let modal = "wait-for 15000 /modal/message == \"The test failed: 401\"\nwait-for 5000 /modal/guarded == true\nadvance 500\n";
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text {pasted}\nsettle\n{}click-at /vault/quick/save/rect\n{modal}{}key escape\nwait-for 5000 /modal == null\nsettle\n{}click-at /vault/quick/save/rect\n{modal}key left\nkey left\nkey enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        unlock(),
+        dump(&e, "form.json"),
+        dump(&e, "modal.json"),
+        dump(&e, "cancelled.json"),
+        dump(&e, "saved.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "form.json")["save"]["label"], "Save and test");
+    let m = state(&e, "modal.json")["modal"].clone();
+    assert_eq!(m["buttons"], json!(["Save Anyway", "Edit", "Cancel"]), "{m}");
+    assert_eq!(m["default"], "Cancel");
+    // Cancel: nothing saved, the key nowhere, the form still there to try again
+    let c = state(&e, "cancelled.json");
+    assert_eq!(c["vault"]["counts"]["templates"], 0, "nothing was saved");
+    assert_eq!(c["vault"]["quick"]["key"]["filled"], true, "{}", c["vault"]["quick"]);
+    // Save Anyway: saved, with the test request and the kept header
+    let r = server.requests();
+    assert_eq!(r.len(), 2, "two tests");
+    for q in &r {
+        assert_eq!((q.method.as_str(), q.target.as_str()), ("GET", "/p/acme/items"));
+        assert_eq!(q.header("anthropic-version"), Some("2023-06-01"), "the kept header is sent");
+    }
+    assert_eq!(state(&e, "saved.json")["vault"]["quick"], Value::Null);
+    let j = connections_json(&e);
+    let t = &j["templates"][0];
+    assert_eq!(t["test"]["method"], "GET", "{t}");
+    assert_eq!(t["test"]["path"], "/p/acme/items", "{t}");
+    assert_eq!(t["fixed_headers"], json!({"anthropic-version": "2023-06-01"}), "{t}");
+    assert_eq!(vault_ids(&e).len(), 1, "the key is in the vault");
+    no_canary(&e, &out);
+
+    // a command that is not a GET gives no test: plain Save
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text curl -X POST -H \"Authorization: Bearer {KEY}\" https://api.example.test/v1/items\nsettle\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["save"]["label"].as_str(), q["test"].clone()), (Some("Save"), Value::Null), "{q}");
+    assert_eq!(q["notes"]["value"], "Example: POST /v1/items");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn the_notes_get_the_example_line() {
+    // the example is in view, under its hint, and editable
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}{TO_ADDRESS}text {}\nsettle\n{}{}click-at /vault/quick/notes/rect\nkey end\nkey space\ntype latest first\nsettle\n{}",
+        good("https://api.example.test"),
+        dump(&e, "a.json"),
+        painted(&e, "p.json"),
+        dump(&e, "edited.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["notes"]["value"].as_str(), q["notes"]["hint"].as_str()), (Some(EXAMPLE), Some(NOTES_HINT)), "{q}");
+    let p = painted_text(&e, "p.json");
+    assert!(p.contains(EXAMPLE) && p.contains(NOTES_HINT), "{p}");
+    assert_eq!(quick(&e, "edited.json")["notes"]["value"], format!("{EXAMPLE} latest first"));
+    no_canary(&e, &out);
+
+    // the saved template's notes are the box's text (a POST: no test, a plain Save)
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text curl -X POST -H \"Authorization: Bearer {KEY}\" https://api.example.test/v1/items?dry_run=1\nsettle\nclick-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        unlock()
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(connections_json(&e)["templates"][0]["notes"], "Example: POST /v1/items?dry_run=\u{2026}");
+    no_canary(&e, &out);
+
+    // a long example is cut at a `&` with an ellipsis, at about 200 characters
+    let query: Vec<String> = (0..60).map(|i| format!("field{i}=x")).collect();
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}{TO_ADDRESS}text curl -H \"Authorization: Bearer {KEY}\" \"https://api.example.test/v1/items?{}\"\nsettle\n{}", query.join("&"), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let notes = quick(&e, "a.json")["notes"]["value"].as_str().unwrap_or_default().to_string();
+    assert!(notes.starts_with("Example: GET /v1/items?field0=\u{2026}&field1=\u{2026}"), "{notes}");
+    assert!(notes.ends_with("&\u{2026}"), "cut at a `&`: {notes}");
+    assert!(notes.chars().count() <= 201, "{} characters: {notes}", notes.chars().count());
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_second_key_says_to_use_advanced() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}{TO_ADDRESS}text curl -H \"Authorization: Bearer {KEY}\" -H \"X-Api-Key: {KEY_B}\" https://api.example.test/v1/items\n{}{}",
+        painted(&e, "frame.json"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["sent"]["value"].as_str()), (Some("https://api.example.test"), Some(true), Some("bearer")), "{q}");
+    let line = q["address"]["line"].as_str().unwrap_or_default();
+    assert!(line.starts_with(READ_FROM_CURL) && line.contains(MORE_KEYS), "{line}");
+    assert!(painted_text(&e, "frame.json").contains("Add the others in Advanced."));
+    painted_clean(&e, "frame.json");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_key_in_the_path_keeps_no_path_and_says_so() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text curl -H \"Authorization: Bearer {KEY}\" {KEY_PATH_ADDRESS}?limit=5\n{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        unlock(),
+        painted(&e, "frame.json"),
+        dump(&e, "a.json"),
+        dump(&e, "saved.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!(q["address"]["value"], "https://api.example.test", "the origin only: {q}");
+    assert_eq!(q["notes"]["value"], "", "no example: {q}");
+    assert_eq!((q["test"].clone(), q["save"]["label"].as_str()), (Value::Null, Some("Save")), "no test: {q}");
+    assert!(q["address"]["line"].as_str().unwrap_or_default().contains(PATH_KEY_SENTENCE), "{q}");
+    let p = painted_text(&e, "frame.json");
+    assert!(p.contains(PATH_KEY_SENTENCE), "{p}");
+    assert!(!p.contains("getMe") && !p.contains("bot7"), "{p}");
+    painted_clean(&e, "frame.json");
+    let t = &connections_json(&e)["templates"][0];
+    assert_eq!((t["notes"].as_str(), t["test"].clone(), t["base_url"].as_str()), (Some(""), Value::Null, Some("https://api.example.test")), "{t}");
+    let all = std::fs::read_to_string(vault_dir(&e).join("connections.json")).unwrap_or_default();
+    assert!(!all.contains("bot7") && !all.contains("getMe"), "{all}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn kept_headers_are_shown_with_their_hint_and_can_be_removed() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}text stage-azure\n{TO_ADDRESS}text curl -X POST -H \"Authorization: Bearer {KEY}\" -H \"anthropic-version: 2023-06-01\" -H \"openai-beta: assistants=v2\" https://api.example.test/v1/items\nsettle\nscroll-at /vault/quick/name/rect 400\nsettle\n{}{}click-at /vault/quick/headers/0/remove\nsettle\n{}{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        unlock(),
+        dump(&e, "a.json"),
+        painted(&e, "p.json"),
+        dump(&e, "removed.json"),
+        painted(&e, "removed-painted.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    let names: Vec<(&str, &str)> = q["headers"].as_array().unwrap().iter().map(|h| (h["name"].as_str().unwrap(), h["value"].as_str().unwrap())).collect();
+    assert_eq!(names, [("anthropic-version", "2023-06-01"), ("openai-beta", "assistants=v2")], "{q}");
+    assert!(q["headers"][0]["remove"].is_array(), "each has a Remove button: {q}");
+    assert_eq!(q["headers_hint"], HEADERS_HINT);
+    assert!(!q["address"]["line"].as_str().unwrap_or_default().contains(DROPPED_HEADERS), "nothing was dropped: {q}");
+    let p = painted_text(&e, "p.json");
+    for t in ["anthropic-version: 2023-06-01", "openai-beta: assistants=v2", HEADERS_HINT, "Remove"] {
+        assert!(p.contains(t), "{t}: {p}");
+    }
+    let r = quick(&e, "removed.json");
+    assert_eq!(r["headers"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["headers"][0]["name"], "openai-beta");
+    assert!(!painted_text(&e, "removed-painted.json").contains("anthropic-version"));
+    // a removed header is not saved
+    assert_eq!(connections_json(&e)["templates"][0]["fixed_headers"], json!({"openai-beta": "assistants=v2"}));
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_refused_paste_leaves_nothing_in_any_box() {
+    for (pasted, said) in [
+        (format!("curl --frobnicate {CANARY}-x https://api.example.test/v1"), UNREADABLE),
+        (format!("curl -b \"session={CANARY}1\" https://api.example.test/v1/items"), NO_STORABLE_KEY),
+        (format!("curl -H \"Cookie: sid={CANARY}1\" https://api.example.test/v1/items"), NO_STORABLE_KEY),
+    ] {
+        let e = empty_vault();
+        let s = format!("{SHOWN}{OPEN}text stage-azure\n{TO_ADDRESS}text {pasted}\n{}{}key ctrl+z\nsettle\n{}", painted(&e, "frame.json"), dump(&e, "a.json"), dump(&e, "undone.json"));
+        let (code, out) = run(&e, &s);
+        assert_eq!(code, 0, "{out}");
+        for n in ["a.json", "undone.json"] {
+            let q = quick(&e, n);
+            assert_eq!(q["name"]["value"], "stage-azure", "{n}: what was typed before stays");
+            assert_eq!(q["address"]["value"], "", "{n}: {pasted}: {q}");
+            assert_eq!(q["key"]["filled"], false, "{n}");
+            assert_eq!(q["notes"]["value"], "", "{n}");
+            assert_eq!(q["headers"], json!([]), "{n}");
+            assert_eq!(q["test"], Value::Null, "{n}");
+            assert_eq!(q["address"]["line"], said, "{n}");
+            assert_eq!(q["sent"]["value"], "bearer", "{n}: unchanged");
+        }
+        painted_clean(&e, "frame.json");
+        no_canary(&e, &out);
+    }
 }
