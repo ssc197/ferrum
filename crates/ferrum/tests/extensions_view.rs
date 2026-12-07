@@ -73,23 +73,76 @@ fn rows(st: &Value) -> &Vec<Value> {
 }
 
 #[test]
-fn view_lists_the_five_features() {
+fn view_lists_the_six_features() { // six since Terminal agents became a feature of its own
     let st = run_ok("cmd workbench.view.extensions\nsettle");
     let rows = rows(&st);
-    let want: Vec<&str> = if ferrum::features::VAULT_SWITCH_BUILT { vec!["agents", "collaboration", "vault", "remote", "languageServers"] } else { vec!["agents", "collaboration", "remote", "languageServers"] };
+    let want: Vec<&str> = if ferrum::features::VAULT_SWITCH_BUILT { vec!["agents", "terminalAgents", "collaboration", "vault", "remote", "languageServers"] } else { vec!["agents", "terminalAgents", "collaboration", "remote", "languageServers"] };
     let ids: Vec<&str> = rows.iter().filter(|r| r["kind"] == "feature").map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(ids, want, "{rows:?}");
     // the features come first, in `Feature::ALL` order, each with a state, a size and one button
     for r in rows.iter().take(want.len()) {
         assert_eq!(r["state"], "Enabled", "{r}");
         assert_eq!(r["buttons"], serde_json::json!(["Disable"]), "{r}");
-        assert!(r["size"].as_str().unwrap().starts_with("about "), "{r}");
+        // ("under 0.1 MB" until its code is built and measured)
+        assert!(r["size"].as_str().unwrap().starts_with("about ") || (r["id"] == "terminalAgents" && r["size"] == "under 0.1 MB"), "{r}");
         assert_eq!(r["rect"].as_array().unwrap().len(), 4, "{r}");
     }
     assert!(!ids.contains(&"connections"));
     assert_eq!(rows[0]["title"], "Agents");
     assert_eq!(rows[0]["size"], "about 4.2 MB");
+    // Terminal agents right under Agents
+    assert_eq!((rows[1]["id"].clone(), rows[1]["title"].clone()), (serde_json::json!("terminalAgents"), serde_json::json!("Terminal agents")));
     assert_eq!(st["sidebarActive"], "workbench.view.extensions");
+}
+
+/// Agents off: the Terminal agents row reads "Needs Agents", its button is disabled (a click on it
+/// changes nothing), and the note, the tooltip and the accessible name say why. Agents on: an
+/// ordinary row.
+#[test]
+fn the_terminal_agents_row_needs_agents() {
+    let need = ferrum::features::TERMINAL_AGENTS_NEED_AGENTS;
+    let settings = r#"{"ferrum.features.agents": false}"#;
+    let click = "cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/1/buttonRects/0\nsettle";
+    let ((code, err), st, file) = run_full(settings, click, None, false);
+    assert_eq!(code, Some(0), "{err}");
+    let r = &rows(&st)[1];
+    assert_eq!(r["id"], "terminalAgents", "{r}");
+    assert_eq!(r["state"], "Needs Agents", "{r}");
+    assert_eq!(r["buttonEnabled"], false, "{r}");
+    assert_eq!((r["note"].clone(), r["tooltip"].clone()), (serde_json::json!(need), serde_json::json!(need)), "{r}");
+    assert!(r["accessibleName"].as_str().unwrap().contains(need), "{r}");
+    assert_eq!(file, settings, "the click changed nothing");
+    assert_eq!((st["features"]["terminalAgents"]["on"].clone(), st["features"]["terminalAgents"]["own"].clone()), (serde_json::json!(false), serde_json::json!(true)));
+    // the tooltip shows when the pointer rests on the button
+    let hover = "cmd workbench.view.extensions\nsettle\nmove-to /extensions/rows/1/buttonRects/0\nadvance 1500\nsettle";
+    let ((code, err), st) = run(settings, hover, None);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(st["tooltip"].to_string().contains(need), "{}", st["tooltip"]);
+    // Agents on: an ordinary row, and its button switches its own key
+    let ((code, err), st, file) = run_full("{}", click, None, false);
+    assert_eq!(code, Some(0), "{err}");
+    let r = &rows(&st)[1];
+    assert_eq!((r["state"].clone(), r["note"].clone(), r["buttonEnabled"].clone()), (serde_json::json!("Disabled"), Value::Null, serde_json::json!(true)), "{r}");
+    assert_eq!(r["accessibleName"], "Enable Terminal agents", "{r}");
+    assert_eq!(serde_json::from_str::<Value>(&file).unwrap()["ferrum.features.terminalAgents"], false, "{file}");
+    assert_eq!(st["features"]["agents"]["on"], true);
+}
+
+/// Every size of the row goes through the metrics: at zoom 2 the row and its button are larger
+/// than at zoom 0.
+#[test]
+fn the_row_is_painted_through_the_metrics() {
+    let at = |zoom: i32| {
+        let ((code, err), st) = run(&format!(r#"{{"window.zoomLevel": {zoom}, "ferrum.features.agents": false}}"#), "cmd workbench.view.extensions\nsettle", None);
+        assert_eq!(code, Some(0), "{err}");
+        let r = rows(&st)[1].clone();
+        assert_eq!(r["id"], "terminalAgents");
+        let f = |v: &Value, i: usize| v.as_array().unwrap()[i].as_f64().unwrap();
+        (f(&r["rect"], 3), f(&r["buttonRects"][0], 2), f(&r["buttonRects"][0], 3))
+    };
+    let (h0, bw0, bh0) = at(0);
+    let (h2, bw2, bh2) = at(2);
+    assert!(h2 > h0 * 1.2 && bw2 > bw0 * 1.2 && bh2 > bh0 * 1.2, "zoom 0: {h0} {bw0} {bh0}; zoom 2: {h2} {bw2} {bh2}");
 }
 
 #[test]
@@ -105,10 +158,10 @@ fn a_switched_off_feature_reads_disabled_with_enable() {
 /// works and writes Vault's own key.
 #[test]
 fn the_vault_row_does_not_need_agents() {
-    let click = "cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nsettle";
+    let click = "cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/3/buttonRects/0\nsettle";
     let ((code, err), st, file) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": false}"#, click, None, false);
     assert_eq!(code, Some(0), "{err}");
-    let r = &rows(&st)[2];
+    let r = &rows(&st)[3]; // six since Terminal agents became a feature of its own
     assert_eq!(r["id"], "vault", "{r}");
     assert_eq!(r["state"], "Enabled", "the click turned it on: {r}");
     assert_eq!(r["note"], Value::Null, "{r}");
@@ -118,11 +171,11 @@ fn the_vault_row_does_not_need_agents() {
     // Vault's own key on, Agents off: Enabled
     let ((code, err), st, _) = run_full(r#"{"ferrum.features.agents": false, "ferrum.features.vault": true}"#, "cmd workbench.view.extensions\nsettle", None, false);
     assert_eq!(code, Some(0), "{err}");
-    assert_eq!(rows(&st)[2]["state"], "Enabled");
-    assert_eq!(rows(&st)[2]["note"], Value::Null);
+    assert_eq!(rows(&st)[3]["state"], "Enabled");
+    assert_eq!(rows(&st)[3]["note"], Value::Null);
     // Agents on: an ordinary row
     let st = run_ok("cmd workbench.view.extensions\nsettle");
-    let r = &rows(&st)[2];
+    let r = &rows(&st)[3]; // six since Terminal agents became a feature of its own
     assert_eq!((r["state"].clone(), r["note"].clone(), r["buttonEnabled"].clone()), (serde_json::json!("Enabled"), Value::Null, serde_json::json!(true)), "{r}");
     assert_eq!(r["buttons"], serde_json::json!(["Disable"]));
 }
@@ -130,19 +183,19 @@ fn the_vault_row_does_not_need_agents() {
 /// The Vault button turns Vault off and on again (Agents untouched).
 #[test]
 fn the_vault_button_switches_vault_only() {
-    let st = run_ok("cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nsettle");
+    let st = run_ok("cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/3/buttonRects/0\nsettle");
     assert_eq!(st["features"]["vault"]["on"], false, "{}", st["features"]);
     assert_eq!(st["features"]["agents"]["on"], true);
-    assert_eq!(rows(&st)[2]["state"], "Disabled");
-    assert_eq!(rows(&st)[2]["note"], Value::Null, "Agents is on: no note");
-    assert_eq!(rows(&st)[2]["buttons"], serde_json::json!(["Enable"]));
+    assert_eq!(rows(&st)[3]["state"], "Disabled");
+    assert_eq!(rows(&st)[3]["note"], Value::Null, "Agents is on: no note");
+    assert_eq!(rows(&st)[3]["buttons"], serde_json::json!(["Enable"]));
 }
 
 #[test]
 fn disable_button_turns_collaboration_off() {
-    let st = run_ok("cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/1/buttonRects/0\nsettle");
+    let st = run_ok("cmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nsettle");
     assert_eq!(st["features"]["collaboration"]["on"], false, "{}", st["features"]);
-    let r = &rows(&st)[1];
+    let r = &rows(&st)[2]; // six since Terminal agents became a feature of its own
     assert_eq!(r["id"], "collaboration");
     assert_eq!(r["state"], "Disabled", "{r}");
     assert_eq!(r["buttons"], serde_json::json!(["Enable"]), "{r}");
@@ -166,13 +219,13 @@ fn ctrl_shift_x_opens_the_view() {
 
 #[test]
 fn keyboard_enter_toggles() {
-    let st = run_ok("cmd workbench.view.extensions\nsettle\nkey down\nkey enter\nsettle");
+    let st = run_ok("cmd workbench.view.extensions\nsettle\nkey down\nkey down\nkey enter\nsettle");
     assert_eq!(st["features"]["collaboration"]["on"], false, "{}", st["features"]);
     assert_eq!(st["features"]["agents"]["on"], true);
     // Enter on the same row again turns it back on
-    let st = run_ok("cmd workbench.view.extensions\nsettle\nkey down\nkey enter\nsettle\nkey enter\nsettle");
+    let st = run_ok("cmd workbench.view.extensions\nsettle\nkey down\nkey down\nkey enter\nsettle\nkey enter\nsettle");
     assert_eq!(st["features"]["collaboration"]["on"], true, "{}", st["features"]);
-    assert_eq!(rows(&st)[1]["state"], "Enabled");
+    assert_eq!(rows(&st)[2]["state"], "Enabled");
 }
 
 /// The buttons go through `features::set`: with a session in use the question comes first and nothing
@@ -181,7 +234,7 @@ fn keyboard_enter_toggles() {
 fn disable_asks_first_when_the_feature_is_in_use() {
     let ((code, err), st) = run_in(
         r#"{"ferrum.collab.listen": "loopback"}"#,
-        "settle\ncmd workbench.test.featureEntry {\"feature\": \"collaboration\"}\nwait-state 10000 /collab/role \"host\"\ncmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/1/buttonRects/0\nwait-for 5000 /modal != null",
+        "settle\ncmd workbench.test.featureEntry {\"feature\": \"collaboration\"}\nwait-state 10000 /collab/role \"host\"\ncmd workbench.view.extensions\nsettle\nclick-at /extensions/rows/2/buttonRects/0\nwait-for 5000 /modal != null",
         None,
         true,
     );
@@ -321,7 +374,7 @@ fn cok(e: &CEnv, body: &str) -> Value {
 const OPEN: &str = "cmd workbench.view.extensions\nwait-state 10000 /components/scans 1\nsettle";
 
 fn n_features() -> usize {
-    if ferrum::features::VAULT_SWITCH_BUILT { 5 } else { 4 }
+    if ferrum::features::VAULT_SWITCH_BUILT { 6 } else { 5 }
 }
 
 fn component<'a>(st: &'a Value, id: &str) -> &'a Value {

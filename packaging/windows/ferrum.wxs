@@ -19,6 +19,8 @@
       COLLABORATION=1   install the ferrum:// URL handler and the collaboration marker (default 0;
                         a default install has neither)
       AGENTS=0          no "agents" marker                                  (default 1)
+      TERMINALAGENTS=0  no "terminalAgents" marker (needs Agents)           (default 1; the
+                        the packager may change this default)
       VAULT=0           no "vault" marker                                   (default 1)
       REMOTE=0          no "remote" marker                                  (default 1)
       LANGUAGESERVERS=0 no "languageServers" marker                         (default 1)
@@ -56,6 +58,7 @@
     <Property Id="DESKTOPSHORTCUT" Value="0" />
     <Property Id="COLLABORATION" Value="0" />
     <Property Id="AGENTS" Value="1" />
+    <Property Id="TERMINALAGENTS" Value="1" />
     <Property Id="VAULT" Value="1" />
     <Property Id="REMOTE" Value="1" />
     <Property Id="LANGUAGESERVERS" Value="1" />
@@ -107,6 +110,10 @@
       <Component Id="FeatureAgents" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a08" Directory="FeaturesDir" Condition="AGENTS &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
         <File Id="marker_agents" Name="agents" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
         <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureAgents" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="FeatureTerminalAgents" Guid="2c00a7e1-f3ec-4b38-9c58-26c779179f27" Directory="FeaturesDir" Condition="TERMINALAGENTS &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
+        <File Id="marker_terminalAgents" Name="terminalAgents" Source="packaging\windows\feature-marker.txt" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ferrum" Name="FeatureTerminalAgents" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Id="FeatureVault" Guid="0f6d7f41-58a2-4b6e-9b0a-6c2f3c1e7a0a" Directory="FeaturesDir" Condition="VAULT &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;">
         <File Id="marker_vault" Name="vault" Source="packaging\windows\feature-marker.txt" KeyPath="no" />

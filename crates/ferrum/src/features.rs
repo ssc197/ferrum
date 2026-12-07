@@ -1,5 +1,7 @@
-//! The five built-in features that can be switched off:
-//! Agents, Collaboration, Vault, Remote development and Language servers.
+//! The six built-in features that can be switched off:
+//! Agents, Terminal agents, Collaboration, Vault, Remote development and Language servers.
+//! Terminal agents needs Agents ([`Feature::needs`]): its own
+//! switch is kept while Agents is off, and it is in effect only while both are on.
 //!
 //! The switches are user settings (`ferrum.features.<id>`), read from the user layer only: a
 //! workspace or folder setting can never turn a feature on or off. [`Features::from_user`]
@@ -16,12 +18,15 @@ use std::sync::{Mutex, Once};
 
 /// Whether the Vault switch exists in the app. While this is `false`, the Extensions view shows
 /// no Vault row, the first-run step no Vault checkbox, and no `ferrum.features.vault` key is
-/// written. [`Feature::ALL`] keeps five entries either way.
+/// written. [`Feature::ALL`] keeps six entries either way.
 pub const VAULT_SWITCH_BUILT: bool = true;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Feature {
     Agents,
+    /// Command-line agents run in a chat whose body is a terminal.
+    /// Needs Agents.
+    TerminalAgents,
     Collaboration,
     Vault,
     Remote,
@@ -29,7 +34,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 5] = [Feature::Agents, Feature::Collaboration, Feature::Vault, Feature::Remote, Feature::LanguageServers];
+    pub const ALL: [Feature; 6] = [Feature::Agents, Feature::TerminalAgents, Feature::Collaboration, Feature::Vault, Feature::Remote, Feature::LanguageServers];
 
     fn index(self) -> usize {
         self as usize
@@ -38,6 +43,7 @@ impl Feature {
     pub fn id(self) -> &'static str {
         match self {
             Feature::Agents => "agents",
+            Feature::TerminalAgents => "terminalAgents",
             Feature::Collaboration => "collaboration",
             Feature::Vault => "vault",
             Feature::Remote => "remote",
@@ -49,6 +55,7 @@ impl Feature {
     pub fn setting(self) -> &'static str {
         match self {
             Feature::Agents => "ferrum.features.agents",
+            Feature::TerminalAgents => "ferrum.features.terminalAgents",
             Feature::Collaboration => "ferrum.features.collaboration",
             Feature::Vault => "ferrum.features.vault",
             Feature::Remote => "ferrum.features.remote",
@@ -59,6 +66,7 @@ impl Feature {
     pub fn title(self) -> &'static str {
         match self {
             Feature::Agents => "Agents",
+            Feature::TerminalAgents => "Terminal agents",
             Feature::Collaboration => "Collaboration",
             Feature::Vault => "Vault",
             Feature::Remote => "Remote development",
@@ -70,6 +78,7 @@ impl Feature {
     pub fn context_key(self) -> &'static str {
         match self {
             Feature::Agents => "ferrum.feature.agents",
+            Feature::TerminalAgents => "ferrum.feature.terminalAgents",
             Feature::Collaboration => "ferrum.feature.collaboration",
             Feature::Vault => "ferrum.feature.vault",
             Feature::Remote => "ferrum.feature.remote",
@@ -81,6 +90,7 @@ impl Feature {
     pub fn off_text(self) -> &'static str {
         match self {
             Feature::Agents => "Agents is turned off. Turn it on in the Extensions view, Built-in section.",
+            Feature::TerminalAgents => "Terminal agents is turned off. Turn it on in the Extensions view, Built-in section.",
             Feature::Collaboration => "Collaboration is turned off. Turn it on in the Extensions view, Built-in section.",
             Feature::Vault => "Vault is turned off. Turn it on in the Extensions view, Built-in section.",
             Feature::Remote => "Remote development is turned off. Turn it on in the Extensions view, Built-in section.",
@@ -90,6 +100,38 @@ impl Feature {
 
     pub fn from_id(id: &str) -> Option<Feature> {
         Feature::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    /// The feature this one cannot work without: `Some(Feature::Agents)` for
+    /// [`Feature::TerminalAgents`], `None` for every other.
+    pub fn needs(self) -> Option<Feature> {
+        match self {
+            Feature::TerminalAgents => Some(Feature::Agents),
+            _ => None,
+        }
+    }
+}
+
+/// Why Terminal agents cannot be turned on while Agents is off (the Extensions row, the enable
+/// command, the first-run box).
+pub const TERMINAL_AGENTS_NEED_AGENTS: &str = "Terminal agents needs Agents. Turn on Agents first.";
+
+/// The one question every terminal-agent path asks: Terminal agents and Agents are both in effect.
+pub fn terminal_agents_on(wb: &Workbench) -> bool {
+    terminal_agents_in(wb.features)
+}
+
+/// [`terminal_agents_on`] on a given state.
+fn terminal_agents_in(f: Features) -> bool {
+    f.on(Feature::TerminalAgents) && f.on(Feature::Agents)
+}
+
+/// The text to show where a terminal agent was asked for and the feature is not in effect:
+/// Agents' off text while Agents is off, else Terminal agents'.
+pub fn terminal_agents_off_text(wb: &Workbench) -> &'static str {
+    match wb.features.on(Feature::Agents) {
+        false => Feature::Agents.off_text(),
+        true => Feature::TerminalAgents.off_text(),
     }
 }
 
@@ -117,16 +159,18 @@ impl Features {
     }
 
     /// Read the switches from the user layer of `s` (never the workspace layer; nothing is read
-    /// from disk). A value that is not a boolean is invalid: the feature keeps its default
-    /// state (on) and one warning per key per process is logged. Agents is also off while
-    /// `ferrum.agent.enabled` is `false`. No feature needs another: Vault has a view of its own
-    /// and works with Agents off.
+    /// from disk): the state in effect. A value that is not a boolean is invalid: the feature
+    /// keeps its default state (on) and one warning per key per process is logged. Agents is
+    /// also off while `ferrum.agent.enabled` is `false`. A feature whose [`Feature::needs`] is
+    /// off is off (Terminal agents while Agents is off); no other feature needs another: Vault
+    /// has a view of its own and works with Agents off.
     pub fn from_user(s: &Settings) -> Features {
         Features::from_user_with(s, *FIRST_START_OVERLAY.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// What each switch says on its own (the same as [`Features::from_user`]: no feature needs
-    /// another): the state the Extensions view and the switch commands compare a request against.
+    /// What each switch says on its own (for every feature but Terminal agents the same as
+    /// [`Features::from_user`]): the state the Extensions view and the switch commands compare a
+    /// request for Terminal agents against while Agents is off.
     pub fn own(s: &Settings) -> Features {
         Features::own_with(s, *FIRST_START_OVERLAY.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -135,7 +179,11 @@ impl Features {
     /// save. They stand for each offered feature whose key is absent from the user layer, so a key
     /// the user's own later write puts there wins.
     fn from_user_with(s: &Settings, overlay: Option<Features>) -> Features {
-        Features::own_with(s, overlay)
+        let own = Features::own_with(s, overlay);
+        Feature::ALL.into_iter().fold(own, |acc, f| match f.needs() {
+            Some(n) if !own.on(n) => acc.with(f, false),
+            _ => acc,
+        })
     }
 
     fn own_with(s: &Settings, overlay: Option<Features>) -> Features {
@@ -331,7 +379,8 @@ fn invalid_keys(user: &Map<String, Value>) -> Vec<&'static str> {
 
 /// Log each invalid key once per process, however often the settings are read.
 fn warn_invalid(user: &Map<String, Value>) {
-    static WARNED: [Once; 5] = [Once::new(), Once::new(), Once::new(), Once::new(), Once::new()];
+    // six: Terminal agents is a feature of its own
+    static WARNED: [Once; 6] = [Once::new(), Once::new(), Once::new(), Once::new(), Once::new(), Once::new()];
     for key in invalid_keys(user) {
         if let Some(f) = Feature::ALL.into_iter().find(|f| f.setting() == key) {
             WARNED[f.index()].call_once(|| log::warn!("{key} must be true or false; using the default"));
@@ -390,6 +439,8 @@ pub fn install(wb: &mut Workbench, f: Feature) {
             // Agent Mode's own commands belong to Agents; its first-run commands stay core.
             crate::agent_mode::register_agents(wb);
         }
+        // `terminalAgents`.
+        Feature::TerminalAgents => {}
         // The Collaboration commands are registered, tagged, with the built-in ones.
         Feature::Collaboration => {}
         // Vault is installed on its own, with Agents on or off.
@@ -625,6 +676,7 @@ pub fn in_use(wb: &Workbench, f: Feature) -> Vec<Ask> {
                 out.push(Ask { message: "Turning Remote development off closes the remote folder of this window.".into(), detail: more.join(" "), button: "Close folder and turn off" });
             }
         }
+        Feature::TerminalAgents => {}
         Feature::Vault => out.extend(vault_ask(wb, "Vault is being turned off.")),
         Feature::LanguageServers => {}
     }
@@ -646,6 +698,11 @@ pub fn set(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
         wb.notify(crate::notify::Level::Info, "Vault cannot be switched in this build.");
         return;
     }
+    // Terminal agents cannot be turned on while Agents is off: nothing is written.
+    if on && f.needs().is_some_and(|n| !wb.features.on(n)) {
+        wb.notify(crate::notify::Level::Info, TERMINAL_AGENTS_NEED_AGENTS);
+        return;
+    }
     if shown_on(wb, f) == on {
         return;
     }
@@ -657,9 +714,14 @@ pub fn set(wb: &mut Workbench, cx: &mut Cx, f: Feature, on: bool) {
     }
 }
 
-/// What a switch shows and compares a request against: the state in effect.
+/// What a switch shows and compares a request against: the state in effect; for a feature that
+/// needs another ([`Feature::needs`]), what its own switch says ([`Features::own`]: turning it off
+/// while Agents is off still writes its own key).
 pub fn shown_on(wb: &Workbench, f: Feature) -> bool {
-    wb.features.on(f)
+    match f.needs() {
+        Some(_) => Features::own(&wb.settings).on(f),
+        None => wb.features.on(f),
+    }
 }
 
 /// Ask the first of `asks` (never empty); the answer to the last one commits.
@@ -809,6 +871,12 @@ fn turn_off(wb: &mut Workbench, cx: &mut Cx, f: Feature, announce: bool) {
             crate::lsp::stop_all(wb, "Language servers turned off");
             stash_views(wb, f);
         }
+        Feature::TerminalAgents => {
+            // (Turning Agents off reaches this too: Terminal agents is not in effect without it.
+            // Its own key is never written here.)
+            set_state(wb, wb.features.with(f, false));
+            // `crate::agent::terminal_agents_changed(wb, cx, false)` (agent/mod.rs is being
+        }
         Feature::Vault => {
             // Open prompts and dialogs go through their own cancel paths while the switch is still
             // on, so that the work waiting on them is aborted and what they send (a discard) reaches
@@ -861,6 +929,8 @@ fn turn_on(wb: &mut Workbench, _cx: &mut Cx, f: Feature) {
             }
             crate::routines::resume(wb);
         }
+        // `crate::agent::terminal_agents_changed(wb, cx, true)`.
+        Feature::TerminalAgents => {}
         Feature::Collaboration => sync_url_handler(wb, true),
         Feature::LanguageServers => crate::lsp::settings_changed(wb),
         Feature::Remote | Feature::Vault => {}
@@ -903,6 +973,8 @@ fn pick(wb: &mut Workbench, on: bool) {
         .into_iter()
         .filter(|f| *f != Feature::Vault || VAULT_SWITCH_BUILT)
         .filter(|f| shown_on(wb, *f) != on)
+        // (Terminal agents is not offered for turning on while Agents is off.)
+        .filter(|f| !on || f.needs().is_none_or(|n| wb.features.on(n)))
         .map(|f| QuickItem { label: f.title().to_string(), id: f.id().to_string(), ..Default::default() })
         .collect();
     if items.is_empty() {
@@ -996,20 +1068,25 @@ pub fn register_test_entry(wb: &mut Workbench) {
                 (Feature::Remote, _) => crate::host::reconnect(wb, cx),
                 (Feature::LanguageServers, "stopAll") => crate::lsp::stop_all(wb, "test"),
                 (Feature::LanguageServers, _) => crate::lsp::install(wb),
-                (Feature::Vault, _) => {}
+                (Feature::TerminalAgents, _) | (Feature::Vault, _) => {}
             }
         })
         .test_only(),
     );
 }
 
-/// `/features` of the state dump: `{"<id>": {"on", "commands", "registered"}}`: `registered`
-/// is what the feature put in the registry, `commands` how many of them are found now.
+/// `/features` of the state dump: `{"<id>": {"on", "own", "needs", "commands", "registered"}}`:
+/// `on` is the state in effect, `own` what the feature's own switch says, `needs` the id of the
+/// feature it needs (or null), `registered` what the feature put in the registry, `commands` how
+/// many of them are found now.
 pub fn dump(wb: &Workbench) -> Value {
+    let own = Features::own(&wb.settings);
     let mut m = Map::new();
     for f in Feature::ALL {
         let (registered, commands) = wb.commands.counts(f);
-        m.insert(f.id().to_string(), json!({"on": wb.features.on(f), "commands": commands, "registered": registered}));
+        // (`own` equals `on` for a feature that needs nothing.)
+        let own = if f.needs().is_some() { own.on(f) } else { wb.features.on(f) };
+        m.insert(f.id().to_string(), json!({"on": wb.features.on(f), "own": own, "needs": f.needs().map(Feature::id), "commands": commands, "registered": registered}));
     }
     Value::Object(m)
 }
@@ -1293,5 +1370,113 @@ mod tests {
         assert!(Feature::from_id("connections").is_none());
         let f = Features::all().with(Feature::Remote, false);
         assert!(!f.on(Feature::Remote) && f.on(Feature::Vault));
+    }
+
+    // ---- Terminal agents: a feature of its own that needs Agents
+
+    #[test]
+    fn terminal_agents_is_the_second_of_six_features() {
+        assert_eq!(Feature::ALL, [Feature::Agents, Feature::TerminalAgents, Feature::Collaboration, Feature::Vault, Feature::Remote, Feature::LanguageServers]);
+        let ids: std::collections::HashSet<&str> = Feature::ALL.iter().map(|f| f.id()).collect();
+        assert_eq!(ids.len(), 6, "ids are unique");
+        assert_eq!(Feature::from_id("terminalAgents"), Some(Feature::TerminalAgents));
+        let t = Feature::TerminalAgents;
+        assert_eq!((t.setting(), t.title(), t.context_key()), ("ferrum.features.terminalAgents", "Terminal agents", "ferrum.feature.terminalAgents"));
+        assert_eq!(t.off_text(), "Terminal agents is turned off. Turn it on in the Extensions view, Built-in section.");
+        assert_eq!(Features::all(), Features::none().with(Feature::Agents, true).with(t, true).with(Feature::Collaboration, true).with(Feature::Vault, true).with(Feature::Remote, true).with(Feature::LanguageServers, true));
+    }
+
+    #[test]
+    fn terminal_agents_needs_agents_and_nothing_else_needs_anything() {
+        for f in Feature::ALL {
+            assert_eq!(f.needs(), (f == Feature::TerminalAgents).then_some(Feature::Agents), "{f:?}");
+        }
+        assert_eq!(TERMINAL_AGENTS_NEED_AGENTS, "Terminal agents needs Agents. Turn on Agents first.");
+    }
+
+    #[test]
+    fn agents_off_turns_terminal_agents_off_in_effect_and_keeps_its_own_switch() {
+        let (_d, s) = settings_with(r#"{"ferrum.features.agents": false}"#);
+        assert!(!Features::from_user(&s).on(Feature::TerminalAgents), "in effect: off");
+        assert!(Features::own(&s).on(Feature::TerminalAgents), "its own switch: on");
+        assert!(!terminal_agents_in(Features::from_user(&s)));
+        // the other features are their own
+        for f in [Feature::Collaboration, Feature::Vault, Feature::Remote, Feature::LanguageServers] {
+            assert!(Features::from_user(&s).on(f), "{f:?}");
+        }
+        // its own switch off too: both say off
+        let (_d, s) = settings_with(r#"{"ferrum.features.agents": false, "ferrum.features.terminalAgents": false}"#);
+        assert!(!Features::from_user(&s).on(Feature::TerminalAgents) && !Features::own(&s).on(Feature::TerminalAgents));
+    }
+
+    #[test]
+    fn agent_enabled_false_turns_terminal_agents_off_in_effect_too() {
+        let (_d, s) = settings_with(r#"{"ferrum.agent.enabled": false}"#);
+        assert!(!Features::from_user(&s).on(Feature::TerminalAgents));
+        assert!(Features::own(&s).on(Feature::TerminalAgents));
+        // the one question every terminal-agent path asks, on a hand-built state: both switches
+        assert!(!terminal_agents_in(Features::own(&s)), "Agents off by the older key: no terminal agent");
+        assert!(!terminal_agents_in(Features::all().with(Feature::Agents, false)));
+        assert!(!terminal_agents_in(Features::all().with(Feature::TerminalAgents, false)));
+        assert!(terminal_agents_in(Features::all()));
+    }
+
+    #[test]
+    fn its_own_switch_off_leaves_agents_on() {
+        let (_d, s) = settings_with(r#"{"ferrum.features.terminalAgents": false}"#);
+        let f = Features::from_user(&s);
+        assert!(!f.on(Feature::TerminalAgents));
+        assert_eq!(f, Features::all().with(Feature::TerminalAgents, false), "every other feature on");
+        assert_eq!(Features::own(&s), f);
+    }
+
+    #[test]
+    fn an_absent_key_means_on_and_a_non_boolean_keeps_the_default_with_one_warning() {
+        let (_d, s) = settings_with("{}");
+        assert!(Features::from_user(&s).on(Feature::TerminalAgents));
+        for v in [r#""yes""#, "1", "null", "[true]"] {
+            let (_d, s) = settings_with(&format!(r#"{{"ferrum.features.terminalAgents": {v}}}"#));
+            assert!(Features::from_user(&s).on(Feature::TerminalAgents), "{v}");
+            assert_eq!(invalid_keys(s.user_layer()), vec!["ferrum.features.terminalAgents"], "{v}");
+        }
+    }
+
+    #[test]
+    fn a_workspace_file_cannot_switch_terminal_agents() {
+        let (_d, s) = settings_with_ws("{}", r#"{"ferrum.features.terminalAgents": false}"#);
+        assert!(Features::from_user(&s).on(Feature::TerminalAgents) && Features::own(&s).on(Feature::TerminalAgents));
+        let (_d, s) = settings_with_ws(r#"{"ferrum.features.terminalAgents": false}"#, r#"{"ferrum.features.terminalAgents": true}"#);
+        assert!(!Features::from_user(&s).on(Feature::TerminalAgents) && !Features::own(&s).on(Feature::TerminalAgents), "the user layer decides");
+    }
+
+    /// A packager may change this default: then this test changes on purpose (one line here, one in
+    /// `default_choice`, one property in the .wxs).
+    #[test]
+    fn the_default_choice_has_terminal_agents_on_and_collaboration_off() {
+        let d = default_choice();
+        assert!(d.on(Feature::TerminalAgents));
+        assert!(!d.on(Feature::Collaboration));
+        assert!(d.on(Feature::Agents));
+    }
+
+    #[test]
+    fn the_installers_marker_decides_the_first_run_tick() {
+        let without = install_with(&["agents"]);
+        let f = first_run_defaults(without.path());
+        assert!(f.on(Feature::Agents) && !f.on(Feature::TerminalAgents), "no marker: unticked");
+        let with = install_with(&["agents", "terminalAgents"]);
+        assert!(first_run_defaults(with.path()).on(Feature::TerminalAgents), "the marker: ticked");
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(first_run_defaults(none.path()), default_choice(), "no `installed`: the default choice");
+    }
+
+    #[test]
+    fn the_first_start_writes_six_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Settings::load(d.path().join("cfg/settings.json"), None);
+        assert!(write_defaults(&mut s, true, default_choice()).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(d.path().join("cfg/settings.json")).unwrap()).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), if VAULT_SWITCH_BUILT { 6 } else { 5 }, "{v}");
+        assert_eq!(v["ferrum.features.terminalAgents"], json!(true));
     }
 }

@@ -68,9 +68,9 @@ fn notifications(st: &Value) -> Vec<String> {
 
 // ---------------------------------------------------------------- the features step
 
-/// The ids the page offers: all five with a Vault switch, else four.
+/// The ids the page offers: all six with a Vault switch, else five.
 fn offered() -> Vec<&'static str> {
-    let mut v = vec!["agents", "collaboration"];
+    let mut v = vec!["agents", "terminalAgents", "collaboration"];
     if ferrum::features::VAULT_SWITCH_BUILT {
         v.push("vault");
     }
@@ -134,7 +134,7 @@ fn the_vault_box_does_not_need_agents_on_the_features_step() {
         click("/firstRun/continue/rect"),
     );
     ok(&e, &s, &[]);
-    let vault = |f: &str| state(&e, f)["firstRun"]["features"][2].clone();
+    let vault = |f: &str| state(&e, f)["firstRun"]["features"][3].clone();
     assert_eq!(vault("ticked.json")["id"], "vault");
     assert_eq!((vault("ticked.json")["checked"].clone(), vault("ticked.json")["enabled"].clone()), (json!(true), json!(true)));
     let v = vault("unticked.json");
@@ -163,7 +163,7 @@ fn the_vault_box_is_its_own_when_the_mode_question_is_skipped() {
 #[test]
 fn continue_writes_the_users_own_vault_tick() {
     let e = env(true, "generic", json!([]));
-    let s = format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}{}{}{SETTLE}{}{SETTLE}", click("/firstRun/features/2/rect"), click("/firstRun/features/0/rect"), click("/firstRun/continue/rect"));
+    let s = format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}{}{}{SETTLE}{}{SETTLE}", click("/firstRun/features/3/rect"), click("/firstRun/features/0/rect"), click("/firstRun/continue/rect"));
     ok(&e, &s, &[]);
     assert_eq!(feature_keys(&e)["ferrum.features.vault"], false);
     assert_eq!(feature_keys(&e)["ferrum.features.agents"], false);
@@ -183,7 +183,7 @@ fn agent_mode_forces_agents_on_in_the_features_step() {
         click("/firstRun/cards/1/rect"),
         dump(&e, "step2.json"),
         click("/firstRun/features/0/rect"),
-        click("/firstRun/features/1/rect"),
+        click("/firstRun/features/2/rect"),
         dump(&e, "toggled.json"),
     );
     ok(&e, &s, &[]);
@@ -191,7 +191,7 @@ fn agent_mode_forces_agents_on_in_the_features_step() {
     assert_eq!(list[0]["id"], "agents");
     assert_eq!((list[0]["checked"].clone(), list[0]["enabled"].clone()), (json!(true), json!(false)), "{list}");
     assert_eq!(list[0]["note"], "Agent Mode needs Agents.");
-    assert_eq!(list[1]["checked"], true, "Collaboration was ticked");
+    assert_eq!((list[2]["id"].clone(), list[2]["checked"].clone()), (json!("collaboration"), json!(true)), "Collaboration was ticked");
 }
 
 /// Escape on the features step goes back to the mode question when it was asked: choosing IDE
@@ -262,18 +262,61 @@ fn agent_mode_then_back_then_ide_restores_the_agents_checkbox() {
 #[test]
 fn the_features_step_is_driven_by_tab_and_space() {
     let e = env(true, "generic", json!([]));
-    // IDE; focus starts on Agents: Tab to Collaboration, Space ticks it; Tab x (n-1) to Continue; Space.
+    // IDE; focus starts on Agents: Tab twice to Collaboration (past Terminal agents), Space ticks it;
+    // Tab x (n-2) to Continue; Space.
     let n = offered().len();
-    let tabs = "key tab\n".repeat(n - 1);
+    let tabs = "key tab\n".repeat(n - 2);
     let s = format!(
-        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}key tab\nkey space\n{SETTLE}{}{tabs}key space\n{SETTLE}{}",
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}key tab\nkey tab\nkey space\n{SETTLE}{}{tabs}key space\n{SETTLE}{}",
         dump(&e, "ticked.json"),
         dump(&e, "done.json"),
     );
     ok(&e, &s, &[]);
-    assert_eq!(state(&e, "ticked.json")["firstRun"]["features"][1]["checked"], true);
+    assert_eq!(state(&e, "ticked.json")["firstRun"]["features"][2]["checked"], true);
     assert!(state(&e, "done.json")["firstRun"].is_null());
     assert_eq!(feature_keys(&e)["ferrum.features.collaboration"], true);
+}
+
+/// Terminal agents needs Agents: with the Agents box unticked its box is disabled, keeps its tick
+/// as last shown and says why; ticking Agents again makes it usable; Continue writes its own value.
+#[test]
+fn the_terminal_agents_box_is_disabled_while_agents_is_unticked_and_keeps_its_tick() {
+    let e = env(true, "generic", json!([]));
+    let s = format!(
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}{}{}{SETTLE}{}{}{SETTLE}{}{}{SETTLE}{}{}{SETTLE}{}{}{SETTLE}{}{SETTLE}",
+        dump(&e, "ticked.json"),
+        click("/firstRun/features/0/rect"),
+        dump(&e, "agents-off.json"),
+        click("/firstRun/features/1/rect"),
+        dump(&e, "clicked.json"),
+        click("/firstRun/features/0/rect"),
+        dump(&e, "agents-on.json"),
+        click("/firstRun/features/1/rect"),
+        dump(&e, "unticked.json"),
+        click("/firstRun/features/0/rect"),
+        click("/firstRun/continue/rect"),
+    );
+    ok(&e, &s, &[]);
+    let ta = |f: &str| state(&e, f)["firstRun"]["features"][1].clone();
+    assert_eq!(ta("ticked.json")["id"], "terminalAgents");
+    assert_eq!(ta("ticked.json")["title"], "Terminal agents");
+    assert_eq!((ta("ticked.json")["checked"].clone(), ta("ticked.json")["enabled"].clone()), (json!(true), json!(true)), "ticked by the default choice");
+    let t = ta("agents-off.json");
+    assert_eq!((t["checked"].clone(), t["enabled"].clone()), (json!(true), json!(false)), "Agents unticked: disabled, keeps its tick: {t}");
+    assert_eq!(t["note"], ferrum::features::TERMINAL_AGENTS_NEED_AGENTS);
+    let t = ta("clicked.json");
+    assert_eq!((t["checked"].clone(), t["enabled"].clone()), (json!(true), json!(false)), "a click on the disabled box changes nothing: {t}");
+    let t = ta("agents-on.json");
+    assert_eq!((t["checked"].clone(), t["enabled"].clone()), (json!(true), json!(true)), "{t}");
+    assert_eq!(ta("unticked.json")["checked"], false);
+    // Agents unticked again before Continue: Terminal agents writes its own (unticked) value
+    let keys = feature_keys(&e);
+    assert_eq!((keys["ferrum.features.agents"].clone(), keys["ferrum.features.terminalAgents"].clone()), (json!(false), json!(false)), "{keys:?}");
+    assert_eq!(keys.len(), offered().len(), "{keys:?}");
+    // and a tick kept while Agents is unticked is written as shown
+    let e = env(true, "generic", json!([]));
+    ok(&e, &format!("cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}{}{SETTLE}{}{SETTLE}", click("/firstRun/features/0/rect"), click("/firstRun/continue/rect")), &[]);
+    assert_eq!((feature_keys(&e)["ferrum.features.agents"].clone(), feature_keys(&e)["ferrum.features.terminalAgents"].clone()), (json!(false), json!(true)));
 }
 
 // ---------------------------------------------------------------- what is written at start
@@ -348,9 +391,9 @@ fn a_choice_that_cannot_be_saved_stands_in_memory() {
     std::fs::remove_dir_all(&e.cfg).unwrap();
     std::fs::write(&e.cfg, "not a directory").unwrap();
     let n = offered().len();
-    let tabs = "key tab\n".repeat(n - 1);
+    let tabs = "key tab\n".repeat(n - 2);
     let s = format!(
-        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}key tab\nkey space\n{SETTLE}{tabs}key space\n{SETTLE}{}",
+        "cmd ferrum.test.firstRunFeatures\n{SETTLE}key enter\n{SETTLE}key tab\nkey tab\nkey space\n{SETTLE}{tabs}key space\n{SETTLE}{}",
         dump(&e, "done.json"),
     );
     ok(&e, &s, &[]);

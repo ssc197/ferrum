@@ -301,6 +301,7 @@ pub static SCHEMA: &[SettingDef] = &[
     .user_only(),
     d("ferrum.agent.enabled", Agents, "Allow AI agents in Ferrum.", Bool).user_only(),
     d("ferrum.features.agents", Agents, "Agents. Also in the Extensions view, Built-in section.", Bool).user_only(),
+    d("ferrum.features.terminalAgents", Agents, "Terminal agents (needs Agents). Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.vault", Agents, "Vault. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.collaboration", Collaboration, "Collaboration. Also in the Extensions view, Built-in section.", Bool).user_only(),
     d("ferrum.features.remote", Remote, "Remote development. Also in the Extensions view, Built-in section.", Bool).user_only(),

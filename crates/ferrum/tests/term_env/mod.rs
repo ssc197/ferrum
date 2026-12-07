@@ -108,6 +108,16 @@ pub fn env_with(agents: Value, extra_settings: Value) -> Env {
     Env { dir, ws, user, cfg, state, scratch, home, bin, fake_script }
 }
 
+/// [`env`] with the feature Terminal agents switched off by its own key (Agents on).
+pub fn env_feature_off() -> Env {
+    env_with(Value::Null, json!({ "ferrum.features.terminalAgents": false }))
+}
+
+/// [`env`] with Agents switched off: Terminal agents is off in effect, its own switch on.
+pub fn env_agents_off() -> Env {
+    env_with(Value::Null, json!({ "ferrum.features.agents": false }))
+}
+
 /// A new script file for the fake (one step per line); returns its path.
 pub fn script_file(e: &Env, steps: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

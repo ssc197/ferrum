@@ -260,3 +260,16 @@ fn an_env_script_wrapper_runs_the_fake_through_its_interpreter_name() {
     assert_eq!(wait_event(&t, |ev| if let TermEvent::Exit(c) = ev { Some(c) } else { None }), Some(5));
     assert!(mark.exists());
 }
+
+/// The harness turns the feature off: by its own key (`env_feature_off`), and by Agents
+/// (`env_agents_off`: off in effect, its own switch still on).
+#[test]
+fn the_harness_can_turn_the_feature_off() {
+    let st = run(&env_feature_off(), "");
+    assert_eq!(st.pointer("/features/terminalAgents/on"), Some(&serde_json::json!(false)));
+    assert_eq!(st.pointer("/features/agents/on"), Some(&serde_json::json!(true)));
+    let st = run(&env_agents_off(), "");
+    assert_eq!(st.pointer("/features/terminalAgents/on"), Some(&serde_json::json!(false)));
+    assert_eq!(st.pointer("/features/terminalAgents/own"), Some(&serde_json::json!(true)));
+    assert_eq!(st.pointer("/features/agents/on"), Some(&serde_json::json!(false)));
+}

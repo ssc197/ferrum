@@ -197,6 +197,25 @@ fn the_msi_installs_a_marker_for_each_feature_id_and_installed() {
     }
 }
 
+/// Every feature but Collaboration ships ON in the MSI: a marker file named by its id, behind a
+/// property (its id in capitals) whose default is 1 (Terminal agents too: the default,
+/// which the user may change). Read as text; nothing Windows-side is run.
+#[test]
+fn the_msi_ships_a_marker_for_every_feature_but_collaboration_by_default() {
+    let wxs = wxs_text();
+    for f in ferrum::features::Feature::ALL.iter().filter(|f| f.id() != "collaboration") {
+        let id = f.id();
+        assert!(wxs.lines().any(|l| l.contains("<File ") && l.contains(&format!(" Name=\"{id}\"")) && l.contains("feature-marker.txt")), "no marker file {id}");
+        let prop = id.to_ascii_uppercase();
+        assert!(wxs.contains(&format!("<Property Id=\"{prop}\" Value=\"1\" />")), "{prop} does not default to 1");
+        let comp = component(&wxs, &format!("Feature{}{}", id[..1].to_ascii_uppercase(), &id[1..]));
+        let open = &comp[..comp.find('>').unwrap()];
+        assert!(open.contains(&format!("Condition=\"{prop} &lt;&gt; 0 OR REMOVE~=&quot;ALL&quot;\"")), "{open}");
+        assert!(wxs_feature(&wxs, "Main").contains(&format!("Id=\"marker_{id}\"")), "{id}'s marker is in Main");
+    }
+    assert!(wxs[..wxs.find("<Wix ").unwrap()].contains("TERMINALAGENTS=0"), "the property is documented in the header");
+}
+
 #[test]
 fn the_msi_keeps_collaboration_out_of_main_and_behind_its_property() {
     let wxs = wxs_text();

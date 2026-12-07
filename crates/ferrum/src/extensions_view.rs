@@ -34,6 +34,7 @@ fn listed() -> impl Iterator<Item = Feature> {
 pub(crate) fn description(f: Feature) -> &'static str {
     match f {
         Feature::Agents => "Chat, Agent Mode, routines, review and MCP.",
+        Feature::TerminalAgents => "Run other command-line agents in a chat.",
         Feature::Collaboration => "Share a folder with others in real time.",
         Feature::Vault => "Saved connections with their API keys and tokens, in a view of their own.",
         Feature::Remote => "Open folders in WSL, over SSH and in containers.",
@@ -46,6 +47,8 @@ pub(crate) fn description(f: Feature) -> &'static str {
 fn size(f: Feature) -> &'static str {
     match f {
         Feature::Agents => "about 4.2 MB",
+        // Its code is not built yet (Step 0b): measured when built.
+        Feature::TerminalAgents => "under 0.1 MB",
         Feature::Collaboration => "about 0.7 MB",
         Feature::Vault => "about 2.1 MB",
         Feature::Remote => "about 0.7 MB",
@@ -79,9 +82,12 @@ fn items(wb: &Workbench) -> Vec<Item> {
     v
 }
 
-/// Why a row cannot be switched now (no feature needs another).
-pub(crate) fn blocked(_wb: &Workbench, item: &Item) -> Option<&'static str> {
+/// Why a row cannot be switched now: a feature whose [`Feature::needs`] is off (Terminal agents
+/// while Agents is off; the tooltip, the note under the row and the button's accessible name say
+/// it), or a component this platform cannot use.
+pub(crate) fn blocked(wb: &Workbench, item: &Item) -> Option<&'static str> {
     match item {
+        Item::Feature(f) if f.needs().is_some_and(|n| !wb.features.on(n)) => Some(features::TERMINAL_AGENTS_NEED_AGENTS),
         // A grammar library of another platform is never offered.
         Item::Component(id) if !components::available_here(id) => Some("This component is not available for this platform."),
         _ => None,
@@ -92,13 +98,29 @@ pub(crate) fn blocked(_wb: &Workbench, item: &Item) -> Option<&'static str> {
 fn row_texts(wb: &Workbench, item: &Item) -> Option<(String, String, String, &'static str)> {
     match item {
         Item::Feature(f) => {
-            let on = wb.features.on(*f);
-            Some((f.title().to_string(), if on { "Enabled" } else { "Disabled" }.to_string(), size(*f).to_string(), if on { "Disable" } else { "Enable" }))
+            // (What the row's own switch says: for Terminal agents its own key, kept while Agents is
+            // off; its state reads "Needs Agents" then.)
+            let on = features::shown_on(wb, *f);
+            let state = match blocked(wb, item) {
+                Some(_) => "Needs Agents",
+                None if on => "Enabled",
+                None => "Disabled",
+            };
+            Some((f.title().to_string(), state.to_string(), size(*f).to_string(), if on { "Disable" } else { "Enable" }))
         }
         Item::Component(id) => {
             let r = wb.components.rows.iter().find(|r| r.id == *id)?;
             Some((components::title(id).to_string(), components::state_text(wb, r), components::megabytes(r.bytes), components::button_label(wb, r)))
         }
+    }
+}
+
+/// The accessible name of a row's button: its label and the row's title, and why it does nothing
+/// when it is blocked.
+fn accessible_name(label: &str, title: &str, note: Option<&str>) -> String {
+    match note {
+        Some(n) => format!("{label} {title}, unavailable: {n}"),
+        None => format!("{label} {title}"),
     }
 }
 
@@ -229,6 +251,12 @@ impl SidebarView for ExtensionsView {
     }
     fn dump_state(&self) -> Value {
         json!({ "folded": self.folded, "selected": self.sel })
+    }
+    /// A blocked row's button (Terminal agents while Agents is off) says why it does nothing.
+    fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
+        let (item, button) = self.rows.iter().find(|(_, _, b)| b.contains(pos)).map(|(i, _, b)| (i, *b))?;
+        let note = blocked(wb, item)?;
+        Some(crate::tooltip::Target::new(button, note, crate::tooltip::Place::Below))
     }
 
     fn paint(&mut self, wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, rect: Rect, focused: bool) {
@@ -475,6 +503,8 @@ pub fn dump(wb: &mut Workbench) -> Value {
                     "id": id, "kind": kind, "title": title, "state": state, "size": size,
                     "buttons": [label],
                     "note": blocked(wb, item),
+                    "tooltip": blocked(wb, item),
+                    "accessibleName": accessible_name(label, &title, blocked(wb, item)),
                     "buttonEnabled": blocked(wb, item).is_none(),
                     "buttonRects": [crate::script::rect_json(*button)],
                     "rect": crate::script::rect_json(*rect),

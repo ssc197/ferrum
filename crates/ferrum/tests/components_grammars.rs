@@ -470,7 +470,7 @@ fn io_failure_is_not_tried_again_on_every_parse() {
 fn io_failure_is_tried_again_from_the_extensions_row() {
     let e = env();
     put(&e.stored(), &library());
-    let row = "/extensions/rows/6";
+    let row = "/extensions/rows/7";
     let st = run(
         &e,
         &format!(

@@ -132,8 +132,10 @@ impl FeatureStep {
         self.mode.0 == WindowMode::Agent
     }
 
+    /// A box can be used: not Agents while Agent mode forces it, and not one whose
+    /// [`Feature::needs`] is unticked (Terminal agents while Agents is: it keeps its tick).
     fn enabled(&self, f: Feature) -> bool {
-        !(f == Feature::Agents && self.agents_forced())
+        !(f == Feature::Agents && self.agents_forced()) && f.needs().is_none_or(|n| self.checked(n))
     }
 
     fn checked(&self, f: Feature) -> bool {
@@ -146,8 +148,11 @@ impl FeatureStep {
     }
 
     /// What a disabled box says in place of the feature's description.
-    fn note(&self, _f: Feature) -> &'static str {
-        AGENTS_FORCED
+    fn note(&self, f: Feature) -> &'static str {
+        match f.needs() {
+            Some(_) => crate::features::TERMINAL_AGENTS_NEED_AGENTS,
+            None => AGENTS_FORCED,
+        }
     }
 }
 

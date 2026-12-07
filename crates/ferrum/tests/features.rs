@@ -84,13 +84,120 @@ fn ids(v: &Value) -> Vec<String> {
 }
 
 #[test]
-fn dump_lists_the_five_switches() {
+fn dump_lists_the_six_switches() { // six since Terminal agents became a feature of its own
     let st = dump("{}");
-    for id in ["agents", "collaboration", "vault", "remote", "languageServers"] {
+    for id in ["agents", "terminalAgents", "collaboration", "vault", "remote", "languageServers"] {
         assert_eq!(st["features"][id]["on"], Value::Bool(true), "{id}");
+        // every entry has one shape: on, own, needs, commands, registered
+        let keys: Vec<&String> = st["features"][id].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["commands", "needs", "on", "own", "registered"], "{id}");
+        assert_eq!(st["features"][id]["own"], Value::Bool(true), "{id}");
+        assert_eq!(st["features"][id]["needs"], if id == "terminalAgents" { serde_json::json!("agents") } else { Value::Null }, "{id}");
     }
-    assert_eq!(st["features"].as_object().unwrap().len(), 5);
+    assert_eq!(st["features"].as_object().unwrap().len(), 6);
     assert_eq!(st.pointer("/features/collaboration/on"), Some(&Value::Bool(true)));
+}
+
+// ---- Terminal agents: a feature of its own that needs Agents
+
+/// Terminal agents off alone: Agents stays on, the chat view is there and the fake ACP agent
+/// still answers a prompt.
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_agents_can_be_turned_off_alone_and_agents_keep_working() {
+    let (_d, ws, _a, _b) = two_files();
+    let w = ws.to_str().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let settings = agent_settings(scratch.path(), r#""ferrum.features.terminalAgents": false,"#);
+    let script = "settle
+cmd workbench.action.chat.open
+wait-for 60000 /agent/availKind/fake == \"ready\"
+cmd workbench.action.chat.submit {\"text\": \"hi\"}
+wait-for 120000 /agent/conns/0/turns/0/running == false
+";
+    let ((code, err), st) = run_x(&settings, &[], script, &[w], true, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st.pointer("/features/terminalAgents/on"), Some(&Value::Bool(false)));
+    assert_eq!(st.pointer("/features/terminalAgents/own"), Some(&Value::Bool(false)));
+    assert_eq!(st.pointer("/features/agents/on"), Some(&Value::Bool(true)));
+    let views = format!("{} {}", st["sidebarViews"], st["auxViews"]);
+    assert!(views.contains("workbench.panel.chat"), "the chat view is there: {views}");
+    assert!(st["agent"]["conns"][0]["transcript"].to_string().contains("done"), "the agent answered: {}", st["agent"]["conns"]);
+}
+
+/// Agents off: Terminal agents is off in effect, its own switch still on, and nothing wrote a
+/// `terminalAgents` key (turning Agents off writes only Agents' own key).
+#[test]
+fn turning_agents_off_shows_terminal_agents_as_needing_agents() {
+    let ((code, err), st, file) = run_cfg("{}", &[], &format!("settle
+{}settle", disable("agents")), &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!((st["features"]["terminalAgents"]["on"].clone(), st["features"]["terminalAgents"]["own"].clone()), (Value::Bool(false), Value::Bool(true)), "{}", st["features"]);
+    assert_eq!(st["features"]["agents"]["on"], false);
+    assert_eq!(file_says(&file, "agents"), Some(false), "{file}");
+    assert_eq!(file_says(&file, "terminalAgents"), None, "no terminalAgents key written by the switch: {file}");
+    assert!(!file.contains("terminalAgents"), "{file}");
+}
+
+/// Agents on again: Terminal agents comes back with it (its own switch said on), no second click.
+#[test]
+fn turning_agents_on_again_brings_terminal_agents_back_without_a_click() {
+    let script = format!("settle
+{}settle
+{}settle", disable("agents"), enable("agents"));
+    let ((code, err), st, file) = run_cfg("{}", &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st["features"]["agents"]["on"], true);
+    assert_eq!(st["features"]["terminalAgents"]["on"], true, "{}", st["features"]);
+    assert_eq!(file_says(&file, "terminalAgents"), None, "{file}");
+    // and with its own switch off it stays off
+    let ((code, err), st, _) = run_cfg(&off("terminalAgents"), &[], &script, &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!((st["features"]["agents"]["on"].clone(), st["features"]["terminalAgents"]["on"].clone()), (Value::Bool(true), Value::Bool(false)));
+}
+
+/// `ferrum.features.enable {"id": "terminalAgents"}` while Agents is off writes nothing (the file
+/// unchanged byte for byte) and says why; disabling it then sets its own switch off and changes
+/// nothing in effect.
+#[test]
+fn enabling_terminal_agents_while_agents_is_off_changes_nothing_and_says_why() {
+    let settings = r#"{"ferrum.features.agents": false, "ferrum.features.terminalAgents": false}"#;
+    let ((code, err), st, file) = run_cfg(settings, &[], &format!("settle
+{}settle", enable("terminalAgents")), &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(file, settings, "the settings file is unchanged byte for byte");
+    assert!(st["notifications"].to_string().contains(ferrum::features::TERMINAL_AGENTS_NEED_AGENTS) || has_toast(&st, ferrum::features::TERMINAL_AGENTS_NEED_AGENTS), "{} {}", st["notifications"], st["toasts"]);
+    assert_eq!(ferrum::features::TERMINAL_AGENTS_NEED_AGENTS, "Terminal agents needs Agents. Turn on Agents first.");
+    assert_eq!((st["features"]["terminalAgents"]["on"].clone(), st["features"]["terminalAgents"]["own"].clone()), (Value::Bool(false), Value::Bool(false)));
+    // the pick does not offer it then
+    let ((code, err), st, _) = run_cfg(settings, &[], "settle
+cmd ferrum.features.enable
+settle", &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(st["quickInput"]["ids"], serde_json::json!(["agents"]), "only Agents is offered, not Terminal agents: {}", st["quickInput"]);
+    // disable while Agents is off: its own switch off, nothing changes in effect
+    let ((code, err), st, file) = run_cfg(&off("agents"), &[], &format!("settle
+{}settle", disable("terminalAgents")), &[], false, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(file_says(&file, "terminalAgents"), Some(false), "{file}");
+    assert_eq!((st["features"]["terminalAgents"]["on"].clone(), st["features"]["terminalAgents"]["own"].clone()), (Value::Bool(false), Value::Bool(false)));
+    assert_eq!(st["features"]["agents"]["on"], false);
+}
+
+/// `ferrum.feature.terminalAgents` follows the state in effect: false while Agents is off.
+#[test]
+fn the_context_key_follows_the_state_in_effect() {
+    let has = |st: &Value| st["context"].as_array().unwrap().iter().any(|k| k == "ferrum.feature.terminalAgents");
+    assert!(has(&dump("{}")), "on by default");
+    assert!(!has(&dump(&off("agents"))), "Agents off");
+    assert!(!has(&dump(&off("terminalAgents"))), "its own switch off");
+    let st = run_ok("{}", &[], &format!("settle
+{}settle", disable("agents")));
+    assert!(!has(&st), "Agents turned off live");
+    let st = run_ok("{}", &[], &format!("settle
+{}settle
+{}settle", disable("agents"), enable("agents")));
+    assert!(has(&st), "Agents turned on again live");
 }
 
 #[test]
