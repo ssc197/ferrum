@@ -399,6 +399,7 @@ pub fn key_lines(t: &ferrum_vault::model::Template, inst: Option<&Instance>, fol
             Some(u) => format!("Basic, user name {u}"),
             None => "Basic".to_string(),
         },
+        Auth::Basic { password, username_is_secret: true, .. } if password.is_empty() => "Basic, the key as the user name".to_string(),
         Auth::Basic { .. } => "Basic".to_string(),
         Auth::Header { header, .. } => format!("the header {header}"),
         Auth::Query { param, .. } => format!("the query parameter {param}"),

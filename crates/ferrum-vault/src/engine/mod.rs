@@ -79,7 +79,9 @@ pub enum Auth {
     None,
     /// `Authorization: Bearer <token>`.
     Bearer { field: String },
-    /// `Authorization: Basic <base64(user ":" password)>`.
+    /// `Authorization: Basic <base64(user ":" password)>`. An empty `password_field`: no
+    /// password is read and the empty one is sent, for a secret user name only (the key as
+    /// the user name, `curl -u <key>:`); with a plain user name nothing is sent.
     Basic { user: BasicUser, password_field: String },
     /// `<header>: <prefix><value>`.
     Header { header: String, prefix: String, field: String },
@@ -499,9 +501,15 @@ impl Engine {
                     BasicUser::Secret(f) => self.secret_value(target, f).map(|v| v.expose().to_string()),
                     BasicUser::Plain(u) => Some(u.clone()),
                 };
-                match (u.map(Zeroizing::new), self.secret_value(target, password_field)) {
+                // (an empty password field: the user name is the key and the pair is `<key>:`)
+                let p = if password_field.is_empty() {
+                    matches!(user, BasicUser::Secret(_)).then(|| Zeroizing::new(String::new()))
+                } else {
+                    self.secret_value(target, password_field).map(|v| Zeroizing::new(v.expose().to_string()))
+                };
+                match (u.map(Zeroizing::new), p) {
                     (Some(u), Some(p)) => {
-                        let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.expose()));
+                        let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.as_str()));
                         let label = format!("{}#{}:{}", target.reference, basic_user_label(user), password_field);
                         let sent = Zeroizing::new(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())));
                         let mut items = vec![MaskItem::new(label.clone(), pair.as_bytes())];
@@ -902,7 +910,13 @@ impl Engine {
                     BasicUser::Secret(f) => get(f)?,
                     BasicUser::Plain(u) => Zeroizing::new(u.clone()),
                 };
-                let p = get(password_field)?;
+                let p = match (password_field.is_empty(), user) {
+                    // the key as the user name (`curl -u <key>:`): the empty password is sent
+                    (true, BasicUser::Secret(_)) => Zeroizing::new(String::new()),
+                    // a plain user name and no password: no key at all, nothing is sent
+                    (true, BasicUser::Plain(_)) => return Err(CallError::new(Code::NoKeys, format!("{} has no key", target.reference))),
+                    (false, _) => get(password_field)?,
+                };
                 let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.as_str()));
                 use base64::Engine as _;
                 let enc = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));

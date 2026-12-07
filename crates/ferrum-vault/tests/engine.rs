@@ -1556,3 +1556,100 @@ impl TapMethod for AgentRequest {
         self
     }
 }
+
+// ----------------------------------------------------------------------------- the key as the Basic user name
+
+/// `curl -u <key>:` (Stripe, Mailgun, Twilio): the password field is empty, so the engine reads
+/// the user name alone and sends `Basic base64("<key>:")`.
+fn lone_user() -> Auth {
+    Auth::Basic { user: BasicUser::Secret("public_key".into()), password_field: String::new() }
+}
+
+/// Every form of the lone key a hostile service could send back or an agent could send:
+/// the key, `base64(key)`, `base64(key:)`, the header value `Basic base64(key:)` and that
+/// value encoded once more.
+fn lone_forms() -> Vec<String> {
+    let sent = format!("Basic {}", STANDARD.encode(format!("{USER}:")));
+    vec![USER.to_string(), STANDARD.encode(USER), STANDARD.encode(format!("{USER}:")), sent.clone(), STANDARD.encode(&sent)]
+}
+
+/// What must never be in an answer: the key and the pair `key:` in every listed form, and the
+/// sent value and its credential (one encoding step of the header on the wire).
+fn lone_canary() -> Masker {
+    let sent = format!("Basic {}", STANDARD.encode(format!("{USER}:")));
+    let cred = STANDARD.encode(format!("{USER}:"));
+    Masker::new(vec![
+        MaskItem::new("user", USER.as_bytes()),
+        MaskItem::new("pair", format!("{USER}:").as_bytes()),
+        MaskItem::new("sent", sent.as_bytes()),
+        MaskItem::new("sent-credential", cred.as_bytes()),
+    ])
+}
+
+fn assert_lone_clean(what: &str, text: &str) {
+    if let Some(l) = lone_canary().find(text.as_bytes()) {
+        panic!("{what} holds a form of {l}: {text}");
+    }
+    assert_clean(what, text);
+}
+
+#[test]
+fn a_key_as_the_basic_user_name_is_sent_with_an_empty_password() {
+    let r = rig(lone_user());
+    r.get("/x").unwrap();
+    let want = format!("Basic {}", STANDARD.encode(format!("{USER}:")));
+    assert_eq!(r.server.requests()[0].header("authorization"), Some(want.as_str()));
+    // a plain user name with no password is never sent (no key at all): refused, nothing sent
+    let r = rig(Auth::Basic { user: BasicUser::Plain("alice-the-user".into()), password_field: String::new() });
+    assert_eq!(r.err(&AgentRequest::get("/x")).code, Code::NoKeys);
+    assert!(r.server.requests().is_empty());
+}
+
+#[test]
+fn a_hostile_service_echoing_the_lone_key_in_any_form_is_masked() {
+    let r = rig(lone_user());
+    for path in ["/echo", "/echo-json", "/echo-escaped", "/echo-ndjson", "/inject", "/headers"] {
+        let resp = r.get(path).unwrap();
+        let body = resp.body.clone().unwrap_or_default();
+        assert!(resp.masked >= 1, "{path}: {body}");
+        assert_lone_clean(&format!("{path} body"), &body);
+        for (k, v) in &resp.headers {
+            assert_lone_clean(&format!("{path} header {k}"), v);
+        }
+        if path != "/echo" && path != "/headers" && path != "/echo-ndjson" {
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|_| panic!("{path}: still JSON: {body}"));
+            let mut strings = Vec::new();
+            every_string(&parsed, &mut strings);
+            for s in strings {
+                assert_lone_clean(&format!("a string of {path}"), &s);
+            }
+        }
+    }
+    // `base64(key:)` joined by the service from two halves is replaced whole, with no tail left
+    let pair = STANDARD.encode(format!("{USER}:"));
+    let (a, b) = pair.split_at(10);
+    let mut req = AgentRequest::get("/concat");
+    req.query = Some(json!({"a": a, "b": b}).as_object().unwrap().clone());
+    assert_eq!(r.call(&req).unwrap().body.as_deref(), Some("[masked:svc/app/stage#public_key:]"));
+    assert_lone_clean("the log", &String::from_utf8_lossy(&r.log_bytes()));
+}
+
+#[test]
+fn an_agent_request_carrying_the_lone_key_in_any_form_is_refused() {
+    let r = rig(lone_user());
+    for (i, form) in lone_forms().into_iter().enumerate() {
+        let mut query = AgentRequest::get("/x");
+        query.query = Some(json!({"k": form}).as_object().unwrap().clone());
+        let mut header = AgentRequest::get("/x");
+        header.headers = vec![("Accept".into(), form.clone())];
+        let mut body = AgentRequest::new("POST", "/x");
+        body.body = Some(json!({"note": form}));
+        for (place, req) in [("query", query), ("header", header), ("body", body)] {
+            let e = r.err(&req);
+            assert_eq!(e.code, Code::SecretInRequest, "form {i} in the {place}");
+            assert_lone_clean("the error", &e.message);
+        }
+    }
+    assert!(r.server.requests().is_empty(), "no refused request was sent");
+    assert_lone_clean("the log", &String::from_utf8_lossy(&r.log_bytes()));
+}
