@@ -89,6 +89,9 @@ pub const LINGER_MS: u64 = 500;
 /// The write deadline of the refusals written on the accept thread (another user's `404`,
 /// the `503`).
 pub const REFUSE_WRITE_MS: u64 = 200;
+/// A caller whose user could not be told is refused: on Linux only. Elsewhere it
+/// is served, and [`Stats::peer_unknown`] counts served connections.
+pub const UNKNOWN_CALLER_REFUSED: bool = cfg!(target_os = "linux");
 
 const NOT_FOUND: &str = r#"{"ferrum_error":{"code":"not_found","message":"no such address"}}"#;
 const BUSY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 8 requests already; nothing was sent; try again"}}"#;
@@ -196,7 +199,8 @@ pub struct Stats {
     pub refused_head: u64,
     /// The caller's user was another (Linux).
     pub peer_other: u64,
-    /// The caller's user could not be told (Linux: refused; elsewhere: no check, allowed).
+    /// The caller's user could not be told (Linux: refused; elsewhere: no check, served; see
+    /// [`UNKNOWN_CALLER_REFUSED`]).
     pub peer_unknown: u64,
     /// A target that is not `/k/<43 characters>[/<name>[...]]`.
     pub bad_targets: u64,
@@ -589,13 +593,16 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
             }
             Owner::Unknown => {
                 add(&sh.n.peer_unknown);
-                cfg!(target_os = "linux")
+                UNKNOWN_CALLER_REFUSED
             }
         };
         if refuse {
             refuse_now(s, &not_found());
             continue;
         }
+        // Windows: no process Ferrum starts inherits this connection.
+        #[cfg(windows)]
+        if !ferrum_platform::sockets::no_inherit(&s) { continue; }
         if s.set_write_timeout(Some(sh.write_timeout())).is_err() || s.set_nodelay(true).is_err() {
             continue;
         }

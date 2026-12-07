@@ -126,6 +126,10 @@ pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a script
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
 
+/// A template's details while the folder loads the project's Claude settings ("Load this
+/// project's skills"): the local address is closed there.
+pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.";
+
 /// A template's details in an Agent Mode window while Vault in Agent Mode is off
 /// its switch is not for agents there until the user allows it.
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
@@ -189,8 +193,12 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
             d.push(super::actions::off_text_now(wb).to_string());
         }
         // how agents reach it in this window, in words true for the build and the window
-        let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), super::hub::why_not(wb, super::hub::Door::Local).is_none());
+        let local_why = super::hub::why_not(wb, super::hub::Door::Local);
+        let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), local_why.is_none());
         d.push(agents_reach(hub, local, crate::agent::hostfs::folder_is_remote(wb)).to_string());
+        if local_why == Some(super::hub::PROJECT_SETTINGS) {
+            d.push(PROJECT_SETTINGS_DETAILS.to_string());
+        }
         // what the local address's listener could not serve (counts only)
         d.extend(super::endpoint::view_lines(wb));
         // why agents cannot use it in this window (the switch still works); in a scripted run

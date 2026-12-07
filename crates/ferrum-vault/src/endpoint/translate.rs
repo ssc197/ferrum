@@ -275,7 +275,7 @@ fn sentence(code: &str, message: &str) -> &'static str {
 
 /// The service's and the app's door's fixed sentences, passed as they are (each an exact
 /// `&'static` constant; none holds anything of a request).
-const PASSED_SENTENCES: [&str; 13] = [
+const PASSED_SENTENCES: [&str; 14] = [
     NEEDS_CARD_SLICE_1,
     crate::engine::SECRET_IN_REQUEST,
     crate::service::TURN_SPENT,
@@ -289,6 +289,7 @@ const PASSED_SENTENCES: [&str; 13] = [
     crate::hub::DOOR_SENTENCES[5],
     crate::hub::DOOR_SENTENCES[6],
     crate::hub::DOOR_SENTENCES[7],
+    crate::hub::DOOR_SENTENCES[8],
 ];
 
 /// `service::ONE_ENVIRONMENT_ONLY` (`{name}` first), whatever the name.

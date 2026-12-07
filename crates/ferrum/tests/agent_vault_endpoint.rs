@@ -312,7 +312,8 @@ fn the_note_holds_both_shell_forms_and_no_token() {
     assert_eq!(n.len(), 1, "{n:?}");
     let note = &n[0];
     assert!(note.contains("\"$FERRUM_VAULT_URL/"), "{note}");
-    assert!(note.contains("curl.exe -sS \"$env:FERRUM_VAULT_URL/"), "{note}");
+    assert!(note.contains("curl.exe -sS --noproxy '*' \"$env:FERRUM_VAULT_URL/"), "{note}");
+    assert!(note.contains("curl -sS --noproxy '*' \"$FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("are refused for now"), "{note}");
     assert!(note.contains("Connections on for this folder: stage-azure."), "the names line names the quick key alone: {note}");
     assert!(!note.contains("sk-proj-abc") && !note.contains("catalogs"), "{note}");
@@ -867,4 +868,76 @@ fn the_connection_s_end_removes_its_addresses() {
     let (b, a) = (state(&e, "b.json"), state(&e, "a.json"));
     assert_eq!((endpoint_of(&b)["chats"].clone(), endpoint_of(&b)["bound"].clone()), (json!(1), json!(1)), "{}", endpoint_of(&b));
     assert_eq!((endpoint_of(&a)["chats"].clone(), endpoint_of(&a)["bound"].clone(), endpoint_of(&a)["calls"].clone()), (json!(0), json!(0), json!(0)), "{}", endpoint_of(&a));
+}
+
+
+/// Turns on the folder's "Load this project's skills, commands and subagents" and confirms it.
+const PROJECT_SKILLS_ON: &str = "cmd workbench.view.agentCustomizations\nwait-for 15000 /agent/customize/scanned == true\nwait-for 15000 /agent/customize/scanning == false\ncmd agentCustomizations.projectSkillsOn\nwait-for 5000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\nwait-for 5000 /agent/customize/ctx/loadsProjectSkills == true\nsettle\n";
+/// Selects the quick key's row in the Vault view.
+const SELECT_ROW: &str = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:stage-azure\"}\nwait-for 5000 /vault/tree/selected == \"t:stage-azure\"\nsettle\n";
+
+/// A project skill, so that the folder's choice has something to load.
+fn project_skill(e: &agent_env::Env) {
+    let p = e.ws.join(".claude/skills/s/SKILL.md");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, "---\nname: s\ndescription: S\n---\nx\n").unwrap();
+}
+
+/// The details lines of the selected row.
+fn details_of(a: &Value) -> Vec<String> {
+    a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect()
+}
+
+/// While the folder loads the project's
+/// Claude settings (`--setting-sources user,project`), a project file could pre-allow `curl` and
+/// set the environment of the agent's commands. The chat gets no `FERRUM_VAULT_URL`, the view
+/// says why, and the hub's tools are not changed by it.
+#[test]
+fn a_folder_that_loads_the_project_s_settings_gets_no_address() {
+    let srv = server();
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    project_skill(&e);
+    // the project's files ask once before the first start (the project-configuration gate)
+    let gate = "wait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\n";
+    let s = format!("{}{PROJECT_SKILLS_ON}{OPEN_CLAUDE}{SUBMIT}{gate}{}{SELECT_ROW}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let argv = claude_log(&e).iter().find_map(|v| v.get("argv")).map(Value::to_string).unwrap_or_default();
+    assert!(argv.contains("user,project"), "launched with the project source: {argv}");
+    assert_eq!(chat_has_variable(&e), vec![false], "no address while the project's settings load");
+    assert!(notes(&e).iter().all(|n| !n.contains("FERRUM_VAULT_URL")), "no note of the address: {:?}", notes(&e));
+    let inits = initializes(&e);
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "the hub's door is not changed: {inits:?}");
+    let a = state(&e, "a.json");
+    let d = details_of(&a);
+    assert!(d.iter().any(|l| l == ferrum::vault::view::PROJECT_SETTINGS_DETAILS), "the view says why: {d:?}");
+    assert_eq!(ferrum::vault::view::PROJECT_SETTINGS_DETAILS, "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.");
+    assert!(d.iter().any(|l| l == ferrum::vault::view::HUB_ONLY), "only the tools reach it: {d:?}");
+    assert_eq!(endpoint_of(&a)["listening"], false, "{}", endpoint_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+/// The option turned on in the middle of a chat closes the door for the next
+/// request, as hosting does (the refusal is the door's own sentence). The first turn also reads
+/// the list through `$FERRUM_VAULT_URL/` (the trailing slash is the list address).
+#[test]
+fn loading_the_project_s_settings_mid_chat_closes_the_local_door() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/"), quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    // (no project file: the chat starts without the project-configuration gate; the option
+    // needs none to be on)
+    let e = setup(json!([t0, t1]), &srv.origin(), true, None);
+    let s = format!("{}{OPEN_CLAUDE}{}{}{PROJECT_SKILLS_ON}cmd workbench.action.chat.open\nsettle\n{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), submit("two"), turn_done(1), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "the list through a trailing slash: {}", r[0]);
+    assert!(r[0]["body"].as_str().unwrap_or("").contains(NAME), "{}", r[0]);
+    assert_eq!(status(&r[1]), 200, "{}", r[1]);
+    assert_eq!(status(&r[2]), 403, "after the option: {}", r[2]);
+    assert_eq!(refusal(&r[2]), ("denied".to_string(), ferrum_vault::hub::PROJECT_SETTINGS.to_string()), "the door's own sentence");
+    assert_eq!(srv.requests().len(), 1, "nothing sent after the option");
+    nothing_leaked(&e, &out);
 }

@@ -732,8 +732,10 @@ impl ClaudeBridge {
         );
         let mut spec = plan.spec;
         // the Vault address: only with the safe launch (no project setting can pre-allow a
-        // command that uses it); every start of the session's `claude`, resumes included
-        if hub::safe_launch(&self.cfg.features, &self.cfg.limits) {
+        // command that uses it) and never with the project's setting source (the folder's "Load
+        // this project's skills"); every start of the session's
+        // `claude`, resumes included
+        if hub::safe_launch(&self.cfg.features, &self.cfg.limits) && !self.cfg.limits.project_source {
             spec.env.extend(s.vault_env.0.iter().cloned());
         }
         let Some(s) = self.sessions.get_mut(sid) else { return };

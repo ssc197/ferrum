@@ -405,9 +405,9 @@ fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// Splits an origin-form target that passed [`read_head`]: `/k/<token>`, then nothing,
-/// `/<name>` (`[a-z][a-z0-9-]{0,31}`) or `/<name>/<rest…>`; the query is what follows the
-/// first `?`. `None` for any other shape.
+/// Splits an origin-form target that passed [`read_head`]: `/k/<token>`, then nothing (or
+/// a lone `/`: the same list address), `/<name>` (`[a-z][a-z0-9-]{0,31}`) or
+/// `/<name>/<rest…>`; the query is what follows the first `?`. `None` for any other shape.
 ///
 /// This checks syntax only (43 base64url characters): it does not compare the token with
 /// anything, so where it stops on a bad character says something about the caller's input
@@ -427,6 +427,11 @@ pub fn split_target(target: &str) -> Option<Target<'_>> {
         return Some(Target { token, name: None, rest: None, raw_query });
     }
     let after = after.strip_prefix('/')?;
+    // `/k/<token>/` is the list address too: the slash alone, nothing
+    // after it; `/k/<token>//…` still fails the name below
+    if after.is_empty() {
+        return Some(Target { token, name: None, rest: None, raw_query });
+    }
     let (name, rest) = match after.find('/') {
         Some(i) => (after.get(..i)?, Some(after.get(i..)?)),
         None => (after, None),

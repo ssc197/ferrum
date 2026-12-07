@@ -269,6 +269,11 @@ impl Accept {
                 let _ = s.shutdown(Shutdown::Both);
                 continue;
             }
+            // Windows: no process the server starts inherits this connection
+            if !ferrum_platform::sockets::no_inherit(&s) {
+                let _ = s.shutdown(Shutdown::Both);
+                continue;
+            }
             if lock(&self.conns).len() >= MAX_CONNECTIONS {
                 add(&self.n.busy);
                 let _ = s.shutdown(Shutdown::Both);

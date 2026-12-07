@@ -445,6 +445,11 @@ fn of_rpc_is_the_inverse_of_the_hub_s_result_and_error() {
         let r = of_rpc(&tool_error(&json!(1), code, m), false);
         assert_eq!(refused(&r), (code.to_string(), m.to_string()));
     }
+    // the local door's refusal while the folder loads the project's
+    // Claude settings reaches a request made mid-chat, so it passes as it is
+    let r = of_rpc(&tool_error(&json!(1), "denied", ferrum_vault::hub::PROJECT_SETTINGS), false);
+    assert_eq!((r.status, refused(&r)), (403, ("denied".to_string(), ferrum_vault::hub::PROJECT_SETTINGS.to_string())));
+    assert!(ferrum_vault::hub::DOOR_SENTENCES.contains(&ferrum_vault::hub::PROJECT_SETTINGS));
     // and the app door's refusals, each an exact constant
     for m in ferrum_vault::hub::DOOR_SENTENCES {
         let code = "denied";

@@ -35,7 +35,7 @@ use crate::workbench::Workbench;
 use ferrum_agent::bridge::claude::hub::RESERVED_SERVER;
 use ferrum_agent::runtime::{McpReqId, SessionExtras};
 use ferrum_vault::endpoint::http::{Method, Response};
-use ferrum_vault::endpoint::listener::{Endpoint, Incoming, Request, Slot};
+use ferrum_vault::endpoint::listener::{Endpoint, Incoming, Request, Slot, UNKNOWN_CALLER_REFUSED};
 use ferrum_vault::endpoint::translate;
 use ferrum_vault::hub::ToolCall;
 use serde_json::{Value, json};
@@ -436,17 +436,19 @@ pub fn code_of(r: &Response) -> String {
 }
 
 /// The listener's counts the Vault view shows:
-/// callers whose user could not be told (refused), and requests with an unknown address.
+/// callers whose user could not be told, where they are refused (Linux), and requests with an
+/// unknown address. Where an unknown caller is served the count is in the dump only
 pub fn view_lines(wb: &Workbench) -> Vec<String> {
     let Some(ep) = ui(wb).ep.as_ref() else { return Vec::new() };
     let n = ep.stats();
-    count_lines(n.peer_unknown, n.bad_tokens)
+    count_lines(n.peer_unknown, n.bad_tokens, UNKNOWN_CALLER_REFUSED)
 }
 
-/// [`view_lines`] from the two counts (none for a zero). Pure.
-pub fn count_lines(peer_unknown: u64, bad_tokens: u64) -> Vec<String> {
+/// [`view_lines`] from the two counts (none for a zero); `unknown_refused`: the listener refuses
+/// a caller whose user it cannot tell (else those callers were served and are not shown). Pure.
+pub fn count_lines(peer_unknown: u64, bad_tokens: u64, unknown_refused: bool) -> Vec<String> {
     let mut out = Vec::new();
-    if peer_unknown > 0 {
+    if unknown_refused && peer_unknown > 0 {
         out.push(format!("Ferrum could not tell who called the local address; requests were refused ({peer_unknown})."));
     }
     if bad_tokens > 0 {
@@ -526,10 +528,22 @@ mod tests {
     /// Review minor: the view's count lines, from the listener's counts only.
     #[test]
     fn the_listener_counts_become_two_plain_lines() {
-        assert!(count_lines(0, 0).is_empty());
-        assert_eq!(count_lines(3, 0), vec!["Ferrum could not tell who called the local address; requests were refused (3).".to_string()]);
-        assert_eq!(count_lines(0, 2), vec!["2 requests with an unknown address.".to_string()]);
-        assert_eq!(count_lines(1, 1).len(), 2);
+        // (`count_lines` takes whether an unknown caller is refused here; these
+        // four lines are the refusing platform's, Linux, as before)
+        assert!(count_lines(0, 0, true).is_empty());
+        assert_eq!(count_lines(3, 0, true), vec!["Ferrum could not tell who called the local address; requests were refused (3).".to_string()]);
+        assert_eq!(count_lines(0, 2, true), vec!["2 requests with an unknown address.".to_string()]);
+        assert_eq!(count_lines(1, 1, true).len(), 2);
+    }
+
+    /// Outside Linux a caller whose user is unknown is SERVED, so it is neither
+    /// counted nor shown as refused (the count stays in the dump only).
+    #[test]
+    fn an_unknown_caller_is_shown_as_refused_only_where_it_is_refused() {
+        assert!(count_lines(3, 0, false).is_empty(), "served, not refused");
+        assert_eq!(count_lines(3, 2, false), vec!["2 requests with an unknown address.".to_string()]);
+        assert_eq!(count_lines(3, 0, true), vec!["Ferrum could not tell who called the local address; requests were refused (3).".to_string()]);
+        assert_eq!(UNKNOWN_CALLER_REFUSED, cfg!(target_os = "linux"), "the listener refuses an unknown caller on Linux only");
     }
 
     #[test]
