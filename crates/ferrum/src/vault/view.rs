@@ -129,6 +129,9 @@ pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude
 /// A template's details while the folder loads the project's Claude settings ("Load this
 /// project's skills"): the local address is closed there.
 pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.";
+/// Codex's details while the folder has its own Codex configuration: Codex's local address is
+/// closed there.
+pub const CODEX_CONFIG_DETAILS: &str = "Off while this folder has its own Codex configuration: it could start programs that inherit the address.";
 
 /// A template's details in an Agent Mode window while Vault in Agent Mode is off
 /// its switch is not for agents there until the user allows it.
@@ -210,9 +213,15 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         let local_why = super::hub::why_not(wb, super::hub::Door::Local);
         let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), local_why.is_none());
         let (claude, codex) = super::hub::local_agents(wb);
-        d.extend(agents_reach(hub, local, local_why == Some(super::hub::OLD_SERVER), claude, codex).into_iter().map(str::to_string));
+        // Codex's own rule: its address is closed while the folder
+        // has its own Codex configuration, whatever Claude Code's door does
+        let codex_config = codex && local && super::hub::codex_config_closed(wb, super::hub::CODEX_ID);
+        d.extend(agents_reach(hub, local, local_why == Some(super::hub::OLD_SERVER), claude, codex && !codex_config).into_iter().map(str::to_string));
         if local_why == Some(super::hub::PROJECT_SETTINGS) {
             d.push(PROJECT_SETTINGS_DETAILS.to_string());
+        }
+        if codex_config {
+            d.push(CODEX_CONFIG_DETAILS.to_string());
         }
         // what the local address's listener could not serve (counts only)
         d.extend(super::endpoint::view_lines(wb));

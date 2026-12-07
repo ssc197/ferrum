@@ -108,6 +108,8 @@ pub fn hub_server() -> HubServer {
 const CLAUDE: &str = "claude-code";
 /// The built-in Codex entry (the local door's second agent kind).
 const CODEX: &str = "codex";
+/// [`CODEX`], for the view's Codex line.
+pub const CODEX_ID: &str = CODEX;
 
 /// The two doors to the vault's call path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +195,8 @@ const NOT_AVAILABLE: &str = vhub::NOT_AVAILABLE;
 pub const OLD_SERVER: &str = vhub::OLD_SERVER;
 /// Why the local address is closed while the folder loads the project's Claude settings
 pub const PROJECT_SETTINGS: &str = vhub::PROJECT_SETTINGS;
+/// Why Codex's local address is closed while the folder has its own Codex configuration
+pub const CODEX_CONFIG: &str = vhub::CODEX_CONFIG;
 /// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
 pub const IN_AGENT_MODE: &str = vhub::IN_AGENT_MODE;
 /// Why a chat without a project (its scratch folder) has no hub.
@@ -333,6 +337,11 @@ pub struct HubUi {
     /// one process per connection holds the address; no hub cell, no MCP server), each with its
     /// folder's key taken then as [`Attached::folder`] is.
     local_only: BTreeMap<String, Option<String>>,
+    /// Codex connections of [`HubUi::local_only`] whose process ran while the folder had its own
+    /// Codex configuration: their address is refused at every request
+    /// until the process is started again, also after that configuration is gone (a program it
+    /// made Codex start may still run). The token already in the process cannot be taken back.
+    codex_closed: BTreeSet<String>,
     /// Chats ended in Ferrum (another chat took their place, deleted): every later call of
     /// one is refused, nothing goes to the service, until the user shows it again
     /// (`chat_shown`; the runtime keeps a chat's session, so showing it is the one way back;
@@ -964,19 +973,53 @@ pub fn codex_door_refusal(wb: &Workbench, conn: &str) -> Option<&'static str> {
     codex_window_refusal(wb)
 }
 
-/// [`codex_door_refusal`]'s window conditions alone (the dump's `whyCodex`).
-fn codex_window_refusal(wb: &Workbench) -> Option<&'static str> {
+/// [`codex_door_refusal`]'s window conditions alone (the dump's `whyCodex`, the view's Codex
+/// line): not in a remote window, every rule of the local door, and not while the folder has its
+/// own Codex configuration ([`CODEX_CONFIG`]; a project `.codex`
+/// configuration can define notification commands, MCP servers and the shell environment, so a
+/// program it makes Codex start could inherit the address; fail closed until a run with
+/// the real Codex shows what it passes on).
+pub fn codex_window_refusal(wb: &Workbench) -> Option<&'static str> {
     if crate::agent::hostfs::folder_is_remote(wb) {
         return Some(CODEX_REMOTE);
     }
-    why_not(wb, Door::Local)
+    if let Some(why) = why_not(wb, Door::Local) {
+        return Some(why);
+    }
+    if wb.agent.project.codex_config {
+        return Some(CODEX_CONFIG);
+    }
+    None
+}
+
+/// Codex connection `conn`'s address is closed because of the folder's own Codex configuration:
+/// the folder has one now, or had one while its process ran.
+pub fn codex_config_closed(wb: &Workbench, conn: &str) -> bool {
+    wb.agent.project.codex_config || super::ui(wb).hub.codex_closed.contains(conn)
+}
+
+/// The folder's own Codex configuration was seen (a scan that holds a Codex configuration item, a
+/// `.codex` folder, a watcher event under it): every running Codex connection with the address is
+/// closed for the rest of its process, and its waiting requests end now with [`CODEX_CONFIG`]
+/// (`local_doors_check`). Cheap when no Codex connection has the address.
+pub fn codex_config_seen(wb: &mut Workbench) {
+    wb.agent.project.codex_config = true;
+    let conns: Vec<String> = hub(wb).local_only.keys().cloned().collect();
+    if conns.is_empty() {
+        return;
+    }
+    hub(wb).codex_closed.extend(conns);
+    local_doors_check(wb);
 }
 
 /// Codex connection `conn` was started with the local address (its process holds it):
 /// `folder` the key of the folder it was started in, as [`started`] takes it.
 pub fn codex_started(wb: &mut Workbench, conn: &str, folder: Option<String>) {
     let folder = folder.filter(|_| !wb.trust.scratch);
-    hub(wb).local_only.insert(conn.to_string(), folder);
+    let h = hub(wb);
+    h.local_only.insert(conn.to_string(), folder);
+    // a new process: judged by the folder as its start found it
+    h.codex_closed.remove(conn);
 }
 
 /// Why this message is refused before the service (None: it goes on). Re-evaluated now, at
@@ -1020,7 +1063,13 @@ fn local_refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static st
     if server != RESERVED_SERVER || !given {
         return Some(NOT_ATTACHED);
     }
-    why_not(wb, Door::Local)
+    let why = why_not(wb, Door::Local);
+    // Codex: not while the folder has (or had, during this process) its own Codex configuration
+    // Claude Code's door is not changed by it
+    if why.is_none() && codex_native(wb, conn) && codex_config_closed(wb, conn) {
+        return Some(CODEX_CONFIG);
+    }
+    why
 }
 
 /// The local door is open for connection `conn` now: its next chat gets the address.
@@ -2093,6 +2142,7 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
     let h = hub(wb);
     h.attached.remove(conn);
     h.local_only.remove(conn);
+    h.codex_closed.remove(conn);
     h.ended.retain(|c| !c.starts_with(&prefix));
     h.calls.retain(|(c, _), _| c != conn);
     h.turn_calls.retain(|(c, _), _| c != conn);
@@ -2146,6 +2196,9 @@ pub fn dump(wb: &Workbench) -> Value {
         // not get it (null: it would)
         "codexLocal": h.local_only.keys().collect::<Vec<_>>(),
         "whyCodex": codex_window_refusal(wb),
+        // the folder has its own Codex configuration, and the Codex connections closed by it
+        "codexConfig": wb.agent.project.codex_config,
+        "codexClosed": h.codex_closed.iter().collect::<Vec<_>>(),
         "attached": h.attached.iter().filter(|(_, a)| a.on).map(|(k, _)| k).collect::<Vec<_>>(),
         "told": h.attached.iter().filter(|(_, a)| a.told).map(|(k, _)| k).collect::<Vec<_>>(),
         "notices": h.noticed.len(),

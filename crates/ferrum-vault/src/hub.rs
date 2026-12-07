@@ -45,6 +45,11 @@ pub const OLD_SERVER: &str = "agents in this remote window cannot use the local 
 /// skills"): a project file could pre-allow `curl` and set the environment of the agent's
 /// commands. The hub's tools are not closed by it.
 pub const PROJECT_SETTINGS: &str = "the local address is off while this folder loads the project's Claude settings";
+/// Codex's local address while the folder has its own Codex configuration (a project `.codex`
+/// folder: it can define notification commands, MCP servers and the shell environment, so a
+/// program it makes Codex start could inherit the address; fail
+/// closed). Claude Code's door and the hub's tools are not closed by it.
+pub const CODEX_CONFIG: &str = "the local address is off while this folder has its own Codex configuration";
 /// An Agent Mode window while Vault in Agent Mode is off.
 pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
 /// A chat without a project (its scratch folder).
@@ -54,7 +59,7 @@ pub const NOT_TRUSTED: &str = "the folder is not trusted in Ferrum";
 pub const CHAT_ENDED: &str = "this chat was closed in Ferrum; the user can open it again to continue";
 pub const NOT_ATTACHED: &str = "no tool server of this name is attached to this agent";
 /// Every door refusal above, for the translator's pass list.
-pub const DOOR_SENTENCES: [&str; 9] = [NOT_AVAILABLE, OLD_SERVER, PROJECT_SETTINGS, IN_AGENT_MODE, IN_SCRATCH, VAULT_OFF, NOT_TRUSTED, CHAT_ENDED, NOT_ATTACHED];
+pub const DOOR_SENTENCES: [&str; 10] = [NOT_AVAILABLE, OLD_SERVER, PROJECT_SETTINGS, CODEX_CONFIG, IN_AGENT_MODE, IN_SCRATCH, VAULT_OFF, NOT_TRUSTED, CHAT_ENDED, NOT_ATTACHED];
 
 /// The app's card answers (the app's `vault::hub`): fixed sentences with
 /// nothing of a request or a card in them, defined here so that a request of the local address

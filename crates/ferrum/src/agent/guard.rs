@@ -43,6 +43,11 @@ pub struct ProjectGate {
     /// A finished scan not yet used by a start (each start uses one fresh scan).
     cfg: Option<(String, LaunchProfile, Arc<ProjectConfig>)>,
     asking: bool,
+    /// The folder has its own Codex configuration: the last
+    /// scan a start used held a Codex configuration item, or a `.codex` entry was there then, or
+    /// the watcher saw one since (`vault::hub::codex_config_seen`). Codex's local address is
+    /// refused while it is set; a folder switch clears it with the rest of the gate.
+    pub codex_config: bool,
     /// The user accepted the dialog for this agent: its next start passes once (the scan
     /// the user just read; also one whose decision cannot be remembered).
     pass_once: Option<(String, Option<[u8; 32]>)>,
@@ -191,6 +196,12 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
     if relevant {
         wb.agent.walks.forget(&root);
     }
+    // A `.codex` entry of the folder created, changed or
+    // removed: the folder may have its own Codex configuration now, so Codex's local address
+    // closes (fail closed: also a removal; the next start of Codex scans again)
+    if events.iter().any(|e| e.path.strip_prefix(&root).is_ok_and(|r| r.components().next().is_some_and(|c| c.as_os_str() == ".codex"))) {
+        crate::vault::hub::codex_config_seen(wb);
+    }
 }
 
 /// Does the snapshot `snap` of this machine's folder list a nested instruction file or
@@ -226,6 +237,15 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
     let fresh = g.cfg.as_ref().is_some_and(|(a, p, _)| a == id && *p == profile);
     if fresh {
         let (_, _, cfg) = g.cfg.take().expect("cfg");
+        // The scan this start uses says whether the folder has
+        // its own Codex configuration (a Codex configuration item, or a `.codex` entry at all,
+        // also an empty folder that a file could appear in unwatched: one look at the start)
+        if cfg.findings.iter().any(|f| f.kind == project_config::Kind::Codex) || (!super::hostfs::folder_is_remote(wb) && root.join(".codex").symlink_metadata().is_ok()) {
+            crate::vault::hub::codex_config_seen(wb);
+        } else {
+            wb.agent.project.codex_config = false;
+        }
+        let g = &mut wb.agent.project;
         if cfg.is_empty() {
             return Ok(cfg.key);
         }

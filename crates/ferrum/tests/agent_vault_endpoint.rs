@@ -2593,6 +2593,81 @@ fn hosting_closes_the_local_door_for_codex() {
     nothing_leaked(&e, &out);
 }
 
+/// A project `.codex/config.toml` in the test's own folder (a fixture, never a real user's).
+fn codex_config(e: &agent_env::Env) {
+    let p = e.ws.join(".codex/config.toml");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, "model = \"fixture\"\n").unwrap();
+}
+
+/// A folder with its own Codex configuration (a project
+/// `.codex` configuration can define notification commands, MCP servers and the shell
+/// environment) gives Codex no address: a program it makes Codex start could inherit it. The view
+/// says why; Claude Code's door is not changed by it.
+#[test]
+fn a_codex_connection_in_a_folder_with_its_own_codex_configuration_gets_no_address() {
+    use ferrum::vault::view::{CODEX_CONFIG_DETAILS, CODEX_LOCAL};
+    let srv = server();
+    let e = codex_setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true);
+    codex_config(&e);
+    // the project's files ask once before the start (the project-configuration gate)
+    let gate = "wait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 5000 /modal == null\n";
+    let s = format!("{}{OPEN_CODEX}{SUBMIT}{gate}{}{SELECT_ROW}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(codex_has_variable(&e), vec![false], "no address while the folder has its own Codex configuration");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["error"], "no variable", "{}", r[0]);
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["whyCodex"], ferrum_vault::hub::CODEX_CONFIG, "{}", hub_of(&a));
+    assert_eq!(ferrum_vault::hub::CODEX_CONFIG, "the local address is off while this folder has its own Codex configuration");
+    assert_eq!(hub_of(&a)["codexLocal"], json!([]), "{}", hub_of(&a));
+    assert!(hub_of(&a)["whyLocal"].is_null(), "Claude Code's door is not changed: {}", hub_of(&a));
+    let d = details_of(&a);
+    assert!(d.iter().any(|l| l == CODEX_CONFIG_DETAILS), "the view says why: {d:?}");
+    assert!(!d.iter().any(|l| l == CODEX_LOCAL), "{d:?}");
+    assert_eq!(CODEX_CONFIG_DETAILS, "Off while this folder has its own Codex configuration: it could start programs that inherit the address.");
+    assert!(srv.requests().is_empty());
+    assert!(ferrum_vault::hub::DOOR_SENTENCES.contains(&ferrum_vault::hub::CODEX_CONFIG), "the translator passes it as it is");
+    nothing_leaked(&e, &out);
+}
+
+/// A Codex configuration that appears while the connection runs (the
+/// watcher sees the folder's `.codex`) closes the door for the next request and ends a card that
+/// waits, each with the door's own sentence; nothing is sent. The first request, in the folder
+/// without it, is served as before.
+#[test]
+fn a_codex_configuration_appearing_mid_connection_closes_the_door() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/stage-azure/echo"), post("/stage-azure/items", "{\"a\":1}"), quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let e = codex_setup(json!([t0]), &srv.origin(), true);
+    let dir = e.ws.join(".codex");
+    let s = format!(
+        "{}{OPEN_CODEX}{SUBMIT}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\nmkdir {}\nwrite-file {} model = 1\nwait-for 20000 /vault/hub/waiting == 0\n{}settle\n{SELECT_ROW}{}",
+        unlock_lines(),
+        dir.display(),
+        dir.join("config.toml").display(),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "before the configuration: {}", r[0]);
+    for x in &r[1..] {
+        assert_eq!(status(x), 403, "{x}");
+        assert_eq!(refusal(x), ("denied".to_string(), ferrum_vault::hub::CODEX_CONFIG.to_string()), "the door's own sentence");
+    }
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Cancelled (the request ended in Ferrum)", "the waiting card ended: {}", card(&a, 0));
+    assert_eq!(hub_of(&a)["codexClosed"], json!(["codex"]), "{}", hub_of(&a));
+    assert!(details_of(&a).iter().any(|l| l == ferrum::vault::view::CODEX_CONFIG_DETAILS), "{:?}", details_of(&a));
+    assert_eq!(srv.requests().len(), 1, "only the first read was sent");
+    nothing_leaked(&e, &out);
+}
+
 /// The local door is named for Claude Code and Codex through Ferrum's bridges only: a custom ACP
 /// agent never gets the address (the door does not widen).
 #[test]
