@@ -138,6 +138,8 @@ pub struct ProjectConfig {
     pub not_followed: Vec<String>,
     /// Folders that could not be listed: stated, part of the key.
     pub unreadable: Vec<String>,
+    /// Folders with more entries than the search had left: not searched, stated, in the key.
+    pub too_large: Vec<String>,
     /// Folders the search for nested instruction files does not enter (dependency and
     /// build folders, folders deeper than the depth bound): stated in the dialog and part of
     /// the key (their list, not their content).
@@ -150,7 +152,8 @@ pub struct ProjectConfig {
 
 impl ProjectConfig {
     pub fn is_empty(&self) -> bool {
-        self.findings.is_empty() && self.failures.is_empty() && self.walk_stopped.is_none()
+        // (a folder too large to search is a part not checked, like a stopped walk)
+        self.findings.is_empty() && self.failures.is_empty() && self.walk_stopped.is_none() && self.too_large.is_empty()
     }
 
     /// Whether the dialog states folders it did not search (they alone are not a reason to ask).
@@ -207,7 +210,11 @@ impl ProjectConfig {
         let shown = |v: &[String]| listed(&v.iter().map(|d| if d.is_empty() { "(this folder)".to_string() } else { reveal(d) }).collect::<Vec<_>>(), 6);
         if !self.not_followed.is_empty() {
             let n = self.not_followed.len();
-            out.push(format!("{n} linked folder{} {} not followed ({}): instruction files (AGENTS.md, CLAUDE.md) and .claude folders behind {} were not checked", if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" }, shown(&self.not_followed), if n == 1 { "it" } else { "them" }));
+            out.push(format!("{n} link{} {} not followed ({}): instruction files (AGENTS.md, CLAUDE.md) and .claude folders behind {} were not checked", if n == 1 { "" } else { "s" }, if n == 1 { "was" } else { "were" }, shown(&self.not_followed), if n == 1 { "it" } else { "them" }));
+        }
+        if !self.too_large.is_empty() {
+            let n = self.too_large.len();
+            out.push(format!("{n} folder{} {} more entries than Ferrum looks at and {} not searched ({})", if n == 1 { "" } else { "s" }, if n == 1 { "has" } else { "have" }, if n == 1 { "was" } else { "were" }, shown(&self.too_large)));
         }
         if !self.unreadable.is_empty() {
             let n = self.unreadable.len();
@@ -220,15 +227,16 @@ impl ProjectConfig {
     /// accepted one to say why a check refuses): `complete`, `searched <bound>`, `count`,
     /// `time`.
     pub fn extent(&self) -> String {
-        if self.walk_stopped.is_none() {
-            "complete".into()
+        let base = if self.walk_stopped.is_none() {
+            "complete".to_string()
         } else if self.count_stopped {
             "count".into()
         } else if let Some(b) = &self.searched {
             format!("searched {}", b.tag())
         } else {
             "time".into()
-        }
+        };
+        extent_with(base, &self.too_large)
     }
 
     /// Hex of the key (stored with the decision).
@@ -249,6 +257,7 @@ impl ProjectConfig {
             "countStopped": self.count_stopped,
             "notFollowed": self.not_followed,
             "unreadable": self.unreadable,
+            "tooLarge": self.too_large,
             "skipped": self.skipped,
             "settingsEffects": self.settings_effects,
         })
@@ -292,6 +301,7 @@ impl ProjectConfig {
             count_stopped: v.get("countStopped").and_then(|x| x.as_bool()).unwrap_or(false),
             not_followed: strings("notFollowed").unwrap_or_default(),
             unreadable: strings("unreadable").unwrap_or_default(),
+            too_large: strings("tooLarge").unwrap_or_default(),
             skipped,
             settings_effects: strings("settingsEffects").unwrap_or_default(),
         }
@@ -755,12 +765,15 @@ pub enum Found {
     Linked(String),
     /// A folder that could not be listed (stated, part of the key).
     Unreadable(String),
+    /// A folder with more entries than the search had left to look at: not searched (stated
+    /// by path, part of the key); the search goes on with the next folder.
+    TooMany(String),
 }
 
 impl Found {
     pub fn rel(&self) -> &str {
         match self {
-            Found::Instructions(r) | Found::ClaudeDir(r) | Found::Skipped(r) | Found::Linked(r) | Found::Unreadable(r) => r,
+            Found::Instructions(r) | Found::ClaudeDir(r) | Found::Skipped(r) | Found::Linked(r) | Found::Unreadable(r) | Found::TooMany(r) => r,
         }
     }
 
@@ -768,7 +781,7 @@ impl Found {
     fn origin(&self) -> &str {
         match self {
             // found when that folder itself was listed
-            Found::Unreadable(r) => r,
+            Found::Unreadable(r) | Found::TooMany(r) => r,
             f => f.rel().rsplit_once('/').map(|(p, _)| p).unwrap_or(""),
         }
     }
@@ -921,13 +934,29 @@ pub fn bound_note(b: &Bound) -> String {
     let full = b.level.saturating_sub(1);
     let levels = |n: usize| if n == 1 { "1 level".to_string() } else { format!("{n} levels") };
     let searched = match (&b.last, full) {
-        (Some(l), 0) => format!("the subfolders one level down up to {} (in name order)", reveal(l)),
-        (Some(l), n) => format!("the subfolders {} down and, one level further, the folders up to {} (in name order)", levels(n), reveal(l)),
+        (Some(l), 0) => format!("the subfolders one level down up to {l} (ordered by character code; the subfolders after it were not searched)", l = reveal(l)),
+        (Some(l), n) => format!("the subfolders {} down and, one level further, the folders up to {} (ordered by character code; the folders of that level after it were not searched)", levels(n), reveal(l)),
         (None, n) => format!("the subfolders {} down", levels(n)),
     };
     format!(
         "this folder is too large or too slow to search fully within {secs} s: Ferrum searched {searched} for instruction files (AGENTS.md, CLAUDE.md) and .claude folders; those further down were not checked (Ferrum keeps to this part: it asks again only if the checked files change)."
     )
+}
+
+/// Whether a link (its own type, not followed) may lead to a folder: on Windows the link
+/// says so itself (a directory link or a junction); elsewhere it cannot be told without
+/// following it, so every link may.
+fn link_may_be_folder(ft: &std::fs::FileType) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        ft.is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ft;
+        true
+    }
 }
 
 /// The sentence of a search kept to a bound that did not finish within its hard cap.
@@ -949,8 +978,28 @@ pub fn walk_to(root: &Path, max_walk: usize, max_time: Duration, bound: Option<&
 /// reports it (`timed_out`: its scan fails closed). Without a bound a time stop reports the
 /// part listed completely (`reached`). `per_entry`: tests (a slow share), else zero.
 pub fn walk_slow(root: &Path, max_walk: usize, max_time: Duration, bound: Option<&Bound>, per_entry: Duration) -> Inventory {
+    walk_listing(root, max_walk, max_time, bound, per_entry, &|_| {})
+}
+
+/// [`walk_slow`] with each folder's listing passed through `reorder` before the walk sorts
+/// it (tests: the order a file system lists entries in never matters).
+pub fn walk_listing(root: &Path, max_walk: usize, max_time: Duration, bound: Option<&Bound>, per_entry: Duration, reorder: &dyn Fn(&mut Vec<std::fs::DirEntry>)) -> Inventory {
+    walk_impl(root, max_walk, max_time, bound, per_entry, reorder, None)
+}
+
+/// Tests: a share that gets through `entries` entries in the walk's time: [`walk_to`] whose
+/// time runs out once that many entries were read (a real time stop: `timed_out`, `reached`).
+pub fn walk_by_entries(root: &Path, max_walk: usize, bound: Option<&Bound>, entries: usize) -> Inventory {
+    walk_impl(root, max_walk, Duration::from_secs(3600), bound, Duration::ZERO, &|_| {}, Some(entries))
+}
+
+fn walk_impl(root: &Path, max_walk: usize, max_time: Duration, bound: Option<&Bound>, per_entry: Duration, reorder: &dyn Fn(&mut Vec<std::fs::DirEntry>), entry_clock: Option<usize>) -> Inventory {
+    // entries kept (the budget; a folder too large to search is not counted)
+    let mut counted = 0usize;
+    // entries read (the tests' clock)
+    let looked = std::cell::Cell::new(0usize);
     let deadline = Instant::now().checked_add(max_time);
-    let late = || deadline.is_some_and(|d| Instant::now() > d);
+    let late = || deadline.is_some_and(|d| Instant::now() > d) || entry_clock.is_some_and(|n| looked.get() >= n);
     let mut inv = Inventory { bound: bound.cloned(), ..Default::default() };
     let mut skipped = 0usize;
     let mut level: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
@@ -987,7 +1036,8 @@ pub fn walk_slow(root: &Path, max_walk: usize, max_time: Duration, bound: Option
                 } else {
                     inv.count_stopped = true;
                     inv.walk_stopped = Some(format!(
-                        "Ferrum stopped after looking at {max_walk} entries (its limit): instruction files (AGENTS.md, CLAUDE.md) and .claude folders further down this folder were not checked."
+                        "Ferrum stopped after looking at {} entries (it searches at most {max_walk}): instruction files (AGENTS.md, CLAUDE.md) and .claude folders in the folders after the last one it searched were not checked.",
+                        inv.walked
                     ));
                 }
             };
@@ -1008,7 +1058,12 @@ pub fn walk_slow(root: &Path, max_walk: usize, max_time: Duration, bound: Option
             // at most the entries left + 1 are read (never a whole huge folder)
             let mut kids: Vec<std::fs::DirEntry> = Vec::new();
             let mut broken = false;
-            for e in rd.take(max_walk.saturating_sub(inv.walked) + 1) {
+            if counted >= max_walk {
+                // nothing left to look at
+                stop(&mut inv, false, depth, &last_done);
+                break 'walk;
+            }
+            for e in rd.take(max_walk - counted + 1) {
                 if !per_entry.is_zero() {
                     std::thread::sleep(per_entry);
                 }
@@ -1016,26 +1071,28 @@ pub fn walk_slow(root: &Path, max_walk: usize, max_time: Duration, bound: Option
                     stop(&mut inv, true, depth, &last_done);
                     break 'walk;
                 }
+                looked.set(looked.get() + 1);
                 match e {
                     Ok(e) => kids.push(e),
                     Err(_) => broken = true,
                 }
             }
-            if inv.walked + kids.len() > max_walk {
-                // more entries than are left: the search stops before this folder (the folders
-                // before it are complete; the same place every time)
-                inv.walked = max_walk;
-                stop(&mut inv, false, depth, &last_done);
-                break 'walk;
+            if counted + kids.len() > max_walk {
+                // more entries than are left: this folder is not searched (stated by path, in
+                // the key), the search goes on with the next one (the same every time: what is
+                // left depends on the folders before it only)
+                inv.walked += kids.len();
+                if inv.found.iter().filter(|f| matches!(f, Found::TooMany(_))).count() < 1000 {
+                    inv.found.push(Found::TooMany(rel.clone()));
+                }
+                last_done = Some(rel.clone());
+                continue;
             }
+            reorder(&mut kids);
             kids.sort_by(|a, b| a.file_name().to_string_lossy().cmp(&b.file_name().to_string_lossy()).then_with(|| a.file_name().cmp(&b.file_name())));
             for e in kids {
                 inv.walked += 1;
-                if inv.walked > max_walk {
-                    inv.walked -= 1;
-                    stop(&mut inv, false, depth, &last_done);
-                    break 'walk;
-                }
+                counted += 1;
                 let Ok(ft) = e.file_type() else {
                     broken = true;
                     continue;
@@ -1044,14 +1101,15 @@ pub fn walk_slow(root: &Path, max_walk: usize, max_time: Duration, bound: Option
                 let n = name.to_string_lossy();
                 let krel = if rel.is_empty() { n.to_string() } else { format!("{rel}/{n}") };
                 if ft.is_symlink() {
-                    // a link (or a junction) to a folder is not followed: stated, and part of
-                    // the key (a new one asks again)
-                    if std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()) {
-                        if inv.found.iter().filter(|f| matches!(f, Found::Linked(_))).count() < 1000 {
-                            inv.found.push(Found::Linked(krel));
-                        }
-                    } else if is_instruction_name(&n) && (depth > 0 || !INSTRUCTION_FILES.contains(&n.as_ref())) {
+                    // a link (or a junction) is judged by its own type, never followed: its
+                    // target is never opened (a link to `\\host\share` would contact that
+                    // host, a dead target would hang the walk). An instruction file's name: read
+                    // by the scan with its link rules; a link that may lead to a folder: not
+                    // followed, stated, in the key with its target's text
+                    if is_instruction_name(&n) && (depth > 0 || !INSTRUCTION_FILES.contains(&n.as_ref())) {
                         inv.found.push(Found::Instructions(krel));
+                    } else if link_may_be_folder(&ft) && inv.found.iter().filter(|f| matches!(f, Found::Linked(_))).count() < 1000 {
+                        inv.found.push(Found::Linked(krel));
                     }
                     continue;
                 }
@@ -1132,7 +1190,12 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
                     s.cfg.skipped.push(rel.clone());
                 }
             }
-            Found::Linked(rel) => s.cfg.not_followed.push(rel.clone()),
+            // the link's own text (never resolved, its target never opened): re-pointing it asks
+            Found::Linked(rel) => s.cfg.not_followed.push(match std::fs::read_link(root.join(rel)) {
+                Ok(t) => format!("{rel} -> {}", t.to_string_lossy()),
+                Err(_) => rel.clone(),
+            }),
+            Found::TooMany(rel) => s.cfg.too_large.push(rel.clone()),
             Found::Unreadable(rel) => s.cfg.unreadable.push(rel.clone()),
         }
     }
@@ -1357,6 +1420,11 @@ pub fn scan_known(root: &Path, profile: &LaunchProfile, inv: &Inventory) -> Proj
             h.update(d.as_bytes());
             h.update(b"\n");
         }
+        for d in &s.cfg.too_large {
+            h.update(b"too large ");
+            h.update(d.as_bytes());
+            h.update(b"\n");
+        }
         for d in &s.cfg.skipped {
             h.update(b"skipped ");
             h.update(d.as_bytes());
@@ -1541,16 +1609,23 @@ impl std::fmt::Debug for WalkCache {
 impl Inventory {
     /// See [`ProjectConfig::extent`] (the same words for the same search).
     pub fn extent(&self) -> String {
-        if self.walk_stopped.is_none() {
-            "complete".into()
+        let base = if self.walk_stopped.is_none() {
+            "complete".to_string()
         } else if self.count_stopped {
             "count".into()
         } else if let (Some(b), false) = (&self.bound, self.timed_out) {
             format!("searched {}", b.tag())
         } else {
             "time".into()
-        }
+        };
+        let too: Vec<String> = self.found.iter().filter_map(|f| if let Found::TooMany(r) = f { Some(r.clone()) } else { None }).collect();
+        extent_with(base, &too)
     }
+}
+
+/// An extent with the folders too large to search (they change what was searched).
+fn extent_with(base: String, too_large: &[String]) -> String {
+    if too_large.is_empty() { base } else { format!("{base}; too large: {}", too_large.join(", ")) }
 }
 
 impl WalkCache {
@@ -1733,7 +1808,7 @@ impl WalkCache {
     pub fn scan(self: &std::sync::Arc<Self>, root: &Path, profile: &LaunchProfile) -> ProjectConfig {
         let mut inv = self.inventory(root);
         let gone = inv.found.iter().any(|f| match f {
-            Found::Skipped(r) | Found::ClaudeDir(r) => !std::fs::symlink_metadata(root.join(r)).is_ok_and(|m| m.is_dir()),
+            Found::Skipped(r) | Found::ClaudeDir(r) | Found::TooMany(r) => !std::fs::symlink_metadata(root.join(r)).is_ok_and(|m| m.is_dir()),
             Found::Linked(r) => std::fs::symlink_metadata(root.join(r)).is_err(),
             Found::Instructions(_) | Found::Unreadable(_) => false,
         });
@@ -1811,6 +1886,19 @@ impl WalkCache {
         let slot = slots.entry(root.to_path_buf()).or_default();
         if slot.bound.is_none() && slot.inv.is_none() && !slot.searched && !slot.fg && !slot.running {
             slot.bound = Some(bound);
+        }
+    }
+
+    /// The decision a user made in an earlier run of the app was made for a COMPLETE search
+    /// of `root`: the first walk of this run is not a first walk (it has the cap and never
+    /// adopts a bound: over the cap the check fails closed), so a folder whose whole walk
+    /// takes longer than [`WALK_TIME`] but less than the cap is not narrowed again after
+    /// every start of the app. Ignored once `root` was searched, has a bound or a walk runs.
+    pub fn seed_complete(&self, root: &Path) {
+        let mut slots = self.lock();
+        let slot = slots.entry(root.to_path_buf()).or_default();
+        if slot.bound.is_none() && slot.inv.is_none() && !slot.searched && !slot.fg && !slot.running {
+            slot.searched = true;
         }
     }
 
@@ -1907,7 +1995,10 @@ impl SpawnGate {
             (Some(_), Some(_)) if accepted_extent.is_some_and(|e| e != now) && now == "count" => {
                 format!("{GATE_SEARCH_CHANGED}: it stops after looking at {MAX_WALK} entries, and entries were added or removed before that point.")
             }
-            (Some(_), Some(_)) if accepted_extent.is_some_and(|e| e != now) => format!("{GATE_SEARCH_CHANGED} since you accepted ({}).", scan.walk_stopped.as_deref().unwrap_or("")),
+            (Some(_), Some(_)) if accepted_extent.is_some_and(|e| e != now) => {
+                let what: Vec<String> = scan.walk_stopped.iter().cloned().chain(scan.unchecked_notes()).collect();
+                format!("{GATE_SEARCH_CHANGED} since you accepted ({}).", if what.is_empty() { "it searches the whole folder now".to_string() } else { what.join("; ") })
+            }
             (Some(_), Some(_)) if now == "count" => format!("Ferrum checked it: {GATE_DIFFERS}, or entries were added or removed before the point where its search stops ({MAX_WALK} entries)."),
             (Some(_), Some(_)) => format!("Ferrum checked it: {GATE_DIFFERS}."),
         };
@@ -2263,7 +2354,7 @@ mod tests {
         assert!(timed.walk_stopped.is_some());
         assert_eq!(timed.key, None, "a walk stopped by time fails closed");
         let counted = scan_with(&dir, &p, 5, MAX_TIME);
-        assert!(counted.walk_stopped.is_some() && counted.key.is_some());
+        assert!((counted.walk_stopped.is_some() || !counted.too_large.is_empty()) && counted.key.is_some()); // A folder over the entry count is skipped and stated by path, not the end of the walk: the limit is still stated
         assert_eq!(scan_with(&dir, &p, 5, MAX_TIME).key, counted.key, "count-limited: the same key every time");
         let full = scan_with(&dir, &p, MAX_WALK, MAX_TIME);
         assert_eq!(scan_with(&dir, &p, MAX_WALK, MAX_TIME).key, full.key);

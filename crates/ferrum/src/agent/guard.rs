@@ -123,6 +123,21 @@ pub(crate) fn load_bound(name: &str) -> Option<project_config::Bound> {
     load_bound_in(&decisions_file(), name)
 }
 
+/// Whether the folder's remembered decision was made for a COMPLETE search of it.
+pub(crate) fn load_complete(name: &str) -> bool {
+    load_complete_in(&decisions_file(), name)
+}
+
+fn load_complete_in(file: &Path, name: &str) -> bool {
+    let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
+    let Ok(text) = ferrum_workspace::safe_read::read_to_string(file, &policy) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return false };
+    v.get("decisions").and_then(|d| d.get(name)).is_some_and(Value::is_string) && v.get("bounds").and_then(|b| b.get(name)).and_then(Value::as_str) == Some(COMPLETE)
+}
+
+/// The `bounds` value of a decision made for a complete search.
+const COMPLETE: &str = "complete";
+
 fn load_bound_in(file: &Path, name: &str) -> Option<project_config::Bound> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let text = ferrum_workspace::safe_read::read_to_string(file, &policy).ok()?;
@@ -134,11 +149,17 @@ fn load_bound_in(file: &Path, name: &str) -> Option<project_config::Bound> {
 /// Remember the decision `key` for folder `name`, with the bound its scan was kept to
 /// (`bound`: the next run of the app searches the same part, see `load_bound`; a bound that
 /// checks nothing nested is not kept: the next run tries the whole folder again).
-fn store_decision(name: &str, key: &str, bound: Option<&project_config::Bound>) -> std::io::Result<()> {
-    store_decision_in(&decisions_file(), name, key, bound)
+fn store_decision(name: &str, key: &str, bound: Option<&project_config::Bound>, complete: bool) -> std::io::Result<()> {
+    store_decision_with(&decisions_file(), name, key, bound, complete)
 }
 
+#[cfg(test)]
 fn store_decision_in(f: &Path, name: &str, key: &str, bound: Option<&project_config::Bound>) -> std::io::Result<()> {
+    store_decision_with(f, name, key, bound, false)
+}
+
+/// `complete`: the scan searched the whole folder (kept as `bounds[name] = "complete"`).
+fn store_decision_with(f: &Path, name: &str, key: &str, bound: Option<&project_config::Bound>, complete: bool) -> std::io::Result<()> {
     let policy = ferrum_workspace::safe_read::ReadPolicy { max_bytes: 1 << 20, symlinks: ferrum_workspace::safe_read::Symlinks::Refuse };
     let mut v: Value = ferrum_workspace::safe_read::read_to_string(f, &policy).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
     if !v.get("decisions").is_some_and(Value::is_object) {
@@ -155,6 +176,9 @@ fn store_decision_in(f: &Path, name: &str, key: &str, bound: Option<&project_con
     match (bound.filter(|b| b.checks_nested()), v["bounds"].as_object_mut()) {
         (Some(b), Some(m)) => {
             m.insert(name.to_string(), json!(b.tag()));
+        }
+        (None, Some(m)) if complete => {
+            m.insert(name.to_string(), json!(COMPLETE));
         }
         (None, Some(m)) => {
             m.remove(name);
@@ -294,6 +318,22 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         if cfg.is_empty() {
             return Ok(cfg.key);
         }
+        if check_timed_out(&cfg) {
+            // the check did not finish within its cap: not sent, no consent dialog (sending
+            // again is the retry)
+            g.force_ask = false;
+            let waiting = g.queued.take().is_some();
+            if wb.agent.inline.pending {
+                wb.agent.inline.pending = false;
+                super::inline::failed(wb, id, TIMED_OUT_ERROR);
+            }
+            if waiting {
+                super::push_extra(wb, id, super::Extra::Error(TIMED_OUT_ERROR.into()));
+                super::send::on_agent(wb, id, super::send::Event::GateFailed, None);
+                wb.agent.chat_dirty = true;
+            }
+            return Err(TIMED_OUT_ERROR.into());
+        }
         if let Some(k) = cfg.key_hex()
             && load_decision(&decision).as_deref() == Some(k.as_str())
             && !g.force_ask
@@ -314,11 +354,14 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         // a decision remembered from an earlier run of the app about a folder too slow to
         // search fully: this run searches the same part (else its first search would reach
         // another part in its time and ask again after every start of the app)
-        if !super::hostfs::folder_is_remote(wb)
-            && !wb.agent.walks.has(&root)
-            && let Some(b) = load_bound(&decision)
-        {
-            wb.agent.walks.seed_bound(&root, b);
+        if !super::hostfs::folder_is_remote(wb) && !wb.agent.walks.has(&root) {
+            if load_complete(&decision) {
+                // searched completely when the user accepted: the first walk of this run has
+                // the cap and never adopts a bound
+                wb.agent.walks.seed_complete(&root);
+            } else if let Some(b) = load_bound(&decision) {
+                wb.agent.walks.seed_bound(&root, b);
+            }
         }
         let (tx, rx) = unbounded();
         let waker = wb.waker.clone();
@@ -655,6 +698,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
     );
     let key = cfg.key;
     let bound = cfg.searched.clone();
+    let complete = cfg.walk_stopped.is_none();
     let r2 = root.clone();
     let (mut message, mut summary) = gate_summary(&name, family, &cfg, verified);
     if scratch {
@@ -692,7 +736,7 @@ fn show_dialog(wb: &mut Workbench, root: PathBuf, id: String, cfg: Arc<ProjectCo
             let sel = id.clone();
             if choice == 0 {
                 if let Some(k) = key
-                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k), bound.as_ref())
+                    && let Err(e) = store_decision(&decision_name(wb, &r2), &ferrum_agent::sha256::hex(&k), bound.as_ref(), complete)
                 {
                     wb.notify(Level::Warning, &format!("The decision could not be saved ({e}); Ferrum asks again next time."));
                 }
@@ -1250,6 +1294,12 @@ pub fn turn_ended(wb: &mut Workbench, conn: &str, turn: TurnId) {
     }
 }
 
+/// A scan whose check of the folder did not finish within its cap (no key, the cap's
+/// sentence): never shown as a consent dialog; the message is not sent.
+pub fn check_timed_out(cfg: &ProjectConfig) -> bool {
+    cfg.key.is_none() && cfg.walk_stopped.as_deref().is_some_and(|w| w.starts_with(project_config::GATE_TIMED_OUT))
+}
+
 /// The chat's error when the check of the part of the folder the user accepted did not
 /// finish within its cap (`project_config::GATE_TIMED_OUT`).
 pub const TIMED_OUT_ERROR: &str = "Ferrum could not check this folder's agent configuration in time; nothing was sent. Send the message again to retry.";
@@ -1573,6 +1623,30 @@ mod tests {
         let timed = SpawnGate::refusal_with(&ProjectConfig { walk_stopped: Some(project_config::cap_note(std::time::Duration::from_secs(60))), ..Default::default() }, Some([1; 32]), None);
         assert!(timed.contains(project_config::GATE_TIMED_OUT), "{timed}");
         assert!(TIMED_OUT_ERROR.contains("nothing was sent") && TIMED_OUT_ERROR.contains("again"));
+    }
+
+    /// A decision made for a COMPLETE search is remembered as such (the
+    /// next run's first walk has the cap and never adopts a bound); a check over its cap is
+    /// never a consent dialog.
+    #[test]
+    fn a_complete_search_is_remembered_and_a_check_over_its_cap_is_not_a_dialog() {
+        use project_config::Bound;
+        let td = tempfile::tempdir().unwrap();
+        let f = td.path().join("agent-project-config.json");
+        store_decision_with(&f, "/a", "k1", None, true).unwrap();
+        assert!(load_complete_in(&f, "/a") && load_bound_in(&f, "/a").is_none());
+        store_decision_with(&f, "/a", "k2", Some(&Bound { level: 3, last: None }), false).unwrap();
+        assert!(!load_complete_in(&f, "/a"), "a bounded decision replaces it");
+        store_decision_with(&f, "/b", "k3", None, false).unwrap();
+        assert!(!load_complete_in(&f, "/b"), "a search that stopped (by count) is not complete");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        v["bounds"]["/c"] = json!(COMPLETE);
+        std::fs::write(&f, v.to_string()).unwrap();
+        assert!(!load_complete_in(&f, "/c"), "never without a remembered decision");
+        let timed = ProjectConfig { walk_stopped: Some(project_config::cap_note(std::time::Duration::from_secs(60))), ..Default::default() };
+        assert!(check_timed_out(&timed));
+        let other = ProjectConfig { failures: vec!["x is too big to check".into()], ..Default::default() };
+        assert!(!check_timed_out(&other), "another unchecked item is still the dialog");
     }
 }
 

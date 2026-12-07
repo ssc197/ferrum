@@ -150,9 +150,8 @@ fn a_walk_that_runs_out_of_time_asks_once_not_for_every_message() {
         // a walker is also given the level bound of a folder too slow to search fully
         Arc::new(move |r: &Path, max: usize, t: Duration, l: Option<&project_config::Bound>| { // the bound is a Bound
             if f2.fetch_add(1, Ordering::SeqCst) == 0 || l.is_none() { // the share stays this slow for every walk with a time budget (a complete later walk widens the bound and asks once)
-                let mut inv: Inventory = project_config::walk(r, 30, t);
-                inv.timed_out = inv.walk_stopped.is_some();
-                inv
+                let _ = t;
+                project_config::walk_by_entries(r, max, None, 30) // a real time stop after 30 entries read (a count stop no longer ends the search)
             } else {
                 project_config::walk_to(r, max, t, l) // the level bound passed on
             }
@@ -298,12 +297,8 @@ fn share_walk(r: &Path, max: usize, t: Duration, l: Option<&project_config::Boun
     if l.is_some() {
         return project_config::walk_to(r, max, t, l);
     }
-    let mut inv = project_config::walk_to(r, max.min(budget), t, None);
-    if budget < max && inv.count_stopped { // The walk reports its stop and the part reached itself
-        inv.timed_out = true;
-        inv.count_stopped = false;
-    }
-    inv
+    let _ = t;
+    project_config::walk_by_entries(r, max, None, budget) // a real time stop after `budget` entries read (a count stop no longer ends the search)
 }
 
 /// A large monorepo opened through
@@ -488,6 +483,7 @@ fn the_note_says_exactly_what_was_searched() {
     let inv = project_config::walk_to(r, MAX_WALK, project_config::MAX_TIME, Some(&Bound { level: 2, last: Some("a/b".into()) }));
     let note = inv.walk_stopped.clone().unwrap_or_default();
     assert!(note.contains("the subfolders 1 level down and, one level further, the folders up to a/b"), "{note}");
+    assert!(note.contains("the folders of that level after it were not searched"), "{note}");
     assert!(instr(&inv).contains(&"a/b/CLAUDE.md".to_string()) && !instr(&inv).contains(&"a/b/c/CLAUDE.md".to_string()), "{:?}", inv.found);
 }
 
@@ -653,10 +649,10 @@ fn bounded_walks_stay_cheap() {
     for i in 0..20_001 {
         std::fs::write(root.join(format!("huge/f{i}")), "").unwrap();
     }
-    // more entries than are left: the search stops before the folder (read only as far as
-    // the entries left allow), stated, the same every time
+    // more entries than are left: the folder is not searched (read only as far as the
+    // entries left allow), stated by path, the same every time
     let a = project_config::scan_with(&root, &profile(), 1000, project_config::MAX_TIME);
-    assert!(a.walk_stopped.as_deref().is_some_and(|n| n.contains("stopped after looking at 1000 entries")), "{:?}", a.walk_stopped);
+    assert!(a.too_large == vec!["huge".to_string()], "{:?}", a.too_large); // the folder is skipped and stated, the search goes on
     assert!(!a.findings.iter().any(|f| f.file == "huge/sub/CLAUDE.md"));
     assert!(a.key.is_some() && a.key == project_config::scan_with(&root, &profile(), 1000, project_config::MAX_TIME).key, "deterministic");
     // with the default bound the folder is searched
@@ -783,11 +779,11 @@ fn unreadable_and_linked_folders_are_stated_and_in_the_key() {
     let readable = std::fs::read_dir(root.join("locked")).is_ok(); // (root ignores permissions)
     let a = project_config::scan_with(&root, &profile(), MAX_WALK, project_config::MAX_TIME);
     let notes = a.unchecked_notes().join("\n");
-    assert!(notes.contains("1 linked folder was not followed (src/linked)"), "{notes}");
+    assert!(notes.contains("1 link was not followed (src/linked -> "), "{notes}"); // a link is stated with its target's text, never resolved
     if !readable {
         assert!(notes.contains("1 folder could not be read (locked)"), "{notes}");
     }
-    assert!(a.summary(100).contains("Not checked: 1 linked folder"), "{}", a.summary(100));
+    assert!(a.summary(100).contains("Not checked: 1 link was not followed"), "{}", a.summary(100));
     assert_eq!(project_config::scan_with(&root, &profile(), MAX_WALK, project_config::MAX_TIME).key, a.key, "stable");
     std::os::unix::fs::symlink(outside.path(), root.join("src/linked2")).unwrap();
     assert_ne!(project_config::scan_with(&root, &profile(), MAX_WALK, project_config::MAX_TIME).key, a.key, "a new link asks again");
@@ -838,7 +834,9 @@ fn order_bound_in_key_and_count_stop() {
         w(&root, &format!("d{i:02}/x/y/z/plain.txt"), "x\n");
     }
     let b = Bound { level: 1, last: Some("d04".into()) };
-    let inv = project_config::walk_to(&root, MAX_WALK, project_config::MAX_TIME, Some(&b));
+    // the listing fed to the walk in reverse (whatever the file system's own order): the
+    // walk's order is name order all the same
+    let inv = project_config::walk_listing(&root, MAX_WALK, project_config::MAX_TIME, Some(&b), Duration::ZERO, &|v| v.reverse()); // Independent of the file system's order
     assert_eq!(instr(&inv), (0..5).map(|i| format!("d{i:02}/CLAUDE.md")).collect::<Vec<_>>(), "name order");
     // the same findings with two bounds: different keys
     let k = |b: Bound| project_config::scan_known(&root, &profile(), &project_config::walk_to(&root, MAX_WALK, project_config::MAX_TIME, Some(&b)));
@@ -878,4 +876,121 @@ fn a_slow_walk_after_forget_fails_closed_and_never_narrows() {
     assert!(e.contains(project_config::GATE_UNCHECKED), "fails closed: {e}");
     assert_eq!(walks.bound(&r), None, "the search is not narrowed");
     assert!(g.peek().is_ok(), "the next check walks the whole folder again");
+}
+
+
+
+/// Across starts of the app: a folder whose whole walk takes
+/// longer than the first walk's budget but less than the cap: slow first walk (bounded,
+/// asked), then a background walk finishes (widened, asked once), then the app starts again:
+/// the decision was for a COMPLETE search, so the first walk of the new run has the cap and
+/// never adopts a bound: no dialog with nothing changed, none after its background walk.
+/// (Also the "slow first, fast later" case the changed line of
+/// `a_walk_that_runs_out_of_time_asks_once_not_for_every_message` no longer covers.)
+#[test]
+fn a_complete_decision_survives_a_restart() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().to_path_buf();
+    monorepo_fixture(&root);
+    // within the first walk's budget the share gets through 120 entries; within the cap,
+    // through the whole folder
+    let share = || -> Arc<project_config::WalkFn> {
+        Arc::new(|r: &Path, max: usize, t: Duration, l: Option<&Bound>| share_walk(r, max, t, l, if t > project_config::WALK_TIME { MAX_WALK } else { 120 }))
+    };
+    let run1 = WalkCache::with_walker(share(), Duration::ZERO);
+    let g = SpawnGate::new(root.clone(), profile()).with_walks(run1.clone());
+    let shown = run1.scan(&root, &profile());
+    assert!(shown.searched.is_some(), "the slow first walk: a bound");
+    g.accept_for(shown.key, false, profile());
+    assert!(g.peek().is_ok(), "accepted (this check starts the background walk)");
+    wait_walks(&run1, 2);
+    let e = g.peek().err().unwrap_or_default();
+    assert!(e.contains(project_config::GATE_SEARCHED_FULLY), "widened: asked once: {e}");
+    let complete = run1.scan(&root, &profile());
+    assert!(complete.walk_stopped.is_none());
+    g.accept_for(complete.key, false, profile());
+    for i in 0..3 {
+        assert!(g.peek().is_ok(), "no more asks in this run ({i})");
+    }
+    // the app starts again; the decision was stored for a complete search
+    let run2 = WalkCache::with_walker(share(), Duration::ZERO);
+    run2.seed_complete(&root);
+    let g2 = SpawnGate::new(root.clone(), profile()).with_walks(run2.clone());
+    g2.accept_for(complete.key, false, profile());
+    assert!(g2.peek().is_ok(), "no dialog after the restart");
+    wait_walks(&run2, 2);
+    assert!(g2.peek().is_ok(), "none after the background walk either");
+    assert_eq!(run2.bound(&root), None);
+    // without the remembered complete search the first walk would narrow it again
+    let run3 = WalkCache::with_walker(share(), Duration::ZERO);
+    assert_ne!(run3.scan(&root, &profile()).key, complete.key);
+}
+
+/// A folder remembered as searched completely whose first walk of the run does
+/// not finish within the cap fails closed (not sent, retry), never adopts a bound.
+#[test]
+fn a_complete_folder_over_the_cap_fails_closed() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().to_path_buf();
+    monorepo_fixture(&root);
+    let run = WalkCache::with_walker(Arc::new(|r: &Path, max: usize, t: Duration, l: Option<&Bound>| share_walk(r, max, t, l, 120)), project_config::REWALK_AFTER);
+    run.seed_complete(&root);
+    let c = run.scan(&root, &profile());
+    assert!(c.key.is_none() && c.walk_stopped.as_deref().is_some_and(|w| w.contains("stopped after looking at")), "{:?}", c.walk_stopped);
+    assert_eq!(run.bound(&root), None, "never narrowed");
+    assert!(!run.has(&root), "not stored: the next check walks again");
+}
+
+/// One folder with more entries than the search has left (`!data`, sorted
+/// first) is not searched, stated by path and in the key; the search goes on: configuration
+/// in a later sibling is still found; the true entry count is reported.
+#[test]
+fn an_oversized_folder_is_skipped_not_the_end_of_the_search() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().to_path_buf();
+    w(&root, "CLAUDE.md", "root\n");
+    std::fs::create_dir_all(root.join("!data")).unwrap();
+    for i in 0..600 {
+        std::fs::write(root.join(format!("!data/f{i}")), "").unwrap();
+    }
+    w(&root, "pkg/CLAUDE.md", "later sibling\n");
+    w(&root, "pkg/.claude/commands/x.md", "cmd\n");
+    let inv = project_config::walk_to(&root, 500, project_config::MAX_TIME, None);
+    assert!(inv.found.contains(&Found::TooMany("!data".into())), "{:?}", inv.found);
+    assert!(inv.found.contains(&Found::Instructions("pkg/CLAUDE.md".into())) && inv.found.contains(&Found::ClaudeDir("pkg/.claude".into())), "{:?}", inv.found);
+    assert!(inv.walked > 500, "the true count of entries looked at: {}", inv.walked);
+    let a = project_config::scan_with(&root, &profile(), 500, project_config::MAX_TIME);
+    let notes = a.unchecked_notes().join("\n");
+    assert!(notes.contains("1 folder has more entries than Ferrum looks at and was not searched (!data)"), "{notes}");
+    assert!(a.summary(100).contains("pkg/CLAUDE.md"));
+    assert!(a.key.is_some() && a.key == project_config::scan_with(&root, &profile(), 500, project_config::MAX_TIME).key, "deterministic");
+    std::fs::remove_file(root.join("!data/f0")).unwrap();
+    for i in 0..200 {
+        std::fs::remove_file(root.join(format!("!data/f{}", i + 1))).unwrap();
+    }
+    assert_ne!(project_config::scan_with(&root, &profile(), 500, project_config::MAX_TIME).key, a.key, "the skipped folder is part of the key");
+}
+
+/// A link is judged by its own type and never followed (a link to a folder
+/// holding configuration and a dangling link are both "not followed", stated); its target's
+/// text is in the key, so re-pointing it asks again.
+#[cfg(unix)]
+#[test]
+fn links_are_never_followed_and_their_target_is_in_the_key() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().to_path_buf();
+    w(&root, "CLAUDE.md", "root\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    w(elsewhere.path(), "a/CLAUDE.md", "behind a link\n");
+    w(elsewhere.path(), "b/CLAUDE.md", "another\n");
+    std::os::unix::fs::symlink(elsewhere.path().join("a"), root.join("docs")).unwrap();
+    std::os::unix::fs::symlink(root.join("gone/nowhere"), root.join("dead")).unwrap();
+    let inv = project_config::walk(&root, MAX_WALK, project_config::MAX_TIME);
+    assert!(inv.found.contains(&Found::Linked("docs".into())) && inv.found.contains(&Found::Linked("dead".into())), "{:?}", inv.found);
+    assert!(!instr(&inv).iter().any(|f| f.starts_with("docs/")), "never followed: {:?}", inv.found);
+    let a = project_config::scan(&root);
+    assert!(a.unchecked_notes().join("\n").contains("2 links were not followed"), "{:?}", a.unchecked_notes());
+    std::fs::remove_file(root.join("docs")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("b"), root.join("docs")).unwrap();
+    assert_ne!(project_config::scan(&root).key, a.key, "re-pointing a link asks again");
 }
