@@ -1030,6 +1030,11 @@ fn open(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
     super::show_modal(wb, m);
 }
 
+/// Open a template form made by Add key's Advanced... (what was typed, never the key).
+pub(super) fn open_prepared(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
+    open(wb, cx, form);
+}
+
 /// Close the open template form, then run `then`. A form with changes asks first
 /// (the same question as [`open`]): `then` runs only on Discard, and only if that same form
 /// is still open and not saving. No form, or no changes: closed (if open) and `then` at once.
@@ -1052,6 +1057,8 @@ pub fn close_then(wb: &mut Workbench, cx: &mut Cx, then: impl FnOnce(&mut Workbe
 /// Put `form` in place (closing the Add MCP Server form) and show the view.
 fn replace(wb: &mut Workbench, cx: &mut Cx, form: TemplateForm) {
     st(wb).form = Some(form);
+    // the Add key form closes (its key is wiped as it drops): one form at a time
+    super::quick::close(wb);
     wb.agent.custom.form = None;
     on_snapshot(wb);
     doc_state(wb);

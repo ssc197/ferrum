@@ -1,0 +1,620 @@
+//! Add key and the one-row display. A key pasted into a box that wanted
+//! into a box that wanted a NAME (twice), asked "why do I see 2 entries here?" when a template
+//! and its connection showed as two rows, and said he does not want any model to read the keys.
+//! Every typed key holds `zq7canary`; [`no_canary`] checks that no dump, no painted dump, no
+//! file the run left and not the app's output holds it.
+
+use crate::vault_env::*;
+use ferrum_vault::keystore::MemoryKeyStore;
+use ferrum_vault::model::{Auth, FieldInfo, Instance, Reference, Template, quick_template};
+use ferrum_vault::store::VaultDir;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// The leak oracle.
+const CANARY: &str = "zq7canary";
+/// A key as pasted (key-shaped: it starts with `sk-`, and it is long).
+const KEY: &str = "sk-zq7canary-Q2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5";
+/// Another one (to change to).
+const KEY_B: &str = "sk-zq7canary-bB8vN3mQ6xK1wL5zR9tY2cH7dF4gJ0aEu";
+const ADDRESS: &str = "https://api.example.test/v1";
+const PAINTED: &str = "wait-for 15000 /vault/tree/painted > 0\n";
+/// The form open with the Name box focused and painted.
+const OPEN: &str = "cmd vault.addKey\nwait-for 5000 /vault/quick/focus == \"name\"\nsettle\n";
+/// The sentences the form and the dialogs say.
+const KEY_MOVED: &str = "That looked like a key, so it was moved to the Key box.";
+const KEY_REMOVED: &str = "That looked like a key, so it was removed. The Key box already holds one.";
+const CURL_LATER: &str = "Type the address only, like https://api.example.com.";
+const READS_HINT: &str = "Agents can read through this key without asking. Changes always ask.";
+
+/// The form's dump in the dump file `name`.
+fn quick(e: &Env, name: &str) -> Value {
+    state(e, name)["vault"]["quick"].clone()
+}
+
+/// The rows of the tree in the dump file `name`.
+fn rows(e: &Env, name: &str) -> Vec<Value> {
+    state(e, name)["vault"]["tree"]["list"].as_array().cloned().unwrap_or_default()
+}
+
+fn row(e: &Env, name: &str, key: &str) -> Value {
+    rows(e, name).into_iter().find(|r| r["key"] == key).unwrap_or(Value::Null)
+}
+
+/// Every text one paint drew, in order, joined with spaces.
+fn painted_text(e: &Env, name: &str) -> String {
+    let t = std::fs::read_to_string(e.root.join(name)).unwrap_or_default();
+    let items: Vec<Value> = serde_json::from_str(&t).unwrap_or_default();
+    items.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// The script line that writes a painted dump.
+fn painted(e: &Env, name: &str) -> String {
+    format!("dump-painted {}\n", e.root.join(name).display())
+}
+
+fn walk(d: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Nothing the run left (the dumps, the painted dumps, every file, the app's output) holds the
+/// canary; the script itself, which types it, is the one file left out.
+fn no_canary(e: &Env, out: &str) {
+    assert!(!out.contains(CANARY), "the app's output holds a typed key");
+    for p in walk(&e.root) {
+        if p == e.root.join("script.txt") || p.extension().is_some_and(|x| x == "png") {
+            continue;
+        }
+        let bytes = std::fs::read(&p).unwrap_or_default();
+        assert!(!bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()), "{} holds a typed key", p.display());
+    }
+}
+
+/// A vault that exists (opened by [`unlock`] in the script), with nothing in it.
+fn empty_vault() -> Env {
+    let e = env();
+    seed(&e, &[], &[]);
+    e
+}
+
+/// The three boxes filled: Name, Address, Key (the Key box focused after).
+fn fill(name: &str, address: &str, key: &str) -> String {
+    format!("text {name}\nkey tab\ntext {address}\nkey tab\ntext {key}\nsettle\n")
+}
+
+#[test]
+fn add_key_saves_a_connection_in_one_step() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}{}{}key enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}{}",
+        unlock(),
+        fill("Stage Azure", ADDRESS, KEY),
+        dump(&e, "typed.json"),
+        painted(&e, "typed-painted.json"),
+        dump(&e, "saved.json"),
+        painted(&e, "saved-painted.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let t = quick(&e, "typed.json");
+    assert_eq!(t["key"]["filled"], true, "{t}");
+    assert!(t["key"].get("value").is_none(), "the dump says only whether the Key box is filled: {t}");
+    assert_eq!(t["save"]["enabled"], true, "{t}");
+    // one row: the name, a Key row, the state; nothing of the template or instance as a second
+    let saved = state(&e, "saved.json");
+    assert_eq!(saved["vault"]["quick"], Value::Null, "the form closed");
+    let list = rows(&e, "saved.json");
+    let mine: Vec<&Value> = list.iter().filter(|r| r["label"] == "stage-azure").collect();
+    assert_eq!(mine.len(), 1, "ONE row: {list:?}");
+    assert_eq!((mine[0]["kind"].as_str(), mine[0]["key"].as_str()), (Some("Key"), Some("t:stage-azure")));
+    assert!(!list.iter().any(|r| r["key"].as_str().is_some_and(|k| k.starts_with("i:stage-azure"))), "no instance row under it");
+    assert_eq!(saved["vault"]["tree"]["selected"], "t:stage-azure", "the new row is selected");
+    assert_eq!(saved["vault"]["folder"]["on"], json!(["stage-azure"]), "on for this folder");
+    assert!(saved["notifications"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|n| n.starts_with("Saved. In a new chat, say: use stage-azure to"))), "{}", saved["notifications"]);
+    // the files: one template, one instance, reads allowed; the key in the vault only
+    let j = connections_json(&e);
+    assert_eq!(j["templates"].as_array().unwrap().len(), 1);
+    let t = &j["templates"][0];
+    assert_eq!((t["name"].as_str(), t["base_url"].as_str(), t["has_projects"].as_bool()), (Some("stage-azure"), Some(ADDRESS), Some(false)), "{t}");
+    assert_eq!(t["environments"][0]["reads"], "allow", "{t}");
+    assert_eq!(t["auth"]["scheme"], "bearer");
+    assert_eq!(j["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(vault_ids(&e).len(), 1, "the key is in the vault");
+    no_canary(&e, &out);
+
+    // the folder box unchecked: the same save writes no switch
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}click-at /vault/quick/folder/rect\nsettle\n{}click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        unlock(),
+        fill("stage-azure", ADDRESS, KEY),
+        dump(&e, "unchecked.json"),
+        dump(&e, "saved.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "unchecked.json")["folder"]["checked"], false);
+    assert_eq!(state(&e, "saved.json")["vault"]["folder"]["on"], json!([]), "no folder switch was sent");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn the_name_is_normalised_as_typed() {
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}text Stage Azure\nsettle\n{}{}", dump(&e, "a.json"), painted(&e, "p.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = quick(&e, "a.json");
+    assert_eq!(a["name"]["value"], "Stage Azure", "what was typed stays in the box");
+    assert_eq!(a["name"]["saved_as"], "stage-azure");
+    let p = painted_text(&e, "p.json");
+    assert!(p.contains("Will be saved as stage-azure."), "{p}");
+    assert!(p.contains("In chat: use stage-azure to \u{2026}"), "{p}");
+    // underscores and capitals too
+    let e = empty_vault();
+    let (code, out) = run(&e, &format!("{SHOWN}{OPEN}text My_Orders API\nsettle\n{}", dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "a.json")["name"]["saved_as"], "my-orders-api");
+}
+
+#[test]
+fn a_key_typed_into_name_moves_to_the_key_box() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}text {KEY}\nsettle\n{}{}key ctrl+z\nkey ctrl+z\nsettle\n{}{}",
+        dump(&e, "moved.json"),
+        painted(&e, "moved-painted.json"),
+        dump(&e, "undone.json"),
+        painted(&e, "undone-painted.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in ["moved.json", "undone.json"] {
+        let q = quick(&e, n);
+        assert_eq!(q["name"]["value"], "", "{n}: the Name box is empty: {q}");
+        assert_eq!(q["key"]["filled"], true, "{n}: the Key box holds it");
+        assert_eq!(q["line"], KEY_MOVED, "{n}");
+    }
+    assert!(painted_text(&e, "moved-painted.json").contains(KEY_MOVED), "the line is painted");
+    no_canary(&e, &out);
+
+    // typed one key at a time, it is judged when the box is left
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}type {KEY}\nkey tab\nsettle\n{}", dump(&e, "left.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "left.json");
+    assert_eq!((q["name"]["value"].as_str(), q["key"]["filled"].as_bool(), q["line"].as_str()), (Some(""), Some(true), Some(KEY_MOVED)), "{q}");
+    no_canary(&e, &out);
+
+    // the Key box already holds one: the text is dropped, and the line says so
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}key tab\nkey tab\ntext {KEY_B}\nkey shift+tab\nkey shift+tab\ntext {KEY}\nsettle\n{}{}", dump(&e, "a.json"), painted(&e, "p.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["name"]["value"].as_str(), q["key"]["filled"].as_bool(), q["line"].as_str()), (Some(""), Some(true), Some(KEY_REMOVED)), "{q}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_key_typed_into_address_moves_or_is_dropped() {
+    // the Key box empty: moved
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}key tab\ntext {KEY}\nsettle\n{}key ctrl+z\nsettle\n{}{}", dump(&e, "a.json"), dump(&e, "b.json"), painted(&e, "p.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in ["a.json", "b.json"] {
+        let q = quick(&e, n);
+        assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["line"].as_str()), (Some(""), Some(true), Some(KEY_MOVED)), "{n}: {q}");
+    }
+    no_canary(&e, &out);
+    // the Key box filled: dropped, with its sentence
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}key tab\nkey tab\ntext {KEY_B}\nkey shift+tab\ntext {KEY}\nsettle\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["address"]["value"].as_str(), q["key"]["filled"].as_bool(), q["line"].as_str()), (Some(""), Some(true), Some(KEY_REMOVED)), "{q}");
+    no_canary(&e, &out);
+    // a Basic user name too (a key as the user name would be written where agents read it)
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}click-at /vault/quick/sent/rect\nwait-for 5000 /dropdown != null\ntext Basic\nkey enter\nwait-for 5000 /vault/quick/sent/value == \"basic\"\nsettle\ntext {KEY}\nsettle\n{}",
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!(q["extra"]["label"], "User name", "{q}");
+    assert_eq!((q["extra"]["value"].as_str(), q["key"]["filled"].as_bool(), q["line"].as_str()), (Some(""), Some(true), Some(KEY_MOVED)), "{q}");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn a_curl_line_in_address_is_emptied_in_slice_1() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{OPEN}key tab\ntext curl -H \"Authorization: Bearer sk-{CANARY}-Q2xV9pLmN4t\" https://api.example.test/v1\nsettle\n{}{}key ctrl+z\nsettle\n{}",
+        dump(&e, "a.json"),
+        painted(&e, "p.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for n in ["a.json", "b.json"] {
+        let q = quick(&e, n);
+        assert_eq!(q["address"]["value"], "", "{n}: emptied, and undo brings nothing back");
+        assert_eq!(q["failure"], CURL_LATER);
+        assert_eq!(q["key"]["filled"], false, "{n}: a pasted command is not moved anywhere");
+    }
+    assert!(painted_text(&e, "p.json").contains(CURL_LATER));
+    no_canary(&e, &out);
+}
+
+#[test]
+fn save_is_disabled_until_the_three_boxes_are_valid_and_says_why() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}text stage-azure\nkey tab\nsettle\n{}text {ADDRESS}\nkey tab\nsettle\n{}text {KEY}\nsettle\n{}click-at /vault/quick/save/rect\nwait 300\nsettle\n{}",
+        unlock(),
+        dump(&e, "empty.json"),
+        dump(&e, "name.json"),
+        dump(&e, "address.json"),
+        dump(&e, "ready.json"),
+        dump(&e, "after.json")
+    );
+    // (the empty form's dump is written before anything is typed)
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let why = |n: &str| {
+        let q = quick(&e, n);
+        (q["save"]["enabled"].as_bool(), q["save"]["why"].as_str().map(str::to_string))
+    };
+    assert_eq!(why("empty.json"), (Some(false), Some("Type a name.".into())));
+    assert_eq!(why("name.json"), (Some(false), Some("Type the address.".into())));
+    assert_eq!(why("address.json"), (Some(false), Some("Type the key.".into())));
+    assert_eq!(why("ready.json"), (Some(true), None));
+    assert_eq!(state(&e, "after.json")["vault"]["counts"]["templates"], 1, "the enabled Save saved");
+    // a refused address says its fixed sentence, never the text
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}key tab\ntext http://example.test/v1\nsettle\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    let said = q["address"]["error"].as_str().expect("a refusal");
+    assert!(!said.contains("example.test"), "the refusal does not repeat what was typed: {said}");
+    assert_eq!(q["save"]["enabled"], false);
+    // Save pressed while it is off sends nothing
+    let e = empty_vault();
+    let s = format!("{SHOWN}{OPEN}text stage-azure\nsettle\nclick-at /vault/quick/save/rect\nwait 300\nsettle\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["vault"]["counts"]["templates"], 0);
+}
+
+#[test]
+fn an_existing_name_is_refused_with_its_sentence() {
+    let e = env();
+    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+    let s = format!("{SHOWN}{PAINTED}{OPEN}text Stage Azure\nkey tab\ntext {ADDRESS}\nkey tab\ntext {KEY_B}\nsettle\n{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!(q["name"]["error"], "A connection named stage-azure already exists.", "{q}");
+    assert_eq!((q["save"]["enabled"].as_bool(), q["save"]["why"].as_str()), (Some(false), Some("A connection named stage-azure already exists.")));
+    no_canary(&e, &out);
+}
+
+#[test]
+fn advanced_opens_the_template_form_filled_and_saves_nothing() {
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}click-at /vault/quick/advanced/rect\nwait-for 5000 /vault/quick == null\nsettle\n{}{}wait 500\n{}",
+        unlock(),
+        fill("Stage Azure", ADDRESS, KEY),
+        dump(&e, "a.json"),
+        painted(&e, "p.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let form = &a["vault"]["form"];
+    let value = |id: &str| form["rows"].as_array().and_then(|r| r.iter().find(|r| r["id"] == id)).map(|r| r["value"].clone()).unwrap_or(Value::Null);
+    assert_eq!(value("name"), "stage-azure", "{form}");
+    assert_eq!(value("base_url"), ADDRESS, "{form}");
+    assert!(a["notifications"].as_array().unwrap().iter().any(|n| n == "The key was not carried over. Add it with Add Instance... after you save the template."), "{}", a["notifications"]);
+    assert_eq!(state(&e, "b.json")["vault"]["counts"]["templates"], 0, "nothing was saved");
+    assert!(connections_json(&e)["templates"].as_array().is_none_or(|t| t.is_empty()));
+    assert_eq!(vault_ids(&e).len(), 0, "no key was written");
+    no_canary(&e, &out);
+}
+
+/// A hand-made single connection: Bearer, one environment `stage`, no projects.
+fn by_hand(name: &str) -> Template {
+    serde_json::from_value(json!({"name": name, "base_url": ADDRESS, "has_projects": false, "environments": [{"name": "stage"}], "auth": {"scheme": "bearer"}})).expect("a template")
+}
+
+fn pair() -> Template {
+    serde_json::from_value(json!({"name": "pair", "base_url": ADDRESS, "has_projects": false, "environments": [{"name": "live"}, {"name": "test"}], "auth": {"scheme": "bearer"}})).expect("a template")
+}
+
+#[test]
+fn a_single_connection_is_one_row_and_two_environments_are_a_template() {
+    let e = env();
+    // a user's own: a template `staging-api` with the environment `stage`, made by hand
+    seed(&e, &[by_hand("stage-azure"), pair()], &[("stage-azure/stage", &[("token", "k1-zq7canary-aaaaaaaaaaaaaaaaaaaaa")]), ("pair/live", &[("token", "k2-zq7canary-bbbbbbbbbbbbbbbbbbbbb")]), ("pair/test", &[("token", "k3-zq7canary-ccccccccccccccccccccc")])]);
+    let s = format!("{SHOWN}{}{PAINTED}settle\n{}{}settle\n{}", unlock(), dump(&e, "collapsed.json"), cmd("vault.test.toggle", json!({"key": "t:stage-azure"})), dump(&e, "expanded.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let list = rows(&e, "collapsed.json");
+    let mine: Vec<&Value> = list.iter().filter(|r| r["label"] == "stage-azure").collect();
+    assert_eq!(mine.len(), 1, "ONE row for the template and its instance: {list:?}");
+    assert_eq!((mine[0]["kind"].as_str(), mine[0]["indent"].as_u64(), mine[0]["expanded"].as_bool()), (Some("Key"), Some(0), Some(false)));
+    assert!(mine[0]["text"].as_str().unwrap().starts_with("not tested"), "its state: {}", mine[0]);
+    assert!(!list.iter().any(|r| r["key"].as_str().is_some_and(|k| k.starts_with("i:stage-azure"))), "no environment row under it");
+    // two environments: the template keeps its two levels
+    assert_eq!(row(&e, "collapsed.json", "t:pair")["kind"], "Template");
+    assert_eq!(row(&e, "collapsed.json", "i:pair/live")["kind"], "Environment");
+    assert_eq!(row(&e, "collapsed.json", "i:pair/test")["kind"], "Environment");
+    // expanded: its details, as lines, with no second row of its own
+    let list = rows(&e, "expanded.json");
+    let at = list.iter().position(|r| r["key"] == "t:stage-azure").expect("the row");
+    let details: Vec<String> = list[at + 1..].iter().take_while(|r| r["kind"] == "Detail").map(|r| r["text"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(details.contains(&format!("Address: {ADDRESS}")), "{details:?}");
+    assert!(details.contains(&"Key sent as: a bearer token".to_string()), "{details:?}");
+    assert!(details.iter().any(|d| d.starts_with("Reads: agents ask before reading")), "{details:?}");
+    assert!(details.contains(&"Agents in this folder: off".to_string()), "{details:?}");
+    assert_eq!(list.iter().filter(|r| r["label"] == "stage-azure").count(), 1);
+    no_canary(&e, &out);
+}
+
+#[test]
+fn the_folder_box_is_disabled_with_the_reason_without_a_trusted_folder() {
+    // no folder open
+    let e = empty_vault();
+    let (code, out) = run_no_folder(&e, &format!("{SHOWN}{OPEN}{}", dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let f = quick(&e, "a.json")["folder"].clone();
+    assert_eq!((f["enabled"].as_bool(), f["checked"].as_bool(), f["reason"].as_str()), (Some(false), Some(false), Some("Open a folder to turn connections on for it.")), "{f}");
+    // a folder in Restricted Mode
+    let e = env_untrusted();
+    seed(&e, &[], &[]);
+    let (code, out) = run(&e, &format!("{SHOWN}{OPEN}{}", dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let f = quick(&e, "a.json")["folder"].clone();
+    assert_eq!((f["enabled"].as_bool(), f["checked"].as_bool(), f["reason"].as_str()), (Some(false), Some(false), Some("This folder is in Restricted Mode.")), "{f}");
+    // a trusted folder: checked by default
+    let e = empty_vault();
+    let (code, out) = run(&e, &format!("{SHOWN}{OPEN}{}", dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let f = quick(&e, "a.json")["folder"].clone();
+    assert_eq!((f["enabled"].as_bool(), f["checked"].as_bool()), (Some(true), Some(true)), "{f}");
+}
+
+#[test]
+fn add_key_on_a_locked_vault_unlocks_first() {
+    let e = empty_vault();
+    // the vault is locked: Save asks for the passphrase, and nothing is written before it
+    let s = format!(
+        "{SHOWN}{OPEN}{}key enter\nwait-for 5000 /quickInput/mode == \"secret\"\n{}{}wait-for 15000 /vault/counts/templates == 1\nsettle\n{}",
+        fill("stage-azure", ADDRESS, KEY),
+        dump(&e, "asking.json"),
+        answer_unlock(),
+        dump(&e, "saved.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    if !cfg!(windows) {
+        assert_eq!(state(&e, "asking.json")["vault"]["counts"]["templates"], 0, "nothing before the unlock");
+        assert_eq!(quick(&e, "asking.json")["key"]["filled"], true, "the form still holds its key while it waits");
+    }
+    assert_eq!(state(&e, "saved.json")["vault"]["quick"], Value::Null);
+    no_canary(&e, &out);
+}
+
+#[test]
+fn the_reads_switch_is_on_with_its_hint_and_off_saves_ask() {
+    let e = empty_vault();
+    let s = format!("{SHOWN}{}{OPEN}{}{}scroll-at /vault/quick/name/rect 400\nsettle\n{}", unlock(), fill("stage-azure", ADDRESS, KEY), dump(&e, "a.json"), painted(&e, "p.json"));
+    let s = format!("{s}key enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = quick(&e, "a.json");
+    assert_eq!((a["reads"]["on"].as_bool(), a["reads"]["hint"].as_str()), (Some(true), Some(READS_HINT)), "{a}");
+    assert!(painted_text(&e, "p.json").contains(READS_HINT), "the hint is painted: {}", painted_text(&e, "p.json"));
+    assert_eq!(connections_json(&e)["templates"][0]["environments"][0]["reads"], "allow");
+    // switched off: the template asks
+    let e = empty_vault();
+    let s = format!(
+        "{SHOWN}{}{OPEN}{}click-at /vault/quick/reads/rect\nsettle\n{}key enter\nwait-for 15000 /vault/counts/templates == 1\nsettle\n",
+        unlock(),
+        fill("stage-azure", ADDRESS, KEY),
+        dump(&e, "off.json")
+    )
+    .replace("key enter\nwait-for 15000 /vault/counts/templates == 1", "click-at /vault/quick/save/rect\nwait-for 15000 /vault/counts/templates == 1");
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(quick(&e, "off.json")["reads"]["on"], false);
+    assert_eq!(connections_json(&e)["templates"][0]["environments"][0]["reads"], "ask");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn change_key_replaces_the_key_and_never_shows_either() {
+    let e = env();
+    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"secret\"\n{}text {KEY_B}\nsettle\n{}{}key enter\nsettle\nwait 1500\n{}",
+        unlock(),
+        cmd("vault.changeKey", json!({"key": "t:stage-azure"})),
+        dump(&e, "asking.json"),
+        dump(&e, "typed.json"),
+        painted(&e, "p.json"),
+        dump(&e, "done.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let asking = state(&e, "asking.json");
+    assert_eq!(asking["quickInput"]["mode"], "secret");
+    assert_eq!(asking["quickInput"]["message"], "token for stage-azure/default", "the box is for the key alone");
+    let inst = &connections_json(&e)["instances"][0];
+    assert_eq!(inst["fields_set"]["token"]["len"], KEY_B.len(), "the new key replaced the old one: {inst}");
+    assert!(!vault_ids(&e).is_empty(), "the key is in the vault");
+    no_canary(&e, &out);
+}
+
+#[test]
+fn deleting_a_single_connection_removes_template_instance_key_and_switch_after_one_confirmation() {
+    let e = env();
+    quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+    let s = format!(
+        "{SHOWN}{}{PAINTED}{}wait-for 5000 /modal != null\nadvance 500\n{}key tab\nkey enter\nwait-for 15000 /vault/counts/templates == 0\nsettle\n{}",
+        unlock(),
+        cmd("vault.removeKey", json!({"key": "t:stage-azure"})),
+        dump(&e, "asking.json"),
+        dump(&e, "gone.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let asking = state(&e, "asking.json");
+    assert_eq!(asking["modal"]["message"], "Remove stage-azure?");
+    assert_eq!(asking["modal"]["buttons"], json!(["Remove", "Cancel"]));
+    assert_eq!(asking["modal"]["default"], "Cancel");
+    assert_eq!(asking["vault"]["counts"]["templates"], 1, "nothing is removed before the answer");
+    let gone = state(&e, "gone.json");
+    assert_eq!(gone["modal"], Value::Null, "one confirmation, no second question");
+    assert_eq!((gone["vault"]["counts"]["templates"].clone(), gone["vault"]["counts"]["instances"].clone()), (json!(0), json!(0)));
+    assert_eq!(gone["vault"]["folder"]["on"], json!([]), "the folder switch went with it");
+    let j = connections_json(&e);
+    assert!(j["templates"].as_array().is_none_or(|t| t.is_empty()) && j["instances"].as_array().is_none_or(|t| t.is_empty()), "{j}");
+    assert_eq!(vault_ids(&e), Vec::<String>::new(), "the key left the vault");
+    let folders = std::fs::read_to_string(vault_dir(&e).join("folders.json")).unwrap_or_default();
+    assert!(!folders.contains("stage-azure"), "{folders}");
+    no_canary(&e, &out);
+}
+
+/// A quick key and its folder switch in the files, written outside Ferrum (the copy holds
+/// nothing of them): what an editor, a script or an agent could have written.
+fn written_outside(e: &Env, templates: &[(Template, Instance)]) {
+    let dir = VaultDir::open(&e.cfg, &MemoryKeyStore::new()).expect("the vault directory");
+    let mut conns = dir.load_connections().expect("connections.json");
+    let mut folders = dir.load_folders().expect("folders.json");
+    for (t, i) in templates {
+        conns.add_template(t.clone()).expect("a template");
+        conns.upsert_instance(i.clone()).expect("an instance");
+        folders.set_on(&e.ws.to_string_lossy(), &t.name, true);
+    }
+    dir.save_connections(&conns).expect("connections.json");
+    dir.save_folders(&folders).expect("folders.json");
+}
+
+fn instance_of(name: &str) -> Instance {
+    let mut i = Instance::new(&Reference::new(name, None, "default").expect("a reference"));
+    i.fields_set.insert("token".into(), FieldInfo { len: 40, changed: "2026-12-06".into() });
+    i
+}
+
+#[test]
+fn the_review_dialog_names_a_quick_key_once() {
+    let e = empty_vault();
+    let quick = quick_template("evil-api", ADDRESS, Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    // a new connection that is NOT a quick key (a fixed header an agent would read): row by row
+    let mut sneaky = quick_template("sneaky", ADDRESS, Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    sneaky.fixed_headers.insert("X-Org".into(), "acme".into());
+    written_outside(&e, &[(quick, instance_of("evil-api")), (sneaky, instance_of("sneaky"))]);
+    let s = format!("{SHOWN}{}{PAINTED}cmd vault.confirmSettings\nwait-for 5000 /modal != null\nadvance 500\nsettle\n{}", unlock(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let texts: Vec<String> = a["modal"]["summary"]["details"].as_array().expect("the list").iter().map(|d| d["text"].as_str().unwrap_or_default().to_string()).collect();
+    let naming = texts.iter().filter(|t| t.contains("evil-api")).count();
+    assert_eq!(naming, 1, "the quick key is named once: {texts:#?}");
+    assert!(texts.iter().any(|t| t == "New connection evil-api"), "{texts:#?}");
+    assert!(texts.iter().any(|t| t.starts_with(ADDRESS) && t.contains("bearer token") && t.contains("reads without asking")), "{texts:#?}");
+    // every answer line stays: the connection is adopted or removed from the files; its switch is removed either way
+    for line in ["Confirm: adopted.", "Restore: removed from the files.", "Confirm: removed.", "Restore: removed."] {
+        assert!(texts.iter().any(|t| t == line), "{line}: {texts:#?}");
+    }
+    assert!(!texts.iter().any(|t| t.starts_with("evil-api: ") || t.starts_with("evil-api/")), "no row of its template or instance on its own: {texts:#?}");
+    // the connection with a header of its own is listed row by row, the header among them
+    assert!(texts.iter().filter(|t| t.starts_with("sneaky")).count() >= 2, "{texts:#?}");
+    assert!(texts.iter().any(|t| t.starts_with("sneaky: fixed headers")), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t == "New connection sneaky"), "{texts:#?}");
+}
+
+#[test]
+fn the_add_key_command_takes_no_arguments() {
+    // a key binding can open the form, never fill or send it: whatever the arguments say
+    let e = empty_vault();
+    let args = json!({"key": KEY, "name": "stage-azure", "address": ADDRESS, "text": KEY, "confirmed": true});
+    let s = format!("{SHOWN}{}{}wait-for 5000 /vault/quick/focus == \"name\"\nsettle\n{}wait 500\n{}", unlock(), cmd("vault.addKey", args), dump(&e, "a.json"), dump(&e, "b.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let q = quick(&e, "a.json");
+    assert_eq!((q["name"]["value"].as_str(), q["address"]["value"].as_str(), q["key"]["filled"].as_bool()), (Some(""), Some(""), Some(false)), "{q}");
+    assert_eq!(state(&e, "b.json")["vault"]["counts"]["templates"], 0, "nothing was sent");
+}
+
+/// Pictures of the form and the one-row display, only when `FERRUM_QUICK_SHOTS` names a
+/// directory (dark and light, 1x and 2x). A no-op otherwise.
+#[test]
+fn pictures_of_add_key_when_asked() {
+    let Some(dir) = std::env::var_os("FERRUM_QUICK_SHOTS").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (theme, slug) in [("Ferrum Dark", "dark"), ("Ferrum Light", "light")] {
+        for scale in ["1", "2"] {
+            let shot = |name: &str| format!("settle\nshot {}\n", dir.join(format!("{name}-{slug}-{scale}x.png")).display());
+            let go = |e: &Env, script: &str| {
+                settings(e, json!({"workbench.colorTheme": theme}));
+                let path = e.root.join("shots.txt");
+                std::fs::write(&path, script).unwrap();
+                let home = e.root.join("home");
+                std::fs::create_dir_all(&home).unwrap();
+                let o = std::process::Command::new(env!("CARGO_BIN_EXE_ferrum"))
+                    .args(["--size", "700x860", "--scale", scale, "--script"])
+                    .arg(&path)
+                    .arg(&e.ws)
+                    .env("FERRUM_CONFIG_DIR", &e.cfg)
+                    .env("FERRUM_STATE_DIR", e.root.join("state"))
+                    .env("FERRUM_LOG", "warn")
+                    .env("HOME", &home)
+                    .env("USERPROFILE", &home)
+                    .env("FERRUM_RENDERER", "software")
+                    .env("FERRUM_RASTER_THREADS", "1")
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            };
+            let e = empty_vault();
+            go(&e, &format!("{SHOWN}{}{OPEN}{}", unlock(), shot("1-form-empty")));
+            let e = empty_vault();
+            go(&e, &format!("{SHOWN}{}{OPEN}{}{}", unlock(), fill("stage-azure", ADDRESS, KEY), shot("2-form-filled")));
+            let e = empty_vault();
+            go(&e, &format!("{SHOWN}{}{OPEN}text {KEY}\n{}", unlock(), shot("3-form-key-moved")));
+            let e = env();
+            quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+            let toggle = cmd("vault.test.toggle", json!({"key": "t:stage-azure"}));
+            go(&e, &format!("{SHOWN}{}{PAINTED}{}{toggle}{}{}{}", unlock(), shot("4-one-row-collapsed"), shot("5-one-row-expanded"), cmd("vault.test.select", json!({"key": "t:stage-azure"})), shot("5b-one-row-selected")));
+            let e = env();
+            quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+            go(&e, &format!("{SHOWN}{}{PAINTED}{}wait-for 5000 /quickInput/mode == \"secret\"\ntext {KEY_B}\n{}", unlock(), cmd("vault.changeKey", json!({"key": "t:stage-azure"})), shot("6-change-key")));
+            let e = env();
+            quick_key(&e, "http://127.0.0.1:9", "stage-azure", KEY);
+            go(&e, &format!("{SHOWN}{}{PAINTED}{}wait-for 5000 /modal != null\nadvance 500\n{}", unlock(), cmd("vault.removeKey", json!({"key": "t:stage-azure"})), shot("7-remove")));
+            let e = env();
+            seed(&e, &[by_hand("stage-azure"), pair()], &[("stage-azure/stage", &[("token", "k1-aaaaaaaaaaaaaaaaaaaaaaaa")]), ("pair/live", &[("token", "k2-bbbbbbbbbbbbbbbbbbbbbbbb")]), ("pair/test", &[("token", "k3-cccccccccccccccccccccc")])]);
+            go(&e, &format!("{SHOWN}{}{PAINTED}{}", unlock(), shot("8-hand-made-one-row")));
+        }
+    }
+}

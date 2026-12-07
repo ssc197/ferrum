@@ -197,8 +197,10 @@ fn the_view_has_no_header_row_of_its_own() {
     let (code, out) = run(&e, &format!("{SHOWN}{unlocked}{PAINTED}{}", dump(&e, "b.json")));
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "b.json");
-    assert_eq!(t["rows"], 1, "{}", t["list"]);
-    assert_eq!((t["list"][0]["kind"].as_str(), t["list"][0]["label"].as_str()), (Some("Empty"), Some("No connections. Add a template with +.")));
+    // the hint and the Add key link are the two rows
+    assert_eq!(t["rows"], 2, "{}", t["list"]);
+    assert_eq!((t["list"][0]["kind"].as_str(), t["list"][0]["label"].as_str()), (Some("Empty"), Some("No keys yet.")));
+    assert_eq!((t["list"][1]["kind"].as_str(), t["list"][1]["label"].as_str()), (Some("Link"), Some("Add key")));
 }
 
 #[test]
@@ -288,15 +290,16 @@ fn the_shown_section_costs_zero_wakes_while_idle() {
 fn the_views_actions_sit_on_the_filter_row_and_refresh_reloads() {
     let e = env();
     seed_one_project(&e);
-    let s = format!("{SHOWN}{PAINTED}settle\n{}click-at /vault/tree/actions/1/rect\nsettle\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
+    let s = format!("{SHOWN}{PAINTED}settle\n{}click-at /vault/tree/actions/2/rect\nsettle\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     let acts = a["vault"]["tree"]["actions"].as_array().expect("the buttons were painted");
     let ids: Vec<&str> = acts.iter().map(|x| x["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "Add, Refresh and More");
+    // Add key is first, the + stays and is the template form
+    assert_eq!(ids, ["vault.addKey", "vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "Add key, Add, Refresh and More");
     let labels: Vec<&str> = acts.iter().map(|x| x["label"].as_str().unwrap()).collect();
-    assert_eq!(labels, ["Add Connection Template...", "Refresh", "More Actions..."]);
+    assert_eq!(labels, ["Add Key...", "Add a template with projects and environments...", "Refresh", "More Actions..."]);
     let view = a["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.vault").expect("the view");
     let list_top = rect_of(&view["state"]["listRect"])[1];
     for x in acts {
@@ -927,6 +930,7 @@ fn the_palette_has_exactly_the_vault_commands() {
     // Keys has no palette title: it needs a row to say whose keys (a row menu entry).
     let mut want: Vec<String> = [
         "Add Connection Template...",
+        "Add Key", // Add Key)
         "Add Connection Instance...",
         "Import Connection Keys...",
         "Test Connections",

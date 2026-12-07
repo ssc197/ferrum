@@ -41,6 +41,8 @@ pub enum CAct {
     ImportKeys,
     Test,
     ReplaceKeys,
+    /// A single connection's "Change key..." (the masked box alone).
+    ChangeKey,
     ShowLog,
     More,
 }
@@ -53,6 +55,7 @@ impl CAct {
             CAct::ImportKeys => "vault.importKeys",
             CAct::Test => "vault.test",
             CAct::ReplaceKeys => "vault.replaceKeys",
+            CAct::ChangeKey => "vault.changeKey",
             CAct::ShowLog => "vault.showLog",
             CAct::More => "",
         }
@@ -62,13 +65,16 @@ impl CAct {
 /// The "..." button (a menu, not a command run).
 pub const SECTION_MENU: &str = "vault.sectionMenu";
 
-/// The view's action buttons, left to right (on the filter row).
-const HEADER_ACTS: [(Icon, &str); 3] = [(Icon::Add, "vault.addTemplate"), (Icon::Refresh, "vault.refresh"), (Icon::Ellipsis, SECTION_MENU)];
+/// The view's action buttons, left to right (on the filter row): "Add key" first (a button with
+/// its words: the way in for a user who just wants a name, an address and a key), then the
+/// template form's +, Refresh and More.
+const HEADER_ACTS: [(Option<Icon>, &str); 4] = [(None, "vault.addKey"), (Some(Icon::Add), "vault.addTemplate"), (Some(Icon::Refresh), "vault.refresh"), (Some(Icon::Ellipsis), SECTION_MENU)];
 
 /// The "..." button's menu.
 pub fn section_menu() -> Vec<MenuEntry> {
     vec![
-        MenuEntry::item("Add Template...", "vault.addTemplate"),
+        MenuEntry::item("Add Key...", "vault.addKey"),
+        MenuEntry::item("Add Template with Projects...", "vault.addTemplate"),
         MenuEntry::Separator,
         MenuEntry::item("Clear Log", "vault.clearLog"),
         MenuEntry::Separator,
@@ -135,7 +141,10 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
     let Some(snap) = wb.agent.custom.vault.snap.as_deref() else { return Vec::new() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut out = if let Some(name) = key.strip_prefix("t:") {
-        let mut d = template_details(snap, name);
+        // a single connection's details are its expanded rows (tree.rs): only the lines about
+        // this window are here
+        let single = snap.connections.template(name).is_some_and(ferrum_vault::model::is_single);
+        let mut d = if single { Vec::new() } else { template_details(snap, name) };
         d.extend(reads_lines(snap, super::folder_key(wb).as_deref(), name));
         let state = super::actions::switch_state(wb);
         if state != super::actions::SwitchState::Enabled {
@@ -338,6 +347,11 @@ pub fn row_actions(kind: CKind) -> &'static [(CAct, &'static str, &'static str)]
             (CAct::Test, "vault.test", "Test All"),
             (CAct::More, "", "More Actions..."),
         ],
+        CKind::Key => &[
+            (CAct::ChangeKey, "vault.changeKey", "Change key..."),
+            (CAct::Test, "vault.test", "Test"),
+            (CAct::More, "", "More Actions..."),
+        ],
         CKind::Project => &[(CAct::Test, "vault.test", "Test"), (CAct::ReplaceKeys, "vault.replaceKeys", "Replace Keys..."), (CAct::More, "", "More Actions...")],
         CKind::Environment => &[
             (CAct::Test, "vault.test", "Test"),
@@ -354,7 +368,9 @@ fn tooltip_of(kind: Option<CKind>, h: &CHit) -> Option<&'static str> {
     match h {
         CHit::Act(_, a) => row_actions(kind?).iter().find(|(x, _, _)| x == a).map(|(_, _, t)| *t),
         CHit::HeaderAct(cmd) => Some(match *cmd {
-            "vault.addTemplate" => "Add Connection Template...",
+            "vault.addKey" => "Add Key...",
+            // (the + is the full form, so it says what is different)
+            "vault.addTemplate" => "Add a template with projects and environments...",
             "vault.refresh" => "Refresh",
             _ => "More Actions...",
         }),
@@ -388,6 +404,21 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
 /// inline action of the row (and the template's switch) is here too: nothing needs the
 /// mouse.
 pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &'static str)> {
+    // a single connection: its own few entries
+    if kind == CKind::Key {
+        let mut v = vec![("Change key...", "vault.changeKey"), ("Test", "vault.test"), ("Advanced...", "vault.edit"), ("", ""), ("Rename...", "vault.rename")];
+        v.push((if on { "Turn Off for This Folder" } else { "Turn On for This Folder..." }, "vault.turnOnForFolder"));
+        v.push(("", ""));
+        if previous {
+            v.push(("Restore Previous Keys", "vault.restorePrevious"));
+            v.push(("Forget Previous Keys", "vault.forgetPrevious"));
+        }
+        v.push(("Show Log", "vault.showLog"));
+        v.push(("Clear Log", "vault.clearLog"));
+        v.push(("", ""));
+        v.push(("Remove...", "vault.removeKey"));
+        return v;
+    }
     let (template, project, env) = (kind == CKind::Template, kind == CKind::Project, kind == CKind::Environment);
     if !(template || project || env) {
         return Vec::new();
@@ -435,10 +466,19 @@ pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &
 pub fn context_menu(wb: &Workbench, key: &str) -> Vec<MenuEntry> {
     let Some((kind, on)) = wb.agent.custom.vault.tree.cached().iter().find(|r| r.key == key).map(|r| (r.kind, r.on == Some(true))) else { return Vec::new() };
     let previous = wb.agent.custom.vault.snap.as_deref().is_some_and(|s| super::actions::refs_of(s, key).iter().any(|r| s.previous.contains(&r.to_string())));
+    let testable = kind != CKind::Key || key_testable(wb, key);
     menu_items(kind, previous, on)
         .into_iter()
+        .filter(|(_, c)| testable || *c != "vault.test")
         .map(|(label, cmd)| if cmd.is_empty() { MenuEntry::Separator } else { MenuEntry::with_args(label, cmd, json!({"key": key})) })
         .collect()
+}
+
+/// Has the single connection `key` (`t:<name>`) a test request? Without one Test has nothing to
+/// run, so its button is not shown (quick keys have none until a pasted command gives one).
+pub fn key_testable(wb: &Workbench, key: &str) -> bool {
+    let snap = wb.agent.custom.vault.snap.as_deref();
+    key.strip_prefix("t:").and_then(|n| snap.and_then(|s| s.connections.template(n))).is_some_and(|t| t.test.is_some())
 }
 
 /// The cached row `i` (of the last [`prepare`]).
@@ -527,6 +567,7 @@ fn act_glyph(sc: &mut Scene, act: CAct, r: Rect, c: Color) {
             sc.line(p(0.24, 0.0), p(0.24, 0.16), lw, c);
             sc.line(p(0.36, 0.0), p(0.36, 0.14), lw, c);
         }
+        CAct::ChangeKey => act_glyph(sc, CAct::ReplaceKeys, r, c),
         CAct::ShowLog => {
             // lines of text
             for y in [-0.26, -0.08, 0.1, 0.28] {
@@ -591,22 +632,38 @@ fn count(scene: &mut Scene, cx: &mut Cx, wb: &Workbench, (n, of): (u32, u32), ri
 
 /// The width the view's action buttons take at the right of the filter row.
 pub fn actions_width(m: &crate::workbench::Metrics) -> f32 {
-    m.px(22.0) * HEADER_ACTS.len() as f32 + m.px(4.0)
+    m.px(22.0) * (HEADER_ACTS.len() - 1) as f32 + add_key_width(m) + m.px(4.0)
+}
+
+/// The width of the "Add key" button.
+fn add_key_width(m: &crate::workbench::Metrics) -> f32 {
+    m.px(72.0)
 }
 
 /// Paint the view's action buttons (Add, Refresh, More) at the right end of `row`, a 20 px button in
 /// a 22 px target each; returns their hits and keeps their rects for the dump.
-pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, row: Rect, hover: Option<&CHit>) -> Vec<(Rect, CHit)> {
+pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, row: Rect, hover: Option<&CHit>) -> Vec<(Rect, CHit)> {
     let (m, th) = (wb.m, wb.theme.clone());
     let (hit_w, btn) = (m.px(22.0), m.px(20.0));
     let mut right = row.right();
     let mut hits = Vec::new();
     let mut acts = Vec::new();
     for (icon, cmd) in HEADER_ACTS.iter().rev() {
+        let label = tooltip_of(None, &CHit::HeaderAct(cmd)).unwrap_or("");
+        let hovered = hover == Some(&CHit::HeaderAct(cmd));
+        let Some(icon) = icon else {
+            // "Add key": a button with its words (no accent fill: the side bar's secondary button)
+            let w = add_key_width(&m);
+            let hb = Rect::new(right - w, row.y + (row.h - hit_w) * 0.5, w, hit_w);
+            super::form_view::secondary_button(scene, cx, &th, &m, hb.inset_xy(0.0, m.px(1.0)), "Add key", hovered, true);
+            acts.push((*cmd, label, hb));
+            hits.push((hb, CHit::HeaderAct(cmd)));
+            right -= w;
+            continue;
+        };
         let hb = Rect::new(right - hit_w, row.y + (row.h - hit_w) * 0.5, hit_w, hit_w);
         let b = Rect::new(hb.x + (hit_w - btn) * 0.5, hb.y + (hit_w - btn) * 0.5, btn, btn);
-        view_kit::icon_button(scene, &th, b, hover == Some(&CHit::HeaderAct(cmd)), |sc, r, c| icons::draw(sc, *icon, r, c));
-        let label = tooltip_of(None, &CHit::HeaderAct(cmd)).unwrap_or("");
+        view_kit::icon_button(scene, &th, b, hovered, |sc, r, c| icons::draw(sc, *icon, r, c));
         acts.push((*cmd, label, hb));
         hits.push((hb, CHit::HeaderAct(cmd)));
         right -= hit_w;
@@ -648,7 +705,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
                 hits.push((Rect::new(x - m.px(2.0), yy, w + m.px(4.0), row_h), hit));
             }
         }
-        CKind::Template | CKind::Project | CKind::Environment => {
+        CKind::Template | CKind::Key | CKind::Project | CKind::Environment => {
             let key = &r.key;
             let hovered = matches!(hover, Some(CHit::Row(k) | CHit::Twistie(k) | CHit::Act(k, _) | CHit::Switch(k)) if k == key);
             if selected {
@@ -672,7 +729,9 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             if hovered || selected {
                 // right to left: More, the template's switch, then the others
                 let (hit_w, icon_w) = (m.px(22.0), m.px(20.0));
-                for (act, _, _) in row_actions(r.kind).iter().rev() {
+                // (a single connection without a test request has no Test button)
+                let testable = r.kind != CKind::Key || key_testable(wb, key);
+                for (act, _, _) in row_actions(r.kind).iter().rev().filter(|(a, _, _)| testable || *a != CAct::Test) {
                     let hb = Rect::new(right - hit_w, yy + (row_h - hit_w) * 0.5, hit_w, hit_w);
                     let b = Rect::new(hb.x + (hit_w - icon_w) * 0.5, hb.y + (hit_w - icon_w) * 0.5, icon_w, icon_w);
                     let hit = CHit::Act(key.clone(), *act);
@@ -843,14 +902,15 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
             }
         }
         // the template's folder switch (a disabled one: the command gives the reason)
-        Key::Space if plain && kind == CKind::Template => {
+        Key::Space if plain && matches!(kind, CKind::Template | CKind::Key) => {
             super::actions::switch_clicked(wb, cx, &args);
         }
         Key::F(2) if plain && kind != CKind::Environment => {
             wb.run_command(cx, "vault.rename", &args);
         }
+        // a single connection's Delete is Remove (one question, everything of it goes)
         Key::Delete if plain => {
-            wb.run_command(cx, "vault.delete", &args);
+            wb.run_command(cx, if kind == CKind::Key { "vault.removeKey" } else { "vault.delete" }, &args);
         }
         Key::F(10) if mods == Modifiers::SHIFT => open_menu_at_row(wb, i, &k),
         Key::ContextMenu if plain => open_menu_at_row(wb, i, &k),
@@ -863,7 +923,7 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
 }
 
 fn key_kind(k: CKind) -> bool {
-    matches!(k, CKind::Template | CKind::Project | CKind::Environment)
+    matches!(k, CKind::Template | CKind::Key | CKind::Project | CKind::Environment)
 }
 
 /// The context menu of row `i` under its label (Shift+F10, the Menu key).

@@ -14,7 +14,7 @@ use crate::modal::{DetailRow, Modal, Summary, Tone};
 use crate::notify::Level;
 use crate::quick_input::QuickItem;
 use crate::workbench::Workbench;
-use ferrum_vault::model::{Instance, Reference, check_project_name, check_template_name, env_name_byte, key_in_name_box, looks_like_a_key, project_name_byte};
+use ferrum_vault::model::{Connections, Instance, Reference, check_project_name, check_template_name, env_name_byte, key_in_name_box, looks_like_a_key, project_name_byte};
 use ferrum_vault::seal::{self, Drift};
 use ferrum_vault::service::{Command, Failure, FailureCode, Outcome, Snapshot, VaultState};
 use ferrum_gfx::Cx;
@@ -117,7 +117,7 @@ pub fn refs_of(snap: &Snapshot, key: &str) -> Vec<Reference> {
 type Plan = Option<(String, String, Removal)>;
 
 /// What a confirmed Delete or Remove Keys sends.
-enum Removal {
+pub(super) enum Removal {
     Template(String),
     Instances(Vec<Reference>),
     Keys(Vec<Reference>),
@@ -207,7 +207,7 @@ fn shown(wb: &mut Workbench, _cx: &mut Cx, r: Result<Outcome, Failure>) {
 }
 
 /// Send what a confirmed removal sends; through the vault when a key goes with it.
-fn remove(wb: &mut Workbench, cx: &mut Cx, what: Removal) {
+pub(super) fn remove(wb: &mut Workbench, cx: &mut Cx, what: Removal) {
     let Some(snap) = st(wb).snap.clone() else { return };
     let keys = match &what {
         Removal::Template(t) => snap.connections.instances_of(t).any(|i| !i.fields_set.is_empty()),
@@ -511,13 +511,29 @@ type Make = Box<dyn Fn(&mut Workbench, Option<String>) -> Command>;
 /// `was → now`, then a line when its keys go. Returns the rows and each box with its row's
 /// hash.
 pub fn list_rows(drift: &[Drift], boxes: bool, answers: Answers) -> (Vec<DetailRow>, Vec<Tick>) {
+    list_rows_in(drift, boxes, answers, None)
+}
+
+/// [`list_rows`] where a connection added outside Ferrum that is exactly a quick key (`conns`: the
+/// files' model) is named ONCE: one head with where its key goes and how, then each answer line
+/// of the rows it stands for, unchanged. A new connection
+/// that is anything but a quick key (another field, a header, a limit, a label, a variable), a
+/// grant, or a row that changes an entry the copy holds is listed row by row as before.
+pub fn list_rows_in(drift: &[Drift], boxes: bool, answers: Answers, conns: Option<&Connections>) -> (Vec<DetailRow>, Vec<Tick>) {
     let mut order: Vec<&Drift> = drift.iter().collect();
     // By what a row changes, the most dangerous first (a stable sort: the
     // service's order inside a class); the rows with a box stay on top
     order.sort_by_key(|d| (!d.grants_access, danger(d), !d.changed));
+    let groups = conns.map(|c| quick_groups(&order, c)).unwrap_or_default();
     let mut rows = Vec::new();
     let mut ticks = Vec::new();
-    for d in order {
+    for (i, d) in order.iter().copied().enumerate() {
+        if let Some(g) = groups.iter().find(|g| g.members.contains(&i)) {
+            if g.members[0] == i {
+                emit_group(g, &order, boxes, answers, &mut rows, &mut ticks);
+            }
+            continue;
+        }
         let mut head = DetailRow::head(shown_text(&d.what), None);
         if boxes && d.grants_access {
             let b = Rc::new(Cell::new(false));
@@ -557,6 +573,100 @@ pub fn list_rows(drift: &[Drift], boxes: bool, answers: Answers) -> (Vec<DetailR
         rows.push(DetailRow::answer(restore, Tone::Normal));
     }
     (rows, ticks)
+}
+
+/// A connection added outside Ferrum that is a quick key, and the rows (indices into the sorted
+/// list) it stands for: its template's and instance's rows, then its folder switch row.
+struct QuickGroup {
+    name: String,
+    /// The summary line: where requests go, how the key is sent, whether reads ask.
+    summary: String,
+    /// The template's and instance's rows, in list order, then the switch row's.
+    members: Vec<usize>,
+    /// The switch row (also the last of `members`).
+    switch: Option<usize>,
+}
+
+/// The quick keys among the new connections of `order`. A template qualifies only when it IS what
+/// `model::quick_template` makes of its own name, address, auth and reads (so nothing else of it
+/// is hidden behind the head), its instance has no label, address or variable of its own, and every
+/// row of it is "not confirmed" (new): anything else is listed row by row.
+fn quick_groups(order: &[&Drift], conns: &Connections) -> Vec<QuickGroup> {
+    use ferrum_vault::model::{Auth, Reads, quick_template};
+    let mut out = Vec::new();
+    for t in &conns.templates {
+        if !ferrum_vault::model::is_single(t) {
+            continue;
+        }
+        let env = &t.environments[0];
+        let Ok(made) = quick_template(&t.name, &t.base_url, t.auth.clone(), env.reads == Reads::Allow) else { continue };
+        if made != *t {
+            continue;
+        }
+        let (t_pre, i_pre) = (format!("{}: ", t.name), format!("{}/", t.name));
+        let inst = conns.instances_of(&t.name).next();
+        if conns.instances_of(&t.name).count() > 1 || inst.is_some_and(|i| i.label.is_some() || i.base_url.is_some() || !i.vars.is_empty() || i.plain.keys().any(|k| !t.plain_fields().contains(&k.as_str()))) {
+            continue;
+        }
+        let mine: Vec<usize> = order.iter().enumerate().filter(|(_, d)| d.what.starts_with(&t_pre) || d.what.starts_with(&i_pre)).map(|(i, _)| i).collect();
+        let new = |i: &usize| {
+            let d = order[*i];
+            !d.changed && d.was == seal::NOT_CONFIRMED && !d.removes_keys && !d.grants_access
+        };
+        if !mine.iter().any(|i| order[*i].what.starts_with(&t_pre)) || !mine.iter().all(new) {
+            continue;
+        }
+        let end = format!(": {} switch", t.name);
+        let switch = order.iter().position(|d| d.what.starts_with("folder \"") && d.what.ends_with(&end) && !d.changed);
+        let sent = match &t.auth {
+            Auth::Bearer { .. } => "bearer token".to_string(),
+            Auth::Basic { username, .. } => match inst.and_then(|i| i.plain.get(username)) {
+                Some(u) => format!("Basic, user name {}", shown_text(u)),
+                None => "Basic".to_string(),
+            },
+            Auth::Header { header, .. } => format!("header {header}"),
+            Auth::Query { param, .. } => format!("query parameter {param}"),
+            Auth::None => "no key".to_string(),
+        };
+        let summary = format!("{} \u{b7} {} \u{b7} {}", shown_text(&t.base_url), sent, if env.reads == Reads::Allow { "reads without asking" } else { "reads ask first" });
+        let mut members = mine;
+        if let Some(s) = switch {
+            members.push(s);
+        }
+        members.sort_unstable();
+        out.push(QuickGroup { name: t.name.clone(), summary, members, switch });
+    }
+    out
+}
+
+/// One quick key's block: one head naming it, its summary, then the answer lines of the rows it
+/// stands for (the template's, then the folder switch's) exactly as the rows would have said them.
+fn emit_group(g: &QuickGroup, order: &[&Drift], boxes: bool, answers: Answers, rows: &mut Vec<DetailRow>, ticks: &mut Vec<Tick>) {
+    let mut head = DetailRow::head(format!("New connection {}", g.name), None);
+    if let Some(s) = g.switch.map(|i| order[i]).filter(|d| boxes && d.grants_access) {
+        let b = Rc::new(Cell::new(false));
+        ticks.push((s.hash.clone(), b.clone()));
+        head = head.with_check(b);
+    }
+    rows.push(head);
+    rows.push(DetailRow::line(g.summary.clone(), Tone::Normal));
+    let tell = |d: &Drift, rows: &mut Vec<DetailRow>| {
+        let (confirm, restore) = row_kind(d).answers(d);
+        if answers == Answers::Both {
+            rows.push(DetailRow::answer(confirm, Tone::Normal));
+        }
+        if answers != Answers::Confirm {
+            rows.push(DetailRow::answer(restore, Tone::Normal));
+        }
+    };
+    if let Some(d) = g.members.iter().filter(|i| Some(**i) != g.switch).map(|i| order[*i]).find(|d| d.what.starts_with(&format!("{}: ", g.name))) {
+        tell(d, rows);
+    }
+    if let Some(d) = g.switch.map(|i| order[i]) {
+        let place = d.what.strip_suffix(&format!(": {} switch", g.name)).unwrap_or("a folder");
+        rows.push(DetailRow::line(format!("{place}: agents in this folder {}", shown_text(&d.now)), Tone::Normal));
+        tell(d, rows);
+    }
 }
 
 /// Which answers a review list offers: its rows say what each one does.
@@ -896,7 +1006,7 @@ fn open_list(wb: &mut Workbench, origin: Origin, error: Option<String>) {
             return;
         }
     };
-    let (rows, boxes) = list_rows(&drift, answers == Answers::Confirm, answers);
+    let (rows, boxes) = list_rows_in(&drift, answers == Answers::Confirm, answers, Some(&snap.connections));
     let removes = drift.iter().any(|d| d.removes_keys);
     let mut s = Summary::new(error.into_iter().map(|e| (sentence(&e), Tone::Danger)).collect(), "", rows);
     s.expanded = true;

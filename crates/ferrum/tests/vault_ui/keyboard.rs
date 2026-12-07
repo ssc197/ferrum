@@ -270,7 +270,7 @@ fn every_action_has_a_label_and_a_22_px_target_in_compact_density() {
     assert_eq!(row(&e, "i.json", "i:catalogs/catalog/stage")["name"], "stage, not tested");
     assert_eq!(row(&e, "i.json", "i:catalogs/catalog/stage")["actions"].as_array().unwrap().len(), 4);
     let acts = tree(&e, "h.json")["actions"].as_array().expect("the view's actions").clone();
-    assert_eq!(acts.len(), 3, "the view's actions: Add, Refresh, More");
+    assert_eq!(acts.len(), 4, "the view's actions: Add key, Add, Refresh, More");
     for a in &acts {
         assert!(!a["label"].as_str().unwrap_or_default().is_empty(), "a label: {a}");
         let x = rect(&a["rect"]);

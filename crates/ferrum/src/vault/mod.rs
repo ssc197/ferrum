@@ -29,6 +29,7 @@ pub mod hub;
 pub mod import;
 pub mod instances;
 pub mod log;
+pub mod quick;
 pub mod sidebar;
 pub mod testing;
 pub mod tree;
@@ -94,6 +95,8 @@ pub struct VaultUi {
     /// `vault.focusFilter` asked for the filter box (taken at paint).
     pub focus_filter: bool,
     pub form: Option<forms::TemplateForm>,
+    /// The Add key form (`quick`); never open together with the template form.
+    pub quick: Option<quick::QuickForm>,
     /// The CA file digest reads of the template form (off the UI thread).
     pub ca_reader: forms::CaReader,
     /// The OpenAPI documents being read, and the last attach's `cut` of each template.
@@ -465,6 +468,7 @@ pub fn install(wb: &mut Workbench) {
     actions::register(wb);
     unlock::register(wb);
     forms::register(wb);
+    quick::register(wb);
     form_view::register(wb);
     instances::register(wb);
     testing::register(wb);
@@ -585,7 +589,7 @@ pub fn in_use(wb: &Workbench) -> InUse {
             || wb.modal.as_ref().is_some_and(vault_modal)
             || wb.modal_queue.iter().any(vault_modal)
             || wb.dialogs.pending_purpose().is_some_and(vault_purpose),
-        form: c.form.as_ref().is_some_and(|f| f.changed()),
+        form: c.form.as_ref().is_some_and(|f| f.changed()) || c.quick.as_ref().is_some_and(|q| q.changed()),
         import: c.import.stage == import::Stage::Applying,
         tests: testing::running(wb),
         save_test: c.save_tests > 0,
@@ -635,6 +639,10 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
     if st(wb).form.is_some() {
         form_view::blur(wb);
         st(wb).form = None;
+    }
+    // the Add key form too (its key is wiped as it drops)
+    if st(wb).quick.is_some() {
+        quick::close(wb);
     }
     st(wb).closing = false;
     cx.request_redraw();
@@ -774,6 +782,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "error": c.error,
         "tree": tree::dump(wb),
         "form": forms::dump(wb),
+        "quick": quick::dump(wb),
         "tests": testing::dump(wb),
         "import": import::dump(wb),
         "hub": hub::dump(wb),

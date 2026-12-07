@@ -692,7 +692,7 @@ pub fn paint(wb: &mut Workbench, scene: &mut Scene, cx: &mut Cx, area: Rect, foc
 }
 
 /// One line of text in `r`, cut with an ellipsis where it does not fit.
-fn text(scene: &mut Scene, cx: &mut Cx, t: &str, size: f32, col: ferrum_gfx::Color, r: Rect) {
+pub(super) fn text(scene: &mut Scene, cx: &mut Cx, t: &str, size: f32, col: ferrum_gfx::Color, r: Rect) {
     let l = view_kit::ellipsize(cx, t, FontId::UI, size, r.w.max(0.0), col);
     scene.push_clip(r);
     scene.draw_text_line(&l, Point::new(r.x, r.y), r.h);
@@ -711,7 +711,7 @@ fn boxed(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &Metrics
 
 /// A secondary button (no Ember fill).
 #[allow(clippy::too_many_arguments)]
-fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
+pub(super) fn secondary_button(scene: &mut Scene, cx: &mut Cx, th: &crate::theme::UiTheme, m: &Metrics, r: Rect, label: &str, hover: bool, enabled: bool) {
     let bg = if hover && enabled { th.button_secondary_hover_bg } else { th.button_secondary_bg };
     scene.fill_rounded(r, m.px(8.0), if enabled { bg } else { bg.fade(0.5) });
     let fg = th.button_secondary_fg;
@@ -767,6 +767,10 @@ pub(super) fn rect_of(wb: &Workbench, id: &str) -> Option<Rect> {
 /// The rect of the button `id` of the form `form`, when that form is open and was painted in
 /// this frame (a pick anchored at it follows it; None: the pick closes).
 pub(super) fn anchor_of(wb: &Workbench, form: u64, id: &str) -> Option<Rect> {
+    // (the Add key form's controls)
+    if let Some(r) = super::quick::anchor_of(wb, form, id) {
+        return Some(r);
+    }
     let v = &wb.agent.custom.vault.form_view;
     let open = wb.agent.custom.vault.form.as_ref().is_some_and(|f| f.id() == form);
     (open && v.form_id == Some(form) && v.painted == wb.frame_count).then(|| rect_of(wb, id)).flatten()
