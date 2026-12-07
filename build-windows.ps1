@@ -58,26 +58,18 @@ $ferrumFeatures = if ($GrammarsAsComponents) { "gpu" } else { "gpu,bundled-gramm
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
-# The wsl.exe steps below run `bash -l script`. Under wsl.exe a login shell starts with SHLVL=1, and a Debian/Ubuntu
-# ~/.bash_logout then runs `/usr/bin/clear_console -q`, which fails in WSL; the login shell's exit status becomes
-# that failure, so a script that ends with `exit 0` (or has `set -e`) reports 1 after it printed success. Handing
-# SHLVL=5 across (WSLENV `/u` = Windows to WSL) makes the logout file's `[ "$SHLVL" = 1 ]` false, whatever the file says.
-# Per process only: the previous values are put back by Restore-WslEnv, at the end of the packaging steps and by the trap.
-$script:SavedShlvl = $env:SHLVL
-$script:SavedWslenv = $env:WSLENV
-$script:WslEnvSet = $false
-function Set-WslEnv {
-    $env:SHLVL = "5"
-    $env:WSLENV = if ($script:SavedWslenv) { "SHLVL/u:" + $script:SavedWslenv } else { "SHLVL/u" }
-    $script:WslEnvSet = $true
+# The WSL steps run a script of this checkout through a NON-login bash. A login shell (`bash -l`) runs the user's
+# ~/.bash_logout on exit, and a Debian/Ubuntu one runs `/usr/bin/clear_console -q` when SHLVL is 1 (as it is under
+# wsl.exe), which fails in WSL; that failure becomes the shell's exit status, so a script that printed success reported
+# 1. Handing SHLVL=5 across with WSLENV was tried and did not hold in a real run, so nothing here depends on the
+# environment of the caller or on the logout file: no login shell, no logout file. `exec` makes the script's own
+# status the status of wsl.exe. The user's ~/.profile (PATH: ~/.local/bin, ~/.cargo/bin) and ~/.cargo/env are sourced
+# by hand, as a login shell would, so cargo and rustup are found as in the user's terminal. The -c string holds no
+# double quote: Windows PowerShell 5.1 would drop it on the way to wsl.exe. $0 is the script, the rest its arguments.
+function Invoke-WslScript([string]$script, [string[]]$scriptArgs) {
+    $prologue = '[ -f ~/.profile ] && . ~/.profile; [ -f ~/.cargo/env ] && . ~/.cargo/env; exec bash $0 $@'
+    wsl.exe --cd "$PSScriptRoot" -e bash -c $prologue $script @scriptArgs
 }
-function Restore-WslEnv {
-    if (-not $script:WslEnvSet) { return }
-    if ($null -eq $script:SavedShlvl) { Remove-Item Env:SHLVL -ErrorAction SilentlyContinue } else { $env:SHLVL = $script:SavedShlvl }
-    if ($null -eq $script:SavedWslenv) { Remove-Item Env:WSLENV -ErrorAction SilentlyContinue } else { $env:WSLENV = $script:SavedWslenv }
-    $script:WslEnvSet = $false
-}
-trap { Restore-WslEnv; break }
 
 # Every file under $srcDir into a new zip, with forward-slash entry names relative to $srcDir. Written with
 # System.IO.Compression: Windows PowerShell 5.1's Compress-Archive writes backslashes, which Python's zipfile and
@@ -231,21 +223,19 @@ if ($Package) {
         throw "-Package needs WSL: the components (the Linux server) are built there with scripts/release-components.sh. Install WSL, or build without -Package."
     }
     $manifest = Join-Path $PSScriptRoot "dist\components\components.tsv"
-    Set-WslEnv   # see Set-WslEnv: the login shells of the wsl.exe steps must not run the user's logout file's failing command
     Step "building the components and their manifest in WSL (scripts/release-components.sh)"
-    # No `bash -c '...'` string and no embedded quotes: --cd takes the Windows checkout path as one
-    # argument (spaces are fine on Windows PowerShell 5.1), and `bash -l` is a login shell, so
-    # cargo and rustup are on PATH as in the user's terminal.
+    # Invoke-WslScript: --cd takes the Windows checkout path as one argument (spaces are fine on Windows
+    # PowerShell 5.1); cargo and rustup are on PATH as in the user's terminal.
     # --no-grammars --no-zip: the Linux script writes no grammar line and no zip; the four grammar .dll, their
     # lines and the offline zip are made below, so no id is in the manifest twice and the zip holds the DLLs.
-    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/release-components.sh --out dist/components --target windows-x86_64 --no-grammars --no-zip
+    Invoke-WslScript "scripts/release-components.sh" @("--out", "dist/components", "--target", "windows-x86_64", "--no-grammars", "--no-zip")
     if ($LASTEXITCODE -ne 0) { throw "scripts/release-components.sh failed in WSL (see its output above)" }
     if (-not (Test-Path $manifest) -or (Get-Item $manifest).Length -eq 0) { throw "no component list: $manifest is missing or empty" }
     if (Test-Path (Join-Path $PSScriptRoot "dist\components\.incomplete")) { throw "dist\components is marked .incomplete: it is not a release" }
     # The licence notices of the grammar crates and the Rust standard library, beside the DLLs and in the components zip
     # (release-components.sh writes them only when it builds the grammars itself, which it does not here).
     $grammarNotices = Join-Path $PSScriptRoot "dist\components\ferrum-grammars-NOTICES.txt"
-    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/third-party-notices.sh --grammars --out dist/components/ferrum-grammars-NOTICES.txt
+    Invoke-WslScript "scripts/third-party-notices.sh" @("--grammars", "--out", "dist/components/ferrum-grammars-NOTICES.txt")
     if ($LASTEXITCODE -ne 0) { throw "scripts/third-party-notices.sh --grammars failed in WSL (see its output above)" }
     if (-not (Test-Path -LiteralPath $grammarNotices) -or (Get-Item -LiteralPath $grammarNotices).Length -eq 0) { throw "no $grammarNotices" }
     # ---- the grammar groups: four DLLs, built here (Linux builds the .so in release-components.sh) ----------
@@ -345,13 +335,12 @@ if ($Package) {
     # The licences, per component: the font in dist\components is the font whose five licence files go beside it, the
     # server's and the grammars' crates pass the licence check (WSL: it needs cargo).
     Step "checking the licences of the components (scripts/check-licenses.sh --components)"
-    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/check-licenses.sh --components dist/components
+    Invoke-WslScript "scripts/check-licenses.sh" @("--components", "dist/components")
     if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh --components dist/components failed in WSL (see its output above)" }
     # ... and THIRD-PARTY-NOTICES.txt (committed, copied into the zip and the MSI) is what the script writes today.
     Step "checking the licences of every crate and THIRD-PARTY-NOTICES.txt (scripts/check-licenses.sh)"
-    wsl.exe --cd "$PSScriptRoot" -e bash -l scripts/check-licenses.sh
+    Invoke-WslScript "scripts/check-licenses.sh" @()
     if ($LASTEXITCODE -ne 0) { throw "scripts/check-licenses.sh failed in WSL (see its output above)" }
-    Restore-WslEnv   # the last wsl.exe step
     try {
         $env:FERRUM_COMPONENTS_MANIFEST = (Resolve-Path $manifest).ProviderPath
         # No bundled symbols font: it is the component `symbols-font`, installed beside the exe by the
@@ -556,24 +545,41 @@ if ($Package) {
     if (@($entries | Where-Object { $_.StartsWith("SymbolsNerdFont-") }).Count -ne 0) { throw "the font's licences must sit with the font (components/symbols-font/), not at the zip's root" }
     Write-Host ("zip: {0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
 
-    # wix on PATH, else a local copy under this checkout's tools\ (never part of the mirror: sync-to-windows.sh leaves
-    # tools\ alone): tools\wix.exe, tools\wix5\wix.exe, then any tools\wix*\wix.exe. Nothing is installed or put on PATH.
-    $wixExe = $null; $wixHow = $null
+    # A WiX 5 (or older) `wix` on PATH, else a local copy under this checkout's tools\ (never part of the mirror:
+    # sync-to-windows.sh leaves tools\ alone): tools\wix5\wix.exe, any tools\wix*\wix.exe, then tools\wix.exe. Each
+    # candidate is asked for its --version and the first with major version 5 or lower is used: WiX 6 and 7 are under the
+    # Open Source Maintenance Fee, and v7 refuses to run until its EULA is accepted (error WIX7015). Accepting it is the
+    # a decision for the maintainer, so it is never done here: no EULA flag, no acceptance variable, and a v6+ copy alone means no MSI.
+    # Nothing is installed or put on PATH.
+    $wixExe = $null; $wixHow = $null; $wixVersion = $null; $wixSkipped = @()
+    $toolsDir = Join-Path $PSScriptRoot "tools"
+    $cands = @()
     $wixCmd = Get-Command wix -ErrorAction SilentlyContinue
-    if ($wixCmd) { $wixExe = $wixCmd.Source; $wixHow = "on PATH" }
-    else {
-        $toolsDir = Join-Path $PSScriptRoot "tools"
-        $cands = @((Join-Path $toolsDir "wix.exe"), (Join-Path $toolsDir "wix5\wix.exe"))
-        if (Test-Path -LiteralPath $toolsDir) {
-            $cands += @(Get-ChildItem -LiteralPath $toolsDir -Directory -Filter "wix*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "wix.exe" })
-        }
-        foreach ($c in $cands) { if (Test-Path -LiteralPath $c) { $wixExe = $c; $wixHow = "local copy under tools\"; break } }
+    if ($wixCmd) { $cands += [pscustomobject]@{ Path = $wixCmd.Source; How = "on PATH" } }
+    $local = @((Join-Path $toolsDir "wix5\wix.exe"))
+    if (Test-Path -LiteralPath $toolsDir) {
+        $local += @(Get-ChildItem -LiteralPath $toolsDir -Directory -Filter "wix*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "wix.exe" })
+    }
+    $local += @((Join-Path $toolsDir "wix.exe"))
+    foreach ($l in $local) { $cands += [pscustomobject]@{ Path = $l; How = "local copy under tools\" } }
+    $seenWix = @{}
+    foreach ($c in $cands) {
+        if (-not (Test-Path -LiteralPath $c.Path)) { continue }
+        $key = ([string]$c.Path).ToLowerInvariant()
+        if ($seenWix.ContainsKey($key)) { continue }
+        $seenWix[$key] = $true
+        $ver = $null
+        try { $ver = (& $c.Path --version 2>&1 | Out-String).Trim() } catch { $ver = $null }
+        if ($ver -match '^(\d+)\.(\d+)') {
+            if ([int]$Matches[1] -le 5) { $wixExe = $c.Path; $wixHow = $c.How; $wixVersion = $ver; break }
+            $wixSkipped += "$($c.Path) is WiX $ver"
+        } else { $wixSkipped += "$($c.Path) gave no version (--version printed: $ver)" }
     }
     if ($wixExe) {
         # `wix` below is this one, whether it is on PATH or the copy under tools\ (a function shadows PATH for this process only)
         $script:WixExe = $wixExe
         function wix { & $script:WixExe @args }
-        Step "MSI (WiX: $wixExe, $wixHow)"
+        Step "MSI (WiX ${wixVersion}: $wixExe, $wixHow)"
         $msi = Join-Path $dist "Ferrum-$Version-x64$nameSuffix.msi"
         Remove-Item -Force $msi -ErrorAction SilentlyContinue
         $wixArgs = @("-d", "BinDir=$bin", "-d", "Version=$Version")
@@ -584,7 +590,11 @@ if ($Package) {
         Remove-Item -Force (Join-Path $dist "Ferrum-$Version-x64$nameSuffix.wixpdb") -ErrorAction SilentlyContinue
         Write-Host ("msi: {0} ({1:N1} MB)" -f $msi, ((Get-Item $msi).Length / 1MB))
     } else {
-        Write-Warning "WiX not found (not on PATH, and no wix.exe under tools\): skipping the MSI. User-level install: dotnet tool install --global wix --version 5.0.2"
+        if ($wixSkipped.Count -gt 0) {
+            Write-Warning ("skipping the MSI: no WiX 5 or older found. " + ($wixSkipped -join "; ") + ". WiX 6 and 7 need their Open Source Maintenance Fee EULA accepted (https://wixtoolset.org/osmf/), which this script never does. To get the MSI, provide WiX 5: put wix.exe 5.x at tools\wix5\wix.exe (dotnet tool install --tool-path tools\wix5 wix --version 5.0.2) or install it user-level (dotnet tool install --global wix --version 5.0.2).")
+        } else {
+            Write-Warning "WiX not found (not on PATH, and no wix.exe under tools\): skipping the MSI. User-level install: dotnet tool install --global wix --version 5.0.2"
+        }
     }
     Remove-Item -Recurse -Force $bin
 }
