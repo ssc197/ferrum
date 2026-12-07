@@ -389,6 +389,84 @@ fn the_relay_stops_when_told() {
     t.e.finish();
 }
 
+fn relay_threads(pid: u32) -> Vec<String> {
+    thread_names(pid).into_iter().filter(|n| n.starts_with("vault-relay")).collect()
+}
+
+fn wait_threads(pid: u32, want: &[&str], what: &str) {
+    let end = Instant::now() + SECS;
+    loop {
+        let now = relay_threads(pid);
+        if now.iter().map(String::as_str).eq(want.iter().copied()) {
+            return;
+        }
+        assert!(Instant::now() < end, "{what}: relay threads {now:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The editor drops streams after reading a little of a large
+/// upload (as the endpoint does when it answers `413`): each connection's threads end and
+/// its queue is freed; nothing is left after `listen(false)` either.
+#[test]
+fn a_dropped_stream_frees_its_relay_threads() {
+    let t = setup(&[], None);
+    let rx = t.e.conn.vault_relay_accept(t.e.waker.clone());
+    let port = listen(&t, true).port.unwrap();
+    let pid = t.e.info.pid;
+    let mut writers = Vec::new();
+    for _ in 0..3 {
+        let agent = connect(port);
+        let mut w = agent.try_clone().unwrap();
+        writers.push(std::thread::spawn(move || {
+            let chunk = vec![9u8; 64 * 1024];
+            for _ in 0..64 {
+                if w.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+            drop(agent);
+        }));
+        let mut s = next_stream(&rx);
+        read_n(&mut s, 100);
+        // more than two windows are on their way
+        std::thread::sleep(Duration::from_millis(200));
+        drop(s);
+    }
+    wait_threads(pid, &["vault-relay-acc"], "after 3 dropped streams");
+    for w in writers {
+        w.join().unwrap();
+    }
+    assert_eq!(listen(&t, false).port, None);
+    wait_threads(pid, &[], "after listen(false)");
+    t.e.finish();
+}
+
+/// The agent half-closes first: the editor reads to EOF while
+/// the channel lives on, and its answer still reaches the agent.
+#[test]
+fn the_agent_s_half_close_reaches_the_editor_and_the_answer_still_flows() {
+    let t = setup(&[], None);
+    let rx = t.e.conn.vault_relay_accept(t.e.waker.clone());
+    let port = listen(&t, true).port.unwrap();
+    let mut agent = connect(port);
+    agent.write_all(b"request").unwrap();
+    agent.shutdown(Shutdown::Write).unwrap();
+    let mut s = next_stream(&rx);
+    s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut got = Vec::new();
+    s.read_to_end(&mut got).expect("the agent's EOF reaches the editor");
+    assert_eq!(got, b"request");
+    assert!(s.gone().is_none(), "the channel lives on");
+    s.write_all(b"answer").unwrap();
+    s.shutdown_write();
+    let mut back = Vec::new();
+    agent.read_to_end(&mut back).unwrap();
+    assert_eq!(back, b"answer");
+    drop(s);
+    t.e.finish();
+}
+
 // ---- the launch guard ----------------------------------------------------------------------
 
 /// A 43-character token holding a leak-oracle word.
@@ -487,6 +565,27 @@ fn an_inherited_variable_on_the_remote_host_never_reaches_the_agent() {
     let own = url(port, "zq7own");
     assert_eq!(spawn_env(&t, var(own.clone()), &own), "has=yes same=yes lower=0 mark=fromprofile", "the request's own value only");
     assert!(t.home.join(".profile").exists());
+    t.e.finish();
+}
+
+/// No spelling of the variable, from the server's own
+/// environment or the login environment, reaches any child of the server: an agent (`lower=`
+/// now bites), a terminal.
+#[test]
+fn no_spelling_of_the_variable_is_inherited_by_any_child() {
+    let stale = url(1, "zq7stale");
+    let profile = format!("export Ferrum_Vault_Url='{stale}'\nexport FERRUM_LOGIN_MARK=fromprofile\n");
+    let t = setup(&[("ferrum_vault_url", &stale), ("FERRUM_VAULT_URL", &stale)], Some(&profile));
+    t.e.wait("login env", 30, || {
+        let id = t.e.conn.next_id();
+        match t.e.conn.call_blocking(id, Msg::EnvQuery(EnvQuery { id }), Duration::from_secs(5)) {
+            Msg::EnvInfo(i) if i.login_env_error.as_deref() != Some("pending") => Some(()),
+            _ => None,
+        }
+    });
+    assert_eq!(spawn_env(&t, vec![], &stale), "has= same= lower=0 mark=fromprofile");
+    // a terminal of the server: no spelling at all (exit 0 only when none)
+    t.e.sh("test \"$(env | grep -ci '^ferrum_vault_url=')\" = 0 && test \"$FERRUM_LOGIN_MARK\" = fromprofile");
     t.e.finish();
 }
 

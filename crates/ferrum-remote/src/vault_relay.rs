@@ -27,6 +27,7 @@
 use crate::Waker;
 use crate::conn::{Conn, Connection, Sink, lock};
 use ferrum_remote_proto::Link;
+use ferrum_remote_proto::frame::{DEFAULT_WINDOW, MAX_FRAME_PAYLOAD};
 use ferrum_remote_proto::msg::{self, Msg, code};
 use ferrum_remote_proto::version::CAP_VAULT_RELAY;
 use ferrum_remote_proto::wire::Opaque;
@@ -117,7 +118,7 @@ impl Conn {
         };
         let st = Arc::new(St { m: Mutex::new(Q::default()), cv: Condvar::new(), link: link.clone(), chan, conn: Connection { inner: self.clone() }, closed: AtomicBool::new(false) });
         lock(&self.sinks).insert(chan, st.clone());
-        let stream = VaultRelayStream { st: st.clone(), cur: Vec::new(), pos: 0, owed: 0, read_timeout: None };
+        let stream = VaultRelayStream { st: st.clone(), cur: Vec::new(), pos: 0, read_timeout: None };
         if tx.send(stream).is_err() {
             // the receiver is gone: the stream's drop closed the channel
             *lock(&self.relay_accept) = None;
@@ -132,10 +133,21 @@ fn refuse(link: &Link, chan: u32) {
     link.forget(chan);
 }
 
+/// Most bytes a stream holds unread (the chunks queued and the one being read): the window
+/// the link gave the server, plus one frame (a sender may start a frame while any credit is
+/// left). An honest server never passes it; one that does gets the
+/// stream closed (the link's reader does not check a peer's
+/// credit, so the relay stream bounds its own queue).
+pub const MAX_HELD: usize = DEFAULT_WINDOW as usize + MAX_FRAME_PAYLOAD;
+
 #[derive(Default)]
 struct Q {
     /// Chunks received and not read yet, each with the credit it holds.
     data: VecDeque<(Vec<u8>, u32)>,
+    /// The credit of all of `data` and of the chunk the stream is reading.
+    held: usize,
+    /// Credit of the chunk the stream is reading, returned once it has been read completely.
+    owed: u32,
     /// The server's side ended (its socket's EOF): reads return 0 after the data.
     eof: bool,
     /// The channel or the connection ended (why).
@@ -155,15 +167,43 @@ struct St {
 }
 
 impl St {
-    fn close(&self) {
+    /// Give back the credit of `n` bytes (before the channel is forgotten: after it, the
+    /// link no longer grants any).
+    fn consume(&self, mut n: usize) {
+        while n > 0 {
+            let part = u32::try_from(n).unwrap_or(u32::MAX);
+            self.link.consumed(self.chan, part);
+            n = n.saturating_sub(part as usize);
+        }
+    }
+
+    /// The credit of the chunk just read completely.
+    fn give_back(&self) {
+        let mut q = lock(&self.m);
+        let owed = std::mem::take(&mut q.owed);
+        q.held = q.held.saturating_sub(owed as usize);
+        if !self.closed.load(Ordering::SeqCst) {
+            self.consume(owed as usize);
+        }
+    }
+
+    /// End the channel from this side (`send_close`: tell the server; not when the server
+    /// ended it). Every unread chunk's credit, and the reading chunk's, goes back first, so the
+    /// server's queue drains whatever its side does.
+    fn close(&self, send_close: bool) {
+        let mut q = lock(&self.m);
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.link.send(self.chan, &Msg::Close(msg::Close {}));
-        self.conn.unregister(self.chan);
-        let mut q = lock(&self.m);
         q.data.clear();
+        let back = std::mem::take(&mut q.held);
+        q.owed = 0;
+        self.consume(back);
         drop(q);
+        if send_close {
+            self.link.send(self.chan, &Msg::Close(msg::Close {}));
+        }
+        self.conn.unregister(self.chan);
         self.cv.notify_all();
     }
 }
@@ -172,10 +212,18 @@ impl Sink for St {
     fn deliver(&self, link: &Link, chan: u32, m: Msg, size: u32) {
         let mut q = lock(&self.m);
         let mut give_back = size;
+        let mut over = false;
         match m {
             Msg::VaultRelayData(d) if !self.closed.load(Ordering::SeqCst) => {
                 q.data.push_back((d.data.0, size));
+                q.held = q.held.saturating_add(size as usize);
                 give_back = 0;
+                if q.held > MAX_HELD {
+                    over = true;
+                    if q.gone.is_none() {
+                        q.gone = Some("the server sent more than its window; the relayed connection was closed".into());
+                    }
+                }
             }
             Msg::VaultRelayEof(_) => q.eof = true,
             Msg::ChannelError(e) if q.gone.is_none() => q.gone = Some(e.message),
@@ -187,9 +235,11 @@ impl Sink for St {
         if give_back > 0 {
             link.consumed(chan, give_back);
         }
-        if ended && !self.closed.swap(true, Ordering::SeqCst) {
-            // the server ended the channel: nothing to send back, only forget it
-            self.conn.unregister(chan);
+        if over {
+            self.close(true);
+        } else if ended {
+            // the server ended the channel: nothing to send back
+            self.close(false);
         }
         self.cv.notify_all();
     }
@@ -207,13 +257,11 @@ impl Sink for St {
 /// One connection accepted by the server's relay: its bytes both ways. `read` blocks (up to
 /// the read timeout, then `TimedOut`) and returns 0 once the server's side ended; `write`
 /// fails with `BrokenPipe` once the channel ended. Dropping it closes the channel (the
-/// server closes the socket).
+/// server closes the socket), giving back the credit of whatever was not read.
 pub struct VaultRelayStream {
     st: Arc<St>,
     cur: Vec<u8>,
     pos: usize,
-    /// Credit of the current chunk, returned once it has been read completely.
-    owed: u32,
     read_timeout: Option<Duration>,
 }
 
@@ -231,7 +279,7 @@ pub struct VaultRelayCloser {
 
 impl VaultRelayCloser {
     pub fn close(&self) {
-        self.st.close();
+        self.st.close(true);
     }
 }
 
@@ -261,13 +309,6 @@ impl VaultRelayStream {
     pub fn gone(&self) -> Option<String> {
         lock(&self.st.m).gone.clone()
     }
-
-    fn give_back(&mut self) {
-        let owed = std::mem::take(&mut self.owed);
-        if owed > 0 && !self.st.closed.load(Ordering::SeqCst) {
-            self.st.link.consumed(self.st.chan, owed);
-        }
-    }
 }
 
 impl io::Read for VaultRelayStream {
@@ -276,7 +317,7 @@ impl io::Read for VaultRelayStream {
             return Ok(0);
         }
         if self.pos >= self.cur.len() {
-            self.give_back();
+            self.st.give_back();
             let end = self.read_timeout.and_then(|d| Instant::now().checked_add(d));
             let mut q = lock(&self.st.m);
             loop {
@@ -286,7 +327,7 @@ impl io::Read for VaultRelayStream {
                 if let Some((b, size)) = q.data.pop_front() {
                     self.cur = b;
                     self.pos = 0;
-                    self.owed = size;
+                    q.owed = size;
                     break;
                 }
                 if q.eof || q.gone.is_some() {
@@ -311,7 +352,7 @@ impl io::Read for VaultRelayStream {
         }
         self.pos = self.pos.saturating_add(n);
         if self.pos >= self.cur.len() {
-            self.give_back();
+            self.st.give_back();
         }
         Ok(n)
     }
@@ -344,10 +385,10 @@ impl io::Write for VaultRelayStream {
 
 impl Drop for VaultRelayStream {
     fn drop(&mut self) {
-        self.give_back();
-        self.st.close();
+        self.st.close(true);
     }
 }
+
 
 /// A server error code for a refused relay request (an older server: `UNSUPPORTED`).
 pub fn is_unsupported(m: &Msg) -> bool {
@@ -408,6 +449,73 @@ mod tests {
         // a channel of the client's own id space is never taken for one
         server.send(3, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
         assert!(lock(&conn.inner.sinks).is_empty());
+    }
+
+    /// A stream dropped with more than a window unread gives
+    /// back the credit of every chunk it did not read, so the server's queue drains (and its
+    /// sender, blocked on a full window, is not left waiting for ever).
+    #[test]
+    fn a_dropped_stream_gives_back_the_credit_of_what_it_did_not_read() {
+        let (conn, server, _rx) = pair();
+        let streams = conn.vault_relay_accept(Arc::new(|| {}));
+        let chan = SERVER_CHAN_BIT | 3;
+        server.send(chan, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}));
+        for _ in 0..96 {
+            server.send(chan, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(vec![1u8; CHUNK]) }));
+        }
+        let mut s = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut b = [0u8; 100];
+        s.read_exact(&mut b).unwrap();
+        // the window is full: the server holds the rest
+        let end = Instant::now() + Duration::from_secs(10);
+        while lock(&s.st.m).data.len() < 20 {
+            assert!(Instant::now() < end, "the window fills");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server.queued(chan) > 0);
+        drop(s);
+        let end = Instant::now() + Duration::from_secs(10);
+        while server.queued(chan) > 0 {
+            assert!(Instant::now() < end, "the server's queue drains once the stream is dropped ({} bytes left)", server.queued(chan));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A server that sends past the window it was given gets the
+    /// stream closed; what it queues here stays bounded.
+    #[test]
+    fn a_server_past_its_window_gets_the_stream_closed() {
+        use ferrum_remote_proto::frame::{FLAG_FIN, KIND_DATA, PREAMBLE, frame};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut raw, _) = l.accept().unwrap();
+        let conn = Connection::over_stream(c.try_clone().unwrap(), c, Arc::new(|| {}), "t").unwrap();
+        let streams = conn.vault_relay_accept(Arc::new(|| {}));
+        // the hostile server: no credit is ever looked at
+        let mut d = raw.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while matches!(d.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let chan = SERVER_CHAN_BIT | 5;
+        raw.write_all(&PREAMBLE).unwrap();
+        raw.write_all(&frame(chan, KIND_DATA, FLAG_FIN, &Msg::OpenVaultRelay(msg::OpenVaultRelay {}).encode())).unwrap();
+        let s = streams.recv_timeout(Duration::from_secs(10)).unwrap();
+        let chunk = Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(vec![2u8; 60 * 1024]) }).encode();
+        for _ in 0..48 {
+            if raw.write_all(&frame(chan, KIND_DATA, FLAG_FIN, &chunk)).is_err() {
+                break;
+            }
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while s.gone().is_none() {
+            assert!(Instant::now() < end, "the stream is closed when the server passes its window");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let q = lock(&s.st.m);
+        let held: usize = q.data.iter().map(|(b, _)| b.len()).sum();
+        assert!(held <= MAX_HELD, "{held} bytes held");
     }
 
     /// Bytes both ways, the server's EOF, this side's EOF, the read deadline and the close.

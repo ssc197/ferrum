@@ -35,8 +35,14 @@
 //! self-connect wake `accept` (its thread drops the listening socket at once), and every
 //! relayed socket is shut down both ways.
 //!
-//! No panic site (the server's release builds abort on a panic in some profiles): the module
-//! denies `unwrap`, `expect`, indexing, `panic!` and unchecked arithmetic outside tests.
+//! No panic site: the server unwinds (`release-server` is `panic = "unwind"`, and its channel
+//! workers and control thread rely on `catch_unwind`), but a panic on a relay thread would leak
+//! its slot. The module denies `unwrap`, `expect`, indexing, `panic!` and unchecked arithmetic
+//! outside tests.
+//!
+//! **A channel's end frees everything**: its unsent queue is
+//! dropped and `vault-relay-in`, if blocked on a full window, wakes and ends
+//! ([`Link::end_channel`]); the editor need not read or give credit back.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic, clippy::arithmetic_side_effects))]
 
@@ -70,6 +76,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Counts {
     other: AtomicU64,
+    /// `vault-relay-in` threads running (one per relayed connection until its end).
+    readers: AtomicU64,
     unknown: AtomicU64,
     busy: AtomicU64,
 }
@@ -119,6 +127,12 @@ impl Relay {
     /// Vault address of a spawn request only for this port.
     pub fn port(&self) -> Option<u16> {
         lock(&self.on).as_ref().map(|l| l.addr.port())
+    }
+
+    /// `vault-relay-in` threads running (tests).
+    #[cfg(test)]
+    pub fn readers(&self) -> u64 {
+        self.n.readers.load(Ordering::SeqCst)
     }
 
     /// Test hook (in-process tests): the caller's user as given; `Owner::Me` is ignored.
@@ -290,9 +304,14 @@ impl Accept {
             end(&self.host, &self.link, &self.conns, chan, &c, &rx, "link closed");
             return;
         }
-        let (link, c2) = (self.link.clone(), c.clone());
-        let reader = std::thread::Builder::new().name("vault-relay-in".into()).spawn(move || socket_to_link(r, &link, chan, &c2));
+        let (link, c2, n) = (self.link.clone(), c.clone(), self.n.clone());
+        add(&n.readers);
+        let reader = std::thread::Builder::new().name("vault-relay-in".into()).spawn(move || {
+            socket_to_link(r, &link, chan, &c2);
+            n.readers.fetch_sub(1, Ordering::SeqCst);
+        });
         if reader.is_err() {
+            self.n.readers.fetch_sub(1, Ordering::SeqCst);
             end(&self.host, &self.link, &self.conns, chan, &c, &rx, "no thread");
             return;
         }
@@ -399,8 +418,8 @@ fn end(host: &Arc<Host>, link: &Link, conns: &Conns, chan: u32, c: &Conn, rx: &R
             link.consumed(chan, size);
         }
     }
-    link.send(chan, &Msg::Closed(msg::Closed { reason: reason.to_string() }));
-    link.forget(chan);
+    // the unsent queue is dropped, a blocked `vault-relay-in` wakes, `Closed` goes last
+    link.end_channel(chan, &Msg::Closed(msg::Closed { reason: reason.to_string() }));
 }
 
 #[cfg(test)]
@@ -417,6 +436,118 @@ mod tests {
             link.consumed(chan, size);
         }
         fn closed(&self, _reason: &str) {}
+    }
+
+    /// The socket was closed: EOF or a reset (a read deadline is not "closed").
+    fn closed(s: &mut TcpStream) -> bool {
+        let mut b = [0u8; 64];
+        match s.read(&mut b) {
+            Ok(0) => true,
+            Err(e) => matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe),
+            Ok(_) => false,
+        }
+    }
+
+    /// An editor that records what arrives (and consumes it only when `consume`).
+    struct Recorder {
+        tx: crossbeam_channel::Sender<(u32, Msg)>,
+        consume: bool,
+    }
+    impl Handler for Recorder {
+        fn message(&self, link: &Link, chan: u32, m: Msg, size: u32) {
+            if self.consume {
+                link.consumed(chan, size);
+            }
+            let _ = self.tx.send((chan, m));
+        }
+        fn closed(&self, _reason: &str) {}
+    }
+
+    /// A host and its link to an editor that records (consuming when `consume`).
+    fn host_with_editor(consume: bool) -> (Arc<Host>, Link, Link, Receiver<(u32, Msg)>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let editor = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (server, _) = l.accept().unwrap();
+        let (host, _shutdown) = Host::for_tests();
+        let link = Link::start(server.try_clone().unwrap(), server, host.handler(), LinkOptions::default()).unwrap();
+        host.set_link(link.clone());
+        let (tx, rx) = unbounded();
+        let peer = Link::start(editor.try_clone().unwrap(), editor, Arc::new(Recorder { tx, consume }), LinkOptions::default()).unwrap();
+        (host, link, peer, rx)
+    }
+
+    fn port_of(host: &Arc<Host>, link: &Link) -> u16 {
+        match listen(host, link, &msg::VaultRelayListen { id: 1, on: true }) {
+            Msg::VaultRelayListening(a) => a.port,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn opened(rx: &Receiver<(u32, Msg)>) -> u32 {
+        loop {
+            let (chan, m) = rx.recv_timeout(Duration::from_secs(10)).expect("a relay channel opens");
+            if matches!(m, Msg::OpenVaultRelay(_)) {
+                return chan;
+            }
+        }
+    }
+
+    /// The editor closes a relay channel it never read (here an
+    /// editor that returns no credit at all). The channel's unsent queue is dropped and its
+    /// `vault-relay-in` thread, blocked on a full window, ends.
+    #[test]
+    fn a_closed_channel_frees_its_reader_even_if_the_editor_never_reads() {
+        let (host, link, peer, rx) = host_with_editor(false);
+        let port = port_of(&host, &link);
+        let mut agent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut w = agent.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![7u8; 64 * 1024];
+            for _ in 0..64 {
+                if w.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let chan = opened(&rx);
+        // the reader fills the window and blocks
+        let t = Instant::now();
+        while link.queued(chan) < usize::try_from(ferrum_remote_proto::frame::DEFAULT_WINDOW).unwrap() {
+            assert!(t.elapsed() < Duration::from_secs(10), "the window fills");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host.vault_relay.readers(), 1);
+        peer.send(chan, &Msg::Close(msg::Close {}));
+        let t = Instant::now();
+        while host.vault_relay.readers() != 0 {
+            assert!(t.elapsed() < Duration::from_secs(10), "the reader of a closed channel ends");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // only `Closed` waits (this editor gives no credit at all)
+        assert!(link.queued(chan) < 64, "its unsent queue is dropped ({} bytes left)", link.queued(chan));
+        assert!(closed(&mut agent));
+        writer.join().unwrap();
+    }
+
+    /// A client channel with the server's id bit opens nothing,
+    /// and the relay channel that later gets that id is not cross-wired.
+    #[test]
+    fn a_client_channel_with_the_server_bit_opens_nothing() {
+        let (host, link, peer, rx) = host_with_editor(true);
+        let first = SERVER_CHAN_BIT | 1;
+        peer.send(first, &Msg::OpenFs(msg::OpenFs {}));
+        let got: Vec<(u32, Msg)> = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(300)).ok()).collect();
+        assert!(got.is_empty(), "nothing opened: {got:?}");
+        assert!(!lock(&host.chans).contains_key(&first));
+        let port = port_of(&host, &link);
+        let mut agent = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        agent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        assert_eq!(opened(&rx), first, "the first relay channel has that id");
+        peer.send(first, &Msg::VaultRelayData(msg::VaultRelayData { data: Opaque(b"hi".to_vec()) }));
+        let mut b = [0u8; 2];
+        agent.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"hi", "the editor's bytes reach the relayed socket");
+        host.vault_relay.stop(true);
     }
 
     /// The editor's link drops: the relay stops listening at once (the server process may
@@ -463,9 +594,9 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        // the relayed connection ended too
-        let mut b = [0u8; 16];
-        assert!(matches!(agent.read(&mut b), Ok(0) | Err(_)), "the relayed connection is closed");
+        // the relayed connection ended too: EOF or a reset, never the read deadline
+        // (`Err(_)` also accepted the timeout)
+        assert!(closed(&mut agent), "the relayed connection is closed");
         let _ = CONTROL;
     }
 

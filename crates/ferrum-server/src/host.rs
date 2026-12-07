@@ -90,7 +90,7 @@ pub trait Service: Send {
 
 pub struct Host {
     link: OnceLock<Link>,
-    chans: Mutex<HashMap<u32, Sender<Ev>>>,
+    pub(crate) chans: Mutex<HashMap<u32, Sender<Ev>>>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     control: Sender<(Msg, u32)>,
     pub shutdown: Sender<String>,

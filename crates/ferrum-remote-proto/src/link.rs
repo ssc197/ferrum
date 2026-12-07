@@ -79,6 +79,8 @@ impl OutChan {
 struct Out {
     chans: HashMap<u32, OutChan>,
     rr: VecDeque<u32>,
+    /// Channels ended with [`Link::end_channel`]: every later send on them fails.
+    ended: std::collections::HashSet<u32>,
     ctrl: VecDeque<Vec<u8>>,
     closed: bool,
 }
@@ -253,11 +255,11 @@ impl Link {
         }
         let mut o = lock(&self.inner.out);
         if block {
-            while !o.closed && o.chans.get(&chan).is_some_and(|c| c.queued >= DEFAULT_WINDOW as usize) {
+            while !o.closed && !o.ended.contains(&chan) && o.chans.get(&chan).is_some_and(|c| c.queued >= DEFAULT_WINDOW as usize) {
                 o = self.inner.space_cv.wait(o).unwrap_or_else(|e| e.into_inner());
             }
         }
-        if o.closed {
+        if o.closed || o.ended.contains(&chan) {
             return false;
         }
         let ch = o.chans.entry(chan).or_insert_with(OutChan::new);
@@ -306,6 +308,38 @@ impl Link {
             ic.take_grant(true)
         };
         self.grant(chan, delta);
+    }
+
+    /// End `chan` from this side at once, whatever the peer still reads: what is queued on it
+    /// and not yet written is dropped (a message already partly written is finished, so the
+    /// peer's reassembly of the channel stays whole), `last` is queued after it, every later
+    /// send on `chan` fails, a sender blocked in [`Link::send_blocking`] on it wakes and gets
+    /// `false`, and the channel is forgotten. For a channel whose peer may never give credit
+    /// back (the Vault relay's, protocol 17): its queue would otherwise stay for ever.
+    pub fn end_channel(&self, chan: u32, last: &Msg) {
+        let bytes = last.encode();
+        {
+            let mut o = lock(&self.inner.out);
+            o.ended.insert(chan);
+            if let Some(ch) = o.chans.get_mut(&chan) {
+                let keep = usize::from(ch.head_off > 0);
+                ch.msgs.truncate(keep);
+                ch.queued = ch.msgs.front().map_or(0, |m| m.len().saturating_sub(ch.head_off));
+            }
+            if !o.closed && bytes.len() <= MAX_MESSAGE {
+                let ch = o.chans.entry(chan).or_insert_with(OutChan::new);
+                ch.queued += bytes.len();
+                ch.msgs.push_back(bytes);
+                let start = !ch.in_rr;
+                ch.in_rr = true;
+                if start {
+                    o.rr.push_back(chan);
+                }
+            }
+        }
+        self.inner.space_cv.notify_all();
+        self.inner.out_cv.notify_one();
+        self.forget(chan);
     }
 
     /// Drop all state of `chan` (after its close handshake). Queued outgoing messages are

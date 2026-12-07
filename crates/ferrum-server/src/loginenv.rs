@@ -157,7 +157,12 @@ pub fn start(shell: String, home: PathBuf) {
         finish(match r {
             Ok(vars) => {
                 log::info!("login environment of {shell} captured in {ms} ms");
-                let vars = vars.into_iter().filter_map(|(k, v)| Some((String::from_utf8(k).ok()?, String::from_utf8(v).ok()?))).collect();
+                // never the Vault address, in any spelling
+                let vars = vars
+                    .into_iter()
+                    .filter_map(|(k, v)| Some((String::from_utf8(k).ok()?, String::from_utf8(v).ok()?)))
+                    .filter(|(k, _)| !ferrum_agent::launchguard::is_vault_url_var(k.as_ref()))
+                    .collect();
                 LoginEnvState { ok: true, ms, error: None, vars }
             }
             Err(e) => {
