@@ -19,7 +19,10 @@
 //!   client closes (or sends a byte, which no honest client does after its request), and the
 //!   request is then reported [`Incoming::Gone`]; or when the answer has been written and the
 //!   handler shuts the connection down ([`Conn::shutdown`]). No thread wakes while a card
-//!   waits ([`Stats::watch_reads`] counts the read's returns).
+//!   waits ([`Stats::watch_reads`] counts the read's returns). A watcher is **never joined**
+//!   where a shutdown does not wake a blocked read (Windows, UNVERIFIED), it
+//!   outlives its request until the client closes, one parked thread each, at most as many as
+//!   requests are held ([`MAX_HELD`] leave the count); `stop` and the drop never wait for it.
 //!
 //! **Order of checks per connection**: on the accept thread, before the connection
 //! takes a slot and before any byte is read, the caller's user
@@ -627,7 +630,8 @@ impl Endpoint {
 
     /// Stops listening (the accept thread is woken and joined here), closes every open
     /// connection and every waiting request. Returns the handlers' join handles (each ends
-    /// at once); empty after the first call. Returns within about 2 s even when the
+    /// at once; a held request's watcher is never among them: it is detached); empty after the
+    /// first call. Returns within about 2 s even when the
     /// self-connect fails: then the accept thread is not joined, and it ends with the next
     /// connection to the port, which it closes unanswered.
     pub fn stop(&self) -> Vec<JoinHandle<()>> {
@@ -967,7 +971,10 @@ fn watch(sh: &Arc<Shared>, s: &dyn Conn, id: u64) {
         sub(&sh2.n.threads_live);
     });
     match spawned {
-        Ok(h) => lock(&sh.st).handlers.push(h),
+        // detached, never joined: on Windows a shutdown may not wake a blocked
+        // read, so a client that keeps its socket open after its answer would hang `stop`, the
+        // window's close and the exit; the watcher ends when its read returns
+        Ok(h) => drop(h),
         Err(_) => {
             sub(&sh.n.threads_live);
             client_gone(sh, id);

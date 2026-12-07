@@ -2019,3 +2019,144 @@ fn turning_the_safe_launch_off_mid_chat_closes_the_local_door() {
     assert_eq!(hub_of(&a)["whyLocal"], ferrum_vault::hub::NOT_AVAILABLE, "{}", hub_of(&a));
     nothing_leaked(&e, &out);
 }
+
+
+/// Holds the client's going away back from the UI thread (debug scripted runs only).
+const HOLD_GONE: &str = "FERRUM_TEST_VAULT_HOLD_GONE";
+
+/// A held local write card ends when its chat switches to Plan; the client
+/// gets `read_only_mode`, and an Allow afterwards sends nothing.
+#[test]
+fn plan_ends_a_held_local_write_card() {
+    let srv = server();
+    // (the fake keeps reading its input while the request waits, so it confirms the mode; Stop
+    // then ends the turn and the answer is logged)
+    let interrupted = json!({"emit": {"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["[Request interrupted by user]"], "session_id": "$SID"}});
+    let script = json!({"by_text": {"go": [bg(post("/stage-azure/items", "{\"a\":1}")), {"wait_interrupt": [join(), interrupted]}]}, "turns": [[{"text": "ready"}]]});
+    let e = setup_by(script, quick(&srv.origin(), true));
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}{}{}wait-for 20000 /vault/hub/waiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}wait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{PAST_GUARD}{}wait 300\nsettle\n{STOP}{}{}",
+        unlock_lines(),
+        submit("hello"),
+        turn_done(0),
+        submit("go"),
+        choose("plan"),
+        dump(&e, "b.json"),
+        allow(1),
+        turn_done(1),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!(card(&b, 0)["answer"], "Cancelled: the chat switched to Plan", "{}", card(&b, 0));
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("read_only_mode".to_string(), "the chat switched to Plan, which changes nothing; nothing was sent".to_string()));
+    assert_eq!(hub_of(&state(&e, "a.json"))["decides"], 0);
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+/// The check at the click. The client went away and its going away has
+/// not reached the UI thread (held back by the test switch): an Allow asks the listener, sends
+/// nothing, and the card says the agent stopped waiting.
+#[test]
+fn an_allow_asks_whether_the_client_still_waits() {
+    let srv = server();
+    let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 2000});
+    let e = setup(json!([[gave_up, {"sleep_ms": 4000}, {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}wait-for 20000 /vault/endpoint/watchReads == 1\nwait 300\nsettle\n{}{PAST_GUARD}{}wait 300\nsettle\n{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_with(&e, &s, &[(HOLD_GONE, "1")]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert!(card(&b, 0)["answer"].is_null(), "the card still waits (the going away held back): {}", card(&b, 0));
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "The agent stopped waiting", "{}", card(&a, 0));
+    assert_eq!(hub_of(&a)["decides"], 0, "{}", hub_of(&a));
+    assert!(srv.requests().is_empty(), "an approval never outlives its request");
+}
+
+/// "Allow 200 More" asks whether a released local call's client still waits; one that
+/// gave up (its going away not yet on the UI thread) is not sent.
+#[test]
+fn allow_200_more_sends_nothing_for_a_client_that_gave_up() {
+    let srv = server();
+    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/stage-azure/list?n=1")).collect();
+    steps.push(json!({"http": {"method": "GET", "path": "/stage-azure/list?n=201"}, "http_close_after_ms": 2500}));
+    steps.push(json!({"sleep_ms": 4000}));
+    steps.push(json!({"text": "done"}));
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 1\nwait-for 20000 /vault/endpoint/watchReads == 1\nwait 300\nsettle\n{PAST_GUARD}{}wait 300\nsettle\n{}{}",
+        unlock_lines(),
+        allow(1),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_with(&e, &s, &[(HOLD_GONE, "1")]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(srv.requests().len(), 200, "the 201st, whose client had gone, was not sent");
+    assert_eq!(hub_of(&state(&e, "a.json"))["moreAllowed"], 1);
+}
+
+/// The limit card allows exactly 200 more; the turn's 401st call waits again.
+#[test]
+fn the_401st_call_waits_on_a_second_limit_card() {
+    let srv = server();
+    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/stage-azure/list?n=1")).collect();
+    steps.push(quiet("GET", "/stage-azure/list?n=201"));
+    steps.extend((0..199).map(|_| quiet("GET", "/stage-azure/list?n=2")));
+    steps.push(quiet("GET", "/stage-azure/list?n=401"));
+    steps.push(json!({"text": "done"}));
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{PAST_GUARD}{}wait-for 60000 /vault/hub/limitCards == 2\nwait-for 20000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 2\nsettle\n{}{}{}",
+        unlock_lines(),
+        allow(1),
+        dump(&e, "b.json"),
+        deny(2),
+        turn_done(0)
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(hub_of(&state(&e, "b.json"))["limitHeld"], 1);
+    assert_eq!(srv.requests().len(), 400, "200, then exactly 200 more");
+    let r = answers(&e);
+    assert_eq!(r.len(), 401);
+    assert_eq!(refusal(&r[400]), ("denied".to_string(), "the user stopped this chat at the limit of requests for one turn; nothing was sent".to_string()));
+}
+
+/// A change that closes only the local door ends its waiting local cards (not left
+/// with an Allow that would do nothing): the project-settings rule with the hub attached, and
+/// hosting with the local door alone (the hub off). The client gets the door's own sentence.
+#[test]
+fn a_local_card_ends_when_its_door_closes() {
+    // the folder's "Load this project's skills" (the hub stays attached)
+    let srv = server();
+    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{PROJECT_SKILLS_ON}cmd workbench.action.chat.open\nwait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{}", until_cards(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), ferrum_vault::hub::PROJECT_SETTINGS.to_string()));
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Cancelled (the request ended in Ferrum)", "{}", card(&a, 0));
+    assert_eq!(hub_of(&a)["attached"], json!(["claude-code"]), "the hub stayed: {}", hub_of(&a));
+    assert!(srv.requests().is_empty());
+    // hosting a collaboration session, with the local door alone
+    let srv = server();
+    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let link = e.root.join("link.txt");
+    let start = format!("cmd ferrum.collab.start {{\"linkFile\": \"{}\"}}\nwait-for 20000 /collab/role == \"host\"\n", link.display());
+    let s = format!("{}{start}wait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{}", until_cards(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_with(&e, &s, &[(HUB_OFF, "1"), ("FERRUM_TEST_COLLAB", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), ferrum_vault::hub::NOT_AVAILABLE.to_string()));
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Cancelled (the request ended in Ferrum)", "{}", card(&a, 0));
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}

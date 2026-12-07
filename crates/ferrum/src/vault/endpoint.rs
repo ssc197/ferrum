@@ -696,6 +696,9 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
                     touched.insert(c);
                 }
             }
+            // a scripted test of a debug build may hold the client's going away back, as if it had
+            // not reached this thread yet, to test the check at the click
+            Incoming::Gone { .. } if gone_held_for_tests(wb) => {}
             Incoming::Gone { id } => {
                 let k = ui(wb).calls.iter().find(|(_, l)| l.id == id).map(|(k, _)| k.clone());
                 if let Some((conn, req)) = k {
@@ -711,6 +714,20 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
         crate::agent::flush_events(wb, &conn);
     }
     any
+}
+
+/// Test only: `FERRUM_TEST_VAULT_HOLD_GONE=1` in a debug build's scripted
+/// run drops `Incoming::Gone`, so the check at the click (`client_waits`) is what stands. Read
+/// once; compiled in debug builds only.
+#[cfg(debug_assertions)]
+fn gone_held_for_tests(wb: &Workbench) -> bool {
+    static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    wb.commands.test_mode && *HOLD.get_or_init(|| std::env::var_os("FERRUM_TEST_VAULT_HOLD_GONE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(not(debug_assertions))]
+fn gone_held_for_tests(_wb: &Workbench) -> bool {
+    false
 }
 
 /// One request: its chat from the slot, the hub's call from the translator, the runtime's

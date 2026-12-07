@@ -907,6 +907,14 @@ pub fn on_connection_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, 
         }
         return;
     };
+    // a write is never sent while the chat's mode changes nothing (Plan), whichever door: the
+    // mode is checked at the click as the door is (`mode_changed` ends write
+    // cards when the agent confirms Plan, this is the second guard)
+    if decision != CardDecision::Deny && card.write && hub::read_only_now(wb, conn, &call.session) {
+        hub::refuse_at_click(wb, conn, req, &call, "read_only_mode", hub::READ_ONLY_NOW);
+        relabel(wb, conn, prompt, hub::PLAN_LABEL.into(), None);
+        return;
+    }
     if decision == CardDecision::Deny {
         hub::denied_by_user(wb, conn, req, &call);
         // the user's decision (the service logs it, and frees its slot); the agent was told.

@@ -1120,3 +1120,158 @@ fn answering_a_held_request_ends_its_watcher() {
     drop((held, next));
     f.finish();
 }
+
+
+/// A relayed connection whose watch never wakes on its own (as a Windows socket whose shutdown
+/// does not end a blocked read): its clone's read waits until the test lets it go.
+struct StuckWatch {
+    s: TcpStream,
+    release: Mutex<Option<Receiver<()>>>,
+}
+
+struct Stuck(Receiver<()>);
+
+impl Read for Stuck {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        let _ = self.0.recv();
+        Ok(0)
+    }
+}
+
+impl Write for Stuck {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ferrum_vault::endpoint::http::Conn for Stuck {
+    fn limit_read(&mut self, _: Option<Duration>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for StuckWatch {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.s.read(b)
+    }
+}
+
+impl Write for StuckWatch {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.s.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
+    }
+}
+
+impl ferrum_vault::endpoint::http::Conn for StuckWatch {
+    fn limit_read(&mut self, within: Option<Duration>) -> std::io::Result<()> {
+        self.s.set_read_timeout(within)
+    }
+    fn shutdown_write(&mut self) -> std::io::Result<()> {
+        TcpStream::shutdown(&self.s, std::net::Shutdown::Write)
+    }
+    fn try_clone(&self) -> Option<Box<dyn ferrum_vault::endpoint::http::Conn + Send>> {
+        let rx = self.release.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(Box::new(Stuck(rx)))
+    }
+    // `shutdown` stays the default (it wakes nothing), as feared on Windows
+}
+
+/// A watcher is never joined. A held request is answered while its client
+/// keeps its socket open, and its watcher's read does not wake (relayed here; on Linux a local
+/// socket's shutdown wakes it); `stop` still returns at once, and the watcher ends later, when
+/// its read returns.
+#[test]
+fn stop_never_waits_for_a_watcher() {
+    let f = fx();
+    let at = f.at();
+    // local: answered, the client's socket left open
+    let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(8)).unwrap_or_else(|e| panic!("add: {e}"))));
+    let mut c = send(at, &head(at, "DELETE", &format!("/k/{t}/a/b"), ""));
+    let r = f.incoming();
+    f.ep().hold(r.id);
+    f.ep().answer(r.id, ok("done"));
+    let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !text(&got).ends_with("done") {
+        match c.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(buf.get(..n).unwrap_or_default()),
+        }
+    }
+    assert!(text(&got).ends_with("done"), "{}", text(&got));
+    // relayed, with a watch that never wakes by itself
+    let one = token_of(&f.ep().url_on(&f.ep().add_chat_on(Slot(9), listener::Door::Relay(1)).unwrap_or_else(|e| panic!("add: {e}")), REMOTE_PORT));
+    let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap_or_else(|e| panic!("bind: {e}"));
+    let mut rc = connect(l.local_addr().unwrap_or_else(|e| panic!("addr: {e}")));
+    let (s, _) = l.accept().unwrap_or_else(|e| panic!("accept: {e}"));
+    let (release, rx) = mpsc::channel();
+    f.ep().serve_stream(Box::new(StuckWatch { s, release: Mutex::new(Some(rx)) }), remote_host(), 1);
+    rc.write_all(head_to(&remote_host(), "DELETE", &format!("/k/{one}/a/b")).as_bytes()).unwrap_or_else(|e| panic!("write: {e}"));
+    let r = f.incoming();
+    f.ep().hold(r.id);
+    f.wait("the hold", |s| s.held == 1);
+    f.ep().answer(r.id, ok("relayed"));
+    assert!(text(&read_all(&mut rc)).ends_with("relayed"));
+    f.wait("the relayed handler", |s| s.handlers_ended >= 2);
+    // the stuck watcher is alive; `stop` returns at once all the same
+    let started = Instant::now();
+    let handles = f.ep().stop();
+    join_all(handles, Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    // it ends when its read returns
+    drop(release);
+    f.wait("the watchers", |s| s.threads_live == 0);
+    drop((c, rc, l));
+    f.finish();
+}
+
+/// A byte the client sends after its held request ends the request as gone
+/// (fail closed: a client that pipelines or reuses the held connection); nothing is written.
+#[test]
+fn a_byte_after_a_held_request_counts_as_gone() {
+    let f = fx();
+    let at = f.at();
+    let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(10)).unwrap_or_else(|e| panic!("add: {e}"))));
+    let mut c = send(at, &head(at, "DELETE", &format!("/k/{t}/a/b"), ""));
+    let r = f.incoming();
+    f.ep().hold(r.id);
+    f.wait("the hold", |s| s.held == 1);
+    c.write_all(b"G").unwrap_or_else(|e| panic!("write: {e}"));
+    match f.rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Incoming::Gone { id }) => assert_eq!(id, r.id),
+        _ => panic!("the held request was not reported gone"),
+    }
+    f.ep().answer(r.id, ok("late"));
+    assert!(read_all(&mut c).is_empty(), "nothing is written to a client that went away");
+    assert_eq!(f.stats().served, 0);
+    drop(c);
+    f.finish();
+}
+
+/// The listener alone ends a held request whose chat is
+/// removed (the link-drop revocation): `404`, reported gone.
+#[test]
+fn removing_a_chat_ends_its_held_requests() {
+    let f = fx();
+    let one = token_of(&f.ep().url_on(&f.ep().add_chat_on(Slot(11), listener::Door::Relay(2)).unwrap_or_else(|e| panic!("add: {e}")), REMOTE_PORT));
+    let mut c = relayed_send(&f, 2, &head_to(&remote_host(), "DELETE", &format!("/k/{one}/a/b")));
+    let r = f.incoming();
+    f.ep().hold(r.id);
+    f.wait("the hold", |s| s.held == 1);
+    f.ep().remove_chat(Slot(11));
+    assert_not_found(&text(&read_all(&mut c)));
+    match f.rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Incoming::Gone { id }) => assert_eq!(id, r.id),
+        _ => panic!("the ended request is reported"),
+    }
+    f.wait("the end", |s| s.held == 0 && s.connections_open == 0);
+    drop(c);
+    f.finish();
+}

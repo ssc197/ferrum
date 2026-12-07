@@ -70,15 +70,25 @@ pub fn attachment_enabled(wb: &Workbench) -> bool {
 }
 
 /// The variable a scripted test sets (`1`) to run with the hub's server never attached
-/// the local door alone, end to end.
+/// the local door alone, end to end. Compiled in debug
+/// builds only (`#[cfg(debug_assertions)]`: a release binary holds neither the name nor the
+/// switch).
+#[cfg(debug_assertions)]
 pub const TEST_HUB_OFF: &str = "FERRUM_TEST_VAULT_HUB_OFF";
 
 /// The off-only test switch: honoured only in a debug build's scripted test mode, read once per
 /// process (never per call), and only ever ANDed into [`attachment_enabled`]: it can take the
 /// hub away and can never attach it, and the local door does not read it.
+#[cfg(debug_assertions)]
 fn hub_off_for_tests(wb: &Workbench) -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(debug_assertions) && wb.commands.test_mode && *OFF.get_or_init(|| std::env::var_os(TEST_HUB_OFF).is_some_and(|v| v == "1"))
+    wb.commands.test_mode && *OFF.get_or_init(|| std::env::var_os(TEST_HUB_OFF).is_some_and(|v| v == "1"))
+}
+
+/// A release build has no test switch.
+#[cfg(not(debug_assertions))]
+fn hub_off_for_tests(_wb: &Workbench) -> bool {
+    false
 }
 
 /// The `ferrum` server handed to the bridge, built from `ferrum_vault::hub` so the bridge's own
@@ -1188,7 +1198,9 @@ pub(super) fn limit_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, r
             let all: Vec<(u64, Limited)> = held_of(wb, conn, turn).into_iter().filter_map(|r| hub(wb).limits.remove(&(conn.to_string(), r)).map(|l| (r, l))).collect();
             for (r, l) in all {
                 // what held when it came may not hold now (Vault off, the chat ended)
-                if !still_served(wb, conn, &l.session, l.local) {
+                // a local call's client must still wait (its going away may not
+                // have reached this thread yet)
+                if !still_served(wb, conn, &l.session, l.local) || (l.local && !super::endpoint::client_waits(wb, conn, McpReqId(r))) {
                     answer(wb, conn, McpReqId(r), cancelled(&l.rpc_id));
                     continue;
                 }
@@ -1505,6 +1517,25 @@ pub(super) fn drop_card_call(wb: &mut Workbench, conn: &str, req: McpReqId, call
     answer(wb, conn, req, vhub::tool_error(&call.rpc_id, "cancelled", if stopped.is_some() { STOPPED_WAITING } else { CANCELLED }));
 }
 
+/// What a write is answered when the user allows its card while the chat's mode changes nothing
+/// (the service's own sentence for a write that arrives then).
+pub const READ_ONLY_NOW: &str = "the chat is in a mode that changes nothing";
+
+/// The chat `<conn>/<session>` is in a mode that changes nothing now (Plan): checked at the
+/// click, as the door is, beside `mode_changed`, which ends the write cards.
+pub(super) fn read_only_now(wb: &Workbench, conn: &str, session: &str) -> bool {
+    let mode = wb.agent.rt(conn).and_then(|rt| rt.session(session)).and_then(|s| s.mode.clone());
+    chat_mode(mode.as_deref()) == ChatMode::ReadOnly
+}
+
+/// A card's call is refused at the user's click (its write may not run in the chat's mode
+/// now): it leaves, the service drops it, the agent gets `code` with `message`. Nothing is sent.
+pub(super) fn refuse_at_click(wb: &mut Workbench, conn: &str, req: McpReqId, call: &CardCall, code: &str, message: &str) {
+    hub(wb).calls.remove(&(conn.to_string(), req.0));
+    cancel_in_service(wb, call.svc, call.epoch);
+    answer(wb, conn, req, vhub::tool_error(&call.rpc_id, code, message));
+}
+
 /// The user denied a card: its call leaves, the agent is told with the fixed sentence.
 pub(super) fn denied_by_user(wb: &mut Workbench, conn: &str, req: McpReqId, call: &CardCall) {
     hub(wb).calls.remove(&(conn.to_string(), req.0));
@@ -1721,6 +1752,41 @@ fn end_calls(wb: &mut Workbench, how: Ending, hit: impl Fn(&str, &str, bool) -> 
     }
 }
 
+/// A change closed the local door of a connection while some of its local calls wait (on a card
+/// or behind the limit card): each ends now, its card saying it ended and its client answered
+/// `403` with the door's own sentence, nothing sent (the project-settings rule,
+/// hosting, Claude Code's safe launch, a remote server without the relay; the hub's own loss
+/// ends calls in [`refresh`] already). Cheap: nothing unless a local call waits. Called by
+/// [`refresh`] and when the agent's settings change.
+pub fn local_doors_check(wb: &mut Workbench) {
+    let h = hub(wb);
+    let conns: BTreeSet<String> = h.calls.iter().filter(|(_, c)| c.local && c.card.is_some()).map(|((c, _), _)| c.clone()).chain(h.limits.iter().filter(|(_, l)| l.local).map(|((c, _), _)| c.clone())).collect();
+    for conn in conns {
+        let Some(why) = local_refusal(wb, &conn, RESERVED_SERVER) else { continue };
+        let how = Ending { label: CARD_ENDED, code: "denied", message: why };
+        let gone: Vec<((String, u64), Call)> = {
+            let h = hub(wb);
+            let keys: Vec<(String, u64)> = h.calls.iter().filter(|((c, _), x)| *c == conn && x.local && x.card.is_some()).map(|(k, _)| k.clone()).collect();
+            keys.into_iter().filter_map(|k| h.calls.remove(&k).map(|c| (k, c))).collect()
+        };
+        for ((conn, req), call) in gone {
+            cancel_in_service(wb, call.svc, call.epoch);
+            end_one(wb, &conn, req, &call, how);
+        }
+        let held: Vec<((String, u64), Limited)> = {
+            let h = hub(wb);
+            let keys: Vec<(String, u64)> = h.limits.iter().filter(|((c, _), l)| *c == conn && l.local).map(|(k, _)| k.clone()).collect();
+            keys.into_iter().filter_map(|k| h.limits.remove(&k).map(|l| (k, l))).collect()
+        };
+        for ((conn, req), l) in held {
+            if let Some(pid) = l.card {
+                card_ends(wb, &conn, pid, how.label);
+            }
+            answer(wb, &conn, McpReqId(req), vhub::tool_error(&l.rpc_id, how.code, how.message));
+        }
+    }
+}
+
 /// Answer call `req` of `call` (removed from `calls` already) as ended in Ferrum by `how`: its
 /// waiting card ends saying `how.label`; a call being decided or running is answered for what may
 /// have happened (an allowed write `connection_lost`, anything else `cancelled`).
@@ -1907,6 +1973,8 @@ fn refresh(wb: &mut Workbench, choice: bool) {
             rt.set_mcp_servers(names);
         });
     }
+    // a change that closed only the local door ends its waiting local calls
+    local_doors_check(wb);
     hub(wb).refreshes += 1;
 }
 
