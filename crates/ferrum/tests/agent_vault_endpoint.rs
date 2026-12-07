@@ -1578,11 +1578,23 @@ fn a_client_that_gave_up_ends_the_card_and_an_allow_sends_nothing() {
     let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 2000});
     // (the agent's turn goes on after the close: its end must not race the close to the card)
     let e = setup(json!([[gave_up, {"sleep_ms": 4000}, {"text": "done"}]]), &srv.origin(), true, None);
-    let s = format!("{}{}wait-for 20000 /vault/endpoint/watchReads == 1\nwait 500\nsettle\n{PAST_GUARD}{}wait 300\nsettle\n{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
+    let s = format!(
+        "{}{}wait-for 20000 /vault/endpoint/watchReads == 1\nwait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{PAST_GUARD}{}wait 300\nsettle\n{}{}",
+        until_cards(1),
+        dump(&e, "b.json"),
+        dump(&e, "c.json"),
+        allow(1),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     assert_eq!(answers(&e), vec![json!({"closed_after_ms": 2000})]);
     assert_eq!(hub_of(&state(&e, "b.json"))["waiting"], 1);
+    // the client's close alone ended the card, before any click
+    let c = state(&e, "c.json");
+    assert_eq!(card(&c, 0)["answer"], "The agent stopped waiting", "{}", card(&c, 0));
+    assert_eq!((hub_of(&c)["calls"].clone(), endpoint_of(&c)["calls"].clone(), endpoint_of(&c)["heldNow"].clone()), (json!(0), json!(0), json!(0)), "{} {}", hub_of(&c), endpoint_of(&c));
     let a = state(&e, "a.json");
     assert_eq!(card(&a, 0)["answer"], "The agent stopped waiting", "{}", card(&a, 0));
     assert_eq!((hub_of(&a)["waiting"].clone(), hub_of(&a)["decides"].clone()), (json!(0), json!(0)), "{}", hub_of(&a));
