@@ -2787,6 +2787,108 @@ fn a_codex_configuration_appearing_mid_connection_closes_the_door() {
     nothing_leaked(&e, &out);
 }
 
+/// One Codex turn reading `/stage-azure/echo`: whether the process had the variable, and
+/// `whyCodex`. `extra`: more environment of the app.
+fn codex_read_once(e: &agent_env::Env, extra: &[(&str, &str)]) -> (bool, Value) {
+    let s = format!("{}{OPEN_CODEX}{SUBMIT}{}settle\n{}", unlock_lines(), turn_done(0), dump(e, "a.json"));
+    let (code, out) = run_codex(e, &s, extra);
+    assert_eq!(code, 0, "{out}");
+    nothing_leaked(e, &out);
+    (codex_has_variable(e) == vec![true], hub_of(&state(e, "a.json"))["whyCodex"].clone())
+}
+
+/// A Codex configuration in a parent folder, up to the repository's root,
+/// closes the address too (the opened folder is a subfolder of a repository whose root holds
+/// `.codex/config.toml`); the same layout without it gets the address; a `.codex` in the user's
+/// home (a temp HOME above the folder) never blocks.
+#[test]
+fn a_codex_configuration_in_a_parent_folder_closes_the_address() {
+    let srv = server();
+    let turn = json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]);
+    // e.root is the repository's root, e.ws its subfolder
+    let e = codex_setup(turn.clone(), &srv.origin(), true);
+    std::fs::create_dir_all(e.root.join(".git")).unwrap();
+    std::fs::create_dir_all(e.root.join(".codex")).unwrap();
+    std::fs::write(e.root.join(".codex/config.toml"), "model = \"fixture\"\n").unwrap();
+    let (has, why) = codex_read_once(&e, &[]);
+    assert!(!has, "a parent's .codex: no address");
+    assert_eq!(why, ferrum_vault::hub::CODEX_CONFIG);
+    assert!(srv.requests().is_empty());
+    // the same layout without it
+    let e = codex_setup(turn.clone(), &srv.origin(), true);
+    std::fs::create_dir_all(e.root.join(".git")).unwrap();
+    let (has, why) = codex_read_once(&e, &[]);
+    assert!(has, "no .codex: the address");
+    assert!(why.is_null(), "{why}");
+    // the user's own ~/.codex above the folder (HOME is e.root here)
+    let e = codex_setup(turn, &srv.origin(), true);
+    std::fs::create_dir_all(e.root.join(".codex")).unwrap();
+    std::fs::write(e.root.join(".codex/config.toml"), "model = \"fixture\"\n").unwrap();
+    let home = e.root.to_string_lossy().into_owned();
+    let (has, why) = codex_read_once(&e, &[("HOME", &home), ("USERPROFILE", &home)]);
+    assert!(has, "the home's .codex is the user's own: {why}");
+}
+
+/// A `.codex` entry the project scan does not report as an item still
+/// blocks: an empty `.codex` folder, and a file named `.Codex` (the name without case).
+#[test]
+fn a_codex_entry_the_scan_does_not_report_still_closes_the_address() {
+    let srv = server();
+    let turn = json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]);
+    let e = codex_setup(turn.clone(), &srv.origin(), true);
+    std::fs::create_dir_all(e.root.join(".git")).unwrap();
+    std::fs::create_dir_all(e.ws.join(".codex")).unwrap();
+    let (has, why) = codex_read_once(&e, &[]);
+    assert!(!has, "an empty .codex folder");
+    assert_eq!(why, ferrum_vault::hub::CODEX_CONFIG);
+    let e = codex_setup(turn, &srv.origin(), true);
+    std::fs::create_dir_all(e.root.join(".git")).unwrap();
+    std::fs::write(e.ws.join(".Codex"), "x").unwrap();
+    let (has, why) = codex_read_once(&e, &[]);
+    assert!(!has, "a file named .Codex");
+    assert_eq!(why, ferrum_vault::hub::CODEX_CONFIG);
+    assert!(srv.requests().is_empty());
+}
+
+/// A `.CODEX` that appears mid-connection (the watcher, the name
+/// without case) and goes again: the same process stays refused (closed until it starts again);
+/// a restarted connection, in the folder without it, gets an address and is served.
+#[test]
+fn a_connection_closed_by_a_codex_entry_stays_closed_until_it_restarts() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let e = codex_setup(json!([t0, t1]), &srv.origin(), true);
+    std::fs::create_dir_all(e.root.join(".git")).unwrap();
+    let f = e.ws.join(".CODEX");
+    let s = format!(
+        "{}{OPEN_CODEX}{}{}write-file {} x\nwait-for 20000 /vault/hub/codexClosed/0 == \"codex\"\nremove-file {}\nwait 1500\nsettle\n{}{}{}cmd agent.test.endConnection\nwait-for 20000 /vault/endpoint/connections == 0\nsettle\n{}wait-for 120000 /vault/endpoint/requests == 3\nwait 1500\nsettle\n{}",
+        unlock_lines(),
+        submit("one"),
+        turn_done(0),
+        f.display(),
+        f.display(),
+        dump(&e, "b.json"),
+        submit("two"),
+        turn_done(1),
+        submit("three"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_codex(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!(hub_of(&b)["codexConfig"], false, "the folder's own flag is not what refuses: {}", hub_of(&b));
+    let r = codex_answers(&e);
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(status(&r[1]), 403, "the same process after the entry went: {}", r[1]);
+    assert_eq!(refusal(&r[1]), ("denied".to_string(), ferrum_vault::hub::CODEX_CONFIG.to_string()));
+    assert_eq!(status(&r[2]), 200, "a restarted connection: {}", r[2]);
+    assert_eq!(codex_has_variable(&e), vec![true, true], "both processes had the variable");
+    assert_eq!(srv.requests().len(), 2);
+    nothing_leaked(&e, &out);
+}
+
 /// The local door is named for Claude Code and Codex through Ferrum's bridges only: a custom ACP
 /// agent never gets the address (the door does not widen).
 #[test]

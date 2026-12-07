@@ -34,19 +34,25 @@ use crate::workbench::Workbench;
 /// Prefix of the error `start` returns while the project-configuration decision is pending.
 pub const GATE_PENDING: &str = "Waiting for your decision about this folder's agent configuration";
 
+/// A start's scan and whether a `.codex` entry is near ([`codex_config_near`]).
+type GateScan = (ProjectConfig, bool);
+
 #[derive(Default)]
 pub struct ProjectGate {
     /// The folder the scan / decision belong to.
     root: Option<PathBuf>,
-    /// The scan of the start attempt in progress: (agent, its launch profile, the result).
-    job: Option<(String, LaunchProfile, Receiver<ProjectConfig>)>,
+    /// The scan of the start attempt in progress: (agent, its launch profile, the result and
+    /// whether a `.codex` entry is in the folder or a parent: [`codex_config_near`]).
+    job: Option<(String, LaunchProfile, Receiver<GateScan>)>,
     /// A finished scan not yet used by a start (each start uses one fresh scan).
-    cfg: Option<(String, LaunchProfile, Arc<ProjectConfig>)>,
+    cfg: Option<(String, LaunchProfile, Arc<ProjectConfig>, bool)>,
     asking: bool,
     /// The folder has its own Codex configuration: the last
-    /// scan a start used held a Codex configuration item, or a `.codex` entry was there then, or
-    /// the watcher saw one since (`vault::hub::codex_config_seen`). Codex's local address is
-    /// refused while it is set; a folder switch clears it with the rest of the gate.
+    /// scan a start used held a Codex configuration item, or a `.codex` entry was in the folder
+    /// or a parent up to the repository's root then ([`codex_config_near`]). Codex's next process
+    /// gets no local address while it is set; one that appears mid-connection closes the running
+    /// connections instead (`vault::hub::codex_config_appeared`). A folder switch clears it with
+    /// the rest of the gate.
     pub codex_config: bool,
     /// The user accepted the dialog for this agent: its next start passes once (the scan
     /// the user just read; also one whose decision cannot be remembered).
@@ -197,10 +203,11 @@ pub fn fs_events(wb: &mut Workbench, events: &[ferrum_workspace::FsEvent]) {
         wb.agent.walks.forget(&root);
     }
     // A `.codex` entry of the folder created, changed or
-    // removed: the folder may have its own Codex configuration now, so Codex's local address
-    // closes (fail closed: also a removal; the next start of Codex scans again)
-    if events.iter().any(|e| e.path.strip_prefix(&root).is_ok_and(|r| r.components().next().is_some_and(|c| c.as_os_str() == ".codex"))) {
-        crate::vault::hub::codex_config_seen(wb);
+    // removed (its name without case: Windows and macOS file systems ignore it): the folder
+    // may have its own Codex configuration now, so every running Codex connection's address
+    // closes until its process starts again (fail closed: also a removal; the next start scans)
+    if events.iter().any(|e| e.path.strip_prefix(&root).is_ok_and(|r| r.components().next().is_some_and(|c| is_codex_name(c.as_os_str())))) {
+        crate::vault::hub::codex_config_appeared(wb);
     }
 }
 
@@ -234,13 +241,14 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
     let probe = claude_probe_input(wb, id);
     let decision = decision_name(wb, &root);
     let g = &mut wb.agent.project;
-    let fresh = g.cfg.as_ref().is_some_and(|(a, p, _)| a == id && *p == profile);
+    let fresh = g.cfg.as_ref().is_some_and(|(a, p, _, _)| a == id && *p == profile);
     if fresh {
-        let (_, _, cfg) = g.cfg.take().expect("cfg");
+        let (_, _, cfg, near) = g.cfg.take().expect("cfg");
         // The scan this start uses says whether the folder has
-        // its own Codex configuration (a Codex configuration item, or a `.codex` entry at all,
-        // also an empty folder that a file could appear in unwatched: one look at the start)
-        if cfg.findings.iter().any(|f| f.kind == project_config::Kind::Codex) || (!super::hostfs::folder_is_remote(wb) && root.join(".codex").symlink_metadata().is_ok()) {
+        // its own Codex configuration: a Codex configuration item, or a `.codex` entry in the
+        // folder or a parent up to the repository's root (an empty folder too, where a file could
+        // appear unwatched; looked for on the scan's thread: [`codex_config_near`])
+        if near || cfg.findings.iter().any(|f| f.kind == project_config::Kind::Codex) {
             crate::vault::hub::codex_config_seen(wb);
         } else {
             wb.agent.project.codex_config = false;
@@ -271,6 +279,8 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         let r = root.clone();
         let p = profile.clone();
         let (scan, runner) = (scanner(wb), super::probe_runner(wb));
+        // a local folder only: Codex in a remote window gets no address anyway
+        let look = (!super::hostfs::folder_is_remote(wb)).then(home_dir);
         let g = &mut wb.agent.project;
         if std::thread::Builder::new()
             .name("ferrum-agent-projcfg".into())
@@ -280,7 +290,8 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
                 if let Some((program, limits)) = probe {
                     let _ = ferrum_agent::bridge::claude::limits_probe_blocking_on(&program, &limits, &*runner);
                 }
-                let _ = tx.send(scan(&r, &p));
+                let near = look.is_some_and(|home| codex_config_near(&r, home.as_deref()));
+                let _ = tx.send((scan(&r, &p), near));
                 waker();
             })
             .is_ok()
@@ -290,6 +301,52 @@ pub fn project_gate(wb: &mut Workbench, id: &str) -> Result<Option<[u8; 32]>, St
         }
     }
     Err(format!("{GATE_PENDING} (checking it)."))
+}
+
+/// `.codex` without case (ASCII).
+fn is_codex_name(n: &std::ffi::OsStr) -> bool {
+    n.to_str().is_some_and(|n| n.eq_ignore_ascii_case(".codex"))
+}
+
+/// The user's home folder (`HOME`; `USERPROFILE` on Windows), whose `.codex` is the user's own
+/// Codex configuration, never a project's.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// Most folders [`codex_config_near`] looks in.
+const CODEX_LOOK_DEPTH: usize = 64;
+
+/// Is there a `.codex` entry (any kind: a folder, a file, a link; its name without case) in
+/// `folder` or a parent of it, up to and including the first that holds `.git` (the repository's
+/// root), else up to the file system's root? The walk stops
+/// at `home` and never looks there (`~/.codex` is the user's own configuration), and after
+/// [`CODEX_LOOK_DEPTH`] folders. Blocking: the scan's thread only, never the UI thread.
+pub fn codex_config_near(folder: &Path, home: Option<&Path>) -> bool {
+    let mut dir = Some(folder);
+    for _ in 0..CODEX_LOOK_DEPTH {
+        let Some(d) = dir else { break };
+        if home.is_some_and(|h| d == h) {
+            break;
+        }
+        if codex_entry_in(d) {
+            return true;
+        }
+        if d.join(".git").symlink_metadata().is_ok() {
+            break;
+        }
+        dir = d.parent();
+    }
+    false
+}
+
+/// A `.codex` entry in `d` (its name without case). A folder that cannot be listed is asked for
+/// `.codex` itself; any answer but "not found" counts as one (fail closed).
+fn codex_entry_in(d: &Path) -> bool {
+    match std::fs::read_dir(d) {
+        Ok(entries) => entries.flatten().any(|e| is_codex_name(&e.file_name())),
+        Err(_) => !matches!(d.join(".codex").symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+    }
 }
 
 /// The installed `claude` and the limits to check, for the Claude bridge.
@@ -712,9 +769,9 @@ fn allow_next(wb: &mut Workbench, id: &str, key: Option<[u8; 32]>, for_message: 
 /// Poll the scan job (called on every agent wake).
 pub fn poll_gate(wb: &mut Workbench) {
     let Some((_, _, rx)) = &wb.agent.project.job else { return };
-    let Ok(cfg) = rx.try_recv() else { return };
+    let Ok((cfg, near)) = rx.try_recv() else { return };
     let (id, profile, _) = wb.agent.project.job.take().expect("job");
-    wb.agent.project.cfg = Some((id.clone(), profile, Arc::new(cfg)));
+    wb.agent.project.cfg = Some((id.clone(), profile, Arc::new(cfg), near));
     // continue what waited: the queued chat message, a connection whose bridge asked again
     // (the inline request retries itself on this wake, see `inline::poll`)
     let live = wb.agent.conns.get(&id).is_some_and(|c| c.exited.is_none());
@@ -1378,5 +1435,45 @@ mod tests {
         let (_, s) = gate_summary("Claude Code", Family::ClaudeBridgeProject, &two, Some(true));
         let b: Vec<&str> = s.bullets.iter().map(|(t, _)| t.as_str()).collect();
         assert!(b.contains(&format!("Could not check 2 items: {big}, and 1 more (Show Details)").as_str()), "{b:?}");
+    }
+}
+
+/// Where the start looks for a `.codex` entry.
+#[cfg(test)]
+mod vault_codex_look_tests {
+    use super::codex_config_near;
+    use std::fs;
+
+    #[test]
+    fn a_parent_up_to_the_repository_root_counts_the_home_never() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let app = repo.join("packages/app");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let home = t.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        assert!(!codex_config_near(&app, Some(&home)), "no .codex anywhere");
+        // the repository's root holds one: a subfolder of it counts
+        fs::create_dir_all(repo.join(".codex")).unwrap();
+        fs::write(repo.join(".codex/config.toml"), "model = \"fixture\"\n").unwrap();
+        assert!(codex_config_near(&app, Some(&home)));
+        fs::remove_dir_all(repo.join(".codex")).unwrap();
+        // above the repository's root: not looked at
+        fs::create_dir_all(t.path().join(".codex")).unwrap();
+        assert!(!codex_config_near(&app, Some(&home)), "the walk stops at the folder with .git");
+        fs::remove_dir_all(t.path().join(".codex")).unwrap();
+        // a folder in the middle, any case, any kind (a file here)
+        fs::write(repo.join("packages/.CODEX"), "x").unwrap();
+        assert!(codex_config_near(&app, Some(&home)), "matched without case");
+        fs::remove_file(repo.join("packages/.CODEX")).unwrap();
+        // the user's home above the folder, without a repository: its .codex is the user's own
+        let h = t.path().join("h");
+        let proj = h.join("work/proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(h.join(".codex")).unwrap();
+        assert!(!codex_config_near(&proj, Some(&h)), "~/.codex never counts and the walk stops at home");
+        fs::create_dir_all(h.join("work/.codex")).unwrap();
+        assert!(codex_config_near(&proj, Some(&h)), "below home it counts");
     }
 }

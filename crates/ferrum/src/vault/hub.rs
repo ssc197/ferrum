@@ -998,12 +998,20 @@ pub fn codex_config_closed(wb: &Workbench, conn: &str) -> bool {
     wb.agent.project.codex_config || super::ui(wb).hub.codex_closed.contains(conn)
 }
 
-/// The folder's own Codex configuration was seen (a scan that holds a Codex configuration item, a
-/// `.codex` folder, a watcher event under it): every running Codex connection with the address is
-/// closed for the rest of its process, and its waiting requests end now with [`CODEX_CONFIG`]
-/// (`local_doors_check`). Cheap when no Codex connection has the address.
+/// A start's scan found the folder's own Codex configuration (a Codex configuration item, or a
+/// `.codex` entry in the folder or a parent up to the repository's root): the next Codex process
+/// gets no address, and every running one is closed as [`codex_config_appeared`] closes it.
 pub fn codex_config_seen(wb: &mut Workbench) {
     wb.agent.project.codex_config = true;
+    codex_config_appeared(wb);
+}
+
+/// A `.codex` entry of the folder appeared, changed or went while Codex runs (the watcher): every
+/// running Codex connection with the address is closed for the rest of its process (also if the
+/// entry goes again: a program it made Codex start may still run), and its waiting requests end
+/// now with [`CODEX_CONFIG`] (`local_doors_check`). The next start decides by its own scan. Cheap
+/// when no Codex connection has the address.
+pub fn codex_config_appeared(wb: &mut Workbench) {
     let conns: Vec<String> = hub(wb).local_only.keys().cloned().collect();
     if conns.is_empty() {
         return;
