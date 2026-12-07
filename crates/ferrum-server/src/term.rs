@@ -147,6 +147,9 @@ impl TermSvc {
         let mut env: Vec<(String, String)> = login.iter().filter(|(k, _)| k != "PATH" && !ferrum_agent::terminal_agent::removed_from_inherited(k) && !o.env.iter().any(|(c, _)| c == k)).cloned().collect();
         env.extend(o.env.iter().cloned());
         env.push(("PATH".into(), start.path));
+        // The final list holds no `FERRUM_` name either (whatever it came from: `env_remove` keeps
+        // every name this list sets, so this is what keeps the captured login environment's out).
+        env.retain(|(k, _)| !ferrum_agent::terminal_agent::removed_from_inherited(k));
         let cfg = TerminalConfig {
             shell: Some(exec),
             args,

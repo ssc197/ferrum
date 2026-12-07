@@ -117,6 +117,8 @@ impl Feature {
 pub const TERMINAL_AGENTS_NEED_AGENTS: &str = "Terminal agents needs Agents. Turn on Agents first.";
 
 /// The one question every terminal-agent path asks: Terminal agents and Agents are both in effect.
+/// (Asked first on every listing, resolving and start path, and again right before the
+/// spawn; the dump `/agent/terminal/feature` tests it.)
 pub fn terminal_agents_on(wb: &Workbench) -> bool {
     terminal_agents_in(wb.features)
 }
@@ -128,6 +130,7 @@ fn terminal_agents_in(f: Features) -> bool {
 
 /// The text to show where a terminal agent was asked for and the feature is not in effect:
 /// Agents' off text while Agents is off, else Terminal agents'.
+/// (Shown where a start was refused.)
 pub fn terminal_agents_off_text(wb: &Workbench) -> &'static str {
     match wb.features.on(Feature::Agents) {
         false => Feature::Agents.off_text(),

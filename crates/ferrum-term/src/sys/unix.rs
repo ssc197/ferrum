@@ -411,7 +411,8 @@ pub(crate) fn env_exec_main(mut args: std::env::ArgsOs) -> ! {
         }
     }
     let e = cmd.exec();
-    eprintln!("ferrum: cannot start the program: {e}");
+    // (Sentence case; the io error only: no name, path or value of the environment.)
+    eprintln!("Cannot start the program: {e}");
     std::process::exit(127)
 }
 

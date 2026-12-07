@@ -135,11 +135,24 @@ fn setup_with(path: impl Fn(&Path, &Path, &Path) -> String, extra: &[(&str, &str
 /// [`setup_with`]; with `log`, the server's stderr goes to that file
 /// (`sh -c 'exec <server> --stdio 2><log>'`).
 fn setup_full(path: impl Fn(&Path, &Path, &Path) -> String, extra: &[(&str, &str)], log: Option<&Path>) -> T {
+    setup_inner(path, extra, log, None)
+}
+
+/// [`setup_with`] with the login environment capture ON: `profile` is the test HOME's
+/// `.profile`, read by the server's `/bin/sh -l -i` (a temp HOME, never the user's own).
+fn setup_login(path: impl Fn(&Path, &Path, &Path) -> String, extra: &[(&str, &str)], profile: &str) -> T {
+    setup_inner(path, extra, None, Some(profile))
+}
+
+fn setup_inner(path: impl Fn(&Path, &Path, &Path) -> String, extra: &[(&str, &str)], log: Option<&Path>, profile: Option<&str>) -> T {
     let x = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(x.path()).unwrap();
     let (ws, bin, home) = (base.join("ws"), base.join("bin"), base.join("home"));
     for d in [&ws, &bin, &home] {
         std::fs::create_dir_all(d).unwrap();
+    }
+    if let Some(p) = profile {
+        std::fs::write(home.join(".profile"), p).unwrap();
     }
     let mut spec = match log {
         None => SpawnSpec::direct(server_bin()),
@@ -154,8 +167,10 @@ fn setup_full(path: impl Fn(&Path, &Path, &Path) -> String, extra: &[(&str, &str
         .with_env("XDG_CONFIG_HOME", &base)
         .with_env("SHELL", "/bin/sh")
         .with_env("HOME", &home)
-        .with_env("FERRUM_SERVER_NO_LOGIN_ENV", "1")
         .with_env("PATH", path(&base, &ws, &bin));
+    if profile.is_none() {
+        spec = spec.with_env("FERRUM_SERVER_NO_LOGIN_ENV", "1");
+    }
     for (k, v) in extra {
         spec = spec.with_env(*k, *v);
     }
@@ -521,6 +536,28 @@ fn the_vault_address_is_never_inherited() {
     t.finish();
 }
 
+/// The login environment capture ON (as on a real host): the login shell inherits the server's
+/// own variables and runs the user's rc file, and the server passes what it captured on to the
+/// agent. Neither a `FERRUM_` name the server was started with nor one the rc file exports
+/// reaches the terminal agent, in any case; an ordinary rc variable does (control).
+#[test]
+fn no_ferrum_name_of_the_login_environment_reaches_a_terminal_agent() {
+    let profile = "export ferrum_from_rc=zq7canary-rc\nexport Ferrum_Rc_Mixed=zq7canary-rc2\nexport PLAIN_FROM_RC=yes\n";
+    let t = setup_login(|_, _, bin| format!("{}:/usr/bin:/bin", bin.display()), &[("FERRUM_FROM_SERVER", "zq7canary-srv")], profile);
+    let out = t.base.join("out");
+    script(&t.bin.join("envdump"), &format!("env > {}.tmp; echo end >> {}.tmp; mv {}.tmp {}", out.display(), out.display(), out.display(), out.display()));
+    let h = host(&t, true);
+    run(&t, agent_open(&t, &h, "envdump", &[])).unwrap();
+    let env = read_when(&out);
+    let names: Vec<&str> = env.lines().filter_map(|l| l.split_once('=').map(|(k, _)| k)).collect();
+    assert!(names.contains(&"PLAIN_FROM_RC"), "control: the login environment was captured and passed on: {names:?}");
+    let ferrum: Vec<&&str> = names.iter().filter(|n| n.to_ascii_uppercase().starts_with("FERRUM_")).collect();
+    assert!(ferrum.is_empty(), "FERRUM_ names reached the terminal agent: {ferrum:?}");
+    assert!(!env.contains("zq7canary"));
+    drop(h);
+    t.finish();
+}
+
 /// An environment name that loads code or chooses which program runs (`policy::loader_env`,
 /// any case), a locale value with a path, and two names that differ only by case are
 /// refused by the server; the message names the variable and never holds its value.
@@ -538,6 +575,7 @@ fn loader_environment_names_are_refused_by_the_server() {
         (&[("ld_preload", "/tmp/zq7canary.so")], "ld_preload"),
         (&[("BASH_ENV", "zq7canary")], "BASH_ENV"),
         (&[("NO_COLOR", "1"), ("FERRUM_REMOTE", "zq7canary")], "FERRUM_REMOTE"),
+        (&[("Ferrum_Vault_Url", "http://127.0.0.1:9/zq7canary-vault")], "Ferrum_Vault_Url"),
         (&[("LANG", "/tmp/zq7canary")], "LANG"),
         (&[("FOO", "a"), ("foo", "zq7canary")], "foo"),
         (&[("1BAD", "zq7canary")], "not valid"),
