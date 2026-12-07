@@ -255,6 +255,9 @@ fn instance_row(t: &Template, i: &Instance, folders: &Folders, folder: &str, fac
 pub fn list(conns: &Connections, folders: &Folders, folder: Option<&str>, facts: &Facts, a: &ListArgs) -> Result<Value, (String, String)> {
     let on = on_for(conns, folders, folder);
     let off = conns.templates.len() - on.len();
+    // the local address lists single connections only
+    // the others are not counted as off, they are not this door's
+    let on: Vec<&Template> = on.into_iter().filter(|t| !a.single_only || crate::model::is_single(t)).collect();
     let scope: Vec<&Template> = match &a.template {
         Some(t) => match on.iter().find(|x| x.name == *t) {
             Some(x) => vec![*x],

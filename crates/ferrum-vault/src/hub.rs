@@ -67,6 +67,13 @@ pub struct ListArgs {
     pub project: Option<String>,
     pub environment: Option<String>,
     pub query: Option<String>,
+    /// The local address's listing: single connections only. Never set
+    /// from an agent's arguments (the MCP door lists every template on for the folder).
+    pub single_only: bool,
+    /// The local address's request headers, names and values as received
+    /// only read by the service's secret check before the listing; never used for
+    /// anything else, never from an agent's arguments.
+    pub headers: Vec<(String, String)>,
     pub limit: usize,
     pub cursor: Option<String>,
 }
@@ -75,6 +82,8 @@ pub struct ListArgs {
 pub struct DescribeArgs {
     pub template: String,
     pub search: Option<String>,
+    /// As [`ListArgs::headers`]: the local address's request headers, only secret-checked.
+    pub headers: Vec<(String, String)>,
     pub operation: Option<String>,
     pub cursor: Option<String>,
 }
@@ -358,6 +367,8 @@ fn list_args(args: &Map<String, Value>) -> Result<ListArgs, String> {
         project: opt_string(args, "project", 64)?,
         environment: opt_string(args, "environment", 32)?,
         query: opt_string(args, "query", 64)?,
+        single_only: false,
+        headers: Vec::new(),
         limit: match args.get("limit") {
             Some(v) => integer(v, "limit", 1, 200)?,
             None => DEFAULT_LIMIT,
@@ -371,6 +382,7 @@ fn describe_args(args: &Map<String, Value>) -> Result<DescribeArgs, String> {
     Ok(DescribeArgs {
         template: string(required(args, "template")?, "template", 0, 32)?,
         search: opt_string(args, "search", 64)?,
+        headers: Vec::new(),
         operation: opt_string(args, "operation", 300)?,
         cursor: opt_string(args, "cursor", 128)?,
     })

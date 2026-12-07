@@ -4189,8 +4189,8 @@ impl State {
         let folder = call.folder.as_deref();
         // Every string the agent gave to the two read tools, before they run
         let strings: Vec<&str> = match &call.tool {
-            ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).collect(),
-            ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).collect(),
+            ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
+            ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
             ToolCall::Fetch(_) => Vec::new(),
         };
         if !strings.is_empty()

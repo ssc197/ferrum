@@ -125,10 +125,10 @@ fn written(r: &Response, head_only: bool) -> String {
 #[test]
 fn the_three_addresses_become_list_describe_and_fetch() {
     let any = h(&[("accept", "application/json"), ("authorization", "Bearer x")]);
-    assert_eq!(to_call(Method::Get, None, None, None, &any, None), Ok(ToolCall::List(ListArgs { limit: 50, ..ListArgs::default() })));
+    assert_eq!(to_call(Method::Get, None, None, None, &any, None), Ok(ToolCall::List(ListArgs { limit: 50, single_only: true, headers: any.clone(), ..ListArgs::default() }))); // (the listing is of single connections, and the headers go to the secret check)
     assert_eq!(
         to_call(Method::Get, Some("stage-azure"), None, None, &any, None),
-        Ok(ToolCall::Describe(DescribeArgs { template: "stage-azure".into(), search: None, operation: None, cursor: None }))
+        Ok(ToolCall::Describe(DescribeArgs { template: "stage-azure".into(), search: None, headers: any.clone(), operation: None, cursor: None }))
     );
 
     let headers = h(&[("accept", "application/json"), ("content-type", "application/json"), ("authorization", "Bearer x")]);

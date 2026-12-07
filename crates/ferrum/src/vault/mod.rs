@@ -19,10 +19,12 @@
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
 //!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
-//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`).
+//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `endpoint`
+//!   (the local address, `FERRUM_VAULT_URL`; dump `/vault/endpoint`).
 
 pub mod actions;
 pub mod cards;
+pub mod endpoint;
 pub mod form_view;
 pub mod forms;
 pub mod hub;
@@ -106,6 +108,9 @@ pub struct VaultUi {
     pub import: import::ImportUi,
     /// The hub: Claude Code's tool calls in flight, the attached connections (`hub`).
     pub hub: hub::HubUi,
+    /// The local address: the listener (started by the first chat that gets it), the chats'
+    /// slots, the local calls in flight (`endpoint`).
+    pub endpoint: endpoint::EndpointUi,
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
@@ -327,6 +332,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 /// running tests (the Agents wake does not run with Agents off, which Vault does not need).
 pub fn on_wake_all(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut any = on_wake(wb, cx);
+    // the local address's requests (its listener runs only while a chat has the address)
+    any |= endpoint::on_wake(wb);
     any |= import::on_wake(wb, cx);
     any |= forms::on_wake(wb);
     if wb.features.on(crate::features::Feature::Vault) {
@@ -505,6 +512,8 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
         then(wb, cx, Err(stopped()));
     }
     hub::service_gone(wb);
+    // the local address closes with Vault (its listener stops; every chat's token goes)
+    endpoint::stop(wb);
 }
 
 /// Who a quick input or a modal belongs to, so that switching Vault off can close them.
@@ -786,6 +795,7 @@ pub fn dump(wb: &Workbench) -> Value {
         "tests": testing::dump(wb),
         "import": import::dump(wb),
         "hub": hub::dump(wb),
+        "endpoint": endpoint::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "testSecretLen": c.test_secret_len,

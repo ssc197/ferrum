@@ -1,0 +1,721 @@
+//! A chat's
+//! agent reaches a quick key through Ferrum's local endpoint. The real `ferrum` in scripted
+//! headless mode, the fake `claude` making real HTTP requests to the address in its own
+//! `FERRUM_VAULT_URL` (its `http` steps), every service `ferrum_vault::fake_http::FakeServer`
+//! on `127.0.0.1`. `HOME` is the test's own directory.
+//!
+//! The leak oracles: every form of the stored key (`agent_vault_env::needles`), and the chat's
+//! token, which the fake writes to a file of the test's own (`FAKE_CLAUDE_VAULT_URL_OUT`) and
+//! which must be nowhere else (the app has no test hook that fixes the token: its binary is built
+//! without `ferrum-vault`'s test hooks).
+#![cfg(unix)]
+
+#[path = "agent_env/mod.rs"]
+mod agent_env;
+#[path = "agent_vault_env/mod.rs"]
+mod agent_vault_env;
+
+use agent_env::{dump, state, turn_done};
+use agent_vault_env::*;
+use ferrum_vault::fake_http::{FakeServer, Script};
+use ferrum_vault::model::{Auth, Template};
+use serde_json::{Value, json};
+
+const NAME: &str = "stage-azure";
+const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"use stage-azure\"}\n";
+const NEW_CHAT: &str = "cmd workbench.action.chat.newChat\n";
+const NEEDS_CARD: &str = ferrum_vault::endpoint::translate::NEEDS_CARD_SLICE_1;
+
+fn submit(text: &str) -> String {
+    format!("cmd workbench.action.chat.submit {{\"text\": \"{text}\"}}\n")
+}
+
+/// The stored key: key pair 1's first half (the leak-oracle word in it).
+fn key() -> String {
+    canary(1).0
+}
+
+fn bearer() -> String {
+    format!("Bearer {}", key())
+}
+
+fn server() -> FakeServer {
+    FakeServer::start(Script::default()).expect("the fake server")
+}
+
+/// The quick key `stage-azure` at `<origin>/api` (Bearer), reads allowed or asking; limits high
+/// enough for a turn of 201 requests.
+fn quick(origin: &str, reads_allow: bool) -> Template {
+    let mut t = ferrum_vault::model::quick_template(NAME, &format!("{origin}/api"), Auth::Bearer { token: "token".into() }, reads_allow).expect("a quick template");
+    t.limits.per_second = 100;
+    t.limits.concurrent = 8;
+    t
+}
+
+/// Claude Code playing `turns` (each a list of steps), the quick key on for `on` (the window's
+/// folder when `None`).
+fn setup(turns: Value, origin: &str, reads_allow: bool, on: Option<&str>) -> agent_env::Env {
+    let e = env_claude(json!({ "turns": turns, "unique_rids": true }));
+    let k = key();
+    let f = on.map(str::to_string).unwrap_or_else(|| folder(&e));
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[quick(origin, reads_allow)], keys, &[(f.as_str(), NAME)]);
+    e
+}
+
+/// An `http` step of the fake: `method` on `$FERRUM_VAULT_URL<path>`.
+fn http(method: &str, path: &str) -> Value {
+    json!({"http": {"method": method, "path": path}})
+}
+
+/// [`http`] whose answer is only logged (not shown in the chat: a long body would push the
+/// chat's rows off the painted screen).
+fn quiet(method: &str, path: &str) -> Value {
+    json!({"http": {"method": method, "path": path}, "quiet": true})
+}
+
+/// Each fake process: its arguments, and whether it had the variable.
+fn processes(e: &agent_env::Env) -> Vec<(Vec<String>, bool)> {
+    let mut out: Vec<(Vec<String>, bool)> = Vec::new();
+    for v in claude_log(e) {
+        if let Some(a) = v.get("argv").and_then(Value::as_array) {
+            out.push((a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(), false));
+        } else if let (Some(n), Some(last)) = (v.get("env_names").and_then(Value::as_array), out.last_mut()) {
+            last.1 = n.iter().any(|x| x == "FERRUM_VAULT_URL");
+        }
+    }
+    out
+}
+
+/// Whether each chat process (not an inline one) had the variable.
+fn chat_has_variable(e: &agent_env::Env) -> Vec<bool> {
+    processes(e).into_iter().filter(|(a, _)| !a.iter().any(|x| x.contains("inline code editing"))).map(|(_, v)| v).collect()
+}
+
+fn http_with(method: &str, path: &str, headers: Value, body: Option<&str>) -> Value {
+    let mut r = json!({"method": method, "path": path, "headers": headers});
+    if let Some(b) = body {
+        r["body"] = json!(b);
+    }
+    json!({ "http": r })
+}
+
+/// The variables of every run: the token oracle's file.
+fn url_out(e: &agent_env::Env) -> String {
+    e.root.join("vault-url.txt").to_string_lossy().into_owned()
+}
+
+fn run(e: &agent_env::Env, script: &str) -> (i32, String) {
+    let out = url_out(e);
+    run_vault_env(e, script, &[("FAKE_CLAUDE_VAULT_URL_OUT", &out)])
+}
+
+/// Unlock, open the chat, send one message, wait for the turn, paint and dump `a.json`.
+fn one_turn(e: &agent_env::Env) -> String {
+    format!("{}{OPEN_CLAUDE}{SUBMIT}{}settle\ndump-painted {}\n{}", unlock_lines(), turn_done(0), e.root.join("p.json").display(), dump(e, "a.json"))
+}
+
+/// The answers the fake logged to its `http` steps, in order.
+fn answers(e: &agent_env::Env) -> Vec<Value> {
+    claude_log(e).into_iter().filter_map(|v| v.get("http").cloned()).collect()
+}
+
+fn status(a: &Value) -> u64 {
+    a["status"].as_u64().unwrap_or_else(|| panic!("no status: {a}"))
+}
+
+fn header<'a>(a: &'a Value, name: &str) -> Option<&'a str> {
+    a["headers"].as_array()?.iter().find(|h| h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case(name))).and_then(|h| h[1].as_str())
+}
+
+/// The refusal's `{"ferrum_error": {code, message}}`.
+fn refusal(a: &Value) -> (String, String) {
+    let v: Value = serde_json::from_str(a["body"].as_str().unwrap_or("")).unwrap_or_else(|_| panic!("not a refusal: {a}"));
+    assert_eq!(header(a, "ferrum-vault"), Some("refused"), "{a}");
+    (v["ferrum_error"]["code"].as_str().unwrap_or("?").to_string(), v["ferrum_error"]["message"].as_str().unwrap_or("?").to_string())
+}
+
+/// The addresses the fake processes got (one per process), from the oracle's file.
+fn urls(e: &agent_env::Env) -> Vec<String> {
+    std::fs::read_to_string(url_out(e)).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+/// The tokens of [`urls`].
+fn tokens(e: &agent_env::Env) -> Vec<String> {
+    urls(e).iter().filter_map(|u| u.rsplit_once("/k/").map(|(_, t)| t.to_string())).collect()
+}
+
+/// No form of the key and no token in what an agent or the user can read: the fake's log (all
+/// it was sent and all it got), the dumps, the painted items and the app's output.
+fn nothing_leaked(e: &agent_env::Env, out: &str) {
+    let auth = bearer();
+    let n = needles(1, Some(&auth));
+    let mut t: Vec<Vec<u8>> = tokens(e).into_iter().map(String::into_bytes).collect();
+    t.retain(|x| x.len() == 43);
+    for f in ["bin/claude.log", "a.json", "p.json", "b.json"] {
+        let bytes = std::fs::read(e.root.join(f)).unwrap_or_default();
+        assert_eq!(found(&bytes, &n), None, "{f} holds a key");
+        assert_eq!(found(&bytes, &t), None, "{f} holds a chat's token");
+    }
+    assert_eq!(found(out.as_bytes(), &n), None, "the app's output holds a key");
+    assert_eq!(found(out.as_bytes(), &t), None, "the app's output holds a chat's token");
+}
+
+/// The painted tool rows of the chat on screen.
+fn tool_rows(a: &Value) -> Vec<Value> {
+    a["agent"]["view"]["forge"]["tools"].as_array().cloned().unwrap_or_default()
+}
+
+fn vault_rows(a: &Value) -> Vec<Value> {
+    tool_rows(a).into_iter().filter(|t| t["kind"] == "vaultCall").collect()
+}
+
+fn endpoint_of(a: &Value) -> &Value {
+    &a["vault"]["endpoint"]
+}
+
+fn hub_of(a: &Value) -> &Value {
+    &a["vault"]["hub"]
+}
+
+/// The `--append-system-prompt` values the fake processes were started with.
+fn notes(e: &agent_env::Env) -> Vec<String> {
+    claude_log(e)
+        .iter()
+        .filter_map(|v| v.get("argv").and_then(Value::as_array).cloned())
+        .flat_map(|a| a.into_iter().filter_map(|x| x.as_str().and_then(|s| s.strip_prefix("--append-system-prompt=")).map(str::to_string)).collect::<Vec<_>>())
+        .collect()
+}
+
+// ------------------------------------------------------------------ the read through the door
+
+#[test]
+fn the_agent_reads_through_a_quick_key_and_never_holds_the_key() {
+    let srv = server();
+    let e = setup(json!([[quiet("GET", "/stage-azure/echo?limit=10"), {"text": "done"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "one request reached the service");
+    assert_eq!(got[0].header("authorization"), Some(bearer().as_str()), "Ferrum added the key");
+    assert!(got[0].target.starts_with("/api/echo?limit=10"), "{}", got[0].target);
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(header(&r[0], "ferrum-vault"), Some("response"), "{}", r[0]);
+    assert!(r[0]["body"].as_str().unwrap_or("").contains("method: GET"), "the body arrived: {}", r[0]);
+    assert_eq!(chat_has_variable(&e), vec![true], "the chat's process had the variable");
+    assert!(urls(&e).iter().all(|u| ferrum_agent::launchguard::vault_url_port(u).is_some()), "the address's shape");
+    let a = state(&e, "a.json");
+    let rows = vault_rows(&a);
+    assert_eq!(rows.len(), 1, "Ferrum's row in the chat: {:?}", tool_rows(&a));
+    assert_eq!((rows[0]["source"].clone(), rows[0]["mark"].clone(), rows[0]["end"].clone()), (json!("ferrum"), json!("vault"), json!("check")), "{}", rows[0]);
+    assert_eq!(rows[0]["texts"][0], "GET stage-azure/default /echo?limit=\u{2026}", "{}", rows[0]);
+    let log = std::fs::read_to_string(e.cfg.join("vault/log/stage-azure.jsonl")).unwrap_or_default();
+    assert_eq!(log.lines().count(), 1, "the call log: {log}");
+    assert!(log.contains("allowed by rule"), "the call log: {log}");
+    let ep = endpoint_of(&a);
+    assert_eq!((ep["listening"].clone(), ep["chats"].clone(), ep["answered"].clone()), (json!(true), json!(1), json!(1)), "{ep}");
+    nothing_leaked(&e, &out);
+}
+
+/// The hub's MCP server attached or not makes no difference to the local door:
+/// its refusal for `Door::Local` never reads `Attached.told` or
+/// `Attached.on`. This build attaches the hub in every window where the local door is open (the
+/// attachment is verified and the local door's conditions are the hub's and more), and it has no
+/// switch that turns the attachment off alone (there is no `FERRUM_TEST_VAULT_HUB`),
+/// so the "not attached" half is pinned on the source of the decision:
+/// the local door's refusal, and what decides whether a chat gets the address, read nothing of
+/// the attachment. (The switch this test would need to run it end to end: a scripted-test-only
+/// "hub off" that `attachment_enabled` honours in a debug build only.)
+#[test]
+fn the_endpoint_works_with_the_hub_gate_off() {
+    let fn_body = |src: &'static str, name: &str| -> &'static str {
+        let code = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        let start = code.find(name).unwrap_or_else(|| panic!("{name}"));
+        &code[start..start + code[start..].find("\n}\n").expect("its end")]
+    };
+    let hub = include_str!("../src/vault/hub.rs");
+    let endpoint = include_str!("../src/vault/endpoint.rs");
+    for body in [fn_body(hub, "fn local_refusal("), fn_body(hub, "pub fn local_door_open("), fn_body(endpoint, "pub fn extras_for(")] {
+        for word in ["told", "a.on", ".on)", "VAULT_HUB_VERIFIED", "attachment_enabled", "servers_for"] {
+            assert!(!body.contains(word), "the local door reads {word}: {body}");
+        }
+    }
+    // its window conditions are `Door::Local`'s
+    assert!(fn_body(hub, "fn local_refusal(").contains("why_not(wb, Door::Local)"));
+    // and `Door::Local` skips the attachment rule
+    let why = fn_body(hub, "pub fn why_not(");
+    assert!(why.contains("door == Door::Sdk && !attachment_enabled(wb)"), "{why}");
+}
+
+#[test]
+fn the_endpoint_works_with_the_hub_attached_too() {
+    let srv = server();
+    let mcp = json!({"mcp_call": {"name": "fetch", "arguments": {"connection": NAME, "method": "GET", "path": "/list", "query": {"n": "1"}}}, "id": 41, "quiet": true});
+    let e = setup(json!([[mcp, quiet("GET", "/stage-azure/list?n=1"), {"text": "done"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let inits = initializes(&e);
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers") == Some(&json!(["ferrum"]))), "the hub is attached: {inits:?}");
+    assert_eq!(chat_has_variable(&e), vec![true], "and the variable is set");
+    let n = notes(&e);
+    assert_eq!(n.len(), 1, "{n:?}");
+    let extras = n[0].find(ferrum_agent::runtime::VAULT_NOTE_PREFER_TOOLS).expect("the prefer-tools sentence");
+    assert!(n[0][extras..].contains(ferrum_agent::runtime::VAULT_NOTE_SLICE_1), "the note follows it: {}", n[0]);
+    let (v, err) = tool_answer(&e, &json!(41)).expect("the tool's answer");
+    assert!(!err && v["status"] == 200, "a read through the tools: {v}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 200, "a read through the address: {}", r[0]);
+    assert_eq!(srv.requests().len(), 2, "one request through each door");
+    let a = state(&e, "a.json");
+    assert_eq!(vault_rows(&a).len(), 2, "a row for each: {:?}", tool_rows(&a));
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn the_note_holds_both_shell_forms_and_no_token() {
+    let srv = server();
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let n = notes(&e);
+    assert_eq!(n.len(), 1, "{n:?}");
+    let note = &n[0];
+    assert!(note.contains("\"$FERRUM_VAULT_URL/"), "{note}");
+    assert!(note.contains("curl.exe -sS \"$env:FERRUM_VAULT_URL/"), "{note}");
+    assert!(note.contains("are refused for now"), "{note}");
+    assert!(note.contains("Connections on for this folder: stage-azure"), "the names line: {note}");
+    assert!(!note.contains("127.0.0.1") && !note.contains("/k/"), "{note}");
+    let t = tokens(&e);
+    assert_eq!(t.len(), 1);
+    assert!(!note.contains(&t[0]), "the token is not in the note");
+    nothing_leaked(&e, &out);
+}
+
+/// A Ferrum started from an agent's shell (it inherited an address): no terminal and no agent
+/// of it gets that address.
+#[test]
+fn an_inherited_address_is_removed_at_start() {
+    let srv = server();
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    let inherited = format!("http://127.0.0.1:9/k/{}", "Q".repeat(43));
+    let term = "key ctrl+`\nwait-term 20000 $\ntype echo \"v=${FERRUM_VAULT_URL:-none}\"\\n\nwait-term 10000 v=none\n";
+    let s = format!("{term}{}", one_turn(&e));
+    // a deterministic shell, as `terminal.rs` has it
+    let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(e.cfg.join("settings.json")).unwrap()).unwrap();
+    settings["terminal.integrated.shell.linux"] = json!("/bin/bash");
+    settings["terminal.integrated.shellArgs.linux"] = json!(["--norc", "--noprofile"]);
+    std::fs::write(e.cfg.join("settings.json"), settings.to_string()).unwrap();
+    let out_file = url_out(&e);
+    let needle = "Q".repeat(43);
+    let (code, out) = run_vault_env(&e, &s, &[("FERRUM_VAULT_URL", &inherited), ("FAKE_CLAUDE_ENV_NEEDLES", &needle), ("FAKE_CLAUDE_VAULT_URL_OUT", &out_file)]);
+    assert_eq!(code, 0, "the terminal had no variable: {out}");
+    let needles: Vec<Value> = claude_log(&e).iter().filter_map(|v| v.get("env_needles").cloned()).collect();
+    assert_eq!(needles, vec![json!([false])], "the agent's process did not inherit it");
+    assert_eq!(chat_has_variable(&e), vec![true], "it got its own");
+    assert!(urls(&e).iter().all(|u| *u != inherited));
+}
+
+// ------------------------------------------------------------------ what needs a card
+
+#[test]
+fn a_write_is_refused_in_slice_1_and_nothing_is_sent() {
+    let srv = server();
+    let post = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
+    let e = setup(json!([[post, {"text": "done"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), NEEDS_CARD.to_string()));
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["cards"], 0, "no card in slice 1: {}", hub_of(&a));
+    assert_eq!(vault_rows(&a).len(), 1, "the refusal has its row: {:?}", tool_rows(&a));
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn a_get_with_a_method_parameter_is_refused_in_slice_1() {
+    let srv = server();
+    let e = setup(json!([[http("GET", "/stage-azure/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]).1, NEEDS_CARD);
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_read_set_to_ask_is_refused_in_slice_1() {
+    let srv = server();
+    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), false, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), NEEDS_CARD.to_string()));
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn the_turn_s_201st_call_is_refused_in_slice_1() {
+    let srv = server();
+    let mut steps: Vec<Value> = (0..201).map(|_| json!({"http": {"method": "GET", "path": "/stage-azure/list?n=1"}, "quiet": true})).collect();
+    steps.push(json!({"text": "done"}));
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 201);
+    assert!(r[..200].iter().all(|x| x["status"] == 200), "the first 200: {:?}", r.iter().filter(|x| x["status"] != 200).take(2).collect::<Vec<_>>());
+    assert_eq!(status(&r[200]), 403, "{}", r[200]);
+    assert_eq!(refusal(&r[200]), ("denied".to_string(), NEEDS_CARD.to_string()));
+    assert_eq!(srv.requests().len(), 200, "the 201st was not sent");
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["limitCards"], 0, "no limit card in slice 1: {}", hub_of(&a));
+}
+
+// ------------------------------------------------------------------ the hub's rules, through the door
+
+/// The template is on for another folder only: the window's folder (the connection's, never the
+/// request's) decides. The service answers a connection that is off as a missing one (decision
+/// `404 unknown_connection` (not "403 off_in_this_folder", which is not
+/// what the service says for a `fetch`).
+#[test]
+fn a_connection_off_for_the_folder_is_refused() {
+    let srv = server();
+    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true, Some("/somewhere/else"));
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 404, "{}", r[0]);
+    assert_eq!(refusal(&r[0]).0, "unknown_connection");
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn a_locked_vault_answers_423_and_the_chat_gets_the_notice_row() {
+    let srv = server();
+    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("cmd vault.refresh\nwait-for 15000 /vault/loaded == true\n{OPEN_CLAUDE}{SUBMIT}{}settle\n{}", turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 423, "{}", r[0]);
+    assert_eq!(refusal(&r[0]).0, "vault_locked");
+    assert!(srv.requests().is_empty());
+    let a = state(&e, "a.json");
+    let notices = a["agent"]["view"]["forge"]["notices"].to_string();
+    assert!(notices.contains("The vault is locked."), "the notice row: {notices}");
+    assert_eq!(hub_of(&a)["notices"], 1, "{}", hub_of(&a));
+}
+
+#[test]
+fn the_path_rule_of_the_engine_applies() {
+    let srv = server();
+    let paths = ["/stage-azure/a/../b", "/stage-azure/a%2Fb", "/stage-azure//x", "/stage-azure/http://evil.example/x"];
+    let mut steps: Vec<Value> = paths.iter().map(|p| http("GET", p)).collect();
+    steps.push(json!({"text": "done"}));
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 4);
+    for (p, x) in paths.iter().zip(&r) {
+        assert_eq!(status(x), 400, "{p}: {x}");
+        assert_eq!(refusal(x).0, "bad_path", "{p}");
+    }
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn the_host_cannot_be_changed_and_a_redirect_is_not_followed() {
+    let other = server();
+    let srv = FakeServer::start(Script { other_origin: Some(other.origin()), ..Default::default() }).expect("the fake server");
+    let raw = "GET {URLPATH}/stage-azure/echo HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+    let e = setup(json!([[{"http_raw": raw}, http("GET", "/stage-azure/redirect/other"), {"text": "done"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "another Host: {}", r[0]);
+    assert_eq!(status(&r[1]), 302, "the redirect is returned: {}", r[1]);
+    assert_eq!(srv.requests().len(), 1, "only the redirect's request");
+    assert!(other.requests().is_empty(), "the other origin got nothing");
+}
+
+#[test]
+fn an_echoed_key_is_masked_in_body_and_headers() {
+    let srv = server();
+    let steps = json!([http("GET", "/stage-azure/echo"), http("GET", "/stage-azure/headers"), http("GET", "/stage-azure/echo-escaped"), {"text": "done"}]);
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 3);
+    for x in &r {
+        assert_eq!(status(x), 200, "{x}");
+        assert!(header(x, "ferrum-masked").and_then(|m| m.parse::<u64>().ok()).is_some_and(|m| m > 0), "masked: {x}");
+    }
+    assert_eq!(srv.requests().len(), 3);
+    // the fake's log holds every answer as it got it
+    nothing_leaked(&e, &out);
+}
+
+/// Every header reaches the service's secret check: a stored key in a
+/// query value, in a header the service drops (`User-Agent`), and in a header of an index address
+/// is refused and spends the turn; nothing is sent.
+#[test]
+fn a_stored_key_in_the_request_is_refused_and_spends_the_turn() {
+    let srv = server();
+    let enc: String = key().bytes().map(|b| format!("%{b:02X}")).collect();
+    let t0 = json!([http("GET", &format!("/stage-azure/echo?q={enc}")), http("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([http_with("GET", "/stage-azure/echo", json!([["User-Agent", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let t2 = json!([http_with("GET", "", json!([["X-Trace", key()]]), None), http("GET", "/stage-azure/echo"), {"text": "c"}]);
+    let e = setup(json!([t0, t1, t2]), &srv.origin(), true, None);
+    let s = format!("{}{OPEN_CLAUDE}{}{}{}{}{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), submit("two"), turn_done(1), submit("three"), turn_done(2), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 6, "{r:?}");
+    for i in [0, 2, 4] {
+        assert_eq!(status(&r[i]), 403, "{i}: {}", r[i]);
+        assert_eq!(refusal(&r[i]).0, "secret_in_request", "{i}");
+        assert_eq!(status(&r[i + 1]), 403, "the turn is spent: {}", r[i + 1]);
+        assert_eq!(refusal(&r[i + 1]).1, ferrum_vault::service::TURN_SPENT, "{i}");
+    }
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    let a = state(&e, "a.json");
+    assert!(a.to_string().contains(ferrum::vault::hub::KEY_IN_REQUEST), "the chat's notice row");
+    nothing_leaked(&e, &out);
+}
+
+/// A process the agent left running calls after the turn ended: refused, nothing sent.
+#[test]
+fn a_request_between_turns_is_refused() {
+    let srv = server();
+    let result = json!({"emit": {"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "$SID"}});
+    let e = setup(json!([[{"text": "a"}, result, {"sleep_ms": 1500}, {"http": {"method": "GET", "path": "/stage-azure/echo"}, "quiet": true}]]), &srv.origin(), true, None);
+    let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{}wait 4000\nsettle\n{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), ferrum::vault::endpoint::NO_TURN.to_string()));
+    assert!(srv.requests().is_empty());
+}
+
+// ------------------------------------------------------------------ chats and tokens
+
+/// A chat that left the Chat tab (New Chat) loses its address at once: its process, still
+/// running, gets the unknown-token `404`.
+#[test]
+fn the_token_of_a_closed_chat_is_404() {
+    let srv = server();
+    let steps = json!([http("GET", "/stage-azure/echo"), {"sleep_ms": 3000}, {"http": {"method": "GET", "path": "/stage-azure/echo"}, "quiet": true}, {"text": "a"}]);
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let s = format!("{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/endpoint/answered == 1\n{NEW_CHAT}wait 6000\nsettle\n{}", unlock_lines(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(status(&r[1]), 404, "{}", r[1]);
+    assert_eq!(refusal(&r[1]).0, "not_found");
+    assert_eq!(srv.requests().len(), 1);
+    assert_eq!(endpoint_of(&state(&e, "a.json"))["chats"], 0, "{}", endpoint_of(&state(&e, "a.json")));
+}
+
+#[test]
+fn one_chat_s_token_shows_the_row_in_that_chat_only() {
+    let srv = server();
+    let e = setup(json!([[quiet("GET", "/stage-azure/echo?chat=1"), {"text": "a"}]]), &srv.origin(), true, None);
+    let p1 = e.root.join("p1.json");
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}{}settle\ndump-painted {}\n{}{NEW_CHAT}{}wait-for 120000 /agent/conns/0/turns/1/running == false\nsettle\n{}",
+        unlock_lines(),
+        submit("one"),
+        turn_done(0),
+        p1.display(),
+        dump(&e, "b.json"),
+        submit("two"),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert!(r.iter().all(|x| x["status"] == 200), "{r:?}");
+    let t = tokens(&e);
+    assert_eq!(t.len(), 2, "a token per chat");
+    assert_ne!(t[0], t[1]);
+    let (b, a) = (state(&e, "b.json"), state(&e, "a.json"));
+    assert_eq!(vault_rows(&b).len(), 1, "the first chat's row: {:?}", tool_rows(&b));
+    assert_eq!(vault_rows(&a).len(), 1, "the second chat shows its own row only: {:?}", tool_rows(&a));
+    assert_eq!(hub_of(&a)["recordRows"], 2, "{}", hub_of(&a));
+    assert_eq!(srv.requests().len(), 2);
+}
+
+// ------------------------------------------------------------------ which chats get the variable
+
+/// A window whose folder is not trusted: no agent runs, and the view says that agents cannot use
+/// the key here (the local door's conditions include the folder's trust). A chat without a
+/// project, and an Agent Mode window while Vault in Agent Mode is off: no variable. An Agent Mode
+/// window with Vault in Agent Mode on: the variable.
+#[test]
+fn an_untrusted_folder_a_scratch_chat_and_an_agent_mode_window_get_no_variable() {
+    let srv = server();
+    // untrusted
+    let e = agent_env::env_with(false, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    claude_with(&e, json!({"turns": [[{"text": "hi"}]]}));
+    let k = key();
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[quick(&srv.origin(), true)], keys, &[]);
+    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:stage-azure\"}\nwait-for 5000 /vault/tree/selected == \"t:stage-azure\"\nsettle\n";
+    let s = format!("{}{select}{}", unlock_lines(), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let details: Vec<String> = a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect();
+    assert!(details.iter().any(|d| d == ferrum::vault::view::NO_DOOR), "untrusted: no door: {details:?}");
+    assert!(!details.iter().any(|d| d.contains("FERRUM_VAULT_URL")), "{details:?}");
+    assert_eq!(endpoint_of(&a)["listening"], false);
+
+    // an Agent Mode window, Vault in Agent Mode off, then on
+    for on in [false, true] {
+        let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+        if on {
+            seed_agent_mode_on(&e);
+        }
+        let s = format!("{}{OPEN_CLAUDE}{SUBMIT}{}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+        let out_file = url_out(&e);
+        let h = e.root.join("home");
+        std::fs::create_dir_all(&h).unwrap();
+        let h = h.to_string_lossy().into_owned();
+        let (code, out) = agent_env::run_local_env(&e, &s, &["--agent", &agent_env::p(&e.ws)], &[("HOME", &h), ("USERPROFILE", &h), ("FAKE_CLAUDE_VAULT_URL_OUT", &out_file)]);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(state(&e, "a.json")["mode"], "agent");
+        assert_eq!(chat_has_variable(&e), vec![on], "Vault in Agent Mode {on}");
+    }
+
+    // a chat without a project (Vault in Agent Mode on)
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    seed_agent_mode_on(&e);
+    let root = e.root.join("scratch");
+    let xdg = e.root.join("xdg");
+    let s = format!("{}cmd ferrum.agentMode.test.newChatNoProject\n{OPEN_CLAUDE}{SUBMIT}{}{}", unlock_lines(), turn_done(0), dump(&e, "a.json"));
+    let h = e.root.join("home");
+    std::fs::create_dir_all(&h).unwrap();
+    let (h, root_s, xdg_s) = (h.to_string_lossy().into_owned(), root.to_string_lossy().into_owned(), xdg.to_string_lossy().into_owned());
+    let (code, out) = agent_env::run_local_env(&e, &s, &[], &[("HOME", &h), ("USERPROFILE", &h), ("FERRUM_SCRATCH_DIR", &root_s), ("XDG_DATA_HOME", &xdg_s)]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(state(&e, "a.json")["agentMode"]["project"]["scratch"], true);
+    assert_eq!(chat_has_variable(&e), vec![false], "a scratch chat");
+}
+
+/// Vault in Agent Mode turned on in the seeded vault through the service's own command.
+fn seed_agent_mode_on(e: &agent_env::Env) {
+    use ferrum_vault::service::{Command as Vc, Event, Service, ServiceConfig};
+    let config = ServiceConfig {
+        config_dir: e.cfg.clone(),
+        keystore: std::sync::Arc::new(ferrum_vault::keystore::MemoryKeyStore::unavailable("no keyring in the tests")),
+        clock: std::sync::Arc::new(ferrum_vault::engine::SystemClock::new()),
+        kdf: ferrum_vault::vault_file::KdfParams { m_kib: 64, t: 1, p: 1 },
+        os_roots: false,
+        version: "test".into(),
+    };
+    let (s, rx) = Service::start(config, std::sync::Arc::new(|| {}));
+    for c in [Vc::Load, Vc::Unlock { passphrase: ferrum_vault::secret::SecretValue::from_str_copy(PASS) }, Vc::SetAgentMode { on: true }] {
+        let id = s.send(c);
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(60)).expect("no event within 60 s") {
+                Event::Finished { id: got, result } if got == id => {
+                    if let Err(f) = result {
+                        panic!("a seeding command failed: {}", f.message);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    drop(s);
+}
+
+/// An inline session (Ctrl+I) of Claude Code gets no variable and no note; a routine's run
+/// (`--run-routine`, no window: nothing of the endpoint exists there) gets none either: its
+/// `claude -p` inherits Ferrum's environment, from which an inherited address was removed.
+#[test]
+fn an_inline_session_and_a_routine_get_no_variable() {
+    let srv = server();
+    let e = setup(json!([[{"text": "Here:\n```rust\nfn b() { 2 }\n```\n"}]]), &srv.origin(), true, None);
+    std::fs::write(e.ws.join("b.rs"), "fn b() { 1 }\n").unwrap();
+    let b = agent_env::p(&e.ws.join("b.rs"));
+    let s = format!(
+        "{}cmd workbench.test.open {{\"path\": \"{b}\"}}\nwait-for 15000 /active/loaded == true\nsettle\nkey ctrl+i\ntype return 2\nkey enter\nwait-for 15000 /agent/inline/hasProposal == true\n{}",
+        unlock_lines(),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    // (the chat's own session may start with the window: it gets the address; the inline one not)
+    let inline: Vec<(Vec<String>, bool)> = processes(&e).into_iter().filter(|(a, _)| a.iter().any(|x| x.contains("inline code editing"))).collect();
+    assert_eq!(inline.len(), 1, "the inline session's process ran: {:?}", processes(&e).iter().map(|p| p.1).collect::<Vec<_>>());
+    assert!(!inline[0].1, "an inline session gets no variable");
+    let note = inline[0].0.iter().find_map(|a| a.strip_prefix("--append-system-prompt=")).unwrap_or("");
+    assert!(!note.contains("FERRUM_VAULT_URL"), "and no note: {note}");
+    // a routine: the headless entry point never starts the listener (no workbench); its source
+    // has no extras
+    let headless = include_str!("../src/routines/headless.rs");
+    assert!(!headless.contains("SessionExtras") && !headless.contains("extras_for"), "a routine asks for no extras");
+}
+
+// ------------------------------------------------------------------ the listener's life
+
+#[test]
+fn turning_vault_off_closes_the_port() {
+    let srv = server();
+    let t0 = json!([http("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([{"http": {"method": "GET", "path": "/stage-azure/echo"}, "quiet": true}, {"text": "b"}]);
+    let e = setup(json!([t0, t1]), &srv.origin(), true, None);
+    let off = format!("write-file {} {}\nwait-state 10000 /features/vault/on false\n", e.cfg.join("settings.json").display(), json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.features.vault": false}));
+    let s = format!("{}{OPEN_CLAUDE}{}{}{}{off}settle\n{}{}{}", unlock_lines(), submit("one"), turn_done(0), dump(&e, "b.json"), dump(&e, "c.json"), submit("two"), turn_done(1));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (b, c) = (state(&e, "b.json"), state(&e, "c.json"));
+    assert_eq!(endpoint_of(&b)["listening"], true, "{}", endpoint_of(&b));
+    assert_eq!((endpoint_of(&c)["listening"].clone(), endpoint_of(&c)["chats"].clone()), (json!(false), json!(0)), "{}", endpoint_of(&c));
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(r[1]["error"], "refused", "the port is closed: {}", r[1]);
+    assert_eq!(srv.requests().len(), 1);
+}
+
+#[test]
+fn the_app_is_idle_with_the_listener_open() {
+    let srv = server();
+    let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "a"}]]), &srv.origin(), true, None);
+    let s = format!(
+        "{}{}{OPEN_CLAUDE}{}{SUBMIT}{}wait-for 20000 /agent/conns/0/turns/0/scanned == true\nwait-for 20000 /timers == []\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}",
+        dump(&e, "s.json"),
+        unlock_lines(),
+        dump(&e, "o.json"),
+        turn_done(0),
+        dump(&e, "a.json"),
+        dump(&e, "b.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    for f in ["s.json", "o.json"] {
+        let x = state(&e, f);
+        assert_eq!(endpoint_of(&x)["listening"], false, "no listener before a chat gets the address ({f}): {}", endpoint_of(&x));
+    }
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(endpoint_of(&a)["listening"], true, "{}", endpoint_of(&a));
+    assert_eq!(a["wakes"], b["wakes"], "the open listener woke the UI");
+    assert_eq!(a["timers"], b["timers"], "no timer armed while idle: {}", b["timers"]);
+    assert_eq!(endpoint_of(&a)["acceptReturns"], endpoint_of(&b)["acceptReturns"], "accept did not return while idle");
+}

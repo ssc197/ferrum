@@ -851,6 +851,14 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     rc.uses_client_fs = entry.quirks.uses_client_fs;
     // `_ferrum/mcp` stays closed unless this connection's process was told the server
     rc.mcp_servers = hub.as_ref().map(|(_, s)| s.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
+    // The local address: only Claude Code through
+    // Ferrum's own bridge (it takes the address in its exact shape and keeps it off the wire), in
+    // a local window (a remote one has no address until the relay). The runtime then sends a
+    // chat's extras and takes local calls; whether a chat gets the address is decided again at
+    // each session (`vault::endpoint::extras_for`) and at each call (`vault::hub`).
+    let local_door = hub.is_some() && remote.is_none() && entry.builtin && entry.id == "claude-code";
+    rc.session_env = local_door;
+    rc.local_servers = if local_door { vec![ferrum_agent::bridge::claude::hub::RESERVED_SERVER.to_string()] } else { Vec::new() };
     // The policy's view of the file system: this machine's, or the remote host's facts
     // (never a request on the UI thread: `remote::RemoteFs`).
     let fs: Box<dyn FsProbe> = match &remote {
@@ -889,7 +897,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     );
     // the folder's key from the root resolved above (no second file-system call)
     let folder = customize::root_key_of(wb, &root);
-    crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]), folder);
+    crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]), folder, local_door);
     wb.agent.chat_dirty = true;
     Ok(())
 }
@@ -2030,6 +2038,15 @@ fn preload_announced(wb: &mut Workbench, id: &str, session: &str) {
     preload(wb, paths);
 }
 
+/// The runtime's events of connection `id` now, in this wake: a local call the Vault endpoint
+/// just handed to the runtime reaches the hub without waiting for another wake.
+pub fn flush_events(wb: &mut Workbench, id: &str) {
+    let events = with_rt(wb, id, |rt, _| rt.take_events()).unwrap_or_default();
+    if !events.is_empty() {
+        handle_events(wb, id, events);
+    }
+}
+
 fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
     for ev in events {
         match ev {
@@ -2062,7 +2079,11 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
                 send::pause_all(wb, id, &format!("Waiting: {} stopped", wb.agent.display_name(id)));
             }
-            RuntimeEvent::SessionReady { session, .. } => {
+            RuntimeEvent::SessionReady { extras, session } => {
+                // the Vault address given to this request belongs to this session from now on
+                if let Some(x) = extras {
+                    crate::vault::endpoint::bind(wb, id, x, &session);
+                }
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
                 if purpose == Some(Purpose::InlineEdit) {
                     inline::session_ready(wb, id, &session);
@@ -2120,7 +2141,11 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     }
                 }
             }
-            RuntimeEvent::SessionFailed { error, .. } => {
+            RuntimeEvent::SessionFailed { extras, error } => {
+                // the Vault address given to the failed request goes
+                if let Some(x) = extras {
+                    crate::vault::endpoint::unbind(wb, id, x);
+                }
                 let mut queued = None;
                 if let Some(c) = wb.agent.conns.get_mut(id) {
                     c.creating_session = false;
@@ -2301,10 +2326,10 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
-            RuntimeEvent::McpRequest { req, session, received, turn, server, local: _, tool_use, message } => {
+            RuntimeEvent::McpRequest { req, session, received, turn, server, local, tool_use, message } => {
                 // how long Pause held it: the agent's wait began when the runtime received it
                 let held = wb.agent.rt(id).map_or(0, |rt| rt.now_ms().saturating_sub(received));
-                crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, tool_use, message)
+                crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, local, tool_use, message)
             }
             RuntimeEvent::McpNotification { session, message, .. } => crate::vault::hub::on_mcp_notification(wb, id, &session, &message),
             RuntimeEvent::McpCancelled { req, why } => crate::vault::hub::on_mcp_cancelled(wb, id, req, why),

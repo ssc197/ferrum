@@ -1019,3 +1019,31 @@ fn the_no_keyring_banner_wraps_instead_of_being_cut() {
         assert_eq!(t, [r["label"].as_str().unwrap()], "each line is painted whole: {r}");
     }
 }
+
+/// The selected connection's details say how agents reach
+/// it, in words true for the window: both doors, only the local address, only Claude Code's
+/// tools (a remote window before the relay), or neither. The view of a local, trusted window in
+/// a debug build has both; no line says the build cannot use connections.
+#[test]
+fn the_view_says_how_agents_reach_a_key() {
+    use ferrum::vault::view::{BOTH_DOORS, HUB_ONLY_REMOTE, LOCAL_ONLY, NO_DOOR, agents_reach};
+    assert_eq!(agents_reach(true, true, false), BOTH_DOORS);
+    assert_eq!(BOTH_DOORS, "Claude Code uses this through Ferrum's tools. Any agent's commands can use it through the local address (FERRUM_VAULT_URL).");
+    assert_eq!(agents_reach(false, true, false), LOCAL_ONLY);
+    assert_eq!(LOCAL_ONLY, "Agents use this through the local address (FERRUM_VAULT_URL).");
+    assert_eq!(agents_reach(true, false, true), HUB_ONLY_REMOTE);
+    assert_eq!(HUB_ONLY_REMOTE, "Claude Code uses this through Ferrum's tools. Agents in a remote window cannot use the local address yet.");
+    assert_eq!(agents_reach(false, false, false), NO_DOOR);
+    assert_eq!(agents_reach(false, false, true), ferrum::vault::view::REMOTE_NO_DOOR);
+    // end to end: a local trusted window shows the sentence of both doors
+    let e = env();
+    seed_one_project(&e);
+    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:catalogs\"}\nwait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n";
+    let s = format!("{REFRESH}{select}{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let details: Vec<String> = a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect();
+    assert!(details.iter().any(|d| d == BOTH_DOORS), "{details:?}");
+    assert!(!details.iter().any(|d| d.contains("cannot use connections in this build")), "{details:?}");
+}

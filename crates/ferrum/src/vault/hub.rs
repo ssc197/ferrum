@@ -31,13 +31,19 @@
 //!   itself gets a record built from its own answer. The record is kept under the `tool_use` id
 //!   the bridge paired the call with, and the tool row of that id is painted from it (the Vault
 //!   mark in the status-glyph column), never from what the agent reported; a record no row
-//!   can take gets a row of its own ([`crate::agent::Extra::VaultCall`]). Only for Claude Code
-//!   through Ferrum's bridge with the hub attached ([`record_for`]).
+//!   can take gets a row of its own ([`crate::agent::Extra::VaultCall`]). Only for a connection
+//!   Ferrum attached a door to: Claude Code through Ferrum's bridge ([`record_for`]).
+//! * **Two doors**: the `ferrum` MCP server ([`Door::Sdk`])
+//!   and the local address ([`Door::Local`], `vault::endpoint`). A local call enters
+//!   [`on_mcp_request`] with `local: true` and the call the endpoint translated; from there it
+//!   goes the way every call goes. Its door is judged by [`local_refusal`], which never reads the
+//!   (or is the turn's 201st) is refused with `NEEDS_CARD_SLICE_1` and dropped from the service.
 
 use crate::workbench::Workbench;
 use ferrum_agent::activity::TurnId;
 use ferrum_agent::bridge::claude::hub::{HubCell, HubServer, RESERVED_SERVER, VAULT_HUB_VERIFIED};
 use ferrum_agent::runtime::{McpEnd, McpReqId, PromptId};
+use ferrum_vault::endpoint::translate::NEEDS_CARD_SLICE_1;
 use ferrum_vault::hub::{self as vhub, Notice, Route, ToolCall};
 use ferrum_vault::service::{CallRecord, CardFacts, ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, RecordTool, VaultState};
 use serde_json::{Map, Value, json};
@@ -74,12 +80,25 @@ pub fn hub_server() -> HubServer {
 /// The id of Claude Code's registry entry (the one agent that gets the hub).
 const CLAUDE: &str = "claude-code";
 
-/// Why no hub is attached in this window now (None: it is). Each is a true sentence for the
-/// agent.
-fn why_not(wb: &Workbench) -> Option<&'static str> {
+/// The two doors to the vault's call path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Door {
+    /// The `ferrum` MCP server attached to Claude Code.
+    Sdk,
+    /// The local address (`FERRUM_VAULT_URL`, `vault::endpoint`).
+    Local,
+}
+
+/// Why `door` is closed in this window now (None: it is open). Each is a true sentence for the
+/// agent. `Door::Local` has the same conditions without the hub's attachment rule, plus a local
+/// window.
+pub fn why_not(wb: &Workbench, door: Door) -> Option<&'static str> {
     use crate::features::Feature;
-    if !attachment_enabled(wb) {
+    if door == Door::Sdk && !attachment_enabled(wb) {
         return Some(NOT_AVAILABLE);
+    }
+    if door == Door::Local && crate::agent::hostfs::folder_is_remote(wb) {
+        return Some(NOT_LOCAL);
     }
     if !wb.features.on(Feature::Vault) {
         return Some(VAULT_OFF);
@@ -122,6 +141,8 @@ pub fn safe_launch(wb: &Workbench) -> bool {
 }
 
 const NOT_AVAILABLE: &str = "Ferrum's tools are not available in this window";
+/// Why a remote window has no local address.
+pub const NOT_LOCAL: &str = "agents in a remote window cannot use the local address yet";
 /// Why an Agent Mode window has no hub while Vault in Agent Mode is not on
 pub const IN_AGENT_MODE: &str = "Ferrum's tools are not available in Agent Mode";
 /// Why a chat without a project (its scratch folder) has no hub.
@@ -145,7 +166,7 @@ pub fn agent_mode_allowed(wb: &Workbench) -> bool {
 /// Mode is on, not a scratch folder, a folder open and trusted, and Claude Code's safe launch in
 /// force; else none.
 pub fn servers_for(wb: &Workbench) -> Vec<HubServer> {
-    if why_not(wb).is_none() { vec![hub_server()] } else { Vec::new() }
+    if why_not(wb, Door::Sdk).is_none() { vec![hub_server()] } else { Vec::new() }
 }
 
 /// The tool of a call (what its answer may need).
@@ -181,6 +202,8 @@ struct Call {
     session: String,
     /// The MCP message's own JSON-RPC id, with its type (`7` is not `"7"`).
     rpc_id: Value,
+    /// It came through the local address (`vault::endpoint`): its id is the endpoint's, so an
+    local: bool,
     /// The workbench clock when its `McpRequest` arrived (Claude Code's own wait began `held`
     /// earlier): an approval later than `TOOL_TIMEOUT_MS` after that sends nothing
     /// (`vault::cards`).
@@ -214,6 +237,8 @@ struct Limited {
     /// The prompt turn it belongs to (the limit is per turn).
     turn: u64,
     rpc_id: Value,
+    /// As [`Call::local`].
+    local: bool,
     /// As [`Call::arrived`] and [`Call::held`]: the age check of its request card counts from
     /// when it first arrived, not from the limit card's answer.
     arrived: Duration,
@@ -230,6 +255,10 @@ struct Attached {
     cell: HubCell,
     /// The cell holds the `ferrum` server now.
     on: bool,
+    /// The local door was given to this connection when it started (Claude Code through
+    /// Ferrum's bridge in a local window: the runtime sends a chat's extras and takes local
+    /// calls). What [`local_refusal`] reads, never `on` or `told`.
+    local: bool,
     /// A process of this connection may have been told about the server (it was on at the
     /// start or since): the runtime keeps carrying that process's messages, so that the app
     /// answers each with what is true now (refused while off), never a stale yes.
@@ -585,14 +614,14 @@ fn hub(wb: &mut Workbench) -> &mut HubUi {
 /// A connection started: `cell` is its bridge's hub cell (Claude Code's native bridge only),
 /// `servers` what it was given, `folder` the key of the folder it was started in (kept also
 /// when the server is off: [`refresh_attachments`] may turn it on later).
-pub fn started(wb: &mut Workbench, conn: &str, cell: Option<HubCell>, servers: &[HubServer], folder: Option<String>) {
+pub fn started(wb: &mut Workbench, conn: &str, cell: Option<HubCell>, servers: &[HubServer], folder: Option<String>, local: bool) {
     // a scratch folder has no key of its own for the hub: nothing is ever on for it
     let folder = folder.filter(|_| !wb.trust.scratch);
     let h = hub(wb);
     match cell {
         Some(cell) => {
             let on = !servers.is_empty();
-            h.attached.insert(conn.to_string(), Attached { cell, on, told: on, folder });
+            h.attached.insert(conn.to_string(), Attached { cell, on, local, told: on, folder });
         }
         None => {
             h.attached.remove(conn);
@@ -625,6 +654,9 @@ fn answer(wb: &mut Workbench, conn: &str, req: McpReqId, message: Value) -> bool
         hub(wb).app_records += 1;
         store_record(wb, conn, &o.session, o.tool_use, Record::of(call, true), o.turn);
     }
+    // a local call's client gets this answer as HTTP (`translate::of_rpc`: the one place); the
+    // runtime then writes nothing to the agent for it
+    super::endpoint::answer_local(wb, conn, req, &message);
     crate::agent::with_rt(wb, conn, |rt, _| rt.answer_mcp(req, message)).unwrap_or(false)
 }
 
@@ -646,8 +678,8 @@ fn code_of(message: &Value) -> String {
     r["content"][0]["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).and_then(|v| v["error"]["code"].as_str().map(str::to_string)).unwrap_or_else(|| "refused".to_string())
 }
 
-/// Claude Code through Ferrum's bridge, with the hub's cell: the one connection whose rows a
-/// record may paint.
+/// A connection Ferrum attached a door to (Claude Code through Ferrum's bridge: the hub's cell,
+/// and the local address when it was given): the one connection whose rows a record may paint.
 fn has_hub(wb: &Workbench, conn: &str) -> bool {
     claude_native(wb, conn) && super::ui(wb).hub.attached.contains_key(conn)
 }
@@ -843,7 +875,10 @@ fn claude_native(wb: &Workbench, conn: &str) -> bool {
 
 /// Why this message is refused before the service (None: it goes on). Re-evaluated now, at
 /// every call: what held when the process started may not hold any more.
-fn refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
+fn refusal(wb: &Workbench, conn: &str, server: &str, door: Door) -> Option<&'static str> {
+    if door == Door::Local {
+        return local_refusal(wb, conn, server);
+    }
     // a connection whose processes were never told about the server (or that ended) has
     // none, whatever it sends
     let a = super::ui(wb).hub.attached.get(conn);
@@ -851,7 +886,7 @@ fn refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
         return Some(NOT_ATTACHED);
     }
     // what holds now, in the words that are true (Vault off, not trusted, ...)
-    if let Some(why) = why_not(wb) {
+    if let Some(why) = why_not(wb, Door::Sdk) {
         return Some(why);
     }
     // the cell was not refilled for this state: nothing passes until it is
@@ -861,17 +896,48 @@ fn refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
     None
 }
 
+/// Why a local call of connection `conn` for `server` is refused before the service (None: it
+/// goes on): Claude Code through Ferrum's bridge, given the local door when it started, and
+/// `Door::Local`'s window conditions now. Nothing of the hub's attachment is read: the door
+/// works the same with the `ferrum` server attached or not.
+fn local_refusal(wb: &Workbench, conn: &str, server: &str) -> Option<&'static str> {
+    let given = super::ui(wb).hub.attached.get(conn).is_some_and(|a| a.local);
+    if !claude_native(wb, conn) || server != RESERVED_SERVER || !given {
+        return Some(NOT_ATTACHED);
+    }
+    why_not(wb, Door::Local)
+}
+
+/// The local door is open for connection `conn` now: its next chat gets the address.
+pub fn local_door_open(wb: &Workbench, conn: &str) -> bool {
+    local_refusal(wb, conn, RESERVED_SERVER).is_none()
+}
+
+/// The hub's `ferrum` server is in connection `conn`'s cell now (its next process is told it).
+pub fn hub_attached(wb: &Workbench, conn: &str) -> bool {
+    super::ui(wb).hub.attached.get(conn).is_some_and(|a| a.on)
+}
+
+/// The folder key connection `conn` was started in (never the agent's).
+pub fn folder_of(wb: &Workbench, conn: &str) -> Option<String> {
+    super::ui(wb).hub.attached.get(conn).and_then(|a| a.folder.clone()).filter(|_| !wb.trust.scratch)
+}
+
 /// A `tools/call` for a server Ferrum hosts passed the runtime's run control, `held` after the
-/// runtime received it (Pause held it that long).
+/// runtime received it (Pause held it that long). `local`: a request of the local address
+/// (`vault::endpoint`), whose call the endpoint keeps (its message has no params).
 #[allow(clippy::too_many_arguments)]
-pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, turn: TurnId, server: &str, tool_use: Option<String>, message: Value) {
+pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, turn: TurnId, server: &str, local: bool, tool_use: Option<String>, message: Value) {
+    if local {
+        return on_local_request(wb, conn, req, session, held, turn, server, message);
+    }
     let route = vhub::route(&message);
     // a tool call: its record is owed from here (a refusal below is the app's answer)
     if let Route::Call { call, .. } = &route {
         owe_record(wb, conn, req, session, turn.0, tool_use, Tool::of(call));
     }
     let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
-    if let Some(why) = refusal(wb, conn, server).or(ended.then_some(CHAT_ENDED)) {
+    if let Some(why) = refusal(wb, conn, server, Door::Sdk).or(ended.then_some(CHAT_ENDED)) {
         hub(wb).refused += 1;
         answer(wb, conn, req, rpc_error(&message, why));
         return;
@@ -886,9 +952,47 @@ pub fn on_mcp_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &s
         }
         Route::Call { id, call } => {
             let arrived = wb.clock.now();
-            call_service(wb, conn, req, session, held, arrived, turn, id, call)
+            call_service(wb, conn, req, session, held, arrived, turn, id, call, false)
         }
     }
+}
+
+/// A local call: the call the endpoint translated, never anything
+/// of the runtime's minimal message but its id (the endpoint's own counter). Its record is owed
+/// from here (it has no `tool_use`: a row of its own); [`local_refusal`] and a closed chat
+/// refuse it; then it goes on as any call.
+#[allow(clippy::too_many_arguments)]
+fn on_local_request(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, turn: TurnId, server: &str, message: Value) {
+    let id = message.get("id").cloned().unwrap_or(Value::Null);
+    let Some(call) = super::endpoint::take_call(wb, conn, req) else {
+        // no request of this window's endpoint waits for it (it ended): nothing to send
+        hub(wb).refused += 1;
+        answer(wb, conn, req, vhub::tool_error(&id, "cancelled", CANCELLED));
+        return;
+    };
+    let call = match call {
+        Ok(c) => c,
+        Err(refusal) => {
+            // the translator's own refusal (a bare query name, an index address with a body):
+            // answered as it is, with the app's record
+            let mut c = bare_record(RecordTool::Fetch);
+            c.outcome = super::endpoint::code_of(&refusal);
+            hub(wb).app_records += 1;
+            store_record(wb, conn, session, None, Record::of(c, true), turn.0);
+            super::endpoint::answer_raw(wb, conn, req, refusal);
+            crate::agent::with_rt(wb, conn, |rt, _| rt.answer_mcp(req, Value::Null));
+            return;
+        }
+    };
+    owe_record(wb, conn, req, session, turn.0, None, Tool::of(&call));
+    let ended = super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"));
+    if let Some(why) = refusal(wb, conn, server, Door::Local).or(ended.then_some(CHAT_ENDED)) {
+        hub(wb).refused += 1;
+        answer(wb, conn, req, vhub::tool_error(&id, "denied", why));
+        return;
+    }
+    let arrived = wb.clock.now();
+    call_service(wb, conn, req, session, held, arrived, turn, id, call, true)
 }
 
 /// The `who` of a call: `Claude Code · chat "<title>"`, the title revealed, on one line, at most
@@ -917,7 +1021,7 @@ pub const TURN_LIMIT: u32 = 200;
 /// Send call `req` to the service (`arrived`: the workbench clock when its `McpRequest` came;
 /// a call the turn's limit held keeps its first time).
 #[allow(clippy::too_many_arguments)]
-fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, arrived: Duration, turn: TurnId, id: Value, call: ToolCall) {
+fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, held: Duration, arrived: Duration, turn: TurnId, id: Value, call: ToolCall, local: bool) {
     let tool = Tool::of(&call);
     // the key taken when the connection started (`started`), never the agent's; none in a
     // scratch folder
@@ -938,7 +1042,12 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
         let (sent, allowed) = hub(wb).turn_fetches.get(&k).copied().unwrap_or((0, TURN_LIMIT));
         let behind = hub(wb).limits.iter().any(|((c, _), l)| c == conn && l.turn == turn.0);
         if sent >= allowed || behind {
-            let l = Limited { session: session.to_string(), turn: turn.0, rpc_id: id, arrived, held, card: None, call };
+            // The local address shows no card, so a local call at the limit is refused
+            if local {
+                answer(wb, conn, req, vhub::tool_error(&id, "denied", NEEDS_CARD_SLICE_1));
+                return;
+            }
+            let l = Limited { session: session.to_string(), turn: turn.0, rpc_id: id, local, arrived, held, card: None, call };
             return hold(wb, conn, req, l, sent);
         }
     }
@@ -967,7 +1076,7 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
         h.turn_fetches.entry((conn.to_string(), turn.0)).or_insert((0, TURN_LIMIT)).0 += 1;
     }
     h.chats.insert(chat.clone());
-    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, arrived, held, card: None, write: false, request: None, epoch, window, svc });
+    h.calls.insert((conn.to_string(), req.0), Call { chat, session: session.to_string(), rpc_id: id, local, arrived, held, card: None, write: false, request: None, epoch, window, svc });
 }
 
 /// The chat's notice row when a request of the agent held a stored key: no
@@ -1040,7 +1149,7 @@ pub(super) fn limit_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, r
                     answer(wb, conn, McpReqId(r), cancelled(&l.rpc_id));
                     continue;
                 }
-                call_service(wb, conn, McpReqId(r), &l.session, l.held, l.arrived, TurnId(turn), l.rpc_id, l.call);
+                call_service(wb, conn, McpReqId(r), &l.session, l.held, l.arrived, TurnId(turn), l.rpc_id, l.call, l.local);
             }
         }
         Choice::Deny => {
@@ -1071,6 +1180,10 @@ fn finished(wb: &mut Workbench, conn: &str, session: &str, req: McpReqId, rpc_id
     if let (Some(call), Ok(Outcome::Hub(HubReply::NeedsCard(f)))) = (call, &r)
         && f.call == call.svc
     {
+        // The local address shows no card; the service lets go of the call
+        if call.local {
+            return refuse_card(wb, conn, req, &call, "denied", NEEDS_CARD_SLICE_1);
+        }
         park(wb, conn, req, call, f);
         return;
     }
@@ -1319,7 +1432,7 @@ pub(super) fn card_call(wb: &Workbench, conn: &str, req: McpReqId, prompt: Promp
 
 /// The hub still serves chat `<conn>/<session>` now (re-checked at the user's answer).
 pub(super) fn still_served(wb: &Workbench, conn: &str, session: &str) -> bool {
-    refusal(wb, conn, RESERVED_SERVER).is_none() && !super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"))
+    refusal(wb, conn, RESERVED_SERVER, Door::Sdk).is_none() && !super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"))
 }
 
 /// The vault service runs (a decision is never what starts it).
@@ -1400,7 +1513,8 @@ pub fn on_mcp_notification(wb: &mut Workbench, conn: &str, session: &str, messag
     let Route::Notification(Notice::Cancelled { request_id }) = vhub::route(message) else { return };
     // a call the turn's limit holds: it ends here (nothing was sent); its card, if it had it,
     // goes to the next held call of the turn
-    let held: Vec<(String, u64)> = hub(wb).limits.iter().filter(|((c, _), l)| c == conn && l.session == session && l.rpc_id == request_id).map(|(k, _)| k.clone()).collect();
+    // an agent's call only: a local call's id is the endpoint's, never the agent's
+    let held: Vec<(String, u64)> = hub(wb).limits.iter().filter(|((c, _), l)| c == conn && !l.local && l.session == session && l.rpc_id == request_id).map(|(k, _)| k.clone()).collect();
     for key in held {
         let Some(l) = hub(wb).limits.remove(&key) else { continue };
         hub(wb).stale += 1;
@@ -1410,7 +1524,7 @@ pub fn on_mcp_notification(wb: &mut Workbench, conn: &str, session: &str, messag
         answer(wb, conn, McpReqId(key.1), vhub::tool_error(&l.rpc_id, "cancelled", STOPPED_WAITING));
         limit_card_gone(wb, conn, l.turn);
     }
-    let hit: Vec<(String, u64)> = hub(wb).calls.iter().filter(|((c, _), call)| c == conn && call.session == session && call.rpc_id == request_id).map(|(k, _)| k.clone()).collect();
+    let hit: Vec<(String, u64)> = hub(wb).calls.iter().filter(|((c, _), call)| c == conn && !call.local && call.session == session && call.rpc_id == request_id).map(|(k, _)| k.clone()).collect();
     for key in hit {
         let Some(call) = hub(wb).calls.get(&key) else { continue };
         let (svc, epoch, card) = (call.svc, call.epoch, call.card);
@@ -1449,6 +1563,8 @@ pub fn on_mcp_cancelled(wb: &mut Workbench, conn: &str, req: McpReqId, why: McpE
         hub(wb).app_records += 1;
         store_record(wb, conn, &o.session, o.tool_use, Record::of(c, true), o.turn);
     }
+    // a local call's client is told it was cancelled (the runtime answered nobody)
+    super::endpoint::cancelled(wb, conn, req);
     if let Some(l) = hub(wb).limits.remove(&key) {
         card = l.card;
         if card.is_some() {
@@ -1638,6 +1754,8 @@ pub fn end_session(wb: &mut Workbench, conn: &str, session: &str) {
     hub(wb).ended.insert(format!("{conn}/{session}"));
     close_session(wb, conn, session);
     drop_records(wb, conn, session);
+    // its local address stops working at once
+    super::endpoint::chat_ended(wb, conn, session);
 }
 
 /// The chat's own process is gone ([`session_lost`]): what it waited for ends, but the chat
@@ -1778,6 +1896,8 @@ pub fn conn_ended(wb: &mut Workbench, conn: &str) {
         hub(wb).chats.remove(&chat);
         close_chat(wb, chat);
     }
+    // its chats' local addresses go with it
+    super::endpoint::conn_ended(wb, conn);
 }
 
 /// The service lets go of everything of `chat` (a service that does not run holds nothing).
@@ -1796,6 +1916,7 @@ pub fn all_ended(wb: &mut Workbench) {
         conn_ended(wb, &c);
     }
     hub(wb).ended.clear();
+    super::endpoint::all_ended(wb);
 }
 
 /// `/vault/hub`: switches and counts, never a value or an argument.
@@ -1806,7 +1927,10 @@ pub fn dump(wb: &Workbench) -> Value {
         "enabled": attachment_enabled(wb),
         "servers": servers_for(wb).len(),
         // why none is attached now (a fixed sentence; null: it is)
-        "why": why_not(wb),
+        "why": why_not(wb, Door::Sdk),
+        // why the local address is closed now (null: open), and the connections given it
+        "whyLocal": why_not(wb, Door::Local),
+        "local": h.attached.iter().filter(|(_, a)| a.local).map(|(k, _)| k).collect::<Vec<_>>(),
         "attached": h.attached.iter().filter(|(_, a)| a.on).map(|(k, _)| k).collect::<Vec<_>>(),
         "told": h.attached.iter().filter(|(_, a)| a.told).map(|(k, _)| k).collect::<Vec<_>>(),
         "notices": h.noticed.len(),

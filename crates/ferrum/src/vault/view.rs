@@ -129,6 +129,35 @@ pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude
 /// A template's details in an Agent Mode window while Vault in Agent Mode is off
 /// its switch is not for agents there until the user allows it.
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
+/// How agents reach a connection in this window
+/// both doors.
+pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Any agent's commands can use it through the local address (FERRUM_VAULT_URL).";
+/// Only the local address.
+pub const LOCAL_ONLY: &str = "Agents use this through the local address (FERRUM_VAULT_URL).";
+/// Only Claude Code's tools, in a remote window.
+pub const HUB_ONLY_REMOTE: &str = "Claude Code uses this through Ferrum's tools. Agents in a remote window cannot use the local address yet.";
+/// Only Claude Code's tools in a local window (not a state this build reaches: the local door's
+/// conditions are the hub's without its attachment rule).
+pub const HUB_ONLY: &str = "Claude Code uses this through Ferrum's tools.";
+/// Neither door, in a local window: the lines below say why.
+pub const NO_DOOR: &str = "Agents cannot use this in this window.";
+/// Neither door, in a remote window.
+pub const REMOTE_NO_DOOR: &str = "Agents in a remote window cannot use keys yet.";
+
+/// The details line about how agents reach a connection: `hub` (the `ferrum` tools may be
+/// attached in this window), `local` (the local address is open in it), `remote` (the window's
+/// folder is on another host). Pure.
+pub fn agents_reach(hub: bool, local: bool, remote: bool) -> &'static str {
+    match (hub, local) {
+        (true, true) => BOTH_DOORS,
+        (false, true) => LOCAL_ONLY,
+        (true, false) if remote => HUB_ONLY_REMOTE,
+        (true, false) => HUB_ONLY,
+        (false, false) if remote => REMOTE_NO_DOOR,
+        (false, false) => NO_DOOR,
+    }
+}
+
 /// A template's details while it has no instance: where the key goes (form fix: after the
 /// first Save nothing said so).
 pub const NO_INSTANCE_YET: &str = "No connection yet. Add one, with its key, with + on this row (Add Instance...).";
@@ -153,6 +182,11 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         if super::actions::off_until_close(wb, name) {
             d.push(super::actions::off_text_now(wb).to_string());
         }
+        // how agents reach it in this window, in words true for the build and the window
+        let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), super::hub::why_not(wb, super::hub::Door::Local).is_none());
+        d.push(agents_reach(hub, local, crate::agent::hostfs::folder_is_remote(wb)).to_string());
+        // what the local address's listener could not serve (counts only)
+        d.extend(super::endpoint::view_lines(wb));
         // why agents cannot use it in this window (the switch still works)
         if !super::hub::attachment_enabled(wb) {
             d.push(NOT_ATTACHED_IN_RUN.to_string());

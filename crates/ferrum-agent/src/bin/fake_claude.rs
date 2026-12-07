@@ -78,7 +78,9 @@
 //! At start the fake logs its environment variable NAMES (`env_names`) and, for each entry
 //! of `FAKE_CLAUDE_ENV_NEEDLES` (a `;`-separated list given by the test), whether any
 //! environment value contains it (`env_needles`, booleans in order). Values are never
-//! written.
+//! written, except one: with `FAKE_CLAUDE_VAULT_URL_OUT=<file>` (a test's leak oracle) the
+//! process's `FERRUM_VAULT_URL` is appended to that file, so the test knows the token it must
+//! find nowhere else.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -702,6 +704,14 @@ pub fn main() {
         .map(|n| n.split(';').filter(|x| !x.is_empty()).map(|x| std::env::vars_os().any(|(k, v)| k != "FAKE_CLAUDE_ENV_NEEDLES" && v.to_string_lossy().contains(x))).collect())
         .unwrap_or_default();
     f.log(json!({ "env_names": names, "env_needles": needles }));
+    // the leak oracle of the app's tests: the test names a file of its own
+    // with `FAKE_CLAUDE_VAULT_URL_OUT`, and the address this process got is appended there (one
+    // line per process), never to the log; the test then looks for its token everywhere else
+    if let (Ok(out), Ok(url)) = (std::env::var("FAKE_CLAUDE_VAULT_URL_OUT"), std::env::var("FERRUM_VAULT_URL"))
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(out)
+    {
+        let _ = writeln!(file, "{url}");
+    }
     // the MCP servers Ferrum passed (`--mcp-config <file>`): logged, and reported in
     // `system/init` (a name containing "fail" as failed)
     if let Some(p) = after("--mcp-config") {
