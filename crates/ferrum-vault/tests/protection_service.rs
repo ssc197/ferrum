@@ -828,16 +828,21 @@ fn the_unavailable_store_of_a_scripted_release_run_refuses_both() {
     assert!(none.raw().is_none(), "no item anywhere");
 }
 
+/// Mutation ("`protection_switch` is not read"). `AcceptKeyStoreVault` is not
+/// one of them (the way out of FORM_CHANGED exists wherever the memory does).
 #[test]
-fn protection_switch_off_refuses_all_four() {
+fn protection_switch_off_refuses_all_three() {
     let mut f = Fx::with_store(false);
     f.content();
     let (loads, bytes, item) = (f.ks.loads(), f.vault_bytes(), f.ks.raw());
-    for c in [Command::RequirePassphrase { new: sv(PASS) }, Command::StopRequiringPassphrase { current: sv(PASS) }, Command::RemoveLeftoverKey, Command::AcceptKeyStoreVault] {
+    for c in [Command::RequirePassphrase { new: sv(PASS) }, Command::StopRequiringPassphrase { current: sv(PASS) }, Command::RemoveLeftoverKey] { // (AcceptKeyStoreVault left the list)
         let e = refused(f.run(c));
         assert_eq!(e.code, FailureCode::Invalid);
         assert!(e.message.contains(NOT_OFFERED), "{e:?}");
     }
+    let e = refused(f.run(Command::AcceptKeyStoreVault)); // (refused only because nothing waits)
+    assert_eq!(e.code, FailureCode::Invalid);
+    assert!(!e.message.contains(NOT_OFFERED), "{e:?}");
     assert_eq!(f.ks.loads(), loads, "nothing read");
     assert!(f.vault_bytes() == bytes && f.ks.raw() == item, "nothing written");
     assert_eq!(f.probe(), Some(KeyKind::KeyStore));
@@ -1205,4 +1210,196 @@ fn no_passphrase_key_or_fingerprint_in_any_event_or_log() {
     for k in [ITEM_A, ITEM_B, FOREIGN] {
         assert!(!text.contains(&hex_sha256(k)));
     }
+}
+
+
+/// Window B held the key-store vault, A turned the passphrase on, B saw
+/// it and never unlocked. A key-store copy of the same id at a higher generation is put back
+/// with its old key: B opens nothing and writes no key into it.
+#[test]
+fn a_window_that_only_saw_the_passphrase_vault_opens_no_key_store_vault_put_back() {
+    let mut a = Fx::key_store();
+    let mut b = a.second();
+    b.run(set_keys(REF, OTHER_SECRET)).unwrap();
+    let (old_item, old_bytes) = (a.ks.raw().unwrap(), a.vault_bytes());
+    a.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    let now = a.open_pass(PASS).generation();
+    assert_eq!(state(&b.snap()), (VaultState::Locked, Some(KeyKind::Passphrase)), "B saw the switch");
+    let copy = a.d.path().join("copy");
+    ensure_private(&copy);
+    std::fs::write(copy.join(VAULT_FILE), &old_bytes).unwrap();
+    let mk = MemoryKeyStore::new();
+    mk.store(&old_item).unwrap();
+    let mut v = VaultFile::open(&copy, Unlock::KeyStore(&mk)).unwrap();
+    while v.generation() <= now + 2 {
+        v.apply(vec![Change::Set { id: SecretId::conn(&reference(REF), "token"), value: sv(PLANTED_SECRET), keep_previous: false, changed: "2026-12-07".into() }]).unwrap();
+    }
+    drop(v);
+    let planted = std::fs::read(copy.join(VAULT_FILE)).unwrap();
+    std::fs::write(b.root().join(VAULT_FILE), &planted).unwrap();
+    a.ks.store(&old_item).unwrap();
+    let loads = b.ks.loads();
+    for c in [quick(&b.server.origin(), "new-key", SECRET), save_key(REF, SECRET), set_keys(REF, SECRET), Command::Unlock { passphrase: sv("") }] {
+        let e = refused(b.run(c));
+        assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, FORM_CHANGED));
+    }
+    assert_eq!(b.ks.loads(), loads, "no store read");
+    assert!(std::fs::read(b.root().join(VAULT_FILE)).unwrap() == planted, "the planted file is untouched");
+    assert!(b.snap().form_changed);
+}
+
+/// A window that saw a passphrase vault and never unlocked it; vault.bin
+/// is deleted: the next quick key makes no key-store vault, the file is reported removed.
+#[test]
+fn a_vanished_passphrase_vault_is_reported_not_replaced() {
+    let mut a = Fx::passphrase();
+    let mut b = a.second();
+    assert_eq!(state(&b.snap()), (VaultState::Locked, Some(KeyKind::Passphrase)));
+    std::fs::remove_file(b.root().join(VAULT_FILE)).unwrap();
+    let e = refused(b.run(quick(&b.server.origin(), "new-key", OTHER_SECRET)));
+    assert_eq!(e.code, FailureCode::VaultFailed, "{e:?}");
+    assert!(e.message.contains("removed"), "{e:?}");
+    assert!(refused(b.run(save_key(REF, OTHER_SECRET))).message.contains("removed"));
+    assert!(!b.root().join(VAULT_FILE).exists(), "no vault made");
+    assert!(b.ks.raw().is_none(), "no key item made");
+    assert!(matches!(b.snap().vault, VaultState::Failed(_)));
+    // Start Over is the way to a new vault, as for a window that had it open.
+    b.run(Command::StartOver).unwrap();
+    assert!(matches!(b.snap().vault, VaultState::None { .. }));
+    let _ = &mut a;
+}
+
+/// Where the switch is not offered (the app today), a passphrase
+/// window whose vault another window replaced by Start Over and a quick key shows the changed
+/// form, writes nothing, and the user's Accept opens the other window's vault as it is.
+#[test]
+fn accept_is_the_way_out_where_the_switch_is_not_offered() {
+    let mut a = Fx::with_store(false);
+    a.run(Command::SetPassphrase { new: sv(PASS) }).unwrap();
+    a.content();
+    let mut b = a.second();
+    b.run(Command::StartOver).unwrap();
+    b.run(quick(&b.server.origin(), "b-key", OTHER_SECRET)).unwrap();
+    assert_eq!(b.probe(), Some(KeyKind::KeyStore));
+    let (bytes, item) = (b.vault_bytes(), b.ks.raw());
+    for c in [set_keys(REF, SECRET), quick(&a.server.origin(), "a-key", SECRET), Command::Unlock { passphrase: sv("") }] {
+        let e = refused(a.run(c));
+        assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, FORM_CHANGED));
+    }
+    assert!(a.snap().form_changed);
+    assert!(b.vault_bytes() == bytes && b.ks.raw() == item, "nothing written before the accept");
+    let aside = |f: &Fx| files(&f.root()).into_iter().filter(|n| n.starts_with("vault.bin.damaged-")).count();
+    let moved = aside(&a);
+    a.run(Command::AcceptKeyStoreVault).unwrap();
+    let s = a.snap();
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::KeyStore)));
+    assert!(!s.form_changed);
+    assert!(b.vault_bytes() == bytes, "B's vault as it was");
+    assert_eq!(aside(&a), moved, "nothing of B's moved aside");
+    assert!(secret_of(&a.open_store(), "b-key/default").as_deref() == Some(OTHER_SECRET));
+    assert!(s.connections.template("b-key").is_some(), "A shows B's vault");
+}
+
+/// A window running at the same time keeps another window's kept
+/// passphrase copy: it was not there when this window loaded.
+#[test]
+fn a_concurrent_window_keeps_the_kept_file_of_anothers_off() {
+    let mut a = Fx::key_store();
+    let mut b = a.second();
+    a.run(Command::RequirePassphrase { new: sv(PASS) }).unwrap();
+    a.run(Command::StopRequiringPassphrase { current: sv(PASS) }).unwrap();
+    let kept = a.root().join(KEPT_PASSPHRASE_FILE);
+    assert!(kept.exists());
+    // B's first store open (B never saw the passphrase form: no command ran in between)
+    b.run(set_keys(REF, SECRET)).unwrap();
+    assert_eq!(state(&b.snap()), (VaultState::Open, Some(KeyKind::KeyStore)));
+    assert!(kept.exists(), "not B's to drop: B's run is not later than A's off");
+}
+
+/// An "off" that failed keeps the memory: a swap after it is still refused.
+#[test]
+fn a_failed_off_keeps_the_memory() {
+    let mut f = Fx::passphrase();
+    f.ks.store(FOREIGN).unwrap();
+    assert_eq!(f.code(Command::StopRequiringPassphrase { current: sv(PASS) }), FailureCode::ForeignKeyItem);
+    let planted_dir = f.d.path().join("planted");
+    let item = plant_key_store_vault(&planted_dir);
+    std::fs::write(f.root().join(VAULT_FILE), std::fs::read(planted_dir.join(VAULT_FILE)).unwrap()).unwrap();
+    f.ks.store(&item).unwrap();
+    let e = refused(f.run(Command::Unlock { passphrase: sv("") }));
+    assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, FORM_CHANGED));
+}
+
+/// "on" that must be opened again remembers the passphrase form.
+#[test]
+fn an_on_that_must_be_reopened_remembers_the_passphrase() {
+    let mut f = Fx::key_store();
+    f.switch_hook(|| test_hooks::fail_read_back(3));
+    assert_eq!(f.code(Command::RequirePassphrase { new: sv(PASS) }), FailureCode::Reopen);
+    let planted_dir = f.d.path().join("planted");
+    let item = plant_key_store_vault(&planted_dir);
+    std::fs::write(f.root().join(VAULT_FILE), std::fs::read(planted_dir.join(VAULT_FILE)).unwrap()).unwrap();
+    f.ks.store(&item).unwrap();
+    let e = refused(f.run(Command::Unlock { passphrase: sv("") }));
+    assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, FORM_CHANGED));
+}
+
+/// The swap undone (the passphrase file back): the passphrase opens it again
+/// without Start Over.
+#[test]
+fn the_passphrase_vault_put_back_opens_with_the_passphrase() {
+    let mut f = Fx::passphrase();
+    let original = f.vault_bytes();
+    let planted_dir = f.d.path().join("planted");
+    let item = plant_key_store_vault(&planted_dir);
+    std::fs::write(f.root().join(VAULT_FILE), std::fs::read(planted_dir.join(VAULT_FILE)).unwrap()).unwrap();
+    f.ks.store(&item).unwrap();
+    assert!(f.snap().form_changed);
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(f.root().join(VAULT_FILE), &original).unwrap();
+    f.run(Command::Unlock { passphrase: sv(PASS) }).unwrap();
+    let s = f.snap();
+    assert_eq!(state(&s), (VaultState::Open, Some(KeyKind::Passphrase)));
+    assert!(!s.form_changed);
+}
+
+/// Another process stores a DIFFERENT item under the new name between the
+/// read and the lock: the legacy folder is kept (judged as an item found before), the item is
+/// left as it is.
+#[test]
+fn a_different_item_stored_meanwhile_keeps_the_legacy_folder() {
+    let _g = serial();
+    let t = tempfile::tempdir().unwrap();
+    let (cur, old) = (Arc::new(MemoryKeyStore::new()), Arc::new(MemoryKeyStore::new()));
+    let ks = MigratingKeyStore::new(cur.clone(), old.clone());
+    let legacy = t.path().join(LEGACY_DIR_NAME);
+    ensure_private(&legacy);
+    std::fs::write(legacy.join("connections.json"), b"{\"templates\": []}\n").unwrap();
+    drop(VaultFile::create(&legacy, NewKey::KeyStore(&*old)).unwrap());
+    let c = cur.clone();
+    test_hooks::after_lock(Some(Box::new(move || c.store(FOREIGN).unwrap())));
+    let d = VaultDir::open(t.path(), &ks).unwrap();
+    test_hooks::after_lock(None);
+    assert_eq!(d.root(), legacy, "not moved");
+    assert!(cur.raw().as_deref() == Some(FOREIGN), "the other item is left as it is");
+    assert!(legacy.join(VAULT_FILE).exists());
+}
+
+/// Start Over when the pending file's header cannot be read: it is moved aside,
+/// not taken for "nothing there".
+#[cfg(unix)]
+#[test]
+fn start_over_moves_an_unreadable_pending_file_aside() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fx::passphrase();
+    let pending = f.root().join(PENDING_REKEY_FILE);
+    std::fs::write(&pending, f.vault_bytes()).unwrap();
+    std::fs::remove_file(f.root().join(VAULT_FILE)).unwrap();
+    std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&pending).is_ok() {
+        return; // run as root: every file reads; nothing to show here
+    }
+    f.run(Command::StartOver).unwrap();
+    assert!(!pending.exists(), "moved aside");
+    assert_eq!(files(&f.root()).iter().filter(|n| n.starts_with("vault.bin.rekey.damaged-")).count(), 1, "{:?}", files(&f.root()));
 }

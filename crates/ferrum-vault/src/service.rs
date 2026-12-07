@@ -56,8 +56,8 @@ pub struct ServiceConfig {
     /// The cost of a new passphrase's key derivation.
     pub kdf: KdfParams,
     /// The passphrase switch is offered here: false where it is not (macOS
-    /// in v1), and `RequirePassphrase`, `StopRequiringPassphrase`, `RemoveLeftoverKey` and
-    /// `AcceptKeyStoreVault` refuse.
+    /// in v1), and `RequirePassphrase`, `StopRequiringPassphrase` and `RemoveLeftoverKey` refuse.
+    /// `AcceptKeyStoreVault` never does: the form memory works everywhere, so does its way out.
     pub protection_switch: bool,
     /// For the engine: trust the OS certificate store.
     pub os_roots: bool,
@@ -1597,6 +1597,9 @@ struct State {
     turned_off: bool,
     /// The first open from the store in this run happened (it drops a kept file of an earlier run).
     store_opened: bool,
+    /// The kept passphrase copy was already there at this run's first load
+    /// None before the first load.
+    kept_at_load: Option<bool>,
     /// The last failed open was the key store's (no item, or no answer).
     store_failed: bool,
     /// Cards a landed switch ended: their `HubDecide` answers `vault_locked`, nothing is sent.
@@ -1715,6 +1718,7 @@ impl State {
             key_leftover: None,
             turned_off: false,
             store_opened: false,
+            kept_at_load: None,
             store_failed: false,
             switched_cards: BTreeSet::new(),
             probe_pending: false,
@@ -2491,6 +2495,9 @@ impl State {
 
     fn load(&mut self) -> Result<(), Failure> {
         self.dir()?;
+        if self.kept_at_load.is_none() {
+            self.kept_at_load = self.path(vault_file::KEPT_PASSPHRASE_FILE).map(|p| std::fs::symlink_metadata(p).is_ok());
+        }
         self.loaded = true;
         self.dirty = true;
         let c = self.reload_connections();
@@ -2642,7 +2649,9 @@ impl State {
         self.dirty = true;
         let root = path.parent().expect("vault.bin has a directory").to_path_buf();
         match VaultFile::probe(&root) {
-            Ok(None) if self.had_vault && !self.dir.as_ref().is_some_and(VaultDir::moved_away) => {
+            // a passphrase vault this run saw (never unlocked) is reported too: the
+            // next save never makes a key-store vault in its place
+            Ok(None) if (self.had_vault || self.form == Some(KeyKind::Passphrase)) && !self.dir.as_ref().is_some_and(VaultDir::moved_away) => {
                 // Gone while this run had it: never "not set up", never a fresh vault over
                 // it without the user's Start Over. (A folder another Ferrum moved is not a
                 // removal: the move is followed, and no vault is made in the old one.)
@@ -2665,7 +2674,11 @@ impl State {
                 match k {
                     Some(KeyKind::KeyStore) if self.form == Some(KeyKind::Passphrase) => self.form_changed = true,
                     // the passphrase form again: it asks for the passphrase, as any passphrase vault
-                    Some(KeyKind::Passphrase) => self.form_changed = false,
+                    // and seen is enough to expect one (a window that never unlocked it)
+                    Some(KeyKind::Passphrase) => {
+                        self.form = Some(KeyKind::Passphrase);
+                        self.form_changed = false;
+                    }
                     _ => {}
                 }
                 if self.form_changed && k == Some(KeyKind::KeyStore) {
@@ -2802,7 +2815,7 @@ impl State {
             }
         };
         self.accept(v.id().map(str::to_string), v.generation(), v.created(), explicit)?;
-        if !pass && !std::mem::replace(&mut self.store_opened, true) && !self.turned_off {
+        if !pass && !std::mem::replace(&mut self.store_opened, true) && !self.turned_off && self.kept_at_load == Some(true) {
             // The first open from the store in a run that did not turn the passphrase off itself:
             // the store's write of that "off" was not lost, so its kept passphrase copy goes.
             match VaultFile::drop_kept(&root) {
@@ -3290,8 +3303,9 @@ impl State {
     /// The user confirmed the dialog for a passphrase vault this run knew that became a
     /// key-store vault outside this service: the memory says key store, and the file is opened
     /// from the store as the user's own explicit act.
+    /// Never gated by `protection_switch`: the memory works in every build, and so
+    /// must its way out; this converts and deletes nothing.
     fn accept_key_store_vault(&mut self) -> Result<(), Failure> {
-        self.offered()?;
         if !self.form_changed {
             return Err(invalid("no replaced vault is waiting to be accepted"));
         }
@@ -6643,5 +6657,23 @@ mod tests {
         let ids: Vec<String> = g.vault.as_ref().unwrap().ids().map(|i| i.as_str().to_string()).collect();
         assert_eq!(ids.len(), 4);
         assert!(ids.iter().all(|i| i.starts_with("conn:towns/c/") || i.starts_with("conn:towns/b/")), "{ids:?}");
+    }
+
+    /// The store-open guard of `open_file` on its own. `reprobe` refuses
+    /// first wherever it sees the change; a change it did not see (a swap that kept the file's
+    /// size and time) still opens nothing from the store while the memory says passphrase.
+    #[test]
+    fn no_store_open_while_the_memory_says_passphrase() {
+        let (_d, mut st, _rx) = state();
+        st.load().unwrap();
+        let root = st.dir.as_ref().unwrap().root().to_path_buf();
+        drop(VaultFile::create(&root, NewKey::KeyStore(&*st.cfg.keystore)).unwrap());
+        st.reprobe();
+        assert_eq!((st.kind, st.form), (Some(KeyKind::KeyStore), Some(KeyKind::KeyStore)));
+        // what an unseen swap leaves: the memory says passphrase, the kind says key store
+        st.form = Some(KeyKind::Passphrase);
+        let e = st.need_vault(false).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (FailureCode::VaultFailed, FORM_CHANGED));
+        assert!(!st.is_open() && st.form_changed);
     }
 }
