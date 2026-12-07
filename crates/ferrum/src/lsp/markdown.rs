@@ -309,6 +309,8 @@ pub struct LLine {
     pub x: f32,
     pub y: f32,
     pub h: f32,
+    /// The line's first byte in [`Laid::text`] (what the chat selects and copies).
+    pub off: usize,
 }
 
 #[derive(Clone, Default)]
@@ -318,6 +320,12 @@ pub struct Laid {
     pub rects: Vec<(Rect, Color)>,
     pub width: f32,
     pub height: f32,
+    /// The text as laid out (spans joined, a code block's lines with their line breaks, a list
+    /// item's marker and a space before its text), a blank line between blocks and a line
+    /// break between two list items: what a selection of the laid-out text copies.
+    pub text: String,
+    /// The laid-out blocks are all list items.
+    pub item: bool,
 }
 
 pub struct Style<'a> {
@@ -379,6 +387,8 @@ pub fn wrap_spans(
         return;
     }
     let full = cx.text().shape_line(&text, font, size, &runs);
+    let tbase = out.text.len();
+    out.text.push_str(text.trim_end());
     let mut start = 0usize;
     let mut first = true;
     while start < text.len() {
@@ -419,7 +429,7 @@ pub fn wrap_spans(
         let shaped = cx.text().shape_line(seg, font, size, &seg_runs);
         let x = x0 + if first { 0.0 } else { hang };
         out.width = out.width.max(x + shaped.width());
-        out.lines.push(LLine { shaped, x, y: *y, h: line_h });
+        out.lines.push(LLine { shaped, x, y: *y, h: line_h, off: tbase + start });
         *y += line_h;
         first = false;
         start = end;
@@ -471,7 +481,7 @@ pub fn highlight(code: &str, lang: Option<&'static ferrum_syntax::Language>, th:
 pub fn layout(cx: &mut Cx, blocks: &[Block], st: &Style<'_>, max_w: f32) -> Laid {
     let m = st.m;
     let th = st.th;
-    let mut out = Laid::default();
+    let mut out = Laid { item: !blocks.is_empty() && blocks.iter().all(|b| matches!(b, Block::Item { .. })), ..Laid::default() };
     let mut y = 0.0f32;
     let ui_h = (m.ui * 1.5).round();
     let code_size = (m.editor_font - 1.0).max(8.0);
@@ -479,9 +489,16 @@ pub fn layout(cx: &mut Cx, blocks: &[Block], st: &Style<'_>, max_w: f32) -> Laid
     let gap = m.px(6.0);
     let registry = ferrum_syntax::LanguageRegistry::builtin();
     for (bi, b) in blocks.iter().enumerate() {
+        let both_items = bi > 0 && matches!(b, Block::Item { .. }) && matches!(blocks[bi - 1], Block::Item { .. });
         if bi > 0 {
-            y += if matches!(b, Block::Item { .. }) && matches!(blocks[bi - 1], Block::Item { .. }) { m.px(2.0) } else { gap };
+            y += if both_items { m.px(2.0) } else { gap };
         }
+        // the text of the blocks: a separator first (dropped again when the block has no text)
+        let (before, sep) = (out.text.len(), if both_items { "\n" } else { "\n\n" });
+        if !out.text.is_empty() {
+            out.text.push_str(sep);
+        }
+        let body = out.text.len();
         match b {
             Block::Para(spans) => wrap_spans(cx, spans, st, FontId::UI, m.ui, max_w, 0.0, 0.0, ui_h, &mut y, &mut out),
             Block::Heading(level, spans) => {
@@ -500,7 +517,9 @@ pub fn layout(cx: &mut Cx, blocks: &[Block], st: &Style<'_>, max_w: f32) -> Laid
             Block::Item { indent, marker, spans } => {
                 let x = *indent as f32 * m.px(14.0);
                 let ml = cx.text().shape(marker, FontId::UI, m.ui, st.fg);
-                out.lines.push(LLine { shaped: ml, x, y, h: ui_h });
+                out.lines.push(LLine { shaped: ml, x, y, h: ui_h, off: out.text.len() });
+                out.text.push_str(marker);
+                out.text.push(' ');
                 let tx = x + m.px(16.0);
                 wrap_spans(cx, spans, st, FontId::UI, m.ui, max_w - tx, tx, 0.0, ui_h, &mut y, &mut out);
             }
@@ -517,16 +536,24 @@ pub fn layout(cx: &mut Cx, blocks: &[Block], st: &Style<'_>, max_w: f32) -> Laid
                 let text = text.trim_end_matches('\n');
                 let runs = highlight(text, l, th, st.fg);
                 let y0 = y;
-                for (line, r) in text.split('\n').zip(runs) {
+                for (n, (line, r)) in text.split('\n').zip(runs).enumerate() {
                     let line = line.replace('\t', "    ");
+                    if n > 0 {
+                        out.text.push('\n');
+                    }
+                    let off = out.text.len();
+                    out.text.push_str(&line);
                     let r: Vec<(Range<usize>, TextStyle)> = if line.len() == r.last().map(|x| x.0.end).unwrap_or(0) { r } else { vec![(0..line.len(), TextStyle::color(st.fg))] };
                     let shaped = cx.text().shape_line(&line, FontId::MONO, code_size, &r);
                     out.width = out.width.max(shaped.width().min(max_w));
-                    out.lines.push(LLine { shaped, x: 0.0, y, h: code_h });
+                    out.lines.push(LLine { shaped, x: 0.0, y, h: code_h, off });
                     y += code_h;
                 }
                 let _ = y0;
             }
+        }
+        if out.text.len() == body {
+            out.text.truncate(before);
         }
     }
     out.height = y;

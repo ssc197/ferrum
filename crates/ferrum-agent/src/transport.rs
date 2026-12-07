@@ -94,8 +94,9 @@ pub enum SpawnTarget {
     Remote { host: String },
 }
 
-/// The agent's environment.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+/// The agent's environment. `set` may hold a per-chat secret (the Vault address of
+/// `Debug` prints the names of `set`, never a value.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct EnvSpec {
     /// Start from the user's environment (local: this process's; remote: the login
     /// environment of the remote user). Always true for the built-in agents: they find
@@ -103,6 +104,12 @@ pub struct EnvSpec {
     pub inherit: bool,
     pub set: Vec<(OsString, OsString)>,
     pub remove: Vec<OsString>,
+}
+
+impl std::fmt::Debug for EnvSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvSpec").field("inherit", &self.inherit).field("set", &self.set.iter().map(|(k, _)| k).collect::<Vec<_>>()).field("remove", &self.remove).finish()
+    }
 }
 
 /// Everything needed to start an agent. `program` is an ABSOLUTE path resolved outside
@@ -123,6 +130,15 @@ pub struct SpawnSpec {
     /// Code's `auto`): only these may appear as a `--permission-mode` value; a remote host's
     /// server gets them with the spawn request (`OpenAgentChild.user_modes`).
     pub chosen_modes: Vec<String>,
+}
+
+/// The `FERRUM_VAULT_URL` an agent process started from `env` gets: the spec's own value
+/// (its last one) when it has the exact shape of [`crate::launchguard::vault_url_port`],
+/// else none. Never the editor's own (an inherited value is removed whatever `inherit` and
+/// `remove` say).
+pub fn vault_env_of(env: &EnvSpec) -> Option<OsString> {
+    let (_, v) = env.set.iter().rev().find(|(k, _)| crate::launchguard::is_vault_url_var(k))?;
+    v.to_str().and_then(crate::launchguard::vault_url_port).map(|_| v.clone())
 }
 
 /// The argument that runs the editor binary as an agent reaper ([`reaper_main`]).
@@ -172,7 +188,7 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
         &workspace_of(&spec.cwd),
         Some(path.as_deref().unwrap_or_default()),
     );
-    let set: Vec<(OsString, OsString)> = spec.env.set.iter().filter(|(k, _)| k != "PATH").cloned().collect();
+    let set: Vec<(OsString, OsString)> = spec.env.set.iter().filter(|(k, _)| k != "PATH" && !crate::launchguard::is_vault_url_var(k)).cloned().collect();
     let mut cmd = match &reaper {
         Some(r) => inv.command_via(r, &[std::ffi::OsStr::new(REAPER_ARG)], !spec.env.inherit, set),
         None => inv.command_env(!spec.env.inherit, set),
@@ -180,6 +196,12 @@ pub fn spawn_local(spec: &SpawnSpec) -> Result<Transport> {
     for k in &spec.env.remove {
         cmd.env_remove(k);
     }
+    // the Vault address: the spec's own value in its exact shape, or none (last, so neither
+    // the inherited environment nor `remove` decides it)
+    match vault_env_of(&spec.env) {
+        Some(v) => cmd.env(crate::launchguard::VAULT_URL_VAR, v),
+        None => cmd.env_remove(crate::launchguard::VAULT_URL_VAR),
+    };
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     // A cgroup v2 scope for the reaper's tree when the session delegates one (`contain`).

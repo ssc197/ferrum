@@ -25,7 +25,7 @@ const PAST_GUARD: &str = "wait 100\nadvance 500\n";
 const NOT_APPROVED: &str = "the user did not approve this request in Ferrum; nothing was sent";
 const FOUR_WAITING: &str = "four requests are already waiting for you";
 const STOPPED: &str = "the agent stopped waiting for the user's answer; nothing was sent";
-const GRANT: &str = "Always Allow Reads of catalogs tst in This Folder (Every Project)";
+const GRANT: &str = "Always Allow Reads of catalogs tst in This Folder (Every Project Now)"; // (the grant covers the projects there are now; was "(Every Project)")
 /// The JSON body of the writes: six lines pretty-printed.
 fn body() -> Value {
     json!({"name": "a", "prompt": "b", "type": "text", "labels": "x"})
@@ -94,7 +94,7 @@ fn error_of(e: &agent_env::Env, id: u64) -> (String, String) {
     (v["error"]["code"].as_str().unwrap_or("?").to_string(), v["error"]["message"].as_str().unwrap_or("?").to_string())
 }
 
-/// Run `s` (the test switch on) and expect a clean exit.
+/// Run `s` (the hub verified) and expect a clean exit.
 fn go(e: &agent_env::Env, s: &str) -> String {
     let (code, out) = run_vault(e, s);
     assert_eq!(code, 0, "{out}");
@@ -301,11 +301,13 @@ fn a_protected_read_needs_no_typed_name() {
 fn an_answer_after_the_timeout_sends_nothing() {
     let srv = server();
     let e = claude_and_vault(json!({"turns": [[fetch("tst", "POST", "/prompts", Some(body()), 41)]]}), &srv.origin());
-    go(&e, &format!("{}advance 1800001\n{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), dump(&e, "a.json")));
+    go(&e, &format!("{}advance 1800001\n{}{}settle\n{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), dump(&e, "a.json"))); // (a paint before the dump, for the card's painted mark)
     assert!(srv.requests().is_empty(), "nothing is sent after the agent gave up");
     assert_eq!(error_of(&e, 41), ("cancelled".into(), STOPPED.into()));
     let a = state(&e, "a.json");
     assert_eq!(card(&a, 0)["answer"], "The agent stopped waiting");
+    // nothing left Ferrum: the cross, as the call's own row (never the warning of "sending")
+    assert_eq!(view_card(&a, 1)["mark"], "cross", "{}", view_card(&a, 1));
     assert_eq!((hub_of(&a)["stale"].clone(), hub_of(&a)["decides"].clone(), hub_of(&a)["cancels"].clone()), (json!(1), json!(0), json!(1)), "{}", hub_of(&a));
 }
 
@@ -502,7 +504,7 @@ fn ended_with_a_waiting_card(script: Value, end: &str, vars: &[(&str, &str)]) ->
         cmd("agent.test.answer", json!({"id": 1, "option": 1})),
         dump(&e, "a.json")
     );
-    let mut env = vec![OVERRIDE];
+    let mut env: Vec<(&str, &str)> = Vec::new();
     env.extend_from_slice(vars);
     let (code, out) = run_vault_env(&e, &s, &env);
     assert_eq!(code, 0, "{out}");
@@ -1030,7 +1032,8 @@ fn a_read_by_rule_shows_its_tool_row() {
     assert_eq!(a["agent"]["cards"].as_array().map(Vec::len), Some(0), "no card");
     let titles = tool_titles(&a);
     assert!(titles.iter().any(|t| t.starts_with("GET catalogs/catalog/stage /prompts · 200")), "{titles:?}"); // (the bridge's title no longer starts with ✓)
-    assert!(painted_texts(&e, "p.json").iter().any(|t| t.contains("GET catalogs/catalog/stage /prompts · 200")), "the row is painted");
+    let painted = painted_texts(&e, "p.json"); // (the row is painted from the record, its facts and its outcome apart)
+    assert!(painted.iter().any(|t| t == "GET catalogs/catalog/stage /prompts") && painted.iter().any(|t| t.starts_with("· 200")), "the row is painted: {painted:?}");
     assert_eq!(srv.requests().len(), 1);
 }
 
@@ -1433,4 +1436,459 @@ fn after_show_all_the_request_seen_once_enables_allow() {
     let allows: Vec<&Value> = v["options"].as_array().unwrap().iter().filter(|o| o["ghost"] == false).collect();
     assert!(!allows.is_empty() && allows.iter().all(|o| o["enabled"] == true), "{allows:?}");
     assert!(srv.requests().is_empty());
+}
+
+// ------------------------------------------------------------------ rows from the record
+
+/// What a Vault row shows of the agent's own report under (`chat::REPORTED`).
+const REPORTED: &str = "Reported by the agent";
+
+/// The CLI's own `tool_use` `id` of tool `name` with `input`, as Claude Code writes it (no call).
+fn cli_tool_use(id: &str, name: &str, input: Value) -> Value {
+    json!({"emit": {"type": "assistant", "message": {"id": format!("m-{id}-{name}"), "role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}, "parent_tool_use_id": null, "session_id": "$SID"}})
+}
+
+/// The CLI's own `tool_result` of tool use `id` (what the agent reports of it).
+fn cli_tool_result(id: &str, text: &str, is_error: bool) -> Value {
+    json!({"emit": {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": [{"type": "text", "text": text}], "is_error": is_error}]}, "parent_tool_use_id": null, "session_id": "$SID"}})
+}
+
+/// The tool rows as the chat painted them (`/agent/view/forge/tools`).
+fn tool_rows(a: &Value) -> Vec<Value> {
+    a["agent"]["view"]["forge"]["tools"].as_array().cloned().unwrap_or_default()
+}
+
+/// The painted tool row `id` (a transcript row's tool id).
+fn tool_row(a: &Value, id: &str) -> Value {
+    tool_rows(a).into_iter().find(|t| t["id"] == id).unwrap_or_else(|| panic!("no painted row {id}: {:?}", tool_rows(a)))
+}
+
+/// The transcript's tool row `id` (`/agent/conns/0/transcript`).
+fn transcript_tool(a: &Value, id: &str) -> Value {
+    a["agent"]["conns"][0]["transcript"].as_array().into_iter().flatten().find(|t| t["tool"] == id).cloned().unwrap_or_else(|| panic!("no transcript row {id}"))
+}
+
+/// Every painted item of `name`.
+fn painted_items(e: &agent_env::Env, name: &str) -> Vec<Value> {
+    serde_json::from_str(&std::fs::read_to_string(e.root.join(name)).unwrap()).unwrap()
+}
+
+/// The painted items of `kind` that lie in the band of `row` (its height, the whole width).
+fn in_band<'a>(items: &'a [Value], kind: &str, row: [f64; 4]) -> Vec<&'a Value> {
+    let y_of = |i: &Value| i["y"].as_f64().or_else(|| i["rect"][1].as_f64()).or_else(|| i["from"][1].as_f64()).unwrap_or(-1.0);
+    items.iter().filter(|i| i["kind"] == kind && y_of(i) >= row[1] - 1.0 && y_of(i) < row[1] + row[3]).collect()
+}
+
+/// No text is painted in the status column of any painted tool row (only Ferrum fills it,
+/// and never with text).
+fn nothing_written_in_the_column(a: &Value, items: &[Value]) {
+    for t in tool_rows(a) {
+        let c = rect(&t["column"]);
+        for i in in_band(items, "text", rect(&t["row"])) {
+            let (x, w) = (i["x"].as_f64().unwrap(), i["width"].as_f64().unwrap_or(0.0));
+            assert!(x >= c[0] + c[2] || x + w <= c[0], "text {:?} in the status column of {}", i["text"], t["id"]);
+        }
+    }
+}
+
+/// The lines (`line` items) painted in the band of `row`: the drawn check, cross or status.
+fn lines_in(items: &[Value], row: [f64; 4]) -> usize {
+    in_band(items, "line", row).len()
+}
+
+/// What is drawn in the status column of painted row `t` (rects no wider than the column):
+/// (lines, rects filled, rects outlined only).
+fn column_marks(items: &[Value], t: &Value) -> (usize, usize, usize) {
+    let (c, row) = (rect(&t["column"]), rect(&t["row"]));
+    let inside = |x: f64| x >= c[0] && x < c[0] + c[2];
+    let lines = in_band(items, "line", row).into_iter().filter(|i| inside(i["from"][0].as_f64().unwrap_or(-1.0))).count();
+    let rects: Vec<&Value> = in_band(items, "rect", row).into_iter().filter(|i| inside(i["rect"][0].as_f64().unwrap_or(-1.0)) && i["rect"][2].as_f64().unwrap_or(1e9) <= c[2]).collect();
+    let filled = rects.iter().filter(|i| !i["fill"].as_str().unwrap_or("#00000000").ends_with("00")).count();
+    (lines, filled, rects.len() - filled)
+}
+
+/// A run with the record of one paired `fetch` (`f`, the CLI's `tool_use` `tu` emitted before
+/// it, its own `tool_result` after): (painted at the end, state at the end).
+fn a_reported_call(steps: Value, origin: &str, extra: &str) -> (agent_env::Env, Vec<Value>, Value) {
+    let e = claude_and_vault(json!({"turns": [steps]}), origin);
+    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{extra}{}{}", unlock_lines(), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    let (items, a) = (painted_items(&e, "p.json"), state(&e, "a.json"));
+    (e, items, a)
+}
+
+/// The agent's tool result says 500 for a call the
+/// service saw answered 201: the row says 201 with the Vault mark and Ferrum's check; nothing of
+/// the agent's report is on the collapsed row.
+#[test]
+fn a_vault_tool_row_shows_the_services_facts() {
+    let srv = server();
+    let f = fetch("tst", "POST", "/prompts", Some(body()), 41);
+    let steps = json!([cli_tool_use("tu41", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), f, cli_tool_result("tu41", "{\"status\":500,\"elapsed_ms\":3}", true), {"text": "after"}]);
+    let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
+    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    assert_eq!(srv.requests().len(), 1);
+    let a = state(&e, "a.json");
+    assert!(transcript_tool(&a, "tu41")["title"].as_str().unwrap_or("").contains("500"), "the agent reported 500: {}", transcript_tool(&a, "tu41"));
+    let t = tool_row(&a, "tu41");
+    assert_eq!((t["source"].clone(), t["mark"].clone(), t["end"].clone()), (json!("ferrum"), json!("vault"), json!("check")), "{t}");
+    assert_eq!(t["texts"][0], "POST catalogs/catalog/tst /prompts", "{t}");
+    assert!(t["texts"][1].as_str().unwrap_or("").starts_with("\u{b7} 201 \u{b7} "), "{t}");
+    assert_eq!(transcript_tool(&a, "tu41")["source"], "ferrum");
+    let items = painted_items(&e, "p.json");
+    let texts: Vec<&str> = in_band(&items, "text", rect(&t["row"])).iter().filter_map(|i| i["text"].as_str()).collect();
+    assert!(!texts.iter().any(|x| x.contains("500")), "the agent's status is not on the row: {texts:?}");
+    let (lines, filled, _) = column_marks(&items, &t);
+    assert!(lines == 0 && filled > 0, "the Vault mark (drawn, filled) and no status glyph in the column: {lines} lines, {filled} filled");
+    assert_eq!(lines_in(&items, rect(&t["row"])), 2, "Ferrum's check is drawn after the outcome");
+    nothing_written_in_the_column(&a, &items);
+}
+
+/// The agent puts a location and a diff on the row of a Vault call (its own `Edit` tool use of the
+/// same id first): the collapsed row paints neither; expanded, the record's fields come first
+/// and the agent's diff sits under "Reported by the agent".
+#[test]
+fn a_record_row_shows_nothing_of_the_agents_unlabelled() {
+    let srv = server();
+    let f = fetch("stage", "GET", "/prompts", None, 42);
+    let edit = json!({"file_path": "$ROOT/notes-zz.txt", "old_string": "zz-old", "new_string": "zz-new"});
+    let steps = json!([cli_tool_use("tu42", "Edit", edit), cli_tool_use("tu42", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), f, cli_tool_result("tu42", "zz-agent-report", false), {"text": "after"}]);
+    let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
+    // collapsed, then expanded by a click on the row (the only tool row)
+    let expand = "settle\nwait-for 10000 /agent/view/forge/tools/0/row != null\nclick-at /agent/view/forge/tools/0/row\nsettle\n"; // (the row is painted before it is clicked)
+    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{}{}{expand}{}{}", unlock_lines(), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json"), paint_dump(&e, "q.json"), dump(&e, "b.json")));
+    let a = state(&e, "a.json");
+    let t = tool_row(&a, "tu42");
+    assert_eq!((t["source"].clone(), t["mark"].clone()), (json!("ferrum"), json!("vault")), "{t}");
+    assert_eq!(t["texts"].as_array().map(Vec::len), Some(2), "the facts and the outcome only: {t}");
+    let items = painted_items(&e, "p.json");
+    let texts: Vec<&str> = in_band(&items, "text", rect(&t["row"])).iter().filter_map(|i| i["text"].as_str()).collect();
+    assert!(!texts.iter().any(|x| x.contains("notes-zz") || x.starts_with('+') || x.starts_with('\u{2212}') || x.contains("Edit")), "nothing of the agent's on the collapsed row: {texts:?}");
+    nothing_written_in_the_column(&a, &items);
+    // expanded: Ferrum's fields, then the agent's report under its label
+    let b = state(&e, "b.json");
+    let t = tool_row(&b, "tu42");
+    assert_eq!(t["expanded"], true, "{t}");
+    let mut lines: Vec<String> = t["lines"].as_array().unwrap().iter().filter_map(|l| l.as_str().map(str::to_string)).collect();
+    lines.extend(t["agentLines"].as_array().unwrap().iter().filter_map(|l| l.as_str().map(str::to_string))); // (the agent's block is dumped apart, after Ferrum's lines)
+    assert_eq!(lines.first().map(String::as_str), Some("Recorded by Ferrum's vault service"), "{lines:?}");
+    let label = lines.iter().position(|l| l == REPORTED).unwrap_or_else(|| panic!("no label: {lines:?}"));
+    let theirs = lines.iter().position(|l| l.contains("notes-zz") || l.contains("zz-new")).unwrap_or_else(|| panic!("the agent's report is shown: {lines:?}"));
+    assert!(label < theirs, "the agent's report only under its label: {lines:?}");
+    assert!(lines[..label].iter().all(|l| !l.contains("zz-")), "Ferrum's fields hold nothing of the agent's: {lines:?}");
+    nothing_written_in_the_column(&b, &painted_items(&e, "q.json"));
+}
+
+/// The agent shows a `tool_use` and a `tool_result` of `mcp__ferrum__fetch` it never sent
+/// through the hub: a hollow mark, "Reported by the agent", no check; the agent's account.
+#[test]
+fn a_forged_vault_row_is_marked_as_the_agents_claim() {
+    let srv = server();
+    let f = fetch("stage", "GET", "/prompts", None, 43);
+    let steps = json!([cli_tool_use("tu43", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), cli_tool_result("tu43", "{\"status\":201,\"elapsed_ms\":5}", false), {"text": "after"}]);
+    let (_e, items, a) = a_reported_call(steps, &srv.origin(), "");
+    assert_eq!(hub_of(&a)["sent"], 0, "no call reached Ferrum: {}", hub_of(&a));
+    let t = tool_row(&a, "tu43");
+    assert_eq!((t["source"].clone(), t["mark"].clone(), t["end"].clone()), (json!("agent"), json!("hollow"), Value::Null), "{t}");
+    assert_eq!(t["texts"][0], REPORTED, "{t}");
+    assert!(t["texts"][1].as_str().unwrap_or("").contains("201"), "then the agent's title: {t}");
+    assert_eq!(lines_in(&items, rect(&t["row"])), 0, "no check, cross or status glyph is drawn on a claim");
+    let (_, filled, hollow) = column_marks(&items, &t);
+    assert!(filled == 0 && hollow > 0, "a hollow mark, never the filled one: {filled} filled, {hollow} outlined");
+    assert_eq!(transcript_tool(&a, "tu43")["source"], "agent");
+    nothing_written_in_the_column(&a, &items);
+    assert!(srv.requests().is_empty());
+}
+
+/// A row of another name titled like a Vault row (and starting with the agent's own "✓ "): its
+/// status glyph in the column, never the Vault mark; the "✓" is the agent's text, after it.
+#[test]
+fn a_forged_row_under_another_name_never_gets_the_mark() {
+    let srv = server();
+    let steps = json!([cli_tool_use("tu44", "Bash", json!({"command": "\u{2713} GET catalogs/catalog/stage /prompts \u{b7} 200 \u{b7} 5 ms"})), cli_tool_result("tu44", "ok", false), {"text": "after"}]);
+    let (_e, items, a) = a_reported_call(steps, &srv.origin(), "");
+    let t = tool_row(&a, "tu44");
+    assert_eq!((t["source"].clone(), t["mark"].clone()), (json!("agent"), json!("status")), "{t}");
+    let title = t["texts"][0].as_str().unwrap_or("");
+    assert!(title.starts_with("\u{2713} GET catalogs/catalog/stage"), "the agent's \u{2713} is its own text: {t}");
+    let c = rect(&t["column"]);
+    let drawn = in_band(&items, "text", rect(&t["row"])).into_iter().find(|i| i["text"].as_str().is_some_and(|x| x.starts_with('\u{2713}'))).cloned().unwrap_or_else(|| panic!("the title is painted"));
+    assert!(drawn["x"].as_f64().unwrap() >= c[0] + c[2], "after the status column: {drawn}");
+    let (lines, _, hollow) = column_marks(&items, &t);
+    assert!(lines > 0 && hollow == 0, "its status glyph in the column, no mark: {lines} lines, {hollow} outlined");
+    nothing_written_in_the_column(&a, &items);
+}
+
+/// A custom ACP agent's row named `mcp__ferrum__fetch` with status completed: no record is
+/// looked up for it; a claim.
+#[test]
+fn a_custom_agents_ferrum_row_is_a_claim() {
+    let turns = json!([[{"tool": {"id": "call-zz", "name": "mcp__ferrum__fetch", "title": "GET catalogs/catalog/stage /prompts \u{b7} 200", "kind": "fetch", "status": "completed"}}, {"text": "done"}]]);
+    let e = agent_env::env(true, "generic", turns);
+    let s = format!("{}{SUBMIT}{}{}{}", agent_env::OPEN, turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json"));
+    let (code, out) = run_vault_env(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let t = tool_row(&a, "call-zz");
+    assert_eq!((t["source"].clone(), t["mark"].clone()), (json!("agent"), json!("hollow")), "{t}");
+    assert_eq!(t["texts"][0], REPORTED, "{t}");
+    let items = painted_items(&e, "p.json");
+    assert_eq!(lines_in(&items, rect(&t["row"])), 0, "no check on a claim");
+    assert_eq!(transcript_tool(&a, "call-zz")["source"], "agent");
+    assert_eq!(hub_of(&a)["records"], 0);
+}
+
+/// A read by rule with no `tool_use` of the CLI's: one row of Ferrum's own with the facts.
+#[test]
+fn a_call_with_no_row_gets_a_row_from_ferrum() {
+    let srv = server();
+    let (_e, items, a) = a_reported_call(json!([fetch("stage", "GET", "/prompts", None, 45), {"text": "after"}]), &srv.origin(), "");
+    assert_eq!(srv.requests().len(), 1);
+    let rows: Vec<Value> = tool_rows(&a).into_iter().filter(|t| t["kind"] == "vaultCall").collect();
+    assert_eq!(rows.len(), 1, "{:?}", tool_rows(&a));
+    let t = &rows[0];
+    assert_eq!((t["source"].clone(), t["mark"].clone(), t["end"].clone()), (json!("ferrum"), json!("vault"), json!("check")), "{t}");
+    assert_eq!(t["texts"][0], "GET catalogs/catalog/stage /prompts", "{t}");
+    assert!(t["texts"][1].as_str().unwrap_or("").starts_with("\u{b7} 200 \u{b7} "), "{t}");
+    assert_eq!(hub_of(&a)["recordRows"], 1, "{}", hub_of(&a));
+    let (lines, filled, _) = column_marks(&items, t);
+    assert!(lines == 0 && filled > 0, "the Vault mark: {lines} lines, {filled} filled");
+    nothing_written_in_the_column(&a, &items);
+}
+
+/// A server error answered `ok` is never Ferrum's check.
+#[test]
+fn a_server_error_is_never_a_check() {
+    let srv = server();
+    let (_e, _items, a) = a_reported_call(json!([fetch_row("stage", "GET", "/status/500", None, 46, "tu46"), {"text": "after"}]), &srv.origin(), "");
+    let t = tool_row(&a, "tu46");
+    assert_eq!((t["source"].clone(), t["end"].clone()), (json!("ferrum"), json!("cross")), "{t}");
+    assert!(t["texts"][1].as_str().unwrap_or("").starts_with("\u{b7} 500"), "{t}");
+}
+
+/// An allowed write whose connection was lost may have been sent: its row
+/// says so (the card's sentence), never a plain failure.
+#[test]
+fn a_write_that_may_have_been_sent_never_reads_failed() {
+    let origin = {
+        let srv = server();
+        srv.origin()
+    };
+    let e = claude_and_vault(json!({"turns": [[fetch_row("tst", "POST", "/prompts", Some(body()), 47, "tu47"), {"text": "after"}]]}), &origin);
+    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    let a = state(&e, "a.json");
+    let t = tool_row(&a, "tu47");
+    assert_eq!((t["source"].clone(), t["end"].clone()), (json!("ferrum"), json!("unsure")), "{t}");
+    assert!(t["texts"][1].as_str().unwrap_or("").starts_with("\u{b7} Ferrum could not confirm whether it was sent or applied (connection_lost)"), "{t}");
+}
+
+
+/// The Activity rows as the chat painted them (`/agent/view/forge/activity`).
+fn activity_rows(a: &Value) -> Vec<Value> {
+    a["agent"]["view"]["forge"]["activity"].as_array().cloned().unwrap_or_default()
+}
+
+/// The Activity rows of Vault calls (a record's or a claim's: not a card's permission step).
+fn vault_activity(a: &Value) -> Vec<Value> {
+    activity_rows(a).into_iter().filter(|r| r["mark"] == "vault" || r["mark"] == "hollow").collect()
+}
+
+/// A forged `mcp__ferrum__fetch` the agent never finished (the turn's end sweeps
+/// it to done) is the agent's claim in the Activity list: the hollow mark, the label, never a
+/// check or cross.
+#[test]
+fn a_forged_claim_has_no_check_in_the_activity_list() {
+    let srv = server();
+    let f = fetch("stage", "GET", "/prompts", None, 81);
+    let steps = json!([cli_tool_use("tu81", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), {"text": "after"}]);
+    let (_e, items, a) = a_reported_call(steps, &srv.origin(), "");
+    let rows = vault_activity(&a);
+    assert_eq!(rows.len(), 1, "{:?}", activity_rows(&a));
+    let r = &rows[0];
+    assert_eq!((r["mark"].clone(), r["end"].clone(), r["label"].clone()), (json!("hollow"), Value::Null, json!("claimed")), "{r}");
+    assert!(r["text"].as_str().unwrap().starts_with("Reported by the agent: GET catalogs/catalog/stage /prompts"), "{r}");
+    assert_eq!(lines_in(&items, rect(&r["row"])), 0, "no check, cross or status glyph on the claim's Activity row");
+    assert!(srv.requests().is_empty());
+}
+
+/// The agent reports 500 and 5 ms for a call the service saw answered 201: the
+/// Activity row says the record's facts and ends with Ferrum's check.
+#[test]
+fn the_activity_line_is_the_records() {
+    let srv = server();
+    let f = fetch("tst", "POST", "/prompts", Some(body()), 82);
+    let steps = json!([cli_tool_use("tu82", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), f, cli_tool_result("tu82", "{\"status\":500,\"elapsed_ms\":987654}", true), {"text": "after"}]);
+    let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
+    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    let a = state(&e, "a.json");
+    let rows = vault_activity(&a);
+    assert_eq!(rows.len(), 1, "{:?}", activity_rows(&a));
+    let r = &rows[0];
+    assert_eq!((r["mark"].clone(), r["end"].clone(), r["label"].clone()), (json!("vault"), json!("check"), json!("Ferrum's record")), "{r}");
+    let t = r["text"].as_str().unwrap();
+    assert!(t.starts_with("POST catalogs/catalog/tst /prompts \u{b7} 201 \u{b7} "), "{r}");
+    assert!(!t.contains("500") && !t.contains("987654") && !t.contains("+0."), "nothing of the agent's: {r}");
+}
+
+/// The dead origin's write (allowed, the connection fails): (painted, state).
+fn a_maybe_sent_write(tu: &str, id: u64) -> (agent_env::Env, Vec<Value>, Value) {
+    let origin = {
+        let srv = server();
+        srv.origin()
+    };
+    let e = claude_and_vault(json!({"turns": [[fetch_row("tst", "POST", "/prompts", Some(body()), id, tu), {"text": "after"}]]}), &origin);
+    go(&e, &format!("{}{}{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json")));
+    let (items, a) = (painted_items(&e, "p.json"), state(&e, "a.json"));
+    (e, items, a)
+}
+
+/// A write that may have been sent is the warning in the Activity list, never the
+/// red cross.
+#[test]
+fn a_maybe_sent_write_is_a_warning_in_the_activity_list() {
+    let (_e, _items, a) = a_maybe_sent_write("tu83", 83);
+    let rows = vault_activity(&a);
+    assert_eq!(rows.len(), 1, "{:?}", activity_rows(&a));
+    assert_eq!((rows[0]["mark"].clone(), rows[0]["end"].clone()), (json!("vault"), json!("unsure")), "{}", rows[0]);
+    assert!(rows[0]["text"].as_str().unwrap().contains("Ferrum could not confirm whether it was sent or applied"), "{}", rows[0]);
+}
+
+/// The collapsed card of that write ends with the warning (drawn: one stroke and a
+/// dot), chosen from the outcome, never the cross of a request not sent.
+#[test]
+fn the_card_of_a_maybe_sent_write_ends_with_the_warning() {
+    let (_e, items, a) = a_maybe_sent_write("tu84", 84);
+    let v = view_card(&a, 1);
+    assert_eq!((v["collapsed"].clone(), v["mark"].clone()), (json!(true), json!("unsure")), "{v}");
+    let r = rect(&v["rect"]);
+    let mark = [r[0], r[1], 22.0, 32.0];
+    let lines = items.iter().filter(|i| i["kind"] == "line" && overlaps([i["from"][0].as_f64().unwrap(), i["from"][1].as_f64().unwrap(), 0.1, 0.1], mark)).count();
+    let dots = items.iter().filter(|i| i["kind"] == "rect" && overlaps(rect(&i["rect"]), mark) && rect(&i["rect"])[2] < 6.0).count();
+    assert_eq!((lines, dots), (1, 1), "the warning (a stroke and a dot), not a cross (two strokes)");
+}
+
+/// A call with no tool row (a row of its own) has an Activity line from its record.
+#[test]
+fn a_call_with_no_row_has_an_activity_line() {
+    let srv = server();
+    let (_e, _items, a) = a_reported_call(json!([fetch("stage", "GET", "/prompts", None, 85), {"text": "after"}]), &srv.origin(), "");
+    let rows = vault_activity(&a);
+    assert_eq!(rows.len(), 1, "{:?}", activity_rows(&a));
+    assert_eq!((rows[0]["mark"].clone(), rows[0]["end"].clone()), (json!("vault"), json!("check")), "{}", rows[0]);
+    assert!(rows[0]["text"].as_str().unwrap().starts_with("GET catalogs/catalog/stage /prompts \u{b7} 200"), "{}", rows[0]);
+}
+
+/// The catch-up list and the Review replay say what the Activity list says: the
+/// record's facts for a call with a record, "Reported by the agent" for a claim; never the
+/// agent's account as fact.
+#[test]
+fn the_catch_up_and_the_replay_follow_the_record() {
+    let srv = server();
+    let read = fetch_row("stage", "GET", "/prompts", None, 86, "tu86");
+    let f = fetch("stage", "GET", "/items", None, 87);
+    // (the window loses the focus while the turn waits; everything after it happens "away")
+    let steps = json!([{"sleep_ms": 900}, read, cli_tool_use("tu87", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone()), cli_tool_result("tu87", "{\"status\":201,\"elapsed_ms\":9}", false), cli_tool_use("tu-read", "Read", json!({"file_path": "$ROOT/a.txt"})), cli_tool_result("tu-read", "a", false), {"text": "after"}]);
+    let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
+    let mut s = format!("{}{OPEN_CLAUDE}{SUBMIT}blur\n{}wait 300\nfocus\nwait 100\nsettle\n{}scroll 1000 300 -100000\nsettle\nclick-at /agent/view/forge/catchupBanner\nsettle\n{}cmd agent.reviewLastTurn\nwait 100\n", unlock_lines(), turn_done(0), dump(&e, "b.json"), dump(&e, "c.json"));
+    for k in 0..8 {
+        s.push_str(&format!("cmd agent.replayTurn {{\"step\": {k}}}\nwait 50\n{}", dump(&e, &format!("r{k}.json"))));
+    }
+    go(&e, &s);
+    let c = state(&e, "c.json");
+    let lines: Vec<String> = c["agent"]["view"]["forge"]["catchup"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_string)).filter(|l| l.contains("catalogs")).collect();
+    assert_eq!(lines.len(), 2, "{}", c["agent"]["view"]["forge"]);
+    assert!(lines.iter().any(|l| l.starts_with("GET catalogs/catalog/stage /prompts \u{b7} 200") && l.ends_with("\u{2014} Ferrum's record")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("Reported by the agent: GET catalogs/catalog/stage /items") && l.ends_with("\u{2014} claimed")), "{lines:?}");
+    let steps: Vec<String> = (0..8).filter_map(|k| state(&e, &format!("r{k}.json"))["agent"]["review"]["lastAction"].as_str().map(str::to_string)).filter(|t| t.contains("catalogs")).collect();
+    assert!(steps.iter().any(|t| t.contains(": GET catalogs/catalog/stage /prompts \u{b7} 200")), "{steps:?}");
+    assert!(steps.iter().any(|t| t.contains(": Reported by the agent: GET catalogs/catalog/stage /items")), "{steps:?}");
+    assert!(!steps.iter().any(|t| t.contains("Tool GET")), "never the agent's title as a step: {steps:?}");
+}
+
+/// About 7 MiB of the agent's text in 1 KiB words: more than the transcript keeps (4 MiB).
+fn flood_text() -> Vec<Value> {
+    let word = "z".repeat(1023);
+    let mib = vec![word.as_str(); 1024].join(" ");
+    (0..7).map(|_| json!({"text": mib})).collect()
+}
+
+/// The CLI shows the tool use, then text enough to push its row out of the
+/// transcript, then makes the paired read: the call gets a row of its own when it comes.
+#[test]
+fn a_call_whose_row_left_the_transcript_gets_its_own_row() {
+    let srv = server();
+    let f = fetch("stage", "GET", "/prompts", None, 88);
+    let mut steps = vec![cli_tool_use("tu88", "mcp__ferrum__fetch", f["mcp_call"]["arguments"].clone())];
+    steps.extend(flood_text());
+    steps.push(f);
+    steps.push(json!({"text": "after"}));
+    let (_e, _items, a) = a_reported_call(Value::Array(steps), &srv.origin(), "");
+    assert_eq!(srv.requests().len(), 1);
+    let rows: Vec<Value> = tool_rows(&a).into_iter().filter(|t| t["kind"] == "vaultCall").collect();
+    assert_eq!(rows.len(), 1, "the call is shown: {:?}", tool_rows(&a));
+    assert_eq!(rows[0]["texts"][0], "GET catalogs/catalog/stage /prompts", "{}", rows[0]);
+    assert_eq!(hub_of(&a)["recordRows"], 1, "a row of its own when it came: {}", hub_of(&a));
+}
+
+/// A record whose row the transcript drops later stays shown (a row of its own at
+/// the top of what the chat still holds).
+#[test]
+fn a_record_whose_row_leaves_the_transcript_stays_shown() {
+    let srv = server();
+    let mut steps = vec![fetch_row("stage", "GET", "/prompts", None, 89, "tu89")];
+    steps.extend(flood_text());
+    steps.push(json!({"text": "after"}));
+    let e = claude_and_vault(json!({"turns": [Value::Array(steps)]}), &srv.origin());
+    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}scroll 1000 300 -100000000\nsettle\n{}", unlock_lines(), turn_done(0), dump(&e, "a.json")));
+    let a = state(&e, "a.json");
+    assert!(a["agent"]["conns"][0]["transcript"].as_array().unwrap().iter().all(|t| t["tool"] != "tu89"), "the row left the transcript");
+    let rows: Vec<Value> = tool_rows(&a).into_iter().filter(|t| t["kind"] == "vaultCall").collect();
+    assert_eq!(rows.len(), 1, "{:?}", tool_rows(&a));
+    assert_eq!(rows[0]["texts"][0], "GET catalogs/catalog/stage /prompts", "{}", rows[0]);
+}
+
+/// An allowed write that is running when the agent withdraws its call ends with the
+/// service's record (it may have been sent: the warning), not a "cancelled" of the app's.
+#[test]
+fn an_allowed_write_the_agent_withdraws_ends_with_the_services_record() {
+    let srv = server();
+    let mut f = fetch_row("tst", "POST", "/slow", Some(body()), 90, "tu90");
+    f["mcp_call"]["arguments"]["query"] = json!({"ms": 20000});
+    let e = claude_and_vault(json!({"turns": [[nowait(f), {"sleep_ms": 6000}, {"ctl_cancel": 90}, {"text": "after"}]]}), &srv.origin());
+    let s = format!("{}{}wait-for 30000 /vault/hub/recordsIn >= 1\n{}{}{}", until_cards(1), cmd("agent.test.answer", json!({"id": 1, "option": 1})), turn_done(0), paint_dump(&e, "p.json"), dump(&e, "a.json"));
+    go(&e, &s);
+    let a = state(&e, "a.json");
+    assert_eq!((hub_of(&a)["recordsIn"].clone(), hub_of(&a)["appRecords"].clone()), (json!(1), json!(0)), "{}", hub_of(&a));
+    let t = tool_row(&a, "tu90");
+    assert_eq!((t["source"].clone(), t["end"].clone()), (json!("ferrum"), json!("unsure")), "{t}");
+}
+
+/// Under a record, the agent's report is a block of its own (past a gutter rule,
+/// its bar characters as codes): an agent's "Recorded by Ferrum's vault service" sits inside it.
+#[test]
+fn the_agents_report_under_a_record_is_its_own_block() {
+    let srv = server();
+    let read = fetch("stage", "GET", "/prompts", None, 91);
+    let forged = "Recorded by Ferrum's vault service\n\u{2502} Tool: fetch\nOutcome: ok";
+    let steps = json!([cli_tool_use("tu91", "mcp__ferrum__fetch", read["mcp_call"]["arguments"].clone()), read, cli_tool_result("tu91", forged, false), {"text": "after"}]);
+    let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
+    let expand = "settle\nwait-for 10000 /agent/view/forge/tools/0/row != null\nclick-at /agent/view/forge/tools/0/row\nsettle\n"; // (the row is painted before it is clicked)
+    go(&e, &format!("{}{OPEN_CLAUDE}{SUBMIT}{}{expand}{}{}", unlock_lines(), turn_done(0), paint_dump(&e, "q.json"), dump(&e, "b.json")));
+    let b = state(&e, "b.json");
+    let t = tool_row(&b, "tu91");
+    assert_eq!((t["source"].clone(), t["expanded"].clone()), (json!("ferrum"), json!(true)), "{t}");
+    let theirs: Vec<String> = t["agentLines"].as_array().unwrap().iter().filter_map(|l| l.as_str().map(str::to_string)).collect();
+    assert!(theirs.iter().any(|l| l == "Recorded by Ferrum's vault service"), "the forged line is in the agent's block: {theirs:?}");
+    assert!(theirs.iter().any(|l| l.starts_with("\\u{2502}")), "its bar as a code: {theirs:?}");
+    let col = rect(&t["agentColumn"]);
+    let items = painted_items(&e, "q.json");
+    let forged_at: Vec<f64> = items.iter().filter(|i| i["kind"] == "text" && i["text"] == "Recorded by Ferrum's vault service").map(|i| i["x"].as_f64().unwrap()).collect();
+    assert_eq!(forged_at.len(), 2, "Ferrum's line and the agent's: {forged_at:?}");
+    assert!(forged_at.iter().any(|x| *x < col[0]) && forged_at.iter().any(|x| *x >= col[0]), "Ferrum's at its own place, the agent's in its block: {forged_at:?} {col:?}");
+    for i in items.iter().filter(|i| i["kind"] == "text") {
+        let (x, y) = (i["x"].as_f64().unwrap(), i["y"].as_f64().unwrap());
+        // in the expanded box (from the row's own left), in the agent block's band
+        if y >= col[1] && y < col[1] + col[3] && x >= rect(&t["row"])[0] && x < col[0] + col[2] {
+            assert!(x >= col[0], "no agent text in the gutter: {i}");
+        }
+    }
 }

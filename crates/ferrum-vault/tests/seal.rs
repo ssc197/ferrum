@@ -383,7 +383,7 @@ fn the_copy_round_trips_and_is_authenticated() {
     let mut s = Sealed::default();
     s.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
     s.instances.insert("catalogs/catalog/stage".into(), seal::SealedInstance { label: Some("Catalog".into()), ..Default::default() });
-    s.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
+    s.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: vec!["catalogs/*/stage".into()] }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
     s.ca.insert("/etc/ca.pem".into(), "00".repeat(32));
     v.set_sealed(s.clone()).unwrap();
     drop(v);
@@ -1622,8 +1622,8 @@ fn restored_takes_the_copy_and_turns_nothing_on() {
     let mut copy = Sealed::default();
     copy.templates.insert("catalogs".into(), sealable(&catalogs("https://api.example")));
     copy.instances.insert(r.to_string(), seal::SealedInstance { base_url: Some("https://api.example/x".into()), ..Default::default() });
-    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: vec!["catalogs/*/stage".into()] });
-    copy.folders.insert("/v".into(), seal::FolderSeal { on: vec!["catalogs".into()], grants: Vec::new() });
+    copy.folders.insert("/w".into(), seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: vec!["catalogs/*/stage".into()] }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
+    copy.folders.insert("/v".into(), seal::FolderSeal { on: vec!["catalogs".into()], covered: Default::default(), grants: Vec::new() }); // (the new FolderSeal member covered, between on and grants; empty, as a copy written before it)
     let mut files = Connections::default();
     let mut t = catalogs("https://evil.example");
     t.limits.per_second = 2;

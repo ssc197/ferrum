@@ -1708,3 +1708,183 @@ fn a_record_says_whether_the_call_was_a_write() {
     assert_eq!(err(r).0, "secret_in_request");
     assert_eq!(w(&recs[0].1), ("PUT".into(), true));
 }
+
+// ------------------------------------------- a grant covers what it was given for
+
+/// An instance of `r` saved through the service (so sealed) with the keys of `n`.
+fn add_instance(f: &mut Fx, r: &str, n: usize) {
+    let secrets = keys(n).iter().map(|(k, v)| (k.clone(), sv(v))).collect();
+    f.run(Command::SaveInstance { based_on: None, instance: Instance::new(&reference(r)), secrets, keep_previous: false, seen: None, test_first: false }).unwrap();
+}
+
+/// The `reads` of the instance row `conn` anywhere in a `list_connections` answer.
+fn listed_reads(v: &Value, conn: &str) -> Option<String> {
+    match v {
+        Value::Object(m) if m.get("connection").and_then(Value::as_str) == Some(conn) => m.get("reads").and_then(Value::as_str).map(str::to_string),
+        Value::Object(m) => m.values().find_map(|x| listed_reads(x, conn)),
+        Value::Array(a) => a.iter().find_map(|x| listed_reads(x, conn)),
+        _ => None,
+    }
+}
+
+/// "/w" with the reads grant of `catalogs/*/tst` given on a card of `catalogs/catalog/tst`.
+fn granted() -> Fx {
+    let mut f = Fx::new();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(!c.added_after_grant, "no grant yet: {c:?}");
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    f
+}
+
+/// An instance added under a template whose
+/// reads a folder already allows starts switched off. Its read asks on a card that says why;
+/// the instances the grant was given for still read without one.
+#[test]
+fn a_new_instance_under_a_grant_asks_first() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    let sent = f.server.requests().len();
+    let c = card(f.fetch(get("catalogs/billing/tst", "/prompts")));
+    assert!(c.added_after_grant && c.offer_reads_grant && !c.write, "{c:?}");
+    assert_eq!(f.server.requests().len(), sent, "nothing was sent");
+    ok(f.fetch(get(TST, "/prompts")));
+    assert_eq!(f.server.requests().len(), sent + 1, "the instance the grant was given for reads without a card");
+    // a read that asks for another reason (no grant matches) does not say so
+    assert!(!card(f.fetch(get(QA, "/prompts"))).added_after_grant);
+    // the agent's list says the same as the rule
+    let v = ok(f.hub(Command::HubCall(Box::new(HubCall { chat: "chat-1".into(), who: "t".into(), turn: next_turn(), folder: Some("/w".into()), window: HubWindow::Editor, mode: ChatMode::Asking, tool: tool("list_connections", json!({"template": "catalogs", "environment": "tst"})) }))));
+    assert_eq!(listed_reads(&v, TST), Some("allow".into()), "{v}");
+    assert_eq!(listed_reads(&v, "catalogs/billing/tst"), Some("ask".into()), "{v}");
+    assert_eq!(grants(&f, "/w"), (vec!["catalogs/*/tst".to_string()], vec!["catalogs/*/tst".to_string()]), "the grant itself is unchanged");
+    assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], std::collections::BTreeSet::from([TST.to_string()]));
+}
+
+/// "Always Allow Reads" on the card of a newer instance gives the grant again: it covers every
+/// instance it matches then; one added after that asks again.
+#[test]
+fn always_allow_again_covers_every_instance() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    add_instance(&mut f, "catalogs/legal/tst", 2);
+    let c = card(f.fetch(get("catalogs/billing/tst", "/prompts")));
+    assert!(c.added_after_grant);
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let sent = f.server.requests().len();
+    for r in [TST, "catalogs/billing/tst", "catalogs/legal/tst"] {
+        ok(f.fetch(get(r, "/prompts")));
+    }
+    assert_eq!(f.server.requests().len(), sent + 3, "every instance there was reads without a card");
+    let want: std::collections::BTreeSet<String> = [TST, "catalogs/billing/tst", "catalogs/legal/tst"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], want);
+    assert_eq!(grants(&f, "/w").0, ["catalogs/*/tst"], "given again, not twice");
+    add_instance(&mut f, "catalogs/ops/tst", 2);
+    assert!(card(f.fetch(get("catalogs/ops/tst", "/prompts"))).added_after_grant);
+}
+
+/// An import of new projects (the "150 rows" case): each new instance reads with a card until
+/// the user allows reads again, once for all of them.
+#[test]
+fn an_import_of_new_projects_reads_with_a_card_until_allowed() {
+    let mut f = granted();
+    let mut csv = String::from("project,env,public_key,secret_key\n");
+    for (n, p) in ["billing", "legal", "ops"].iter().enumerate() {
+        let [(_, pk), (_, sk)] = keys(5 + n);
+        csv.push_str(&format!("{p},tst,{pk},{}\n", sk.replace('"', "q")));
+    }
+    let p = import_rows(&mut f, &csv);
+    f.run(Command::ImportApply { import: p.import, seen: None, test_first: false }).unwrap();
+    let sent = f.server.requests().len();
+    for r in ["catalogs/billing/tst", "catalogs/legal/tst", "catalogs/ops/tst"] {
+        let c = card(f.fetch(get(r, "/prompts")));
+        assert!(c.added_after_grant, "{r}: {c:?}");
+    }
+    assert_eq!(f.server.requests().len(), sent, "nothing was sent");
+    ok(f.fetch(get(TST, "/prompts")));
+    let c = card(f.fetch(get("catalogs/ops/tst", "/prompts")));
+    ok(f.decide(c.call, CardDecision::AllowReadsInFolder));
+    let sent = f.server.requests().len();
+    for r in ["catalogs/billing/tst", "catalogs/legal/tst", "catalogs/ops/tst"] {
+        ok(f.fetch(get(r, "/prompts")));
+    }
+    assert_eq!(f.server.requests().len(), sent + 3, "one click covers the whole import");
+}
+
+/// An instance removed and added again under the same reference is a new instance: the old list
+/// does not cover it.
+#[test]
+fn a_removed_and_re_added_instance_asks_first() {
+    let mut f = granted();
+    f.run(Command::DeleteInstances { references: vec![reference(TST)] }).unwrap();
+    assert!(f.copy().folders["/w"].covered["catalogs/*/tst"].is_empty(), "{:?}", f.copy().folders);
+    add_instance(&mut f, TST, 2);
+    let sent = f.server.requests().len();
+    assert!(card(f.fetch(get(TST, "/prompts"))).added_after_grant);
+    assert_eq!(f.server.requests().len(), sent);
+}
+
+/// The list lives only in the copy: an edit of `folders.json` or `connections.json` (an agent
+/// can write both) never makes a newer instance read without a card.
+#[test]
+fn an_edit_of_the_files_cannot_extend_a_covered_list() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    let copy = f.copy();
+    // a literal grant of the new instance, and the pattern again, in folders.json
+    let path = f.file("folders.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    doc["/w"]["reads"]["catalogs/billing/tst"] = json!("allow");
+    doc["/w"]["covered"] = json!({"catalogs/*/tst": ["catalogs/billing/tst"]});
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let sent = f.server.requests().len();
+    assert!(card(f.fetch(get("catalogs/billing/tst", "/prompts"))).added_after_grant);
+    // an outside edit of the instance (its label) changes nothing either
+    let cpath = f.file("connections.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&cpath).unwrap()).unwrap();
+    for i in c["instances"].as_array_mut().unwrap() {
+        if i["project"] == "billing" {
+            i["label"] = json!("covered");
+        }
+    }
+    std::fs::write(&cpath, serde_json::to_vec(&c).unwrap()).unwrap();
+    assert!(!matches!(f.fetch(get("catalogs/billing/tst", "/prompts")), HubReply::Result(_)));
+    assert_eq!(f.server.requests().len(), sent, "nothing was sent");
+    assert_eq!(f.copy().folders, copy.folders, "the copy's lists are as they were");
+}
+
+/// A renamed template's grant keeps the instances it covered, under their new names.
+#[test]
+fn a_renamed_template_keeps_what_its_grant_covers() {
+    let mut f = granted();
+    add_instance(&mut f, "catalogs/billing/tst", 2);
+    f.run(Command::RenameTemplate { from: "catalogs".into(), seen: None, to: "towns".into() }).unwrap();
+    assert_eq!(f.copy().folders["/w"].covered["towns/*/tst"], std::collections::BTreeSet::from(["towns/catalog/tst".to_string()]));
+    let sent = f.server.requests().len();
+    ok(f.fetch(get("towns/catalog/tst", "/prompts")));
+    assert!(card(f.fetch(get("towns/billing/tst", "/prompts"))).added_after_grant);
+    assert_eq!(f.server.requests().len(), sent + 1);
+}
+
+/// A grant without a list (another window running an older build rewrote the
+/// copy while this one has it open) covers nothing: an agent's read asks (and an agent's call
+/// records nothing); the user's next command records the list, and the read runs.
+#[test]
+fn a_grant_without_a_list_covers_nothing() {
+    let mut f = granted();
+    let mut v = f.vault();
+    v.edit_sealed(|s| {
+        for x in s.folders.values_mut() {
+            x.covered.clear();
+        }
+    })
+    .unwrap();
+    drop(v);
+    let sent = f.server.requests().len();
+    let c = card(f.fetch(get(TST, "/prompts")));
+    assert!(!c.added_after_grant, "not recorded is not \"added later\": {c:?}");
+    assert!(f.copy().folders["/w"].covered.is_empty(), "an agent's call writes nothing");
+    assert_eq!(f.server.requests().len(), sent);
+    f.run(Command::Load).unwrap();
+    assert_eq!(f.copy().folders["/w"].covered["catalogs/*/tst"], std::collections::BTreeSet::from([TST.to_string()]));
+    ok(f.fetch(get(TST, "/prompts")));
+    assert_eq!(f.server.requests().len(), sent + 1);
+}

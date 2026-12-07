@@ -33,8 +33,10 @@ use serde_json::{Value, json};
 mod ask;
 pub(crate) mod at_files;
 mod centre;
+mod select;
 
 use super::{CardId, Extra, VIEW_ID};
+use select::{RowKey, SelLine, SelPress, SelRow, Sel, Span, Src};
 use crate::icons::{self, Icon};
 use crate::keymap::ContextKeys;
 use crate::lsp::markdown;
@@ -151,6 +153,11 @@ impl Act {
     }
 }
 
+/// The conversation's selection commands (`select.rs`).
+pub(crate) const COPY_SELECTION: &str = "workbench.action.chat.copySelection";
+pub(crate) const COPY_MESSAGE: &str = "workbench.action.chat.copyMessage";
+pub(crate) const SELECT_ALL: &str = "workbench.action.chat.selectAll";
+
 /// Context attached to the next prompt.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Attachment {
@@ -182,7 +189,18 @@ enum Btn {
 pub(crate) const CHAT_LAYOUT_BUDGET_NS: u64 = 4_000_000;
 
 /// An activity row: text, status, provenance, location, flag, color.
-type ActRow = (String, Option<Status>, &'static str, Option<(PathBuf, u32)>, Option<String>, Color);
+type ActRow = (String, ActMark, &'static str, Option<(PathBuf, u32)>, Option<String>, Color);
+
+/// What an Activity row draws in its status column (A): the agent's
+/// status glyph for an ordinary step; for a Vault call, the Vault mark (and the record's end
+/// after its text) or the hollow mark of the agent's claim, never the agent's status.
+#[derive(Clone, Copy, Debug)]
+enum ActMark {
+    None,
+    Status(Status),
+    Vault(crate::vault::hub::End),
+    Hollow,
+}
 
 pub struct ChatView {
     /// The context meter as painted: (used, window, %).
@@ -194,6 +212,12 @@ pub struct ChatView {
     input: TextArea,
     /// `/` suggestions (slash commands and skills).
     slash: super::customize::slash::Slash,
+    /// The message box as painted, while the `/` suggestions may show: they are painted last,
+    /// above the conversation (and so below no row of it).
+    slash_anchor: Option<Rect>,
+    /// Popups over the chat as painted: (how many actions were pushed before the popup, its
+    /// rect). What lies under a popup is not hit: no hover, press, selection or tooltip.
+    covers: Vec<(usize, Rect)>,
     scroll: f32,
     stick_bottom: bool,
     content_h: f32,
@@ -212,6 +236,26 @@ pub struct ChatView {
     activity_open: bool,
     activity_scroll: f32,
     cache: HashMap<(String, usize), MdLayout>,
+    /// The conversation's selection (`select.rs`): two positions in the transcript model, the
+    /// press that may become a drag, whether the transcript (not the box) has the keys.
+    sel: Option<Sel>,
+    sel_press: Option<SelPress>,
+    text_focus: bool,
+    /// What the last paint recorded: the visible lines of selectable text, each row's key
+    /// (None: not selectable) and the selectable rows in order; the rows' sources only while a
+    /// selection exists (`rows_valid`: they are those of the selection as it is).
+    sel_lines: Vec<SelLine>,
+    sel_keys: Vec<Option<(usize, RowKey)>>,
+    row_keys: Vec<RowKey>,
+    sel_rows: Vec<SelRow>,
+    span: Option<Span>,
+    rows_valid: bool,
+    /// A copy asked for before the paint that knows the selection's rows.
+    copy_pending: bool,
+    /// The code blocks on screen (their copy button shows under the pointer) and the pointer.
+    code_blocks: Vec<Rect>,
+    pointer: Option<Point>,
+    code_hover: Option<usize>,
     /// This paint may lay out new chat text (a chat frame; never a key's frame), and the
     /// thread-CPU time after which it starts no further unit.
     layout_now: bool,
@@ -297,6 +341,16 @@ struct Painted {
     choice: Option<Value>,
     /// The notice rows with a link as painted: text, label, command, the link's rect.
     notices: Vec<Value>,
+    /// The tool rows as painted: whose account each is (`source`: `ferrum`
+    /// from a record, `agent`), what its status column holds and the texts it painted.
+    tools: Vec<Value>,
+    /// The text the conversation's selection covers (test mode only).
+    sel_text: String,
+    /// The Activity rows as painted: text, label, column mark.
+    activity: Vec<Value>,
+    /// The catch-up banner and its open list's lines as painted.
+    catchup_banner: Option<Rect>,
+    catchup: Vec<Value>,
     queued: Vec<Value>,
     /// Agent Mode: the header, its project chip, the empty state,
     /// the change cards.
@@ -330,6 +384,19 @@ impl ChatView {
             activity_open: true,
             activity_scroll: 0.0,
             cache: HashMap::new(),
+            sel: None,
+            sel_press: None,
+            text_focus: false,
+            sel_lines: Vec::new(),
+            sel_keys: Vec::new(),
+            row_keys: Vec::new(),
+            sel_rows: Vec::new(),
+            span: None,
+            rows_valid: false,
+            copy_pending: false,
+            code_blocks: Vec::new(),
+            pointer: None,
+            code_hover: None,
             layout_now: true,
             deadline: None,
             shown_items: None,
@@ -341,6 +408,8 @@ impl ChatView {
             history: Vec::new(),
             hist_pos: None,
             slash: Default::default(),
+            slash_anchor: None,
+            covers: Vec::new(),
             attachments: Vec::new(),
             card_moved: None,
             drop_hover: false,
@@ -368,6 +437,12 @@ impl ChatView {
     pub fn set_input(&mut self, t: &str) {
         self.input.set_text(t);
         self.focus = None;
+    }
+
+    /// The message box's selection for the dump: byte range and the selected text.
+    fn input_selection(&self) -> Value {
+        let r = self.input.selection();
+        json!({"start": r.start, "end": r.end, "text": self.input.selected_text()})
     }
 
     /// A message that could not be sent comes back into the input box (before anything
@@ -460,6 +535,94 @@ fn status_glyph(scene: &mut Scene, r: Rect, s: Status, th: &crate::theme::UiThem
     }
 }
 
+/// The Vault mark in a tool row's status column, drawn (never a glyph of
+/// text): a lock, its body filled, only on a row painted from Ferrum's record. `hollow`: the
+/// agent's claim of a Vault call (an outline only, muted), never the filled mark.
+fn vault_mark(scene: &mut Scene, r: Rect, hollow: bool, th: &crate::theme::UiTheme) {
+    let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
+    let lw = (z / 10.0).max(1.2);
+    let body = Rect::new(cx - 0.34 * z, cy - 0.06 * z, 0.68 * z, 0.46 * z);
+    let shackle = Rect::new(cx - 0.2 * z, cy - 0.44 * z, 0.4 * z, 0.46 * z);
+    if hollow {
+        scene.border(shackle, lw, 0.2 * z, th.desc_fg);
+        scene.border(body, lw, 0.1 * z, th.desc_fg);
+    } else {
+        scene.border(shackle, lw, 0.2 * z, th.fg);
+        scene.fill_rounded(body, 0.1 * z, th.fg);
+    }
+}
+
+/// What a record row ends with, after its outcome, drawn: Ferrum's check, its cross, or (a
+/// write that may have been sent) an exclamation in the warning colour.
+fn record_end(scene: &mut Scene, r: Rect, end: crate::vault::hub::End, th: &crate::theme::UiTheme) {
+    use crate::vault::hub::End;
+    match end {
+        End::Check => status_glyph(scene, r, Status::Done, th),
+        End::Pending => status_glyph(scene, r, Status::Pending, th),
+        End::Cross => status_glyph(scene, r, Status::Failed, th),
+        End::Unsure => {
+            let (cx, cy, z) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w.min(r.h));
+            let lw = (z / 10.0).max(1.2);
+            scene.line(Point::new(cx, cy - 0.32 * z), Point::new(cx, cy + 0.08 * z), lw, th.state_warning);
+            let d = lw * 1.4;
+            scene.fill_rounded(Rect::new(cx - d * 0.5, cy + 0.22 * z, d, d), d * 0.5, th.state_warning);
+        }
+    }
+}
+
+/// An agent's line in a Vault row's expanded box: a character that draws a bar or a block (as
+/// Ferrum's gutter rule does) written as its code.
+fn escape_bars(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for ch in t.chars() {
+        if crate::vault::actions::draws_a_bar(ch) {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// A monospace line in `w`: cut with "…" when it does not fit.
+fn fit_mono(cx: &mut Cx, t: &str, size: f32, c: Color, w: f32) -> Arc<ShapedLine> {
+    let shape = |cx: &mut Cx, s: &str| cx.text().shape_line(s, FontId::MONO, size, &[(0..s.len(), TextStyle::color(c))]);
+    let l = shape(cx, t);
+    if l.width() <= w || t.is_empty() {
+        return l;
+    }
+    let mut n = t.chars().count();
+    while n > 1 {
+        n = n * 9 / 10;
+        let s: String = t.chars().take(n).collect::<String>() + "\u{2026}";
+        let l = shape(cx, &s);
+        if l.width() <= w {
+            return l;
+        }
+    }
+    shape(cx, "\u{2026}")
+}
+
+/// The label of what a Vault row shows of the agent's own report.
+pub const REPORTED: &str = crate::vault::hub::REPORTED;
+
+/// A tool row named like one of Ferrum's tools (`mcp__ferrum__*`, the agent's own name): without
+/// a record it is the agent's claim.
+fn ferrum_named(tc: &ferrum_agent::protocol::ToolCallFields) -> bool {
+    tc.name.as_deref().is_some_and(|n| n.starts_with("mcp__ferrum__"))
+}
+
+/// The lines of an expanded tool row: a record's fields first, then (`tc`, not for a row of its
+/// own) the agent's report under [`REPORTED`]; a claim's report under the same label.
+fn expanded_count(rec: Option<&crate::vault::hub::Record>, tc: Option<&ferrum_agent::protocol::ToolCallFields>) -> usize {
+    let theirs = || tool_detail_lines(tc).len().min(24);
+    match rec {
+        Some(r) => r.fields.len() + if tc.is_some() { 1 + theirs() } else { 0 },
+        None if tc.is_some_and(ferrum_named) => 1 + theirs(),
+        None => theirs(),
+    }
+}
+
 /// The context gauge's ring: a `w` px track, and the used arc from 12
 /// o'clock clockwise as `ceil(pct × 24 / 100)` segments of a 24-gon.
 fn draw_gauge(scene: &mut Scene, c: Point, r: f32, w: f32, pct: u64, track: Color, arc: Color) {
@@ -529,8 +692,34 @@ pub fn flag_text(wb: &Workbench, f: &Flag) -> String {
     }
 }
 
-/// One activity row's text.
-pub fn entry_text(wb: &Workbench, e: &Entry) -> Option<String> {
+/// The account of activity entry `e` of connection `conn` when it is a Vault call's: Ferrum's
+/// record of it, or the agent's claim (`vault::hub::account`, the one rule of every surface).
+fn entry_account(wb: &Workbench, conn: &str, e: &Entry) -> Option<crate::vault::hub::Account> {
+    let Kind::Tool { name, .. } = &e.kind else { return None };
+    let id = e.tool_call.as_deref()?;
+    let session = wb.agent.rt(conn).and_then(|rt| rt.turn(e.turn)).map(|t| t.session.clone());
+    match session {
+        Some(s) => crate::vault::hub::account(wb, conn, &s, id, name.as_deref()),
+        None => name.as_deref().is_some_and(|n| n.starts_with("mcp__ferrum__")).then_some(crate::vault::hub::Account::Claim),
+    }
+}
+
+/// Who an activity row's account is: the record's, the agent's claim, or the entry's provenance.
+fn entry_label(wb: &Workbench, conn: &str, e: &Entry) -> &'static str {
+    match entry_account(wb, conn, e) {
+        Some(crate::vault::hub::Account::Ferrum(_)) => "Ferrum's record",
+        Some(crate::vault::hub::Account::Claim) => "claimed",
+        None => provenance_label(e),
+    }
+}
+
+/// One activity row's text (connection `conn`'s entry): a Vault call's from its account (the
+/// record's facts and outcome, or "Reported by the agent: <title>"), never the agent's title as
+/// fact.
+pub fn entry_text(wb: &Workbench, conn: &str, e: &Entry) -> Option<String> {
+    if let (Some(a), Kind::Tool { title, .. }) = (entry_account(wb, conn, e), &e.kind) {
+        return Some(crate::vault::hub::account_text(&a, title));
+    }
     Some(match &e.kind {
         Kind::Read { path, lines, total_lines, source, .. } => {
             let l = match lines {
@@ -735,19 +924,27 @@ impl ChatView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &MdLayout, x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect) {
+    fn paint_md(scene: &mut Scene, wb: &Workbench, parts: &MdLayout, x: f32, mut y: f32, w: f32, gap: f32, pad: f32, clip: Rect, hl: Option<(&[SelLine], &Range<usize>, Color)>) {
         let th = &wb.theme;
         for (l, code) in parts.blocks() {
+            let top = y;
+            let shade = |scene: &mut Scene, h: f32| {
+                if let Some((lines, r, c)) = &hl {
+                    select::highlight(scene, lines.iter().filter(|ln| ln.rect.y >= top - 0.5 && ln.rect.bottom() <= top + h + 0.5), r, *c);
+                }
+            };
             if *code {
                 let r = Rect::new(x, y, w, l.height + pad * 2.0);
                 if r.bottom() >= clip.y && r.y <= clip.bottom() {
                     scene.fill_rounded(r, wb.m.px(8.0), th.get("textCodeBlock.background", th.editor_bg.lerp(th.fg, 0.04)));
                     scene.border(r, 1.0, wb.m.px(8.0), th.widget_border.fade(0.6));
+                    shade(scene, r.h);
                     markdown::paint(scene, l, Point::new(x + pad, y + pad), 0.0, clip.intersect(&r));
                 }
                 y += l.height + pad * 2.0 + gap;
             } else {
                 if y + l.height >= clip.y && y <= clip.bottom() {
+                    shade(scene, l.height);
                     markdown::paint(scene, l, Point::new(x, y), 0.0, clip);
                 }
                 y += l.height + gap;
@@ -772,7 +969,7 @@ impl SidebarView for ChatView {
         if focused && wb.agent.focus_input {
             self.focus = None;
         }
-        self.input.set_focused(focused && self.focus.is_none());
+        self.input.set_focused(focused && self.focus.is_none() && !self.text_focus);
     }
 
     fn context_keys(&self, focused: bool, keys: &mut ContextKeys) {
@@ -801,11 +998,13 @@ impl SidebarView for ChatView {
             self.focus = None;
         }
         self.take_back(wb);
-        self.input.set_focused(focused && self.focus.is_none());
+        self.input.set_focused(focused && self.focus.is_none() && !self.text_focus);
         let th = wb.theme.clone();
         let m = wb.m;
         let now = wb.clock.now();
         self.acts.clear();
+        self.covers.clear();
+        self.slash_anchor = None;
         let w = rect.w;
         if (w - self.last_width).abs() > 0.5 {
             self.cache.clear();
@@ -1039,10 +1238,11 @@ impl SidebarView for ChatView {
         self.input.style = style;
         self.input.paint(scene, cx, ta, lh);
         if self.focus.is_none() {
-            let txt = self.input.text().to_string();
-            self.slash.paint(wb, scene, cx, input_box, &txt);
+            // (painted after the conversation, see the end of this paint)
+            self.slash_anchor = Some(input_box);
         } else {
             self.slash.shown.clear();
+            self.slash.rect = None;
             self.slash.hits.clear();
         }
         // footer (as in Zed): left `+` (attach) and the context gauge; right,
@@ -1227,6 +1427,7 @@ impl SidebarView for ChatView {
             self.transcript_rect = rect;
             self.content_h = 0.0;
             self.paint_empty(wb, scene, cx, rect, input_box);
+            self.paint_slash(wb, scene, cx);
             if self.focus.is_some() && self.focus_index().is_none() {
                 self.focus = None;
                 self.input.set_focused(focused);
@@ -1333,6 +1534,8 @@ impl SidebarView for ChatView {
         }
         scene.pop_clip();
         self.paint_gauge_popover(wb, scene, cx, rect);
+        // the `/` suggestions: the last thing painted, an opaque box above everything else
+        self.paint_slash(wb, scene, cx);
 
         // focus requested from outside (toast "Show Request")
         if let Some(pid) = wb.agent.focus_card
@@ -1403,7 +1606,21 @@ impl SidebarView for ChatView {
         }
         match ev {
             Event::MouseMove { pos, .. } => {
-                let h = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                // a drag that started in the message box goes on selecting wherever the pointer is
+                if self.input.is_dragging() {
+                    self.input.event(ev, cx);
+                }
+                self.pointer = Some(*pos);
+                // a press on text that moves is a selection (past the edge the chat scrolls)
+                if self.sel_press.is_some() {
+                    self.sel_drag(wb, *pos);
+                    cx.request_redraw();
+                }
+                // a code block's copy button shows while the pointer is over the block
+                if !self.under_popup(*pos) && self.code_hover_at(*pos) {
+                    cx.request_redraw();
+                }
+                let h = self.act_at(*pos);
                 if h != self.hover {
                     self.hover = h;
                     cx.request_redraw();
@@ -1417,31 +1634,56 @@ impl SidebarView for ChatView {
                 false
             }
             Event::MouseDown { button: MouseButton::Left, pos, .. } => {
+                if self.slash.rect.is_some_and(|r| r.contains(*pos)) && !self.slash.hits.iter().any(|(r, _)| r.contains(*pos)) {
+                    // the box's border or padding: the popup owns the click
+                    return true;
+                }
                 if let Some(k) = self.slash.hits.iter().find(|(r, _)| r.contains(*pos)).map(|(_, k)| *k) {
                     self.slash.selected = k;
                     if let Some(t) = self.slash.accept() {
                         self.input.set_text(&t);
                     }
                     self.slash.shown.clear();
+                    self.slash.rect = None;
                     self.slash.hits.clear();
                     self.input.set_focused(true);
                     cx.request_redraw();
                     return true;
                 }
-                let hit = self.acts.iter().rposition(|(r, _)| r.contains(*pos));
+                let hit = self.act_at(*pos);
+                // text of the conversation (a tool row too: its click still toggles it when the
+                // pointer does not move): a selection starts; a press on any other action, or
+                // on nothing, clears it
+                let on_text_act = hit.is_some_and(|i| matches!(self.acts[i].1, Act::ToggleTool(_)));
+                let in_view = self.transcript_rect.contains(*pos) && !self.under_popup(*pos);
+                let (clicks, shift) = match ev {
+                    Event::MouseDown { click_count, mods, .. } => (*click_count, mods.shift),
+                    _ => (1, false),
+                };
+                let text_down = in_view && (hit.is_none() || on_text_act) && self.sel_down(wb, *pos, clicks, shift, on_text_act);
+                if !text_down {
+                    self.clear_sel();
+                    if hit.is_some() || in_view {
+                        self.text_focus = false;
+                    }
+                }
                 if self.gauge_pop && !self.painted.gauge_pop.is_some_and(|r| r.contains(*pos)) && !hit.is_some_and(|i| self.acts[i].1 == Act::Gauge) {
                     self.gauge_pop = false;
                 }
                 match hit {
+                    _ if text_down && hit.is_none() => {}
                     Some(i) if self.acts[i].1 == Act::Input => {
+                        self.text_focus = false;
                         self.focus = None;
                         self.input.set_focused(true);
                         self.input.event(ev, cx);
                     }
                     Some(i) => {
                         self.pressed = Some((i, now));
-                        self.focus_at(Some(i));
-                        self.input.set_focused(false);
+                        if !text_down {
+                            self.focus_at(Some(i));
+                            self.input.set_focused(false);
+                        }
                     }
                     None => {}
                 }
@@ -1449,6 +1691,15 @@ impl SidebarView for ChatView {
                 true
             }
             Event::MouseUp { button: MouseButton::Left, pos, .. } => {
+                if self.input.is_dragging() {
+                    self.input.event(ev, cx);
+                }
+                // the end of a drag over text: no button acts on the release
+                if self.sel_up() {
+                    self.pressed = None;
+                    cx.request_redraw();
+                    return true;
+                }
                 if let Some((i, at)) = self.pressed.take()
                     && self.acts.get(i).is_some_and(|(r, _)| r.contains(*pos))
                 {
@@ -1485,12 +1736,18 @@ impl SidebarView for ChatView {
             }
             Event::MouseDown { button: MouseButton::Right, pos, .. } => {
                 // a change card's file row: Open in Editor, Copy path
-                if let Some(Act::ChangeFile(_, p)) = self.acts.iter().rposition(|(r, _)| r.contains(*pos)).map(|i| self.acts[i].1.clone()) {
+                if let Some(Act::ChangeFile(_, p)) = self.act_at(*pos).map(|i| self.acts[i].1.clone()) {
                     use crate::menu::MenuEntry;
                     let f = p.to_string_lossy().into_owned();
                     wb.open_context_menu(*pos, vec![MenuEntry::with_args("Open in Editor", crate::agent_mode::OPEN_IN_EDITOR, json!({"file": f})), MenuEntry::with_args("Copy Path", "agent.copyText", json!({"text": f}))]);
                     cx.request_redraw();
                     return true;
+                }
+                if self.under_popup(*pos) {
+                    return true;
+                }
+                if self.transcript_rect.contains(*pos) {
+                    return self.sel_menu(wb, cx, *pos);
                 }
                 false
             }
@@ -1499,6 +1756,10 @@ impl SidebarView for ChatView {
                 true
             }
             Event::KeyDown { key, mods, text, .. } => {
+                // a click on the conversation's text gave it the keys: Ctrl+A, Ctrl+C, Escape
+                if self.text_focus && self.focus.is_none() && !self.welcome_showing && self.sel_key(cx, key, mods) {
+                    return true;
+                }
                 // a request card's field for the environment's name: text and paste type into
                 // it, Backspace deletes, Enter never answers, Escape denies; Tab and the arrows
                 // move the focus as from any card control
@@ -1557,6 +1818,7 @@ impl SidebarView for ChatView {
                                 self.input.set_text(&t);
                             }
                             self.slash.shown.clear();
+                            self.slash.rect = None;
                             cx.request_redraw();
                             return true;
                         }
@@ -1575,6 +1837,12 @@ impl SidebarView for ChatView {
                     Key::Escape if self.gauge_pop => {
                         self.gauge_pop = false;
                         self.focus = Some(Act::Gauge);
+                        cx.request_redraw();
+                        return true;
+                    }
+                    // a selection in the message box: Escape drops it (the turn goes on)
+                    Key::Escape if self.focus.is_none() && !self.input.selection().is_empty() => {
+                        self.input.collapse();
                         cx.request_redraw();
                         return true;
                     }
@@ -1724,7 +1992,7 @@ impl SidebarView for ChatView {
                         let _ = r;
                         true
                     }
-                    Key::Up if !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
+                    Key::Up if !mods.shift && self.input.selection().is_empty() && !self.input.text()[..self.input.cursor()].contains('\n') && !self.history.is_empty() => {
                         let i = match self.hist_pos {
                             None => self.history.len() - 1,
                             Some(0) => 0,
@@ -1736,7 +2004,7 @@ impl SidebarView for ChatView {
                         cx.request_redraw();
                         true
                     }
-                    Key::Down if self.hist_pos.is_some() && !self.input.text()[self.input.cursor()..].contains('\n') => {
+                    Key::Down if !mods.shift && self.input.selection().is_empty() && self.hist_pos.is_some() && !self.input.text()[self.input.cursor()..].contains('\n') => {
                         let p = self.hist_pos.unwrap_or(0) + 1;
                         if p >= self.history.len() {
                             self.hist_pos = None;
@@ -1775,8 +2043,10 @@ impl SidebarView for ChatView {
                 if self.focus.is_some() || self.welcome_showing {
                     return true;
                 }
+                self.text_focus = false;
                 self.input.set_focused(true);
-                let before = self.input.text()[..self.input.cursor()].to_string();
+                // (what precedes the text: before a selection it replaces, not before the caret)
+                let before = self.input.text()[..self.input.selection().start].to_string();
                 self.input.event(ev, cx);
                 // the folder snapshot the next message needs walks now if it must walk
                 super::guard::warm(wb);
@@ -1811,7 +2081,7 @@ impl SidebarView for ChatView {
         if let Some((r, t)) = self.queued_tips.iter().find(|(r, _)| r.contains(pos)) {
             return Some(crate::tooltip::Target::new(*r, t.clone(), crate::tooltip::Place::Above));
         }
-        let (r, a) = self.acts.iter().find(|(r, _)| r.contains(pos))?;
+        let (r, a) = self.acts.iter().enumerate().find(|(i, (r, _))| r.contains(pos) && !self.covered(*i, pos)).map(|(_, x)| x)?;
         let t = match a {
             Act::More => "More Actions...".to_string(),
             Act::NewChat => wb.tip_with_key("New Chat", "workbench.action.chat.newChat"),
@@ -1837,7 +2107,7 @@ impl SidebarView for ChatView {
     }
 
     fn dump_state(&self) -> Value {
-        json!({ "input": self.input.text(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump() })
+        json!({ "input": self.input.text(), "inputSelection": self.input_selection(), "focus": self.focus.as_ref().map(Act::label), "slash": self.slash.dump() })
     }
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -1876,6 +2146,34 @@ fn prune_card_maps<V>(layout: &mut HashMap<CardId, V>, frame: &mut HashMap<CardI
 impl ChatView {
     /// A request card's header row and request line were each fully in view since it was
     /// armed; other cards: always.
+    /// The `/` suggestions, painted after everything else of the panel.
+    fn paint_slash(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx) {
+        if let Some(anchor) = self.slash_anchor.take() {
+            let txt = self.input.text().to_string();
+            self.slash.paint(wb, scene, cx, anchor, &txt);
+            if let Some(r) = self.slash.rect {
+                self.covers.push((self.acts.len(), r));
+            }
+        } else {
+            self.slash.rect = None;
+        }
+    }
+
+    /// A popup painted over the chat is at `pos`.
+    fn under_popup(&self, pos: Point) -> bool {
+        self.covers.iter().any(|(_, r)| r.contains(pos))
+    }
+
+    /// Action `i` (pushed before a popup that is at `pos`) lies under that popup.
+    fn covered(&self, i: usize, pos: Point) -> bool {
+        self.covers.iter().any(|(from, r)| i < *from && r.contains(pos))
+    }
+
+    /// The topmost action at `pos`, never one a popup covers there.
+    fn act_at(&self, pos: Point) -> Option<usize> {
+        (0..self.acts.len()).rev().find(|&i| self.acts[i].0.contains(pos) && !self.covered(i, pos))
+    }
+
     fn request_seen(&self, pid: &CardId) -> bool {
         self.card_seen.get(pid).is_none_or(|(h, l)| *h && *l)
     }
@@ -2111,6 +2409,7 @@ impl ChatView {
             "acts": self.acts.iter().map(|(r, a)| json!({"act": a.label(), "rect": [r.x, r.y, r.w, r.h]})).collect::<Vec<_>>(),
             "focus": self.focus.as_ref().map(Act::label),
             "input": self.input.text(),
+            "inputSelection": self.input_selection(),
             "attachmentKinds": self.attachments.iter().map(|a| json!({"label": a.label, "path": a.path.display().to_string(), "dir": a.dir, "outside": a.outside, "image": a.image.as_ref().map(|i| json!({"mime": i.mime, "bytes": i.bytes.len(), "thumb": i.thumb.as_ref().map(|t| [t.width(), t.height()])})), "content": a.text.is_some()})).collect::<Vec<_>>(),
             "dropHover": self.drop_hover,
             "attachments": self.attachments.iter().map(|a| a.label.clone()).collect::<Vec<_>>(),
@@ -2122,12 +2421,12 @@ impl ChatView {
             "welcome": welcome.map(|s| s.name()),
             "inputShown": welcome.is_none(),
             "meter": self.meter.map(|(u, s, p)| json!({"used": u, "size": s, "percent": p})),
-            "forge": self.forge_dump(welcome.is_none()),
+            "forge": self.forge_dump(welcome.is_none(), wb.commands.test_mode),
         });
     }
 
     /// dump-state `/chat`: what the Forge chat painted.
-    fn forge_dump(&self, composer: bool) -> Value {
+    fn forge_dump(&self, composer: bool, test: bool) -> Value {
         let p = &self.painted;
         let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
         let k = |n: u64| if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() };
@@ -2145,13 +2444,22 @@ impl ChatView {
                 "rect": rj(p.composer),
                 "placeholder": p.placeholder,
                 "inputFocused": self.input.is_focused(),
+                "textRect": rj(self.input.rect()),
+                "lineHeight": self.input.line_h(),
+                "selection": self.input_selection(),
                 "chips": p.chips.iter().map(|(a, r)| json!({"act": a, "rect": rj(*r)})).collect::<Vec<_>>(),
                 "send": p.send.map(|(r, en)| json!({"rect": rj(r), "enabled": en})),
                 "stop": p.stop.map(|r| json!({"rect": rj(r)})),
+                "slash": self.slash.dump(),
             })),
             "pending": p.pending,
+            "transcript": test.then(|| self.sel_dump()),
             "choice": p.choice,
             "notices": p.notices,
+            "tools": p.tools,
+            "activity": p.activity,
+            "catchupBanner": p.catchup_banner.map(rj),
+            "catchup": p.catchup,
             "queued": p.queued,
             "cards": self.shown_cards,
             "agentHeader": p.agent_header,
@@ -2570,7 +2878,21 @@ impl ChatView {
         let audit = wb.agent.audits.get(&(sel.clone(), turn)).cloned().unwrap_or_default();
         let row_h = m.px(22.0);
         let head_h = m.px(24.0);
-        let n = entries.len() + externals.len() + audit.notes.len();
+        // a Vault call with no tool row (a row of its own in the chat): its record's line too
+        let session = rt.turn(turn).map(|t| t.session.clone()).unwrap_or_default();
+        let vault_only: Vec<Arc<crate::vault::hub::Record>> = wb
+            .agent
+            .extras
+            .get(&super::extras_key(&sel, &session))
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, x)| match x {
+                Extra::VaultCall(r) if r.turn == turn.0 => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        let entries_n = entries.len() + vault_only.len();
+        let n = entries_n + externals.len() + audit.notes.len();
         let max_h = (rect.h * 0.3).max(row_h * 3.0);
         let body_h = if self.activity_open { (n as f32 * row_h).min(max_h) } else { 0.0 };
         let top = bottom - head_h - body_h;
@@ -2584,9 +2906,11 @@ impl ChatView {
             scene.border(head, 1.0, 0.0, th.focus_border);
         }
         icons::draw(scene, if self.activity_open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(head.x + m.px(4.0), head.y + m.px(4.0), m.px(16.0), m.px(16.0)), th.icon_fg);
-        let observed = entries.iter().filter(|e| e.provenance != Provenance::Claimed).count();
+        // (a Vault call with Ferrum's record is Ferrum's account, not the agent's claim)
+        let ferrums = |e: &Entry| matches!(e.kind, Kind::Tool { .. }) && matches!(entry_account(wb, &sel, e), Some(crate::vault::hub::Account::Ferrum(_)));
+        let observed = entries.iter().filter(|e| e.provenance != Provenance::Claimed || ferrums(e)).count() + vault_only.len();
         let flags = audit.flags.len() + audit.notes.len();
-        let label = format!("Activity  {} steps \u{00b7} {observed} observed{}", entries.len(), if flags > 0 { format!(" \u{00b7} {flags} flag{}", if flags == 1 { "" } else { "s" }) } else { String::new() });
+        let label = format!("Activity  {} steps \u{00b7} {observed} observed{}", entries_n, if flags > 0 { format!(" \u{00b7} {flags} flag{}", if flags == 1 { "" } else { "s" }) } else { String::new() });
         let l = fit(cx, &label, m.ui_small, th.sidebar_title_fg, head.w - m.px(30.0));
         scene.draw_text_line(&l, Point::new(head.x + m.px(22.0), head.y), head.h);
         if !self.activity_open {
@@ -2606,19 +2930,34 @@ impl ChatView {
         let visible_rows = (body_h / row_h).ceil() as usize + 1;
         let visible: Vec<&Entry> = entries.iter().skip(first).take(visible_rows).copied().collect();
         for e in visible {
-            let text = entry_text(wb, e).unwrap_or_default();
-            let loc = e.location.as_ref().filter(|l| self.link_allowed(wb, &l.path)).map(|l| (l.path.clone(), l.lines.as_ref().map_or(1, |r| r.start + 1)));
+            let text = entry_text(wb, &sel, e).unwrap_or_default();
             let flag = audit.flags.iter().find(|f| f.evidence.contains(&e.id)).map(|f| flag_text(wb, &f.flag));
             let time = format!("+{:.1}s", e.at_ms.saturating_sub(t0) as f64 / 1000.0);
-            rows.push((format!("{text}  {time}"), Some(e.status), provenance_label(e), loc, flag, th.fg));
+            match entry_account(wb, &sel, e) {
+                // Ferrum's record: its facts and outcome, its end; nothing of the agent's (no
+                // status, location or timing)
+                Some(crate::vault::hub::Account::Ferrum(r)) => rows.push((text, ActMark::Vault(r.end), "Ferrum's record", None, flag, th.fg)),
+                // the agent's claim of a Vault call: the hollow mark, never a check or cross
+                Some(crate::vault::hub::Account::Claim) => rows.push((format!("{text}  {time}"), ActMark::Hollow, "claimed", None, flag, th.desc_fg)),
+                None => {
+                    let loc = e.location.as_ref().filter(|l| self.link_allowed(wb, &l.path)).map(|l| (l.path.clone(), l.lines.as_ref().map_or(1, |r| r.start + 1)));
+                    rows.push((format!("{text}  {time}"), ActMark::Status(e.status), provenance_label(e), loc, flag, th.fg));
+                }
+            }
         }
-        let skip_extra = first.saturating_sub(entries.len());
+        let skip_v = first.saturating_sub(entries.len());
+        let room = visible_rows.saturating_sub(rows.len());
+        for r in vault_only.iter().skip(skip_v).take(room) {
+            rows.push((format!("{} {}", r.facts, r.outcome), ActMark::Vault(r.end), "Ferrum's record", None, None, th.fg));
+        }
+        let skip_extra = first.saturating_sub(entries_n);
         let room = visible_rows.saturating_sub(rows.len());
         let notes: Vec<String> = audit.notes.iter().map(|x| format!("\u{2691} {x}")).collect();
         for x in externals.iter().chain(notes.iter()).skip(skip_extra).take(room) {
-            rows.push((x.clone(), None, "observed", None, None, th.warning_icon));
+            rows.push((x.clone(), ActMark::None, "observed", None, None, th.warning_icon));
         }
-        for (text, status, prov, loc, flag, color) in rows {
+        let dump = wb.commands.test_mode;
+        for (text, mark, prov, loc, flag, color) in rows {
             if y + row_h >= body.y && y <= body.bottom() {
                 let rr = Rect::new(body.x, y, body.w, row_h);
                 let k = match &loc {
@@ -2631,15 +2970,42 @@ impl ChatView {
                 if k != usize::MAX && self.is_focus(k) {
                     scene.border(rr, 1.0, 0.0, th.focus_border);
                 }
-                if let Some(s) = status {
-                    status_glyph(scene, Rect::new(rr.x + m.px(8.0), rr.y + m.px(4.0), m.px(14.0), m.px(14.0)), s, th);
+                let glyph = Rect::new(rr.x + m.px(8.0), rr.y + m.px(4.0), m.px(14.0), m.px(14.0));
+                match mark {
+                    ActMark::Status(s) => status_glyph(scene, glyph, s, th),
+                    ActMark::Vault(_) => vault_mark(scene, glyph, false, th),
+                    ActMark::Hollow => vault_mark(scene, glyph, true, th),
+                    ActMark::None => {}
                 }
                 let pl = shape(cx, prov, m.ui_small - 1.0, if prov.starts_with("claimed") { th.desc_fg.fade(0.8) } else { th.state_success.fade(0.9) });
                 let px = rr.right() - pl.width() - m.px(8.0);
                 let tail = flag.map(|f| format!("  \u{2691} {f}")).unwrap_or_default();
-                let tl = fit(cx, &format!("{text}{tail}"), m.ui_small, if tail.is_empty() { color } else { th.warning_icon }, px - rr.x - m.px(30.0));
-                scene.draw_text_line(&tl, Point::new(rr.x + m.px(28.0), rr.y), rr.h);
+                // a record's end is drawn after its text (room kept for it)
+                let end_w = if matches!(mark, ActMark::Vault(_)) { m.px(20.0) } else { 0.0 };
+                let tl = fit(cx, &format!("{text}{tail}"), m.ui_small, if tail.is_empty() { color } else { th.warning_icon }, px - rr.x - m.px(30.0) - end_w);
+                let tx = rr.x + m.px(28.0);
+                scene.push_clip(Rect::new(tx, rr.y, (px - tx).max(0.0), rr.h));
+                scene.draw_text_line(&tl, Point::new(tx, rr.y), rr.h);
+                scene.pop_clip();
+                if let ActMark::Vault(end) = mark {
+                    record_end(scene, Rect::new(tx + tl.width() + m.px(4.0), rr.y + m.px(4.0), m.px(14.0), m.px(14.0)), end, th);
+                }
                 scene.draw_text_line(&pl, Point::new(px, rr.y), rr.h);
+                if dump {
+                    let (mk, end) = match mark {
+                        ActMark::Status(_) => ("status", None),
+                        ActMark::Vault(e) => ("vault", Some(match e {
+                            crate::vault::hub::End::Check => "check",
+                            crate::vault::hub::End::Pending => "pending",
+                            crate::vault::hub::End::Cross => "cross",
+                            crate::vault::hub::End::Unsure => "unsure",
+                        })),
+                        ActMark::Hollow => ("hollow", None),
+                        ActMark::None => ("none", None),
+                    };
+                    let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+                    self.painted.activity.push(json!({"text": text, "label": prov, "mark": mk, "end": end, "row": rj(rr), "column": rj(Rect::new(rr.x, rr.y, m.px(26.0), rr.h))}));
+                }
             }
             y += row_h;
         }
@@ -2684,6 +3050,7 @@ impl ChatView {
         let x = g.x.max(area.x + m.px(8.0)).min(area.right() - w - m.px(8.0));
         let y = (g.y - h - m.px(6.0)).max(area.y + m.px(4.0));
         let r = Rect::new(x, y, w, h);
+        self.covers.push((self.acts.len(), r));
         crate::view_kit::popup_box(scene, th, &m, r, m.px(10.0), th.surface_raised, th.popup_border, 1);
         let mut cy = r.y + pad;
         scene.draw_text_line(&title, Point::new(r.x + pad, cy), m.px(20.0));
@@ -2784,6 +3151,8 @@ impl ChatView {
             self.session_seen = Some(sid.clone());
             self.link_ok.clear();
             self.cache.clear();
+            self.clear_sel();
+            self.text_focus = false;
             self.scroll = 0.0;
             self.stick_bottom = true;
         }
@@ -2836,14 +3205,32 @@ impl ChatView {
             rows.push(Row::Banner);
         }
         rows.push(Row::Caps);
+        let caps_at = rows.len();
         let mut ei = 0usize;
+        // tool rows that hold a record of this chat (a record whose row is not in the transcript
+        // any more gets a row of its own below)
+        let mut holding = 0usize;
         for i in 0..=n_items {
             while ei < extras.len() && extras[ei].0 <= i {
                 rows.push(Row::Extra(extras[ei].1.clone()));
                 ei += 1;
             }
             if i < n_items {
+                if rto.is_some()
+                    && let Some(TranscriptItem::Tool(id)) = sess.transcript.get(i)
+                    && crate::vault::hub::claim(wb, &sel, &sid, id, i).is_some()
+                {
+                    holding += 1;
+                }
                 rows.push(Row::Item(i));
+            }
+        }
+        if rto.is_some() && holding < crate::vault::hub::held_count(wb, &sel, &sid) {
+            // the calls whose rows the transcript dropped (or not yet ever showed): at its top,
+            // where the earlier part of the chat begins, never hidden
+            let missing = crate::vault::hub::unshown(wb, &sel, sess);
+            for (k, rec) in missing.into_iter().enumerate() {
+                rows.insert(caps_at + k, Row::Extra(Extra::VaultCall(rec)));
             }
         }
         // extras after items not shown yet (cards, stop rows, notices): shown at once
@@ -2883,6 +3270,14 @@ impl ChatView {
         let code_pad = m.px(8.0);
         let mut prev_agent = false;
         let mut header_for: HashSet<usize> = HashSet::new();
+        // the selection's rows: each row's key (the rows that hold text) and, while a selection
+        // exists, their sources; the lines are recorded as the rows are painted
+        self.sel_lines.clear();
+        self.sel_keys.clear();
+        self.row_keys.clear();
+        self.sel_rows.clear();
+        self.code_blocks.clear();
+        let want_rows = self.sel.is_some();
         for (ri, r) in rows.iter().enumerate() {
             let h = match r {
                 Row::Banner => m.px(30.0) + if self.catchup_open { m.px(22.0) * 6.0 } else { 0.0 },
@@ -2915,11 +3310,20 @@ impl ChatView {
                     TranscriptItem::Tool(id) => {
                         let mut h = m.px(24.0);
                         if self.expanded_tools.contains(id) {
-                            h += tool_detail_lines(sess.tool_calls.get(id)).len().min(24) as f32 * m.px(18.0) + m.px(20.0);
+                            // the record of a live chat's call (a chat from History has none)
+                            let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
+                            h += expanded_count(rec.as_deref(), sess.tool_calls.get(id)) as f32 * m.px(18.0) + m.px(20.0);
                         }
                         h
                     }
                 },
+                Row::Extra(Extra::VaultCall(rec)) => {
+                    let mut h = m.px(24.0);
+                    if self.expanded_tools.contains(&rec.key) {
+                        h += expanded_count(Some(rec), None) as f32 * m.px(18.0) + m.px(20.0);
+                    }
+                    h
+                }
                 Row::Extra(Extra::Card(pid)) => match wb.agent.cards.get(pid) {
                     Some(c) => card_height(cx, wb, c, cw),
                     None => 0.0,
@@ -2949,7 +3353,34 @@ impl ChatView {
                 }
             };
             heights.push(h);
+            let key = match r {
+                Row::Item(i) => match &sess.transcript[*i] {
+                    TranscriptItem::User(_) | TranscriptItem::Agent { .. } => Some(RowKey::Item(*i)),
+                    TranscriptItem::Thought { .. } if self.expanded_thoughts.contains(i) => Some(RowKey::Item(*i)),
+                    _ => None,
+                },
+                Row::Extra(Extra::Error(t)) => Some(RowKey::note(b'e', t)),
+                Row::Extra(Extra::Notice(t)) => Some(RowKey::note(b'n', t)),
+                Row::Extra(Extra::Link { text, .. }) => Some(RowKey::note(b'l', text)),
+                _ => None,
+            };
+            match (key, laid.get(&ri)) {
+                (Some(k), Some(l)) => {
+                    self.sel_keys.push(Some((self.row_keys.len(), k)));
+                    self.row_keys.push(k);
+                    if want_rows {
+                        self.sel_rows.push(SelRow { key: k, src: Src::Md(l.clone()) });
+                    }
+                }
+                _ => self.sel_keys.push(None),
+            }
         }
+        // a selection whose row is gone (the chat was cleared) goes; else the span of the rows
+        self.span = self.sel.as_ref().and_then(|s| select::span_of(s, &self.row_keys));
+        if self.sel.is_some() && self.span.is_none() {
+            self.sel = None;
+        }
+        self.rows_valid = self.sel.is_some();
         let total: f32 = heights.iter().sum::<f32>() + m.px(36.0);
         self.content_h = total;
         // How much of the session's text is not laid out yet (measurements, dump-state).
@@ -2990,6 +3421,7 @@ impl ChatView {
                         if let Some((_, c)) = wb.agent.catchup.clone() {
                             let br = Rect::new(x, y + m.px(2.0), cw, m.px(26.0));
                             let k = self.push(br, Act::CatchupToggle);
+                            self.painted.catchup_banner = Some(br);
                             scene.fill_rounded(br, m.px(6.0), th.get("editorInfo.background", th.info_icon.fade(0.15)));
                             if self.is_hot(k) || self.is_focus(k) {
                                 scene.border(br, 1.0, m.px(6.0), th.focus_border);
@@ -3001,8 +3433,13 @@ impl ChatView {
                             if self.catchup_open {
                                 let since = wb.agent.catchup.as_ref().map(|c| c.0).unwrap_or(0);
                                 let mut yy = br.bottom() + m.px(2.0);
-                                for e in rto.into_iter().flat_map(|rt| rt.activity().entries().iter()).filter(|e| e.at_ms >= since).filter(|e| entry_text(wb, e).is_some()).rev().take(6) {
-                                    let t = fit(cx, &format!("{} \u{2014} {}", entry_text(wb, e).unwrap_or_default(), provenance_label(e)), m.ui_small, th.desc_fg, cw - m.px(20.0));
+                                for e in rto.into_iter().flat_map(|rt| rt.activity().entries().iter()).filter(|e| e.at_ms >= since).filter(|e| entry_text(wb, &sel, e).is_some()).rev().take(6) {
+                                    // a Vault call's line from its account
+                                    let line = format!("{} \u{2014} {}", entry_text(wb, &sel, e).unwrap_or_default(), entry_label(wb, &sel, e));
+                                    if wb.commands.test_mode {
+                                        self.painted.catchup.push(json!(line));
+                                    }
+                                    let t = fit(cx, &line, m.ui_small, th.desc_fg, cw - m.px(20.0));
                                     scene.draw_text_line(&t, Point::new(x + m.px(12.0), yy), m.px(22.0));
                                     yy += m.px(22.0);
                                 }
@@ -3028,7 +3465,7 @@ impl ChatView {
                                 let r14 = m.px(14.0);
                                 scene.fill_rounded(bubble, r14, th.surface_chip);
                                 scene.fill_rounded(Rect::new(bubble.right() - r14, bubble.bottom() - r14, r14, r14), m.px(4.0), th.surface_chip);
-                                Self::paint_md(scene, wb, l, bubble.x + m.px(14.0), bubble.y + m.px(10.0), bw - m.px(28.0), gap, code_pad, tr);
+                                self.md_row(scene, wb, ri, l, bubble.x + m.px(14.0), bubble.y + m.px(10.0), bw - m.px(28.0), gap, code_pad, tr, bubble.right());
                             }
                         }
                         TranscriptItem::Agent { text, .. } => {
@@ -3044,7 +3481,7 @@ impl ChatView {
                                 yy += m.px(28.0);
                             }
                             if let Some(l) = laid.get(&ri) {
-                                Self::paint_md(scene, wb, l, x, yy, cw, gap, code_pad, tr);
+                                self.md_row(scene, wb, ri, l, x, yy, cw, gap, code_pad, tr, x + cw);
                             }
                         }
                         TranscriptItem::Thought { text, .. } => {
@@ -3063,14 +3500,21 @@ impl ChatView {
                             scene.draw_text_line(&l, Point::new(rr.x + m.px(18.0), rr.y), rr.h);
                             if open && let Some(l) = laid.get(&ri) {
                                 scene.fill_rect(Rect::new(x + m.px(4.0), y + m.px(24.0), 2.0, h - m.px(28.0)), th.widget_border);
-                                Self::paint_md(scene, wb, l, x + m.px(12.0), y + m.px(24.0), cw - m.px(12.0), gap, code_pad, tr);
+                                self.md_row(scene, wb, ri, l, x + m.px(12.0), y + m.px(24.0), cw - m.px(12.0), gap, code_pad, tr, x + cw);
                             }
                         }
                         TranscriptItem::Tool(id) => {
                             let tc = sess.tool_calls.get(id).cloned().unwrap_or_default();
-                            self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, &tc);
+                            // the first row of the id takes the chat's record of the call; a live
+                            // chat only (a chat from History has none)
+                            let rec = rto.and_then(|_| crate::vault::hub::claim(wb, &sel, &sid, id, *i));
+                            self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), id, Some(&tc), rec.as_deref());
                         }
                     },
+                    Row::Extra(Extra::VaultCall(rec)) => {
+                        let rec = rec.clone();
+                        self.paint_tool_row(wb, scene, cx, Rect::new(x, y, cw, h), &rec.key, None, Some(&rec));
+                    }
                     Row::Extra(Extra::Card(pid)) => {
                         if let Some(c) = wb.agent.cards.get(pid).cloned() {
                             if c.shown_at.is_none() && c.answer.is_none() {
@@ -3148,7 +3592,7 @@ impl ChatView {
                         scene.fill_rounded(rr, m.px(4.0), th.desc_fg.fade(0.08));
                         scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), th.widget_border);
                         if let Some(l) = laid.get(&ri) {
-                            Self::paint_md(scene, wb, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr);
+                            self.md_row(scene, wb, ri, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr, x + cw);
                         }
                         let ll = shape(cx, label, m.ui_small + 1.0, th.link_fg);
                         let lr = Rect::new(x + m.px(12.0), rr.bottom() - m.px(24.0), (ll.width() + m.px(4.0)).min(cw - m.px(24.0)), m.px(20.0));
@@ -3170,7 +3614,7 @@ impl ChatView {
                         scene.fill_rounded(rr, m.px(4.0), c.fade(0.12));
                         scene.fill_rect(Rect::new(rr.x, rr.y, 2.0, rr.h), c);
                         if let Some(l) = laid.get(&ri) {
-                            Self::paint_md(scene, wb, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr);
+                            self.md_row(scene, wb, ri, l, x + m.px(12.0), rr.y + m.px(4.0), cw - m.px(24.0), gap, code_pad, tr, x + cw);
                         }
                     }
                     Row::Plan => {
@@ -3225,12 +3669,33 @@ impl ChatView {
         {
             self.card_moved = None;
         }
+        if let Some(s) = self.sel
+            && self.rows_valid
+        {
+            if wb.commands.test_mode {
+                self.painted.sel_text = select::selected_text(&s, &self.sel_rows);
+            }
+            if std::mem::take(&mut self.copy_pending) {
+                self.copy_sel(cx);
+            }
+        } else {
+            self.copy_pending = false;
+        }
     }
 
     /// A tool row: `ui.label` muted text: the status glyph (✓ Moss, ✕
     /// Clay, a static Brass dot while running), the title, its location as a link, then the
     /// diff totals `+2` Moss `−3` Clay. Enter / click expands the details.
-    fn paint_tool_row(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, id: &str, tc: &ferrum_agent::protocol::ToolCallFields) {
+    ///
+    /// The status column is Ferrum's: a row with the
+    /// service's record of a Vault call (`rec`) has the Vault mark there, then the record's facts
+    /// and outcome with Ferrum's drawn check or cross after them, and nothing of the agent's
+    /// report (no title, status, location or diff totals); expanded, the record's fields, then
+    /// the agent's report under "Reported by the agent". A row of its own (`tc` None) has no
+    /// agent report. A row named like a Ferrum tool without a record is the agent's claim: a
+    /// hollow mark, "Reported by the agent", then its title. Every other row: its status glyph.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_tool_row(&mut self, wb: &Workbench, scene: &mut Scene, cx: &mut Cx, r: Rect, id: &str, tc: Option<&ferrum_agent::protocol::ToolCallFields>, rec: Option<&crate::vault::hub::Record>) {
         let th = &wb.theme;
         let m = wb.m;
         let fs = m.px(12.0);
@@ -3242,75 +3707,187 @@ impl ChatView {
         if self.is_focus(k) {
             scene.border(row, 1.0, m.px(6.0), th.focus_border);
         }
-        let s = tc.status.as_ref().map(Status::from_tool).unwrap_or(Status::Pending);
-        status_glyph(scene, Rect::new(row.x + m.px(2.0), row.y + m.px(5.0), m.px(14.0), m.px(14.0)), s, th);
-        // the agent's title, revealed on one line (`reveal_text`, line breaks shown); a Vault
-        // row's own ✓ / ✕ is the status glyph painted before it
-        let title = crate::vault::cards::one_line(tc.title.as_deref().unwrap_or("Tool"));
-        let title = title.strip_prefix("\u{2713} ").or_else(|| title.strip_prefix("\u{2715} ")).map(str::to_string).unwrap_or(title);
-        let loc = tc.locations.as_ref().and_then(|l| l.first()).cloned();
-        let loc_text = loc.as_ref().map(|l| format!("{}{}", rel(wb, &l.path), l.line.map(|n| format!(":{n}")).unwrap_or_default()));
-        // the diff totals of the call's own diff content
-        let (mut add, mut del) = (0usize, 0usize);
-        for c in tc.content.iter().flatten() {
-            if let ToolContent::Diff { old_text, new_text, .. } = c {
-                for (_, k) in diff_lines(old_text.as_deref().unwrap_or(""), new_text, 2000) {
-                    match k {
-                        '+' => add += 1,
-                        '-' => del += 1,
-                        _ => {}
+        let column = Rect::new(row.x, row.y, m.px(20.0), row.h);
+        let glyph = Rect::new(row.x + m.px(2.0), row.y + m.px(5.0), m.px(14.0), m.px(14.0));
+        let tx = row.x + m.px(22.0);
+        let claim = rec.is_none() && tc.is_some_and(ferrum_named);
+        // every text of the row is clipped to start after the status column
+        let text_clip = Rect::new(tx, row.y, (row.right() - tx).max(0.0), row.h);
+        let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
+        // what was painted, for dump-state only (a scripted test run): nothing is kept otherwise
+        let dump = wb.commands.test_mode;
+        let mut texts: Vec<Value> = Vec::new();
+        let mut said = |t: &str| {
+            if dump {
+                texts.push(json!(t));
+            }
+        };
+        if let Some(rec) = rec {
+            // Ferrum's account only: the mark, the facts, the outcome and the drawn end
+            vault_mark(scene, glyph, false, th);
+            // the outcome and the drawn end always on the row: the outcome takes at most 60 % of
+            // the room (cut with "..." beyond), the facts the rest
+            let end_w = m.px(14.0) + m.px(6.0);
+            let room = (row.right() - tx - end_w - m.px(10.0)).max(m.px(40.0));
+            let ol = fit(cx, &rec.outcome, fs, th.desc_fg, room * 0.6);
+            let fl = fit(cx, &rec.facts, fs, th.desc_fg, (room - ol.width()).max(m.px(20.0)));
+            scene.push_clip(text_clip);
+            scene.draw_text_line(&fl, Point::new(tx, row.y), row.h);
+            scene.pop_clip();
+            let ox = tx + fl.width() + m.px(6.0);
+            scene.draw_text_line(&ol, Point::new(ox, row.y), row.h);
+            record_end(scene, Rect::new(ox + ol.width() + m.px(6.0), row.y + m.px(5.0), m.px(14.0), m.px(14.0)), rec.end, th);
+            said(&rec.facts);
+            said(&rec.outcome);
+        } else if let Some(tc) = tc.filter(|_| claim) {
+            // the agent's claim of a Vault call: a hollow mark, the label, its title revealed
+            vault_mark(scene, glyph, true, th);
+            let ll = shape(cx, REPORTED, m.ui_small, th.desc_fg.fade(0.8));
+            scene.push_clip(text_clip);
+            scene.draw_text_line(&ll, Point::new(tx, row.y), row.h);
+            scene.pop_clip();
+            let title = crate::vault::cards::one_line(tc.title.as_deref().unwrap_or("Tool"));
+            let ttx = tx + ll.width() + m.px(8.0);
+            let tl = fit(cx, &title, fs, th.desc_fg, (row.right() - ttx - m.px(4.0)).max(m.px(20.0)));
+            scene.draw_text_line(&tl, Point::new(ttx, row.y), row.h);
+            said(REPORTED);
+            said(&title);
+        } else if let Some(tc) = tc {
+            let s = tc.status.as_ref().map(Status::from_tool).unwrap_or(Status::Pending);
+            status_glyph(scene, glyph, s, th);
+            // the agent's title, revealed on one line (`reveal_text`, line breaks shown), as the
+            // agent wrote it: a "✓ " it starts with is its own text, after the status column
+            let title = crate::vault::cards::one_line(tc.title.as_deref().unwrap_or("Tool"));
+            let loc = tc.locations.as_ref().and_then(|l| l.first()).cloned();
+            let loc_text = loc.as_ref().map(|l| format!("{}{}", rel(wb, &l.path), l.line.map(|n| format!(":{n}")).unwrap_or_default()));
+            // the diff totals of the call's own diff content
+            let (mut add, mut del) = (0usize, 0usize);
+            for c in tc.content.iter().flatten() {
+                if let ToolContent::Diff { old_text, new_text, .. } = c {
+                    for (_, k) in diff_lines(old_text.as_deref().unwrap_or(""), new_text, 2000) {
+                        match k {
+                            '+' => add += 1,
+                            '-' => del += 1,
+                            _ => {}
+                        }
                     }
                 }
             }
-        }
-        let totals: Vec<Arc<ShapedLine>> = if add + del > 0 { vec![shape(cx, &format!("+{add}"), fs, th.state_success), shape(cx, &format!("\u{2212}{del}"), fs, th.state_danger)] } else { Vec::new() };
-        let totals_w: f32 = totals.iter().map(|l| l.width() + m.px(6.0)).sum();
-        let tx = row.x + m.px(22.0);
-        let avail = (row.right() - tx - totals_w - m.px(4.0)).max(m.px(20.0));
-        let lw = loc_text.as_ref().map(|t| shape(cx, t, fs, th.link_fg).width().min(avail * 0.45)).unwrap_or(0.0);
-        let tl = fit(cx, &title, fs, th.desc_fg, avail - lw - m.px(6.0));
-        scene.draw_text_line(&tl, Point::new(tx, row.y), row.h);
-        let mut ex = tx + tl.width() + m.px(6.0);
-        let loc = loc.filter(|l| self.link_allowed(wb, &l.path));
-        if let (Some(t), Some(l)) = (loc_text, loc) {
-            let link_c = th.link_fg;
-            let ll = fit(cx, &t, fs, link_c, lw);
-            let lr = Rect::new(ex, row.y, ll.width(), row.h);
-            let kk = self.push(lr, Act::Open(l.path.clone(), l.line.unwrap_or(1)));
-            if self.is_hot(kk) || self.is_focus(kk) {
-                scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(5.0), lr.w, 1.0), link_c);
+            let totals: Vec<Arc<ShapedLine>> = if add + del > 0 { vec![shape(cx, &format!("+{add}"), fs, th.state_success), shape(cx, &format!("\u{2212}{del}"), fs, th.state_danger)] } else { Vec::new() };
+            let totals_w: f32 = totals.iter().map(|l| l.width() + m.px(6.0)).sum();
+            let avail = (row.right() - tx - totals_w - m.px(4.0)).max(m.px(20.0));
+            let lw = loc_text.as_ref().map(|t| shape(cx, t, fs, th.link_fg).width().min(avail * 0.45)).unwrap_or(0.0);
+            let tl = fit(cx, &title, fs, th.desc_fg, avail - lw - m.px(6.0));
+            scene.push_clip(text_clip);
+            scene.draw_text_line(&tl, Point::new(tx, row.y), row.h);
+            scene.pop_clip();
+            said(&title);
+            let mut ex = tx + tl.width() + m.px(6.0);
+            let loc = loc.filter(|l| self.link_allowed(wb, &l.path));
+            if let (Some(t), Some(l)) = (loc_text, loc) {
+                let link_c = th.link_fg;
+                let ll = fit(cx, &t, fs, link_c, lw);
+                let lr = Rect::new(ex, row.y, ll.width(), row.h);
+                let kk = self.push(lr, Act::Open(l.path.clone(), l.line.unwrap_or(1)));
+                if self.is_hot(kk) || self.is_focus(kk) {
+                    scene.fill_rect(Rect::new(lr.x, lr.bottom() - m.px(5.0), lr.w, 1.0), link_c);
+                }
+                scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
+                ex = lr.right() + m.px(6.0);
+                said(&t);
             }
-            scene.draw_text_line(&ll, Point::new(lr.x, lr.y), lr.h);
-            ex = lr.right() + m.px(6.0);
+            for l in &totals {
+                scene.draw_text_line(l, Point::new(ex, row.y), row.h);
+                ex += l.width() + m.px(6.0);
+            }
+            if add + del > 0 && dump {
+                said(&format!("+{add} \u{2212}{del}"));
+            }
         }
-        for l in &totals {
-            scene.draw_text_line(l, Point::new(ex, row.y), row.h);
-            ex += l.width() + m.px(6.0);
-        }
-        if self.expanded_tools.contains(id) {
-            let lines = tool_detail_lines(Some(tc));
+        let expanded = self.expanded_tools.contains(id);
+        let mut shown: Vec<Value> = Vec::new();
+        let mut theirs: Vec<Value> = Vec::new();
+        let mut agent_col: Option<Rect> = None;
+        if expanded {
             let code = m.px(12.0);
             let lh = m.px(18.0);
             let box_r = Rect::new(r.x + m.px(20.0), row.bottom() + m.px(4.0), r.w - m.px(20.0), r.h - row.h - m.px(8.0));
             scene.fill_rounded(box_r, m.px(8.0), th.editor_bg);
             scene.push_clip(box_r);
-            let mut y = box_r.y + m.px(6.0);
-            for (t, kind) in lines.iter().take(24) {
+            let y0 = box_r.y + m.px(6.0);
+            let mut y = y0;
+            // Ferrum's lines start at `own_x`; on a Vault row the agent's report is a block of its
+            // own: indented past a gutter rule Ferrum draws, muted,
+            // its bar and block characters written as codes, so it never looks like Ferrum's fields
+            let own_x = box_r.x + m.px(10.0);
+            let vault_row = rec.is_some() || claim;
+            let their_x = if vault_row { box_r.x + m.px(26.0) } else { own_x };
+            let mut line = |scene: &mut Scene, cx: &mut Cx, t: &str, kind: char, agent: bool| {
                 let (bg, fg) = match kind {
                     '+' => (th.git_added.fade(0.18), th.editor_fg),
                     '-' => (th.git_deleted.fade(0.18), th.editor_fg),
                     'h' => (Color::TRANSPARENT, th.desc_fg),
+                    _ if agent && vault_row => (Color::TRANSPARENT, th.desc_fg),
                     _ => (Color::TRANSPARENT, th.editor_fg),
                 };
+                let x = if agent { their_x } else { own_x };
                 if bg.a > 0.0 {
-                    scene.fill_rect(Rect::new(box_r.x, y, box_r.w, lh), bg);
+                    scene.fill_rect(Rect::new(x, y, box_r.right() - x, lh), bg);
                 }
-                let l = cx.text().shape_line(t, FontId::MONO, code, &[(0..t.len(), TextStyle::color(fg))]);
-                scene.draw_text_line(&l, Point::new(box_r.x + m.px(10.0), y), lh);
+                let shown_t = if agent && vault_row { escape_bars(t) } else { t.to_string() };
+                // a line wider than the box ends with "…" (never a hard cut)
+                let l = fit_mono(cx, &shown_t, code, fg, box_r.right() - x - m.px(8.0));
+                scene.push_clip(Rect::new(x, y, (box_r.right() - x).max(0.0), lh));
+                scene.draw_text_line(&l, Point::new(x, y), lh);
+                scene.pop_clip();
+                if dump {
+                    if agent { theirs.push(json!(shown_t)) } else { shown.push(json!(shown_t)) }
+                }
                 y += lh;
+            };
+            // the record's own fields first (built when it arrived)
+            for f in rec.iter().flat_map(|r| r.fields.iter()) {
+                line(scene, cx, f, ' ', false);
+            }
+            // then what the agent reported, under its label (a row of its own has none)
+            if tc.is_some() {
+                if vault_row {
+                    line(scene, cx, REPORTED, 'h', false);
+                }
+                let lines = tool_detail_lines(tc);
+                let n = lines.len().min(24);
+                for (t, kind) in lines.iter().take(24) {
+                    line(scene, cx, t, *kind, true);
+                }
+                if vault_row {
+                    let top = y0 + (rec.map_or(0, |r| r.fields.len()) + 1) as f32 * lh;
+                    let y = top + n as f32 * lh;
+                    // the gutter rule: Ferrum's, beside the agent's block, where no agent text is
+                    let g = Rect::new(box_r.x + m.px(14.0), top + m.px(2.0), m.px(3.0), (y - top - m.px(4.0)).max(0.0));
+                    scene.fill_rounded(g, m.px(1.5), th.desc_fg.fade(0.6));
+                    agent_col = Some(Rect::new(their_x, top, box_r.right() - their_x, y - top));
+                }
             }
             scene.pop_clip();
         }
+        if !dump {
+            return;
+        }
+        let mark = if rec.is_some() { "vault" } else if claim { "hollow" } else { "status" };
+        self.painted.tools.push(json!({
+            "id": id,
+            "kind": if tc.is_some() { "tool" } else { "vaultCall" },
+            "source": if rec.is_some() { "ferrum" } else { "agent" },
+            "mark": mark,
+            "end": rec.map(|r| r.end_name()),
+            "texts": texts,
+            "row": rj(row),
+            "column": rj(column),
+            "expanded": expanded,
+            "lines": shown,
+            "agentLines": theirs,
+            "agentColumn": agent_col.map(rj),
+        }));
     }
     /// The permission card: radius 12, `ferrum.surface.card`, 1 px
     /// `ferrum.attention.border` while it waits, padding 14, 12 px between rows: a Brass dot
@@ -3455,8 +4032,9 @@ impl ChatView {
         let m = wb.m;
         let rj = |r: Rect| json!([r.x, r.y, r.w, r.h]);
         if let Some(a) = &c.answer {
-            crate::vault::cards::paint_ended(scene, cx, th, &m, r, k, a);
-            self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a, "collapsed": true, "rect": rj(r)}));
+            let end = c.answer_end.unwrap_or(crate::vault::hub::End::Cross);
+            crate::vault::cards::paint_ended(scene, cx, th, &m, r, k, a, end);
+            self.shown_cards.push(json!({"id": c.prompt.id.0, "answer": a, "collapsed": true, "rect": rj(r), "mark": crate::vault::hub::Record::end_label(end)}));
             return;
         }
         let card = Rect::new(r.x, r.y + m.px(4.0), r.w, r.h - m.px(8.0));
@@ -4291,6 +4869,27 @@ pub fn attach_selection(wb: &mut Workbench, cx: &mut Cx) {
     let att = Attachment { label, path, lines: Some(a..z + 1), text, ..Default::default() };
     crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.attachments.push(att));
     super::open_chat(wb, cx);
+}
+
+/// Copy the conversation's selection as plain text (Chat: Copy).
+pub fn copy_selection(wb: &mut Workbench, cx: &mut Cx) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| v.copy_sel(cx));
+}
+
+/// Copy a message: the text given (the message under the pointer of a right click), else the
+/// last reply as its Markdown source.
+pub fn copy_message(wb: &mut Workbench, cx: &mut Cx, text: Option<String>) {
+    if let Some(t) = text.or_else(|| ChatView::last_reply(wb)).filter(|t| !t.is_empty()) {
+        cx.clipboard_set(t);
+    }
+}
+
+/// Select the whole conversation's text (Chat: Select All).
+pub fn select_all(wb: &mut Workbench, cx: &mut Cx) {
+    crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, cx2| {
+        let _ = cx2;
+        v.select_all(cx)
+    });
 }
 
 /// "Learn more": the full statement of what Ferrum does and does not control, what the

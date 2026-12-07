@@ -722,3 +722,207 @@ fn vault_the_tool_use_id_reaches_the_client() {
     assert_eq!(h.turn_end().0, Some(StopReason::EndTurn));
     assert_eq!(got, vec![(json!(7), Some("toolu_7".to_string())), (json!(8), None), (json!(9), Some("toolu_9".to_string()))]);
 }
+
+// ---------------------------------------------------------------- Quick keys
+
+use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+use ferrum_agent::runtime::{BUFFER_NOTE, SessionExtras, VAULT_NOTE_SLICE_1};
+
+/// The test's per-chat token: of the exact shape, holding a needle word.
+const QTOKEN: &str = "zq7leakzq7leakzq7leakzq7leakzq7leakzq7leakA";
+
+/// A small HTTP server on `127.0.0.1` the test starts itself: each connection's request head
+/// (and body) is recorded and answered `200` with `answer`. Stopped and joined when dropped.
+struct Served {
+    port: u16,
+    got: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Served {
+    fn start(answer: &'static str) -> Served {
+        use std::io::{Read, Write};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (g, st) = (got.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            for c in l.incoming() {
+                if st.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut c) = c else { continue };
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                g.lock().unwrap().push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).as_bytes());
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        Served { port, got, stop, thread: Some(thread) }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/k/{QTOKEN}", self.port)
+    }
+
+    fn got(&self) -> Vec<String> {
+        self.got.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl H {
+    /// A chat session asked for with `extras`.
+    fn session_with_extras(&mut self, extras: Option<SessionExtras>) -> String {
+        if self.rt.init().is_none() {
+            self.until("ready", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::Ready(_)));
+        }
+        let root = self.root.clone();
+        let id = extras.as_ref().map(|e| e.id);
+        self.rt.new_session_with(&root, Purpose::Chat, extras).unwrap();
+        match self.until("session", Duration::from_secs(20), |e| matches!(e, RuntimeEvent::SessionReady { .. } | RuntimeEvent::SessionFailed { .. })) {
+            RuntimeEvent::SessionReady { extras, session } => {
+                assert_eq!(extras, id);
+                session
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The fake's `http` log entries, in order.
+    fn http_log(&self) -> Vec<Value> {
+        self.cli_log().iter().filter_map(|l| l.get("http").cloned()).collect()
+    }
+}
+
+fn http_script() -> Value {
+    json!({"turns": [[{"http": {"method": "GET", "path": "/stage-azure/items?x=1", "headers": [["Accept", "application/json"]]}}]]})
+}
+
+/// The address reaches the chat's `claude` and nothing else of it does: the fake makes a real
+/// request to the address in its own environment; the request carries the token, the log
+/// and the transcript do not; the note follows the buffer note on the command line.
+#[test]
+fn the_fake_reaches_the_address_in_its_own_environment() {
+    let served = Served::start("hello");
+    let mut h = vstart(http_script(), false, vec![("FAKE_CLAUDE_ENV_NEEDLES".into(), QTOKEN.into())], |_| {});
+    let extras = SessionExtras { id: 31, env: vec![("FERRUM_VAULT_URL".into(), served.url())], note: Some(VAULT_NOTE_SLICE_1.into()) };
+    let sid = h.session_with_extras(Some(extras));
+    h.rt.prompt(&sid, "read it").unwrap();
+    let (stop, _) = h.turn_end();
+    assert_eq!(stop, Some(StopReason::EndTurn));
+    let got = served.got();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0], format!("GET /k/{QTOKEN}/stage-azure/items?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: application/json\r\n\r\n", served.port));
+    let log = h.http_log();
+    assert_eq!(log, [json!({"status": 200, "headers": [["Content-Type", "text/plain"], ["Content-Length", "5"]], "body": "hello"})]);
+    assert!(h.last_text(&sid).contains("http:200 hello"), "{}", h.last_text(&sid));
+    // the environment: the name, a value holding the token; the note on the command line
+    let all = h.cli_log();
+    let env = all.iter().find(|l| l.get("env_names").is_some()).unwrap().clone();
+    assert!(env["env_names"].as_array().unwrap().iter().any(|n| n == "FERRUM_VAULT_URL"), "{env}");
+    assert_eq!(env["env_needles"], json!([true]));
+    let argv = h.launches().pop().unwrap();
+    let note = argv.iter().find_map(|a| a.strip_prefix("--append-system-prompt=")).expect("a note");
+    assert_eq!(note, format!("{BUFFER_NOTE}\n\n{VAULT_NOTE_SLICE_1}"));
+    // the token is in nothing the agent's log or the chat holds as text
+    let text = std::fs::read_to_string(&h.log).unwrap();
+    assert!(!text.contains("zq7leak"), "the fake's log never holds the address");
+    let transcript = format!("{:?}", h.rt.session(&sid).unwrap().transcript);
+    assert!(!transcript.contains("zq7leak") && !transcript.contains("127.0.0.1"), "{transcript}");
+    // another chat of the connection, given nothing, has no variable
+    let other = h.session_with_extras(None);
+    h.rt.prompt(&other, "read it").unwrap();
+    h.turn_end();
+    assert_eq!(h.http_log().pop().unwrap(), json!({"error": "no variable"}));
+    assert_eq!(served.got().len(), 1, "nothing more reached the server");
+    let envs: Vec<Value> = h.cli_log().into_iter().filter(|l| l.get("env_names").is_some()).collect();
+    assert_eq!(envs.len(), 2);
+    assert!(!envs[1]["env_names"].as_array().unwrap().iter().any(|n| n == "FERRUM_VAULT_URL"), "{}", envs[1]);
+    assert_eq!(envs[1]["env_needles"], json!([false]));
+}
+
+/// The fake alone, with `env` set for it: the log of one turn of `script`.
+fn fake_alone(env: &[(&str, &str)], script: Value) -> Vec<Value> {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let sp = dir.path().join("script.json");
+    std::fs::write(&sp, script.to_string()).unwrap();
+    let log = dir.path().join("fake.log");
+    let mut c = std::process::Command::new(fake_claude());
+    c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--session-id", "s"])
+        .env("FAKE_CLAUDE_SCRIPT", &sp)
+        .env("FAKE_CLAUDE_LOG", &log)
+        .env_remove("FERRUM_VAULT_URL")
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let mut child = c.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"go\"}]}}\n").unwrap();
+    stdin.flush().unwrap();
+    let out = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for l in std::io::BufReader::new(out).lines() {
+            let Ok(l) = l else { break };
+            if l.contains("\"type\":\"result\"") {
+                let _ = tx.send(());
+                break;
+            }
+        }
+    });
+    let done = rx.recv_timeout(Duration::from_secs(20)).is_ok();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
+    assert!(done, "the fake ended its turn");
+    std::fs::read_to_string(&log).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+#[test]
+fn the_fake_s_http_step_goes_to_127_0_0_1_only() {
+    let one = |v: &str| fake_alone(&[("FERRUM_VAULT_URL", v)], http_script()).into_iter().filter_map(|l| l.get("http").cloned()).collect::<Vec<_>>();
+    for v in [format!("http://localhost:1/k/{QTOKEN}"), format!("http://10.0.0.1:80/k/{QTOKEN}"), format!("https://127.0.0.1:1/k/{QTOKEN}"), format!("http://[::1]:1/k/{QTOKEN}"), "http://127.0.0.1:0/k/x".into()] {
+        assert_eq!(one(&v), [json!({"error": "refused"})], "{v}");
+    }
+    assert_eq!(fake_alone(&[], http_script()).into_iter().filter_map(|l| l.get("http").cloned()).collect::<Vec<_>>(), [json!({"error": "no variable"})]);
+    // a raw request, its address filled in; a close before the answer
+    let served = Served::start("raw");
+    let raw = json!({"turns": [[{"http_raw": "GET {URLPATH}/a HTTP/1.1\r\nHost: {HOSTPORT}\r\nX-Odd:  two  spaces\r\n\r\n"}, {"http_close_after_ms": 1, "http": {"method": "POST", "path": "/b", "body": "{}"}}]]});
+    let log = fake_alone(&[("FERRUM_VAULT_URL", &served.url())], raw);
+    let http: Vec<Value> = log.iter().filter_map(|l| l.get("http").cloned()).collect();
+    assert_eq!(http[0]["status"], 200);
+    assert_eq!(http[1], json!({"closed_after_ms": 1}));
+    let got = served.got();
+    assert_eq!(got[0], format!("GET /k/{QTOKEN}/a HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Odd:  two  spaces\r\n\r\n", served.port));
+    assert!(got[1].starts_with(&format!("POST /k/{QTOKEN}/b HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 2\r\n\r\n", served.port)), "{:?}", got[1]);
+    assert!(!log.iter().any(|l| l.to_string().contains("zq7leak")), "the address is never logged");
+}

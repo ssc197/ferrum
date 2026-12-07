@@ -840,3 +840,19 @@ fn a_url_source_edited_outside_is_drift_and_refresh_of_it_sends_nothing() {
     assert_eq!(f.server.requests().len(), sent, "nothing was fetched");
     assert_eq!(f.copy().templates["catalogs"].openapi.as_ref().unwrap().source, url);
 }
+
+/// The URL is kept and shown as the document's source, so a query that
+/// looks like it holds a key (a credential's name, or a key-shaped value) is refused before
+/// anything is sent or stored; an ordinary query still attaches (`?v=1` above).
+#[test]
+fn a_key_in_the_document_urls_query_is_refused() {
+    let mut f = Fx::new();
+    let origin = f.server.origin();
+    for url in [format!("{origin}/openapi.json?api_key=zq7canary"), format!("{origin}/openapi.json?x=1&TOKEN=zq7canary"), format!("{origin}/openapi.json?u=ghp_zq7canaryabcdefghijklmnop0123456789")] {
+        let why = refused(f.attach_url(&url, None));
+        assert_eq!(why, "the document URL's query looks like it holds a key, and the URL is kept and shown as the document's source: use Choose File..., or fetch it with the keys of a connection");
+        assert!(!why.contains("zq7canary"), "{why}");
+    }
+    assert!(f.sent().is_empty(), "nothing was sent: {:?}", f.sent());
+    assert!(!f.doc_path("catalogs").exists());
+}

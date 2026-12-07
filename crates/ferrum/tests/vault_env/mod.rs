@@ -207,6 +207,24 @@ pub fn seed(e: &Env, templates: &[Template], keys: &[(&str, &[(&str, &str)])]) {
     vault.apply_sealed(changes, Some(copy)).expect("the vault write");
 }
 
+/// A quick key: `model::quick_template` of `name` (Bearer, base
+/// `<origin>/api`, reads allowed), its one instance `<name>/default` holding `key`, and the
+/// switch on for the test folder `e.ws`, in the files and the sealed copy.
+pub fn quick_key(e: &Env, origin: &str, name: &str, key: &str) {
+    let t = ferrum_vault::model::quick_template(name, &format!("{origin}/api"), ferrum_vault::model::Auth::Bearer { token: "token".into() }, true).expect("a quick template");
+    let reference = format!("{name}/default");
+    seed(e, &[t], &[(&reference, &[("token", key)])]);
+    let folder = e.ws.to_string_lossy().into_owned();
+    let dir = VaultDir::open(&e.cfg, &ferrum_vault::keystore::MemoryKeyStore::new()).expect("the vault directory");
+    let mut f = dir.load_folders().expect("folders.json");
+    f.set_on(&folder, name, true);
+    dir.save_folders(&f).expect("folders.json");
+    let mut vault = open_or_create_vault(e, &dir);
+    let mut copy = vault.sealed().cloned().unwrap_or_default();
+    copy.folders.entry(folder).or_default().on.push(name.to_string());
+    vault.apply_sealed(Vec::new(), Some(copy)).expect("the vault write");
+}
+
 #[cfg(windows)]
 fn open_or_create_vault(e: &Env, dir: &VaultDir) -> VaultFile {
     let ks = ferrum_vault::keystore::OsKeyStore { service: ferrum_vault::keystore::SERVICE.into(), account: key_account(Some(&e.cfg)) };

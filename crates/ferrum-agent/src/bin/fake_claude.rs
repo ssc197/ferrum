@@ -60,10 +60,30 @@
 //! error or an MCP error) or did not come in time. `"mcp_handshake_id": x` gives that
 //! `initialize` the JSON-RPC id `x` (a test breaks the handshake with an id Ferrum refuses).
 //!
+//! The local Vault address: a real HTTP/1.1 request to the
+//! address in this process's OWN `FERRUM_VAULT_URL` (so a test proves the variable reached
+//! it), only ever to `127.0.0.1`; the log gets `{"http": {"status", "headers", "body"}}` or
+//! `{"http": {"error": "no variable" | "refused" | "closed"}}` and never the address; the
+//! turn shows the text `http:<status> <body>` (`http:<error>`; none with `"quiet": true`).
+//! - `{"http": {"method", "path", "headers", "body", "read_timeout_ms"}}`: `<method>
+//!   <the address's path><path> HTTP/1.1`, `Host: 127.0.0.1:<port>`, the script's headers
+//!   (`[[name, value], ...]`) in order, `Content-Length` when there is a body and the headers
+//!   name none; nothing else. The answer is read until the server closes (at most
+//!   `read_timeout_ms`, default 30 s);
+//! - `{"http_raw": "<bytes>"}` (a hostile client): exactly these bytes, `{URLPATH}` replaced
+//!   by the address's path (`/k/<token>`) and `{HOSTPORT}` by `127.0.0.1:<port>`;
+//! - `{"http_close_after_ms": n, "http": {...}}`: sends the request, waits n ms (at most
+//!   60 s) and closes before reading an answer (logged `{"http": {"closed_after_ms": n}}`).
+//! - `{"http": {...}, "background": true}`: the request on a thread of its own (no text); the
+//!   next steps run meanwhile. `{"http_join": true}` waits for every such request and logs
+//!   each answer as above, in the order they were sent.
+//!
 //! At start the fake logs its environment variable NAMES (`env_names`) and, for each entry
 //! of `FAKE_CLAUDE_ENV_NEEDLES` (a `;`-separated list given by the test), whether any
 //! environment value contains it (`env_needles`, booleans in order). Values are never
-//! written.
+//! written, except one: with `FAKE_CLAUDE_VAULT_URL_OUT=<file>` (a test's leak oracle) the
+//! process's `FERRUM_VAULT_URL` is appended to that file, so the test knows the token it must
+//! find nowhere else.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -84,6 +104,8 @@ struct Fake {
     log: Option<std::fs::File>,
     out: std::io::Stdout,
     result_sent: bool,
+    /// `http` steps sent with `"background": true`, joined by `{"http_join": true}`.
+    http_bg: Vec<std::thread::JoinHandle<Value>>,
     msg: u64,
     /// Started with `--resume` (uses `resume_turns` when the script has them).
     resumed: bool,
@@ -137,9 +159,12 @@ impl Fake {
         let _ = self.out.flush();
     }
 
+    /// One line, in ONE write: several processes (a chat's and an inline session's) append
+    /// to the same log, and `writeln!` on an unbuffered file writes a JSON value in many
+    /// pieces, which interleave with another process's pieces into lines nobody can parse.
     fn log(&mut self, v: Value) {
         if let Some(f) = self.log.as_mut() {
-            let _ = writeln!(f, "{v}");
+            let _ = f.write_all(format!("{v}\n").as_bytes());
         }
     }
 
@@ -251,6 +276,24 @@ impl Fake {
                     let tag = if s.get("spawn_detached").is_some() { "detached" } else { "child" };
                     steps.insert(0, json!({"text": format!("{tag}:{} ", c.id())}));
                     std::mem::forget(c);
+                }
+            } else if s.get("http").is_some() && s.get("background").and_then(Value::as_bool) == Some(true) {
+                let step = s.clone();
+                self.http_bg.push(std::thread::spawn(move || vault_http::step(&step)));
+            } else if s.get("http_join").is_some() {
+                for h in std::mem::take(&mut self.http_bg) {
+                    let r = h.join().unwrap_or_else(|_| json!({"error": "panicked"}));
+                    self.log(json!({ "http": r }));
+                }
+            } else if s.get("http").is_some() || s.get("http_raw").is_some() || s.get("http_close_after_ms").is_some() {
+                let r = vault_http::step(&s);
+                self.log(json!({ "http": r }));
+                if s.get("quiet").and_then(Value::as_bool) != Some(true) {
+                    let text = match r.get("status") {
+                        Some(st) => format!("http:{st} {}", r.get("body").and_then(Value::as_str).unwrap_or("")),
+                        None => format!("http:{}", r.get("error").and_then(Value::as_str).or(r.get("closed_after_ms").map(|_| "closed_early")).unwrap_or("?")),
+                    };
+                    steps.insert(0, json!({ "text": text }));
                 }
             } else if s.get("hang").is_some() {
                 let _ = self.out.flush();
@@ -655,6 +698,7 @@ pub fn main() {
         log,
         out: std::io::stdout(),
         result_sent: false,
+        http_bg: Vec::new(),
         msg: 0,
         resumed: args.iter().any(|a| a == "--resume"),
         mcp_servers: Vec::new(),
@@ -676,7 +720,15 @@ pub fn main() {
     let needles: Vec<bool> = std::env::var("FAKE_CLAUDE_ENV_NEEDLES")
         .map(|n| n.split(';').filter(|x| !x.is_empty()).map(|x| std::env::vars_os().any(|(k, v)| k != "FAKE_CLAUDE_ENV_NEEDLES" && v.to_string_lossy().contains(x))).collect())
         .unwrap_or_default();
-    f.log(json!({ "env_names": names, "env_needles": needles }));
+    f.log(json!({ "env_names": names, "env_needles": needles, "pid": std::process::id() }));
+    // the leak oracle of the app's tests: the test names a file of its own
+    // with `FAKE_CLAUDE_VAULT_URL_OUT`, and the address this process got is appended there (one
+    // line per process), never to the log; the test then looks for its token everywhere else
+    if let (Ok(out), Ok(url)) = (std::env::var("FAKE_CLAUDE_VAULT_URL_OUT"), std::env::var("FERRUM_VAULT_URL"))
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(out)
+    {
+        let _ = writeln!(file, "{url}");
+    }
     // the MCP servers Ferrum passed (`--mcp-config <file>`): logged, and reported in
     // `system/init` (a name containing "fail" as failed)
     if let Some(p) = after("--mcp-config") {
@@ -741,6 +793,11 @@ pub fn main() {
         f.on_line(line.trim_end());
     }
 }
+
+/// The `http` steps: one request to the local Vault address of this process's own
+/// environment, `127.0.0.1` only (shared with `fake_codex`).
+#[path = "shared/vault_http.rs"]
+mod vault_http;
 
 /// `claude mcp …` / `claude plugin …` as the installed CLI's help describes them, against
 /// the configuration in `$CLAUDE_CONFIG_DIR` (else `$HOME/.claude` + `$HOME/.claude.json`).

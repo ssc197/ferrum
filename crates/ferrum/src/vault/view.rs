@@ -13,7 +13,7 @@ use crate::menu::MenuEntry;
 use crate::view_kit;
 use crate::workbench::Workbench;
 use ferrum_vault::filter::Filter;
-use ferrum_vault::model::{Auth, Instance, Reads, Reference, Template};
+use ferrum_vault::model::{Auth, FolderState, Folders, Instance, Reads, Reference, Template};
 use ferrum_vault::service::Snapshot;
 use ferrum_gfx::{Color, Cx, FontId, Key, Modifiers, Point, Rect, Scene};
 use serde_json::{Value, json};
@@ -41,6 +41,8 @@ pub enum CAct {
     ImportKeys,
     Test,
     ReplaceKeys,
+    /// A single connection's "Change key..." (the masked box alone).
+    ChangeKey,
     ShowLog,
     More,
 }
@@ -53,6 +55,7 @@ impl CAct {
             CAct::ImportKeys => "vault.importKeys",
             CAct::Test => "vault.test",
             CAct::ReplaceKeys => "vault.replaceKeys",
+            CAct::ChangeKey => "vault.changeKey",
             CAct::ShowLog => "vault.showLog",
             CAct::More => "",
         }
@@ -62,13 +65,16 @@ impl CAct {
 /// The "..." button (a menu, not a command run).
 pub const SECTION_MENU: &str = "vault.sectionMenu";
 
-/// The view's action buttons, left to right (on the filter row).
-const HEADER_ACTS: [(Icon, &str); 3] = [(Icon::Add, "vault.addTemplate"), (Icon::Refresh, "vault.refresh"), (Icon::Ellipsis, SECTION_MENU)];
+/// The view's action buttons, left to right (on the filter row): "Add key" first (a button with
+/// its words: the way in for a user who just wants a name, an address and a key), then the
+/// template form's +, Refresh and More.
+const HEADER_ACTS: [(Option<Icon>, &str); 4] = [(None, "vault.addKey"), (Some(Icon::Add), "vault.addTemplate"), (Some(Icon::Refresh), "vault.refresh"), (Some(Icon::Ellipsis), SECTION_MENU)];
 
 /// The "..." button's menu.
 pub fn section_menu() -> Vec<MenuEntry> {
     vec![
-        MenuEntry::item("Add Template...", "vault.addTemplate"),
+        MenuEntry::item("Add Key...", "vault.addKey"),
+        MenuEntry::item("Add Template with Projects...", "vault.addTemplate"),
         MenuEntry::Separator,
         MenuEntry::item("Clear Log", "vault.clearLog"),
         MenuEntry::Separator,
@@ -113,14 +119,75 @@ pub fn take_select_request(wb: &mut Workbench) -> Option<String> {
     super::st(wb).tree.select_request.take()
 }
 
-/// A template's details while Claude Code's attachment is off (`VAULT_HUB_VERIFIED` false and
-pub const NOT_VERIFIED: &str = "Agents cannot use connections in this build yet: Claude Code's attachment is not verified.";
+/// A template's details while Claude Code's attachment is off in the whole run: since the
+/// attachment was verified only a scripted run of a release build.
+/// Claude Code's attachment is not verified.", no longer true of any build.)
+pub const NOT_ATTACHED_IN_RUN: &str = "Agents cannot use connections in a scripted run of a release build.";
 /// A template's details while Claude Code's safe launch is off.
 pub const NEEDS_SAFE_LAUNCH: &str = "Agents can use connections only with Claude Code's safe launch (Settings: Claude Code project settings off).";
+
+/// A template's details while the folder loads the project's Claude settings ("Load this
+/// project's skills"): the local address is closed there.
+pub const PROJECT_SETTINGS_DETAILS: &str = "Off while this folder loads the project's Claude settings: a project file could let commands run without asking.";
+/// Codex's details while the folder has its own Codex configuration: Codex's local address is
+/// closed there.
+pub const CODEX_CONFIG_DETAILS: &str = "Off while this folder has its own Codex configuration: it could start programs that inherit the address.";
 
 /// A template's details in an Agent Mode window while Vault in Agent Mode is off
 /// its switch is not for agents there until the user allows it.
 pub const IN_AGENT_MODE: &str = "Agents in Agent Mode cannot use connections. Turn on Vault in Agent Mode at the top of this view to allow it.";
+/// How agents reach a connection in this window
+/// both doors.
+pub const BOTH_DOORS: &str = "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
+/// Only the local address.
+pub const LOCAL_ONLY: &str = "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
+/// Codex's commands through the local address: its own sentence,
+/// beside Claude Code's, in a local window where Codex goes through Ferrum's bridge.
+pub const CODEX_LOCAL: &str = "Codex's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.";
+/// Only Claude Code's tools, in a remote window whose server is older than the relay
+pub const HUB_ONLY_OLD_SERVER: &str = "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server.";
+/// Only Claude Code's tools in a local window (not a state this build reaches: the local door's
+/// conditions are the hub's without its attachment rule).
+pub const HUB_ONLY: &str = "Claude Code uses this through Ferrum's tools.";
+/// Neither door, in a local window: the lines below say why.
+pub const NO_DOOR: &str = "Agents cannot use this in this window.";
+/// Neither door, in a remote window whose server is older than the relay (it
+/// replaced `REMOTE_NO_DOOR`, "Agents in a remote window cannot use keys yet.").
+pub const OLD_SERVER: &str = "Agents in this remote window cannot use keys: reconnect to update the server.";
+
+/// [`NOT_ATTACHED_IN_RUN`] only when the hub is off for the run AND the local address is
+/// closed: with the address open, [`agents_reach`]'s sentence wins. Pure.
+pub fn run_line(attached: bool, local: bool) -> Option<&'static str> {
+    (!attached && !local).then_some(NOT_ATTACHED_IN_RUN)
+}
+
+/// The details lines about how agents reach a connection, one sentence for each agent that has
+/// a door: `hub` (the `ferrum` tools may be attached in this window), `local` (the local address
+/// is open in it), `old_server` (the local address is closed only because this remote window's
+/// server cannot relay it), `claude` / `codex` (that agent goes through Ferrum's own bridge here,
+/// so the open local address is its: Codex in a local window only).
+/// A remote window whose server relays has the same sentences as a local one. Pure.
+pub fn agents_reach(hub: bool, local: bool, old_server: bool, claude: bool, codex: bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    match (hub, local && claude) {
+        (true, true) => out.push(BOTH_DOORS),
+        (false, true) => out.push(LOCAL_ONLY),
+        (true, false) if old_server => out.push(HUB_ONLY_OLD_SERVER),
+        (true, false) => out.push(HUB_ONLY),
+        (false, false) => {}
+    }
+    if local && codex {
+        out.push(CODEX_LOCAL);
+    }
+    if out.is_empty() {
+        out.push(if old_server { OLD_SERVER } else { NO_DOOR });
+    }
+    out
+}
+
+/// A template's details while it has no instance: where the key goes (form fix: after the
+/// first Save nothing said so).
+pub const NO_INSTANCE_YET: &str = "No connection yet. Add one, with its key, with + on this row (Add Instance...).";
 /// A template's details in a scratch folder (a chat without a project), and its switch's reason.
 pub const IN_SCRATCH_DETAILS: &str = "Chats without a project cannot use connections.";
 
@@ -130,7 +197,11 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
     let Some(snap) = wb.agent.custom.vault.snap.as_deref() else { return Vec::new() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut out = if let Some(name) = key.strip_prefix("t:") {
-        let mut d = template_details(snap, name);
+        // a single connection's details are its expanded rows (tree.rs): only the lines about
+        // this window are here
+        let single = snap.connections.template(name).is_some_and(ferrum_vault::model::is_single);
+        let mut d = if single { Vec::new() } else { template_details(snap, name) };
+        d.extend(reads_lines(snap, super::folder_key(wb).as_deref(), name));
         let state = super::actions::switch_state(wb);
         if state != super::actions::SwitchState::Enabled {
             d.push(state.reason().to_string());
@@ -138,9 +209,27 @@ pub fn details(wb: &Workbench, key: &str) -> Vec<String> {
         if super::actions::off_until_close(wb, name) {
             d.push(super::actions::off_text_now(wb).to_string());
         }
-        // why agents cannot use it in this window (the switch still works)
-        if !super::hub::attachment_enabled(wb) {
-            d.push(NOT_VERIFIED.to_string());
+        // how agents reach it in this window, in words true for the build and the window
+        let local_why = super::hub::why_not(wb, super::hub::Door::Local);
+        let (hub, local) = (super::hub::why_not(wb, super::hub::Door::Sdk).is_none(), local_why.is_none());
+        let (claude, codex) = super::hub::local_agents(wb);
+        // Codex's own rule: its address is closed while the folder
+        // has its own Codex configuration, whatever Claude Code's door does
+        let codex_config = codex && local && super::hub::codex_config_closed(wb, super::hub::CODEX_ID);
+        d.extend(agents_reach(hub, local, local_why == Some(super::hub::OLD_SERVER), claude, codex && !codex_config).into_iter().map(str::to_string));
+        if local_why == Some(super::hub::PROJECT_SETTINGS) {
+            d.push(PROJECT_SETTINGS_DETAILS.to_string());
+        }
+        if codex_config {
+            d.push(CODEX_CONFIG_DETAILS.to_string());
+        }
+        // what the local address's listener could not serve (counts only)
+        d.extend(super::endpoint::view_lines(wb));
+        // why agents cannot use it in this window (the switch still works); in a scripted run
+        // of a release build the local address may still be open, and then its sentence above
+        // is the true one
+        if let Some(l) = run_line(super::hub::attachment_enabled(wb), local) {
+            d.push(l.to_string());
         }
         if !super::hub::safe_launch(wb) {
             d.push(NEEDS_SAFE_LAUNCH.to_string());
@@ -193,6 +282,47 @@ fn template_details(snap: &Snapshot, name: &str) -> Vec<String> {
     ];
     if let Some(first) = t.notes.lines().map(str::trim).find(|l| !l.is_empty()) {
         out.push(format!("Notes: {first}"));
+    }
+    if snap.connections.instances_of(name).next().is_none() {
+        out.push(NO_INSTANCE_YET.to_string());
+    }
+    out
+}
+
+/// Which reads of template `name` run without a card in `folder` where it is on
+/// each line saying which of the two rules it is: an environment's own `reads: allow`
+/// (every instance, those added later too), or a reads grant given on a card in this folder, which
+/// covers the instances it was given for ("Reads of tst allowed without asking: 12 of 14 instances
+/// (2 added later ask first)", counted over the instances the view lists; the list is the sealed
+/// copy's, `Snapshot.covered`).
+fn reads_lines(snap: &Snapshot, folder: Option<&str>, name: &str) -> Vec<String> {
+    let (Some(t), Some(folder)) = (snap.connections.template(name), folder) else { return Vec::new() };
+    if !snap.folders.is_on(folder, name) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = t
+        .environments
+        .iter()
+        .filter(|e| e.reads == Reads::Allow && !e.protected)
+        .map(|e| format!("Reads of {} allowed without asking by the environment's own rule: every instance, added later too", e.name))
+        .collect();
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+    for (pattern, refs) in snap.covered.get(folder).into_iter().flatten() {
+        if pattern.split('/').next() != Some(name) {
+            continue;
+        }
+        // the grant's own matching rule (`Folders::read_grant`)
+        let mut one = Folders::default();
+        one.0.insert(String::new(), FolderState { reads: [(pattern.clone(), Reads::Allow)].into(), ..Default::default() });
+        let matching: Vec<String> = snap.connections.instances_of(name).map(Instance::reference).filter(|r| one.read_grant("", r) == Some(Reads::Allow)).map(|r| r.to_string()).collect();
+        let covered = matching.iter().filter(|r| refs.contains(*r)).count();
+        let later = matching.len() - covered;
+        let env = pattern.rsplit('/').next().unwrap_or_default();
+        let mut line = format!("Reads of {env} allowed without asking: {covered} of {} {}", matching.len(), plural(matching.len(), "instance", "instances"));
+        if later > 0 {
+            line.push_str(&format!(" ({later} added later {})", plural(later, "asks first", "ask first")));
+        }
+        out.push(line);
     }
     out
 }
@@ -291,6 +421,11 @@ pub fn row_actions(kind: CKind) -> &'static [(CAct, &'static str, &'static str)]
             (CAct::Test, "vault.test", "Test All"),
             (CAct::More, "", "More Actions..."),
         ],
+        CKind::Key => &[
+            (CAct::ChangeKey, "vault.changeKey", "Change key..."),
+            (CAct::Test, "vault.test", "Test"),
+            (CAct::More, "", "More Actions..."),
+        ],
         CKind::Project => &[(CAct::Test, "vault.test", "Test"), (CAct::ReplaceKeys, "vault.replaceKeys", "Replace Keys..."), (CAct::More, "", "More Actions...")],
         CKind::Environment => &[
             (CAct::Test, "vault.test", "Test"),
@@ -307,7 +442,9 @@ fn tooltip_of(kind: Option<CKind>, h: &CHit) -> Option<&'static str> {
     match h {
         CHit::Act(_, a) => row_actions(kind?).iter().find(|(x, _, _)| x == a).map(|(_, _, t)| *t),
         CHit::HeaderAct(cmd) => Some(match *cmd {
-            "vault.addTemplate" => "Add Connection Template...",
+            "vault.addKey" => "Add key",
+            // (the + is the full form, so it says what is different)
+            "vault.addTemplate" => "Add a template with projects and environments...",
             "vault.refresh" => "Refresh",
             _ => "More Actions...",
         }),
@@ -341,6 +478,21 @@ pub fn tooltip(wb: &Workbench, h: &CHit) -> Option<String> {
 /// inline action of the row (and the template's switch) is here too: nothing needs the
 /// mouse.
 pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &'static str)> {
+    // a single connection: its own few entries
+    if kind == CKind::Key {
+        let mut v = vec![("Change key...", "vault.changeKey"), ("Test", "vault.test"), ("Advanced...", "vault.edit"), ("", ""), ("Rename...", "vault.rename")];
+        v.push((if on { "Turn Off for This Folder" } else { "Turn On for This Folder..." }, "vault.turnOnForFolder"));
+        v.push(("", ""));
+        if previous {
+            v.push(("Restore Previous Keys", "vault.restorePrevious"));
+            v.push(("Forget Previous Keys", "vault.forgetPrevious"));
+        }
+        v.push(("Show Log", "vault.showLog"));
+        v.push(("Clear Log", "vault.clearLog"));
+        v.push(("", ""));
+        v.push(("Remove...", "vault.removeKey"));
+        return v;
+    }
     let (template, project, env) = (kind == CKind::Template, kind == CKind::Project, kind == CKind::Environment);
     if !(template || project || env) {
         return Vec::new();
@@ -388,10 +540,19 @@ pub fn menu_items(kind: CKind, previous: bool, on: bool) -> Vec<(&'static str, &
 pub fn context_menu(wb: &Workbench, key: &str) -> Vec<MenuEntry> {
     let Some((kind, on)) = wb.agent.custom.vault.tree.cached().iter().find(|r| r.key == key).map(|r| (r.kind, r.on == Some(true))) else { return Vec::new() };
     let previous = wb.agent.custom.vault.snap.as_deref().is_some_and(|s| super::actions::refs_of(s, key).iter().any(|r| s.previous.contains(&r.to_string())));
+    let testable = kind != CKind::Key || key_testable(wb, key);
     menu_items(kind, previous, on)
         .into_iter()
+        .filter(|(_, c)| testable || *c != "vault.test")
         .map(|(label, cmd)| if cmd.is_empty() { MenuEntry::Separator } else { MenuEntry::with_args(label, cmd, json!({"key": key})) })
         .collect()
+}
+
+/// Has the single connection `key` (`t:<name>`) a test request? Without one Test has nothing to
+/// run, so its button is not shown (quick keys have none until a pasted command gives one).
+pub fn key_testable(wb: &Workbench, key: &str) -> bool {
+    let snap = wb.agent.custom.vault.snap.as_deref();
+    key.strip_prefix("t:").and_then(|n| snap.and_then(|s| s.connections.template(n))).is_some_and(|t| t.test.is_some())
 }
 
 /// The cached row `i` (of the last [`prepare`]).
@@ -480,6 +641,7 @@ fn act_glyph(sc: &mut Scene, act: CAct, r: Rect, c: Color) {
             sc.line(p(0.24, 0.0), p(0.24, 0.16), lw, c);
             sc.line(p(0.36, 0.0), p(0.36, 0.14), lw, c);
         }
+        CAct::ChangeKey => act_glyph(sc, CAct::ReplaceKeys, r, c),
         CAct::ShowLog => {
             // lines of text
             for y in [-0.26, -0.08, 0.1, 0.28] {
@@ -549,17 +711,22 @@ pub fn actions_width(m: &crate::workbench::Metrics) -> f32 {
 
 /// Paint the view's action buttons (Add, Refresh, More) at the right end of `row`, a 20 px button in
 /// a 22 px target each; returns their hits and keeps their rects for the dump.
-pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, row: Rect, hover: Option<&CHit>) -> Vec<(Rect, CHit)> {
+pub fn paint_actions(wb: &mut Workbench, scene: &mut Scene, _cx: &mut Cx, row: Rect, hover: Option<&CHit>) -> Vec<(Rect, CHit)> {
     let (m, th) = (wb.m, wb.theme.clone());
     let (hit_w, btn) = (m.px(22.0), m.px(20.0));
     let mut right = row.right();
     let mut hits = Vec::new();
     let mut acts = Vec::new();
     for (icon, cmd) in HEADER_ACTS.iter().rev() {
+        let label = tooltip_of(None, &CHit::HeaderAct(cmd)).unwrap_or("");
+        let hovered = hover == Some(&CHit::HeaderAct(cmd));
         let hb = Rect::new(right - hit_w, row.y + (row.h - hit_w) * 0.5, hit_w, hit_w);
         let b = Rect::new(hb.x + (hit_w - btn) * 0.5, hb.y + (hit_w - btn) * 0.5, btn, btn);
-        view_kit::icon_button(scene, &th, b, hover == Some(&CHit::HeaderAct(cmd)), |sc, r, c| icons::draw(sc, *icon, r, c));
-        let label = tooltip_of(None, &CHit::HeaderAct(cmd)).unwrap_or("");
+        // (Add key is the key glyph with its tooltip: the filter box keeps its width)
+        view_kit::icon_button(scene, &th, b, hovered, |sc, r, c| match icon {
+            Some(i) => icons::draw(sc, *i, r, c),
+            None => act_glyph(sc, CAct::ReplaceKeys, r, c),
+        });
         acts.push((*cmd, label, hb));
         hits.push((hb, CHit::HeaderAct(cmd)));
         right -= hit_w;
@@ -601,7 +768,7 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
                 hits.push((Rect::new(x - m.px(2.0), yy, w + m.px(4.0), row_h), hit));
             }
         }
-        CKind::Template | CKind::Project | CKind::Environment => {
+        CKind::Template | CKind::Key | CKind::Project | CKind::Environment => {
             let key = &r.key;
             let hovered = matches!(hover, Some(CHit::Row(k) | CHit::Twistie(k) | CHit::Act(k, _) | CHit::Switch(k)) if k == key);
             if selected {
@@ -625,7 +792,9 @@ pub fn paint_row(wb: &Workbench, scene: &mut Scene, cx: &mut Cx, i: usize, rr: R
             if hovered || selected {
                 // right to left: More, the template's switch, then the others
                 let (hit_w, icon_w) = (m.px(22.0), m.px(20.0));
-                for (act, _, _) in row_actions(r.kind).iter().rev() {
+                // (a single connection without a test request has no Test button)
+                let testable = r.kind != CKind::Key || key_testable(wb, key);
+                for (act, _, _) in row_actions(r.kind).iter().rev().filter(|(a, _, _)| testable || *a != CAct::Test) {
                     let hb = Rect::new(right - hit_w, yy + (row_h - hit_w) * 0.5, hit_w, hit_w);
                     let b = Rect::new(hb.x + (hit_w - icon_w) * 0.5, hb.y + (hit_w - icon_w) * 0.5, icon_w, icon_w);
                     let hit = CHit::Act(key.clone(), *act);
@@ -796,14 +965,15 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
             }
         }
         // the template's folder switch (a disabled one: the command gives the reason)
-        Key::Space if plain && kind == CKind::Template => {
+        Key::Space if plain && matches!(kind, CKind::Template | CKind::Key) => {
             super::actions::switch_clicked(wb, cx, &args);
         }
         Key::F(2) if plain && kind != CKind::Environment => {
             wb.run_command(cx, "vault.rename", &args);
         }
+        // a single connection's Delete is Remove (one question, everything of it goes)
         Key::Delete if plain => {
-            wb.run_command(cx, "vault.delete", &args);
+            wb.run_command(cx, if kind == CKind::Key { "vault.removeKey" } else { "vault.delete" }, &args);
         }
         Key::F(10) if mods == Modifiers::SHIFT => open_menu_at_row(wb, i, &k),
         Key::ContextMenu if plain => open_menu_at_row(wb, i, &k),
@@ -816,7 +986,7 @@ pub fn key(wb: &mut Workbench, cx: &mut Cx, key: Key, mods: Modifiers, selected:
 }
 
 fn key_kind(k: CKind) -> bool {
-    matches!(k, CKind::Template | CKind::Project | CKind::Environment)
+    matches!(k, CKind::Template | CKind::Key | CKind::Project | CKind::Environment)
 }
 
 /// The context menu of row `i` under its label (Shift+F10, the Menu key).
@@ -879,6 +1049,16 @@ pub fn dump(_wb: &Workbench) -> Value {
 mod tests {
     use super::*;
 
+    /// In a scripted run of a release build (the hub off) the local address may be
+    /// open; then the details say only how agents reach it, never that they cannot.
+    #[test]
+    fn the_run_line_never_contradicts_the_local_address() {
+        assert_eq!(run_line(false, false), Some(NOT_ATTACHED_IN_RUN));
+        assert_eq!(run_line(false, true), None);
+        assert_eq!(run_line(true, true), None);
+        assert_eq!(run_line(true, false), None);
+    }
+
     fn labels(kind: CKind, previous: bool) -> Vec<&'static str> {
         menu_items(kind, previous, false).into_iter().filter(|(_, c)| !c.is_empty()).map(|(l, _)| l).collect()
     }
@@ -901,6 +1081,36 @@ mod tests {
         assert_eq!(accessible_name(&row(CKind::Project, "catalog", "! 1 without keys", Some((2, 3))), false), "catalog, 2 of 3 environments with keys, 1 without keys");
         assert_eq!(accessible_name(&row(CKind::Project, "catalog", "", Some((3, 3))), true), "catalog, 3 of 3 shown");
         assert_eq!(accessible_name(&row(CKind::Environment, "prod", "protected \u{b7} not tested", None), false), "prod, protected, not tested");
+    }
+
+    /// The template's details say which reads run without a card in this
+    /// folder and by which rule: the environment's own (every instance, added later too), or the
+    /// reads grant, counted over the instances it was given for.
+    #[test]
+    fn the_details_say_which_reads_run_without_a_card_and_why() {
+        let t: Template = serde_json::from_value(json!({"name": "catalogs", "base_url": "https://api.example/p/{project}/{env}", "has_projects": true, "environments": [{"name": "stage", "reads": "allow"}, {"name": "tst"}, {"name": "prod", "protected": true, "reads": "allow"}], "auth": {"scheme": "none"}})).unwrap();
+        let mut c = ferrum_vault::model::Connections::default();
+        c.add_template(t).unwrap();
+        for p in ["a", "b", "c", "d"] {
+            for e in ["stage", "tst"] {
+                c.upsert_instance(Instance::new(&Reference::parse(&format!("catalogs/{p}/{e}")).unwrap())).unwrap();
+            }
+        }
+        let mut folders = Folders::default();
+        folders.set_on("/w", "catalogs", true);
+        folders.set_read_grant("/w", "catalogs/*/tst").unwrap();
+        let covered = [("/w".to_string(), [("catalogs/*/tst".to_string(), ["catalogs/a/tst", "catalogs/b/tst"].iter().map(|s| s.to_string()).collect())].into())].into();
+        let snap = Snapshot { rev: 1, connections: c, folders, covered, vault: ferrum_vault::service::VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() };
+        assert_eq!(reads_lines(&snap, Some("/w"), "catalogs"), ["Reads of stage allowed without asking by the environment's own rule: every instance, added later too", "Reads of tst allowed without asking: 2 of 4 instances (2 added later ask first)"]);
+        // all covered: no "added later"; another folder, or none: nothing
+        let mut all = snap.clone();
+        all.covered.get_mut("/w").unwrap().get_mut("catalogs/*/tst").unwrap().extend(["catalogs/c/tst".to_string(), "catalogs/d/tst".to_string()]);
+        assert_eq!(reads_lines(&all, Some("/w"), "catalogs")[1], "Reads of tst allowed without asking: 4 of 4 instances");
+        let mut one = snap.clone();
+        one.covered.get_mut("/w").unwrap().get_mut("catalogs/*/tst").unwrap().insert("catalogs/c/tst".to_string());
+        assert_eq!(reads_lines(&one, Some("/w"), "catalogs")[1], "Reads of tst allowed without asking: 3 of 4 instances (1 added later asks first)");
+        assert!(reads_lines(&snap, Some("/v"), "catalogs").is_empty());
+        assert!(reads_lines(&snap, None, "catalogs").is_empty());
     }
 
     #[test]

@@ -26,7 +26,11 @@ mod loginenv;
 #[cfg(unix)]
 mod lsp;
 #[cfg(unix)]
+mod relay;
+#[cfg(unix)]
 mod services;
+#[cfg(unix)]
+mod switches;
 #[cfg(unix)]
 mod term;
 #[cfg(unix)]
@@ -84,7 +88,17 @@ fn main() {
             let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
             ferrum_agent::transport::reaper_main(&rest);
         }
-        Some("--stdio") => {}
+        Some("--stdio") => {
+            // No spelling of the Vault address (ASCII case ignored) is inherited by anything
+            // this server starts: terminals, language servers, probes, agents.
+            // An agent gets one only from its spawn request,
+            // for this server's own relay port. Before the logger and before any thread.
+            let names: Vec<std::ffi::OsString> = std::env::vars_os().map(|(k, _)| k).filter(|k| ferrum_agent::launchguard::is_vault_url_var(k)).collect();
+            for k in names {
+                // SAFETY: single-threaded here: nothing else reads or writes the environment.
+                unsafe { std::env::remove_var(k) };
+            }
+        }
         _ => {
             eprintln!("usage: ferrum-server --stdio | --version | --build-id");
             std::process::exit(2);

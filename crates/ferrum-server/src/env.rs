@@ -516,12 +516,9 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
                 min_compat: MIN_COMPATIBLE,
                 build_id: crate::build_id(),
                 version: crate::VERSION.into(),
-                // `FERRUM_SERVER_WITHOUT_CAPS` (tests): answer like an older build that
-                // lacks these capabilities (comma separated)
-                caps: {
-                    let without = std::env::var("FERRUM_SERVER_WITHOUT_CAPS").unwrap_or_default();
-                    CAPABILITIES.iter().filter(|c| !without.split(',').any(|w| w == **c)).map(|s| s.to_string()).collect()
-                },
+                // a test switch (debug builds only): answer like an older build that lacks
+                // some capabilities
+                caps: CAPABILITIES.iter().filter(|c| !crate::switches::without_cap(c)).map(|s| s.to_string()).collect(),
                 pid: std::process::id(),
                 arch: std::env::consts::ARCH.into(),
                 os: std::env::consts::OS.into(),
@@ -539,6 +536,7 @@ pub fn control(host: &Arc<Host>, link: &Link, m: Msg) {
                 send(Msg::Error(msg::Error { id, code: code::BUSY, message: "no thread for the probe".into() }));
             }
         }
+        Msg::VaultRelayListen(q) => send(crate::relay::listen(host, link, &q)),
         Msg::ScratchNew(q) => send(Msg::ScratchMade(crate::agent::scratch_new(q.id))),
         Msg::AgentFind(q) => send(Msg::AgentFound(crate::agent::agent_find(&q))),
         Msg::MkTemp(q) => match mk_temp(host, &q.prefix) {

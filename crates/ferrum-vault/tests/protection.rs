@@ -2467,7 +2467,10 @@ fn full_sealed() -> Sealed {
     let mut s = sealed();
     s.agent_mode = true;
     s.prev_bounds.insert("github/zq7-env".into(), "https://zq7.example.test/api".into());
-    s.folders.insert("/home/zq7/project".into(), ferrum_vault::seal::FolderSeal { on: vec!["github".into()], grants: vec!["/api/**".into()] });
+    // A grant's covered
+    // list is a member of the copy too, so the fixture sets one.
+    let covered = std::collections::BTreeMap::from([("/api/**".to_string(), std::collections::BTreeSet::from(["github/zq7-env".to_string()]))]);
+    s.folders.insert("/home/zq7/project".into(), ferrum_vault::seal::FolderSeal { on: vec!["github".into()], covered, grants: vec!["/api/**".into()] });
     s
 }
 
@@ -2481,6 +2484,7 @@ fn full_copy_kept(v: &VaultFile, after: &str) {
     assert_eq!(s.prev_bounds.len(), 1, "the previous keys' bound after {after}");
     assert_eq!(s.folders["/home/zq7/project"].on, vec!["github".to_string()], "the switch after {after}");
     assert_eq!(s.folders["/home/zq7/project"].grants, vec!["/api/**".to_string()], "the read grant after {after}");
+    assert_eq!(s.folders["/home/zq7/project"].covered["/api/**"].len(), 1, "the read grant's covered list after {after}");
 }
 
 /// Every path of this branch that re-encrypts or replaces `vault.bin` keeps those

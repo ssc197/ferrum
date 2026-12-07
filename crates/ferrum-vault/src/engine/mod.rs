@@ -79,7 +79,9 @@ pub enum Auth {
     None,
     /// `Authorization: Bearer <token>`.
     Bearer { field: String },
-    /// `Authorization: Basic <base64(user ":" password)>`.
+    /// `Authorization: Basic <base64(user ":" password)>`. An empty `password_field`: no
+    /// password is read and the empty one is sent, for a secret user name only (the key as
+    /// the user name, `curl -u <key>:`); with a plain user name nothing is sent.
     Basic { user: BasicUser, password_field: String },
     /// `<header>: <prefix><value>`.
     Header { header: String, prefix: String, field: String },
@@ -491,17 +493,30 @@ impl Engine {
     /// value is a vault value with text before it, whose forms the vault's masker finds inside
     /// any encoding of the whole.
     fn masks(&self, target: &Target) -> Masks {
+        let items = self.pair_items(target);
+        let pair = if items.is_empty() { None } else { Some(Masker::new(items)) };
+        Masks { vault: self.masker(), pair }
+    }
+
+    /// The `basic` pair `user:password` of `target` and the credential sent for it (none for
+    /// another scheme, or a pair that cannot be read).
+    fn pair_items(&self, target: &Target) -> Vec<MaskItem> {
         use base64::Engine as _;
-        let vault = self.masker();
-        let items = match &target.auth {
+        match &target.auth {
             Auth::Basic { user, password_field } => {
                 let u = match user {
                     BasicUser::Secret(f) => self.secret_value(target, f).map(|v| v.expose().to_string()),
                     BasicUser::Plain(u) => Some(u.clone()),
                 };
-                match (u.map(Zeroizing::new), self.secret_value(target, password_field)) {
+                // (an empty password field: the user name is the key and the pair is `<key>:`)
+                let p = if password_field.is_empty() {
+                    matches!(user, BasicUser::Secret(_)).then(|| Zeroizing::new(String::new()))
+                } else {
+                    self.secret_value(target, password_field).map(|v| Zeroizing::new(v.expose().to_string()))
+                };
+                match (u.map(Zeroizing::new), p) {
                     (Some(u), Some(p)) => {
-                        let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.expose()));
+                        let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.as_str()));
                         let label = format!("{}#{}:{}", target.reference, basic_user_label(user), password_field);
                         let sent = Zeroizing::new(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair.as_bytes())));
                         let mut items = vec![MaskItem::new(label.clone(), pair.as_bytes())];
@@ -512,9 +527,7 @@ impl Engine {
                 }
             }
             _ => Vec::new(),
-        };
-        let pair = if items.is_empty() { None } else { Some(Masker::new(items)) };
-        Masks { vault, pair }
+        }
     }
 
     fn secret_value(&self, target: &Target, field: &str) -> Option<SecretValue> {
@@ -575,7 +588,15 @@ impl Engine {
     /// before anything is built from them, so no answer can echo a key the masker would label.
     /// A masker that could not be built answers false here (every tool then refuses anyway).
     pub fn holds_secret(&self, req: Option<&AgentRequest>, strings: &[&str]) -> bool {
-        let m = Masks { vault: self.masker(), pair: None };
+        self.holds_secret_in(&[], req, strings)
+    }
+
+    /// [`Engine::holds_secret`] with the `basic` pair and sent credential of each of `targets`
+    /// (bound to their base) too: one encoding step of a sent Basic value is a key in the
+    /// request where no request is built.
+    pub fn holds_secret_in(&self, targets: &[Target], req: Option<&AgentRequest>, strings: &[&str]) -> bool {
+        let items: Vec<MaskItem> = targets.iter().filter(|t| self.binding(t).is_ok()).flat_map(|t| self.pair_items(t)).collect();
+        let m = Masks { vault: self.masker(), pair: (!items.is_empty()).then(|| Masker::new(items)) };
         if m.is_broken() {
             return false;
         }
@@ -584,11 +605,13 @@ impl Engine {
     }
 
     /// The request's access as the agent gave it, before it is built: the
-    /// method and path against the template's read POSTs, a method-override header or a
-    /// `_method` parameter making it a write. A Plan chat's write is refused on this, before
+    /// method and path against the template's read POSTs, a method-override header (the
+    /// agent's or a fixed one) or a `_method` parameter making it a write. A Plan chat's write is refused on this, before
     /// any other check, so its answer is the same whatever the arguments hold.
     pub fn access_of(target: &Target, req: &AgentRequest) -> Access {
-        if req.headers.iter().any(|(k, _)| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o))) || method_parameter(req) {
+        let overrides = |k: &String| METHOD_OVERRIDE_HEADERS.iter().any(|o| k.eq_ignore_ascii_case(o));
+        // the template's fixed headers too, as `checked` reads them
+        if req.headers.iter().any(|(k, _)| overrides(k)) || target.fixed_headers.iter().any(|(k, _)| overrides(k)) || method_parameter(req) {
             return Access::Write;
         }
         request::classify(&req.method, &req.path, &target.read_posts)
@@ -900,7 +923,13 @@ impl Engine {
                     BasicUser::Secret(f) => get(f)?,
                     BasicUser::Plain(u) => Zeroizing::new(u.clone()),
                 };
-                let p = get(password_field)?;
+                let p = match (password_field.is_empty(), user) {
+                    // the key as the user name (`curl -u <key>:`): the empty password is sent
+                    (true, BasicUser::Secret(_)) => Zeroizing::new(String::new()),
+                    // a plain user name and no password: no key at all, nothing is sent
+                    (true, BasicUser::Plain(_)) => return Err(CallError::new(Code::NoKeys, format!("{} has no key", target.reference))),
+                    (false, _) => get(password_field)?,
+                };
                 let pair = Zeroizing::new(format!("{}:{}", u.as_str(), p.as_str()));
                 use base64::Engine as _;
                 let enc = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(pair.as_bytes()));
@@ -960,7 +989,17 @@ impl Engine {
             }
             (Some(s), None, truncated)
         } else {
-            let t = ctype.unwrap_or_else(|| "unknown type".into());
+            // the service's own type, masked as every returned header is before it is cut and
+            // lower-cased (a hostile service can write a key there)
+            let raw_type = raw.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str());
+            let t = match raw_type {
+                Some(v) => {
+                    let (m, n) = masker.mask_text(v);
+                    masked += n;
+                    m.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+                }
+                None => "unknown type".into(),
+            };
             (None, Some(format!("binary response ({t}, {} bytes) not shown", group_thousands(bytes))), false)
         };
         Response { status: raw.status, headers, body, note, escapes_unchecked, bytes, truncated, masked, elapsed_ms }
@@ -1247,6 +1286,9 @@ pub const REFUSED_PATH: &str = "[refused: it carried a stored secret]";
 /// The one sentence an agent gets for `secret_in_request` (the matched key goes to the log).
 /// An error whose message would have echoed the agent's text through the masker.
 pub const ARGUMENTS_REFUSED: &str = "the request was refused";
+/// `too_large` for a response read past 8 MiB (the service adds " (status <n>)"); the local
+/// endpoint answers it `502`, not the request's `413`.
+pub const RESPONSE_TOO_LARGE: &str = "the response is over 8 MiB";
 pub const SECRET_IN_REQUEST: &str = "the request contains a stored secret; the agent never needs one";
 
 /// A parameter that many servers act on instead of the request's method: `_method` (any
@@ -1550,7 +1592,7 @@ fn send_error(e: http::SendError) -> CallError {
         S::Other(m) => CallError::new(Code::ConnectionLost, m),
         S::TooLarge { status, headers } => CallError {
             code: Code::TooLarge,
-            message: "the response is over 8 MiB".into(),
+            message: RESPONSE_TOO_LARGE.into(),
             status: Some(status),
             headers: returned_headers(&headers),
         },

@@ -4,7 +4,7 @@ mod scroll;
 mod text_input;
 
 pub use scroll::{ScrollMetrics, Scrollbar, ScrollbarStyle, SmoothScroll};
-pub use text_input::{TextInput, TextInputResponse, TextInputStyle, ellipsize};
+pub use text_input::{TextInput, next_word_in, prev_word_in, word_range_in, TextInputResponse, TextInputStyle, ellipsize};
 
 use crate::geometry::{Point, Rect};
 use std::ops::Range;

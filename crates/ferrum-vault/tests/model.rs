@@ -409,3 +409,37 @@ fn files_over_an_item_count_are_refused_whole() {
     }
     assert!(dir.save_folders(&big).unwrap_err().to_string().contains(&format!("at most {MAX_FOLDER_ENTRIES} folders")));
 }
+
+/// A key sent as the Basic user name with an empty password (`curl -u <key>:`, as Stripe,
+/// Mailgun and Twilio document it): the template's password field name is empty, so no
+/// password is stored and the user name is the one secret field. Only a SECRET user name may
+/// have it: a plain user name with an empty password would be a connection with no key at all.
+#[test]
+fn a_basic_key_as_the_user_name_has_an_empty_password_field() {
+    let lone = Auth::Basic { username: "username".into(), password: String::new(), username_is_secret: true };
+    let t = quick_template("stripe", "https://api.example.test", lone.clone(), true).expect("the user name as the one key");
+    assert_eq!(t.secret_fields(), ["username"]);
+    assert!(t.plain_fields().is_empty(), "never a plain value");
+    assert_eq!(t.auth_fields(), ["username"], "no empty name listed");
+    // the file form: the empty name is written and read back as it is (no new member)
+    let j = serde_json::to_value(&t).unwrap();
+    assert_eq!(j["auth"], serde_json::json!({"scheme": "basic", "username": "username", "password": "", "username_is_secret": true}));
+    let back: Template = serde_json::from_value(j).unwrap();
+    assert_eq!(back.auth, lone);
+    back.validate().unwrap();
+    // a plain user name with an empty password: refused, as a template and as a quick key
+    let plain = Auth::Basic { username: "username".into(), password: String::new(), username_is_secret: false };
+    let e = quick_template("stripe", "https://api.example.test", plain.clone(), true).unwrap_err();
+    assert_eq!(e, BASIC_NEEDS_A_SECRET);
+    let mut t2 = t.clone();
+    t2.auth = plain;
+    assert_eq!(t2.validate().unwrap_err().0, BASIC_NEEDS_A_SECRET);
+    // an older file's Basic template (no password member) still reads as before
+    let old: Template = serde_json::from_value(serde_json::json!({
+        "name": "old", "base_url": "https://api.example.test", "environments": [{"name": "default"}],
+        "auth": {"scheme": "basic"}
+    }))
+    .unwrap();
+    assert_eq!(old.secret_fields(), ["username", "password"]);
+    old.validate().unwrap();
+}

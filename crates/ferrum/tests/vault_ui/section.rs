@@ -197,8 +197,10 @@ fn the_view_has_no_header_row_of_its_own() {
     let (code, out) = run(&e, &format!("{SHOWN}{unlocked}{PAINTED}{}", dump(&e, "b.json")));
     assert_eq!(code, 0, "{out}");
     let t = tree(&e, "b.json");
-    assert_eq!(t["rows"], 1, "{}", t["list"]);
-    assert_eq!((t["list"][0]["kind"].as_str(), t["list"][0]["label"].as_str()), (Some("Empty"), Some("No connections. Add a template with +.")));
+    // the hint and the Add key link are the two rows
+    assert_eq!(t["rows"], 2, "{}", t["list"]);
+    assert_eq!((t["list"][0]["kind"].as_str(), t["list"][0]["label"].as_str()), (Some("Empty"), Some("No keys yet.")));
+    assert_eq!((t["list"][1]["kind"].as_str(), t["list"][1]["label"].as_str()), (Some("Link"), Some("Add key")));
 }
 
 #[test]
@@ -288,15 +290,16 @@ fn the_shown_section_costs_zero_wakes_while_idle() {
 fn the_views_actions_sit_on_the_filter_row_and_refresh_reloads() {
     let e = env();
     seed_one_project(&e);
-    let s = format!("{SHOWN}{PAINTED}settle\n{}click-at /vault/tree/actions/1/rect\nsettle\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
+    let s = format!("{SHOWN}{PAINTED}settle\n{}click-at /vault/tree/actions/2/rect\nsettle\n{}", dump(&e, "a.json"), dump(&e, "b.json"));
     let (code, out) = run(&e, &s);
     assert_eq!(code, 0, "{out}");
     let a = state(&e, "a.json");
     let acts = a["vault"]["tree"]["actions"].as_array().expect("the buttons were painted");
     let ids: Vec<&str> = acts.iter().map(|x| x["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "Add, Refresh and More");
+    // Add key is first, the + stays and is the template form
+    assert_eq!(ids, ["vault.addKey", "vault.addTemplate", "vault.refresh", "vault.sectionMenu"], "Add key, Add, Refresh and More");
     let labels: Vec<&str> = acts.iter().map(|x| x["label"].as_str().unwrap()).collect();
-    assert_eq!(labels, ["Add Connection Template...", "Refresh", "More Actions..."]);
+    assert_eq!(labels, ["Add key", "Add a template with projects and environments...", "Refresh", "More Actions..."]);
     let view = a["sidebarViews"].as_array().unwrap().iter().find(|v| v["id"] == "workbench.view.vault").expect("the view");
     let list_top = rect_of(&view["state"]["listRect"])[1];
     for x in acts {
@@ -927,6 +930,7 @@ fn the_palette_has_exactly_the_vault_commands() {
     // Keys has no palette title: it needs a row to say whose keys (a row menu entry).
     let mut want: Vec<String> = [
         "Add Connection Template...",
+        "Add Key", // Add Key)
         "Add Connection Instance...",
         "Import Connection Keys...",
         "Test Connections",
@@ -1014,4 +1018,38 @@ fn the_no_keyring_banner_wraps_instead_of_being_cut() {
         let t = row_texts(&st, &items, r["key"].as_str().unwrap());
         assert_eq!(t, [r["label"].as_str().unwrap()], "each line is painted whole: {r}");
     }
+}
+
+/// The selected connection's details say how agents reach
+/// it, in words true for the window: both doors, only the local address, only Claude Code's
+/// tools (a remote window before the relay), or neither. The view of a local, trusted window in
+/// a debug build has both; no line says the build cannot use connections.
+#[test]
+fn the_view_says_how_agents_reach_a_key() {
+    use ferrum::vault::view::{BOTH_DOORS, CODEX_LOCAL, HUB_ONLY_OLD_SERVER, LOCAL_ONLY, NO_DOOR, agents_reach}; // (Codex's sentence)
+    assert_eq!(agents_reach(true, true, false, true, false), vec![BOTH_DOORS]); // (one sentence per agent with the door; Claude Code alone here)
+    assert_eq!(BOTH_DOORS, "Claude Code uses this through Ferrum's tools. Its commands can use it through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
+    assert_eq!(agents_reach(false, true, false, true, false), vec![LOCAL_ONLY]);
+    assert_eq!(LOCAL_ONLY, "Claude Code's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
+    assert_eq!(agents_reach(true, false, true, true, false), vec![HUB_ONLY_OLD_SERVER]); // (a remote window lacks the address only behind an older server) (the new arguments)
+    assert_eq!(HUB_ONLY_OLD_SERVER, "Claude Code uses this through Ferrum's tools. Agents' commands in this remote window cannot use the local address: reconnect to update the server."); // (the relay's sentence)
+    assert_eq!(agents_reach(false, false, false, true, true), vec![NO_DOOR]); // (the new arguments)
+    assert_eq!(agents_reach(false, false, true, true, false), vec![ferrum::vault::view::OLD_SERVER]); // (REMOTE_NO_DOOR became the older server's sentence) (the new arguments)
+    // Codex has its own sentence; both agents: one sentence each
+    assert_eq!(CODEX_LOCAL, "Codex's commands use this through the local address (FERRUM_VAULT_URL) when the connection has one environment.");
+    assert_eq!(agents_reach(false, true, false, false, true), vec![CODEX_LOCAL]);
+    assert_eq!(agents_reach(true, true, false, true, true), vec![BOTH_DOORS, CODEX_LOCAL]);
+    assert_eq!(agents_reach(false, true, false, true, true), vec![LOCAL_ONLY, CODEX_LOCAL]);
+    // end to end: a local trusted window shows the sentence of both doors
+    let e = env();
+    seed_one_project(&e);
+    let select = "cmd workbench.view.vault\nwait-for 15000 /vault/tree/painted > 0\ncmd vault.test.select {\"key\": \"t:catalogs\"}\nwait-for 5000 /vault/tree/selected == \"t:catalogs\"\nsettle\n";
+    let s = format!("{REFRESH}{select}{}", dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let a = state(&e, "a.json");
+    let details: Vec<String> = a["vault"]["tree"]["list"].as_array().into_iter().flatten().filter(|r| r["kind"] == "Detail").filter_map(|r| r["text"].as_str().map(str::to_string)).collect();
+    assert!(details.iter().any(|d| d == BOTH_DOORS), "{details:?}");
+    assert!(!details.iter().any(|d| d == CODEX_LOCAL), "no Codex connection was started in this window: {details:?}"); // (Codex is named only once a Codex connection of the window exists; none was started here)
+    assert!(!details.iter().any(|d| d.contains("cannot use connections in this build")), "{details:?}");
 }

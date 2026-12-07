@@ -310,8 +310,8 @@ pub fn run(mut spec: RunSpec, cancel: &AtomicBool) -> RunOutcome {
                         ended = true;
                     }
                 }
-                RuntimeEvent::SessionReady { session } => sid = Some(session),
-                RuntimeEvent::SessionFailed { error } | RuntimeEvent::Failed(error) => {
+                RuntimeEvent::SessionReady { session, .. } => sid = Some(session),
+                RuntimeEvent::SessionFailed { error, .. } | RuntimeEvent::Failed(error) => {
                     out = if error.contains(project_config::GATE_CHANGED) { RunOutcome { status: Some(RunStatus::NeedsApproval), reason: Some(NEEDS_APPROVAL.into()), ..Default::default() } } else { RunOutcome::fail(error) };
                     ended = true;
                 }

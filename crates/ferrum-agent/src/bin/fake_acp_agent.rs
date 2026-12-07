@@ -422,6 +422,10 @@ fn run_step(a: &mut Agent, step: &Value) -> Option<String> {
         let _ = std::fs::remove_file(s(d, "path"));
     } else if step.get("pid").is_some() {
         a.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text": format!("agentpid:{}", std::process::id())}}));
+    } else if let Some(name) = step.get("has_env").and_then(Value::as_str) {
+        // whether this process has the variable (never its value)
+        let has = std::env::var_os(name).is_some();
+        a.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text": format!("has_env:{name}:{has}")}}));
     } else if step.get("pwd").is_some() {
         let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
         a.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text": format!("cwd:{cwd}")}}));

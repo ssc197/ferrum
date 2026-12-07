@@ -149,6 +149,9 @@ pub struct Card {
     /// When the card first became visible (the input guard starts then).
     pub shown_at: Option<Duration>,
     pub answer: Option<String>,
+    /// A request card's ending mark, from the outcome (never from the label's words): the check,
+    /// the warning of a write that may have been applied, or (None) the cross of one not sent
+    pub answer_end: Option<crate::vault::hub::End>,
     /// A connection card of a protected write: what the user typed into its field (Allow Once
     /// is answered only when it equals the environment's name exactly).
     pub typed: String,
@@ -170,6 +173,10 @@ pub enum Extra {
     /// A notice with a link that runs one of Ferrum's own commands at the user's click (the
     /// Vault's notice rows: never a command named by an agent).
     Link { text: String, label: &'static str, command: &'static str },
+    /// A Vault call's record that no tool row took (the call had no `tool_use`, no row of the
+    /// chat has its id, or that id holds a record already): a row of its own, Ferrum's
+    /// Shared, so a paint copies no record.
+    VaultCall(std::sync::Arc<crate::vault::hub::Record>),
     Card(CardId),
     /// The card a Ferrum slash command shows (`/usage`, `/status`:).
     Command(Box<ferrum_agent::slash::Card>),
@@ -526,6 +533,9 @@ pub fn reload_settings(wb: &mut Workbench) {
     }
     wb.agent.settings = s;
     added::migrate_once(wb);
+    // Claude Code's safe launch turned off closes the local address: its waiting local calls end
+    // now
+    crate::vault::hub::local_doors_check(wb);
 }
 
 // ---------------------------------------------------------------- availability
@@ -758,7 +768,7 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     let mut connection_cfg = ConnectionConfig::default();
     // The Vault: the servers Ferrum hosts for this connection (Claude Code's native bridge only)
     let mut hub: Option<(ferrum_agent::bridge::claude::hub::HubCell, Vec<ferrum_agent::bridge::claude::hub::HubServer>)> = None;
-    let spec = match &remote {
+    let mut spec = match &remote {
         Some(r) => {
             let program_name = match &entry.kind {
                 registry::AgentKind::Native { program, .. } => program.clone(),
@@ -788,6 +798,17 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             spec
         }
     };
+    // The local Vault address of Codex: its ONE process
+    // serves every chat of the connection, so the address is the connection's, in this spawn's
+    // environment (never on `session/new`), under the local door's rules
+    // (`vault::hub::codex_door_refusal`; not in a remote window). Only the built-in Codex through
+    // Ferrum's bridge: never another agent.
+    let codex_door = remote.is_none() && matches!(&entry.kind, registry::AgentKind::Native { bridge: ferrum_agent::bridge::BridgeKind::Codex, .. });
+    let codex_address = if codex_door { crate::vault::endpoint::conn_address(wb, id) } else { None };
+    let codex_local = codex_address.is_some();
+    if let Some(url) = codex_address {
+        spec.env.set.push((crate::vault::endpoint::VARIABLE.into(), url.into()));
+    }
     let transport = match &entry.kind {
         // Claude Code and Codex through a bridge built into Ferrum: the user's own CLI speaks
         // its native protocol, the bridge presents it as an ACP agent.
@@ -825,8 +846,19 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
             spawner.spawn(&spec, gate.as_deref().filter(|_| remote.is_some()), &|| false).map_err(|e| anyhow::anyhow!("{e}"))
         }
     }
-    .map_err(|e| format!("{} could not be started: {e:#}", entry.display_name))?;
-    let conn = AgentConnection::start(transport, connection_cfg, wb.waker.clone()).map_err(|e| format!("{e:#}"))?;
+    .map_err(|e| format!("{} could not be started: {e:#}", entry.display_name));
+    drop(spec);
+    let conn = transport.and_then(|t| AgentConnection::start(t, connection_cfg, wb.waker.clone()).map_err(|e| format!("{e:#}")));
+    let conn = match conn {
+        Ok(c) => c,
+        Err(e) => {
+            // the address given to a process that did not start goes
+            if codex_local {
+                crate::vault::endpoint::conn_ended(wb, id);
+            }
+            return Err(e);
+        }
+    };
     let index = wb.agent.entries.iter().position(|e| e.id == id).unwrap_or(0);
     let agent = AgentId(index as u64 + 1);
     let mut rc = RuntimeConfig::new(agent, &entry.display_name);
@@ -844,6 +876,19 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     rc.uses_client_fs = entry.quirks.uses_client_fs;
     // `_ferrum/mcp` stays closed unless this connection's process was told the server
     rc.mcp_servers = hub.as_ref().map(|(_, s)| s.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
+    // The local address: only Claude Code through
+    // Ferrum's own bridge (it takes the address in its exact shape and keeps it off the wire), in
+    // a local window or a remote one (whose server relays it; the window's
+    // conditions, the server's `vault-relay` included, are `vault::hub::why_not`'s). The runtime
+    // then sends a chat's extras and takes local calls; whether a chat gets the address is
+    // decided again at each session (`vault::endpoint::extras_for`) and at each call
+    // (`vault::hub`).
+    let local_door = hub.is_some() && entry.builtin && entry.id == "claude-code";
+    rc.session_env = local_door;
+    rc.local_servers = if local_door || codex_local { vec![ferrum_agent::bridge::claude::hub::RESERVED_SERVER.to_string()] } else { Vec::new() };
+    // Codex whose process got the address: local calls and a chat's note, never a chat's
+    // environment (`session_env` stays false: the token never travels on `session/new`)
+    rc.local_calls = codex_local;
     // The policy's view of the file system: this machine's, or the remote host's facts
     // (never a request on the UI thread: `remote::RemoteFs`).
     let fs: Box<dyn FsProbe> = match &remote {
@@ -882,7 +927,10 @@ pub fn start(wb: &mut Workbench, id: &str) -> Result<(), String> {
     );
     // the folder's key from the root resolved above (no second file-system call)
     let folder = customize::root_key_of(wb, &root);
-    crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]), folder);
+    if codex_local {
+        crate::vault::hub::codex_started(wb, id, folder.clone());
+    }
+    crate::vault::hub::started(wb, id, hub.as_ref().map(|(c, _)| c.clone()), hub.as_ref().map(|(_, s)| s.as_slice()).unwrap_or(&[]), folder, local_door);
     wb.agent.chat_dirty = true;
     Ok(())
 }
@@ -1485,11 +1533,16 @@ fn answer_shown(wb: &mut Workbench, id: CardId, choice: &Choice, shown: Option<u
     }
     // a request card says what happened (Denied; an allow on its way until the service
     // answers), never an allow button's label
-    if let Some(l) = card.prompt.connection.as_deref().and_then(|k| crate::vault::cards::answered_label(k, choice)) {
+    let mut end = None;
+    if let Some(k) = card.prompt.connection.as_deref()
+        && let Some(l) = crate::vault::cards::answered_label(k, choice)
+    {
         label = l;
+        end = crate::vault::cards::answered_end(k, choice);
     }
     if let Some(c) = wb.agent.cards.get_mut(&id) {
         c.answer = Some(label);
+        c.answer_end = end;
     }
     wb.toasts.dismiss_key(&id.toast_key());
     wb.agent.chat_dirty = true;
@@ -2018,6 +2071,15 @@ fn preload_announced(wb: &mut Workbench, id: &str, session: &str) {
     preload(wb, paths);
 }
 
+/// The runtime's events of connection `id` now, in this wake: a local call the Vault endpoint
+/// just handed to the runtime reaches the hub without waiting for another wake.
+pub fn flush_events(wb: &mut Workbench, id: &str) {
+    let events = with_rt(wb, id, |rt, _| rt.take_events()).unwrap_or_default();
+    if !events.is_empty() {
+        handle_events(wb, id, events);
+    }
+}
+
 fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
     for ev in events {
         match ev {
@@ -2050,8 +2112,16 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 send::on_agent(wb, id, send::Event::AgentExited, Some(NOT_SENT.into()));
                 send::pause_all(wb, id, &format!("Waiting: {} stopped", wb.agent.display_name(id)));
             }
-            RuntimeEvent::SessionReady { session } => {
+            RuntimeEvent::SessionReady { extras, session } => {
+                // the Vault address given to this request belongs to this session from now on
+                if let Some(x) = extras {
+                    crate::vault::endpoint::bind(wb, id, x, &session);
+                }
                 let purpose = wb.agent.rt(id).and_then(|rt| rt.session(&session)).and_then(|s| s.purpose);
+                // the chats this connection has had since its process started
+                if purpose == Some(Purpose::Chat) {
+                    crate::vault::endpoint::chat_ready(wb, id, &session);
+                }
                 if purpose == Some(Purpose::InlineEdit) {
                     inline::session_ready(wb, id, &session);
                     continue;
@@ -2108,7 +2178,11 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                     }
                 }
             }
-            RuntimeEvent::SessionFailed { error } => {
+            RuntimeEvent::SessionFailed { extras, error } => {
+                // the Vault address given to the failed request goes
+                if let Some(x) = extras {
+                    crate::vault::endpoint::unbind(wb, id, x);
+                }
                 let mut queued = None;
                 if let Some(c) = wb.agent.conns.get_mut(id) {
                     c.creating_session = false;
@@ -2249,7 +2323,7 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 let elsewhere = p.connection.is_some() && wb.agent.selected != id;
                 // a limit card's Deny stops the whole chat: its toast says so
                 let deny = if p.connection.as_ref().is_some_and(|c| c.limit) { "Stop" } else { "Deny" };
-                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
+                wb.agent.cards.insert(pid, Card { conn: id.to_string(), prompt: p, shown_at: None, answer: None, answer_end: None, typed: String::new(), at_item: at, session: sid.clone(), expanded: false, q });
                 wb.agent.extras.entry(extras_key(id, &sid)).or_default().push((at, Extra::Card(pid)));
                 note_attention(wb, &pid.toast_key(), Some(pid));
                 if asking && (!chat_visible(wb) || !wb.window_focused) {
@@ -2289,10 +2363,10 @@ fn handle_events(wb: &mut Workbench, id: &str, events: Vec<RuntimeEvent>) {
                 wb.agent.chat_dirty = true;
             }
             // The Vault: the hub's tool calls (`vault::hub`: Claude Code only, re-checked here)
-            RuntimeEvent::McpRequest { req, session, received, turn, server, tool_use: _, message } => {
+            RuntimeEvent::McpRequest { req, session, received, turn, server, local, tool_use, message } => {
                 // how long Pause held it: the agent's wait began when the runtime received it
                 let held = wb.agent.rt(id).map_or(0, |rt| rt.now_ms().saturating_sub(received));
-                crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, message)
+                crate::vault::hub::on_mcp_request(wb, id, req, &session, Duration::from_millis(held), turn, &server, local, tool_use, message)
             }
             RuntimeEvent::McpNotification { session, message, .. } => crate::vault::hub::on_mcp_notification(wb, id, &session, &message),
             RuntimeEvent::McpCancelled { req, why } => crate::vault::hub::on_mcp_cancelled(wb, id, req, why),
@@ -2616,6 +2690,9 @@ fn register_commands(wb: &mut Workbench) {
         })
         .hidden(),
     );
+    c.register(Command::new(chat::COPY_SELECTION, "Copy", |wb, cx, _| chat::copy_selection(wb, cx)).category("Chat"));
+    c.register(Command::new(chat::COPY_MESSAGE, "Copy Message", |wb, cx, a| chat::copy_message(wb, cx, a.get("text").and_then(Value::as_str).map(str::to_string))).category("Chat"));
+    c.register(Command::new(chat::SELECT_ALL, "Select All", |wb, cx, _| chat::select_all(wb, cx)).category("Chat"));
     c.register(
         Command::new("agent.copyText", "Copy", |_wb, cx, a| {
             if let Some(t) = a.get("text").and_then(Value::as_str) {
@@ -2774,11 +2851,13 @@ pub fn dump(wb: &Workbench) -> Value {
                 "mode": sess.and_then(|s| s.mode.clone()),
                 "modes": sess.map(|s| s.modes.clone()),
                 "configOptions": sess.map(|s| s.config_options.iter().map(|o| json!({"id": o.id, "current": o.current, "values": o.values.iter().map(|v| v.0.clone()).collect::<Vec<_>>()})).collect::<Vec<_>>()),
-                "transcript": sess.map(|s| s.transcript.iter().map(|t| match t {
+                "transcript": sess.map(|s| s.transcript.iter().enumerate().map(|(i, t)| match t {
                     ferrum_agent::runtime::TranscriptItem::User(x) => json!({"user": x}),
                     ferrum_agent::runtime::TranscriptItem::Agent { text, .. } => json!({"agent": text.chars().take(4000).collect::<String>()}),
                     ferrum_agent::runtime::TranscriptItem::Thought { text, .. } => json!({"thought": text.chars().take(400).collect::<String>()}),
-                    ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": id, "title": s.tool_calls.get(id).and_then(|t| t.title.as_deref()).map(crate::vault::cards::one_line), "status": s.tool_calls.get(id).and_then(|t| t.status.as_ref()).map(|x| format!("{x:?}"))}),
+                    // `source`: the row is painted from Ferrum's record of the call, or it is the agent's report
+                    ferrum_agent::runtime::TranscriptItem::Tool(id) => json!({"tool": id, "title": s.tool_calls.get(id).and_then(|t| t.title.as_deref()).map(crate::vault::cards::one_line), "status": s.tool_calls.get(id).and_then(|t| t.status.as_ref()).map(|x| format!("{x:?}")),
+                        "source": if c.session.as_deref().and_then(|sid| crate::vault::hub::claim(wb, &c.id, sid, id, i)).is_some() { "ferrum" } else { "agent" }}),
                 }).collect::<Vec<_>>()),
                 "usage": sess.and_then(|s| s.usage),
                 "plan": sess.map(|s| s.plan.iter().map(|p| json!([p.content, p.status])).collect::<Vec<_>>()),

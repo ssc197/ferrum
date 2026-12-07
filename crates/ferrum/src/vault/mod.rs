@@ -19,16 +19,19 @@
 //!   `actions` (row actions, the folder switch), `unlock` (the vault prompts), `forms` (the
 //!   template form's model; dump `/vault/form`), `form_view` (its painting),
 //!   `instances` (adding and editing keys), `testing` (test runs), `import` (key files),
-//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`).
+//!   `log` (the call log), `hub` (Claude Code's tool calls; dump `/vault/hub`), `endpoint`
+//!   (the local address, `FERRUM_VAULT_URL`; dump `/vault/endpoint`).
 
 pub mod actions;
 pub mod cards;
+pub mod endpoint;
 pub mod form_view;
 pub mod forms;
 pub mod hub;
 pub mod import;
 pub mod instances;
 pub mod log;
+pub mod quick;
 pub mod sidebar;
 pub mod testing;
 pub mod tree;
@@ -94,6 +97,8 @@ pub struct VaultUi {
     /// `vault.focusFilter` asked for the filter box (taken at paint).
     pub focus_filter: bool,
     pub form: Option<forms::TemplateForm>,
+    /// The Add key form (`quick`); never open together with the template form.
+    pub quick: Option<quick::QuickForm>,
     /// The CA file digest reads of the template form (off the UI thread).
     pub ca_reader: forms::CaReader,
     /// The OpenAPI documents being read, and the last attach's `cut` of each template.
@@ -103,6 +108,9 @@ pub struct VaultUi {
     pub import: import::ImportUi,
     /// The hub: Claude Code's tool calls in flight, the attached connections (`hub`).
     pub hub: hub::HubUi,
+    /// The local address: the listener (started by the first chat that gets it), the chats'
+    /// slots, the local calls in flight (`endpoint`).
+    pub endpoint: endpoint::EndpointUi,
     pub log: log::LogUi,
     pub unlock: unlock::UnlockUi,
     svc: Option<Service>,
@@ -311,7 +319,9 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
                     then(wb, cx, result);
                 }
             }
-            Event::HubRecord { .. } => {}
+            // the service's own account of a hub call, before its answer: the call's row is
+            // painted from it
+            Event::HubRecord { call, record } => hub::on_record(wb, call, *record),
             Event::TestProgress { run, done, total, failed } => testing::on_progress(wb, run, done, total, failed),
         }
     }
@@ -322,6 +332,8 @@ pub fn on_wake(wb: &mut Workbench, cx: &mut Cx) -> bool {
 /// running tests (the Agents wake does not run with Agents off, which Vault does not need).
 pub fn on_wake_all(wb: &mut Workbench, cx: &mut Cx) -> bool {
     let mut any = on_wake(wb, cx);
+    // the local address's requests (its listener runs only while a chat has the address)
+    any |= endpoint::on_wake(wb);
     any |= import::on_wake(wb, cx);
     any |= forms::on_wake(wb);
     if wb.features.on(crate::features::Feature::Vault) {
@@ -463,6 +475,7 @@ pub fn install(wb: &mut Workbench) {
     actions::register(wb);
     unlock::register(wb);
     forms::register(wb);
+    quick::register(wb);
     form_view::register(wb);
     instances::register(wb);
     testing::register(wb);
@@ -499,6 +512,8 @@ pub fn stop_service(wb: &mut Workbench, cx: &mut Cx) {
         then(wb, cx, Err(stopped()));
     }
     hub::service_gone(wb);
+    // the local address closes with Vault (its listener stops; every chat's token goes)
+    endpoint::stop(wb);
 }
 
 /// Who a quick input or a modal belongs to, so that switching Vault off can close them.
@@ -583,7 +598,7 @@ pub fn in_use(wb: &Workbench) -> InUse {
             || wb.modal.as_ref().is_some_and(vault_modal)
             || wb.modal_queue.iter().any(vault_modal)
             || wb.dialogs.pending_purpose().is_some_and(vault_purpose),
-        form: c.form.as_ref().is_some_and(|f| f.changed()),
+        form: c.form.as_ref().is_some_and(|f| f.changed()) || c.quick.as_ref().is_some_and(|q| q.changed()),
         import: c.import.stage == import::Stage::Applying,
         tests: testing::running(wb),
         save_test: c.save_tests > 0,
@@ -633,6 +648,10 @@ pub fn close_open(wb: &mut Workbench, cx: &mut Cx) {
     if st(wb).form.is_some() {
         form_view::blur(wb);
         st(wb).form = None;
+    }
+    // the Add key form too (its key is wiped as it drops)
+    if st(wb).quick.is_some() {
+        quick::close(wb);
     }
     st(wb).closing = false;
     cx.request_redraw();
@@ -772,9 +791,11 @@ pub fn dump(wb: &Workbench) -> Value {
         "error": c.error,
         "tree": tree::dump(wb),
         "form": forms::dump(wb),
+        "quick": quick::dump(wb),
         "tests": testing::dump(wb),
         "import": import::dump(wb),
         "hub": hub::dump(wb),
+        "endpoint": endpoint::dump(wb),
         "log": log::dump(wb),
         "unlock": unlock::dump(wb),
         "testSecretLen": c.test_secret_len,
@@ -839,7 +860,7 @@ mod tests {
     #[test]
     fn the_dump_shows_the_services_notices() {
         let said = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
-        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field
+        let s = Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Locked, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: vec![said.into()] }; // The new Snapshot field //
         let f = file_json(Some(&s));
         assert_eq!(f["state"], "locked");
         assert_eq!(f["notices"], json!([said]));
@@ -851,7 +872,7 @@ mod tests {
     /// alone never sets it.
     #[test]
     fn the_elsewhere_state_lasts_until_the_vault_opens() {
-        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // The new Snapshot field
+        let snap = |elsewhere: bool, vault: VaultState, notices: Vec<String>| Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault, kind: None, elsewhere, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices }; // The new Snapshot field //
         let n = vec![ELSEWHERE.to_string()];
         assert!(elsewhere_of(&snap(true, VaultState::Locked, n.clone())));
         assert!(elsewhere_of(&snap(true, VaultState::Locked, Vec::new())), "it stays while locked");
@@ -873,7 +894,7 @@ mod tests {
 
     #[test]
     fn a_stopped_service_forgets_its_snapshot() {
-        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field
+        let mut c = VaultUi { snap: Some(Arc::new(Snapshot { rev: 1, connections: Default::default(), folders: Default::default(), covered: Default::default(), vault: VaultState::Open, kind: None, elsewhere: false, previous: Default::default(), drift: Vec::new(), agent_mode: None, log_error: None, dir: None, notices: Vec::new() })), ..Default::default() }; // The new Snapshot field //
         let _ = stop(&mut c);
         assert!(c.snap.is_none());
     }

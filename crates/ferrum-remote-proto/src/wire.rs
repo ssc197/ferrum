@@ -185,6 +185,30 @@ impl Wire for Bytes {
     const MIN_SIZE: usize = 4;
 }
 
+/// Raw bytes that are never shown: the relayed bytes of the Vault relay (protocol 17). Encoded
+/// as [`Bytes`]; `Debug` prints the length only, so no `{:?}` of a message can put them in a
+/// log line or an error.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Opaque(pub Vec<u8>);
+
+impl fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Opaque({} bytes)", self.0.len())
+    }
+}
+
+impl Wire for Opaque {
+    fn put(&self, w: &mut Vec<u8>) {
+        len32(self.0.len()).put(w);
+        w.extend_from_slice(&self.0);
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self> {
+        let n = u32::get(r)? as usize;
+        Ok(Opaque(r.take(n)?.to_vec()))
+    }
+    const MIN_SIZE: usize = 4;
+}
+
 impl<T: Wire> Wire for Vec<T> {
     fn put(&self, w: &mut Vec<u8>) {
         len32(self.len()).put(w);

@@ -433,6 +433,12 @@ pub struct TextArea {
     cursor: usize,
     anchor: usize,
     focused: bool,
+    /// The left button is down inside the area: a move extends the selection.
+    dragging: bool,
+    /// Earlier states (text, anchor, caret), the newest last; one edit, one step (a
+    /// replaced selection included).
+    undo: Vec<(String, usize, usize)>,
+    redo: Vec<(String, usize, usize)>,
     pub placeholder: String,
     pub style: TextInputStyle,
     rect: Rect,
@@ -454,6 +460,9 @@ impl TextArea {
             cursor: 0,
             anchor: 0,
             focused: false,
+            dragging: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
             placeholder: String::new(),
             style: TextInputStyle::default(),
             rect: Rect::ZERO,
@@ -469,15 +478,39 @@ impl TextArea {
         self.text = t.replace('\r', "");
         self.cursor = self.text.len();
         self.anchor = self.cursor;
+        self.undo.clear();
+        self.redo.clear();
     }
     pub fn is_focused(&self) -> bool {
         self.focused
     }
     pub fn set_focused(&mut self, f: bool) {
         self.focused = f;
+        if !f {
+            self.dragging = false;
+        }
+    }
+    /// The left button is held down from a press inside the area.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+    /// The selected byte range (ordered; empty = just the caret).
+    pub fn selection(&self) -> Range<usize> {
+        self.sel()
+    }
+    pub fn selected_text(&self) -> &str {
+        &self.text[self.sel()]
+    }
+    /// Drop the selection, the caret stays where it is.
+    pub fn collapse(&mut self) {
+        self.anchor = self.cursor;
     }
     pub fn rect(&self) -> Rect {
         self.rect
+    }
+    /// The line height of the last paint.
+    pub fn line_h(&self) -> f32 {
+        self.line_h
     }
     /// Byte offset of the caret.
     pub fn cursor(&self) -> usize {
@@ -494,11 +527,41 @@ impl TextArea {
     fn sel(&self) -> Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
+    fn snapshot(&mut self) {
+        self.undo.push((self.text.clone(), self.anchor, self.cursor));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
     fn insert(&mut self, s: &str) {
+        let s = s.replace('\r', "");
+        if s.is_empty() && self.sel().is_empty() {
+            return;
+        }
+        self.snapshot();
         let r = self.sel();
-        self.text.replace_range(r.clone(), &s.replace('\r', ""));
-        self.cursor = r.start + s.replace('\r', "").len();
+        self.text.replace_range(r.clone(), &s);
+        self.cursor = r.start + s.len();
         self.anchor = self.cursor;
+    }
+    fn undo(&mut self) {
+        if let Some((t, a, c)) = self.undo.pop() {
+            self.redo.push((std::mem::replace(&mut self.text, t), self.anchor, self.cursor));
+            self.anchor = a;
+            self.cursor = c;
+        }
+    }
+    fn redo(&mut self) {
+        if let Some((t, a, c)) = self.redo.pop() {
+            self.undo.push((std::mem::replace(&mut self.text, t), self.anchor, self.cursor));
+            self.anchor = a;
+            self.cursor = c;
+        }
+    }
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
     }
     fn prev(&self, i: usize) -> usize {
         self.text[..i].char_indices().next_back().map(|(o, _)| o).unwrap_or(0)
@@ -550,7 +613,8 @@ impl TextArea {
     }
 
     fn index_at(&self, cx: &mut Cx, pos: Point) -> usize {
-        let row = (((pos.y - self.rect.y - 3.0) / self.line_h).floor().max(0.0) as usize) + self.scroll_lines;
+        // (a pointer above the area reaches the lines scrolled out above it)
+        let row = ((((pos.y - self.rect.y - 3.0) / self.line_h).floor() as isize) + self.scroll_lines as isize).max(0) as usize;
         let mut start = 0usize;
         for (n, line) in self.text.split('\n').enumerate() {
             if n == row {
@@ -573,16 +637,41 @@ impl TextArea {
         let before = self.text.len();
         let before_text_changed = |s: &TextArea| s.text.len() != before;
         match ev {
-            Event::MouseDown { button: MouseButton::Left, pos, mods, .. } => {
+            Event::MouseDown { button: MouseButton::Left, pos, mods, click_count } => {
                 if self.rect.contains(*pos) {
                     self.focused = true;
                     let i = self.index_at(cx, *pos);
-                    self.move_to(i, mods.shift);
+                    self.dragging = false;
+                    match click_count {
+                        2 => {
+                            let w = ferrum_gfx::ui::word_range_in(&self.text, i);
+                            self.anchor = w.start;
+                            self.cursor = w.end;
+                        }
+                        n if *n >= 3 => {
+                            self.anchor = self.line_start(i);
+                            self.cursor = self.line_end(i);
+                        }
+                        _ => {
+                            self.move_to(i, mods.shift);
+                            self.dragging = true;
+                        }
+                    }
                     r.handled = true;
                 } else if self.focused {
                     self.focused = false;
+                    self.dragging = false;
                     cx.request_redraw();
                 }
+            }
+            Event::MouseMove { pos, .. } if self.dragging => {
+                let i = self.index_at(cx, *pos);
+                self.move_to(i, true);
+                r.handled = true;
+            }
+            Event::MouseUp { button: MouseButton::Left, .. } if self.dragging => {
+                self.dragging = false;
+                r.handled = true;
             }
             Event::TextInput(s) if self.focused => {
                 self.insert(s);
@@ -600,34 +689,67 @@ impl TextArea {
                     }
                     Key::Escape => r.cancelled = true,
                     Key::Left => {
-                        let i = if !self.sel().is_empty() && !mods.shift { self.sel().start } else { self.prev(self.cursor) };
+                        let i = if cmd {
+                            ferrum_gfx::ui::prev_word_in(&self.text, self.cursor)
+                        } else if !self.sel().is_empty() && !mods.shift {
+                            self.sel().start
+                        } else {
+                            self.prev(self.cursor)
+                        };
                         self.move_to(i, mods.shift);
                     }
                     Key::Right => {
-                        let i = if !self.sel().is_empty() && !mods.shift { self.sel().end } else { self.next(self.cursor) };
+                        let i = if cmd {
+                            ferrum_gfx::ui::next_word_in(&self.text, self.cursor)
+                        } else if !self.sel().is_empty() && !mods.shift {
+                            self.sel().end
+                        } else {
+                            self.next(self.cursor)
+                        };
                         self.move_to(i, mods.shift);
                     }
-                    Key::Up => self.vertical(false, mods.shift),
-                    Key::Down => self.vertical(true, mods.shift),
+                    Key::Up => {
+                        if !mods.shift && !self.sel().is_empty() {
+                            self.move_to(self.sel().start, false);
+                        }
+                        self.vertical(false, mods.shift);
+                    }
+                    Key::Down => {
+                        if !mods.shift && !self.sel().is_empty() {
+                            self.move_to(self.sel().end, false);
+                        }
+                        self.vertical(true, mods.shift);
+                    }
+                    Key::Home if cmd => self.move_to(0, mods.shift),
+                    Key::End if cmd => self.move_to(self.text.len(), mods.shift),
                     Key::Home => self.move_to(self.line_start(self.cursor), mods.shift),
                     Key::End => self.move_to(self.line_end(self.cursor), mods.shift),
                     Key::Backspace => {
                         if self.sel().is_empty() {
-                            self.anchor = self.prev(self.cursor);
+                            self.anchor = if cmd { ferrum_gfx::ui::prev_word_in(&self.text, self.cursor) } else { self.prev(self.cursor) };
                         }
                         self.insert("");
                         r.changed = true;
                     }
                     Key::Delete => {
                         if self.sel().is_empty() {
-                            self.anchor = self.next(self.cursor);
+                            self.anchor = if cmd { ferrum_gfx::ui::next_word_in(&self.text, self.cursor) } else { self.next(self.cursor) };
                         }
                         self.insert("");
                         r.changed = true;
                     }
-                    Key::Char('a') if cmd => {
-                        self.anchor = 0;
-                        self.cursor = self.text.len();
+                    Key::Char('a') if cmd => self.select_all(),
+                    Key::Char('z') if cmd && mods.shift => {
+                        self.redo();
+                        r.changed = true;
+                    }
+                    Key::Char('z') if cmd => {
+                        self.undo();
+                        r.changed = true;
+                    }
+                    Key::Char('y') if cmd => {
+                        self.redo();
+                        r.changed = true;
                     }
                     Key::Char('c') if cmd => {
                         if !self.sel().is_empty() {

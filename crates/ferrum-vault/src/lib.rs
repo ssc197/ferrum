@@ -20,6 +20,8 @@
 //! copy of the security model sealed inside `vault.bin`, and the drift of the files from it),
 //! [`hub_tools`] (`list_connections` and `describe_connection` against the sealed copy).
 
+pub mod curl;
+pub mod endpoint;
 pub mod engine;
 pub mod fake_http;
 pub mod filter;

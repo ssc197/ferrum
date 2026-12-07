@@ -95,6 +95,10 @@ pub struct Snapshot {
     pub rev: u64,
     pub connections: Connections,
     pub folders: Folders,
+    /// Each read grant on in both the copy and `folders.json`, by folder: the references it
+    /// reads without asking (`seal::covered_lists`). Empty while the vault is
+    /// not open.
+    pub covered: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     pub vault: VaultState,
     pub kind: Option<KeyKind>,
     /// A vault made by Start Over in another window waits for the user's Unlock (the vault is
@@ -172,6 +176,16 @@ pub enum Command {
     /// `based_on`: `seal::instance_digest` of the instance the form opened on (None for a new
     /// one), compared as `SaveTemplate`'s.
     SaveInstance { instance: Instance, based_on: Option<String>, secrets: Vec<(String, SecretValue)>, keep_previous: bool, seen: Option<String>, test_first: bool },
+    /// Add key: a single connection's template, its one instance (the
+    /// template's one environment, `default` as `model::quick_template` makes it), its key
+    /// (`secrets`: every secret field of the template) and, with `folder`, that folder's switch
+    /// on, in ONE vault write and one seal, or nothing at all. Every check of `SaveTemplate`,
+    /// `SaveInstance` and `SetFolder` runs first; a name that exists ([`QUICK_EXISTS`]) or is
+    /// reserved ([`model::QUICK_RESERVED`]) is refused; files that differ from the sealed copy
+    /// answer as those commands do (refused, or `NeedsReview` with `seen` as theirs). `plain`:
+    /// the template's plain fields (a Basic user name that is not secret). `test_first`: as
+    /// `SaveInstance`'s (the template's test with the new key before anything is written).
+    QuickAdd { template: Template, secrets: Vec<(String, SecretValue)>, plain: BTreeMap<String, String>, folder: Option<String>, seen: Option<String>, test_first: bool },
     /// Replace Keys (and Add Keys of an instance that exists): the keys only. The command
     /// carries no instance field: the label, base URL, variables and plain values are the
     /// sealed copy's (the files' for an entry the copy does not hold, shown by the review),
@@ -397,6 +411,23 @@ fn unreadable_why(e: &StoreError) -> String {
         e => e.to_string(),
     }
 }
+/// `QuickAdd` of a name a template (or a quick key) already has; `{name}` is the checked name.
+pub const QUICK_EXISTS: &str = "A connection named {name} already exists.";
+
+/// `QuickAdd` of a template with a CA file (the template form's Advanced has it).
+pub const QUICK_NO_CA: &str = "A key added this way has no CA file. Use Advanced to add one.";
+
+/// `QuickAdd` without a value for every secret field of its template.
+pub const QUICK_NEEDS_KEY: &str = "Type the key.";
+
+/// `QuickAdd` whose plain values are not exactly its template's plain fields (they are written
+/// unsealed to `connections.json`, which agents can read: a password is never one).
+pub const QUICK_PLAIN: &str = "Give the user name, and only the user name, as plain text; the key goes in the Key box.";
+
+/// A one-segment connection name of a template on for the folder that has two or more
+/// environments; `{name}` is the template's.
+pub const ONE_ENVIRONMENT_ONLY: &str = "{name} has more than one environment; the local address reaches connections that have one";
+
 /// A save whose form was opened on settings the copy no longer holds, with no drift left to
 /// review (an outside edit put back, another window's save): the form must be opened again
 /// (the drift refusal CHANGED runs first while the files differ).
@@ -450,13 +481,22 @@ fn no_keyring(why: &str) -> Failure {
     fail(FailureCode::NoVault, format!("No system keyring was found ({why}). Protect the vault with a passphrase."))
 }
 
+/// The Basic connections on for `folder`, as the engine sees them: the pairs whose sent forms
+/// the list and describe arguments are checked against (bounded by the model's counts).
+fn basic_targets(model: &Connections, folders: &Folders, folder: Option<&str>) -> Vec<Target> {
+    let Some(f) = folder else { return Vec::new() };
+    let on = model.templates.iter().filter(|t| matches!(t.auth, model::Auth::Basic { .. }) && folders.is_on(f, &t.name));
+    on.flat_map(|t| model.instances_of(&t.name).filter_map(|i| target_of(t, i, &BTreeMap::new()).ok())).collect()
+}
+
 /// The secrets of a save: fields of the template, each once, each a value that can be kept.
 fn check_secrets(t: &Template, r: &Reference, secrets: &[(String, SecretValue)]) -> Result<(), Failure> {
     let fields = t.secret_fields();
     let mut seen = BTreeSet::new();
     for (f, v) in secrets {
         if !fields.contains(&f.as_str()) {
-            return Err(invalid(format!("{r}: the template {} has no secret field '{f}'", t.name)));
+            // (never the name given: it may be a key put in the wrong place)
+            return Err(invalid(format!("{r}: the template {} has no such secret field", t.name)));
         }
         if !seen.insert(f.as_str()) {
             return Err(invalid(format!("{r}: the field {f} is given twice")));
@@ -657,6 +697,10 @@ pub struct CardFacts {
     pub url: String,
     /// The headers the agent set (as sent), in order.
     pub agent_headers: Vec<(String, String)>,
+    /// The names of the agent's headers left out instead of refused (`Prepared::dropped`: the
+    /// local address only, whose headers are lenient), masked. The card says
+    /// "Not sent: <names>", so the user approves what is really sent. Empty for the MCP door.
+    pub dropped: Vec<String>,
     /// Pretty-printed JSON, or the text; None for no body or one that is not UTF-8. Masked.
     pub body: Option<String>,
     /// SHA-256 (hex) of the body bytes as sent (of no bytes when there is none).
@@ -672,6 +716,9 @@ pub struct CardFacts {
     pub auth_fact: String,
     /// The agent's words, as given and masked (the app reveals them).
     pub reason: Option<String>,
+    /// A read that asks only because this instance was added after the folder's reads grant
+    /// was given (a grant covers the instances it was given for).
+    pub added_after_grant: bool,
     /// "Always Allow Reads" is offered: a read in an environment that is not protected.
     pub offer_reads_grant: bool,
 }
@@ -719,6 +766,34 @@ pub fn test_fail_connections_write(root: &Path, on: bool) {
 
 #[cfg(feature = "test-hooks")]
 static FAIL_JSON: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): make every vault write of the service in the vault folder `root`
+/// fail before anything is written (`on`), or no longer: a write that cannot be made at all
+/// (the disk, a permission), as no fixture can make one reliably.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_vault_writes(root: &Path, on: bool) {
+    let mut g = FAIL_VAULT.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|r| r != root);
+    if on {
+        g.push(root.to_path_buf());
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+static FAIL_VAULT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests (`test-hooks` only): run `f` once right before the next vault write of the service in
+/// the vault folder `root` (another window's write landing in between).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn test_before_vault_write(root: &Path, f: Box<dyn FnOnce() + Send>) {
+    BEFORE_VAULT.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), f));
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::type_complexity)]
+static BEFORE_VAULT: std::sync::Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Tests (`test-hooks` only): make the vault write that takes a failed turn-on of Vault in Agent
 /// Mode back off (and the write of that off once it is recorded) fail in the vault folder `root`
@@ -909,7 +984,7 @@ fn read_by_rule(p: &Prepared, folders: &Folders, folder: &str, r: &Reference) ->
 /// The request card's facts of the prepared request `p`, the `HubCall`
 /// `call`. Every text that can hold the agent's words (the headers it set, the body, the reason)
 /// goes through the engine's masker, though the secret check refused any key in the request.
-fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArgs, engine: &Engine) -> CardFacts {
+fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArgs, engine: &Engine, added_after_grant: bool) -> CardFacts {
     let masker = engine.masker();
     let mask = |s: &str| masker.mask_text(s).0;
     let reference = r.to_string();
@@ -950,6 +1025,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         method: p.method.clone(),
         url: p.url.clone(),
         agent_headers,
+        dropped: p.dropped.iter().map(|n| mask(n)).collect(),
         body,
         body_sha256: crate::openapi::sha256_hex(bytes),
         body_bytes: bytes.len(),
@@ -959,6 +1035,7 @@ fn card_facts(call: u64, p: &Prepared, r: &Reference, t: &Template, a: &FetchArg
         treated_as_read: read && p.method == "POST",
         auth_fact,
         reason: a.reason.as_deref().map(mask),
+        added_after_grant: added_after_grant && read && !p.protected,
         offer_reads_grant: read && !p.protected,
     }
 }
@@ -970,8 +1047,9 @@ fn mask_strings(v: Value, masker: &crate::engine::Masker) -> (Value, usize) {
 
 /// A response as the agent gets it: labelled as data, the listed headers (masked by
 /// the engine; a repeated name joined with ", "), the text body (masked and cut by the
-/// engine) or `null` with the engine's note under `binary`.
-fn fetch_result(reference: &str, r: &Response) -> Value {
+/// engine) or `null` with the engine's note under `binary`; under `dropped`, when the local
+/// door left any out, the names of the agent's headers that were not sent (never a value).
+fn fetch_result(reference: &str, r: &Response, dropped: &[String]) -> Value {
     let mut headers = serde_json::Map::new();
     for (k, v) in &r.headers {
         match headers.get_mut(k) {
@@ -1000,6 +1078,9 @@ fn fetch_result(reference: &str, r: &Response) -> Value {
     }
     if r.escapes_unchecked {
         out["note"] = Value::String(format!("{} {DEEP_NOTE}", out["note"].as_str().unwrap_or_default()));
+    }
+    if !dropped.is_empty() {
+        out["dropped"] = Value::from(dropped.to_vec());
     }
     out
 }
@@ -1253,6 +1334,8 @@ struct Run {
 struct Pending {
     id: u64,
     instance: Instance,
+    /// A `QuickAdd`'s template and folder: written by `quick_add`, not `save_instance`.
+    quick: Option<Box<QuickPending>>,
     /// The save's `based_on`, checked again when the test passed.
     based_on: Option<String>,
     secrets: Vec<(String, SecretValue)>,
@@ -1260,6 +1343,16 @@ struct Pending {
     seen: Option<String>,
     cancel: Arc<AtomicBool>,
     failed: Option<LastTest>,
+}
+
+/// A file a failed `QuickAdd` may put back: its name, what it held before (None: not there),
+/// and what this command wrote (None: not written; `Some(None)`: written but not readable).
+type Undo = (&'static str, Option<Vec<u8>>, Option<Option<Vec<u8>>>);
+
+/// What a `QuickAdd` with `test_first` keeps besides the instance and its keys.
+struct QuickPending {
+    template: Template,
+    folder: Option<String>,
 }
 
 /// See `State::version`.
@@ -1275,6 +1368,8 @@ struct Running {
     /// Its call's window: an Agent Mode window's ends when Vault in Agent Mode goes off.
     window: HubWindow,
     write: bool,
+    /// The header names the local door left out (`Prepared::dropped`): the answer says them.
+    dropped: Vec<String>,
     /// Its record should the service end it (a cancel): the request as prepared, the outcome
     /// left to the answer.
     cancel_record: Box<CallRecord>,
@@ -1457,6 +1552,9 @@ struct State {
     /// recorded, the oldest); None: no vault yet in this run. Kept across Start Over: a
     /// vault with another id is newer only when it was made later than this one.
     last_created: Option<u64>,
+    /// `GRANTS_NOT_RECORDED` was told since the vault last opened:
+    /// a record that keeps failing at each command is told once, not at every command.
+    grants_told: bool,
     /// The deferred list did not reach `vault.bin` (why): no other vault write until it did.
     deferred_failed: Option<String>,
     /// Tests: saves are not refused while an entry is changed (`test-hooks` only).
@@ -1498,9 +1596,8 @@ fn take_recorded(c: &mut Sealed, deferred: &[Deferred]) {
                 }
             }
             Deferred::AgentModeOff => c.agent_mode = false,
-            Deferred::Instance(r) => {
-                c.instances.remove(&r.to_string());
-            }
+            // out of every grant's covered list too
+            Deferred::Instance(r) => c.remove_instance(&r.to_string()),
         }
     }
     c.folders.retain(|_, f| !f.on.is_empty() || !f.grants.is_empty());
@@ -1559,6 +1656,7 @@ impl State {
             elsewhere: false,
             probe_pending: false,
             last_created: None,
+            grants_told: false,
             deferred_failed: None,
             #[cfg(feature = "test-hooks")]
             skip_changed: false,
@@ -1648,6 +1746,8 @@ impl State {
                 Ok((instance, based_on)) if test_first => self.save_and_test(id, instance, based_on, secrets, keep_previous, seen).transpose(),
                 Ok((instance, based_on)) => Some(self.save_instance(instance, based_on, secrets, keep_previous, seen).map(|o| o.unwrap_or(Outcome::Done))),
             },
+            Command::QuickAdd { template, secrets, plain, folder, seen, test_first: false } => Some(self.quick_add(template, secrets, plain, folder, seen, None).map(|o| o.unwrap_or(Outcome::Done))),
+            Command::QuickAdd { template, secrets, plain, folder, seen, test_first: true } => self.quick_test(id, template, secrets, plain, folder, seen).transpose(),
             Command::RemoveKeys { reference } => done(self.remove_keys(std::slice::from_ref(&reference))),
             Command::DeleteInstance { reference } => done(self.delete_instances(std::slice::from_ref(&reference))),
             Command::RemoveKeysOf { references } => done(self.remove_keys(&references)),
@@ -1798,7 +1898,7 @@ impl State {
             return;
         };
         let reply = match result {
-            Ok(r) => HubReply::Result(fetch_result(reference, &r)),
+            Ok(r) => HubReply::Result(fetch_result(reference, &r, &running.dropped)),
             Err(e) => engine_error(&e, running.write),
         };
         // the record first, under the call it answers, from the call log's
@@ -2061,7 +2161,7 @@ impl State {
         self.wipe_pending();
         let cancel = Arc::new(AtomicBool::new(false));
         submit_test(&engine, &self.me, id, target, &test, &cancel);
-        self.pending = Some(Pending { id, instance: inst, based_on, secrets, keep_previous, seen, cancel, failed: None });
+        self.pending = Some(Pending { id, instance: inst, quick: None, based_on, secrets, keep_previous, seen, cancel, failed: None });
         Ok(None)
     }
 
@@ -2072,10 +2172,15 @@ impl State {
         let id = p.id;
         if lt.ok {
             let p = self.pending.take().expect("checked above");
-            let mut inst = p.instance;
-            inst.last_test = Some(lt);
             self.refresh();
-            let r = self.save_instance(inst, p.based_on, p.secrets, p.keep_previous, p.seen);
+            let r = match p.quick {
+                Some(q) => self.quick_add(q.template, p.secrets, p.instance.plain, q.folder, p.seen, Some(lt)),
+                None => {
+                    let mut inst = p.instance;
+                    inst.last_test = Some(lt);
+                    self.save_instance(inst, p.based_on, p.secrets, p.keep_previous, p.seen)
+                }
+            };
             self.out.push(Event::Finished { id, result: r.map(|o| o.unwrap_or(Outcome::Done)) });
         } else {
             p.failed = Some(lt.clone());
@@ -2090,6 +2195,9 @@ impl State {
         let p = self.pending.take().expect("checked above");
         if !save {
             return Ok(None);
+        }
+        if let Some(q) = p.quick {
+            return self.quick_add(q.template, p.secrets, p.instance.plain, q.folder, p.seen, p.failed);
         }
         let mut inst = p.instance;
         inst.last_test = p.failed;
@@ -2120,6 +2228,7 @@ impl State {
         let mut previous = BTreeSet::new();
         let mut drift = Vec::new();
         let mut agent_mode = None;
+        let mut covered = BTreeMap::new();
         // the copy as commands read it (the records taken out), so the list a Confirm or a
         // Restore is checked against is the one shown
         let view = self.copy_now();
@@ -2132,11 +2241,15 @@ impl State {
             }
             let keyed: BTreeSet<String> = v.ids().filter_map(|id| id.conn_parts().map(|(r, _)| r.to_string())).collect();
             drift = self.drift_now(view.as_ref(), Some(&keyed), &|p| seal::read_ca(Path::new(p)).ok()).rows;
+            if let Some(c) = &view {
+                covered = seal::covered_lists(c, &self.folders);
+            }
         }
         Snapshot {
             rev: self.rev,
             connections: self.conns.clone(),
             folders: self.folders.clone(),
+            covered,
             vault: self.vault_state(),
             kind: self.kind,
             elsewhere: self.elsewhere,
@@ -2493,7 +2606,7 @@ impl State {
             Ok(Some((id, generation, created))) => {
                 if self.accept(id, generation, created, false).is_err() {
                     self.close_vault();
-                } else if !self.deferred.is_empty() && !self.agent_call {
+                } else if (!self.deferred.is_empty() || self.grants_to_record()) && !self.agent_call {
                     // never on an agent's command: the user's next one writes it
                     let _ = self.apply_deferred();
                 }
@@ -2619,7 +2732,7 @@ impl State {
         self.probe_if_pending();
         // A deferred list that did not reach vault.bin is tried again at every command of the
         // user's (never an agent's: no vault write it did not ask for).
-        if self.deferred_failed.is_some() && !self.deferred.is_empty() && !self.agent_call {
+        if ((self.deferred_failed.is_some() && !self.deferred.is_empty()) || self.grants_to_record()) && !self.agent_call {
             let _ = self.apply_deferred();
         }
     }
@@ -2691,6 +2804,8 @@ impl State {
         self.stamps[2] = self.path(VAULT_FILE).and_then(|p| stamp(&p));
         self.dirty = true;
         self.remembered.clear();
+        // a new open: a record of old grants that fails again is told again
+        self.grants_told = false;
         // what was removed while locked first; a failure is shown and retried, the open stands
         let _ = self.apply_deferred();
         Ok(())
@@ -2746,6 +2861,21 @@ impl State {
 
     /// [`State::with_vault`] without the deferred list first (its own write).
     fn write_vault(&mut self, f: impl FnOnce(&mut VaultFile) -> Result<(), VaultFileError>) -> Result<(), Failure> {
+        #[cfg(feature = "test-hooks")]
+        {
+            let root = self.dir.as_ref().map(|d| d.root().to_path_buf());
+            let f = {
+                let mut g = BEFORE_VAULT.lock().unwrap_or_else(|e| e.into_inner());
+                g.iter().position(|(r, _)| Some(r) == root.as_ref()).map(|i| g.remove(i).1)
+            };
+            if let Some(f) = f {
+                f();
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.dir.as_ref().is_some_and(|d| FAIL_VAULT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r == d.root())) {
+            return Err(fail(FailureCode::Io, "vault.bin: refused by the test"));
+        }
         let slot = self.slot.clone();
         let r = {
             let mut g = slot.write().unwrap_or_else(|e| e.into_inner());
@@ -3023,7 +3153,8 @@ impl State {
         }
         let ca = match ca {
             Some((p, Ok(d))) => Some((p, d)),
-            Some((p, Err(e))) => return Err(invalid(format!("The CA file {p} cannot be read: {e}."))),
+            // (not the path: the box's text is never repeated; the row shows it)
+            Some((_, Err(e))) => return Err(invalid(format!("The CA file cannot be read: {e}."))),
             None => None,
         };
         let mut sealed_t = sealable(&t);
@@ -3160,6 +3291,209 @@ impl State {
         Ok(None)
     }
 
+    /// `QuickAdd`'s checks that read no file and change nothing: the name (a key's shape,
+    /// Ferrum's words, the template rule), a name that exists in the files or the copy, the
+    /// address, the shape of a single connection, then `SaveTemplate`'s template check, then
+    /// `SaveInstance`'s (the reference, the keys, the instance), then `SetFolder`'s (the folder
+    /// key), each by its own function. The model with both added, the reference and the
+    /// instance (its `fields_set` the keys').
+    fn quick_checked(&self, t: &Template, secrets: &[(String, SecretValue)], plain: &BTreeMap<String, String>, folder: Option<&str>) -> Result<(Connections, Reference, Instance), Failure> {
+        model::check_quick_name(&t.name).map_err(invalid)?;
+        if self.conns.template(&t.name).is_some() || self.copy_now().is_some_and(|c| c.templates.contains_key(&t.name)) {
+            return Err(invalid(QUICK_EXISTS.replace("{name}", &t.name)));
+        }
+        if !model::is_single(t) {
+            return Err(invalid(model::QUICK_NOT_SINGLE));
+        }
+        model::check_quick_address(&t.base_url, false).map_err(invalid)?;
+        if t.ca_file.is_some() {
+            return Err(invalid(QUICK_NO_CA));
+        }
+        // SaveTemplate: a new template (no OpenAPI document: attaching is its own command).
+        let mut next = self.conns.clone();
+        let mut t = t.clone();
+        t.openapi = None;
+        next.add_template(t.clone()).map_err(invalid)?;
+        // SaveInstance: the one instance and its keys; every secret field is given.
+        let r = Reference::new(&t.name, None, &t.environments[0].name).map_err(invalid)?;
+        check_secrets(&t, &r, secrets)?;
+        if t.secret_fields().iter().any(|f| !secrets.iter().any(|(g, _)| g == f)) || secrets.is_empty() {
+            return Err(invalid(QUICK_NEEDS_KEY));
+        }
+        let fields = t.plain_fields();
+        if plain.keys().any(|k| !fields.contains(&k.as_str())) || fields.iter().any(|f| !plain.contains_key(*f)) {
+            return Err(invalid(QUICK_PLAIN));
+        }
+        for v in plain.values() {
+            model::check_quick_user(v).map_err(invalid)?;
+        }
+        let mut inst = Instance::new(&r);
+        inst.plain = plain.clone();
+        let today = crate::today_utc();
+        for (f, v) in secrets {
+            inst.fields_set.insert(f.clone(), FieldInfo { len: v.len(), changed: today.clone() });
+        }
+        next.upsert_instance(inst.clone()).map_err(invalid)?;
+        next.validate().map_err(invalid)?;
+        self.writable()?;
+        // SetFolder: the switch turned on.
+        if let Some(f) = folder {
+            check_folder(f, true)?;
+            self.folders_writable()?;
+        }
+        Ok((next, r, inst))
+    }
+
+    /// `QuickAdd`: every check first, then `connections.json`,
+    /// `folders.json` (with a folder) and ONE vault write of the key and the copy holding the
+    /// template, the instance and the switch. A write that fails puts back the files written
+    /// before it, byte for byte, so nothing of a quick key is left: no template the review would
+    /// show, and the key nowhere. Ok(Some): a `NeedsReview` (nothing written).
+    #[allow(clippy::too_many_arguments)]
+    fn quick_add(&mut self, t: Template, secrets: Vec<(String, SecretValue)>, plain: BTreeMap<String, String>, folder: Option<String>, seen: Option<String>, last_test: Option<LastTest>) -> Result<Option<Outcome>, Failure> {
+        let (mut next, r, mut inst) = self.quick_checked(&t, &secrets, &plain, folder.as_deref())?;
+        self.touch(&r);
+        let (copy, creating) = self.quick_copy(&r, seen.as_deref())?;
+        let mut copy = match copy {
+            Ok(c) => c,
+            Err(o) => return Ok(Some(o)),
+        };
+        if last_test.is_some() {
+            inst.last_test = last_test;
+            next.upsert_instance(inst.clone()).map_err(invalid)?;
+        }
+        let sealed_t = next.template(&t.name).map(sealable).ok_or_else(|| invalid(STALE_REVIEW))?;
+        copy.templates.insert(t.name.clone(), sealed_t);
+        copy.instances.insert(r.to_string(), SealedInstance::of(&inst));
+        let folders = folder.as_deref().map(|f| {
+            switch_in_copy(&mut copy, f, &t.name, true);
+            let mut n = self.folders.clone();
+            n.set_on(f, &t.name, true);
+            n
+        });
+        let today = crate::today_utc();
+        let changes: Vec<Change> = secrets.into_iter().map(|(f, value)| Change::Set { id: SecretId::conn(&r, &f), value, keep_previous: false, changed: today.clone() }).collect();
+        // What the files this command writes hold now, to put back should a later write fail;
+        // one that cannot be read refuses the command here, before anything is written.
+        let folders = folders.filter(|n| *n != self.folders);
+        let mut undo = vec![(CONNECTIONS_FILE, self.before_write(CONNECTIONS_FILE)?, None)];
+        if folders.is_some() {
+            undo.push((FOLDERS_FILE, self.before_write(FOLDERS_FILE)?, None));
+        }
+        self.save_connections(next)?;
+        undo[0].2 = Some(self.read_plain(CONNECTIONS_FILE));
+        let written = match folders {
+            Some(n) => self.save_folders(n).map(|()| undo[1].2 = Some(self.read_plain(FOLDERS_FILE))),
+            None => Ok(()),
+        }
+        .and_then(|()| if creating { self.need_vault(true) } else { Ok(()) })
+        .and_then(|()| self.with_vault(|v| seal::write_sealed(v, changes, Some(copy))));
+        if let Err(e) = written {
+            let notes = self.put_back(undo);
+            return Err(if notes.is_empty() { e } else { fail(e.code, format!("{}. {notes}", e.message.trim_end_matches('.'))) });
+        }
+        Ok(None)
+    }
+
+    /// The copy a `QuickAdd` changes, and whether the save creates the vault: an existing vault
+    /// must open, with no changed entry (`copy_to_change`); without one, a key-store vault is
+    /// made by the save (`can_create`, as `SaveInstance`'s first keys). Then the review rule of
+    /// `SaveInstance` and `SetFolder` (`reviewed`, with `seen`). Ok((Err(o), _)): the
+    /// `NeedsReview` to answer, nothing written.
+    #[allow(clippy::type_complexity)]
+    fn quick_copy(&mut self, r: &Reference, seen: Option<&str>) -> Result<(Result<Sealed, Outcome>, bool), Failure> {
+        let copy = self.copy_to_change(true)?;
+        let creating = copy.is_none();
+        let mut copy = match copy {
+            Some(c) => c,
+            None => {
+                self.can_create()?;
+                self.remembered_copy()
+            }
+        };
+        // A new instance's form opened on nothing.
+        self.based_on_instance(Some(&copy), r, None)?;
+        if let Some(o) = self.reviewed(&mut copy, &r.template, std::slice::from_ref(r), seen) {
+            return Ok((Err(o), creating));
+        }
+        Ok((Ok(copy), creating))
+    }
+
+    /// `QuickAdd` with `test_first` (Save and test): every check, then the template's test with
+    /// the new key, before anything is written; it passes: the quick key is written with its
+    /// `last_test`; it fails: `Outcome::TestFailed`, the values kept for `ResolvePending` (as
+    /// `SaveInstance`'s Save and Test).
+    #[allow(clippy::too_many_arguments)]
+    fn quick_test(&mut self, id: u64, t: Template, secrets: Vec<(String, SecretValue)>, plain: BTreeMap<String, String>, folder: Option<String>, seen: Option<String>) -> Result<Option<Outcome>, Failure> {
+        let (next, r, inst) = self.quick_checked(&t, &secrets, &plain, folder.as_deref())?;
+        let Some(test) = t.test.clone() else {
+            return Err(invalid(NO_TEST));
+        };
+        if let (Err(o), _) = self.quick_copy(&r, seen.as_deref())? {
+            return Ok(Some(o));
+        }
+        let sealed_t = next.template(&t.name).map(sealable).ok_or_else(|| invalid(STALE_REVIEW))?;
+        let target = target_of(&sealed_t, &inst, &BTreeMap::new()).map_err(invalid)?;
+        let values = secrets.iter().map(|(f, v)| (SecretId::conn(&r, f), v.clone())).collect();
+        let overlay = Overlay { values, bound: BTreeMap::from([(r.to_string(), seal::bound_of(&sealed_t, &inst))]), base: self.slot.clone() };
+        let engine = self.new_engine(Arc::new(overlay))?;
+        self.wipe_pending();
+        let cancel = Arc::new(AtomicBool::new(false));
+        submit_test(&engine, &self.me, id, target, &test, &cancel);
+        let quick = Some(Box::new(QuickPending { template: t, folder }));
+        self.pending = Some(Pending { id, instance: inst, quick, based_on: None, secrets, keep_previous: false, seen, cancel, failed: None });
+        Ok(None)
+    }
+
+    /// The bytes `file` holds before this command writes it: None when it is not there; any
+    /// other failure to read it refuses the command (nothing was written yet), since a file
+    /// that cannot be read could not be put back.
+    fn before_write(&mut self, file: &str) -> Result<Option<Vec<u8>>, Failure> {
+        let root = self.dir()?.root().to_path_buf();
+        match std::fs::read(root.join(file)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(fail(FailureCode::Io, format!("{file} cannot be read now; nothing was saved."))),
+        }
+    }
+
+    /// What `file` holds now (None: it cannot be read or is not there).
+    fn read_plain(&mut self, file: &str) -> Option<Vec<u8>> {
+        let root = self.dir().ok()?.root().to_path_buf();
+        std::fs::read(root.join(file)).ok()
+    }
+
+    /// After a failed `QuickAdd`: each file this command wrote (`undo`: the file, what it held
+    /// before, what this command wrote) is put back, atomically as every write is (a file
+    /// that was not there is removed), but only while it still holds exactly what this command
+    /// wrote. A file another window wrote since is left as it is: the later write wins, and
+    /// what it holds of this command (if anything) is an unconfirmed template without its
+    /// key, which no agent can use. Then both files are read again. Returns what the user must
+    /// be told (empty: everything was put back).
+    fn put_back(&mut self, undo: Vec<Undo>) -> String {
+        let mut notes: Vec<String> = Vec::new();
+        let root = self.dir().ok().map(|d| d.root().to_path_buf());
+        for (file, before, ours) in undo {
+            let Some(ours) = ours else { continue };
+            let Some(root) = root.as_ref() else { continue };
+            if std::fs::read(root.join(file)).ok() != ours {
+                notes.push(format!("{file} was changed by another window meanwhile and was left as it is."));
+                continue;
+            }
+            let r = match before {
+                Some(b) => crate::vault_file::write_atomic(root, file, &b),
+                None => std::fs::remove_file(root.join(file)),
+            };
+            if let Err(e) = r {
+                log::warn!("vault: {file} could not be put back after a failed save: {}", e.kind());
+                notes.push(format!("{file} could not be put back: it holds the new connection, not confirmed and without its key."));
+            }
+        }
+        let _ = self.reload_connections();
+        let _ = self.reload_folders();
+        notes.join(" ")
+    }
+
     /// Every reference names an instance; else nothing changes (the first gone one is named).
     fn all_there(&self, refs: &[Reference]) -> Result<(), Failure> {
         match refs.iter().find(|r| self.conns.instance(r).is_none()) {
@@ -3211,7 +3545,9 @@ impl State {
         match copy {
             Some(Some(mut c)) => {
                 for r in refs {
-                    c.instances.remove(&r.to_string());
+                    // out of every grant's covered list too: the same reference added again is a
+                    // new instance
+                    c.remove_instance(&r.to_string());
                 }
                 self.remove_secrets_sealed(refs, Some(c))
             }
@@ -3322,6 +3658,11 @@ fn rename_in_copy(c: &mut Sealed, template: &str, project: Option<(&str, &str)>,
                 *g = n;
             }
         }
+        // a grant's covered list follows its pattern and its instances
+        f.covered = std::mem::take(&mut f.covered)
+            .into_iter()
+            .map(|(g, refs)| (renamed_pattern(&g, template, project, to_template).unwrap_or(g), refs.into_iter().map(renamed).collect()))
+            .collect();
     }
 }
 
@@ -3337,6 +3678,13 @@ impl State {
             take_recorded(c, &self.deferred);
         }
         copy
+    }
+
+    /// The open vault's copy has read grants whose covered list is not recorded yet (a copy
+    /// written by an earlier build, or by an older build since): `apply_deferred` records
+    /// them.
+    fn grants_to_record(&self) -> bool {
+        self.slot.read().unwrap_or_else(|e| e.into_inner()).vault.as_ref().and_then(|v| v.sealed()).is_some_and(Sealed::has_uncovered_grants)
     }
 
     /// The copy as `vault.bin` holds it, without the records still waiting for it (only the
@@ -3582,6 +3930,13 @@ impl State {
         if let Some(c) = &mut copy {
             take_recorded(c, &deferred);
         }
+        // The read grants of a copy written before this build get their covered
+        // list in this write: the instances sealed now (after the records above). Until it is
+        // written they cover nothing (`seal::effective`), so a failed write asks first.
+        let recording = copy.as_ref().is_some_and(Sealed::has_uncovered_grants);
+        if let Some(c) = &mut copy {
+            c.cover_old_grants();
+        }
         let ids: Vec<SecretId> = {
             let g = self.slot.read().unwrap_or_else(|e| e.into_inner());
             g.vault
@@ -3612,6 +3967,17 @@ impl State {
                 Ok(())
             }
             Err(e) => {
+                // told once per open, not at every command the disk keeps refusing it
+                if recording && !self.grants_told {
+                    self.grants_told = true;
+                    self.notices.push(format!("{GRANTS_NOT_RECORDED} {}", e.message));
+                    self.dirty = true;
+                }
+                if deferred.is_empty() && self.deferred.is_empty() {
+                    // only the grants' lists: tried again at the user's next command (and any
+                    // vault write records them: `seal::keep_covered`)
+                    return Err(fail(e.code, format!("{GRANTS_NOT_RECORDED} {}", e.message)));
+                }
                 // Kept whole, shown, and tried again before any other vault write.
                 let mut back = deferred;
                 back.append(&mut self.deferred);
@@ -3836,21 +4202,28 @@ impl State {
         let folder = call.folder.as_deref();
         // Every string the agent gave to the two read tools, before they run
         let strings: Vec<&str> = match &call.tool {
-            ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).collect(),
-            ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).collect(),
+            ToolCall::List(a) => [&a.template, &a.project, &a.environment, &a.query, &a.cursor].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
+            ToolCall::Describe(a) => [Some(&a.template), a.search.as_ref(), a.operation.as_ref(), a.cursor.as_ref()].into_iter().flatten().map(String::as_str).chain(a.headers.iter().flat_map(|(n, v)| [n.as_str(), v.as_str()])).collect(),
             ToolCall::Fetch(_) => Vec::new(),
         };
         if !strings.is_empty()
             && let Ok(engine) = self.engine()
-            && engine.holds_secret(None, &strings)
+            && engine.holds_secret_in(&basic_targets(&model, &folders, folder), None, &strings)
         {
             let tool = if matches!(call.tool, ToolCall::List(_)) { "list_connections" } else { "describe_connection" };
             let on: Vec<String> = folder.and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
             self.key_in_arguments(call, tool, &on);
             return Some(HubReply::of(Err(hub_tools::tool_error(ToolCode::SecretInRequest, crate::engine::SECRET_IN_REQUEST))));
         }
+        // the local address describes single connections only: a template on for the folder
+        // with more environments says why, as its `fetch` does (an off one is missing)
+        let multi = match &call.tool {
+            ToolCall::Describe(a) if a.single_only => model.template(&a.template).filter(|t| !model::is_single(t) && folder.is_some_and(|f| folders.is_on(f, &t.name))).map(|t| t.name.clone()),
+            _ => None,
+        };
         let answer = match &call.tool {
             ToolCall::List(a) => hub_tools::list(&model, &folders, folder, &self.facts(&copy), a),
+            ToolCall::Describe(_) if multi.is_some() => Err(hub_tools::tool_error(ToolCode::UnknownConnection, ONE_ENVIRONMENT_ONLY.replace("{name}", multi.as_deref().unwrap_or_default()))),
             ToolCall::Describe(a) => {
                 // The document of a template on for the folder only (no read for any other).
                 let on = folder.is_some_and(|f| folders.is_on(f, &a.template));
@@ -3939,8 +4312,26 @@ impl State {
         // (1. a spent turn was refused in `hub_call`, for every tool)
         // 2. The connection: a template on for the folder in the copy, and its instance.
         let unknown = || format!("{} is not a connection turned on for this folder.", shown(&a.connection));
+        // A stored key sent as the connection's name is a key in
+        // the request, before an answer could repeat it (the name only: a Plan chat's write is
+        // still refused first, whatever its other arguments hold).
+        if let Ok(engine) = self.engine()
+            && engine.holds_secret(None, &[a.connection.as_str()])
+        {
+            let on: Vec<String> = call.folder.as_deref().and_then(|f| folders.0.get(f)).map(|s| s.on.clone()).unwrap_or_default();
+            self.key_in_arguments(call, "fetch", &on);
+            return err(ToolCode::SecretInRequest, crate::engine::SECRET_IN_REQUEST.to_string());
+        }
         let Some(folder) = call.folder.as_deref() else { return err(ToolCode::UnknownConnection, unknown()) };
-        let Ok(r) = Reference::parse(&a.connection) else { return err(ToolCode::UnknownConnection, unknown()) };
+        // A one-segment name names a single connection only: never
+        // a guess among environments. A template on for the folder that has more says why; one
+        // that is off answers as a missing one.
+        let parsed = match model.template(&a.connection) {
+            Some(t) if model::is_single(t) => Reference::new(&t.name, None, &t.environments[0].name),
+            Some(t) if folders.is_on(folder, &t.name) && t.environments.len() >= 2 => return err(ToolCode::UnknownConnection, ONE_ENVIRONMENT_ONLY.replace("{name}", &t.name)),
+            _ => Reference::parse(&a.connection),
+        };
+        let Ok(r) = parsed else { return err(ToolCode::UnknownConnection, unknown()) };
         let (Some(t), Some(i)) = (model.template(&r.template), model.instance(&r)) else {
             return err(ToolCode::UnknownConnection, unknown());
         };
@@ -4005,7 +4396,7 @@ impl State {
             if self.cards.len() >= MAX_CARDS {
                 return err(ToolCode::RateLimited, TOO_MANY_WAITING.to_string());
             }
-            let facts = card_facts(id, &prepared, &r, t, a, &engine);
+            let facts = card_facts(id, &prepared, &r, t, a, &engine, seal::added_after_grant(copy, &self.folders, folder, &r));
             let credentials = credentials(&target);
             let waiting = Waiting { chat: call.chat.clone(), who: call.who.clone(), window: call.window, folder: folder.to_string(), reference: r, request: a.request.clone(), target, approved: prepared, credentials };
             self.cards.insert(id, waiting);
@@ -4024,7 +4415,7 @@ impl State {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_record = Box::new(CallRecord::of_entry(&engine.entry_of(&target, &request, &approved.path_and_query, &CallError::new(Code::Cancelled, CANCELLED)), approved.access == Access::Write));
-        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write, cancel_record });
+        self.fetches.insert(id, Running { cancel: cancel.clone(), call, chat, window, write: approved.access == Access::Write, dropped: approved.dropped.clone(), cancel_record });
         let ctx = CallContext { cancel: Some(cancel), ..ctx };
         let me = self.me.clone();
         let reference = approved.reference.clone();
@@ -4119,11 +4510,10 @@ impl State {
                 return err(ToolCode::Denied, NO_GRANT);
             }
             let mut c = copy;
-            let f = c.folders.entry(w.folder.clone()).or_default();
-            let added = !f.grants.contains(&pattern);
-            if added {
-                f.grants.push(pattern.clone());
-            }
+            let added = !c.folders.get(&w.folder).is_some_and(|f| f.grants.contains(&pattern));
+            // Given, or given again: it covers every instance it matches now, those added since
+            // it was first given included.
+            c.give_grant(&w.folder, &pattern);
             // The copy first: a grant only folders.json holds is never honoured anyway, and one
             // only the copy holds is off (effective needs both) and goes back out of it.
             if let Err(e) = self.write_copy(c) {
@@ -4144,6 +4534,7 @@ impl State {
                         v.edit_sealed(|s| {
                             if let Some(f) = s.folders.get_mut(&folder) {
                                 f.grants.retain(|g| *g != pattern);
+                                f.covered.remove(&pattern);
                                 if f.on.is_empty() && f.grants.is_empty() {
                                     s.folders.remove(&folder);
                                 }
@@ -4272,6 +4663,9 @@ fn discard_stamp(root: &Path) -> String {
 
 /// The deferred list did not reach `vault.bin`.
 const DEFERRED_FAILED: &str = "Changes made while the vault was locked are not written yet; Ferrum tries again before the next change:";
+/// The vault write that records which instances the read grants of a vault written before
+/// earlier build cover failed: until it is written, those reads ask on a card.
+pub const GRANTS_NOT_RECORDED: &str = "Reads you allowed for a folder before this version ask first until Ferrum records them in the vault; it tries again at your next action:";
 /// A vault with another id than the one this run had open.
 pub const ELSEWHERE: &str = "The vault was replaced by Start Over in another window. Unlock to use the new vault.";
 /// `vault.bin` disappeared while this run had it.
@@ -4453,6 +4847,31 @@ fn inside_dir(p: &Path, root: &Path) -> bool {
     }
     let (lp, lr) = (lexical(p), lexical(root));
     lp.starts_with(&lr) || real(p).starts_with(real(root))
+}
+
+/// `SetFolder`'s check of the folder key (and `QuickAdd`'s): a folder key turned on is one of
+/// the app's own forms (`model::folder_key_ok`); a switch that exists can always be turned off,
+/// whatever its key looks like.
+fn check_folder(folder: &str, on: bool) -> Result<(), Failure> {
+    if folder.is_empty() {
+        return Err(invalid("no folder"));
+    }
+    if on && (!model::folder_key_ok(folder) || folder.len() > model::MAX_FOLDER_TEXT) {
+        return Err(invalid("not a folder path"));
+    }
+    Ok(())
+}
+
+/// One switch in the sealed copy (an entry with nothing left goes).
+fn switch_in_copy(copy: &mut Sealed, folder: &str, template: &str, on: bool) {
+    let f = copy.folders.entry(folder.to_string()).or_default();
+    f.on.retain(|t| t != template);
+    if on {
+        f.on.push(template.to_string());
+    }
+    if f.on.is_empty() && f.grants.is_empty() {
+        copy.folders.remove(folder);
+    }
 }
 
 /// Move `from/...` (or `template/from/...`) in a folder grant pattern.
@@ -5026,14 +5445,7 @@ impl State {
     /// never refused for changed files; turning one on needs the template in the copy (or
     /// reviewed). Without a vault: `folders.json` only (unconfirmed).
     fn set_folder(&mut self, folder: &str, template: &str, on: bool, seen: Option<&str>) -> Result<Option<Outcome>, Failure> {
-        if folder.is_empty() {
-            return Err(invalid("no folder"));
-        }
-        // A folder key turned on is one of the app's own forms (`model::folder_key_ok`); a
-        // switch that exists can always be turned off, whatever its key looks like.
-        if on && (!model::folder_key_ok(folder) || folder.len() > model::MAX_FOLDER_TEXT) {
-            return Err(invalid("not a folder path"));
-        }
+        check_folder(folder, on)?;
         if on {
             self.template_or_gone(template)?;
         }
@@ -5077,14 +5489,7 @@ impl State {
         if creating {
             self.need_vault(true)?;
         }
-        let f = copy.folders.entry(folder.to_string()).or_default();
-        f.on.retain(|t| t != template);
-        if on {
-            f.on.push(template.to_string());
-        }
-        if f.on.is_empty() && f.grants.is_empty() {
-            copy.folders.remove(folder);
-        }
+        switch_in_copy(&mut copy, folder, template, on);
         if self.folders.is_on(folder, template) != on {
             let mut next = self.folders.clone();
             next.set_on(folder, template, on);
@@ -5221,7 +5626,7 @@ impl State {
         }
         check_template_name(to).map_err(invalid)?;
         if self.conns.template(to).is_some() {
-            return Err(invalid(format!("a template named '{to}' exists")));
+            return Err(invalid("a template with this name exists"));
         }
         self.writable()?;
         self.need_existing_vault()?;
@@ -5321,7 +5726,7 @@ impl State {
         }
         check_project_name(to).map_err(invalid)?;
         if self.conns.instances_of(template).any(|i| i.project.as_deref() == Some(to)) {
-            return Err(invalid(format!("{template} has a project '{to}' already")));
+            return Err(invalid(format!("{template} has a project of this name already")));
         }
         self.writable()?;
         self.need_existing_vault()?;
@@ -5405,6 +5810,23 @@ const MASK_BROKEN: &str = "the secrets could not be prepared for masking";
 const NOT_MASKABLE: &str = "the OpenAPI document holds a stored key Ferrum cannot mask; it was not attached";
 
 /// The template's name for a message: cleaned and bounded (it may be anything the app sent).
+/// The refusal of a document URL whose query looks like it holds a key.
+pub const DOCUMENT_QUERY_KEY: &str = "the document URL's query looks like it holds a key, and the URL is kept and shown as the document's source: use Choose File..., or fetch it with the keys of a connection";
+
+/// A document URL's query has a parameter named like a credential (`api_key`, `token`...) or
+/// a value shaped like a key (`model::looks_like_key`, decoded).
+fn query_holds_a_key(url: &str) -> bool {
+    const NAMES: [&str; 12] = ["key", "apikey", "api_key", "api-key", "token", "access_token", "auth", "secret", "client_secret", "password", "sig", "signature"];
+    let Some((_, q)) = url.split_once('?') else { return false };
+    let q = q.split('#').next().unwrap_or(q);
+    q.split('&').any(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_encoding::percent_decode_str(k).decode_utf8_lossy().to_ascii_lowercase();
+        let v = percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned();
+        NAMES.contains(&k.as_str()) || crate::model::looks_like_key(&v)
+    })
+}
+
 fn name_shown(template: &str) -> String {
     clean(template)
 }
@@ -5527,6 +5949,11 @@ impl State {
                 if masker.find(url.as_bytes()).is_some() || masker.find(decoded.as_bytes()).is_some() {
                     log::warn!("vault: an OpenAPI document URL for {template} carried a stored secret; refused");
                     return Err(invalid(crate::engine::DOCUMENT_SECRET));
+                }
+                // The URL is kept and shown as the document's source: a key in its query is
+                // refused, whatever its name or value (not stored yet).
+                if query_holds_a_key(&url) {
+                    return Err(invalid(DOCUMENT_QUERY_KEY));
                 }
                 let e = engine.clone();
                 engine.fetch_document(&url, creds, cancel.clone(), Box::new(move |r| {

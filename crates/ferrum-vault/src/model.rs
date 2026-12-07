@@ -64,10 +64,84 @@ fn lower_alnum(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }
 
+// No message of this module repeats what was typed into a name box
+// a key pasted into the wrong box is never shown back, logged or dumped. A
+// message says what is wrong and what a name may hold; a value is shown only when it is one
+// of a fixed set of words (`GET`, `env`).
+
+/// A byte of a template or environment name (`[a-z0-9-]`).
+pub fn env_name_byte(b: u8) -> bool {
+    lower_alnum(b) || b == b'-'
+}
+
+/// A byte of a field or variable name (`[a-z0-9_]`).
+pub fn field_name_byte(b: u8) -> bool {
+    lower_alnum(b) || b == b'_'
+}
+
+/// A byte of a project name (`[a-z0-9._-]`).
+pub fn project_name_byte(b: u8) -> bool {
+    lower_alnum(b) || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// A byte of a header name (`[A-Za-z0-9-]`).
+pub fn header_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+/// A byte of a query parameter name (`[A-Za-z0-9._-]`).
+pub fn query_param_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+/// At least this many bytes with one outside a name's alphabet is taken for a key.
+pub const KEY_LIKE_MIN: usize = 20;
+
+/// Prefixes of common API keys and tokens (compared in lower case; `AKIA` as written).
+const KEY_PREFIXES: [&str; 9] = ["sk-", "pk-", "sk_", "pk_", "ghp_", "github_pat_", "glpat-", "xox", "eyj"];
+
+/// The SHAPE of a key, whatever box it is in (the form fix): at least 24
+/// characters with more than 2 digits (32/40/64-character hex keys, base64 keys, UUIDs, JWTs,
+/// `ifk_test_...`), or a common key prefix (`sk-`, `sk_live_`, `ghp_`, `github_pat_`,
+/// `glpat-`, `xox`, a JWT's `eyJ`, AWS's `AKIA`). A name that a person types (`token`, `prod-eu-west-1`, `orders2024`) is short or has
+/// few digits; one that is refused costs a retype. Shared by every name box and the import's
+/// name cells (`import::looks_like_key`).
+pub fn looks_like_key(s: &str) -> bool {
+    let s = s.trim();
+    let lower = s.to_ascii_lowercase();
+    (s.chars().count() >= 24 && s.chars().filter(char::is_ascii_digit).count() > 2) || KEY_PREFIXES.iter().any(|p| lower.starts_with(p)) || s.starts_with("AKIA")
+}
+
+/// The text of a name box looks like a key pasted into the wrong box: by its shape
+/// ([`looks_like_key`], even when it is a valid name), or, refused as a name, it is longer
+/// than the box's limit (`max` bytes) or at least [`KEY_LIKE_MIN`] bytes with a byte outside
+/// the name's alphabet. Text with whitespace is a phrase, never a key (it gets the plain
+/// "not valid" sentence and is kept).
+pub fn looks_like_a_key(s: &str, max: usize, alphabet: fn(u8) -> bool) -> bool {
+    let s = s.trim();
+    if s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    looks_like_key(s) || s.len() > max || (s.len() >= KEY_LIKE_MIN && !s.bytes().all(alphabet))
+}
+
+/// What a name box says after it was emptied because its text looked like a key: `what` is
+/// the box ("the field's name"), `example` a name it could hold ("token").
+pub fn key_in_name_box(what: &str, example: &str) -> String {
+    format!("That looks like a key. This box is {what} (for example {example}). The key itself is entered when you add a connection (Add Instance...).")
+}
+
+/// A placeholder's name as a message may show it: `{name}` when it is a valid variable name
+/// that does not look like a key (so never a pasted key), else "a placeholder".
+pub fn placeholder_shown(name: &str) -> String {
+    if check_field_name(name).is_ok() && !looks_like_key(name) { format!("{{{name}}}") } else { "a placeholder".into() }
+}
+
 /// `[a-z][a-z0-9-]{0,31}`, not `ferrum` or `mcp`.
 pub fn check_template_name(s: &str) -> Result<(), ModelError> {
     check_env_like(s, "template")?;
     if RESERVED_TEMPLATE_NAMES.contains(&s) {
+        // (only `ferrum` or `mcp`: a fixed word, never what was typed otherwise)
         return err(format!("the name '{s}' is reserved"));
     }
     Ok(())
@@ -80,8 +154,8 @@ pub fn check_environment_name(s: &str) -> Result<(), ModelError> {
 
 fn check_env_like(s: &str, what: &str) -> Result<(), ModelError> {
     let b = s.as_bytes();
-    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() || !b.iter().all(|&c| lower_alnum(c) || c == b'-') {
-        return err(format!("'{s}' is not a valid {what} name (a-z, 0-9 and -, starting with a letter, at most 32)"));
+    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() || !b.iter().all(|&c| env_name_byte(c)) {
+        return err(format!("this {what} name is not valid: a-z, 0-9 and -, starting with a letter, at most 32"));
     }
     Ok(())
 }
@@ -89,8 +163,8 @@ fn check_env_like(s: &str, what: &str) -> Result<(), ModelError> {
 /// `[a-z0-9][a-z0-9._-]{0,63}` (so never `.` or `..`).
 pub fn check_project_name(s: &str) -> Result<(), ModelError> {
     let b = s.as_bytes();
-    if b.is_empty() || b.len() > 64 || !lower_alnum(b[0]) || !b.iter().all(|&c| lower_alnum(c) || matches!(c, b'.' | b'_' | b'-')) {
-        return err(format!("'{s}' is not a valid project name (a-z, 0-9, '.', '_' and -, starting with a letter or digit, at most 64)"));
+    if b.is_empty() || b.len() > 64 || !lower_alnum(b[0]) || !b.iter().all(|&c| project_name_byte(c)) {
+        return err("this project name is not valid: a-z, 0-9, '.', '_' and -, starting with a letter or digit, at most 64");
     }
     Ok(())
 }
@@ -98,8 +172,8 @@ pub fn check_project_name(s: &str) -> Result<(), ModelError> {
 /// A secret or plain auth field name, and a variable name: `[a-z][a-z0-9_]{0,31}`.
 pub fn check_field_name(s: &str) -> Result<(), ModelError> {
     let b = s.as_bytes();
-    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() || !b.iter().all(|&c| lower_alnum(c) || c == b'_') {
-        return err(format!("'{s}' is not a valid field name (a-z, 0-9 and _, starting with a letter, at most 32)"));
+    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() || !b.iter().all(|&c| field_name_byte(c)) {
+        return err("this field name is not valid: a-z, 0-9 and _, starting with a letter, at most 32");
     }
     Ok(())
 }
@@ -108,6 +182,117 @@ pub fn check_field_name(s: &str) -> Result<(), ModelError> {
 /// ("big-catalog-2"): trimmed, lower case, spaces and `_` to `-`.
 pub fn normalise_name(s: &str) -> String {
     s.trim().chars().map(|c| if c == ' ' || c == '_' { '-' } else { c.to_ascii_lowercase() }).collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// Quick keys
+
+/// Names a quick key may not have (the local address's own words).
+pub const RESERVED_QUICK_NAMES: [&str; 1] = ["vault"];
+
+/// A quick key's name or address that has a key's shape (the form fix's sentence).
+pub const KEY_SHAPED: &str = "That looks like a key.";
+
+/// A quick key's reserved name.
+pub const QUICK_RESERVED: &str = "That name is used by Ferrum.";
+
+/// An address whose path holds a key's shape.
+pub const ADDRESS_PATH_KEY: &str = "This address holds a key in its path. Ferrum cannot keep that path; type the address without it.";
+
+/// A Basic template with an empty password field name (the key sent as the user name,
+/// `curl -u <key>:`) whose user name is not a secret: it would hold no key at all.
+pub const BASIC_NEEDS_A_SECRET: &str = "A Basic connection with no password sends the key as the user name: the user name must be secret.";
+
+/// A quick key's template has one environment and no projects.
+pub const QUICK_NOT_SINGLE: &str = "A key added this way is one connection: one environment, no projects.";
+
+/// The name typed in Add key as the form shows it: lower case, spaces and `_` to `-`; no
+/// other change (the template name rule then judges it).
+pub fn quick_name(typed: &str) -> String {
+    typed.chars().flat_map(|c| if c == ' ' || c == '_' { vec!['-'] } else { c.to_lowercase().collect() }).collect()
+}
+
+/// A single connection: a template without projects that has exactly one environment
+/// (derived, never stored).
+pub fn is_single(t: &Template) -> bool {
+    !t.has_projects && t.environments.len() == 1
+}
+
+/// A quick key's name: a key's shape first (the name box's rule; the text is never repeated),
+/// then Ferrum's own words, then the template name rule. The sentences are fixed.
+pub fn check_quick_name(name: &str) -> Result<(), String> {
+    if looks_like_a_key(name, 32, env_name_byte) {
+        return Err(KEY_SHAPED.into());
+    }
+    if RESERVED_QUICK_NAMES.contains(&name) {
+        return Err(QUICK_RESERVED.into());
+    }
+    check_template_name(name).map_err(|e| e.0)
+}
+
+/// A quick key's address: a key's shape typed alone, then the base URL rule as the
+/// engine applies it (no user name or password, no query or fragment, no `.` or `..`, https
+/// unless loopback), then a host label or any path segment (or `name=value` part of one) with
+/// a key's shape.
+/// The sentences are fixed: the text is never repeated (it may hold a key).
+pub fn check_quick_address(url: &str, allow_http: bool) -> Result<(), String> {
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") && looks_like_a_key(url, 2048, |b| b.is_ascii_graphic()) {
+        return Err(KEY_SHAPED.into());
+    }
+    let base = crate::engine::url::parse_base(url, allow_http).map_err(|e| e.reason().to_string())?;
+    if base.host().split('.').any(looks_like_key) {
+        return Err(KEY_SHAPED.into());
+    }
+    let keyed = base.prefix().split('/').any(|seg| looks_like_key(seg) || seg.split([';', '=', ',', '&']).any(looks_like_key));
+    if keyed {
+        return Err(ADDRESS_PATH_KEY.into());
+    }
+    Ok(())
+}
+
+/// A quick key's plain value (the Basic user name), written unsealed where agents can read
+/// it: a key's shape is refused with a fixed sentence.
+pub fn check_quick_user(name: &str) -> Result<(), String> {
+    if looks_like_key(name) { Err(KEY_SHAPED.into()) } else { Ok(()) }
+}
+
+/// The template a quick key is: no projects, one environment
+/// `default`
+/// methods GET HEAD POST PUT PATCH, limits 5 per second, 4 at once, 30 s, no test
+/// request, https only. The errors are fixed sentences.
+pub fn quick_template(name: &str, base_url: &str, auth: Auth, reads_allow: bool) -> Result<Template, String> {
+    check_quick_name(name)?;
+    check_quick_address(base_url, false)?;
+    let mut env = Environment::new("default");
+    env.reads = if reads_allow { Reads::Allow } else { Reads::Ask };
+    let t = Template {
+        name: name.to_string(),
+        description: String::new(),
+        base_url: base_url.to_string(),
+        has_projects: false,
+        environments: vec![env],
+        auth,
+        extra_secret_headers: Vec::new(),
+        methods: d_methods(),
+        read_posts: Vec::new(),
+        fixed_headers: BTreeMap::new(),
+        agent_headers: Vec::new(),
+        test: None,
+        limits: Limits::default(),
+        notes: String::new(),
+        openapi: None,
+        allow_http: false,
+        allow_encoded_slash: false,
+        ca_file: None,
+        log_bodies: false,
+        log_query_values: false,
+        allow_in_routines: false,
+        vars: Vec::new(),
+        extra: Map::new(),
+    };
+    t.validate().map_err(|e| e.0)?;
+    Ok(t)
 }
 
 /// Header names a template may never set.
@@ -125,15 +310,15 @@ fn header_forbidden_for_agent(name: &str) -> bool {
 
 /// `[A-Za-z0-9-]{1,64}`.
 pub fn check_header_name(s: &str) -> Result<(), ModelError> {
-    if s.is_empty() || s.len() > 64 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return err(format!("'{s}' is not a valid header name"));
+    if s.is_empty() || s.len() > 64 || !s.bytes().all(header_name_byte) {
+        return err("this header name is not valid: A-Z, a-z, 0-9 and -, at most 64");
     }
     Ok(())
 }
 
-fn check_header_value(name: &str, v: &str) -> Result<(), ModelError> {
+fn check_header_value(v: &str) -> Result<(), ModelError> {
     if v.len() > 1024 || !v.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-        return err(format!("the value of header {name} must be visible ASCII, at most 1024 bytes"));
+        return err("a header's value (or its prefix) must be visible ASCII, at most 1024 bytes");
     }
     Ok(())
 }
@@ -165,7 +350,7 @@ impl Reference {
         match parts.as_slice() {
             [t, e] => Reference::new(t, None, e),
             [t, p, e] => Reference::new(t, Some(p), e),
-            _ => err(format!("'{s}' is not a connection name (template/project/environment)")),
+            _ => err("this is not a connection name (template/project/environment)"),
         }
     }
 }
@@ -237,7 +422,9 @@ pub enum Auth {
         token: String,
     },
     /// `Authorization: Basic <base64(username ":" password)>`. With `username_is_secret:
-    /// false` the user name is a plain per-instance value ([`Instance::plain`]).
+    /// false` the user name is a plain per-instance value ([`Instance::plain`]). An empty
+    /// `password` (field name) with a secret user name: no password is stored and the empty
+    /// one is sent, so the user name is the one key (`curl -u <key>:`).
     Basic {
         #[serde(default = "d_username")]
         username: String,
@@ -296,7 +483,7 @@ fn parse_expect(s: &str) -> Result<Vec<(u16, u16)>, ModelError> {
         let p = |x: &str| x.trim().parse::<u16>().ok().filter(|v| (100..=599).contains(v));
         match (p(a), p(b)) {
             (Some(a), Some(b)) if a <= b => out.push((a, b)),
-            _ => return err(format!("'{s}' is not a list of statuses (like 200-299)")),
+            _ => return err("the expected statuses are not a list of statuses (like 200-299)"),
         }
     }
     Ok(out)
@@ -404,28 +591,28 @@ pub struct Template {
 fn check_base_url_shape(url: &str, allowed: &[&str]) -> Result<(), ModelError> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
     let Some(rest) = rest else {
-        return err(format!("the base URL '{url}' must start with https://"));
+        return err("the base URL must start with https://");
     };
     if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return err("the base URL contains spaces or control characters");
     }
     let host = rest.split('/').next().unwrap_or("");
     if host.is_empty() {
-        return err(format!("the base URL '{url}' has no host"));
+        return err("the base URL has no host");
     }
     let mut s = url;
     while let Some(i) = s.find('{') {
         let Some(j) = s[i..].find('}') else {
-            return err(format!("the base URL '{url}' has an unclosed {{"));
+            return err("the base URL has an unclosed {");
         };
         let name = &s[i + 1..i + j];
         if !allowed.contains(&name) {
-            return err(format!("the base URL uses {{{name}}}, which is not a placeholder of this template"));
+            return err(format!("the base URL uses {}, which is not a placeholder of this template", placeholder_shown(name)));
         }
         s = &s[i + j + 1..];
     }
     if s.contains('}') {
-        return err(format!("the base URL '{url}' has a stray }}"));
+        return err("the base URL has a stray }");
     }
     Ok(())
 }
@@ -435,7 +622,7 @@ fn check_path_pattern(p: &str) -> Result<(), ModelError> {
     let ok = p.starts_with('/')
         && p.len() <= 2048
         && p[1..].split('/').all(|seg| !seg.is_empty() && seg != "." && seg != ".." && seg.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'#' | b'\\')));
-    if ok { Ok(()) } else { err(format!("'{p}' is not a path pattern (like /api/search or /api/*/search)")) }
+    if ok { Ok(()) } else { err("a POST path is not a path pattern (like /api/search or /api/*/search)") }
 }
 
 impl Template {
@@ -444,11 +631,13 @@ impl Template {
         let mut v: Vec<&str> = match &self.auth {
             Auth::Bearer { token } => vec![token],
             Auth::Basic { username, password, username_is_secret } => {
-                if *username_is_secret {
-                    vec![username, password]
-                } else {
-                    vec![password]
+                let mut v = if *username_is_secret { vec![username.as_str()] } else { Vec::new() };
+                // an empty password field name: no password is stored (the key sent as the
+                // user name, `curl -u <key>:`)
+                if !password.is_empty() {
+                    v.push(password);
                 }
+                v
             }
             Auth::Header { value, .. } | Auth::Query { value, .. } => vec![value],
             Auth::None => vec![],
@@ -469,7 +658,7 @@ impl Template {
     /// Every auth field, secret or plain, in the scheme's order (user name before password).
     pub fn auth_fields(&self) -> Vec<&str> {
         let mut v: Vec<&str> = match &self.auth {
-            Auth::Basic { username, password, .. } => vec![username, password],
+            Auth::Basic { username, password, .. } => [username.as_str(), password.as_str()].into_iter().filter(|f| !f.is_empty()).collect(),
             _ => return self.secret_fields(),
         };
         v.extend(self.extra_secret_headers.iter().map(|h| h.field.as_str()));
@@ -520,6 +709,7 @@ impl Template {
         for v in &self.vars {
             check_field_name(v).map_err(|e| ModelError(format!("variable: {e}")))?;
             if v == "env" || v == "project" {
+                // (one of the two words: never other text)
                 return err(format!("'{v}' is a reserved placeholder name"));
             }
         }
@@ -534,7 +724,7 @@ impl Template {
         for (i, e) in self.environments.iter().enumerate() {
             check_environment_name(&e.name)?;
             if self.environments[..i].iter().any(|o| o.name == e.name) {
-                return err(format!("the environment '{}' is listed twice", e.name));
+                return err("an environment name is listed twice");
             }
             if let Some(u) = &e.base_url {
                 check_base_url_shape(u, &ph)?;
@@ -546,7 +736,7 @@ impl Template {
         for (i, f) in fields.iter().enumerate() {
             check_field_name(f)?;
             if fields[..i].contains(f) {
-                return err(format!("the field '{f}' is used twice"));
+                return err("a field name is used twice");
             }
         }
         if self.extra_secret_headers.len() > MAX_EXTRA_SECRET_HEADERS {
@@ -554,28 +744,33 @@ impl Template {
         }
         let mut secret_headers: Vec<&str> = self.extra_secret_headers.iter().map(|h| h.header.as_str()).collect();
         match &self.auth {
+            // no password and a plain user name: nothing of it would be a key
+            Auth::Basic { password, username_is_secret: false, .. } if password.is_empty() => {
+                return err(BASIC_NEEDS_A_SECRET);
+            }
             Auth::Header { header, prefix, .. } => {
                 secret_headers.push(header);
                 if let Some(p) = prefix {
-                    check_header_value(header, p)?;
+                    check_header_value(p)?;
                 }
             }
-            Auth::Query { param, .. } if param.is_empty() || param.len() > 64 || !param.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) => {
-                return err(format!("'{param}' is not a valid query parameter name"));
+            Auth::Query { param, .. } if param.is_empty() || param.len() > 64 || !param.bytes().all(query_param_byte) => {
+                return err("this query parameter name is not valid: A-Z, a-z, 0-9, '-', '_' and '.', at most 64");
             }
             _ => {}
         }
         for h in &secret_headers {
             check_header_name(h)?;
             if header_forbidden_for_template(h) {
-                return err(format!("the header {h} cannot carry a key"));
+                return err("this header cannot carry a key (Host, Content-Length, Transfer-Encoding, Connection, Cookie and Proxy-* are refused)");
             }
         }
         for (i, m) in self.methods.iter().enumerate() {
             if !METHODS.contains(&m.as_str()) {
-                return err(format!("'{m}' is not a method Ferrum sends (GET, HEAD, POST, PUT, PATCH, DELETE)"));
+                return err("a method is not one Ferrum sends (GET, HEAD, POST, PUT, PATCH, DELETE)");
             }
             if self.methods[..i].contains(m) {
+                // (one of METHODS: a fixed word)
                 return err(format!("the method {m} is listed twice"));
             }
         }
@@ -585,14 +780,14 @@ impl Template {
         for (k, v) in &self.fixed_headers {
             check_header_name(k)?;
             if header_forbidden_for_template(k) || k.eq_ignore_ascii_case("authorization") {
-                return err(format!("the header {k} cannot be a fixed header"));
+                return err("this header cannot be a fixed header (Host, Content-Length, Transfer-Encoding, Connection, Cookie, Proxy-* and Authorization are refused)");
             }
-            check_header_value(k, v)?;
+            check_header_value(v)?;
         }
         for h in &self.agent_headers {
             check_header_name(h)?;
             if header_forbidden_for_agent(h) || secret_headers.iter().any(|s| s.eq_ignore_ascii_case(h)) {
-                return err(format!("the agent may not set the header {h}"));
+                return err("the agent may not set one of these headers (a header that carries a key, Authorization, Forwarded, X-Forwarded-*, Host, Content-Length, Transfer-Encoding, Connection, Cookie, Proxy-*)");
             }
         }
         if let Some(t) = &self.test {
@@ -642,12 +837,12 @@ impl Template {
                 _ => None,
             };
             let Some(value) = value else {
-                return err(format!("the base URL needs a value for {{{name}}}"));
+                return err(format!("the base URL needs a value for {}", placeholder_shown(name)));
             };
             let b = value.as_bytes();
             let ok = !b.is_empty() && b.len() <= 63 && lower_alnum(b[0]) && b.iter().all(|&c| lower_alnum(c) || c == b'.' || c == b'-');
             if !ok || value.contains("..") {
-                return err(format!("the value '{value}' for {{{name}}} cannot go into a URL (a-z, 0-9, '.' and -)"));
+                return err(format!("the value for {} cannot go into a URL (a-z, 0-9, '.' and -, at most 63)", placeholder_shown(name)));
             }
             out.push_str(value);
             s = &s[i + j + 1..];
@@ -805,7 +1000,7 @@ impl Connections {
     pub fn add_template(&mut self, t: Template) -> Result<(), ModelError> {
         t.validate()?;
         if self.template(&t.name).is_some() {
-            return err(format!("a template named '{}' exists", t.name));
+            return err("a template with this name exists");
         }
         if self.templates.len() >= MAX_TEMPLATES {
             return err(format!("at most {MAX_TEMPLATES} templates"));
@@ -878,7 +1073,7 @@ impl Connections {
         let t = self.check_reference(&r)?;
         for k in inst.vars.keys() {
             if !t.vars.contains(k) {
-                return err(format!("{r}: the template has no variable '{k}'"));
+                return err(format!("{r}: the template has no such variable"));
             }
         }
         if let Some(u) = &inst.base_url {
@@ -1098,5 +1293,190 @@ impl Folders {
             f.on.retain(|t| t != template);
             f.reads.retain(|p, _| p.split('/').next() != Some(template));
         }
+    }
+}
+
+#[cfg(test)]
+mod no_echo_tests {
+    //! No message of this module repeats what was typed. The
+    //! leak oracle is `zq7canary`.
+
+    use super::*;
+
+    const CANARY: &str = "zq7canary";
+
+    fn base() -> Template {
+        serde_json::from_value(serde_json::json!({
+            "name": "orders", "description": "", "base_url": "https://orders.example/{env}",
+            "has_projects": false, "environments": [{"name": "stage", "protected": false, "reads": "ask", "base_url": null}],
+            "auth": {"scheme": "bearer", "token": "token"}, "methods": ["GET"], "read_posts": [], "fixed_headers": {},
+            "agent_headers": [], "test": null, "limits": {"per_second": 5, "concurrent": 4, "timeout_secs": 30}, "notes": "",
+            "openapi": null, "allow_http": false, "allow_encoded_slash": false, "ca_file": null, "log_bodies": false,
+            "log_query_values": false, "allow_in_routines": false, "vars": ["region"]
+        }))
+        .unwrap()
+    }
+
+    fn with(part: impl FnOnce(&mut Template)) -> Result<(), ModelError> {
+        let mut t = base();
+        part(&mut t);
+        t.validate()
+    }
+
+    /// A key as it would be pasted: long, upper case, `+`, `/`, `=`.
+    fn pasted() -> String {
+        format!("ifk_test_{CANARY}AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdEfGhIjKl==")
+    }
+
+    #[test]
+    fn no_validator_message_repeats_the_typed_value() {
+        let p = pasted();
+        let s = format!("{CANARY}-x");
+        let cases: Vec<(&str, Result<(), ModelError>)> = vec![
+            ("template name", check_template_name(&p)),
+            ("environment name", check_environment_name(&p)),
+            ("project name", check_project_name(&p)),
+            ("field name", check_field_name(&p)),
+            ("short field name", check_field_name(&format!("My {CANARY}"))),
+            ("header name", check_header_name(&p)),
+            ("connection name", Reference::parse(CANARY).map(drop)),
+            ("reference", Reference::new(&p, None, "stage").map(drop)),
+            ("the template's name", with(|t| t.name = p.clone())),
+            ("variable", with(|t| t.vars = vec![p.clone()])),
+            ("base URL scheme", with(|t| t.base_url = format!("ftp://{CANARY}.example"))),
+            ("base URL host", with(|t| t.base_url = format!("https:///{CANARY}"))),
+            ("base URL unclosed", with(|t| t.base_url = format!("https://{CANARY}.example/{{env"))),
+            ("base URL stray", with(|t| t.base_url = format!("https://{CANARY}.example/}}"))),
+            ("base URL placeholder", with(|t| t.base_url = format!("https://x.example/{{{p}}}"))),
+            ("environment base URL", with(|t| t.environments[0].base_url = Some(format!("http:/{CANARY}")))),
+            ("environment", with(|t| t.environments[0].name = p.clone())),
+            ("environment twice", with(|t| t.environments = vec![Environment::new(CANARY), Environment::new(CANARY)])),
+            ("token field", with(|t| t.auth = Auth::Bearer { token: p.clone() })),
+            ("value field", with(|t| t.auth = Auth::Header { header: "X-Key".into(), prefix: None, value: p.clone() })),
+            ("header", with(|t| t.auth = Auth::Header { header: p.clone(), prefix: None, value: "value".into() })),
+            ("header with a prefix", with(|t| t.auth = Auth::Header { header: s.clone(), prefix: Some("\u{1}".into()), value: "value".into() })),
+            ("a key's header", with(|t| t.auth = Auth::Header { header: format!("Proxy-{CANARY}"), prefix: None, value: "value".into() })),
+            ("query parameter", with(|t| t.auth = Auth::Query { param: p.clone(), value: "value".into() })),
+            ("query value field", with(|t| t.auth = Auth::Query { param: "api_key".into(), value: p.clone() })),
+            ("basic user name field", with(|t| t.auth = Auth::Basic { username: p.clone(), password: "password".into(), username_is_secret: true })),
+            ("basic password field", with(|t| t.auth = Auth::Basic { username: "username".into(), password: p.clone(), username_is_secret: true })),
+            ("a field twice", with(|t| t.auth = Auth::Basic { username: CANARY.into(), password: CANARY.into(), username_is_secret: true })),
+            ("extra secret header", with(|t| t.extra_secret_headers = vec![ExtraSecretHeader { header: p.clone(), field: "org".into() }])),
+            ("extra secret field", with(|t| t.extra_secret_headers = vec![ExtraSecretHeader { header: "X-Org".into(), field: p.clone() }])),
+            ("method", with(|t| t.methods = vec![CANARY.into()])),
+            ("POST path", with(|t| t.read_posts = vec![format!("/{CANARY}?x")])),
+            ("fixed header name", with(|t| drop(t.fixed_headers.insert(p.clone(), "v".into())))),
+            ("fixed header refused", with(|t| drop(t.fixed_headers.insert(format!("Proxy-{CANARY}"), "v".into())))),
+            ("fixed header value", with(|t| drop(t.fixed_headers.insert(s.clone(), "\u{1}".into())))),
+            ("agent header", with(|t| t.agent_headers = vec![format!("Proxy-{CANARY}")])),
+            ("agent header name", with(|t| t.agent_headers = vec![p.clone()])),
+            ("test path", with(|t| t.test = Some(TestRequest { method: "GET".into(), path: CANARY.to_string(), expect: "200".into() }))),
+            ("test statuses", with(|t| t.test = Some(TestRequest { method: "GET".into(), path: "/".into(), expect: CANARY.into() }))),
+        ];
+        let mut leaks = Vec::new();
+        for (what, r) in cases {
+            let m = r.expect_err(what).0;
+            if m.contains(CANARY) || m.contains("AbCdEf") {
+                leaks.push(format!("{what}: {m}"));
+            }
+        }
+        assert!(leaks.is_empty(), "{} messages repeat the value:\n{}", leaks.len(), leaks.join("\n"));
+    }
+
+    #[test]
+    fn connections_and_instances_do_not_repeat_the_typed_value() {
+        let mut c = Connections::default();
+        let mut t = base();
+        t.name = CANARY.into();
+        c.add_template(t.clone()).unwrap();
+        let m = c.add_template(t).unwrap_err().0;
+        assert!(!m.contains(CANARY), "a name taken: {m}");
+        let r = Reference::new("zz", None, "stage").unwrap();
+        let mut c = Connections::default();
+        let mut t = base();
+        t.name = "zz".into();
+        c.add_template(t.clone()).unwrap();
+        let mut i = Instance::new(&r);
+        i.vars.insert(format!("{CANARY}_x"), "v".into());
+        let m = c.upsert_instance(i).unwrap_err().0;
+        assert!(!m.contains(CANARY), "an unknown variable: {m}");
+        // a variable's value that cannot go into a URL
+        t.base_url = "https://{region}.example".into();
+        let mut i = Instance::new(&r);
+        i.vars.insert("region".into(), format!("{CANARY}_ABC"));
+        let m = t.effective_base_url(&i).unwrap_err().0;
+        assert!(!m.contains(CANARY), "a variable's value: {m}");
+        assert!(m.contains("{region}"), "a valid placeholder name is said: {m}");
+    }
+
+    #[test]
+    fn a_key_in_a_name_box_is_told_from_a_mistyped_name() {
+        let p = pasted();
+        // a pasted key: too long for the box, or long with a byte outside the name's alphabet
+        assert!(looks_like_a_key(&p, 32, field_name_byte));
+        assert!(looks_like_a_key(&"a".repeat(33), 32, field_name_byte), "over the limit");
+        assert!(looks_like_a_key("sk_live_ABCDEFGHIJKLMN", 32, field_name_byte), "20 bytes with upper case");
+        assert!(looks_like_a_key(&p, 64, header_name_byte));
+        assert!(looks_like_a_key(&p, 64, query_param_byte));
+        assert!(looks_like_a_key(&p, 32, env_name_byte));
+        // a name the user can fix: short, or long but only the name's bytes
+        for s in ["My Token", "token", "API Key", "x-api-key", "public_key secret", "a_b_c_d_e_f_g_h_i_j_k_l"] {
+            assert!(!looks_like_a_key(s, 32, field_name_byte), "{s:?}");
+        }
+        assert!(!looks_like_a_key("X-Api-Key-With-A-Long-Name", 64, header_name_byte));
+        // exactly at the bound: 19 bytes with a byte outside the alphabet is a name
+        assert!(!looks_like_a_key("abcdefghi.jklmnopqr", 32, field_name_byte)); // (a phrase with a space is never a key; was "abcdefghi jklmnopqr")
+        assert!(looks_like_a_key("abcdefghi.jklmnopqrs", 32, field_name_byte)); // (a phrase with a space is never a key; was "abcdefghi jklmnopqrs")
+        assert!(!looks_like_a_key("abcdefghi jklmnopqrs", 32, field_name_byte), "a phrase");
+        assert_eq!(
+            key_in_name_box("the field's name", "token"),
+            "That looks like a key. This box is the field's name (for example token). The key itself is entered when you add a connection (Add Instance...)."
+        );
+    }
+
+    /// Real key shapes are refused in every name box, valid names or not; the
+    /// names people type pass.
+    #[test]
+    fn key_shapes_are_refused_in_every_name_box() {
+        let keys = [
+            "0f3a9c2e7b5d4f1a8c6e2b9d7a4f1c3e",                         // hex 32 (a valid field name)
+            "d41d8cd98f00b204e9800998ecf8427e",                         // hex 32, starting a-f
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",                 // hex 40
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", // hex 64
+            "q8w7e6r5t4y3u2i1o0p9a8s7d6f5g4h3",                         // lower-case alphanumeric (a valid project)
+            "YWJjZGVmMTIzNDU2Nzg5MGFiY2RlZg==",                         // base64-ish
+            "sk_live_51HqZ2bExampleKey00001",                           // Stripe
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",                 // GitHub
+            "ifk_test_zq7canaryQ2xV9pLmN4tR8sWkY1zB6cH3dF7gJ0aE5uI",     // the incident's shape
+            "AKIAIOSFODNN7EXAMPLE",                                     // AWS
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",    // a JWT
+            "123e4567-e89b-12d3-a456-426614174000",                     // a UUID
+        ];
+        // (box, limit, alphabet)
+        type NameBox = (&'static str, usize, fn(u8) -> bool);
+        let boxes: [NameBox; 7] = [
+            ("field name", 32, field_name_byte),
+            ("variable name", 32, field_name_byte),
+            ("template name", 32, env_name_byte),
+            ("environment name", 32, env_name_byte),
+            ("project name", 64, project_name_byte),
+            ("header name", 64, header_name_byte),
+            ("query parameter name", 64, query_param_byte),
+        ];
+        for (what, max, alphabet) in boxes {
+            for k in keys {
+                assert!(looks_like_a_key(k, max, alphabet), "{what}: {k}");
+            }
+            for name in ["token", "api_key", "stage", "prod-eu-west-1", "catalog", "x-api-key", "X-API-Key", "orders2024", "public_key"] {
+                assert!(!looks_like_a_key(name, max, alphabet), "{what}: {name}");
+            }
+            if alphabet(b'-') {
+                assert!(!looks_like_a_key("catalog-north-east-2026", max, alphabet), "{what}");
+            }
+            // a phrase is not a key: it gets the plain sentence and is kept
+            assert!(!looks_like_a_key("Customer Orders Service And More Words", max, alphabet), "{what}");
+        }
+        assert_eq!(placeholder_shown(keys[0]), "a placeholder", "a valid name shaped like a key is not shown");
+        assert_eq!(placeholder_shown("region"), "{region}");
     }
 }

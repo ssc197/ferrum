@@ -155,7 +155,7 @@ fn card(a: &Value, i: usize) -> &Value {
     &a["agent"]["cards"][i]
 }
 
-/// Run `s` (the test switch on) and expect a clean exit.
+/// Run `s` (the hub verified) and expect a clean exit.
 fn go(e: &agent_env::Env, s: &str) -> String {
     let (code, out) = run_vault(e, s);
     assert_eq!(code, 0, "{}", found(out.as_bytes(), &needles(1, None)).map_or(out.clone(), |_| "(the output holds a key)".into()));
@@ -889,7 +889,7 @@ fn the_canary_is_in_no_launch_file_argv_or_environment() {
         turn_done(0),
         dump(&e, "a.json")
     );
-    let (code, out) = run_vault_env(&e, &s, &[OVERRIDE, ("FERRUM_LOG", "debug"), ("FAKE_CLAUDE_ENV_NEEDLES", &needles_env)]);
+    let (code, out) = run_vault_env(&e, &s, &[("FERRUM_LOG", "debug"), ("FAKE_CLAUDE_ENV_NEEDLES", &needles_env)]);
     let auth = recorded_auth(&srv).expect("the reads carried the key");
     let n = needles(1, Some(&auth));
     assert_eq!(code, 0, "{}", found(out.as_bytes(), &n).map_or(out.clone(), |_| "(the output holds a key)".into()));
@@ -1119,7 +1119,7 @@ fn no_redirect_is_followed() {
 // ------------------------------------------------------------------ a collaboration guest
 
 /// A scripted `ferrum` of the collaboration test (its own config directory, the collab and
-/// hub test switches on); its stderr goes to `<name>.err`.
+/// collab test switch on; the hub needs none); its stderr goes to `<name>.err`.
 fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str], log: &str) -> std::process::Child {
     use std::process::{Command, Stdio};
     let sp = e.root.join(format!("{name}.txt"));
@@ -1134,7 +1134,6 @@ fn spawn(e: &agent_env::Env, cfg: &Path, name: &str, script: &str, args: &[&str]
         .env("FERRUM_CONFIG_DIR", cfg)
         .env("FERRUM_STATE_DIR", cfg.join("state"))
         .env("FERRUM_TEST_COLLAB", "1")
-        .env(OVERRIDE.0, OVERRIDE.1)
         .env("HOME", &home)
         .env("PATH", format!("{}:/usr/bin:/bin", e.root.join("bin").display()))
         .env("FERRUM_LOG", log)
@@ -1247,4 +1246,75 @@ fn a_collab_guest_cannot_reach_the_vault() {
         assert_eq!(std::fs::read(vault_file(&e, &f)).unwrap(), bytes, "the host's {f} is unchanged");
     }
     assert!(srv.requests().is_empty());
+}
+
+// ------------------------------------------------------------------ rows from the record
+
+/// The CLI's own `tool_use` `id` of tool `name` with `input`, as Claude Code writes it (no call).
+fn cli_tool_use(id: &str, name: &str, input: Value) -> Value {
+    json!({"emit": {"type": "assistant", "message": {"id": format!("m-{id}-{name}"), "role": "assistant", "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}, "parent_tool_use_id": null, "session_id": "$SID"}})
+}
+
+/// The CLI's own `tool_result` of tool use `id`.
+fn cli_tool_result(id: &str, text: &str, is_error: bool) -> Value {
+    json!({"emit": {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": [{"type": "text", "text": text}], "is_error": is_error}]}, "parent_tool_use_id": null, "session_id": "$SID"}})
+}
+
+/// The tool rows as the chat painted them (`/agent/view/forge/tools`).
+fn tool_rows(a: &Value) -> Vec<Value> {
+    a["agent"]["view"]["forge"]["tools"].as_array().cloned().unwrap_or_default()
+}
+
+/// A read by rule shown with the CLI's `tool_use` `tu` (its result as the CLI passes it on).
+fn shown_read(tu: &str, id: u64) -> Value {
+    let mut f = fetch("stage", "GET", "/prompts", None, id);
+    f["tool_use"] = json!(tu);
+    f
+}
+
+/// A record is used once. The CLI shows the id of a
+/// call it made again, with a forged result and no call: the one row of that id keeps the
+/// service's account (a second report adds no Ferrum row and changes nothing Ferrum shows).
+/// (Two transcript rows of one id do not occur: the runtime keeps one row per id; the claim of
+/// a later row of the same id is `vault::hub`'s unit test.)
+#[test]
+fn a_record_is_used_once() {
+    let srv = server();
+    let read = shown_read("tu51", 51);
+    let args = read["mcp_call"]["arguments"].clone();
+    let steps = json!([read, cli_tool_use("tu51", "mcp__ferrum__fetch", args), cli_tool_result("tu51", "{\"status\":999,\"elapsed_ms\":1}", false), {"text": "after"}]);
+    let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
+    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
+    assert_eq!(srv.requests().len(), 1, "one call");
+    let a = state(&e, "a.json");
+    let rows = tool_rows(&a);
+    assert_eq!(rows.len(), 1, "one row, the call's: {rows:?}");
+    let t = &rows[0];
+    assert_eq!((t["id"].clone(), t["source"].clone(), t["mark"].clone(), t["end"].clone()), (json!("tu51"), json!("ferrum"), json!("vault"), json!("check")), "{t}");
+    assert!(t["texts"][1].as_str().unwrap_or("").starts_with("\u{b7} 200 \u{b7} "), "the service's 200, not the forged 999: {t}");
+    assert_eq!(hub_of(&a)["recordRows"], 0, "{}", hub_of(&a));
+}
+
+/// The bridge queues an id again once it was paired: a second call paired with the same id
+/// brings a second record, which gets a row of its own; both show.
+#[test]
+fn two_records_under_one_id_both_show() {
+    let srv = server();
+    let read = shown_read("tu52", 52);
+    let args = read["mcp_call"]["arguments"].clone();
+    let again = fetch("stage", "GET", "/prompts", None, 53);
+    let steps = json!([read, cli_tool_use("tu52", "mcp__ferrum__fetch", args), again, {"text": "after"}]);
+    let e = claude_and_vault(json!({"turns": [steps]}), &srv.origin());
+    go(&e, &format!("{}{OPEN_CLAUDE}{}{}{}", unlock_lines(), submit("go"), turn_done(0), dump(&e, "a.json")));
+    assert_eq!(srv.requests().len(), 2, "two calls");
+    let a = state(&e, "a.json");
+    let rows = tool_rows(&a);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0]["id"].clone(), rows[0]["kind"].clone(), rows[0]["source"].clone()), (json!("tu52"), json!("tool"), json!("ferrum")), "{rows:?}");
+    assert_eq!((rows[1]["kind"].clone(), rows[1]["source"].clone(), rows[1]["mark"].clone()), (json!("vaultCall"), json!("ferrum"), json!("vault")), "{rows:?}");
+    for r in &rows {
+        assert_eq!(r["texts"][0], "GET catalogs/catalog/stage /prompts", "{r}");
+        assert_eq!(r["end"], "check", "{r}");
+    }
+    assert_eq!(hub_of(&a)["recordRows"], 1, "{}", hub_of(&a));
 }

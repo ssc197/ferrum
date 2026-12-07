@@ -412,8 +412,10 @@ type core
 undo core
 undo.showBranches core
 vault.addInstance vault
+vault.addKey vault
 vault.addTemplate vault
 vault.cancelTests vault
+vault.changeKey vault
 vault.changePassphrase vault
 vault.clearLog vault
 vault.confirmSettings vault
@@ -441,6 +443,7 @@ vault.openFolder vault
 vault.openNotes vault
 vault.openRequest vault
 vault.refresh vault
+vault.removeKey vault
 vault.removeKeys vault
 vault.rename vault
 vault.replaceKeys vault
@@ -468,6 +471,8 @@ workbench.action.chat.chooseAgent agents
 workbench.action.chat.clearHistory agents
 workbench.action.chat.close agents
 workbench.action.chat.continueHandoff agents
+workbench.action.chat.copyMessage agents
+workbench.action.chat.copySelection agents
 workbench.action.chat.deleteChat agents
 workbench.action.chat.discardHandoff agents
 workbench.action.chat.handoff agents
@@ -479,6 +484,7 @@ workbench.action.chat.open agents
 workbench.action.chat.renameChat agents
 workbench.action.chat.saveHandoff agents
 workbench.action.chat.selectAgent agents
+workbench.action.chat.selectAll agents
 workbench.action.chat.selectMode agents
 workbench.action.chat.selectModel agents
 workbench.action.chat.sendNow agents

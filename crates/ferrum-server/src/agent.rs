@@ -166,8 +166,15 @@ pub fn resolve_program(p: &AgentProgramW, roots: &[PathBuf]) -> Result<Found, (b
 
 /// The environment of agent processes and probes: the server's own with the captured login
 /// environment on top (the user's `PATH`, version managers, `SSH_AUTH_SOCK`), then `extra`.
+/// The Vault address is never taken from the login environment (any spelling of its name):
+/// an agent has it only when its spawn request set it for this server's own relay port
+/// (the server's own environment's is removed by the spawn itself).
 fn agent_env(extra: &[(String, String)]) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = crate::loginenv::vars().iter().filter(|(k, _)| !extra.iter().any(|(e, _)| e == k)).cloned().collect();
+    let mut env: Vec<(String, String)> = crate::loginenv::vars()
+        .iter()
+        .filter(|(k, _)| !ferrum_agent::launchguard::is_vault_url_var(k.as_ref()) && !extra.iter().any(|(e, _)| e == k))
+        .cloned()
+        .collect();
     env.extend(extra.iter().cloned());
     env
 }
@@ -680,8 +687,12 @@ impl AgentChild {
             return Err(refuse(cx, false, format!("refused: `{}` now resolves to {}, not to {} as when it was detected; check the installed agents again", o.program.name, found.path.display(), np(e).display())));
         }
         // the environment: only the allow-listed variables (the paths of the CLIs the ACP
-        // adapters wrap, resolved here); everything else the request names is dropped
+        // adapters wrap, resolved here) and the Vault address in its exact shape for THIS
+        // server's relay port (`None` while it does not listen: dropped; protocol 17);
+        // everything else the request names is dropped (by name in the log, never a value)
         let allowed = ferrum_agent::launchguard::env_allowed;
+        let relay_port = cx.host.vault_relay.port();
+        let passes = |k: &str, v: &str| ferrum_agent::launchguard::env_allowed_value(k, v, relay_port);
         let mut env_extra: Vec<(String, String)> = Vec::new();
         for (var, p) in &o.env_programs {
             if allowed(var)
@@ -690,11 +701,11 @@ impl AgentChild {
                 env_extra.push((var.clone(), f.path.to_string_lossy().into_owned()));
             }
         }
-        let dropped: Vec<&str> = o.env.iter().map(|(k, _)| k.as_str()).chain(o.env_programs.iter().map(|(k, _)| k.as_str())).filter(|k| !allowed(k)).collect();
+        let dropped: Vec<&str> = o.env.iter().filter(|(k, v)| !passes(k, v)).map(|(k, _)| k.as_str()).chain(o.env_programs.iter().map(|(k, _)| k.as_str()).filter(|k| !allowed(k))).collect();
         if !dropped.is_empty() {
             log::info!("agent spawn: environment variables dropped (not allow-listed): {}", dropped.join(", "));
         }
-        env_extra.extend(o.env.iter().filter(|(k, _)| allowed(k)).cloned());
+        env_extra.extend(o.env.iter().filter(|(k, v)| passes(k, v)).cloned());
         // The project-configuration gate: a fresh scan compared with what the user accepted,
         // right here, right before the spawn (same thread, nothing in between). A once-only
         // decision passes ONE spawn per decision id on this host channel (a replay: refused).

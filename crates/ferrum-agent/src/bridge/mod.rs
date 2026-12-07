@@ -74,7 +74,8 @@ pub const HISTORY_METHOD: &str = "_ferrum/history";
 
 /// How to start a native agent (the bridge's part of the spawn: fixed args, extra env, an
 /// optional working directory). `program` is the absolute path resolved by the registry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `env` may hold a per-chat secret (the Vault address): `Debug` prints its names only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
@@ -82,6 +83,18 @@ pub struct LaunchSpec {
     pub cwd: Option<PathBuf>,
     /// The user-chosen modes this launch passes (see `SpawnSpec::chosen_modes`).
     pub chosen_modes: Vec<String>,
+}
+
+impl std::fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("cwd", &self.cwd)
+            .field("chosen_modes", &self.chosen_modes)
+            .finish()
+    }
 }
 
 /// A translator between Ferrum's ACP client and one native agent process.

@@ -35,10 +35,14 @@ use super::{ChildId, ClaudeBridge, ClaudeOut, Proc, code, control_answer, contro
 use crate::customize::is_reserved_mcp_name;
 use crate::protocol::{MAX_MCP_LINE, MAX_MCP_MESSAGE, MCP_METHOD, compact_len};
 
-/// Claude Code reaches Ferrum's hub through SDK-type MCP servers on its control channel. `false` until the
-/// While `false` the
-/// app attaches nothing (the test-only override is the app's). Changed only by a commit quoting the PASS lines.
-pub const VAULT_HUB_VERIFIED: bool = false;
+/// Claude Code reaches Ferrum's hub through SDK-type MCP servers on its control channel.
+/// Verified against claude 2.1.337 (Linux/WSL) by the live check
+/// (`tests/claude_live.rs`): both
+/// tests ran in full, `sdk_server_on_the_control_channel` with L1, L2, L3 hub identity, L4, L6
+/// and L7 PASS, `through_the_bridge` with B1 to B5 PASS, no timeout, ABORT or error line and no
+/// panic. The app still attaches the hub only where
+/// every other condition holds (`vault::hub::why_not` in the app).
+pub const VAULT_HUB_VERIFIED: bool = true;
 /// The name of Ferrum's own tool server; no other server may use it (the name
 /// `customize` reserves; [`crate::customize::is_reserved_mcp_name`] also covers `ferrum__*`).
 pub const RESERVED_SERVER: &str = crate::customize::RESERVED_MCP_NAME;

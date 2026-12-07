@@ -668,9 +668,22 @@ pub fn maybe_reopen(wb: &mut Workbench) {
 
 /// The session layer asks for a chat session: a shown past chat of `id` is resumed.
 pub fn open_session(wb: &mut Workbench, id: &str, root: &Path, purpose: Purpose) -> Result<(), String> {
+    // a remote window's chat waits for its server's relay to answer: its
+    // address must name the port the server reported (`vault::endpoint::settle` asks again)
+    if crate::vault::endpoint::relay_wait(wb, id, purpose) {
+        return Ok(());
+    }
     let restored = wb.agent.history.restored.as_ref().filter(|r| r.agent == id && purpose == Purpose::Chat);
     let Some(r) = restored else {
-        return super::with_rt(wb, id, |rt, _| rt.new_session(root, purpose).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()));
+        // a chat session of Claude Code gets the Vault address when the local door is open
+        // (`vault::endpoint`); never an inline one
+        let extras = if purpose == Purpose::Chat { crate::vault::endpoint::extras_for(wb, id) } else { None };
+        let x = extras.as_ref().map(|e| e.id);
+        let r = super::with_rt(wb, id, |rt, _| rt.new_session_with(root, purpose, extras).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()));
+        if r.is_err() {
+            crate::vault::endpoint::not_sent(wb, id, x);
+        }
+        return r;
     };
     if r.deferred && id == h::CODEX {
         // read the Codex transcript first (Codex runs now), then resume
@@ -684,11 +697,21 @@ pub fn open_session(wb: &mut Workbench, id: &str, root: &Path, purpose: Purpose)
 }
 
 fn resume_now(wb: &mut Workbench, id: &str, root: &Path) -> Result<(), String> {
-    let Some(state) = wb.agent.history.restored.as_ref().filter(|r| r.agent == id).map(|r| r.state.clone()) else {
-        return super::with_rt(wb, id, |rt, _| rt.new_session(root, Purpose::Chat).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()));
+    // the chat gets the Vault address when the local door is open (`vault::endpoint`); a chat
+    // reopened from History gets a new one
+    let extras = crate::vault::endpoint::extras_for(wb, id);
+    let x = extras.as_ref().map(|e| e.id);
+    let r = match wb.agent.history.restored.as_ref().filter(|r| r.agent == id).map(|r| r.state.clone()) {
+        None => super::with_rt(wb, id, |rt, _| rt.new_session_with(root, Purpose::Chat, extras).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into())),
+        Some(state) => {
+            wb.agent.history.resumed += 1;
+            super::with_rt(wb, id, |rt, _| rt.resume_session_with(root, Purpose::Chat, state, extras).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()))
+        }
     };
-    wb.agent.history.resumed += 1;
-    super::with_rt(wb, id, |rt, _| rt.resume_session(root, Purpose::Chat, state).map(|_| ())).unwrap_or_else(|| Err("the agent is not running".into()))
+    if r.is_err() {
+        crate::vault::endpoint::not_sent(wb, id, x);
+    }
+    r
 }
 
 /// A resume that could not even be asked for: the waiting message comes back.
@@ -1152,7 +1175,7 @@ mod tests {
 
     #[test]
     fn restored_state_is_sanitised() {
-        let items = vec![Item::User("hi\u{202e}there".into()), Item::Tool { id: "t".into(), title: "Run \u{200b}ls".into(), kind: "execute".into(), status: "completed".into(), output: "x".into() }];
+        let items = vec![Item::User("hi\u{202e}there".into()), Item::Tool { id: "t".into(), title: "Run \u{200b}ls".into(), name: String::new(), kind: "execute".into(), status: "completed".into(), output: "x".into() }];
         let s = SessionState::restored("id", Path::new("/w"), Some("T\u{202e}"), &items, 1 << 20);
         let ferrum_agent::runtime::TranscriptItem::User(u) = &s.transcript[0] else { panic!() };
         assert!(!u.contains('\u{202e}'), "{u}");
