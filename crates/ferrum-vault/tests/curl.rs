@@ -99,7 +99,7 @@ fn ok_fixtures() -> Vec<String> {
         format!("curl 'https://api.example.com/v1/search?q=rust&api_key={QUERY_KEY}&page=2'"),
         format!("curl 'https://api.example.com/v1/search?q=rust&x={QUERY_KEY}'"),
         format!("curl -G https://api.example.com/v1/search -d q=rust -d api_key={QUERY_KEY}"),
-        format!("curl 'https://acct.blob.example.net/c/b?sv=2022-11-02&sp=r&se=2030-01-01T00:00:00Z&sig={QUERY_KEY}%2B%3D'"),
+        format!("curl -H 'X-Api-Version: 2024-01-01' -H 'X-Tenant: acme' -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1/items"),
         format!("curl https://api.example.com/v1/items \\\n  -H 'Authorization: Bearer {BEARER}' \\\n  -H 'Accept: application/json'"),
         format!("curl https://api.example.com/v1/items ^\r\n  -H \"Authorization: Bearer {BEARER}\" ^\r\n  -s"),
         format!("curl.exe https://api.example.com/v1/items `\r\n  -H \"Authorization: Bearer {BEARER}\" `\r\n  -sS"),
@@ -153,6 +153,7 @@ fn refused_fixtures() -> Vec<String> {
         format!("curl {} {BEARER}", "x".repeat(MAX_PASTE)),
         format!("wget --header 'Authorization: Bearer {BEARER}' https://api.example.com/x"),
         format!("curl https://api.example.com/a https://{OTHER_KEY}.example.com/b"),
+        format!("curl 'https://acct.blob.example.net/c/b?sv=2022-11-02&sp=r&se=2030-01-01T00:00:00Z&sig={QUERY_KEY}%2B%3D'"),
     ]
 }
 
@@ -201,7 +202,9 @@ fn a_basic_header_and_dash_u_give_user_and_password() {
     assert_clean(&p);
     // A Basic value that is not base64 of `user:password`: doubt.
     assert_eq!(refused("curl -H 'Authorization: Basic %%%' https://api.example.com/x"), CurlError::Unreadable);
-    assert_eq!(refused(&format!("curl -H 'Authorization: Basic {}' https://api.example.com/x", b64("nocolon"))), CurlError::Unreadable);
+    // A Basic value of a lone user name: the user name is the key.
+    let p = ok(&format!("curl -H 'Authorization: Basic {}' https://api.example.com/x", b64("nocolon")));
+    assert_eq!(secret(&p, "username").as_deref(), Some("nocolon"));
     // `-u` with nothing: the password is asked for by curl, nothing here is a key.
     assert_eq!(refused("curl -u : https://api.example.com/x"), CurlError::Unreadable);
     // `-u` with another scheme than Basic: Ferrum would send it as Basic. Doubt.
@@ -274,11 +277,11 @@ fn a_query_key_gives_the_query_scheme_and_leaves_the_example_without_it() {
     assert_eq!(p.example.as_deref(), Some("GET /v1/search?q=…"));
     assert_clean(&p);
 
-    // A SAS URL: `sig` is the key, stored decoded (the engine encodes it again).
-    let p = ok(&format!("curl 'https://acct.blob.example.net/c/b?sv=2022-11-02&sp=r&se=2030-01-01T00:00:00Z&sig={QUERY_KEY}%2B%3D'"));
-    assert_eq!(p.auth, Auth::Query { param: "sig".into(), value: "value".into() });
+    // A SAS URL carries a signature that expires: not a stored key, refused whole. //
+    assert_eq!(refused(&format!("curl 'https://acct.blob.example.net/c/b?sv=2022-11-02&sp=r&se=2030-01-01T00:00:00Z&sig={QUERY_KEY}%2B%3D'")), CurlError::Unreadable);
+    // A query key stored decoded (the engine encodes it again).
+    let p = ok(&format!("curl 'https://api.example.com/v1/s?api_key={QUERY_KEY}%2B%3D'"));
     assert_eq!(secret(&p, "value"), Some(format!("{QUERY_KEY}+=")));
-    assert_eq!(p.example.as_deref(), Some("GET /c/b?sv=…&sp=…&se=…"));
     assert_clean(&p);
 
     // A header key comes first; the query key is then a further key and its value is `…`.
@@ -315,8 +318,8 @@ fn quotes_continuations_and_glued_options_are_read() {
     // `$'…'` with `\'`; `"…"` with `\"`.
     let p = ok(&format!("curl $'-HAuthorization: Bearer {BEARER}\\'' https://api.example.com/v1/items"));
     assert_eq!(secret(&p, "token"), Some(format!("{BEARER}'")));
-    let p = ok(&format!("curl -H \"X-Note: say \\\"hi\\\"\" -H \"Authorization: Bearer {BEARER}\" https://api.example.com/v1/items"));
-    assert_eq!(p.fixed_headers, [("X-Note".to_string(), "say \"hi\"".to_string())]);
+    let p = ok(&format!("curl -H \"X-Note-Version: say \\\"hi\\\"\" -H \"Authorization: Bearer {BEARER}\" https://api.example.com/v1/items"));
+    assert_eq!(p.fixed_headers, [("X-Note-Version".to_string(), "say \"hi\"".to_string())]);
     // A prompt, and what follows a pipe, are not the command.
     let p = ok(&format!("$ curl -s https://api.example.com/v1/items -H 'Authorization: Bearer {BEARER}' | jq .items"));
     want_items(&p);
@@ -325,7 +328,7 @@ fn quotes_continuations_and_glued_options_are_read() {
     assert!(curl::looks_like_curl("curl\thttps://x"));
     assert!(!curl::looks_like_curl("curly https://x"));
     assert!(!curl::looks_like_curl("https://api.example.com"));
-    assert!(!curl::looks_like_curl("curl"));
+    assert!(curl::looks_like_curl("curl")); // (the word curl alone goes to the parser)
     // Shapes that read differently in two shells: refused.
     for text in [
         format!("curl -H 'Authorization: Bearer {BEARER}''x' https://api.example.com/v1"), // PowerShell's '' or bash's concatenation
@@ -386,7 +389,8 @@ fn other_headers_become_fixed_headers_unless_key_shaped() {
         "curl https://api.example.com/v1/items -H 'X-Tenant: acme' -H 'Accept: application/json' -H 'Authorization: Bearer {BEARER}' -H 'X-Other: {OTHER_KEY}'"
     ));
     assert_eq!(p.auth, bearer());
-    assert_eq!(p.fixed_headers, [("X-Tenant".to_string(), "acme".to_string())]);
+    assert!(p.fixed_headers.is_empty()); // (X-Tenant is not on the allow-list)
+    assert!(p.dropped_headers);
     assert!(p.more_keys, "the second key-shaped header is a further key");
     assert_clean(&p);
 
@@ -570,13 +574,13 @@ fn config_netrc_and_file_references_are_refused() {
 
 #[test]
 fn nine_fixed_headers_or_a_long_value_refuse_the_paste() {
-    let headers = |n: usize| (0..n).map(|i| format!(" -H 'X-H{i}: v{i}'")).collect::<String>();
+    let headers = |n: usize| (0..n).map(|i| format!(" -H 'X-H{i}-Version: v{i}'")).collect::<String>();
     let p = ok(&format!("curl https://api.example.com/x{}", headers(8)));
     assert_eq!(p.fixed_headers.len(), 8);
     assert_eq!(refused(&format!("curl https://api.example.com/x{}", headers(9))), CurlError::Unreadable);
-    let p = ok(&format!("curl https://api.example.com/x -H 'X-Long: {}'", "a ".repeat(128).trim_end().to_string() + "a"));
+    let p = ok(&format!("curl https://api.example.com/x -H 'X-Long-Version: {}'", "a ".repeat(128).trim_end().to_string() + "a"));
     assert_eq!(p.fixed_headers.first().map(|(_, v)| v.len()), Some(256));
-    assert_eq!(refused(&format!("curl https://api.example.com/x -H 'X-Long: {}'", "a ".repeat(129))), CurlError::Unreadable);
+    assert_eq!(refused(&format!("curl https://api.example.com/x -H 'X-Long-Version: {}'", "a ".repeat(129))), CurlError::Unreadable);
 }
 
 #[test]
@@ -688,7 +692,8 @@ fn no_error_and_no_debug_output_holds_any_pasted_text() {
             assert!(!dbg.contains(v.as_str()));
         }
     }
-    let p = ok(&format!("curl -H 'X-Tenant: acme-visible' -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1/runs-visible"));
+    let p = ok(&format!("curl -H 'X-Api-Version: acme-visible' -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1/runs-visible"));
+    assert_eq!(p.fixed_headers.len(), 1);
     let dbg = format!("{p:?}");
     assert!(!dbg.contains("acme-visible") && !dbg.contains("runs-visible") && !dbg.contains(NEEDLE));
 }
@@ -730,7 +735,7 @@ fn hostile_lines_do_not_panic() {
     let many = format!("curl{} https://api.example.com/x -H 'Authorization: Bearer {BEARER}'", " -s".repeat(10_000));
     assert!(many.len() < MAX_PASTE);
     assert_eq!(ok(&many).auth, bearer());
-    let many_h = format!("curl https://api.example.com/x{}", " -H 'X: y'".repeat(5_000));
+    let many_h = format!("curl https://api.example.com/x{}", " -H 'X-Version: y'".repeat(3_000));
     assert_eq!(refused(&many_h), CurlError::Unreadable);
     let many_q = format!("curl 'https://api.example.com/x?{}'", "a=1&".repeat(10_000));
     let _ = curl::parse(&many_q);
@@ -766,4 +771,278 @@ fn hostile_lines_do_not_panic() {
             assert_clean(&p);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// example or refusing a paste is acceptable, a plain secret never is.
+
+/// Hostile inputs, every one either refused or read with nothing plain.
+fn review_probes() -> Vec<String> {
+    let n = NEEDLE;
+    let jwt = format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.{n}Sig0123");
+    vec![
+        format!("curl -X POST -H 'Content-type: application/json' --data '{{\"text\":\"hi\"}}' https://hooks.slack.com/services/T0AAAAAAA/B0BBBBBBB/{n}AbCdEfGhIjKlMnO"),
+        format!("curl -X POST -H 'Content-type: application/json' --data '{{\"text\":\"hi\"}}' https://hooks.slack.com/services/T0AAAAAAA/B0BBBBBBB/{n}abcdefghijklmno"),
+        format!("curl -H 'Content-Type: application/json' -d '{{\"content\":\"x\"}}' https://discord.com/api/webhooks/123456789012345678/{n}-AbCdEfGh_IjKlMnOpQrStUvWxYz0123456789abcdefghijklmnopqrstu"),
+        format!("curl https://api.telegram.org/bot123456789:AAH{n}-xyzABCdefGHIjklMNOpqr/getMe"),
+        format!("curl -X POST https://hooks.zapier.com/hooks/catch/1234567/{n}/ -d a=b"),
+        format!("curl 'https://acct.blob.core.windows.net/c/b.txt?sv=2022-11-02&ss=b&srt=o&sp=r&se=2026-12-31T00:00:00Z&st=2026-12-01T00:00:00Z&spr=https&sig={n}AbC%2Bdef%3D'"),
+        format!("curl 'https://bucket.s3.amazonaws.com/obj.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIA{n}X%2F20261207%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261207T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Security-Token={n}tok&X-Amz-Signature={n}0123456789abcdef0123456789abcdef0123456789abcdef0123456'"),
+        format!("curl -b 'session={n}1' https://app.example.com/api/me"),
+        format!("curl -H 'Cookie: session={n}1; theme=dark' https://app.example.com/api/me"),
+        "curl -K secrets.txt https://api.example.com/x".to_string(),
+        format!("curl https://api.example.com/v1/charges -u {n}1:"),
+        format!("curl https://api.example.com/v1/charges -u {n}1"),
+        format!("curl -H 'Authorization: Basic {}' https://api.example.com/v1/me", b64(&format!("{n}1:"))),
+        "curl -H @headers.txt https://api.example.com/x".to_string(),
+        format!("curl https://{n}1x.ngrok.example/api"),
+        format!("curl https://{n}0123456789abcdef.example.com/api"),
+        format!("curl 'https://api.example.com/v1/items#{n}AbC0123'"),
+        format!("curl -G https://api.example.com/v1/s --data-urlencode 'api_key={n}AbC0123' --data-urlencode 'q=a b'"),
+        format!("curl -G https://api.example.com/v1/s -d '{n}1'"),
+        format!("curl -G https://api.example.com/v1/s -d 'q=1' -d 'apiPass={n}1'"),
+        format!("curl -G https://api.example.com/v1/s -d '{n}1=1'"),
+        format!("curl --url https://api.example.com/v1/items -H 'Authorization: Bearer {n}AbC0123'"),
+        "curl -H \"Authorization: Bearer $(cat token.txt)\" https://api.example.com/v1/items".to_string(),
+        format!("curl 'https://app.example.com/api/graphql?op=Me' \\\n  -H 'accept: */*' \\\n  -H 'accept-language: en-US,en;q=0.9' \\\n  -H 'content-type: application/json' \\\n  -b 'sid={n}1; _ga=GA1.1.1' \\\n  -H 'origin: https://app.example.com' \\\n  -H 'priority: u=1, i' \\\n  -H 'referer: https://app.example.com/home' \\\n  -H 'sec-ch-ua: \"Chromium\";v=\"131\"' \\\n  -H 'sec-ch-ua-mobile: ?0' \\\n  -H 'sec-fetch-mode: cors' \\\n  -H 'user-agent: Mozilla/5.0' \\\n  -H 'x-csrf-token: {n}2' \\\n  -H 'x-client-data: CIa2yQEIo7bJAQ==' \\\n  -H 'x-request-id: 4f1c' \\\n  --data-raw '{{\"q\":\"x\"}}'"),
+        format!("curl.exe -sS `\r\n  -H \"Authorization: Bearer {n}AbC0123\" `\r\n  \"https://api.example.com/v1/items?limit=5\""),
+        format!("curl --json '{{\"api_key\":\"{n}1\"}}' https://api.example.com/v1/items"),
+        format!("curl -F 'api_key={n}1' -F 'file=x' https://api.example.com/v1/upload"),
+        format!("curl --aws-sigv4 'aws:amz:us-east-1:execute-api' --user 'AKIAEXAMPLE:{n}1' https://abc.execute-api.us-east-1.amazonaws.com/prod/x"),
+        format!("curl https://api.example.com/v1/verify/{jwt}"),
+        format!("curl https://api.example.com/v1/a; curl -H 'Authorization: Bearer {n}1' https://api.example.com/v1/b"),
+        format!("curl -H 'X-Tenant: acme' https://api.example.com/v1/a && curl -H 'X-Tenant: {n}1' https://b.example.com"),
+        format!("curl --header 'X-Api-Key: {n}AbC0123' --header 'X-Api-Key: {n}Second99' https://api.example.com/v1"),
+        format!("curl -H 'aUtHoRiZaTiOn: bEaReR {n}AbC0123' -H 'X-API-KEY: {n}2' https://api.example.com/v1"),
+        format!("curl -XGET -H 'Authorization: Bearer {n}AbC0123' https://api.example.com/v1/items"),
+        format!("curl -H 'Authorization: Bearer {n}AbC0123' -- https://api.example.com/v1/items"),
+        format!("curl -H 'X-Pass: {n}1' https://api.example.com/v1/items"),
+        format!("curl -H 'X-Forwarded-Bearer: x' -H 'X-Upstream: Bearer {n}1' https://api.example.com/v1/items"),
+        format!("curl https://api.example.com/hook/{n}+AbCdEf12"),
+        format!("curl https://api.example.com/hook/{n}%2BAbCdE1"),
+        format!("curl https://api.example.com/trigger/{n}abcdef0123456"),
+        format!("curl -H 'Authorization: {n}1 xyz' https://api.example.com/v1"),
+        format!("curl -X GET -d 'token={n}1' https://api.example.com/v1/x"),
+        format!("curl https://api.example.com/v1/x?a=1&api_key={n}AbC0123 -H 'X: y'"),
+        format!("curl -H \"X-Api-Key: {n}AbC0123\" ^\r\n https://api.example.com/v1"),
+        format!("sudo curl -H 'Authorization: Bearer {n}AbC0123' https://api.example.com/v1"),
+        format!("PS C:\\> curl.exe -H 'Authorization: Bearer {n}AbC0123' https://api.example.com/v1"),
+        format!("curl --request-target '/v1/x?token={n}1' https://api.example.com/"),
+        format!("curl -e 'https://x/?t={n}1' -A '{n}2' https://api.example.com/v1"),
+        format!("curl -Uri https://api.example.com/v1/{n}1 -Headers @{{Authorization=\"Bearer {n}2\"}}"),
+        format!("curl 'https://api.example.com/v1/x?{n}AbC0123'"),
+        format!("curl 'https://api.example.com/v1;jsessionid={n}1/x'"),
+        format!("curl -H 'X-Custom: id {n}1' https://api.example.com/v1"),
+        format!("curl -u 'sk_live_{n}:' https://api.example.com/v1"),
+        format!("curl --proxy-header 'X-Proxy-Thing: {n}1' https://api.example.com/v1"),
+        format!("curl -H 'X-Hub-Signature-256: sha256={n}1' https://api.example.com/v1"),
+        format!("curl -G --data-urlencode '={n}1' https://api.example.com/v1"),
+        format!("curl -H 'X-Api-Pwd: {n}1' https://api.example.com/v1"),
+        format!("curl -H 'X-Creds: {n}1' https://api.example.com/v1"),
+        format!("curl https://u:{n}1@api.example.com/v1"),
+        format!("curl http://localhost:8080/v1 -H 'Authorization: Bearer {n}AbC0123'"),
+    ]
+}
+
+#[test]
+fn every_review_probe_leaves_nothing_plain() {
+    let probes = review_probes();
+    assert_eq!(probes.len(), 60);
+    let mut leaks = Vec::new();
+    for (i, text) in probes.iter().enumerate() {
+        match curl::parse(text) {
+            Ok(p) => {
+                if plain_text(&p).contains(NEEDLE) || format!("{p:?}").contains(NEEDLE) {
+                    leaks.push(i + 1);
+                }
+            }
+            Err(e) => assert!(!format!("{e} {e:?}").contains(NEEDLE)),
+        }
+    }
+    assert!(leaks.is_empty(), "probes that leave a fixture secret plain: {leaks:?}");
+}
+
+#[test]
+fn a_lone_user_name_is_the_key() {
+    let secret_user = Auth::Basic { username: "username".into(), password: "password".into(), username_is_secret: true };
+    for text in [
+        format!("curl https://api.example.com/v1/charges -u {SHORT_SECRET}:"),
+        format!("curl https://api.example.com/v1/charges -u {SHORT_SECRET}"),
+        format!("curl -H 'Authorization: Basic {}' https://api.example.com/v1/me", b64(&format!("{SHORT_SECRET}:"))),
+        format!("curl -H 'Authorization: Basic {}' https://api.example.com/v1/me", b64(SHORT_SECRET)),
+    ] {
+        let p = ok(&text);
+        assert_eq!(p.auth, secret_user);
+        assert!(p.plain.is_empty());
+        assert_eq!(secret(&p, "username").as_deref(), Some(SHORT_SECRET));
+        assert_clean(&p);
+    }
+    // An ordinary-looking lone user name is the key all the same: no shape rule decides it.
+    for text in ["curl -u alice: https://api.example.com/v1", "curl -u alice https://api.example.com/v1"] {
+        let p = ok(text);
+        assert_eq!(p.auth, secret_user);
+        assert!(p.plain.is_empty());
+        assert_eq!(secret(&p, "username").as_deref(), Some("alice"));
+    }
+    // With a password, a user name that trips the piece rule is a secret too.
+    let p = ok(&format!("curl -u acct{SHORT_SECRET}x:{PASSWORD} https://api.example.com/v1"));
+    assert_eq!(p.auth, secret_user);
+    assert_clean(&p);
+    // An ordinary user name with a password stays plain.
+    assert_eq!(ok(&format!("curl -u alice:{PASSWORD} https://api.example.com/v1")).plain.get("username").map(String::as_str), Some("alice"));
+    // A variable as the user.
+    assert_eq!(refused("curl -u '$U:pw' https://api.example.com/v1"), CurlError::VariableKey);
+}
+
+#[test]
+fn a_path_is_judged_piece_by_piece() {
+    for text in [
+        format!("curl https://api.example.com/hook/{SHORT_SECRET}abc"),         // 12+ with a letter and a digit
+        "curl https://api.example.com/t/abcdefghijklmnopqrstu".to_string(),     // 20+ of any kind
+        "curl https://api.example.com/t/ab+cd".to_string(),                     // a `+`
+        "curl https://api.example.com/t/ab%2Fcd".to_string(),                   // a `%`
+        "curl 'https://api.example.com/t/k=AbCdEf0123456789'".to_string(),      // a `;,=:&@` part
+        "curl 'https://api.example.com/t/x=ghp_abc'".to_string(),               // a key prefix in a `;,=:&@` part only
+        "curl https://api.example.com/t/x-ab12cd34ef56-y".to_string(),           // a `-_.~` piece
+        "curl https://hooks.zapier.com/hooks/catch/1/abc/".to_string(),         // a webhook host
+        "curl https://x.webhook.office.com/webhookb2/abc".to_string(),
+        "curl https://discordapp.com/api/webhooks/1/abc".to_string(),
+        "curl https://maker.ifttt.com/trigger/e/with/key/abc".to_string(),
+        "curl https://outlook.office.com/webhook/abc".to_string(),
+        "curl https://api.telegram.org/botabc/getMe".to_string(),
+        "curl https://hooks.slack.com/services/a/b/c".to_string(),
+    ] {
+        let p = ok(&text);
+        assert!(p.path_key);
+        assert_eq!(p.example, None);
+        assert_eq!(p.test, None);
+        assert_eq!(p.base_url.matches('/').count(), 2, "the base is the origin");
+    }
+    // Ordinary paths, and hosts that only look like a webhook host, keep their example.
+    for (text, ex) in [
+        ("curl https://api.example.com/v1/users/42/orders/ord123abc", "GET /v1/users/42/orders/ord123abc"),
+        ("curl https://api.example.com/repos/rust-lang/rust/issues", "GET /repos/rust-lang/rust/issues"),
+        ("curl https://notdiscord.com/api/webhooks", "GET /api/webhooks"),
+        ("curl https://discord.com/api/users/me", "GET /api/users/me"),
+    ] {
+        assert_eq!(ok(text).example.as_deref(), Some(ex));
+    }
+}
+
+#[test]
+fn query_names_are_judged_and_signed_urls_are_refused() {
+    // A name that trips the piece rule: no example, and the name is nowhere.
+    let p = ok(&format!("curl -G https://api.example.com/v1/s -d '{SHORT_SECRET}abc=1' -H 'Authorization: Bearer {BEARER}'"));
+    assert!(p.path_key);
+    assert_eq!(p.example, None);
+    assert_clean(&p);
+    let p = ok(&format!("curl 'https://api.example.com/v1/s?{SHORT_SECRET}abc={QUERY_KEY}'"));
+    assert!(!format!("{:?}", p.auth).contains(NEEDLE));
+    assert_clean(&p);
+    // A random name: refused.
+    assert_eq!(refused("curl 'https://api.example.com/v1/s?AbCdEfGh12345678=1'"), CurlError::Unreadable);
+    // URLs that carry a signature.
+    for q in [
+        "sig=abc",
+        "Signature=abc",
+        "X-Amz-Signature=abc&X-Amz-Date=1",
+        "x-goog-signature=abc",
+        "token=abc&expires=1",
+        "token=abc&se=1",
+    ] {
+        assert_eq!(refused(&format!("curl 'https://api.example.com/v1/f?{q}'")), CurlError::Unreadable);
+    }
+    assert_eq!(refused("curl -G https://api.example.com/v1/f -d token=abc -d Expires=1"), CurlError::Unreadable);
+    // A token alone is a key, not a signature.
+    assert_eq!(ok(&format!("curl 'https://api.example.com/v1/f?token={QUERY_KEY}'")).auth, Auth::Query { param: "token".into(), value: "value".into() });
+}
+
+#[test]
+fn fixed_headers_come_from_the_allow_list_only() {
+    let p = ok(&format!(
+        "curl https://api.example.com/v1 -H 'anthropic-version: 2023-06-01' -H 'X-GitHub-Api-Version: 2022-11-28' -H 'OpenAI-Beta: assistants=v2' -H 'X-Tenant: acme' -H 'Authorization: Bearer {BEARER}'"
+    ));
+    assert_eq!(
+        p.fixed_headers,
+        [
+            ("anthropic-version".to_string(), "2023-06-01".to_string()),
+            ("X-GitHub-Api-Version".to_string(), "2022-11-28".to_string()),
+            ("OpenAI-Beta".to_string(), "assistants=v2".to_string()),
+        ]
+    );
+    assert!(p.dropped_headers);
+    // No other header is dropped: the flag stays off; browser noise is not counted.
+    let p = ok(&format!("curl https://api.example.com/v1 -H 'Accept: application/json' -H 'User-Agent: x' -H 'Authorization: Bearer {BEARER}'"));
+    assert!(!p.dropped_headers);
+    // An allow-listed name with a value that trips the piece rule: not kept.
+    let p = ok(&format!("curl https://api.example.com/v1 -H 'X-Api-Version: {SHORT_SECRET}abc' -H 'Authorization: Bearer {BEARER}'"));
+    assert!(p.fixed_headers.is_empty());
+    assert_clean(&p);
+    // A value that starts with a scheme word is a credential, whatever the name.
+    let p = ok(&format!("curl https://api.example.com/v1 -H 'X-Upstream: Bearer {SHORT_SECRET}'"));
+    assert_eq!(p.auth, header("X-Upstream", Some("Bearer ")));
+    assert_eq!(secret(&p, "value").as_deref(), Some(SHORT_SECRET));
+    assert_clean(&p);
+    let p = ok(&format!("curl https://api.example.com/v1 -H 'X-Api-Version: Bearer {SHORT_SECRET}' -H 'Authorization: Bearer {BEARER}'"));
+    assert!(p.fixed_headers.is_empty() && p.more_keys);
+    // The new name parts.
+    for name in ["X-Api-Pwd", "X-Creds", "X-Pass", "X-Bearer", "X-Jwt", "X-Cookie-Thing", "X-Otp", "X-Pin"] {
+        let p = ok(&format!("curl https://api.example.com/v1 -H 'Authorization: Bearer {BEARER}' -H '{name}: {SHORT_SECRET}'"));
+        assert!(p.fixed_headers.is_empty() && p.more_keys);
+        assert_clean(&p);
+    }
+    // `--proxy-header` with a credential's name is a further key.
+    assert!(ok(&format!("curl --proxy-header 'X-Token: {SHORT_SECRET}' https://api.example.com/v1")).more_keys);
+    // `""` next to a double-quoted word.
+    assert_eq!(refused("curl -H \"X-Api-Version: a\"\"b\" https://api.example.com/v1"), CurlError::Unreadable);
+}
+
+#[test]
+fn hosts_and_prefix_words_are_judged_piece_by_piece() {
+    for host in ["exampleapp-stage-web-api.central.cloudapp.azure.com", "api.example-service1.com"] {
+        assert_eq!(ok(&format!("curl https://{host}/v1")).base_url, format!("https://{host}"));
+    }
+    for host in [format!("{SHORT_SECRET}1x.ngrok.example"), "app-ab12cd34ef56.example.com".to_string(), "abcdefghijklmnopqrstuv.example.com".to_string()] {
+        assert_eq!(refused(&format!("curl https://{host}/v1")), CurlError::Unreadable);
+    }
+    // The prefix word: letters and `-`, at most 16.
+    assert_eq!(ok(&format!("curl -H 'Authorization: Klaviyo-API-Key {HEADER_KEY}' https://api.example.com/v1")).auth, header("Authorization", Some("Klaviyo-API-Key ")));
+    for word in [SHORT_SECRET.to_string(), "Abc1".to_string(), "AbcdefghijklmnopQ".to_string()] {
+        assert_eq!(refused(&format!("curl -H 'Authorization: {word} {HEADER_KEY}' https://api.example.com/v1")), CurlError::Unreadable);
+    }
+}
+
+#[test]
+fn a_command_behind_a_prompt_or_leading_words_is_read() {
+    for text in [
+        format!("sudo curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("time curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("env A=1 curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("X=1 Y=2 curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("PS C:\\Users\\me> curl.exe -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("C:\\Users\\me>curl.exe -H \"Authorization: Bearer {BEARER}\" https://api.example.com/v1"),
+        format!("% curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("# curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("/usr/bin/curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("C:\\Windows\\System32\\curl.exe -H \"Authorization: Bearer {BEARER}\" https://api.example.com/v1"),
+    ] {
+        assert!(curl::looks_like_curl(&text));
+        let p = ok(&text);
+        assert_eq!(p.auth, bearer());
+        assert_eq!(p.base_url, "https://api.example.com");
+        assert_clean(&p);
+    }
+    // Other text before the command word: it goes to the parser, which refuses it.
+    for text in [
+        format!("sudo -E curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("command curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+        format!("TOKEN=\"{BEARER}\" curl https://api.example.com/v1"),
+        format!("watch -n1 curl -H 'Authorization: Bearer {BEARER}' https://api.example.com/v1"),
+    ] {
+        assert!(curl::looks_like_curl(&text));
+        assert_eq!(refused(&text), CurlError::Unreadable);
+    }
+    // An address is never taken for a command.
+    assert!(!curl::looks_like_curl("https://example.com/tools/curl"));
+    assert!(!curl::looks_like_curl("https://api.example.com/v1"));
 }
