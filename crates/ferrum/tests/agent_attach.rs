@@ -276,3 +276,80 @@ fn screenshot_chips() {
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+/// `@` as the keyboard sends it (a key press that carries text; the text-input event is only
+/// the IME's) opens the list of the project's files AND folders at once, with nothing typed
+/// after it; it is the mention key only at the start of the input or after a space; Esc
+/// closes the list and leaves the `@` as typed text. (It used to do nothing at all: the
+/// trigger only watched the IME's text event.)
+#[test]
+fn typing_at_in_the_chat_opens_the_list_of_files_and_folders() {
+    let e = claude_env();
+    // a folder Git refuses (broken repository): the list does not depend on Git
+    std::fs::create_dir_all(e.ws.join(".git")).unwrap();
+    std::fs::write(e.ws.join(".git/HEAD"), "garbage\n").unwrap();
+    std::fs::write(e.ws.join(".gitignore"), "ignored/\n").unwrap();
+    std::fs::create_dir_all(e.ws.join("ignored")).unwrap();
+    std::fs::write(e.ws.join("ignored/hidden.txt"), "x\n").unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 15000 /quickInput/items contains \"a.txt\"\n{}key escape\nsettle\n{}type foo@\nsettle\n{}",
+        dump(&e, "at.json"),
+        dump(&e, "esc.json"),
+        dump(&e, "mid.json")
+    );
+    ok(&e, &s);
+    let a = state(&e, "at.json");
+    let items = a["quickInput"]["items"].to_string();
+    assert!(items.contains("a.txt") && items.contains("src/"), "files and folders: {items}");
+    assert!(!items.contains("hidden.txt") && !items.contains("ignored/"), "ignore rules are honoured: {items}");
+    assert_eq!(view(&a)["input"], "@", "the typed @ stays until something is picked");
+    let x = state(&e, "esc.json");
+    assert_eq!(view(&x)["input"], "@", "Esc leaves the @ as typed text");
+    assert!(x["quickInput"].is_null(), "{}", x["quickInput"]);
+    let m = state(&e, "mid.json");
+    assert_eq!(view(&m)["input"], "@foo@", "an @ inside a word is plain text");
+    assert!(m["quickInput"].is_null(), "{}", m["quickInput"]);
+}
+
+/// The list narrows as you type after `@` (the name, else the path); a folder can be picked
+/// (it is attached as a folder reference) as well as a file; the `@` leaves the input.
+#[test]
+fn the_at_list_narrows_and_a_folder_can_be_picked() {
+    let e = claude_env();
+    std::fs::create_dir_all(e.ws.join("docs/deep")).unwrap();
+    std::fs::write(e.ws.join("docs/deep/zebra.md"), "z\n").unwrap();
+    let s = format!(
+        "{OPEN_CLAUDE}type @\nwait-for 15000 /quickInput/items contains \"docs/\"\ntype deep\nwait-for 15000 /quickInput/items/0 == \"deep/\"\n{}key enter\nsettle\n{}type @zeb\nwait-for 15000 /quickInput/items/0 == \"zebra.md\"\n{}key enter\nsettle\n{}",
+        dump(&e, "narrow.json"),
+        dump(&e, "folder.json"),
+        dump(&e, "zeb.json"),
+        dump(&e, "file.json")
+    );
+    ok(&e, &s);
+    let n = state(&e, "narrow.json");
+    assert_eq!(n["quickInput"]["items"], json!(["deep/"]), "{}", n["quickInput"]);
+    let f = state(&e, "folder.json");
+    let kinds = view(&f)["attachmentKinds"].as_array().unwrap().clone();
+    assert_eq!(kinds.len(), 1, "{kinds:?}");
+    assert_eq!(kinds[0]["dir"], true, "a folder reference: {kinds:?}");
+    assert_eq!(kinds[0]["label"], "deep/");
+    assert_eq!(view(&f)["input"], "", "the @ was taken out");
+    let z = state(&e, "file.json");
+    assert_eq!(view(&z)["attachments"], json!(["deep/", "zebra.md"]), "{}", view(&z));
+}
+
+/// A folder with nothing in it: the list opens and says so.
+#[test]
+fn the_at_list_of_an_empty_folder_says_so() {
+    let e = env_with(true, "generic", json!([]), json!({"ferrum.agent.defaultAgent": "claude-code"}));
+    let bin = e.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(FAKE_CLAUDE, bin.join("claude")).unwrap();
+    std::fs::write(bin.join("claude.json"), "{}").unwrap();
+    for d in std::fs::read_dir(&e.ws).unwrap().flatten() {
+        let _ = std::fs::remove_file(d.path());
+    }
+    let s = format!("{OPEN_CLAUDE}type @\nwait-for 15000 /quickInput/message == \"No files found in this folder\"\n{}", dump(&e, "d.json"));
+    ok(&e, &s);
+    assert_eq!(state(&e, "d.json")["quickInput"]["items"], json!([]));
+}

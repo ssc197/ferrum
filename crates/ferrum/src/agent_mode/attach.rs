@@ -87,6 +87,24 @@ pub fn remote_pick(wb: &mut Workbench) -> bool {
     true
 }
 
+/// The folders (below `root`) that hold the given files, shallowest first: the server answers
+/// with files, a folder to attach is one of their parents.
+pub fn parent_dirs(root: &std::path::Path, files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = std::collections::BTreeSet::new();
+    for f in files {
+        let mut d = f.parent();
+        while let Some(p) = d.filter(|p| *p != root && p.starts_with(root)) {
+            if !seen.insert(p.to_path_buf()) {
+                break;
+            }
+            d = p.parent();
+        }
+    }
+    let mut v: Vec<PathBuf> = seen.into_iter().collect();
+    v.sort_by_key(|p| p.components().count());
+    v
+}
+
 fn item(root: &std::path::Path, p: &std::path::Path) -> QuickItem {
     let rel = p.strip_prefix(root).unwrap_or(p);
     QuickItem {
@@ -101,9 +119,13 @@ fn open(wb: &mut Workbench, items: Vec<QuickItem>, message: &str) {
     crate::quick_input::open_pick(wb, PLACEHOLDER, items, |wb, cx, it| {
         let p = PathBuf::from(&it.id);
         let label = it.label.clone();
+        let typed = std::mem::take(&mut wb.agent.at.typed);
         crate::workbench::views::with_aux_of::<ChatView, _>(wb, crate::agent::VIEW_ID, |v, _| {
+            if typed {
+                v.take_typed_at();
+            }
             if !v.attachments.iter().any(|a| a.path == p && a.lines.is_none()) {
-                v.attachments.push(Attachment { label, path: p, ..Default::default() });
+                v.attachments.push(Attachment { dir: label.ends_with('/'), label, path: p, ..Default::default() });
             }
         });
         crate::agent::open_chat(wb, cx);
@@ -156,7 +178,14 @@ pub fn on_wake(wb: &mut Workbench) -> bool {
     let Some(root) = crate::agent::hostfs::root_display(wb) else { return false };
     let (items, message) = match r {
         Ok((paths, more)) => {
-            let items: Vec<QuickItem> = paths.iter().map(|rel| item(&root, &root.join(rel))).collect();
+            let files: Vec<PathBuf> = paths.iter().map(|rel| root.join(rel)).collect();
+            let mut items: Vec<QuickItem> = files.iter().map(|f| item(&root, f)).collect();
+            // the folders of those files (the server lists files; a folder is one of their parents)
+            for d in parent_dirs(&root, &files) {
+                let mut it = item(&root, &d);
+                it.label.push('/');
+                items.push(it);
+            }
             let msg = if items.is_empty() { "No files match.".to_string() } else if more { format!("The best {} matches", items.len()) } else { String::new() };
             (items, msg)
         }

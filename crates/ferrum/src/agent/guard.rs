@@ -1107,18 +1107,6 @@ fn local_snapshot(tracker: &std::sync::Mutex<manifest::Tracker>, walks: &project
     Ok((super::remote::Snap { truncated: m.truncated, local: Some(m), slot: None, missed, approx: false }, d))
 }
 
-/// What Agent Mode's `@` lists files from: this machine's folder
-/// tracker (made on first use, as the first keystroke does) and its last complete snapshot.
-/// `None` for a remote folder.
-pub(crate) fn attach_source(wb: &mut Workbench) -> Option<(Arc<std::sync::Mutex<manifest::Tracker>>, Recent)> {
-    if super::hostfs::folder_is_remote(wb) {
-        return None;
-    }
-    let root = super::root(wb)?;
-    let t = tracker(wb, &root);
-    Some((t, wb.agent.scans.recent.clone()))
-}
-
 /// The user types in the chat: when the next message's snapshot would walk the whole
 /// folder (none taken yet, or the file system's change reports were lost), the walk starts
 /// now, off the UI thread, so the message does not wait for it. Started by typing only

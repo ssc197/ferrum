@@ -256,8 +256,6 @@ pub struct AgentService {
     pub choice: Option<ChoicePurpose>,
     /// The agent last chosen there: preselected the next time.
     pub last_choice: Option<String>,
-    /// `@` typed: open the file picker on the next wake.
-    pub open_attach: bool,
     /// The project-configuration gate before the first start in a folder.
     pub project: guard::ProjectGate,
     /// Folder snapshots around chat turns (what changed, attributed or not).
@@ -436,7 +434,6 @@ impl Default for AgentService {
             view_state: Value::Null,
             choice: None,
             last_choice: None,
-            open_attach: false,
             project: Default::default(),
             scans: Default::default(),
             gates: BTreeMap::new(),

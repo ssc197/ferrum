@@ -377,7 +377,9 @@ fn at_lists_files_from_the_review_snapshot_not_the_finder() {
     agent(&e, &s);
     let a = state(&e, "all.json");
     assert_eq!(a["agentMode"]["services"]["finder"], "dormant");
-    assert_eq!(a["agent"]["attach"]["source"], "tracker", "{}", a["agent"]["attach"]);
+    // the `@` list is one walk of the folder with the finder's ignore rules (files and
+    // folders, both modes), not the Review snapshot's files: the source is "walk", not "tracker"
+    assert_eq!(a["agent"]["attach"]["source"], "walk", "{}", a["agent"]["attach"]);
     let items = a["quickInput"]["items"].to_string();
     assert!(items.contains("a.rs") && items.contains("zebra.md"), "{items}");
     let z = state(&e, "zeb.json");

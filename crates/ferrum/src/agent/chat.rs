@@ -2019,7 +2019,14 @@ impl SidebarView for ChatView {
                     }
                     _ => {
                         self.input.set_focused(true);
+                        // (what precedes the text: before a selection it replaces, not before the caret)
+                        let before = self.input.text()[..self.input.selection().start].to_string();
                         self.input.event(ev, cx);
+                        // the keyboard types `@` as a key press that carries text (the
+                        // text-input event is only the IME's): the same `@` as below
+                        if text.as_deref() == Some("@") {
+                            self.at_typed(wb, cx, &before);
+                        }
                         true
                     }
                 }
@@ -2054,27 +2061,13 @@ impl SidebarView for ChatView {
                     // the command and skill files join the agent's own list
                     super::customize::rescan(wb);
                 }
-                if t == "@" && (before.is_empty() || before.ends_with(char::is_whitespace)) {
-                    // `@` opens the file picker; the chosen file becomes an attachment.
-                    let mut s = self.input.text().to_string();
-                    let c = self.input.cursor();
-                    if c > 0 && s.get(c - 1..c) == Some("@") {
-                        s.replace_range(c - 1..c, "");
-                        self.input.set_text(&s);
-                    }
-                    wb.agent.open_attach = true;
+                if t == "@" {
+                    self.at_typed(wb, cx, &before);
                 }
                 true
             }
             _ => false,
         }
-    }
-
-    fn on_wake(&mut self, wb: &mut Workbench, cx: &mut Cx) -> bool {
-        if std::mem::take(&mut wb.agent.open_attach) {
-            attach_file(wb, cx);
-        }
-        false
     }
 
     fn tooltip_at(&mut self, wb: &Workbench, pos: Point) -> Option<crate::tooltip::Target> {
@@ -2234,6 +2227,28 @@ impl ChatView {
             Err(e) => super::push_extra(wb, &wb.agent.selected.clone(), Extra::Notice(e)),
         }
         true
+    }
+
+    /// An `@` was just typed: at the start of the input or after a space it is the mention
+    /// key and the file and folder list opens at once (Claude Code, Cursor).
+    /// `before` is what preceded the typed text.
+    fn at_typed(&mut self, wb: &mut Workbench, cx: &mut Cx, before: &str) {
+        if !(before.is_empty() || before.ends_with(char::is_whitespace)) {
+            return;
+        }
+        // the `@` stays in the input until something is picked (Esc leaves it as typed text)
+        attach_file(wb, cx);
+        wb.agent.at.typed = wb.quick.is_some();
+    }
+
+    /// A pick of the `@` list: the `@` the user typed is taken out of the input.
+    pub fn take_typed_at(&mut self) {
+        let mut s = self.input.text().to_string();
+        let c = self.input.cursor();
+        if c > 0 && s.get(c - 1..c) == Some("@") {
+            s.replace_range(c - 1..c, "");
+            self.input.set_text(&s);
+        }
     }
 
     /// Attach dropped / dragged paths (each refused one says why in the chat).
@@ -4814,9 +4829,10 @@ fn open_dropdown(wb: &mut Workbench, act: &Act, anchor: Rect) {
 pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
     // Agent Mode has no finder: one `@` flow, by host. A remote project: the server lists
     // the folder (`AgentPaths`); a local one: the files of the Review snapshot
-    if crate::agent_mode::attach::remote_pick(wb) || (centre::is_agent(wb) && at_files::open(wb)) {
+    if crate::agent_mode::attach::remote_pick(wb) || at_files::open(wb) {
         return;
     }
+    wb.agent.at.typed = false;
     let root = super::hostfs::root_display(wb);
     let remote = super::hostfs::folder_is_remote(wb);
     let mut paths: Vec<PathBuf> = wb.docs.iter().filter_map(super::hostfs::doc_path).collect();
@@ -4835,25 +4851,45 @@ pub fn attach_file(wb: &mut Workbench, _cx: &mut Cx) {
         .map(|p| QuickItem {
             label: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             description: rel(wb, &super::hostfs::parent(wb, p).unwrap_or_else(|| p.clone())),
+    // the folders of those files too (a folder is attached as a reference)
+    let dirs: Vec<PathBuf> = match root.as_ref() {
+        Some(r) => crate::agent_mode::attach::parent_dirs(r, &paths),
+        None => Vec::new(),
+    };
             id: p.display().to_string(),
             ..Default::default()
         })
         .collect();
-    crate::quick_input::open_pick(wb, "Attach a file to the chat", items, |wb, cx, it| {
+    crate::quick_input::open_pick(wb, "Attach a file or folder to the chat", items, |wb, cx, it| {
         let p = PathBuf::from(&it.id);
         let label = it.label.clone();
         crate::workbench::views::with_aux_of::<ChatView, _>(wb, VIEW_ID, |v, _| {
+        .chain(dirs.iter().map(|d| QuickItem {
+            label: format!("{}/", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+            description: rel(wb, &super::hostfs::parent(wb, d).unwrap_or_else(|| d.clone())),
+            id: d.display().to_string(),
+            ..Default::default()
+        }))
             if !v.attachments.iter().any(|a| a.path == p && a.lines.is_none()) {
-                v.attachments.push(Attachment { label, path: p, ..Default::default() });
+                v.attachments.push(Attachment { dir: label.ends_with('/'), label, path: p, ..Default::default() });
             }
         });
+        let typed = std::mem::take(&mut wb.agent.at.typed);
         super::open_chat(wb, cx);
+            if typed {
+                v.take_typed_at();
+            }
     });
 }
 
 /// dump-state `/agent/attach`: Agent Mode's `@` search.
 pub fn attach_dump(wb: &Workbench) -> Value {
     at_files::dump(wb)
+    // an empty list says why, never an empty box
+    let indexing = wb.workspace.as_ref().is_some_and(|w| w.finder.is_indexing());
+    if let Some(q) = wb.quick.as_mut().filter(|q| q.items.is_empty()) {
+        q.message = if indexing { at_files::LISTING } else { at_files::NO_FILES }.into();
+    }
 }
 
 /// Attach the active editor's selection (`#selection`).
