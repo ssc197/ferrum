@@ -56,6 +56,21 @@ pub const NOT_ATTACHED: &str = "no tool server of this name is attached to this 
 /// Every door refusal above, for the translator's pass list.
 pub const DOOR_SENTENCES: [&str; 9] = [NOT_AVAILABLE, OLD_SERVER, PROJECT_SETTINGS, IN_AGENT_MODE, IN_SCRATCH, VAULT_OFF, NOT_TRUSTED, CHAT_ENDED, NOT_ATTACHED];
 
+/// The app's card answers (the app's `vault::hub`): fixed sentences with
+/// nothing of a request or a card in them, defined here so that a request of the local address
+/// held on a card gets them as they are (`endpoint::translate`).
+pub const NO_CARDS: &str = "the user did not approve this request in Ferrum; nothing was sent";
+pub const NOT_SHOWN: &str = "Ferrum could not show this request to the user; nothing was sent";
+pub const FOUR_WAITING: &str = "four requests are already waiting for you";
+pub const NOT_SENT: &str = "Ferrum did not send this request after the user's answer; nothing was sent";
+pub const STOPPED_WAITING: &str = "the agent stopped waiting for the user's answer; nothing was sent";
+pub const STOPPED_BY_USER: &str = "the user stopped this chat in Ferrum; nothing was sent";
+pub const LIMIT_STOPPED: &str = "the user stopped this chat at the limit of requests for one turn; nothing was sent";
+pub const SWITCHED_TO_PLAN: &str = "the chat switched to Plan, which changes nothing; nothing was sent";
+pub const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request was being sent; it may have been applied, so check before sending it again";
+/// Every card answer above, for the translator's pass list.
+pub const CARD_SENTENCES: [&str; 9] = [NO_CARDS, NOT_SHOWN, FOUR_WAITING, NOT_SENT, STOPPED_WAITING, STOPPED_BY_USER, LIMIT_STOPPED, SWITCHED_TO_PLAN, MAY_HAVE_BEEN_SENT];
+
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 const DEFAULT_LIMIT: usize = 50;
 

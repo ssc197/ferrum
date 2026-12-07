@@ -13,6 +13,13 @@
 //!   send buffer under a [`REFUSE_WRITE_MS`] write deadline, so they cannot stall `accept`.
 //! * `vault-endpoint-conn` (one per accepted connection, at most [`MAX_CONNECTIONS`]): the
 //!   checks below, then a `recv` for its answer, the write, a bounded linger, the end.
+//! * `vault-endpoint-watch` (one per request **held on a card**): started by
+//!   the handler when the app calls [`Endpoint::hold`]; blocked in a one-byte read of a
+//!   [`Conn::try_clone`] of the connection with **no deadline**. It returns once: when the
+//!   client closes (or sends a byte, which no honest client does after its request), and the
+//!   request is then reported [`Incoming::Gone`]; or when the answer has been written and the
+//!   handler shuts the connection down ([`Conn::shutdown`]). No thread wakes while a card
+//!   waits ([`Stats::watch_reads`] counts the read's returns).
 //!
 //! **Order of checks per connection**: on the accept thread, before the connection
 //! takes a slot and before any byte is read, the caller's user
@@ -55,8 +62,13 @@
 //! which it closes unanswered, and then ends.
 //!
 //! **Every request handed on must be answered exactly once** ([`Endpoint::answer`]) or
-//! ended by [`Endpoint::remove_chat`] or [`Endpoint::stop`]: its handler waits for the
-//! [`MAX_CONNECTIONS`] slots.
+//! ended by [`Endpoint::remove_chat`] or [`Endpoint::stop`] (or by its client, once held): its
+//! handler waits for the answer with no bound. A waiting request holds one of the
+//! [`MAX_CONNECTIONS`] slots (a paused chat's included) until the app holds it on a card
+//! ([`Endpoint::hold`]): a held request leaves the count of 8 and its window's share of
+//! [`MAX_RELAYED_PER_DOOR`], so two chats with
+//! four cards each never starve the reads. Held requests have bounds of their own: the app's 4 a
+//! chat and the service's 64, and here at most [`MAX_HELD`] (one more stays counted).
 //!
 //! **No panic site.** The app's release build has `panic = "abort"`, so a panic on a handler
 //! thread would end Ferrum. The module root (`endpoint/mod.rs`) denies `unwrap`, `expect`,
@@ -115,6 +127,9 @@ pub const MAX_RELAYED_PER_DOOR: usize = 4;
 /// A caller whose user could not be told is refused: on Linux only. Elsewhere it
 /// is served, and [`Stats::peer_unknown`] counts served connections.
 pub const UNKNOWN_CALLER_REFUSED: bool = cfg!(target_os = "linux");
+/// Requests held on a card that leave the count of [`MAX_CONNECTIONS`] at once (the service's
+/// own bound on waiting cards); one more stays counted.
+pub const MAX_HELD: usize = 64;
 
 const NOT_FOUND: &str = r#"{"ferrum_error":{"code":"not_found","message":"no such address"}}"#;
 const BUSY: &str = r#"{"ferrum_error":{"code":"busy","message":"Ferrum is answering 8 requests already; nothing was sent; try again"}}"#;
@@ -233,6 +248,10 @@ pub struct Stats {
     pub relayed_busy: u64,
     /// Open now (a handler holds each).
     pub connections_open: u64,
+    /// Of those, held on a card now (not counted in the [`MAX_CONNECTIONS`]).
+    pub held: u64,
+    /// Returns of a held request's one-byte read (0 while every card waits).
+    pub watch_reads: u64,
     pub handlers_started: u64,
     pub handlers_ended: u64,
     /// The accept thread and the handlers running now.
@@ -270,6 +289,8 @@ struct Counters {
     relayed: AtomicU64,
     relayed_busy: AtomicU64,
     connections_open: AtomicU64,
+    held: AtomicU64,
+    watch_reads: AtomicU64,
     handlers_started: AtomicU64,
     handlers_ended: AtomicU64,
     threads_live: AtomicU64,
@@ -301,16 +322,33 @@ struct Chat {
     digest: [u8; 32],
 }
 
-/// An open connection: its door (for the per-window share) and what ends it on `stop`.
+/// An open connection: its door (for the per-window share), whether it is held on a card (then
+/// not counted), and what ends it on `stop`.
 struct Open {
     door: Door,
+    held: bool,
     close: Option<Closer>,
+}
+
+/// What a waiting handler is told.
+enum Reply {
+    /// The app's answer.
+    Answer(Response),
+    /// The app holds it on a card: watch for the client's close.
+    Hold,
+    /// The chat was removed: answered as an unknown token.
+    Unknown,
+    /// The client went away while held: nothing is written.
+    Gone,
 }
 
 struct Pending {
     slot: Slot,
-    /// `Some`: the app's answer; `None`: the chat was removed (answered as unknown).
-    tx: SyncSender<Option<Response>>,
+    /// The connection it came on (its slot in `State::conns`).
+    conn: u64,
+    held: bool,
+    /// Room for a hold and then the answer (each sent at most once).
+    tx: SyncSender<Reply>,
 }
 
 struct State {
@@ -395,13 +433,15 @@ impl Shared {
     fn take_slot(&self, door: Door, close: Option<Closer>) -> Option<u64> {
         let mut st = lock(&self.st);
         st.handlers.retain(|h| !h.is_finished());
-        let of_door = st.conns.values().filter(|o| o.door == door).count();
-        if st.conns.len() >= MAX_CONNECTIONS || (door != Door::Local && of_door >= MAX_RELAYED_PER_DOOR) {
+        // a request held on a card is not counted (it has bounds of its own)
+        let counted = st.conns.values().filter(|o| !o.held).count();
+        let of_door = st.conns.values().filter(|o| o.door == door && !o.held).count();
+        if counted >= MAX_CONNECTIONS || (door != Door::Local && of_door >= MAX_RELAYED_PER_DOOR) {
             return None;
         }
         let id = st.next_conn;
         st.next_conn = st.next_conn.wrapping_add(1);
-        st.conns.insert(id, Open { door, close });
+        st.conns.insert(id, Open { door, held: false, close });
         Some(id)
     }
 
@@ -533,7 +573,7 @@ impl Endpoint {
             let ids: Vec<u64> = st.pending.iter().filter(|(_, p)| p.slot == slot).map(|(id, _)| *id).collect();
             for id in ids {
                 if let Some(p) = st.pending.remove(&id) {
-                    let _ = p.tx.try_send(None);
+                    let _ = p.tx.try_send(Reply::Unknown);
                     gone.push(id);
                 }
             }
@@ -551,8 +591,38 @@ impl Endpoint {
     /// waits with no bound); a later answer, or one to a request that ended, is ignored.
     pub fn answer(&self, id: u64, r: Response) {
         if let Some(p) = lock(&self.shared.st).pending.remove(&id) {
-            let _ = p.tx.try_send(Some(r));
+            let _ = p.tx.try_send(Reply::Answer(r));
         }
+    }
+
+    /// Request `id` waits on a card: it leaves the count of
+    /// [`MAX_CONNECTIONS`] (and its window's share) at once, and its handler starts the watcher
+    /// that reports [`Incoming::Gone`] when the client closes. Its answer still comes through
+    /// [`Endpoint::answer`]. Nothing for a request that ended or is held already. Never blocks
+    /// (one lock, one message).
+    pub fn hold(&self, id: u64) {
+        let sh = &self.shared;
+        let mut st = lock(&sh.st);
+        let held_now = st.conns.values().filter(|o| o.held).count();
+        let Some(p) = st.pending.get_mut(&id).filter(|p| !p.held) else { return };
+        p.held = true;
+        let conn = p.conn;
+        if p.tx.try_send(Reply::Hold).is_err() {
+            return;
+        }
+        if held_now < MAX_HELD
+            && let Some(o) = st.conns.get_mut(&conn)
+            && !o.held
+        {
+            o.held = true;
+            add(&sh.n.held);
+        }
+    }
+
+    /// Request `id` was handed on and still waits for its answer (its client has not gone, its
+    /// chat was not removed): what an Allow at the click checks for a local call.
+    pub fn waiting(&self, id: u64) -> bool {
+        lock(&self.shared.st).pending.contains_key(&id)
     }
 
     /// Stops listening (the accept thread is woken and joined here), closes every open
@@ -604,6 +674,8 @@ impl Endpoint {
             relayed: g(&n.relayed),
             relayed_busy: g(&n.relayed_busy),
             connections_open: g(&n.connections_open),
+            held: g(&n.held),
+            watch_reads: g(&n.watch_reads),
             handlers_started: g(&n.handlers_started),
             handlers_ended: g(&n.handlers_ended),
             threads_live: g(&n.threads_live),
@@ -709,7 +781,7 @@ impl Streams {
         let sh2 = sh.clone();
         let spawned = std::thread::Builder::new().name("vault-endpoint-relay".into()).spawn(move || {
             let _guard = guard;
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut *conn, &expected_host, door))).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut *conn, &expected_host, door, id))).is_err() {
                 add(&sh2.n.panics);
                 log::warn!("vault endpoint: a relayed connection's handler panicked");
             }
@@ -774,7 +846,7 @@ fn accept_loop(sh: &Arc<Shared>, l: &TcpListener) {
         let mut s = s;
         let spawned = std::thread::Builder::new().name("vault-endpoint-conn".into()).spawn(move || {
             let _guard = guard;
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut s, &sh2.host, Door::Local))).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_one(&sh2, &mut s, &sh2.host, Door::Local, conn))).is_err() {
                 add(&sh2.n.panics);
                 log::warn!("vault endpoint: a connection's handler panicked");
             }
@@ -804,7 +876,9 @@ impl ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        lock(&self.sh.st).conns.remove(&self.conn);
+        if lock(&self.sh.st).conns.remove(&self.conn).is_some_and(|o| o.held) {
+            sub(&self.sh.n.held);
+        }
         sub(&self.sh.n.connections_open);
         add(&self.sh.n.handlers_ended);
         sub(&self.sh.n.threads_live);
@@ -861,9 +935,49 @@ fn hook_panic() -> ! {
     panic!("test hook: a handler panics");
 }
 
+/// Request `id` ended without the app's answer because its held client went away (the
+/// watcher's read returned): its handler writes nothing, the app is told. Nothing when it was
+/// answered (or ended) first: whichever takes it from `pending` decides.
+fn client_gone(sh: &Shared, id: u64) {
+    let Some(p) = lock(&sh.st).pending.remove(&id) else { return };
+    let _ = p.tx.try_send(Reply::Gone);
+    add(&sh.n.ended_unanswered);
+    let _ = sh.incoming.send(Incoming::Gone { id });
+    (sh.waker)();
+}
+
+/// The watcher of held request `id`: one blocking read of one byte of a
+/// clone of the connection, with no deadline, on a thread of its own. Fail closed: a connection
+/// that gives no clone (or no thread) is taken as gone, so its card can send nothing.
+fn watch(sh: &Arc<Shared>, s: &dyn Conn, id: u64) {
+    let Some(mut clone) = s.try_clone() else { return client_gone(sh, id) };
+    // no deadline: no thread wakes while the card waits
+    if clone.limit_read(None).is_err() {
+        return client_gone(sh, id);
+    }
+    add(&sh.n.threads_live);
+    let sh2 = sh.clone();
+    let spawned = std::thread::Builder::new().name("vault-endpoint-watch".into()).spawn(move || {
+        let mut one = [0u8; 1];
+        // returns when the client closes or sends a byte (gone), or when the answer was
+        // written and the handler shut the connection down (answered: nothing more)
+        let _ = clone.read(&mut one);
+        add(&sh2.n.watch_reads);
+        client_gone(&sh2, id);
+        sub(&sh2.n.threads_live);
+    });
+    match spawned {
+        Ok(h) => lock(&sh.st).handlers.push(h),
+        Err(_) => {
+            sub(&sh.n.threads_live);
+            client_gone(sh, id);
+        }
+    }
+}
+
 /// One connection, local or relayed: `host` is the `Host` it must name, `door` the tokens it
-/// may present.
-fn handle_one(sh: &Shared, s: &mut dyn Conn, host: &str, door: Door) {
+/// may present, `conn` its slot.
+fn handle_one(sh: &Arc<Shared>, s: &mut dyn Conn, host: &str, door: Door, conn: u64) {
     let now = Instant::now;
     // Checks 1 to 5 and the head's framing; the browser checks before any token.
     let head = match http::read_head(s, &now, host) {
@@ -899,7 +1013,7 @@ fn handle_one(sh: &Shared, s: &mut dyn Conn, host: &str, door: Door) {
             return;
         }
     };
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::sync_channel(2);
     let id = {
         let mut st = lock(&sh.st);
         // The chat may have been removed while the body arrived.
@@ -908,7 +1022,7 @@ fn handle_one(sh: &Shared, s: &mut dyn Conn, host: &str, door: Door) {
         } else {
             let id = st.next_id;
             st.next_id = st.next_id.wrapping_add(1);
-            st.pending.insert(id, Pending { slot, tx });
+            st.pending.insert(id, Pending { slot, conn, held: false, tx });
             Some(id)
         }
     };
@@ -937,17 +1051,32 @@ fn handle_one(sh: &Shared, s: &mut dyn Conn, host: &str, door: Door) {
     // The listener's own refusals here are written whole, as before the token (a `HEAD` gets
     // the same bytes); an answer of the app to a `HEAD`, a refusal included, is written without
     // its body.
-    let (r, head_only) = match rx.recv() {
-        Ok(Some(r)) => {
-            add(&sh.n.served);
-            (r, head.method == Method::Head)
-        }
-        // The chat was removed (counted there): the unknown-token answer.
-        Ok(None) => (not_found(), false),
-        Err(_) => {
-            add(&sh.n.ended_unanswered);
-            (refused(503, STOPPED), false)
+    let mut watched = false;
+    let (r, head_only) = loop {
+        match rx.recv() {
+            Ok(Reply::Hold) => {
+                if !watched {
+                    watched = true;
+                    watch(sh, s, id);
+                }
+            }
+            Ok(Reply::Answer(r)) => {
+                add(&sh.n.served);
+                break (r, head.method == Method::Head);
+            }
+            // The chat was removed (counted there): the unknown-token answer.
+            Ok(Reply::Unknown) => break (not_found(), false),
+            // The held client went away (counted there): nothing to write.
+            Ok(Reply::Gone) => return,
+            Err(_) => {
+                add(&sh.n.ended_unanswered);
+                break (refused(503, STOPPED), false);
+            }
         }
     };
     finish(sh, s, &r, head_only);
+    // the watcher's read returns now (it finds the request answered and says nothing)
+    if watched {
+        let _ = s.shutdown();
+    }
 }

@@ -8,7 +8,7 @@
 //! masked body, a listed header, `Ferrum-Dropped`), never in a refusal.
 
 use ferrum_vault::endpoint::http::{Conn, Method, Response, write_response};
-use ferrum_vault::endpoint::translate::{NEEDS_CARD_SLICE_1, of_rpc, parse_query, status_of, to_call};
+use ferrum_vault::endpoint::translate::{of_rpc, parse_query, status_of, to_call}; // (NEEDS_CARD_SLICE_1 is removed)
 use ferrum_vault::engine::request::{AgentRequest, MAX_RESPONSE_BYTES};
 use ferrum_vault::hub::{DescribeArgs, FetchArgs, ListArgs, ToolCall, tool_error, tool_result};
 use ferrum_vault::hub_tools::ToolCode;
@@ -427,14 +427,21 @@ fn of_rpc_is_the_inverse_of_the_hub_s_result_and_error() {
     let r = of_rpc(&tool_error(&json!(7), "rate_limited", "too many requests are waiting for you"), false);
     assert_eq!(r.status, 429);
     assert_eq!(refused(&r).0, "rate_limited");
-    // A request that needs a card is denied with the contract's sentence
-    let r = of_rpc(&tool_error(&json!("local-3"), "denied", NEEDS_CARD_SLICE_1), false);
+    // a request whose card was denied: the contract's sentence
+    // NEEDS_CARD_SLICE_1, "this request needs your approval, which Ferrum cannot ask for through
+    // the local address yet; nothing was sent": a request that needs a card now waits on it)
+    let r = of_rpc(&tool_error(&json!("local-3"), "denied", ferrum_vault::hub::NO_CARDS), false);
     assert_eq!(r.status, 403);
-    assert_eq!(refused(&r), ("denied".to_string(), NEEDS_CARD_SLICE_1.to_string()));
+    assert_eq!(refused(&r), ("denied".to_string(), ferrum_vault::hub::NO_CARDS.to_string()));
     assert_eq!(
-        NEEDS_CARD_SLICE_1,
-        "this request needs your approval, which Ferrum cannot ask for through the local address yet; nothing was sent"
+        ferrum_vault::hub::NO_CARDS,
+        "the user did not approve this request in Ferrum; nothing was sent"
     );
+    // every card answer of the app passes as it is
+    for (code, m) in ferrum_vault::hub::CARD_SENTENCES.iter().map(|m| ("denied", *m)) {
+        let r = of_rpc(&tool_error(&json!(1), code, m), false);
+        assert_eq!(refused(&r), (code.to_string(), m.to_string()));
+    }
     // the fixed sentences the service has as public constants pass as they are
     for (code, m) in [
         ("secret_in_request", ferrum_vault::engine::SECRET_IN_REQUEST),

@@ -1026,3 +1026,97 @@ fn a_relayed_stream_has_the_head_deadline_and_ends_with_its_chat_and_with_stop()
     drop((c, silent, late, after));
     f.finish();
 }
+
+// ------------------------------------------------------------------ held requests
+
+/// A request held on a card (`Endpoint::hold`) is watched by one thread blocked in a
+/// one-byte read with no deadline: nothing returns while it waits (`watch_reads` stays 0, the
+/// waker is not called), and it leaves the count of 8 (eight more requests are taken beside it:
+/// When the client closes, the read returns once, the
+/// request is reported `Gone`, and an answer after that reaches nobody.
+#[test]
+fn a_held_request_reports_gone_when_the_client_closes() {
+    let f = fx();
+    let at = f.at();
+    let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(3)).unwrap_or_else(|e| panic!("add: {e}"))));
+    let c = send(at, &format!("{}hi", head(at, "POST", &format!("/k/{t}/a/b"), "Content-Type: text/plain\r\nContent-Length: 2\r\n")));
+    let r = f.incoming();
+    f.ep().hold(r.id);
+    f.wait("the hold", |s| s.held == 1);
+    let wakes = f.wakes.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(400));
+    let s = f.stats();
+    assert_eq!((s.watch_reads, s.held), (0, 1), "nothing returns while the card waits: {s:?}");
+    assert_eq!(f.wakes.load(Ordering::SeqCst), wakes, "nothing wakes while the card waits");
+    // the held request leaves the 8: eight more are taken
+    let mut more = Vec::new();
+    for _ in 0..MAX_CONNECTIONS {
+        more.push(send(at, &head(at, "GET", &format!("/k/{t}/a/c"), "")));
+    }
+    let ids: Vec<u64> = (0..MAX_CONNECTIONS).map(|_| f.incoming().id).collect();
+    assert_eq!(f.stats().busy, 0, "{:?}", f.stats());
+    // the client gives up
+    drop(c);
+    match f.rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Incoming::Gone { id }) => assert_eq!(id, r.id),
+        Ok(Incoming::Request(_)) => panic!("a request instead of the end"),
+        Err(_) => panic!("the held request was not reported gone"),
+    }
+    f.wait("the watcher's one read", |s| s.watch_reads == 1 && s.held == 0);
+    // a late answer (an Allow after the client went) reaches nobody
+    f.ep().answer(r.id, ok("late"));
+    assert_eq!(f.stats().served, 0, "{:?}", f.stats());
+    for id in ids {
+        f.ep().answer(id, ok("fine"));
+    }
+    for c in &mut more {
+        assert!(text(&read_all(c)).ends_with("fine"));
+    }
+    drop(more);
+    f.finish();
+}
+
+/// The answer to a held request is written, then the connection is shut down, which ends
+/// the watcher (its read returns once) while the client still holds its end open; the request
+/// is not reported gone. A held relayed stream leaves its window's share of 4 too
+#[test]
+fn answering_a_held_request_ends_its_watcher() {
+    let f = fx();
+    let at = f.at();
+    let t = token_of(&f.ep().url(&f.ep().add_chat(Slot(4)).unwrap_or_else(|e| panic!("add: {e}"))));
+    let mut c = send(at, &head(at, "DELETE", &format!("/k/{t}/a/b"), ""));
+    let r = f.incoming();
+    f.ep().hold(r.id);
+    f.wait("the hold", |s| s.held == 1);
+    f.ep().answer(r.id, ok("allowed"));
+    let got = text(&read_all(&mut c));
+    assert!(got.starts_with("HTTP/1.1 200 OK\r\n") && got.ends_with("allowed"), "{got}");
+    // `c` is still open here: the watcher ended because the answer shut the connection down
+    f.wait("the watcher", |s| s.watch_reads == 1 && s.held == 0 && s.connections_open == 0);
+    f.nothing_incoming(Duration::from_millis(200));
+    assert_eq!(f.stats().served, 1);
+    drop(c);
+
+    // relayed: four held streams of window 1 leave its share; a fifth and more are taken
+    let one = token_of(&f.ep().url_on(&f.ep().add_chat_on(Slot(5), listener::Door::Relay(1)).unwrap_or_else(|e| panic!("add: {e}")), REMOTE_PORT));
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(relayed_send(&f, 1, &head_to(&remote_host(), "DELETE", &format!("/k/{one}/a/b"))));
+        f.ep().hold(f.incoming().id);
+    }
+    f.wait("four held", |s| s.held == 4);
+    let mut next = Vec::new();
+    for _ in 0..4 {
+        next.push(relayed_send(&f, 1, &head_to(&remote_host(), "GET", &format!("/k/{one}/a/c"))));
+    }
+    let ids: Vec<u64> = (0..4).map(|_| f.incoming().id).collect();
+    assert_eq!(f.stats().relayed_busy, 0, "held relayed streams left the window's share: {:?}", f.stats());
+    for id in ids {
+        f.ep().answer(id, ok("ok"));
+    }
+    for c in &mut next {
+        assert!(text(&read_all(c)).ends_with("ok"));
+    }
+    drop((held, next));
+    f.finish();
+}

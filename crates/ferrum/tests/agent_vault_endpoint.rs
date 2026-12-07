@@ -24,7 +24,6 @@ use serde_json::{Value, json};
 const NAME: &str = "stage-azure";
 const SUBMIT: &str = "cmd workbench.action.chat.submit {\"text\": \"use stage-azure\"}\n";
 const NEW_CHAT: &str = "cmd workbench.action.chat.newChat\n";
-const NEEDS_CARD: &str = ferrum_vault::endpoint::translate::NEEDS_CARD_SLICE_1;
 
 fn submit(text: &str) -> String {
     format!("cmd workbench.action.chat.submit {{\"text\": \"{text}\"}}\n")
@@ -249,6 +248,10 @@ fn the_agent_reads_through_a_quick_key_and_never_holds_the_key() {
 /// the local door's refusal, and what decides whether a chat gets the address, read nothing of
 /// the attachment. (The switch this test would need to run it end to end: a scripted-test-only
 /// "hub off" that `attachment_enabled` honours in a debug build only.)
+///
+/// That switch exists now (`FERRUM_TEST_VAULT_HUB_OFF`,
+/// off-only, debug scripted runs only, read once), so the test also runs end to end with the hub
+/// not attached: the chat has the address, no prefer-tools sentence, and a read works.
 #[test]
 fn the_endpoint_works_with_the_hub_gate_off() {
     let fn_body = |src: &'static str, name: &str| -> &'static str {
@@ -268,6 +271,25 @@ fn the_endpoint_works_with_the_hub_gate_off() {
     // and `Door::Local` skips the attachment rule
     let why = fn_body(hub, "pub fn why_not(");
     assert!(why.contains("door == Door::Sdk && !attachment_enabled(wb)"), "{why}");
+    // end to end, the hub taken away by the test-only switch
+    let srv = server();
+    let e = setup(json!([[quiet("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), true, None);
+    let out_file = url_out(&e);
+    let (code, out) = run_vault_env(&e, &one_turn(&e), &[("FAKE_CLAUDE_VAULT_URL_OUT", &out_file), ("FERRUM_TEST_VAULT_HUB_OFF", "1")]);
+    assert_eq!(code, 0, "{out}");
+    let inits = initializes(&e);
+    assert!(!inits.is_empty());
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers").and_then(Value::as_array).is_none_or(|a| a.is_empty())), "the hub is not attached: {inits:?}");
+    assert_eq!(chat_has_variable(&e), vec![true], "the address is given all the same");
+    let n = notes(&e);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(!n[0].contains("When you have the `ferrum` tools"), "no prefer-tools sentence without the hub: {}", n[0]);
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 200, "a read through the address: {}", r[0]);
+    assert_eq!(srv.requests().len(), 1);
+    let a = state(&e, "a.json");
+    assert_eq!((hub_of(&a)["enabled"].clone(), hub_of(&a)["whyLocal"].clone()), (json!(false), Value::Null), "{}", hub_of(&a));
+    nothing_leaked(&e, &out);
 }
 
 #[test]
@@ -283,7 +305,7 @@ fn the_endpoint_works_with_the_hub_attached_too() {
     let n = notes(&e);
     assert_eq!(n.len(), 1, "{n:?}");
     let extras = n[0].find(ferrum_agent::runtime::VAULT_NOTE_PREFER_TOOLS).expect("the prefer-tools sentence");
-    assert!(n[0][extras..].contains(ferrum_agent::runtime::VAULT_NOTE_SLICE_1), "the note follows it: {}", n[0]);
+    assert!(n[0][extras..].contains("stays open until the user approves it in Ferrum"), "the note follows it: {}", n[0]);
     let (v, err) = tool_answer(&e, &json!(41)).expect("the tool's answer");
     assert!(!err && v["status"] == 200, "a read through the tools: {v}");
     let r = answers(&e);
@@ -314,7 +336,7 @@ fn the_note_holds_both_shell_forms_and_no_token() {
     assert!(note.contains("\"$FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("curl.exe -sS --noproxy '*' \"$env:FERRUM_VAULT_URL/"), "{note}");
     assert!(note.contains("curl -sS --noproxy '*' \"$FERRUM_VAULT_URL/"), "{note}");
-    assert!(note.contains("are refused for now"), "{note}");
+    assert!(note.contains("stays open until the user approves it in Ferrum"), "{note}");
     assert!(note.contains("Connections on for this folder: stage-azure."), "the names line names the quick key alone: {note}");
     assert!(!note.contains("sk-proj-abc") && !note.contains("catalogs"), "{note}");
     assert!(!note.contains("127.0.0.1") && !note.contains("/k/"), "{note}");
@@ -355,14 +377,14 @@ fn a_write_is_refused_in_slice_1_and_nothing_is_sent() {
     let srv = server();
     let post = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
     let e = setup(json!([[post, {"text": "done"}]]), &srv.origin(), true, None);
-    let (code, out) = run(&e, &one_turn(&e));
+    let (code, out) = run(&e, &format!("{}{}{}{}", until_cards(1), deny(1), turn_done(0), dump(&e, "a.json"))); // (the write waits on its card; the user denies it)
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
     assert_eq!(status(&r[0]), 403, "{}", r[0]);
-    assert_eq!(refusal(&r[0]), ("denied".to_string(), NEEDS_CARD.to_string()));
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), NO_CARDS.to_string())); // (the card's Deny; was NEEDS_CARD)
     assert!(srv.requests().is_empty(), "nothing was sent");
     let a = state(&e, "a.json");
-    assert_eq!(hub_of(&a)["cards"], 0, "no card in slice 1: {}", hub_of(&a));
+    assert_eq!(hub_of(&a)["cards"], 1, "the card: {}", hub_of(&a));
     assert_eq!(vault_rows(&a).len(), 1, "the refusal has its row: {:?}", tool_rows(&a));
     nothing_leaked(&e, &out);
 }
@@ -371,11 +393,11 @@ fn a_write_is_refused_in_slice_1_and_nothing_is_sent() {
 fn a_get_with_a_method_parameter_is_refused_in_slice_1() {
     let srv = server();
     let e = setup(json!([[http("GET", "/stage-azure/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true, None);
-    let (code, out) = run(&e, &one_turn(&e));
+    let (code, out) = run(&e, &format!("{}{}{}", until_cards(1), deny(1), turn_done(0))); // (a write by its parameter waits on its card; the user denies it)
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
     assert_eq!(status(&r[0]), 403, "{}", r[0]);
-    assert_eq!(refusal(&r[0]).1, NEEDS_CARD);
+    assert_eq!(refusal(&r[0]).1, NO_CARDS); // (the card's Deny; was NEEDS_CARD)
     assert!(srv.requests().is_empty(), "nothing was sent");
 }
 
@@ -383,11 +405,11 @@ fn a_get_with_a_method_parameter_is_refused_in_slice_1() {
 fn a_read_set_to_ask_is_refused_in_slice_1() {
     let srv = server();
     let e = setup(json!([[http("GET", "/stage-azure/echo"), {"text": "done"}]]), &srv.origin(), false, None);
-    let (code, out) = run(&e, &one_turn(&e));
+    let (code, out) = run(&e, &format!("{}{}{}", until_cards(1), deny(1), turn_done(0))); // (the ask-read waits on its card; the user denies it)
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
     assert_eq!(status(&r[0]), 403, "{}", r[0]);
-    assert_eq!(refusal(&r[0]), ("denied".to_string(), NEEDS_CARD.to_string()));
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), NO_CARDS.to_string())); // (the card's Deny; was NEEDS_CARD)
     assert!(srv.requests().is_empty(), "nothing was sent");
 }
 
@@ -397,16 +419,17 @@ fn the_turn_s_201st_call_is_refused_in_slice_1() {
     let mut steps: Vec<Value> = (0..201).map(|_| json!({"http": {"method": "GET", "path": "/stage-azure/list?n=1"}, "quiet": true})).collect();
     steps.push(json!({"text": "done"}));
     let e = setup(json!([steps]), &srv.origin(), true, None);
-    let (code, out) = run(&e, &one_turn(&e));
+    let s = format!("{}{OPEN_CLAUDE}{SUBMIT}wait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 1\nsettle\n{}{}{}", unlock_lines(), deny(1), turn_done(0), dump(&e, "a.json")); // (the 201st waits on the limit card; the user picks Stop)
+    let (code, out) = run(&e, &s); // (the script above; was one_turn)
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
     assert_eq!(r.len(), 201);
     assert!(r[..200].iter().all(|x| x["status"] == 200), "the first 200: {:?}", r.iter().filter(|x| x["status"] != 200).take(2).collect::<Vec<_>>());
     assert_eq!(status(&r[200]), 403, "{}", r[200]);
-    assert_eq!(refusal(&r[200]), ("denied".to_string(), NEEDS_CARD.to_string()));
+    assert_eq!(refusal(&r[200]), ("denied".to_string(), "the user stopped this chat at the limit of requests for one turn; nothing was sent".to_string())); // (the limit card's Stop; was NEEDS_CARD)
     assert_eq!(srv.requests().len(), 200, "the 201st was not sent");
     let a = state(&e, "a.json");
-    assert_eq!(hub_of(&a)["limitCards"], 0, "no limit card in slice 1: {}", hub_of(&a));
+    assert_eq!(hub_of(&a)["limitCards"], 1, "the limit card: {}", hub_of(&a));
 }
 
 // ------------------------------------------------------------------ the hub's rules, through the door
@@ -977,17 +1000,18 @@ fn a_remote_write_is_refused_in_slice_1() {
     let srv = server();
     let post = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"]]), Some("{\"a\":1}"));
     let e = remote_setup(json!([[post, http("GET", "/stage-azure/items?_method=DELETE"), {"text": "done"}]]), &srv.origin(), true);
-    let (code, out) = run_remote_window(&e, &one_turn(&e), &[]);
+    let s = format!("{}{}wait-for 20000 /agent/cards >= 2\nwait-for 20000 /vault/hub/waiting == 1\nsettle\n{}{}{}", until_cards(1), deny(1), deny(2), turn_done(0), dump(&e, "a.json")); // (each waits on its card; the user denies both)
+    let (code, out) = run_remote_window(&e, &s, &[]); // (the script above; was one_turn)
     assert_eq!(code, 0, "{out}");
     let r = answers(&e);
     assert_eq!(r.len(), 2, "{r:?}");
     for a in &r {
         assert_eq!(status(a), 403, "{a}");
-        assert_eq!(refusal(a), ("denied".to_string(), NEEDS_CARD.to_string()));
+        assert_eq!(refusal(a), ("denied".to_string(), NO_CARDS.to_string())); // (the card's Deny; was NEEDS_CARD)
     }
     assert!(srv.requests().is_empty(), "nothing was sent");
     let a = state(&e, "a.json");
-    assert_eq!(hub_of(&a)["cards"], 0, "no card in slice 1: {}", hub_of(&a));
+    assert_eq!(hub_of(&a)["cards"], 2, "a card each: {}", hub_of(&a));
     nothing_leaked(&e, &out);
 }
 
@@ -1367,5 +1391,619 @@ fn a_remote_window_that_loads_the_project_s_settings_gets_no_address() {
     let a = state(&e, "a.json");
     assert!(details_of(&a).iter().any(|l| l == ferrum::vault::view::PROJECT_SETTINGS_DETAILS), "{:?}", details_of(&a));
     assert_eq!((endpoint_of(&a)["chats"].clone(), endpoint_of(&a)["relay"]["asked"].clone()), (json!(0), json!(0)), "{}", endpoint_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+// ------------------------------------------------------------------ cards
+
+/// The input guard passed (the virtual clock).
+const PAST_GUARD: &str = "wait 100\nadvance 500\n";
+const STOP: &str = "cmd workbench.action.chat.cancel\n";
+const ACCEPT_AUTO: &str = "wait-for 15000 /modal != null\nadvance 500\nkey tab\nkey enter\nwait-for 15000 /modal == null\n";
+/// The hub's card answers (`ferrum_vault::hub`'s constants, as the local address passes them).
+const NO_CARDS: &str = "the user did not approve this request in Ferrum; nothing was sent";
+const FOUR_WAITING: &str = "four requests are already waiting for you";
+const STOPPED_BY_USER: &str = "the user stopped this chat in Ferrum; nothing was sent";
+/// The variable that takes the hub's server away in a debug build's scripted run
+const HUB_OFF: &str = "FERRUM_TEST_VAULT_HUB_OFF";
+
+fn cmd(id: &str, args: Value) -> String {
+    format!("cmd {id} {args}\n")
+}
+
+/// Allow Once on card `id` (the deliberate answer of the test commands).
+fn allow(id: u64) -> String {
+    cmd("agent.test.answer", json!({"id": id, "option": 1}))
+}
+
+fn deny(id: u64) -> String {
+    cmd("agent.denyPermission", json!({"id": id}))
+}
+
+/// The step sent on a thread of the fake's own (its answer logged at `http_join`).
+fn bg(mut v: Value) -> Value {
+    v["background"] = json!(true);
+    v
+}
+
+/// A JSON write through the address.
+fn post(path: &str, body: &str) -> Value {
+    http_with("POST", path, json!([["Content-Type", "application/json"]]), Some(body))
+}
+
+fn join() -> Value {
+    json!({"http_join": true})
+}
+
+/// Unlock, open the chat, send one message, wait until `n` cards wait.
+fn until_cards(n: usize) -> String {
+    format!("{}{OPEN_CLAUDE}{SUBMIT}wait-for 20000 /vault/hub/waiting == {n}\nwait-for 20000 /agent/cards >= {n}\nsettle\n", unlock_lines())
+}
+
+fn card(a: &Value, i: usize) -> &Value {
+    &a["agent"]["cards"][i]
+}
+
+fn run_with(e: &agent_env::Env, script: &str, extra: &[(&str, &str)]) -> (i32, String) {
+    let out = url_out(e);
+    let mut vars: Vec<(&str, &str)> = vec![("FAKE_CLAUDE_VAULT_URL_OUT", &out)];
+    vars.extend_from_slice(extra);
+    run_vault_env(e, script, &vars)
+}
+
+/// [`setup`] with the whole fake script (`by_text`, `turns`).
+fn setup_by(mut script: Value, t: Template) -> agent_env::Env {
+    script["unique_rids"] = json!(true);
+    let e = env_claude(script);
+    let k = key();
+    let f = folder(&e);
+    let keys: &[(&str, &[(&str, &str)])] = &[("stage-azure/default", &[("token", k.as_str())])];
+    seed_vault(&e.cfg, &[t], keys, &[(f.as_str(), NAME)]);
+    e
+}
+
+/// `chooseMode` `mode` and wait until the chat is in it (Auto through its confirmation).
+fn choose(mode: &str) -> String {
+    let confirm = if mode == "auto" { ACCEPT_AUTO } else { "" };
+    format!("{}{confirm}wait-for 15000 /agent/conns/0/mode == \"{mode}\"\n", cmd("agent.test.chooseMode", json!({"mode": mode})))
+}
+
+#[test]
+fn a_write_waits_on_the_card_and_is_sent_only_after_allow_once() {
+    let srv = server();
+    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{}{PAST_GUARD}{}{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    // while the card waited: the request open with nothing written, nothing sent
+    let b = state(&e, "b.json");
+    let ep = endpoint_of(&b);
+    assert_eq!((ep["calls"].clone(), ep["heldNow"].clone(), ep["open"].clone()), (json!(1), json!(1), json!(1)), "the client waits: {ep}");
+    assert!(vault_rows(&b).is_empty(), "no record while it waits: {:?}", tool_rows(&b));
+    assert_eq!((hub_of(&b)["waiting"].clone(), hub_of(&b)["decides"].clone()), (json!(1), json!(0)), "{}", hub_of(&b));
+    assert!(card(&b, 0)["answer"].is_null(), "{}", card(&b, 0));
+    // after the click: sent once, the answer arrived
+    let got = srv.requests();
+    assert_eq!(got.len(), 1, "exactly the approved request");
+    assert_eq!((got[0].method.as_str(), got[0].target.as_str()), ("POST", "/api/items"));
+    assert_eq!(got[0].header("authorization"), Some(bearer().as_str()));
+    assert_eq!(got[0].body, b"{\"a\":1}".to_vec());
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 201, "{}", r[0]);
+    assert_eq!(header(&r[0], "ferrum-vault"), Some("response"), "{}", r[0]);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent", "{}", card(&a, 0));
+    assert_eq!((endpoint_of(&a)["heldNow"].clone(), endpoint_of(&a)["calls"].clone()), (json!(0), json!(0)), "{}", endpoint_of(&a));
+    assert_eq!(vault_rows(&a).len(), 1, "Ferrum's row: {:?}", tool_rows(&a));
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn deny_answers_403_with_the_sentence_and_sends_nothing() {
+    let srv = server();
+    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{}{}{}", until_cards(1), deny(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), NO_CARDS.to_string()));
+    assert!(srv.requests().is_empty(), "nothing was sent");
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Denied");
+    assert_eq!(hub_of(&a)["decides"], 1, "the user's decision went to the service: {}", hub_of(&a));
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn a_protected_write_needs_the_typed_name() {
+    let srv = server();
+    let mut t = quick(&srv.origin(), true);
+    t.environments[0].protected = true;
+    let e = setup_by(json!({"turns": [[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]}), t);
+    let s = format!(
+        "{}{}{PAST_GUARD}{}wait 300\nsettle\n{}{}{}{}wait 300\nsettle\n{}{}{}",
+        until_cards(1),
+        dump(&e, "none.json"),
+        allow(1),
+        cmd("agent.test.typeConfirm", json!({"id": 1, "text": "Default"})),
+        allow(1),
+        dump(&e, "b.json"),
+        cmd("agent.test.typeConfirm", json!({"id": 1, "text": "default"})),
+        allow(1),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let n = state(&e, "none.json");
+    assert_eq!(card(&n, 0)["connection"]["typed"], "", "a field, empty: {}", card(&n, 0));
+    assert!(card(&n, 0)["facts"].to_string().contains("Protected environment: default"), "{}", card(&n, 0)["facts"]);
+    let b = state(&e, "b.json");
+    assert!(card(&b, 0)["answer"].is_null(), "no allow without the exact name: {}", card(&b, 0));
+    assert_eq!(hub_of(&b)["decides"], 0, "{}", hub_of(&b));
+    assert_eq!(srv.requests().len(), 1, "allowed once typed exactly");
+    assert_eq!(status(&answers(&e)[0]), 201);
+    nothing_leaked(&e, &out);
+}
+
+#[test]
+fn the_card_shows_the_service_s_url_never_the_local_address() {
+    let srv = server();
+    let e = setup(json!([[bg(post("/stage-azure/items?x=1", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{}{}{}", until_cards(1), dump(&e, "c.json"), deny(1), turn_done(0));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let c = state(&e, "c.json");
+    let k = card(&c, 0);
+    assert_eq!(k["connection"]["url"], format!("{}/api/items?x=1", srv.origin()), "the engine's URL: {k}");
+    assert_eq!((k["connection"]["method"].clone(), k["connection"]["reference"].clone()), (json!("POST"), json!("stage-azure/default")), "{k}");
+    assert!(k["facts"].to_string().contains("Ferrum adds the bearer token of stage-azure/default"), "{}", k["facts"]);
+    let text = k.to_string();
+    let u = urls(&e);
+    let port = ferrum_agent::launchguard::vault_url_port(&u[0]).expect("the address");
+    let t = tokens(&e);
+    assert!(!text.contains("/k/") && !text.contains(&t[0]) && !text.contains(&format!(":{port}")), "the local address is not on the card: {text}");
+    assert!(card(&c, 0)["title"].as_str().unwrap_or("").contains("stage-azure"), "{}", card(&c, 0)["title"]);
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}
+
+/// The client closes while the card waits; the card ends ("The agent stopped
+/// waiting") and an Allow afterwards sends nothing.
+#[test]
+fn a_client_that_gave_up_ends_the_card_and_an_allow_sends_nothing() {
+    let srv = server();
+    let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 2000});
+    // (the agent's turn goes on after the close: its end must not race the close to the card)
+    let e = setup(json!([[gave_up, {"sleep_ms": 4000}, {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{}wait-for 20000 /vault/endpoint/watchReads == 1\nwait 500\nsettle\n{PAST_GUARD}{}wait 300\nsettle\n{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(answers(&e), vec![json!({"closed_after_ms": 2000})]);
+    assert_eq!(hub_of(&state(&e, "b.json"))["waiting"], 1);
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "The agent stopped waiting", "{}", card(&a, 0));
+    assert_eq!((hub_of(&a)["waiting"].clone(), hub_of(&a)["decides"].clone()), (json!(0), json!(0)), "{}", hub_of(&a));
+    assert!(srv.requests().is_empty(), "an approval never outlives its request");
+    let ep = endpoint_of(&a);
+    assert_eq!((ep["calls"].clone(), ep["heldNow"].clone(), ep["open"].clone()), (json!(0), json!(0), json!(0)), "{ep}");
+    nothing_leaked(&e, &out);
+}
+
+/// Stop, the end of the turn and a chat that leaves the Chat tab each end the held request with
+/// the hub's answer, and nothing is sent: Stop is the user's `denied` with its sentence; the
+/// turn's end and the closed chat are the runtime's / Ferrum's end of the call, `cancelled`
+/// (`499` when the call was ended). A chat that
+/// leaves the tab ends its held request cleanly (the card ends, nothing is sent).
+#[test]
+fn stop_the_end_of_the_turn_and_a_closed_chat_end_the_held_request() {
+    let w = || bg(post("/stage-azure/items", "{\"a\":1}"));
+    // Stop
+    let srv = server();
+    let e = setup(json!([[w(), join(), {"wait_interrupt": []}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &format!("{}{STOP}{}{}", until_cards(1), turn_done(0), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), STOPPED_BY_USER.to_string()));
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Stopped");
+    assert!(srv.requests().is_empty());
+    // the turn ends while the card waits
+    let srv = server();
+    let result = json!({"emit": {"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "$SID"}});
+    let e = setup(json!([[w(), {"sleep_ms": 2500}, result, join()]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &format!("{}{}wait-for 20000 /vault/hub/waiting == 0\nwait-for 20000 /vault/endpoint/calls == 0\nwait 1000\nsettle\n{}", until_cards(1), turn_done(0), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 499, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("cancelled".to_string(), "the call was cancelled".to_string()));
+    let a = state(&e, "a.json");
+    assert!(!card(&a, 0)["answer"].is_null(), "the card ended: {}", card(&a, 0));
+    assert!(srv.requests().is_empty());
+    // the chat leaves the Chat tab (New Chat)
+    let srv = server();
+    let e = setup(json!([[w(), join(), {"text": "a"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &format!("{}{NEW_CHAT}wait-for 20000 /vault/endpoint/calls == 0\nwait 1500\nsettle\n{}", until_cards(1), dump(&e, "a.json")));
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(status(&r[0]), 499, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("cancelled".to_string(), "the call was cancelled".to_string()));
+    let a = state(&e, "a.json");
+    assert_eq!(card(&a, 0)["answer"], "Cancelled (the request ended in Ferrum)", "{}", card(&a, 0));
+    assert_eq!((endpoint_of(&a)["heldNow"].clone(), hub_of(&a)["waiting"].clone()), (json!(0), json!(0)));
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}
+
+/// Four cards wait in the chat; the fifth request is refused at once with the
+/// hub's sentence, while the four stay held.
+#[test]
+fn a_fifth_waiting_request_is_refused_at_once() {
+    let srv = server();
+    let mut steps: Vec<Value> = (0..5).map(|i| bg(post("/stage-azure/items", &format!("{{\"n\":{i}}}")))).collect();
+    steps.push(join());
+    steps.push(json!({"wait_interrupt": []}));
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let s = format!("{}wait-for 20000 /vault/hub/overLimit == 1\nsettle\n{}{STOP}{}", until_cards(4), dump(&e, "b.json"), turn_done(0));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 5, "{r:?}");
+    let fifth: Vec<&Value> = r.iter().filter(|a| a["status"] == 429).collect();
+    assert_eq!(fifth.len(), 1, "{r:?}");
+    assert_eq!(refusal(fifth[0]), ("rate_limited".to_string(), FOUR_WAITING.to_string()));
+    assert!(r.iter().filter(|a| a["status"] != 429).all(|a| refusal(a) == ("denied".to_string(), STOPPED_BY_USER.to_string())), "{r:?}");
+    let b = state(&e, "b.json");
+    assert_eq!((hub_of(&b)["waiting"].clone(), endpoint_of(&b)["heldNow"].clone()), (json!(4), json!(4)), "{} {}", hub_of(&b), endpoint_of(&b));
+    assert!(srv.requests().is_empty());
+}
+
+#[test]
+fn a_write_in_plan_mode_is_refused_with_no_card() {
+    let srv = server();
+    let script = json!({"by_text": {"go": [post("/stage-azure/items", "{\"a\":1}"), {"text": "after"}]}, "turns": [[{"text": "ready"}]]});
+    let e = setup_by(script, quick(&srv.origin(), true));
+    let s = format!("{}{OPEN_CLAUDE}{}{}{}{}{}{}", unlock_lines(), submit("hello"), turn_done(0), choose("plan"), submit("go"), turn_done(1), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 403, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("read_only_mode".to_string(), "the chat is in a mode that changes nothing; nothing was sent".to_string()));
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["cards"], 0, "no card in Plan: {}", hub_of(&a));
+    assert!(srv.requests().is_empty());
+}
+
+/// Auto approves nothing: the write waits on its card however long; Deny sends nothing.
+#[test]
+fn auto_mode_approves_nothing() {
+    let srv = server();
+    let script = json!({"by_text": {"go": [bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "after"}]}, "turns": [[{"text": "ready"}]]});
+    let e = setup_by(script, quick(&srv.origin(), true));
+    let s = format!(
+        "{}{OPEN_CLAUDE}{}{}{}{}wait-for 20000 /vault/hub/waiting == 1\nwait 3000\nsettle\n{}{}{}",
+        unlock_lines(),
+        submit("hello"),
+        turn_done(0),
+        choose("auto"),
+        submit("go"),
+        dump(&e, "b.json"),
+        deny(1),
+        turn_done(1)
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!(b["agent"]["conns"][0]["mode"], "auto");
+    assert!(card(&b, 0)["answer"].is_null(), "the card still waits after 3 s: {}", card(&b, 0));
+    assert_eq!((hub_of(&b)["waiting"].clone(), hub_of(&b)["decides"].clone(), endpoint_of(&b)["heldNow"].clone()), (json!(1), json!(0), json!(1)), "{}", hub_of(&b));
+    let r = answers(&e);
+    assert_eq!(refusal(&r[0]), ("denied".to_string(), NO_CARDS.to_string()));
+    assert!(srv.requests().is_empty(), "Auto sent nothing");
+}
+
+#[test]
+fn locking_the_vault_ends_the_held_request_with_423() {
+    let srv = server();
+    let e = setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}cmd vault.lock\nwait-for 15000 /vault/file/state != \"open\"\nwait-for 20000 /vault/hub/waiting == 0\nsettle\n{}{}", until_cards(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 423, "{}", r[0]);
+    assert_eq!(refusal(&r[0]), ("vault_locked".to_string(), "the vault is locked; the user can unlock it in Ferrum's Vault view".to_string()));
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Cancelled (the vault was locked)");
+    assert!(srv.requests().is_empty());
+    nothing_leaked(&e, &out);
+}
+
+/// The turn's 201st call waits on the limit card with its request held; "Allow 200 More" lets it
+/// go. While it waits behind the limit, an agent's
+/// `notifications/cancelled` naming the same JSON-RPC id (the endpoint counts from 1 too) never
+/// ends it (`!l.local` in `on_mcp_notification`).
+#[test]
+fn the_201st_call_waits_on_the_limit_card() {
+    let srv = server();
+    let mut steps: Vec<Value> = (0..200).map(|_| quiet("GET", "/stage-azure/list?n=1")).collect();
+    steps.push(bg(json!({"http": {"method": "GET", "path": "/stage-azure/list?n=201"}})));
+    steps.push(json!({"sleep_ms": 2500}));
+    steps.push(json!({"mcp_cancel": 201}));
+    steps.push(join());
+    steps.push(json!({"text": "done"}));
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 60000 /vault/hub/limitWaiting == 1\nwait-for 20000 /agent/cards >= 1\nwait 4000\nsettle\n{}{PAST_GUARD}{}{}{}",
+        unlock_lines(),
+        dump(&e, "b.json"),
+        allow(1),
+        turn_done(0),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!((hub_of(&b)["limitHeld"].clone(), hub_of(&b)["stale"].clone()), (json!(1), json!(0)), "the agent's cancel of its id 201 left the local call: {}", hub_of(&b));
+    assert_eq!(endpoint_of(&b)["heldNow"], 1, "{}", endpoint_of(&b));
+    assert!(card(&b, 0)["answer"].is_null(), "{}", card(&b, 0));
+    let r = answers(&e);
+    assert_eq!(r.len(), 201);
+    assert!(r.iter().all(|x| x["status"] == 200), "{:?}", r.iter().filter(|x| x["status"] != 200).take(2).collect::<Vec<_>>());
+    assert_eq!(srv.requests().len(), 201, "the 201st was sent after the user's Allow");
+    let a = state(&e, "a.json");
+    assert_eq!((hub_of(&a)["limitCards"].clone(), hub_of(&a)["moreAllowed"].clone()), (json!(1), json!(1)), "{}", hub_of(&a));
+}
+
+/// A read of an environment set to ask: its card offers the folder's grant; taking it sends the
+/// read, and the next read runs without a card.
+#[test]
+fn a_read_set_to_ask_gets_its_card_and_the_always_allow_choice() {
+    let srv = server();
+    let e = setup(json!([[quiet("GET", "/stage-azure/echo?n=1"), quiet("GET", "/stage-azure/echo?n=2"), {"text": "done"}]]), &srv.origin(), false, None);
+    let s = format!("{}{}{PAST_GUARD}{}{}{}", until_cards(1), dump(&e, "c.json"), cmd("agent.test.answer", json!({"id": 1, "option": 2})), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let k = card(&state(&e, "c.json"), 0).clone();
+    assert_eq!(k["options"], json!(["Deny", "Allow Once", "Always Allow Reads of stage-azure default in This Folder"]), "{k}");
+    assert_eq!(k["connection"]["write"], false);
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert!(r.iter().all(|x| x["status"] == 200), "{r:?}");
+    assert_eq!(srv.requests().len(), 2);
+    assert_eq!(hub_of(&state(&e, "a.json"))["cards"], 1, "the second read asked nothing");
+    nothing_leaked(&e, &out);
+}
+
+/// Over an idle window with one request held, the UI wakes for
+/// nothing AND the watcher's read never returned; after the client closes it returned once.
+#[test]
+fn nothing_wakes_while_a_card_waits() {
+    let srv = server();
+    let gave_up = json!({"http": {"method": "POST", "path": "/stage-azure/items", "headers": [["Content-Type", "application/json"]], "body": "{\"a\":1}"}, "http_close_after_ms": 14000});
+    let e = setup(json!([[gave_up, {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!(
+        "{}wait-for 20000 /timers == []\nsettle\nwait 500\nblur\nwait 300\n{}wait 3000\n{}wait-for 30000 /vault/endpoint/watchReads == 1\n{}{}",
+        until_cards(1),
+        dump(&e, "a.json"),
+        dump(&e, "b.json"),
+        turn_done(0),
+        dump(&e, "c.json")
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let (a, b) = (state(&e, "a.json"), state(&e, "b.json"));
+    assert_eq!(a["wakes"], b["wakes"], "the held request woke the UI");
+    assert_eq!(a["timers"], b["timers"], "no timer while the card waits: {}", b["timers"]);
+    assert_eq!((endpoint_of(&b)["watchReads"].clone(), endpoint_of(&b)["heldNow"].clone()), (json!(0), json!(1)), "{}", endpoint_of(&b));
+    let c = state(&e, "c.json");
+    assert_eq!(endpoint_of(&c)["watchReads"], 1, "{}", endpoint_of(&c));
+    assert!(srv.requests().is_empty());
+}
+
+/// Held requests leave the listener's count of 8. One window has
+/// one Claude Code chat on screen, so the eight are one chat's: four request cards and the
+/// turn's limit card with three more requests behind it (the runtime's 8 pending calls of a
+/// chat). A ninth connection is still taken by the listener (an unknown address gets the
+/// `404`, a request of the same chat the runtime's own bound), never `503 busy`.
+#[test]
+fn eight_held_requests_do_not_starve_reads() {
+    let srv = server();
+    let mut steps: Vec<Value> = (0..4).map(|i| bg(post("/stage-azure/items", &format!("{{\"n\":{i}}}")))).collect();
+    steps.push(json!({"sleep_ms": 1500}));
+    steps.extend((0..196).map(|_| quiet("GET", "/stage-azure/list?n=1")));
+    steps.extend((0..4).map(|i| bg(json!({"http": {"method": "GET", "path": format!("/stage-azure/list?late={i}")}}))));
+    steps.push(json!({"sleep_ms": 2500}));
+    steps.push(json!({"http_raw": format!("GET /k/{}/stage-azure/x HTTP/1.1\r\nHost: {{HOSTPORT}}\r\n\r\n", "Q".repeat(43))}));
+    steps.push(quiet("GET", "/stage-azure/list?ninth=1"));
+    steps.push(join());
+    steps.push(json!({"wait_interrupt": []}));
+    let e = setup(json!([steps]), &srv.origin(), true, None);
+    let s = format!(
+        "{}{OPEN_CLAUDE}{SUBMIT}wait-for 60000 /vault/hub/limitHeld == 4\nwait-for 20000 /vault/hub/waiting == 4\nwait-for 20000 /vault/endpoint/heldNow == 8\nwait-for 20000 /vault/endpoint/refused == 1\nsettle\n{}{STOP}{}",
+        unlock_lines(),
+        dump(&e, "b.json"),
+        turn_done(0)
+    );
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    let ep = endpoint_of(&b);
+    assert_eq!((ep["heldNow"].clone(), ep["badTokens"].clone()), (json!(8), json!(1)), "{ep}");
+    let r = answers(&e);
+    assert!(r.iter().all(|a| a["status"] != 503), "no request got 503 busy: {r:?}");
+    let raw = r.iter().find(|a| a["status"] == 404).expect("the unknown address was served");
+    assert_eq!(refusal(raw).0, "not_found");
+    assert!(r.iter().any(|a| a["status"] == 429), "the ninth of the chat reached the runtime's own bound: {r:?}");
+    assert_eq!(srv.requests().len(), 196, "nothing held was sent");
+}
+
+#[test]
+fn the_card_says_which_headers_were_not_sent() {
+    let srv = server();
+    let w = http_with("POST", "/stage-azure/items", json!([["Content-Type", "application/json"], ["Authorization", "Bearer not-a-key"], ["Cookie", "c=1"], ["X-Trace", "t"]]), Some("{\"a\":1}"));
+    let e = setup(json!([[bg(w), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{}{PAST_GUARD}{}{}", until_cards(1), dump(&e, "c.json"), allow(1), turn_done(0));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let k = card(&state(&e, "c.json"), 0).clone();
+    let facts: Vec<String> = k["facts"].as_array().unwrap().iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
+    assert!(facts.iter().any(|f| f == "Not sent: authorization, cookie, x-trace"), "{facts:?}");
+    let got = srv.requests();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].header("authorization"), Some(bearer().as_str()), "Ferrum's own, never the agent's");
+    assert_eq!((got[0].header("cookie"), got[0].header("x-trace")), (None, None));
+    let r = answers(&e);
+    assert_eq!(header(&r[0], "ferrum-dropped"), Some("authorization, cookie, x-trace"), "{}", r[0]);
+    nothing_leaked(&e, &out);
+}
+
+/// A write of an agent on a remote host waits on its card here, in the
+/// editor's chat; Allow sends it once.
+#[test]
+fn a_remote_write_gets_its_card_here() {
+    let srv = server();
+    let e = remote_setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true);
+    let s = format!("{}{}{PAST_GUARD}{}{}{}", until_cards(1), dump(&e, "b.json"), allow(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_remote_window(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!((endpoint_of(&b)["heldNow"].clone(), endpoint_of(&b)["relayed"].clone(), endpoint_of(&b)["acceptReturns"].clone()), (json!(1), json!(1), json!(0)), "{}", endpoint_of(&b));
+    assert_eq!(card(&b, 0)["connection"]["url"], format!("{}/api/items", srv.origin()));
+    let r = answers(&e);
+    assert_eq!(status(&r[0]), 201, "{}", r[0]);
+    assert_eq!(srv.requests().len(), 1);
+    assert_eq!(card(&state(&e, "a.json"), 0)["answer"], "Allowed once and sent");
+    nothing_leaked(&e, &out);
+}
+
+/// The link drops while a relayed request waits on its card:
+/// the request ends, the card ends, and an Allow sends nothing.
+#[test]
+fn a_dropped_link_ends_held_requests() {
+    let srv = server();
+    let e = remote_setup(json!([[bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true);
+    let s = format!(
+        "{}{}cmd workbench.test.remote.kill\nwait-for 10000 /remote/state == \"disconnected\"\nwait-for 10000 /vault/endpoint/chats == 0\nwait-for 10000 /vault/endpoint/calls == 0\nwait-for 10000 /vault/hub/waiting == 0\nsettle\n{PAST_GUARD}{}wait 300\nsettle\n{}",
+        until_cards(1),
+        dump(&e, "b.json"),
+        allow(1),
+        dump(&e, "a.json")
+    );
+    let (code, out) = run_remote_window(&e, &s, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(endpoint_of(&state(&e, "b.json"))["heldNow"], 1);
+    let a = state(&e, "a.json");
+    let ep = endpoint_of(&a);
+    assert_eq!((ep["chats"].clone(), ep["calls"].clone(), ep["heldNow"].clone(), ep["open"].clone()), (json!(0), json!(0), json!(0), json!(0)), "{ep}");
+    // the link's end ends the remote agent's connection too: its card is gone with it, or ended
+    let k = card(&a, 0);
+    assert!(k.is_null() || (!k["answer"].is_null() && k["answer"] != "Allowed once and sent"), "the card ended: {k}");
+    assert_eq!(hub_of(&a)["decides"], 0, "{}", hub_of(&a));
+    assert!(srv.requests().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn the_note_from_slice_2_holds_the_timeout_and_the_powershell_body_sentence() {
+    let srv = server();
+    let e = setup(json!([[{"text": "hi"}]]), &srv.origin(), true, None);
+    let (code, out) = run(&e, &one_turn(&e));
+    assert_eq!(code, 0, "{out}");
+    let n = notes(&e);
+    assert_eq!(n.len(), 1, "{n:?}");
+    let note = &n[0];
+    assert!(
+        note.contains("A request that changes something (POST, PUT, PATCH, DELETE) stays open until the user approves it in Ferrum: give that command a timeout of 10 minutes, and if it times out, tell the user instead of sending it again."),
+        "{note}"
+    );
+    assert!(note.contains("In PowerShell put a JSON body in a file and send it with `--data-binary \"@file\"` and `-H \"Content-Type: application/json\"`."), "{note}");
+    assert!(!note.contains("are refused for now"), "{note}");
+    assert!(!note.contains("127.0.0.1") && !note.contains("/k/"), "{note}");
+    nothing_leaked(&e, &out);
+}
+
+/// The local door alone (the hub's server taken away by the test-only
+/// switch). A write's card works through the door's own conditions (the hub's attachment is not
+/// read at the click either).
+#[test]
+fn a_card_with_the_local_door_only() {
+    let srv = server();
+    let e = setup(json!([[quiet("GET", "/stage-azure/echo"), bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{PAST_GUARD}{}{}{}", until_cards(1), allow(1), turn_done(0), dump(&e, "a.json"));
+    let (code, out) = run_with(&e, &s, &[(HUB_OFF, "1")]);
+    assert_eq!(code, 0, "{out}");
+    let inits = initializes(&e);
+    assert!(!inits.is_empty());
+    assert!(inits.iter().all(|i| i.pointer("/request/sdkMcpServers").and_then(Value::as_array).is_none_or(|a| a.is_empty())), "the hub is not attached: {inits:?}");
+    let a = state(&e, "a.json");
+    assert_eq!((hub_of(&a)["enabled"].clone(), hub_of(&a)["attached"].clone()), (json!(false), json!([])), "{}", hub_of(&a));
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!((status(&r[0]), status(&r[1])), (200, 201), "{r:?}");
+    assert_eq!(srv.requests().len(), 2);
+    assert_eq!(card(&a, 0)["answer"], "Allowed once and sent");
+    nothing_leaked(&e, &out);
+}
+
+/// One approval, one send: two identical writes get a card each, and the first Allow sends only
+/// the first.
+#[test]
+fn two_identical_writes_need_two_answers() {
+    let srv = server();
+    let w = || bg(post("/stage-azure/items", "{\"a\":1}"));
+    let e = setup(json!([[w(), w(), join(), {"text": "done"}]]), &srv.origin(), true, None);
+    let s = format!("{}{PAST_GUARD}{}wait 500\nsettle\n{}{}{}", until_cards(2), allow(1), dump(&e, "b.json"), deny(2), turn_done(0));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(hub_of(&state(&e, "b.json"))["waiting"], 1, "the second still waits");
+    assert_eq!(srv.requests().len(), 1, "one Allow, one request");
+    let mut st: Vec<u64> = answers(&e).iter().map(status).collect();
+    st.sort_unstable();
+    assert_eq!(st, vec![201, 403]);
+}
+
+/// A local call and an agent's MCP call of the same chat with the same
+/// JSON-RPC id (1: the endpoint counts from 1) each keep their card; neither supersedes the other.
+#[test]
+fn a_local_card_never_supersedes_an_agent_s_card() {
+    let srv = server();
+    let mcp = json!({"mcp_call": {"name": "fetch", "arguments": {"connection": NAME, "method": "POST", "path": "/items", "body": {"b": 2}}}, "id": 1, "nowait": true});
+    let e = setup(json!([[mcp, {"sleep_ms": 1500}, bg(post("/stage-azure/items", "{\"a\":1}")), join(), {"wait_interrupt": []}]]), &srv.origin(), true, None);
+    let s = format!("{}wait 1000\nsettle\n{}{STOP}{}", until_cards(2), dump(&e, "b.json"), turn_done(0));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let b = state(&e, "b.json");
+    assert_eq!((hub_of(&b)["waiting"].clone(), hub_of(&b)["superseded"].clone()), (json!(2), json!(0)), "{}", hub_of(&b));
+    assert!(card(&b, 0)["answer"].is_null() && card(&b, 1)["answer"].is_null(), "both wait: {}", b["agent"]["cards"]);
+    assert!(srv.requests().is_empty());
+}
+
+/// Claude Code's safe launch turned off mid-chat. The local door's own refusal
+/// (`local_refusal`, through `why_not(Door::Local)`) is what stands: the next request is
+/// refused and nothing is sent.
+#[test]
+fn turning_the_safe_launch_off_mid_chat_closes_the_local_door() {
+    let srv = server();
+    let t0 = json!([quiet("GET", "/stage-azure/echo"), {"text": "a"}]);
+    let t1 = json!([quiet("GET", "/stage-azure/echo"), {"text": "b"}]);
+    let e = setup(json!([t0, t1]), &srv.origin(), true, None);
+    let unsafe_launch = format!(
+        "write-file {} {}\nwait-for 10000 /vault/hub/whyLocal != null\n",
+        e.cfg.join("settings.json").display(),
+        json!({"ferrum.agent.defaultAgent": "claude-code", "ferrum.agent.claude.projectSettings": true})
+    );
+    let s = format!("{}{OPEN_CLAUDE}{}{}{unsafe_launch}{}{}settle\n{}", unlock_lines(), submit("one"), turn_done(0), submit("two"), turn_done(1), dump(&e, "a.json"));
+    let (code, out) = run(&e, &s);
+    assert_eq!(code, 0, "{out}");
+    let r = answers(&e);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(status(&r[0]), 200, "{}", r[0]);
+    assert_eq!(status(&r[1]), 403, "after the switch: {}", r[1]);
+    assert_eq!(refusal(&r[1]), ("denied".to_string(), ferrum_vault::hub::NOT_AVAILABLE.to_string()), "the door's own sentence");
+    assert_eq!(srv.requests().len(), 1, "nothing sent after the switch");
+    let a = state(&e, "a.json");
+    assert_eq!(hub_of(&a)["whyLocal"], ferrum_vault::hub::NOT_AVAILABLE, "{}", hub_of(&a));
     nothing_leaked(&e, &out);
 }

@@ -37,13 +37,18 @@
 //!   and the local address ([`Door::Local`], `vault::endpoint`). A local call enters
 //!   [`on_mcp_request`] with `local: true` and the call the endpoint translated; from there it
 //!   goes the way every call goes. Its door is judged by [`local_refusal`], which never reads the
-//!   (or is the turn's 201st) is refused with `NEEDS_CARD_SLICE_1` and dropped from the service.
+//!   hub's attachment (`Attached.told`, `Attached.on`). A local call that needs a card (or is the
+//!   turn's 201st) is parked exactly as an MCP call is ([`park`], [`hold`]: 4 a chat, only in the
+//!   chat on screen), and its HTTP request is held open until the user answers
+//!   (`vault::endpoint::hold`). Its client going away ends it as an agent's
+//!   cancel would (`rt.cancel_local`: "The agent stopped waiting"; an Allow then sends nothing).
+//! * **The hub off for a test** ([`attachment_enabled`]): a debug build's scripted test run can
+//!   take the hub away (never add it), so the local door is tested alone.
 
 use crate::workbench::Workbench;
 use ferrum_agent::activity::TurnId;
 use ferrum_agent::bridge::claude::hub::{HubCell, HubServer, RESERVED_SERVER, VAULT_HUB_VERIFIED};
 use ferrum_agent::runtime::{McpEnd, McpReqId, PromptId};
-use ferrum_vault::endpoint::translate::NEEDS_CARD_SLICE_1;
 use ferrum_vault::hub::{self as vhub, Notice, Route, ToolCall};
 use ferrum_vault::service::{CallRecord, CardFacts, ChatMode, Command, Failure, HubCall, HubReply, HubWindow, Outcome, RecordTool, VaultState};
 use serde_json::{Map, Value, json};
@@ -59,9 +64,21 @@ pub fn enabled(verified: bool, debug: bool, test_mode: bool) -> bool {
 }
 
 /// [`enabled`] for this window: `VAULT_HUB_VERIFIED`, this build and the command registry's
-/// scripted test mode. No environment variable is read.
+/// scripted test mode, AND not [`hub_off_for_tests`] (which can only take the hub away).
 pub fn attachment_enabled(wb: &Workbench) -> bool {
-    enabled(VAULT_HUB_VERIFIED, cfg!(debug_assertions), wb.commands.test_mode)
+    enabled(VAULT_HUB_VERIFIED, cfg!(debug_assertions), wb.commands.test_mode) && !hub_off_for_tests(wb)
+}
+
+/// The variable a scripted test sets (`1`) to run with the hub's server never attached
+/// the local door alone, end to end.
+pub const TEST_HUB_OFF: &str = "FERRUM_TEST_VAULT_HUB_OFF";
+
+/// The off-only test switch: honoured only in a debug build's scripted test mode, read once per
+/// process (never per call), and only ever ANDed into [`attachment_enabled`]: it can take the
+/// hub away and can never attach it, and the local door does not read it.
+fn hub_off_for_tests(wb: &Workbench) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(debug_assertions) && wb.commands.test_mode && *OFF.get_or_init(|| std::env::var_os(TEST_HUB_OFF).is_some_and(|v| v == "1"))
 }
 
 /// The `ferrum` server handed to the bridge, built from `ferrum_vault::hub` so the bridge's own
@@ -224,6 +241,8 @@ struct Call {
     /// The MCP message's own JSON-RPC id, with its type (`7` is not `"7"`).
     rpc_id: Value,
     /// It came through the local address (`vault::endpoint`): its id is the endpoint's, so an
+    /// agent's `notifications/cancelled` never names it, and its card never supersedes an MCP
+    /// call's (or the reverse). Its HTTP request is held while its card waits.
     local: bool,
     /// The workbench clock when its `McpRequest` arrived (Claude Code's own wait began `held`
     /// earlier): an approval later than `TOOL_TIMEOUT_MS` after that sends nothing
@@ -258,7 +277,7 @@ struct Limited {
     /// The prompt turn it belongs to (the limit is per turn).
     turn: u64,
     rpc_id: Value,
-    /// As [`Call::local`].
+    /// As [`Call::local`] (its HTTP request is held while it waits here).
     local: bool,
     /// As [`Call::arrived`] and [`Call::held`]: the age check of its request card counts from
     /// when it first arrived, not from the limit card's answer.
@@ -1065,11 +1084,7 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
         let (sent, allowed) = hub(wb).turn_fetches.get(&k).copied().unwrap_or((0, TURN_LIMIT));
         let behind = hub(wb).limits.iter().any(|((c, _), l)| c == conn && l.turn == turn.0);
         if sent >= allowed || behind {
-            // The local address shows no card, so a local call at the limit is refused
-            if local {
-                answer(wb, conn, req, vhub::tool_error(&id, "denied", NEEDS_CARD_SLICE_1));
-                return;
-            }
+            // a local call too: held on the same card, its HTTP request open
             let l = Limited { session: session.to_string(), turn: turn.0, rpc_id: id, local, arrived, held, card: None, call };
             return hold(wb, conn, req, l, sent);
         }
@@ -1107,7 +1122,7 @@ fn call_service(wb: &mut Workbench, conn: &str, req: McpReqId, session: &str, he
 pub const KEY_IN_REQUEST: &str = "A request from the agent held one of your stored keys and was refused.";
 
 /// What the 201st call is answered when the user chose Stop on the limit card.
-pub const LIMIT_STOPPED: &str = "the user stopped this chat at the limit of requests for one turn; nothing was sent";
+pub const LIMIT_STOPPED: &str = vhub::LIMIT_STOPPED;
 
 /// Hold `l` (call `req`) behind the turn's limit: the turn's first held call gets the limit
 /// card ("This turn made `made` requests. Continue?"), shown only in the chat on screen of its
@@ -1128,7 +1143,12 @@ fn hold(wb: &mut Workbench, conn: &str, req: McpReqId, mut l: Limited, made: u32
         l.card = Some(pid);
         hub(wb).limit_cards += 1;
     }
+    let local = l.local;
     hub(wb).limits.insert((conn.to_string(), req.0), l);
+    // its client waits with nothing written; it leaves the listener's count of 8
+    if local {
+        super::endpoint::hold(wb, conn, req);
+    }
 }
 
 /// The held calls of connection `conn`'s turn `turn`, in the order they came.
@@ -1168,7 +1188,7 @@ pub(super) fn limit_answered(wb: &mut Workbench, conn: &str, prompt: PromptId, r
             let all: Vec<(u64, Limited)> = held_of(wb, conn, turn).into_iter().filter_map(|r| hub(wb).limits.remove(&(conn.to_string(), r)).map(|l| (r, l))).collect();
             for (r, l) in all {
                 // what held when it came may not hold now (Vault off, the chat ended)
-                if !still_served(wb, conn, &l.session) {
+                if !still_served(wb, conn, &l.session, l.local) {
                     answer(wb, conn, McpReqId(r), cancelled(&l.rpc_id));
                     continue;
                 }
@@ -1203,10 +1223,7 @@ fn finished(wb: &mut Workbench, conn: &str, session: &str, req: McpReqId, rpc_id
     if let (Some(call), Ok(Outcome::Hub(HubReply::NeedsCard(f)))) = (call, &r)
         && f.call == call.svc
     {
-        // The local address shows no card; the service lets go of the call
-        if call.local {
-            return refuse_card(wb, conn, req, &call, "denied", NEEDS_CARD_SLICE_1);
-        }
+        // a local call too: the same card, its HTTP request held
         park(wb, conn, req, call, f);
         return;
     }
@@ -1249,17 +1266,17 @@ pub const MAX_CARDS_PER_CHAT: usize = 4;
 
 /// What a call is answered when the user denied its card. A fixed sentence: never a fact of
 /// the card or its call id.
-pub const NO_CARDS: &str = "the user did not approve this request in Ferrum; nothing was sent";
+pub const NO_CARDS: &str = vhub::NO_CARDS;
 /// What a call that needed the user's card is answered when no card could be shown for it
 /// (its chat ended, or is not the one on screen of its connection, or the runtime took no
 /// card): the user never saw it, so it does not say the user decided.
-pub const NOT_SHOWN: &str = "Ferrum could not show this request to the user; nothing was sent";
+pub const NOT_SHOWN: &str = vhub::NOT_SHOWN;
 /// The fifth card of a chat (`rate_limited`).
-pub const FOUR_WAITING: &str = "four requests are already waiting for you";
+pub const FOUR_WAITING: &str = vhub::FOUR_WAITING;
 /// An approval the service refused to send (the request changed, a grant it cannot keep).
-pub const NOT_SENT: &str = "Ferrum did not send this request after the user's answer; nothing was sent";
+pub const NOT_SENT: &str = vhub::NOT_SENT;
 /// An approval later than the agent's own wait (the age check in `vault::cards`).
-pub const STOPPED_WAITING: &str = "the agent stopped waiting for the user's answer; nothing was sent";
+pub const STOPPED_WAITING: &str = vhub::STOPPED_WAITING;
 const CANCELLED: &str = "the call was cancelled";
 const LOCKED_NOT_OPEN: &str = "the vault is not open; the user can open it in Ferrum's Vault view";
 const LOCKED_NONE: &str = "there is no vault yet; the user can create one in Ferrum's Vault view";
@@ -1388,9 +1405,12 @@ fn shown_here(wb: &Workbench, conn: &str, session: &str) -> bool {
 /// A call that needs the user's card ([`HubReply::NeedsCard`] naming `call.svc`): parked as
 /// the runtime's connection card, unless its chat is not the one on screen of its connection
 /// or already has [`MAX_CARDS_PER_CHAT`] waiting (then refused and dropped from the service).
-/// A waiting card of the same chat with the same JSON-RPC id (type included) is superseded:
-/// its call is dropped from the service before the new card is shown (the runtime then ends
-/// that card and answers its call `cancelled`).
+/// A waiting card of the same chat with the same JSON-RPC id (type included) AND the same door
+/// is superseded: its call is dropped from the service before the new card is shown (the
+/// runtime then ends that card and answers its call `cancelled`). A local call's id is the
+/// endpoint's own counter, so local id N and the agent's id N never supersede each other
+/// (as the runtime's own "the same door only"). A local call's HTTP
+/// request is then held (`vault::endpoint::hold`).
 fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardFacts) {
     let key = (conn.to_string(), req.0);
     let ended = hub(wb).ended.contains(&call.chat);
@@ -1398,7 +1418,7 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
         return refuse_card(wb, conn, req, &call, "denied", NOT_SHOWN);
     }
     let waiting = hub(wb).calls.values().filter(|c| c.chat == call.chat && c.card.is_some()).count();
-    let older: Vec<(String, u64)> = hub(wb).calls.iter().filter(|((c, _), x)| c == conn && x.session == call.session && x.rpc_id == call.rpc_id && x.card.is_some()).map(|(k, _)| k.clone()).collect();
+    let older: Vec<(String, u64)> = hub(wb).calls.iter().filter(|((c, _), x)| c == conn && x.session == call.session && x.local == call.local && x.rpc_id == call.rpc_id && x.card.is_some()).map(|(k, _)| k.clone()).collect();
     if waiting - older.len() >= MAX_CARDS_PER_CHAT {
         hub(wb).over_limit += 1;
         return refuse_card(wb, conn, req, &call, "rate_limited", FOUR_WAITING);
@@ -1420,9 +1440,14 @@ fn park(wb: &mut Workbench, conn: &str, req: McpReqId, mut call: Call, f: &CardF
         o.write = call.write;
     }
     call.request = Some(std::sync::Arc::from(super::cards::request_text(f)));
+    let local = call.local;
     let h = hub(wb);
     h.cards += 1;
     h.calls.insert(key, call);
+    // its client waits with nothing written; it leaves the listener's count of 8
+    if local {
+        super::endpoint::hold(wb, conn, req);
+    }
 }
 
 /// The whole request of connection `conn`'s waiting card `prompt` (Open Request), while it
@@ -1441,6 +1466,9 @@ pub(super) struct CardCall {
     pub arrived: Duration,
     /// How long Pause held it before it reached the app.
     pub held: Duration,
+    /// It came through the local address: its door is `Door::Local`, and its client must still
+    /// wait for an Allow to send anything.
+    pub local: bool,
     pub session: String,
 }
 
@@ -1450,12 +1478,15 @@ pub(super) struct CardCall {
 pub(super) fn card_call(wb: &Workbench, conn: &str, req: McpReqId, prompt: PromptId) -> Option<CardCall> {
     let epoch = super::ui(wb).svc_epoch;
     let c = super::ui(wb).hub.calls.get(&(conn.to_string(), req.0)).filter(|c| c.card == Some(prompt) && c.epoch == epoch)?;
-    Some(CardCall { svc: c.svc, epoch: c.epoch, rpc_id: c.rpc_id.clone(), arrived: c.arrived, held: c.held, session: c.session.clone() })
+    Some(CardCall { svc: c.svc, epoch: c.epoch, rpc_id: c.rpc_id.clone(), arrived: c.arrived, held: c.held, local: c.local, session: c.session.clone() })
 }
 
-/// The hub still serves chat `<conn>/<session>` now (re-checked at the user's answer).
-pub(super) fn still_served(wb: &Workbench, conn: &str, session: &str) -> bool {
-    refusal(wb, conn, RESERVED_SERVER, Door::Sdk).is_none() && !super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"))
+/// The hub still serves chat `<conn>/<session>` now through the call's door (re-checked at the
+/// user's answer): `local`, the local address's ([`local_refusal`]: the hub's attachment is not
+/// read), else the `ferrum` server's.
+pub(super) fn still_served(wb: &Workbench, conn: &str, session: &str, local: bool) -> bool {
+    let door = if local { Door::Local } else { Door::Sdk };
+    refusal(wb, conn, RESERVED_SERVER, door).is_none() && !super::ui(wb).hub.ended.contains(&format!("{conn}/{session}"))
 }
 
 /// The vault service runs (a decision is never what starts it).
@@ -1622,12 +1653,12 @@ pub const CARD_ENDED: &str = "Cancelled (the request ended in Ferrum)";
 
 /// What a waiting card says when the user stopped its chat, and what its call is answered.
 pub const STOPPED_LABEL: &str = "Stopped";
-pub const STOPPED_BY_USER: &str = "the user stopped this chat in Ferrum; nothing was sent";
+pub const STOPPED_BY_USER: &str = vhub::STOPPED_BY_USER;
 /// What a waiting card says when the vault was locked.
 pub const LOCKED_LABEL: &str = "Cancelled (the vault was locked)";
 /// A write that was allowed and may be on the wire when its call ended in Ferrum
 /// the agent is never told nothing was sent.
-pub const MAY_HAVE_BEEN_SENT: &str = "the call ended in Ferrum while its request was being sent; it may have been applied, so check before sending it again";
+pub const MAY_HAVE_BEEN_SENT: &str = vhub::MAY_HAVE_BEEN_SENT;
 
 /// How calls ended by Ferrum are told: what a waiting card (and a call held by the turn's
 /// limit) says, and what its call is answered. Nothing of these was sent.
@@ -1655,7 +1686,7 @@ const LOCKED_ENDING: Ending = Ending { label: LOCKED_LABEL, code: "vault_locked"
 /// What a waiting write card says when its chat is confirmed in Plan.
 pub const PLAN_LABEL: &str = "Cancelled: the chat switched to Plan";
 /// What its call is answered: Plan refuses writes, as a write arriving in Plan is.
-pub const SWITCHED_TO_PLAN: &str = "the chat switched to Plan, which changes nothing; nothing was sent";
+pub const SWITCHED_TO_PLAN: &str = vhub::SWITCHED_TO_PLAN;
 /// The chat confirmed in Plan.
 const PLAN_ENDING: Ending = Ending { label: PLAN_LABEL, code: "read_only_mode", message: SWITCHED_TO_PLAN };
 
@@ -2052,6 +2083,7 @@ mod tests {
             method: "POST".into(),
             url: "http://127.0.0.1:9/p/catalog/stage/zz-card-url".into(),
             agent_headers: vec![("x-trace".into(), "zz-card-header".into())],
+            dropped: Vec::new(), // (the new field)
             body: Some("zz-card-body".into()),
             body_sha256: "zz-card-sha".into(),
             body_bytes: 12,

@@ -31,9 +31,6 @@ use crate::engine::RESPONSE_TOO_LARGE;
 use crate::engine::request::{AgentRequest, MAX_RESPONSE_BYTES};
 use crate::hub::{DescribeArgs, FetchArgs, ListArgs, ToolCall};
 
-/// The answer (`denied`, `403`) to a request that would need the user's card.
-pub const NEEDS_CARD_SLICE_1: &str = "this request needs your approval, which Ferrum cannot ask for through the local address yet; nothing was sent";
-
 /// The answer to a tool message of any shape Ferrum does not know: `502` `connection_lost`.
 const UNREADABLE: &str = "Ferrum could not read its own answer; nothing can be said about the request";
 
@@ -275,8 +272,18 @@ fn sentence(code: &str, message: &str) -> &'static str {
 
 /// The service's and the app's door's fixed sentences, passed as they are (each an exact
 /// `&'static` constant; none holds anything of a request).
-const PASSED_SENTENCES: [&str; 14] = [
-    NEEDS_CARD_SLICE_1,
+const PASSED_SENTENCES: [&str; 22] = [
+    // (a request that needs a card
+    // waits on it, and its card's answers pass as they are)
+    crate::hub::CARD_SENTENCES[0],
+    crate::hub::CARD_SENTENCES[1],
+    crate::hub::CARD_SENTENCES[2],
+    crate::hub::CARD_SENTENCES[3],
+    crate::hub::CARD_SENTENCES[4],
+    crate::hub::CARD_SENTENCES[5],
+    crate::hub::CARD_SENTENCES[6],
+    crate::hub::CARD_SENTENCES[7],
+    crate::hub::CARD_SENTENCES[8],
     crate::engine::SECRET_IN_REQUEST,
     crate::service::TURN_SPENT,
     crate::service::AGENT_MODE_OFF,
@@ -437,6 +444,15 @@ fn dropped_names(items: &[Value]) -> Vec<&str> {
         .filter(|n| header_name(n) || n.strip_prefix("and ").and_then(|m| m.strip_suffix(" more")).is_some_and(|d| !d.is_empty() && d.len() <= 20 && d.bytes().all(|b| b.is_ascii_digit())))
         .take(MAX_DROPPED)
         .collect()
+}
+
+/// The names a card says were not sent ("Not sent: …"): the service's
+/// `dropped` filtered as `Ferrum-Dropped` is ([`dropped_names`]: never a consumed header such as
+/// `Host` or `User-Agent`, which every `curl` sends; only header names of the reader's shape and
+/// the last "and <n> more").
+pub fn not_sent(names: &[String]) -> Vec<String> {
+    let items: Vec<Value> = names.iter().map(|n| Value::String(n.clone())).collect();
+    dropped_names(&items).into_iter().map(str::to_string).collect()
 }
 
 fn header_name(n: &str) -> bool {

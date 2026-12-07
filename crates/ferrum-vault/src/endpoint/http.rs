@@ -68,6 +68,20 @@ pub trait Conn: Read + Write {
         Ok(())
     }
 
+    /// A second handle of this connection, for the one blocking read that notices that a held
+    /// request's client went away: its read returns when the peer closes or
+    /// sends, or once [`Conn::shutdown`] ran on this side. `None` (the default): none can be
+    /// made, and a held request is then taken as gone (fail closed: its card sends nothing).
+    fn try_clone(&self) -> Option<Box<dyn Conn + Send>> {
+        None
+    }
+
+    /// The connection ends both ways after the answer: a blocked read of a [`Conn::try_clone`]
+    /// returns. The listener's own use, after the response and its linger.
+    fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Something that ends this connection from another thread at once (a read or write in
     /// progress returns): the listener's `stop` uses it. `None`: nothing can (the connection
     /// then ends at its next deadline).
